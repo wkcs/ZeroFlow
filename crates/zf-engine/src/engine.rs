@@ -623,6 +623,7 @@ impl WorkflowEngine {
                 task_inputs_json: None,
                 attempts: 0,
                 rework_count: 0,
+                review_rework_count: 0,
                 human_turns: 0,
                 started_at: None,
                 finished_at: None,
@@ -990,6 +991,7 @@ impl WorkflowEngine {
                         task_inputs_json: None,
                         attempts: 0,
                         rework_count: 0,
+                        review_rework_count: 0,
                         human_turns: 0,
                         started_at: None,
                         finished_at: None,
@@ -1246,6 +1248,7 @@ impl WorkflowEngine {
                         task_inputs_json: None,
                         attempts: 0,
                         rework_count: 0,
+                        review_rework_count: 0,
                         human_turns: 0,
                         started_at: None,
                         finished_at: None,
@@ -1557,6 +1560,11 @@ impl WorkflowEngine {
             )?;
 
             // 若存在 error 输出边，则自动激活目标节点
+            let wf_opt = self
+                .store
+                .get_flow(flow_id)
+                .ok()
+                .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok());
             let edges = self.store.list_edges(flow_id)?;
             for e in edges
                 .into_iter()
@@ -1569,7 +1577,13 @@ impl WorkflowEngine {
                         tgt.status = node_status_str(NodeStatus::Ready).to_string();
                         self.store.upsert_node(&tgt)?;
                     } else if matches!(t_cur, NodeStatus::Completed | NodeStatus::Failed) {
-                        let _ = self.trigger_rework(flow_id, &tgt.node_key, reason, 5);
+                        let max_rw = wf_opt
+                            .as_ref()
+                            .map(|w| {
+                                resolve_rework_policy_for_target(w, Some(node_key), &tgt.node_key).0
+                            })
+                            .unwrap_or(5);
+                        let _ = self.trigger_rework(flow_id, &tgt.node_key, reason, max_rw);
                     }
                 }
             }
@@ -2297,6 +2311,7 @@ impl WorkflowEngine {
             task_inputs_json: None,
             attempts: 1,
             rework_count: 0,
+            review_rework_count: 0,
             human_turns: 0,
             started_at: Some(Utc::now().to_rfc3339()),
             finished_at: Some(Utc::now().to_rfc3339()),
@@ -2478,6 +2493,7 @@ impl WorkflowEngine {
                 .ok(),
                 attempts: 0,
                 rework_count: 0,
+                review_rework_count: 0,
                 human_turns: 0,
                 started_at: None,
                 finished_at: None,
@@ -2527,6 +2543,7 @@ impl WorkflowEngine {
             task_inputs_json: None,
             attempts: 0,
             rework_count: 0,
+            review_rework_count: 0,
             human_turns: 0,
             started_at: None,
             finished_at: None,
@@ -2908,7 +2925,7 @@ impl WorkflowEngine {
                 } = &outcome.record.payload
                 {
                     let (verdict_tag, summary_text) = match &verdict {
-                        ApprovalVerdict::Approve { summary } => (
+                        ApprovalVerdict::Approve { summary, .. } => (
                             "approved",
                             summary.clone().unwrap_or_default(),
                         ),
@@ -3049,7 +3066,7 @@ impl WorkflowEngine {
                         )?;
                     }
                     ApprovalVerdict::RequestChanges { summary, .. } => {
-                        self.trigger_rework(flow_id, node_key, summary, 5)?;
+                        self.trigger_review_rework(flow_id, node_key, summary)?;
                     }
                     _ => {}
                 }
@@ -3090,13 +3107,43 @@ impl WorkflowEngine {
         reason: &str,
         max_reworks: u32,
     ) -> Result<NodeRecord, EngineError> {
+        self.trigger_rework_with_cause(flow_id, target_node_key, reason, max_reworks, false)
+    }
+
+    /// 触发人工评审（`request_changes`）引发的定向返工：独立记入 `review_rework_count`，不侵占 `error` 返工预算。
+    pub fn trigger_review_rework(
+        &self,
+        flow_id: &str,
+        target_node_key: &str,
+        reason: &str,
+    ) -> Result<NodeRecord, EngineError> {
+        self.trigger_rework_with_cause(flow_id, target_node_key, reason, 20, true)
+    }
+
+    fn trigger_rework_with_cause(
+        &self,
+        flow_id: &str,
+        target_node_key: &str,
+        reason: &str,
+        max_reworks: u32,
+        is_human_review: bool,
+    ) -> Result<NodeRecord, EngineError> {
         let mut node = self.store.get_node(flow_id, target_node_key)?;
-        ensure_rework_budget(target_node_key, node.rework_count, max_reworks)?;
+        let current_count = if is_human_review {
+            node.review_rework_count
+        } else {
+            node.rework_count
+        };
+        ensure_rework_budget(target_node_key, current_count, max_reworks)?;
         let cur = parse_node_status(&node.status);
         ensure_node_transition(target_node_key, cur, NodeStatus::Reworking)?;
 
         node.status = node_status_str(NodeStatus::Reworking).to_string();
-        node.rework_count += 1;
+        if is_human_review {
+            node.review_rework_count += 1;
+        } else {
+            node.rework_count += 1;
+        }
         node.finished_at = None;
         self.store.upsert_node(&node)?;
         // rework 后旧完成标记与阻断标记失效，必须清除，避免节点结束时误判已完成或仍被视为阻断
@@ -3106,6 +3153,7 @@ impl WorkflowEngine {
 
         // 若返工对象拥有父级工作流/动态容器，恢复父节点为 Running 并将同级依赖下游复位为 Pending
         let all_nodes = self.store.list_nodes(flow_id)?;
+        let scope_key = node.parent_node_key.clone();
         if let Some(parent_key) = &node.parent_node_key {
             if let Ok(mut parent) = self.store.get_node(flow_id, parent_key) {
                 let p_cur = parse_node_status(&parent.status);
@@ -3188,26 +3236,150 @@ impl WorkflowEngine {
             }
         }
 
+        // 若同作用域存在因分支裁剪被误标 Skipped 的后继节点，提前复位为 Pending（不清空已完成上游报告）
+        let direct_seeds: Vec<String> = self
+            .store
+            .list_edges(flow_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| {
+                e.scope_node_key == scope_key
+                    && e.source_key == target_node_key
+                    && e.source_output != "error"
+            })
+            .map(|e| e.target_key)
+            .collect();
+        if !direct_seeds.is_empty() {
+            let _ = self.reset_downstream_for_reactivation(
+                flow_id,
+                scope_key.as_deref(),
+                &direct_seeds,
+                Some(target_node_key),
+                false,
+            );
+        }
+
         self.store.update_flow_status(
             flow_id,
             flow_status_str(FlowStatus::Running),
             Some(target_node_key),
         )?;
+        let cause = if is_human_review {
+            "human_review"
+        } else {
+            "rework"
+        };
+        let display_count = if is_human_review {
+            node.review_rework_count
+        } else {
+            node.rework_count
+        };
         self.vault.append_event_and_refresh(
             flow_id,
             "rework_triggered",
             "orchestrator",
             Some(target_node_key),
-            &serde_json::json!({ "reason": reason, "rework_count": node.rework_count }),
+            &serde_json::json!({
+                "reason": reason,
+                "cause": cause,
+                "rework_count": node.rework_count,
+                "review_rework_count": node.review_rework_count,
+            }),
         )?;
         let _ = self.create_context_checkpoint(
             flow_id,
             Some(target_node_key),
             "rework_triggered",
-            Some(&format!("节点 `{target_node_key}` 触发第 {} 次返工：{reason}", node.rework_count)),
+            Some(&format!(
+                "节点 `{target_node_key}` 触发第 {display_count} 次{}：{reason}",
+                if is_human_review { "评审修订" } else { "返工" }
+            )),
             None,
         );
         Ok(node)
+    }
+
+    /// 沿同作用域非 `error` 边与 `depends_on` 依赖做 BFS 复位：
+    /// 仅复位因分支裁剪跳过的 `Skipped`（`active_output.is_none()`），当 `reset_completed=true` 时同步复位已完成/失败/就绪的下游节点。
+    fn reset_downstream_for_reactivation(
+        &self,
+        flow_id: &str,
+        scope_key: Option<&str>,
+        seed_keys: &[String],
+        exclude_key: Option<&str>,
+        reset_completed: bool,
+    ) -> Result<Vec<String>, EngineError> {
+        let all_nodes = self.store.list_nodes(flow_id)?;
+        let mut by_key: HashMap<String, NodeRecord> = all_nodes
+            .into_iter()
+            .filter(|n| n.parent_node_key.as_deref() == scope_key)
+            .map(|n| (n.node_key.clone(), n))
+            .collect();
+        let scope_edges: Vec<EdgeRecord> = self
+            .store
+            .list_edges(flow_id)?
+            .into_iter()
+            .filter(|e| e.scope_node_key.as_deref() == scope_key)
+            .collect();
+
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        if let Some(ex) = exclude_key {
+            visited.insert(ex.to_string());
+        }
+        for s in seed_keys {
+            if visited.insert(s.clone()) {
+                queue.push_back(s.clone());
+            }
+        }
+
+        let mut reset_keys = Vec::new();
+        while let Some(cur_key) = queue.pop_front() {
+            let Some(mut node) = by_key.get(&cur_key).cloned() else {
+                continue;
+            };
+            let st = parse_node_status(&node.status);
+            let is_pruned_skip = st == NodeStatus::Skipped && node.active_output.is_none();
+            let should_reset = is_pruned_skip
+                || (reset_completed
+                    && matches!(
+                        st,
+                        NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Ready
+                    ));
+            if !should_reset && st != NodeStatus::Pending {
+                continue;
+            }
+            if should_reset && st != NodeStatus::Pending {
+                ensure_node_transition(&node.node_key, st, NodeStatus::Pending)?;
+                node.status = node_status_str(NodeStatus::Pending).to_string();
+                node.active_output = None;
+                node.finished_at = None;
+                self.store.upsert_node(&node)?;
+                let _ = self.store.clear_node_report(flow_id, &node.node_key);
+                let _ = self.store.clear_node_block(flow_id, &node.node_key);
+                for e in scope_edges.iter().filter(|e| e.source_key == node.node_key) {
+                    let _ = self.store.mark_edge_active(flow_id, &e.edge_id, false);
+                }
+                by_key.insert(node.node_key.clone(), node.clone());
+                reset_keys.push(node.node_key.clone());
+            }
+            for e in scope_edges
+                .iter()
+                .filter(|e| e.source_key == cur_key && e.source_output != "error")
+            {
+                if visited.insert(e.target_key.clone()) {
+                    queue.push_back(e.target_key.clone());
+                }
+            }
+            for other in by_key.values() {
+                if other.depends_on.iter().any(|d| d == &cur_key)
+                    && visited.insert(other.node_key.clone())
+                {
+                    queue.push_back(other.node_key.clone());
+                }
+            }
+        }
+        Ok(reset_keys)
     }
 
     /// 受控动态图补丁（需工作流显式启用 `allow_orchestrator_patch`）。
@@ -3260,6 +3432,7 @@ impl WorkflowEngine {
             task_inputs_json: None,
             attempts: 0,
             rework_count: 0,
+            review_rework_count: 0,
             human_turns: 0,
             started_at: None,
             finished_at: None,
@@ -3831,6 +4004,7 @@ impl WorkflowEngine {
                         task_inputs_json: None,
                         attempts: 0,
                         rework_count: 0,
+                        review_rework_count: 0,
                         human_turns: 0,
                         started_at: None,
                         finished_at: None,
@@ -4303,19 +4477,96 @@ impl WorkflowEngine {
                             }
                         }
                     } else if matches!(t_cur, NodeStatus::Completed | NodeStatus::Failed) {
-                        self.trigger_rework(
-                            flow_id,
-                            &tgt.node_key,
-                            node.last_summary
-                                .as_deref()
-                                .unwrap_or("上游节点通过 error 端口触发返工"),
-                            5,
-                        )?;
+                        let max_rw = self
+                            .store
+                            .get_flow(flow_id)
+                            .ok()
+                            .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok())
+                            .map(|wf| {
+                                resolve_rework_policy_for_target(
+                                    &wf,
+                                    Some(&node.node_key),
+                                    &tgt.node_key,
+                                )
+                                .0
+                            })
+                            .unwrap_or(5);
+                        let reason_txt = node
+                            .last_summary
+                            .as_deref()
+                            .unwrap_or("上游节点通过 error 端口触发返工");
+                        match self.trigger_rework(flow_id, &tgt.node_key, reason_txt, max_rw) {
+                            Ok(_) => {}
+                            Err(EngineError::Decider(DeciderError::MaxReworksExceeded {
+                                target,
+                                max_reworks,
+                            })) => {
+                                // 预算耗尽时不再强行抛错阻断当前节点收口，记录熔断事件与升级账本，交由编排唤醒人类
+                                let _ = self.vault.append_event_and_refresh(
+                                    flow_id,
+                                    "rework_budget_exhausted",
+                                    "engine",
+                                    Some(&target),
+                                    &serde_json::json!({
+                                        "source_node": node.node_key,
+                                        "target_node": target,
+                                        "max_reworks": max_reworks,
+                                        "reason": reason_txt,
+                                    }),
+                                );
+                                let _ = self.add_ledger_entry(
+                                    flow_id,
+                                    Some(&target),
+                                    zf_contracts::model::LedgerEntryKind::Escalation,
+                                    "loop_guard",
+                                    &format!(
+                                        "返工预算耗尽熔断：`{}` -> `{target}` 已达 `max_reworks={max_reworks}`，需人工介入裁决",
+                                        node.node_key
+                                    ),
+                                    Some(reason_txt),
+                                    None,
+                                );
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
                 }
             }
             self.vault.refresh_flow_docs(flow_id)?;
             return Ok(());
+        }
+
+        // 返工环重激活：当前节点正常完成走 `chosen_output` 时，若激活出边直连目标仍滞留 Completed/Failed
+        // 或因分支裁剪被标 Skipped（active_output=None），按同作用域非 error 边 BFS 复位后再解锁就绪节点。
+        let activated_seeds: Vec<String> = self
+            .store
+            .list_edges(flow_id)?
+            .into_iter()
+            .filter(|e| {
+                e.scope_node_key == node.parent_node_key
+                    && e.source_key == node.node_key
+                    && e.source_output == chosen_output
+            })
+            .filter_map(|e| {
+                let tgt = self.store.get_node(flow_id, &e.target_key).ok()?;
+                let st = parse_node_status(&tgt.status);
+                if matches!(st, NodeStatus::Completed | NodeStatus::Failed)
+                    || (st == NodeStatus::Skipped && tgt.active_output.is_none())
+                {
+                    Some(e.target_key)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !activated_seeds.is_empty() {
+            self.reset_downstream_for_reactivation(
+                flow_id,
+                node.parent_node_key.as_deref(),
+                &activated_seeds,
+                Some(&node.node_key),
+                true,
+            )?;
         }
 
         self.unlock_ready_nodes_in_scope(flow_id, node.parent_node_key.as_deref())?;
@@ -4425,7 +4676,10 @@ impl WorkflowEngine {
         for _ in 0..max_passes {
             let mut changed = false;
             for node in scoped.iter_mut() {
-                if parse_node_status(&node.status) != NodeStatus::Pending {
+                let cur_st = parse_node_status(&node.status);
+                let is_pruned_skip =
+                    cur_st == NodeStatus::Skipped && node.active_output.is_none();
+                if cur_st != NodeStatus::Pending && !is_pruned_skip {
                     continue;
                 }
 
@@ -4469,11 +4723,17 @@ impl WorkflowEngine {
 
                     // 所有非 error 入边均被裁剪：当前节点在本次路径不可达，级联标记 Skipped
                     if waiting == 0 && active_taken == 0 && pruned > 0 {
-                        ensure_node_transition(&node.node_key, NodeStatus::Pending, NodeStatus::Skipped)?;
-                        node.status = node_status_str(NodeStatus::Skipped).to_string();
-                        self.store.upsert_node(node)?;
-                        by_key.insert(node.node_key.clone(), node.clone());
-                        changed = true;
+                        if !is_pruned_skip {
+                            ensure_node_transition(
+                                &node.node_key,
+                                NodeStatus::Pending,
+                                NodeStatus::Skipped,
+                            )?;
+                            node.status = node_status_str(NodeStatus::Skipped).to_string();
+                            self.store.upsert_node(node)?;
+                            by_key.insert(node.node_key.clone(), node.clone());
+                            changed = true;
+                        }
                         continue;
                     }
 
@@ -4482,6 +4742,10 @@ impl WorkflowEngine {
                         continue;
                     }
                 } else {
+                    // 孤立无入边节点仅对 Pending 执行解锁，不自动复活 Skipped
+                    if is_pruned_skip {
+                        continue;
+                    }
                     let deps_done = node.depends_on.iter().all(|d| {
                         by_key.get(d).is_some_and(|src| {
                             matches!(
@@ -4514,7 +4778,15 @@ impl WorkflowEngine {
                 } else {
                     NodeStatus::Skipped
                 };
-                ensure_node_transition(&node.node_key, NodeStatus::Pending, next)?;
+                if is_pruned_skip {
+                    if next != NodeStatus::Ready {
+                        continue;
+                    }
+                    ensure_node_transition(&node.node_key, NodeStatus::Skipped, NodeStatus::Pending)?;
+                    ensure_node_transition(&node.node_key, NodeStatus::Pending, NodeStatus::Ready)?;
+                } else {
+                    ensure_node_transition(&node.node_key, NodeStatus::Pending, next)?;
+                }
                 node.status = node_status_str(next).to_string();
                 self.store.upsert_node(node)?;
                 by_key.insert(node.node_key.clone(), node.clone());
@@ -4611,8 +4883,8 @@ impl WorkflowEngine {
         });
         if is_error {
             let _ = self
-                .store
-                .append_event(flow_id, ev_kind, "hook", node_key, &payload);
+                .vault
+                .append_event_only(flow_id, ev_kind, "hook", node_key, &payload);
         }
         let now = Utc::now().to_rfc3339();
         let _ = self.record_dev_trace_span(&zf_contracts::model::DevTraceSpan {
@@ -4755,7 +5027,7 @@ impl WorkflowEngine {
         let unverified_mutation_warning = !post_mutation_checks_run;
 
         if unverified_mutation_warning {
-            let _ = self.store.append_event(
+            let _ = self.vault.append_event_only(
                 flow_id,
                 "unverified_mutation",
                 "engine",
@@ -4823,7 +5095,7 @@ impl WorkflowEngine {
         let saved = self
             .vault
             .save_runtime_verifiers(flow_id, &node.dir_rel_path, verifiers, replace)?;
-        let _ = self.store.append_event(
+        let _ = self.vault.append_event_only(
             flow_id,
             "runtime_verifiers_attached",
             "orchestrator",
@@ -4903,7 +5175,7 @@ impl WorkflowEngine {
             }
         }
 
-        let _ = self.store.append_event(
+        let _ = self.vault.append_event_only(
             flow_id,
             "context_reset",
             actor,
@@ -5633,7 +5905,7 @@ impl WorkflowEngine {
         ensure_flow_transition(FlowStatus::Archived, parse_flow_status(target_status))?;
         self.store
             .update_flow_status(flow_id, target_status, flow.active_node_key.as_deref())?;
-        self.store.append_event(
+        self.vault.append_event_only(
             flow_id,
             "FlowUnarchived",
             "human",
@@ -6042,6 +6314,78 @@ impl WorkflowEngine {
     pub fn workspace_id(&self) -> &str {
         &self.workspace_id
     }
+}
+
+/// 统一解析针对 `target_node_key` 的返工策略 `(max_reworks, escalation_after, escalation_model)`：
+/// 1. 优先读取 `source_node_key` 的 `on_failure`；
+/// 2. 否则扫描所有通过 `on_failure.rework_to` 或 `error` 边指向 `target_node_key` 的源节点（取最小正数 `max_reworks`）；
+/// 3. 否则回退读取 `target_node_key` 自身的 `on_failure`；
+/// 4. 均未声明时返回默认 `(5, None, None)`。
+pub fn resolve_rework_policy_for_target(
+    wf: &WorkflowSpec,
+    source_node_key: Option<&str>,
+    target_node_key: &str,
+) -> (u32, Option<u32>, Option<String>) {
+    let tail_id = target_node_key.rsplit('/').next().unwrap_or(target_node_key);
+    let matches_target = |candidate: &str| -> bool {
+        let c = candidate.trim();
+        c == target_node_key || c == tail_id
+    };
+
+    if let Some(src_key) = source_node_key {
+        if let Some(fail) = find_node_spec(wf, src_key).and_then(|s| s.on_failure.as_ref()) {
+            if fail.max_reworks > 0 {
+                return (
+                    fail.max_reworks,
+                    fail.escalation_after,
+                    fail.escalation_model.clone(),
+                );
+            }
+        }
+    }
+
+    let mut matched_policies: Vec<(u32, Option<u32>, Option<String>)> = Vec::new();
+    let error_sources: HashSet<String> = wf
+        .edges
+        .iter()
+        .filter(|e| e.source_output == "error" && matches_target(&e.target))
+        .map(|e| e.source.clone())
+        .collect();
+    for spec in &wf.nodes {
+        let Some(fail) = spec.on_failure.as_ref() else {
+            continue;
+        };
+        if fail.max_reworks == 0 {
+            continue;
+        }
+        let by_rework_to = fail
+            .rework_to
+            .as_deref()
+            .is_some_and(matches_target);
+        let by_error_edge = error_sources.contains(&spec.id);
+        if by_rework_to || by_error_edge {
+            matched_policies.push((
+                fail.max_reworks,
+                fail.escalation_after,
+                fail.escalation_model.clone(),
+            ));
+        }
+    }
+    if let Some(best) = matched_policies.into_iter().min_by_key(|p| p.0) {
+        return best;
+    }
+
+    if let Some(fail) = find_node_spec(wf, target_node_key).and_then(|s| s.on_failure.as_ref()) {
+        if fail.max_reworks > 0 {
+            return (
+                fail.max_reworks,
+                fail.escalation_after,
+                fail.escalation_model.clone(),
+            );
+        }
+    }
+
+    (5, None, None)
 }
 
 fn format_check_failure_message(node_key: &str, check: &DeliverableCompleteness) -> String {

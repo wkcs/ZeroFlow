@@ -107,7 +107,10 @@ async fn e2e_five_stage_nested_workflow_dynamic_split_and_rework() {
     assert_eq!(reject_out.created_threads.len(), 1);
     let fb = reject_out.feedback_markdown.unwrap();
     assert!(fb.contains("BLOCKER"));
-    assert_eq!(store.get_node(flow_id, "clarify").unwrap().rework_count, 1);
+    let clarify_after_reject = store.get_node(flow_id, "clarify").unwrap();
+    // 人工评审打回计入 review_rework_count，与自动 error 返工预算隔离
+    assert_eq!(clarify_after_reject.review_rework_count, 1);
+    assert_eq!(clarify_after_reject.rework_count, 0);
 
     // 返工重新派发并登记 v2
     engine.dispatch_node(flow_id, "clarify").unwrap();
@@ -140,6 +143,7 @@ async fn e2e_five_stage_nested_workflow_dynamic_split_and_rework() {
             &apr_v2.approval_id,
             ApprovalVerdict::Approve {
                 summary: Some("验收标准清晰".into()),
+                resolve_open_blockers: false,
             },
         )
         .unwrap();
@@ -180,7 +184,7 @@ async fn e2e_five_stage_nested_workflow_dynamic_split_and_rework() {
     engine
         .submit_approval(
             &apr_design.approval_id,
-            ApprovalVerdict::Approve { summary: None },
+            ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false },
         )
         .unwrap();
     engine
@@ -247,7 +251,7 @@ tasks:
     engine
         .submit_approval(
             &apr_split.approval_id,
-            ApprovalVerdict::Approve { summary: None },
+            ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false },
         )
         .unwrap();
     engine
@@ -275,7 +279,7 @@ tasks:
     engine
         .submit_approval(
             &plan_gate.approval_id,
-            ApprovalVerdict::Approve { summary: None },
+            ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false },
         )
         .unwrap();
 
@@ -1036,7 +1040,7 @@ fn feature_delivery_dynamic_split_preserves_workflow_agents_and_inner_graph() {
             .request_artifact_review(flow_id2, node_key, &art_key, None, None)
             .unwrap();
         engine
-            .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None })
+            .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false })
             .unwrap();
         engine
             .report_node_completion(
@@ -1059,7 +1063,7 @@ fn feature_delivery_dynamic_split_preserves_workflow_agents_and_inner_graph() {
         .find(|a| a.status == ApprovalStatus::Pending && a.kind == ApprovalKind::PlanGate)
         .unwrap();
     engine
-        .submit_approval(&plan_gate.approval_id, ApprovalVerdict::Approve { summary: None })
+        .submit_approval(&plan_gate.approval_id, ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false })
         .unwrap();
 
     let expanded_child = store.get_node(flow_id2, "dev-tasks/core-mod").unwrap();
@@ -1130,7 +1134,7 @@ fn dynamic_expand_recovers_from_running_failed_interrupted_and_reworking_and_gua
             .request_artifact_review(flow_id, node_key, &art_key, None, None)
             .unwrap();
         engine
-            .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None })
+            .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false })
             .unwrap();
         engine
             .report_node_completion(
@@ -1227,7 +1231,7 @@ fn dynamic_expand_recovers_from_running_failed_interrupted_and_reworking_and_gua
     engine
         .submit_approval(
             &final_gate.approval_id,
-            ApprovalVerdict::Approve { summary: None },
+            ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false },
         )
         .unwrap();
     assert_eq!(store.get_node(flow_id, "dev-tasks").unwrap().status, "running");
@@ -1635,7 +1639,7 @@ fn transactional_runtime_graph_patch_insert_skip_rerun_cycle_guard_and_ai_approv
     assert!(store.get_node(flow_id, "perf-eval").is_err());
 
     engine
-        .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None })
+        .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false })
         .unwrap();
     let perf = store.get_node(flow_id, "perf-eval").unwrap();
     assert_eq!(perf.title, "压测评估");
@@ -1793,7 +1797,7 @@ fn time_travel_fork_from_node_preserves_upstream_artifacts_and_resets_downstream
     engine
         .submit_approval(
             &apr.approval_id,
-            ApprovalVerdict::Approve { summary: None },
+            ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false },
         )
         .unwrap();
     engine
@@ -2029,6 +2033,7 @@ async fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_chil
             &apr1.approval_id,
             ApprovalVerdict::Approve {
                 summary: Some("v1 初审通过".into()),
+                resolve_open_blockers: false,
             },
         )
         .unwrap();
@@ -2116,6 +2121,7 @@ async fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_chil
             &apr2.approval_id,
             ApprovalVerdict::Approve {
                 summary: Some("v2 终审通过".into()),
+                resolve_open_blockers: false,
             },
         )
         .unwrap();

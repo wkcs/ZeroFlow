@@ -361,6 +361,22 @@ export function OpsConsoleView({
     [metrics]
   );
 
+  // 识别最近记录中是否存在按文本长度粗略估算的 Token 用量
+  const hasEstimatedTokens = useMemo(
+    () => Boolean(metrics?.recent.some((r) => r.tokens_estimated)),
+    [metrics]
+  );
+
+  const estimatedRuntimeKeys = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of metrics?.recent ?? []) {
+      if (r.tokens_estimated) {
+        set.add(`${r.runtime_id}::${r.model_id ?? "default"}`);
+      }
+    }
+    return set;
+  }, [metrics]);
+
   // 将 runtime_id + model_id 映射到探测缓存中的友好展示名（如 DeepSeek-Flash · Qoder）
   const modelDisplayNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -723,6 +739,14 @@ export function OpsConsoleView({
                     </strong>
                     <span className="zf-tower-kpi-sub zf-tabular">
                       输入 {formatTokens(metrics.total_input_tokens)} · 输出 {formatTokens(metrics.total_output_tokens)}
+                      {hasEstimatedTokens && (
+                        <span
+                          style={{ color: "var(--zf-text-muted)", marginLeft: 4 }}
+                          title="部分或全部运行时未上报真实 Token 用量，当前数值按文本长度粗略估算"
+                        >
+                          （含估算）
+                        </span>
+                      )}
                     </span>
                   </div>
                 </div>
@@ -755,6 +779,15 @@ export function OpsConsoleView({
                               </span>
                               <span className="zf-mono zf-text-2xs zf-text-muted zf-tabular">
                                 {b.runs} 次 · {formatTokens(b.total_tokens)} tok · ${b.estimated_cost_usd.toFixed(3)}
+                                {estimatedRuntimeKeys.has(`${b.runtime_id}::${b.model_id}`) && (
+                                  <span
+                                    style={{ color: "var(--zf-text-muted)" }}
+                                    title="该运行时未上报真实 Token 用量，当前数值按文本长度粗略估算"
+                                  >
+                                    {" "}
+                                    · 估算
+                                  </span>
+                                )}
                               </span>
                             </div>
                             <div className="zf-ops-bar-track">

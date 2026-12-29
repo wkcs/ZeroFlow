@@ -1414,6 +1414,39 @@ pub fn wf_lint(
                 });
             }
         }
+        for v in &n.verify {
+            match &v.kind {
+                zf_contracts::verifier::VerifierKind::ArtifactSchema { assertions, .. } => {
+                    for expr_str in assertions {
+                        if let Err(err) = zf_contracts::expr::validate_expr(expr_str) {
+                            issues.push(LintIssue {
+                                severity: "error".into(),
+                                dimension: "verifier".into(),
+                                node_id: Some(n.id.clone()),
+                                message: format!(
+                                    "VERIFIER_ASSERTION_INVALID: 节点 `{}` 验证器 `{}` 的断言 `{expr_str}` 语法非法: {err}",
+                                    n.id, v.id
+                                ),
+                            });
+                        }
+                    }
+                }
+                zf_contracts::verifier::VerifierKind::CitationCheck { artifact, .. } => {
+                    if artifact.trim().is_empty() {
+                        issues.push(LintIssue {
+                            severity: "error".into(),
+                            dimension: "verifier".into(),
+                            node_id: Some(n.id.clone()),
+                            message: format!(
+                                "VERIFIER_ARTIFACT_EMPTY: 节点 `{}` 验证器 `{}` 未指定待校验交付件",
+                                n.id, v.id
+                            ),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     let error_count = issues.iter().filter(|i| i.severity == "error").count();

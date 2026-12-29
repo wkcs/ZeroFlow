@@ -459,7 +459,7 @@ nodes:
         .request_artifact_review(flow_id, "clarify", "clarify.prd", Some(3), None)
         .unwrap();
     engine
-        .submit_approval(&apr3.approval_id, ApprovalVerdict::Approve { summary: None })
+        .submit_approval(&apr3.approval_id, ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false })
         .unwrap();
     engine
         .report_node_completion(
@@ -476,6 +476,14 @@ nodes:
     // =========================================================================
     // Threat 4: dynamic_dag 环拦截 + max_nodes 溢出 + max_reworks 熔断
     // =========================================================================
+    // 人工评审打回计入 review_rework_count，不消耗自动返工预算 rework_count
+    let clarify_before = store.get_node(flow_id, "clarify").unwrap();
+    assert_eq!(clarify_before.review_rework_count, 1);
+    assert_eq!(clarify_before.rework_count, 0);
+    // 第 1 次自动返工占用 max_reworks=1 预算，第 2 次必须被熔断
+    engine
+        .trigger_rework(flow_id, "clarify", "首次自动返工", 1)
+        .unwrap();
     let err_rework_budget = engine
         .trigger_rework(flow_id, "clarify", "测试返工预算上限", 1)
         .unwrap_err();

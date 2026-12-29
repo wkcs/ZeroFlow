@@ -1,8 +1,11 @@
 //! `.zeroflow` 只读交付金库管理器：代理写入、版本快照、完整性审计、渐进式召回与 Diff。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -11,7 +14,7 @@ use thiserror::Error;
 use zf_contracts::dsl::{find_node_spec, ArtifactSpec, NodeKind, NodeSpec, WorkflowSpec};
 use zf_contracts::ipc::RecallLevel;
 use zf_contracts::model::{
-    ArtifactLineageRef, ArtifactType, CommentSeverity, DevTraceSpan, HandoffPacket,
+    ArtifactLineageRef, ArtifactType, CommentSeverity, DevTraceSpan, FlowEvent, HandoffPacket,
     HandoffSignalKind, IncidentRecord, InlineCommentThread, ThreadStatus,
 };
 use zf_contracts::verifier::{
@@ -864,6 +867,23 @@ impl ArtifactVault {
         }
     }
 
+    /// 追加单条审计事件至 SQLite 与 `events.jsonl`（受锁 O(1) 追加，不重刷 4 份快照文档）。
+    pub fn append_event_only(
+        &self,
+        flow_id: &str,
+        event_type: &str,
+        actor: &str,
+        node_key: Option<&str>,
+        payload: &serde_json::Value,
+    ) -> Result<FlowEvent, VaultError> {
+        let ev = self
+            .store
+            .append_event(flow_id, event_type, actor, node_key, payload)?;
+        let line = serde_json::to_string(&ev).map_err(|e| VaultError::Validation(e.to_string()))?;
+        self.append_managed_jsonl_line(flow_id, "events.jsonl", &line)?;
+        Ok(ev)
+    }
+
     pub fn append_event_and_refresh(
         &self,
         flow_id: &str,
@@ -872,19 +892,7 @@ impl ArtifactVault {
         node_key: Option<&str>,
         payload: &serde_json::Value,
     ) -> Result<(), VaultError> {
-        let ev = self
-            .store
-            .append_event(flow_id, event_type, actor, node_key, payload)?;
-        let line = serde_json::to_string(&ev).map_err(|e| VaultError::Validation(e.to_string()))?;
-        let events_path = self.truth_flow_dir(flow_id).join("events.jsonl");
-        let mut existing = if events_path.exists() {
-            fs::read_to_string(&events_path)?
-        } else {
-            String::new()
-        };
-        existing.push_str(&line);
-        existing.push('\n');
-        self.write_managed_file(flow_id, "events.jsonl", existing.as_bytes())?;
+        self.append_event_only(flow_id, event_type, actor, node_key, payload)?;
         self.refresh_flow_docs(flow_id)?;
         Ok(())
     }
@@ -898,7 +906,7 @@ impl ArtifactVault {
         Ok(())
     }
 
-    /// 追加单条全过程开发追踪 Span 至 `journal/trajectory.jsonl`（字段强截断防止单行超大撑爆上下文）。
+    /// 追加单条全过程开发追踪 Span 至 `journal/trajectory.jsonl`（受锁 O(1) 追加，字段强截断防止单行超大撑爆上下文）。
     pub fn append_trace_span_jsonl(
         &self,
         flow_id: &str,
@@ -916,16 +924,38 @@ impl ArtifactVault {
             .map(|s| s.chars().take(2000).collect());
         let line = serde_json::to_string(&bounded)
             .map_err(|e| VaultError::Validation(e.to_string()))?;
-        let rel = "journal/trajectory.jsonl";
-        let truth_full = self.truth_flow_dir(flow_id).join(rel);
-        let mut existing = if truth_full.exists() {
-            fs::read_to_string(&truth_full).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        existing.push_str(&line);
-        existing.push('\n');
-        self.write_managed_file(flow_id, rel, existing.as_bytes())?;
+        self.append_managed_jsonl_line(flow_id, "journal/trajectory.jsonl", &line)?;
+        Ok(())
+    }
+
+    /// 在跨进程目录写锁保护下，以 O(1) 追加写更新受管 JSONL 文件并同步镜像与流式 BLAKE3 基线。
+    fn append_managed_jsonl_line(
+        &self,
+        flow_id: &str,
+        rel_path: &str,
+        line: &str,
+    ) -> Result<(), VaultError> {
+        let norm_rel = rel_path.replace('\\', "/");
+        let truth_dir = self.truth_flow_dir(flow_id);
+        let _guard = FlowFileLockGuard::acquire(&truth_dir)?;
+        let truth_full = truth_dir.join(&norm_rel);
+        let payload = format!("{line}\n");
+
+        append_readonly_file(&truth_full, payload.as_bytes())?;
+
+        if self.truth_root.is_some() && !norm_rel.starts_with(".versions/") {
+            let mirror_full = self.flow_dir(flow_id).join(&norm_rel);
+            if mirror_full.exists() {
+                append_readonly_file(&mirror_full, payload.as_bytes())?;
+            } else {
+                let bytes = fs::read(&truth_full)?;
+                write_readonly_file(&mirror_full, &bytes)?;
+            }
+        }
+
+        let hash = hash_file_streaming_blake3(&truth_full)?;
+        self.store
+            .upsert_file_baseline(flow_id, &norm_rel, &hash)?;
         Ok(())
     }
 
@@ -2575,23 +2605,151 @@ fn collect_json_pointer_changes(
     }
 }
 
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// 跨进程目录级文件追加锁，防止 `zf hook` 与编排进程并发写入同一份 `events.jsonl` / `trajectory.jsonl`。
+struct FlowFileLockGuard {
+    lock_path: PathBuf,
+}
+
+impl FlowFileLockGuard {
+    fn acquire(flow_dir: &Path) -> Result<Self, std::io::Error> {
+        fs::create_dir_all(flow_dir)?;
+        let lock_path = flow_dir.join(".zf-append.lock");
+        let start = Instant::now();
+        let timeout = Duration::from_secs(5);
+        let stale_after = Duration::from_secs(30);
+        let mut backoff = Duration::from_millis(2);
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = write!(f, "{}", std::process::id());
+                    return Ok(Self { lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // 清理异常退出遗留的陈旧锁文件
+                    if let Ok(meta) = fs::metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if SystemTime::now()
+                                .duration_since(modified)
+                                .is_ok_and(|age| age > stale_after)
+                            {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if start.elapsed() >= timeout {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("等待文件锁超时: {}", lock_path.display()),
+                        ));
+                    }
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_millis(20));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for FlowFileLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn set_readonly_flag(path: &Path, readonly: bool) -> Result<(), std::io::Error> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut perms = fs::metadata(path)?.permissions();
+    if perms.readonly() != readonly {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(readonly);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
+fn append_readonly_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    set_readonly_flag(path, false)?;
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        Ok(())
+    })();
+    let _ = set_readonly_flag(path, true);
+    write_res
+}
+
+fn hash_file_streaming_blake3(path: &Path) -> Result<String, std::io::Error> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// 原子写入并设为只读：先写同目录唯一临时文件再 `rename` 覆盖，杜绝半截文件与并发残片。
 fn write_readonly_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if path.exists() {
-        let mut perms = fs::metadata(path)?.permissions();
-        if perms.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            fs::set_permissions(path, perms)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("zf-file");
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{nanos}.{seq}.tmp", std::process::id()));
+
+    let res = (|| -> Result<(), std::io::Error> {
+        {
+            let mut tmp = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            tmp.write_all(bytes)?;
+            tmp.sync_data()?;
         }
+        // Windows 下覆盖已存在的只读目标文件前必须解除只读位
+        set_readonly_flag(path, false)?;
+        #[cfg(not(windows))]
+        {
+            set_readonly_flag(&tmp_path, true)?;
+            fs::rename(&tmp_path, path)?;
+        }
+        #[cfg(windows)]
+        {
+            if let Err(err) = fs::rename(&tmp_path, path) {
+                if path.exists() {
+                    let _ = fs::remove_file(path);
+                    fs::rename(&tmp_path, path)?;
+                } else {
+                    return Err(err);
+                }
+            }
+            set_readonly_flag(path, true)?;
+        }
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    fs::write(path, bytes)?;
-    let mut perms = fs::metadata(path)?.permissions();
-    perms.set_readonly(true);
-    fs::set_permissions(path, perms)?;
-    Ok(())
+    res
 }
 
 fn extract_markdown_section(markdown: &str, needle: &str) -> String {
@@ -2813,6 +2971,7 @@ nodes:
                 task_inputs_json: None,
                 attempts: 1,
                 rework_count: 0,
+                review_rework_count: 0,
                 human_turns: 0,
                 started_at: Some(Utc::now().to_rfc3339()),
                 finished_at: None,
@@ -3074,6 +3233,7 @@ nodes:
                 task_inputs_json: None,
                 attempts: 1,
                 rework_count: 0,
+                review_rework_count: 0,
                 human_turns: 0,
                 started_at: Some(Utc::now().to_rfc3339()),
                 finished_at: None,
@@ -3241,6 +3401,7 @@ edges:
                 task_inputs_json: None,
                 attempts: 1,
                 rework_count: 0,
+                review_rework_count: 0,
                 human_turns: 0,
                 started_at: Some(Utc::now().to_rfc3339()),
                 finished_at: None,
@@ -3424,5 +3585,117 @@ edges:
         assert!(diff.contains("- /drop: \"old\""), "{diff}");
         assert!(diff.contains("~ /version: 1 -> 2"), "{diff}");
         assert!(diff.contains("~ /nested/a: 1 -> 2"), "{diff}");
+    }
+
+    #[test]
+    fn concurrent_append_trace_span_jsonl_produces_valid_lines_and_baseline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let truth_dir = tmp.path().join("truth");
+        let store = Store::open(&tmp.path().join("state.db")).unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_workspace(&zf_store::WorkspaceRecord {
+                id: "ws-conc".into(),
+                name: "Conc".into(),
+                root_path: ws_dir.display().to_string(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 2,
+                skills: Vec::new(),
+                mcps: Vec::new(),
+                hooks: Vec::new(),
+                cli_tools: Vec::new(),
+                env: Default::default(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .insert_flow(&zf_store::FlowRecord {
+                flow_id: "flow-conc".into(),
+                workspace_id: "ws-conc".into(),
+                workflow_id: "wf".into(),
+                workflow_name: "WF".into(),
+                workflow_version: "1.0.0".into(),
+                status: "running".into(),
+                workflow_yaml: "schema: zeroflow/v1\nid: wf\nname: WF\nversion: 1.0.0\nnodes: []\n".into(),
+                inputs_json: "{}".into(),
+                session_title: None,
+                orchestrator_session_id: None,
+                active_node_key: None,
+                total_reworks: 0,
+                total_human_turns: 0,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        let vault = std::sync::Arc::new(ArtifactVault::with_truth_root(&ws_dir, &truth_dir, store.clone()));
+        vault
+            .init_flow_space("flow-conc", "schema: zeroflow/v1\nid: wf\nname: WF\nversion: 1.0.0\nnodes: []\n", &[])
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for t in 0..4u32 {
+            let v = vault.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25u32 {
+                    let span = DevTraceSpan {
+                        span_id: format!("sp-{t}-{i}"),
+                        flow_id: "flow-conc".into(),
+                        node_key: Some("n1".into()),
+                        agent_run_id: None,
+                        attempt: 1,
+                        span_kind: "tool_call".into(),
+                        name: "Bash".into(),
+                        status: "ok".into(),
+                        runtime_id: None,
+                        model_id: None,
+                        prompt_hash: None,
+                        skills: Vec::new(),
+                        duration_ms: 1,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        estimated_cost_usd: 0.0,
+                        input_summary: Some(format!("thread={t} idx={i} {}", "x".repeat(120))),
+                        output_summary: Some("ok".into()),
+                        error_message: None,
+                        evidence_json: serde_json::json!({}),
+                        started_at: Utc::now().to_rfc3339(),
+                        ended_at: Utc::now().to_rfc3339(),
+                        template_version: None,
+                        active_lesson_ids: Vec::new(),
+                        prompt_blob_hash: None,
+                        user_prompt_blob_hash: None,
+                        error_fingerprint: None,
+                    };
+                    v.append_trace_span_jsonl("flow-conc", &span).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let truth_file = vault.truth_flow_dir("flow-conc").join("journal/trajectory.jsonl");
+        let mirror_file = vault.flow_dir("flow-conc").join("journal/trajectory.jsonl");
+        let truth_raw = fs::read_to_string(&truth_file).unwrap();
+        let mirror_raw = fs::read_to_string(&mirror_file).unwrap();
+        assert_eq!(truth_raw, mirror_raw);
+        let lines: Vec<&str> = truth_raw.lines().collect();
+        assert_eq!(lines.len(), 100);
+        for line in lines {
+            let parsed: serde_json::Value = serde_json::from_str(line).expect("每行都必须是完整合法 JSON");
+            assert_eq!(parsed["flow_id"], "flow-conc");
+        }
+        let expected_hash = hash_file_streaming_blake3(&truth_file).unwrap();
+        let baseline = store
+            .list_file_baselines("flow-conc")
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| p == "journal/trajectory.jsonl")
+            .map(|(_, h)| h)
+            .unwrap();
+        assert_eq!(baseline, expected_hash);
     }
 }

@@ -90,6 +90,7 @@ impl ApprovalHub {
         };
         self.store.upsert_approval(&record)?;
         self.store.increment_flow_counters(flow_id, 0, 1)?;
+        let _ = self.store.increment_node_human_turns(flow_id, node_key, 1);
         Ok(record)
     }
 
@@ -362,6 +363,39 @@ impl ApprovalHub {
             ..
         } = &record.payload
         {
+            if let ApprovalVerdict::Approve {
+                resolve_open_blockers,
+                ..
+            } = &verdict
+            {
+                let open_blockers: Vec<InlineCommentThread> = self
+                    .store
+                    .list_review_threads(&record.flow_id, Some(artifact_key))?
+                    .into_iter()
+                    .filter(|t| {
+                        t.status == ThreadStatus::Open && t.severity == CommentSeverity::Blocker
+                    })
+                    .collect();
+                if !open_blockers.is_empty() {
+                    if !*resolve_open_blockers {
+                        return Err(ApprovalError::InvalidInput(format!(
+                            "交付件 `{artifact_key}` 仍有 {} 条未解决 Blocker 批注，请先核销批注或选择「批准并核销 Blocker」",
+                            open_blockers.len()
+                        )));
+                    }
+                    for mut thr in open_blockers {
+                        thr.status = ThreadStatus::Resolved;
+                        thr.comments.push(InlineComment {
+                            author: "system".into(),
+                            created_at: Utc::now(),
+                            body: "[评审通过自动核销] 评审人批准新版本时已确认并关闭本条批注。"
+                                .into(),
+                        });
+                        self.store.upsert_review_thread(&thr)?;
+                    }
+                }
+            }
+
             let draft_comments = match &verdict {
                 ApprovalVerdict::RequestChanges { comments, .. }
                 | ApprovalVerdict::Comment { comments, .. } => comments.as_slice(),
@@ -507,13 +541,31 @@ impl ApprovalHub {
             thr.line_end = new_end_raw.max(new_start);
             thr.patchset_version = new_version;
             if drifted_start || drifted_end {
+                let new_lines: Vec<&str> = new_text.lines().collect();
+                let start_idx = thr.line_start.saturating_sub(1) as usize;
+                let end_idx = (thr.line_end as usize).min(new_lines.len());
+                let new_excerpt = if start_idx < end_idx {
+                    new_lines[start_idx..end_idx].join("\n")
+                } else {
+                    String::new()
+                };
+                let snippet = thr.quoted_snippet.trim();
+                let snippet_changed = !snippet.is_empty() && !new_excerpt.contains(snippet);
+                let msg = if snippet_changed {
+                    format!(
+                        "[自动重定位] v{new_version} 修改了原批注行，已锚定至 L{}-L{}（原引文已变化，请评审人复核是否仍对应原批注）。",
+                        thr.line_start, thr.line_end
+                    )
+                } else {
+                    format!(
+                        "[自动重定位] v{new_version} 修改了原批注行周边代码，已锚定至 L{}-L{}。",
+                        thr.line_start, thr.line_end
+                    )
+                };
                 thr.comments.push(InlineComment {
                     author: "system".into(),
                     created_at: Utc::now(),
-                    body: format!(
-                        "[自动重定位] v{new_version} 修改了原批注行周边代码，已锚定至 L{}-L{}。",
-                        thr.line_start, thr.line_end
-                    ),
+                    body: msg,
                 });
             }
             self.store.upsert_review_thread(&thr)?;
@@ -523,33 +575,56 @@ impl ApprovalHub {
     }
 }
 
-/// 基于行级 Diff 将旧版本 1-based 行号映射至新版本坐标系；若原行被删除则吸附到相邻新行并标记 `drifted = true`。
+/// 基于行级 Diff 将旧版本 1-based 行号映射至新版本坐标系；
+/// 若原行落在「删除后紧跟插入」的改写块内，则锚定到对应新插入行；若为纯删除，则吸附到前一相邻行并标记 `drifted = true`。
 pub fn relocate_line_with_diff(old_text: &str, new_text: &str, old_line: u32) -> (u32, bool) {
     if old_line == 0 {
         return (1, false);
     }
     let diff = TextDiff::from_lines(old_text, new_text);
+    let changes: Vec<_> = diff.iter_all_changes().map(|c| c.tag()).collect();
+    let total_new = new_text.lines().count().max(1) as u32;
     let mut cur_old: u32 = 0;
     let mut cur_new: u32 = 0;
-    let total_new = new_text.lines().count().max(1) as u32;
+    let mut i = 0usize;
 
-    for ch in diff.iter_all_changes() {
-        match ch.tag() {
+    while i < changes.len() {
+        match changes[i] {
             ChangeTag::Equal => {
                 cur_old += 1;
                 cur_new += 1;
                 if cur_old == old_line {
                     return (cur_new, false);
                 }
+                i += 1;
             }
             ChangeTag::Delete => {
-                cur_old += 1;
-                if cur_old == old_line {
+                let del_start_old = cur_old + 1;
+                let mut del_len: u32 = 0;
+                while i < changes.len() && changes[i] == ChangeTag::Delete {
+                    del_len += 1;
+                    i += 1;
+                }
+                let ins_start_new = cur_new + 1;
+                let mut ins_len: u32 = 0;
+                while i < changes.len() && changes[i] == ChangeTag::Insert {
+                    ins_len += 1;
+                    i += 1;
+                }
+                if old_line >= del_start_old && old_line < del_start_old + del_len {
+                    if ins_len > 0 {
+                        let offset = old_line - del_start_old;
+                        let mapped = ins_start_new + offset.min(ins_len - 1);
+                        return (mapped.max(1).min(total_new), true);
+                    }
                     return (cur_new.max(1).min(total_new), true);
                 }
+                cur_old += del_len;
+                cur_new += ins_len;
             }
             ChangeTag::Insert => {
                 cur_new += 1;
+                i += 1;
             }
         }
     }
@@ -611,6 +686,173 @@ mod tests {
         let (mapped, drifted) = relocate_line_with_diff(v2, v3, 4);
         assert!(drifted);
         assert_eq!(mapped, 3);
+
+        // 整行改写（删除紧跟插入）应锚定到替换后的新行，而非前序空行
+        let r1 = "line1\n\n### 5.3 旧标题\n\nbody\n";
+        let r2 = "intro\nline1\n\n### 5.3 新标题\n\nbody\n";
+        let (rmapped, rdrifted) = relocate_line_with_diff(r1, r2, 3);
+        assert!(rdrifted);
+        assert_eq!(rmapped, 4);
+    }
+
+    #[test]
+    fn approve_with_open_blocker_requires_explicit_resolve_flag() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_workspace(&zf_store::WorkspaceRecord {
+                id: "ws-blk".into(),
+                name: "WS".into(),
+                root_path: "/tmp".into(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 1,
+                skills: Vec::new(),
+                mcps: Vec::new(),
+                hooks: Vec::new(),
+                cli_tools: Vec::new(),
+                env: Default::default(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .insert_flow(&zf_store::FlowRecord {
+                flow_id: "flow-blk".into(),
+                workspace_id: "ws-blk".into(),
+                workflow_id: "wf".into(),
+                workflow_name: "WF".into(),
+                workflow_version: "1.0.0".into(),
+                status: "running".into(),
+                workflow_yaml: String::new(),
+                inputs_json: "{}".into(),
+                session_title: None,
+                orchestrator_session_id: None,
+                active_node_key: None,
+                total_reworks: 0,
+                total_human_turns: 0,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .upsert_node(&zf_store::NodeRecord {
+                flow_id: "flow-blk".into(),
+                node_key: "draft".into(),
+                parent_node_key: None,
+                node_id: "draft".into(),
+                title: "撰稿".into(),
+                dir_rel_path: "01-draft".into(),
+                kind: "task".into(),
+                is_dynamic: false,
+                mode: "task".into(),
+                status: "waiting_review".into(),
+                depends_on: vec![],
+                outputs: vec![],
+                active_output: None,
+                agent_id: None,
+                runtime_id: None,
+                model_id: None,
+                resume_session_id: None,
+                last_summary: None,
+                task_inputs_json: None,
+                attempts: 1,
+                rework_count: 0,
+                review_rework_count: 0,
+                human_turns: 0,
+                started_at: Some(now.clone()),
+                finished_at: None,
+            })
+            .unwrap();
+        store
+            .insert_artifact_version(&zf_store::ArtifactVersionRecord {
+                flow_id: "flow-blk".into(),
+                artifact_key: "draft.report".into(),
+                version: 1,
+                node_key: "draft".into(),
+                name: "report".into(),
+                artifact_type: zf_contracts::model::ArtifactType::Markdown,
+                relative_path: "01-draft/report.md".into(),
+                blake3: "abc".into(),
+                size_bytes: 10,
+                mime: "text/markdown".into(),
+                git_checkpoint_ref: None,
+                changed_files: vec![],
+                registered_by: "executor".into(),
+                metadata: std::collections::BTreeMap::new(),
+                produced_by_span_id: None,
+                derived_from: vec![],
+                template_version: None,
+                model_id: None,
+                active_lesson_ids: vec![],
+                stale: false,
+                created_at: now.clone(),
+            })
+            .unwrap();
+
+        let hub = ApprovalHub::new(store.clone());
+        let apr = hub
+            .create_artifact_review("flow-blk", "draft", "draft.report", Some(1), None)
+            .unwrap();
+        // create_approval 应同步递增节点级 human_turns
+        assert_eq!(store.get_node("flow-blk", "draft").unwrap().human_turns, 1);
+
+        hub.submit_decision(
+            &apr.approval_id,
+            ApprovalVerdict::RequestChanges {
+                summary: "修改".into(),
+                comments: vec![zf_contracts::model::DraftInlineComment {
+                    file_path: "01-draft/report.md".into(),
+                    side: zf_contracts::model::DiffSide::New,
+                    line_start: 3,
+                    line_end: 3,
+                    quoted_snippet: "### 5.3 旧标题".into(),
+                    body: "说人话".into(),
+                    severity: CommentSeverity::Blocker,
+                }],
+            },
+        )
+        .unwrap();
+
+        // 重定位时若原引文已变化，应提示评审人复核
+        let relocated = hub
+            .relocate_open_threads(
+                "flow-blk",
+                "draft.report",
+                2,
+                "a\n\n### 5.3 旧标题\n",
+                "intro\na\n\n### 5.3 新标题\n",
+            )
+            .unwrap();
+        assert_eq!(relocated, 1);
+        let thrs = store.list_review_threads("flow-blk", Some("draft.report")).unwrap();
+        assert_eq!(thrs[0].line_start, 4);
+        assert!(thrs[0].comments.last().unwrap().body.contains("原引文已变化"));
+
+        let apr2 = hub
+            .create_artifact_review("flow-blk", "draft", "draft.report", Some(1), None)
+            .unwrap();
+        // 未显式确认核销 Blocker 时拒绝批准
+        assert!(hub
+            .submit_decision(
+                &apr2.approval_id,
+                ApprovalVerdict::Approve {
+                    summary: None,
+                    resolve_open_blockers: false,
+                },
+            )
+            .is_err());
+        // 显式核销时通过并关闭线程
+        hub.submit_decision(
+            &apr2.approval_id,
+            ApprovalVerdict::Approve {
+                summary: Some("已确认".into()),
+                resolve_open_blockers: true,
+            },
+        )
+        .unwrap();
+        let thrs_after = store.list_review_threads("flow-blk", Some("draft.report")).unwrap();
+        assert_eq!(thrs_after[0].status, ThreadStatus::Resolved);
     }
 
     #[tokio::test]

@@ -309,29 +309,39 @@ export function ApprovalCenterView({
     }
   };
 
+  // 当前产物下尚未核销的 Blocker 批注数量
+  const openBlockerCount = threads.filter(
+    (t) => t.status === "open" && t.severity === "blocker"
+  ).length;
+
   const handleSubmitReview = async (kind: "approve" | "request_changes" | "comment") => {
     if (!selected || !activeWsId) return;
-    if (kind === "approve") {
-      await api.submitApproval(activeWsId, selected.approval_id, {
-        verdict: "approve",
-        summary: summary || undefined,
-      });
-    } else if (kind === "request_changes") {
-      await api.submitApproval(activeWsId, selected.approval_id, {
-        verdict: "request_changes",
-        summary: summary || "请按行级批注修改",
-        comments: drafts,
-      });
-    } else {
-      await api.submitApproval(activeWsId, selected.approval_id, {
-        verdict: "comment",
-        summary: summary || "评审备注",
-        comments: drafts,
-      });
+    try {
+      if (kind === "approve") {
+        await api.submitApproval(activeWsId, selected.approval_id, {
+          verdict: "approve",
+          summary: summary || undefined,
+          resolve_open_blockers: openBlockerCount > 0,
+        });
+      } else if (kind === "request_changes") {
+        await api.submitApproval(activeWsId, selected.approval_id, {
+          verdict: "request_changes",
+          summary: summary || "请按行级批注修改",
+          comments: drafts,
+        });
+      } else {
+        await api.submitApproval(activeWsId, selected.approval_id, {
+          verdict: "comment",
+          summary: summary || "评审备注",
+          comments: drafts,
+        });
+      }
+      setSummary("");
+      setDrafts([]);
+      await onRefresh();
+    } catch (e) {
+      toast.err(`提交评审失败：${String(e)}`);
     }
-    setSummary("");
-    setDrafts([]);
-    await onRefresh();
   };
 
   const pendingTotal = approvals.filter((a) => a.status === "pending").length;
@@ -916,6 +926,14 @@ export function ApprovalCenterView({
                         ) : (
                           <span>点击行号或段落右上角「+」可在原文位置添加批注</span>
                         )}
+                        {openBlockerCount > 0 && (
+                          <span
+                            className="zf-tabular"
+                            style={{ color: "var(--zf-warn)", marginLeft: 8 }}
+                          >
+                            · 尚有 {openBlockerCount} 条未核销 Blocker 批注
+                          </span>
+                        )}
                       </div>
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                         <Button variant="secondary" size="md" onClick={() => void handleSubmitReview("comment")}>
@@ -927,7 +945,10 @@ export function ApprovalCenterView({
                           {drafts.length > 0 ? ` (${drafts.length})` : ""}
                         </Button>
                         <Button variant="success" size="md" onClick={() => void handleSubmitReview("approve")}>
-                          <CheckCircle2 size={14} strokeWidth={1.5} /> 通过
+                          <CheckCircle2 size={14} strokeWidth={1.5} />{" "}
+                          {openBlockerCount > 0
+                            ? `通过并核销 ${openBlockerCount} 条 Blocker`
+                            : "通过"}
                         </Button>
                       </div>
                     </div>

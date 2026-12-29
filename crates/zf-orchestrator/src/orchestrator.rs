@@ -1200,7 +1200,7 @@ impl OrchestratorService {
         }
         let dispatched = self.dispatch_ready_nodes_in_scope(flow_id, scope_opt, "", None, on_delta)?;
         if !dispatched.is_empty() {
-            let _ = store.append_event(
+            let _ = self.engine.vault().append_event_only(
                 flow_id,
                 "deterministic_dispatch",
                 "engine",
@@ -1238,7 +1238,7 @@ impl OrchestratorService {
         } else {
             Vec::new()
         };
-        let _ = self.engine.store().append_event(
+        let _ = self.engine.vault().append_event_only(
             flow_id,
             "wave_continued",
             "orchestrator",
@@ -1291,7 +1291,7 @@ impl OrchestratorService {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("上游节点上报控制面刹车信号");
-            let _ = store.append_event(
+            let _ = self.engine.vault().append_event_only(
                 flow_id,
                 "orchestration_brake_triggered",
                 "engine",
@@ -1389,7 +1389,7 @@ impl OrchestratorService {
                 let waiting_in_flight = dispatched.is_empty()
                     && self.scope_has_in_flight_nodes(flow_id, scope_opt);
                 if !dispatched.is_empty() {
-                    let _ = store.append_event(
+                    let _ = self.engine.vault().append_event_only(
                         flow_id,
                         "deterministic_dispatch",
                         "engine",
@@ -1399,6 +1399,16 @@ impl OrchestratorService {
                             "dispatched_nodes": dispatched,
                         }),
                     );
+                }
+                if dispatched.is_empty() && !waiting_in_flight {
+                    return Ok(ScopeAdvanceOutcome::WakeOrchestrator {
+                        reason_kind: "deterministic_stalled".into(),
+                        detail: format!(
+                            "确定性作用域 `{}` 在节点 `{reported_node_key}` 上报后无就绪节点且无在跑节点（未到达 end），已唤醒编排介入排查",
+                            scope_opt.unwrap_or("root")
+                        ),
+                        wave_handoffs: Vec::new(),
+                    });
                 }
                 Ok(ScopeAdvanceOutcome::AutoAdvanced {
                     dispatched_nodes: dispatched,
@@ -1464,7 +1474,7 @@ impl OrchestratorService {
                                 .collect();
                             let handoffs =
                                 self.engine.collect_wave_handoffs(flow_id, scope_opt, widx);
-                            let _ = store.append_event(
+                            let _ = self.engine.vault().append_event_only(
                                 flow_id,
                                 "wave_barrier_reached",
                                 "engine",
@@ -1519,6 +1529,16 @@ impl OrchestratorService {
                     self.dispatch_ready_nodes_in_scope(flow_id, scope_opt, "", None, on_delta)?;
                 let waiting_in_flight = dispatched.is_empty()
                     && self.scope_has_in_flight_nodes(flow_id, scope_opt);
+                if dispatched.is_empty() && !waiting_in_flight {
+                    return Ok(ScopeAdvanceOutcome::WakeOrchestrator {
+                        reason_kind: "supervised_stalled".into(),
+                        detail: format!(
+                            "作用域 `{}` 在节点 `{reported_node_key}` 上报后无就绪节点且无在跑节点（未到达 end），已唤醒编排介入排查",
+                            scope_opt.unwrap_or("root")
+                        ),
+                        wave_handoffs: Vec::new(),
+                    });
+                }
                 Ok(ScopeAdvanceOutcome::AutoAdvanced {
                     dispatched_nodes: dispatched,
                     converged_scope_end: false,
@@ -3866,9 +3886,10 @@ impl OrchestratorService {
                 .find(|n| user_message.contains(&n.node_key) || user_message.contains(&n.node_id))
                 .map(|n| n.node_key.clone());
             if let Some(tkey) = target {
+                let max_rw = zf_engine::resolve_rework_policy_for_target(&wf, None, &tkey).0;
                 match self
                     .engine
-                    .trigger_rework(flow_id, &tkey, trimmed_msg, 5)
+                    .trigger_rework(flow_id, &tkey, trimmed_msg, max_rw)
                 {
                     Ok(updated) => format!(
                         "已触发节点 `{}` 定向返工（第 {} 次），状态重置为 `{}`。",
@@ -4709,6 +4730,7 @@ impl OrchestratorService {
                 flow_id,
                 &node_rec.node_key,
                 node_rec.rework_count,
+                Some(&wf),
                 Some(nspec),
             )
             .ok()
@@ -4816,6 +4838,7 @@ impl OrchestratorService {
                 flow_id,
                 &node_rec.node_key,
                 node_rec.rework_count,
+                Some(&wf),
                 Some(nspec),
             )
             .ok()
@@ -4890,12 +4913,11 @@ impl OrchestratorService {
         let mut retries_used: u32 = 0;
         let mut fallback_used = false;
         // Loop 工程升级策略（有界修复循环）：
-        // 达到 escalation_after 返工轮次时自动切换新鲜会话上下文打破思维定势，并优先切换升级模型
-        let escalation_after = nspec
-            .on_failure
-            .as_ref()
-            .and_then(|f| f.escalation_after)
-            .unwrap_or(3);
+        // 优先从指向当前节点的源节点 `on_failure` 读取（回退节点自身 `on_failure`），
+        // 达到 escalation_after 返工轮次时自动切换全新会话上下文打破思维定势，并优先切换升级模型
+        let (_, esc_after_opt, esc_model_opt) =
+            zf_engine::resolve_rework_policy_for_target(&wf, None, &node_key);
+        let escalation_after = esc_after_opt.unwrap_or(3);
         if node_rec.rework_count >= escalation_after {
             cur_resume_session_id = None;
             let _ = store.reset_session_runtime_epoch(flow_id, &node_key);
@@ -4904,10 +4926,8 @@ impl OrchestratorService {
                 cleared.resume_session_id = None;
                 let _ = store.upsert_node(&cleared);
             }
-            if let Some(esc_model) = nspec
-                .on_failure
-                .as_ref()
-                .and_then(|f| f.escalation_model.as_deref())
+            if let Some(esc_model) = esc_model_opt
+                .as_deref()
                 .filter(|s| !s.trim().is_empty())
             {
                 cur_eff.model = Some(esc_model.trim().to_string());
@@ -5113,7 +5133,7 @@ impl OrchestratorService {
                                 "fallback_used": fallback_used,
                             }),
                         });
-                        let _ = store.append_event(
+                        let _ = self.engine.vault().append_event_only(
                             flow_id,
                             "resilience_auto_retry",
                             "watchdog",
@@ -5149,6 +5169,7 @@ impl OrchestratorService {
                     .as_deref()
                     .map(|s| s.chars().count() as u64)
                     .unwrap_or(0);
+                let tokens_estimated = out.input_tokens == 0 && out.output_tokens == 0;
                 // 优先采用 Runtime 回传的真实 Token 用量，缺失时才回退估算
                 let in_tok = if out.input_tokens > 0 {
                     out.input_tokens
@@ -5172,6 +5193,7 @@ impl OrchestratorService {
                     duration_ms,
                     input_tokens: in_tok,
                     output_tokens: out_tok,
+                    tokens_estimated,
                     estimated_cost_usd: cost,
                     retry_count: retries_used,
                     fallback_used,
@@ -5197,6 +5219,7 @@ impl OrchestratorService {
                     duration_ms,
                     input_tokens: in_tok,
                     output_tokens: 0,
+                    tokens_estimated: true,
                     estimated_cost_usd: cost,
                     retry_count: retries_used,
                     fallback_used,
@@ -8723,7 +8746,7 @@ impl OrchestratorService {
                         ended_at: now_iso,
                         ..Default::default()
                     });
-                let _ = self.engine.store().append_event(
+                let _ = self.engine.vault().append_event_only(
                     target.flow_id,
                     "capability_degraded",
                     "orchestrator",
@@ -8922,6 +8945,7 @@ impl OrchestratorService {
             target.flow_id,
             target.node_key,
             target.rework_count,
+            flow_spec.as_ref(),
             target_nspec,
         )?;
         let security_floor = flow_spec
@@ -10655,6 +10679,7 @@ fn build_rework_context(
     flow_id: &str,
     node_key: &str,
     rework_count: u32,
+    wf: Option<&WorkflowSpec>,
     nspec: Option<&NodeSpec>,
 ) -> Result<Option<String>, StoreError> {
     let node_prefix = format!("{node_key}.");
@@ -10673,14 +10698,21 @@ fn build_rework_context(
     let mut rework_count_val = rework_count;
     let mut max_reworks_val = 5u32;
     if rework_count > 0 {
-        let escalation_after = nspec
-            .and_then(|s| s.on_failure.as_ref())
-            .and_then(|f| f.escalation_after)
-            .unwrap_or(3);
-        let max_reworks = nspec
-            .and_then(|s| s.on_failure.as_ref())
-            .map(|f| f.max_reworks)
-            .unwrap_or(5);
+        let (max_reworks, esc_after_opt, _) = if let Some(spec_wf) = wf {
+            zf_engine::resolve_rework_policy_for_target(spec_wf, None, node_key)
+        } else {
+            (
+                nspec
+                    .and_then(|s| s.on_failure.as_ref())
+                    .map(|f| f.max_reworks)
+                    .unwrap_or(5),
+                nspec
+                    .and_then(|s| s.on_failure.as_ref())
+                    .and_then(|f| f.escalation_after),
+                None,
+            )
+        };
+        let escalation_after = esc_after_opt.unwrap_or(3);
         rework_count_val = rework_count;
         max_reworks_val = max_reworks;
         if rework_count >= escalation_after {

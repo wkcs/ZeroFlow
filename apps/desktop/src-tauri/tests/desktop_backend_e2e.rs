@@ -281,6 +281,7 @@ nodes:
             &pending[0].approval_id,
             ApprovalVerdict::Approve {
                 summary: Some("桌面评审通过".into()),
+                resolve_open_blockers: false,
             },
         )
         .await

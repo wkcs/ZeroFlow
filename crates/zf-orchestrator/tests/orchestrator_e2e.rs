@@ -869,6 +869,7 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
             &rev_apr.approval_id,
             ApprovalVerdict::Approve {
                 summary: Some("回归验收通过，准予归档".into()),
+                resolve_open_blockers: false,
             },
         )
         .unwrap();
@@ -3005,7 +3006,7 @@ async fn sub_orchestrator_expands_running_dev_tasks_and_recovers_legacy_zero_run
             .request_artifact_review(flow_id, node_key, &art_key, None, None)
             .unwrap();
         engine
-            .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None })
+            .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false })
             .unwrap();
         engine
             .report_node_completion(
@@ -3086,7 +3087,7 @@ async fn sub_orchestrator_expands_running_dev_tasks_and_recovers_legacy_zero_run
         .find(|a| a.status == ApprovalStatus::Pending && a.kind == ApprovalKind::PlanGate)
         .unwrap();
     engine
-        .submit_approval(&gate.approval_id, ApprovalVerdict::Approve { summary: None })
+        .submit_approval(&gate.approval_id, ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false })
         .unwrap();
 
     // 计划审批通过后子图已完整实例化；由于本仿真脚本未继续派发 dev-tasks/core-mod，

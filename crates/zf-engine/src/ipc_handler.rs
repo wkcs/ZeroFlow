@@ -120,18 +120,31 @@ impl EngineIpcHandler {
                 target,
                 reason,
                 max_reworks,
-            } => match self
-                .engine
-                .trigger_rework(flow_id, &target, &reason, max_reworks.unwrap_or(5))
-            {
-                Ok(node) => IpcResponse::Ok {
-                    data: serde_json::to_value(node).unwrap_or_default(),
-                },
-                Err(e) => IpcResponse::Err {
-                    code: "REWORK_FAILED".into(),
-                    message: e.to_string(),
-                },
-            },
+            } => {
+                let effective_max = max_reworks.unwrap_or_else(|| {
+                    self.engine
+                        .store()
+                        .get_flow(flow_id)
+                        .ok()
+                        .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok())
+                        .map(|wf| {
+                            crate::engine::resolve_rework_policy_for_target(&wf, None, &target).0
+                        })
+                        .unwrap_or(5)
+                });
+                match self
+                    .engine
+                    .trigger_rework(flow_id, &target, &reason, effective_max)
+                {
+                    Ok(node) => IpcResponse::Ok {
+                        data: serde_json::to_value(node).unwrap_or_default(),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "REWORK_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
             IpcCommand::FlowEvents { node_key, limit } => {
                 match self.engine.store().list_events(flow_id) {
                     Ok(events) => {
@@ -1524,7 +1537,7 @@ impl EngineIpcHandler {
                 })
                 .or_insert(a);
         }
-        let mut latest_artifacts: Vec<_> = latest_art_map.into_values().collect();
+        let mut latest_artifacts: Vec<_> = latest_art_map.values().cloned().collect();
         latest_artifacts.sort_by(|a, b| a.artifact_key.cmp(&b.artifact_key));
 
         let pending_approvals: Vec<_> = all_approvals
@@ -1553,10 +1566,28 @@ impl EngineIpcHandler {
                         .check_deliverable_completeness(flow_id, w, Some(k), false)
                         .ok()
                 });
-                let declared_artifacts = wf
+                let declared_artifacts: Vec<serde_json::Value> = wf
                     .as_ref()
                     .and_then(|w| find_node_spec(w, k))
-                    .map(|ns| ns.artifacts.clone())
+                    .map(|ns| {
+                        ns.artifacts
+                            .iter()
+                            .map(|art| {
+                                let key = format!("{k}.{}", art.name);
+                                serde_json::json!({
+                                    "name": art.name,
+                                    "artifact_key": key,
+                                    "type": art.artifact_type,
+                                    "path": art.path,
+                                    "description": art.description,
+                                    "required": art.required,
+                                    "review_required": art.review_required,
+                                    "registered_version": latest_art_map.get(&key).map(|r| r.version),
+                                    "template": art.template,
+                                })
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let last_report = reports.iter().find(|r| r.node_key == k).cloned();
                 let last_block = blocks.iter().find(|b| b.node_key == k).cloned();
@@ -1608,11 +1639,16 @@ impl EngineIpcHandler {
             .as_ref()
             .map(|w| w.effective_orchestration_mode().as_str())
             .unwrap_or("autonomous");
+        let rework_budgets = wf
+            .as_ref()
+            .map(|w| build_rework_budgets(w, &all_nodes, &all_edges))
+            .unwrap_or_default();
         IpcResponse::Ok {
             data: serde_json::json!({
                 "flow": flow,
                 "orchestration_mode": orchestration_mode,
                 "stale_artifacts": stale_artifacts,
+                "rework_budgets": rework_budgets,
                 "inputs": inputs,
                 "user_request": user_request,
                 "caller": {
@@ -1670,7 +1706,43 @@ impl EngineIpcHandler {
         };
         let wf = parse_workflow_yaml(&flow.workflow_yaml).ok();
         let nspec = wf.as_ref().and_then(|w| find_node_spec(w, node_key));
-        let declared_artifacts = nspec.map(|s| s.artifacts.clone()).unwrap_or_default();
+        let mut latest_art_map: HashMap<String, zf_store::ArtifactVersionRecord> = HashMap::new();
+        for a in self
+            .engine
+            .store()
+            .list_artifact_versions(flow_id)
+            .unwrap_or_default()
+        {
+            latest_art_map
+                .entry(a.artifact_key.clone())
+                .and_modify(|cur| {
+                    if a.version > cur.version {
+                        *cur = a.clone();
+                    }
+                })
+                .or_insert(a);
+        }
+        let declared_artifacts: Vec<serde_json::Value> = nspec
+            .map(|s| {
+                s.artifacts
+                    .iter()
+                    .map(|art| {
+                        let key = format!("{node_key}.{}", art.name);
+                        serde_json::json!({
+                            "name": art.name,
+                            "artifact_key": key,
+                            "type": art.artifact_type,
+                            "path": art.path,
+                            "description": art.description,
+                            "required": art.required,
+                            "review_required": art.review_required,
+                            "registered_version": latest_art_map.get(&key).map(|r| r.version),
+                            "template": art.template,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let deliverable_check = wf.as_ref().and_then(|w| {
             self.engine
                 .vault()
@@ -1706,6 +1778,12 @@ impl EngineIpcHandler {
             .filter(|n| n.parent_node_key.as_deref() == Some(node_key))
             .collect();
 
+        let all_nodes_for_budget = self.engine.store().list_nodes(flow_id).unwrap_or_default();
+        let all_edges_for_budget = self.engine.store().list_edges(flow_id).unwrap_or_default();
+        let rework_budgets = wf
+            .as_ref()
+            .map(|w| build_rework_budgets(w, &all_nodes_for_budget, &all_edges_for_budget))
+            .unwrap_or_default();
         IpcResponse::Ok {
             data: serde_json::json!({
                 "node": node,
@@ -1714,6 +1792,7 @@ impl EngineIpcHandler {
                 "plan_source": nspec.and_then(|s| s.plan_source.clone()),
                 "declared_artifacts": declared_artifacts,
                 "deliverable_check": deliverable_check,
+                "rework_budgets": rework_budgets,
                 "outgoing_edges": outgoing_edges,
                 "child_nodes": child_nodes,
                 "last_report": last_report,
@@ -2581,7 +2660,7 @@ impl EngineIpcHandler {
                         doom_loop_reason = Some(reason);
                     }
                     crate::doom_loop::DoomLoopVerdict::CircuitBreak { reason, fingerprint, .. } => {
-                        let _ = self.engine.store().append_event(
+                        let _ = self.engine.vault().append_event_only(
                             &claims.flow_id,
                             "doom_loop_circuit_break",
                             "engine",
@@ -2926,6 +3005,11 @@ impl EngineIpcHandler {
                 "outputs": node_rec.as_ref().map(|r| &r.outputs),
                 "declared_artifacts": declared_artifacts,
                 "deliverable_check": deliverable_check,
+                "rework_budgets": build_rework_budgets(
+                    &wf,
+                    &self.engine.store().list_nodes(flow_id).unwrap_or_default(),
+                    &self.engine.store().list_edges(flow_id).unwrap_or_default(),
+                ),
                 "upstream_artifacts": upstream_artifacts,
                 "open_review_threads": open_review_threads,
                 "worktree_dir": worktree_dir,
@@ -3005,6 +3089,51 @@ fn classify_session_exit_status(status: &str) -> (&'static str, &'static str) {
         "idle" => ("idle", "空闲"),
         _ => ("unknown", "未知"),
     }
+}
+
+/// 汇总所有返工边（`on_failure.rework_to` 或 `error` 边）两侧计数与剩余预算，消除声明位与计数位歧义。
+fn build_rework_budgets(
+    wf: &zf_contracts::dsl::WorkflowSpec,
+    nodes: &[zf_store::NodeRecord],
+    edges: &[zf_store::EdgeRecord],
+) -> Vec<serde_json::Value> {
+    let mut pairs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    for spec in &wf.nodes {
+        if let Some(fail) = spec.on_failure.as_ref() {
+            if let Some(ref tgt) = fail.rework_to {
+                let t = tgt.trim();
+                if !t.is_empty() {
+                    pairs.insert((spec.id.clone(), t.to_string()));
+                }
+            }
+        }
+    }
+    for e in edges {
+        if e.source_output == "error" {
+            pairs.insert((e.source_key.clone(), e.target_key.clone()));
+        }
+    }
+    pairs
+        .into_iter()
+        .map(|(src, tgt)| {
+            let (max_reworks, _, _) =
+                crate::engine::resolve_rework_policy_for_target(wf, Some(&src), &tgt);
+            let src_rec = nodes.iter().find(|n| n.node_key == src || n.node_id == src);
+            let tgt_rec = nodes.iter().find(|n| n.node_key == tgt || n.node_id == tgt);
+            let target_rework_count = tgt_rec.map(|n| n.rework_count).unwrap_or(0);
+            let target_review_rework_count = tgt_rec.map(|n| n.review_rework_count).unwrap_or(0);
+            let source_rework_count = src_rec.map(|n| n.rework_count).unwrap_or(0);
+            serde_json::json!({
+                "source_node": src,
+                "target_node": tgt,
+                "max_reworks": max_reworks,
+                "target_rework_count": target_rework_count,
+                "target_review_rework_count": target_review_rework_count,
+                "source_rework_count": source_rework_count,
+                "remaining_reworks": max_reworks.saturating_sub(target_rework_count),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -3110,6 +3239,7 @@ edges:
                 task_inputs_json: None,
                 attempts: 1,
                 rework_count: 0,
+                review_rework_count: 0,
                 human_turns: 0,
                 started_at: None,
                 finished_at: None,

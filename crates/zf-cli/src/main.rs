@@ -73,6 +73,9 @@ enum TopCmd {
     Read {
         /// 目标交付件 `<node>.<name>`（缺省列出清单）
         target: Option<String>,
+        /// 兼容 `zf artifact read --mode list|summary|section|full|diff`
+        #[arg(long)]
+        mode: Option<String>,
         #[arg(long)]
         summary: bool,
         #[arg(long)]
@@ -2223,6 +2226,7 @@ async fn main() -> Result<()> {
         },
         TopCmd::Read {
             target,
+            mode: mode_arg,
             summary,
             section,
             full,
@@ -2235,7 +2239,9 @@ async fn main() -> Result<()> {
             to_version,
             all_versions,
         } => {
-            let mode = if list || target.is_none() {
+            let mode = if let Some(m) = mode_arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                m
+            } else if list || target.is_none() {
                 "list"
             } else if diff {
                 "diff"

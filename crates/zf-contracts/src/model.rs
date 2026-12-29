@@ -512,6 +512,9 @@ pub enum ApprovalVerdict {
     },
     Approve {
         summary: Option<String>,
+        /// 批准交付件评审时是否一并核销该交付件下所有未关闭的 Blocker 批注线程
+        #[serde(default)]
+        resolve_open_blockers: bool,
     },
     /// 交互式幽灵裂化台：用户调整子 DAG 任务、依赖、单任务模型或并发度后批准并点燃子图。
     ApprovePlan {
@@ -730,6 +733,9 @@ pub struct NodeMetricRecord {
     pub duration_ms: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// 当前 Token 用量是否为运行时未上报真实 usage 时的文本长度粗略估算值
+    #[serde(default)]
+    pub tokens_estimated: bool,
     pub estimated_cost_usd: f64,
     pub retry_count: u32,
     pub fallback_used: bool,

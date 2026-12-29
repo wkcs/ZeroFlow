@@ -72,6 +72,7 @@ enum Ast {
     List(Vec<Ast>),
     Path(String),
     Exists(String),
+    Len(String),
     Not(Box<Ast>),
     Binary(BinOp, Box<Ast>, Box<Ast>),
 }
@@ -299,6 +300,16 @@ impl<'a> Parser<'a> {
                         return Err(ExprError::UnclosedDelimiter);
                     }
                     Ok(Ast::Exists(arg))
+                } else if name == "len" && matches!(self.peek(), Some(Token::LParen)) {
+                    self.next();
+                    let arg = match self.next().cloned() {
+                        Some(Token::Ident(path)) | Some(Token::Str(path)) => path,
+                        _ => return Err(ExprError::Syntax("len(...) 参数必须为路径".into())),
+                    };
+                    if !matches!(self.next(), Some(Token::RParen)) {
+                        return Err(ExprError::UnclosedDelimiter);
+                    }
+                    Ok(Ast::Len(arg))
                 } else if matches!(self.peek(), Some(Token::LParen)) {
                     Err(ExprError::Unsupported(format!("不允许调用函数 `{name}`")))
                 } else {
@@ -354,6 +365,20 @@ fn eval_node(ast: &Ast, ctx: &Value) -> Result<Value, ExprError> {
         Ast::Exists(path) => Ok(Value::Bool(
             resolve_path(ctx, path).is_some_and(|v| !v.is_null()),
         )),
+        Ast::Len(path) => {
+            let count = match resolve_path(ctx, path) {
+                Some(Value::Array(arr)) => arr.len(),
+                Some(Value::Object(map)) => map.len(),
+                Some(Value::String(s)) => s.chars().count(),
+                None | Some(Value::Null) => 0,
+                Some(_) => {
+                    return Err(ExprError::Syntax(format!(
+                        "len({path}) 仅支持数组、对象或字符串"
+                    )));
+                }
+            };
+            Ok(Value::Number(serde_json::Number::from(count as u64)))
+        }
         Ast::Not(inner) => Ok(Value::Bool(!truthy(&eval_node(inner, ctx)?))),
         Ast::Binary(op, l, r) => match op {
             BinOp::And => Ok(Value::Bool(
@@ -362,8 +387,14 @@ fn eval_node(ast: &Ast, ctx: &Value) -> Result<Value, ExprError> {
             BinOp::Or => Ok(Value::Bool(
                 truthy(&eval_node(l, ctx)?) || truthy(&eval_node(r, ctx)?),
             )),
-            BinOp::Eq => Ok(Value::Bool(eval_node(l, ctx)? == eval_node(r, ctx)?)),
-            BinOp::Ne => Ok(Value::Bool(eval_node(l, ctx)? != eval_node(r, ctx)?)),
+            BinOp::Eq => Ok(Value::Bool(json_values_equal(
+                &eval_node(l, ctx)?,
+                &eval_node(r, ctx)?,
+            ))),
+            BinOp::Ne => Ok(Value::Bool(!json_values_equal(
+                &eval_node(l, ctx)?,
+                &eval_node(r, ctx)?,
+            ))),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let lv = eval_node(l, ctx)?;
                 let rv = eval_node(r, ctx)?;
@@ -390,6 +421,13 @@ fn eval_node(ast: &Ast, ctx: &Value) -> Result<Value, ExprError> {
                 Ok(Value::Bool(found))
             }
         },
+    }
+}
+
+fn json_values_equal(a: &Value, b: &Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
     }
 }
 
@@ -429,5 +467,42 @@ mod tests {
     #[test]
     fn expr_rejects_arbitrary_calls() {
         assert!(validate_expr("exec('rm -rf')").is_err());
+    }
+
+    #[test]
+    fn expr_len_supports_collections_and_consistency_assertions() {
+        let ctx = json!({
+            "coverage_selfcheck": {
+                "sources_total": 28,
+                "sources_recorded_inaccessible": 1
+            },
+            "sources": [1, 2, 3],
+            "meta": { "a": 1, "b": 2 },
+            "label": "中文ok",
+            "inaccessible_sources": [1]
+        });
+        assert!(eval_bool("len(sources) == 3", &ctx).unwrap());
+        assert!(eval_bool("len(meta) == 2", &ctx).unwrap());
+        assert!(eval_bool("len(label) == 4", &ctx).unwrap());
+        assert!(eval_bool("len(missing.field) == 0", &ctx).unwrap());
+        assert!(!eval_bool("coverage_selfcheck.sources_total == len(sources)", &ctx).unwrap());
+        assert!(!eval_bool(
+            "!exists(coverage_selfcheck.sources_total) || coverage_selfcheck.sources_total == len(sources)",
+            &ctx
+        )
+        .unwrap());
+        assert!(eval_bool(
+            "!exists(coverage_selfcheck.sources_recorded_inaccessible) || coverage_selfcheck.sources_recorded_inaccessible == len(inaccessible_sources)",
+            &ctx
+        )
+        .unwrap());
+        assert!(eval_bool(
+            "!exists(other.total) || other.total == len(sources)",
+            &ctx
+        )
+        .unwrap());
+        assert!(eval_bool("len(coverage_selfcheck.sources_total)", &ctx).is_err());
+        assert!(validate_expr("len(sources").is_err());
+        assert!(validate_expr("len(123)").is_err());
     }
 }

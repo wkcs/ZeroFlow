@@ -80,6 +80,7 @@ fn approve_review_artifact(
             &apr.approval_id,
             ApprovalVerdict::Approve {
                 summary: Some("端到端测试批准".into()),
+                resolve_open_blockers: false,
             },
         )
         .unwrap();
@@ -113,7 +114,7 @@ fn run_sdd_execute_flow(engine: &WorkflowEngine, store: &Store, flow_id: &str) {
         .find(|a| a.status == ApprovalStatus::Pending && a.kind == ApprovalKind::PlanGate)
         .unwrap();
     engine
-        .submit_approval(&gate.approval_id, ApprovalVerdict::Approve { summary: None })
+        .submit_approval(&gate.approval_id, ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false })
         .unwrap();
 
     engine.dispatch_node(flow_id, "wave-execute/task-1").unwrap();

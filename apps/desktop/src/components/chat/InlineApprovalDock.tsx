@@ -111,6 +111,31 @@ export function InlineApprovalDock({
     };
   }, [reviewModalOpen, active?.approval_id, workspaceId]);
 
+  // 快捷审批条与增强评审弹窗共享同一份批注线程，提前加载未核销 Blocker 状态
+  useEffect(() => {
+    if (!active || active.payload.kind !== "artifact_review") {
+      setModalThreads([]);
+      return;
+    }
+    let cancelled = false;
+    const artifactKey = active.payload.artifact_key;
+    void api
+      .listReviewThreads(active.flow_id, artifactKey)
+      .then((threadList) => {
+        if (!cancelled) setModalThreads(threadList);
+      })
+      .catch(() => {
+        if (!cancelled) setModalThreads([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [active?.approval_id, active?.flow_id, active?.payload.kind]);
+
+  const openBlockerCount = modalThreads.filter(
+    (t) => t.status === "open" && t.severity === "blocker"
+  ).length;
+
   if (!active) return null;
 
   const reloadModalDiff = async (fv: number, tv: number) => {
@@ -145,14 +170,16 @@ export function InlineApprovalDock({
 
   const meta = KIND_META[active.kind] ?? { label: active.kind, tone: "info" };
 
-  const submit = async (verdict: ApprovalVerdict) => {
+  const submit = async (verdict: ApprovalVerdict): Promise<boolean> => {
     setSubmitting(true);
     setErrorMsg(null);
     try {
       await api.submitApproval(workspaceId, active.approval_id, verdict);
       await onResolved();
+      return true;
     } catch (e) {
       setErrorMsg(String(e));
+      return false;
     } finally {
       setSubmitting(false);
     }
@@ -274,14 +301,16 @@ export function InlineApprovalDock({
             payload={active.payload}
             compact
             submitting={submitting}
-            onSubmit={(ans, notes) =>
-              submit({
+            onSubmit={async (ans, notes) => {
+              await submit({
                 verdict: "answered",
                 answers: ans,
                 ...(notes && Object.keys(notes).length > 0 ? { notes } : {}),
-              })
-            }
-            onDismiss={() => submit({ verdict: "dismissed", reason: "用户跳过" })}
+              });
+            }}
+            onDismiss={async () => {
+              await submit({ verdict: "dismissed", reason: "用户跳过" });
+            }}
           />
         )}
 
@@ -414,6 +443,14 @@ export function InlineApprovalDock({
               value={reviewComment}
               onChange={(e) => setReviewComment(e.target.value)}
             />
+            {openBlockerCount > 0 && (
+              <div
+                className="zf-tabular"
+                style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-warn)" }}
+              >
+                尚有 {openBlockerCount} 条未核销 Blocker 批注
+              </div>
+            )}
             <div className="zf-inline-approval-actions">
               <button
                 type="button"
@@ -423,10 +460,14 @@ export function InlineApprovalDock({
                   void submit({
                     verdict: "approve",
                     summary: reviewComment.trim() || undefined,
+                    resolve_open_blockers: openBlockerCount > 0,
                   })
                 }
               >
-                <CheckCircle2 size={13} /> 通过评审
+                <CheckCircle2 size={13} />{" "}
+                {openBlockerCount > 0
+                  ? `通过并核销 ${openBlockerCount} 条 Blocker`
+                  : "通过评审"}
               </button>
               <button
                 type="button"
@@ -538,6 +579,14 @@ export function InlineApprovalDock({
                     {modalDrafts.length > 0
                       ? `待随本次提交的草稿批注 ${modalDrafts.length} 条`
                       : "可在原文块/行号处直接添加批注或回复已有线程"}
+                    {openBlockerCount > 0 && (
+                      <span
+                        className="zf-tabular"
+                        style={{ color: "var(--zf-warn)", marginLeft: 8 }}
+                      >
+                        · 尚有 {openBlockerCount} 条未核销 Blocker 批注
+                      </span>
+                    )}
                   </span>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                     <Button
@@ -545,12 +594,12 @@ export function InlineApprovalDock({
                       size="sm"
                       disabled={submitting}
                       onClick={async () => {
-                        await submit({
+                        const ok = await submit({
                           verdict: "comment",
                           summary: reviewComment.trim() || "评审备注",
                           comments: modalDrafts,
                         });
-                        setReviewModalOpen(false);
+                        if (ok) setReviewModalOpen(false);
                       }}
                     >
                       <MessageSquare size={13} strokeWidth={1.5} /> 仅评论
@@ -561,12 +610,12 @@ export function InlineApprovalDock({
                       size="sm"
                       disabled={submitting}
                       onClick={async () => {
-                        await submit({
+                        const ok = await submit({
                           verdict: "request_changes",
                           summary: reviewComment.trim() || "请按行级批注修改后重提交",
                           comments: modalDrafts,
                         });
-                        setReviewModalOpen(false);
+                        if (ok) setReviewModalOpen(false);
                       }}
                     >
                       <XCircle size={13} strokeWidth={1.5} /> 要求修改
@@ -577,14 +626,18 @@ export function InlineApprovalDock({
                       size="sm"
                       disabled={submitting}
                       onClick={async () => {
-                        await submit({
+                        const ok = await submit({
                           verdict: "approve",
                           summary: reviewComment.trim() || undefined,
+                          resolve_open_blockers: openBlockerCount > 0,
                         });
-                        setReviewModalOpen(false);
+                        if (ok) setReviewModalOpen(false);
                       }}
                     >
-                      <CheckCircle2 size={13} strokeWidth={1.5} /> 通过评审
+                      <CheckCircle2 size={13} strokeWidth={1.5} />{" "}
+                      {openBlockerCount > 0
+                        ? `通过并核销 ${openBlockerCount} 条 Blocker`
+                        : "通过评审"}
                     </Button>
                   </div>
                 </div>

@@ -106,6 +106,7 @@ nodes:
             task_inputs_json: None,
             attempts: 1,
             rework_count: 0,
+            review_rework_count: 0,
             human_turns: 0,
             started_at: Some(Utc::now().to_rfc3339()),
             finished_at: None,
@@ -863,7 +864,7 @@ edges:
     engine
         .submit_approval(
             &perm_apr.approval_id,
-            ApprovalVerdict::Approve { summary: None },
+            ApprovalVerdict::Approve { summary: None, resolve_open_blockers: false },
         )
         .unwrap();
     let perm_str = perm_task.await.unwrap();

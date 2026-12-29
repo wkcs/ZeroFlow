@@ -217,6 +217,9 @@ pub struct NodeRecord {
     pub task_inputs_json: Option<String>,
     pub attempts: u32,
     pub rework_count: u32,
+    /// 人工评审打回（request_changes）触发的返工次数，与 error 边自动返工预算隔离计数
+    #[serde(default)]
+    pub review_rework_count: u32,
     pub human_turns: u32,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -483,6 +486,7 @@ impl Store {
         conn.execute_batch(INIT_SQL)?;
         ensure_workspace_columns(&conn)?;
         ensure_node_columns(&conn)?;
+        ensure_node_metric_columns(&conn)?;
         ensure_flow_columns(&conn)?;
         ensure_artifact_version_columns(&conn)?;
         ensure_dev_trace_span_columns(&conn)?;
@@ -497,6 +501,7 @@ impl Store {
         conn.execute_batch(INIT_SQL)?;
         ensure_workspace_columns(&conn)?;
         ensure_node_columns(&conn)?;
+        ensure_node_metric_columns(&conn)?;
         ensure_flow_columns(&conn)?;
         ensure_artifact_version_columns(&conn)?;
         ensure_dev_trace_span_columns(&conn)?;
@@ -1782,6 +1787,21 @@ impl Store {
         Ok(())
     }
 
+    /// 递增指定节点关联的人工交互轮次计数（与工作流级 `total_human_turns` 保持同步）。
+    pub fn increment_node_human_turns(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        delta: u32,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE node_instances SET human_turns = human_turns + ?3 WHERE flow_id = ?1 AND node_key = ?2",
+            params![flow_id, node_key, delta],
+        )?;
+        Ok(())
+    }
+
     pub fn update_flow_orchestrator_session(
         &self,
         flow_id: &str,
@@ -1866,8 +1886,8 @@ impl Store {
         let outputs_json = serde_json::to_string(&node.outputs)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO node_instances (flow_id, node_key, parent_node_key, node_id, title, dir_rel_path, kind, is_dynamic, mode, status, depends_on_json, outputs_json, active_output, agent_id, runtime_id, model_id, resume_session_id, last_summary, task_inputs_json, attempts, rework_count, human_turns, started_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+            "INSERT INTO node_instances (flow_id, node_key, parent_node_key, node_id, title, dir_rel_path, kind, is_dynamic, mode, status, depends_on_json, outputs_json, active_output, agent_id, runtime_id, model_id, resume_session_id, last_summary, task_inputs_json, attempts, rework_count, review_rework_count, human_turns, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
              ON CONFLICT(flow_id, node_key) DO UPDATE SET
                title = excluded.title,
                kind = excluded.kind,
@@ -1885,6 +1905,7 @@ impl Store {
                task_inputs_json = excluded.task_inputs_json,
                attempts = excluded.attempts,
                rework_count = excluded.rework_count,
+               review_rework_count = excluded.review_rework_count,
                human_turns = excluded.human_turns,
                started_at = excluded.started_at,
                finished_at = excluded.finished_at",
@@ -1910,6 +1931,7 @@ impl Store {
                 node.task_inputs_json,
                 node.attempts,
                 node.rework_count,
+                node.review_rework_count,
                 node.human_turns,
                 node.started_at,
                 node.finished_at,
@@ -1921,7 +1943,7 @@ impl Store {
     pub fn list_nodes(&self, flow_id: &str) -> Result<Vec<NodeRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT flow_id, node_key, parent_node_key, node_id, title, dir_rel_path, kind, is_dynamic, mode, status, depends_on_json, outputs_json, active_output, agent_id, runtime_id, model_id, resume_session_id, last_summary, task_inputs_json, attempts, rework_count, human_turns, started_at, finished_at
+            "SELECT flow_id, node_key, parent_node_key, node_id, title, dir_rel_path, kind, is_dynamic, mode, status, depends_on_json, outputs_json, active_output, agent_id, runtime_id, model_id, resume_session_id, last_summary, task_inputs_json, attempts, rework_count, review_rework_count, human_turns, started_at, finished_at
              FROM node_instances WHERE flow_id = ?1 ORDER BY dir_rel_path ASC",
         )?;
         let rows = stmt.query_map(params![flow_id], |row| {
@@ -1950,9 +1972,10 @@ impl Store {
                     task_inputs_json: row.get(18)?,
                     attempts: row.get(19)?,
                     rework_count: row.get(20)?,
-                    human_turns: row.get(21)?,
-                    started_at: row.get(22)?,
-                    finished_at: row.get(23)?,
+                    review_rework_count: row.get(21)?,
+                    human_turns: row.get(22)?,
+                    started_at: row.get(23)?,
+                    finished_at: row.get(24)?,
                 },
                 deps_str,
                 outputs_str,
@@ -4371,9 +4394,9 @@ impl Store {
         conn.execute(
             "INSERT INTO node_metrics (
                 flow_id, node_key, attempt, runtime_id, model_id, status,
-                duration_ms, input_tokens, output_tokens, estimated_cost_usd,
+                duration_ms, input_tokens, output_tokens, tokens_estimated, estimated_cost_usd,
                 retry_count, fallback_used, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 rec.flow_id,
                 rec.node_key,
@@ -4384,6 +4407,7 @@ impl Store {
                 rec.duration_ms as i64,
                 rec.input_tokens as i64,
                 rec.output_tokens as i64,
+                if rec.tokens_estimated { 1i64 } else { 0i64 },
                 rec.estimated_cost_usd,
                 rec.retry_count as i64,
                 if rec.fallback_used { 1i64 } else { 0i64 },
@@ -4412,17 +4436,18 @@ impl Store {
                 duration_ms: row.get::<_, i64>(7)?.max(0) as u64,
                 input_tokens: row.get::<_, i64>(8)?.max(0) as u64,
                 output_tokens: row.get::<_, i64>(9)?.max(0) as u64,
-                estimated_cost_usd: row.get(10)?,
-                retry_count: row.get::<_, i64>(11)?.max(0) as u32,
-                fallback_used: row.get::<_, i64>(12)? != 0,
-                created_at: row.get(13)?,
+                tokens_estimated: row.get::<_, i64>(10)? != 0,
+                estimated_cost_usd: row.get(11)?,
+                retry_count: row.get::<_, i64>(12)?.max(0) as u32,
+                fallback_used: row.get::<_, i64>(13)? != 0,
+                created_at: row.get(14)?,
             })
         };
         let mut out = Vec::new();
         if let Some(fid) = flow_id {
             let mut stmt = conn.prepare(
                 "SELECT id, flow_id, node_key, attempt, runtime_id, model_id, status,
-                        duration_ms, input_tokens, output_tokens, estimated_cost_usd,
+                        duration_ms, input_tokens, output_tokens, tokens_estimated, estimated_cost_usd,
                         retry_count, fallback_used, created_at
                  FROM node_metrics
                  WHERE flow_id = ?1
@@ -4436,7 +4461,7 @@ impl Store {
         } else {
             let mut stmt = conn.prepare(
                 "SELECT id, flow_id, node_key, attempt, runtime_id, model_id, status,
-                        duration_ms, input_tokens, output_tokens, estimated_cost_usd,
+                        duration_ms, input_tokens, output_tokens, tokens_estimated, estimated_cost_usd,
                         retry_count, fallback_used, created_at
                  FROM node_metrics
                  ORDER BY id DESC
@@ -4590,7 +4615,26 @@ fn ensure_node_columns(conn: &Connection) -> Result<(), StoreError> {
         ("resume_session_id", "ALTER TABLE node_instances ADD COLUMN resume_session_id TEXT"),
         ("last_summary", "ALTER TABLE node_instances ADD COLUMN last_summary TEXT"),
         ("task_inputs_json", "ALTER TABLE node_instances ADD COLUMN task_inputs_json TEXT"),
+        ("review_rework_count", "ALTER TABLE node_instances ADD COLUMN review_rework_count INTEGER NOT NULL DEFAULT 0"),
     ];
+    for (col_name, sql) in migrations {
+        if !cols.iter().any(|c| c == col_name) {
+            conn.execute(sql, [])?;
+        }
+    }
+    Ok(())
+}
+
+/// 幂等迁移 `node_metrics` 估算标记列。
+fn ensure_node_metric_columns(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(node_metrics)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let migrations = [(
+        "tokens_estimated",
+        "ALTER TABLE node_metrics ADD COLUMN tokens_estimated INTEGER NOT NULL DEFAULT 0",
+    )];
     for (col_name, sql) in migrations {
         if !cols.iter().any(|c| c == col_name) {
             conn.execute(sql, [])?;
@@ -4802,6 +4846,7 @@ mod tests {
                 task_inputs_json: None,
                 attempts: 1,
                 rework_count: 0,
+                review_rework_count: 0,
                 human_turns: 1,
                 started_at: Some("2026-12-05T14:00:00+08:00".into()),
                 finished_at: Some("2026-12-05T14:05:00+08:00".into()),
@@ -5017,6 +5062,7 @@ mod tests {
             task_inputs_json: None,
             attempts: 1,
             rework_count: 0,
+            review_rework_count: 0,
             human_turns: 0,
             started_at: Some(now.clone()),
             finished_at: None,
@@ -5099,6 +5145,7 @@ mod tests {
                 duration_ms: 18500,
                 input_tokens: 4200,
                 output_tokens: 1600,
+                tokens_estimated: true,
                 estimated_cost_usd: 0.0366,
                 retry_count: 1,
                 fallback_used: true,
@@ -5110,6 +5157,7 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].retry_count, 1);
         assert!(list[0].fallback_used);
+        assert!(list[0].tokens_estimated);
 
         store
             .upsert_notification_channel(&NotificationChannelRecord {
@@ -5184,6 +5232,7 @@ mod tests {
                 duration_ms: 10,
                 input_tokens: 1,
                 output_tokens: 1,
+                tokens_estimated: false,
                 estimated_cost_usd: 0.0,
                 retry_count: 0,
                 fallback_used: false,

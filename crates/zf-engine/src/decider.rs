@@ -243,7 +243,7 @@ pub fn ensure_node_transition(
             NodeStatus::Pending | NodeStatus::Ready | NodeStatus::Reworking
         ) | (
             NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Cancelled,
-            NodeStatus::Reworking | NodeStatus::Running
+            NodeStatus::Reworking | NodeStatus::Running | NodeStatus::Pending
         )
     );
     if ok {

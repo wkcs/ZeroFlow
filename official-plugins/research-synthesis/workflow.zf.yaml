@@ -79,6 +79,9 @@ nodes:
           - topic
           - sources
           - findings
+        assertions:
+          - "!exists(coverage_selfcheck.sources_total) || coverage_selfcheck.sources_total == len(sources)"
+          - "!exists(coverage_selfcheck.sources_recorded_inaccessible) || coverage_selfcheck.sources_recorded_inaccessible == len(inaccessible_sources)"
     outputs:
       - id: next
         label: 进入报告撰稿
@@ -115,6 +118,11 @@ nodes:
       checklist:
         - "核心结论是否均有可追溯的一手信源支撑"
         - "不确定性与假设边界是否清晰标注"
+    verify:
+      - id: citation-check
+        kind: citation_check
+        artifact: final-report
+        required: true
     outputs:
       - id: next
         label: 进入事实核查

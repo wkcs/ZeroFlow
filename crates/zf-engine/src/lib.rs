@@ -19,9 +19,9 @@ pub use doom_loop::{
     normalize_error_fingerprint, DoomLoopConfig, DoomLoopTracker, DoomLoopVerdict,
 };
 pub use engine::{
-    ArchiveFlowOutcome, ContextResetOutcome, EngineError, FlowInitOutcome, NodeOverridePatch,
-    NodeReportOutcome, PluginCheckerCallback, RecoveryPlan, RegisterArtifactParams,
-    StalePropagationReport, TimeTravelForkOutcome, WorkflowEngine,
+    resolve_rework_policy_for_target, ArchiveFlowOutcome, ContextResetOutcome, EngineError,
+    FlowInitOutcome, NodeOverridePatch, NodeReportOutcome, PluginCheckerCallback, RecoveryPlan,
+    RegisterArtifactParams, StalePropagationReport, TimeTravelForkOutcome, WorkflowEngine,
 };
 pub use ipc_handler::EngineIpcHandler;
 pub use observability::{

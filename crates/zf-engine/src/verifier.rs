@@ -6,8 +6,9 @@
 //! 3. 对 `shell_mode: None | Readonly` 节点，严禁 L3 动态挂载具有写副作用的命令型 Verifier。
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -204,6 +205,7 @@ pub fn run_node_verifiers(
                 artifact,
                 required_headings,
                 required_fields,
+                assertions,
             } => run_artifact_schema_verifier(
                 engine,
                 flow_id,
@@ -213,6 +215,24 @@ pub fn run_node_verifiers(
                 artifact,
                 required_headings,
                 required_fields,
+                assertions,
+            ),
+            VerifierKind::CitationCheck {
+                artifact,
+                require_at_least_one,
+                ignore_prefixes,
+                strict_missing_files,
+            } => run_citation_check_verifier(
+                engine,
+                flow_id,
+                node_key,
+                &spec,
+                layer,
+                artifact,
+                *require_at_least_one,
+                ignore_prefixes,
+                *strict_missing_files,
+                &exec_root,
             ),
             VerifierKind::NonEmpty {
                 artifact,
@@ -557,6 +577,7 @@ fn run_artifact_schema_verifier(
     artifact: &str,
     required_headings: &[String],
     required_fields: &[String],
+    assertions: &[String],
 ) -> VerifierRunResult {
     let start = Instant::now();
     let (key, content) = match read_latest_artifact_text(engine, flow_id, node_key, artifact) {
@@ -592,12 +613,18 @@ fn run_artifact_schema_verifier(
         }
     }
 
+    let parsed_data: Option<serde_json::Value> = if !required_fields.is_empty() || !assertions.is_empty() {
+        let trimmed = content.trim();
+        serde_json::from_str(trimmed)
+            .ok()
+            .or_else(|| zf_contracts::yaml::from_yaml_str::<serde_json::Value>(trimmed).ok())
+    } else {
+        None
+    };
+
     if !required_fields.is_empty() {
         let trimmed = content.trim();
-        let parsed_obj: Option<serde_json::Value> = serde_json::from_str(trimmed)
-            .ok()
-            .or_else(|| zf_contracts::yaml::from_yaml_str::<serde_json::Value>(trimmed).ok());
-        if let Some(serde_json::Value::Object(map)) = parsed_obj {
+        if let Some(serde_json::Value::Object(ref map)) = parsed_data {
             for f in required_fields {
                 let fk = f.trim();
                 if !fk.is_empty() && !map.contains_key(fk) {
@@ -623,6 +650,28 @@ fn run_artifact_schema_verifier(
         }
     }
 
+    if !assertions.is_empty() {
+        if let Some(ref val) = parsed_data {
+            for expr_str in assertions {
+                let trimmed_expr = expr_str.trim();
+                if trimmed_expr.is_empty() {
+                    continue;
+                }
+                match zf_contracts::expr::eval_bool(trimmed_expr, val) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        missing.push(format!("断言未通过 `{trimmed_expr}`"));
+                    }
+                    Err(e) => {
+                        missing.push(format!("断言求值错误 `{trimmed_expr}`: {e}"));
+                    }
+                }
+            }
+        } else {
+            missing.push("交付件无法解析为 JSON/YAML，无法执行一致性断言".into());
+        }
+    }
+
     let ok = missing.is_empty();
     VerifierRunResult {
         id: spec.id.clone(),
@@ -644,6 +693,224 @@ fn run_artifact_schema_verifier(
         },
         output_tail: None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_citation_check_verifier(
+    engine: &WorkflowEngine,
+    flow_id: &str,
+    node_key: &str,
+    spec: &VerifierSpec,
+    layer: VerifierLayer,
+    artifact: &str,
+    require_at_least_one: bool,
+    ignore_prefixes: &[String],
+    strict_missing_files: bool,
+    exec_root: &Path,
+) -> VerifierRunResult {
+    let start = Instant::now();
+    let (key, content) = match read_latest_artifact_text(engine, flow_id, node_key, artifact) {
+        Ok(v) => v,
+        Err(msg) => {
+            return VerifierRunResult {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                layer,
+                kind_label: spec.kind_label().into(),
+                required: spec.required,
+                status: VerifierRunStatus::Failed,
+                exit_code: None,
+                duration_ms: start.elapsed().as_millis() as u64,
+                message: msg,
+                output_tail: None,
+            };
+        }
+    };
+
+    let (checked, errors) =
+        check_citations_in_text(&content, exec_root, ignore_prefixes, strict_missing_files);
+    if require_at_least_one && checked == 0 {
+        return VerifierRunResult {
+            id: spec.id.clone(),
+            name: spec.name.clone(),
+            layer,
+            kind_label: spec.kind_label().into(),
+            required: spec.required,
+            status: VerifierRunStatus::Failed,
+            exit_code: None,
+            duration_ms: start.elapsed().as_millis() as u64,
+            message: format!("交付件 `{key}` 未检测到任何可校验的本地 `file:line` 引用"),
+            output_tail: None,
+        };
+    }
+
+    let ok = errors.is_empty();
+    VerifierRunResult {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        layer,
+        kind_label: spec.kind_label().into(),
+        required: spec.required,
+        status: if ok {
+            VerifierRunStatus::Passed
+        } else {
+            VerifierRunStatus::Failed
+        },
+        exit_code: None,
+        duration_ms: start.elapsed().as_millis() as u64,
+        message: if ok {
+            format!("交付件 `{key}` 引用校验通过（已核对 {checked} 处本地引用）")
+        } else {
+            format!(
+                "交付件 `{key}` 引用校验失败（{} 处异常 / 已核对 {checked} 处）：{}",
+                errors.len(),
+                errors.iter().take(10).cloned().collect::<Vec<_>>().join("；")
+            )
+        },
+        output_tail: if ok {
+            None
+        } else {
+            Some(errors.join("\n"))
+        },
+    }
+}
+
+/// 扫描文本中的 `path/to/file.ext:line` 或 `path/to/file.ext:Lstart-Lend` 引用并核对行号边界。
+fn check_citations_in_text(
+    content: &str,
+    exec_root: &Path,
+    ignore_prefixes: &[String],
+    strict_missing_files: bool,
+) -> (usize, Vec<String>) {
+    const KNOWN_EXTS: &[&str] = &[
+        "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "c", "cc", "cpp",
+        "h", "hpp", "md", "json", "yaml", "yml", "toml", "sh", "css", "html", "sql",
+    ];
+    let root_canon = fs::canonicalize(exec_root).unwrap_or_else(|_| exec_root.to_path_buf());
+    let mut line_counts: std::collections::HashMap<PathBuf, usize> =
+        std::collections::HashMap::new();
+    let mut checked = 0usize;
+    let mut errors = Vec::new();
+
+    for raw_line in content.lines() {
+        let bytes = raw_line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b':' {
+                if raw_line[i..].starts_with("://") {
+                    i += 3;
+                    continue;
+                }
+                let mut left = i;
+                while left > 0 {
+                    let b = bytes[left - 1];
+                    if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'\\' | b'.' | b'_' | b'-') {
+                        left -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if left >= 3 && raw_line[..left].ends_with("://") {
+                    i += 1;
+                    continue;
+                }
+                let mut path_part = raw_line[left..i].replace('\\', "/");
+                // 解析冒号后 `L?start(-L?end)?`
+                let after = &raw_line[i + 1..];
+                let after_no_l = after.strip_prefix('L').unwrap_or(after);
+                let start_digits_len = after_no_l
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                if start_digits_len == 0 {
+                    i += 1;
+                    continue;
+                }
+                let start_line: usize = match after_no_l[..start_digits_len].parse() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        i += 1;
+                        continue;
+                    }
+                };
+                let rest_after_start = &after_no_l[start_digits_len..];
+                let mut end_line = start_line;
+                let mut consumed = (after.len() - after_no_l.len()) + start_digits_len;
+                if let Some(after_dash) = rest_after_start.strip_prefix('-') {
+                    let dash_no_l = after_dash.strip_prefix('L').unwrap_or(after_dash);
+                    let end_digits_len = dash_no_l
+                        .bytes()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                    if end_digits_len > 0 {
+                        if let Ok(ev) = dash_no_l[..end_digits_len].parse::<usize>() {
+                            end_line = ev;
+                            consumed += 1 + (after_dash.len() - dash_no_l.len()) + end_digits_len;
+                        }
+                    }
+                }
+                while let Some(stripped) = path_part.strip_prefix("./") {
+                    path_part = stripped.to_string();
+                }
+                let ext = path_part
+                    .rsplit('.')
+                    .next()
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let has_known_ext = path_part.contains('.') && KNOWN_EXTS.contains(&ext.as_str());
+                if !has_known_ext || path_part.contains("..") || path_part.starts_with('/') {
+                    i += 1 + consumed;
+                    continue;
+                }
+                if ignore_prefixes
+                    .iter()
+                    .any(|p| !p.trim().is_empty() && path_part.starts_with(p.trim()))
+                {
+                    i += 1 + consumed;
+                    continue;
+                }
+
+                let cand = exec_root.join(&path_part);
+                if cand.is_file() {
+                    if let Ok(cand_canon) = fs::canonicalize(&cand) {
+                        if !cand_canon.starts_with(&root_canon) {
+                            i += 1 + consumed;
+                            continue;
+                        }
+                        let total_lines = *line_counts.entry(cand_canon.clone()).or_insert_with(|| {
+                            fs::read_to_string(&cand_canon)
+                                .map(|s| s.lines().count())
+                                .unwrap_or(0)
+                        });
+                        checked += 1;
+                        if start_line == 0 || end_line < start_line || end_line > total_lines {
+                            errors.push(format!(
+                                "{path_part}:{start_line}{} 越界（文件共 {total_lines} 行）",
+                                if end_line != start_line {
+                                    format!("-{end_line}")
+                                } else {
+                                    String::new()
+                                }
+                            ));
+                        }
+                    }
+                } else if strict_missing_files {
+                    errors.push(format!(
+                        "{path_part}:{start_line}{} 引用文件不存在",
+                        if end_line != start_line {
+                            format!("-{end_line}")
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
+                i += 1 + consumed;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    (checked, errors)
 }
 
 fn run_non_empty_verifier(
@@ -1614,5 +1881,129 @@ nodes:
         if let Ok(h) = std::sync::Arc::try_unwrap(host) {
             h.shutdown().await;
         }
+    }
+
+    #[test]
+    fn artifact_schema_assertions_catch_stale_selfcheck_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let engine = WorkflowEngine::new("ws-assert", "WS", dir.path(), dir.path(), store).unwrap();
+        let wf_yaml = r#"
+schema: zeroflow/v1
+id: wf-assert
+name: 断言校验测试
+version: 1.0.0
+nodes:
+  - id: gather
+    order: 1
+    name: 采集
+    kind: task
+    artifacts:
+      - name: sources
+        type: data
+        path: sources.json
+        required: true
+    verify:
+      - id: sources-schema
+        kind: artifact_schema
+        artifact: sources
+        required_fields: [topic, sources, findings]
+        assertions:
+          - "!exists(coverage_selfcheck.sources_total) || coverage_selfcheck.sources_total == len(sources)"
+          - "!exists(coverage_selfcheck.sources_recorded_inaccessible) || coverage_selfcheck.sources_recorded_inaccessible == len(inaccessible_sources)"
+    outputs:
+      - id: next
+        kind: next
+        label: 下一步
+"#;
+        engine
+            .start_flow("flow-assert", wf_yaml, serde_json::json!({}))
+            .unwrap();
+        let wf = zf_contracts::dsl::parse_workflow_yaml(wf_yaml).unwrap();
+
+        // v1：自校验计数与数组长度不一致 -> 必须拦截
+        engine
+            .register_artifact_with_content(
+                RegisterArtifactParams {
+                    flow_id: "flow-assert",
+                    node_key: "gather",
+                    artifact_name: "sources",
+                    from_path: None,
+                    from_git: false,
+                    registered_by: "tester",
+                },
+                Some(
+                    serde_json::json!({
+                        "topic": "T3",
+                        "sources": [1, 2, 3],
+                        "findings": [1],
+                        "inaccessible_sources": [1, 2],
+                        "coverage_selfcheck": {
+                            "sources_total": 2,
+                            "sources_recorded_inaccessible": 1
+                        }
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+        let rep1 = run_node_verifiers(&engine, "flow-assert", &wf, "gather")
+            .unwrap()
+            .unwrap();
+        assert!(!rep1.passed);
+        assert!(rep1.results[0].message.contains("断言未通过"));
+
+        // v2：修正为一致 -> 放行
+        engine
+            .register_artifact_with_content(
+                RegisterArtifactParams {
+                    flow_id: "flow-assert",
+                    node_key: "gather",
+                    artifact_name: "sources",
+                    from_path: None,
+                    from_git: false,
+                    registered_by: "tester",
+                },
+                Some(
+                    serde_json::json!({
+                        "topic": "T3",
+                        "sources": [1, 2, 3],
+                        "findings": [1],
+                        "inaccessible_sources": [1, 2],
+                        "coverage_selfcheck": {
+                            "sources_total": 3,
+                            "sources_recorded_inaccessible": 2
+                        }
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+        let rep2 = run_node_verifiers(&engine, "flow-assert", &wf, "gather")
+            .unwrap()
+            .unwrap();
+        assert!(rep2.passed, "{}", rep2.results[0].message);
+    }
+
+    #[test]
+    fn citation_check_validates_local_lines_and_ignores_external_or_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/a.ts"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+
+        let text = "参考 `src/a.ts:1-4` 与 `src/a.ts:L2-L5`；外部 `packages/provider-acp/src/adapter.ts:999`；链接 https://example.com/a.ts:999；时间 14:28:19";
+        let (checked, errs) = check_citations_in_text(text, dir.path(), &[], false);
+        assert_eq!(checked, 2);
+        assert!(errs.is_empty(), "{errs:?}");
+
+        let bad_text = "越界引用 `src/a.ts:3-9` 以及 `src/a.ts:0`";
+        let (bad_checked, bad_errs) = check_citations_in_text(bad_text, dir.path(), &[], false);
+        assert_eq!(bad_checked, 2);
+        assert_eq!(bad_errs.len(), 2, "{bad_errs:?}");
+        assert!(bad_errs[0].contains("越界"));
+
+        let (_, strict_errs) =
+            check_citations_in_text("缺失 `src/missing.ts:1`", dir.path(), &[], true);
+        assert_eq!(strict_errs.len(), 1);
     }
 }

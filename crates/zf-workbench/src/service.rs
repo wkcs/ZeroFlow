@@ -2803,8 +2803,15 @@ impl WorkbenchBackend {
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
+        let max_rw = engine
+            .store()
+            .get_flow(flow_id)
+            .ok()
+            .and_then(|f| zf_contracts::dsl::parse_workflow_yaml(&f.workflow_yaml).ok())
+            .map(|wf| zf_engine::resolve_rework_policy_for_target(&wf, None, target_node_key).0)
+            .unwrap_or(5);
         let node = engine
-            .trigger_rework(flow_id, target_node_key, reason, 5)
+            .trigger_rework(flow_id, target_node_key, reason, max_rw)
             .map_err(|e| e.to_string())?;
         self.emit_event("zeroflow://flow-updated", flow_id.to_string());
         Ok(node)
@@ -8595,6 +8602,7 @@ nodes:
             task_inputs_json: None,
             attempts: 1,
             rework_count: 0,
+            review_rework_count: 0,
             human_turns: 0,
             started_at: Some(started.clone()),
             finished_at: None,

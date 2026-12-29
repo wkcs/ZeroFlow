@@ -751,9 +751,42 @@ pub fn shell_is_readonly_command(command: &str, zf_bin: Option<&str>) -> bool {
             return false;
         }
         if !in_single && !in_double {
-            // 禁止重定向、子 shell 与后台执行/分号拼接
-            if matches!(b, b'>' | b'<' | b';' | b'(' | b')') {
+            // 处理安全的 stderr 合并/丢弃重定向（如 2>&1 / 1>&2 / 2>&- / >&2 / 2>/dev/null），其余重定向一律拒绝
+            if b == b'>' {
+                let mut consume_fd = false;
+                if let Some(last) = cur.as_bytes().last() {
+                    if matches!(last, b'1' | b'2') {
+                        let before_fd_ok = cur.len() == 1
+                            || cur.as_bytes()[cur.len() - 2].is_ascii_whitespace();
+                        if before_fd_ok {
+                            consume_fd = true;
+                        }
+                    }
+                }
+                let fd_ch = if consume_fd {
+                    cur.as_bytes().last().copied()
+                } else {
+                    None
+                };
+                if let Some(skip) = match_safe_readonly_redirect(&trimmed[i..], fd_ch) {
+                    if consume_fd {
+                        cur.pop();
+                    }
+                    cur.push(' ');
+                    i += skip;
+                    continue;
+                }
                 return false;
+            }
+            // 禁止输入重定向、子 shell 与后台执行
+            if matches!(b, b'<' | b'(' | b')') {
+                return false;
+            }
+            if b == b';' {
+                segments.push(cur.trim().to_string());
+                cur.clear();
+                i += 1;
+                continue;
             }
             if b == b'|' {
                 segments.push(cur.trim().to_string());
@@ -843,9 +876,9 @@ fn readonly_segment_allowed(seg: &str, zf_bin: Option<&str>) -> bool {
     const SAFE_READONLY_CMDS: &[&str] = &[
         "ls", "dir", "pwd", "which", "where", "type", "cat", "head", "tail", "wc", "stat", "file",
         "tree", "rg", "grep", "egrep", "fgrep", "fd", "du", "df", "realpath", "readlink",
-        "dirname", "basename", "echo", "printf", "tr", "cut", "sort", "uniq", "jq", "yq", "nl",
-        "less", "more", "diff", "cmp", "md5sum", "sha256sum", "shasum", "test", "[", "true",
-        "false",
+        "dirname", "basename", "echo", "printf", "printenv", "tr", "cut", "sort", "uniq", "jq",
+        "yq", "nl", "less", "more", "diff", "cmp", "md5sum", "sha256sum", "shasum", "test", "[",
+        "true", "false",
     ];
     if SAFE_READONLY_CMDS.contains(&base) {
         return true;
@@ -873,7 +906,117 @@ fn readonly_segment_allowed(seg: &str, zf_bin: Option<&str>) -> bool {
     if base == "git" {
         return git_readonly_args_allowed(args);
     }
+    if base == "env" {
+        return env_readonly_args_allowed(args);
+    }
+    if base == "gh" {
+        return gh_readonly_args_allowed(args);
+    }
     false
+}
+
+/// 匹配引号外安全只读 stderr 合并/丢弃重定向（仅返回从 `>` 开始需跳过的字节数）。
+fn match_safe_readonly_redirect(rest: &str, fd: Option<u8>) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'>') {
+        return None;
+    }
+    let after_ok = |idx: usize| -> bool {
+        matches!(
+            bytes.get(idx),
+            None | Some(b' ' | b'\t' | b'|' | b';' | b'&')
+        )
+    };
+    let candidates: &[&str] = match fd {
+        Some(b'2') => &[">&1", ">&-", ">/dev/null", "> /dev/null"],
+        Some(b'1') => &[">&2", ">&-"],
+        _ => &[">&2"],
+    };
+    for cand in candidates {
+        if rest.starts_with(cand) && after_ok(cand.len()) {
+            return Some(cand.len());
+        }
+    }
+    None
+}
+
+/// `env` 仅允许无参数或纯查询标志（如 `-0` / `--null`），禁止携带任何子命令或 `KEY=VAL` 执行。
+fn env_readonly_args_allowed(args: &[String]) -> bool {
+    args.iter().all(|a| matches!(a.as_str(), "-0" | "--null"))
+}
+
+/// `gh` 仅允许只读查询子命令与 GET/HEAD 形式的 `gh api`。
+fn gh_readonly_args_allowed(args: &[String]) -> bool {
+    let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    let rest = &args[1..];
+    match sub.as_str() {
+        "api" => {
+            let mut i = 0usize;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                if matches!(a, "-f" | "-F" | "--raw-field" | "--field" | "--input")
+                    || a.starts_with("-f=")
+                    || a.starts_with("-F=")
+                    || a.starts_with("--raw-field=")
+                    || a.starts_with("--field=")
+                    || a.starts_with("--input=")
+                    || (a.starts_with("-f") && a.len() > 2)
+                    || (a.starts_with("-F") && a.len() > 2)
+                {
+                    return false;
+                }
+                if matches!(a, "-X" | "--method") {
+                    let Some(m) = rest.get(i + 1) else {
+                        return false;
+                    };
+                    if !matches!(m.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(m) = a
+                    .strip_prefix("--method=")
+                    .or_else(|| a.strip_prefix("-X="))
+                {
+                    if !matches!(m.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a.starts_with("-X") && a.len() > 2 {
+                    let m = &a[2..];
+                    if !matches!(m.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+            }
+            !rest.is_empty()
+        }
+        "repo" => matches!(
+            rest.first().map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("view")
+        ),
+        "pr" => matches!(
+            rest.first().map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("view" | "list" | "diff" | "checks" | "status")
+        ),
+        "issue" => matches!(
+            rest.first().map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("view" | "list" | "status")
+        ),
+        "release" | "run" => matches!(
+            rest.first().map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("view" | "list")
+        ),
+        _ => false,
+    }
 }
 
 fn git_readonly_args_allowed(args: &[String]) -> bool {
@@ -965,7 +1108,64 @@ pub fn file_tool_all_targets_within_scope(
     })
 }
 
-/// 判断单个路径字符串规范化后是否严格落在指定目录 `target_dir` 内（防止 `..` 逃逸）。
+/// 作用域比对前执行路径归一化：先尝试解析磁盘上最近存在祖先的真实路径（防软链逃逸），
+/// 不存在时对 macOS 系统软链前缀（`/private/var`、`/private/tmp`、`/private/etc`）做确定性归约。
+fn canonicalize_or_normalize_for_scope(path: &Path) -> PathBuf {
+    let norm = lexical_normalize(path);
+    let raw_str = norm.to_string_lossy().replace('\\', "/");
+    if is_windows_abs_path(&raw_str) {
+        return norm;
+    }
+
+    let mut cur = norm.as_path();
+    let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        suffix_parts.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    let resolved = if cur.exists() {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in suffix_parts.into_iter().rev() {
+                out.push(part);
+            }
+            lexical_normalize(&out)
+        } else {
+            norm
+        }
+    } else {
+        norm
+    };
+
+    normalize_macos_private_prefix(&resolved)
+}
+
+fn normalize_macos_private_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy().replace('\\', "/");
+    for (private_pfx, canonical_pfx) in [
+        ("/private/var", "/var"),
+        ("/private/tmp", "/tmp"),
+        ("/private/etc", "/etc"),
+    ] {
+        if s == private_pfx {
+            return PathBuf::from(canonical_pfx);
+        }
+        if let Some(rest) = s.strip_prefix(private_pfx) {
+            if rest.starts_with('/') {
+                return PathBuf::from(format!("{canonical_pfx}{rest}"));
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// 判断单个路径字符串规范化后是否严格落在指定目录 `target_dir` 内（防止 `..` 与软链逃逸）。
 pub fn path_str_is_within_dir(
     raw: &str,
     workspace_root: Option<&Path>,
@@ -979,14 +1179,14 @@ pub fn path_str_is_within_dir(
     let win_abs = is_windows_abs_path(&norm_raw);
     let candidate_path = PathBuf::from(&norm_raw);
     let full = if candidate_path.is_absolute() || win_abs {
-        lexical_normalize(&candidate_path)
+        canonicalize_or_normalize_for_scope(&candidate_path)
     } else if let Some(ws) = workspace_root {
         let ws_norm = lexical_normalize(&PathBuf::from(ws.to_string_lossy().replace('\\', "/")));
-        lexical_normalize(&ws_norm.join(&candidate_path))
+        canonicalize_or_normalize_for_scope(&ws_norm.join(&candidate_path))
     } else {
-        lexical_normalize(&candidate_path)
+        canonicalize_or_normalize_for_scope(&candidate_path)
     };
-    let dir_norm = lexical_normalize(&PathBuf::from(
+    let dir_norm = canonicalize_or_normalize_for_scope(&PathBuf::from(
         target_dir.to_string_lossy().replace('\\', "/"),
     ));
     let case_insensitive = win_abs || cfg!(windows);
@@ -2353,19 +2553,45 @@ fn is_script_write_invocation(cmd: &str, seg_lower: &str) -> bool {
     if !is_interpreter {
         return false;
     }
+    if script_has_write_open(seg_lower) {
+        return true;
+    }
+    if (seg_lower.contains("pathlib") || seg_lower.contains("path("))
+        && seg_lower.contains(".replace(")
+    {
+        return true;
+    }
     let write_hints = [
-        "open(",
-        "write",
+        ".write(",
+        ".writelines(",
+        "write_text",
+        "write_bytes",
+        "os.replace",
+        "shutil.",
         "unlink",
-        "remove",
+        "os.remove",
+        "remove(",
         "rmdir",
-        "shutil",
         "rename",
-        "replace",
         "truncate",
-        "fs.",
-        "writefile",
+        "mkdir",
+        "makedirs",
+        "fs.write",
+        "fs.append",
+        "fs.rm",
+        "fs.unlink",
+        "fs.rename",
+        "fs.truncate",
+        "fs.cp",
+        "fs.copyfile",
+        "fs.mkdir",
+        "fs.open",
+        "writefilesync",
+        "appendfilesync",
         "rmsync",
+        "unlinksync",
+        "renamesync",
+        "truncatesync",
         "set-content",
         "add-content",
         "out-file",
@@ -2374,9 +2600,142 @@ fn is_script_write_invocation(cmd: &str, seg_lower: &str) -> bool {
         "clear-content",
         "::write",
         "::delete",
+        "::move",
+        "::copy",
+        "::append",
         " -i",
     ];
     write_hints.iter().any(|h| seg_lower.contains(h))
+}
+
+/// 解析解释器命令中所有 `open(...)` 调用，仅放行明确只读模式（单参默认 `'r'` 或字面量只含 `r/t/b/u`）。
+fn script_has_write_open(seg_lower: &str) -> bool {
+    let bytes = seg_lower.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = seg_lower[search_from..].find("open(") {
+        let pos = search_from + rel;
+        search_from = pos + 5;
+        // 避免误匹配 `reopen(`、`urlopen(` 等无关标识符前缀
+        if pos > 0 {
+            let prev = bytes[pos - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                continue;
+            }
+            // Node `fs.open(...)` / `promises.open(...)` 等底层调用保守按写拦截
+            if pos >= 3 && &seg_lower[pos - 3..pos] == "fs." {
+                return true;
+            }
+        }
+        let Some(args) = extract_call_top_level_args(&seg_lower[pos + 5..]) else {
+            return true;
+        };
+        let mut positional = Vec::new();
+        let mut mode_arg: Option<&str> = None;
+        for arg in args {
+            let t = arg.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = t.split_once('=') {
+                let key = k.trim();
+                if key == "mode" {
+                    mode_arg = Some(v.trim());
+                    continue;
+                }
+                if matches!(
+                    key,
+                    "encoding" | "errors" | "newline" | "buffering" | "closefd" | "opener"
+                ) {
+                    continue;
+                }
+                // 未知命名参数（如 `**kwargs` 或其他）保守判定为潜在写操作
+                return true;
+            }
+            positional.push(t);
+        }
+        if positional.len() > 2 {
+            return true;
+        }
+        let effective_mode = mode_arg.or_else(|| positional.get(1).copied());
+        if let Some(m) = effective_mode {
+            if !is_explicit_readonly_open_mode_literal(m) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 从 `open(` 左括号之后提取配对 `)` 内的顶层逗号分隔实参列表；未闭合时返回 `None`。
+fn extract_call_top_level_args(after_lparen: &str) -> Option<Vec<&str>> {
+    let bytes = after_lparen.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut args = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (in_single || in_double) && b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        if b != b')' {
+                            return None;
+                        }
+                        args.push(&after_lparen[start..i]);
+                        return Some(args);
+                    }
+                }
+                b',' if depth == 1 => {
+                    args.push(&after_lparen[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_explicit_readonly_open_mode_literal(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let inner = if let Some(s) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        s
+    } else if let Some(s) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        s
+    } else if let Some(s) = trimmed
+        .strip_prefix("\\'")
+        .and_then(|s| s.strip_suffix("\\'"))
+    {
+        s
+    } else if let Some(s) = trimmed
+        .strip_prefix("\\\"")
+        .and_then(|s| s.strip_suffix("\\\""))
+    {
+        s
+    } else {
+        return false;
+    };
+    !inner.is_empty() && inner.bytes().all(|b| matches!(b, b'r' | b't' | b'b' | b'u'))
 }
 
 /// 敏感文件读取判断：基于 basename 大小写不敏感匹配，去除尾点与尾空格（防御 Windows 别名绕过）。
@@ -3371,5 +3730,97 @@ mod tests {
             serde_json::from_str(legacy_json).expect("legacy PreToolRuleOptions JSON should parse");
         assert!(parsed.forbidden_write_paths.is_empty());
         assert_eq!(parsed.workspace_root, Some(PathBuf::from("/tmp/zf-demo-ws")));
+    }
+
+    #[test]
+    fn trial_20261229_hook_false_positives_are_fixed_without_weakening_guards() {
+        // 1. macOS /var <-> /private/var 等价归一化
+        let stage_opts = PreToolRuleOptions {
+            workspace_root: Some(PathBuf::from("/Volumes/ws")),
+            stage_dir: Some(PathBuf::from("/var/folders/72/abc/T/zf-stage/stage")),
+            write_scope: Some(WriteScope::StageOnly),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_pre_tool(
+                "Write",
+                r#"{"file_path":"/private/var/folders/72/abc/T/zf-stage/stage/sources.json","content":"{}"}"#,
+                &stage_opts
+            ),
+            PreToolVerdict::Allow
+        );
+        assert!(matches!(
+            evaluate_pre_tool(
+                "Write",
+                r#"{"file_path":"/private/var/folders/72/abc/T/other/sources.json","content":"{}"}"#,
+                &stage_opts
+            ),
+            PreToolVerdict::Deny(_)
+        ));
+
+        // 2. shell_mode=readonly 放行 2>&1、分号拼接只读命令、printenv、env、gh api GET，仍拦截写操作
+        let ro_opts = PreToolRuleOptions {
+            shell_mode: Some(ShellMode::Readonly),
+            zf_bin: Some("/opt/zf/zf".into()),
+            ..Default::default()
+        };
+        for ok_cmd in [
+            r#"{"command":"zf status 2>&1 | head -60"}"#,
+            r#"{"command":"head -50 spec.md; ls -1 report"}"#,
+            r#"{"command":"git rev-parse --short HEAD; git status --porcelain=v1"}"#,
+            r#"{"command":"printenv ZF_STAGE_DIR"}"#,
+            r#"{"command":"env"}"#,
+            r#"{"command":"gh api repos/pingdotgg/t3code --jq '.name'"}"#,
+            r#"{"command":"gh api -X GET repos/pingdotgg/t3code/releases"}"#,
+            r#"{"command":"ls 2>/dev/null; wc -l a.txt"}"#,
+        ] {
+            assert_eq!(
+                evaluate_pre_tool("Bash", ok_cmd, &ro_opts),
+                PreToolVerdict::Allow,
+                "readonly should allow {ok_cmd}"
+            );
+        }
+        for bad_cmd in [
+            r#"{"command":"head -50 spec.md; rm -f a.txt"}"#,
+            r#"{"command":"echo x 2>a.txt"}"#,
+            r#"{"command":"zf status 2>&1file"}"#,
+            r#"{"command":"env rm -rf x"}"#,
+            r#"{"command":"env FOO=1 ls"}"#,
+            r#"{"command":"gh api repos/pingdotgg/t3code -X POST"}"#,
+            r#"{"command":"gh api repos/pingdotgg/t3code --method=DELETE"}"#,
+            r#"{"command":"gh api repos/pingdotgg/t3code -f title=hi"}"#,
+            r#"{"command":"gh api repos/pingdotgg/t3code --input body.json"}"#,
+        ] {
+            assert!(
+                matches!(evaluate_pre_tool("Bash", bad_cmd, &ro_opts), PreToolVerdict::Deny(_)),
+                "readonly should deny {bad_cmd}"
+            );
+        }
+
+        // 3. readonly_zeroflow 区分解释器只读 open(...) 与写模式
+        let rz_opts = PreToolRuleOptions::default();
+        for ok_cmd in [
+            r#"{"command":"python3 -c \"for l in open('.zeroflow/flows/1/events.jsonl'): print(l.replace('a','b'))\""}"#,
+            r#"{"command":"python3 -c \"import json; print(len(list(open('.zeroflow/flows/1/events.jsonl', 'r', encoding='utf-8'))))\""}"#,
+            r#"{"command":"python3 -c \"print(open('.zeroflow/flows/1/STATE.json', mode='rb').read())\""}"#,
+        ] {
+            assert_eq!(
+                evaluate_pre_tool("Bash", ok_cmd, &rz_opts),
+                PreToolVerdict::Allow,
+                "readonly_zeroflow should allow {ok_cmd}"
+            );
+        }
+        for bad_cmd in [
+            r#"{"command":"python3 -c \"open('.zeroflow/flows/1/events.jsonl','w').write('x')\""}"#,
+            r#"{"command":"python3 -c \"open('.zeroflow/flows/1/events.jsonl','r+')\""}"#,
+            r#"{"command":"python3 -c \"m='w'; open('.zeroflow/flows/1/events.jsonl', m)\""}"#,
+            r#"{"command":"python3 -c \"import os; os.replace('/tmp/a','.zeroflow/flows/1/events.jsonl')\""}"#,
+            r#"{"command":"python3 -c \"from pathlib import Path; Path('.zeroflow/flows/1/events.jsonl').replace('/tmp/y')\""}"#,
+        ] {
+            assert!(
+                matches!(evaluate_pre_tool("Bash", bad_cmd, &rz_opts), PreToolVerdict::Deny(_)),
+                "readonly_zeroflow should deny {bad_cmd}"
+            );
+        }
     }
 }

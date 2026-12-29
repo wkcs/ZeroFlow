@@ -18,7 +18,7 @@ use zf_contracts::model::{
     ContextCheckpointRecord, DevTraceSpan, EvolutionOverlayRecord, FlowLedgerEntry,
     LedgerEntryKind, OverlayStatus, PlaybookLesson, RsiProposalRecord,
 };
-use zf_store::render::compute_next_recommended_action;
+use zf_store::render::compute_next_recommended_action_with_artifacts;
 use zf_vault::ArtifactVault;
 
 use crate::engine::{EngineError, WorkflowEngine};
@@ -387,7 +387,9 @@ impl WorkflowEngine {
             .list_ledger_entries(flow_id, None, None, None)
             .unwrap_or_default();
 
-        let next_action = compute_next_recommended_action(&flow, &nodes, &approvals, &sessions);
+        let next_action = compute_next_recommended_action_with_artifacts(
+            &flow, &nodes, &artifacts, &approvals, &sessions,
+        );
         let completed_nodes: Vec<String> = nodes
             .iter()
             .filter(|n| n.status == "completed" && n.kind != "start" && n.kind != "end")
@@ -486,7 +488,9 @@ impl WorkflowEngine {
             .list_ledger_entries(flow_id, None, None, None)
             .unwrap_or_default();
         let latest_cp = self.store().latest_context_checkpoint(flow_id).ok().flatten();
-        let next_action = compute_next_recommended_action(&flow, &nodes, &approvals, &sessions);
+        let next_action = compute_next_recommended_action_with_artifacts(
+            &flow, &nodes, &artifacts, &approvals, &sessions,
+        );
 
         let completed_nodes: Vec<String> = nodes
             .iter()
@@ -1483,7 +1487,7 @@ impl WorkflowEngine {
                 ov.updated_at = now.clone();
                 self.store().upsert_evolution_overlay(&ov)?;
                 if let Ok(prop) = self.store().get_rsi_proposal(&ov.proposal_id) {
-                    let _ = self.store().append_event(
+                    let _ = self.vault().append_event_only(
                         &prop.flow_id,
                         "evolution_overlay_ineffective",
                         "engine",

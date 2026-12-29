@@ -50,13 +50,27 @@ pub enum VerifierKind {
         #[serde(default)]
         required_if_missing: bool,
     },
-    /// 交付件结构校验（Markdown 必填标题 / JSON/YAML 必填字段 / CSV 必填列名）。
+    /// 交付件结构校验（Markdown 必填标题 / JSON/YAML 必填字段 / CSV 必填列名 / 可选一致性断言表达式）。
     ArtifactSchema {
         artifact: String,
         #[serde(default)]
         required_headings: Vec<String>,
         #[serde(default)]
         required_fields: Vec<String>,
+        /// 基于 `expr::eval_bool` 的结构化字段一致性断言（如 `coverage_selfcheck.sources_total == len(sources)`）
+        #[serde(default)]
+        assertions: Vec<String>,
+    },
+    /// 交付件引用校验（校验 Markdown/文本中的本地 `path:line` 或 `path:start-end` 引用文件存在且行号未越界）。
+    CitationCheck {
+        artifact: String,
+        #[serde(default)]
+        require_at_least_one: bool,
+        #[serde(default)]
+        ignore_prefixes: Vec<String>,
+        /// 是否把工作区中找不到的引用路径也判为失败（默认 false，避免研报引用外部仓库路径误报）
+        #[serde(default)]
+        strict_missing_files: bool,
     },
     /// 写入范围校验（核查轨迹中的写操作未越出允许路径前缀）。
     PathScope {
@@ -104,6 +118,7 @@ impl VerifierSpec {
             VerifierKind::Command { .. } => "command",
             VerifierKind::Slot { .. } => "slot",
             VerifierKind::ArtifactSchema { .. } => "artifact_schema",
+            VerifierKind::CitationCheck { .. } => "citation_check",
             VerifierKind::PathScope { .. } => "path_scope",
             VerifierKind::NonEmpty { .. } => "non_empty",
             VerifierKind::PluginChecker { .. } => "plugin_checker",
@@ -126,6 +141,9 @@ impl VerifierSpec {
             VerifierKind::Slot { slot, .. } => format!("{title} ({req}, slot): `{slot}`"),
             VerifierKind::ArtifactSchema { artifact, .. } => {
                 format!("{title} ({req}, artifact_schema): `{artifact}`")
+            }
+            VerifierKind::CitationCheck { artifact, .. } => {
+                format!("{title} ({req}, citation_check): `{artifact}`")
             }
             VerifierKind::PathScope { allowed_paths } => {
                 format!("{title} ({req}, path_scope): {:?}", allowed_paths)

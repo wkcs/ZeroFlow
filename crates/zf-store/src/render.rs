@@ -192,6 +192,17 @@ pub fn compute_next_recommended_action(
     flow: &FlowRecord,
     nodes: &[NodeRecord],
     approvals: &[ApprovalRecord],
+    agent_sessions: &[AgentSessionRecord],
+) -> NextRecommendedAction {
+    compute_next_recommended_action_with_artifacts(flow, nodes, &[], approvals, agent_sessions)
+}
+
+/// 增强版恢复路由引擎：额外感知最新交付件 `stale` 脏标记与顶层 `end=skipped` 假死状态。
+pub fn compute_next_recommended_action_with_artifacts(
+    flow: &FlowRecord,
+    nodes: &[NodeRecord],
+    artifacts: &[ArtifactVersionRecord],
+    approvals: &[ApprovalRecord],
     _agent_sessions: &[AgentSessionRecord],
 ) -> NextRecommendedAction {
     if let Some(pending) = approvals.iter().find(|a| a.status == ApprovalStatus::Pending) {
@@ -308,6 +319,67 @@ pub fn compute_next_recommended_action(
         };
     }
 
+    // 诊断：上游交付件更新导致已完成下游节点产物被标 stale，但节点尚未复位复验
+    if flow.status == "running" && !artifacts.is_empty() {
+        let mut latest_by_key: std::collections::HashMap<&str, &ArtifactVersionRecord> =
+            std::collections::HashMap::new();
+        for a in artifacts {
+            latest_by_key
+                .entry(a.artifact_key.as_str())
+                .and_modify(|cur| {
+                    if a.version > cur.version {
+                        *cur = a;
+                    }
+                })
+                .or_insert(a);
+        }
+        if let Some(stale_node) = nodes.iter().find(|n| {
+            n.status == "completed"
+                && latest_by_key
+                    .values()
+                    .any(|a| a.node_key == n.node_key && a.stale)
+        }) {
+            return NextRecommendedAction {
+                situation: "stale_reverify".into(),
+                action: format!(
+                    "复验产物已过期的节点 `{}` ({})",
+                    stale_node.node_key, stale_node.title
+                ),
+                command: format!(
+                    "zf node rework --target {} --reason \"上游依赖产物已更新，需复验\"",
+                    stale_node.node_key
+                ),
+                reason: "上游交付件已更新并将本节点旧产物标为 stale，但节点尚未复位执行".into(),
+                target_node: Some(stale_node.node_key.clone()),
+            };
+        }
+    }
+
+    // 诊断：顶层业务节点全部已终态，但 end 仍停留在 skipped 导致 flow 未自动收敛
+    if flow.status == "running" {
+        let root_tasks: Vec<&NodeRecord> = nodes
+            .iter()
+            .filter(|n| n.parent_node_key.is_none() && n.kind != "start" && n.kind != "end")
+            .collect();
+        let all_root_tasks_done = !root_tasks.is_empty()
+            && root_tasks
+                .iter()
+                .all(|n| matches!(n.status.as_str(), "completed" | "skipped"));
+        let root_end_skipped = nodes.iter().any(|n| {
+            n.parent_node_key.is_none() && n.kind == "end" && n.status == "skipped"
+        });
+        if all_root_tasks_done && root_end_skipped {
+            return NextRecommendedAction {
+                situation: "end_skipped_stalled".into(),
+                action: "收尾节点 `end` 处于 skipped 状态导致工作流未收敛".into(),
+                command: "zf flow archive --summary \"全部业务节点已完成\"".into(),
+                reason: "所有任务节点已完成但 end 节点曾被分支裁剪跳过，可归档收口或检查拓扑状态"
+                    .into(),
+                target_node: Some("end".into()),
+            };
+        }
+    }
+
     NextRecommendedAction {
         situation: flow.status.clone(),
         action: "检查工作流实时状态与事件时间线".into(),
@@ -327,7 +399,8 @@ pub fn render_resume_with_context(
     ledger: &[FlowLedgerEntry],
     latest_checkpoint: Option<&ContextCheckpointRecord>,
 ) -> String {
-    let next_action = compute_next_recommended_action(flow, nodes, approvals, agent_sessions);
+    let next_action =
+        compute_next_recommended_action_with_artifacts(flow, nodes, artifacts, approvals, agent_sessions);
     let completed_nodes: Vec<&str> = nodes
         .iter()
         .filter(|n| n.status == "completed" && n.kind != "start" && n.kind != "end")
@@ -601,7 +674,8 @@ pub fn render_state_json(
         .iter()
         .filter(|e| e.kind == LedgerEntryKind::DeferredMinor)
         .count();
-    let next_action = compute_next_recommended_action(flow, nodes, approvals, agent_sessions);
+    let next_action =
+        compute_next_recommended_action_with_artifacts(flow, nodes, artifacts, approvals, agent_sessions);
 
     let mut latest_art_keys = std::collections::BTreeSet::new();
     for a in artifacts {

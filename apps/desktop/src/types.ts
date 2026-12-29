@@ -76,6 +76,8 @@ export interface NodeRecord {
   last_summary: string | null;
   attempts: number;
   rework_count: number;
+  /** 人工评审打回触发的返工次数，与自动返工预算隔离计数 */
+  review_rework_count?: number;
   human_turns: number;
   started_at: string | null;
   finished_at: string | null;
@@ -275,7 +277,7 @@ export type ApprovalVerdict =
   | { verdict: "allow_for_node" }
   | { verdict: "allow_for_flow" }
   | { verdict: "deny"; reason: string }
-  | { verdict: "approve"; summary?: string }
+  | { verdict: "approve"; summary?: string; resolve_open_blockers?: boolean }
   | {
       verdict: "approve_plan";
       summary?: string;
@@ -1109,6 +1111,8 @@ export interface NodeMetricRecord {
   duration_ms: number;
   input_tokens: number;
   output_tokens: number;
+  /** 标记 Token 用量是否由文本长度粗略估算 */
+  tokens_estimated?: boolean;
   estimated_cost_usd: number;
   retry_count: number;
   fallback_used: boolean;
