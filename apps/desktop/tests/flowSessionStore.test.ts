@@ -5,17 +5,19 @@ import {
   getFlowSessionSnapshot,
   ingestAgentDeltaBatch,
   resetFlowSessionStoreForTests,
+  resolveEffectiveRuntimeSelection,
   setCachedMessages,
   setDraft,
   setFlowBusy,
   setFlowSending,
   setOptimisticHuman,
   setQueuedMessages,
+  setRuntimeSelection,
   subscribeFlowSession,
 } from "../src/components/chat/flowSessionStore";
 import { formatActionRow } from "../src/components/chat/timelineLogic";
 import type { AgentStreamDeltaPayload } from "../src/components/chat/chatTypes";
-import type { TranscriptItemRecord } from "../src/types";
+import type { RuntimeView, TranscriptItemRecord } from "../src/types";
 
 function makeOrchDelta(
   flowId: string,
@@ -173,6 +175,149 @@ describe("flowSessionStore", () => {
     expect(getFlowSessionSnapshot("flow-a").queuedMessages.length).toBe(0);
     expect(getDraft("plain:flow-a").text).toBe("");
     expect(getDraft("plain:flow-b").text).toBe("草稿B");
+  });
+
+  test("setCachedMessages 写入空数组也会标记 messagesLoaded，runtimeSelection 按会话隔离", () => {
+    expect(getFlowSessionSnapshot("flow-empty").messagesLoaded).toBe(false);
+    setCachedMessages("flow-empty", []);
+    expect(getFlowSessionSnapshot("flow-empty").messagesLoaded).toBe(true);
+
+    setRuntimeSelection("flow-a", {
+      runtimeId: "codex",
+      modelId: "gpt-5",
+      effort: "high",
+    });
+    setRuntimeSelection("flow-b", {
+      runtimeId: "claude-code",
+      modelId: "claude-sonnet-4-5",
+      effort: "medium",
+    });
+
+    expect(getFlowSessionSnapshot("flow-a").runtimeSelection).toEqual({
+      runtimeId: "codex",
+      modelId: "gpt-5",
+      effort: "high",
+    });
+    expect(getFlowSessionSnapshot("flow-b").runtimeSelection).toEqual({
+      runtimeId: "claude-code",
+      modelId: "claude-sonnet-4-5",
+      effort: "medium",
+    });
+
+    clearFlowSession("flow-a");
+    expect(getFlowSessionSnapshot("flow-a").runtimeSelection).toBeNull();
+    expect(getFlowSessionSnapshot("flow-b").runtimeSelection?.runtimeId).toBe("claude-code");
+  });
+
+  test("resolveEffectiveRuntimeSelection 保持原会话选择并正确处理未加载与禁用回退", () => {
+    const runtimes = [
+      {
+        runtime_id: "claude-code",
+        display_name: "Claude Code",
+        enabled: true,
+        status: "ready",
+        default_model: "claude-sonnet-4-5",
+        default_reasoning_effort: "medium",
+        scan: {
+          models: [
+            { id: "claude-sonnet-4-5", display_name: "Claude Sonnet 4.5", is_default: true },
+          ],
+          slash_commands: [],
+        },
+      },
+      {
+        runtime_id: "codex",
+        display_name: "Codex",
+        enabled: true,
+        status: "ready",
+        default_model: "gpt-5",
+        default_reasoning_effort: "high",
+        scan: {
+          models: [{ id: "gpt-5", display_name: "GPT-5", is_default: true }],
+          slash_commands: [],
+        },
+      },
+    ] as unknown as RuntimeView[];
+
+    const history = [
+      {
+        ...makeTranscript(1, "flow-a", "human", "第一问"),
+        runtime_id: "claude-code",
+        model_id: "claude-sonnet-4-5",
+      },
+    ];
+
+    // 已存储的用户选择优先级最高，不会被历史消息覆写
+    const kept = resolveEffectiveRuntimeSelection({
+      stored: { runtimeId: "codex", modelId: "gpt-5", effort: "low" },
+      messages: history,
+      messagesLoaded: true,
+      runtimeConfigs: runtimes,
+      preferCodexOrClaude: true,
+    });
+    expect(kept).toEqual({
+      selection: { runtimeId: "codex", modelId: "gpt-5", effort: "low" },
+      shouldPersist: false,
+    });
+
+    // 消息未加载完成且无存储选择时，不提前锁定默认运行时
+    const waiting = resolveEffectiveRuntimeSelection({
+      stored: null,
+      messages: [],
+      messagesLoaded: false,
+      runtimeConfigs: runtimes,
+      preferCodexOrClaude: true,
+    });
+    expect(waiting).toEqual({ selection: null, shouldPersist: false });
+
+    // 空会话加载完成后优先使用 inputs_json 偏好
+    const fromInputs = resolveEffectiveRuntimeSelection({
+      stored: null,
+      messages: [],
+      messagesLoaded: true,
+      runtimeConfigs: runtimes,
+      inputsJson: JSON.stringify({ runtime_id: "codex", model_id: "gpt-5" }),
+    });
+    expect(fromInputs).toEqual({
+      selection: { runtimeId: "codex", modelId: "gpt-5", effort: "high" },
+      shouldPersist: true,
+    });
+
+    // 无存储选择时从最近一条用户消息恢复
+    const fromHistory = resolveEffectiveRuntimeSelection({
+      stored: null,
+      messages: history,
+      messagesLoaded: true,
+      runtimeConfigs: runtimes,
+    });
+    expect(fromHistory).toEqual({
+      selection: {
+        runtimeId: "claude-code",
+        modelId: "claude-sonnet-4-5",
+        effort: "medium",
+      },
+      shouldPersist: true,
+    });
+
+    // 已存储的运行时被临时禁用时回退到其他可用运行时，但不覆写原选择
+    const disabledRuntimes = runtimes.map((r) =>
+      r.runtime_id === "codex" ? { ...r, enabled: false } : r
+    );
+    const fallback = resolveEffectiveRuntimeSelection({
+      stored: { runtimeId: "codex", modelId: "gpt-5", effort: "low" },
+      messages: [],
+      messagesLoaded: true,
+      runtimeConfigs: disabledRuntimes,
+      preferCodexOrClaude: true,
+    });
+    expect(fallback).toEqual({
+      selection: {
+        runtimeId: "claude-code",
+        modelId: "claude-sonnet-4-5",
+        effort: "medium",
+      },
+      shouldPersist: false,
+    });
   });
 });
 

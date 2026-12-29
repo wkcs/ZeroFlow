@@ -69,6 +69,7 @@ import {
   setOptimisticHuman as storeSetOptimisticHuman,
   setOrchestratorLiveTurn,
   setQueuedMessages as storeSetQueuedMessages,
+  useFlowRuntimeSelection,
   useFlowSession,
 } from "../components/chat/flowSessionStore";
 import { FlowTopologyGraph } from "../components/flow/FlowTopologyGraph";
@@ -269,9 +270,20 @@ export function FlowDetailView({
     attachments: ChatAttachment[];
   } | null>(null);
   const [quotedInsertion, setQuotedInsertion] = useState<QuotedInsertionPayload | null>(null);
-  const [runtimeChoice, setRuntimeChoice] = useState<string>("");
-  const [modelChoice, setModelChoice] = useState<string>("");
-  const [effortChoice, setEffortChoice] = useState<string>("");
+  const {
+    runtimeChoice,
+    modelChoice,
+    effortChoice,
+    selectModel,
+    selectEffort,
+  } = useFlowRuntimeSelection({
+    flowId,
+    runtimeConfigs,
+    messages: sessionSnap.cachedMessages,
+    messagesLoaded: sessionSnap.messagesLoaded,
+    inputsJson: detail?.flow.flow_id === flowId ? detail.flow.inputs_json : undefined,
+    preferCodexOrClaude: true,
+  });
   const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
   const [providerCommandsLoading, setProviderCommandsLoading] = useState<boolean>(false);
   const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
@@ -703,50 +715,6 @@ export function FlowDetailView({
       dragCleanupRef.current?.();
     };
   }, []);
-
-  useEffect(() => {
-    const enabledConfigs = runtimeConfigs.filter((r) => r.enabled);
-    const currentStillValid =
-      runtimeChoice && enabledConfigs.some((r) => r.runtime_id === runtimeChoice);
-    if (currentStillValid) return;
-
-    if (enabledConfigs.length === 0) {
-      if (runtimeChoice) {
-        setRuntimeChoice("");
-        setModelChoice("");
-        setEffortChoice("");
-      }
-      return;
-    }
-
-    const chosenRt =
-      enabledConfigs.find(
-        (r) =>
-          r.status === "ready" &&
-          (r.runtime_id === "claude-code" || r.runtime_id === "codex") &&
-          (r.scan?.models.length ?? 0) > 0
-      ) ??
-      enabledConfigs.find((r) => r.status === "ready" && (r.scan?.models.length ?? 0) > 0) ??
-      enabledConfigs.find((r) => (r.scan?.models.length ?? 0) > 0) ??
-      enabledConfigs[0];
-
-    if (!chosenRt) return;
-    const models = chosenRt.scan?.models ?? [];
-    const pickedModel =
-      chosenRt.default_model ??
-      models.find((m) => m.is_default)?.id ??
-      models[0]?.id ??
-      "";
-    const modelObj = models.find((m) => m.id === pickedModel);
-    const pickedEffort =
-      chosenRt.default_reasoning_effort ??
-      modelObj?.default_reasoning_effort ??
-      "";
-
-    setRuntimeChoice(chosenRt.runtime_id);
-    setModelChoice(pickedModel);
-    setEffortChoice(pickedEffort);
-  }, [runtimeChoice, runtimeConfigs]);
 
   const loadRuntimeCommands = useCallback(
     async (rtId: string, forceRefresh = false) => {
@@ -1915,12 +1883,8 @@ export function FlowDetailView({
               if (runtimeChoice) void loadRuntimeCommands(runtimeChoice, true);
             }}
             sharedSkills={sharedSkills}
-            onSelectModel={(rtId, mId, defEffort) => {
-              setRuntimeChoice(rtId);
-              setModelChoice(mId);
-              setEffortChoice(defEffort ?? "");
-            }}
-            onSelectEffort={setEffortChoice}
+            onSelectModel={selectModel}
+            onSelectEffort={selectEffort}
             onSend={handleSendChat}
             onExecuteSlash={handleExecuteSlash}
             onClearSession={handleClearSession}

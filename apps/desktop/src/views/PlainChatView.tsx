@@ -32,6 +32,7 @@ import {
   setOptimisticHuman as storeSetOptimisticHuman,
   setOrchestratorLiveTurn,
   setQueuedMessages as storeSetQueuedMessages,
+  useFlowRuntimeSelection,
   useFlowSession,
 } from "../components/chat/flowSessionStore";
 import { isSkillReloadCommand } from "../components/chat/composerSlashSearch";
@@ -101,9 +102,6 @@ export function PlainChatView({
   const [messages, setMessages] = useState<TranscriptItemRecord[]>(
     () => getFlowSessionSnapshot(flowId).cachedMessages
   );
-  const [messagesLoaded, setMessagesLoaded] = useState<boolean>(
-    () => getFlowSessionSnapshot(flowId).cachedMessages.length > 0
-  );
   // 右侧内容浏览器（仅工作区文件 / 终端），宽度与标签状态均按会话独立
   const browser = useContentBrowserTabs({
     namespace: flowId,
@@ -128,9 +126,20 @@ export function PlainChatView({
     text: string;
     attachments: ChatAttachment[];
   } | null>(null);
-  const [runtimeChoice, setRuntimeChoice] = useState("");
-  const [modelChoice, setModelChoice] = useState("");
-  const [effortChoice, setEffortChoice] = useState("");
+  const {
+    runtimeChoice,
+    modelChoice,
+    effortChoice,
+    selectModel,
+    selectEffort,
+  } = useFlowRuntimeSelection({
+    flowId,
+    runtimeConfigs,
+    messages: sessionSnap.cachedMessages,
+    messagesLoaded: sessionSnap.messagesLoaded,
+    inputsJson: flow.inputs_json,
+    preferCodexOrClaude: false,
+  });
   const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
   const [providerCommandsLoading, setProviderCommandsLoading] = useState(false);
 
@@ -139,7 +148,6 @@ export function PlainChatView({
   const detailRef = useRef<FlowDetail | null>(null);
   const interruptedByUserRef = useRef(false);
   const stoppingRef = useRef(false);
-  const runtimeChoiceInitedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -159,7 +167,6 @@ export function PlainChatView({
       const orch = orchRes.value;
       setMessages(orch);
       setCachedMessages(flowId, orch);
-      setMessagesLoaded(true);
     }
     if (detailRes.status === "fulfilled") {
       const d = detailRes.value;
@@ -171,61 +178,6 @@ export function PlainChatView({
       }
     }
   }, [workspaceId, flowId]);
-
-  // 首次进入时恢复会话默认运行时/模型：优先最近一条用户消息，其次最近一条带 runtime_id 的助手消息
-  useEffect(() => {
-    if (runtimeChoiceInitedRef.current || runtimeConfigs.length === 0 || messages.length === 0) {
-      return;
-    }
-    const lastHuman = [...messages].reverse().find((m) => m.role === "human" && m.runtime_id);
-    const lastSource =
-      lastHuman ?? [...messages].reverse().find((m) => m.role === "assistant" && m.runtime_id);
-    if (!lastSource?.runtime_id) return;
-    const rt = runtimeConfigs.find((r) => r.runtime_id === lastSource.runtime_id);
-    if (!rt || !rt.enabled) return;
-    runtimeChoiceInitedRef.current = true;
-    setRuntimeChoice(rt.runtime_id);
-    setModelChoice(lastSource.model_id ?? rt.default_model ?? "");
-    setEffortChoice(rt.default_reasoning_effort ?? "");
-  }, [messages, runtimeConfigs]);
-
-  // 新会话（确认消息已加载且为空）：回退到默认就绪运行时，避免在 loadAll 返回前抢先锁定
-  useEffect(() => {
-    if (runtimeChoiceInitedRef.current || runtimeConfigs.length === 0) return;
-    if (!messagesLoaded || messages.length > 0) return;
-    const enabledConfigs = runtimeConfigs.filter((r) => r.enabled);
-    const chosenRt =
-      enabledConfigs.find(
-        (r) => r.status === "ready" && (r.scan?.models.length ?? 0) > 0
-      ) ??
-      enabledConfigs.find((r) => r.status === "ready") ??
-      enabledConfigs[0];
-    if (!chosenRt) return;
-    runtimeChoiceInitedRef.current = true;
-    // 创建会话时显式选择的运行时/模型记录于 inputs_json，优先沿用
-    let preferredRt: string | null = null;
-    let preferredModel: string | null = null;
-    try {
-      const parsed = JSON.parse(flow.inputs_json) as Record<string, unknown>;
-      if (typeof parsed.runtime_id === "string") preferredRt = parsed.runtime_id;
-      if (typeof parsed.model_id === "string") preferredModel = parsed.model_id;
-    } catch {
-      // ignore malformed inputs_json
-    }
-    const target = preferredRt
-      ? runtimeConfigs.find((r) => r.runtime_id === preferredRt && r.enabled) ?? chosenRt
-      : chosenRt;
-    const pickedModel =
-      preferredModel ??
-      target.default_model ??
-      target.scan?.models.find((m) => m.is_default)?.id ??
-      target.scan?.models[0]?.id ??
-      "";
-    const modelObj = target.scan?.models.find((m) => m.id === pickedModel);
-    setRuntimeChoice(target.runtime_id);
-    setModelChoice(pickedModel);
-    setEffortChoice(target.default_reasoning_effort ?? modelObj?.default_reasoning_effort ?? "");
-  }, [flow.inputs_json, messages.length, runtimeConfigs]);
 
   useEffect(() => {
     void loadAll();
@@ -807,12 +759,8 @@ export function PlainChatView({
               onRefreshProviderCommands={() => {
                 if (runtimeChoice) void loadRuntimeCommands(runtimeChoice, true);
               }}
-              onSelectModel={(rtId, mId, defEffort) => {
-                setRuntimeChoice(rtId);
-                setModelChoice(mId);
-                setEffortChoice(defEffort ?? "");
-              }}
-              onSelectEffort={setEffortChoice}
+              onSelectModel={selectModel}
+              onSelectEffort={selectEffort}
               onSend={handleSendChat}
               onExecuteSlash={handleExecuteSlash}
               onClearSession={handleClearSession}

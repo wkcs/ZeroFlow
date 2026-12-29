@@ -6,8 +6,8 @@
  * `useSyncExternalStore` 提供稳定的快照引用，避免多余重渲染。
  */
 
-import { useCallback, useSyncExternalStore } from "react";
-import type { TranscriptItemRecord } from "../../types";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import type { RuntimeView, TranscriptItemRecord } from "../../types";
 import type {
   AgentStreamDeltaPayload,
   ChatAttachment,
@@ -30,6 +30,12 @@ export interface OptimisticHumanEntry {
   anchorId: number;
 }
 
+export interface FlowRuntimeSelection {
+  runtimeId: string;
+  modelId: string;
+  effort: string;
+}
+
 export interface FlowSessionSnapshot {
   orchestratorLiveTurn: LiveStreamingTurn | null;
   subagentLiveTurns: Record<string, LiveStreamingTurn>;
@@ -38,6 +44,8 @@ export interface FlowSessionSnapshot {
   busy: boolean;
   queuedMessages: QueuedFollowupItem[];
   cachedMessages: TranscriptItemRecord[];
+  messagesLoaded: boolean;
+  runtimeSelection: FlowRuntimeSelection | null;
   draft: FlowDraftState;
 }
 
@@ -61,6 +69,8 @@ export const EMPTY_FLOW_SESSION_SNAPSHOT: FlowSessionSnapshot = Object.freeze({
   busy: false,
   queuedMessages: EMPTY_QUEUED,
   cachedMessages: EMPTY_MESSAGES,
+  messagesLoaded: false,
+  runtimeSelection: null,
   draft: EMPTY_DRAFT,
 });
 
@@ -302,15 +312,274 @@ export function setCachedMessages(flowId: string, messages: TranscriptItemRecord
         nextOptimistic = null;
       }
     }
-    if (cur.cachedMessages === messages && nextOptimistic === cur.optimisticHuman) {
+    if (
+      cur.cachedMessages === messages &&
+      cur.messagesLoaded &&
+      nextOptimistic === cur.optimisticHuman
+    ) {
       return cur;
     }
     return {
       ...cur,
       cachedMessages: messages,
+      messagesLoaded: true,
       optimisticHuman: nextOptimistic,
     };
   });
+}
+
+function isSameRuntimeSelection(
+  a: FlowRuntimeSelection | null,
+  b: FlowRuntimeSelection | null
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.runtimeId === b.runtimeId && a.modelId === b.modelId && a.effort === b.effort;
+}
+
+/** 写入指定会话选择的运行时、模型与思考等级（按 `flowId` 隔离）。 */
+export function setRuntimeSelection(
+  flowId: string,
+  selection: FlowRuntimeSelection | null
+): void {
+  updateSnapshot(flowId, (cur) =>
+    isSameRuntimeSelection(cur.runtimeSelection, selection)
+      ? cur
+      : { ...cur, runtimeSelection: selection }
+  );
+}
+
+function parseInputsRuntimePreference(inputsJson?: string | null): {
+  runtimeId: string | null;
+  modelId: string | null;
+} {
+  if (!inputsJson) return { runtimeId: null, modelId: null };
+  try {
+    const parsed = JSON.parse(inputsJson) as Record<string, unknown>;
+    return {
+      runtimeId:
+        typeof parsed.runtime_id === "string" && parsed.runtime_id
+          ? parsed.runtime_id
+          : null,
+      modelId:
+        typeof parsed.model_id === "string" && parsed.model_id
+          ? parsed.model_id
+          : null,
+    };
+  } catch {
+    return { runtimeId: null, modelId: null };
+  }
+}
+
+/** 从历史消息恢复运行时与模型（优先最近一条带 runtime_id 的用户消息，其次助手消息）。 */
+export function resolveRuntimeSelectionFromMessages(
+  messages: TranscriptItemRecord[],
+  runtimeConfigs: RuntimeView[]
+): FlowRuntimeSelection | null {
+  if (runtimeConfigs.length === 0 || messages.length === 0) return null;
+  const lastHuman = [...messages].reverse().find((m) => m.role === "human" && m.runtime_id);
+  const lastSource =
+    lastHuman ?? [...messages].reverse().find((m) => m.role === "assistant" && m.runtime_id);
+  if (!lastSource?.runtime_id) return null;
+  const rt = runtimeConfigs.find((r) => r.runtime_id === lastSource.runtime_id);
+  if (!rt || !rt.enabled) return null;
+  const models = rt.scan?.models ?? [];
+  const modelId =
+    lastSource.model_id ??
+    rt.default_model ??
+    models.find((m) => m.is_default)?.id ??
+    models[0]?.id ??
+    "";
+  const modelObj = models.find((m) => m.id === modelId);
+  const effort = rt.default_reasoning_effort ?? modelObj?.default_reasoning_effort ?? "";
+  return {
+    runtimeId: rt.runtime_id,
+    modelId,
+    effort,
+  };
+}
+
+/** 选择默认可用的运行时与模型，若创建会话时指定了偏好且仍启用则优先沿用。 */
+export function pickDefaultRuntimeSelection(
+  runtimeConfigs: RuntimeView[],
+  options?: {
+    preferredRuntimeId?: string | null;
+    preferredModelId?: string | null;
+    preferCodexOrClaude?: boolean;
+  }
+): FlowRuntimeSelection | null {
+  const enabledConfigs = runtimeConfigs.filter((r) => r.enabled);
+  if (enabledConfigs.length === 0) return null;
+
+  const fallbackRt =
+    (options?.preferCodexOrClaude
+      ? enabledConfigs.find(
+          (r) =>
+            r.status === "ready" &&
+            (r.runtime_id === "claude-code" || r.runtime_id === "codex") &&
+            (r.scan?.models.length ?? 0) > 0
+        )
+      : undefined) ??
+    enabledConfigs.find((r) => r.status === "ready" && (r.scan?.models.length ?? 0) > 0) ??
+    enabledConfigs.find((r) => r.status === "ready") ??
+    enabledConfigs.find((r) => (r.scan?.models.length ?? 0) > 0) ??
+    enabledConfigs[0];
+
+  const target = options?.preferredRuntimeId
+    ? enabledConfigs.find((r) => r.runtime_id === options.preferredRuntimeId) ?? fallbackRt
+    : fallbackRt;
+  if (!target) return null;
+
+  const models = target.scan?.models ?? [];
+  const usedPreferredRt =
+    Boolean(options?.preferredRuntimeId) && target.runtime_id === options?.preferredRuntimeId;
+  const modelId =
+    (usedPreferredRt ? options?.preferredModelId : null) ??
+    target.default_model ??
+    models.find((m) => m.is_default)?.id ??
+    models[0]?.id ??
+    "";
+  const modelObj = models.find((m) => m.id === modelId);
+  const effort = target.default_reasoning_effort ?? modelObj?.default_reasoning_effort ?? "";
+  return {
+    runtimeId: target.runtime_id,
+    modelId,
+    effort,
+  };
+}
+
+/**
+ * 纯函数解析当前会话应当展示和使用的运行时/模型/思考等级。
+ * 优先级：已存储的会话选择（且仍启用） > 历史消息记录 > inputs_json 偏好 > 默认可用运行时。
+ */
+export function resolveEffectiveRuntimeSelection(params: {
+  stored: FlowRuntimeSelection | null;
+  messages: TranscriptItemRecord[];
+  messagesLoaded: boolean;
+  runtimeConfigs: RuntimeView[];
+  inputsJson?: string | null;
+  preferCodexOrClaude?: boolean;
+}): { selection: FlowRuntimeSelection | null; shouldPersist: boolean } {
+  const {
+    stored,
+    messages,
+    messagesLoaded,
+    runtimeConfigs,
+    inputsJson,
+    preferCodexOrClaude = false,
+  } = params;
+
+  if (runtimeConfigs.length === 0) {
+    return { selection: stored, shouldPersist: false };
+  }
+
+  const enabledConfigs = runtimeConfigs.filter((r) => r.enabled);
+  if (enabledConfigs.length === 0) {
+    return { selection: null, shouldPersist: false };
+  }
+
+  if (stored && enabledConfigs.some((r) => r.runtime_id === stored.runtimeId)) {
+    return { selection: stored, shouldPersist: false };
+  }
+
+  // 已存储的运行时被临时禁用时，仅回退展示与发送，不覆写原会话记录以便重新启用后恢复
+  if (stored) {
+    const fallback = pickDefaultRuntimeSelection(runtimeConfigs, { preferCodexOrClaude });
+    return { selection: fallback, shouldPersist: false };
+  }
+
+  const fromHistory = resolveRuntimeSelectionFromMessages(messages, runtimeConfigs);
+  if (fromHistory) {
+    return { selection: fromHistory, shouldPersist: true };
+  }
+
+  // 历史消息尚未加载完成前不抢先锁定默认运行时，避免覆盖会话原本使用的运行时
+  if (!messagesLoaded) {
+    return { selection: null, shouldPersist: false };
+  }
+
+  const preferred = parseInputsRuntimePreference(inputsJson);
+  const fromDefault = pickDefaultRuntimeSelection(runtimeConfigs, {
+    preferredRuntimeId: preferred.runtimeId,
+    preferredModelId: preferred.modelId,
+    preferCodexOrClaude,
+  });
+  return { selection: fromDefault, shouldPersist: Boolean(fromDefault) };
+}
+
+/** React Hook：订阅并持久化指定会话的运行时、模型与思考等级选择。 */
+export function useFlowRuntimeSelection(params: {
+  flowId: string;
+  runtimeConfigs: RuntimeView[];
+  messages: TranscriptItemRecord[];
+  messagesLoaded: boolean;
+  inputsJson?: string | null;
+  preferCodexOrClaude?: boolean;
+}) {
+  const {
+    flowId,
+    runtimeConfigs,
+    messages,
+    messagesLoaded,
+    inputsJson,
+    preferCodexOrClaude = false,
+  } = params;
+  const sessionSnap = useFlowSession(flowId);
+  const stored = sessionSnap.runtimeSelection;
+
+  const resolved = useMemo(
+    () =>
+      resolveEffectiveRuntimeSelection({
+        stored,
+        messages,
+        messagesLoaded,
+        runtimeConfigs,
+        inputsJson,
+        preferCodexOrClaude,
+      }),
+    [stored, messages, messagesLoaded, runtimeConfigs, inputsJson, preferCodexOrClaude]
+  );
+
+  useEffect(() => {
+    if (resolved.shouldPersist && resolved.selection) {
+      setRuntimeSelection(flowId, resolved.selection);
+    }
+  }, [flowId, resolved.shouldPersist, resolved.selection]);
+
+  const effective = resolved.selection;
+  const runtimeChoice = effective?.runtimeId ?? "";
+  const modelChoice = effective?.modelId ?? "";
+  const effortChoice = effective?.effort ?? "";
+
+  const selectModel = useCallback(
+    (rtId: string, mId: string, defEffort?: string) => {
+      setRuntimeSelection(flowId, {
+        runtimeId: rtId,
+        modelId: mId,
+        effort: defEffort ?? "",
+      });
+    },
+    [flowId]
+  );
+
+  const selectEffort = useCallback(
+    (effort: string) => {
+      const cur = getFlowSessionSnapshot(flowId).runtimeSelection;
+      const runtimeId = cur?.runtimeId || runtimeChoice;
+      const modelId = cur?.modelId || modelChoice;
+      if (!runtimeId) return;
+      setRuntimeSelection(flowId, { runtimeId, modelId, effort });
+    },
+    [flowId, runtimeChoice, modelChoice]
+  );
+
+  return {
+    runtimeChoice,
+    modelChoice,
+    effortChoice,
+    selectModel,
+    selectEffort,
+  };
 }
 
 /** 读取指定 draftKey 或 flowId 的草稿。 */
