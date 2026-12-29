@@ -736,44 +736,20 @@ impl AgentSessionResource for ClaudeSession {
                     }
                     continue;
                 }
-                if ev_type == "user" {
-                    let mut user_texts: Vec<String> = Vec::new();
-                    match v.pointer("/message/content") {
-                        Some(Value::String(s)) => user_texts.push(s.clone()),
-                        Some(Value::Array(arr)) => {
-                            for block in arr {
-                                if block.get("type").and_then(|t| t.as_str()) == Some("text") {
-                                    if let Some(t) = block.get("text").and_then(|s| s.as_str()) {
-                                        user_texts.push(t.to_string());
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
+                if matches!(ev_type, "user" | "assistant") {
+                    let (parsed_events, saw_local_out) = parse_claude_message_events(
+                        ev_type,
+                        &v,
+                        &mut streamed_text_in_turn,
+                        &mut streamed_thinking_in_turn,
+                    );
+                    if saw_local_out {
+                        saw_local_or_compact_output = true;
                     }
-                    let mut handled_local_xml = false;
-                    for txt in user_texts {
-                        for stdout_chunk in extract_xml_tag_contents(&txt, "local-command-stdout") {
-                            handled_local_xml = true;
-                            let cleaned = strip_ansi_codes(&stdout_chunk).trim().to_string();
-                            if !cleaned.is_empty() {
-                                saw_local_or_compact_output = true;
-                                let _ = out
-                                    .send(&AgentEvent::TextDelta(format!("{cleaned}\n")))
-                                    .await;
-                            }
-                        }
-                        for stderr_chunk in extract_xml_tag_contents(&txt, "local-command-stderr") {
-                            handled_local_xml = true;
-                            let cleaned = strip_ansi_codes(&stderr_chunk).trim().to_string();
-                            if !cleaned.is_empty() {
-                                let _ = out.send(&AgentEvent::Warning(cleaned)).await;
-                            }
-                        }
+                    for ev in parsed_events {
+                        let _ = out.send(&ev).await;
                     }
-                    if handled_local_xml {
-                        continue;
-                    }
+                    continue;
                 }
                 if ev_type == "stream_event" {
                     if let Some(ev) = v.get("event") {
@@ -825,70 +801,6 @@ impl AgentSessionResource for ClaudeSession {
                         }
                     }
                     continue;
-                }
-                if let Some(arr) = v.pointer("/message/content").and_then(|c| c.as_array()) {
-                    let is_assistant = ev_type == "assistant";
-                    for block in arr {
-                        match block.get("type").and_then(|t| t.as_str()) {
-                            Some("text") => {
-                                if !is_assistant || !streamed_text_in_turn {
-                                    if let Some(txt) = block.get("text").and_then(|t| t.as_str()) {
-                                        let _ =
-                                            out.send(&AgentEvent::TextDelta(txt.to_string())).await;
-                                    }
-                                }
-                            }
-                            Some("thinking") => {
-                                if !is_assistant || !streamed_thinking_in_turn {
-                                    if let Some(th) =
-                                        block.get("thinking").and_then(|t| t.as_str())
-                                    {
-                                        let _ = out
-                                            .send(&AgentEvent::ThinkingDelta(th.to_string()))
-                                            .await;
-                                    }
-                                }
-                            }
-                            Some("tool_use") => {
-                                let cid = block
-                                    .get("id")
-                                    .and_then(|s| s.as_str())
-                                    .unwrap_or("tool")
-                                    .to_string();
-                                let name = block
-                                    .get("name")
-                                    .and_then(|s| s.as_str())
-                                    .unwrap_or("unknown");
-                                let input = block
-                                    .get("input")
-                                    .map(|i| i.to_string())
-                                    .unwrap_or_else(|| "{}".into());
-                                let _ = out
-                                    .send(&AgentEvent::ToolStarted((cid, format!("{name}:{input}"))))
-                                    .await;
-                            }
-                            Some("tool_result") => {
-                                let cid = block
-                                    .get("tool_use_id")
-                                    .and_then(|s| s.as_str())
-                                    .unwrap_or("tool")
-                                    .to_string();
-                                let is_err = block
-                                    .get("is_error")
-                                    .and_then(|b| b.as_bool())
-                                    .unwrap_or(false);
-                                let output_txt = extract_tool_result_text(block.get("content"));
-                                let _ = out
-                                    .send(&AgentEvent::ToolFinished((cid, is_err, output_txt)))
-                                    .await;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if is_assistant {
-                        streamed_text_in_turn = false;
-                        streamed_thinking_in_turn = false;
-                    }
                 }
                 if ev_type == "result" {
                     if let Some(u) = v.get("usage") {
@@ -2688,6 +2600,290 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"merged-d
         assert_eq!(extract_tool_result_text(Some(&json!("raw"))), "raw");
         assert_eq!(extract_tool_result_text(None), "");
     }
+
+    #[test]
+    fn skill_tool_user_meta_content_is_not_emitted_as_agent_text() {
+        let mut streamed_text = false;
+        let mut streamed_thinking = false;
+        let mut collected = Vec::new();
+
+        let events = [
+            json!({
+                "type": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_skill_1",
+                        "name": "Skill",
+                        "input": { "skill": "brainstorming" }
+                    }]
+                }
+            }),
+            json!({
+                "type": "user",
+                "message": {
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_skill_1",
+                        "is_error": false,
+                        "content": "Launching skill: brainstorming"
+                    }]
+                }
+            }),
+            json!({
+                "type": "user",
+                "isMeta": true,
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "Base directory for this skill: C:\\Users\\demo\\.claude\\skills\\brainstorming\\SKILL.md\n\n# Skill Body"
+                    }]
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "text",
+                        "text": "我已加载技能，准备开始讨论。"
+                    }]
+                }
+            }),
+        ];
+
+        for v in &events {
+            let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            let (evs, _) = parse_claude_message_events(
+                ev_type,
+                v,
+                &mut streamed_text,
+                &mut streamed_thinking,
+            );
+            collected.extend(evs);
+        }
+
+        assert!(collected.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolStarted((id, spec)) if id == "toolu_skill_1" && spec.starts_with("Skill:")
+        )));
+        assert!(collected.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolFinished((id, false, out)) if id == "toolu_skill_1" && out == "Launching skill: brainstorming"
+        )));
+        let texts: Vec<&str> = collected
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["我已加载技能，准备开始讨论。"]);
+        assert!(!texts.iter().any(|t| t.contains("Base directory for this skill")));
+        assert!(!texts.iter().any(|t| t.contains("# Skill Body")));
+    }
+
+    #[test]
+    fn user_event_with_mixed_tool_result_and_text_only_emits_tool_finished() {
+        let mut streamed_text = false;
+        let mut streamed_thinking = false;
+        let v = json!({
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call-1",
+                        "is_error": false,
+                        "content": "ok"
+                    },
+                    { "type": "text", "text": "不应泄露的注入文本" },
+                    { "type": "thinking", "thinking": "不应泄露的思考" },
+                    { "type": "tool_use", "id": "bad", "name": "Bash", "input": {} }
+                ]
+            }
+        });
+        let (evs, saw_local) =
+            parse_claude_message_events("user", &v, &mut streamed_text, &mut streamed_thinking);
+        assert!(!saw_local);
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            &evs[0],
+            AgentEvent::ToolFinished((id, false, out)) if id == "call-1" && out == "ok"
+        ));
+    }
+
+    #[test]
+    fn user_local_command_stdout_and_stderr_still_work() {
+        let mut streamed_text = false;
+        let mut streamed_thinking = false;
+        let v = json!({
+            "type": "user",
+            "message": {
+                "content": "<local-command-stdout>\x1b[32mContext: 12%\x1b[0m</local-command-stdout><local-command-stderr>warn line</local-command-stderr>"
+            }
+        });
+        let (evs, saw_local) =
+            parse_claude_message_events("user", &v, &mut streamed_text, &mut streamed_thinking);
+        assert!(saw_local);
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::TextDelta(t) if t == "Context: 12%\n")));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::Warning(w) if w == "warn line")));
+    }
+
+    #[test]
+    fn assistant_fallback_text_and_thinking_without_stream_events() {
+        // 无 stream_event 时兜底发射 thinking 与 text
+        let mut streamed_text = false;
+        let mut streamed_thinking = false;
+        let v = json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "thinking", "thinking": "先分析" },
+                    { "type": "text", "text": "最终回复" },
+                    { "type": "tool_result", "tool_use_id": "ignored", "content": "x" }
+                ]
+            }
+        });
+        let (evs, _) = parse_claude_message_events(
+            "assistant",
+            &v,
+            &mut streamed_text,
+            &mut streamed_thinking,
+        );
+        assert_eq!(evs.len(), 2);
+        assert!(matches!(&evs[0], AgentEvent::ThinkingDelta(t) if t == "先分析"));
+        assert!(matches!(&evs[1], AgentEvent::TextDelta(t) if t == "最终回复"));
+        assert!(!streamed_text);
+        assert!(!streamed_thinking);
+
+        // 已经通过 stream_event 流式发射过时不再重复发射，但必须重置标志
+        let mut already_text = true;
+        let mut already_thinking = true;
+        let (deduped, _) = parse_claude_message_events(
+            "assistant",
+            &v,
+            &mut already_text,
+            &mut already_thinking,
+        );
+        assert!(deduped.is_empty());
+        assert!(!already_text);
+        assert!(!already_thinking);
+    }
+}
+
+/// 解析 Claude `user` 与 `assistant` stream-json 事件，防止 `user`（如 Skill 加载注入的 `isMeta: true` 文本）
+/// 被误发射为 Agent 文本/思考/工具调用事件；`user` 仅保留本地斜杠命令 XML 输出与 `tool_result`。
+fn parse_claude_message_events(
+    ev_type: &str,
+    v: &Value,
+    streamed_text_in_turn: &mut bool,
+    streamed_thinking_in_turn: &mut bool,
+) -> (Vec<AgentEvent>, bool) {
+    let mut events = Vec::new();
+    let mut saw_local_output = false;
+
+    if ev_type == "user" {
+        let mut user_texts: Vec<String> = Vec::new();
+        match v.pointer("/message/content") {
+            Some(Value::String(s)) => user_texts.push(s.clone()),
+            Some(Value::Array(arr)) => {
+                for block in arr {
+                    if block.get("type").and_then(|t| t.as_str()) == Some("text") {
+                        if let Some(t) = block.get("text").and_then(|s| s.as_str()) {
+                            user_texts.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut handled_local_xml = false;
+        for txt in user_texts {
+            for stdout_chunk in extract_xml_tag_contents(&txt, "local-command-stdout") {
+                handled_local_xml = true;
+                let cleaned = strip_ansi_codes(&stdout_chunk).trim().to_string();
+                if !cleaned.is_empty() {
+                    saw_local_output = true;
+                    events.push(AgentEvent::TextDelta(format!("{cleaned}\n")));
+                }
+            }
+            for stderr_chunk in extract_xml_tag_contents(&txt, "local-command-stderr") {
+                handled_local_xml = true;
+                let cleaned = strip_ansi_codes(&stderr_chunk).trim().to_string();
+                if !cleaned.is_empty() {
+                    events.push(AgentEvent::Warning(cleaned));
+                }
+            }
+        }
+        if handled_local_xml {
+            return (events, saw_local_output);
+        }
+
+        // 非本地命令回显的 `user` 事件仅提取 tool_result，忽略所有 text/thinking/tool_use（含 Skill meta 注入正文）
+        if let Some(arr) = v.pointer("/message/content").and_then(|c| c.as_array()) {
+            for block in arr {
+                if block.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
+                    let cid = block
+                        .get("tool_use_id")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("tool")
+                        .to_string();
+                    let is_err = block
+                        .get("is_error")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    let output_txt = extract_tool_result_text(block.get("content"));
+                    events.push(AgentEvent::ToolFinished((cid, is_err, output_txt)));
+                }
+            }
+        }
+        return (events, saw_local_output);
+    }
+
+    if ev_type == "assistant" {
+        if let Some(arr) = v.pointer("/message/content").and_then(|c| c.as_array()) {
+            for block in arr {
+                match block.get("type").and_then(|t| t.as_str()) {
+                    Some("text") => {
+                        if !*streamed_text_in_turn {
+                            if let Some(txt) = block.get("text").and_then(|t| t.as_str()) {
+                                events.push(AgentEvent::TextDelta(txt.to_string()));
+                            }
+                        }
+                    }
+                    Some("thinking") => {
+                        if !*streamed_thinking_in_turn {
+                            if let Some(th) = block.get("thinking").and_then(|t| t.as_str()) {
+                                events.push(AgentEvent::ThinkingDelta(th.to_string()));
+                            }
+                        }
+                    }
+                    Some("tool_use") => {
+                        let cid = block
+                            .get("id")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("tool")
+                            .to_string();
+                        let name = block
+                            .get("name")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("unknown");
+                        let input = block
+                            .get("input")
+                            .map(|i| i.to_string())
+                            .unwrap_or_else(|| "{}".into());
+                        events.push(AgentEvent::ToolStarted((cid, format!("{name}:{input}"))));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        *streamed_text_in_turn = false;
+        *streamed_thinking_in_turn = false;
+    }
+
+    (events, saw_local_output)
 }
 
 /// 将 Claude tool_result 的 content 字段（字符串或内容块数组）解码为可读纯文本

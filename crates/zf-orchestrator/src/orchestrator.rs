@@ -10678,6 +10678,7 @@ fn parse_tool_spec(spec: &str) -> (String, String, Option<String>, Option<String
                     "query",
                     "url",
                     "artifact_name",
+                    "skill",
                 ] {
                     if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
                         return Some(s.to_string());

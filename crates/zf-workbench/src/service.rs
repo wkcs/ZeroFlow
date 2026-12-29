@@ -2680,15 +2680,6 @@ impl WorkbenchBackend {
             self.emit_event("zeroflow://flow-updated", flow_id.to_string());
             return res;
         }
-        self.schedule_session_title_summary(
-            &engine,
-            &orch,
-            flow_id,
-            message,
-            attachments,
-            runtime_override,
-            model_override,
-        );
         let cb = self.make_delta_callback();
         let res = orch
             .chat_with_orchestrator_with_attachments(

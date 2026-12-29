@@ -52,18 +52,25 @@ import {
 import {
   latestTranscriptId,
   mergeOptimisticHumanMessage,
-  type AgentStreamDeltaPayload,
   type ChatAttachment,
-  type LiveStreamingTurn,
   type QueuedFollowupItem,
   type SlashCommandDef,
 } from "../components/chat/chatTypes";
 import { isSkillReloadCommand } from "../components/chat/composerSlashSearch";
 import {
-  applyDeltaBatchToLiveTurn,
-  applyOrchestratorDeltaBatch,
-  isOrchestratorDelta,
-} from "../components/chat/liveTurnDelta";
+  clearAllLiveTurns,
+  clearOptimisticHuman,
+  clearOrchestratorLiveTurn,
+  getFlowSessionSnapshot,
+  pruneSubagentLiveTurns,
+  setCachedMessages,
+  setFlowBusy,
+  setFlowSending,
+  setOptimisticHuman as storeSetOptimisticHuman,
+  setOrchestratorLiveTurn,
+  setQueuedMessages as storeSetQueuedMessages,
+  useFlowSession,
+} from "../components/chat/flowSessionStore";
 import { FlowTopologyGraph } from "../components/flow/FlowTopologyGraph";
 import {
   Badge,
@@ -215,22 +222,6 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function applySubagentDeltaBatch(
-  prev: Record<string, LiveStreamingTurn>,
-  batch: AgentStreamDeltaPayload[]
-): Record<string, LiveStreamingTurn> {
-  const next = { ...prev };
-  for (const d of batch) {
-    const nKey = `node:${d.node_key}`;
-    if (d.role === "turn_end") {
-      delete next[nKey];
-      continue;
-    }
-    next[nKey] = applyDeltaBatchToLiveTurn(next[nKey] ?? null, [d]);
-  }
-  return next;
-}
-
 export function FlowDetailView({
   workspaceId,
   flowId,
@@ -257,15 +248,21 @@ export function FlowDetailView({
   const [topoScopeKey, setTopoScopeKey] = useState<string | null>(null);
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
   const [centerOrchKey, setCenterOrchKey] = useState<string | null>(null);
-  const [orchMessages, setOrchMessages] = useState<TranscriptItemRecord[]>([]);
+  // 从全局会话存储订阅本会话实时态，切换工作流期间不丢失后台流式内容与排队消息
+  const sessionSnap = useFlowSession(flowId);
+  const liveTurn = sessionSnap.orchestratorLiveTurn;
+  const liveSubTurns = sessionSnap.subagentLiveTurns;
+  const optimisticHumanEntry = sessionSnap.optimisticHuman;
+  const isSending = sessionSnap.sending;
+  const queuedMessages = sessionSnap.queuedMessages;
+
+  const [orchMessages, setOrchMessages] = useState<TranscriptItemRecord[]>(
+    () => getFlowSessionSnapshot(flowId).cachedMessages
+  );
   const [centerOrchMessages, setCenterOrchMessages] = useState<TranscriptItemRecord[]>([]);
-  const [optimisticHuman, setOptimisticHuman] = useState<TranscriptItemRecord | null>(null);
-  const [liveTurn, setLiveTurn] = useState<LiveStreamingTurn | null>(null);
   const [subMessagesByNode, setSubMessagesByNode] = useState<
     Record<string, TranscriptItemRecord[]>
   >({});
-  const [liveSubTurns, setLiveSubTurns] = useState<Record<string, LiveStreamingTurn>>({});
-  const [queuedMessages, setQueuedMessages] = useState<QueuedFollowupItem[]>([]);
   const [restoredDraft, setRestoredDraft] = useState<{
     id: number;
     text: string;
@@ -315,43 +312,16 @@ export function FlowDetailView({
 
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
-  const pendingDeltasRef = useRef<AgentStreamDeltaPayload[]>([]);
-  const rafScheduledRef = useRef(false);
-  const rafIdRef = useRef<number | null>(null);
+  const activeFlowIdRef = useRef<string>(flowId);
   const loadSeqRef = useRef<number>(0);
   const detailRef = useRef<FlowDetail | null>(null);
   const interruptedByUserRef = useRef(false);
   const prevBusyRef = useRef(false);
-  const optimisticAnchorIdRef = useRef<number>(0);
-  const sendingChatRef = useRef(false);
   const stoppingRef = useRef(false);
 
-  const cancelPendingDeltaFrame = useCallback(() => {
-    if (rafIdRef.current !== null) {
-      cancelAnimationFrame(rafIdRef.current);
-      rafIdRef.current = null;
-    }
-    rafScheduledRef.current = false;
-  }, []);
-
-  const clearOrchestratorLiveState = useCallback(() => {
-    if (pendingDeltasRef.current.length > 0) {
-      pendingDeltasRef.current = pendingDeltasRef.current.filter(
-        (d) => !isOrchestratorDelta(d)
-      );
-      if (pendingDeltasRef.current.length === 0) {
-        cancelPendingDeltaFrame();
-      }
-    }
-    setLiveTurn(null);
-  }, [cancelPendingDeltaFrame]);
-
-  const clearAllLiveState = useCallback(() => {
-    pendingDeltasRef.current = [];
-    cancelPendingDeltaFrame();
-    setLiveTurn(null);
-    setLiveSubTurns({});
-  }, [cancelPendingDeltaFrame]);
+  useEffect(() => {
+    activeFlowIdRef.current = flowId;
+  }, [flowId]);
 
   // Persist user-adjusted right pane width
   useEffect(() => {
@@ -711,13 +681,11 @@ export function FlowDetailView({
     onFocusNodeConsumed?.();
   }, [focusNodeKey, detail, onFocusNodeConsumed, openNodeTraceTab]);
 
-  // 切换会话时重置本会话临时预览标签与终端会话（默认仅打开画布）
+  // 切换会话时仅重置本视图的临时 UI 状态（保留后台会话在 flowSessionStore 中的实时流式内容与排队消息）
   useEffect(() => {
     loadSeqRef.current += 1;
     detailRef.current = null;
-    sendingChatRef.current = false;
-    clearAllLiveState();
-    setOptimisticHuman(null);
+    setOrchMessages(getFlowSessionSnapshot(flowId).cachedMessages);
     setTopoScopeKey(null);
     setSelectedNode(null);
     setCenterOrchKey(null);
@@ -728,7 +696,7 @@ export function FlowDetailView({
     setActiveBrowserTabId("core:canvas");
     setBrowserMaximized(false);
     termSeqRef.current = 2;
-  }, [flowId, clearAllLiveState]);
+  }, [flowId]);
 
   useEffect(() => {
     return () => {
@@ -862,10 +830,12 @@ export function FlowDetailView({
       prev && d.nodes.some((n) => n.node_key === prev && n.kind === "workflow") ? prev : null
     );
     setOrchMessages(orch);
-    if (!d.orchestrator_busy && !sendingChatRef.current) {
-      clearOrchestratorLiveState();
+    setCachedMessages(flowId, orch);
+    setFlowBusy(flowId, Boolean(d.orchestrator_busy));
+    if (!d.orchestrator_busy && !getFlowSessionSnapshot(flowId).sending) {
+      clearOrchestratorLiveTurn(flowId);
     }
-  }, [workspaceId, flowId, clearOrchestratorLiveState]);
+  }, [workspaceId, flowId]);
 
   useEffect(() => {
     void loadAll();
@@ -891,43 +861,11 @@ export function FlowDetailView({
       }
     }).then(registerCleanup);
 
-    void subscribeTauriEvent<AgentStreamDeltaPayload>("zeroflow://agent-delta", (delta) => {
-      if (!active || delta.flow_id !== flowId) return;
-      pendingDeltasRef.current.push(delta);
-      if (!rafScheduledRef.current) {
-        rafScheduledRef.current = true;
-        rafIdRef.current = requestAnimationFrame(() => {
-          rafScheduledRef.current = false;
-          rafIdRef.current = null;
-          if (!active) return;
-          const batch = pendingDeltasRef.current.splice(0);
-          if (batch.length === 0) return;
-
-          const orchBatch = batch.filter(isOrchestratorDelta);
-          const subBatch = batch.filter((d) => !isOrchestratorDelta(d));
-
-          if (orchBatch.length > 0) {
-            const allowChildCreate =
-              sendingChatRef.current || Boolean(detailRef.current?.orchestrator_busy);
-            setLiveTurn((prev) =>
-              applyOrchestratorDeltaBatch(prev, orchBatch, allowChildCreate)
-            );
-          }
-
-          if (subBatch.length > 0) {
-            setLiveSubTurns((prev) => applySubagentDeltaBatch(prev, subBatch));
-          }
-        });
-      }
-    }).then(registerCleanup);
-
     return () => {
       active = false;
-      pendingDeltasRef.current = [];
-      cancelPendingDeltaFrame();
       for (const fn of cleanups) fn();
     };
-  }, [workspaceId, flowId, loadAll, cancelPendingDeltaFrame]);
+  }, [workspaceId, flowId, loadAll]);
 
   const activeTraceTabNodeKey = useMemo(() => {
     const active = browserTabs.find((t) => t.id === activeBrowserTabId);
@@ -995,21 +933,12 @@ export function FlowDetailView({
       }
       if (cancelled) return;
       const now = Date.now();
-      setLiveSubTurns((prev) => {
-        let changed = false;
-        const next: Record<string, LiveStreamingTurn> = {};
-        for (const [k, v] of Object.entries(prev)) {
-          const isBooting =
-            runningSessionSet.has(k) &&
-            v.work_entries.length === 0 &&
-            now - v.startedAt < 4000;
-          if (activeSet.has(k) || isBooting) {
-            next[k] = v;
-          } else {
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
+      pruneSubagentLiveTurns(flowId, (k, v) => {
+        const isBooting =
+          runningSessionSet.has(k) &&
+          v.work_entries.length === 0 &&
+          now - v.startedAt < 4000;
+        return activeSet.has(k) || isBooting;
       });
     };
 
@@ -1046,36 +975,39 @@ export function FlowDetailView({
       interruptedByUserRef.current = false;
       const cleanMessage = (text || (slashCommand ?? "")).trim();
       const uploads = toAttachmentUploads(attachments);
-      optimisticAnchorIdRef.current = latestTranscriptId(orchMessages);
-
-      setOptimisticHuman({
-        id: -Date.now(),
-        flow_id: flowId,
-        channel: "orchestrator",
-        node_key: null,
-        attempt: 1,
-        role: "human",
-        runtime_id: runtimeChoice || null,
-        model_id: modelChoice || null,
-        content: cleanMessage,
-        metadata_json: JSON.stringify({
-          attachments: attachments.map((a) => ({
-            id: a.id,
-            name: a.name,
-            size: a.size,
-            mime: a.mime,
-            kind: a.kind,
-            width: a.width,
-            height: a.height,
-            thumbnail_data_url: a.thumbnail_data_url,
-            previewUrl: a.previewUrl,
-            textPreview: a.textPreview,
-          })),
-          slash_command: slashCommand,
-        }),
-        created_at: new Date().toISOString(),
-      });
-      setLiveTurn({
+      const anchorId = latestTranscriptId(orchMessages);
+      storeSetOptimisticHuman(
+        flowId,
+        {
+          id: -Date.now(),
+          flow_id: flowId,
+          channel: "orchestrator",
+          node_key: null,
+          attempt: 1,
+          role: "human",
+          runtime_id: runtimeChoice || null,
+          model_id: modelChoice || null,
+          content: cleanMessage,
+          metadata_json: JSON.stringify({
+            attachments: attachments.map((a) => ({
+              id: a.id,
+              name: a.name,
+              size: a.size,
+              mime: a.mime,
+              kind: a.kind,
+              width: a.width,
+              height: a.height,
+              thumbnail_data_url: a.thumbnail_data_url,
+              previewUrl: a.previewUrl,
+              textPreview: a.textPreview,
+            })),
+            slash_command: slashCommand,
+          }),
+          created_at: new Date().toISOString(),
+        },
+        anchorId
+      );
+      setOrchestratorLiveTurn(flowId, {
         runtime_id: runtimeChoice || "runtime",
         model_id: modelChoice || null,
         startedAt: Date.now(),
@@ -1090,35 +1022,42 @@ export function FlowDetailView({
         warnings: [],
       });
 
-      sendingChatRef.current = true;
+      setFlowSending(flowId, true);
+      const sendFlowId = flowId;
       try {
         await api.chatOrchestrator(
           workspaceId,
-          flowId,
+          sendFlowId,
           cleanMessage,
           runtimeChoice || undefined,
           modelChoice || undefined,
           effortChoice || undefined,
           uploads
         );
-        sendingChatRef.current = false;
-        await loadAll();
-        if (isSkillReloadCommand(cleanMessage) && runtimeChoice) {
-          void loadRuntimeCommands(runtimeChoice, true);
+        setFlowSending(sendFlowId, false);
+        if (activeFlowIdRef.current === sendFlowId) {
+          await loadAll();
+          if (isSkillReloadCommand(cleanMessage) && runtimeChoice) {
+            void loadRuntimeCommands(runtimeChoice, true);
+          }
         }
       } catch (e) {
-        sendingChatRef.current = false;
+        setFlowSending(sendFlowId, false);
         toast.err(String(e));
-        try {
-          await loadAll();
-        } catch {
-          clearOrchestratorLiveState();
+        if (activeFlowIdRef.current === sendFlowId) {
+          try {
+            await loadAll();
+          } catch {
+            clearOrchestratorLiveTurn(sendFlowId);
+          }
+        } else {
+          clearOrchestratorLiveTurn(sendFlowId);
         }
       } finally {
-        sendingChatRef.current = false;
-        setOptimisticHuman(null);
-        if (!detailRef.current?.orchestrator_busy) {
-          clearOrchestratorLiveState();
+        setFlowSending(sendFlowId, false);
+        clearOptimisticHuman(sendFlowId);
+        if (activeFlowIdRef.current === sendFlowId && !detailRef.current?.orchestrator_busy) {
+          clearOrchestratorLiveTurn(sendFlowId);
         }
       }
     },
@@ -1131,13 +1070,12 @@ export function FlowDetailView({
       loadAll,
       loadRuntimeCommands,
       orchMessages,
-      clearOrchestratorLiveState,
     ]
   );
 
   // Self-healing reconciliation if streaming state (`liveTurn`) and backend busy snapshot disagree
   useEffect(() => {
-    if (sendingChatRef.current || !detail) return;
+    if (isSending || !detail) return;
     const hasStaleLiveTurn = Boolean(liveTurn) && !detail.orchestrator_busy;
     const hasQuietBusyFlag = !liveTurn && Boolean(detail.orchestrator_busy);
     if (!hasStaleLiveTurn && !hasQuietBusyFlag) return;
@@ -1249,15 +1187,15 @@ export function FlowDetailView({
     prevBusyRef.current = isOrchestratorBusy;
     if (
       !isOrchestratorTurnBusy &&
-      !sendingChatRef.current &&
+      !isSending &&
       queuedMessages.length > 0 &&
       !interruptedByUserRef.current
     ) {
       const [nextItem, ...rest] = queuedMessages;
-      setQueuedMessages(rest);
+      storeSetQueuedMessages(flowId, rest);
       void handleSendChat({ text: nextItem.text, attachments: nextItem.attachments });
     }
-  }, [isOrchestratorBusy, isOrchestratorTurnBusy, queuedMessages, handleSendChat]);
+  }, [flowId, isOrchestratorBusy, isOrchestratorTurnBusy, isSending, queuedMessages, handleSendChat]);
 
   const handleInterrupt = async () => {
     if (stoppingRef.current) return;
@@ -1265,7 +1203,7 @@ export function FlowDetailView({
     interruptedByUserRef.current = true;
     try {
       const interruptedNodes = await api.interruptOrchestrator(workspaceId, flowId);
-      clearAllLiveState();
+      clearAllLiveTurns(flowId);
       toast.info(
         interruptedNodes.length > 0
           ? `已停止编排及子节点：${interruptedNodes.join(", ")}`
@@ -1336,7 +1274,7 @@ export function FlowDetailView({
       try {
         const hydrated = await hydrateAttachmentsForResend(attachments);
         await api.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
-        setQueuedMessages([]);
+        storeSetQueuedMessages(flowId, []);
         await loadAll();
         await handleSendChat({ text: newText, attachments: hydrated });
       } catch (e) {
@@ -1365,7 +1303,7 @@ export function FlowDetailView({
       try {
         if (nextTurnId !== null) {
           const deleted = await api.revertOrchestratorTurn(workspaceId, flowId, nextTurnId);
-          setQueuedMessages([]);
+          storeSetQueuedMessages(flowId, []);
           toast.ok(`已回退到此回复状态（移除后续 ${deleted} 条记录）`);
           await loadAll();
           return;
@@ -1373,7 +1311,7 @@ export function FlowDetailView({
         if (prevHumanTurn) {
           const hydrated = await hydrateAttachmentsForResend(prevHumanTurn.attachments);
           await api.revertOrchestratorTurn(workspaceId, flowId, prevHumanTurn.id);
-          setQueuedMessages([]);
+          storeSetQueuedMessages(flowId, []);
           setRestoredDraft({
             id: Date.now(),
             text: prevHumanTurn.content,
@@ -1384,7 +1322,7 @@ export function FlowDetailView({
           return;
         }
         await api.revertOrchestratorTurn(workspaceId, flowId, assistantTurnId);
-        setQueuedMessages([]);
+        storeSetQueuedMessages(flowId, []);
         toast.ok("已撤回该回复");
         await loadAll();
       } catch (e) {
@@ -1401,7 +1339,7 @@ export function FlowDetailView({
   const handleQueueMessage = (payload: { text: string; attachments: ChatAttachment[] }) => {
     // 用户主动追加新消息时清除暂停抑制标记，确保本轮结束后可正常发送
     interruptedByUserRef.current = false;
-    setQueuedMessages((prev) => [
+    storeSetQueuedMessages(flowId, (prev) => [
       ...prev,
       {
         id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1433,14 +1371,14 @@ export function FlowDetailView({
         return;
       }
       // 若调用期间主回合恰好已结束，直接发起下一轮发送而非滞留在队列里
-      if (!detailRef.current?.orchestrator_busy && !sendingChatRef.current) {
+      if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(flowId).sending) {
         await handleSendChat(payload);
         return;
       }
       handleQueueMessage(payload);
       toast.info("当前会话暂不可实时插入，已放入待发送队列将在本轮结束后自动发送");
     } catch (e) {
-      if (!detailRef.current?.orchestrator_busy && !sendingChatRef.current) {
+      if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(flowId).sending) {
         await handleSendChat(payload);
         return;
       }
@@ -1450,7 +1388,7 @@ export function FlowDetailView({
   };
 
   const handlePromoteQueuedToSteer = (item: QueuedFollowupItem) => {
-    setQueuedMessages((prev) => prev.filter((q) => q.id !== item.id));
+    storeSetQueuedMessages(flowId, (prev) => prev.filter((q) => q.id !== item.id));
     void handleSteerMessage({ text: item.text, attachments: item.attachments });
   };
 
@@ -1585,7 +1523,7 @@ export function FlowDetailView({
     if (!detail) return;
     try {
       await api.clearOrchestratorSession(workspaceId, flowId);
-      setQueuedMessages([]);
+      storeSetQueuedMessages(flowId, []);
       await loadAll();
       toast.ok("已开启新会话，后续消息将使用全新运行时上下文");
     } catch (e) {
@@ -1732,8 +1670,13 @@ export function FlowDetailView({
   );
 
   const displayedOrchMessages = useMemo(
-    () => mergeOptimisticHumanMessage(orchMessages, optimisticHuman, optimisticAnchorIdRef.current),
-    [orchMessages, optimisticHuman]
+    () =>
+      mergeOptimisticHumanMessage(
+        orchMessages,
+        optimisticHumanEntry?.item ?? null,
+        optimisticHumanEntry?.anchorId ?? 0
+      ),
+    [orchMessages, optimisticHumanEntry]
   );
 
   const flowResilienceState = useMemo<{
@@ -1993,9 +1936,10 @@ export function FlowDetailView({
             onQueueMessage={handleQueueMessage}
             onSteerMessage={handleSteerMessage}
             onRemoveQueued={(id) =>
-              setQueuedMessages((prev) => prev.filter((q) => q.id !== id))
+              storeSetQueuedMessages(flowId, (prev) => prev.filter((q) => q.id !== id))
             }
             onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
+            draftKey={`flow:${flowId}`}
           />
         </>
       )}

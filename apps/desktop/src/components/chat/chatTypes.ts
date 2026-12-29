@@ -763,6 +763,7 @@ function parseRawToolCall(item: TranscriptItemRecord): ToolCallItem {
         "pattern",
         "query",
         "url",
+        "skill",
       ]) {
         const val = parsed[key];
         if (typeof val === "string" && val.trim()) {

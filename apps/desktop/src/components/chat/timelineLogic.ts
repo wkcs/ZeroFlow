@@ -441,6 +441,18 @@ export function formatActionRow(tool: ToolCallItem, childStatus?: string): Forma
       detail: fullDetail,
     };
   }
+  if (lower === "skill") {
+    const skillName =
+      (typeof jsonArgs?.skill === "string" && jsonArgs.skill.trim()) ||
+      (!rawTarget.startsWith("{") ? rawTarget : "") ||
+      "技能";
+    const verb = tool.status === "running" ? "正在加载技能" : "已加载技能";
+    return {
+      iconKind: "read",
+      label: `${verb} ${skillName}`,
+      detail: fullDetail,
+    };
+  }
   if (lower === "webfetch" || lower === "web_fetch") {
     const url = (typeof jsonArgs?.url === "string" && jsonArgs.url) || rawTarget;
     return {

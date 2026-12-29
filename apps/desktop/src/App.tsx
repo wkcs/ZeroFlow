@@ -34,6 +34,11 @@ import {
 import { api, isTauriEnv, subscribeTauriEvent } from "./api";
 import { isPlainChatFlow } from "./utils/plainChat";
 import { getSessionDisplayTitle } from "./utils/sessionTitle";
+import {
+  clearFlowSession,
+  ingestAgentDeltaBatch,
+} from "./components/chat/flowSessionStore";
+import type { AgentStreamDeltaPayload } from "./components/chat/chatTypes";
 import { AboutModal } from "./components/AboutModal";
 import { CommandPalette } from "./components/CommandPalette";
 import {
@@ -597,16 +602,21 @@ export function App() {
           const list = await api.listFlows(ws.id);
           return [ws.id, sortFlowsByUpdatedDesc(list)] as const;
         } catch {
-          return [ws.id, [] as FlowRecord[]] as const;
+          // 瞬时请求失败时返回 null，保留已加载的旧列表避免误清空会话
+          return [ws.id, null] as const;
         }
       })
     );
-    const map: Record<string, FlowRecord[]> = {};
-    for (const [wsId, list] of entries) {
-      map[wsId] = list;
-    }
-    setFlowsByWorkspace(map);
-    return map;
+    let mergedMap: Record<string, FlowRecord[]> = {};
+    setFlowsByWorkspace((prev) => {
+      const next: Record<string, FlowRecord[]> = {};
+      for (const [wsId, list] of entries) {
+        next[wsId] = list ?? prev[wsId] ?? [];
+      }
+      mergedMap = next;
+      return next;
+    });
+    return mergedMap;
   }, []);
 
   const refreshProjectFlows = useCallback(async (wsId: string) => {
@@ -878,6 +888,38 @@ export function App() {
       void refreshFlowOverviews();
     }).then((fn) => cleanups.push(fn));
 
+    // 顶层全局订阅流式增量：切换会话或页面期间后台会话的实时内容持续累积到 flowSessionStore
+    let pendingDeltas: AgentStreamDeltaPayload[] = [];
+    let deltaRafId: number | null = null;
+    const cancelDeltaFrame = () => {
+      if (deltaRafId !== null) {
+        cancelAnimationFrame(deltaRafId);
+        deltaRafId = null;
+      }
+      pendingDeltas = [];
+    };
+    cleanups.push(cancelDeltaFrame);
+    void subscribeTauriEvent<AgentStreamDeltaPayload>("zeroflow://agent-delta", (delta) => {
+      if (!active) return;
+      pendingDeltas.push(delta);
+      if (deltaRafId === null) {
+        deltaRafId = requestAnimationFrame(() => {
+          deltaRafId = null;
+          if (!active) return;
+          const batch = pendingDeltas.splice(0);
+          if (batch.length > 0) {
+            ingestAgentDeltaBatch(batch);
+          }
+        });
+      }
+    }).then((fn) => {
+      if (!active) {
+        fn();
+        return;
+      }
+      cleanups.push(fn);
+    });
+
     // 其他窗口删除项目后同步刷新项目/会话列表与当前选中项
     void subscribeTauriEvent<string>("zeroflow://workspace-updated", () => {
       if (!active) return;
@@ -1053,6 +1095,7 @@ export function App() {
     const { workspaceId, flow } = deleteFlowTarget;
     try {
       await api.deleteFlow(workspaceId, flow.flow_id);
+      clearFlowSession(flow.flow_id);
       const updated = await refreshProjectFlows(workspaceId);
       if (activeFlowId === flow.flow_id) {
         const nextFlow = updated.find((f) => f.status !== "archived") ?? updated[0] ?? null;
@@ -1073,6 +1116,9 @@ export function App() {
     try {
       await api.deleteWorkspace(target.id);
       const removedFlowIds = new Set((flowsByWorkspace[target.id] ?? []).map((f) => f.flow_id));
+      for (const fid of removedFlowIds) {
+        clearFlowSession(fid);
+      }
       const remaining = workspaces.filter((w) => w.id !== target.id);
       setWorkspaces(remaining);
       setFlowsByWorkspace((prev) => {
@@ -1136,10 +1182,20 @@ export function App() {
   const pendingCount = approvals.filter((a) => a.status === "pending").length;
   const activeWs = workspaces.find((w) => w.id === activeWsId) ?? null;
   const newSessionWs = workspaces.find((w) => w.id === newSessionWsId) ?? null;
-  const activeFlow =
-    activeWsId && activeFlowId
-      ? (flowsByWorkspace[activeWsId] ?? []).find((f) => f.flow_id === activeFlowId) ?? null
-      : null;
+  const activeFlow = useMemo(() => {
+    if (!activeFlowId) return null;
+    if (activeWsId) {
+      const hit = (flowsByWorkspace[activeWsId] ?? []).find((f) => f.flow_id === activeFlowId);
+      if (hit) return hit;
+    }
+    // 若 activeWsId 与 activeFlowId 暂时错位，回退全局查找真实所属会话，避免误卸载当前对话视图
+    for (const list of Object.values(flowsByWorkspace)) {
+      const hit = list.find((f) => f.flow_id === activeFlowId);
+      if (hit) return hit;
+    }
+    return null;
+  }, [activeWsId, activeFlowId, flowsByWorkspace]);
+  const effectiveFlowWsId = activeFlow?.workspace_id ?? activeWsId;
 
   const titlebarContext = (() => {
     switch (tab) {
@@ -1641,7 +1697,10 @@ export function App() {
                           className="zf-project-row-main"
                           title={`${ws.name}\n${ws.root_path}`}
                           onClick={() => {
-                            setActiveWsId(ws.id);
+                            // 仅在尚未选中任何会话时同步切换 activeWsId，避免折叠/展开其他项目时顶掉当前对话
+                            if (!activeFlowId) {
+                              setActiveWsId(ws.id);
+                            }
                             setCollapsedProjects((prev) => ({
                               ...prev,
                               [ws.id]: !prev[ws.id],
@@ -1949,7 +2008,7 @@ export function App() {
             </div>
           )}
 
-          {activeWsId && activeFlowId && !isPlainChatFlow(activeFlow) && (
+          {effectiveFlowWsId && activeFlowId && !isPlainChatFlow(activeFlow) && (
             <div
               className={tab === "flow" ? "zf-view-enter" : ""}
               style={{
@@ -1960,12 +2019,14 @@ export function App() {
               }}
             >
               <FlowDetailView
-                workspaceId={activeWsId}
+                workspaceId={effectiveFlowWsId}
                 flowId={activeFlowId}
                 runtimeConfigs={runtimeConfigs}
                 agents={agents}
                 sharedMcps={sharedMcps}
-                activeWorkspace={activeWs}
+                activeWorkspace={
+                  workspaces.find((w) => w.id === effectiveFlowWsId) ?? activeWs
+                }
                 focusNodeKey={focusNodeKey}
                 onFocusNodeConsumed={() => setFocusNodeKey(null)}
                 isVisible={tab === "flow"}
@@ -2003,7 +2064,7 @@ export function App() {
             </div>
           )}
 
-          {activeWsId && activeFlowId && activeFlow && isPlainChatFlow(activeFlow) && (
+          {effectiveFlowWsId && activeFlowId && activeFlow && isPlainChatFlow(activeFlow) && (
             <div
               className={tab === "flow" ? "zf-view-enter" : ""}
               style={{
@@ -2015,11 +2076,13 @@ export function App() {
             >
               <PlainChatView
                 key={activeFlowId}
-                workspaceId={activeWsId}
+                workspaceId={effectiveFlowWsId}
                 flowId={activeFlowId}
                 flow={activeFlow}
                 runtimeConfigs={runtimeConfigs}
-                activeWorkspace={activeWs}
+                activeWorkspace={
+                  workspaces.find((w) => w.id === effectiveFlowWsId) ?? activeWs
+                }
                 isVisible={tab === "flow"}
                 onOpenSettings={() => runWithStudioGuard(() => setTab("settings"))}
               />

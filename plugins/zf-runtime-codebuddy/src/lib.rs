@@ -555,66 +555,16 @@ impl AgentSessionResource for CodeBuddySession {
                 continue;
             }
 
-            if let Some(arr) = v.pointer("/message/content").and_then(Value::as_array) {
-                let is_assistant = ev_type == "assistant";
-                for block in arr {
-                    match block.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            if !is_assistant || !streamed_text_in_turn {
-                                if let Some(txt) = block.get("text").and_then(Value::as_str) {
-                                    let _ = out.send(&AgentEvent::TextDelta(txt.to_string())).await;
-                                }
-                            }
-                        }
-                        Some("thinking") => {
-                            if !is_assistant || !streamed_thinking_in_turn {
-                                if let Some(th) = block.get("thinking").and_then(Value::as_str) {
-                                    let _ = out
-                                        .send(&AgentEvent::ThinkingDelta(th.to_string()))
-                                        .await;
-                                }
-                            }
-                        }
-                        Some("tool_use") => {
-                            let cid = block
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("tool")
-                                .to_string();
-                            let name = block
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown");
-                            let input = block
-                                .get("input")
-                                .map(|i| i.to_string())
-                                .unwrap_or_else(|| "{}".into());
-                            let _ = out
-                                .send(&AgentEvent::ToolStarted((cid, format!("{name}:{input}"))))
-                                .await;
-                        }
-                        Some("tool_result") => {
-                            let cid = block
-                                .get("tool_use_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("tool")
-                                .to_string();
-                            let is_err = block
-                                .get("is_error")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            let output_txt = extract_tool_result_text(block.get("content"));
-                            let _ = out
-                                .send(&AgentEvent::ToolFinished((cid, is_err, output_txt)))
-                                .await;
-                        }
-                        _ => {}
-                    }
+            if matches!(ev_type, "user" | "assistant") {
+                for ev in parse_codebuddy_message_events(
+                    ev_type,
+                    &v,
+                    &mut streamed_text_in_turn,
+                    &mut streamed_thinking_in_turn,
+                ) {
+                    let _ = out.send(&ev).await;
                 }
-                if is_assistant {
-                    streamed_text_in_turn = false;
-                    streamed_thinking_in_turn = false;
-                }
+                continue;
             }
 
             if ev_type == "result" {
@@ -891,6 +841,118 @@ mod tests {
         assert_eq!(extract_tool_result_text(Some(&json!("raw"))), "raw");
         assert_eq!(extract_tool_result_text(None), "");
     }
+
+    #[test]
+    fn user_event_text_is_not_emitted_as_agent_text() {
+        let mut streamed_text = false;
+        let mut streamed_thinking = false;
+        let v = json!({
+            "type": "user",
+            "isMeta": true,
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "skill-1",
+                        "is_error": false,
+                        "content": "Launching skill: demo"
+                    },
+                    { "type": "text", "text": "Base directory for this skill: /tmp/SKILL.md" },
+                    { "type": "thinking", "thinking": "不应泄露" }
+                ]
+            }
+        });
+        let evs = parse_codebuddy_message_events(
+            "user",
+            &v,
+            &mut streamed_text,
+            &mut streamed_thinking,
+        );
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            &evs[0],
+            AgentEvent::ToolFinished((id, false, out)) if id == "skill-1" && out == "Launching skill: demo"
+        ));
+    }
+}
+
+/// 解析 CodeBuddy `user` 与 `assistant` stream-json 事件：
+/// `user` 仅发射 `tool_result` 对应的 `ToolFinished`，防止 Skill meta 文本等注入内容误显示为 Agent 消息。
+fn parse_codebuddy_message_events(
+    ev_type: &str,
+    v: &Value,
+    streamed_text_in_turn: &mut bool,
+    streamed_thinking_in_turn: &mut bool,
+) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    let Some(arr) = v.pointer("/message/content").and_then(Value::as_array) else {
+        if ev_type == "assistant" {
+            *streamed_text_in_turn = false;
+            *streamed_thinking_in_turn = false;
+        }
+        return events;
+    };
+
+    if ev_type == "user" {
+        for block in arr {
+            if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                let cid = block
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let is_err = block
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let output_txt = extract_tool_result_text(block.get("content"));
+                events.push(AgentEvent::ToolFinished((cid, is_err, output_txt)));
+            }
+        }
+        return events;
+    }
+
+    if ev_type == "assistant" {
+        for block in arr {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if !*streamed_text_in_turn {
+                        if let Some(txt) = block.get("text").and_then(Value::as_str) {
+                            events.push(AgentEvent::TextDelta(txt.to_string()));
+                        }
+                    }
+                }
+                Some("thinking") => {
+                    if !*streamed_thinking_in_turn {
+                        if let Some(th) = block.get("thinking").and_then(Value::as_str) {
+                            events.push(AgentEvent::ThinkingDelta(th.to_string()));
+                        }
+                    }
+                }
+                Some("tool_use") => {
+                    let cid = block
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let name = block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    let input = block
+                        .get("input")
+                        .map(|i| i.to_string())
+                        .unwrap_or_else(|| "{}".into());
+                    events.push(AgentEvent::ToolStarted((cid, format!("{name}:{input}"))));
+                }
+                _ => {}
+            }
+        }
+        *streamed_text_in_turn = false;
+        *streamed_thinking_in_turn = false;
+    }
+
+    events
 }
 
 /// 将 CodeBuddy tool_result 的 content 字段（字符串或内容块数组）解码为可读纯文本

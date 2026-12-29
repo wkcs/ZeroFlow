@@ -56,6 +56,7 @@ import {
   type QueuedFollowupItem,
   type SlashCommandDef,
 } from "./chatTypes";
+import { clearDraft, getDraft, setDraft } from "./flowSessionStore";
 
 interface RestoredDraftPayload {
   id: number;
@@ -105,6 +106,8 @@ interface Props {
   onSteerMessage?: (payload: { text: string; attachments: ChatAttachment[] }) => Promise<void> | void;
   onRemoveQueued?: (id: string) => void;
   onPromoteQueuedToSteer?: (item: QueuedFollowupItem) => void;
+  /** 按会话隔离持久化输入草稿的键名（例如 `plain:${flowId}` 或 `flow:${flowId}`） */
+  draftKey?: string;
   disabled?: boolean;
 }
 
@@ -318,11 +321,15 @@ export function ChatComposer({
   onSteerMessage,
   onRemoveQueued,
   onPromoteQueuedToSteer,
+  draftKey,
   disabled = false,
 }: Props) {
-  const [text, setText] = useState("");
+  const [text, setText] = useState(() => (draftKey ? getDraft(draftKey).text : ""));
   const [cursorPos, setCursorPos] = useState(0);
-  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [attachments, setAttachments] = useState<ChatAttachment[]>(() =>
+    draftKey ? getDraft(draftKey).attachments : []
+  );
+  const activeDraftKeyRef = useRef<string | undefined>(draftKey);
   const [dragging, setDragging] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [railRuntimeId, setRailRuntimeId] = useState<string>("all");
@@ -527,6 +534,27 @@ export function ChatComposer({
       }
     });
   }, [quotedInsertion]);
+
+  // 切换 draftKey 时先加载目标会话草稿，防止把上一会话草稿误写入新会话
+  useEffect(() => {
+    if (activeDraftKeyRef.current === draftKey) return;
+    activeDraftKeyRef.current = draftKey;
+    const saved = draftKey ? getDraft(draftKey) : { text: "", attachments: [] };
+    setSelectedCommand(null);
+    setDismissedSlashKey(null);
+    setText(saved.text);
+    setAttachments(saved.attachments);
+  }, [draftKey]);
+
+  // 实时同步当前草稿到全局存储，切走后再切回保持输入内容与附件不丢失
+  useEffect(() => {
+    if (!draftKey || activeDraftKeyRef.current !== draftKey) return;
+    if (!text && attachments.length === 0) {
+      clearDraft(draftKey);
+    } else {
+      setDraft(draftKey, { text, attachments });
+    }
+  }, [draftKey, text, attachments]);
 
   // Auto-grow textarea height smoothly with content
   useEffect(() => {
