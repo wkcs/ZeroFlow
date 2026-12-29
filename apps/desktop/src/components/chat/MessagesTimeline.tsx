@@ -38,10 +38,7 @@ import type {
   RuntimeView,
   TranscriptItemRecord,
 } from "../../types";
-import {
-  resolveModelDisplayInfo,
-  resolveRuntimeDisplayName,
-} from "../../utils/runtimeDisplay";
+import { resolveRuntimeDisplayName } from "../../utils/runtimeDisplay";
 import { Card, EmptyState, RuntimeBrandIcon } from "../ui";
 import { HumanMessageAttachments } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
@@ -80,7 +77,7 @@ function formatRuntimeSwitchReason(reason: string): string {
   return RUNTIME_SWITCH_REASON_LABEL[reason] ?? "切换运行时";
 }
 
-/** 渲染跨运行时切换或原生会话降级重建的时间线分割线（优先展示运行时与模型友好名称） */
+/** 渲染跨运行时切换或原生会话降级重建的时间线分割线（仅展示运行时名称与图标） */
 function RuntimeSwitchDivider({
   sw,
   runtimeConfigs,
@@ -94,12 +91,6 @@ function RuntimeSwitchDivider({
 
   const fromRuntimeLabel = resolveRuntimeDisplayName(runtimeConfigs, sw.from_runtime);
   const toRuntimeLabel = resolveRuntimeDisplayName(runtimeConfigs, sw.to_runtime);
-  const fromModelInfo = sw.from_model
-    ? resolveModelDisplayInfo(runtimeConfigs, sw.from_runtime, sw.from_model)
-    : null;
-  const toModelInfo = sw.to_model
-    ? resolveModelDisplayInfo(runtimeConfigs, sw.to_runtime, sw.to_model)
-    : null;
 
   return (
     <div
@@ -140,14 +131,6 @@ function RuntimeSwitchDivider({
               >
                 {fromRuntimeLabel}
               </span>
-              {fromModelInfo ? (
-                <span
-                  className={`zf-tl-runtime-switch-model${fromModelInfo.isFriendly ? "" : " is-raw"}`}
-                  title={fromModelInfo.tooltip}
-                >
-                  · {fromModelInfo.label}
-                </span>
-              ) : null}
             </span>
             <ArrowRight
               size={11}
@@ -167,21 +150,7 @@ function RuntimeSwitchDivider({
               >
                 {toRuntimeLabel}
               </span>
-              {toModelInfo ? (
-                <span
-                  className={`zf-tl-runtime-switch-model${toModelInfo.isFriendly ? "" : " is-raw"}`}
-                  title={toModelInfo.tooltip}
-                >
-                  · {toModelInfo.label}
-                </span>
-              ) : null}
             </span>
-            {sw.carried_context !== false ? (
-              <>
-                <span className="zf-tl-runtime-switch-sep" aria-hidden="true">·</span>
-                <span className="zf-tl-runtime-switch-note">已携带历史上下文</span>
-              </>
-            ) : null}
           </>
         )}
       </div>
