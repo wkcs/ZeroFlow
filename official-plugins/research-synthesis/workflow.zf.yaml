@@ -1,0 +1,186 @@
+schema: zeroflow/v1
+id: research-synthesis
+name: 深度研究与事实核查流
+version: 1.0.0
+description: "零 Git 依赖的非研发示范流，用于验证 ZeroFlow Core 原语（Data 交付件、L1 Schema 门禁、consumes、血缘传播）的领域无关性。"
+orchestration_mode: deterministic
+
+inputs:
+  research_topic:
+    type: markdown
+    required: true
+    label: 研究主题与决策背景
+
+orchestrator:
+  agent: zf.core/orchestrator
+
+security_floor:
+  readonly_zeroflow: true
+  disallow_native_subagent: true
+  disallow_native_ask: true
+  protect_secrets: true
+
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+    outputs:
+      - id: next
+        label: 开始研究
+        kind: next
+
+  - id: scope-clarify
+    order: 1
+    name: 研究范围澄清
+    kind: task
+    agent: agents/research-analyst.md
+    capabilities:
+      shell_mode: readonly
+      write_scope: stage_only
+      isolation: stage_dir
+    artifacts:
+      - name: research-brief
+        type: markdown
+        description: "研究问题边界、评估维度与交付口径"
+        template: templates/research-brief.md
+        path: brief/scope.md
+        required: true
+    outputs:
+      - id: next
+        label: 进入信源采集
+        kind: next
+
+  - id: evidence-gather
+    order: 2
+    name: 一手信源采集与结构化索引
+    kind: task
+    agent: agents/research-analyst.md
+    skills:
+      - evidence-triangulation
+    capabilities:
+      shell_mode: readonly
+      write_scope: stage_only
+      isolation: stage_dir
+    consumes:
+      - from: scope-clarify.research-brief
+        inject: summary
+    artifacts:
+      - name: sources-index
+        type: data
+        description: "结构化一手信源与核心发现清单（JSON）"
+        path: evidence/sources.json
+        required: true
+    verify:
+      - id: sources-schema
+        kind: artifact_schema
+        artifact: sources-index
+        required_fields:
+          - topic
+          - sources
+          - findings
+    outputs:
+      - id: next
+        label: 进入报告撰稿
+        kind: next
+
+  - id: synthesis-draft
+    order: 3
+    name: 研究报告综合撰稿
+    kind: task
+    agent: agents/research-analyst.md
+    skills:
+      - evidence-triangulation
+    capabilities:
+      write_scope: stage_only
+      isolation: stage_dir
+    consumes:
+      - from: scope-clarify.research-brief
+        inject: summary
+      - from: evidence-gather.sources-index
+        inject: full
+    artifacts:
+      - name: final-report
+        type: markdown
+        description: "带信源交叉引用与不确定性标注的最终研报"
+        template: templates/final-report.md
+        path: report/final.md
+        required: true
+        review_required: true
+    human_review:
+      required: true
+      artifacts:
+        - final-report
+      title: 请审阅研究报告终稿
+      checklist:
+        - "核心结论是否均有可追溯的一手信源支撑"
+        - "不确定性与假设边界是否清晰标注"
+    outputs:
+      - id: next
+        label: 进入事实核查
+        kind: next
+
+  - id: fact-audit
+    order: 4
+    name: 独立事实核查
+    kind: task
+    agent: agents/fact-auditor.md
+    skills:
+      - evidence-triangulation
+    capabilities:
+      shell_mode: readonly
+      write_scope: stage_only
+      isolation: stage_dir
+    consumes:
+      - from: evidence-gather.sources-index
+        inject: full
+      - from: synthesis-draft.final-report
+        inject: full
+    artifacts:
+      - name: audit-verdict
+        type: data
+        description: "逐项事实核查结论（JSON）"
+        path: audit/verdict.json
+        required: true
+    on_failure:
+      rework_to: synthesis-draft
+      max_reworks: 2
+    outputs:
+      - id: next
+        label: 核查通过
+        kind: next
+      - id: error
+        label: 退回修订报告
+        kind: error
+
+  - id: end
+    order: 5
+    name: 结束
+    kind: end
+
+edges:
+  - id: rs-e1
+    source: start
+    source_output: next
+    target: scope-clarify
+  - id: rs-e2
+    source: scope-clarify
+    source_output: next
+    target: evidence-gather
+  - id: rs-e3
+    source: evidence-gather
+    source_output: next
+    target: synthesis-draft
+  - id: rs-e4
+    source: synthesis-draft
+    source_output: next
+    target: fact-audit
+  - id: rs-e5
+    source: fact-audit
+    source_output: error
+    target: synthesis-draft
+    label: 事实不符退回修订
+  - id: rs-e6
+    source: fact-audit
+    source_output: next
+    target: end

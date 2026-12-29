@@ -89,11 +89,13 @@ pub fn detect_bundled_plugins_dir() -> Option<PathBuf> {
             return Some(dir);
         }
     }
-    // 开发期工作区 `target/zf-plugins` 兜底发现
+    // 开发期工作区 `target/zf-plugins` 兜底发现（向上最多检索 6 层祖先目录，兼容子 crate 目录下运行 cargo test）
     if let Ok(cwd) = std::env::current_dir() {
-        let dev_dir = cwd.join("target").join("zf-plugins");
-        if dev_dir.is_dir() {
-            return Some(dev_dir);
+        for anc in cwd.ancestors().take(6) {
+            let dev_dir = anc.join("target").join("zf-plugins");
+            if dev_dir.is_dir() {
+                return Some(dev_dir);
+            }
         }
     }
     None

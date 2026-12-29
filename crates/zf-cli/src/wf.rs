@@ -1360,6 +1360,62 @@ pub fn wf_lint(
         }
     }
 
+    // 维度 5（v7.0 静态契约）：能力-交付件一致性、consumes 引用合法性与返工环有界性
+    let all_artifact_keys: HashSet<String> = wf
+        .nodes
+        .iter()
+        .flat_map(|n| n.artifacts.iter().map(|a| format!("{}.{}", n.id, a.name)))
+        .collect();
+    for n in &wf.nodes {
+        if matches!(n.kind, NodeKind::Start | NodeKind::End) {
+            continue;
+        }
+        if let Some(caps) = &n.capabilities {
+            if caps.write_scope == Some(zf_contracts::agent::WriteScope::None)
+                && n.artifacts
+                    .iter()
+                    .any(|a| a.artifact_type == ArtifactType::Code || a.required)
+            {
+                issues.push(LintIssue {
+                    severity: "warning".into(),
+                    dimension: "capability".into(),
+                    node_id: Some(n.id.clone()),
+                    message: format!(
+                        "CAPABILITY_ARTIFACT_CONFLICT: 节点 `{}` 设置了 `write_scope: none`，但声明了必填或代码类交付件",
+                        n.id
+                    ),
+                });
+            }
+        }
+        for c in &n.consumes {
+            let key = c.from.trim();
+            if key.contains('.') && !all_artifact_keys.contains(key) {
+                issues.push(LintIssue {
+                    severity: "warning".into(),
+                    dimension: "consumes".into(),
+                    node_id: Some(n.id.clone()),
+                    message: format!(
+                        "CONSUMES_REF_INVALID: 节点 `{}` 的 `consumes` 引用 `{key}` 在工作流交付件清单中不存在",
+                        n.id
+                    ),
+                });
+            }
+        }
+        if let Some(fail) = &n.on_failure {
+            if fail.rework_to.is_some() && fail.max_reworks == 0 {
+                issues.push(LintIssue {
+                    severity: "warning".into(),
+                    dimension: "loop_bound".into(),
+                    node_id: Some(n.id.clone()),
+                    message: format!(
+                        "UNBOUNDED_REWORK_LOOP: 节点 `{}` 配置了 `on_failure.rework_to` 但 `max_reworks == 0`",
+                        n.id
+                    ),
+                });
+            }
+        }
+    }
+
     let error_count = issues.iter().filter(|i| i.severity == "error").count();
     let warning_count = issues.iter().filter(|i| i.severity == "warning").count();
     let info_count = issues.iter().filter(|i| i.severity == "info").count();

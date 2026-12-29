@@ -161,6 +161,7 @@ export const zhHans = {
   // 设置外壳与外观/语言
   "settings.tabAppearance": "外观",
   "settings.tabRuntimes": "运行时",
+  "settings.tabPrompts": "系统提示词",
   "settings.tabExtensions": "系统扩展",
   "settings.tabAgents": "智能体",
   "settings.tabSkills": "Skills",

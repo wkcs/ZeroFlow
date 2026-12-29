@@ -58,7 +58,145 @@ enum TopCmd {
         #[command(subcommand)]
         sub: WfCmd,
     },
+    /// 获取当前节点精简执行状态（≤ 2 KiB；传 `--template` 按需拉取单个模板）
+    Status {
+        #[arg(long)]
+        target: Option<String>,
+        /// 内联当前节点全部交付件模板正文（默认关闭以控制上下文体积）
+        #[arg(long = "include-templates")]
+        include_templates: bool,
+        /// 按需拉取单个交付件模板正文（交付件短名，如 `prd`）
+        #[arg(long)]
+        template: Option<String>,
+    },
+    /// 统一渐进读取上游交付件（默认 summary；无 target 时列出清单）
+    Read {
+        /// 目标交付件 `<node>.<name>`（缺省列出清单）
+        target: Option<String>,
+        #[arg(long)]
+        summary: bool,
+        #[arg(long)]
+        section: Option<String>,
+        #[arg(long)]
+        full: bool,
+        #[arg(long)]
+        diff: bool,
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        node_key: Option<String>,
+        #[arg(long)]
+        offset: Option<usize>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        from_version: Option<u32>,
+        #[arg(long)]
+        to_version: Option<u32>,
+        #[arg(long)]
+        all_versions: bool,
+    },
+    /// 登记节点交付件（写入宿主真相库并立即执行 L1 结构校验）
+    Submit {
+        /// 交付件短名（如 `spec`、`changes`）
+        name: String,
+        #[arg(long)]
+        target_node: Option<String>,
+        #[arg(long)]
+        content: Option<String>,
+        #[arg(long)]
+        stdin: bool,
+        #[arg(long)]
+        from: Option<PathBuf>,
+        #[arg(long)]
+        from_git: bool,
+        #[arg(long)]
+        metadata_json: Option<String>,
+    },
+    /// 统一记录裁决/延后项/阻塞/WIP 检查点（`--reset` 触发 Checkpoint + Fresh Context Reset）
+    Note {
+        /// 类别：ruling | minor | deferred_minor | blocker | milestone | lesson | handoff | wip
+        #[arg(long, default_value = "ruling")]
+        kind: String,
+        /// 配合 wip/检查点清空目标节点会话句柄，下轮以全新干净上下文启动
+        #[arg(long)]
+        reset: bool,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        detail: Option<String>,
+        #[arg(long)]
+        evidence: Option<String>,
+        /// 笔记或 WIP 快照正文
+        text: String,
+    },
+    /// 运行 L0~L3 门禁与被动证据捕获并完成节点上报（支持 `--signal replan:"..."`）
+    Finish {
+        #[arg(long, default_value = "next")]
+        output: String,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        summary_file: Option<PathBuf>,
+        #[arg(long)]
+        summary_stdin: bool,
+        #[arg(long, value_delimiter = ',')]
+        artifacts: Vec<String>,
+        #[arg(long)]
+        metadata_json: Option<String>,
+        #[arg(long)]
+        handoff: Option<String>,
+        #[arg(long)]
+        handoff_file: Option<PathBuf>,
+        #[arg(long)]
+        signal: Option<String>,
+    },
+    /// 上报当前任务被阻断（环境/外部依赖/无法继续），避免上级误判完成或反复重试
+    Block {
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        metadata_json: Option<String>,
+    },
+    /// 高风险操作权限申请（极简顶层别名，支持扁平 Flag、--from-file 或 --json -）
+    Permit {
+        #[arg(long)]
+        json: Option<String>,
+        #[arg(long)]
+        from_file: Option<PathBuf>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        action: Option<String>,
+        #[arg(long)]
+        resource: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// 展开 dynamic=true 节点为 Wave 并发执行计划
+    Expand {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        from_file: Option<PathBuf>,
+        #[arg(long)]
+        items_json: Option<String>,
+        #[arg(long)]
+        edges_json: Option<String>,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// 编排 Agent 触发指定节点定向返工
+    Rework {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        max_reworks: Option<u32>,
+    },
     /// 一键获取当前节点聚合上下文（精简元数据，默认不内联模板正文；传 `--template <name>` 按需拉取单个模板）
+    #[command(hide = true)]
     Context {
         #[arg(long)]
         target: Option<String>,
@@ -75,16 +213,19 @@ enum TopCmd {
         sub: FlowCmd,
     },
     /// 交付件登记、渐进读取、核查、清单、详情与 Diff
+    #[command(hide = true)]
     Artifact {
         #[command(subcommand)]
         sub: ArtifactCmd,
     },
     /// 节点信息查询、完成上报、验收推进与定向返工
+    #[command(hide = true)]
     Node {
         #[command(subcommand)]
         sub: NodeCmd,
     },
     /// 动态节点展开与裂化
+    #[command(hide = true)]
     Dynamic {
         #[command(subcommand)]
         sub: DynamicCmd,
@@ -144,6 +285,7 @@ enum TopCmd {
         text_label: Option<String>,
     },
     /// 高风险操作权限申请（支持扁平 Flag、--from-file 或 --json -）
+    #[command(hide = true)]
     Permission {
         #[command(subcommand)]
         sub: PermissionCmd,
@@ -154,11 +296,13 @@ enum TopCmd {
         sub: ReviewCmd,
     },
     /// 审批单状态与列表查询
+    #[command(hide = true)]
     Approval {
         #[command(subcommand)]
         sub: ApprovalCmd,
     },
     /// 已派发 Agent 会话追踪查询（开发者/人工诊断）
+    #[command(hide = true)]
     Agent {
         #[command(subcommand)]
         sub: AgentCmd,
@@ -180,24 +324,28 @@ enum TopCmd {
         sub: MarketCmd,
     },
     /// 以 stdio 模式运行 ZeroFlow 极简 UI 交互 MCP Server（仅 3 工具：zf_ask / zf_review_request / zf_permission_request）
-    #[command(name = "ui-mcp")]
+    #[command(name = "ui-mcp", hide = true)]
     UiMcp,
     /// ZeroFlow 原生实时钩子执行器（供 Runtime PreToolUse / SessionStart / PostToolUse 调用）
+    #[command(hide = true)]
     Hook {
         #[command(subcommand)]
         sub: HookCmd,
     },
     /// 跨会话一键恢复：输出推荐下一步、禁重跑已完成节点清单、最近裁决与最新检查点
+    #[command(hide = true)]
     Resume {
         #[arg(long)]
         node: Option<String>,
     },
     /// 工作流结构化账本（记录与查阅 Rulings / 里程碑 / 延后项 / 阻塞 / 升级）
+    #[command(hide = true)]
     Ledger {
         #[command(subcommand)]
         sub: LedgerCmd,
     },
     /// 跨会话上下文检查点（创建 / 列表 / 最新快照）
+    #[command(hide = true)]
     Checkpoint {
         #[command(subcommand)]
         sub: CheckpointCmd,
@@ -239,6 +387,7 @@ enum TopCmd {
         sub: PluginCmd,
     },
     /// 启动 ZeroFlow 远端无头工作台服务（供桌面端 SSH / WSL 远程窗口直连，零开放端口）
+    #[command(hide = true)]
     Serve {
         /// 以标准输入输出多路复用 JSON-RPC + 事件流模式运行（默认模式）
         #[arg(long, default_value_t = true)]
@@ -2046,7 +2195,12 @@ async fn main() -> Result<()> {
     }
 
     let command = match cli.cmd {
-        TopCmd::Context {
+        TopCmd::Status {
+            target,
+            include_templates,
+            template,
+        }
+        | TopCmd::Context {
             target,
             include_templates,
             template,
@@ -2054,6 +2208,143 @@ async fn main() -> Result<()> {
             target,
             include_templates,
             template,
+        },
+        TopCmd::Read {
+            target,
+            summary,
+            section,
+            full,
+            diff,
+            list,
+            node_key,
+            offset,
+            limit,
+            from_version,
+            to_version,
+            all_versions,
+        } => {
+            let mode = if list || target.is_none() {
+                "list"
+            } else if diff {
+                "diff"
+            } else if full {
+                "full"
+            } else if section.is_some() {
+                "section"
+            } else if summary {
+                "summary"
+            } else {
+                "summary"
+            };
+            IpcCommand::ArtifactRead {
+                mode: mode.to_string(),
+                target,
+                node_key,
+                section,
+                offset,
+                limit,
+                from_version,
+                to_version,
+                latest_only: !all_versions,
+            }
+        }
+        TopCmd::Submit {
+            name,
+            target_node,
+            content,
+            stdin,
+            from,
+            from_git,
+            metadata_json,
+        } => build_artifact_register_cmd(
+            name,
+            target_node,
+            content,
+            stdin,
+            from,
+            from_git,
+            metadata_json,
+        )?,
+        TopCmd::Note {
+            kind,
+            reset,
+            node,
+            detail,
+            evidence,
+            text,
+        } => {
+            let norm = kind.trim().to_ascii_lowercase();
+            if norm == "wip" || reset {
+                IpcCommand::CheckpointCreate {
+                    trigger: "wip_note".into(),
+                    summary: Some(text),
+                    next_steps: detail,
+                    node_key: node,
+                    reset_context: reset,
+                }
+            } else {
+                let mapped_kind = if norm == "minor" {
+                    "deferred_minor".into()
+                } else {
+                    norm
+                };
+                IpcCommand::LedgerAdd {
+                    kind: mapped_kind,
+                    summary: text,
+                    detail,
+                    evidence_ref: evidence,
+                    node_key: node,
+                }
+            }
+        }
+        TopCmd::Finish {
+            output,
+            summary,
+            summary_file,
+            summary_stdin,
+            artifacts,
+            metadata_json,
+            handoff,
+            handoff_file,
+            signal,
+        } => build_node_report_cmd(
+            output,
+            summary,
+            summary_file,
+            summary_stdin,
+            artifacts,
+            metadata_json,
+            handoff,
+            handoff_file,
+            signal,
+        )?,
+        TopCmd::Block {
+            reason,
+            metadata_json,
+        } => build_node_block_cmd(reason, metadata_json)?,
+        TopCmd::Permit {
+            json,
+            from_file,
+            title,
+            action,
+            resource,
+            reason,
+        } => build_permission_cmd(json, from_file, title, action, resource, reason)?,
+        TopCmd::Expand {
+            target,
+            from_file,
+            items_json,
+            edges_json,
+            no_wait,
+        } => build_dynamic_expand_cmd(target, from_file, items_json, edges_json, no_wait)?,
+        TopCmd::Rework {
+            target,
+            reason,
+            max_reworks,
+        } => IpcCommand::FlowRework {
+            target,
+            reason,
+            max_reworks,
         },
         TopCmd::Flow { sub } => match sub {
             FlowCmd::Status {
@@ -2094,32 +2385,15 @@ async fn main() -> Result<()> {
                 from,
                 from_git,
                 metadata_json,
-            } => {
-                let content_resolved = if stdin {
-                    Some(read_text_arg_or_stdin("-")?)
-                } else {
-                    match content {
-                        Some(raw) => Some(read_text_arg_or_stdin(&raw)?),
-                        None => None,
-                    }
-                };
-                if content_resolved.is_none() && from.is_none() && !from_git {
-                    bail!("请至少指定 --content <text|->、--stdin、--from <path> 或 --from-git 之一");
-                }
-                let metadata = match metadata_json {
-                    Some(raw) => serde_json::from_str(&raw)?,
-                    None => serde_json::json!({}),
-                };
-                IpcCommand::ArtifactRegister {
-                    name,
-                    target_node,
-                    artifact_type: None,
-                    from_path: from.map(|p| p.display().to_string()),
-                    content: content_resolved,
-                    from_git,
-                    metadata,
-                }
-            }
+            } => build_artifact_register_cmd(
+                name,
+                target_node,
+                content,
+                stdin,
+                from,
+                from_git,
+                metadata_json,
+            )?,
             ArtifactCmd::Read {
                 mode,
                 target,
@@ -2200,70 +2474,21 @@ async fn main() -> Result<()> {
                 handoff,
                 handoff_file,
                 signal,
-            } => {
-                let resolved_summary = if summary_stdin {
-                    read_text_arg_or_stdin("-")?
-                } else if let Some(path) = summary_file {
-                    std::fs::read_to_string(&path)
-                        .with_context(|| format!("读取摘要文件 {} 失败", path.display()))?
-                } else if let Some(s) = summary {
-                    s
-                } else {
-                    bail!("请提供 --summary <text>、--summary-file <path> 或 --summary-stdin 之一");
-                };
-                let metadata = match metadata_json {
-                    Some(raw) => serde_json::from_str(&raw)?,
-                    None => serde_json::json!({}),
-                };
-                let mut handoff_pkt = if let Some(path) = handoff_file {
-                    let raw = std::fs::read_to_string(&path)
-                        .with_context(|| format!("读取交接文件 {} 失败", path.display()))?;
-                    Some(zf_contracts::model::HandoffPacket::parse_or_wrap(&raw))
-                } else {
-                    handoff.map(|raw| zf_contracts::model::HandoffPacket::parse_or_wrap(&raw))
-                };
-                if let Some(sig_raw) = signal {
-                    let (sig_kind_str, sig_reason) = match sig_raw.split_once(':') {
-                        Some((k, r)) => (k.trim(), Some(r.trim().to_string()).filter(|s| !s.is_empty())),
-                        None => (sig_raw.trim(), None),
-                    };
-                    let sig_kind = match sig_kind_str.to_ascii_lowercase().as_str() {
-                        "replan" => zf_contracts::model::HandoffSignalKind::Replan,
-                        "escalate" => zf_contracts::model::HandoffSignalKind::Escalate,
-                        "none" => zf_contracts::model::HandoffSignalKind::None,
-                        other => bail!("不支持的 --signal 类型 `{other}`（支持 replan | escalate | none）"),
-                    };
-                    let pkt = handoff_pkt.unwrap_or_else(|| {
-                        zf_contracts::model::HandoffPacket::from_summary(&resolved_summary)
-                    });
-                    handoff_pkt = Some(pkt.with_signal(sig_kind, sig_reason));
-                }
-                IpcCommand::NodeReport {
-                    output,
-                    summary: resolved_summary,
-                    artifacts,
-                    metadata,
-                    handoff: handoff_pkt,
-                }
-            }
+            } => build_node_report_cmd(
+                output,
+                summary,
+                summary_file,
+                summary_stdin,
+                artifacts,
+                metadata_json,
+                handoff,
+                handoff_file,
+                signal,
+            )?,
             NodeCmd::Block {
                 reason,
                 metadata_json,
-            } => {
-                let resolved_reason = if reason == "-" {
-                    read_text_arg_or_stdin("-")?
-                } else {
-                    reason
-                };
-                let metadata = match metadata_json {
-                    Some(raw) => serde_json::from_str(&raw)?,
-                    None => serde_json::json!({}),
-                };
-                IpcCommand::NodeBlock {
-                    reason: resolved_reason,
-                    metadata,
-                }
-            }
+            } => build_node_block_cmd(reason, metadata_json)?,
             NodeCmd::Accept {
                 target,
                 output,
@@ -2333,40 +2558,7 @@ async fn main() -> Result<()> {
                 items_json,
                 edges_json,
                 no_wait,
-            } => {
-                let mut items: Option<Vec<DynamicSplitItem>> = None;
-                let mut edges: Option<Vec<DynamicSplitEdge>> = None;
-
-                if let Some(val) = read_json_value_from_args(None, from_file.as_deref())? {
-                    if val.is_array() {
-                        items = Some(serde_json::from_value(val)?);
-                    } else if let Some(obj) = val.as_object() {
-                        if let Some(iv) = obj.get("items") {
-                            items = Some(serde_json::from_value(iv.clone())?);
-                        }
-                        if let Some(ev) = obj.get("edges") {
-                            edges = Some(serde_json::from_value(ev.clone())?);
-                        }
-                    } else {
-                        bail!("--from-file 内容须为包含 items/edges 的 JSON 对象或 items 数组");
-                    }
-                }
-                if let Some(raw_items) = items_json {
-                    let s = read_text_arg_or_stdin(&raw_items)?;
-                    items = Some(serde_json::from_str(&s)?);
-                }
-                if let Some(raw_edges) = edges_json {
-                    let s = read_text_arg_or_stdin(&raw_edges)?;
-                    edges = Some(serde_json::from_str(&s)?);
-                }
-
-                IpcCommand::DynamicExpand {
-                    target,
-                    wait_for_approval: !no_wait,
-                    items,
-                    edges,
-                }
-            }
+            } => build_dynamic_expand_cmd(target, from_file, items_json, edges_json, no_wait)?,
         },
         TopCmd::Agent { sub } => match sub {
             AgentCmd::List {
@@ -2514,24 +2706,7 @@ async fn main() -> Result<()> {
                     resource,
                     reason,
                 },
-        } => {
-            let payload = if let Some(val) =
-                read_json_value_from_args(json.as_deref(), from_file.as_deref())?
-            {
-                parse_permission_payload(&val).map_err(anyhow::Error::msg)?
-            } else {
-                ApprovalPayload::Permission {
-                    title: title.context("缺少 --title（或改用 --json / --from-file）")?,
-                    action: action.context("缺少 --action")?,
-                    resource: resource.context("缺少 --resource")?,
-                    reason: reason.context("缺少 --reason")?,
-                }
-            };
-            IpcCommand::PermissionRequest {
-                payload,
-                resume_session_id: None,
-            }
-        }
+        } => build_permission_cmd(json, from_file, title, action, resource, reason)?,
         TopCmd::Review { sub } => match sub {
             ReviewCmd::Request {
                 artifact,
@@ -2864,4 +3039,260 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     }
     Ok(())
+}
+
+fn build_artifact_register_cmd(
+    name: String,
+    target_node: Option<String>,
+    content: Option<String>,
+    stdin: bool,
+    from: Option<PathBuf>,
+    from_git: bool,
+    metadata_json: Option<String>,
+) -> Result<IpcCommand> {
+    let content_resolved = if stdin {
+        Some(read_text_arg_or_stdin("-")?)
+    } else {
+        match content {
+            Some(raw) => Some(read_text_arg_or_stdin(&raw)?),
+            None => None,
+        }
+    };
+    if content_resolved.is_none() && from.is_none() && !from_git {
+        bail!("请至少指定 --content <text|->、--stdin、--from <path> 或 --from-git 之一");
+    }
+    let metadata = match metadata_json {
+        Some(raw) => serde_json::from_str(&raw)?,
+        None => serde_json::json!({}),
+    };
+    Ok(IpcCommand::ArtifactRegister {
+        name,
+        target_node,
+        artifact_type: None,
+        from_path: from.map(|p| p.display().to_string()),
+        content: content_resolved,
+        from_git,
+        metadata,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_node_report_cmd(
+    output: String,
+    summary: Option<String>,
+    summary_file: Option<PathBuf>,
+    summary_stdin: bool,
+    artifacts: Vec<String>,
+    metadata_json: Option<String>,
+    handoff: Option<String>,
+    handoff_file: Option<PathBuf>,
+    signal: Option<String>,
+) -> Result<IpcCommand> {
+    let resolved_summary = if summary_stdin {
+        read_text_arg_or_stdin("-")?
+    } else if let Some(path) = summary_file {
+        std::fs::read_to_string(&path)
+            .with_context(|| format!("读取摘要文件 {} 失败", path.display()))?
+    } else if let Some(s) = summary {
+        s
+    } else {
+        bail!("请提供 --summary <text>、--summary-file <path> 或 --summary-stdin 之一");
+    };
+    let metadata = match metadata_json {
+        Some(raw) => serde_json::from_str(&raw)?,
+        None => serde_json::json!({}),
+    };
+    let mut handoff_pkt = if let Some(path) = handoff_file {
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("读取交接文件 {} 失败", path.display()))?;
+        Some(zf_contracts::model::HandoffPacket::parse_or_wrap(&raw))
+    } else {
+        handoff.map(|raw| zf_contracts::model::HandoffPacket::parse_or_wrap(&raw))
+    };
+    if let Some(sig_raw) = signal {
+        let (sig_kind_str, sig_reason) = match sig_raw.split_once(':') {
+            Some((k, r)) => (
+                k.trim(),
+                Some(r.trim().to_string()).filter(|s| !s.is_empty()),
+            ),
+            None => (sig_raw.trim(), None),
+        };
+        let sig_kind = match sig_kind_str.to_ascii_lowercase().as_str() {
+            "replan" => zf_contracts::model::HandoffSignalKind::Replan,
+            "escalate" => zf_contracts::model::HandoffSignalKind::Escalate,
+            "none" => zf_contracts::model::HandoffSignalKind::None,
+            other => bail!("不支持的 --signal 类型 `{other}`（支持 replan | escalate | none）"),
+        };
+        let pkt = handoff_pkt.unwrap_or_else(|| {
+            zf_contracts::model::HandoffPacket::from_summary(&resolved_summary)
+        });
+        handoff_pkt = Some(pkt.with_signal(sig_kind, sig_reason));
+    }
+    Ok(IpcCommand::NodeReport {
+        output,
+        summary: resolved_summary,
+        artifacts,
+        metadata,
+        handoff: handoff_pkt,
+    })
+}
+
+fn build_node_block_cmd(reason: String, metadata_json: Option<String>) -> Result<IpcCommand> {
+    let resolved_reason = if reason == "-" {
+        read_text_arg_or_stdin("-")?
+    } else {
+        reason
+    };
+    let metadata = match metadata_json {
+        Some(raw) => serde_json::from_str(&raw)?,
+        None => serde_json::json!({}),
+    };
+    Ok(IpcCommand::NodeBlock {
+        reason: resolved_reason,
+        metadata,
+    })
+}
+
+fn build_permission_cmd(
+    json: Option<String>,
+    from_file: Option<PathBuf>,
+    title: Option<String>,
+    action: Option<String>,
+    resource: Option<String>,
+    reason: Option<String>,
+) -> Result<IpcCommand> {
+    let payload = if let Some(val) = read_json_value_from_args(json.as_deref(), from_file.as_deref())?
+    {
+        parse_permission_payload(&val).map_err(anyhow::Error::msg)?
+    } else {
+        ApprovalPayload::Permission {
+            title: title.context("缺少 --title（或改用 --json / --from-file）")?,
+            action: action.context("缺少 --action")?,
+            resource: resource.context("缺少 --resource")?,
+            reason: reason.context("缺少 --reason")?,
+        }
+    };
+    Ok(IpcCommand::PermissionRequest {
+        payload,
+        resume_session_id: None,
+    })
+}
+
+fn build_dynamic_expand_cmd(
+    target: String,
+    from_file: Option<PathBuf>,
+    items_json: Option<String>,
+    edges_json: Option<String>,
+    no_wait: bool,
+) -> Result<IpcCommand> {
+    let mut items: Option<Vec<DynamicSplitItem>> = None;
+    let mut edges: Option<Vec<DynamicSplitEdge>> = None;
+
+    if let Some(val) = read_json_value_from_args(None, from_file.as_deref())? {
+        if val.is_array() {
+            items = Some(serde_json::from_value(val)?);
+        } else if let Some(obj) = val.as_object() {
+            if let Some(iv) = obj.get("items") {
+                items = Some(serde_json::from_value(iv.clone())?);
+            }
+            if let Some(ev) = obj.get("edges") {
+                edges = Some(serde_json::from_value(ev.clone())?);
+            }
+        } else {
+            bail!("--from-file 内容须为包含 items/edges 的 JSON 对象或 items 数组");
+        }
+    }
+    if let Some(raw_items) = items_json {
+        let s = read_text_arg_or_stdin(&raw_items)?;
+        items = Some(serde_json::from_str(&s)?);
+    }
+    if let Some(raw_edges) = edges_json {
+        let s = read_text_arg_or_stdin(&raw_edges)?;
+        edges = Some(serde_json::from_str(&s)?);
+    }
+
+    Ok(IpcCommand::DynamicExpand {
+        target,
+        wait_for_approval: !no_wait,
+        items,
+        edges,
+    })
+}
+
+#[cfg(test)]
+mod v7_cli_tests {
+    use super::*;
+
+    #[test]
+    fn parse_minimal_6_plus_4_and_hidden_aliases() {
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "status"]).unwrap().cmd,
+            TopCmd::Status { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "read", "n1.spec"]).unwrap().cmd,
+            TopCmd::Read { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "submit", "spec", "--content", "ok"])
+                .unwrap()
+                .cmd,
+            TopCmd::Submit { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "note", "--kind", "wip", "--reset", "进度"])
+                .unwrap()
+                .cmd,
+            TopCmd::Note { reset: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "finish", "--output", "next", "--summary", "完成"])
+                .unwrap()
+                .cmd,
+            TopCmd::Finish { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "block", "--reason", "缺依赖"])
+                .unwrap()
+                .cmd,
+            TopCmd::Block { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "expand", "--target", "wave-execute"])
+                .unwrap()
+                .cmd,
+            TopCmd::Expand { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "rework", "--target", "n1", "--reason", "返工"])
+                .unwrap()
+                .cmd,
+            TopCmd::Rework { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "zf",
+                "dispatch",
+                "run",
+                "--target",
+                "n1",
+                "--focus",
+                "聚焦接口",
+            ])
+            .unwrap()
+            .cmd,
+            TopCmd::Dispatch { .. }
+        ));
+        // 隐藏兼容旧命令仍可正常解析
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "context"]).unwrap().cmd,
+            TopCmd::Context { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "artifact", "register", "--name", "spec", "--content", "x"])
+                .unwrap()
+                .cmd,
+            TopCmd::Artifact { .. }
+        ));
+    }
 }

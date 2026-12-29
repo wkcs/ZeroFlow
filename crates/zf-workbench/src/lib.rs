@@ -18,9 +18,9 @@ pub use service::{
     AgentProfileInput, ArtifactPreviewDto, AssetAgentDto, AssetMarketCatalogDto,
     AssetPluginExportResultDto, AssetPluginSummaryDto, AssetTemplateDto, AssetWorkflowDto,
     ChatAttachmentInput, ChatAttachmentPreviewDto, ExecuteOutcomeDto, ExportCustomAssetPluginInput,
-    FlowDetailDto, FsDirListingDto, FsEntryDto, FsFileContentDto, FsSearchHitDto,
+    FleetAuditBundleDto, FlowDetailDto, FsDirListingDto, FsEntryDto, FsFileContentDto, FsSearchHitDto,
     HookCapabilitiesDto, HostInfoDto, MarketPublishParams, MergedConfigPreviewDto,
-    ModelDescriptorDto, RecoveryDto, RuntimeCapabilityDto, RuntimeCommandsResultDto,
+    ModelDescriptorDto, PromptTemplateItemDto, RecoveryDto, RuntimeCapabilityDto, RuntimeCommandsResultDto,
     RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto, SharedMcpInput, SharedTemplateInput,
     SlashCommandDescriptorDto, WorkflowValidationDto, WorkspaceConfigInput,
 };

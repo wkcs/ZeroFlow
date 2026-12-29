@@ -2,6 +2,7 @@ import { type ReactNode, useState } from "react";
 import {
   Check,
   Cpu,
+  FileCode2,
   Monitor,
   Moon,
   Palette,
@@ -9,6 +10,7 @@ import {
   SlidersHorizontal,
   Sun,
 } from "lucide-react";
+import { PromptOverridesPane } from "../components/config/PromptOverridesPane";
 import {
   Badge,
   Button,
@@ -34,7 +36,7 @@ import type { PluginDescriptor, RuntimeView } from "../types";
 import { PluginsView } from "./PluginsView";
 import { RuntimesView } from "./RuntimesView";
 
-export type SettingsSection = "appearance" | "runtimes" | "extensions";
+export type SettingsSection = "appearance" | "runtimes" | "prompts" | "extensions";
 
 interface Props {
   initialSection?: SettingsSection;
@@ -86,6 +88,11 @@ export function SettingsView({
         runtimeConfigs.length > 0
           ? `${readyRuntimesCount}/${enabledRuntimesCount}`
           : undefined,
+    },
+    {
+      id: "prompts",
+      label: t("settings.tabPrompts"),
+      icon: <FileCode2 size={14} strokeWidth={1.5} />,
     },
     {
       id: "extensions",
@@ -312,6 +319,8 @@ export function SettingsView({
             remoteLabel={remoteLabel}
           />
         )}
+
+        {section === "prompts" && <PromptOverridesPane />}
 
         {section === "extensions" && (
           <PluginsView

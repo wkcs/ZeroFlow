@@ -55,6 +55,25 @@ pub struct MarketPublishParams<'a> {
     pub layout_json: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetAuditBundleDto {
+    pub report: zf_engine::observability::FleetAuditReport,
+    pub recent_incidents: Vec<zf_contracts::model::IncidentRecord>,
+    pub overlays: Vec<zf_contracts::model::EvolutionOverlayRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptTemplateItemDto {
+    pub key: String,
+    pub rel_path: String,
+    pub source: String,
+    pub template_version: String,
+    pub active_content: String,
+    pub builtin_content: String,
+    pub has_user_override: bool,
+    pub has_evolution_override: bool,
+}
+
 /// 资产插件摘要 DTO（用于资产集市与插件管理视图）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetPluginSummaryDto {
@@ -1802,6 +1821,202 @@ impl WorkbenchBackend {
             by_node,
             recent: records.into_iter().take(40).collect(),
         })
+    }
+
+    fn resolve_audit_workspace_id(&self, workspace_id: Option<&str>) -> Option<String> {
+        if let Some(ws) = workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(ws.to_string());
+        }
+        self.store
+            .list_workspaces()
+            .ok()
+            .and_then(|list| list.into_iter().next().map(|w| w.id))
+    }
+
+    /// 跨 Flow 统一审计聚合包（KPI、Top Incident、分组指标、近期 Incidents 与演化覆写清单）。
+    pub async fn svc_get_fleet_audit(
+        &self,
+        workspace_id: Option<&str>,
+        workflow_id: Option<&str>,
+        model_id: Option<&str>,
+        template_version: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<FleetAuditBundleDto, String> {
+        let overlays = self
+            .store
+            .list_evolution_overlays(None, None)
+            .unwrap_or_default();
+        let Some(ws_id) = self.resolve_audit_workspace_id(workspace_id) else {
+            return Ok(FleetAuditBundleDto {
+                report: zf_engine::observability::FleetAuditReport {
+                    flows_count: 0,
+                    nodes_total: 0,
+                    node_first_pass_rate: 1.0,
+                    artifacts_total: 0,
+                    artifact_first_pass_rate: 1.0,
+                    avg_artifact_versions: 0.0,
+                    total_incidents: 0,
+                    top_incidents: Vec::new(),
+                    by_model: Vec::new(),
+                    by_template_version: Vec::new(),
+                    active_overlays_count: overlays
+                        .iter()
+                        .filter(|o| o.status == zf_contracts::model::OverlayStatus::Active)
+                        .count(),
+                    ineffective_overlays_count: overlays
+                        .iter()
+                        .filter(|o| o.status == zf_contracts::model::OverlayStatus::Ineffective)
+                        .count(),
+                },
+                recent_incidents: Vec::new(),
+                overlays,
+            });
+        };
+        let (engine, _) = self
+            .get_workspace_services(&ws_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let filter = zf_engine::observability::FleetAuditFilter {
+            workspace_id: Some(ws_id.clone()),
+            workflow_id: workflow_id.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+            model_id: model_id.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+            template_version: template_version
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            category: category.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        };
+        let report = zf_engine::observability::fleet_audit(&engine, &filter)
+            .map_err(|e| e.to_string())?;
+        let recent_incidents = self
+            .store
+            .list_incidents(
+                Some(&ws_id),
+                None,
+                filter.workflow_id.as_deref(),
+                filter.category.as_deref(),
+                Some(100),
+            )
+            .unwrap_or_default();
+        Ok(FleetAuditBundleDto {
+            report,
+            recent_incidents,
+            overlays,
+        })
+    }
+
+    /// 列出已保存的回归评估用例。
+    pub fn svc_list_eval_cases(
+        &self,
+        workflow_id: Option<&str>,
+    ) -> Result<Vec<zf_contracts::model::EvalCaseRecord>, String> {
+        let wf = workflow_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        self.store
+            .list_eval_cases(wf, false)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 对指定工作流运行 Eval 回归套件对比（Baseline vs Candidate Overlay）。
+    pub async fn svc_run_eval_suite(
+        &self,
+        workspace_id: Option<&str>,
+        workflow_id: Option<&str>,
+        candidate_overlay_id: Option<&str>,
+    ) -> Result<zf_engine::observability::EvalSuiteReport, String> {
+        let ws_id = self
+            .resolve_audit_workspace_id(workspace_id)
+            .ok_or_else(|| "当前尚无已登记的工作空间，无法运行评测套件".to_string())?;
+        let (engine, _) = self
+            .get_workspace_services(&ws_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let wf = workflow_id.map(str::trim).filter(|s| !s.is_empty());
+        let ov = candidate_overlay_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        zf_engine::observability::run_eval_suite(&engine, wf, ov).map_err(|e| e.to_string())
+    }
+
+    fn build_prompt_template_item(
+        &self,
+        tpl: zf_contracts::prompts::PromptTemplate,
+    ) -> PromptTemplateItemDto {
+        let rel = tpl.rel_path();
+        let builtin_content = tpl.builtin_source().to_string();
+        let evo_path = self.data_dir.join("evolution").join("prompts").join(rel);
+        let user_path = self.data_dir.join("prompts").join(rel);
+        let evo_raw = std::fs::read_to_string(&evo_path).ok();
+        let user_raw = std::fs::read_to_string(&user_path).ok();
+        let has_evolution_override = evo_raw.is_some();
+        let has_user_override = user_raw.is_some();
+        let (source, active_content) = if let Some(raw) = evo_raw {
+            ("evolution_overlay".to_string(), raw)
+        } else if let Some(raw) = user_raw {
+            ("user_override".to_string(), raw)
+        } else {
+            ("builtin".to_string(), builtin_content.clone())
+        };
+        let template_version = blake3::hash(active_content.as_bytes()).to_hex()[..12].to_string();
+        PromptTemplateItemDto {
+            key: format!("{tpl:?}"),
+            rel_path: rel.to_string(),
+            source,
+            template_version,
+            active_content,
+            builtin_content,
+            has_user_override,
+            has_evolution_override,
+        }
+    }
+
+    fn find_prompt_template_by_rel(
+        rel_path: &str,
+    ) -> Result<zf_contracts::prompts::PromptTemplate, String> {
+        let clean = rel_path.trim().replace('\\', "/");
+        zf_contracts::prompts::PromptTemplate::ALL
+            .into_iter()
+            .find(|t| t.rel_path() == clean)
+            .ok_or_else(|| format!("未知内置系统提示词模板 `{rel_path}`"))
+    }
+
+    /// 列出全部 11 个内置 `.md.j2` 系统提示词模板及覆写状态。
+    pub fn svc_list_prompt_templates(&self) -> Result<Vec<PromptTemplateItemDto>, String> {
+        Ok(zf_contracts::prompts::PromptTemplate::ALL
+            .into_iter()
+            .map(|t| self.build_prompt_template_item(t))
+            .collect())
+    }
+
+    /// 校验并保存用户级系统提示词模板覆写（`$ZEROFLOW_HOME/prompts/<rel_path>`）。
+    pub fn svc_save_prompt_template_override(
+        &self,
+        rel_path: &str,
+        content: &str,
+    ) -> Result<PromptTemplateItemDto, String> {
+        let tpl = Self::find_prompt_template_by_rel(rel_path)?;
+        zf_contracts::prompts::validate_prompt_template_syntax(tpl.rel_path(), content)
+            .map_err(|e| e.to_string())?;
+        let dest = self.data_dir.join("prompts").join(tpl.rel_path());
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&dest, content.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(self.build_prompt_template_item(tpl))
+    }
+
+    /// 删除用户级系统提示词模板覆写，回退至内置或演化覆写版本。
+    pub fn svc_reset_prompt_template_override(
+        &self,
+        rel_path: &str,
+    ) -> Result<PromptTemplateItemDto, String> {
+        let tpl = Self::find_prompt_template_by_rel(rel_path)?;
+        let dest = self.data_dir.join("prompts").join(tpl.rel_path());
+        if dest.is_file() {
+            std::fs::remove_file(&dest).map_err(|e| e.to_string())?;
+        }
+        Ok(self.build_prompt_template_item(tpl))
     }
 
     pub fn svc_list_workspace_worktrees(

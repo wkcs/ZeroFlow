@@ -20,12 +20,13 @@ use zf_store::{
 pub use zf_workbench::service::{
     AgentProfileInput, ArtifactPreviewDto, ChatAttachmentInput, ChatAttachmentPreviewDto,
     ConfigProvenanceItemDto, EffectiveNodeConfigDto, EffectiveNodeConfigInput, ExecuteOutcomeDto,
-    FlowDetailDto, FlowOverviewDto, FlowStageOverviewDto, FsDirListingDto, FsEntryDto,
-    FsFileContentDto, FsSearchHitDto, HostInfoDto, MarketPublishParams, McpDiscoveredToolDto,
-    McpTestResultDto, MergedConfigPreviewDto, ModelDescriptorDto, NodeOverrideInput,
-    NotificationChannelInput, RecoveryDto, RuntimeCapabilityDto, RuntimeCommandsResultDto,
-    RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto, SaveSharedSkillInput, SharedMcpInput,
-    SlashCommandDescriptorDto, TimeTravelForkOutcome, WorkflowValidationDto, WorkspaceConfigInput,
+    FleetAuditBundleDto, FlowDetailDto, FlowOverviewDto, FlowStageOverviewDto, FsDirListingDto,
+    FsEntryDto, FsFileContentDto, FsSearchHitDto, HostInfoDto, MarketPublishParams,
+    McpDiscoveredToolDto, McpTestResultDto, MergedConfigPreviewDto, ModelDescriptorDto,
+    NodeOverrideInput, NotificationChannelInput, PromptTemplateItemDto, RecoveryDto,
+    RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
+    RuntimeViewDto, SaveSharedSkillInput, SharedMcpInput, SlashCommandDescriptorDto,
+    TimeTravelForkOutcome, WorkflowValidationDto, WorkspaceConfigInput,
 };
 pub use zf_workbench::terminal::{PtyOpenResultDto, PtyOutputEventDto};
 
@@ -2295,6 +2296,149 @@ pub async fn get_metrics_summary(
             sess.call_typed(
                 "get_metrics_summary",
                 serde_json::json!({ "flow_id": flow_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_fleet_audit(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: Option<String>,
+    workflow_id: Option<String>,
+    model_id: Option<String>,
+    template_version: Option<String>,
+    category: Option<String>,
+) -> Result<FleetAuditBundleDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_get_fleet_audit(
+                    workspace_id.as_deref(),
+                    workflow_id.as_deref(),
+                    model_id.as_deref(),
+                    template_version.as_deref(),
+                    category.as_deref(),
+                )
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "get_fleet_audit",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "workflow_id": workflow_id,
+                    "model_id": model_id,
+                    "template_version": template_version,
+                    "category": category,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn list_eval_cases(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workflow_id: Option<String>,
+) -> Result<Vec<zf_contracts::model::EvalCaseRecord>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_list_eval_cases(workflow_id.as_deref()),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "list_eval_cases",
+                serde_json::json!({ "workflow_id": workflow_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn run_eval_suite(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: Option<String>,
+    workflow_id: Option<String>,
+    candidate_overlay_id: Option<String>,
+) -> Result<zf_engine::observability::EvalSuiteReport, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_run_eval_suite(
+                    workspace_id.as_deref(),
+                    workflow_id.as_deref(),
+                    candidate_overlay_id.as_deref(),
+                )
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "run_eval_suite",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "workflow_id": workflow_id,
+                    "candidate_overlay_id": candidate_overlay_id,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn list_prompt_templates(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<Vec<PromptTemplateItemDto>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_list_prompt_templates(),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("list_prompt_templates", serde_json::json!({}))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn save_prompt_template_override(
+    window: Window,
+    router: State<'_, AppRouter>,
+    rel_path: String,
+    content: String,
+) -> Result<PromptTemplateItemDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router
+            .local
+            .svc_save_prompt_template_override(&rel_path, &content),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "save_prompt_template_override",
+                serde_json::json!({ "rel_path": rel_path, "content": content }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn reset_prompt_template_override(
+    window: Window,
+    router: State<'_, AppRouter>,
+    rel_path: String,
+) -> Result<PromptTemplateItemDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_reset_prompt_template_override(&rel_path),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "reset_prompt_template_override",
+                serde_json::json!({ "rel_path": rel_path }),
             )
             .await
         }

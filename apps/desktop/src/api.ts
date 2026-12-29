@@ -19,7 +19,10 @@ import type {
   ChatAttachmentUpload,
   EffectiveNodeConfig,
   EffectiveNodeConfigInput,
+  EvalCaseRecord,
+  EvalSuiteReport,
   ExportCustomAssetPluginInput,
+  FleetAuditBundle,
   FlowDetail,
   FlowMetricsSummary,
   FlowOverview,
@@ -45,6 +48,7 @@ import type {
   PlaybookExportRequest,
   PlaybookExportResult,
   PluginDescriptor,
+  PromptTemplateItem,
   RemoteConnectionStatus,
   RemoteInventory,
   RemoteProbeResult,
@@ -651,6 +655,56 @@ export const api = {
     isTauriEnv()
       ? call<FlowMetricsSummary>("get_metrics_summary", { flowId: flowId ?? null })
       : mockBackend.getMetricsSummary(flowId ?? null),
+
+  getFleetAudit: (params?: {
+    workspaceId?: string | null;
+    workflowId?: string | null;
+    modelId?: string | null;
+    templateVersion?: string | null;
+    category?: string | null;
+  }) =>
+    isTauriEnv()
+      ? call<FleetAuditBundle>("get_fleet_audit", {
+          workspaceId: params?.workspaceId ?? null,
+          workflowId: params?.workflowId ?? null,
+          modelId: params?.modelId ?? null,
+          templateVersion: params?.templateVersion ?? null,
+          category: params?.category ?? null,
+        })
+      : mockBackend.getFleetAudit(params),
+
+  listEvalCases: (workflowId?: string | null) =>
+    isTauriEnv()
+      ? call<EvalCaseRecord[]>("list_eval_cases", { workflowId: workflowId ?? null })
+      : mockBackend.listEvalCases(workflowId ?? null),
+
+  runEvalSuite: (params?: {
+    workspaceId?: string | null;
+    workflowId?: string | null;
+    candidateOverlayId?: string | null;
+  }) =>
+    isTauriEnv()
+      ? call<EvalSuiteReport>("run_eval_suite", {
+          workspaceId: params?.workspaceId ?? null,
+          workflowId: params?.workflowId ?? null,
+          candidateOverlayId: params?.candidateOverlayId ?? null,
+        })
+      : mockBackend.runEvalSuite(params),
+
+  listPromptTemplates: () =>
+    isTauriEnv()
+      ? call<PromptTemplateItem[]>("list_prompt_templates")
+      : mockBackend.listPromptTemplates(),
+
+  savePromptTemplateOverride: (relPath: string, content: string) =>
+    isTauriEnv()
+      ? call<PromptTemplateItem>("save_prompt_template_override", { relPath, content })
+      : mockBackend.savePromptTemplateOverride(relPath, content),
+
+  resetPromptTemplateOverride: (relPath: string) =>
+    isTauriEnv()
+      ? call<PromptTemplateItem>("reset_prompt_template_override", { relPath })
+      : mockBackend.resetPromptTemplateOverride(relPath),
 
   listWorkspaceWorktrees: (workspaceId: string) =>
     isTauriEnv()

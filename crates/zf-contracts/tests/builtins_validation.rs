@@ -208,7 +208,7 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
     assert!(!root.join("builtins/templates").exists());
     assert!(!root.join("builtins/workflows").exists());
 
-    // 3. 校验官方已下线旧插件不再存在于 official-plugins/，仅保留完整的 superpowers 插件包
+    // 3. 校验官方已下线旧插件不再存在于 official-plugins/，保留 superpowers v7.0 与 research-synthesis 非研发示范流
     assert!(!root.join("official-plugins/feature-delivery").exists());
     assert!(!root.join("official-plugins/hotfix-triage").exists());
 
@@ -218,8 +218,8 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
     let wf_yaml = std::fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let wf = parse_workflow_yaml(&wf_yaml).unwrap();
     assert_eq!(wf.id, pkg_name);
+    assert_eq!(wf.version, "7.0.0");
     assert_eq!(wf.orchestrator.agent, "zf.core/orchestrator");
-    // Superpowers 必须禁用运行时原生子智能体：子任务一律经 ZeroFlow 节点派发，避免双派发协议冲突与脱离托管的交接丢失
     assert!(wf.security_floor.disallow_native_subagent);
     assert!(wf.security_floor.readonly_zeroflow);
     assert!(wf.security_floor.disallow_native_ask);
@@ -248,23 +248,14 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
     }
     assert_eq!(sp_agent_count, 8, "superpowers 插件必须包含 8 个专用 Agent");
 
-    // 校验包内 15 个原版 Superpowers Skill 均完整无阉割、遵循 CSO 规范且解耦 builtins/templates/
+    // 校验包内 6 个去壳留魂原生方法论 sp-* Skill 均遵循中文 CSO 规范且解耦 builtins/templates/
     let expected_skills = [
-        "brainstorming",
-        "diagnosing-superpowers",
-        "dispatching-parallel-agents",
-        "executing-plans",
-        "finishing-a-development-branch",
-        "receiving-code-review",
-        "requesting-code-review",
-        "subagent-driven-development",
-        "systematic-debugging",
-        "test-driven-development",
-        "using-git-worktrees",
-        "using-superpowers",
-        "verification-before-completion",
-        "writing-plans",
-        "writing-skills",
+        "sp-brainstorming",
+        "sp-code-review",
+        "sp-debugging",
+        "sp-planning",
+        "sp-tdd",
+        "sp-verification",
     ];
     let mut actual_skills = Vec::new();
     for entry in std::fs::read_dir(pkg_dir.join("skills")).unwrap() {
@@ -284,7 +275,7 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
                 .unwrap_or("");
             assert!(
                 contains_cjk(desc_line),
-                "Skill {:?} 的 description 必须已翻译为中文: {desc_line}",
+                "Skill {:?} 的 description 必须为中文: {desc_line}",
                 sk_md
             );
             assert!(
@@ -302,42 +293,35 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
         }
     }
     actual_skills.sort();
-    assert_eq!(actual_skills, expected_skills, "必须完整包含 15 个原版 Superpowers Skill 目录");
+    assert_eq!(
+        actual_skills, expected_skills,
+        "v7.0 superpowers 插件应保留恰好 6 个 sp-* 原生方法论 Skill"
+    );
 
-    // 校验关键配套脚本与参考文件完整存在
+    // 校验保留的配套可视化与调试辅助脚本完整存在
     for rel in [
-        "skills/brainstorming/scripts/start-server.sh",
-        "skills/brainstorming/scripts/stop-server.sh",
-        "skills/brainstorming/scripts/server.cjs",
-        "skills/brainstorming/scripts/helper.js",
-        "skills/brainstorming/scripts/frame-template.html",
-        "skills/subagent-driven-development/scripts/sdd-workspace",
-        "skills/subagent-driven-development/scripts/sdd-repo",
-        "skills/subagent-driven-development/scripts/task-brief",
-        "skills/subagent-driven-development/scripts/review-package",
-        "skills/subagent-driven-development/references/fix-loop.md",
-        "skills/executing-plans/scripts/task-start",
-        "skills/executing-plans/scripts/task-done",
-        "skills/systematic-debugging/find-polluter.sh",
-        "skills/diagnosing-superpowers/prompts/analyst-common.md",
-        "skills/using-superpowers/references/zeroflow-tools.md",
-        "skills/writing-skills/render-graphs.js",
+        "skills/sp-brainstorming/scripts/start-server.sh",
+        "skills/sp-brainstorming/scripts/stop-server.sh",
+        "skills/sp-brainstorming/scripts/server.cjs",
+        "skills/sp-brainstorming/scripts/helper.js",
+        "skills/sp-brainstorming/scripts/frame-template.html",
+        "skills/sp-brainstorming/visual-companion.md",
+        "skills/sp-tdd/writing-good-tests.md",
+        "skills/sp-debugging/find-polluter.sh",
+        "skills/sp-debugging/root-cause-tracing.md",
+        "skills/sp-debugging/defense-in-depth.md",
+        "skills/sp-debugging/condition-based-waiting.md",
     ] {
-        assert!(pkg_dir.join(rel).is_file(), "缺少原版 Superpowers 配套文件: {rel}");
+        assert!(pkg_dir.join(rel).is_file(), "缺少 Superpowers v7.0 配套文件: {rel}");
     }
 
-    // 校验默认产物存放规则已按 ZeroFlow 规范改造（$ZF_STAGE_DIR + zf artifact register）
-    let bs_md = std::fs::read_to_string(pkg_dir.join("skills/brainstorming/SKILL.md")).unwrap();
-    assert!(bs_md.contains("ZF_STAGE_DIR") && bs_md.contains("zf artifact register"));
-    let wp_md = std::fs::read_to_string(pkg_dir.join("skills/writing-plans/SKILL.md")).unwrap();
-    assert!(wp_md.contains("ZF_STAGE_DIR") && wp_md.contains("zf artifact register"));
-    let sdd_ws = std::fs::read_to_string(
-        pkg_dir.join("skills/subagent-driven-development/scripts/sdd-workspace"),
-    )
-    .unwrap();
-    assert!(sdd_ws.contains("ZF_STAGE_DIR"));
+    // 校验默认产物存放规则使用 $ZF_STAGE_DIR 与 6+4 极简 CLI（zf submit）
+    let bs_md = std::fs::read_to_string(pkg_dir.join("skills/sp-brainstorming/SKILL.md")).unwrap();
+    assert!(bs_md.contains("ZF_STAGE_DIR") && bs_md.contains("zf submit"));
+    let wp_md = std::fs::read_to_string(pkg_dir.join("skills/sp-planning/SKILL.md")).unwrap();
+    assert!(wp_md.contains("ZF_STAGE_DIR") && wp_md.contains("zf submit"));
     let bs_start =
-        std::fs::read_to_string(pkg_dir.join("skills/brainstorming/scripts/start-server.sh"))
+        std::fs::read_to_string(pkg_dir.join("skills/sp-brainstorming/scripts/start-server.sh"))
             .unwrap();
     assert!(bs_start.contains("ZF_STAGE_DIR"));
 
@@ -373,23 +357,44 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
     }
 
     // 4. 校验合并配置自动注入 zf-core（执行角色）与 zf-orchestrator（编排角色）
-    let impl_node = find_node_spec(&wf, "sdd-execute/task/implement").unwrap();
+    let impl_node = find_node_spec(&wf, "wave-execute/task/implement").unwrap();
     let dev_agent =
         parse_agent_markdown(&std::fs::read_to_string(pkg_dir.join("agents/tdd-implementer.md")).unwrap())
             .unwrap();
     let eff_exec = resolve_effective_node_config(&wf, impl_node, Some(&dev_agent.manifest));
     assert!(eff_exec.skills.iter().any(|s| s == "zf-core"));
     assert!(!eff_exec.skills.iter().any(|s| s == "zf-orchestrator"));
-    assert!(eff_exec.skills.iter().any(|s| s == "test-driven-development"));
+    assert!(eff_exec.skills.iter().any(|s| s == "sp-tdd"));
     assert!(eff_exec.mcp.iter().any(|m| m == "zeroflow-ui"));
     assert!(!eff_exec.mcp.iter().any(|m| m == "zeroflow-core"));
     assert!(eff_exec.hooks.iter().any(|h| h == "protect-zeroflow-dir"));
 
-    let sdd_wf_node = wf.nodes.iter().find(|n| n.id == "sdd-execute").unwrap();
+    let wave_wf_node = wf.nodes.iter().find(|n| n.id == "wave-execute").unwrap();
     let orch_agent =
         parse_agent_markdown(&std::fs::read_to_string(root.join("builtins/agents/orchestrator.md")).unwrap())
             .unwrap();
-    let eff_orch = resolve_effective_node_config(&wf, sdd_wf_node, Some(&orch_agent.manifest));
+    let eff_orch = resolve_effective_node_config(&wf, wave_wf_node, Some(&orch_agent.manifest));
     assert!(eff_orch.skills.iter().any(|s| s == "zf-core"));
     assert!(eff_orch.skills.iter().any(|s| s == "zf-orchestrator"));
+
+    // 5. 校验非研发示范流插件 research-synthesis 完整性（零 Git 依赖）
+    let rs_dir = root.join("official-plugins/research-synthesis");
+    assert!(rs_dir.join("zfw.toml").is_file(), "缺少 research-synthesis/zfw.toml");
+    let rs_yaml = std::fs::read_to_string(rs_dir.join("workflow.zf.yaml")).unwrap();
+    let rs_wf = parse_workflow_yaml(&rs_yaml).unwrap();
+    assert_eq!(rs_wf.id, "research-synthesis");
+    assert!(rs_wf.nodes.iter().any(|n| n.id == "evidence-gather"));
+    let mut rs_agents = vec![rs_wf.orchestrator.agent.clone()];
+    let mut rs_skills = rs_wf.shared.skills.clone();
+    let mut rs_templates = Vec::new();
+    collect_referenced_assets(&rs_wf.nodes, &mut rs_agents, &mut rs_skills, &mut rs_templates);
+    for a in rs_agents {
+        assert!(asset_exists_in_pkg_or_core(&root, &rs_dir, &a), "research-synthesis 缺少 Agent: {a}");
+    }
+    for s in rs_skills {
+        assert!(skill_exists_in_pkg_or_core(&root, &rs_dir, &s), "research-synthesis 缺少 Skill: {s}");
+    }
+    for t in rs_templates {
+        assert!(rs_dir.join(&t).is_file(), "research-synthesis 缺少模板: {t}");
+    }
 }

@@ -104,7 +104,7 @@ const RETROSPECT_MD: &str = "---\ntitle: 7 维度开发复盘与 RSI 改进报�
 const REVIEW_REPORT_MD: &str = "---\ntitle: 两阶段独立代码审查报告\nstatus: final\n---\n# 两阶段独立代码审查报告\n\n## 1. 审查结论总览\n- 规格符合度（Spec Compliance）：通过\n- 代码质量（Code Quality）：Approved\n\n## 2. 亮点（Strengths）\n清晰简洁。\n\n## 3. 发现问题分级（每条须附 `file:line` 证据）\n### Critical（必须修复）\n无。\n### Important（应该修复）\n无。\n### Minor（延后记录至账本）\n无。\n\n## 4. 无法从 Diff 直接验证的项（如有）\n无。\n\n## 5. 验证命令新鲜输出\ncargo test passed (exit 0)\n";
 
 fn run_sdd_execute_flow(engine: &WorkflowEngine, store: &Store, flow_id: &str) {
-    let expanded = engine.expand_dynamic_node(flow_id, "sdd-execute").unwrap();
+    let expanded = engine.expand_dynamic_node(flow_id, "wave-execute").unwrap();
     assert_eq!(expanded.status, "waiting_plan_approval");
     let gate = store
         .list_approvals(flow_id)
@@ -116,49 +116,49 @@ fn run_sdd_execute_flow(engine: &WorkflowEngine, store: &Store, flow_id: &str) {
         .submit_approval(&gate.approval_id, ApprovalVerdict::Approve { summary: None })
         .unwrap();
 
-    engine.dispatch_node(flow_id, "sdd-execute/task-1").unwrap();
+    engine.dispatch_node(flow_id, "wave-execute/task-1").unwrap();
     engine
-        .dispatch_node(flow_id, "sdd-execute/task-1/implement")
+        .dispatch_node(flow_id, "wave-execute/task-1/implement")
         .unwrap();
     register_md(
         engine,
         flow_id,
-        "sdd-execute/task-1/implement",
+        "wave-execute/task-1/implement",
         "code-changes",
         "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n+pub fn ok() {}\n",
     );
     engine
-        .complete_node_with_output(flow_id, "sdd-execute/task-1/implement", Some("next"), None)
+        .complete_node_with_output(flow_id, "wave-execute/task-1/implement", Some("next"), None)
         .unwrap();
     engine
-        .dispatch_node(flow_id, "sdd-execute/task-1/task-review")
+        .dispatch_node(flow_id, "wave-execute/task-1/task-review")
         .unwrap();
     register_md(
         engine,
         flow_id,
-        "sdd-execute/task-1/task-review",
+        "wave-execute/task-1/task-review",
         "review-report",
         REVIEW_REPORT_MD,
     );
     engine
         .complete_node_with_output(
             flow_id,
-            "sdd-execute/task-1/task-review",
+            "wave-execute/task-1/task-review",
             Some("next"),
             None,
         )
         .unwrap();
     engine
-        .complete_node_with_output(flow_id, "sdd-execute/task-1/end", Some("next"), None)
+        .complete_node_with_output(flow_id, "wave-execute/task-1/end", Some("next"), None)
         .unwrap();
     engine
-        .complete_node_with_output(flow_id, "sdd-execute/task-1", Some("next"), None)
+        .complete_node_with_output(flow_id, "wave-execute/task-1", Some("next"), None)
         .unwrap();
     engine
-        .complete_node_with_output(flow_id, "sdd-execute/end", Some("next"), None)
+        .complete_node_with_output(flow_id, "wave-execute/end", Some("next"), None)
         .unwrap();
     engine
-        .complete_node_with_output(flow_id, "sdd-execute", Some("next"), None)
+        .complete_node_with_output(flow_id, "wave-execute", Some("next"), None)
         .unwrap();
 }
 
@@ -230,7 +230,7 @@ async fn superpowers_three_branches_convergence_and_quick_escalation_e2e() {
     approve_review_artifact(&engine, f_feat, "write-plan", "write-plan.impl-plan");
     engine.complete_node_with_output(f_feat, "write-plan", Some("next"), None).unwrap();
 
-    assert_eq!(store.get_node(f_feat, "sdd-execute").unwrap().status, "ready");
+    assert_eq!(store.get_node(f_feat, "wave-execute").unwrap().status, "ready");
     run_sdd_execute_flow(&engine, &store, f_feat);
     assert_eq!(store.get_node(f_feat, "verify-and-finish").unwrap().status, "ready");
 
@@ -260,7 +260,7 @@ async fn superpowers_three_branches_convergence_and_quick_escalation_e2e() {
     assert_eq!(store.get_node(f_bug, "debug-diagnose").unwrap().status, "ready");
     assert_eq!(store.get_node(f_bug, "brainstorm").unwrap().status, "skipped");
     assert_eq!(store.get_node(f_bug, "write-plan").unwrap().status, "skipped");
-    assert_eq!(store.get_node(f_bug, "sdd-execute").unwrap().status, "skipped");
+    assert_eq!(store.get_node(f_bug, "wave-execute").unwrap().status, "skipped");
     assert_eq!(store.get_node(f_bug, "quick-execute").unwrap().status, "skipped");
 
     engine.dispatch_node(f_bug, "debug-diagnose").unwrap();
@@ -271,7 +271,7 @@ async fn superpowers_three_branches_convergence_and_quick_escalation_e2e() {
     assert_eq!(store.get_node(f_bug, "verify-and-finish").unwrap().status, "ready");
 
     // 路径 C：quick 分支遇范围膨胀走 error -> brainstorm 从 skipped 重激活为 ready，
-    // 且 write-plan 与 sdd-execute 从 skipped 复位为 pending，最终正常收敛至 end
+    // 且 write-plan 与 wave-execute 从 skipped 复位为 pending，最终正常收敛至 end
     let f_quick = "sp-quick-003";
     engine
         .start_flow(f_quick, &wf_yaml, serde_json::json!({ "user_request": "改按钮文案" }))
@@ -284,7 +284,7 @@ async fn superpowers_three_branches_convergence_and_quick_escalation_e2e() {
     assert_eq!(store.get_node(f_quick, "quick-execute").unwrap().status, "ready");
     assert_eq!(store.get_node(f_quick, "brainstorm").unwrap().status, "skipped");
     assert_eq!(store.get_node(f_quick, "write-plan").unwrap().status, "skipped");
-    assert_eq!(store.get_node(f_quick, "sdd-execute").unwrap().status, "skipped");
+    assert_eq!(store.get_node(f_quick, "wave-execute").unwrap().status, "skipped");
 
     engine.dispatch_node(f_quick, "quick-execute").unwrap();
     register_md(&engine, f_quick, "quick-execute", "quick-report", "# 发现涉及跨模块架构调整");
@@ -293,7 +293,7 @@ async fn superpowers_three_branches_convergence_and_quick_escalation_e2e() {
 
     assert_eq!(store.get_node(f_quick, "brainstorm").unwrap().status, "ready");
     assert_eq!(store.get_node(f_quick, "write-plan").unwrap().status, "pending");
-    assert_eq!(store.get_node(f_quick, "sdd-execute").unwrap().status, "pending");
+    assert_eq!(store.get_node(f_quick, "wave-execute").unwrap().status, "pending");
 
     engine.dispatch_node(f_quick, "brainstorm").unwrap();
     register_md(&engine, f_quick, "brainstorm", "design-spec", DESIGN_SPEC_MD);
@@ -305,7 +305,7 @@ async fn superpowers_three_branches_convergence_and_quick_escalation_e2e() {
     register_md(&engine, f_quick, "write-plan", "impl-plan", IMPL_PLAN_MD);
     approve_review_artifact(&engine, f_quick, "write-plan", "write-plan.impl-plan");
     engine.complete_node_with_output(f_quick, "write-plan", Some("next"), None).unwrap();
-    assert_eq!(store.get_node(f_quick, "sdd-execute").unwrap().status, "ready");
+    assert_eq!(store.get_node(f_quick, "wave-execute").unwrap().status, "ready");
     run_sdd_execute_flow(&engine, &store, f_quick);
     assert_eq!(store.get_node(f_quick, "verify-and-finish").unwrap().status, "ready");
 
@@ -439,7 +439,7 @@ async fn cross_session_checkpoint_ledger_and_resume_e2e() {
         IpcResponse::Ok { data } => {
             let text = data["additional_context"].as_str().unwrap();
             assert!(text.contains("<EXTREMELY_IMPORTANT>"), "compact 恢复应使用强纪律标签包裹");
-            assert!(text.contains("using-superpowers"), "superpowers 流程压缩后应重申触发纪律");
+            assert!(text.contains("托管角色边界纪律"), "superpowers v7.0 压缩后应重申角色边界纪律");
             assert!(text.contains("intake"), "SessionStart 应包含已完成节点清单");
             assert!(text.contains("采用三分支固定点路由"), "SessionStart 应包含最近裁决");
             assert!(text.contains("brainstorm"), "SessionStart 应包含下一步建议");
@@ -523,7 +523,7 @@ async fn development_journal_and_rsi_closed_loop_e2e() {
                 runtime_id: Some("codex".into()),
                 model_id: Some("gpt-5-codex".into()),
                 prompt_hash: Some("hash-abc".into()),
-                skills: vec!["using-superpowers".into()],
+                skills: vec!["sp-tdd".into()],
                 duration_ms: 1200,
                 input_tokens: 800,
                 output_tokens: 200,
@@ -569,7 +569,7 @@ async fn development_journal_and_rsi_closed_loop_e2e() {
             flow_id: flow_id.into(),
             dimension: "stumbles_and_hooks".into(),
             patch_target: "memory_playbook".into(),
-            target_ref: "intake,using-superpowers".into(),
+            target_ref: "intake,sp-tdd".into(),
             root_cause: "missing_guardrail".into(),
             title: "无证据提案".into(),
             diagnosis: "应该被拒绝".into(),
@@ -587,7 +587,7 @@ async fn development_journal_and_rsi_closed_loop_e2e() {
             flow_id: flow_id.into(),
             dimension: "stumbles_and_hooks".into(),
             patch_target: "memory_playbook".into(),
-            target_ref: "intake,using-superpowers".into(),
+            target_ref: "intake,sp-tdd".into(),
             root_cause: "missing_guardrail".into(),
             title: "测试前校验 fixture 路径并避免直读密钥".into(),
             diagnosis: "工具调用出现 fixture 缺失且 Hook 拦截 .env 直读".into(),
@@ -746,7 +746,7 @@ nodes:
             assert!(text.contains("设计节点专属提醒"));
             assert!(!text.contains("仅压缩恢复核对"));
             assert!(!text.contains("哨兵节点名防误配"));
-            assert!(!text.contains("using-superpowers"));
+            assert!(!text.contains("sp-tdd"));
         }
         other => panic!("unexpected startup response: {other:?}"),
     }
@@ -1144,7 +1144,7 @@ nodes:
     {
         IpcResponse::Ok { data } => {
             let text = data["additional_context"].as_str().unwrap();
-            assert!(text.contains("Superpowers 技能加载纪律（using-superpowers"));
+            assert!(text.contains("托管角色边界纪律"));
             assert!(text.contains("角色边界纪律"), "startup 应向执行节点注入角色边界提醒");
             assert!(text.contains("头脑风暴强交互门禁（brainstorm）"));
         }
@@ -1163,7 +1163,7 @@ nodes:
     {
         IpcResponse::Ok { data } => {
             let text = data["additional_context"].as_str().unwrap();
-            assert!(text.contains("Superpowers 技能加载纪律（using-superpowers"));
+            assert!(text.contains("托管角色边界纪律"));
             assert!(text.contains("角色边界纪律"), "startup 应向执行节点注入角色边界提醒");
             assert!(!text.contains("头脑风暴强交互门禁（brainstorm）"));
         }

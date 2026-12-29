@@ -160,6 +160,7 @@ export const en = {
   // Settings shell & appearance/language
   "settings.tabAppearance": "Appearance",
   "settings.tabRuntimes": "Runtimes",
+  "settings.tabPrompts": "Prompts",
   "settings.tabExtensions": "Extensions",
   "settings.tabAgents": "Agents",
   "settings.tabSkills": "Skills",

@@ -1018,6 +1018,81 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.svc_get_metrics_summary(p.flow_id.as_deref())?)
         }
+        "get_fleet_audit" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                workspace_id: Option<String>,
+                #[serde(default)]
+                workflow_id: Option<String>,
+                #[serde(default)]
+                model_id: Option<String>,
+                #[serde(default)]
+                template_version: Option<String>,
+                #[serde(default)]
+                category: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_get_fleet_audit(
+                        p.workspace_id.as_deref(),
+                        p.workflow_id.as_deref(),
+                        p.model_id.as_deref(),
+                        p.template_version.as_deref(),
+                        p.category.as_deref(),
+                    )
+                    .await?,
+            )
+        }
+        "list_eval_cases" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                workflow_id: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_list_eval_cases(p.workflow_id.as_deref())?)
+        }
+        "run_eval_suite" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                workspace_id: Option<String>,
+                #[serde(default)]
+                workflow_id: Option<String>,
+                #[serde(default)]
+                candidate_overlay_id: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_run_eval_suite(
+                        p.workspace_id.as_deref(),
+                        p.workflow_id.as_deref(),
+                        p.candidate_overlay_id.as_deref(),
+                    )
+                    .await?,
+            )
+        }
+        "list_prompt_templates" => to_json(backend.svc_list_prompt_templates()?),
+        "save_prompt_template_override" => {
+            #[derive(Deserialize)]
+            struct P {
+                rel_path: String,
+                content: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_save_prompt_template_override(&p.rel_path, &p.content)?)
+        }
+        "reset_prompt_template_override" => {
+            #[derive(Deserialize)]
+            struct P {
+                rel_path: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_reset_prompt_template_override(&p.rel_path)?)
+        }
         "list_workspace_worktrees" => {
             #[derive(Deserialize)]
             struct P {

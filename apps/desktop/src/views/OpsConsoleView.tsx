@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { OpsAuditEvolutionPane } from "../components/ops/OpsAuditEvolutionPane";
 import {
   Activity,
   AlertTriangle,
@@ -15,6 +16,7 @@ import {
   Save,
   Send,
   Shield,
+  ShieldAlert,
   Square,
   Trash2,
 } from "lucide-react";
@@ -51,7 +53,7 @@ import type {
   WorktreeInfo,
 } from "../types";
 
-export type OpsSection = "health" | "worktrees" | "metrics" | "notifications";
+export type OpsSection = "health" | "worktrees" | "metrics" | "audit" | "notifications";
 
 interface Props {
   initialSection?: OpsSection;
@@ -401,6 +403,7 @@ export function OpsConsoleView({
                   },
                   { value: "worktrees", label: "Worktree", icon: <GitBranch size={13} strokeWidth={1.5} /> },
                   { value: "metrics", label: "工程度量", icon: <BarChart3 size={13} strokeWidth={1.5} /> },
+                  { value: "audit", label: "审计与演化", icon: <ShieldAlert size={13} strokeWidth={1.5} /> },
                   {
                     value: "notifications",
                     label: "告警通道",
@@ -784,7 +787,16 @@ export function OpsConsoleView({
         </div>
       )}
 
-      {/* Tab 4: 告警通道 */}
+      {/* Tab 4: 审计与演化（v7.0） */}
+      {section === "audit" && (
+        <OpsAuditEvolutionPane
+          workspaces={workspaces}
+          activeWorkspaceId={activeWorkspaceId}
+          runtimeConfigs={runtimeConfigs}
+        />
+      )}
+
+      {/* Tab 5: 告警通道 */}
       {section === "notifications" && (
         <div className="zf-config-split">
           <Panel>

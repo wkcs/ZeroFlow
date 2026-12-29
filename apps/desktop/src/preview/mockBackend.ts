@@ -24,7 +24,10 @@ import type {
   EdgeRecord,
   EffectiveNodeConfig,
   EffectiveNodeConfigInput,
+  EvalCaseRecord,
+  EvalSuiteReport,
   ExportCustomAssetPluginInput,
+  FleetAuditBundle,
   FlowDetail,
   FlowMetricsSummary,
   FlowOverview,
@@ -50,6 +53,7 @@ import type {
   PlaybookExportRequest,
   PlaybookExportResult,
   PluginDescriptor,
+  PromptTemplateItem,
   RemoteConnectionStatus,
   RemoteInventory,
   RemoteProbeResult,
@@ -83,6 +87,8 @@ import type {
   WorktreeMergeOutcome,
   WorkspaceRecord,
 } from "../types";
+
+let mockPromptTemplatesState: PromptTemplateItem[] | null = null;
 
 const SAMPLE_DIFF = `diff --git a/apps/desktop/src/runtime.ts b/apps/desktop/src/runtime.ts
 --- a/apps/desktop/src/runtime.ts
@@ -172,10 +178,10 @@ security_floor:
     - docs/superpowers
     - .superpowers
 session_reminders:
-  - title: Superpowers 技能触发纪律（using-superpowers）
+  - title: 托管角色边界纪律（各节点只做本职工作）
     when: always
     content: >-
-      只要某个 Skill 有 **1% 的可能** 适用当前任务，你**必须**先读取并遵循其完整 \`SKILL.md\`（压缩后绝不允许凭印象“我记得流程”而跳步或省略脚本/审查/验证）。所有中间产物写入 \`$ZF_STAGE_DIR\`，正式交付件通过 \`zf artifact register\` 登记；禁止在业务仓库新建 \`docs/superpowers/\` 或 \`.superpowers/\`。
+      在 ZeroFlow 托管节点中，你只加载本节点契约声明的 sp-* 方法论技能与 zf-core，严禁越权扩展加载其他节点技能。所有中间产物写入 \`$ZF_STAGE_DIR\`，正式交付件通过 \`zf submit\` 登记；禁止在业务仓库新建 \`docs/superpowers/\` 或 \`.superpowers/\`。
   - title: 头脑风暴强交互门禁（brainstorm）
     when: always
     roles:
@@ -4516,6 +4522,257 @@ export const mockBackend = {
     ],
     recent: [],
   }),
+
+  getFleetAudit: async (params?: {
+    workspaceId?: string | null;
+    workflowId?: string | null;
+    modelId?: string | null;
+    templateVersion?: string | null;
+    category?: string | null;
+  }): Promise<FleetAuditBundle> => {
+    const allIncidents: FleetAuditBundle["recent_incidents"] = [
+      {
+        incident_id: "inc-demo-01",
+        flow_id: "flow-demo-01",
+        workspace_id: params?.workspaceId ?? "ws-demo",
+        workflow_id: "superpowers",
+        node_key: "brainstorm",
+        artifact_key: "brainstorm.design-spec",
+        artifact_version: 1,
+        category: "human_correction",
+        code: "review_blocker",
+        severity: "high",
+        summary: "Blocker: 缺少回滚策略与边界失败场景说明",
+        evidence_json: { file_path: "design/spec.md", line_start: 28 },
+        model_id: "claude-sonnet-4",
+        template_version: "a91f3c2d88e1",
+        created_at: new Date(Date.now() - 3600_000).toISOString(),
+      },
+      {
+        incident_id: "inc-demo-02",
+        flow_id: "flow-demo-01",
+        workspace_id: params?.workspaceId ?? "ws-demo",
+        workflow_id: "superpowers",
+        node_key: "intake",
+        category: "harness_violation",
+        code: "shell_mode_denied",
+        severity: "medium",
+        summary: "只读分诊节点试图执行写入命令，已被物理锁拦截",
+        evidence_json: { tool_name: "Bash" },
+        model_id: "gpt-5-codex",
+        template_version: "a91f3c2d88e1",
+        created_at: new Date(Date.now() - 7200_000).toISOString(),
+      },
+      {
+        incident_id: "inc-demo-03",
+        flow_id: "flow-demo-02",
+        workspace_id: params?.workspaceId ?? "ws-demo",
+        workflow_id: "research-synthesis",
+        node_key: "evidence-gather",
+        category: "protocol_mistake",
+        code: "finish_gate_failed",
+        severity: "medium",
+        summary: "sources-index 缺少必填字段 findings，L1 Schema 门禁已阻断",
+        evidence_json: { missing_fields: ["findings"] },
+        model_id: "claude-sonnet-4",
+        template_version: "b4029e7a11c3",
+        created_at: new Date(Date.now() - 10800_000).toISOString(),
+      },
+    ];
+    const filtered = allIncidents.filter((i) =>
+      (!params?.category || i.category === params.category) &&
+      (!params?.workflowId || i.workflow_id === params.workflowId) &&
+      (!params?.modelId || i.model_id === params.modelId)
+    );
+    return {
+      report: {
+        flows_count: 2,
+        nodes_total: 14,
+        node_first_pass_rate: 0.857,
+        artifacts_total: 9,
+        artifact_first_pass_rate: 0.778,
+        avg_artifact_versions: 1.33,
+        total_incidents: filtered.length,
+        top_incidents: [
+          { category: "human_correction", code: "review_blocker", count: 1 },
+          { category: "harness_violation", code: "shell_mode_denied", count: 1 },
+          { category: "protocol_mistake", code: "finish_gate_failed", count: 1 },
+        ],
+        by_model: [
+          { key: "claude-sonnet-4", incidents_count: 2, artifact_versions_count: 7, avg_revisions: 1.4 },
+          { key: "gpt-5-codex", incidents_count: 1, artifact_versions_count: 5, avg_revisions: 1.25 },
+        ],
+        by_template_version: [
+          { key: "a91f3c2d88e1", incidents_count: 2, artifact_versions_count: 8, avg_revisions: 1.33 },
+          { key: "b4029e7a11c3", incidents_count: 1, artifact_versions_count: 4, avg_revisions: 1.33 },
+        ],
+        active_overlays_count: 2,
+        ineffective_overlays_count: 1,
+      },
+      recent_incidents: filtered,
+      overlays: [
+        {
+          overlay_id: "ov-demo-hook-01",
+          proposal_id: "rsi-demo-01",
+          target_kind: "hook_rule",
+          target_ref: "active.json",
+          version: 1,
+          content_blob_hash: "8f4b21d90e3c",
+          status: "active",
+          injected_count: 14,
+          activated_at: new Date(Date.now() - 86400_000).toISOString(),
+          updated_at: new Date(Date.now() - 3600_000).toISOString(),
+        },
+        {
+          overlay_id: "ov-demo-prompt-02",
+          proposal_id: "rsi-demo-02",
+          target_kind: "prompt",
+          target_ref: "notify/finish_nudge.md.j2",
+          version: 2,
+          content_blob_hash: "3c11d9e57ab2",
+          status: "active",
+          injected_count: 9,
+          activated_at: new Date(Date.now() - 43200_000).toISOString(),
+          updated_at: new Date(Date.now() - 1800_000).toISOString(),
+        },
+        {
+          overlay_id: "ov-demo-pb-03",
+          proposal_id: "rsi-demo-03",
+          target_kind: "memory_playbook",
+          target_ref: "intake",
+          version: 1,
+          content_blob_hash: "7a02e1f49c5d",
+          status: "ineffective",
+          injected_count: 22,
+          activated_at: new Date(Date.now() - 172800_000).toISOString(),
+          updated_at: new Date(Date.now() - 7200_000).toISOString(),
+        },
+      ],
+    };
+  },
+
+  listEvalCases: async (_workflowId?: string | null): Promise<EvalCaseRecord[]> => [
+    {
+      case_id: "eval-demo-01",
+      source_incident_id: "inc-demo-02",
+      workflow_id: "superpowers",
+      node_id: "intake",
+      title: "[shell_mode_denied] 拦截只读分诊越权写入",
+      input_blob_hash: "1a2b3c4d5e6f",
+      assertions: { kind: "hook_pre_tool", expect_decision: "deny" },
+      active: true,
+      created_at: new Date(Date.now() - 86400_000).toISOString(),
+    },
+    {
+      case_id: "eval-demo-02",
+      source_artifact_key: "brainstorm.design-spec",
+      workflow_id: "superpowers",
+      node_id: "brainstorm",
+      title: "交付件 brainstorm.design-spec (v1 -> v2) 质量基准",
+      input_blob_hash: "2b3c4d5e6f7a",
+      expected_blob_hash: "3c4d5e6f7a8b",
+      assertions: { kind: "artifact_quality", required_headings: ["目标", "回滚"] },
+      active: true,
+      created_at: new Date(Date.now() - 43200_000).toISOString(),
+    },
+  ],
+
+  runEvalSuite: async (params?: {
+    workspaceId?: string | null;
+    workflowId?: string | null;
+    candidateOverlayId?: string | null;
+  }): Promise<EvalSuiteReport> => {
+    const hasCandidate = Boolean(params?.candidateOverlayId);
+    return {
+      total_cases: 2,
+      baseline_passed: 1,
+      candidate_passed: hasCandidate ? 2 : 1,
+      fixed_cases: hasCandidate ? ["eval-demo-01"] : [],
+      regressed_cases: [],
+      candidate_overlay_id: params?.candidateOverlayId ?? null,
+      cases: [
+        {
+          case_id: "eval-demo-01",
+          title: "[shell_mode_denied] 拦截只读分诊越权写入",
+          baseline_passed: false,
+          candidate_passed: hasCandidate,
+          detail: hasCandidate ? "baseline=false candidate=true" : "baseline=false candidate=false",
+        },
+        {
+          case_id: "eval-demo-02",
+          title: "交付件 brainstorm.design-spec (v1 -> v2) 质量基准",
+          baseline_passed: true,
+          candidate_passed: true,
+          detail: "baseline=true candidate=true",
+        },
+      ],
+    };
+  },
+
+  listPromptTemplates: async (): Promise<PromptTemplateItem[]> => {
+    if (!mockPromptTemplatesState) {
+      const specs: Array<[string, string, string]> = [
+        ["NodeContract", "system/node_contract.md.j2", "<zeroflow_node_contract>\n节点：{{ node_key }}\n</zeroflow_node_contract>"],
+        ["OrchestratorContract", "system/orchestrator_contract.md.j2", "<zeroflow_orchestrator>\n范围：{{ scope_desc }}\n</zeroflow_orchestrator>"],
+        ["SkillsNav", "system/skills_nav.md.j2", "<zeroflow_skills>\n{% for s in skills %}- {{ s.id }}\n{% endfor %}</zeroflow_skills>"],
+        ["TaskTurn", "dispatch/task_turn.md.j2", "执行节点 {{ node_key }}：{{ focus }}"],
+        ["OrchestratorWake", "dispatch/orchestrator_wake.md.j2", "唤醒编排：{{ reason }}"],
+        ["NodeEvent", "notify/node_event.md.j2", "节点事件 {{ node_key }} -> {{ status }}"],
+        ["FinishNudge", "notify/finish_nudge.md.j2", "节点 {{ node_key }} 请立即收口 ({{ nudge_count }}/{{ max_nudges }})"],
+        ["SessionResume", "recovery/session_resume.md.j2", "恢复会话 {{ node_key }}"],
+        ["PreCompact", "recovery/pre_compact.md.j2", "压缩前锚点 {{ checkpoint_id }}"],
+        ["CrossRuntimeHandoff", "handoff/cross_runtime.md.j2", "跨运行时交接 {{ flow_id }}"],
+        ["HookAdvisories", "cli/hook_advisories.md.j2", "实时提醒 {{ advice }}"],
+      ];
+      mockPromptTemplatesState = specs.map(([key, rel, src]) => ({
+        key,
+        rel_path: rel,
+        source: key === "FinishNudge" ? "evolution_overlay" : "builtin",
+        template_version: key === "FinishNudge" ? "e7d21c90ab11" : "4f8a0c12d390",
+        active_content:
+          key === "FinishNudge"
+            ? "[EVOLVED] 节点 {{ node_key }} 请完成验证后执行 zf finish ({{ nudge_count }}/{{ max_nudges }})"
+            : src,
+        builtin_content: src,
+        has_user_override: false,
+        has_evolution_override: key === "FinishNudge",
+      }));
+    }
+    return mockPromptTemplatesState.map((item) => ({ ...item }));
+  },
+
+  savePromptTemplateOverride: async (relPath: string, content: string): Promise<PromptTemplateItem> => {
+    if (content.includes("{% if") && !content.includes("{% endif %}")) {
+      throw new Error("模板语法校验失败：存在未闭合的 {% if %} 标签");
+    }
+    const list = await mockBackend.listPromptTemplates();
+    const target = list.find((t) => t.rel_path === relPath);
+    if (!target) throw new Error(`未知模板：${relPath}`);
+    const next: PromptTemplateItem = {
+      ...target,
+      source: target.has_evolution_override ? "evolution_overlay" : "user_override",
+      active_content: target.has_evolution_override ? target.active_content : content,
+      has_user_override: true,
+      template_version: "u9f1e2c3b4a5",
+    };
+    mockPromptTemplatesState = list.map((t) => (t.rel_path === relPath ? next : t));
+    return next;
+  },
+
+  resetPromptTemplateOverride: async (relPath: string): Promise<PromptTemplateItem> => {
+    const list = await mockBackend.listPromptTemplates();
+    const target = list.find((t) => t.rel_path === relPath);
+    if (!target) throw new Error(`未知模板：${relPath}`);
+    const next: PromptTemplateItem = {
+      ...target,
+      source: target.has_evolution_override ? "evolution_overlay" : "builtin",
+      active_content: target.has_evolution_override ? target.active_content : target.builtin_content,
+      has_user_override: false,
+      template_version: target.has_evolution_override ? target.template_version : "4f8a0c12d390",
+    };
+    mockPromptTemplatesState = list.map((t) => (t.rel_path === relPath ? next : t));
+    return next;
+  },
 
   listWorkspaceWorktrees: async (workspaceId: string): Promise<WorktreeInfo[]> => [
     {

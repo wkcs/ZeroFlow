@@ -155,6 +155,8 @@ digraph zf_orchestrator_loop {
 - 达到 `max_reworks` 后还想继续循环返工
 - 准备替人类执行 RSI `approve` / `apply` / `rollback`
 
+> 极简 4 动词编排速查：`zf flow status [--scope <s>]`、`zf dispatch run --target <node> --focus "<简报>"`（`--brief` 兼容）、`zf expand --target <node>`、`zf rework --target <node> --reason "<原因>"`（Wave 屏障放行：`zf wave continue`；旧命令 `zf dynamic expand` / `zf node rework` / `zf flow rework` 仍作为隐藏兼容别名保留）。
+
 > 深入细则（按需读取）：
 > - `references/plan-schema.md`：`zeroflow-plan/v1` 动态裂化块规范
 > - `references/loop-and-recovery.md`：返工升级阈值、熔断决策与跨会话恢复细则

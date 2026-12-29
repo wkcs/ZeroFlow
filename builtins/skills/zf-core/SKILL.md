@@ -59,10 +59,13 @@ digraph zf_core_loop {
 
 ## 一、五条纪律铁律（无例外）
 
-### 1. 先查真值，不信记忆
-- **铁律**：执行任何改动、调研或回复前，必须先运行 `zf context`。
-- **遇到压缩 / 清空 / 跨会话恢复时**（`SessionStart/compact`、`clear`、`resume`）：先运行 `zf resume`，以 ZeroFlow 状态机、账本（`LEDGER.md`）、检查点与 `git log` 为唯一真相，绝不相信压缩摘要对已完成节点的臆测。
-- **读取上游产物**：必须优先使用 `zf artifact read --mode summary` 或 `--mode section`；只有确需逐行核对时才使用 `--mode full` 或 `--mode diff`。禁止一次性倾倒大量无关全文污染上下文。
+### 1. 先查真值，不信记忆（极简 6 动词为主）
+- **铁律**：执行任何改动、调研或回复前，必须先运行 `zf status`（旧别名 `zf context`）。
+- **遇到压缩 / 清空 / 跨会话恢复时**（`SessionStart/compact`、`clear`、`resume`）：先运行 `zf status` / `zf resume`，以 ZeroFlow 状态机、账本与 `git log` 为唯一真相，绝不相信压缩摘要对已完成节点的臆测。
+- **读取上游产物**：必须优先使用 `zf read <node.artifact> --summary` 或 `--section <h>`；只有确需逐行核对时才使用 `--full` 或 `--diff`。禁止一次性倾倒大量无关全文污染上下文。
+- **记录裁决 / WIP / 复位**：`zf note --kind ruling|minor|blocker|wip [--reset] "<文本>"`（`--reset` 保存检查点并重置会话）。
+- **提交与收口**：`zf submit <name> (--from <file> | --stdin | --content <text> | --from-git)`、`zf finish --output <exit_id> --summary "<一句话结论>"`、`zf block --reason "<原因>"`。
+- 历史命令（`zf context`、`zf artifact register|read`、`zf ledger add`、`zf checkpoint create`、`zf node finish|block`、`zf permission request`）继续作为隐藏兼容别名保留。
 
 ### 2. 只读金库与敏感凭证红线
 - **铁律**：严禁直接写入、创建、修改或删除 `.zeroflow/` 下任何文件；严禁读取 `.env`、`.env.*`（豁免 `.example` / `.sample` / `.template` / `.dist`）、`.secrets`、`id_rsa`、`id_ed25519`、`*.pem`、`*.key`、`credentials.json` 等敏感凭证正文。

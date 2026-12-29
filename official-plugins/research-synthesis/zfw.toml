@@ -1,0 +1,8 @@
+schema = 1
+id = "research-synthesis"
+name = "深度研究与事实核查流"
+version = "1.0.0"
+publisher = "zeroflow:official"
+description = "非研发通用示范工作流（零 Git 依赖）：研究范围澄清 -> 一手信源索引采集(Data+Schema校验) -> 研究报告综合撰稿(人工审阅) -> 独立事实核查闭环"
+tags = ["official", "research", "analysis", "non-dev"]
+entry = "workflow.zf.yaml"

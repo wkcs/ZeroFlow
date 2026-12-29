@@ -1345,3 +1345,125 @@ export interface PtyOutputEvent {
   exited: boolean;
   exit_code: number | null;
 }
+
+export type IncidentCategory =
+  | "harness_violation"
+  | "protocol_mistake"
+  | "loop_pathology"
+  | "human_correction"
+  | "env_or_runtime";
+
+export interface IncidentRecord {
+  incident_id: string;
+  flow_id: string;
+  workspace_id: string;
+  workflow_id: string;
+  node_key?: string | null;
+  span_id?: string | null;
+  artifact_key?: string | null;
+  artifact_version?: number | null;
+  category: IncidentCategory;
+  code: string;
+  severity: "low" | "medium" | "high" | "critical";
+  summary: string;
+  evidence_json: Record<string, unknown>;
+  model_id?: string | null;
+  template_version?: string | null;
+  overlay_ids?: string[];
+  created_at: string;
+}
+
+export type OverlayStatus = "shadow" | "canary" | "active" | "ineffective" | "rolled_back";
+
+export interface EvolutionOverlayRecord {
+  overlay_id: string;
+  proposal_id: string;
+  target_kind: string;
+  target_ref: string;
+  version: number;
+  content_blob_hash: string;
+  prev_blob_hash?: string | null;
+  status: OverlayStatus;
+  injected_count: number;
+  target_metric_before?: string | null;
+  target_metric_after?: string | null;
+  activated_at?: string | null;
+  updated_at: string;
+}
+
+export interface IncidentTopItem {
+  category: string;
+  code: string;
+  count: number;
+}
+
+export interface GroupAuditMetric {
+  key: string;
+  incidents_count: number;
+  artifact_versions_count: number;
+  avg_revisions: number;
+}
+
+export interface FleetAuditReport {
+  flows_count: number;
+  nodes_total: number;
+  node_first_pass_rate: number;
+  artifacts_total: number;
+  artifact_first_pass_rate: number;
+  avg_artifact_versions: number;
+  total_incidents: number;
+  top_incidents: IncidentTopItem[];
+  by_model: GroupAuditMetric[];
+  by_template_version: GroupAuditMetric[];
+  active_overlays_count: number;
+  ineffective_overlays_count: number;
+}
+
+export interface FleetAuditBundle {
+  report: FleetAuditReport;
+  recent_incidents: IncidentRecord[];
+  overlays: EvolutionOverlayRecord[];
+}
+
+export interface EvalCaseRecord {
+  case_id: string;
+  source_incident_id?: string | null;
+  source_artifact_key?: string | null;
+  workflow_id: string;
+  node_id: string;
+  title: string;
+  input_blob_hash: string;
+  expected_blob_hash?: string | null;
+  assertions: Record<string, unknown>;
+  active: boolean;
+  created_at: string;
+}
+
+export interface EvalCaseOutcome {
+  case_id: string;
+  title: string;
+  baseline_passed: boolean;
+  candidate_passed: boolean;
+  detail: string;
+}
+
+export interface EvalSuiteReport {
+  total_cases: number;
+  baseline_passed: number;
+  candidate_passed: number;
+  fixed_cases: string[];
+  regressed_cases: string[];
+  candidate_overlay_id?: string | null;
+  cases: EvalCaseOutcome[];
+}
+
+export interface PromptTemplateItem {
+  key: string;
+  rel_path: string;
+  source: "builtin" | "user_override" | "evolution_overlay" | string;
+  template_version: string;
+  active_content: string;
+  builtin_content: string;
+  has_user_override: boolean;
+  has_evolution_override: boolean;
+}

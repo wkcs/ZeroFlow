@@ -11,38 +11,44 @@
 | `5` | 操作已提交人工审批（如运行期改图补丁 `zf graph patch`） | 等待人类在审批中心批准后由事务自动应用；严禁重复提交 |
 | 其他非零 | 命令参数错误、权限拒绝或系统故障 | 读全 stderr；若为权限拒绝切勿绕过，改为走合规渠道或 `zf_ask` |
 
-## 常用 CLI 速查
+## 极简正交 CLI 速查（v7.0：执行 6 动词 + 编排 4 动词）
 
-### 上下文与恢复
+### 执行节点 6 动词（首选）
 ```bash
-zf context                                    # 查看当前节点契约、交付件、出口、批注
-zf resume                                     # 跨会话/压缩恢复包（禁重跑清单、裁决、检查点、推荐下一步）
-zf ledger add --kind <kind> --summary "..."   # kind: ruling|milestone|deferred_minor|blocker|lesson|handoff|context_pressure|escalation
-zf ledger list [--kind <kind>] [--limit 20]   # 查看账本记录
-zf checkpoint create --trigger <t> --summary "..." [--next-steps "..."]
-zf checkpoint latest                          # 查看最新检查点
-```
-
-### 交付件与审核
-```bash
-zf artifact register --name <name> --from "$ZF_STAGE_DIR/<file>"
-zf artifact register --name <name> --from-git
-zf artifact register --name <name> --content "<inline text>"
-zf artifact read --mode summary|section|full|diff --target <node.artifact>
-zf artifact verify                            # 检查当前节点全部必填交付件与审核状态
-zf review request --artifact <name>           # 发起人工审核（CLI 回退渠道）
+zf status [--template <name>]                 # 精简执行状态（≤ 2 KiB）；按需拉取单个模板
+zf read <node.artifact> [--summary|--section <h>|--full|--diff|--list]
+zf submit <name> (--from "$ZF_STAGE_DIR/<f>"|--from-git|--content "<text>"|--stdin)
+zf note --kind ruling|minor|blocker|wip [--reset] "<文本>"   # --reset 触发检查点并重置会话
+zf finish --output <exit_id> --summary "<总结>" [--signal replan:"..."]
+zf block --reason "<阻断原因>"
+# 人机交互（优先 MCP 3 工具，CLI 兜底）：
 zf ask "<问句>" -H "<短标题>" -o "推荐项（推荐）:说明" -o "备选项:说明"
-zf node finish --output <exit_id> --summary "<总结>"
-zf node block --reason "<阻断原因>"             # 任务被阻断时上报阻断状态与原因，无需再 finish
+zf review request --artifact <name>
+zf permit --title "..." --action "..." --resource "..." --reason "..."
 ```
 
-### 开发档案与 RSI（只读查询 / 提交与校验）
+### 编排控制面 4 动词（首选）
 ```bash
+zf flow status [--scope <s>]
+zf dispatch run --target <node> --focus "<四段聚焦简报>"   # --brief 为兼容别名
+zf expand --target <node>                                 # 展开动态 DAG 为 Wave 计划
+zf rework --target <node> --reason "<原因>"               # 定向返工
+zf wave continue [--scope <s>] [--focus "..."]            # supervised 波次屏障放行
+```
+> 兼容别名（隐藏保留）：`zf context`、`zf resume`、`zf artifact register|read|verify`、`zf ledger add`、`zf checkpoint create`、`zf node finish|block|accept|rework`、`zf dynamic expand`、`zf permission request` 等旧命令仍可执行。
+
+### 可维可测、审计与 RSI（只读查询 / 提案与校验）
+```bash
+zf replay [<flow_id>]
+zf eval export --incident <id> | --artifact <node.art>
+zf eval run [--workflow <wf>] [--candidate-overlay <ov>]
+zf audit [--workflow <wf>] [--model <m>] [--category <c>]
 zf journal summary
 zf journal spans [--errors-only] [--limit 50]
 zf journal export [--out "$ZF_STAGE_DIR/journal"]
 zf rsi analyze --include-spans
 zf rsi propose --from-file "$ZF_STAGE_DIR/proposal.json"
 zf rsi verify --id <proposal_id>
+zf rsi overlays [--status active|ineffective]
 ```
 > 注意：`zf rsi approve|apply|rollback` 受 RBAC 保护，**仅人类可批准执行**。

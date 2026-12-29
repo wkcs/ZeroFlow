@@ -96,34 +96,37 @@ async fn desktop_backend_full_workbench_lifecycle() {
     assert!(builtin_skill_ids.iter().any(|id| id == "zf-workflow-studio"));
 
     // 官方工作流插件持久化安装目录保留完整领域资产与配套脚本（含 Unix 可执行位）
-    let sp_installed = state.workflows_dir().join("superpowers").join("6.0.0");
+    let sp_installed = state.workflows_dir().join("superpowers").join("7.0.0");
     assert!(sp_installed.join("agents/tdd-implementer.md").is_file());
-    assert!(sp_installed.join("skills/brainstorming/SKILL.md").is_file());
-    assert!(sp_installed.join("skills/brainstorming/scripts/start-server.sh").is_file());
+    assert!(sp_installed.join("skills/sp-brainstorming/SKILL.md").is_file());
+    assert!(sp_installed.join("skills/sp-brainstorming/scripts/start-server.sh").is_file());
     assert!(sp_installed
-        .join("skills/subagent-driven-development/scripts/sdd-workspace")
+        .join("skills/sp-debugging/find-polluter.sh")
         .is_file());
     assert!(sp_installed.join("templates/design-spec.md").is_file());
+    let rs_installed = state.workflows_dir().join("research-synthesis").join("1.0.0");
+    assert!(rs_installed.join("workflow.zf.yaml").is_file());
+    assert!(rs_installed.join("agents/research-analyst.md").is_file());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(sp_installed.join("skills/brainstorming/scripts/start-server.sh"))
+        let mode = std::fs::metadata(sp_installed.join("skills/sp-brainstorming/scripts/start-server.sh"))
             .unwrap()
             .permissions()
             .mode();
         assert_ne!(mode & 0o111, 0, "start-server.sh 应保留可执行位");
-        let sdd_mode = std::fs::metadata(
-            sp_installed.join("skills/subagent-driven-development/scripts/sdd-workspace"),
+        let dbg_mode = std::fs::metadata(
+            sp_installed.join("skills/sp-debugging/find-polluter.sh"),
         )
         .unwrap()
         .permissions()
         .mode();
-        assert_ne!(sdd_mode & 0o111, 0, "sdd-workspace 应保留可执行位");
+        assert_ne!(dbg_mode & 0o111, 0, "find-polluter.sh 应保留可执行位");
     }
 
-    // 2. 探测运行时：包含 4 个真实运行时适配器与测试桩运行时
+    // 2. 探测运行时：包含 9 个官方运行时适配器与 1 个测试桩运行时
     let rts = state.svc_probe_runtimes().await.unwrap();
-    assert_eq!(rts.len(), 5);
+    assert_eq!(rts.len(), 10);
 
     // 校验统一配置目录下 skills / agents / mcp / hooks / desktop.db 均已落盘（且 agent.md 为标准 YAML Frontmatter）
     assert!(state.data_dir.join("desktop.db").is_file());
@@ -197,7 +200,23 @@ nodes:
         "pending"
     );
 
-    // 5. 编排对话（首次发消息后才激活工作流与开始节点）
+    // 5. 编排对话：只读 /status 不得误激活待启动工作流；发送非只读 /recover 后正式激活并解锁 clarify
+    let _ = state
+        .svc_chat_orchestrator(&ws.id, "flow-ui-001", "/status")
+        .await
+        .unwrap();
+    assert_eq!(
+        state.store.get_flow("flow-ui-001").unwrap().status,
+        "pending"
+    );
+    assert_eq!(
+        state.store.get_node("flow-ui-001", "start").unwrap().status,
+        "pending"
+    );
+    let _ = state
+        .svc_chat_orchestrator(&ws.id, "flow-ui-001", "/recover")
+        .await
+        .unwrap();
     let chat = state
         .svc_chat_orchestrator(&ws.id, "flow-ui-001", "/status")
         .await
@@ -295,16 +314,16 @@ nodes:
     let completed_detail = state.svc_get_flow_detail(&ws.id, "flow-ui-001").await.unwrap();
     assert_eq!(completed_detail.flow.status, "completed");
 
-    // 7a. 校验编排会话退回与停止能力
+    // 7a. 校验编排会话退回与停止能力（前文发送 3 轮本地指令：/status、/recover、/status，共 6 条消息）
     let orch_msgs = state
         .svc_list_transcripts("flow-ui-001", Some("orchestrator"), None)
         .unwrap();
-    assert_eq!(orch_msgs.len(), 2);
+    assert_eq!(orch_msgs.len(), 6);
     let deleted = state
         .svc_revert_orchestrator_turn(&ws.id, "flow-ui-001", orch_msgs[0].id)
         .await
         .unwrap();
-    assert_eq!(deleted, 2);
+    assert_eq!(deleted, 6);
     let _ = state
         .svc_interrupt_orchestrator(&ws.id, "flow-ui-001")
         .await
@@ -565,7 +584,7 @@ async fn builtin_workflow_cannot_be_overwritten_but_can_be_forked_and_renamed() 
         .svc_market_publish_from_yaml(MarketPublishParams {
             id: "superpowers",
             name: "篡改后的内置流",
-            version: "6.0.0",
+            version: "7.0.0",
             description: "不应允许覆盖",
             tags: vec!["studio".into()],
             workflow_yaml: &builtin_yaml,
@@ -581,7 +600,7 @@ async fn builtin_workflow_cannot_be_overwritten_but_can_be_forked_and_renamed() 
     let forked_yaml = builtin_yaml
         .replace("id: superpowers", "id: superpowers-custom")
         .replace("name: Superpowers 工程研发交付流", "name: Superpowers 工程研发交付流 (自定义)")
-        .replace("version: 6.0.0", "version: 1.0.0")
+        .replace("version: 7.0.0", "version: 1.0.0")
         .replace("agent: agents/triage-guide.md", "agent: triage-guide")
         .replace("agent: agents/architect-designer.md", "agent: architect-designer")
         .replace("agent: agents/plan-architect.md", "agent: plan-architect")
@@ -917,10 +936,11 @@ async fn asset_market_namespace_isolation_import_export_and_readonly_lifecycle()
     let data_b = dir.path().join("instance_b");
     let state_a = DesktopAppState::boot(data_a, repo_root()).await.unwrap();
 
-    // 1. 官方资产插件出现在 plugins (category = "asset")，且仅包含 superpowers（旧版官方插件已下线）
+    // 1. 官方资产插件出现在 plugins (category = "asset")，包含 superpowers 与 research-synthesis（旧版官方插件已下线）
     let plugins_a = state_a.svc_list_plugins();
     let asset_plugins: Vec<_> = plugins_a.iter().filter(|p| p.category == "asset").collect();
     assert!(asset_plugins.iter().any(|p| p.name == "superpowers"));
+    assert!(asset_plugins.iter().any(|p| p.name == "research-synthesis"));
     assert!(!asset_plugins.iter().any(|p| p.name == "feature-delivery"));
     assert!(!asset_plugins.iter().any(|p| p.name == "hotfix-triage"));
 
@@ -979,10 +999,10 @@ async fn asset_market_namespace_isolation_import_export_and_readonly_lifecycle()
         })
         .is_err());
     assert!(state_a
-        .svc_market_delete_workflow("superpowers:superpowers", "6.0.0")
+        .svc_market_delete_workflow("superpowers:superpowers", "7.0.0")
         .is_err());
     assert!(state_a
-        .svc_market_save_package_file("superpowers", "6.0.0", "agents/hack.md", "# no")
+        .svc_market_save_package_file("superpowers", "7.0.0", "agents/hack.md", "# no")
         .is_err());
 
     // 3. 创建本地自定义 Skill + MCP + Agent (含 Command Hook) + Workflow，打包导出为自包含 `.zfw`

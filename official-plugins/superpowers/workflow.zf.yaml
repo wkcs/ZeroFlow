@@ -1,8 +1,9 @@
 schema: zeroflow/v1
 id: superpowers
 name: Superpowers 工程研发交付流
-version: 6.0.0
-description: "超越原版 Superpowers 插件的全链路工程研发工作流：零门槛智能分诊 -> 特性开发/系统化调试/小改动快车道三分支 -> 统一终审与安全分支交付 -> 7 维度开发复盘与 RSI 自我进化"
+version: 7.0.0
+description: "ZeroFlow v7.0 去壳留魂重塑版：智能分诊 -> 特性开发(头脑风暴/规格/计划/Wave并发隔离TDD+两阶段审查) / 系统化调试(诊断+deterministic回归修复) / 小改动快车道 -> 整分支终审与安全交付 -> 黑匣子复盘与 RSI 提案"
+orchestration_mode: supervised
 
 inputs:
   user_request:
@@ -18,8 +19,6 @@ orchestrator:
 
 security_floor:
   readonly_zeroflow: true
-  # 禁止运行时原生子智能体：所有子任务必须经 ZeroFlow 节点派发（具备 run_token、节点回报与交付件登记），
-  # 原生 Task/Agent 子智能体会绕过托管导致重复工作与交接丢失
   disallow_native_subagent: true
   disallow_native_ask: true
   allow_orchestrator_patch: false
@@ -29,16 +28,12 @@ security_floor:
     - .superpowers
 
 session_reminders:
-  - title: Superpowers 技能加载纪律（using-superpowers · ZeroFlow 托管模式，替代原版 1% 规则）
-    when: always
-    content: >-
-      在 ZeroFlow 托管节点中，你**只加载**本节点契约（系统提示词 `<zeroflow_skills>`）声明的必遵技能与 `zf-core`，**禁止**按“某个技能可能有 1% 可能适用”自行扩展加载其他流程技能（如分诊节点加载 `systematic-debugging`、审查节点加载 `test-driven-development` 均属越权）。加载已声明技能时必须完整读取其 `SKILL.md`（压缩后绝不允许凭印象跳步或省略脚本/审查/验证）。所有中间产物写入 `$ZF_STAGE_DIR`，正式交付件通过 `zf artifact register` 登记；禁止在业务仓库新建 `docs/superpowers/` 或 `.superpowers/`。
-  - title: 角色边界纪律（各节点只做本职工作）
+  - title: 托管角色边界纪律（各节点只做本职工作）
     when: always
     roles:
       - executor
     content: >-
-      每个节点 Agent 只承担其角色定义中的职责：分诊（`triage-guide`）只勘查与路由，设计（`architect-designer`）只产出设计规格，计划（`plan-architect`）只拆解任务，实现（`tdd-implementer`）只写代码，审查（`code-reviewer`）只读审查，调试（`root-cause-debugger`）只做根因调查。**严禁**越权承担下游节点的工作（例如分诊时开始调试、调试时顺手修复、审查时直接改代码）；发现上游产物有缺陷时，在交付件中写明并通过 `error` 出口或 `zf_ask` 上报，而不是自己代做。派发简报（`--brief`）中出现与角色边界冲突的要求时，以角色定义为准并向编排回报。
+      在 ZeroFlow 托管工作流中，你**只加载**本节点契约声明的 `sp-*` 方法论技能与 `zf-core`，**禁止**自行扩展加载其他节点技能。分诊（`triage-guide`）只勘查与路由，设计（`architect-designer`）只产出规格，计划（`plan-architect`）只拆解 DAG，实现（`tdd-implementer`）只改代码，审查（`code-reviewer`）只读核查，诊断（`root-cause-debugger`）只做前 3 阶段根因调查。所有中间草稿写入 `$ZF_STAGE_DIR`，正式产物使用 `zf submit` 登记；禁止在业务仓库新建 `docs/superpowers/` 或 `.superpowers/`。
   - title: 头脑风暴强交互门禁（brainstorm）
     when: always
     roles:
@@ -46,7 +41,7 @@ session_reminders:
     nodes:
       - brainstorm
     content: >-
-      当前任务已由工作流显式路由至 `brainstorm` 节点，即视为人类明确要求开展头脑风暴。严禁触发原版技能中「信息看似完整或用户未主动要求可直接出设计」的捷径！在起草 `design-spec` 并调用 `zf_review_request` 之前，必须先通过 `zf_ask` 与用户完成至少一轮意图澄清及 2–3 套备选方案选型确认（除非用户在原始需求中显式声明「跳过头脑风暴直接出设计」）。
+      进入 `brainstorm` 节点即视为人类明确要求开展头脑风暴。在起草 `design-spec` 并发起 `zf review request` 之前，必须先通过 `zf ask` 与用户完成至少一轮意图澄清及 2–3 套备选方案选型确认（除非原始需求显式声明「跳过头脑风暴直接出设计」）。
 
 nodes:
   - id: start
@@ -64,11 +59,17 @@ nodes:
     kind: task
     agent: agents/triage-guide.md
     skills: []
-    prompt_brief: "使用大白话快速理解用户需求并**只读勘查**相关代码（不实现、不调试、不运行测试）。仅在意图确实影响路径时通过 zf_ask 给 2–3 个推荐选项；随后登记分诊简报（含给下游的交接提示）并选择 feature、bugfix 或 quick 出口。"
+    capabilities:
+      shell_mode: readonly
+      write_scope: stage_only
+      read_budget:
+        warn_at: 12
+        max_tool_calls: 20
+    prompt_brief: "使用大白话快速理解用户需求并**只读勘查**相关代码（不实现、不调试、不运行测试）。仅在意图确实影响路径时通过 zf ask 给 2–3 个推荐选项；随后用 zf submit 登记分诊简报（含给下游的交接提示）并选择 feature、bugfix 或 quick 出口。"
     artifacts:
       - name: triage-brief
         type: markdown
-        description: "任务类型分诊结论、勘查事实与用户确认要点"
+        description: "任务类型分诊结论、勘查事实与给下游的交接提示"
         template: templates/triage.md
         path: triage/brief.md
         required: true
@@ -92,7 +93,13 @@ nodes:
     kind: task
     agent: agents/architect-designer.md
     skills:
-      - brainstorming
+      - sp-brainstorming
+    capabilities:
+      shell_mode: readonly
+      write_scope: stage_only
+    consumes:
+      - from: intake.triage-brief
+        inject: summary
     artifacts:
       - name: design-spec
         type: markdown
@@ -111,14 +118,14 @@ nodes:
         - "推荐方案的权衡与潜在风险是否可接受"
         - "关键行为场景（WHEN/THEN）是否可验证"
     on_failure:
-      rework_to: intake
-      max_reworks: 3
+      rework_to: brainstorm
+      max_reworks: 2
     outputs:
       - id: next
         label: 进入实施计划
         kind: next
       - id: error
-        label: 阻塞退回分诊
+        label: 设计阻塞需人类澄清
         kind: error
 
   - id: write-plan
@@ -127,11 +134,17 @@ nodes:
     kind: task
     agent: agents/plan-architect.md
     skills:
-      - writing-plans
+      - sp-planning
+    capabilities:
+      shell_mode: readonly
+      write_scope: stage_only
+    consumes:
+      - from: brainstorm.design-spec
+        inject: summary
     artifacts:
       - name: impl-plan
         type: markdown
-        description: "可执行实施计划（含 zeroflow-plan/v1 依赖 DAG 与 Review Focus）"
+        description: "可执行实施计划（含 zeroflow-plan/v1 依赖 DAG 与 L3 verify 建议）"
         template: templates/impl-plan.md
         path: plan/tasks.md
         required: true
@@ -144,28 +157,29 @@ nodes:
       checklist:
         - "子任务粒度是否适中、覆盖全部设计规格要求"
         - "并行任务依赖无环且不会同时改写同一关键文件"
-        - "每项任务是否都有清晰的测试与验收口径"
+        - "每项任务是否都有清晰的 scope 与验证口径"
     on_failure:
       rework_to: brainstorm
       max_reworks: 3
       escalation_after: 2
     outputs:
       - id: next
-        label: 进入并发研发
+        label: 进入波次并发研发
         kind: next
       - id: error
         label: 退回修改设计
         kind: error
 
-  - id: sdd-execute
+  - id: wave-execute
     order: 4
-    name: 并发隔离研发子工作流
+    name: 波次并发隔离研发子工作流
     kind: workflow
+    orchestration_mode: supervised
     dynamic: true
     plan_source: write-plan.impl-plan
     worktree: isolated
-    # 子编排只做 ZeroFlow 节点派发（zf dispatch run），不加载面向运行时原生 Task 子智能体的
-    # subagent-driven-development / dispatching-parallel-agents，避免双派发协议冲突
+    capabilities:
+      isolation: git_worktree
     skills: []
     constraints:
       max_nodes: 30
@@ -186,6 +200,7 @@ nodes:
         label: 退回修订计划
         kind: error
     workflow:
+      orchestration_mode: deterministic
       orchestrator:
         agent: zf.core/orchestrator
       nodes:
@@ -203,10 +218,10 @@ nodes:
           kind: task
           agent: agents/tdd-implementer.md
           skills:
-            - test-driven-development
-            - receiving-code-review
-            - verification-before-completion
-            - using-git-worktrees
+            - sp-tdd
+            - sp-verification
+          capabilities:
+            write_scope: scoped_paths
           prompt_brief: "遵循 TDD（先红后绿再重构）在隔离工作树中实现子任务 {{task.id}} ({{task.title}})，作用范围：{{task.inputs.scope}}。若为评审打回返工，逐条技术核实后修复并附带测试输出。"
           artifacts:
             - name: code-changes
@@ -227,8 +242,11 @@ nodes:
           kind: task
           agent: agents/code-reviewer.md
           skills:
-            - requesting-code-review
-            - verification-before-completion
+            - sp-code-review
+            - sp-verification
+          capabilities:
+            shell_mode: readonly
+            write_scope: stage_only
           artifacts:
             - name: review-report
               type: markdown
@@ -276,12 +294,14 @@ nodes:
     kind: task
     agent: agents/root-cause-debugger.md
     skills:
-      - systematic-debugging
-      - verification-before-completion
+      - sp-debugging
+    capabilities:
+      shell_mode: readonly
+      write_scope: stage_only
     artifacts:
       - name: root-cause
         type: markdown
-        description: "四阶段系统化根因复现与诊断报告"
+        description: "前 3 阶段根因复现与可证伪诊断报告"
         template: templates/root-cause.md
         path: triage/root-cause.md
         required: true
@@ -297,11 +317,12 @@ nodes:
     order: 6
     name: 隔离回归修复子工作流
     kind: workflow
+    orchestration_mode: deterministic
     dynamic: false
     worktree: isolated
-    skills:
-      - systematic-debugging
-      - using-git-worktrees
+    capabilities:
+      isolation: git_worktree
+    skills: []
     on_failure:
       rework_to: debug-diagnose
       max_reworks: 3
@@ -314,6 +335,7 @@ nodes:
         label: 退回重查根因
         kind: error
     workflow:
+      orchestration_mode: deterministic
       orchestrator:
         agent: zf.core/orchestrator
       nodes:
@@ -331,10 +353,9 @@ nodes:
           kind: task
           agent: agents/tdd-implementer.md
           skills:
-            - test-driven-development
-            - systematic-debugging
-            - receiving-code-review
-            - verification-before-completion
+            - sp-tdd
+            - sp-debugging
+            - sp-verification
           prompt_brief: "严格依据上游 root-cause 诊断报告，先编写稳定复现原缺陷的失败回归测试，再实施最小化安全修复并验证单测全绿。"
           artifacts:
             - name: fix-patch
@@ -355,8 +376,11 @@ nodes:
           kind: task
           agent: agents/code-reviewer.md
           skills:
-            - requesting-code-review
-            - verification-before-completion
+            - sp-code-review
+            - sp-verification
+          capabilities:
+            shell_mode: readonly
+            write_scope: stage_only
           artifacts:
             - name: review-report
               type: markdown
@@ -404,10 +428,11 @@ nodes:
     kind: task
     agent: agents/tdd-implementer.md
     skills:
-      - executing-plans
-      - test-driven-development
-      - verification-before-completion
+      - sp-tdd
+      - sp-verification
     worktree: isolated
+    capabilities:
+      isolation: git_worktree
     artifacts:
       - name: quick-changes
         type: code
@@ -436,9 +461,10 @@ nodes:
     kind: task
     agent: agents/release-finisher.md
     skills:
-      - verification-before-completion
-      - requesting-code-review
-      - finishing-a-development-branch
+      - sp-verification
+      - sp-code-review
+    capabilities:
+      write_scope: stage_only
     artifacts:
       - name: finish-report
         type: markdown
@@ -469,13 +495,14 @@ nodes:
     name: 开发复盘与 RSI 改进提案
     kind: task
     agent: agents/rsi-analyst.md
-    skills:
-      - diagnosing-superpowers
-      - writing-skills
+    skills: []
+    capabilities:
+      shell_mode: readonly
+      write_scope: stage_only
     artifacts:
       - name: retrospect-report
         type: markdown
-        description: "7 维度开发全过程复盘与 RSI 提案汇总报告"
+        description: "基于黑匣子与 Incidents 的复盘及 RSI 提案汇总报告"
         template: templates/rsi-retrospect.md
         path: report/rsi-retrospect.md
         required: true
@@ -519,23 +546,23 @@ edges:
   - id: sp-e6
     source: brainstorm
     source_output: error
-    target: intake
-    label: 退回分诊
+    target: brainstorm
+    label: 自我澄清返工
   - id: sp-e7
     source: write-plan
     source_output: next
-    target: sdd-execute
+    target: wave-execute
   - id: sp-e8
     source: write-plan
     source_output: error
     target: brainstorm
     label: 退回设计
   - id: sp-e9
-    source: sdd-execute
+    source: wave-execute
     source_output: next
     target: verify-and-finish
   - id: sp-e10
-    source: sdd-execute
+    source: wave-execute
     source_output: error
     target: write-plan
     label: 退回修订计划
