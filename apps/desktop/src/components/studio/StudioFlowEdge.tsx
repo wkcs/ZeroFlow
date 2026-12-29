@@ -2,61 +2,35 @@ import { memo } from "react";
 import {
   BaseEdge,
   EdgeLabelRenderer,
-  getSmoothStepPath,
+  Position,
   useInternalNode,
   type Edge,
   type EdgeProps,
 } from "@xyflow/react";
 import { Plus } from "lucide-react";
+import {
+  buildFallbackEdgeRoute,
+  buildRoundedOrthogonalPath,
+  midpointOfPolyline,
+} from "./canvas/edgeRouter";
+import type { LayoutDirection, NodeRect, Point } from "./canvas/types";
 
 export interface StudioFlowEdgeData extends Record<string, unknown> {
   tone?: string;
   label?: string;
+  direction?: LayoutDirection;
+  routePoints?: Point[];
+  labelPos?: Point;
+  laneIndex?: number;
+  selfLoopIndex?: number;
+  dimmed?: boolean;
+  focused?: boolean;
+  obstacles?: NodeRect[];
   onSelectEdge?: (edgeId: string) => void;
   onInsertNodeOnEdge?: (edgeId: string) => void;
 }
 
 export type StudioFlowEdgeType = Edge<StudioFlowEdgeData, "studioEdge">;
-
-function buildBackEdgePath(
-  sourceX: number,
-  sourceY: number,
-  targetX: number,
-  targetY: number,
-  sideX: number
-): { path: string; labelX: number; labelY: number } {
-  const drop = 24;
-  const rise = 26;
-  const r = 10;
-
-  const y1 = sourceY + drop;
-  const y2 = targetY - rise;
-  const goingRight = sideX >= sourceX;
-  const dir1 = goingRight ? 1 : -1;
-  const dir2 = targetX <= sideX ? -1 : 1;
-
-  const sx1 = sideX - dir1 * r;
-  const sx2 = sideX + dir2 * r;
-
-  const path = [
-    `M ${sourceX} ${sourceY}`,
-    `L ${sourceX} ${y1 - r}`,
-    `Q ${sourceX} ${y1} ${sourceX + dir1 * r} ${y1}`,
-    `L ${sx1} ${y1}`,
-    `Q ${sideX} ${y1} ${sideX} ${y1 - r}`,
-    `L ${sideX} ${y2 + r}`,
-    `Q ${sideX} ${y2} ${sx2} ${y2}`,
-    `L ${targetX - dir2 * r} ${y2}`,
-    `Q ${targetX} ${y2} ${targetX} ${y2 + r}`,
-    `L ${targetX} ${targetY}`,
-  ].join(" ");
-
-  return {
-    path,
-    labelX: sideX,
-    labelY: (y1 + y2) / 2,
-  };
-}
 
 export const StudioFlowEdge = memo(function StudioFlowEdge({
   id,
@@ -67,7 +41,6 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
   targetX,
   targetY,
   sourcePosition,
-  targetPosition,
   markerEnd,
   style,
   selected,
@@ -76,48 +49,73 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
   const srcNode = useInternalNode(source);
   const tgtNode = useInternalNode(target);
 
-  const isBackEdge = targetY <= sourceY + 12;
+  const direction: LayoutDirection =
+    data?.direction ??
+    (sourcePosition === Position.Left || sourcePosition === Position.Right ? "LR" : "TB");
 
   let edgePath: string;
   let labelX: number;
   let labelY: number;
 
-  if (isBackEdge) {
-    const srcRight = srcNode
-      ? srcNode.internals.positionAbsolute.x + (srcNode.measured.width ?? 228)
-      : sourceX + 120;
-    const tgtRight = tgtNode
-      ? tgtNode.internals.positionAbsolute.x + (tgtNode.measured.width ?? 228)
-      : targetX + 120;
-    const sideX = Math.max(srcRight, tgtRight, sourceX + 40, targetX + 40) + 42;
-    const built = buildBackEdgePath(sourceX, sourceY, targetX, targetY, sideX);
-    edgePath = built.path;
-    labelX = built.labelX;
-    labelY = built.labelY;
-  } else if (Math.abs(sourceX - targetX) <= 3) {
-    const midX = (sourceX + targetX) / 2;
-    edgePath = `M ${sourceX} ${sourceY} L ${targetX} ${targetY}`;
-    labelX = midX;
-    labelY = (sourceY + targetY) / 2;
+  if (Array.isArray(data?.routePoints) && data.routePoints.length >= 2) {
+    // 第一级：复用布局引擎预计算好的正交避障折线
+    edgePath = buildRoundedOrthogonalPath(data.routePoints, 10);
+    const labelPoint = data.labelPos ?? midpointOfPolyline(data.routePoints);
+    labelX = labelPoint.x;
+    labelY = labelPoint.y;
   } else {
-    const [path, lx, ly] = getSmoothStepPath({
-      sourceX,
-      sourceY,
-      sourcePosition,
-      targetX,
-      targetY,
-      targetPosition,
-      borderRadius: 12,
-      offset: 20,
+    // 第二级：拖动后或缺少预计算路由时，使用实时避障多轨正交路由器
+    const obstacles: NodeRect[] =
+      Array.isArray(data?.obstacles) && data.obstacles.length > 0
+        ? data.obstacles
+        : [
+            ...(srcNode
+              ? [
+                  {
+                    id: source,
+                    x: srcNode.internals.positionAbsolute.x,
+                    y: srcNode.internals.positionAbsolute.y,
+                    width: srcNode.measured.width ?? 228,
+                    height: srcNode.measured.height ?? 134,
+                  },
+                ]
+              : []),
+            ...(tgtNode && target !== source
+              ? [
+                  {
+                    id: target,
+                    x: tgtNode.internals.positionAbsolute.x,
+                    y: tgtNode.internals.positionAbsolute.y,
+                    width: tgtNode.measured.width ?? 228,
+                    height: tgtNode.measured.height ?? 134,
+                  },
+                ]
+              : []),
+          ];
+
+    const route = buildFallbackEdgeRoute({
+      edgeId: id,
+      source,
+      target,
+      sourcePos: { x: sourceX, y: sourceY },
+      targetPos: { x: targetX, y: targetY },
+      direction,
+      obstacles,
+      laneIndex: data?.laneIndex ?? 0,
+      selfLoopIndex: data?.selfLoopIndex ?? 0,
     });
-    edgePath = path;
-    labelX = lx;
-    labelY = ly;
+
+    edgePath = buildRoundedOrthogonalPath(route.points, 10);
+    const labelPoint = data?.labelPos ?? route.labelPos ?? midpointOfPolyline(route.points);
+    labelX = labelPoint.x;
+    labelY = labelPoint.y;
   }
 
   const labelText = typeof data?.label === "string" ? data.label.trim() : "";
   const tone = data?.tone ?? "next";
-  const canInsert = Boolean(data?.onInsertNodeOnEdge) && tone !== "error" && !isBackEdge;
+  const isSelfLoop = source === target;
+  // 非 error 边（含长边、跨层边与回边）均允许在 hover 或选中时插入节点，仅排除自环
+  const canInsert = Boolean(data?.onInsertNodeOnEdge) && tone !== "error" && !isSelfLoop;
 
   return (
     <>
@@ -131,7 +129,7 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
       {(labelText || canInsert) && (
         <EdgeLabelRenderer>
           <div
-            className="zf-studio-edge-overlay nodrag nopan"
+            className={`zf-studio-edge-overlay nodrag nopan ${data?.dimmed ? "is-dimmed" : ""}`.trim()}
             style={{
               transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
             }}

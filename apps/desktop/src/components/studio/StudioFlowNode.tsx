@@ -17,6 +17,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import type { NodeKind, OutputPortSpec } from "../../types";
+import type { LayoutDirection } from "./canvas/types";
 import { Badge, Card } from "../ui";
 
 export interface StudioFlowNodeData extends Record<string, unknown> {
@@ -26,6 +27,7 @@ export interface StudioFlowNodeData extends Record<string, unknown> {
   kind: NodeKind;
   dynamic: boolean;
   outputs: OutputPortSpec[];
+  layoutDirection?: LayoutDirection;
   agentLabel?: string;
   agentRuntime?: string;
   subNodeCount?: number;
@@ -60,6 +62,9 @@ export const StudioFlowNode = memo(function StudioFlowNode({
   const isEnd = data.kind === "end";
   const isWorkflow = data.kind === "workflow";
   const isControl = isStart || isEnd;
+  const dir: LayoutDirection = data.layoutDirection ?? "TB";
+  const inPos = dir === "LR" ? Position.Left : Position.Top;
+  const outPos = dir === "LR" ? Position.Right : Position.Bottom;
 
   const outputs: OutputPortSpec[] = isEnd
     ? []
@@ -69,9 +74,10 @@ export const StudioFlowNode = memo(function StudioFlowNode({
 
   const outputsSignature = outputs.map((p) => `${p.id}:${p.label}:${p.kind}`).join("|");
 
+  // 方向切换或端口变化后立即通知 React Flow 重算 Handle 边界
   useEffect(() => {
     updateNodeInternals(id);
-  }, [id, data.kind, outputsSignature, updateNodeInternals]);
+  }, [id, data.kind, outputsSignature, dir, updateNodeInternals]);
 
   const handleCardPointerDown = (e: React.PointerEvent<HTMLElement>) => {
     if (e.button !== 0) return;
@@ -87,18 +93,25 @@ export const StudioFlowNode = memo(function StudioFlowNode({
         padding="none"
         radius="pill"
         overflow="visible"
-        className={`zf-studio-control-node is-${data.kind} ${selected ? "is-selected" : ""}`.trim()}
+        className={[
+          "zf-studio-control-node",
+          `is-${data.kind}`,
+          dir === "LR" ? "is-dir-lr" : "",
+          selected ? "is-selected" : "",
+        ]
+          .filter(Boolean)
+          .join(" ")}
         onPointerDown={handleCardPointerDown}
       >
         {!isStart && (
-          <Handle id="in" type="target" position={Position.Top} className="zf-port-handle is-in" />
+          <Handle id="in" type="target" position={inPos} className="zf-port-handle is-in" />
         )}
         <span className="zf-studio-control-title">{data.title || (isStart ? "开始" : "结束")}</span>
         {!isEnd && (
           <Handle
             id="next"
             type="source"
-            position={Position.Bottom}
+            position={outPos}
             className="zf-port-handle is-next"
           />
         )}
@@ -125,13 +138,14 @@ export const StudioFlowNode = memo(function StudioFlowNode({
         "zf-studio-card",
         isWorkflow ? "is-workflow" : "",
         data.dynamic ? "is-dynamic" : "",
+        dir === "LR" ? "is-dir-lr" : "",
         selected ? "is-selected" : "",
       ]
         .filter(Boolean)
         .join(" ")}
       onPointerDown={handleCardPointerDown}
     >
-      <Handle id="in" type="target" position={Position.Top} className="zf-port-handle is-in" />
+      <Handle id="in" type="target" position={inPos} className="zf-port-handle is-in" />
 
       <div className="zf-flow-node-body">
         <div className="zf-flow-node-top">
@@ -241,7 +255,7 @@ export const StudioFlowNode = memo(function StudioFlowNode({
               <Handle
                 id={port.id}
                 type="source"
-                position={Position.Bottom}
+                position={outPos}
                 className={`zf-port-handle ${tone}`}
               />
             </div>
