@@ -2035,6 +2035,17 @@
   background: var(--zf-border-subtle);
 }
 
+.zf-canvas-hud-btn.is-active {
+  background: var(--zf-accent-soft);
+  border-color: var(--zf-accent-border);
+  color: var(--zf-accent);
+}
+
+.zf-canvas-hud-btn.is-active:hover {
+  background: var(--zf-accent-soft);
+  color: var(--zf-accent);
+}
+
 .zf-canvas-zoom-btn {
   min-width: 44px;
   height: 24px;

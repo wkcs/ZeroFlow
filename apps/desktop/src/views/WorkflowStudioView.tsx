@@ -3265,6 +3265,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 selectionOnDrag={interactMode === "select"}
                 selectionMode={SelectionMode.Partial}
                 multiSelectionKeyCode={["Shift", "Meta", "Control"]}
+                snapToGrid={gridSnap}
+                snapGrid={[16, 16]}
                 onNodesChange={handleNodesChange}
                 onEdgesChange={handleEdgesChange}
                 onConnect={onConnect}
@@ -3378,7 +3380,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   const snapped = computeSnapPosition(baseRect, others, {
                     zoom,
                     gridEnabled: gridSnap,
-                    gridSize: 8,
+                    gridSize: 16,
                   });
 
                   setSnapGuides(snapped.guides);
@@ -3640,11 +3642,22 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 maxZoom={1.6}
               >
                 <Background
-                  variant={BackgroundVariant.Dots}
-                  gap={gridSnap ? 8 : 18}
-                  size={gridSnap ? 1 : 1.2}
-                  color="var(--zf-border-default)"
+                  id="zf-studio-bg-minor"
+                  variant={gridSnap ? BackgroundVariant.Lines : BackgroundVariant.Dots}
+                  gap={gridSnap ? 16 : 18}
+                  size={1.2}
+                  lineWidth={gridSnap ? 0.8 : undefined}
+                  color={gridSnap ? "var(--zf-border-subtle)" : "var(--zf-border-default)"}
                 />
+                {gridSnap && (
+                  <Background
+                    id="zf-studio-bg-major"
+                    variant={BackgroundVariant.Lines}
+                    gap={80}
+                    lineWidth={1}
+                    color="var(--zf-border-default)"
+                  />
+                )}
                 <SnapGuidesOverlay guides={snapGuides} />
                 <Controls>
                   <ControlButton

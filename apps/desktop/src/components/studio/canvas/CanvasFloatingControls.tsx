@@ -57,19 +57,23 @@ export function CanvasFloatingControls({
         {showEditTools && onChangeInteractMode && (
           <>
             <Button
-              variant={interactMode === "pan" ? "secondary" : "ghost"}
+              variant="ghost"
               size="icon"
+              className={interactMode === "pan" ? "zf-canvas-hud-btn is-active" : "zf-canvas-hud-btn"}
               title="抓手平移模式"
               aria-label="抓手平移模式"
+              aria-pressed={interactMode === "pan"}
               onClick={() => onChangeInteractMode("pan")}
             >
               <Hand size={13} strokeWidth={1.5} />
             </Button>
             <Button
-              variant={interactMode === "select" ? "secondary" : "ghost"}
+              variant="ghost"
               size="icon"
+              className={interactMode === "select" ? "zf-canvas-hud-btn is-active" : "zf-canvas-hud-btn"}
               title="框选模式（也可按住 Shift 拖动框选）"
               aria-label="框选模式"
+              aria-pressed={interactMode === "select"}
               onClick={() => onChangeInteractMode("select")}
             >
               <MousePointer2 size={13} strokeWidth={1.5} />
@@ -98,10 +102,12 @@ export function CanvasFloatingControls({
 
         {showEditTools && onToggleGridSnap && (
           <Button
-            variant={gridSnap ? "secondary" : "ghost"}
+            variant="ghost"
             size="icon"
-            title={gridSnap ? "关闭 8px 网格吸附" : "开启 8px 网格吸附"}
+            className={gridSnap ? "zf-canvas-hud-btn is-active" : "zf-canvas-hud-btn"}
+            title={gridSnap ? "关闭 16px 网格吸附" : "开启 16px 网格吸附"}
             aria-label="切换网格吸附"
+            aria-pressed={gridSnap}
             onClick={onToggleGridSnap}
           >
             <Grid3X3 size={13} strokeWidth={1.5} />
