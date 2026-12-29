@@ -422,7 +422,14 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     } | null>(null);
 
     // 统一画布 Undo/Redo 历史（YAML + 坐标 + 方向 + 边路由）
-    const history = useCanvasHistory(50);
+    const {
+      canUndo,
+      canRedo,
+      record: historyRecord,
+      undo: historyUndo,
+      redo: historyRedo,
+      reset: historyReset,
+    } = useCanvasHistory(50);
     const [problemsOpen, setProblemsOpen] = useState(false);
     const [runModalOpen, setRunModalOpen] = useState(false);
     const [runWorkspaceId, setRunWorkspaceId] = useState<string>(
@@ -468,6 +475,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const dragStartSnapshotRef = useRef<CanvasHistorySnapshot | null>(null);
     const dragStartPositionsRef = useRef<Record<string, Point>>({});
     const dragMovedRef = useRef(false);
+    const dragEdgeIdsRef = useRef<Set<string>>(new Set());
+    const dragRoutesClearedRef = useRef(false);
     const layoutReqIdRef = useRef(0);
     const pendingElkRef = useRef<{
       scopePath: string[];
@@ -553,11 +562,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       (nextYaml: string, mergeWindowMs = 0) => {
         const prev = yamlTextRef.current;
         if (nextYaml === prev) return;
-        history.record(captureSnapshot(), mergeWindowMs);
+        historyRecord(captureSnapshot(), mergeWindowMs);
         yamlTextRef.current = nextYaml;
         setYamlText(nextYaml);
       },
-      [captureSnapshot, history]
+      [captureSnapshot, historyRecord]
     );
 
     const isDirty = useMemo(() => {
@@ -993,7 +1002,9 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 focused: isFocused,
                 obstacles,
                 onSelectEdge: selectEdge,
-                onInsertNodeOnEdge: insertNodeOnEdgeRef.current ?? undefined,
+                onInsertNodeOnEdge: isReadonlyRef.current
+                  ? undefined
+                  : insertNodeOnEdgeRef.current ?? undefined,
               },
               markerEnd: {
                 type: MarkerType.ArrowClosed,
@@ -1050,15 +1061,15 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
     const handleUndo = useCallback(() => {
       if (isReadonlyRef.current) return;
-      const target = history.undo(captureSnapshot());
+      const target = historyUndo(captureSnapshot());
       if (target) applySnapshot(target);
-    }, [applySnapshot, captureSnapshot, history]);
+    }, [applySnapshot, captureSnapshot, historyUndo]);
 
     const handleRedo = useCallback(() => {
       if (isReadonlyRef.current) return;
-      const target = history.redo(captureSnapshot());
+      const target = historyRedo(captureSnapshot());
       if (target) applySnapshot(target);
-    }, [applySnapshot, captureSnapshot, history]);
+    }, [applySnapshot, captureSnapshot, historyRedo]);
 
     /** 原地更新悬停 1 跳焦点高亮样式，避免重建节点丢失 measured。 */
     useEffect(() => {
@@ -1285,10 +1296,14 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             direction: dir,
             measuredSizes,
           });
-          if (reqId !== layoutReqIdRef.current) return;
+          // 若异步布局期间请求已过期或用户切换了子工作流作用域，丢弃结果以免覆盖当前画布
+          const stillSameScope =
+            targetScope.length === scopePathRef.current.length &&
+            targetScope.every((seg, i) => seg === scopePathRef.current[i]);
+          if (reqId !== layoutReqIdRef.current || !stillSameScope) return;
 
           if (prevSnap) {
-            history.record(prevSnap);
+            historyRecord(prevSnap);
           }
 
           const nextPositions: Record<string, Point> = { ...positionsRef.current };
@@ -1321,12 +1336,15 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           syncGraphFromYaml(targetYaml, targetScope, nextPositions, dir);
           scheduleFitView(options?.fitDuration ?? 220);
         } catch (err) {
-          if (reqId === layoutReqIdRef.current) {
+          const stillSameScope =
+            targetScope.length === scopePathRef.current.length &&
+            targetScope.every((seg, i) => seg === scopePathRef.current[i]);
+          if (reqId === layoutReqIdRef.current && stillSameScope) {
             toast.err(`自动布局失败：${err instanceof Error ? err.message : String(err)}`);
           }
         }
       },
-      [captureSnapshot, history, parseDoc, scheduleFitView, syncGraphFromYaml]
+      [captureSnapshot, historyRecord, parseDoc, scheduleFitView, syncGraphFromYaml]
     );
 
     useEffect(() => {
@@ -1415,7 +1433,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           yamlTextRef.current = loadedYaml;
           setYamlText(loadedYaml);
           setBaselineYaml(loadedYaml);
-          history.reset();
+          historyReset();
           setBaselineLayoutSig(sig);
           setLayoutSig(sig);
           syncGraphFromYaml(loadedYaml, [], parsedLayout.positions, parsedLayout.direction);
@@ -1435,7 +1453,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           toast.err(`载入失败：${String(e)}`);
         }
       },
-      [history, scheduleFitView, syncGraphFromYaml]
+      [historyReset, scheduleFitView, syncGraphFromYaml]
     );
 
     // Support opening a specific workflow directly from Market
@@ -1471,7 +1489,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       yamlTextRef.current = initialDraftYaml;
       setYamlText(initialDraftYaml);
       setBaselineYaml("");
-      history.reset();
+      historyReset();
       syncGraphFromYaml(initialDraftYaml, [], {}, "TB");
       pendingElkRef.current = {
         scopePath: [],
@@ -1480,7 +1498,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       };
       scheduleFitView(120);
       onInitialDraftConsumed?.();
-    }, [history, initialDraftYaml, onInitialDraftConsumed, scheduleFitView, syncGraphFromYaml]);
+    }, [historyReset, initialDraftYaml, onInitialDraftConsumed, scheduleFitView, syncGraphFromYaml]);
 
     // On initial mount, load the first user-published workflow, or fall back to the first built-in workflow
     useEffect(() => {
@@ -1562,15 +1580,15 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
     const deleteNode = useCallback(
       (nodeId: string) => {
-        const snap = captureSnapshot();
+        if (isReadonlyRef.current) return;
         const docNow = parseDoc(yamlTextRef.current);
         const container = docNow ? getScopeContainer(docNow, scopePathRef.current) : null;
         const target = container?.nodes.find((n) => n.id === nodeId);
         if (!target) return;
         const kind = inferNodeKind(target);
         if (kind === "start" || kind === "end") return;
-        if (isReadonlyRef.current) return;
 
+        const snap = captureSnapshot();
         dropEdgeRoutesForNodes(new Set([nodeId]), scopePathRef.current);
         delete positionsRef.current[posKey(scopePathRef.current, nodeId)];
 
@@ -1587,31 +1605,42 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             })),
           edges: se.filter((e) => e.source !== nodeId && e.target !== nodeId),
         }));
-        history.record(snap);
+        historyRecord(snap);
         setSelectedNodeId((prev) => (prev === nodeId ? null : prev));
         setSelectedNodeIds((prev) => prev.filter((id) => id !== nodeId));
         setInspectorTab("workflow");
       },
-      [captureSnapshot, dropEdgeRoutesForNodes, history, parseDoc, updateScopeWithoutHistory]
+      [captureSnapshot, dropEdgeRoutesForNodes, historyRecord, parseDoc, updateScopeWithoutHistory]
     );
 
     const renameNode = useCallback(
       (oldId: string, newId: string) => {
+        if (isReadonlyRef.current) return;
         const cleanNew = newId.trim();
         if (!cleanNew || cleanNew === oldId || !isValidSlug(cleanNew)) return;
+
+        const scope = scopePathRef.current;
+        const docNow = parseDoc(yamlTextRef.current);
+        if (!docNow) return;
+        const container = getScopeContainer(docNow, scope);
+        if (!container) return;
+        const { nodes: currentScopeNodes, edges: currentScopeEdges } = ensureScopeControlNodes(
+          container.nodes,
+          container.edges
+        );
+        if (!currentScopeNodes.some((n) => n.id === oldId)) return;
+        if (currentScopeNodes.some((n) => n.id === cleanNew)) return;
+
         const snap = captureSnapshot();
-        const oldPk = posKey(scopePath, oldId);
-        const newPk = posKey(scopePath, cleanNew);
+        const oldPk = posKey(scope, oldId);
+        const newPk = posKey(scope, cleanNew);
         if (positionsRef.current[oldPk]) {
           positionsRef.current[newPk] = positionsRef.current[oldPk];
           delete positionsRef.current[oldPk];
         }
-        dropEdgeRoutesForNodes(new Set([oldId]), scopePath);
+        dropEdgeRoutesForNodes(new Set([oldId]), scope, currentScopeEdges);
 
-        const docNow = parseDoc(yamlTextRef.current);
-        if (!docNow) return;
-        applyScopeGraph(docNow, scopePath, (sn, se) => {
-          if (sn.some((n) => n.id === cleanNew)) return { nodes: sn, edges: se };
+        applyScopeGraph(docNow, scope, (sn, se) => {
           const nextNodes = sn.map((n) => ({
             ...n,
             id: n.id === oldId ? cleanNew : n.id,
@@ -1631,13 +1660,13 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         rewritePlanSourceRefsRecursive(docNow.nodes, oldId, cleanNew);
         const { doc: sanitized } = sanitizeWorkflowDoc(docNow);
         const nextYaml = dumpWorkflowYaml(sanitized);
-        history.record(snap);
+        historyRecord(snap);
         yamlTextRef.current = nextYaml;
         setYamlText(nextYaml);
-        setSelectedNodeId(cleanNew);
+        setSelectedNodeId((prev) => (prev === oldId ? cleanNew : prev));
         setSelectedNodeIds((prev) => prev.map((id) => (id === oldId ? cleanNew : id)));
       },
-      [captureSnapshot, dropEdgeRoutesForNodes, history, parseDoc, scopePath]
+      [captureSnapshot, dropEdgeRoutesForNodes, historyRecord, parseDoc]
     );
 
     const handleNodesChange = useCallback(
@@ -1723,21 +1752,27 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         }
 
         if (removedIds.length > 0 && !isReadonlyRef.current) {
+          const snap = captureSnapshot();
           if (selectedEdgeId && removedIds.includes(selectedEdgeId)) {
             setSelectedEdgeId(null);
           }
+          const scope = scopePathRef.current;
           for (const eid of removedIds) {
-            delete edgeRoutesRef.current[posKey(scopePath, eid)];
-            if (scopePath.length === 0) delete edgeRoutesRef.current[eid];
+            delete edgeRoutesRef.current[posKey(scope, eid)];
+            if (scope.length === 0) delete edgeRoutesRef.current[eid];
           }
-          updateScope((sn, se) => ({
+          const prevYaml = yamlTextRef.current;
+          updateScopeWithoutHistory((sn, se) => ({
             nodes: sn,
             edges: se.filter((e) => !removedIds.includes(e.id)),
           }));
+          if (yamlTextRef.current !== prevYaml) {
+            historyRecord(snap);
+          }
         }
         onEdgesChange(isReadonlyRef.current ? changes.filter((ch) => ch.type !== "remove") : changes);
       },
-      [onEdgesChange, scopePath, selectEdge, selectedEdgeId, updateScope]
+      [captureSnapshot, historyRecord, onEdgesChange, selectEdge, selectedEdgeId, updateScopeWithoutHistory]
     );
 
     const autoTopologicalLayout = useCallback(() => {
@@ -1792,7 +1827,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         const ids = Object.keys(updates);
         if (ids.length === 0 || isReadonlyRef.current) return;
         if (recordUndoBefore) {
-          history.record(captureSnapshot(), mergeWindowMs);
+          historyRecord(captureSnapshot(), mergeWindowMs);
         }
         const scope = scopePathRef.current;
         for (const [id, pt] of Object.entries(updates)) {
@@ -1809,7 +1844,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         refreshLiveEdgeMeta(scope);
         setLayoutSig(serializeLayoutSignature(positionsRef.current, directionRef.current));
       },
-      [captureSnapshot, dropEdgeRoutesForNodes, history, refreshLiveEdgeMeta, setNodes]
+      [captureSnapshot, dropEdgeRoutesForNodes, historyRecord, refreshLiveEdgeMeta, setNodes]
     );
 
     const handleAlign = useCallback(
@@ -1886,7 +1921,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         });
         const { doc: sanitized } = sanitizeWorkflowDoc(docNow!);
         const nextYaml = dumpWorkflowYaml(sanitized);
-        history.record(snap);
+        historyRecord(snap);
         yamlTextRef.current = nextYaml;
         setYamlText(nextYaml);
         const newIds = result.nodes.map((n) => n.id);
@@ -1899,7 +1934,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         setLayoutSig(serializeLayoutSignature(positionsRef.current, directionRef.current));
         toast.ok(`已复制生成 ${result.nodes.length} 个节点`);
       },
-      [captureSnapshot, history, parseDoc]
+      [captureSnapshot, historyRecord, parseDoc]
     );
 
     const handleCopyNodes = useCallback(() => {
@@ -2042,7 +2077,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       yamlTextRef.current = freshYaml;
       setYamlText(freshYaml);
       setBaselineYaml("");
-      history.reset();
+      historyReset();
       pendingElkRef.current = {
         scopePath: [],
         direction: "TB",
@@ -2081,21 +2116,31 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         yamlTextRef.current = baselineYaml;
         setYamlText(baselineYaml);
         setLayoutSig(baselineLayoutSig);
-        history.reset();
+        historyReset();
         toast.info("已还原修改");
       }
     };
 
-    const deleteEdge = (edgeId: string) => {
-      delete edgeRoutesRef.current[posKey(scopePath, edgeId)];
-      if (scopePath.length === 0) delete edgeRoutesRef.current[edgeId];
-      updateScope((sn, se) => ({
-        nodes: sn,
-        edges: se.filter((e) => e.id !== edgeId),
-      }));
-      setSelectedEdgeId(null);
-      setInspectorTab("workflow");
-    };
+    const deleteEdge = useCallback(
+      (edgeId: string) => {
+        if (isReadonlyRef.current) return;
+        const snap = captureSnapshot();
+        const scope = scopePathRef.current;
+        delete edgeRoutesRef.current[posKey(scope, edgeId)];
+        if (scope.length === 0) delete edgeRoutesRef.current[edgeId];
+        const prevYaml = yamlTextRef.current;
+        updateScopeWithoutHistory((sn, se) => ({
+          nodes: sn,
+          edges: se.filter((e) => e.id !== edgeId),
+        }));
+        if (yamlTextRef.current !== prevYaml) {
+          historyRecord(snap);
+        }
+        setSelectedEdgeId(null);
+        setInspectorTab("workflow");
+      },
+      [captureSnapshot, historyRecord, updateScopeWithoutHistory]
+    );
 
     const mutateSelectedEdge = (fn: (edge: StudioEdgeData) => void) => {
       if (!selectedEdgeId) return;
@@ -2175,9 +2220,12 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         if (!validateEdgeConnection(newConn.source, newConn.target, sourceOutput, oldEdge.id, true)) {
           return;
         }
-        delete edgeRoutesRef.current[posKey(scopePathRef.current, oldEdge.id)];
-        if (scopePathRef.current.length === 0) delete edgeRoutesRef.current[oldEdge.id];
-        updateScope((sn, se) => ({
+        const snap = captureSnapshot();
+        const scope = scopePathRef.current;
+        delete edgeRoutesRef.current[posKey(scope, oldEdge.id)];
+        if (scope.length === 0) delete edgeRoutesRef.current[oldEdge.id];
+        const prevYaml = yamlTextRef.current;
+        updateScopeWithoutHistory((sn, se) => ({
           nodes: sn,
           edges: se.map((e) =>
             e.id === oldEdge.id
@@ -2190,8 +2238,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               : e
           ),
         }));
+        if (yamlTextRef.current !== prevYaml) {
+          historyRecord(snap);
+        }
       },
-      [updateScope, validateEdgeConnection]
+      [captureSnapshot, historyRecord, updateScopeWithoutHistory, validateEdgeConnection]
     );
 
     const handleConnectStart = useCallback(
@@ -2365,7 +2416,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         });
         const { doc: sanitized } = sanitizeWorkflowDoc(docNow);
         const nextYaml = dumpWorkflowYaml(sanitized);
-        history.record(snap);
+        historyRecord(snap);
         yamlTextRef.current = nextYaml;
         setYamlText(nextYaml);
         setLayoutSig(serializeLayoutSignature(positionsRef.current, activeDir));
@@ -2376,7 +2427,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         setSelectedEdgeId(null);
         setInspectorTab("props");
       },
-      [captureSnapshot, dropEdgeRoutesForNodes, history, parseDoc]
+      [captureSnapshot, dropEdgeRoutesForNodes, historyRecord, parseDoc]
     );
 
     insertNodeOnEdgeRef.current = insertNodeOnEdge;
@@ -2490,7 +2541,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
         const { doc: sanitized } = sanitizeWorkflowDoc(docNow);
         const nextYaml = dumpWorkflowYaml(sanitized);
-        history.record(snap);
+        historyRecord(snap);
         yamlTextRef.current = nextYaml;
         setYamlText(nextYaml);
         setLayoutSig(serializeLayoutSignature(positionsRef.current, activeDir));
@@ -2501,7 +2552,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         setSelectedEdgeId(null);
         setInspectorTab("props");
       },
-      [captureSnapshot, getNodeRectsForIds, history, parseDoc]
+      [captureSnapshot, getNodeRectsForIds, historyRecord, parseDoc]
     );
 
     const handleQuickConnectCreate = useCallback(
@@ -2988,7 +3039,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             <Button
               variant="ghost"
               size="icon"
-              disabled={isCurrentBuiltin || !history.canUndo}
+              disabled={isCurrentBuiltin || !canUndo}
               title={`撤销 (${formatShortcut("studioUndo")})`}
               aria-label="撤销"
               onClick={handleUndo}
@@ -2998,7 +3049,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             <Button
               variant="ghost"
               size="icon"
-              disabled={isCurrentBuiltin || !history.canRedo}
+              disabled={isCurrentBuiltin || !canRedo}
               title={`重做 (${formatShortcut("studioRedo")})`}
               aria-label="重做"
               onClick={handleRedo}
@@ -3223,23 +3274,65 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   setHoveredNodeId(null);
                   setHoveredEdgeId(null);
                   setQuickConnect(null);
+                  if (!isReadonlyRef.current) {
+                    // 取消正在进行的异步 ELK 布局，避免覆盖用户的手动拖拽
+                    layoutReqIdRef.current += 1;
+                    pendingElkRef.current = null;
+                  }
                   dragStartSnapshotRef.current = isReadonlyRef.current ? null : captureSnapshot();
                   const startPos: Record<string, Point> = {};
+                  const draggedIdSet = new Set<string>();
                   for (const dn of draggedNodes.length > 0 ? draggedNodes : [n]) {
+                    draggedIdSet.add(dn.id);
                     const p = positionsRef.current[posKey(scopePathRef.current, dn.id)] ?? dn.position;
                     startPos[dn.id] = { x: p.x, y: p.y };
                   }
                   dragStartPositionsRef.current = startPos;
+                  // 预计算与被拖拽节点相连的边 ID，避免在 mousemove 中调用 parseDoc / yaml.load
+                  const touchedEdgeIds = new Set<string>();
+                  for (const edge of edgesRef.current) {
+                    if (draggedIdSet.has(edge.source) || draggedIdSet.has(edge.target)) {
+                      touchedEdgeIds.add(edge.id);
+                    }
+                  }
+                  dragEdgeIdsRef.current = touchedEdgeIds;
+                  dragRoutesClearedRef.current = false;
                   focusNodeInspector(n.id);
                 }}
                 onNodeDrag={(_, n, draggedNodes) => {
                   if (isReadonlyRef.current) return;
                   const scope = scopePathRef.current;
+
+                  // 首次拖动时立即移除受影响边的 ELK 预计算路由，切换为实时避障路由
+                  if (!dragRoutesClearedRef.current && dragEdgeIdsRef.current.size > 0) {
+                    dragRoutesClearedRef.current = true;
+                    const touched = dragEdgeIdsRef.current;
+                    for (const eid of touched) {
+                      delete edgeRoutesRef.current[posKey(scope, eid)];
+                      if (scope.length === 0) delete edgeRoutesRef.current[eid];
+                    }
+                    setEdges((prev) => {
+                      let changed = false;
+                      const next = prev.map((edge) => {
+                        if (!touched.has(edge.id)) return edge;
+                        if (!edge.data?.routePoints && !edge.data?.labelPos) return edge;
+                        changed = true;
+                        return {
+                          ...edge,
+                          data: {
+                            ...edge.data,
+                            routePoints: undefined,
+                            labelPos: undefined,
+                          },
+                        };
+                      });
+                      return changed ? next : prev;
+                    });
+                  }
+
                   if (draggedNodes.length > 1) {
                     setSnapGuides([]);
-                    const movedIds = new Set<string>();
                     for (const dn of draggedNodes) {
-                      movedIds.add(dn.id);
                       positionsRef.current[posKey(scope, dn.id)] = {
                         x: Math.round(dn.position.x),
                         y: Math.round(dn.position.y),
@@ -3249,12 +3342,28 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                         dragMovedRef.current = true;
                       }
                     }
-                    dropEdgeRoutesForNodes(movedIds, scope);
                     return;
                   }
 
                   const zoom = rfInstanceRef.current?.getZoom() ?? 1;
-                  const allRects = getNodeRectsForIds(nodesRef.current.map((item) => item.id));
+                  // 直接从 nodesRef / positionsRef 构建矩形，绝不在拖拽帧内解析 YAML
+                  const allRects: NodeRect[] = nodesRef.current.map((item) => {
+                    const pos = positionsRef.current[posKey(scope, item.id)] ?? item.position;
+                    const size =
+                      item.measured?.width && item.measured?.height
+                        ? { width: item.measured.width, height: item.measured.height }
+                        : estimateStudioNodeSize(
+                            {
+                              id: item.id,
+                              order: item.data.order,
+                              kind: item.data.kind,
+                              outputs: item.data.outputs,
+                              dynamic: item.data.dynamic,
+                            },
+                            { direction: directionRef.current }
+                          );
+                    return { id: item.id, x: pos.x, y: pos.y, width: size.width, height: size.height };
+                  });
                   const selfRect = allRects.find((r) => r.id === n.id);
                   const baseRect: NodeRect = selfRect
                     ? { ...selfRect, x: n.position.x, y: n.position.y }
@@ -3272,7 +3381,6 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   if (sp && (Math.abs(sp.x - snapped.x) > 0.5 || Math.abs(sp.y - snapped.y) > 0.5)) {
                     dragMovedRef.current = true;
                   }
-                  dropEdgeRoutesForNodes(new Set([n.id]), scope);
                   setNodes((prev) =>
                     prev.map((item) =>
                       item.id === n.id
@@ -3285,22 +3393,28 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   isDraggingRef.current = false;
                   setSnapGuides([]);
                   const scope = scopePathRef.current;
-                  const movedIds = new Set<string>();
                   for (const dn of draggedNodes.length > 0 ? draggedNodes : [n]) {
-                    movedIds.add(dn.id);
                     const p = positionsRef.current[posKey(scope, dn.id)] ?? dn.position;
                     positionsRef.current[posKey(scope, dn.id)] = {
                       x: Math.round(p.x),
                       y: Math.round(p.y),
                     };
                   }
-                  dropEdgeRoutesForNodes(movedIds, scope);
-                  if (!isReadonlyRef.current && dragMovedRef.current && dragStartSnapshotRef.current) {
-                    history.record(dragStartSnapshotRef.current);
+                  const moved = dragMovedRef.current;
+                  if (moved && !dragRoutesClearedRef.current && dragEdgeIdsRef.current.size > 0) {
+                    for (const eid of dragEdgeIdsRef.current) {
+                      delete edgeRoutesRef.current[posKey(scope, eid)];
+                      if (scope.length === 0) delete edgeRoutesRef.current[eid];
+                    }
+                  }
+                  if (!isReadonlyRef.current && moved && dragStartSnapshotRef.current) {
+                    historyRecord(dragStartSnapshotRef.current);
                     setLayoutSig(serializeLayoutSignature(positionsRef.current, directionRef.current));
                   }
                   dragStartSnapshotRef.current = null;
                   dragMovedRef.current = false;
+                  dragEdgeIdsRef.current = new Set();
+                  dragRoutesClearedRef.current = false;
                   refreshLiveEdgeMeta(scope);
                 }}
                 onNodeMouseEnter={(_, n) => {
@@ -3475,7 +3589,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                             label: t("studio.undo"),
                             icon: <Undo2 size={13} strokeWidth={1.5} />,
                             shortcut: formatShortcut("studioUndo"),
-                            disabled: isCurrentBuiltin || !history.canUndo,
+                            disabled: isCurrentBuiltin || !canUndo,
                             onSelect: handleUndo,
                           },
                           {
@@ -3483,7 +3597,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                             label: t("studio.redo"),
                             icon: <Redo2 size={13} strokeWidth={1.5} />,
                             shortcut: formatShortcut("studioRedo"),
-                            disabled: isCurrentBuiltin || !history.canRedo,
+                            disabled: isCurrentBuiltin || !canRedo,
                             onSelect: handleRedo,
                           },
                         ],
@@ -3574,7 +3688,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 readOnly={isCurrentBuiltin}
                 onAlign={handleAlign}
                 onDistribute={handleDistribute}
-                showEditTools
+                showEditTools={!isCurrentBuiltin}
               />
 
               <QuickConnectMenu
@@ -3606,7 +3720,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     setActiveEntryKey(null);
                     setIsNewDraft(true);
                   }
-                  history.record(snap);
+                  historyRecord(snap);
                   yamlTextRef.current = nextYaml;
                   setYamlText(nextYaml);
                   // 先用同步拓扑布局瞬时落位，拿到 measured 尺寸后自动升级为 ELK 正交布局
