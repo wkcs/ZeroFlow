@@ -65,6 +65,25 @@ interface = "zeroflow.runtime/adapter@2.0.0"
 attributes = { runtime = "stub-b" }
 "#;
 
+const STUB_C_MANIFEST: &str = r#"
+schema = 1
+
+[plugin]
+name = "zf.test.stub-c"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.runtime" = "^2.0"
+
+[[provides]]
+interface = "zeroflow.runtime/adapter@2.0.0"
+attributes = { runtime = "stub-c" }
+"#;
+
 /// 单次运行时调用的可观测记录。
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -85,6 +104,13 @@ enum StubAction {
     Succeed {
         session_id: String,
         reply: String,
+    },
+    /// 正常完成并绑定指定会话 ID，同时发射可选工具调用与自定义 `input_tokens`。
+    SucceedWithTools {
+        session_id: String,
+        reply: String,
+        input_tokens: u64,
+        tools: Vec<(String, String, bool, String)>,
     },
     /// 零工具调用、零文本输出直接失败。
     FailZeroSideEffect {
@@ -195,6 +221,34 @@ impl AgentSessionResource for RecordingStubSession {
                 let _ = out
                     .send(&AgentEvent::Usage(TokenUsage {
                         input_tokens: 100,
+                        output_tokens: 40,
+                        cache_read_tokens: 0,
+                    }))
+                    .await;
+                let _ = out.send(&AgentEvent::Completed(Some(reply.clone()))).await;
+            }
+            StubAction::SucceedWithTools {
+                session_id,
+                reply,
+                input_tokens,
+                tools,
+            } => {
+                let _ = out
+                    .send(&AgentEvent::SessionBound(session_id.clone()))
+                    .await;
+                for (idx, (name, target, is_err, output)) in tools.iter().enumerate() {
+                    let cid = format!("call-{}-{}", self.runtime_id, idx + 1);
+                    let _ = out
+                        .send(&AgentEvent::ToolStarted((cid.clone(), format!("{name}:{target}"))))
+                        .await;
+                    let _ = out
+                        .send(&AgentEvent::ToolFinished((cid, *is_err, output.clone())))
+                        .await;
+                }
+                let _ = out.send(&AgentEvent::TextDelta(reply.clone())).await;
+                let _ = out
+                    .send(&AgentEvent::Usage(TokenUsage {
+                        input_tokens: *input_tokens,
                         output_tokens: 40,
                         cache_read_tokens: 0,
                     }))
@@ -417,8 +471,39 @@ impl Plugin for StubBPlugin {
     }
 }
 
+struct StubCPlugin {
+    server: AdapterServer<RecordingStubAdapter>,
+}
+
+#[zpf_sdk::async_trait]
+impl Plugin for StubCPlugin {
+    async fn init(ctx: &HostContext) -> Result<Self> {
+        let base = adapter::register_attributes();
+        let attrs = [base[0], base[1], ("runtime", "stub-c")];
+        ctx.register(adapter::INTERFACE, &attrs)?;
+        Ok(Self {
+            server: adapter::serve_adapter(
+                ctx,
+                RecordingStubAdapter {
+                    runtime_id: "stub-c",
+                    default_model: "stub-c/v1",
+                },
+            ),
+        })
+    }
+
+    async fn invoke(&self, call: Call) -> Result<Reply> {
+        self.server.dispatch(call).await
+    }
+
+    async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
+        self.server.dispatch_stream(call, end).await
+    }
+}
+
 static PLUGIN_A: StaticPlugin = zpf_sdk::static_plugin::<StubAPlugin>(STUB_A_MANIFEST);
 static PLUGIN_B: StaticPlugin = zpf_sdk::static_plugin::<StubBPlugin>(STUB_B_MANIFEST);
+static PLUGIN_C: StaticPlugin = zpf_sdk::static_plugin::<StubCPlugin>(STUB_C_MANIFEST);
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -436,11 +521,66 @@ struct TestEnv {
     orch: OrchestratorService,
 }
 
+/// 构造符合 v2 schema 的 Stub 运行时扫描缓存 JSON（声明 `supports_resume: true`）。
+fn stub_scan_json(model_id: &str, context_window: u32) -> String {
+    serde_json::json!({
+        "capabilities": {
+            "transport": "native-stream",
+            "supports_resume": true,
+            "supports_followup": true,
+            "supports_mcp": true,
+            "supports_tool_policy": true,
+            "supports_reasoning_effort": false,
+            "supports_compact": false,
+            "skill_delivery": "native-roots",
+            "instructions_each_start": true,
+            "hooks": {
+                "pre_tool_use": true,
+                "post_tool_use": true,
+                "session_start": true,
+                "pre_compact": true
+            }
+        },
+        "models": [
+            {
+                "id": model_id,
+                "display_name": model_id,
+                "context_window": context_window,
+                "is_default": true
+            }
+        ]
+    })
+    .to_string()
+}
+
 impl TestEnv {
     async fn new(tag: &str, flow_id: &str, wf_yaml: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = repo_root();
         let store = Store::open(&dir.path().join("host.db")).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        for (rt_id, model_id) in [
+            ("stub-a", "stub-a/v1"),
+            ("stub-b", "stub-b/v1"),
+            ("stub-c", "stub-c/v1"),
+        ] {
+            store
+                .upsert_runtime_config(&zf_store::RuntimeConfigRecord {
+                    runtime_id: rt_id.into(),
+                    display_name: format!("Stub {rt_id}"),
+                    adapter_id: rt_id.into(),
+                    enabled: true,
+                    binary_path: None,
+                    default_model: Some(model_id.into()),
+                    default_reasoning_effort: None,
+                    env: std::collections::BTreeMap::new(),
+                    extra_args: Vec::new(),
+                    last_scanned_at: None,
+                    cached_scan_json: Some(stub_scan_json(model_id, 128_000)),
+                    updated_at: now.clone(),
+                })
+                .unwrap();
+        }
         let engine = WorkflowEngine::new(
             &format!("ws-{tag}"),
             "CrossRuntimeTest",
@@ -464,6 +604,7 @@ impl TestEnv {
                 &[
                     ("zf.test.stub-a", &PLUGIN_A),
                     ("zf.test.stub-b", &PLUGIN_B),
+                    ("zf.test.stub-c", &PLUGIN_C),
                 ],
             )
             .await
@@ -656,16 +797,22 @@ async fn orchestrator_cross_runtime_switch_handoff_and_no_time_travel_return() {
         "stub-b 的 prompt 应包含跨运行时交接块"
     );
 
-    // 校验第 3 轮（切回 stub-a）：不得复用 stub-a-sess-1，且携带 stub-b 的第 2 轮进展
+    // 校验第 3 轮（切回 stub-a）：在安全门槛内走 DeltaResumeHandoff（恢复 stub-a-sess-1 并仅同步 stub-b 增量）
     assert_eq!(calls[2].runtime_id, "stub-a");
     assert_eq!(
-        calls[2].resume_session_id, None,
-        "stub-b 已推进游标，切回 stub-a 时不得复用过期的 stub-a-sess-1"
+        calls[2].resume_session_id.as_deref(),
+        Some("stub-a-sess-1"),
+        "满足安全门槛时切回 stub-a 应走 DeltaResumeHandoff 复用 stub-a-sess-1"
     );
     assert!(
         calls[2].prompt.contains("TURN2_USER_继续输出JWT接口")
             && calls[2].prompt.contains("TURN2_STUB_B_REPLY_已完成JWT接口草稿"),
-        "切回 stub-a 的 prompt 应携带 stub-b 第 2 轮进展，实际 prompt:\n{}",
+        "切回 stub-a 的 Delta 补课包应携带 stub-b 第 2 轮进展，实际 prompt:\n{}",
+        calls[2].prompt
+    );
+    assert!(
+        !calls[2].prompt.contains("TURN1_STUB_A_REPLY_认证方案已确认"),
+        "Delta 补课包不应重复注入 stub-a 自身第 1 轮历史，实际 prompt:\n{}",
         calls[2].prompt
     );
 
@@ -1141,7 +1288,7 @@ async fn new_plain_chat_test_env(
                 env: std::collections::BTreeMap::new(),
                 extra_args: Vec::new(),
                 last_scanned_at: None,
-                cached_scan_json: None,
+                cached_scan_json: Some(stub_scan_json(model_id, 128_000)),
                 updated_at: now.clone(),
             })
             .unwrap();
@@ -1471,4 +1618,382 @@ async fn plain_chat_native_resume_failure_updates_prompt_trace_with_fallback_han
     );
 
     env.shutdown().await;
+}
+
+/// 7. `A→B→C→A` 三运行时回环：DeltaResumeHandoff + Stale File Alert + 多源归因 + 零套娃嵌套。
+#[tokio::test]
+async fn a_b_c_a_delta_resume_emits_stale_file_alert_and_attribution() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-abca-delta-1";
+    let env = TestEnv::new("abca-delta", flow_id, base_workflow_yaml()).await;
+
+    // 阶段 1：A 读取 src/auth.rs
+    push_action(
+        "stub-a",
+        StubAction::SucceedWithTools {
+            session_id: "sa-abca-1".into(),
+            reply: "A_READ_AUTH_DONE".into(),
+            input_tokens: 15_000,
+            tools: vec![("Read".into(), "src/auth.rs".into(), false, "old auth".into())],
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(flow_id, "A分析认证代码", Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    // 阶段 2：B 修改 src/auth.rs
+    push_action(
+        "stub-b",
+        StubAction::SucceedWithTools {
+            session_id: "sb-abca-1".into(),
+            reply: "B_REWRITE_AUTH_DONE".into(),
+            input_tokens: 10_000,
+            tools: vec![("Edit".into(), "src/auth.rs".into(), false, "updated".into())],
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(flow_id, "B转向为Ed25519验签", Some("stub-b"), None, None, None)
+        .await
+        .unwrap();
+
+    // 阶段 3：C 跑测试报错
+    push_action(
+        "stub-c",
+        StubAction::SucceedWithTools {
+            session_id: "sc-abca-1".into(),
+            reply: "C_FOUND_TEST_ERROR".into(),
+            input_tokens: 12_000,
+            tools: vec![(
+                "Bash".into(),
+                "cargo test auth".into(),
+                true,
+                "error: auth_ed25519 failed".into(),
+            )],
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(flow_id, "C运行测试验证", Some("stub-c"), None, None, None)
+        .await
+        .unwrap();
+
+    // 阶段 4：切回 A，应走 DeltaResumeHandoff 并带 Stale File Alert
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "sa-abca-1".into(),
+            reply: "A_SYNCED_DELTA_OK".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(flow_id, "A继续修复", Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[3].runtime_id, "stub-a");
+    assert_eq!(calls[3].resume_session_id.as_deref(), Some("sa-abca-1"));
+    assert!(calls[3].prompt.contains("文件记忆失效警报"), "实际:\n{}", calls[3].prompt);
+    assert!(calls[3].prompt.contains("src/auth.rs"), "实际:\n{}", calls[3].prompt);
+    assert!(calls[3].prompt.contains("B转向为Ed25519验签"), "实际:\n{}", calls[3].prompt);
+    assert!(calls[3].prompt.contains("auth_ed25519 failed"), "实际:\n{}", calls[3].prompt);
+    assert!(!calls[3].prompt.contains("A_READ_AUTH_DONE"), "Delta 不应重复注入 A 的旧正文");
+
+    env.shutdown().await;
+}
+
+/// 8. `DeltaResume` 零副作用失败时自动二级降级为 `FreshFullHandoff`（全量 1..L）且不堆叠分割线。
+#[tokio::test]
+async fn delta_resume_zero_side_effect_failure_degrades_to_fresh_full_handoff() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-delta-fb-1";
+    let env = TestEnv::new("delta-fb", flow_id, base_workflow_yaml()).await;
+
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "sa-delta-old".into(),
+            reply: "A_TURN1_FULL_ANCHOR".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(flow_id, "最初需求锚点", Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "sb-delta-mid".into(),
+            reply: "B_TURN2_PROGRESS".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(flow_id, "B继续推进", Some("stub-b"), None, None, None)
+        .await
+        .unwrap();
+
+    // 切回 A：首试携带 sa-delta-old 零副作用失败 -> 二级降级为 FreshFullHandoff
+    push_action(
+        "stub-a",
+        StubAction::FailOnResumeZeroSideEffect {
+            expected_resume_id: "sa-delta-old".into(),
+            error: "insufficient context allowance".into(),
+            fallback_session_id: "unused".into(),
+            fallback_reply: "unused".into(),
+        },
+    );
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "sa-delta-fresh".into(),
+            reply: "A_REBUILT_FULL_OK".into(),
+        },
+    );
+    let r = env
+        .orch
+        .chat_with_orchestrator_opts(flow_id, "A恢复继续", Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+    assert!(r.content.contains("A_REBUILT_FULL_OK"));
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[2].resume_session_id.as_deref(), Some("sa-delta-old"));
+    assert_eq!(calls[3].resume_session_id, None, "二级降级必须清除旧句柄");
+    assert!(
+        calls[3].prompt.contains("A_TURN1_FULL_ANCHOR")
+            && calls[3].prompt.contains("B_TURN2_PROGRESS"),
+        "降级为 FreshFullHandoff 后必须携带全量 1..L，实际:\n{}",
+        calls[3].prompt
+    );
+
+    let items = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    let switch_count = items.iter().filter(|i| is_runtime_switch_item(i)).count();
+    assert_eq!(
+        switch_count, 2,
+        "A→B 与 B→A(降级原地patch) 共应仅有 2 条分割线，绝不可堆叠第 3 条"
+    );
+
+    env.shutdown().await;
+}
+
+/// 9. PlainChat 携带真实 `RecordedToolCall` 跨运行时交接（含编辑与报错证据）。
+#[tokio::test]
+async fn plain_chat_cross_runtime_handoff_carries_real_tool_evidence() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-plain-tools-1";
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let env = new_plain_chat_test_env("plain-tools", flow_id, snapshots).await;
+
+    push_action(
+        "stub-a",
+        StubAction::SucceedWithTools {
+            session_id: "plain-a-tools-1".into(),
+            reply: "已尝试修改并执行测试".into(),
+            input_tokens: 8_000,
+            tools: vec![
+                ("Edit".into(), "src/login.rs".into(), false, "ok".into()),
+                ("Bash".into(), "cargo test login".into(), true, "REAL_TOOL_ERR_42".into()),
+            ],
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "修复登录接口", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "plain-b-tools-1".into(),
+            reply: "已看到错误并继续".into(),
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "换个运行时继续查", &[], Some("stub-b"), None, None, None)
+        .await
+        .unwrap();
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 2);
+    let sent_to_b = &calls[1].prompt;
+    assert!(sent_to_b.contains("src/login.rs"), "PlainChat 交接必须携带修改文件路径，实际:\n{sent_to_b}");
+    assert!(sent_to_b.contains("REAL_TOOL_ERR_42"), "PlainChat 交接必须携带真实报错输出，实际:\n{sent_to_b}");
+    assert!(!sent_to_b.contains("ZeroFlow"), "PlainChat 中性模式不应包含 ZeroFlow 协议措辞");
+
+    env.shutdown().await;
+}
+
+/// 10. 超过 70% 窗口占用（100k / 128k）时，`A→B→A` 直接走 `FreshFullHandoff`（不复用旧原生句柄）。
+#[tokio::test]
+async fn high_context_usage_forces_fresh_full_handoff_instead_of_delta_resume() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-high-usage-1";
+    let env = TestEnv::new("high-usage", flow_id, base_workflow_yaml()).await;
+    let now = chrono::Utc::now().to_rfc3339();
+    // 写入带 v2 capabilities (supports_resume: true) 与 context_window = 128_000 的 RuntimeConfig
+    let scan_json = stub_scan_json("stub-a/v1", 128_000);
+    env.store
+        .upsert_runtime_config(&zf_store::RuntimeConfigRecord {
+            runtime_id: "stub-a".into(),
+            display_name: "Stub A".into(),
+            adapter_id: "stub-a".into(),
+            enabled: true,
+            binary_path: None,
+            default_model: Some("stub-a/v1".into()),
+            default_reasoning_effort: None,
+            env: std::collections::BTreeMap::new(),
+            extra_args: Vec::new(),
+            last_scanned_at: None,
+            cached_scan_json: Some(scan_json),
+            updated_at: now,
+        })
+        .unwrap();
+
+    // 阶段 1：A 上报 100k input_tokens（占 128k 窗口 78% >= 70%）
+    push_action(
+        "stub-a",
+        StubAction::SucceedWithTools {
+            session_id: "sa-heavy-1".into(),
+            reply: "A_HEAVY_ANCHOR".into(),
+            input_tokens: 100_000,
+            tools: vec![],
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(flow_id, "初始重任务", Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    // 阶段 2：B 推进 1 轮
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "sb-heavy-1".into(),
+            reply: "B_MID_UPDATE".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(flow_id, "B 临时接手", Some("stub-b"), None, None, None)
+        .await
+        .unwrap();
+
+    // 阶段 3：切回 A，因占用率 >= 70%，必须放弃 sa-heavy-1 直接全量重建
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "sa-heavy-fresh".into(),
+            reply: "A_FRESH_OK".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(flow_id, "切回 A", Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[2].resume_session_id, None,
+        "A 窗口占用 >= 70% 时必须走 FreshFullHandoff（resume_session_id == None）"
+    );
+    assert!(calls[2].prompt.contains("A_HEAVY_ANCHOR"));
+    assert!(calls[2].prompt.contains("B_MID_UPDATE"));
+
+    env.shutdown().await;
+}
+
+/// 11. PlainChat 长对话持久化快照跨轮留存，且 `/clear` 后自动清理。
+#[tokio::test]
+async fn plain_chat_persistent_snapshot_survives_turn_and_clears_on_reset() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let tmp_home = tempfile::tempdir().unwrap();
+    let prev_home = std::env::var_os("ZEROFLOW_HOME");
+    std::env::set_var("ZEROFLOW_HOME", tmp_home.path());
+
+    let flow_id = "flow-plain-snap-1";
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let env = new_plain_chat_test_env("plain-snap", flow_id, snapshots).await;
+
+    // 阶段 1：写入超长回复以触发交接截断与持久化快照落盘
+    let huge_reply = "长历史快照内容验证。".repeat(4500);
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "plain-snap-a1".into(),
+            reply: huge_reply,
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "生成长输出", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    // 阶段 2：切到 stub-b 触发持久化快照落盘
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "plain-snap-b1".into(),
+            reply: "已收到交接".into(),
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "切换到B", &[], Some("stub-b"), None, None, None)
+        .await
+        .unwrap();
+
+    let snap_path = zf_vault::handoff_snapshot_file_path(flow_id, "_orchestrator");
+    assert!(
+        snap_path.is_file(),
+        "回合结束后持久化快照必须仍存在于: {}",
+        snap_path.display()
+    );
+
+    // 验证分割线 metadata 保留了完整字段且成功合入 snapshot_path（未发生浅合并覆盖）
+    let items = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    let sw_item = items
+        .iter()
+        .find(|i| is_runtime_switch_item(i))
+        .expect("应存在切换分割线");
+    let sw_meta: serde_json::Value = serde_json::from_str(&sw_item.metadata_json).unwrap();
+    assert_eq!(sw_meta["runtime_switch"]["from_runtime"], "stub-a");
+    assert_eq!(sw_meta["runtime_switch"]["to_runtime"], "stub-b");
+    assert!(
+        sw_meta["runtime_switch"]["snapshot_path"]
+            .as_str()
+            .is_some_and(|p| !p.is_empty()),
+        "分割线应包含合入后的 snapshot_path，实际: {sw_meta}"
+    );
+
+    // 执行 /clear 后持久化快照应被清理
+    env.orch.clear_orchestrator_session(flow_id).await.unwrap();
+    assert!(
+        !snap_path.exists(),
+        "/clear 后持久化快照必须被移除: {}",
+        snap_path.display()
+    );
+
+    env.shutdown().await;
+    match prev_home {
+        Some(v) => std::env::set_var("ZEROFLOW_HOME", v),
+        None => std::env::remove_var("ZEROFLOW_HOME"),
+    }
 }

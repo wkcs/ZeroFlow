@@ -2331,11 +2331,17 @@
 }
 
 /* 跨运行时切换 / 原生会话降级重建时间线分割线 */
+.zf-tl-runtime-switch-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 12px 0;
+}
+
 .zf-tl-runtime-switch-divider {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 12px 0;
   font-size: var(--zf-text-2xs);
   line-height: 1.4;
   color: var(--zf-text-muted);
@@ -2386,8 +2392,110 @@
   color: var(--zf-text-faint);
 }
 
-.zf-tl-runtime-switch-note {
+.zf-tl-runtime-switch-note,
+.zf-tl-runtime-switch-meta {
   color: var(--zf-text-muted);
+}
+
+.zf-tl-runtime-switch-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-left: 2px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--zf-radius-xs);
+  background: transparent;
+  color: var(--zf-text-muted);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 140ms var(--zf-ease), color 140ms var(--zf-ease), border-color 140ms var(--zf-ease);
+}
+
+.zf-tl-runtime-switch-toggle:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-tl-runtime-switch-toggle:focus-visible {
+  outline: none;
+  border-color: var(--zf-accent-border);
+  box-shadow: var(--zf-focus-ring);
+}
+
+.zf-tl-runtime-switch-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+}
+
+.zf-tl-runtime-switch-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.zf-tl-runtime-switch-preview-title {
+  color: var(--zf-text-secondary);
+  font-weight: 500;
+}
+
+.zf-tl-runtime-switch-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-xs);
+  background: var(--zf-bg-elevated);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 140ms var(--zf-ease), color 140ms var(--zf-ease), border-color 140ms var(--zf-ease);
+}
+
+.zf-tl-runtime-switch-copy:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-tl-runtime-switch-copy:focus-visible {
+  outline: none;
+  border-color: var(--zf-accent-border);
+  box-shadow: var(--zf-focus-ring);
+}
+
+.zf-tl-runtime-switch-snapshot {
+  font-family: var(--zf-font-mono);
+  color: var(--zf-text-muted);
+  word-break: break-all;
+}
+
+.zf-tl-runtime-switch-body {
+  margin: 0;
+  padding: 8px;
+  max-height: 220px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-canvas);
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  line-height: 1.5;
+  color: var(--zf-text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .zf-model-group {

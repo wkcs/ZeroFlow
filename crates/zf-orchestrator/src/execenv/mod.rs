@@ -1137,9 +1137,10 @@ mod tests {
     }
 
     #[test]
-    fn exec_spec_builder_materializes_handoff_snapshot_and_records_manifest() {
+    fn exec_spec_builder_materializes_persistent_handoff_snapshot_and_records_manifest() {
         use crate::session_handoff::{
-            build_handoff_payload, BuildHandoffInput, HandoffTurn, HANDOFF_SNAPSHOT_PATH_PLACEHOLDER,
+            build_handoff_payload, remove_flow_handoff_snapshots, BuildHandoffInput, HandoffTurn,
+            HANDOFF_SNAPSHOT_PATH_PLACEHOLDER,
         };
         use zf_store::HandoffReason;
 
@@ -1147,14 +1148,17 @@ mod tests {
         let ws = tmp.path().join("ws");
         fs::create_dir_all(&ws).unwrap();
 
+        let flow_id = format!("flow-handoff-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let turns = vec![
             HandoffTurn {
                 seq: 1,
                 role: "human".into(),
-                text: "超长历史需求用于触发快照落盘。".repeat(3000),
+                text: "超长历史需求用于触发快照落盘。".repeat(4000),
                 attachments: vec![],
                 tools: vec![],
                 runtime_id: Some("claude-code".into()),
+                model_id: None,
+                interrupted: false,
             },
             HandoffTurn {
                 seq: 2,
@@ -1163,17 +1167,19 @@ mod tests {
                 attachments: vec![],
                 tools: vec![],
                 runtime_id: Some("claude-code".into()),
+                model_id: None,
+                interrupted: false,
             },
         ];
-        let payload = build_handoff_payload(&BuildHandoffInput {
-            mode: "cross_runtime_handoff",
-            from_runtime: Some("claude-code"),
-            to_runtime: "codex",
-            reason: HandoffReason::ManualSwitch,
-            state_header: Some("已完成节点: spec"),
-            turns: &turns,
-            allow_snapshot_file: true,
-        })
+        let payload = build_handoff_payload(&BuildHandoffInput::standard(
+            "cross_runtime_handoff",
+            Some("claude-code"),
+            "codex",
+            HandoffReason::ManualSwitch,
+            Some("已完成节点: spec"),
+            &turns,
+            true,
+        ))
         .expect("应生成截断交接载荷");
 
         let eff = EffectiveNodeConfig {
@@ -1187,7 +1193,7 @@ mod tests {
             package_root: None,
             socket_endpoint: "pipe://test",
             run_token: "tok-handoff",
-            flow_id: "flow-handoff",
+            flow_id: &flow_id,
             node_key: "node-1",
             agent_run_id: None,
             parent_run_id: None,
@@ -1210,8 +1216,21 @@ mod tests {
         })
         .unwrap();
 
-        let snap_path = prep.stage_dir.join("handoff-transcript.md");
-        assert!(snap_path.is_file(), "快照文件必须写入 stage_dir");
+        let manifest_raw = fs::read_to_string(&prep.manifest_path).unwrap();
+        let parsed: ContextManifest = serde_json::from_str(&manifest_raw).unwrap();
+        let handoff_info = parsed
+            .handoff
+            .expect("context-manifest.json 必须包含 handoff 对象");
+        assert_eq!(handoff_info.mode, "cross_runtime_handoff");
+        assert_eq!(handoff_info.from_runtime.as_deref(), Some("claude-code"));
+        assert_eq!(handoff_info.reason, "manual_switch");
+        assert!(handoff_info.truncated);
+        let snap_path = PathBuf::from(handoff_info.snapshot_path.as_ref().expect("应生成持久化快照路径"));
+        assert!(snap_path.is_file(), "持久化快照文件必须存在");
+        assert!(
+            prep.stage_dir.join("handoff-inject-items.json").is_file(),
+            "目标运行时为 codex 时应在 stage_dir 写入 handoff-inject-items.json"
+        );
         assert!(
             !prep.request.prompt.contains(HANDOFF_SNAPSHOT_PATH_PLACEHOLDER),
             "占位符必须已被替换为规范化绝对路径"
@@ -1228,22 +1247,13 @@ mod tests {
             assert_eq!(mode, 0o600, "快照权限必须为 0o600");
         }
 
-        let manifest_raw = fs::read_to_string(&prep.manifest_path).unwrap();
-        let parsed: ContextManifest = serde_json::from_str(&manifest_raw).unwrap();
-        let handoff_info = parsed
-            .handoff
-            .expect("context-manifest.json 必须包含 handoff 对象");
-        assert_eq!(handoff_info.mode, "cross_runtime_handoff");
-        assert_eq!(handoff_info.from_runtime.as_deref(), Some("claude-code"));
-        assert_eq!(handoff_info.reason, "manual_switch");
-        assert!(handoff_info.truncated);
-        assert!(handoff_info.snapshot_path.is_some());
-
-        let snap_path_clone = snap_path.clone();
+        // PreparedExecEnv Drop 后持久化快照依然存在，供后续轮次按需 Read
         drop(prep);
         assert!(
-            !snap_path_clone.exists(),
-            "PreparedExecEnv Drop 后必须自动清理快照文件"
+            snap_path.exists(),
+            "PreparedExecEnv Drop 后持久化快照必须继续保留"
         );
+        remove_flow_handoff_snapshots(&flow_id);
+        assert!(!snap_path.exists(), "清理 flow 快照后文件应被移除");
     }
 }

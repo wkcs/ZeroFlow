@@ -1302,6 +1302,15 @@ export interface RuntimeSwitchMeta {
   to_model?: string | null;
   reason: string;
   carried_context?: boolean;
+  handoff_mode?: "fresh_full" | "delta_resume" | "native_resume_fallback" | string;
+  turns_carried?: number;
+  total_turns?: number;
+  tool_evidence_count?: number;
+  stale_files_count?: number;
+  truncated?: boolean;
+  snapshot_path?: string | null;
+  intervening_runtimes?: string[];
+  handoff_preview?: string | null;
 }
 
 export interface StudioCopilotChatResponse {

@@ -57,6 +57,44 @@ pub struct PreparedCodexLaunch {
     _fallback_stage: FallbackStageGuard,
 }
 
+/// 跨运行时交接时由编排器写入 `<stage_dir>/handoff-inject-items.json` 的结构化注入载荷。
+#[derive(Debug, Clone)]
+struct CodexHandoffInjectFile {
+    items: Vec<Value>,
+    user_prompt: String,
+    fallback_prompt: String,
+}
+
+/// 读取 `<stage_dir>/handoff-inject-items.json`（缺失、非法或条目为空时返回 `None`）。
+fn load_codex_handoff_inject_file(stage_dir: &str) -> Option<CodexHandoffInjectFile> {
+    let dir = stage_dir.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let path = Path::new(dir).join("handoff-inject-items.json");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let items = val.get("items")?.as_array()?.clone();
+    if items.is_empty() {
+        return None;
+    }
+    let user_prompt = val
+        .get("user_prompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let fallback_prompt = val
+        .get("fallback_prompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Some(CodexHandoffInjectFile {
+        items,
+        user_prompt,
+        fallback_prompt,
+    })
+}
+
 /// 生成诚实的 OpenAI Codex 运行时能力声明（已落地受管 Overlay + Trust Hash + `skills/extraRoots/set`）。
 pub fn codex_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
     RuntimeCapability {
@@ -574,9 +612,12 @@ impl AgentSessionResource for CodexSession {
         }
 
         let extra_skill_roots = collect_codex_skill_extra_roots(&self.req.skill_roots);
+        let handoff_inject = load_codex_handoff_inject_file(&self.req.stage_dir);
         let mut lines = BufReader::new(stdout).lines();
         let mut extra_roots_req_id: Option<u64> = None;
         let mut thread_req_id: Option<u64> = None;
+        let mut inject_req_id: Option<u64> = None;
+        let mut active_thread_id: Option<String> = None;
         let mut turn_req_id: Option<u64> = None;
         let mut turn_started = false;
         let mut terminal_sent = false;
@@ -599,7 +640,49 @@ impl AgentSessionResource for CodexSession {
                 // 优先处理 `turn/steer` 响应：无论成功或失败均只回传给对应调用方，绝不中止主会话
                 if let Some(rid) = resp_id {
                     if let Some(tx) = self.pending_steers.lock().await.remove(&rid) {
-                        if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
+                        // 优先处理 `thread/inject_items` 响应：不支持时优雅降级为内联交接前导，绝不中断会话
+                if inject_req_id.is_some() && resp_id == inject_req_id {
+                    inject_req_id = None;
+                    let inject_failed = msg.get("error").is_some_and(|e| !e.is_null());
+                    if inject_failed {
+                        let _ = out
+                            .send(&AgentEvent::CapabilityDegraded(
+                                "codex_thread_inject_items_unsupported".into(),
+                            ))
+                            .await;
+                    }
+                    if let (Some(tid), Some(hf)) =
+                        (active_thread_id.as_deref(), handoff_inject.as_ref())
+                    {
+                        let chosen_prompt = if inject_failed {
+                            if hf.fallback_prompt.is_empty() {
+                                self.req.prompt.as_str()
+                            } else {
+                                hf.fallback_prompt.as_str()
+                            }
+                        } else {
+                            hf.user_prompt.as_str()
+                        };
+                        let rewritten = rewrite_codex_skill_tokens(chosen_prompt);
+                        let input_items =
+                            build_codex_user_inputs(&rewritten, &self.req.attachments);
+                        let turn_params = build_codex_turn_params(&self.req, tid, input_items);
+                        let tid_req = self.alloc_id();
+                        turn_req_id = Some(tid_req);
+                        let _ = self
+                            .send_rpc(&json!({
+                                "jsonrpc": "2.0",
+                                "id": tid_req,
+                                "method": "turn/start",
+                                "params": turn_params
+                            }))
+                            .await;
+                        turn_started = true;
+                    }
+                    continue;
+                }
+
+                if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
                             let err_msg = err
                                 .get("message")
                                 .and_then(|v| v.as_str())
@@ -638,6 +721,48 @@ impl AgentSessionResource for CodexSession {
                         let _ = out.send(&AgentEvent::Failed(e)).await;
                         terminal_sent = true;
                         break;
+                    }
+                    continue;
+                }
+
+                // 优先处理 `thread/inject_items` 响应：不支持时优雅降级为内联交接前导，绝不中断会话
+                if inject_req_id.is_some() && resp_id == inject_req_id {
+                    inject_req_id = None;
+                    let inject_failed = msg.get("error").is_some_and(|e| !e.is_null());
+                    if inject_failed {
+                        let _ = out
+                            .send(&AgentEvent::CapabilityDegraded(
+                                "codex_thread_inject_items_unsupported".into(),
+                            ))
+                            .await;
+                    }
+                    if let (Some(tid), Some(hf)) =
+                        (active_thread_id.as_deref(), handoff_inject.as_ref())
+                    {
+                        let chosen_prompt = if inject_failed {
+                            if hf.fallback_prompt.is_empty() {
+                                self.req.prompt.as_str()
+                            } else {
+                                hf.fallback_prompt.as_str()
+                            }
+                        } else {
+                            hf.user_prompt.as_str()
+                        };
+                        let rewritten = rewrite_codex_skill_tokens(chosen_prompt);
+                        let input_items =
+                            build_codex_user_inputs(&rewritten, &self.req.attachments);
+                        let turn_params = build_codex_turn_params(&self.req, tid, input_items);
+                        let tid_req = self.alloc_id();
+                        turn_req_id = Some(tid_req);
+                        let _ = self
+                            .send_rpc(&json!({
+                                "jsonrpc": "2.0",
+                                "id": tid_req,
+                                "method": "turn/start",
+                                "params": turn_params
+                            }))
+                            .await;
+                        turn_started = true;
                     }
                     continue;
                 }
@@ -702,11 +827,12 @@ impl AgentSessionResource for CodexSession {
                         .and_then(|v| v.as_str())
                     {
                         *self.thread_id.lock().await = Some(tid.to_string());
+                        active_thread_id = Some(tid.to_string());
                         let _ = out.send(&AgentEvent::SessionBound(tid.to_string())).await;
-                        let tid_req = self.alloc_id();
-                        turn_req_id = Some(tid_req);
                         match &slash_action {
                             CodexSlashAction::Compact => {
+                                let tid_req = self.alloc_id();
+                                turn_req_id = Some(tid_req);
                                 let _ = self
                                     .send_rpc(&json!({
                                         "jsonrpc": "2.0",
@@ -715,8 +841,11 @@ impl AgentSessionResource for CodexSession {
                                         "params": { "threadId": tid }
                                     }))
                                     .await;
+                                turn_started = true;
                             }
                             CodexSlashAction::Review { instructions } => {
+                                let tid_req = self.alloc_id();
+                                turn_req_id = Some(tid_req);
                                 let target = match instructions {
                                     Some(inst) => json!({
                                         "type": "custom",
@@ -738,24 +867,48 @@ impl AgentSessionResource for CodexSession {
                                         }
                                     }))
                                     .await;
+                                turn_started = true;
                             }
                             CodexSlashAction::NormalTurn => {
-                                let rewritten = rewrite_codex_skill_tokens(&self.req.prompt);
-                                let input_items =
-                                    build_codex_user_inputs(&rewritten, &self.req.attachments);
-                                let turn_params =
-                                    build_codex_turn_params(&self.req, tid, input_items);
-                                let _ = self
-                                    .send_rpc(&json!({
-                                        "jsonrpc": "2.0",
-                                        "id": tid_req,
-                                        "method": "turn/start",
-                                        "params": turn_params
-                                    }))
-                                    .await;
+                                if let Some(hf) = handoff_inject.as_ref() {
+                                    let inj_id = self.alloc_id();
+                                    inject_req_id = Some(inj_id);
+                                    if let Err(e) = self
+                                        .send_rpc(&json!({
+                                            "jsonrpc": "2.0",
+                                            "id": inj_id,
+                                            "method": "thread/inject_items",
+                                            "params": {
+                                                "threadId": tid,
+                                                "items": hf.items
+                                            }
+                                        }))
+                                        .await
+                                    {
+                                        let _ = out.send(&AgentEvent::Failed(e)).await;
+                                        terminal_sent = true;
+                                        break;
+                                    }
+                                } else {
+                                    let tid_req = self.alloc_id();
+                                    turn_req_id = Some(tid_req);
+                                    let rewritten = rewrite_codex_skill_tokens(&self.req.prompt);
+                                    let input_items =
+                                        build_codex_user_inputs(&rewritten, &self.req.attachments);
+                                    let turn_params =
+                                        build_codex_turn_params(&self.req, tid, input_items);
+                                    let _ = self
+                                        .send_rpc(&json!({
+                                            "jsonrpc": "2.0",
+                                            "id": tid_req,
+                                            "method": "turn/start",
+                                            "params": turn_params
+                                        }))
+                                        .await;
+                                    turn_started = true;
+                                }
                             }
                         }
-                        turn_started = true;
                     }
                 } else if resp_id == turn_req_id {
                     if let Some(turn_id) = msg
@@ -2564,6 +2717,232 @@ done
             matches!(late, WitResult::Err(_)),
             "回合结束后 send_followup 应返回 Err，实际: {late:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn codex_handoff_inject_items_succeeds_and_sends_clean_user_prompt() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_user_home = tmp.path().join("fake-codex-home");
+        let stage_dir = tmp.path().join("stage");
+        let log_file = tmp.path().join("rpc.log");
+        std::fs::create_dir_all(&fake_user_home).unwrap();
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        std::fs::write(
+            stage_dir.join("handoff-inject-items.json"),
+            json!({
+                "items": [
+                    { "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": "state summary" }] },
+                    { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "[用户] old msg" }] }
+                ],
+                "user_prompt": "CLEAN_USER_MSG",
+                "fallback_prompt": "FALLBACK_PRELUDE\n\nCLEAN_USER_MSG"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mock_bin = tmp.path().join("mock-codex-inject");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf "%s\n" "$line" >> "{}"
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serverInfo":{{"name":"mock"}}}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"thr_inj_1"}}}}}}\n' "$id"
+      ;;
+    *'"method":"thread/inject_items"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"trn_inj_1"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"status":"completed"}}}}}}\n'
+      ;;
+  esac
+done
+"#,
+            log_file.display()
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req = ExecRequest {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: stage_dir.display().to_string(),
+            model: "gpt-5".into(),
+            reasoning_effort: None,
+            binary_path: Some(mock_bin.display().to_string()),
+            extra_args: vec![],
+            system_prompt: "sys".into(),
+            prompt: "FALLBACK_PRELUDE\n\nCLEAN_USER_MSG".into(),
+            attachments: vec![],
+            env: vec![EnvPair {
+                key: "CODEX_HOME".into(),
+                value: fake_user_home.display().to_string(),
+            }],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: "/bin/zf".into(),
+            },
+            resume_session_id: None,
+        };
+        let session = Arc::new(CodexSession {
+            req,
+            binary: mock_bin.display().to_string(),
+            next_id: AtomicU64::new(1),
+            stdin: Arc::new(Mutex::new(None)),
+            child: Arc::new(Mutex::new(None)),
+            thread_id: Arc::new(Mutex::new(None)),
+            turn_id: Arc::new(Mutex::new(None)),
+            pending_steers: Arc::new(Mutex::new(HashMap::new())),
+        });
+        let (tx, mut rx) = zpf_sdk::contract::in_process::<AgentEvent>("events");
+        let events_session = Arc::clone(&session);
+        let task = tokio::spawn(async move { events_session.events(tx).await });
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev.unwrap());
+        }
+        task.await.unwrap().unwrap();
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Completed(_))));
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::CapabilityDegraded(_))));
+
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        let inject_line = log
+            .lines()
+            .find(|l| l.contains(r#""method":"thread/inject_items""#))
+            .expect("应发送 thread/inject_items RPC");
+        assert!(inject_line.contains("state summary"));
+        let turn_line = log
+            .lines()
+            .find(|l| l.contains(r#""method":"turn/start""#))
+            .expect("应发送 turn/start RPC");
+        assert!(turn_line.contains("CLEAN_USER_MSG"));
+        assert!(!turn_line.contains("FALLBACK_PRELUDE"), "注入成功后应发送干净 user_prompt");
+    }
+
+    #[tokio::test]
+    async fn codex_handoff_inject_items_unsupported_falls_back_to_prompt_prelude() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_user_home = tmp.path().join("fake-codex-home");
+        let stage_dir = tmp.path().join("stage");
+        let log_file = tmp.path().join("rpc.log");
+        std::fs::create_dir_all(&fake_user_home).unwrap();
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        std::fs::write(
+            stage_dir.join("handoff-inject-items.json"),
+            json!({
+                "items": [
+                    { "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": "state" }] }
+                ],
+                "user_prompt": "CLEAN_USER_MSG",
+                "fallback_prompt": "FALLBACK_PRELUDE\n\nCLEAN_USER_MSG"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mock_bin = tmp.path().join("mock-codex-inject-err");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf "%s\n" "$line" >> "{}"
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serverInfo":{{"name":"mock"}}}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"thr_inj_2"}}}}}}\n' "$id"
+      ;;
+    *'"method":"thread/inject_items"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"method not found"}}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"trn_inj_2"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"status":"completed"}}}}}}\n'
+      ;;
+  esac
+done
+"#,
+            log_file.display()
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req = ExecRequest {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: stage_dir.display().to_string(),
+            model: "gpt-5".into(),
+            reasoning_effort: None,
+            binary_path: Some(mock_bin.display().to_string()),
+            extra_args: vec![],
+            system_prompt: "sys".into(),
+            prompt: "FALLBACK_PRELUDE\n\nCLEAN_USER_MSG".into(),
+            attachments: vec![],
+            env: vec![EnvPair {
+                key: "CODEX_HOME".into(),
+                value: fake_user_home.display().to_string(),
+            }],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: "/bin/zf".into(),
+            },
+            resume_session_id: None,
+        };
+        let session = Arc::new(CodexSession {
+            req,
+            binary: mock_bin.display().to_string(),
+            next_id: AtomicU64::new(1),
+            stdin: Arc::new(Mutex::new(None)),
+            child: Arc::new(Mutex::new(None)),
+            thread_id: Arc::new(Mutex::new(None)),
+            turn_id: Arc::new(Mutex::new(None)),
+            pending_steers: Arc::new(Mutex::new(HashMap::new())),
+        });
+        let (tx, mut rx) = zpf_sdk::contract::in_process::<AgentEvent>("events");
+        let events_session = Arc::clone(&session);
+        let task = tokio::spawn(async move { events_session.events(tx).await });
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev.unwrap());
+        }
+        task.await.unwrap().unwrap();
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Completed(_))));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::CapabilityDegraded(r) if r == "codex_thread_inject_items_unsupported"
+        )));
+
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        let turn_line = log
+            .lines()
+            .find(|l| l.contains(r#""method":"turn/start""#))
+            .expect("降级后应继续发送 turn/start RPC");
+        assert!(turn_line.contains("FALLBACK_PRELUDE"), "注入失败时必须回退使用 fallback_prompt");
     }
 
     #[test]

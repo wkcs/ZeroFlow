@@ -1,9 +1,16 @@
 //! ZeroFlow `.zeroflow` 只读交付金库。
 
 pub mod git_checkpoint;
+pub mod handoff_snapshots;
 pub mod proc;
 pub mod template;
 pub mod vault;
+
+pub use handoff_snapshots::{
+    handoff_flow_dir_in, handoff_snapshot_file_path, handoff_snapshot_file_path_in,
+    remove_flow_handoff_snapshots, remove_scope_handoff_snapshot, resolve_handoff_snapshots_root,
+    sanitize_snapshot_segment,
+};
 
 pub use vault::{
     ArtifactLineageInput, ArtifactVault, ChildNodeCheckItem, DeliverableAcceptanceItem,
