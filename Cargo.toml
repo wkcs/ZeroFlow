@@ -42,6 +42,7 @@ blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
+minijinja = { version = "3.1", features = ["serde"] }
 portable-pty = "0.9"
 ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }

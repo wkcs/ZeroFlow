@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use zf_contracts::dsl::{find_node_spec, parse_workflow_yaml, NodeSpec};
 use zf_contracts::ipc::{IpcCommand, IpcResponse};
 use zf_contracts::model::{ApprovalKind, ApprovalPayload, ApprovalStatus, RunTokenClaims};
-use zf_contracts::prompts::{TemplateFile, Vars};
+use zf_contracts::prompts::{
+    render_prompt, PreCompactVm, PromptTemplate, ReminderVm, SessionResumeVm,
+};
 use zf_host::IpcCommandHandler;
 
 use crate::approval::WaitOutcome;
@@ -231,7 +233,16 @@ impl EngineIpcHandler {
                 to_version,
                 latest_only,
             ),
-            IpcCommand::Context { target } => self.handle_context(claims, target.as_deref()),
+            IpcCommand::Context {
+                target,
+                include_templates,
+                template,
+            } => self.handle_context(
+                claims,
+                target.as_deref(),
+                include_templates,
+                template.as_deref(),
+            ),
             IpcCommand::ArtifactVerify {
                 target_node,
                 completeness_only,
@@ -352,6 +363,7 @@ impl EngineIpcHandler {
                 summary,
                 artifacts,
                 metadata,
+                handoff,
             } => {
                 let Some(node_key) = claims.node_key.as_deref() else {
                     return IpcResponse::Err {
@@ -365,8 +377,8 @@ impl EngineIpcHandler {
                         message: "顶层总编排 Agent 无需调用 node.report，请直接管理顶层节点并在结束时调用 `zf flow archive`".into(),
                     };
                 }
-                match self.engine.report_node_completion(
-                    flow_id, node_key, &output, &summary, artifacts, metadata,
+                match self.engine.report_node_completion_with_handoff(
+                    flow_id, node_key, &output, &summary, artifacts, metadata, handoff,
                 ) {
                     Ok(out) => IpcResponse::Ok {
                         data: serde_json::json!({
@@ -1717,54 +1729,43 @@ impl EngineIpcHandler {
             ended_at: now,
         });
 
-        let mut lines = vec![Vars::new()
-            .set("flow_id", flow_id)
-            .set("node_key", node_key.unwrap_or("_orchestrator"))
-            .set("trigger", trig)
-            .section(TemplateFile::Session, "pre_compact_head")];
-        if let Some(cp_id) = &cp_id_opt {
-            lines.push(
-                Vars::new()
-                    .set("checkpoint_id", cp_id.as_str())
-                    .section(TemplateFile::Session, "pre_compact_checkpoint"),
-            );
-        }
+        let mut completed_nodes = Vec::new();
+        let mut recent_rulings = Vec::new();
         if let Ok(bundle) = self.engine.build_resume_bundle(flow_id, node_key) {
             if let Some(done) = bundle["completed_nodes_do_not_rerun"].as_array() {
-                if !done.is_empty() {
-                    let list: Vec<&str> = done.iter().filter_map(|v| v.as_str()).collect();
-                    lines.push(
-                        Vars::new()
-                            .set("nodes", list.join(", "))
-                            .section(TemplateFile::Session, "pre_compact_completed"),
-                    );
-                }
+                completed_nodes = done
+                    .iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect();
             }
             if let Some(rulings) = bundle["recent_rulings"].as_array() {
-                for r in rulings.iter().take(5) {
-                    if let Some(sum) = r["summary"].as_str() {
-                        lines.push(
-                            Vars::new()
-                                .set("summary", sum)
-                                .section(TemplateFile::Session, "pre_compact_ruling"),
-                        );
-                    }
-                }
+                recent_rulings = rulings
+                    .iter()
+                    .take(5)
+                    .filter_map(|r| r["summary"].as_str().map(ToString::to_string))
+                    .collect();
             }
         }
+        let mut missing_artifacts = Vec::new();
         if let Some(nk) = node_key {
             if let Ok(check) = self.engine.check_node_deliverables(flow_id, Some(nk), false) {
-                if !check.missing.is_empty() {
-                    lines.push(
-                        Vars::new()
-                            .set("missing", check.missing.join(", "))
-                            .section(TemplateFile::Session, "pre_compact_missing"),
-                    );
-                }
+                missing_artifacts = check.missing;
             }
         }
-        lines.push(Vars::new().section(TemplateFile::Session, "pre_compact_summary_rule"));
-        let additional_context: String = lines.join("\n").chars().take(2400).collect();
+        let rendered = render_prompt(
+            PromptTemplate::PreCompact,
+            &PreCompactVm {
+                flow_id: flow_id.to_string(),
+                node_key: node_key.unwrap_or("_orchestrator").to_string(),
+                trigger: trig.to_string(),
+                checkpoint_id: cp_id_opt.clone(),
+                completed_nodes,
+                recent_rulings,
+                missing_artifacts,
+            },
+        )
+        .text;
+        let additional_context: String = rendered.chars().take(2400).collect();
 
         IpcResponse::Ok {
             data: serde_json::json!({
@@ -1795,241 +1796,158 @@ impl EngineIpcHandler {
             .as_ref()
             .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok());
 
-        let mut lines = Vec::new();
-        lines.push(Vars::new().section(TemplateFile::Session, "open"));
-        if is_recovery {
-            lines.push(
-                Vars::new()
-                    .set("source", src_label)
-                    .set("flow_id", flow_id)
-                    .set("node_key", node_key)
-                    .section(TemplateFile::Session, "head_recovery"),
-            );
-            lines.push(Vars::new().section(TemplateFile::Session, "recovery_truth"));
+        let is_orchestrator = matches!(claims.role, zf_contracts::model::RunRole::Orchestrator);
+        let reminder_role = if is_orchestrator {
+            zf_contracts::dsl::ReminderRole::Orchestrator
         } else {
-            lines.push(
-                Vars::new()
-                    .set("source", src_label)
-                    .set("flow_id", flow_id)
-                    .set("node_key", node_key)
-                    .section(TemplateFile::Session, "head_normal"),
-            );
-        }
-
-        // 1. 角色元技能核心铁律强重注入
-        let reminder_role = match claims.role {
-            zf_contracts::model::RunRole::Orchestrator => {
-                let scope_desc = claims
-                    .orchestrator_scope()
-                    .map(|s| format!("子工作流编排 (scope=`{s}`)"))
-                    .unwrap_or_else(|| "顶层总编排 (root)".to_string());
-                lines.push(format!(
-                    "\n{}",
-                    Vars::new()
-                        .set("scope_desc", scope_desc)
-                        .section(TemplateFile::Session, "orchestrator_rules_head"),
-                    ));
-
-                for rule in [
-                    "orchestrator_rule_1",
-                    "orchestrator_rule_2",
-                    "orchestrator_rule_3",
-                    "orchestrator_rule_4",
-                    "orchestrator_rule_5",
-                ] {
-                    lines.push(Vars::new().section(TemplateFile::Session, rule));
-                }
-                if let Ok(nodes) = self.engine.store().list_nodes(flow_id) {
-                    let ready: Vec<String> = nodes
-                        .iter()
-                        .filter(|n| {
-                            (n.status == "ready" || n.status == "reworking")
-                                && n.parent_node_key.as_deref() == claims.orchestrator_scope()
-                        })
-                        .map(|n| n.node_key.clone())
-                        .collect();
-                    if !ready.is_empty() {
-                        lines.push(
-                            Vars::new()
-                                .set("nodes", ready.join(", "))
-                                .section(TemplateFile::Session, "orchestrator_ready_nodes"),
-                        );
-                    }
-                }
-                zf_contracts::dsl::ReminderRole::Orchestrator
-            }
-            _ => {
-                lines.push(format!(
-                    "\n{}",
-                    Vars::new().section(TemplateFile::Session, "executor_rules_head")
-                ));
-                for rule in [
-                    "executor_rule_1",
-                    "executor_rule_2",
-                    "executor_rule_3",
-                    "executor_rule_4",
-                    "executor_rule_5",
-                ] {
-                    lines.push(Vars::new().section(TemplateFile::Session, rule));
-                }
-                zf_contracts::dsl::ReminderRole::Executor
-            }
+            zf_contracts::dsl::ReminderRole::Executor
+        };
+        let scope_desc = if is_orchestrator {
+            claims
+                .orchestrator_scope()
+                .map(|s| format!("子工作流编排 (scope=`{s}`)"))
+                .unwrap_or_else(|| "顶层总编排 (root)".to_string())
+        } else {
+            String::new()
+        };
+        let ready_nodes: Vec<String> = if is_orchestrator {
+            self.engine
+                .store()
+                .list_nodes(flow_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|n| {
+                    (n.status == "ready" || n.status == "reworking")
+                        && n.parent_node_key.as_deref() == claims.orchestrator_scope()
+                })
+                .map(|n| n.node_key)
+                .collect()
+        } else {
+            Vec::new()
         };
 
-        // 2. 工作流声明式会话提醒（由 workflow.zf.yaml 的 session_reminders 通用驱动；过滤规则与系统提示词首轮注入共用）
+        let mut session_reminders = Vec::new();
         if let Some(wf) = wf_opt.as_ref() {
             for rem in &wf.session_reminders {
                 if !rem.applies(reminder_role, bound_node_key, is_recovery) {
                     continue;
                 }
-                lines.push(format!(
-                    "\n{}",
-                    Vars::new()
-                        .set("heading", rem.title_or_default())
-                        .set("content", rem.content.trim())
-                        .section(TemplateFile::Session, "reminder_item")
-                ));
+                session_reminders.push(ReminderVm {
+                    title: rem.title_or_default().to_string(),
+                    content: rem.content.trim().to_string(),
+                });
             }
         }
 
-        // 3. 当前节点契约锚点（交付件 / 审核 / 评审批注 / 合法出口）
-        if let (Some(wf), true) = (wf_opt.as_ref(), node_key != "_orchestrator") {
-            if let Some(nspec) = find_node_spec(wf, node_key) {
-                lines.push(format!(
-                    "\n{}",
-                    Vars::new()
-                        .set("node_key", node_key)
-                        .section(TemplateFile::Session, "node_anchor_head"),
-                    ));
-
-                if !nspec.outputs.is_empty() {
-                    let outs: Vec<String> = nspec
-                        .outputs
+        let outputs_summary = if node_key != "_orchestrator" {
+            wf_opt
+                .as_ref()
+                .and_then(|wf| find_node_spec(wf, node_key))
+                .filter(|ns| !ns.outputs.is_empty())
+                .map(|ns| {
+                    ns.outputs
                         .iter()
                         .map(|o| format!("`{}`({})", o.id, o.label))
-                        .collect();
-                    lines.push(
-                        Vars::new()
-                            .set("outputs", outs.join(" / "))
-                            .section(TemplateFile::Session, "node_anchor_outputs"),
-                    );
-                }
-            }
-        }
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                })
+        } else {
+            None
+        };
+
+        let mut missing_artifacts = Vec::new();
+        let mut required_count = 0usize;
+        let mut stale_reviews = Vec::new();
+        let mut missing_reviews = Vec::new();
+        let mut open_threads_count = 0usize;
         if node_key != "_orchestrator" {
             if let Ok(check) = self.engine.check_node_deliverables(flow_id, Some(node_key), false) {
-                if !check.missing.is_empty() {
-                    lines.push(
-                        Vars::new()
-                            .set("missing", check.missing.join(", "))
-                            .section(TemplateFile::Session, "deliverable_missing"),
-                    );
-                } else if !check.required.is_empty() {
-                    lines.push(
-                        Vars::new()
-                            .set("count", check.required.len().to_string())
-                            .section(TemplateFile::Session, "deliverable_complete"),
-                    );
-                }
-                if !check.stale_reviews.is_empty() {
-                    lines.push(
-                        Vars::new()
-                            .set("reviews", check.stale_reviews.join(", "))
-                            .section(TemplateFile::Session, "deliverable_stale_reviews"),
-                    );
-                }
-                if !check.missing_reviews.is_empty() {
-                    lines.push(
-                        Vars::new()
-                            .set("reviews", check.missing_reviews.join(", "))
-                            .section(TemplateFile::Session, "deliverable_missing_reviews"),
-                    );
-                }
+                missing_artifacts = check.missing;
+                required_count = check.required.len();
+                stale_reviews = check.stale_reviews;
+                missing_reviews = check.missing_reviews;
             }
             if let Ok(threads) = self.engine.store().list_review_threads(flow_id, None) {
-                let open_cnt = threads
+                open_threads_count = threads
                     .iter()
                     .filter(|t| {
                         t.artifact_key.starts_with(&format!("{node_key}."))
                             && format!("{:?}", t.status).eq_ignore_ascii_case("Open")
                     })
                     .count();
-                if open_cnt > 0 {
-                    lines.push(
-                        Vars::new()
-                            .set("count", open_cnt.to_string())
-                            .section(TemplateFile::Session, "deliverable_open_threads"),
-                    );
-                }
             }
         }
 
-        // 4. 跨会话恢复真相包（禁重跑清单 / 最近裁决 / 延后次要项 / 最新检查点 / 下一步命令）
+        let mut completed_nodes = Vec::new();
+        let mut recent_rulings = Vec::new();
+        let mut deferred_minors = Vec::new();
+        let mut latest_checkpoint_id = None;
+        let mut latest_checkpoint_summary = None;
+        let mut next_action_command = None;
         if let Ok(bundle) = self
             .engine
             .build_resume_bundle(flow_id, (node_key != "_orchestrator").then_some(node_key))
         {
-            lines.push(format!(
-                    "\n{}",
-                    Vars::new().section(TemplateFile::Session, "resume_pack_head")
-                ));
             if let Some(done) = bundle["completed_nodes_do_not_rerun"].as_array() {
-                if !done.is_empty() {
-                    let list: Vec<&str> = done.iter().filter_map(|v| v.as_str()).collect();
-                    lines.push(
-                        Vars::new()
-                            .set("nodes", list.join(", "))
-                            .section(TemplateFile::Session, "resume_pack_completed"),
-                    );
-                }
+                completed_nodes = done
+                    .iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect();
             }
             let ruling_limit = if is_recovery { 5 } else { 3 };
             if let Some(rulings) = bundle["recent_rulings"].as_array() {
-                for r in rulings.iter().take(ruling_limit) {
-                    if let Some(sum) = r["summary"].as_str() {
-                        lines.push(
-                            Vars::new()
-                                .set("summary", sum)
-                                .section(TemplateFile::Session, "resume_pack_ruling"),
-                        );
-                    }
-                }
+                recent_rulings = rulings
+                    .iter()
+                    .take(ruling_limit)
+                    .filter_map(|r| r["summary"].as_str().map(ToString::to_string))
+                    .collect();
             }
             if is_recovery {
                 if let Some(minors) = bundle["deferred_minors"].as_array() {
-                    for m in minors.iter().take(5) {
-                        if let Some(sum) = m["summary"].as_str() {
-                            lines.push(
-                                Vars::new()
-                                    .set("summary", sum)
-                                    .section(TemplateFile::Session, "resume_pack_deferred"),
-                            );
-                        }
-                    }
+                    deferred_minors = minors
+                        .iter()
+                        .take(5)
+                        .filter_map(|m| m["summary"].as_str().map(ToString::to_string))
+                        .collect();
                 }
             }
             if let Some(cp) = bundle.get("latest_checkpoint").filter(|v| !v.is_null()) {
-                if let (Some(id), Some(sum)) = (cp["checkpoint_id"].as_str(), cp["summary"].as_str())
-                {
-                    lines.push(
-                        Vars::new()
-                            .set("checkpoint_id", id)
-                            .set("summary", sum)
-                            .section(TemplateFile::Session, "resume_pack_checkpoint"),
-                    );
-                }
+                latest_checkpoint_id = cp["checkpoint_id"].as_str().map(ToString::to_string);
+                latest_checkpoint_summary = cp["summary"].as_str().map(ToString::to_string);
             }
-            if let Some(cmd) = bundle["next_recommended_action"]["command"].as_str() {
-                lines.push(
-                    Vars::new()
-                        .set("command", cmd)
-                        .section(TemplateFile::Session, "resume_pack_next_action"),
-                );
-            }
+            next_action_command = bundle["next_recommended_action"]["command"]
+                .as_str()
+                .map(ToString::to_string);
         }
-        lines.push(Vars::new().section(TemplateFile::Session, "close"));
 
-        let joined = lines.join("\n");
+        let joined = render_prompt(
+            PromptTemplate::SessionResume,
+            &SessionResumeVm {
+                mode: "session_start".into(),
+                source: src_label.to_string(),
+                is_recovery,
+                is_orchestrator,
+                scope_desc,
+                flow_id: flow_id.to_string(),
+                node_key: node_key.to_string(),
+                ready_nodes,
+                session_reminders,
+                outputs_summary,
+                missing_artifacts,
+                required_count,
+                stale_reviews,
+                missing_reviews,
+                open_threads_count,
+                completed_nodes,
+                recent_rulings,
+                deferred_minors,
+                latest_checkpoint_id,
+                latest_checkpoint_summary,
+                next_action_command,
+                ..Default::default()
+            },
+        )
+        .text;
         let capped: String = if joined.chars().count() > char_budget {
             let mut body: String = joined.chars().take(char_budget.saturating_sub(28)).collect();
             body.push_str("\n</EXTREMELY_IMPORTANT>");
@@ -2422,7 +2340,13 @@ impl EngineIpcHandler {
         }
     }
 
-    fn handle_context(&self, claims: &RunTokenClaims, target_arg: Option<&str>) -> IpcResponse {
+    fn handle_context(
+        &self,
+        claims: &RunTokenClaims,
+        target_arg: Option<&str>,
+        include_templates: bool,
+        template_filter: Option<&str>,
+    ) -> IpcResponse {
         let flow_id = &claims.flow_id;
         let flow = match self.engine.store().get_flow(flow_id) {
             Ok(f) => f,
@@ -2503,14 +2427,25 @@ impl EngineIpcHandler {
                 ns.artifacts
                     .iter()
                     .map(|art| {
+                        let wants_content = include_templates
+                            || template_filter
+                                .map(str::trim)
+                                .is_some_and(|f| !f.is_empty() && f == art.name);
                         let resolved_tpl = art.template.as_deref().map(|t| {
                             let path = self.engine.resolve_template_path_for_flow(flow_id, t);
-                            let content = std::fs::read_to_string(&path).ok();
-                            serde_json::json!({
-                                "ref": t,
-                                "resolved_path": path.display().to_string(),
-                                "content": content,
-                            })
+                            if wants_content {
+                                let content = std::fs::read_to_string(&path).ok();
+                                serde_json::json!({
+                                    "ref": t,
+                                    "resolved_path": path.display().to_string(),
+                                    "content": content,
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "ref": t,
+                                    "resolved_path": path.display().to_string(),
+                                })
+                            }
                         });
                         let key = format!("{node_key}.{}", art.name);
                         serde_json::json!({
@@ -2578,7 +2513,7 @@ impl EngineIpcHandler {
                 "inputs": inputs_val,
                 "node": node_rec,
                 "human_review": nspec.and_then(|n| n.review_gate.clone()),
-                "prompt_brief": nspec.and_then(|n| n.prompt_brief.clone()),
+                "prompt_brief": nspec.and_then(|n| self.engine.resolve_node_prompt_brief(flow_id, &node_key, n)),
                 "outputs": node_rec.as_ref().map(|r| &r.outputs),
                 "declared_artifacts": declared_artifacts,
                 "deliverable_check": deliverable_check,
@@ -2660,5 +2595,151 @@ fn classify_session_exit_status(status: &str) -> (&'static str, &'static str) {
         "running" | "dispatched" => ("running", "运行中"),
         "idle" => ("idle", "空闲"),
         _ => ("unknown", "未知"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zf_contracts::model::RunRole;
+    use zf_store::Store;
+
+    #[test]
+    fn handle_context_renders_dynamic_task_brief_and_lazy_loads_templates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tpl_path = tmp.path().join("brief-tpl.md");
+        std::fs::write(&tpl_path, "# 模板正文\n## 摘要\n").unwrap();
+        let store = Store::open(&tmp.path().join("ctx.db")).unwrap();
+        let engine =
+            WorkflowEngine::new("ws-ctx", "CTX", tmp.path(), tmp.path(), store.clone()).unwrap();
+
+        let wf_yaml = r#"
+schema: zeroflow/v1
+id: ctx-dyn-demo
+name: 动态上下文测试
+version: 1.0.0
+nodes:
+  - id: start
+    name: 开始
+    kind: start
+  - id: work
+    name: 动态执行
+    kind: workflow
+    dynamic: true
+    workflow:
+      nodes:
+        - id: start
+          name: 开始
+          kind: start
+        - id: do-task
+          name: 执行子任务
+          kind: task
+          prompt_brief: "处理 {{task.id}}（{{task.title}}），范围：{{task.inputs.scope}}，负责人：{{task.inputs.owner}}"
+          artifacts:
+            - name: report
+              type: markdown
+              path: out/report.md
+              template: brief-tpl.md
+        - id: end
+          name: 结束
+          kind: end
+      edges:
+        - id: sub1
+          source: start
+          target: do-task
+        - id: sub2
+          source: do-task
+          target: end
+  - id: end
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    target: work
+  - id: e2
+    source: work
+    target: end
+"#;
+        engine
+            .start_flow(
+                "flow-ctx",
+                wf_yaml,
+                serde_json::json!({ "user_request": "验证动态上下文" }),
+            )
+            .unwrap();
+        let mut parent = store.get_node("flow-ctx", "work").unwrap();
+        parent.task_inputs_json = Some(
+            serde_json::json!({
+                "id": "task-42",
+                "title": "清洗数据",
+                "inputs": { "scope": "dataset/2026" }
+            })
+            .to_string(),
+        );
+        store.upsert_node(&parent).unwrap();
+        store
+            .upsert_node(&zf_store::NodeRecord {
+                flow_id: "flow-ctx".into(),
+                node_key: "work/t42/do-task".into(),
+                parent_node_key: Some("work".into()),
+                node_id: "do-task".into(),
+                title: "执行子任务".into(),
+                dir_rel_path: "01-work/01-t42/01-do-task".into(),
+                kind: "task".into(),
+                is_dynamic: false,
+                mode: "task".into(),
+                status: "ready".into(),
+                depends_on: vec![],
+                outputs: vec![],
+                active_output: None,
+                agent_id: None,
+                runtime_id: None,
+                model_id: None,
+                resume_session_id: None,
+                last_summary: None,
+                task_inputs_json: None,
+                attempts: 1,
+                rework_count: 0,
+                human_turns: 0,
+                started_at: None,
+                finished_at: None,
+            })
+            .unwrap();
+
+        let handler = EngineIpcHandler { engine };
+        let claims = RunTokenClaims {
+            token_id: "tok".into(),
+            role: RunRole::Executor,
+            workspace_id: "ws-ctx".into(),
+            flow_id: "flow-ctx".into(),
+            node_key: Some("work/t42/do-task".into()),
+            agent_run_id: None,
+            parent_run_id: None,
+            allowed_artifacts: vec![],
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        };
+
+        // 1. 默认精简模式：渲染 {{task.*}} 且清理缺失键，不内联模板全文
+        let IpcResponse::Ok { data } = handler.handle_context(&claims, None, false, None) else {
+            panic!("handle_context 应成功");
+        };
+        assert_eq!(data["user_request"], "验证动态上下文");
+        assert_eq!(
+            data["prompt_brief"],
+            "处理 task-42（清洗数据），范围：dataset/2026，负责人：（未指定）"
+        );
+        assert!(data["declared_artifacts"][0]["template"].get("content").is_none());
+
+        // 2. 指定 --template report 时按需内联正文
+        let IpcResponse::Ok { data: data_tpl } =
+            handler.handle_context(&claims, None, false, Some("report"))
+        else {
+            panic!("handle_context(template) 应成功");
+        };
+        assert!(data_tpl["declared_artifacts"][0]["template"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("# 模板正文"));
     }
 }

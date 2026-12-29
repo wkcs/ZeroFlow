@@ -139,6 +139,7 @@ impl AgentSessionResource for StubSession {
                                 summary: summary.to_string(),
                                 artifacts: Vec::new(),
                                 metadata: serde_json::json!({}),
+                                handoff: None,
                             },
                         ))
                     })

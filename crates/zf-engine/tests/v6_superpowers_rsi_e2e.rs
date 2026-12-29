@@ -457,7 +457,17 @@ async fn cross_session_checkpoint_ledger_and_resume_e2e() {
         other => panic!("unexpected FlowResume response: {other:?}"),
     }
 
-    match handler.handle(&claims, IpcCommand::Context { target: None }).await {
+    match handler
+        .handle(
+            &claims,
+            IpcCommand::Context {
+                target: None,
+                include_templates: false,
+                template: None,
+            },
+        )
+        .await
+    {
         IpcResponse::Ok { data } => {
             assert!(data.get("completed_nodes_do_not_rerun").is_some());
             assert!(data.get("recent_rulings").is_some());

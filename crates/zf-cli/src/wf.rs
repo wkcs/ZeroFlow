@@ -1629,7 +1629,7 @@ pub fn parse_deliverable_spec(raw: &str) -> Result<ArtifactSpec> {
     let parts: Vec<&str> = raw.split(':').map(str::trim).collect();
     if parts.len() < 2 {
         bail!(
-            "交付件参数 `{raw}` 格式错误，应为 `<name>:<markdown|code|binary>[:<path>][:req|opt][:review][:template=<tpl>][:desc=<说明>]`"
+            "交付件参数 `{raw}` 格式错误，应为 `<name>:<markdown|code|data|binary>[:<path>][:req|opt][:review][:template=<tpl>][:desc=<说明>]`"
         );
     }
     let name = parts[0];
@@ -1639,8 +1639,9 @@ pub fn parse_deliverable_spec(raw: &str) -> Result<ArtifactSpec> {
     let artifact_type = match parts[1].to_ascii_lowercase().as_str() {
         "markdown" | "md" => ArtifactType::Markdown,
         "code" | "patch" | "diff" => ArtifactType::Code,
+        "data" | "json" | "yaml" | "csv" => ArtifactType::Data,
         "binary" | "bin" => ArtifactType::Binary,
-        other => bail!("不支持的交付件类型 `{other}`（仅支持 markdown | code | binary）"),
+        other => bail!("不支持的交付件类型 `{other}`（仅支持 markdown | code | data | binary）"),
     };
 
     let is_modifier = |s: &str| {
@@ -1658,6 +1659,7 @@ pub fn parse_deliverable_spec(raw: &str) -> Result<ArtifactSpec> {
         let default_path = match artifact_type {
             ArtifactType::Markdown => format!("review/{name}.md"),
             ArtifactType::Code => format!("patches/{name}.diff"),
+            ArtifactType::Data => format!("data/{name}.json"),
             ArtifactType::Binary => format!("files/{name}.bin"),
         };
         (default_path, 2)

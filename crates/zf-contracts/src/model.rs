@@ -38,13 +38,125 @@ pub enum NodeStatus {
     Cancelled,
 }
 
-/// 交付件类型：严格仅支持 Markdown 文档、代码与二进制三类。
+/// 交付件类型：支持 Markdown 文档、代码、结构化数据（JSON/YAML/CSV）与二进制四类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactType {
     Markdown,
     Code,
+    Data,
     Binary,
+}
+
+/// 跨节点交接引用类型（领域无关：覆盖本地路径、外部链接、交付件键与账本/工单记录）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffReferenceKind {
+    Path,
+    Url,
+    Artifact,
+    Record,
+}
+
+/// 跨节点交接引用项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffReference {
+    pub kind: HandoffReferenceKind,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// 跨节点交接中的关键裁决记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffDecision {
+    pub topic: String,
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+}
+
+/// 节点收口时附带的控制面刹车信号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffSignalKind {
+    #[default]
+    None,
+    Replan,
+    Escalate,
+}
+
+/// 节点收口刹车信号载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HandoffSignal {
+    #[serde(default)]
+    pub kind: HandoffSignalKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+fn default_handoff_schema() -> String {
+    "zeroflow-handoff/v1".to_string()
+}
+
+/// 领域无关的跨节点结构化交接包（承载于 `.zf-completion.json/.md` 中，直连注入下游回合输入）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffPacket {
+    #[serde(default = "default_handoff_schema")]
+    pub schema: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub decisions: Vec<HandoffDecision>,
+    #[serde(default)]
+    pub references: Vec<HandoffReference>,
+    #[serde(default)]
+    pub open_items: Vec<String>,
+    #[serde(default)]
+    pub signal: HandoffSignal,
+}
+
+impl Default for HandoffPacket {
+    fn default() -> Self {
+        Self {
+            schema: default_handoff_schema(),
+            summary: String::new(),
+            decisions: Vec::new(),
+            references: Vec::new(),
+            open_items: Vec::new(),
+            signal: HandoffSignal::default(),
+        }
+    }
+}
+
+impl HandoffPacket {
+    /// 以一句话摘要构造基础交接包。
+    pub fn from_summary(summary: impl Into<String>) -> Self {
+        Self {
+            summary: summary.into(),
+            ..Self::default()
+        }
+    }
+
+    /// 优先按 JSON 解析为结构化交接包，否则包装为纯文本 `summary`。
+    pub fn parse_or_wrap(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(trimmed) {
+                if parsed.schema.trim().is_empty() {
+                    parsed.schema = default_handoff_schema();
+                }
+                return parsed;
+            }
+        }
+        Self::from_summary(trimmed)
+    }
+
+    /// 附加控制面刹车信号（`replan` / `escalate`）。
+    pub fn with_signal(mut self, kind: HandoffSignalKind, reason: Option<String>) -> Self {
+        self.signal = HandoffSignal { kind, reason };
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

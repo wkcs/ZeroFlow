@@ -121,6 +121,8 @@ pub struct ExecEnvSpec<'a> {
     pub playbook_lessons: &'a [zf_contracts::model::PlaybookLesson],
     pub node_contract: Option<&'a NodeContractContext>,
     pub resume_session_id: Option<String>,
+    /// 当前会话真实角色（用于精确过滤工作流 `session_reminders` 与选择 L2 契约模板）。
+    pub role: zf_contracts::dsl::ReminderRole,
     /// 工作流 `session_reminders`（由装配器按 role / node / when 过滤后注入系统提示词）
     pub session_reminders: &'a [zf_contracts::dsl::SessionReminderSpec],
     /// 可选的双轨跨运行时交接载荷（在 `prepare_exec_env` 中统一落盘快照并前置拼入 prompt）。
@@ -483,6 +485,7 @@ mod tests {
                 rework_context: Some("必须优先保留此返工要求: 补充安全边界"),
                 playbook_lessons: &long_lessons,
                 is_resume: false,
+                role: zf_contracts::dsl::ReminderRole::Executor,
                 session_reminders: &[],
             });
 
@@ -521,6 +524,7 @@ mod tests {
                 rework_context: None,
                 playbook_lessons: &[],
                 is_resume: false,
+                role: zf_contracts::dsl::ReminderRole::Executor,
                 session_reminders: &[],
             });
         assert!(assembled_index_only
@@ -531,7 +535,7 @@ mod tests {
             .contains("ZeroFlow 核心协作规范"));
         assert!(assembled.system_prompt.contains("## 工具访问策略"));
         assert!(assembled.system_prompt.contains("allow_shell=false"));
-        assert!(assembled.system_prompt.contains("禁止直接修改工作区业务代码文件"));
+        assert!(assembled.system_prompt.contains("禁止直接修改受管工作区业务文件"));
         assert!(
             assembled.layer_bytes.l3_skills_bytes <= context_assembler::SKILLS_SECTION_MAX_BYTES,
             "L3 技能导航超出 8192B 上限: {}",
@@ -593,6 +597,7 @@ mod tests {
                 rework_context: None,
                 playbook_lessons: &[],
                 is_resume: false,
+                role: zf_contracts::dsl::ReminderRole::Executor,
                 session_reminders: &[],
             });
         assert!(no_mcp.system_prompt.contains("zf ask"));
@@ -616,6 +621,7 @@ mod tests {
                 rework_context: Some("最高优先级返工指令：补齐安全测试"),
                 playbook_lessons: &[],
                 is_resume: true,
+                role: zf_contracts::dsl::ReminderRole::Executor,
                 session_reminders: &[],
             });
         assert!(!resumed
@@ -669,6 +675,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: None,
         })
@@ -769,6 +776,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: None,
         })
@@ -885,6 +893,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: None,
         })
@@ -941,6 +950,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: None,
         })
@@ -979,6 +989,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: None,
         })
@@ -1103,6 +1114,7 @@ mod tests {
                 rework_context: Some(&huge_rework),
                 playbook_lessons: &[make_playbook_lesson(0, "经验".repeat(60))],
                 is_resume: false,
+                role: zf_contracts::dsl::ReminderRole::Executor,
                 session_reminders: &[],
             });
         assert!(
@@ -1185,6 +1197,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: Some(payload),
         })

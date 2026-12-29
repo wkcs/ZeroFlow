@@ -3143,13 +3143,15 @@ impl WorkbenchBackend {
         let artifact_type = match rec.artifact_type {
             zf_contracts::model::ArtifactType::Markdown => "markdown",
             zf_contracts::model::ArtifactType::Code => "code",
+            zf_contracts::model::ArtifactType::Data => "data",
             zf_contracts::model::ArtifactType::Binary => "binary",
         }
         .to_string();
 
         let (encoding, content, truncated) = match rec.artifact_type {
             zf_contracts::model::ArtifactType::Markdown
-            | zf_contracts::model::ArtifactType::Code => {
+            | zf_contracts::model::ArtifactType::Code
+            | zf_contracts::model::ArtifactType::Data => {
                 let trunc = bytes.len() > MAX_TEXT_PREVIEW_BYTES;
                 let slice = if trunc {
                     &bytes[..MAX_TEXT_PREVIEW_BYTES]

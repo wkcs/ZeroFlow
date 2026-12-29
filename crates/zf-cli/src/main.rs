@@ -58,10 +58,16 @@ enum TopCmd {
         #[command(subcommand)]
         sub: WfCmd,
     },
-    /// 一键获取当前节点聚合上下文（目标、必填交付件与模板、合法出口、上游产物与返工批注）
+    /// 一键获取当前节点聚合上下文（精简元数据，默认不内联模板正文；传 `--template <name>` 按需拉取单个模板）
     Context {
         #[arg(long)]
         target: Option<String>,
+        /// 内联当前节点全部交付件模板正文（默认关闭以控制上下文体积）
+        #[arg(long = "include-templates")]
+        include_templates: bool,
+        /// 按需拉取单个交付件模板正文（交付件短名，如 `prd`）
+        #[arg(long)]
+        template: Option<String>,
     },
     /// 工作流状态查询、备注、事件、归档与本地静态校验
     Flow {
@@ -866,6 +872,15 @@ enum NodeCmd {
         artifacts: Vec<String>,
         #[arg(long)]
         metadata_json: Option<String>,
+        /// 可选的跨节点交接说明或 JSON（写入 `.zf-completion.json/.md` 并直连注入下游）
+        #[arg(long)]
+        handoff: Option<String>,
+        /// 从指定文件读取跨节点交接说明或 JSON
+        #[arg(long)]
+        handoff_file: Option<PathBuf>,
+        /// 可选的控制面刹车信号：`replan[:<原因>]` 或 `escalate[:<原因>]`
+        #[arg(long)]
+        signal: Option<String>,
     },
     /// 上报当前任务被阻断（环境问题、外部依赖或无法继续执行），通知上级编排停止误判完成与反复重试
     Block {
@@ -1762,24 +1777,38 @@ fn role_aware_help_banner() -> Option<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())?;
     let claims = RunTokenSigner::decode_claims_unverified(&tok)?;
-    let banner = match claims.role {
-        RunRole::Executor => zf_contracts::prompts::Vars::new()
-            .set("node", claims.node_key.as_deref().unwrap_or("<node>"))
-            .section(zf_contracts::prompts::TemplateFile::Cli, "role_banner_executor"),
+    let vm = match claims.role {
+        RunRole::Executor => zf_contracts::prompts::HookAdvisoryVm {
+            kind: "role_banner_executor".into(),
+            node: claims.node_key.as_deref().unwrap_or("<node>").to_string(),
+            ..Default::default()
+        },
         RunRole::Orchestrator => {
             if let Some(scope) = claims.orchestrator_scope() {
-                zf_contracts::prompts::Vars::new()
-                    .set("scope", scope)
-                    .section(zf_contracts::prompts::TemplateFile::Cli, "role_banner_sub_orchestrator")
+                zf_contracts::prompts::HookAdvisoryVm {
+                    kind: "role_banner_sub_orchestrator".into(),
+                    scope: scope.to_string(),
+                    ..Default::default()
+                }
             } else {
-                zf_contracts::prompts::Vars::new()
-                    .section(zf_contracts::prompts::TemplateFile::Cli, "role_banner_root")
+                zf_contracts::prompts::HookAdvisoryVm {
+                    kind: "role_banner_root".into(),
+                    ..Default::default()
+                }
             }
         }
-        RunRole::Human => zf_contracts::prompts::Vars::new()
-            .section(zf_contracts::prompts::TemplateFile::Cli, "role_banner_human"),
+        RunRole::Human => zf_contracts::prompts::HookAdvisoryVm {
+            kind: "role_banner_human".into(),
+            ..Default::default()
+        },
     };
-    Some(banner)
+    Some(
+        zf_contracts::prompts::render_prompt(
+            zf_contracts::prompts::PromptTemplate::HookAdvisories,
+            &vm,
+        )
+        .text,
+    )
 }
 
 #[tokio::main]
@@ -1935,7 +1964,15 @@ async fn main() -> Result<()> {
     }
 
     let command = match cli.cmd {
-        TopCmd::Context { target } => IpcCommand::Context { target },
+        TopCmd::Context {
+            target,
+            include_templates,
+            template,
+        } => IpcCommand::Context {
+            target,
+            include_templates,
+            template,
+        },
         TopCmd::Flow { sub } => match sub {
             FlowCmd::Status {
                 scope,
@@ -2078,6 +2115,9 @@ async fn main() -> Result<()> {
                 summary_stdin,
                 artifacts,
                 metadata_json,
+                handoff,
+                handoff_file,
+                signal,
             } => {
                 let resolved_summary = if summary_stdin {
                     read_text_arg_or_stdin("-")?
@@ -2093,11 +2133,35 @@ async fn main() -> Result<()> {
                     Some(raw) => serde_json::from_str(&raw)?,
                     None => serde_json::json!({}),
                 };
+                let mut handoff_pkt = if let Some(path) = handoff_file {
+                    let raw = std::fs::read_to_string(&path)
+                        .with_context(|| format!("读取交接文件 {} 失败", path.display()))?;
+                    Some(zf_contracts::model::HandoffPacket::parse_or_wrap(&raw))
+                } else {
+                    handoff.map(|raw| zf_contracts::model::HandoffPacket::parse_or_wrap(&raw))
+                };
+                if let Some(sig_raw) = signal {
+                    let (sig_kind_str, sig_reason) = match sig_raw.split_once(':') {
+                        Some((k, r)) => (k.trim(), Some(r.trim().to_string()).filter(|s| !s.is_empty())),
+                        None => (sig_raw.trim(), None),
+                    };
+                    let sig_kind = match sig_kind_str.to_ascii_lowercase().as_str() {
+                        "replan" => zf_contracts::model::HandoffSignalKind::Replan,
+                        "escalate" => zf_contracts::model::HandoffSignalKind::Escalate,
+                        "none" => zf_contracts::model::HandoffSignalKind::None,
+                        other => bail!("不支持的 --signal 类型 `{other}`（支持 replan | escalate | none）"),
+                    };
+                    let pkt = handoff_pkt.unwrap_or_else(|| {
+                        zf_contracts::model::HandoffPacket::from_summary(&resolved_summary)
+                    });
+                    handoff_pkt = Some(pkt.with_signal(sig_kind, sig_reason));
+                }
                 IpcCommand::NodeReport {
                     output,
                     summary: resolved_summary,
                     artifacts,
                     metadata,
+                    handoff: handoff_pkt,
                 }
             }
             NodeCmd::Block {

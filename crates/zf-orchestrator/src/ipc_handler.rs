@@ -13,8 +13,8 @@ use zf_engine::EngineIpcHandler;
 use zf_host::IpcCommandHandler;
 
 use crate::orchestrator::{
-    format_deliverable_acceptance_section, AgentDeltaCallback, AgentStreamDelta,
-    FlowUpdatedCallback, OrchestratorService,
+    build_acceptance_summary_vm, AgentDeltaCallback, AgentStreamDelta, FlowUpdatedCallback,
+    OrchestratorService,
 };
 
 pub type ApprovalUpdatedCallback = Arc<dyn Fn(String) + Send + Sync>;
@@ -350,6 +350,7 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                 summary,
                 artifacts,
                 metadata,
+                handoff,
             } => {
                 let Some(node_key) = claims.node_key.as_deref() else {
                     return IpcResponse::Err {
@@ -363,14 +364,18 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         message: "顶层总编排 Agent 无需调用 node.report，请直接管理顶层节点并在结束时调用 `zf flow archive`".into(),
                     };
                 }
-                match self.orchestrator.engine().report_node_completion(
-                    &claims.flow_id,
-                    node_key,
-                    &output,
-                    &summary,
-                    artifacts.clone(),
-                    metadata.clone(),
-                ) {
+                match self
+                    .orchestrator
+                    .engine()
+                    .report_node_completion_with_handoff(
+                        &claims.flow_id,
+                        node_key,
+                        &output,
+                        &summary,
+                        artifacts.clone(),
+                        metadata.clone(),
+                        handoff,
+                    ) {
                     Ok(rep_out) => {
                         // 查找派发本节点的上级会话 ID，主动发送消息并置 parent_notified = true；
                         // 若直接父级节点或会话当前处于 interrupted/cancelled 状态，自动向上查找最近的未停止祖先编排会话转报，
@@ -410,62 +415,56 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
 
                         let mut message_id = None;
                         if let Some(target_run_id) = &parent_target_id {
-                            let completion_line = rep_out
+                            let acceptance_vm =
+                                build_acceptance_summary_vm(&rep_out.deliverable_check);
+                            let esc_vm = escalated_from.as_ref().map(|(orig_node, _, orig_status)| {
+                                zf_contracts::prompts::EscalationNoteVm {
+                                    orig_node: orig_node.clone(),
+                                    orig_status: orig_status.clone(),
+                                }
+                            });
+                            let sig_info = rep_out
                                 .completion
                                 .as_ref()
-                                .map(|c| {
-                                    zf_contracts::prompts::Vars::new()
-                                        .set("completion_md_path", c.completion_md_path.as_str())
-                                        .set("completion_json_path", c.completion_json_path.as_str())
-                                        .section_line(
-                                            zf_contracts::prompts::TemplateFile::Notify,
-                                            "node_report_completion_line",
-                                        )
+                                .and_then(|c| c.handoff.as_ref())
+                                .filter(|h| {
+                                    h.signal.kind != zf_contracts::model::HandoffSignalKind::None
                                 })
-                                .unwrap_or_default();
-                            let acceptance_sec =
-                                format_deliverable_acceptance_section(&rep_out.deliverable_check);
-                            let escalation_note = escalated_from
-                                .as_ref()
-                                .map(|(orig_node, _, orig_status)| {
-                                    zf_contracts::prompts::Vars::new()
-                                        .set("orig_node", orig_node.as_str())
-                                        .set("orig_status", orig_status.as_str())
-                                        .set("node_key", node_key)
-                                        .section_line(
-                                            zf_contracts::prompts::TemplateFile::Notify,
-                                            "node_report_escalation_note",
-                                        )
-                                })
-                                .unwrap_or_default();
-                            let guidance = if !rep_out.deliverable_check.passed {
-                                zf_contracts::prompts::Vars::new()
-                                    .set("output", rep_out.report.output.as_str())
-                                    .set("node_status", rep_out.node_status.as_str())
-                                    .set("node_key", node_key)
-                                    .section_line(
-                                        zf_contracts::prompts::TemplateFile::Notify,
-                                        "node_report_guidance_unpassed",
-                                    )
-                            } else {
-                                zf_contracts::prompts::Vars::new()
-                                    .set("node_status", rep_out.node_status.as_str())
-                                    .set("output", rep_out.report.output.as_str())
-                                    .set("node_key", node_key)
-                                    .section_line(
-                                        zf_contracts::prompts::TemplateFile::Notify,
-                                        "node_report_guidance_passed",
-                                    )
-                            };
-                            let body = zf_contracts::prompts::Vars::new()
-                                .set("node_key", node_key)
-                                .set("output", rep_out.report.output.as_str())
-                                .set("summary", rep_out.report.summary.as_str())
-                                .set("escalation_note", escalation_note)
-                                .set("completion_line", completion_line)
-                                .set("acceptance_section", acceptance_sec)
-                                .set("guidance", guidance)
-                                .section(zf_contracts::prompts::TemplateFile::Notify, "node_report");
+                                .map(|h| {
+                                    let sk = match h.signal.kind {
+                                        zf_contracts::model::HandoffSignalKind::Replan => "replan",
+                                        zf_contracts::model::HandoffSignalKind::Escalate => {
+                                            "escalate"
+                                        }
+                                        zf_contracts::model::HandoffSignalKind::None => "none",
+                                    };
+                                    (sk.to_string(), h.signal.reason.clone())
+                                });
+                            let body = zf_contracts::prompts::render_prompt(
+                                zf_contracts::prompts::PromptTemplate::NodeEvent,
+                                &zf_contracts::prompts::NodeEventVm {
+                                    event_kind: "node_report".into(),
+                                    node_key: node_key.to_string(),
+                                    node_status: rep_out.node_status.clone(),
+                                    output: rep_out.report.output.clone(),
+                                    summary: rep_out.report.summary.clone(),
+                                    passed: rep_out.deliverable_check.passed,
+                                    completion_md_path: rep_out
+                                        .completion
+                                        .as_ref()
+                                        .map(|c| c.completion_md_path.clone()),
+                                    completion_json_path: rep_out
+                                        .completion
+                                        .as_ref()
+                                        .map(|c| c.completion_json_path.clone()),
+                                    escalation_note: esc_vm,
+                                    acceptance: Some(acceptance_vm),
+                                    handoff_signal: sig_info.as_ref().map(|(k, _)| k.clone()),
+                                    handoff_signal_reason: sig_info.and_then(|(_, r)| r),
+                                    ..Default::default()
+                                },
+                            )
+                            .text;
                             let mut report_meta = serde_json::json!({
                                 "source": "node_report",
                                 "exit_status": "completed",

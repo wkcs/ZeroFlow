@@ -1,0 +1,78 @@
+{% if mode == "resume_delta" %}
+<zeroflow_resume_delta>
+flow=`{{ flow_id }}` node=`{{ node_key }}`
+{% if rework_context %}
+- 返工指令：{{ rework_context }}
+{% endif %}
+{% if focus_artifacts %}
+- 关注交付件：{{ focus_artifacts | join(", ") }}
+{% endif %}
+</zeroflow_resume_delta>
+{% else %}
+<EXTREMELY_IMPORTANT>
+{% if is_recovery %}
+[ZeroFlow SessionStart/{{ source }} · 强恢复重注入] flow=`{{ flow_id }}` node=`{{ node_key }}`
+你刚经历上下文压缩 / 清空 / 跨会话恢复。**压缩摘要不是真相源——相信 ZeroFlow 状态机、账本（LEDGER.md）与检查点胜过你自己的记忆！**
+{% else %}
+[ZeroFlow SessionStart/{{ source }}] flow=`{{ flow_id }}` node=`{{ node_key }}`
+{% endif %}
+
+{% if is_orchestrator %}
+## 恢复纪律锚点（{{ scope_desc }}，完整规则见 `zf-orchestrator`）
+1. 先执行 `zf resume` 与 `zf flow status`；**严禁重跑已完成节点**。
+2. **先核 `exit_status`**：子节点返回 `failed` / `interrupted` / `blocked` / `stalled` / `incomplete_exit` 时**绝对禁止调用 `zf node accept`**；`blocked` 原因未解除前严禁重试。
+3. 子编排 `<scope>/end` 收敛后必须执行 `zf node finish`（严禁调用 `zf flow archive`）；顶层 `end` 完成后执行 `zf flow archive`。
+{% if ready_nodes %}
+待派发 ready_nodes: {{ ready_nodes | join(", ") }}
+{% endif %}
+{% else %}
+## 恢复纪律锚点（Executor，完整规则见 `zf-core`）
+1. 先运行 `zf resume` 与 `zf context` 核对真值状态与契约；按需用 `zf artifact read --mode summary|section` 渐进读取上游产物。
+2. 严禁直写 `.zeroflow/` 或读取敏感凭证；人机交互统一走 `zf_ask` / `zf_review_request` / `zf_permission_request`（或同源 CLI）。
+3. 完成后执行 `zf node finish --output <exit> --summary "<总结>"`（可附 `--handoff`）；客观阻断时执行 `zf node block --reason "<原因>"`。
+{% endif %}
+{% for rem in session_reminders %}
+
+## {{ rem.title }}
+{{ rem.content }}
+{% endfor %}
+{% if node_key != "_orchestrator" %}
+
+## 当前节点契约锚点（`{{ node_key }}`）
+{% if outputs_summary %}
+- 合法出口：{{ outputs_summary }}
+{% endif %}
+{% if missing_artifacts %}
+- 当前未登记必填交付件: {{ missing_artifacts | join(", ") }}
+{% elif required_count > 0 %}
+- 必填交付件已齐全 ({{ required_count }} 项)
+{% endif %}
+{% if stale_reviews %}
+- 已失效人工审核（需重新发起审核）: {{ stale_reviews | join(", ") }}
+{% endif %}
+{% if missing_reviews %}
+- 待主动发起人工审核: {{ missing_reviews | join(", ") }}
+{% endif %}
+{% if open_threads_count > 0 %}
+- 存在 {{ open_threads_count }} 条未关闭的返工评审批注，请优先通过 `zf context` 查看并核销。
+{% endif %}
+{% endif %}
+
+## 跨会话恢复真相包
+{% if completed_nodes %}
+- 禁重跑已完成节点: {{ completed_nodes | join(", ") }}
+{% endif %}
+{% for r in recent_rulings %}
+- 最近裁决: {{ r }}
+{% endfor %}
+{% for m in deferred_minors %}
+- 未处理延后次要项: {{ m }}
+{% endfor %}
+{% if latest_checkpoint_id %}
+- 最新检查点 `{{ latest_checkpoint_id }}`: {{ latest_checkpoint_summary }}
+{% endif %}
+{% if next_action_command %}
+- 推荐下一步: `{{ next_action_command }}`
+{% endif %}
+</EXTREMELY_IMPORTANT>
+{% endif %}

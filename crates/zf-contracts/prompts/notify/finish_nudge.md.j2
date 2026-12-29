@@ -1,0 +1,3 @@
+[ZeroFlow 收口提醒 {{ nudge_count }}/{{ max_nudges }}] 节点 `{{ node_key }}` 本回合已结束，但尚未执行 `zf node finish` 生成标准节点完成交付件并汇报上级编排。
+- **请立即行动**：执行 `zf node finish --output <exit> --summary "..."` 完成收口（交付件校验与汇报由 `zf node finish` 负责）；否则本会话将被标记为 `incomplete_exit`（未收口退出）上报上级。
+- **若任务确实被阻断**（环境问题、外部依赖或人工打断而无法继续）：不要伪装完成，请执行 `zf node block --reason "<具体阻断原因>"` 上报阻断并结束回合。

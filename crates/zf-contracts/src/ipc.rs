@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    ApprovalPayload, ApprovalVerdict, ArtifactType, InlineCommentThread, RunRole, RunTokenClaims,
+    ApprovalPayload, ApprovalVerdict, ArtifactType, HandoffPacket, InlineCommentThread, RunRole,
+    RunTokenClaims,
 };
 
 fn default_next_output() -> String {
@@ -139,10 +140,16 @@ pub enum IpcCommand {
         #[serde(default)]
         latest_only: bool,
     },
-    /// 节点/编排一键获取聚合上下文（原始需求、当前节点契约、必填交付件含模板内容、合法出口、上游产物清单与返工批注）
+    /// 节点/编排一键获取聚合上下文（原始需求、当前节点契约、交付件元信息、合法出口、上游产物清单与返工批注；默认不内联模板全文）
     Context {
         #[serde(default)]
         target: Option<String>,
+        /// 是否内联全部交付件模板正文（默认 false，保持上下文精简）
+        #[serde(default)]
+        include_templates: bool,
+        /// 按需拉取单个交付件模板正文（交付件短名，如 `prd`）
+        #[serde(default)]
+        template: Option<String>,
     },
     /// 统一异步调度命令（合并 run / resume / cancel）
     Dispatch {
@@ -202,6 +209,9 @@ pub enum IpcCommand {
         artifacts: Vec<String>,
         #[serde(default)]
         metadata: serde_json::Value,
+        /// 可选的领域无关跨节点结构化交接包（承载于 `.zf-completion.json/.md`）
+        #[serde(default)]
+        handoff: Option<HandoffPacket>,
     },
     /// 节点 Agent 上报当前任务被阻断（环境问题、外部依赖或无法继续执行），使上级编排停止误判与反复重试
     NodeBlock {
@@ -657,7 +667,9 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
                 }
                 Ok(())
             }
-            IpcCommand::Context { target: Some(t) }
+            IpcCommand::Context {
+                target: Some(t), ..
+            }
             | IpcCommand::NodeInfo { target: Some(t) } => {
                 if claims.node_key.as_deref() != Some(t.as_str()) {
                     return Err(format!(

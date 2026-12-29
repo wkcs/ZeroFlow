@@ -1,180 +1,606 @@
-//! ZeroFlow 内置提示词模板（`prompts/*.md` 编译期嵌入 + `{{变量}}` 渲染器）。
+//! ZeroFlow v7.0 内置提示词模板引擎（`minijinja` 整页强类型 `.md.j2` 模板）。
 //!
-//! 所有面向 Agent 的 ZeroFlow 内置提示词（系统提示词、派发提示词、Agent 间通知、
-//! 会话 Hook 注入、CLI 横幅与本地 Hook 提示）均以 Markdown 模板文件形式维护在
-//! `crates/zf-contracts/prompts/`，由本模块在编译期 [`include_str!`] 嵌入。
-//!
-//! 模板文件以 `<!-- @section: 名称 -->` 分段，每段为一条完整提示词；`{{key}}`
-//! 占位符由 [`render`] 替换，列表类内容由调用方预先渲染为单个变量传入。
-//! 详见 `crates/zf-contracts/prompts/README.md`。
+//! 设计原则：
+//! 1. 一类完整提示词对应一个整页 `.md.j2` 模板文件（共 11 个，全部领域无关）；
+//! 2. 每个模板绑定一个 `#[derive(Serialize)]` 强类型 ViewModel，通过 `UndefinedBehavior::Strict`
+//!    渲染，任何缺失字段或拼错变量名都会立即报错，严禁静默输出空串；
+//! 3. 支持三级加载优先级：`$ZEROFLOW_HOME/evolution/prompts/` → `$ZEROFLOW_HOME/prompts/` →
+//!    编译期内嵌默认模板，外部覆写异常时打印告警并安全回退内置模板；
+//! 4. 每次渲染返回源码 `BLAKE3` 前 12 位作为 `template_version`，供黑匣子与归因分析消费。
 
-use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
-/// 内置模板文件（均位于 `crates/zf-contracts/prompts/`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum TemplateFile {
-    /// 系统提示词（L2 节点契约 / L3 技能导航 / L4 动态上下文 / 恢复态增量 / 会话纪律）。
-    System,
-    /// 派发与启动用户提示词。
-    Dispatch,
-    /// Agent 间消息通知。
-    Notify,
-    /// SessionStart / PreCompact Hook 注入。
-    Session,
-    /// CLI 角色横幅与本地 Hook 提示。
-    Cli,
+use minijinja::value::Serde;
+use minijinja::{AutoEscape, Environment, UndefinedBehavior};
+use serde::Serialize;
+use thiserror::Error;
+
+/// 提示词渲染错误。
+#[derive(Debug, Error)]
+pub enum PromptRenderError {
+    #[error("模板 `{template}` 编译失败: {source}")]
+    Compile {
+        template: String,
+        source: minijinja::Error,
+    },
+    #[error("模板 `{template}` 渲染失败: {source}")]
+    Render {
+        template: String,
+        source: minijinja::Error,
+    },
 }
 
-impl TemplateFile {
-    pub const ALL: [TemplateFile; 5] = [
-        TemplateFile::System,
-        TemplateFile::Dispatch,
-        TemplateFile::Notify,
-        TemplateFile::Session,
-        TemplateFile::Cli,
+/// 模板来源层级。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateSource {
+    EvolutionOverlay(PathBuf),
+    UserOverride(PathBuf),
+    Builtin,
+}
+
+/// 提示词渲染产物（含源码版本短哈希与来源层级）。
+#[derive(Debug, Clone)]
+pub struct RenderedPrompt {
+    pub text: String,
+    pub template_version: String,
+    pub source: TemplateSource,
+}
+
+/// ZeroFlow 内置 11 个整页 `.md.j2` 提示词模板。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PromptTemplate {
+    NodeContract,
+    OrchestratorContract,
+    SkillsNav,
+    TaskTurn,
+    OrchestratorWake,
+    NodeEvent,
+    FinishNudge,
+    SessionResume,
+    PreCompact,
+    CrossRuntimeHandoff,
+    HookAdvisories,
+}
+
+impl PromptTemplate {
+    pub const ALL: [PromptTemplate; 11] = [
+        PromptTemplate::NodeContract,
+        PromptTemplate::OrchestratorContract,
+        PromptTemplate::SkillsNav,
+        PromptTemplate::TaskTurn,
+        PromptTemplate::OrchestratorWake,
+        PromptTemplate::NodeEvent,
+        PromptTemplate::FinishNudge,
+        PromptTemplate::SessionResume,
+        PromptTemplate::PreCompact,
+        PromptTemplate::CrossRuntimeHandoff,
+        PromptTemplate::HookAdvisories,
     ];
 
-    /// 返回编译期嵌入的模板文件原文。
-    pub fn source(self) -> &'static str {
+    /// 返回模板相对于 `prompts/` 根目录的路径。
+    pub fn rel_path(self) -> &'static str {
         match self {
-            TemplateFile::System => include_str!("../prompts/system.md"),
-            TemplateFile::Dispatch => include_str!("../prompts/dispatch.md"),
-            TemplateFile::Notify => include_str!("../prompts/notify.md"),
-            TemplateFile::Session => include_str!("../prompts/session.md"),
-            TemplateFile::Cli => include_str!("../prompts/cli.md"),
+            PromptTemplate::NodeContract => "system/node_contract.md.j2",
+            PromptTemplate::OrchestratorContract => "system/orchestrator_contract.md.j2",
+            PromptTemplate::SkillsNav => "system/skills_nav.md.j2",
+            PromptTemplate::TaskTurn => "dispatch/task_turn.md.j2",
+            PromptTemplate::OrchestratorWake => "dispatch/orchestrator_wake.md.j2",
+            PromptTemplate::NodeEvent => "notify/node_event.md.j2",
+            PromptTemplate::FinishNudge => "notify/finish_nudge.md.j2",
+            PromptTemplate::SessionResume => "recovery/session_resume.md.j2",
+            PromptTemplate::PreCompact => "recovery/pre_compact.md.j2",
+            PromptTemplate::CrossRuntimeHandoff => "handoff/cross_runtime.md.j2",
+            PromptTemplate::HookAdvisories => "cli/hook_advisories.md.j2",
         }
     }
 
-    /// 返回模板文件名（供审计与桌面端展示）。
-    pub fn file_name(self) -> &'static str {
+    /// 返回编译期嵌入的内置模板原文。
+    pub fn builtin_source(self) -> &'static str {
         match self {
-            TemplateFile::System => "system.md",
-            TemplateFile::Dispatch => "dispatch.md",
-            TemplateFile::Notify => "notify.md",
-            TemplateFile::Session => "session.md",
-            TemplateFile::Cli => "cli.md",
+            PromptTemplate::NodeContract => {
+                include_str!("../prompts/system/node_contract.md.j2")
+            }
+            PromptTemplate::OrchestratorContract => {
+                include_str!("../prompts/system/orchestrator_contract.md.j2")
+            }
+            PromptTemplate::SkillsNav => include_str!("../prompts/system/skills_nav.md.j2"),
+            PromptTemplate::TaskTurn => include_str!("../prompts/dispatch/task_turn.md.j2"),
+            PromptTemplate::OrchestratorWake => {
+                include_str!("../prompts/dispatch/orchestrator_wake.md.j2")
+            }
+            PromptTemplate::NodeEvent => include_str!("../prompts/notify/node_event.md.j2"),
+            PromptTemplate::FinishNudge => include_str!("../prompts/notify/finish_nudge.md.j2"),
+            PromptTemplate::SessionResume => {
+                include_str!("../prompts/recovery/session_resume.md.j2")
+            }
+            PromptTemplate::PreCompact => include_str!("../prompts/recovery/pre_compact.md.j2"),
+            PromptTemplate::CrossRuntimeHandoff => {
+                include_str!("../prompts/handoff/cross_runtime.md.j2")
+            }
+            PromptTemplate::HookAdvisories => {
+                include_str!("../prompts/cli/hook_advisories.md.j2")
+            }
         }
     }
 }
 
-const SECTION_PREFIX: &str = "<!-- @section: ";
-const SECTION_END: &str = "<!-- @end -->";
-
-/// 提取模板文件中指定分段正文（首尾空白已裁剪，顶部的 `<!-- 变量：… -->` 注释行已剥离）。
-///
-/// 分段名均为编译期常量，缺失即编程错误：debug 构建断言失败，release 构建返回空串。
-pub fn section(file: TemplateFile, name: &str) -> String {
-    let src = file.source();
-    let marker = format!("{SECTION_PREFIX}{name} -->");
-    let Some(start) = src.find(&marker) else {
-        debug_assert!(false, "模板 {:?} 缺少分段 `{name}`", file.file_name());
-        return String::new();
-    };
-    let rest = &src[start + marker.len()..];
-    let Some(end) = rest.find(SECTION_END) else {
-        debug_assert!(false, "模板 {:?} 分段 `{name}` 缺少结束标记", file.file_name());
-        return String::new();
-    };
-    // 剥离分段顶部的 `<!-- 变量：… -->` 注释行与首尾空行，保留正文行的缩进（如列表项的前导空格）
-    let lines: Vec<&str> = rest[..end].lines().collect();
-    let mut start = 0;
-    while start < lines.len() && (is_doc_comment(lines[start]) || lines[start].trim().is_empty()) {
-        start += 1;
-    }
-    let mut stop = lines.len();
-    while stop > start && lines[stop - 1].trim().is_empty() {
-        stop -= 1;
-    }
-    lines[start..stop].join("\n")
+/// 计算模板内容的 `BLAKE3` 前 12 位短哈希作为版本标识。
+pub fn template_version_hash(source: &str) -> String {
+    let hex = blake3::hash(source.as_bytes()).to_hex();
+    hex[..12].to_string()
 }
 
-fn is_doc_comment(line: &str) -> bool {
-    let t = line.trim();
-    t.starts_with("<!--") && t.ends_with("-->")
+/// 从指定目录加载模板（三级优先级：evolution/prompts → prompts → builtin）。
+fn resolve_template_source(home: Option<&Path>, tpl: PromptTemplate) -> (String, TemplateSource) {
+    let rel = tpl.rel_path();
+    if let Some(root) = home {
+        let evo = root.join("evolution").join("prompts").join(rel);
+        if evo.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&evo) {
+                return (content, TemplateSource::EvolutionOverlay(evo));
+            }
+        }
+        let user = root.join("prompts").join(rel);
+        if user.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&user) {
+                return (content, TemplateSource::UserOverride(user));
+            }
+        }
+    }
+    (tpl.builtin_source().to_string(), TemplateSource::Builtin)
 }
 
-/// 渲染 `{{key}}` 占位符；未提供的变量渲染为空串。
-pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(open) = rest.find("{{") {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 2..];
-        let Some(close) = after_open.find("}}") else {
-            // 没有闭合括号：按字面量保留
-            out.push_str(&rest[open..]);
-            return out;
-        };
-        let key = after_open[..close].trim();
-        let value = vars
-            .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| *v)
-            .unwrap_or("");
-        out.push_str(value);
-        rest = &after_open[close + 2..];
-    }
-    out.push_str(rest);
-    out
+fn env_zeroflow_home() -> Option<PathBuf> {
+    std::env::var("ZEROFLOW_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
-/// 模板变量集合（按插入顺序无关的 BTreeMap 存储，便于测试与审计）。
-#[derive(Debug, Default, Clone)]
-pub struct Vars {
-    map: BTreeMap<&'static str, String>,
+/// 使用 `UndefinedBehavior::Strict` 渲染任意模板源码。
+pub fn render_source_strict<T: Serialize>(
+    name: &str,
+    source: &str,
+    vm: &T,
+) -> Result<String, PromptRenderError> {
+    let mut env = Environment::new();
+    env.set_undefined_behavior(UndefinedBehavior::Strict);
+    env.set_auto_escape_callback(|_| AutoEscape::None);
+    if let Ok(syntax) = env
+        .syntax()
+        .to_builder()
+        .trim_blocks(true)
+        .lstrip_blocks(true)
+        .build()
+    {
+        env.set_syntax(syntax);
+    }
+    env.add_template(name, source)
+        .map_err(|e| PromptRenderError::Compile {
+            template: name.to_string(),
+            source: e,
+        })?;
+    let tmpl = env.get_template(name).map_err(|e| PromptRenderError::Compile {
+        template: name.to_string(),
+        source: e,
+    })?;
+    let rendered = tmpl
+        .render(Serde(vm))
+        .map_err(|e| PromptRenderError::Render {
+            template: name.to_string(),
+            source: e,
+        })?;
+    Ok(rendered.trim().to_string())
 }
 
-impl Vars {
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// 严格渲染指定模板（使用 `$ZEROFLOW_HOME` 覆写优先；失败返回 `Err`）。
+pub fn try_render_prompt<T: Serialize>(
+    tpl: PromptTemplate,
+    vm: &T,
+) -> Result<RenderedPrompt, PromptRenderError> {
+    let home = env_zeroflow_home();
+    let (src, source_kind) = resolve_template_source(home.as_deref(), tpl);
+    let text = render_source_strict(tpl.rel_path(), &src, vm)?;
+    Ok(RenderedPrompt {
+        text,
+        template_version: template_version_hash(&src),
+        source: source_kind,
+    })
+}
 
-    /// 写入变量（链式调用）。
-    pub fn set(mut self, key: &'static str, value: impl Into<String>) -> Self {
-        self.map.insert(key, value.into());
-        self
-    }
-
-    /// 写入可选变量（`None` 渲染为空串）。
-    pub fn set_opt(self, key: &'static str, value: Option<impl Into<String>>) -> Self {
-        self.set(key, value.map(Into::into).unwrap_or_default())
-    }
-
-    /// 渲染任意模板文本。
-    pub fn render(&self, template: &str) -> String {
-        let pairs: Vec<(&str, &str)> = self
-            .map
-            .iter()
-            .map(|(k, v)| (*k, v.as_str()))
-            .collect();
-        render(template, &pairs)
-    }
-
-    /// 渲染指定分段（首尾空白已裁剪，不含末尾换行）。
-    pub fn section(&self, file: TemplateFile, name: &str) -> String {
-        self.render(&section(file, name))
-    }
-
-    /// 渲染指定分段并追加末尾换行（用于逐行拼接场景）。
-    pub fn section_line(&self, file: TemplateFile, name: &str) -> String {
-        let mut s = self.section(file, name);
-        s.push('\n');
-        s
+/// 渲染指定模板（显式传入 `home` 供测试与隔离场景使用）；外部覆写出错时告警并降级回退内置模板。
+pub fn render_prompt_with_home<T: Serialize>(
+    home: Option<&Path>,
+    tpl: PromptTemplate,
+    vm: &T,
+) -> RenderedPrompt {
+    let (src, source_kind) = resolve_template_source(home, tpl);
+    match render_source_strict(tpl.rel_path(), &src, vm) {
+        Ok(text) => RenderedPrompt {
+            text,
+            template_version: template_version_hash(&src),
+            source: source_kind,
+        },
+        Err(err) => {
+            if !matches!(source_kind, TemplateSource::Builtin) {
+                eprintln!(
+                    "[zeroflow::prompts] 外部模板覆写渲染失败 ({source_kind:?})，已回退内置模板: {err}"
+                );
+                let builtin = tpl.builtin_source();
+                match render_source_strict(tpl.rel_path(), builtin, vm) {
+                    Ok(text) => {
+                        return RenderedPrompt {
+                            text,
+                            template_version: template_version_hash(builtin),
+                            source: TemplateSource::Builtin,
+                        };
+                    }
+                    Err(builtin_err) => {
+                        debug_assert!(false, "内置模板 `{}` 渲染失败: {builtin_err}", tpl.rel_path());
+                        return RenderedPrompt {
+                            text: String::new(),
+                            template_version: template_version_hash(builtin),
+                            source: TemplateSource::Builtin,
+                        };
+                    }
+                }
+            }
+            debug_assert!(false, "内置模板 `{}` 渲染失败: {err}", tpl.rel_path());
+            RenderedPrompt {
+                text: String::new(),
+                template_version: template_version_hash(&src),
+                source: TemplateSource::Builtin,
+            }
+        }
     }
 }
 
-/// 列出模板文件中的全部分段名（按出现顺序）。
-pub fn list_sections(file: TemplateFile) -> Vec<&'static str> {
-    let src = file.source();
-    let mut names = Vec::new();
-    let mut rest = src;
-    while let Some(idx) = rest.find(SECTION_PREFIX) {
-        let after = &rest[idx + SECTION_PREFIX.len()..];
-        let Some(end) = after.find(" -->") else { break };
-        names.push(&after[..end]);
-        rest = &after[end..];
-    }
-    names
+/// 渲染指定模板（默认读取 `$ZEROFLOW_HOME` 实现三级覆写，外部覆写异常自动回退内置模板）。
+pub fn render_prompt<T: Serialize>(tpl: PromptTemplate, vm: &T) -> RenderedPrompt {
+    let home = env_zeroflow_home();
+    render_prompt_with_home(home.as_deref(), tpl, vm)
+}
+
+// ───────────────────────────── 11 个强类型 ViewModel ─────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ContractArtifactVm {
+    pub name: String,
+    pub artifact_type: String,
+    pub required: bool,
+    pub review_required: bool,
+    pub path: String,
+    pub description: Option<String>,
+    pub template: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ContractOutputVm {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReminderVm {
+    pub title: String,
+    pub content: String,
+}
+
+/// 对应 `system/node_contract.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NodeContractVm {
+    pub has_contract: bool,
+    pub flow_id: String,
+    pub node_key: String,
+    pub node_title: String,
+    pub node_kind: String,
+    pub role_label: String,
+    pub prompt_brief: Option<String>,
+    pub artifacts: Vec<ContractArtifactVm>,
+    pub human_review_required: bool,
+    pub human_review_artifacts: Vec<String>,
+    pub human_review_checklist: Vec<String>,
+    pub outputs: Vec<ContractOutputVm>,
+    pub allow_shell: bool,
+    pub allow_file_write: bool,
+    pub supports_mcp: bool,
+    pub session_reminders: Vec<ReminderVm>,
+}
+
+/// 对应 `system/orchestrator_contract.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct OrchestratorContractVm {
+    pub has_contract: bool,
+    pub is_root: bool,
+    pub flow_id: String,
+    pub node_key: String,
+    pub node_title: String,
+    pub node_kind: String,
+    pub role_label: String,
+    pub prompt_brief: Option<String>,
+    pub extra_prompt: Option<String>,
+    pub artifacts: Vec<ContractArtifactVm>,
+    pub outputs: Vec<ContractOutputVm>,
+    pub allow_shell: bool,
+    pub allow_file_write: bool,
+    pub supports_mcp: bool,
+    pub session_reminders: Vec<ReminderVm>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MandatorySkillVm {
+    pub id: String,
+    pub description: String,
+    pub skill_md_path: String,
+    pub bundled_resources: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ExtraSkillVm {
+    pub id: String,
+    pub description: String,
+    pub path: Option<String>,
+    pub compact: bool,
+}
+
+/// 对应 `system/skills_nav.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SkillsNavVm {
+    /// `"native_roots"` 或 `"prompt_index_only"`
+    pub delivery: String,
+    pub mandatory_skills: Vec<MandatorySkillVm>,
+    pub extra_skills: Vec<ExtraSkillVm>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ChildNodeVm {
+    pub node_key: String,
+    pub title: String,
+    pub kind: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EdgeVm {
+    pub source: String,
+    pub output: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HandoffDecisionVm {
+    pub topic: String,
+    pub decision: String,
+    pub rationale: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HandoffReferenceVm {
+    pub kind: String,
+    pub target: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UpstreamHandoffVm {
+    pub node_key: String,
+    pub summary: String,
+    pub decisions: Vec<HandoffDecisionVm>,
+    pub references: Vec<HandoffReferenceVm>,
+    pub open_items: Vec<String>,
+    pub signal_kind: String,
+    pub signal_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ConsumedArtifactVm {
+    pub target: String,
+    pub mode: String,
+    pub section: Option<String>,
+    pub content: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PlaybookLessonVm {
+    pub title: String,
+    pub body: String,
+}
+
+/// 对应 `dispatch/task_turn.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TaskTurnVm {
+    pub brief: String,
+    pub is_sub_workflow: bool,
+    pub node_key: String,
+    pub node_title: String,
+    pub run_id: String,
+    pub parent_orchestrator: String,
+    pub parent_run_id: String,
+    pub is_dynamic: bool,
+    pub plan_source: Option<String>,
+    pub user_request: Option<String>,
+    pub children: Vec<ChildNodeVm>,
+    pub edges: Vec<EdgeVm>,
+    pub outputs_summary: Option<String>,
+    pub inherited_artifacts: Vec<String>,
+    pub rework_context: Option<String>,
+    pub upstream_handoffs: Vec<UpstreamHandoffVm>,
+    pub consumed_artifacts: Vec<ConsumedArtifactVm>,
+    pub upstream_artifacts: Vec<String>,
+    pub playbook_lessons: Vec<PlaybookLessonVm>,
+}
+
+/// 对应 `dispatch/orchestrator_wake.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct OrchestratorWakeVm {
+    pub sim_mode: bool,
+    pub workflow_name: String,
+    pub flow_id: String,
+    pub flow_status: String,
+    pub run_id: String,
+    pub ready_nodes_label: String,
+    pub pending_approvals_label: String,
+    pub state_header: Option<String>,
+    pub user_section: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EscalationNoteVm {
+    pub orig_node: String,
+    pub orig_status: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AcceptanceItemVm {
+    pub artifact_key: String,
+    pub required: bool,
+    pub inherited: bool,
+    pub source_node_key: String,
+    pub status_label: String,
+    pub version: Option<u32>,
+    pub relative_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AcceptanceReviewVm {
+    pub artifact_key: String,
+    pub status: String,
+    pub path: Option<String>,
+    pub open_blockers_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AcceptanceSummaryVm {
+    pub passed: bool,
+    pub verdict: String,
+    pub inherited_nodes: Vec<String>,
+    pub required_count: usize,
+    pub registered_count: usize,
+    pub missing_count: usize,
+    pub optional_count: usize,
+    pub items: Vec<AcceptanceItemVm>,
+    pub tampered_files: Vec<String>,
+    pub missing_artifacts: Vec<String>,
+    pub reviews: Vec<AcceptanceReviewVm>,
+    pub children_done: usize,
+    pub children_total: usize,
+    pub incomplete_children: Vec<String>,
+}
+
+/// 对应 `notify/node_event.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NodeEventVm {
+    /// `node_report` | `acceptance_addon` | `node_blocked` | `node_incomplete_exit` |
+    /// `node_failed` | `approval_wake` | `incoming_message_footer` | `rework_context`
+    pub event_kind: String,
+    pub node_key: String,
+    pub node_title: String,
+    pub node_status: String,
+    pub output: String,
+    pub summary: String,
+    pub run_id: String,
+    pub vendor_session_id: String,
+    pub reason: String,
+    pub source_label: String,
+    pub error: String,
+    pub passed: bool,
+    pub already_completed: bool,
+    pub completion_md_path: Option<String>,
+    pub completion_json_path: Option<String>,
+    pub escalation_note: Option<EscalationNoteVm>,
+    pub acceptance: Option<AcceptanceSummaryVm>,
+    pub handoff_signal: Option<String>,
+    pub handoff_signal_reason: Option<String>,
+    pub raw_message: String,
+    pub approval_id: String,
+    pub tool_short_name: String,
+    pub output_json: String,
+    pub message_id: String,
+    pub message_kind: String,
+    pub reply_available: bool,
+    pub rework_count: u32,
+    pub max_reworks: u32,
+    pub escalation_after: Option<u32>,
+    pub circuit_break_warning: bool,
+    pub open_threads_block: Option<String>,
+}
+
+/// 对应 `notify/finish_nudge.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FinishNudgeVm {
+    pub nudge_count: u32,
+    pub max_nudges: u32,
+    pub node_key: String,
+}
+
+/// 对应 `recovery/session_resume.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SessionResumeVm {
+    /// `"session_start"` 或 `"resume_delta"`
+    pub mode: String,
+    pub source: String,
+    pub is_recovery: bool,
+    pub is_orchestrator: bool,
+    pub scope_desc: String,
+    pub flow_id: String,
+    pub node_key: String,
+    pub ready_nodes: Vec<String>,
+    pub session_reminders: Vec<ReminderVm>,
+    pub outputs_summary: Option<String>,
+    pub missing_artifacts: Vec<String>,
+    pub required_count: usize,
+    pub stale_reviews: Vec<String>,
+    pub missing_reviews: Vec<String>,
+    pub open_threads_count: usize,
+    pub completed_nodes: Vec<String>,
+    pub recent_rulings: Vec<String>,
+    pub deferred_minors: Vec<String>,
+    pub latest_checkpoint_id: Option<String>,
+    pub latest_checkpoint_summary: Option<String>,
+    pub next_action_command: Option<String>,
+    pub rework_context: Option<String>,
+    pub focus_artifacts: Vec<String>,
+}
+
+/// 对应 `recovery/pre_compact.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PreCompactVm {
+    pub flow_id: String,
+    pub node_key: String,
+    pub trigger: String,
+    pub checkpoint_id: Option<String>,
+    pub completed_nodes: Vec<String>,
+    pub recent_rulings: Vec<String>,
+    pub missing_artifacts: Vec<String>,
+}
+
+/// 对应 `handoff/cross_runtime.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CrossRuntimeHandoffVm {
+    /// `"dual_track"` 或 `"plain_chat"`
+    pub mode: String,
+    pub from_label: String,
+    pub to_runtime: String,
+    pub reason: String,
+    pub omitted_turns: usize,
+    pub body: String,
+    pub snapshot_hint: Option<String>,
+}
+
+/// 对应 `cli/hook_advisories.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HookAdvisoryVm {
+    /// `role_banner_executor` | `role_banner_sub_orchestrator` | `role_banner_root` |
+    /// `role_banner_human` | `hook_prompt_injection` | `hook_context_critical` | `hook_context_warning`
+    pub kind: String,
+    pub node: String,
+    pub scope: String,
+    pub tool_name: String,
+    pub hits: String,
+    pub detail: String,
 }
 
 #[cfg(test)]
@@ -182,99 +608,289 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_replaces_known_and_blanks_unknown_vars() {
-        let out = render(
-            "节点 `{{node_key}}`（{{title}}）{{missing}}",
-            &[("node_key", "intake"), ("title", "分诊")],
-        );
-        assert_eq!(out, "节点 `intake`（分诊）");
+    fn all_eleven_templates_render_strictly_without_leftover_syntax() {
+        let samples: Vec<(PromptTemplate, RenderedPrompt)> = vec![
+            (
+                PromptTemplate::NodeContract,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::NodeContract,
+                    &NodeContractVm {
+                        has_contract: true,
+                        flow_id: "f1".into(),
+                        node_key: "analyze".into(),
+                        node_title: "分析".into(),
+                        node_kind: "task".into(),
+                        role_label: "executor".into(),
+                        prompt_brief: Some("只读勘查".into()),
+                        artifacts: vec![ContractArtifactVm {
+                            name: "report".into(),
+                            artifact_type: "markdown".into(),
+                            required: true,
+                            review_required: true,
+                            path: "out/report.md".into(),
+                            description: Some("分析报告".into()),
+                            template: Some("templates/report.md".into()),
+                        }],
+                        human_review_required: true,
+                        human_review_artifacts: vec!["report".into()],
+                        human_review_checklist: vec!["结论清晰".into()],
+                        outputs: vec![ContractOutputVm {
+                            id: "next".into(),
+                            label: "继续".into(),
+                            kind: "next".into(),
+                        }],
+                        allow_shell: false,
+                        allow_file_write: false,
+                        supports_mcp: true,
+                        session_reminders: vec![ReminderVm {
+                            title: "纪律".into(),
+                            content: "仅做本职".into(),
+                        }],
+                    },
+                ),
+            ),
+            (
+                PromptTemplate::OrchestratorContract,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::OrchestratorContract,
+                    &OrchestratorContractVm {
+                        has_contract: true,
+                        is_root: false,
+                        flow_id: "f1".into(),
+                        node_key: "sub".into(),
+                        node_title: "子流".into(),
+                        node_kind: "workflow".into(),
+                        role_label: "sub_orchestrator".into(),
+                        extra_prompt: Some("优先并行调度".into()),
+                        allow_shell: true,
+                        allow_file_write: true,
+                        supports_mcp: true,
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                PromptTemplate::SkillsNav,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::SkillsNav,
+                    &SkillsNavVm {
+                        delivery: "prompt_index_only".into(),
+                        mandatory_skills: vec![MandatorySkillVm {
+                            id: "zf-core".into(),
+                            description: "核心铁律".into(),
+                            skill_md_path: "/tmp/zf-core/SKILL.md".into(),
+                            bundled_resources: vec!["ref.md".into()],
+                        }],
+                        extra_skills: vec![ExtraSkillVm {
+                            id: "extra-a".into(),
+                            description: "".into(),
+                            path: Some("/tmp/extra/SKILL.md".into()),
+                            compact: true,
+                        }],
+                    },
+                ),
+            ),
+            (
+                PromptTemplate::TaskTurn,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::TaskTurn,
+                    &TaskTurnVm {
+                        brief: "[SIM:REPORT:next:ok]".into(),
+                        node_key: "n2".into(),
+                        node_title: "节点二".into(),
+                        run_id: "r2".into(),
+                        parent_orchestrator: "_orchestrator".into(),
+                        parent_run_id: "r0".into(),
+                        user_request: Some("完成分析".into()),
+                        upstream_handoffs: vec![UpstreamHandoffVm {
+                            node_key: "n1".into(),
+                            summary: "已完成初筛".into(),
+                            references: vec![HandoffReferenceVm {
+                                kind: "artifact".into(),
+                                target: "n1.out@v1".into(),
+                                note: None,
+                            }],
+                            signal_kind: "none".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                PromptTemplate::OrchestratorWake,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::OrchestratorWake,
+                    &OrchestratorWakeVm {
+                        workflow_name: "演示流".into(),
+                        flow_id: "f1".into(),
+                        flow_status: "running".into(),
+                        run_id: "r0".into(),
+                        ready_nodes_label: "n1, n2".into(),
+                        pending_approvals_label: "无".into(),
+                        user_section: "开始执行".into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                PromptTemplate::NodeEvent,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::NodeEvent,
+                    &NodeEventVm {
+                        event_kind: "node_blocked".into(),
+                        node_key: "n1".into(),
+                        node_title: "节点一".into(),
+                        reason: "缺少权限".into(),
+                        source_label: "节点上报".into(),
+                        run_id: "r1".into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                PromptTemplate::FinishNudge,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::FinishNudge,
+                    &FinishNudgeVm {
+                        nudge_count: 1,
+                        max_nudges: 3,
+                        node_key: "n1".into(),
+                    },
+                ),
+            ),
+            (
+                PromptTemplate::SessionResume,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::SessionResume,
+                    &SessionResumeVm {
+                        mode: "session_start".into(),
+                        source: "compact".into(),
+                        is_recovery: true,
+                        is_orchestrator: true,
+                        scope_desc: "顶层总编排".into(),
+                        flow_id: "f1".into(),
+                        node_key: "_orchestrator".into(),
+                        completed_nodes: vec!["n1".into()],
+                        next_action_command: Some("zf flow status".into()),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                PromptTemplate::PreCompact,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::PreCompact,
+                    &PreCompactVm {
+                        flow_id: "f1".into(),
+                        node_key: "n1".into(),
+                        trigger: "auto".into(),
+                        checkpoint_id: Some("cp-1".into()),
+                        completed_nodes: vec!["n0".into()],
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                PromptTemplate::CrossRuntimeHandoff,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::CrossRuntimeHandoff,
+                    &CrossRuntimeHandoffVm {
+                        mode: "dual_track".into(),
+                        from_label: "rt-a".into(),
+                        to_runtime: "rt-b".into(),
+                        reason: "manual_switch".into(),
+                        body: "历史内容".into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                PromptTemplate::HookAdvisories,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::HookAdvisories,
+                    &HookAdvisoryVm {
+                        kind: "hook_prompt_injection".into(),
+                        tool_name: "read".into(),
+                        hits: "覆盖指令".into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+        ];
 
-        let out = render("无占位符 {{ 未闭合", &[("a", "b")]);
-        assert_eq!(out, "无占位符 {{ 未闭合");
-
-        let out = render("{{ a }}", &[("a", "x")]);
-        assert_eq!(out, "x");
-    }
-
-    #[test]
-    fn vars_builder_renders_sections() {
-        let out = Vars::new()
-            .set("flow_id", "f1")
-            .set("node_key", "n1")
-            .section(TemplateFile::System, "node_contract_identity_bare");
-        assert_eq!(
-            out,
-            "## 节点身份\n- flow_id: `f1` | node_key: `n1`"
-        );
-    }
-
-    #[test]
-    fn every_declared_section_exists_and_is_non_empty() {
-        for file in TemplateFile::ALL {
-            let names = list_sections(file);
-            assert!(!names.is_empty(), "{} 无分段", file.file_name());
-            for name in names {
-                let body = section(file, name);
-                assert!(!body.is_empty(), "{} 分段 `{name}` 为空", file.file_name());
-            }
+        assert_eq!(samples.len(), PromptTemplate::ALL.len());
+        for (tpl, out) in &samples {
+            assert!(!out.text.is_empty(), "{} 渲染为空", tpl.rel_path());
+            assert!(!out.text.contains("{{"), "{} 残留未渲染占位符: {}", tpl.rel_path(), out.text);
+            assert!(!out.text.contains("{%"), "{} 残留未渲染标签: {}", tpl.rel_path(), out.text);
+            assert_eq!(out.template_version.len(), 12);
         }
+        // Snapshot 关键修复核验：compact 扩展技能反引号闭合、[SIM:] 置顶、严禁误判完成语义保留
+        let skills_text = &samples[2].1.text;
+        assert!(skills_text.contains("- `extra-a` | path: `/tmp/extra/SKILL.md`"), "{skills_text}");
+        assert!(samples[3].1.text.starts_with("[SIM:REPORT:next:ok]"));
+        assert!(samples[5].1.text.contains("严禁误判完成"));
+        assert!(samples[7].1.text.contains("绝对禁止调用 `zf node accept`"));
+        assert!(samples[0].1.text.contains("<zeroflow_session_reminders>"));
+        assert!(samples[0].1.text.contains("禁止直接修改受管工作区业务文件"));
     }
 
     #[test]
-    fn every_placeholder_is_declared_in_section_variable_comment() {
-        for file in TemplateFile::ALL {
-            let src = file.source();
-            let mut rest = src;
-            while let Some(idx) = rest.find(SECTION_PREFIX) {
-                let after = &rest[idx..];
-                let Some(end) = after.find(SECTION_END) else { break };
-                let block = &after[..end];
-                let name_start = SECTION_PREFIX.len();
-                let name_end = block[name_start..]
-                    .find(" -->")
-                    .map(|i| name_start + i)
-                    .unwrap_or(name_start);
-                let name = &block[name_start..name_end];
-                let body = section(file, name);
-
-                let declared: std::collections::BTreeSet<&str> = block
-                    .lines()
-                    .find_map(|l| l.trim().strip_prefix("<!-- 变量："))
-                    .and_then(|l| l.strip_suffix("-->"))
-                    .map(|l| {
-                        l.split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && *s != "无")
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                let mut used = std::collections::BTreeSet::new();
-                let mut scan = body.as_str();
-                while let Some(open) = scan.find("{{") {
-                    let after = &scan[open + 2..];
-                    let Some(close) = after.find("}}") else { break };
-                    used.insert(after[..close].trim());
-                    scan = &after[close + 2..];
-                }
-                assert_eq!(
-                    used, declared,
-                    "{} 分段 `{name}` 的变量注释与实际占位符不一致",
-                    file.file_name()
-                );
-                rest = &after[end..];
-            }
-        }
+    fn strict_mode_errors_on_undefined_variable() {
+        let vm = serde_json::json!({ "present": "ok" });
+        let err = render_source_strict("test.md.j2", "hi {{ missing_var }}", &vm);
+        assert!(err.is_err(), "Strict 模式必须对未定义变量报错");
     }
 
     #[test]
-    fn section_names_are_unique_per_file() {
-        for file in TemplateFile::ALL {
-            let names = list_sections(file);
-            let mut dedup = names.clone();
-            dedup.sort_unstable();
-            dedup.dedup();
-            assert_eq!(names.len(), dedup.len(), "{} 存在重复分段名", file.file_name());
-        }
+    fn three_tier_override_precedence_and_corrupt_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rel = PromptTemplate::FinishNudge.rel_path();
+        let user_path = tmp.path().join("prompts").join(rel);
+        let evo_path = tmp.path().join("evolution").join("prompts").join(rel);
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(evo_path.parent().unwrap()).unwrap();
+
+        let vm = FinishNudgeVm {
+            nudge_count: 2,
+            max_nudges: 3,
+            node_key: "demo".into(),
+        };
+
+        // 1. 仅内置
+        let r0 = render_prompt_with_home(Some(tmp.path()), PromptTemplate::FinishNudge, &vm);
+        assert_eq!(r0.source, TemplateSource::Builtin);
+
+        // 2. 用户覆写优先于内置
+        std::fs::write(&user_path, "USER {{ node_key }} {{ nudge_count }}/{{ max_nudges }}").unwrap();
+        let r1 = render_prompt_with_home(Some(tmp.path()), PromptTemplate::FinishNudge, &vm);
+        assert_eq!(r1.text, "USER demo 2/3");
+        assert!(matches!(r1.source, TemplateSource::UserOverride(_)));
+        assert_ne!(r1.template_version, r0.template_version);
+
+        // 3. 演化覆写优先于用户覆写
+        std::fs::write(&evo_path, "EVO {{ node_key }}").unwrap();
+        let r2 = render_prompt_with_home(Some(tmp.path()), PromptTemplate::FinishNudge, &vm);
+        assert_eq!(r2.text, "EVO demo");
+        assert!(matches!(r2.source, TemplateSource::EvolutionOverlay(_)));
+
+        // 4. 损坏的覆写自动降级回退内置模板
+        std::fs::write(&evo_path, "BAD {{ nonexistent_field }}").unwrap();
+        let r3 = render_prompt_with_home(Some(tmp.path()), PromptTemplate::FinishNudge, &vm);
+        assert_eq!(r3.source, TemplateSource::Builtin);
+        assert_eq!(r3.template_version, r0.template_version);
+        assert!(r3.text.contains("ZeroFlow 收口提醒 2/3"));
     }
 }

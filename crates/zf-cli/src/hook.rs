@@ -14,7 +14,7 @@ use zf_contracts::hook_rules::{
     evaluate_pre_tool, scan_prompt_injection, PreToolRuleOptions, PreToolVerdict,
 };
 use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse};
-use zf_contracts::prompts::{TemplateFile, Vars};
+use zf_contracts::prompts::{render_prompt, HookAdvisoryVm, PromptTemplate};
 use zf_host::send_ipc_request;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,10 +499,16 @@ async fn handle_post_tool(payload: &Value, env: &HookEnvContext) -> Value {
     let inj_hits = scan_prompt_injection(scan_target_tool, file_path, &raw_out);
     if !inj_hits.is_empty() {
         advisories.push(
-            Vars::new()
-                .set("tool_name", tool_name)
-                .set("hits", inj_hits.join("；"))
-                .section(TemplateFile::Cli, "hook_prompt_injection"),
+            render_prompt(
+                PromptTemplate::HookAdvisories,
+                &HookAdvisoryVm {
+                    kind: "hook_prompt_injection".into(),
+                    tool_name: tool_name.to_string(),
+                    hits: inj_hits.join("；"),
+                    ..Default::default()
+                },
+            )
+            .text,
         );
     }
 
@@ -606,27 +612,25 @@ fn check_context_pressure(payload: &Value, stage_dir: Option<&Path>) -> Option<S
     }
 
     let detail = match remaining_pct {
-        Some(r) => Vars::new()
-            .set("remaining_pct", format!("{r:.0}"))
-            .set("tool_calls", tool_calls.to_string())
-            .section(TemplateFile::Cli, "hook_context_detail_ratio"),
-        None => Vars::new()
-            .set("tool_calls", tool_calls.to_string())
-            .section(TemplateFile::Cli, "hook_context_detail_calls"),
+        Some(r) => format!("剩余上下文约 {r:.0}%（累计工具调用 {tool_calls} 次）"),
+        None => format!("累计工具调用 {tool_calls} 次"),
     };
-    if level == "critical" {
-        Some(
-            Vars::new()
-                .set("detail", detail)
-                .section(TemplateFile::Cli, "hook_context_critical"),
-        )
+    let kind = if level == "critical" {
+        "hook_context_critical"
     } else {
-        Some(
-            Vars::new()
-                .set("detail", detail)
-                .section(TemplateFile::Cli, "hook_context_warning"),
+        "hook_context_warning"
+    };
+    Some(
+        render_prompt(
+            PromptTemplate::HookAdvisories,
+            &HookAdvisoryVm {
+                kind: kind.into(),
+                detail,
+                ..Default::default()
+            },
         )
-    }
+        .text,
+    )
 }
 
 #[cfg(test)]

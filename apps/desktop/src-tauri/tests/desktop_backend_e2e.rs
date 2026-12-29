@@ -1229,6 +1229,7 @@ nodes:
         rework_context: None,
         resume_session_id: None,
         node_contract: None,
+        role: zf_contracts::dsl::ReminderRole::Executor,
         session_reminders: &[],
         handoff: None,
     })

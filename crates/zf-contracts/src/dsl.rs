@@ -31,7 +31,7 @@ pub enum DslError {
     MissingDependency { entity: String, dep: String },
     #[error("存在依赖环: {0}")]
     CycleDetected(String),
-    #[error("交付件 `{name}` 类型为 {artifact_type:?}，仅 `markdown` 类型允许设置 `template`")]
+    #[error("交付件 `{name}` 类型为 {artifact_type:?}，仅 `markdown` 或 `data` 类型允许设置 `template`")]
     TemplateNotAllowed {
         name: String,
         artifact_type: ArtifactType,
@@ -451,6 +451,30 @@ fn default_max_concurrency() -> u32 {
     3
 }
 
+/// 显式消费上游交付件的注入粒度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsumeInjectMode {
+    #[default]
+    Handoff,
+    Summary,
+    Section,
+    Full,
+}
+
+/// 节点显式消费上游交付件契约（缺省自动注入直接前置节点的 Handoff 与索引）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactConsumeSpec {
+    /// 上游交付件引用（如 `<node>.<artifact>` 或 `<node>.*`）
+    pub from: String,
+    #[serde(default)]
+    pub inject: ConsumeInjectMode,
+    #[serde(default)]
+    pub section: Option<String>,
+    #[serde(default)]
+    pub optional: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeSpec {
     pub id: String,
@@ -493,6 +517,8 @@ pub struct NodeSpec {
     pub worktree: WorktreeMode,
     #[serde(default)]
     pub artifacts: Vec<ArtifactSpec>,
+    #[serde(default)]
+    pub consumes: Vec<ArtifactConsumeSpec>,
     #[serde(default, alias = "human_review")]
     pub review_gate: Option<ReviewGateSpec>,
     #[serde(default)]
@@ -688,6 +714,7 @@ pub fn make_control_node(kind: NodeKind, order: u32) -> NodeSpec {
         env: BTreeMap::new(),
         worktree: WorktreeMode::Inherit,
         artifacts: Vec::new(),
+        consumes: Vec::new(),
         review_gate: None,
         on_failure: None,
         plan_source: None,
@@ -1079,12 +1106,22 @@ fn validate_node(node: &NodeSpec) -> Result<(), DslError> {
     for art in &node.artifacts {
         validate_artifact(art)?;
     }
+    for (idx, c) in node.consumes.iter().enumerate() {
+        if c.from.trim().is_empty() {
+            return Err(DslError::InvalidWorkflowStructure {
+                scope: format!("node.{}.consumes[{idx}]", node.id),
+                reason: "from 不能为空".into(),
+            });
+        }
+    }
     validate_custom_hooks(&format!("node.{}", node.id), &node.custom_hooks)?;
     Ok(())
 }
 
 fn validate_artifact(art: &ArtifactSpec) -> Result<(), DslError> {
-    if art.artifact_type != ArtifactType::Markdown && art.template.is_some() {
+    if !matches!(art.artifact_type, ArtifactType::Markdown | ArtifactType::Data)
+        && art.template.is_some()
+    {
         return Err(DslError::TemplateNotAllowed {
             name: art.name.clone(),
             artifact_type: art.artifact_type,

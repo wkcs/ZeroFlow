@@ -1,0 +1,69 @@
+<zeroflow_node_contract>
+## 编排身份
+{% if has_contract %}
+- flow_id: `{{ flow_id }}` | node_key: `{{ node_key }}` ({{ node_title }}) | kind: `{{ node_kind }}` | 角色: `{{ role_label }}`
+{% if prompt_brief %}
+- 节点补充要求：{{ prompt_brief }}
+{% endif %}
+{% else %}
+- flow_id: `{{ flow_id }}` | node_key: `{{ node_key }}` | 角色: `{{ role_label }}`
+{% endif %}
+{% if extra_prompt %}
+
+## 编排附加要求（工作流 `orchestrator.extra_prompt`，硬约束）
+{{ extra_prompt }}
+{% endif %}
+{% if artifacts %}
+
+## 节点交付件清单（完成后必须通过 `zf artifact register` 登记）
+{% for a in artifacts %}
+- `{{ a.name }}` ({{ a.artifact_type }}, {{ "必填" if a.required else "可选" }}, {{ "需人工评审" if a.review_required else "免审" }}) -> 路径: `{{ a.path }}`{% if a.description %} — {{ a.description }}{% endif %}{% if a.template %} [模板: `{{ a.template }}`]{% endif %}
+
+{% endfor %}
+{% endif %}
+{% if outputs %}
+
+## 合法出口
+{% for o in outputs %}
+- `{{ o.id }}` ({{ o.label }}, kind=`{{ o.kind }}`)
+{% endfor %}
+{% endif %}
+{% if not allow_shell or not allow_file_write %}
+
+## 工具访问策略
+{% if not allow_shell %}
+- 当前处于受限 `zf-only` 模式（`allow_shell=false`）：仅允许执行单条 `zf` CLI 命令（支持单引号 heredoc `<< 'EOF'` 传入 `--stdin`），严禁其他 Shell 命令或管道/链式拼接。
+{% endif %}
+{% if not allow_file_write %}
+- 当前 Agent 策略禁止直接修改受管工作区业务文件。
+{% endif %}
+{% endif %}
+
+{% if supports_mcp %}
+## 人机交互通道
+- 优先通过 `zeroflow-ui MCP` 工具（`mcp__zeroflow-ui__zf_ask` / `mcp__zeroflow-ui__zf_review_request` / `mcp__zeroflow-ui__zf_permission_request`）与人交互；
+- 若通道未暴露 MCP 工具，回退执行 `zf ask` / `zf review request`；编排调度与收口使用 `zf` CLI。
+{% else %}
+## 人机交互通道（当前运行时未启用 MCP，请直接使用 zf CLI）
+- 向人提问：`zf ask ...`；发起人工评审：`zf review request --artifact <name>`；编排调度与收口使用 `zf` CLI。
+{% endif %}
+{% if has_contract %}
+
+## 收口提示
+{% if is_root %}
+- 顶层 `end` 节点完成后，执行 `zf flow archive --summary "<总结>"` 归档。
+{% else %}
+- 内部子节点全部完成后，主动执行 `zf node finish --output <id> --summary "<总结>"` 向直接上级回报（切勿执行 `zf flow archive`）；若遇到无法自行解决的阻断，执行 `zf node block --reason "<阻断原因>"` 上报阻断并结束回合。
+{% endif %}
+{% endif %}
+</zeroflow_node_contract>
+{% if session_reminders %}
+
+<zeroflow_session_reminders>
+## 工作流声明式会话纪律（workflow.zf.yaml `session_reminders`，硬约束）
+{% for rem in session_reminders %}
+### {{ rem.title }}
+{{ rem.content }}
+{% endfor %}
+</zeroflow_session_reminders>
+{% endif %}

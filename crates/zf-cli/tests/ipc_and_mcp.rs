@@ -412,12 +412,34 @@ edges:
         &endpoint,
         &IpcEnvelope {
             token: exec_token.clone(),
-            command: IpcCommand::Context { target: None },
+            command: IpcCommand::Context {
+                target: None,
+                include_templates: false,
+                template: None,
+            },
         },
     )
     .await
     .unwrap();
-    assert!(serde_json::to_string(&ctx_resp).unwrap().contains("PRD 模板"));
+    // 默认精简模式不内联模板全文
+    let ctx_str = serde_json::to_string(&ctx_resp).unwrap();
+    assert!(!ctx_str.contains("PRD 模板"), "默认 zf context 不应内联模板全文: {ctx_str}");
+
+    // 按需指定单个模板时返回对应正文
+    let ctx_tpl_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: exec_token.clone(),
+            command: IpcCommand::Context {
+                target: None,
+                include_templates: false,
+                template: Some("prd".into()),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(serde_json::to_string(&ctx_tpl_resp).unwrap().contains("PRD 模板"));
 
     let reg_resp = send_ipc_request(
         &endpoint,
@@ -447,6 +469,7 @@ edges:
                 summary: "PRD 已就绪，请总编排推进至结束".into(),
                 artifacts: vec![],
                 metadata: serde_json::json!({}),
+                handoff: None,
             },
         },
     )

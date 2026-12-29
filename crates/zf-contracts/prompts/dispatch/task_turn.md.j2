@@ -1,0 +1,103 @@
+{{ brief }}
+
+---
+{% if is_sub_workflow %}
+### ZeroFlow 子工作流编排上下文
+- **负责工作流节点**：`{{ node_key }}` ({{ node_title }})
+- **本子编排会话 ID (`run_id`)**：`{{ run_id }}`
+- **上一级编排 Agent（唯一回报对象）**：`{{ parent_orchestrator }}`（会话 ID：`{{ parent_run_id }}`）
+- **动态拆分模式**：`{{ is_dynamic }}`{% if plan_source %}（上游计划来源：`{{ plan_source }}`）{% endif %}
+
+{% if user_request %}
+- **用户原始任务要求**：
+  {{ user_request }}
+{% endif %}
+{% if children %}
+- **内部子节点列表**：
+{% for c in children %}
+  - `{{ c.node_key }}` ({{ c.title }}, kind=`{{ c.kind }}`, status=`{{ c.status }}`)
+{% endfor %}
+{% endif %}
+{% if edges %}
+- **内部路由边**：
+{% for e in edges %}
+  - `{{ e.source }}`:[{{ e.output }}] -> `{{ e.target }}`
+{% endfor %}
+{% endif %}
+{% if outputs_summary %}
+- **本子工作流出口**：{{ outputs_summary }}
+{% endif %}
+{% if inherited_artifacts %}
+- **自动继承的子交付产物（无需重复拷贝，返回时工具自动验收汇报）**：{% for k in inherited_artifacts %}`{{ k }}`{% if not loop.last %}, {% endif %}{% endfor %}
+
+{% endif %}
+- **子工作流作用域与收口提示**：仅编排 `{{ node_key }}` 内部子节点（使用 `zf flow status` / `zf dynamic expand` / `zf dispatch run` / `zf node accept`）；派发子节点后可直接结束本回合等待子节点自动唤醒（期间不会误报给上级）；仅当内部 `{{ node_key }}/end` 全部完成时，执行 `zf node finish --output <exit> --summary "..."` 向直接上级 `{{ parent_orchestrator }}` 回报（切勿执行 `zf flow archive`）；遇到无法自行解决的阻断时先用 `zf node block --reason "<阻断原因>"` 上报阻断并等待处理。
+{% else %}
+### ZeroFlow 节点执行上下文
+- **当前节点**：`{{ node_key }}` ({{ node_title }})
+- **本 Agent 会话 ID (`run_id`)**：`{{ run_id }}`
+- **派发者（上一级编排 Agent）**：`{{ parent_orchestrator }}`（会话 ID：`{{ parent_run_id }}`）
+{% if user_request %}
+- **用户原始任务要求**：
+  {{ user_request }}
+{% endif %}
+- **契约与收口**：节点交付件清单、合法出口与工具策略见系统提示词 `<zeroflow_node_contract>`；启动后按需执行 `zf context` 核对实时状态（传 `--template <name>` 拉取单个模板），登记交付件后执行 `zf node finish --output <exit> --summary "..."` 收口（可附 `--handoff` 交接或 `--signal replan:"..."` 请求重规划）；若因客观阻断无法继续，执行 `zf node block --reason "<原因>"`。
+{% endif %}
+{% if rework_context %}
+
+### 返工与审查要求（最高优先级）
+{{ rework_context }}
+{% endif %}
+{% if upstream_handoffs %}
+
+### 直连上游交接包（Handoff）
+{% for h in upstream_handoffs %}
+- **上游节点 `{{ h.node_key }}`**{% if h.signal_kind and h.signal_kind != "none" %} [信号: `{{ h.signal_kind }}`{% if h.signal_reason %} — {{ h.signal_reason }}{% endif %}]{% endif %}：{{ h.summary }}
+{% if h.decisions %}
+  - 关键裁决：
+{% for d in h.decisions %}
+    - `{{ d.topic }}`：{{ d.decision }}{% if d.rationale %}（{{ d.rationale }}）{% endif %}
+
+{% endfor %}
+{% endif %}
+{% if h.references %}
+  - 关键引用：{% for r in h.references %}[{{ r.kind }}] `{{ r.target }}`{% if r.note %}（{{ r.note }}）{% endif %}{% if not loop.last %}；{% endif %}{% endfor %}
+
+{% endif %}
+{% if h.open_items %}
+  - 遗留与注意：{{ h.open_items | join("；") }}
+{% endif %}
+{% endfor %}
+{% endif %}
+{% if consumed_artifacts %}
+
+### 显式消费交付件切片（`consumes`）
+{% for item in consumed_artifacts %}
+- **`{{ item.target }}`**（模式：`{{ item.mode }}`{% if item.section %}，章节：`{{ item.section }}`{% endif %}）
+{{ item.content }}
+{% if item.truncated %}
+  （内容已截断，完整内容请执行 `zf artifact read --mode full --target {{ item.target }}`）
+{% endif %}
+{% endfor %}
+{% endif %}
+{% if upstream_artifacts %}
+
+### 上游节点交付件索引
+{% for hint in upstream_artifacts %}
+- {{ hint }}
+{% endfor %}
+- 按需读取：`zf artifact read --mode summary|section|full|diff --target <node.artifact>`
+{% endif %}
+{% if playbook_lessons %}
+
+### 历史实战经验（Playbook）
+{% for l in playbook_lessons %}
+{% if l.title and l.body %}
+- **{{ l.title }}**：{{ l.body }}
+{% elif l.body %}
+- {{ l.body }}
+{% elif l.title %}
+- {{ l.title }}
+{% endif %}
+{% endfor %}
+{% endif %}

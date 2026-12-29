@@ -19,8 +19,8 @@ use zf_contracts::expr::eval_bool;
 use zf_contracts::ipc::{DynamicSplitEdge, DynamicSplitItem};
 use zf_contracts::model::{
     ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, ArtifactType, FlowStatus,
-    GraphPatchOp, GraphPatchOutcome, GraphPatchTx, NodeStatus, PlanGateTaskSummary,
-    TimeTravelForkRequest,
+    GraphPatchOp, GraphPatchOutcome, GraphPatchTx, HandoffPacket, HandoffReference,
+    HandoffReferenceKind, NodeStatus, PlanGateTaskSummary, TimeTravelForkRequest,
 };
 use zf_contracts::plan::{
     extract_plan_from_markdown, is_valid_slug, validate_plan, DynamicPlan, DynamicTaskSpec,
@@ -4357,6 +4357,36 @@ impl WorkflowEngine {
     /// - 非 `error` 出口若任一项检查失败则直接打回节点 Agent（不生成完成交付件、不标记完成、不通知上级）；
     /// - 检查通过（或 `error` 出口豁免硬门禁并如实记录状态）后，生成 `.zf-completion.md` 与 `.zf-completion.json` 标准交付件，
     ///   并直接将节点置为 `completed`、激活对应出口路由与解锁下游就绪节点（编排审阅后如不满意仍可随时 `zf node rework` 返工）。
+    /// 解析节点 `prompt_brief`：若含 `{{task.*}}` 模板，则沿 `parent_node_key` 向上找到最近的动态子任务规格快照并渲染，
+    /// 避免把未渲染占位符原样下发给 Agent 或 `zf context`。
+    pub fn resolve_node_prompt_brief(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        nspec: &NodeSpec,
+    ) -> Option<String> {
+        let raw = nspec.prompt_brief.as_deref()?;
+        if !raw.contains("{{task.") {
+            return Some(raw.to_string());
+        }
+        let mut cursor = Some(node_key.to_string());
+        while let Some(key) = cursor {
+            let Ok(node) = self.store.get_node(flow_id, &key) else {
+                break;
+            };
+            if let Some(spec) =
+                zf_contracts::plan::parse_persisted_task_spec(node.task_inputs_json.as_deref())
+            {
+                return Some(zf_contracts::plan::render_prompt_brief_if_templated(
+                    raw,
+                    Some(&spec),
+                ));
+            }
+            cursor = node.parent_node_key.clone();
+        }
+        Some(raw.to_string())
+    }
+
     pub fn report_node_completion(
         &self,
         flow_id: &str,
@@ -4365,6 +4395,22 @@ impl WorkflowEngine {
         summary: &str,
         artifacts: Vec<String>,
         metadata: serde_json::Value,
+    ) -> Result<NodeReportOutcome, EngineError> {
+        self.report_node_completion_with_handoff(
+            flow_id, node_key, output, summary, artifacts, metadata, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn report_node_completion_with_handoff(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        output: &str,
+        summary: &str,
+        artifacts: Vec<String>,
+        metadata: serde_json::Value,
+        handoff: Option<HandoffPacket>,
     ) -> Result<NodeReportOutcome, EngineError> {
         let flow = self.store.get_flow(flow_id)?;
         let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
@@ -4463,6 +4509,33 @@ impl WorkflowEngine {
             })
             .map(|e| e.target_key)
             .collect();
+        let reported_artifacts = if artifacts.is_empty() {
+            let mut list = deliverable_check.registered.clone();
+            list.extend(deliverable_check.optional_registered.clone());
+            list
+        } else {
+            artifacts
+        };
+
+        // 合成或补全跨节点 HandoffPacket（若未显式传入则由 summary 与已登记交付件自动构造）
+        let mut effective_handoff = handoff.unwrap_or_else(|| HandoffPacket::from_summary(summary));
+        if effective_handoff.summary.trim().is_empty() {
+            effective_handoff.summary = summary.to_string();
+        }
+        for key in &reported_artifacts {
+            if !effective_handoff
+                .references
+                .iter()
+                .any(|r| r.kind == HandoffReferenceKind::Artifact && r.target == *key)
+            {
+                effective_handoff.references.push(HandoffReference {
+                    kind: HandoffReferenceKind::Artifact,
+                    target: key.clone(),
+                    note: None,
+                });
+            }
+        }
+
         let completion = self
             .vault
             .write_node_completion_deliverable(WriteCompletionDeliverableInput {
@@ -4478,15 +4551,8 @@ impl WorkflowEngine {
                 is_error_exit,
                 routed_targets,
                 check: deliverable_check.clone(),
+                handoff: Some(effective_handoff),
             })?;
-
-        let reported_artifacts = if artifacts.is_empty() {
-            let mut list = deliverable_check.registered.clone();
-            list.extend(deliverable_check.optional_registered.clone());
-            list
-        } else {
-            artifacts
-        };
 
         let mut enriched_meta = metadata;
         if let Some(obj) = enriched_meta.as_object_mut() {
@@ -5003,6 +5069,7 @@ impl WorkflowEngine {
             let payload_name = match art.artifact_type {
                 ArtifactType::Markdown => "payload.md",
                 ArtifactType::Code => "payload.patch",
+                ArtifactType::Data => "payload.data",
                 ArtifactType::Binary => "payload.bin",
             };
             let ver_rel_dir = format!(".versions/{}/v{}", art.artifact_key, art.version);

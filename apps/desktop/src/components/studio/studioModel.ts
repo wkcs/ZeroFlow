@@ -11,7 +11,7 @@ import type {
 export type WorktreeMode = "inherit" | "isolated" | "none";
 export type JoinPolicy = "all_success" | "fail_fast" | "allow_partial_success";
 export type WorkflowInputType = "markdown" | "string" | "number" | "boolean" | "json";
-export type ArtifactType = "markdown" | "code" | "binary";
+export type ArtifactType = "markdown" | "code" | "data" | "binary";
 
 export interface StudioInputSpec {
   type: WorkflowInputType | string;

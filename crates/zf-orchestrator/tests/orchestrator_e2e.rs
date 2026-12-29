@@ -4197,6 +4197,7 @@ edges:
                 summary: "误报完成".into(),
                 artifacts: vec![],
                 metadata: serde_json::json!({}),
+                handoff: None,
             },
         },
     )
@@ -4466,6 +4467,7 @@ async fn node_report_escalates_and_send_skips_when_parent_node_is_interrupted() 
                 summary: "实现已完成并通过验证".into(),
                 artifacts: Vec::new(),
                 metadata: serde_json::json!({}),
+                handoff: None,
             },
         },
     )

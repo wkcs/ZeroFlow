@@ -338,7 +338,7 @@ impl IpcCommandHandler for VaultIpcHandler {
                     .await
                 }
             },
-            IpcCommand::Context { target } => {
+            IpcCommand::Context { target, .. } => {
                 let node_key = target
                     .or_else(|| claims.node_key.clone())
                     .unwrap_or_else(|| "_orchestrator".into());

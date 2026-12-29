@@ -11,7 +11,8 @@ use thiserror::Error;
 use zf_contracts::dsl::{find_node_spec, ArtifactSpec, NodeKind, NodeSpec, WorkflowSpec};
 use zf_contracts::ipc::RecallLevel;
 use zf_contracts::model::{
-    ArtifactType, CommentSeverity, DevTraceSpan, InlineCommentThread, ThreadStatus,
+    ArtifactType, CommentSeverity, DevTraceSpan, HandoffPacket, HandoffSignalKind,
+    InlineCommentThread, ThreadStatus,
 };
 use zf_contracts::plan::extract_plan_from_markdown;
 use zf_store::{ArtifactVersionRecord, Store, StoreError};
@@ -157,6 +158,9 @@ pub struct NodeCompletionDeliverable {
     pub completion_json_path: String,
     pub generated_by: String,
     pub generated_at: String,
+    /// 领域无关的跨节点结构化交接包（随完成件持久化，供下游直连注入）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffPacket>,
 }
 
 /// 写入人工审核交付件的输入参数。
@@ -191,6 +195,8 @@ pub struct WriteCompletionDeliverableInput {
     pub is_error_exit: bool,
     pub routed_targets: Vec<String>,
     pub check: DeliverableCompleteness,
+    /// 可选的结构化跨节点交接包。
+    pub handoff: Option<HandoffPacket>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -465,6 +471,39 @@ impl ArtifactVault {
                     )
                 }
             },
+            ArtifactType::Data => {
+                let bytes = if let Some(inline_text) = &input.content {
+                    inline_text.as_bytes().to_vec()
+                } else {
+                    let src = input.from_path.as_ref().ok_or_else(|| {
+                        VaultError::Validation(
+                            "data 类型交付件必须提供 `content` 或 `--from <path>`".into(),
+                        )
+                    })?;
+                    fs::read(src)?
+                };
+                let text = String::from_utf8(bytes.clone()).map_err(|_| {
+                    VaultError::Validation("data 交付件必须是合法 UTF-8 文本".into())
+                })?;
+                let ext = input
+                    .from_path
+                    .as_deref()
+                    .and_then(|p| p.extension())
+                    .or_else(|| Path::new(&input.spec.path).extension())
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let (parsed_val, mime) = validate_data_payload(&text, &ext)?;
+                if let Some(tpl_rel) = &input.spec.template {
+                    let tpl_path = resolve_template_path(&input.template_root, tpl_rel);
+                    let tpl_raw = fs::read_to_string(&tpl_path).map_err(|e| TemplateError::Io {
+                        path: tpl_path.display().to_string(),
+                        reason: e.to_string(),
+                    })?;
+                    validate_data_against_schema(&parsed_val, &tpl_raw)?;
+                }
+                (bytes, mime, None, Vec::new())
+            }
             ArtifactType::Binary => {
                 let src = input.from_path.as_ref().ok_or_else(|| {
                     VaultError::Validation("binary 类型交付件必须提供 `--from <path>`".into())
@@ -483,6 +522,7 @@ impl ArtifactVault {
         let payload_name = match input.spec.artifact_type {
             ArtifactType::Markdown => "payload.md",
             ArtifactType::Code => "payload.patch",
+            ArtifactType::Data => "payload.data",
             ArtifactType::Binary => "payload.bin",
         };
         let ver_payload_rel = format!("{ver_rel_dir}/{payload_name}");
@@ -717,6 +757,7 @@ impl ArtifactVault {
         let fname = match rec.artifact_type {
             ArtifactType::Markdown => "payload.md",
             ArtifactType::Code => "payload.patch",
+            ArtifactType::Data => "payload.data",
             ArtifactType::Binary => {
                 return Err(VaultError::Validation("binary 不支持按文本读取".into()))
             }
@@ -749,6 +790,7 @@ impl ArtifactVault {
         let fname = match rec.artifact_type {
             ArtifactType::Markdown => "payload.md",
             ArtifactType::Code => "payload.patch",
+            ArtifactType::Data => "payload.data",
             ArtifactType::Binary => "payload.bin",
         };
         let p = self
@@ -1428,6 +1470,7 @@ impl ArtifactVault {
             completion_json_path: json_rel.clone(),
             generated_by: "zf-cli".into(),
             generated_at: generated_at.clone(),
+            handoff: input.handoff.clone(),
         };
 
         let mut md = String::new();
@@ -1597,11 +1640,74 @@ impl ArtifactVault {
             );
         }
 
+        if let Some(h) = &deliverable.handoff {
+            md.push_str("\n## 6. 跨节点交接包（Handoff）\n");
+            if !h.summary.trim().is_empty() {
+                md.push_str(&format!("- 交接摘要：{}\n", h.summary.trim()));
+            }
+            if !h.decisions.is_empty() {
+                md.push_str("- 关键裁决：\n");
+                for d in &h.decisions {
+                    if let Some(r) = d.rationale.as_deref().filter(|s| !s.trim().is_empty()) {
+                        md.push_str(&format!("  - `{}`：{}（{}）\n", d.topic, d.decision, r.trim()));
+                    } else {
+                        md.push_str(&format!("  - `{}`：{}\n", d.topic, d.decision));
+                    }
+                }
+            }
+            if !h.references.is_empty() {
+                md.push_str("- 关键引用：\n");
+                for r in &h.references {
+                    let kind = serde_json::to_value(r.kind)
+                        .ok()
+                        .and_then(|v| v.as_str().map(ToString::to_string))
+                        .unwrap_or_else(|| "artifact".into());
+                    if let Some(n) = r.note.as_deref().filter(|s| !s.trim().is_empty()) {
+                        md.push_str(&format!("  - [{kind}] `{}`（{}）\n", r.target, n.trim()));
+                    } else {
+                        md.push_str(&format!("  - [{kind}] `{}`\n", r.target));
+                    }
+                }
+            }
+            if !h.open_items.is_empty() {
+                md.push_str(&format!("- 遗留与注意：{}\n", h.open_items.join("；")));
+            }
+            if h.signal.kind != HandoffSignalKind::None {
+                let sk = serde_json::to_value(h.signal.kind)
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToString::to_string))
+                    .unwrap_or_else(|| "none".into());
+                let sr = h
+                    .signal
+                    .reason
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!(" — {s}"))
+                    .unwrap_or_default();
+                md.push_str(&format!("- 控制面信号：`{sk}`{sr}\n"));
+            }
+        }
+
         let json_bytes = serde_json::to_vec_pretty(&deliverable)
             .map_err(|e| VaultError::Validation(format!("序列化完成交付件失败: {e}")))?;
         self.write_managed_file(&input.flow_id, &md_rel, md.as_bytes())?;
         self.write_managed_file(&input.flow_id, &json_rel, &json_bytes)?;
         Ok(deliverable)
+    }
+
+    /// 读取指定节点最近一次固化的 `.zf-completion.json` 完成交付件（优先宿主真相目录，回退工作区镜像）。
+    pub fn read_node_completion_deliverable(
+        &self,
+        flow_id: &str,
+        dir_rel_path: &str,
+    ) -> Option<NodeCompletionDeliverable> {
+        let dir_rel = dir_rel_path.trim_end_matches('/');
+        let json_rel = format!("{dir_rel}/.zf-completion.json");
+        let truth_path = self.truth_flow_dir(flow_id).join(&json_rel);
+        let raw = fs::read_to_string(&truth_path)
+            .or_else(|_| fs::read_to_string(self.flow_dir(flow_id).join(&json_rel)))
+            .ok()?;
+        serde_json::from_str(&raw).ok()
     }
 
     /// 打包并归档指定工作流目录（含 `flow.yaml`、`README.md`、`RESUME.md`、`events.jsonl` 与全部交付件/版本快照）
@@ -2159,6 +2265,76 @@ fn guess_binary_mime(path: &Path) -> String {
     .to_string()
 }
 
+/// 校验 `ArtifactType::Data` 交付件语法（支持 JSON / YAML / CSV），返回解析后的 JSON 视图与 MIME。
+fn validate_data_payload(text: &str, ext: &str) -> Result<(Option<serde_json::Value>, String), VaultError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(VaultError::Validation("data 交付件内容不能为空".into()));
+    }
+    match ext {
+        "json" => {
+            let v: serde_json::Value = serde_json::from_str(trimmed)
+                .map_err(|e| VaultError::Validation(format!("JSON 解析失败: {e}")))?;
+            Ok((Some(v), "application/json".to_string()))
+        }
+        "yaml" | "yml" => {
+            let v: serde_json::Value = zf_contracts::yaml::from_yaml_str(trimmed)
+                .map_err(|e| VaultError::Validation(format!("YAML 解析失败: {e}")))?;
+            Ok((Some(v), "application/yaml".to_string()))
+        }
+        "csv" => {
+            let first_line = trimmed.lines().next().unwrap_or("").trim();
+            if first_line.is_empty() {
+                return Err(VaultError::Validation("CSV 交付件缺少表头行".into()));
+            }
+            Ok((None, "text/csv".to_string()))
+        }
+        _ => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                Ok((Some(v), "application/json".to_string()))
+            } else if let Ok(v) = zf_contracts::yaml::from_yaml_str::<serde_json::Value>(trimmed) {
+                Ok((Some(v), "application/yaml".to_string()))
+            } else {
+                Err(VaultError::Validation(
+                    "data 交付件必须是合法的 JSON、YAML 或 CSV 格式".into(),
+                ))
+            }
+        }
+    }
+}
+
+/// 按模板 Schema 子集校验结构化数据（当前支持校验顶层对象的 `required` 必填字段列表）。
+fn validate_data_against_schema(
+    parsed: &Option<serde_json::Value>,
+    schema_raw: &str,
+) -> Result<(), VaultError> {
+    let schema: serde_json::Value = serde_json::from_str(schema_raw)
+        .or_else(|_| zf_contracts::yaml::from_yaml_str(schema_raw))
+        .map_err(|e| VaultError::Validation(format!("data 模板 Schema 解析失败: {e}")))?;
+    if let Some(req_arr) = schema.get("required").and_then(|v| v.as_array()) {
+        let Some(obj) = parsed.as_ref().and_then(|v| v.as_object()) else {
+            return Err(VaultError::Validation(
+                "data 模板要求顶层为对象结构以校验 required 字段".into(),
+            ));
+        };
+        let mut missing = Vec::new();
+        for item in req_arr {
+            if let Some(key) = item.as_str() {
+                if !obj.contains_key(key) {
+                    missing.push(key.to_string());
+                }
+            }
+        }
+        if !missing.is_empty() {
+            return Err(VaultError::Validation(format!(
+                "data 交付件缺少 Schema 必填字段: {}",
+                missing.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2575,5 +2751,283 @@ nodes:
             .verify_artifacts("flow-truth", &wf, Some("clarify"))
             .unwrap();
         assert_eq!(fs::read_to_string(&mirror_prd).unwrap(), "# PRD v1\n权威内容\n");
+    }
+
+    #[test]
+    fn data_artifact_validation_schema_recall_diff_and_handoff_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("data_test.db")).unwrap();
+        let vault = ArtifactVault::new(tmp.path().to_path_buf(), store.clone());
+        let schema_path = tmp.path().join("schema.json");
+        fs::write(
+            &schema_path,
+            r#"{ "type": "object", "required": ["title", "items"] }"#,
+        )
+        .unwrap();
+
+        let wf_yaml = r#"
+schema: zeroflow/v1
+id: data-demo
+name: 结构化数据交付测试
+version: 1.0.0
+nodes:
+  - id: start
+    name: 开始
+    kind: start
+  - id: extract
+    name: 提取数据
+    kind: task
+    artifacts:
+      - name: payload
+        type: data
+        path: data/payload.json
+        template: schema.json
+      - name: table
+        type: data
+        path: data/table.csv
+      - name: cfg
+        type: data
+        path: data/cfg.yaml
+  - id: end
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    target: extract
+  - id: e2
+    source: extract
+    target: end
+"#;
+        let wf = zf_contracts::dsl::parse_workflow_yaml(wf_yaml).unwrap();
+        store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-data".into(),
+                name: "data-test".into(),
+                root_path: tmp.path().display().to_string(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 2,
+                skills: Vec::new(),
+                mcps: vec!["zeroflow-ui".into()],
+                hooks: Vec::new(),
+                cli_tools: vec!["zf".into()],
+                env: BTreeMap::new(),
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        store
+            .insert_flow(&FlowRecord {
+                flow_id: "flow-data".into(),
+                workspace_id: "ws-data".into(),
+                workflow_id: wf.id.clone(),
+                workflow_name: wf.name.clone(),
+                workflow_version: wf.version.clone(),
+                workflow_yaml: wf_yaml.into(),
+                inputs_json: "{}".into(),
+                session_title: None,
+                status: "running".into(),
+                active_node_key: Some("extract".into()),
+                orchestrator_session_id: None,
+                total_reworks: 0,
+                total_human_turns: 0,
+                created_at: Utc::now().to_rfc3339(),
+                updated_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        store
+            .upsert_node(&zf_store::NodeRecord {
+                flow_id: "flow-data".into(),
+                node_key: "extract".into(),
+                parent_node_key: None,
+                node_id: "extract".into(),
+                title: "提取数据".into(),
+                dir_rel_path: "01-extract".into(),
+                kind: "task".into(),
+                is_dynamic: false,
+                mode: "task".into(),
+                status: "running".into(),
+                depends_on: vec![],
+                outputs: vec![],
+                active_output: None,
+                agent_id: None,
+                runtime_id: None,
+                model_id: None,
+                resume_session_id: None,
+                last_summary: None,
+                task_inputs_json: None,
+                attempts: 1,
+                rework_count: 0,
+                human_turns: 0,
+                started_at: Some(Utc::now().to_rfc3339()),
+                finished_at: None,
+            })
+            .unwrap();
+        vault
+            .init_flow_space("flow-data", wf_yaml, &["01-extract".to_string()])
+            .unwrap();
+
+        let extract_spec = zf_contracts::dsl::find_node_spec(&wf, "extract").unwrap();
+        let json_spec = extract_spec.artifacts[0].clone();
+        let csv_spec = extract_spec.artifacts[1].clone();
+        let yaml_spec = extract_spec.artifacts[2].clone();
+
+        // 1. 非法 JSON 拒绝
+        assert!(vault
+            .register_artifact(RegisterInput {
+                flow_id: "flow-data".into(),
+                node_key: "extract".into(),
+                dir_rel_path: "01-extract".into(),
+                spec: json_spec.clone(),
+                template_root: tmp.path().to_path_buf(),
+                git_cwd: None,
+                from_path: None,
+                content: Some("{bad json".into()),
+                from_git: false,
+                registered_by: "executor".into(),
+                metadata: BTreeMap::new(),
+            })
+            .is_err());
+
+        // 2. 合法 JSON 但缺少 Schema required 字段拒绝
+        let missing_err = vault
+            .register_artifact(RegisterInput {
+                flow_id: "flow-data".into(),
+                node_key: "extract".into(),
+                dir_rel_path: "01-extract".into(),
+                spec: json_spec.clone(),
+                template_root: tmp.path().to_path_buf(),
+                git_cwd: None,
+                from_path: None,
+                content: Some(r#"{"title": "只有标题"}"#.into()),
+                from_git: false,
+                registered_by: "executor".into(),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap_err();
+        assert!(missing_err.to_string().contains("items"));
+
+        // 3. 完整 JSON v1 / v2 登记成功，支持 recall 和 diff
+        vault
+            .register_artifact(RegisterInput {
+                flow_id: "flow-data".into(),
+                node_key: "extract".into(),
+                dir_rel_path: "01-extract".into(),
+                spec: json_spec.clone(),
+                template_root: tmp.path().to_path_buf(),
+                git_cwd: None,
+                from_path: None,
+                content: Some("{\n  \"title\": \"报告\",\n  \"items\": [1]\n}\n".into()),
+                from_git: false,
+                registered_by: "executor".into(),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+        vault
+            .register_artifact(RegisterInput {
+                flow_id: "flow-data".into(),
+                node_key: "extract".into(),
+                dir_rel_path: "01-extract".into(),
+                spec: json_spec,
+                template_root: tmp.path().to_path_buf(),
+                git_cwd: None,
+                from_path: None,
+                content: Some("{\n  \"title\": \"报告v2\",\n  \"items\": [1, 2]\n}\n".into()),
+                from_git: false,
+                registered_by: "executor".into(),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+        let recalled = vault
+            .recall_artifact("flow-data", "extract.payload", RecallLevel::Full, None, None, None)
+            .unwrap();
+        assert!(recalled.content.contains("报告v2"));
+        let diff = vault
+            .diff_artifact("flow-data", "extract.payload", Some(1), Some(2))
+            .unwrap();
+        assert!(diff.contains("-  \"title\": \"报告\""));
+        assert!(diff.contains("+  \"title\": \"报告v2\""));
+
+        // 4. YAML 与 CSV 合法登记成功
+        vault
+            .register_artifact(RegisterInput {
+                flow_id: "flow-data".into(),
+                node_key: "extract".into(),
+                dir_rel_path: "01-extract".into(),
+                spec: csv_spec,
+                template_root: tmp.path().to_path_buf(),
+                git_cwd: None,
+                from_path: None,
+                content: Some("col_a,col_b\n1,2\n".into()),
+                from_git: false,
+                registered_by: "executor".into(),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+        vault
+            .register_artifact(RegisterInput {
+                flow_id: "flow-data".into(),
+                node_key: "extract".into(),
+                dir_rel_path: "01-extract".into(),
+                spec: yaml_spec,
+                template_root: tmp.path().to_path_buf(),
+                git_cwd: None,
+                from_path: None,
+                content: Some("enabled: true\nlimit: 10\n".into()),
+                from_git: false,
+                registered_by: "executor".into(),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+
+        // 5. 完成件 HandoffPacket 持久化与回读一致
+        let pkt = HandoffPacket {
+            schema: "zeroflow-handoff/v1".into(),
+            summary: "已完成结构化数据提取".into(),
+            decisions: vec![zf_contracts::model::HandoffDecision {
+                topic: "编码".into(),
+                decision: "UTF-8".into(),
+                rationale: Some("兼容跨平台".into()),
+            }],
+            references: vec![zf_contracts::model::HandoffReference {
+                kind: zf_contracts::model::HandoffReferenceKind::Artifact,
+                target: "extract.payload@v2".into(),
+                note: Some("主数据".into()),
+            }],
+            open_items: vec!["请核验第 3 条异常值".into()],
+            signal: zf_contracts::model::HandoffSignal {
+                kind: HandoffSignalKind::Replan,
+                reason: Some("字段口径变化".into()),
+            },
+        };
+        let chk = vault
+            .check_deliverable_completeness("flow-data", &wf, Some("extract"), false)
+            .unwrap();
+        vault
+            .write_node_completion_deliverable(WriteCompletionDeliverableInput {
+                flow_id: "flow-data".into(),
+                node_key: "extract".into(),
+                node_title: "提取数据".into(),
+                node_kind: "task".into(),
+                dir_rel_path: "01-extract".into(),
+                attempt: 1,
+                summary: "提取完成".into(),
+                chosen_output: "next".into(),
+                chosen_output_label: "继续".into(),
+                is_error_exit: false,
+                routed_targets: vec!["end".into()],
+                check: chk,
+                handoff: Some(pkt.clone()),
+            })
+            .unwrap();
+        let loaded = vault
+            .read_node_completion_deliverable("flow-data", "01-extract")
+            .expect("应能读回完成件");
+        assert_eq!(loaded.handoff, Some(pkt));
+        let md = fs::read_to_string(vault.flow_dir("flow-data").join("01-extract/.zf-completion.md"))
+            .unwrap();
+        assert!(md.contains("## 6. 跨节点交接包（Handoff）"));
+        assert!(md.contains("字段口径变化"));
     }
 }

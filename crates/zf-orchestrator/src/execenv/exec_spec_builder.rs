@@ -57,6 +57,9 @@ pub struct ContextManifest {
     /// 可选的跨运行时交接审计信息（仅在本次调用触发双轨交接时写入）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<ManifestHandoffInfo>,
+    /// 本次装配 L2 系统提示词所用的模板版本短哈希（BLAKE3 前 12 位）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_version: Option<String>,
 }
 
 /// 装配隔离执行环境、双形态 Skill 挂载包、结构化 `ExecRequest` 与审计清单。
@@ -105,6 +108,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         rework_context: spec.rework_context,
         playbook_lessons: spec.playbook_lessons,
         is_resume,
+        role: spec.role,
         session_reminders: spec.session_reminders,
     });
 
@@ -188,6 +192,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         skill_delivery,
         degradations: Vec::new(),
         handoff: manifest_handoff,
+        template_version: assembled.template_version,
     };
     write_manifest_atomic(&manifest_path, &manifest)?;
 

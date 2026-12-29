@@ -1,0 +1,73 @@
+<zeroflow_node_contract>
+## 节点身份
+{% if has_contract %}
+- flow_id: `{{ flow_id }}` | node_key: `{{ node_key }}` ({{ node_title }}) | kind: `{{ node_kind }}` | 角色: `{{ role_label }}`
+{% if prompt_brief %}
+- 节点补充要求：{{ prompt_brief }}
+{% endif %}
+{% else %}
+- flow_id: `{{ flow_id }}` | node_key: `{{ node_key }}`
+{% endif %}
+{% if artifacts %}
+
+## 节点交付件清单（完成后必须通过 `zf artifact register` 登记）
+{% for a in artifacts %}
+- `{{ a.name }}` ({{ a.artifact_type }}, {{ "必填" if a.required else "可选" }}, {{ "需人工评审" if a.review_required else "免审" }}) -> 路径: `{{ a.path }}`{% if a.description %} — {{ a.description }}{% endif %}{% if a.template %} [模板: `{{ a.template }}`]{% endif %}
+
+{% endfor %}
+{% endif %}
+{% if human_review_required and human_review_artifacts %}
+
+## 人工审核要求
+- 需主动调用 {% if supports_mcp %}`mcp__zeroflow-ui__zf_review_request`（或 `zf review request`）{% else %}`zf review request --artifact <name>`{% endif %} 发起审核并取得最新版本 `approved` 结果。
+- 需审核交付件：{{ human_review_artifacts | join(", ") }}
+{% if human_review_checklist %}
+- 评审核对清单：
+{% for item in human_review_checklist %}
+  - {{ item }}
+{% endfor %}
+{% endif %}
+{% endif %}
+{% if outputs %}
+
+## 合法出口
+{% for o in outputs %}
+- `{{ o.id }}` ({{ o.label }}, kind=`{{ o.kind }}`)
+{% endfor %}
+{% endif %}
+{% if not allow_shell or not allow_file_write %}
+
+## 工具访问策略
+{% if not allow_shell %}
+- 当前处于受限 `zf-only` 模式（`allow_shell=false`）：仅允许执行单条 `zf` CLI 命令（支持单引号 heredoc `<< 'EOF'` 传入 `--stdin`），严禁其他 Shell 命令或管道/链式拼接。
+{% endif %}
+{% if not allow_file_write %}
+- 当前 Agent 策略禁止直接修改受管工作区业务文件。
+{% endif %}
+{% endif %}
+
+{% if supports_mcp %}
+## 人机交互通道
+- 优先通过 `zeroflow-ui MCP` 工具（`mcp__zeroflow-ui__zf_ask` / `mcp__zeroflow-ui__zf_review_request` / `mcp__zeroflow-ui__zf_permission_request`）与人交互；
+- 若通道未暴露 MCP 工具，回退执行 `zf ask` / `zf review request`；交付件登记与节点收口使用 `zf artifact register` 与 `zf node finish`。若因环境问题、外部依赖或人工打断无法继续执行，使用 `zf node block --reason "<原因>"` 上报阻断（不要伪装完成或反复重试）。
+{% else %}
+## 人机交互通道（当前运行时未启用 MCP，请直接使用 zf CLI）
+- 向人提问：`zf ask ...`；发起人工评审：`zf review request --artifact <name>`；
+- 交付件登记与节点收口使用 `zf artifact register` 与 `zf node finish`；若任务被阻断（环境问题、外部依赖或人工打断无法继续），使用 `zf node block --reason "<原因>"` 上报阻断。
+{% endif %}
+{% if has_contract %}
+
+## 收口提示
+- 完成任务并登记全部必填交付件后，主动执行 `zf node finish --output <id> --summary "<总结>"`（可附 `--handoff` 或 `--signal replan:"..."`）；若因客观阻断（环境问题、外部依赖或人工打断）无法继续，执行 `zf node block --reason "<阻断原因>"` 上报阻断并结束回合，不要伪装完成或反复重试。
+{% endif %}
+</zeroflow_node_contract>
+{% if session_reminders %}
+
+<zeroflow_session_reminders>
+## 工作流声明式会话纪律（workflow.zf.yaml `session_reminders`，硬约束）
+{% for rem in session_reminders %}
+### {{ rem.title }}
+{{ rem.content }}
+{% endfor %}
+</zeroflow_session_reminders>
+{% endif %}

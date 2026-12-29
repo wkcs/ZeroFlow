@@ -1,0 +1,146 @@
+{% if event_kind == "node_report" %}
+节点 `{{ node_key }}` 已通过 `zf node finish` 提交完成交付件（出口：`{{ output }}`）：{{ summary }}
+{% if escalation_note %}
+
+- **上级转报说明**：原直接父级 `{{ escalation_note.orig_node }}` 当前处于 `{{ escalation_note.orig_status }}` 状态，无法唤醒，本完成通知已自动转报给当前上级编排（如需恢复，请先恢复直接父级 `{{ escalation_note.orig_node }}`，禁止跨层直接恢复子节点 `{{ node_key }}`）。
+{% endif %}
+{% if completion_md_path %}
+- **标准节点完成交付件**：`{{ completion_md_path }}`（结构化 JSON：`{{ completion_json_path }}`）
+{% endif %}
+{% if acceptance %}
+- **工具自动验收结论**：`passed={{ acceptance.passed }}`（{{ acceptance.verdict }}）
+{% if acceptance.inherited_nodes %}
+- **自动继承子产物来源（零拷贝引用）**：{% for n in acceptance.inherited_nodes %}`{{ n }}`{% if not loop.last %}, {% endif %}{% endfor %}
+
+{% endif %}
+{% if acceptance.items %}
+- **交付产物明细**（必填 `{{ acceptance.registered_count }}/{{ acceptance.required_count }}` 已交付，缺失 `{{ acceptance.missing_count }}`，可选已交付 `{{ acceptance.optional_count }}`）：
+{% for item in acceptance.items %}
+  - `{{ item.artifact_key }}` ({{ "必填" if item.required else "可选" }}{% if item.inherited %}，继承自 `{{ item.source_node_key }}`{% endif %})：{{ item.status_label }}{% if item.version %} -> `v{{ item.version }}`{% if item.relative_path %} (`{{ item.relative_path }}`){% endif %}{% endif %}
+
+{% endfor %}
+{% else %}
+- **交付产物清单**：必填 `{{ acceptance.required_count }}` 项，已交付 `{{ acceptance.registered_count }}` 项，缺失 `{{ acceptance.missing_count }}` 项
+{% endif %}
+{% if acceptance.tampered_files %}
+- **完整性异常文件**：{{ acceptance.tampered_files | join(", ") }}
+{% endif %}
+{% if acceptance.reviews %}
+- **人工审核交付件核验**：
+{% for rc in acceptance.reviews %}
+  - `{{ rc.artifact_key }}`：`{{ rc.status }}`{% if rc.path %} -> `{{ rc.path }}`{% endif %}（未解决 Blocker: {{ rc.open_blockers_count }}）
+{% endfor %}
+{% endif %}
+{% if acceptance.children_total > 0 %}
+- **子工作流子节点递归核验**：`{{ acceptance.children_done }}/{{ acceptance.children_total }}` 完成{% if acceptance.incomplete_children %}（未完成：{{ acceptance.incomplete_children | join(", ") }}）{% endif %}
+
+{% endif %}
+{% endif %}
+{% if handoff_signal and handoff_signal != "none" %}
+- **上游控制面信号**：`{{ handoff_signal }}`{% if handoff_signal_reason %} — {{ handoff_signal_reason }}{% endif %}（请先审视全局再决定后续动作）
+{% endif %}
+{% if passed %}
+- **工具客观提示（不替代编排决策）**：全部客观检查项已通过，该节点已自动置为 `{{ node_status }}` 并激活 `{{ output }}` 出口路由；请先执行 `zf flow status` 查看新就绪下游节点并继续推进，若审阅后不满意可随时执行 `zf node rework --target {{ node_key }} --reason "..."` 要求返工。
+{% else %}
+- **工具客观提示（不替代编排决策）**：该节点通过 `{{ output }}` 出口上报并已置为 `{{ node_status }}`（存在未通过检查项）；请审阅完成交付件后决定继续推进已激活下游，或执行 `zf node rework --target {{ node_key }} --reason "..."` / `zf dispatch resume --target {{ node_key }} --message "..."`。
+{% endif %}
+{% elif event_kind == "acceptance_addon" %}
+{{ raw_message }}
+{% if acceptance %}
+
+- **工具自动验收结论**：`passed={{ acceptance.passed }}`（{{ acceptance.verdict }}）
+{% if acceptance.inherited_nodes %}
+- **自动继承子产物来源（零拷贝引用）**：{% for n in acceptance.inherited_nodes %}`{{ n }}`{% if not loop.last %}, {% endif %}{% endfor %}
+
+{% endif %}
+{% if acceptance.items %}
+- **交付产物明细**（必填 `{{ acceptance.registered_count }}/{{ acceptance.required_count }}` 已交付，缺失 `{{ acceptance.missing_count }}`，可选已交付 `{{ acceptance.optional_count }}`）：
+{% for item in acceptance.items %}
+  - `{{ item.artifact_key }}` ({{ "必填" if item.required else "可选" }}{% if item.inherited %}，继承自 `{{ item.source_node_key }}`{% endif %})：{{ item.status_label }}{% if item.version %} -> `v{{ item.version }}`{% if item.relative_path %} (`{{ item.relative_path }}`){% endif %}{% endif %}
+
+{% endfor %}
+{% else %}
+- **交付产物清单**：必填 `{{ acceptance.required_count }}` 项，已交付 `{{ acceptance.registered_count }}` 项，缺失 `{{ acceptance.missing_count }}` 项
+{% endif %}
+{% if acceptance.tampered_files %}
+- **完整性异常文件**：{{ acceptance.tampered_files | join(", ") }}
+- **自动验收建议**：检测到受管交付件完整性异常（tampered={{ acceptance.tampered_files | join(", ") }}），禁止推进，请先核查。
+{% elif acceptance.missing_artifacts %}
+- **自动验收建议**：仍有缺失必填交付产物 `{{ acceptance.missing_artifacts | join(", ") }}`，请勿标记节点完成，使用 `zf agent send --to {{ run_id }}` 或 `zf dispatch resume --target {{ node_key }} --session {{ run_id }} --message "..."` 唤醒该节点补齐。
+{% elif already_completed %}
+- **自动检查提示**：客观检查已全部通过，节点 `{{ node_key }}` 已自动标记为 `completed` 并按出口 `{{ output }}` 激活下游路由；请审阅交付件后通过 `zf flow status` 派发已就绪下游节点，若质量或目标不符可调用 `zf node rework --target {{ node_key }} --reason "..."` 触发返工。
+{% else %}
+- **自动检查提示**：交付件与检查结果已附带，编排 Agent 可独立决策调用 `zf node accept --target {{ node_key }} --output {{ output }}` 或 `zf node rework --target {{ node_key }} --reason "..."`。
+{% endif %}
+{% endif %}
+{% elif event_kind == "node_blocked" %}
+[ZeroFlow 节点阻断通知] 节点 `{{ node_key }}`（{{ node_title }}）已阻断，任务无法继续推进！
+- **节点**：`{{ node_key }}`
+- **阻断原因**：{{ reason }}
+- **阻断来源**：{{ source_label }}
+- **会话 ID (`run_id`)**：`{{ run_id }}`
+- **节点状态**：`blocked`（任务阻断，**严禁视为节点完成**）
+- **处理要求（严禁误判完成）**：
+  - 该节点因阻断而停止，**不是任务完成**，严禁调用 `zf node accept` 将节点 `{{ node_key }}` 标记为完成；
+  - 阻断原因（环境问题、外部依赖、人工打断等）未解除前，**不要反复重试或重新派发**该节点，避免无效消耗；
+  - 请通过 `zf_ask` 向人类汇报阻断原因并等待处理；待阻断解除后，再调用 `zf dispatch resume --target {{ node_key }} --session {{ run_id }} --message "<自定义唤醒提示词>"` 恢复执行（`--message` 可指定该节点续跑时收到的唤醒提示词）。
+{% elif event_kind == "node_incomplete_exit" %}
+[ZeroFlow 节点未收口退出通知] 节点 `{{ node_key }}` ({{ node_title }}) 进程已结束，但经提醒后仍未执行 `zf node finish` 生成完成交付件！
+- **会话 ID (`run_id`)**：`{{ run_id }}`
+- **Runtime 会话 ID**：`{{ vendor_session_id }}`
+- **结束状态 (`exit_status`)**：`incomplete_exit`（未收口退出，**严禁视为节点完成**）
+{% if summary %}
+- **最后输出摘要**：{{ summary }}
+{% endif %}
+- **处理要求（严禁误判完成）**：该节点尚未通过 `zf node finish` 主动收口，**绝对不可视为节点完成**。请调用 `zf dispatch resume --target {{ node_key }} --session {{ run_id }} --message "请执行 zf node finish 完成收口"` 唤醒其收口，或调用 `zf_ask` 向人类汇报并请求介入。
+{% elif event_kind == "node_failed" %}
+[ZeroFlow 节点异常中止通知] 节点 `{{ node_key }}` ({{ node_title }}) 因错误中止，未正常完成！
+- **会话 ID (`run_id`)**：`{{ run_id }}`
+- **Runtime 会话 ID**：`{{ vendor_session_id }}`
+- **结束状态 (`exit_status`)**：`failed`（发生错误导致的暂停/异常中止，非正常结束）
+{% if error %}
+- **错误原因**：{{ error }}
+{% endif %}
+{% if summary %}
+- **输出摘要**：{{ summary }}
+{% endif %}
+{% if output %}
+- **节点选择出口**：`{{ output }}`（摘要：{{ summary }}）
+{% endif %}
+- **处理要求（严禁误判完成）**：该节点是因为运行错误而中止（例如模型不可用、CLI 报错、配额受限或超时），**绝对不是任务完成**！**严禁**调用 `zf node accept` 将节点 `{{ node_key }}` 标记为完成（即使该节点无必填交付产物也绝不可视为完成）。请先根据上述错误原因排查，必要时调用 `zf_ask` 向人类汇报故障并确认后续方案，待故障解决后再调用 `zf dispatch resume --target {{ node_key }} --session {{ run_id }} --message "..."` 或 `zf agent send --to {{ run_id }}` 恢复重试。
+{% elif event_kind == "approval_wake" %}
+人类已完成审批单 `{{ approval_id }}`（`{{ tool_short_name }}`）的回复，工具返回裁决结果如下：
+```json
+{{ output_json }}
+```
+请基于以上审批结果继续完成当前任务。
+{% elif event_kind == "incoming_message_footer" %}
+{{ raw_message }}
+
+---
+
+### ZeroFlow Agent 消息通知
+- **消息 ID**：`{{ message_id }}`（类型：`{{ message_kind }}`）
+- **发送者节点**：`{{ node_key }}`（会话 ID：`{{ run_id }}`）
+{% if output %}
+- **选择出口**：`{{ output }}`
+{% endif %}
+{% if reply_available %}
+- **回复/追问方式**：如需唤醒该节点原会话补齐或追问，请执行 `zf dispatch resume --target {{ node_key }} --session {{ run_id }} --message "..."`。
+{% endif %}
+{% elif event_kind == "rework_context" %}
+注意：目标 `{{ node_key }}` 当前处于第 {{ rework_count }}/{{ max_reworks }} 次定向返工，请务必修复以下问题后重新登记新版本交付件。
+{% if escalation_after %}
+
+**[连续返工升级警示]** 已连续返工达到升级阈值（{{ escalation_after }} 轮），严禁继续在原假设上打补丁！请从第一性原理重新核查根因与接口契约，并记录 `zf ledger add --kind escalation --summary "..."`。
+{% endif %}
+{% if circuit_break_warning %}
+
+**[熔断预警]** 下一轮将触达返工上限；若仍无法根治，严禁强行宣称通过，请通过 `error` 出口或 `zf_ask` 上报裁决。
+{% endif %}
+{% if open_threads_block %}
+
+请逐条处理以下尚未关闭（Open）的 Gerrit 行级评审批注
+{{ open_threads_block }}
+{% endif %}
+{% endif %}

@@ -199,7 +199,25 @@ pub fn render_task_template(template: &str, task: &DynamicTaskSpec) -> String {
         };
         out = out.replace(&placeholder, &rep);
     }
-    out
+    // 清理未在 task.inputs 中提供的残留占位符，避免向模型泄露字面 `{{task.inputs.*}}`
+    let mut cleaned = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(open) = rest.find("{{task.inputs.") {
+        cleaned.push_str(&rest[..open]);
+        let after = &rest[open + "{{task.inputs.".len()..];
+        if let Some(close) = after.find("}}") {
+            let key = &after[..close];
+            if !key.is_empty() && !key.contains('\n') && !key.contains("{{") {
+                cleaned.push_str("（未指定）");
+                rest = &after[close + 2..];
+                continue;
+            }
+        }
+        cleaned.push_str("{{task.inputs.");
+        rest = after;
+    }
+    cleaned.push_str(rest);
+    cleaned
 }
 
 pub fn is_valid_slug(s: &str) -> bool {
@@ -248,6 +266,12 @@ tasks:
         assert_eq!(topo[2], "billing-api");
         let rendered = render_task_template("实现 {{task.id}}: {{task.inputs.scope}}", &plan.tasks[0]);
         assert_eq!(rendered, "实现 auth-module: crates/auth/**");
+        let missing = render_task_template(
+            "实现 {{task.id}}: {{task.inputs.scope}} / {{task.inputs.owner}}",
+            &plan.tasks[0],
+        );
+        assert_eq!(missing, "实现 auth-module: crates/auth/** / （未指定）");
+        assert!(!missing.contains("{{task."));
     }
 
     #[test]

@@ -1,0 +1,14 @@
+[ZeroFlow PreCompact 锚点保留提示] flow=`{{ flow_id }}` node=`{{ node_key }}` trigger=`{{ trigger }}`
+{% if checkpoint_id %}
+已自动保存压缩前无损检查点: `{{ checkpoint_id }}`（压缩后务必保留该 ID 并执行 `zf resume`）
+{% endif %}
+{% if completed_nodes %}
+必须保留的已完成禁重跑节点: {{ completed_nodes | join(", ") }}
+{% endif %}
+{% for r in recent_rulings %}
+必须保留的裁决: {{ r }}
+{% endfor %}
+{% if missing_artifacts %}
+未登记必填交付件: {{ missing_artifacts | join(", ") }}
+{% endif %}
+压缩摘要请完整保留当前节点进展、分支状态、已登记产物 Key、未关闭评审问题、检查点 ID 与下一步命令。

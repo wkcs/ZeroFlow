@@ -840,7 +840,7 @@ export function NodeInspectorPanel({
                                         ...list[idx],
                                         type: nextType,
                                         template:
-                                          nextType === "markdown"
+                                          nextType === "markdown" || nextType === "data"
                                             ? list[idx].template
                                             : undefined,
                                       };
@@ -851,6 +851,7 @@ export function NodeInspectorPanel({
                               >
                                 <option value="markdown">Markdown</option>
                                 <option value="code">代码补丁</option>
+                                <option value="data">结构化数据</option>
                                 <option value="binary">二进制</option>
                               </Select>
                             </Field>

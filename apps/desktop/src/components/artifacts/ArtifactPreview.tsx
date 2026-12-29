@@ -6,6 +6,7 @@ import {
   Eye,
   File,
   FileCode2,
+  FileJson,
   FileText,
   GitBranch,
   Image as ImageIcon,
@@ -60,6 +61,9 @@ export function ArtifactTypeIcon({
   }
   if (artifactType === "code") {
     return <FileCode2 size={size} />;
+  }
+  if (artifactType === "data") {
+    return <FileJson size={size} />;
   }
   if (mime?.startsWith("image/")) {
     return <ImageIcon size={size} />;

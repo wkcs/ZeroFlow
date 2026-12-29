@@ -1,0 +1,29 @@
+<zeroflow_skills>
+{% if delivery == "native_roots" %}
+{% if mandatory_skills %}
+本节点必遵技能（已通过运行时原生目录挂载，开始执行前请优先通过原生技能机制加载并严格遵循）：{% for sk in mandatory_skills %}`{{ sk.id }}`{% if not loop.last %}、{% endif %}{% endfor %}。
+{% endif %}
+{% else %}
+所有技能均采用渐进披露，严禁跳过阅读；执行前请按绝对路径 Read 对应 SKILL.md。
+{% if mandatory_skills %}
+
+### 本节点必遵技能（开始执行前必须先 Read）
+{% for sk in mandatory_skills %}
+- `{{ sk.id }}`: {{ sk.description }} | SKILL.md: `{{ sk.skill_md_path }}`{% if sk.bundled_resources %} | 附属文件: {{ sk.bundled_resources | join(", ") }}{% endif %}
+
+{% endfor %}
+{% endif %}
+{% endif %}
+{% if extra_skills %}
+### 可用扩展技能（命中场景时按路径 Read）
+{% for item in extra_skills %}
+{% if item.description and not item.compact %}
+- `{{ item.id }}`: {{ item.description }}{% if item.path %} | path: `{{ item.path }}`{% endif %}
+
+{% else %}
+- `{{ item.id }}`{% if item.path %} | path: `{{ item.path }}`{% endif %}
+
+{% endif %}
+{% endfor %}
+{% endif %}
+</zeroflow_skills>

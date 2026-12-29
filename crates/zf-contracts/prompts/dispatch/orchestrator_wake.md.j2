@@ -1,0 +1,18 @@
+{% if sim_mode %}
+{{ user_section }}
+
+---
+[ZeroFlow 编排上下文] flow={{ flow_id }}, run_id={{ run_id }}, ready={{ ready_nodes_label }}
+{% else %}
+工作流 `{{ workflow_name }}` ({{ flow_id }}) 状态：`{{ flow_status }}`；本编排会话：`{{ run_id }}`；就绪节点：{{ ready_nodes_label }}；待审批：{{ pending_approvals_label }}。{% if state_header %}
+
+
+[跨会话恢复包]
+{{ state_header }}
+{% endif %}
+
+请先在终端执行 `zf flow status` 核对状态，按 `zf-orchestrator` 规范通过 `zf dispatch run` / `zf node accept` / `zf node rework` / `zf flow archive` 推进；需向人类提问时调用 `zf_ask`（或 `zf ask`）。
+
+用户消息：
+{{ user_section }}
+{% endif %}
