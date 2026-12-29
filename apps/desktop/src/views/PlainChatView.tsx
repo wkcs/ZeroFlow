@@ -16,6 +16,7 @@ import {
   type UndoAssistantPayload,
 } from "../components/chat/MessagesTimeline";
 import {
+  deriveLastActiveRuntimeId,
   latestTranscriptId,
   mergeOptimisticHumanMessage,
   type ChatAttachment,
@@ -48,6 +49,7 @@ import type {
   ChatAttachmentUpload,
   FlowDetail,
   FlowRecord,
+  HandoffStrategy,
   RuntimeView,
   SlashCommandDescriptor,
   TranscriptItemRecord,
@@ -140,6 +142,17 @@ export function PlainChatView({
     inputsJson: flow.inputs_json,
     preferCodexOrClaude: false,
   });
+  const [handoffMode, setHandoffMode] = useState<HandoffStrategy>("auto");
+  const lastActiveRuntimeId = useMemo(
+    () => deriveLastActiveRuntimeId(messages),
+    [messages]
+  );
+  const willSwitchRuntime = Boolean(
+    lastActiveRuntimeId && runtimeChoice && lastActiveRuntimeId !== runtimeChoice
+  );
+  useEffect(() => {
+    setHandoffMode("auto");
+  }, [flowId, willSwitchRuntime]);
   const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
   const [providerCommandsLoading, setProviderCommandsLoading] = useState(false);
 
@@ -341,6 +354,12 @@ export function PlainChatView({
         warnings: [],
       });
       setFlowSending(flowId, true);
+      const sendHandoffMode: HandoffStrategy | undefined = willSwitchRuntime
+        ? handoffMode
+        : undefined;
+      if (willSwitchRuntime) {
+        setHandoffMode("auto");
+      }
       try {
         await api.chatOrchestrator(
           workspaceId,
@@ -349,7 +368,8 @@ export function PlainChatView({
           runtimeChoice || undefined,
           modelChoice || undefined,
           effortChoice || undefined,
-          uploads
+          uploads,
+          sendHandoffMode
         );
         setFlowSending(flowId, false);
         if (mountedRef.current) {
@@ -379,7 +399,7 @@ export function PlainChatView({
         }
       }
     },
-    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll, loadRuntimeCommands, messages]
+    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, willSwitchRuntime, handoffMode, loadAll, loadRuntimeCommands, messages]
   );
 
   // 回合结束后自动发送排队消息
@@ -777,6 +797,9 @@ export function PlainChatView({
               }
               onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
               draftKey={`plain:${flowId}`}
+              showHandoffPicker={willSwitchRuntime}
+              handoffMode={handoffMode}
+              onSelectHandoffMode={setHandoffMode}
             />
           </div>
         </section>

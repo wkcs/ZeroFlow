@@ -968,3 +968,38 @@ export function groupTranscriptItems(items: TranscriptItemRecord[]): ParsedTurn[
   flushActive();
   return turns;
 }
+
+/**
+ * 从当前会话纪元（最新 `session_boundary` 之后）的消息记录中，推导最近一次活跃的运行时 ID。
+ * 仅依据 `assistant` 与 `runtime_switch` 记录判断，用于前端检测下一次发送是否将发生跨运行时切换。
+ */
+export function deriveLastActiveRuntimeId(items: TranscriptItemRecord[]): string | null {
+  let start = 0;
+  for (let i = items.length - 1; i >= 0; i--) {
+    try {
+      const meta = items[i].metadata_json ? JSON.parse(items[i].metadata_json) : null;
+      if (meta && meta.session_boundary === true) {
+        start = i + 1;
+        break;
+      }
+    } catch {
+      // 忽略损坏的 metadata JSON
+    }
+  }
+  for (let i = items.length - 1; i >= start; i--) {
+    const it = items[i];
+    if (it.role === "assistant" && it.runtime_id && it.runtime_id.trim()) {
+      return it.runtime_id.trim();
+    }
+    try {
+      const meta = it.metadata_json ? JSON.parse(it.metadata_json) : null;
+      const toRt = meta?.runtime_switch?.to_runtime;
+      if (typeof toRt === "string" && toRt.trim()) {
+        return toRt.trim();
+      }
+    } catch {
+      // 忽略损坏的 metadata JSON
+    }
+  }
+  return null;
+}

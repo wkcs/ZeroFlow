@@ -447,6 +447,23 @@ pub enum IpcCommand {
         #[serde(default)]
         out_path: Option<String>,
     },
+    /// 按需分页回查当前工作流指定作用域的规范化会话历史（用于跨运行时截断后精准召回）
+    HistoryRead {
+        #[serde(default)]
+        scope_key: Option<String>,
+        #[serde(default)]
+        after_seq: Option<i64>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        include_tools: bool,
+        #[serde(default)]
+        max_chars_per_item: Option<usize>,
+        #[serde(default)]
+        text_offset: Option<usize>,
+        #[serde(default)]
+        keyword: Option<String>,
+    },
     /// 基于真实轨迹与事件运行 7 维度 RSI 确定性分析
     RsiAnalyze {
         #[serde(default)]
@@ -699,6 +716,18 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
                     }
                     Ok(())
                 }
+                IpcCommand::HistoryRead {
+                    scope_key: Some(sk),
+                    ..
+                } => {
+                    let sk = sk.trim();
+                    if !sk.is_empty() && sk != scope && !is_descendant_of(scope, sk) {
+                        return Err(format!(
+                            "作用域拒绝: 子工作流编排 Agent (`{scope}`) 无权回查外部作用域 `{sk}` 的会话历史"
+                        ));
+                    }
+                    Ok(())
+                }
                 _ => Ok(()),
             }
         }
@@ -784,6 +813,17 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
                     if claims.node_key.as_deref() != Some(tn.as_str()) {
                         return Err(format!(
                             "权限拒绝: executor 仅可查询自身节点 `{}` 的审核状态，不能越权查询 `{tn}`",
+                            claims.node_key.as_deref().unwrap_or("")
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            IpcCommand::HistoryRead { scope_key, .. } => {
+                if let Some(sk) = scope_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if claims.node_key.as_deref() != Some(sk) {
+                        return Err(format!(
+                            "权限拒绝: executor 仅可回查自身节点 `{}` 的会话历史，不能越权访问 `{sk}`",
                             claims.node_key.as_deref().unwrap_or("")
                         ));
                     }
@@ -877,6 +917,7 @@ pub fn cmd_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::JournalSummary { .. } => "journal.summary",
         IpcCommand::JournalSpans { .. } => "journal.spans",
         IpcCommand::JournalExport { .. } => "journal.export",
+        IpcCommand::HistoryRead { .. } => "history.read",
         IpcCommand::RsiAnalyze { .. } => "rsi.analyze",
         IpcCommand::RsiPropose { .. } => "rsi.propose",
         IpcCommand::RsiList { .. } => "rsi.list",
@@ -1007,5 +1048,40 @@ mod tests {
             }
         )
         .is_ok());
+    }
+
+    #[test]
+    fn history_read_rbac_scope_isolation() {
+        let root = make_claims(RunRole::Orchestrator, Some("_orchestrator"));
+        let sub = make_claims(RunRole::Orchestrator, Some("sdd-execute"));
+        let exec = make_claims(RunRole::Executor, Some("sdd-execute/task-1"));
+        let human = make_claims(RunRole::Human, None);
+
+        let mk_cmd = |scope_key: Option<&str>| IpcCommand::HistoryRead {
+            scope_key: scope_key.map(ToString::to_string),
+            after_seq: None,
+            limit: None,
+            include_tools: false,
+            max_chars_per_item: None,
+            text_offset: None,
+            keyword: None,
+        };
+
+        assert!(check_rbac(&root, &mk_cmd(None)).is_ok());
+        assert!(check_rbac(&root, &mk_cmd(Some("_orchestrator"))).is_ok());
+        assert!(check_rbac(&root, &mk_cmd(Some("sdd-execute/task-1"))).is_ok());
+
+        assert!(check_rbac(&sub, &mk_cmd(None)).is_ok());
+        assert!(check_rbac(&sub, &mk_cmd(Some("sdd-execute"))).is_ok());
+        assert!(check_rbac(&sub, &mk_cmd(Some("sdd-execute/task-1"))).is_ok());
+        assert!(check_rbac(&sub, &mk_cmd(Some("_orchestrator"))).is_err());
+        assert!(check_rbac(&sub, &mk_cmd(Some("other-stage/task-1"))).is_err());
+
+        assert!(check_rbac(&exec, &mk_cmd(None)).is_ok());
+        assert!(check_rbac(&exec, &mk_cmd(Some("sdd-execute/task-1"))).is_ok());
+        assert!(check_rbac(&exec, &mk_cmd(Some("sdd-execute/task-2"))).is_err());
+        assert!(check_rbac(&exec, &mk_cmd(Some("_orchestrator"))).is_err());
+
+        assert!(check_rbac(&human, &mk_cmd(Some("any-scope"))).is_ok());
     }
 }

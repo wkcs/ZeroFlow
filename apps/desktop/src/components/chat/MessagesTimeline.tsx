@@ -17,6 +17,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Copy,
   Eye,
   FilePenLine,
@@ -77,7 +78,42 @@ function formatRuntimeSwitchReason(reason: string): string {
   return RUNTIME_SWITCH_REASON_LABEL[reason] ?? "切换运行时";
 }
 
-/** 渲染跨运行时切换或原生会话降级重建的时间线分割线（仅展示运行时名称与图标） */
+/** 生成跨运行时切换分割线的精炼语义标签（保持克制、数字等宽） */
+function formatRuntimeSwitchSummary(sw: RuntimeSwitchMeta): string | null {
+  const mode = sw.handoff_mode;
+  const carried = typeof sw.turns_carried === "number" ? sw.turns_carried : 0;
+  const tools = typeof sw.tool_evidence_count === "number" ? sw.tool_evidence_count : 0;
+  const stale = typeof sw.stale_files_count === "number" ? sw.stale_files_count : 0;
+
+  if (mode === "delta_resume") {
+    const parts = [`已恢复原会话 · 同步缺席 ${carried} 轮`];
+    if (stale > 0) parts.push(`${stale} 处文件变更`);
+    return parts.join(" · ");
+  }
+  if (mode === "briefing") {
+    const parts = ["简报交接"];
+    if (carried > 0) parts.push(`提炼自 ${carried} 轮`);
+    if (tools > 0) parts.push(`${tools} 项工具`);
+    if (sw.snapshot_path) parts.push("含快照");
+    return parts.join(" · ");
+  }
+  if (mode === "fresh_empty") {
+    return "全新上下文";
+  }
+  if (mode === "native_resume_fallback") {
+    if (carried > 0) return `原会话已失效，已重建并承接 ${carried} 轮`;
+    return "原会话已失效，已重建";
+  }
+  if (mode === "fresh_full" && sw.carried_context) {
+    const parts = carried > 0 ? [`已承接 ${carried} 轮`] : ["已承接历史上下文"];
+    if (tools > 0) parts.push(`${tools} 项工具`);
+    if (sw.snapshot_path) parts.push("含快照");
+    return parts.join(" · ");
+  }
+  return null;
+}
+
+/** 渲染跨运行时切换或原生会话降级重建的时间线分割线（支持点击展开查看交接摘要） */
 function RuntimeSwitchDivider({
   sw,
   runtimeConfigs,
@@ -85,75 +121,157 @@ function RuntimeSwitchDivider({
   sw: RuntimeSwitchMeta;
   runtimeConfigs?: RuntimeView[];
 }) {
+  // Hooks 必须始终声明在组件顶层
+  const [expanded, setExpanded] = useState(false);
+  const [copied, setCopied] = useState(false);
+
   const reasonLabel = formatRuntimeSwitchReason(sw.reason);
   const isSameRuntimeRebuild =
     sw.from_runtime === sw.to_runtime && sw.reason === "native_resume_failed";
 
   const fromRuntimeLabel = resolveRuntimeDisplayName(runtimeConfigs, sw.from_runtime);
   const toRuntimeLabel = resolveRuntimeDisplayName(runtimeConfigs, sw.to_runtime);
+  const summaryText = formatRuntimeSwitchSummary(sw);
+  const previewText = sw.handoff_preview?.trim() || "";
+  const canExpand = Boolean(previewText || sw.snapshot_path);
+
+  const handleCopyPreview = useCallback(() => {
+    const textToCopy = [
+      previewText,
+      sw.snapshot_path ? `\n快照路径：${sw.snapshot_path}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    if (!textToCopy) return;
+    navigator.clipboard?.writeText(textToCopy).then(
+      () => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1500);
+      },
+      () => {},
+    );
+  }, [previewText, sw.snapshot_path]);
 
   return (
-    <div
-      className="zf-tl-runtime-switch-divider"
-      role="separator"
-      title={reasonLabel}
-    >
-      <div className="zf-tl-runtime-switch-pill">
-        {isSameRuntimeRebuild ? (
-          <>
-            <span
-              className="zf-tl-runtime-switch-ep"
-              title={
-                toRuntimeLabel !== sw.to_runtime
-                  ? `${toRuntimeLabel} (${sw.to_runtime})`
-                  : sw.to_runtime
-              }
-            >
-              <RuntimeBrandIcon runtimeId={sw.to_runtime} size={12} />
-              <span className="zf-tl-runtime-switch-rt">{toRuntimeLabel}</span>
-            </span>
-            <span className="zf-tl-runtime-switch-sep" aria-hidden="true">·</span>
-            <span className="zf-tl-runtime-switch-note">
-              原会话已失效，已自动携带历史上下文重建
-            </span>
-          </>
-        ) : (
-          <>
-            <span className="zf-tl-runtime-switch-ep">
-              <RuntimeBrandIcon runtimeId={sw.from_runtime} size={12} />
+    <div className="zf-tl-runtime-switch-wrap">
+      <div
+        className="zf-tl-runtime-switch-divider"
+        role="separator"
+        title={reasonLabel}
+      >
+        <div className="zf-tl-runtime-switch-pill">
+          {isSameRuntimeRebuild ? (
+            <>
               <span
-                className="zf-tl-runtime-switch-rt"
-                title={
-                  fromRuntimeLabel !== sw.from_runtime
-                    ? `${fromRuntimeLabel} (${sw.from_runtime})`
-                    : sw.from_runtime
-                }
-              >
-                {fromRuntimeLabel}
-              </span>
-            </span>
-            <ArrowRight
-              size={11}
-              strokeWidth={1.5}
-              className="zf-tl-runtime-switch-arrow"
-              aria-hidden="true"
-            />
-            <span className="zf-tl-runtime-switch-ep">
-              <RuntimeBrandIcon runtimeId={sw.to_runtime} size={12} />
-              <span
-                className="zf-tl-runtime-switch-rt"
+                className="zf-tl-runtime-switch-ep"
                 title={
                   toRuntimeLabel !== sw.to_runtime
                     ? `${toRuntimeLabel} (${sw.to_runtime})`
                     : sw.to_runtime
                 }
               >
-                {toRuntimeLabel}
+                <RuntimeBrandIcon runtimeId={sw.to_runtime} size={12} />
+                <span className="zf-tl-runtime-switch-rt">{toRuntimeLabel}</span>
               </span>
-            </span>
-          </>
-        )}
+              <span className="zf-tl-runtime-switch-sep" aria-hidden="true">·</span>
+              <span className="zf-tl-runtime-switch-note zf-tabular">
+                {summaryText ?? "原会话已失效，已自动携带历史上下文重建"}
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="zf-tl-runtime-switch-ep">
+                <RuntimeBrandIcon runtimeId={sw.from_runtime} size={12} />
+                <span
+                  className="zf-tl-runtime-switch-rt"
+                  title={
+                    fromRuntimeLabel !== sw.from_runtime
+                      ? `${fromRuntimeLabel} (${sw.from_runtime})`
+                      : sw.from_runtime
+                  }
+                >
+                  {fromRuntimeLabel}
+                </span>
+              </span>
+              <ArrowRight
+                size={11}
+                strokeWidth={1.5}
+                className="zf-tl-runtime-switch-arrow"
+                aria-hidden="true"
+              />
+              <span className="zf-tl-runtime-switch-ep">
+                <RuntimeBrandIcon runtimeId={sw.to_runtime} size={12} />
+                <span
+                  className="zf-tl-runtime-switch-rt"
+                  title={
+                    toRuntimeLabel !== sw.to_runtime
+                      ? `${toRuntimeLabel} (${sw.to_runtime})`
+                      : sw.to_runtime
+                  }
+                >
+                  {toRuntimeLabel}
+                </span>
+              </span>
+              {summaryText && (
+                <>
+                  <span className="zf-tl-runtime-switch-sep" aria-hidden="true">·</span>
+                  <span className="zf-tl-runtime-switch-meta zf-tabular">
+                    {summaryText}
+                  </span>
+                </>
+              )}
+            </>
+          )}
+          {canExpand && (
+            <button
+              type="button"
+              className="zf-tl-runtime-switch-toggle"
+              onClick={() => setExpanded((prev) => !prev)}
+              title={expanded ? "收起交接摘要" : "查看交接摘要"}
+              aria-label={expanded ? "收起交接摘要" : "查看交接摘要"}
+              aria-expanded={expanded}
+            >
+              {expanded ? (
+                <ChevronUp size={12} strokeWidth={1.5} />
+              ) : (
+                <ChevronDown size={12} strokeWidth={1.5} />
+              )}
+            </button>
+          )}
+        </div>
       </div>
+
+      {expanded && canExpand && (
+        <div className="zf-tl-runtime-switch-preview">
+          <div className="zf-tl-runtime-switch-preview-head">
+            <span className="zf-tl-runtime-switch-preview-title">
+              本次交接摘要（{reasonLabel}）
+            </span>
+            <button
+              type="button"
+              className="zf-tl-runtime-switch-copy"
+              onClick={handleCopyPreview}
+              title={copied ? "已复制交接摘要" : "复制交接摘要"}
+              aria-label={copied ? "已复制交接摘要" : "复制交接摘要"}
+            >
+              {copied ? (
+                <Check size={12} strokeWidth={1.5} />
+              ) : (
+                <Copy size={12} strokeWidth={1.5} />
+              )}
+              <span>{copied ? "已复制" : "复制"}</span>
+            </button>
+          </div>
+          {sw.snapshot_path && (
+            <div className="zf-tl-runtime-switch-snapshot" title={sw.snapshot_path}>
+              完整快照：{sw.snapshot_path}
+            </div>
+          )}
+          {previewText && (
+            <pre className="zf-tl-runtime-switch-body">{previewText}</pre>
+          )}
+        </div>
+      )}
     </div>
   );
 }

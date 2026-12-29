@@ -421,6 +421,15 @@ pub struct RuntimeHandleEntry {
     pub synced_transcript_id: i64,
     pub model_id: Option<String>,
     pub bound_at: String,
+    /// 最近一次该原生会话上报的输入 Token 数，用于 Delta 70% 窗口门槛判定。
+    #[serde(default)]
+    pub last_input_tokens: Option<u64>,
+    /// 运行时账号/端点指纹，防换号后串用旧原生会话。
+    #[serde(default)]
+    pub account_fingerprint: Option<String>,
+    /// 作用域对应的 Agent 角色 ID，防角色人格变更后误走 Delta Resume。
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 /// 触发跨运行时上下文交接的原因。
@@ -5475,6 +5484,9 @@ mod tests {
                 synced_transcript_id: 12,
                 model_id: Some("claude-sonnet-4-5".into()),
                 bound_at: now.clone(),
+                last_input_tokens: Some(12_000),
+                account_fingerprint: Some("acc-1".into()),
+                agent_id: None,
             },
         );
         let rec = SessionRuntimeBindingRecord {

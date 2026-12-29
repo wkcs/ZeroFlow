@@ -1,6 +1,7 @@
 //! ZeroFlow 双核编排协同层、执行环境装配与会话事件流消费。
 
 pub mod execenv;
+pub mod handoff_briefing;
 pub mod ipc_handler;
 pub mod orchestrator;
 pub mod session_binding;
@@ -20,4 +21,5 @@ pub use orchestrator::{
     OrchestratorError, OrchestratorService, RecordedToolCall, RecordedWorkEntry, RunOutcome,
     ScopeAdvanceOutcome, StoredChatAttachment, SupervisedRunOutcome,
 };
+pub use session_binding::HandoffStrategy;
 pub use watchdog::{drain_events_with_watchdog, WatchdogError};

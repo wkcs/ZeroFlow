@@ -33,6 +33,7 @@ import type {
   FsSearchHit,
   GraphPatchOutcome,
   GraphPatchTx,
+  HandoffStrategy,
   HostInfo,
   InlineCommentThread,
   MarketEntry,
@@ -318,7 +319,8 @@ export const api = {
     runtimeOverride?: string,
     modelOverride?: string,
     reasoningEffort?: string,
-    attachments?: ChatAttachmentUpload[]
+    attachments?: ChatAttachmentUpload[],
+    handoffMode?: HandoffStrategy
   ) =>
     isTauriEnv()
       ? call<TranscriptItemRecord>("chat_orchestrator", {
@@ -329,8 +331,9 @@ export const api = {
           runtimeOverride,
           modelOverride,
           reasoningEffort,
+          handoffMode,
         })
-      : mockBackend.chatOrchestrator(workspaceId, flowId, message, attachments),
+      : mockBackend.chatOrchestrator(workspaceId, flowId, message, attachments, handoffMode),
   interruptOrchestrator: (workspaceId: string, flowId: string) =>
     isTauriEnv()
       ? call<string[]>("interrupt_orchestrator", { workspaceId, flowId })

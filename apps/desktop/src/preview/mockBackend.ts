@@ -1390,6 +1390,14 @@ const state: {
           to_model: "gpt-6.2-sol",
           reason: "manual_switch",
           carried_context: true,
+          handoff_mode: "fresh_full",
+          turns_carried: 6,
+          total_turns: 6,
+          tool_evidence_count: 4,
+          stale_files_count: 0,
+          truncated: false,
+          handoff_preview:
+            "### 当前状态摘要\n- 已修改文件：crates/zf-orchestrator/src/session_handoff.rs\n\n### 历史对话与工具证据\n[用户]\n请继续完善跨运行时上下文交接。",
         },
       }),
       created_at: "2026-12-05T11:24:30Z",
@@ -3504,7 +3512,8 @@ export const mockBackend = {
     _ws: string,
     flowId: string,
     message: string,
-    uploadedAttachments: ChatAttachmentUpload[] = []
+    uploadedAttachments: ChatAttachmentUpload[] = [],
+    _handoffMode?: string
   ): Promise<TranscriptItemRecord> => {
     const now = new Date().toISOString();
     const flowRec = state.flows.find((f) => f.flow_id === flowId);

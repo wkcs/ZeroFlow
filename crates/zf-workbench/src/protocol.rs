@@ -375,11 +375,13 @@ pub async fn dispatch_rpc(
                 model_override: Option<String>,
                 #[serde(default)]
                 reasoning_effort: Option<String>,
+                #[serde(default)]
+                handoff_mode: Option<String>,
             }
             let p: P = parse_params(params)?;
             to_json(
                 backend
-                    .svc_chat_orchestrator_with_attachments(
+                    .svc_chat_orchestrator_with_handoff(
                         &p.workspace_id,
                         &p.flow_id,
                         &p.message,
@@ -387,6 +389,7 @@ pub async fn dispatch_rpc(
                         p.runtime_override.as_deref(),
                         p.model_override.as_deref(),
                         p.reasoning_effort.as_deref(),
+                        p.handoff_mode.as_deref(),
                     )
                     .await?,
             )

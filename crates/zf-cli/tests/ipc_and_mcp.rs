@@ -1183,3 +1183,411 @@ edges:
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn history_read_ipc_pagination_and_rbac() {
+    use zf_store::NewTranscriptItem;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("history_read.db")).unwrap();
+    let engine = WorkflowEngine::new("ws-hist", "Hist", dir.path(), dir.path(), store.clone()).unwrap();
+
+    let wf_yaml = r#"
+schema: zeroflow/v1
+id: hist-demo
+name: 历史回查测试流
+version: 1.0.0
+orchestrator:
+  agent: zf.core/orchestrator
+  runtime: claude-code
+shared:
+  runtime: claude-code
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+  - id: clarify
+    order: 1
+    name: 需求澄清
+    kind: task
+  - id: implement
+    order: 2
+    name: 实现
+    kind: task
+  - id: end
+    order: 3
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    source_output: next
+    target: clarify
+  - id: e2
+    source: clarify
+    source_output: next
+    target: implement
+  - id: e3
+    source: implement
+    source_output: next
+    target: end
+"#;
+    let flow_id = "flow-hist-1";
+    engine
+        .start_flow(flow_id, wf_yaml, serde_json::json!({ "user_request": "测试历史回查" }))
+        .unwrap();
+
+    // 写入旧纪元消息 -> /clear 边界 -> 噪音记录 -> 新纪元真实对话（含 RecordedToolCall + work_entries 与超长中英混合文本）
+    store
+        .append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "orchestrator",
+            node_key: None,
+            attempt: 1,
+            role: "human",
+            runtime_id: Some("claude-code"),
+            model_id: None,
+            content: "旧纪元不应出现的内容",
+            metadata: serde_json::json!({}),
+        })
+        .unwrap();
+    store
+        .append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "orchestrator",
+            node_key: None,
+            attempt: 1,
+            role: "system",
+            runtime_id: None,
+            model_id: None,
+            content: "新会话",
+            metadata: serde_json::json!({ "session_boundary": true }),
+        })
+        .unwrap();
+    store
+        .append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "orchestrator",
+            node_key: None,
+            attempt: 1,
+            role: "system",
+            runtime_id: Some("codex"),
+            model_id: None,
+            content: "切换分割线",
+            metadata: serde_json::json!({
+                "runtime_switch": { "from_runtime": "claude-code", "to_runtime": "codex" }
+            }),
+        })
+        .unwrap();
+    store
+        .append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "orchestrator",
+            node_key: None,
+            attempt: 1,
+            role: "thinking",
+            runtime_id: Some("codex"),
+            model_id: None,
+            content: "内部思考不应返回",
+            metadata: serde_json::json!({}),
+        })
+        .unwrap();
+    let long_req = format!("新纪元需求: {}", "中文ABC".repeat(80));
+    store
+        .append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "orchestrator",
+            node_key: None,
+            attempt: 1,
+            role: "human",
+            runtime_id: Some("codex"),
+            model_id: None,
+            content: &long_req,
+            metadata: serde_json::json!({}),
+        })
+        .unwrap();
+    store
+        .append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "orchestrator",
+            node_key: None,
+            attempt: 1,
+            role: "assistant",
+            runtime_id: Some("codex"),
+            model_id: Some("gpt-5-codex"),
+            content: "已完成鉴权排查",
+            metadata: serde_json::json!({
+                "tool_calls": [{
+                    "id": "tc-1",
+                    "title": "Edit",
+                    "kind": "edit",
+                    "target": "src/auth.rs",
+                    "status": "completed"
+                }],
+                "work_entries": [{
+                    "entry_kind": "tool",
+                    "tool": {
+                        "id": "tc-2",
+                        "title": "Bash",
+                        "kind": "command",
+                        "input": "cargo test auth",
+                        "status": "failed",
+                        "output": "ERROR: JWT_EXPIRED_KEY"
+                    }
+                }]
+            }),
+        })
+        .unwrap();
+    store
+        .append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "orchestrator",
+            node_key: None,
+            attempt: 1,
+            role: "human",
+            runtime_id: Some("codex"),
+            model_id: None,
+            content: "继续收尾",
+            metadata: serde_json::json!({}),
+        })
+        .unwrap();
+    store
+        .append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "subagent",
+            node_key: Some("clarify"),
+            attempt: 1,
+            role: "assistant",
+            runtime_id: Some("claude-code"),
+            model_id: None,
+            content: "clarify 节点自身历史",
+            metadata: serde_json::json!({}),
+        })
+        .unwrap();
+
+    let signer = RunTokenSigner::random();
+    let root_token = signer
+        .sign(&RunTokenClaims {
+            token_id: "t-hist-root".into(),
+            role: RunRole::Orchestrator,
+            workspace_id: "ws-hist".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("_orchestrator".into()),
+            agent_run_id: None,
+            parent_run_id: None,
+            allowed_artifacts: Vec::new(),
+            expires_at: Utc::now() + Duration::hours(1),
+        })
+        .unwrap();
+    let clarify_token = signer
+        .sign(&RunTokenClaims {
+            token_id: "t-hist-clarify".into(),
+            role: RunRole::Executor,
+            workspace_id: "ws-hist".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("clarify".into()),
+            agent_run_id: None,
+            parent_run_id: None,
+            allowed_artifacts: Vec::new(),
+            expires_at: Utc::now() + Duration::hours(1),
+        })
+        .unwrap();
+
+    let endpoint = default_socket_endpoint("hist-read-test");
+    let mut server = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(EngineIpcHandler { engine }),
+    )
+    .await
+    .unwrap();
+
+    // 1. 分页第 1 页（limit=2，验证旧纪元隔离与噪音过滤）
+    let p1_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_token.clone(),
+            command: IpcCommand::HistoryRead {
+                scope_key: None,
+                after_seq: None,
+                limit: Some(2),
+                include_tools: true,
+                max_chars_per_item: Some(200),
+                text_offset: Some(0),
+                keyword: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok { data: p1 } = p1_resp else {
+        panic!("预期 Ok，实际: {p1_resp:?}");
+    };
+    assert_eq!(p1["total_in_epoch"], 3);
+    assert_eq!(p1["total_matching"], 3);
+    assert_eq!(p1["returned"], 2);
+    assert_eq!(p1["has_more"], true);
+    assert_eq!(p1["items"][0]["truncated"], true);
+    assert_eq!(p1["items"][0]["next_text_offset"], 200);
+    assert!(!p1["items"][0]["text"].as_str().unwrap().contains("旧纪元"));
+    assert_eq!(p1["items"][1]["tools"].as_array().unwrap().len(), 2);
+
+    // 2. 分页第 2 页 + text_offset 切片校验
+    let next_after = p1["next_after_seq"].as_i64().unwrap();
+    let p2_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_token.clone(),
+            command: IpcCommand::HistoryRead {
+                scope_key: None,
+                after_seq: Some(next_after),
+                limit: Some(2),
+                include_tools: false,
+                max_chars_per_item: None,
+                text_offset: None,
+                keyword: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok { data: p2 } = p2_resp else {
+        panic!("预期 Ok，实际: {p2_resp:?}");
+    };
+    assert_eq!(p2["returned"], 1);
+    assert_eq!(p2["has_more"], false);
+    assert_eq!(p2["items"][0]["text"], "继续收尾");
+
+    let offset_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_token.clone(),
+            command: IpcCommand::HistoryRead {
+                scope_key: None,
+                after_seq: None,
+                limit: Some(1),
+                include_tools: false,
+                max_chars_per_item: Some(200),
+                text_offset: Some(200),
+                keyword: Some("新纪元需求".into()),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok { data: off_data } = offset_resp else {
+        panic!("预期 Ok，实际: {offset_resp:?}");
+    };
+    assert_eq!(off_data["items"][0]["text_offset"], 200);
+    assert!(off_data["items"][0]["text"].as_str().unwrap().chars().count() > 0);
+
+    // 3. 关键词匹配工具输出（大小写不敏感）
+    let kw_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_token.clone(),
+            command: IpcCommand::HistoryRead {
+                scope_key: None,
+                after_seq: None,
+                limit: Some(10),
+                include_tools: true,
+                max_chars_per_item: None,
+                text_offset: None,
+                keyword: Some("jwt_expired_key".into()),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok { data: kw_data } = kw_resp else {
+        panic!("预期 Ok，实际: {kw_resp:?}");
+    };
+    assert_eq!(kw_data["total_matching"], 1);
+    assert_eq!(kw_data["items"][0]["text"], "已完成鉴权排查");
+
+    // 4. RBAC 越权拦截：Executor 不可回查 _orchestrator 或其他节点，但可回查自身
+    for forbidden_scope in ["_orchestrator", "implement"] {
+        let forb = send_ipc_request(
+            &endpoint,
+            &IpcEnvelope {
+                token: clarify_token.clone(),
+                command: IpcCommand::HistoryRead {
+                    scope_key: Some(forbidden_scope.into()),
+                    after_seq: None,
+                    limit: Some(5),
+                    include_tools: false,
+                    max_chars_per_item: None,
+                    text_offset: None,
+                    keyword: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(forb, IpcResponse::Err { ref code, .. } if code == "FORBIDDEN"),
+            "预期 FORBIDDEN，实际: {forb:?}"
+        );
+    }
+    let own_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: clarify_token,
+            command: IpcCommand::HistoryRead {
+                scope_key: None,
+                after_seq: None,
+                limit: Some(5),
+                include_tools: false,
+                max_chars_per_item: None,
+                text_offset: None,
+                keyword: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok { data: own_data } = own_resp else {
+        panic!("预期 Ok，实际: {own_resp:?}");
+    };
+    assert_eq!(own_data["scope_key"], "clarify");
+    assert_eq!(own_data["items"][0]["text"], "clarify 节点自身历史");
+
+    // 5. CLI 端到端：`zf history read --limit 2 --include-tools`
+    let zf_bin = env!("CARGO_BIN_EXE_zf");
+    let endpoint_for_cmd = endpoint.clone();
+    let token_for_cmd = root_token;
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(zf_bin)
+            .args([
+                "--format",
+                "json",
+                "--socket",
+                &endpoint_for_cmd,
+                "--token",
+                &token_for_cmd,
+                "history",
+                "read",
+                "--limit",
+                "2",
+                "--include-tools",
+            ])
+            .output()
+            .expect("执行 zf history read 失败")
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "zf history read 失败: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli_val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cli_val["status"], "ok");
+    assert_eq!(cli_val["data"]["returned"], 2);
+    assert_eq!(cli_val["data"]["has_more"], true);
+    assert_eq!(cli_val["data"]["items"][1]["tools"].as_array().unwrap().len(), 2);
+
+    server.shutdown();
+}

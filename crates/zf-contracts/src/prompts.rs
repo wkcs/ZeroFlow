@@ -611,7 +611,7 @@ pub struct PreCompactVm {
 /// 对应 `handoff/cross_runtime.md.j2`。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CrossRuntimeHandoffVm {
-    /// `"dual_track"` 或 `"plain_chat"`
+    /// `"dual_track"` | `"delta_track"` | `"plain_chat"` | `"plain_delta"` | `"briefing"` | `"plain_briefing"`
     pub mode: String,
     pub from_label: String,
     pub to_runtime: String,
@@ -619,6 +619,18 @@ pub struct CrossRuntimeHandoffVm {
     pub omitted_turns: usize,
     pub body: String,
     pub snapshot_hint: Option<String>,
+    /// 动态 Markdown 代码块围栏（长度至少为 3，且严格大于正文最长连续反引号数）。
+    #[serde(default)]
+    pub fence: String,
+    /// Delta 模式下缺席区间内真正推进历史的中间运行时展示名列表（如 `"Codex、Gemini"`）。
+    #[serde(default)]
+    pub intervening_label: String,
+    /// Delta 模式下的缺席起始轮次序号（如第 5 轮之后）。
+    #[serde(default)]
+    pub delta_from_turn: usize,
+    /// 截断交接时可选的按需历史回查 CLI 命令提示（仅非中性编排/节点模式注入）。
+    #[serde(default)]
+    pub recall_cmd_hint: Option<String>,
 }
 
 /// 对应 `cli/hook_advisories.md.j2`。

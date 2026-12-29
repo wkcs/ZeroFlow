@@ -1223,6 +1223,56 @@ impl EngineIpcHandler {
                     },
                 }
             }
+            IpcCommand::HistoryRead {
+                scope_key,
+                after_seq,
+                limit,
+                include_tools,
+                max_chars_per_item,
+                text_offset,
+                keyword,
+            } => {
+                let effective_scope = scope_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| claims.node_key.clone())
+                    .unwrap_or_else(|| "_orchestrator".to_string());
+                let (channel, node_filter) = if effective_scope == "_orchestrator" {
+                    ("orchestrator", None)
+                } else {
+                    ("subagent", Some(effective_scope.as_str()))
+                };
+                match self
+                    .engine
+                    .store()
+                    .list_transcript_items(flow_id, Some(channel), node_filter)
+                {
+                    Ok(raw_items) => {
+                        let page = zf_vault::history_read::query_transcript_history(
+                            &effective_scope,
+                            channel,
+                            &raw_items,
+                            &zf_vault::history_read::HistoryReadQuery {
+                                after_seq,
+                                limit,
+                                include_tools,
+                                max_chars_per_item,
+                                text_offset: text_offset.unwrap_or(0),
+                                keyword,
+                            },
+                        );
+                        IpcResponse::Ok {
+                            data: serde_json::to_value(page).unwrap_or_default(),
+                        }
+                    }
+                    Err(e) => IpcResponse::Err {
+                        code: "HISTORY_READ_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
             IpcCommand::RsiAnalyze { include_spans } => {
                 match self.engine.run_rsi_analysis(flow_id, include_spans) {
                     Ok(data) => IpcResponse::Ok { data },

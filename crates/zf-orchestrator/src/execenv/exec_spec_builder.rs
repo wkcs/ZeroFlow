@@ -14,7 +14,9 @@ use zf_contracts::zeroflow_runtime::types::{
 use super::context_assembler::{assemble_context, ContextAssembleInput, ContextLayerBytes};
 use super::skill_bundle::build_skill_bundle;
 use super::{ExecEnvError, ExecEnvSpec, PreparedExecEnv};
-use crate::session_handoff::{materialize_handoff_in_stage_dir, ManifestHandoffInfo};
+use crate::session_handoff::{
+    materialize_handoff_persistent_with_items, write_codex_handoff_inject_file, ManifestHandoffInfo,
+};
 
 /// 审计清单中的单条技能记录（严格标记 `inlined: false`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,14 +123,21 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     // 6. 严格按 RuntimeCapability.hooks 裁剪构造纯结构化 Hooks
     let hook_specs = build_hook_specs(&spec, &zf_bin);
 
-    // 6.5 若携带跨运行时交接载荷，则在 stage_dir 落盘 0o600 快照并前置拼入最终 prompt
+    // 6.5 若携带跨运行时交接载荷，则持久化落盘 0o600 只读快照并按需写入 Codex 原生注入载荷
     let (final_prompt, manifest_handoff) = if let Some(payload) = spec.handoff.as_ref() {
-        let (handoff_text, info) = materialize_handoff_in_stage_dir(payload, &stage_dir)?;
+        let (handoff_text, info, updated_items) =
+            materialize_handoff_persistent_with_items(payload, spec.flow_id, spec.node_key)?;
         let merged = if spec.prompt.is_empty() {
             handoff_text
         } else {
             format!("{handoff_text}\n\n{}", spec.prompt)
         };
+        if let Some(items) = updated_items.as_deref().filter(|arr| !arr.is_empty()) {
+            let rt_lower = spec.eff.runtime.to_ascii_lowercase();
+            if rt_lower.contains("codex") {
+                let _ = write_codex_handoff_inject_file(&stage_dir, items, &spec.prompt, &merged);
+            }
+        }
         (merged, Some(info))
     } else {
         (spec.prompt.clone(), None)

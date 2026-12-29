@@ -994,6 +994,8 @@ mod tests {
             vec![zf_orchestrator::session_handoff::HandoffToolEvidence {
                 call_id: Some("tc-1".into()),
                 name: "Edit".into(),
+                kind: Some("edit".into()),
+                target: Some("draft.workflow.yaml".into()),
                 input_preview: "draft.workflow.yaml".into(),
                 output_preview: Some("ok".into()),
                 is_error: false,
@@ -1101,12 +1103,13 @@ use zf_contracts::zeroflow_runtime::types::{
 use zf_host::ZeroFlowZpfHost;
 use zf_orchestrator::execenv::resolve_runtime_capability;
 use zf_orchestrator::session_binding::{
-    apply_commit_session_turn, apply_invalidate_runtime_handle, resolve_session_launch,
-    sanitize_cross_runtime_options, SessionLaunchDecision,
+    apply_commit_session_turn, apply_invalidate_runtime_handle, resolve_session_launch_v2,
+    sanitize_cross_runtime_options, SessionLaunchDecision, SessionLaunchOptions,
 };
 use zf_orchestrator::session_handoff::{
-    build_handoff_payload, materialize_handoff_in_stage_dir, BuildHandoffInput,
-    HandoffToolEvidence, HandoffTurn,
+    build_handoff_payload, compute_gap_summary, materialize_handoff_persistent,
+    remove_scope_handoff_snapshot, BuildHandoffInput, HandoffToolEvidence, HandoffTurn,
+    ManifestHandoffInfo,
 };
 use zf_orchestrator::watchdog::drain_events_with_watchdog_cancelable;
 use zf_orchestrator::{RecordedToolCall, RecordedWorkEntry, WatchdogError};
@@ -1127,6 +1130,55 @@ pub struct StudioCopilotRuntimeSwitchInfo {
     pub to_model: Option<String>,
     pub reason: String,
     pub carried_context: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns_carried: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_evidence_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_files_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intervening_runtimes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_preview: Option<String>,
+}
+
+impl StudioCopilotRuntimeSwitchInfo {
+    fn from_manifest(
+        from_runtime: String,
+        from_model: Option<String>,
+        to_runtime: String,
+        to_model: Option<String>,
+        reason: HandoffReason,
+        carried_context: bool,
+        info: Option<&ManifestHandoffInfo>,
+        intervening_runtimes: Vec<String>,
+    ) -> Self {
+        Self {
+            from_runtime,
+            from_model,
+            to_runtime,
+            to_model,
+            reason: reason.as_str().to_string(),
+            carried_context,
+            handoff_mode: info.map(|i| i.handoff_kind.clone()).filter(|s| !s.is_empty()),
+            turns_carried: info.map(|i| i.turns_carried),
+            total_turns: info.map(|i| i.total_turns),
+            tool_evidence_count: info.map(|i| i.tool_evidence_count),
+            stale_files_count: info.map(|i| i.stale_files_count),
+            truncated: info.map(|i| i.truncated),
+            snapshot_path: info.and_then(|i| i.snapshot_path.clone()),
+            intervening_runtimes: (!intervening_runtimes.is_empty()).then_some(intervening_runtimes),
+            handoff_preview: info.and_then(|i| i.preview_excerpt.clone()),
+        }
+    }
 }
 
 /// 编排助手对话历史持久化条目（写入 `<session_dir>/history.jsonl`）。
@@ -1284,7 +1336,7 @@ pub fn reset_studio_copilot_session_files(data_dir: &Path, session_id: &str) {
     let session_dir = data_dir
         .join("studio_workspace")
         .join("sessions")
-        .join(safe_sid);
+        .join(&safe_sid);
     for path in [
         session_dir.join("session-binding.json"),
         session_dir.join("history.jsonl"),
@@ -1294,6 +1346,7 @@ pub fn reset_studio_copilot_session_files(data_dir: &Path, session_id: &str) {
             let _ = fs::remove_file(&path);
         }
     }
+    remove_scope_handoff_snapshot("studio_copilot", &safe_sid);
 }
 
 /// 从 `<session_dir>/session-binding.json` 加载会话运行时绑定记录。
@@ -1364,6 +1417,8 @@ fn load_studio_copilot_history(session_dir: &Path) -> (Vec<HandoffTurn>, i64) {
                 attachments: Vec::new(),
                 tools: Vec::new(),
                 runtime_id: Some(entry.runtime_id.clone()),
+                model_id: entry.model_id.clone(),
+                interrupted: false,
             });
         }
         if !entry.assistant_reply.trim().is_empty() || !entry.tool_calls.is_empty() {
@@ -1374,6 +1429,8 @@ fn load_studio_copilot_history(session_dir: &Path) -> (Vec<HandoffTurn>, i64) {
                 attachments: Vec::new(),
                 tools: entry.tool_calls,
                 runtime_id: Some(entry.runtime_id),
+                model_id: entry.model_id,
+                interrupted: false,
             });
         }
     }
@@ -1444,24 +1501,45 @@ fn build_copilot_state_header(current_yaml: Option<&str>) -> Option<String> {
     }
 }
 
-/// 准备 Studio Copilot 启动上下文：加载绑定与历史、执行会话决策，并在需要时物化双轨交接快照。
+/// 准备 Studio Copilot 启动上下文：加载绑定与历史、执行四分支会话决策，并在需要时物化持久化交接快照。
 fn prepare_copilot_launch_context(
     session_dir: &Path,
-    stage_dir: &Path,
+    _stage_dir: &Path,
     target_runtime: &str,
     target_model: Option<&str>,
     current_yaml: Option<&str>,
 ) -> CopilotLaunchContext {
     let binding = load_studio_copilot_binding(session_dir);
     let (turns, latest_seq) = load_studio_copilot_history(session_dir);
-    let decision = resolve_session_launch(
+    let scope_key = session_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("default");
+    let (gap_turn_count, intervening_runtimes) = binding
+        .as_ref()
+        .and_then(|b| b.handles.get(target_runtime))
+        .filter(|h| h.synced_transcript_id > 0 && h.synced_transcript_id < latest_seq)
+        .map(|h| compute_gap_summary(&turns, h.synced_transcript_id, target_runtime))
+        .unwrap_or((0, Vec::new()));
+    let launch_opts = SessionLaunchOptions {
+        target_supports_resume: true,
+        gap_turn_count,
+        intervening_runtimes,
+        ..Default::default()
+    };
+    let decision = resolve_session_launch_v2(
         binding.as_ref(),
         None,
         target_runtime,
         target_model,
         latest_seq,
         HandoffReason::ManualSwitch,
+        &launch_opts,
     );
+    let to_model_clean = target_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
     match decision {
         SessionLaunchDecision::NativeResume { vendor_session_id } => CopilotLaunchContext {
@@ -1480,6 +1558,57 @@ fn prepare_copilot_launch_context(
             turns,
             switched_runtime: false,
         },
+        SessionLaunchDecision::DeltaResumeHandoff {
+            vendor_session_id,
+            from_seq,
+            from_runtime,
+            from_model,
+            intervening_runtimes,
+            reason,
+            ..
+        } => {
+            let state_header = build_copilot_state_header(current_yaml);
+            let payload = build_handoff_payload(&BuildHandoffInput {
+                mode: "delta_resume",
+                from_runtime: from_runtime.as_deref(),
+                to_runtime: target_runtime,
+                reason,
+                state_header: state_header.as_deref(),
+                turns: &turns,
+                allow_snapshot_file: true,
+                delta_from_seq: Some(from_seq),
+                intervening_runtimes: &intervening_runtimes,
+                neutral_style: false,
+                workspace_root: None,
+                context_window: None,
+                runtime_display_names: None,
+            });
+            let (handoff_block, manifest_info) = match payload {
+                Some(p) => match materialize_handoff_persistent(&p, "studio_copilot", scope_key) {
+                    Ok((rendered, info)) => (Some(rendered), Some(info)),
+                    Err(_) => (Some(p.inline_template), Some(p.manifest_info)),
+                },
+                None => (None, None),
+            };
+            let runtime_switch = Some(StudioCopilotRuntimeSwitchInfo::from_manifest(
+                from_runtime.unwrap_or_else(|| target_runtime.to_string()),
+                from_model,
+                target_runtime.to_string(),
+                to_model_clean,
+                reason,
+                !turns.is_empty(),
+                manifest_info.as_ref(),
+                intervening_runtimes,
+            ));
+            CopilotLaunchContext {
+                resume_session_id: Some(vendor_session_id),
+                handoff_block,
+                runtime_switch,
+                binding,
+                turns,
+                switched_runtime: true,
+            }
+        }
         SessionLaunchDecision::CrossRuntimeHandoff {
             from_runtime,
             from_model,
@@ -1487,32 +1616,33 @@ fn prepare_copilot_launch_context(
             ..
         } => {
             let state_header = build_copilot_state_header(current_yaml);
-            let payload = build_handoff_payload(&BuildHandoffInput {
-                mode: "cross_runtime_handoff",
-                from_runtime: from_runtime.as_deref(),
-                to_runtime: target_runtime,
+            let payload = build_handoff_payload(&BuildHandoffInput::standard(
+                "cross_runtime_handoff",
+                from_runtime.as_deref(),
+                target_runtime,
                 reason,
-                state_header: state_header.as_deref(),
-                turns: &turns,
-                allow_snapshot_file: true,
-            });
-            let handoff_block = payload.map(|p| {
-                materialize_handoff_in_stage_dir(&p, stage_dir)
-                    .map(|(rendered, _)| rendered)
-                    .unwrap_or(p.inline_template)
-            });
+                state_header.as_deref(),
+                &turns,
+                true,
+            ));
+            let (handoff_block, manifest_info) = match payload {
+                Some(p) => match materialize_handoff_persistent(&p, "studio_copilot", scope_key) {
+                    Ok((rendered, info)) => (Some(rendered), Some(info)),
+                    Err(_) => (Some(p.inline_template), Some(p.manifest_info)),
+                },
+                None => (None, None),
+            };
             let switched_runtime = from_runtime.as_deref() != Some(target_runtime);
-            let runtime_switch = Some(StudioCopilotRuntimeSwitchInfo {
-                from_runtime: from_runtime.unwrap_or_else(|| target_runtime.to_string()),
+            let runtime_switch = Some(StudioCopilotRuntimeSwitchInfo::from_manifest(
+                from_runtime.unwrap_or_else(|| target_runtime.to_string()),
                 from_model,
-                to_runtime: target_runtime.to_string(),
-                to_model: target_model
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string),
-                reason: reason.as_str().to_string(),
-                carried_context: !turns.is_empty(),
-            });
+                target_runtime.to_string(),
+                to_model_clean,
+                reason,
+                !turns.is_empty(),
+                manifest_info.as_ref(),
+                Vec::new(),
+            ));
             CopilotLaunchContext {
                 resume_session_id: None,
                 handoff_block,
@@ -2545,20 +2675,23 @@ pub async fn run_studio_copilot_chat(
         }
 
         let state_header = build_copilot_state_header(ws.before_yaml.as_deref());
-        let fallback_payload = build_handoff_payload(&BuildHandoffInput {
-            mode: "native_resume_fallback",
-            from_runtime: Some(cfg.runtime_id.as_str()),
-            to_runtime: cfg.runtime_id.as_str(),
-            reason: HandoffReason::NativeResumeFailed,
-            state_header: state_header.as_deref(),
-            turns: &launch_ctx.turns,
-            allow_snapshot_file: true,
-        });
-        let fallback_handoff = fallback_payload.map(|p| {
-            materialize_handoff_in_stage_dir(&p, &stage_dir)
-                .map(|(rendered, _)| rendered)
-                .unwrap_or(p.inline_template)
-        });
+        let safe_scope_for_fb = sanitize_session_id(&req.session_id);
+        let fallback_payload = build_handoff_payload(&BuildHandoffInput::standard(
+            "native_resume_fallback",
+            Some(cfg.runtime_id.as_str()),
+            cfg.runtime_id.as_str(),
+            HandoffReason::NativeResumeFailed,
+            state_header.as_deref(),
+            &launch_ctx.turns,
+            true,
+        ));
+        let (fallback_handoff, fallback_info) = match fallback_payload {
+            Some(p) => match materialize_handoff_persistent(&p, "studio_copilot", &safe_scope_for_fb) {
+                Ok((rendered, info)) => (Some(rendered), Some(info)),
+                Err(_) => (Some(p.inline_template), Some(p.manifest_info)),
+            },
+            None => (None, None),
+        };
 
         let retry_req = build_exec_req(fallback_handoff.as_deref(), None);
         active_prompt_text = retry_req.prompt.clone();
@@ -2576,14 +2709,16 @@ pub async fn run_studio_copilot_chat(
         .await;
 
         if !retry_outcome.has_failure() {
-            runtime_switch = Some(StudioCopilotRuntimeSwitchInfo {
-                from_runtime: cfg.runtime_id.clone(),
-                from_model: model_id_opt.clone(),
-                to_runtime: cfg.runtime_id.clone(),
-                to_model: model_id_opt.clone(),
-                reason: HandoffReason::NativeResumeFailed.as_str().to_string(),
-                carried_context: !launch_ctx.turns.is_empty(),
-            });
+            runtime_switch = Some(StudioCopilotRuntimeSwitchInfo::from_manifest(
+                cfg.runtime_id.clone(),
+                model_id_opt.clone(),
+                cfg.runtime_id.clone(),
+                model_id_opt.clone(),
+                HandoffReason::NativeResumeFailed,
+                !launch_ctx.turns.is_empty(),
+                fallback_info.as_ref(),
+                Vec::new(),
+            ));
         }
         outcome = retry_outcome;
     }
@@ -2644,6 +2779,8 @@ pub async fn run_studio_copilot_chat(
             .map(|t| HandoffToolEvidence {
                 call_id: Some(t.id.clone()),
                 name: t.title.clone(),
+                kind: Some(t.kind.clone()),
+                target: t.target.clone(),
                 input_preview: t.target.clone().unwrap_or_default(),
                 output_preview: t.output.clone(),
                 is_error: t.status == "error",
