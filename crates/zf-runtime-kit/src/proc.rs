@@ -52,6 +52,18 @@ impl SemVer {
     }
 }
 
+#[cfg(windows)]
+fn has_windows_exec_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("exe")
+                || ext.eq_ignore_ascii_case("cmd")
+                || ext.eq_ignore_ascii_case("bat")
+                || ext.eq_ignore_ascii_case("com")
+        })
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -64,7 +76,12 @@ fn is_executable_file(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o111 != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Windows 无法直接 spawn 无后缀的 POSIX shell shim（如 npm/pi 生成的 `#!/bin/sh` 包装脚本）
+        has_windows_exec_ext(path)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         true
     }
@@ -120,15 +137,24 @@ pub fn find_binary_with_extra_dirs(
 
     for dir in search_dirs {
         for name in candidates {
-            let direct = dir.join(name);
-            if is_executable_file(&direct) {
-                return Some(direct);
-            }
             #[cfg(windows)]
-            for ext in ["exe", "cmd", "bat"] {
-                let with_ext = dir.join(format!("{name}.{ext}"));
-                if is_executable_file(&with_ext) {
-                    return Some(with_ext);
+            {
+                let direct = dir.join(name);
+                if is_executable_file(&direct) {
+                    return Some(direct);
+                }
+                for ext in ["exe", "cmd", "bat", "com"] {
+                    let with_ext = dir.join(format!("{name}.{ext}"));
+                    if is_executable_file(&with_ext) {
+                        return Some(with_ext);
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let direct = dir.join(name);
+                if is_executable_file(&direct) {
+                    return Some(direct);
                 }
             }
         }
@@ -393,6 +419,27 @@ mod tests {
         let env = vec![("PATH".to_string(), tmp.path().display().to_string())];
         let got_env = find_binary(None, &[bin_name], &env);
         assert_eq!(got_env.as_deref(), Some(fake.as_path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn find_binary_skips_extensionless_shell_shim_on_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 同目录下同时存在无后缀 sh shim 与 .cmd 启动脚本时，必须跳过前者命中 .cmd
+        let shim = tmp.path().join("mock-agent");
+        let cmd = tmp.path().join("mock-agent.cmd");
+        std::fs::write(&shim, "#!/bin/sh\necho 1.0.0\n").unwrap();
+        std::fs::write(&cmd, "@ECHO off\r\necho 1.0.0\r\n").unwrap();
+
+        let env = vec![("PATH".to_string(), tmp.path().display().to_string())];
+        let got = find_binary(None, &["mock-agent"], &env);
+        assert_eq!(got.as_deref(), Some(cmd.as_path()));
+
+        // 若同时存在 .exe，应优先命中 .exe
+        let exe = tmp.path().join("mock-agent.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let got_exe = find_binary(None, &["mock-agent"], &env);
+        assert_eq!(got_exe.as_deref(), Some(exe.as_path()));
     }
 
     #[tokio::test]
