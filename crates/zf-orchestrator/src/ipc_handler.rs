@@ -413,114 +413,163 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         let parent_target_id = resolved_parent.as_ref().map(|(rid, _)| rid.clone());
                         let escalated_from = resolved_parent.and_then(|(_, esc)| esc);
 
-                        let mut message_id = None;
-                        if let Some(target_run_id) = &parent_target_id {
-                            let acceptance_vm =
-                                build_acceptance_summary_vm(&rep_out.deliverable_check);
-                            let esc_vm = escalated_from.as_ref().map(|(orig_node, _, orig_status)| {
-                                zf_contracts::prompts::EscalationNoteVm {
-                                    orig_node: orig_node.clone(),
-                                    orig_status: orig_status.clone(),
-                                }
-                            });
-                            let sig_info = rep_out
-                                .completion
-                                .as_ref()
-                                .and_then(|c| c.handoff.as_ref())
-                                .filter(|h| {
-                                    h.signal.kind != zf_contracts::model::HandoffSignalKind::None
-                                })
-                                .map(|h| {
-                                    let sk = match h.signal.kind {
-                                        zf_contracts::model::HandoffSignalKind::Replan => "replan",
-                                        zf_contracts::model::HandoffSignalKind::Escalate => {
-                                            "escalate"
-                                        }
-                                        zf_contracts::model::HandoffSignalKind::None => "none",
-                                    };
-                                    (sk.to_string(), h.signal.reason.clone())
-                                });
-                            let body = zf_contracts::prompts::render_prompt(
-                                zf_contracts::prompts::PromptTemplate::NodeEvent,
-                                &zf_contracts::prompts::NodeEventVm {
-                                    event_kind: "node_report".into(),
-                                    node_key: node_key.to_string(),
-                                    node_status: rep_out.node_status.clone(),
-                                    output: rep_out.report.output.clone(),
-                                    summary: rep_out.report.summary.clone(),
-                                    passed: rep_out.deliverable_check.passed,
-                                    completion_md_path: rep_out
-                                        .completion
-                                        .as_ref()
-                                        .map(|c| c.completion_md_path.clone()),
-                                    completion_json_path: rep_out
-                                        .completion
-                                        .as_ref()
-                                        .map(|c| c.completion_json_path.clone()),
-                                    escalation_note: esc_vm,
-                                    acceptance: Some(acceptance_vm),
-                                    handoff_signal: sig_info.as_ref().map(|(k, _)| k.clone()),
-                                    handoff_signal_reason: sig_info.and_then(|(_, r)| r),
-                                    ..Default::default()
-                                },
+                        // 三档编排推进决策：刹车信号 / error / wave_barrier / node_gate / autonomous 唤醒编排；
+                        // deterministic 与顺风 supervised 自动派发下游，零编排 LLM 中转！
+                        let advance_outcome = self
+                            .orchestrator
+                            .advance_scope_after_node_report(
+                                &claims.flow_id,
+                                node_key,
+                                &rep_out,
+                                self.on_delta.clone(),
                             )
-                            .text;
-                            let mut report_meta = serde_json::json!({
-                                "source": "node_report",
-                                "exit_status": "completed",
-                                "exit_status_label": "正常结束",
-                                "output": rep_out.report.output,
-                                "deliverables_complete": rep_out.deliverable_check.complete,
-                                "deliverables_passed": rep_out.deliverable_check.passed,
-                                "missing_artifacts": rep_out.deliverable_check.missing,
-                                "missing_reviews": rep_out.deliverable_check.missing_reviews,
-                                "stale_reviews": rep_out.deliverable_check.stale_reviews,
-                                "incomplete_children": rep_out.deliverable_check.incomplete_children,
-                                "completion_md_path": rep_out.completion.as_ref().map(|c| &c.completion_md_path),
-                                "completion_json_path": rep_out.completion.as_ref().map(|c| &c.completion_json_path),
-                                "deliverable_check": rep_out.deliverable_check,
+                            .unwrap_or_else(|e| crate::ScopeAdvanceOutcome::WakeOrchestrator {
+                                reason_kind: "error_exit".into(),
+                                detail: format!("自动推进失败：{e}"),
+                                wave_handoffs: Vec::new(),
                             });
-                            if let Some((orig_node, orig_run_id, orig_status)) = &escalated_from {
-                                if let Some(obj) = report_meta.as_object_mut() {
-                                    obj.insert(
-                                        "escalated_from_node_key".into(),
-                                        serde_json::json!(orig_node),
-                                    );
-                                    obj.insert(
-                                        "escalated_from_run_id".into(),
-                                        serde_json::json!(orig_run_id),
-                                    );
-                                    obj.insert(
-                                        "escalated_from_status".into(),
-                                        serde_json::json!(orig_status),
-                                    );
-                                }
-                            }
-                            if let Ok(sent) = self
-                                .orchestrator
-                                .send_agent_message(
-                                    &claims.flow_id,
-                                    claims.agent_run_id.as_deref(),
-                                    node_key,
-                                    target_run_id,
-                                    &body,
-                                    None,
+
+                        let (auto_advanced, dispatched_nodes, converged_scope_end, wake_reason, wake_detail, wave_handoffs) =
+                            match advance_outcome {
+                                crate::ScopeAdvanceOutcome::AutoAdvanced {
+                                    dispatched_nodes,
+                                    converged_scope_end,
+                                    ..
+                                } => (true, dispatched_nodes, converged_scope_end, None, None, Vec::new()),
+                                crate::ScopeAdvanceOutcome::WakeOrchestrator {
+                                    reason_kind,
+                                    detail,
+                                    wave_handoffs,
+                                } => (
+                                    false,
                                     Vec::new(),
-                                    report_meta,
-                                    self.on_delta.clone(),
+                                    false,
+                                    Some(reason_kind),
+                                    Some(detail),
+                                    wave_handoffs,
+                                ),
+                            };
+
+                        let mut message_id = None;
+                        if !auto_advanced {
+                            if let Some(target_run_id) = &parent_target_id {
+                                let acceptance_vm =
+                                    build_acceptance_summary_vm(&rep_out.deliverable_check);
+                                let esc_vm = escalated_from.as_ref().map(|(orig_node, _, orig_status)| {
+                                    zf_contracts::prompts::EscalationNoteVm {
+                                        orig_node: orig_node.clone(),
+                                        orig_status: orig_status.clone(),
+                                    }
+                                });
+                                let sig_info = rep_out
+                                    .completion
+                                    .as_ref()
+                                    .and_then(|c| c.handoff.as_ref())
+                                    .filter(|h| {
+                                        h.signal.kind != zf_contracts::model::HandoffSignalKind::None
+                                    })
+                                    .map(|h| {
+                                        let sk = match h.signal.kind {
+                                            zf_contracts::model::HandoffSignalKind::Replan => "replan",
+                                            zf_contracts::model::HandoffSignalKind::Escalate => {
+                                                "escalate"
+                                            }
+                                            zf_contracts::model::HandoffSignalKind::None => "none",
+                                        };
+                                        (sk.to_string(), h.signal.reason.clone())
+                                    });
+                                let mut body = zf_contracts::prompts::render_prompt(
+                                    zf_contracts::prompts::PromptTemplate::NodeEvent,
+                                    &zf_contracts::prompts::NodeEventVm {
+                                        event_kind: "node_report".into(),
+                                        node_key: node_key.to_string(),
+                                        node_status: rep_out.node_status.clone(),
+                                        output: rep_out.report.output.clone(),
+                                        summary: rep_out.report.summary.clone(),
+                                        passed: rep_out.deliverable_check.passed,
+                                        completion_md_path: rep_out
+                                            .completion
+                                            .as_ref()
+                                            .map(|c| c.completion_md_path.clone()),
+                                        completion_json_path: rep_out
+                                            .completion
+                                            .as_ref()
+                                            .map(|c| c.completion_json_path.clone()),
+                                        escalation_note: esc_vm,
+                                        acceptance: Some(acceptance_vm),
+                                        handoff_signal: sig_info.as_ref().map(|(k, _)| k.clone()),
+                                        handoff_signal_reason: sig_info.and_then(|(_, r)| r),
+                                        ..Default::default()
+                                    },
                                 )
-                                .await
-                            {
-                                if escalated_from.is_some() {
-                                    if let Some(rid) = claims
-                                        .agent_run_id
-                                        .as_deref()
-                                        .or_else(|| sender_sess.as_ref().map(|s| s.run_id.as_str()))
-                                    {
-                                        let _ = store.mark_agent_session_parent_notified(rid, true);
+                                .text;
+                                if let Some(ref d) = wake_detail.as_deref().filter(|s| !s.trim().is_empty()) {
+                                    body.push_str(&format!("\n\n[编排调度提示 · {}]\n{d}", wake_reason.as_deref().unwrap_or("wake")));
+                                }
+                                if !wave_handoffs.is_empty() {
+                                    body.push_str("\n\n### 本波次节点 Handoff 汇总");
+                                    for (wk, wh) in &wave_handoffs {
+                                        body.push_str(&format!("\n- `{wk}`：{}", wh.summary.trim()));
                                     }
                                 }
-                                message_id = Some(sent.message_id);
+                                let mut report_meta = serde_json::json!({
+                                    "source": "node_report",
+                                    "exit_status": "completed",
+                                    "exit_status_label": "正常结束",
+                                    "output": rep_out.report.output,
+                                    "wake_reason": wake_reason,
+                                    "deliverables_complete": rep_out.deliverable_check.complete,
+                                    "deliverables_passed": rep_out.deliverable_check.passed,
+                                    "missing_artifacts": rep_out.deliverable_check.missing,
+                                    "missing_reviews": rep_out.deliverable_check.missing_reviews,
+                                    "stale_reviews": rep_out.deliverable_check.stale_reviews,
+                                    "incomplete_children": rep_out.deliverable_check.incomplete_children,
+                                    "completion_md_path": rep_out.completion.as_ref().map(|c| &c.completion_md_path),
+                                    "completion_json_path": rep_out.completion.as_ref().map(|c| &c.completion_json_path),
+                                    "deliverable_check": rep_out.deliverable_check,
+                                });
+                                if let Some((orig_node, orig_run_id, orig_status)) = &escalated_from {
+                                    if let Some(obj) = report_meta.as_object_mut() {
+                                        obj.insert(
+                                            "escalated_from_node_key".into(),
+                                            serde_json::json!(orig_node),
+                                        );
+                                        obj.insert(
+                                            "escalated_from_run_id".into(),
+                                            serde_json::json!(orig_run_id),
+                                        );
+                                        obj.insert(
+                                            "escalated_from_status".into(),
+                                            serde_json::json!(orig_status),
+                                        );
+                                    }
+                                }
+                                if let Ok(sent) = self
+                                    .orchestrator
+                                    .send_agent_message(
+                                        &claims.flow_id,
+                                        claims.agent_run_id.as_deref(),
+                                        node_key,
+                                        target_run_id,
+                                        &body,
+                                        None,
+                                        Vec::new(),
+                                        report_meta,
+                                        self.on_delta.clone(),
+                                    )
+                                    .await
+                                {
+                                    if escalated_from.is_some() {
+                                        if let Some(rid) = claims
+                                            .agent_run_id
+                                            .as_deref()
+                                            .or_else(|| sender_sess.as_ref().map(|s| s.run_id.as_str()))
+                                        {
+                                            let _ = store.mark_agent_session_parent_notified(rid, true);
+                                        }
+                                    }
+                                    message_id = Some(sent.message_id);
+                                }
                             }
                         }
 
@@ -529,6 +578,10 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                             data: serde_json::json!({
                                 "reported": true,
                                 "finished": true,
+                                "auto_advanced": auto_advanced,
+                                "dispatched_nodes": dispatched_nodes,
+                                "converged_scope_end": converged_scope_end,
+                                "wake_reason": wake_reason,
                                 "node_key": rep_out.report.node_key,
                                 "node_status": rep_out.node_status,
                                 "parent_orchestrator": rep_out.report.parent_orchestrator,
@@ -810,6 +863,36 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         None,
                     )
                     .await
+            }
+
+            IpcCommand::WaveContinue {
+                scope_node_key,
+                focus,
+            } => {
+                let eff_scope = scope_node_key
+                    .as_deref()
+                    .or_else(|| claims.orchestrator_scope());
+                match self.orchestrator.continue_scope_wave(
+                    &claims.flow_id,
+                    eff_scope,
+                    focus.as_deref(),
+                    self.on_delta.clone(),
+                ) {
+                    Ok(dispatched) => {
+                        self.emit_updates(&claims.flow_id, false);
+                        IpcResponse::Ok {
+                            data: serde_json::json!({
+                                "continued": true,
+                                "scope": eff_scope,
+                                "dispatched_nodes": dispatched,
+                            }),
+                        }
+                    }
+                    Err(e) => IpcResponse::Err {
+                        code: "WAVE_CONTINUE_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
             }
 
             // 6. 其他引擎命令（含阻塞式 Ask / PermissionRequest / ReviewSubmit / review_gate / PlanGate）

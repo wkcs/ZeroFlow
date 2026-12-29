@@ -848,6 +848,10 @@ impl EngineIpcHandler {
                     },
                 }
             }
+            IpcCommand::WaveContinue { .. } => IpcResponse::Err {
+                code: "REQUIRES_ORCHESTRATOR".into(),
+                message: "`wave.continue` 需要由编排监督宿主（OrchestratorIpcHandler）处理".into(),
+            },
             IpcCommand::GraphPatch { patch_json } => {
                 // v4.0 事务型热改图：优先识别 GraphPatchTx（AI 提议必须进入人工审批门禁；人类可直接应用）
                 if let Ok(tx) = serde_json::from_value::<zf_contracts::model::GraphPatchTx>(
@@ -862,6 +866,39 @@ impl EngineIpcHandler {
                                 code: "PATCH_FAILED".into(),
                                 message: e.to_string(),
                             },
+                        };
+                    }
+                    let wf_opt = self
+                        .engine
+                        .store()
+                        .get_flow(flow_id)
+                        .ok()
+                        .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok());
+                    let allow_live = wf_opt.as_ref().is_some_and(|w| {
+                        w.orchestrator.allow_live_patch || w.security_floor.allow_orchestrator_patch
+                    });
+                    let require_approval = wf_opt
+                        .as_ref()
+                        .is_none_or(|w| w.security_floor.require_approval_for_patch);
+                    if allow_live && !require_approval {
+                        return match self.engine.apply_graph_patch_tx(
+                            flow_id,
+                            tx,
+                            "orchestrator_live_patch",
+                        ) {
+                            Ok(outcome) => IpcResponse::Ok {
+                                data: serde_json::to_value(outcome).unwrap_or_default(),
+                            },
+                            Err(e) => IpcResponse::Err {
+                                code: "PATCH_FAILED".into(),
+                                message: e.to_string(),
+                            },
+                        };
+                    }
+                    if !allow_live && !require_approval {
+                        return IpcResponse::Err {
+                            code: "PATCH_FORBIDDEN".into(),
+                            message: "当前工作流未开启 `orchestrator.allow_live_patch` 或 `security_floor.allow_orchestrator_patch`，禁止编排直接热改图".into(),
                         };
                     }
                     let reason = if tx.reason.trim().is_empty() {
@@ -1444,9 +1481,23 @@ impl EngineIpcHandler {
                 v
             })
             .collect();
+        let stale_artifacts: Vec<String> = self
+            .engine
+            .store()
+            .list_stale_artifact_versions(flow_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| a.artifact_key)
+            .collect();
+        let orchestration_mode = wf
+            .as_ref()
+            .map(|w| w.effective_orchestration_mode().as_str())
+            .unwrap_or("autonomous");
         IpcResponse::Ok {
             data: serde_json::json!({
                 "flow": flow,
+                "orchestration_mode": orchestration_mode,
+                "stale_artifacts": stale_artifacts,
                 "inputs": inputs,
                 "user_request": user_request,
                 "caller": {

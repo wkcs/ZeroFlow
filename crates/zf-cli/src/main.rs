@@ -89,6 +89,11 @@ enum TopCmd {
         #[command(subcommand)]
         sub: DynamicCmd,
     },
+    /// Wave 并发波次推进控制（`supervised` 屏障放行）
+    Wave {
+        #[command(subcommand)]
+        sub: WaveCmd,
+    },
     /// 编排异步派发、唤醒续跑与中止（仅限编排 Agent / 人类）
     Dispatch {
         #[command(subcommand)]
@@ -931,6 +936,17 @@ enum NodeCmd {
 }
 
 #[derive(Debug, Subcommand)]
+enum WaveCmd {
+    /// 在 `supervised` Wave 屏障审视或活图调整后放行下一波次
+    Continue {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        focus: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum DynamicCmd {
     /// 展开 dynamic=true 节点（可自动解析上游 plan_source，也可通过 --from-file 或 --items-json 显式裂化）
     Expand {
@@ -1105,7 +1121,7 @@ enum DispatchCmd {
     Run {
         #[arg(long)]
         target: String,
-        #[arg(long, default_value = "")]
+        #[arg(long, alias = "focus", default_value = "")]
         brief: String,
     },
     /// 异步唤醒同一节点 Agent 会话继续执行（--message 可指定自定义唤醒提示词）
@@ -2254,6 +2270,12 @@ async fn main() -> Result<()> {
                     IpcCommand::NodeVerifyRun { node_key: node }
                 }
             }
+        },
+        TopCmd::Wave { sub } => match sub {
+            WaveCmd::Continue { scope, focus } => IpcCommand::WaveContinue {
+                scope_node_key: scope,
+                focus,
+            },
         },
         TopCmd::Dynamic { sub } => match sub {
             DynamicCmd::Expand {

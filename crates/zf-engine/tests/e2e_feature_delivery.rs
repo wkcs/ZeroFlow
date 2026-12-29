@@ -546,6 +546,7 @@ nodes:
                     model: None,
                     depends_on: vec![],
                     inputs: Default::default(),
+                    ..Default::default()
                 },
                 DynamicSplitItem {
                     id: "part-b".into(),
@@ -556,6 +557,7 @@ nodes:
                     model: None,
                     depends_on: vec![],
                     inputs: Default::default(),
+                    ..Default::default()
                 },
             ],
             vec![DynamicSplitEdge {
@@ -811,6 +813,7 @@ fn update_node_agent_covers_static_workflow_template_dynamic_and_guards() {
                     model: None,
                     depends_on: vec![],
                     inputs: Default::default(),
+                    ..Default::default()
                 },
                 DynamicSplitItem {
                     id: "billing".into(),
@@ -821,6 +824,7 @@ fn update_node_agent_covers_static_workflow_template_dynamic_and_guards() {
                     model: None,
                     depends_on: vec![],
                     inputs: Default::default(),
+                    ..Default::default()
                 },
             ],
             vec![],
@@ -937,6 +941,7 @@ fn feature_delivery_dynamic_split_preserves_workflow_agents_and_inner_graph() {
                     model: Some("fake-model".into()),
                     depends_on: vec![],
                     inputs: Default::default(),
+                    ..Default::default()
                 },
                 DynamicSplitItem {
                     id: "slice-b".into(),
@@ -947,6 +952,7 @@ fn feature_delivery_dynamic_split_preserves_workflow_agents_and_inner_graph() {
                     model: None,
                     depends_on: vec!["slice-a".into()],
                     inputs: Default::default(),
+                    ..Default::default()
                 },
             ],
             vec![],

@@ -15,8 +15,8 @@ use zf_contracts::agent::{normalize_agent_id, parse_agent_markdown, AgentHookCon
 use zf_contracts::dsl::{
     default_outputs_for_kind, find_node_spec, is_plain_chat_workflow_id, parse_workflow_yaml,
     resolve_merged_execution_config, AgentConfigLayer, ArtifactSpec, ConsumeInjectMode,
-    EffectiveNodeConfig, NodeKind, NodeSpec, OutputPortSpec, ReminderRole, RuntimeDefaultsLayer,
-    WorkflowSpec, WorkspaceMergeLayer,
+    EffectiveNodeConfig, NodeGate, NodeKind, NodeSpec, OrchestrationMode, OutputPortSpec,
+    ReminderRole, RuntimeDefaultsLayer, WorkflowSpec, WorkspaceMergeLayer,
 };
 use zf_contracts::model::{
     ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, ArtifactType,
@@ -34,7 +34,7 @@ use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, EnvPair, ExecRequest, ToolPolicySpec,
 };
 use zf_contracts::zeroflow_vcs::vcs::{WorktreeLease, WorktreeSpec};
-use zf_engine::{render_review_feedback, EngineError, WorkflowEngine};
+use zf_engine::{render_review_feedback, EngineError, NodeReportOutcome, WorkflowEngine};
 use zf_host::{RunTokenSigner, ZeroFlowZpfHost};
 use zf_store::{
     AgentMessageRecord, AgentSessionRecord, ApprovalRecord, HandoffReason, NewTranscriptItem,
@@ -1123,6 +1123,498 @@ pub struct OrchestratorService {
     finish_nudges: Arc<StdMutex<HashMap<String, u32>>>,
 }
 
+/// 节点完成后的三档编排推进结果（v7.0 Phase 3）。
+#[derive(Debug, Clone)]
+pub enum ScopeAdvanceOutcome {
+    /// 引擎确定性自动派发了下游节点或静默等待同波次收敛（无需唤醒编排 LLM）。
+    AutoAdvanced {
+        dispatched_nodes: Vec<String>,
+        converged_scope_end: bool,
+        waiting_in_flight: bool,
+    },
+    /// 触发刹车信号、Wave 屏障、显式闸门或 `autonomous` 常规唤醒。
+    WakeOrchestrator {
+        reason_kind: String,
+        detail: String,
+        wave_handoffs: Vec<(String, zf_contracts::model::HandoffPacket)>,
+    },
+}
+
+/// 递归解析指定作用域（顶层 `None` 或子工作流/动态容器 `Some(scope)`）生效的编排模式。
+pub fn resolve_scope_orchestration_mode(
+    wf: &WorkflowSpec,
+    scope_opt: Option<&str>,
+) -> OrchestrationMode {
+    let mut mode = wf.effective_orchestration_mode();
+    let Some(scope) = scope_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return mode;
+    };
+    let mut nodes_slice = wf.nodes.as_slice();
+    let mut acc = String::new();
+    for seg in scope.split('/') {
+        if seg.trim().is_empty() {
+            continue;
+        }
+        acc = if acc.is_empty() {
+            seg.to_string()
+        } else {
+            format!("{acc}/{seg}")
+        };
+        if let Some(ns) = nodes_slice.iter().find(|n| n.id == seg || n.id == acc) {
+            if let Some(ref sub) = ns.workflow {
+                mode = sub.effective_orchestration_mode(mode);
+                nodes_slice = sub.nodes.as_slice();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    mode
+}
+
+/// 节点完成后由编排内核统一推进（实现 `deterministic` / `supervised` / `autonomous` 三档分流）。
+impl OrchestratorService {
+    /// 启动指定 `deterministic` / `supervised` 作用域的首批就绪节点（零编排 LLM 介入）。
+    pub fn start_deterministic_scope(
+        &self,
+        flow_id: &str,
+        scope_opt: Option<&str>,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<Vec<String>, OrchestratorError> {
+        let store = self.engine.store();
+        let start_key = match scope_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sc) => format!("{sc}/start"),
+            None => "start".to_string(),
+        };
+        if let Ok(st_node) = store.get_node(flow_id, &start_key) {
+            if matches!(st_node.status.as_str(), "pending" | "ready") {
+                let _ = self.engine.complete_node_with_output(
+                    flow_id,
+                    &start_key,
+                    Some("next"),
+                    Some("deterministic 自动启动"),
+                );
+            }
+        }
+        let dispatched = self.dispatch_ready_nodes_in_scope(flow_id, scope_opt, "", None, on_delta)?;
+        if !dispatched.is_empty() {
+            let _ = store.append_event(
+                flow_id,
+                "deterministic_dispatch",
+                "engine",
+                scope_opt,
+                &serde_json::json!({
+                    "scope": scope_opt,
+                    "dispatched_nodes": dispatched,
+                }),
+            );
+        }
+        Ok(dispatched)
+    }
+
+    /// 编排在 `supervised` Wave 屏障审视或活图调整后显式放行当前最新活跃波次。
+    pub fn continue_scope_wave(
+        &self,
+        flow_id: &str,
+        scope_opt: Option<&str>,
+        focus: Option<&str>,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<Vec<String>, OrchestratorError> {
+        let brief = focus.unwrap_or("").trim();
+        let wave_plan = self
+            .engine
+            .inspect_scope_waves(flow_id, scope_opt)
+            .map_err(OrchestratorError::Engine)?;
+        let dispatched = if let Some(idx) = wave_plan.active_wave_index {
+            self.dispatch_ready_nodes_in_scope(
+                flow_id,
+                scope_opt,
+                brief,
+                Some(idx),
+                on_delta,
+            )?
+        } else {
+            Vec::new()
+        };
+        let _ = self.engine.store().append_event(
+            flow_id,
+            "wave_continued",
+            "orchestrator",
+            scope_opt,
+            &serde_json::json!({
+                "scope": scope_opt,
+                "active_wave_index": wave_plan.active_wave_index,
+                "dispatched_nodes": dispatched,
+                "focus": (!brief.is_empty()).then_some(brief),
+            }),
+        );
+        Ok(dispatched)
+    }
+
+    /// 节点完成回报后的核心三档状态推进决策：
+    /// 1. `replan` / `escalate` 刹车信号（全模式最高优先级）立刻挂起自动推进；
+    /// 2. `error` 出口或未通过核验立即唤醒编排；
+    /// 3. 按作用域 `OrchestrationMode` 执行确定性自动推进、Wave 屏障唤醒或全自主唤醒。
+    pub fn advance_scope_after_node_report(
+        &self,
+        flow_id: &str,
+        reported_node_key: &str,
+        rep_out: &NodeReportOutcome,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<ScopeAdvanceOutcome, OrchestratorError> {
+        let store = self.engine.store();
+        let flow = store.get_flow(flow_id)?;
+        let wf = parse_workflow_yaml(&flow.workflow_yaml)
+            .map_err(|e| OrchestratorError::Engine(EngineError::Dsl(e)))?;
+        let node = store.get_node(flow_id, reported_node_key)?;
+        let scope_opt = node.parent_node_key.as_deref();
+        let mode = resolve_scope_orchestration_mode(&wf, scope_opt);
+
+        // 1. 刹车信号检查（所有模式最高优先级！）
+        if let Some(sig) = rep_out
+            .completion
+            .as_ref()
+            .and_then(|c| c.handoff.as_ref())
+            .map(|h| &h.signal)
+            .filter(|s| s.kind != HandoffSignalKind::None)
+        {
+            let sig_str = match sig.kind {
+                HandoffSignalKind::Replan => "replan",
+                HandoffSignalKind::Escalate => "escalate",
+                HandoffSignalKind::None => "none",
+            };
+            let detail = sig
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("上游节点上报控制面刹车信号");
+            let _ = store.append_event(
+                flow_id,
+                "orchestration_brake_triggered",
+                "engine",
+                Some(reported_node_key),
+                &serde_json::json!({
+                    "node_key": reported_node_key,
+                    "scope": scope_opt,
+                    "mode": mode.as_str(),
+                    "signal": sig_str,
+                    "reason": detail,
+                }),
+            );
+            return Ok(ScopeAdvanceOutcome::WakeOrchestrator {
+                reason_kind: format!("brake_{sig_str}"),
+                detail: format!("节点 `{reported_node_key}` 触发 `{sig_str}` 刹车：{detail}"),
+                wave_handoffs: Vec::new(),
+            });
+        }
+
+        // 2. 异常出口或门禁未通过 -> 立刻唤醒编排
+        if rep_out.report.output == "error" || !rep_out.deliverable_check.passed {
+            return Ok(ScopeAdvanceOutcome::WakeOrchestrator {
+                reason_kind: "error_exit".into(),
+                detail: format!(
+                    "节点 `{reported_node_key}` 出口为 `{}`，暂停自动推进并唤醒编排处理",
+                    rep_out.report.output
+                ),
+                wave_handoffs: Vec::new(),
+            });
+        }
+
+        // 3. 按模式分流
+        match mode {
+            OrchestrationMode::Autonomous => Ok(ScopeAdvanceOutcome::WakeOrchestrator {
+                reason_kind: "autonomous".into(),
+                detail: String::new(),
+                wave_handoffs: Vec::new(),
+            }),
+            OrchestrationMode::Deterministic => {
+                let end_key = match scope_opt {
+                    Some(sc) => format!("{sc}/end"),
+                    None => "end".to_string(),
+                };
+                // 检查是否已推进到 end 就绪态
+                if let Ok(end_node) = store.get_node(flow_id, &end_key) {
+                    if end_node.status == "ready" {
+                        let _ = self.engine.complete_node_with_output(
+                            flow_id,
+                            &end_key,
+                            Some("next"),
+                            Some("deterministic 自动收敛"),
+                        );
+                        if let Some(parent_sc) = scope_opt {
+                            let parent_rec = store.get_node(flow_id, parent_sc)?;
+                            let outer_mode = resolve_scope_orchestration_mode(
+                                &wf,
+                                parent_rec.parent_node_key.as_deref(),
+                            );
+                            if outer_mode == OrchestrationMode::Deterministic {
+                                let _ = self.engine.complete_node_with_output(
+                                    flow_id,
+                                    parent_sc,
+                                    Some("next"),
+                                    Some("子工作流 deterministic 自动收敛"),
+                                );
+                                let outer_dispatched = self.dispatch_ready_nodes_in_scope(
+                                    flow_id,
+                                    parent_rec.parent_node_key.as_deref(),
+                                    "",
+                                    None,
+                                    on_delta,
+                                )?;
+                                return Ok(ScopeAdvanceOutcome::AutoAdvanced {
+                                    dispatched_nodes: outer_dispatched,
+                                    converged_scope_end: true,
+                                    waiting_in_flight: false,
+                                });
+                            }
+                            return Ok(ScopeAdvanceOutcome::WakeOrchestrator {
+                                reason_kind: "scope_converged".into(),
+                                detail: format!("子作用域 `{parent_sc}` 已自动收敛，待外层编排验收"),
+                                wave_handoffs: Vec::new(),
+                            });
+                        }
+                        return Ok(ScopeAdvanceOutcome::AutoAdvanced {
+                            dispatched_nodes: Vec::new(),
+                            converged_scope_end: true,
+                            waiting_in_flight: false,
+                        });
+                    }
+                }
+
+                let dispatched =
+                    self.dispatch_ready_nodes_in_scope(flow_id, scope_opt, "", None, on_delta)?;
+                let waiting_in_flight = dispatched.is_empty()
+                    && self.scope_has_in_flight_nodes(flow_id, scope_opt);
+                if !dispatched.is_empty() {
+                    let _ = store.append_event(
+                        flow_id,
+                        "deterministic_dispatch",
+                        "engine",
+                        scope_opt,
+                        &serde_json::json!({
+                            "trigger_node": reported_node_key,
+                            "dispatched_nodes": dispatched,
+                        }),
+                    );
+                }
+                Ok(ScopeAdvanceOutcome::AutoAdvanced {
+                    dispatched_nodes: dispatched,
+                    converged_scope_end: false,
+                    waiting_in_flight,
+                })
+            }
+            OrchestrationMode::Supervised => {
+                // 若节点显式声明了 gate: orchestrator -> 唤醒编排过目
+                if let Some(ns) = find_node_spec(&wf, reported_node_key) {
+                    if ns.gate == NodeGate::Orchestrator {
+                        return Ok(ScopeAdvanceOutcome::WakeOrchestrator {
+                            reason_kind: "node_gate".into(),
+                            detail: format!("节点 `{reported_node_key}` 配置了 `gate: orchestrator`"),
+                            wave_handoffs: Vec::new(),
+                        });
+                    }
+                }
+
+                // 检查作用域 Wave 屏障（动态多波次容器或显式 ≥2 波次且跨波次收敛）
+                let is_dynamic_scope = scope_opt
+                    .and_then(|sc| store.get_node(flow_id, sc).ok())
+                    .is_some_and(|n| n.is_dynamic);
+                let wave_plan = self
+                    .engine
+                    .inspect_scope_waves(flow_id, scope_opt)
+                    .map_err(OrchestratorError::Engine)?;
+
+                if is_dynamic_scope && wave_plan.waves.len() >= 2 {
+                    let reported_wave_idx = wave_plan
+                        .waves
+                        .iter()
+                        .position(|w| w.tasks.iter().any(|t| t.node_key == reported_node_key));
+                    if let Some(widx) = reported_wave_idx {
+                        let w = &wave_plan.waves[widx];
+                        if !w.ready_nodes.is_empty() {
+                            let dispatched = self.dispatch_ready_nodes_in_scope(
+                                flow_id,
+                                scope_opt,
+                                "",
+                                Some(widx),
+                                on_delta,
+                            )?;
+                            return Ok(ScopeAdvanceOutcome::AutoAdvanced {
+                                dispatched_nodes: dispatched,
+                                converged_scope_end: false,
+                                waiting_in_flight: false,
+                            });
+                        }
+                        if w.has_running || !w.all_terminal {
+                            return Ok(ScopeAdvanceOutcome::AutoAdvanced {
+                                dispatched_nodes: Vec::new(),
+                                converged_scope_end: false,
+                                waiting_in_flight: true,
+                            });
+                        }
+                        // 本 Wave 已全部收敛
+                        if widx + 1 < wave_plan.waves.len() {
+                            let next_wave_nodes: Vec<String> = wave_plan.waves[widx + 1]
+                                .tasks
+                                .iter()
+                                .map(|t| t.node_key.clone())
+                                .collect();
+                            let handoffs =
+                                self.engine.collect_wave_handoffs(flow_id, scope_opt, widx);
+                            let _ = store.append_event(
+                                flow_id,
+                                "wave_barrier_reached",
+                                "engine",
+                                scope_opt,
+                                &serde_json::json!({
+                                    "scope": scope_opt,
+                                    "wave_index": widx,
+                                    "next_wave_index": widx + 1,
+                                    "next_wave_nodes": next_wave_nodes,
+                                    "handoff_count": handoffs.len(),
+                                }),
+                            );
+                            return Ok(ScopeAdvanceOutcome::WakeOrchestrator {
+                                reason_kind: "wave_barrier".into(),
+                                detail: format!(
+                                    "Wave {widx} 已全部收敛，已冻结 Wave {}（{:?}）等待编排过目。审阅无误后可调用 `zf wave continue{}` 放行，或先提交 `zf graph patch` 调整后续波次",
+                                    widx + 1,
+                                    next_wave_nodes,
+                                    scope_opt
+                                        .map(|s| format!(" --scope {s}"))
+                                        .unwrap_or_default()
+                                ),
+                                wave_handoffs: handoffs,
+                            });
+                        }
+                        // 最后一个 Wave 收敛
+                        let handoffs =
+                            self.engine.collect_wave_handoffs(flow_id, scope_opt, widx);
+                        return Ok(ScopeAdvanceOutcome::WakeOrchestrator {
+                            reason_kind: "scope_converged".into(),
+                            detail: format!("动态波次作用域 `{}` 全部 Wave 已收敛", scope_opt.unwrap_or("root")),
+                            wave_handoffs: handoffs,
+                        });
+                    }
+                }
+
+                // 常规 supervised 流：若 end 就绪则交由顶层编排终审归档，否则自动派发就绪下游节点
+                let end_key = match scope_opt {
+                    Some(sc) => format!("{sc}/end"),
+                    None => "end".to_string(),
+                };
+                if let Ok(end_node) = store.get_node(flow_id, &end_key) {
+                    if end_node.status == "ready" {
+                        return Ok(ScopeAdvanceOutcome::WakeOrchestrator {
+                            reason_kind: "scope_converged".into(),
+                            detail: format!("作用域 `{}` 全部前置节点已完成，等待编排终审/归档", scope_opt.unwrap_or("root")),
+                            wave_handoffs: Vec::new(),
+                        });
+                    }
+                }
+                let dispatched =
+                    self.dispatch_ready_nodes_in_scope(flow_id, scope_opt, "", None, on_delta)?;
+                let waiting_in_flight = dispatched.is_empty()
+                    && self.scope_has_in_flight_nodes(flow_id, scope_opt);
+                Ok(ScopeAdvanceOutcome::AutoAdvanced {
+                    dispatched_nodes: dispatched,
+                    converged_scope_end: false,
+                    waiting_in_flight,
+                })
+            }
+        }
+    }
+
+    fn scope_has_in_flight_nodes(&self, flow_id: &str, scope_opt: Option<&str>) -> bool {
+        self.engine
+            .store()
+            .list_nodes(flow_id)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|n| {
+                n.parent_node_key.as_deref() == scope_opt
+                    && n.kind != "start"
+                    && n.kind != "end"
+                    && matches!(
+                        n.status.as_str(),
+                        "running"
+                            | "expanding"
+                            | "verifying"
+                            | "reworking"
+                            | "waiting_review"
+                            | "waiting_approval"
+                    )
+            })
+    }
+
+    fn dispatch_ready_nodes_in_scope(
+        &self,
+        flow_id: &str,
+        scope_opt: Option<&str>,
+        brief: &str,
+        wave_filter: Option<usize>,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<Vec<String>, OrchestratorError> {
+        let store = self.engine.store();
+        let wave_plan = self
+            .engine
+            .inspect_scope_waves(flow_id, scope_opt)
+            .map_err(OrchestratorError::Engine)?;
+        let max_conc = wave_plan.max_concurrency.max(1) as usize;
+
+        let all_nodes = store.list_nodes(flow_id)?;
+        let in_flight = all_nodes
+            .iter()
+            .filter(|n| {
+                n.parent_node_key.as_deref() == scope_opt
+                    && n.kind != "start"
+                    && n.kind != "end"
+                    && matches!(n.status.as_str(), "running" | "expanding" | "verifying" | "reworking")
+            })
+            .count();
+        let available_slots = max_conc.saturating_sub(in_flight);
+        if available_slots == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut candidates: Vec<String> = match wave_filter {
+            Some(idx) => wave_plan
+                .waves
+                .get(idx)
+                .map(|w| w.ready_nodes.clone())
+                .unwrap_or_default(),
+            None => all_nodes
+                .iter()
+                .filter(|n| {
+                    n.parent_node_key.as_deref() == scope_opt
+                        && n.kind != "start"
+                        && n.kind != "end"
+                        && n.status == "ready"
+                })
+                .map(|n| n.node_key.clone())
+                .collect(),
+        };
+        candidates.sort();
+        candidates.truncate(available_slots);
+
+        let dispatcher = scope_opt.unwrap_or("_orchestrator");
+        let mut dispatched = Vec::new();
+        for nk in candidates {
+            if self
+                .dispatch_node_async(flow_id, &nk, brief, None, dispatcher, on_delta.clone())
+                .is_ok()
+            {
+                dispatched.push(nk);
+            }
+        }
+        Ok(dispatched)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 impl OrchestratorService {
     pub fn new(
         engine: WorkflowEngine,
@@ -8097,6 +8589,7 @@ impl OrchestratorService {
             isolation: nspec.isolation,
             role_contract: nspec.role_contract.clone(),
             verify: nspec.verify.clone(),
+            gate: nspec.gate,
         };
 
         let inherited_session = self.resolve_inherited_session_runtime_model(
@@ -10663,6 +11156,7 @@ pub fn preview_merged_agent_config(
         name: "Preview".into(),
         version: "1.0.0".into(),
         description: None,
+        orchestration_mode: None,
         inputs: Default::default(),
         orchestrator: zf_contracts::dsl::OrchestratorSpec {
             agent: agent_id.to_string(),
@@ -10670,6 +11164,7 @@ pub fn preview_merged_agent_config(
             model: None,
             reasoning_effort: None,
             extra_prompt: None,
+            allow_live_patch: false,
         },
         shared: Default::default(),
         security_floor: Default::default(),

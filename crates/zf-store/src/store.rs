@@ -11,9 +11,9 @@ use thiserror::Error;
 use zf_contracts::agent::{AgentHookConfig, ToolsPolicy};
 use zf_contracts::dsl::OutputPortSpec;
 use zf_contracts::model::{
-    ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, ArtifactType,
-    ArtifactVersionMeta, CommentSeverity, ContextCheckpointRecord, DevTraceSpan, DiffSide,
-    FlowEvent, FlowLedgerEntry, InlineComment, InlineCommentThread, LedgerEntryKind,
+    ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, ArtifactLineageRef,
+    ArtifactType, ArtifactVersionMeta, CommentSeverity, ContextCheckpointRecord, DevTraceSpan,
+    DiffSide, FlowEvent, FlowLedgerEntry, InlineComment, InlineCommentThread, LedgerEntryKind,
     NextRecommendedAction, NodeMetricRecord, NotificationChannelKind, NotificationChannelRecord,
     RsiProposalRecord, ThreadStatus,
 };
@@ -250,6 +250,24 @@ pub struct ArtifactVersionRecord {
     pub registered_by: String,
     pub metadata: BTreeMap<String, serde_json::Value>,
     pub created_at: String,
+    /// 产出该版本的追踪 Span ID（可选）。
+    #[serde(default)]
+    pub produced_by_span_id: Option<String>,
+    /// 本版本派生自哪些上游交付件版本与哈希。
+    #[serde(default)]
+    pub derived_from: Vec<ArtifactLineageRef>,
+    /// 装配该回合时使用的提示词模板短哈希。
+    #[serde(default)]
+    pub template_version: Option<String>,
+    /// 产出该版本的模型 ID。
+    #[serde(default)]
+    pub model_id: Option<String>,
+    /// 当时生效的演化覆写/Playbook 规则 ID 列表。
+    #[serde(default)]
+    pub active_lesson_ids: Vec<String>,
+    /// 当依赖的上游交付件改版时置为 `true`，供局部重跑。
+    #[serde(default)]
+    pub stale: bool,
 }
 
 impl From<&ArtifactVersionRecord> for ArtifactVersionMeta {
@@ -465,6 +483,7 @@ impl Store {
         ensure_workspace_columns(&conn)?;
         ensure_node_columns(&conn)?;
         ensure_flow_columns(&conn)?;
+        ensure_artifact_version_columns(&conn)?;
         ensure_asset_plugin_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -477,6 +496,7 @@ impl Store {
         ensure_workspace_columns(&conn)?;
         ensure_node_columns(&conn)?;
         ensure_flow_columns(&conn)?;
+        ensure_artifact_version_columns(&conn)?;
         ensure_asset_plugin_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -2813,10 +2833,12 @@ impl Store {
         let type_str = serde_json::to_string(&art.artifact_type)?;
         let changed_json = serde_json::to_string(&art.changed_files)?;
         let meta_json = serde_json::to_string(&art.metadata)?;
+        let derived_json = serde_json::to_string(&art.derived_from)?;
+        let lessons_json = serde_json::to_string(&art.active_lesson_ids)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO artifact_versions (flow_id, artifact_key, version, node_key, step_key, name, artifact_type, relative_path, blake3, size_bytes, mime, git_checkpoint_ref, changed_files_json, registered_by, metadata_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO artifact_versions (flow_id, artifact_key, version, node_key, step_key, name, artifact_type, relative_path, blake3, size_bytes, mime, git_checkpoint_ref, changed_files_json, registered_by, metadata_json, produced_by_span_id, derived_from_json, template_version, model_id, active_lesson_ids_json, stale, created_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 art.flow_id,
                 art.artifact_key,
@@ -2832,6 +2854,12 @@ impl Store {
                 changed_json,
                 art.registered_by,
                 meta_json,
+                art.produced_by_span_id,
+                derived_json,
+                art.template_version,
+                art.model_id,
+                lessons_json,
+                if art.stale { 1i64 } else { 0i64 },
                 art.created_at,
             ],
         )?;
@@ -2841,66 +2869,85 @@ impl Store {
     pub fn list_artifact_versions(&self, flow_id: &str) -> Result<Vec<ArtifactVersionRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT flow_id, artifact_key, version, node_key, name, artifact_type, relative_path, blake3, size_bytes, mime, git_checkpoint_ref, changed_files_json, registered_by, metadata_json, created_at
+            "SELECT flow_id, artifact_key, version, node_key, name, artifact_type, relative_path, blake3, size_bytes, mime, git_checkpoint_ref, changed_files_json, registered_by, metadata_json, created_at, produced_by_span_id, derived_from_json, template_version, model_id, active_lesson_ids_json, stale
              FROM artifact_versions WHERE flow_id = ?1 ORDER BY artifact_key ASC, version ASC",
         )?;
         let rows = stmt.query_map(params![flow_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u32>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, String>(9)?,
-                row.get::<_, Option<String>>(10)?,
-                row.get::<_, String>(11)?,
-                row.get::<_, String>(12)?,
-                row.get::<_, String>(13)?,
-                row.get::<_, String>(14)?,
-            ))
+            let derived_raw: String = row
+                .get::<_, Option<String>>(16)?
+                .unwrap_or_else(|| "[]".into());
+            let lessons_raw: String = row
+                .get::<_, Option<String>>(19)?
+                .unwrap_or_else(|| "[]".into());
+            let stale_int: i64 = row.get::<_, Option<i64>>(20)?.unwrap_or(0);
+            Ok(ArtifactVersionRecord {
+                flow_id: row.get(0)?,
+                artifact_key: row.get(1)?,
+                version: row.get(2)?,
+                node_key: row.get(3)?,
+                name: row.get(4)?,
+                artifact_type: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or(ArtifactType::Markdown),
+                relative_path: row.get(6)?,
+                blake3: row.get(7)?,
+                size_bytes: row.get::<_, i64>(8)? as u64,
+                mime: row.get(9)?,
+                git_checkpoint_ref: row.get(10)?,
+                changed_files: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
+                registered_by: row.get(12)?,
+                metadata: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
+                created_at: row.get(14)?,
+                produced_by_span_id: row.get(15)?,
+                derived_from: serde_json::from_str(&derived_raw).unwrap_or_default(),
+                template_version: row.get(17)?,
+                model_id: row.get(18)?,
+                active_lesson_ids: serde_json::from_str(&lessons_raw).unwrap_or_default(),
+                stale: stale_int != 0,
+            })
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (
-                flow_id,
-                artifact_key,
-                version,
-                node_key,
-                name,
-                type_str,
-                relative_path,
-                blake3,
-                size_bytes,
-                mime,
-                git_checkpoint_ref,
-                changed_json,
-                registered_by,
-                meta_json,
-                created_at,
-            ) = r?;
-            out.push(ArtifactVersionRecord {
-                flow_id,
-                artifact_key,
-                version,
-                node_key,
-                name,
-                artifact_type: serde_json::from_str(&type_str)?,
-                relative_path,
-                blake3,
-                size_bytes: size_bytes as u64,
-                mime,
-                git_checkpoint_ref,
-                changed_files: serde_json::from_str(&changed_json)?,
-                registered_by,
-                metadata: serde_json::from_str(&meta_json)?,
-                created_at,
-            });
+            out.push(r?);
         }
         Ok(out)
+    }
+
+    /// 批量将受上游改版波及的交付件版本标记为 `stale = 1`，返回实际更新行数。
+    pub fn mark_artifact_versions_stale(
+        &self,
+        flow_id: &str,
+        targets: &[(String, u32)],
+    ) -> Result<usize, StoreError> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut updated = 0usize;
+        for (key, ver) in targets {
+            updated += conn.execute(
+                "UPDATE artifact_versions SET stale = 1 WHERE flow_id = ?1 AND artifact_key = ?2 AND version = ?3",
+                params![flow_id, key, ver],
+            )?;
+        }
+        Ok(updated)
+    }
+
+    /// 列出工作流内所有当前标记为 `stale` 的交付件版本（仅检查每个 key 的最新版本）。
+    pub fn list_stale_artifact_versions(
+        &self,
+        flow_id: &str,
+    ) -> Result<Vec<ArtifactVersionRecord>, StoreError> {
+        let mut latest: BTreeMap<String, ArtifactVersionRecord> = BTreeMap::new();
+        for rec in self.list_artifact_versions(flow_id)? {
+            latest
+                .entry(rec.artifact_key.clone())
+                .and_modify(|cur| {
+                    if rec.version > cur.version {
+                        *cur = rec.clone();
+                    }
+                })
+                .or_insert(rec);
+        }
+        Ok(latest.into_values().filter(|a| a.stale).collect())
     }
 
     pub fn latest_artifact_version(
@@ -4199,6 +4246,28 @@ fn ensure_flow_columns(conn: &Connection) -> Result<(), StoreError> {
         "session_title",
         "ALTER TABLE flows ADD COLUMN session_title TEXT",
     )];
+    for (col_name, sql) in migrations {
+        if !cols.iter().any(|c| c == col_name) {
+            conn.execute(sql, [])?;
+        }
+    }
+    Ok(())
+}
+
+/// 幂等迁移 `artifact_versions` 血缘与 `stale` 脏标记列（v7.0 Phase 3）。
+fn ensure_artifact_version_columns(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(artifact_versions)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let migrations = [
+        ("produced_by_span_id", "ALTER TABLE artifact_versions ADD COLUMN produced_by_span_id TEXT"),
+        ("derived_from_json", "ALTER TABLE artifact_versions ADD COLUMN derived_from_json TEXT NOT NULL DEFAULT '[]'"),
+        ("template_version", "ALTER TABLE artifact_versions ADD COLUMN template_version TEXT"),
+        ("model_id", "ALTER TABLE artifact_versions ADD COLUMN model_id TEXT"),
+        ("active_lesson_ids_json", "ALTER TABLE artifact_versions ADD COLUMN active_lesson_ids_json TEXT NOT NULL DEFAULT '[]'"),
+        ("stale", "ALTER TABLE artifact_versions ADD COLUMN stale INTEGER NOT NULL DEFAULT 0"),
+    ];
     for (col_name, sql) in migrations {
         if !cols.iter().any(|c| c == col_name) {
             conn.execute(sql, [])?;

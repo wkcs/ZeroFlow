@@ -7,6 +7,7 @@ pub mod engine;
 pub mod ipc_handler;
 pub mod rsi;
 pub mod verifier;
+pub mod wave;
 
 pub use approval::{
     relocate_line_with_diff, render_review_feedback, ApprovalError, ApprovalHub, SubmitOutcome,
@@ -18,7 +19,8 @@ pub use doom_loop::{
 };
 pub use engine::{
     ArchiveFlowOutcome, ContextResetOutcome, EngineError, FlowInitOutcome, NodeOverridePatch,
-    NodeReportOutcome, RecoveryPlan, RegisterArtifactParams, TimeTravelForkOutcome, WorkflowEngine,
+    NodeReportOutcome, RecoveryPlan, RegisterArtifactParams, StalePropagationReport,
+    TimeTravelForkOutcome, WorkflowEngine,
 };
 pub use ipc_handler::EngineIpcHandler;
 pub use rsi::{
@@ -29,3 +31,4 @@ pub use verifier::{
     collect_node_artifact_digests, collect_node_verifiers, format_verifier_failure_message,
     load_project_harness_config, run_node_verifiers,
 };
+pub use wave::{collect_wave_handoffs_for_index, compute_scope_waves, ScopeWavePlan, WaveGroup, WaveTaskItem};

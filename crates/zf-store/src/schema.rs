@@ -201,6 +201,12 @@ CREATE TABLE IF NOT EXISTS artifact_versions (
     changed_files_json TEXT NOT NULL,
     registered_by TEXT NOT NULL,
     metadata_json TEXT NOT NULL,
+    produced_by_span_id TEXT,
+    derived_from_json TEXT NOT NULL DEFAULT '[]',
+    template_version TEXT,
+    model_id TEXT,
+    active_lesson_ids_json TEXT NOT NULL DEFAULT '[]',
+    stale INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     PRIMARY KEY(flow_id, artifact_key, version),
     FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE

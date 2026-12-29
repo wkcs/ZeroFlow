@@ -342,6 +342,7 @@ pub fn wf_init(
         name: name.trim().to_string(),
         version: "1.0.0".into(),
         description: Some(format!("ZeroFlow 工作流：{name}")),
+        orchestration_mode: None,
         inputs: BTreeMap::new(),
         orchestrator: OrchestratorSpec {
             agent: DEFAULT_CORE_ORCHESTRATOR_AGENT.into(),
@@ -781,6 +782,7 @@ pub fn wf_node_add(file: &Path, args: WfNodeAddArgs) -> Result<serde_json::Value
     let workflow = if args.kind == NodeKind::Workflow {
         Some(SubWorkflowSpec {
             orchestrator: None,
+            orchestration_mode: None,
             nodes: vec![
                 make_control_node("start", 0, "开始", NodeKind::Start),
                 make_control_node("end", 1, "结束", NodeKind::End),

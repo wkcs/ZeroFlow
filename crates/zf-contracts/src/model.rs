@@ -256,6 +256,14 @@ pub struct PlanGateTaskSummary {
 }
 
 /// 事务型运行期热改图补丁（同时支持 AI 提议审批与人类直接热干预）。
+/// 交付件版本血缘引用（记录当前版本派生自哪个上游版本与内容哈希）。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ArtifactLineageRef {
+    pub artifact_key: String,
+    pub version: u32,
+    pub blake3: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphPatchTx {
     #[serde(default)]
@@ -303,6 +311,12 @@ pub enum GraphPatchOp {
     RemoveEdge {
         source_key: String,
         target_key: String,
+    },
+    /// 受控修改未执行节点（`Pending` / `Ready` / `Reworking`）的本轮焦点说明。
+    UpdateNodeFocus {
+        node_key: String,
+        #[serde(default)]
+        prompt_brief: Option<String>,
     },
 }
 

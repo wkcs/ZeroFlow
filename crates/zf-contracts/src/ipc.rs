@@ -19,7 +19,7 @@ fn default_read_mode() -> String {
     "list".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DynamicSplitItem {
     pub id: String,
     pub title: String,
@@ -36,6 +36,12 @@ pub struct DynamicSplitItem {
     /// 动态子任务的全部输入（用于渲染子节点 `{{task.*}}` 模板）
     #[serde(default)]
     pub inputs: std::collections::BTreeMap<String, serde_json::Value>,
+    /// 动态子任务可选写入范围前缀（透传至 `write_scope: scoped_paths`）。
+    #[serde(default)]
+    pub scope: Vec<String>,
+    /// 动态子任务可选 L3 验证门禁清单。
+    #[serde(default)]
+    pub verify: Vec<crate::verifier::VerifierSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,6 +323,13 @@ pub enum IpcCommand {
     },
     DispatchCancel {
         target: String,
+    },
+    /// `supervised` 模式下，编排在 Wave 屏障审视或活图调整后显式放行下一波次。
+    WaveContinue {
+        #[serde(default)]
+        scope_node_key: Option<String>,
+        #[serde(default)]
+        focus: Option<String>,
     },
     GraphPatch {
         patch_json: serde_json::Value,
@@ -667,6 +680,7 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
             | IpcCommand::NodeComplete { .. }
             | IpcCommand::NodeVerifyAttach { .. }
             | IpcCommand::DispatchCancel { .. }
+            | IpcCommand::WaveContinue { .. }
             | IpcCommand::GraphPatch { .. }
             | IpcCommand::RsiTransition { .. } => Err(format!(
                 "权限拒绝: executor 角色无权调用 `{}`，仅编排 Agent 或人类可执行此操作",
@@ -803,6 +817,7 @@ pub fn cmd_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::DynamicExpand { .. } => "dynamic.expand",
         IpcCommand::NodeComplete { .. } => "node.complete",
         IpcCommand::DispatchCancel { .. } => "dispatch.cancel",
+        IpcCommand::WaveContinue { .. } => "wave.continue",
         IpcCommand::GraphPatch { .. } => "graph.patch",
         IpcCommand::HookPreTool { .. } => "hook.pre_tool",
         IpcCommand::HookSessionStart { .. } => "hook.session_start",

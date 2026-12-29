@@ -172,6 +172,66 @@ pub fn validate_plan(plan: &DynamicPlan, constraints: &DynamicConstraints) -> Re
     Ok(topo_order)
 }
 
+/// 将 `zeroflow-plan/v1` DAG 按 Kahn 拓扑依赖层级切分为并发 Wave 列表（Wave 0, Wave 1, ...）。
+/// 同一 Wave 内任务相互独立可并发执行，每层内按任务 ID 字典序稳定排序；若存在环返回 `PlanError::CycleDetected`。
+pub fn compute_plan_waves(plan: &DynamicPlan) -> Result<Vec<Vec<String>>, PlanError> {
+    if plan.tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let id_set: HashSet<&str> = plan.tasks.iter().map(|t| t.id.as_str()).collect();
+    let mut indegree: HashMap<String, usize> = HashMap::new();
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    for t in &plan.tasks {
+        indegree.entry(t.id.clone()).or_insert(0);
+        adj.entry(t.id.clone()).or_default();
+    }
+    for t in &plan.tasks {
+        for dep in &t.depends_on {
+            if !id_set.contains(dep.as_str()) {
+                return Err(PlanError::MissingDependency {
+                    task: t.id.clone(),
+                    dep: dep.clone(),
+                });
+            }
+            adj.entry(dep.clone()).or_default().push(t.id.clone());
+            *indegree.entry(t.id.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let mut waves: Vec<Vec<String>> = Vec::new();
+    let mut processed = 0usize;
+    loop {
+        let mut current: Vec<String> = indegree
+            .iter()
+            .filter_map(|(k, &d)| if d == 0 { Some(k.clone()) } else { None })
+            .collect();
+        if current.is_empty() {
+            break;
+        }
+        current.sort();
+        for u in &current {
+            indegree.remove(u);
+            processed += 1;
+        }
+        for u in &current {
+            if let Some(neighbors) = adj.get(u) {
+                for v in neighbors {
+                    if let Some(d) = indegree.get_mut(v) {
+                        *d = d.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        waves.push(current);
+    }
+
+    if processed != plan.tasks.len() {
+        let stuck: Vec<String> = indegree.into_keys().collect();
+        return Err(PlanError::CycleDetected(stuck.join(", ")));
+    }
+    Ok(waves)
+}
+
 /// 从节点上持久化的 `task_inputs_json`（`{"id","title","inputs"}`）恢复任务规格；非法或空值返回 `None`。
 pub fn parse_persisted_task_spec(inputs_json: Option<&str>) -> Option<DynamicTaskSpec> {
     let raw = inputs_json.map(str::trim).filter(|s| !s.is_empty())?;
@@ -311,6 +371,70 @@ tasks:
         };
         assert!(matches!(
             validate_plan(&plan, &DynamicConstraints::default()),
+            Err(PlanError::CycleDetected(_))
+        ));
+    }
+
+    #[test]
+    fn compute_plan_waves_groups_parallel_layers_and_rejects_cycles() {
+        let plan = DynamicPlan {
+            schema: "zeroflow-plan/v1".into(),
+            summary: String::new(),
+            tasks: vec![
+                DynamicTaskSpec {
+                    id: "t2".into(),
+                    title: "B".into(),
+                    ..Default::default()
+                },
+                DynamicTaskSpec {
+                    id: "t1".into(),
+                    title: "A".into(),
+                    ..Default::default()
+                },
+                DynamicTaskSpec {
+                    id: "t3".into(),
+                    title: "C".into(),
+                    depends_on: vec!["t1".into()],
+                    ..Default::default()
+                },
+                DynamicTaskSpec {
+                    id: "t4".into(),
+                    title: "D".into(),
+                    depends_on: vec!["t2".into(), "t3".into()],
+                    ..Default::default()
+                },
+            ],
+        };
+        let waves = compute_plan_waves(&plan).expect("应成功分层");
+        assert_eq!(
+            waves,
+            vec![
+                vec!["t1".to_string(), "t2".to_string()],
+                vec!["t3".to_string()],
+                vec!["t4".to_string()],
+            ]
+        );
+
+        let cyclic = DynamicPlan {
+            schema: "zeroflow-plan/v1".into(),
+            summary: String::new(),
+            tasks: vec![
+                DynamicTaskSpec {
+                    id: "x".into(),
+                    title: "X".into(),
+                    depends_on: vec!["y".into()],
+                    ..Default::default()
+                },
+                DynamicTaskSpec {
+                    id: "y".into(),
+                    title: "Y".into(),
+                    depends_on: vec!["x".into()],
+                    ..Default::default()
+                },
+            ],
+        };
+        assert!(matches!(
+            compute_plan_waves(&cyclic),
             Err(PlanError::CycleDetected(_))
         ));
     }

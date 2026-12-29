@@ -112,6 +112,15 @@ pub struct ContextResetOutcome {
     pub node_resume_cleared: bool,
 }
 
+/// 交付件改版引发的血缘脏标记局部传播结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StalePropagationReport {
+    pub source_artifact_key: String,
+    pub new_version: u32,
+    pub stale_artifacts: Vec<String>,
+    pub affected_nodes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveFlowOutcome {
     pub flow: FlowRecord,
@@ -1546,13 +1555,20 @@ impl WorkflowEngine {
         let art_spec = self.find_node_artifact_spec(&wf, &node_rec, params.artifact_name)?;
 
         let artifact_key = format!("{}.{}", params.node_key, art_spec.name);
+        let prev_rec_opt = self
+            .store
+            .latest_artifact_version(params.flow_id, &artifact_key)?;
+        let prev_blake3_opt = prev_rec_opt.as_ref().map(|p| p.blake3.clone());
         let prev_text_opt = if art_spec.artifact_type != zf_contracts::model::ArtifactType::Binary {
-            self.store
-                .latest_artifact_version(params.flow_id, &artifact_key)?
-                .and_then(|prev| self.vault.read_version_payload(params.flow_id, &prev).ok())
+            prev_rec_opt
+                .as_ref()
+                .and_then(|prev| self.vault.read_version_payload(params.flow_id, prev).ok())
         } else {
             None
         };
+
+        // 自动采集本版本血缘（直接上游 + consumes 精确依赖 + model_id + template_version + produced_by_span_id）
+        let lineage = self.collect_artifact_lineage(params.flow_id, &wf, &node_rec);
 
         let eff_template_root = self
             .flow_package_root(params.flow_id)
@@ -1565,19 +1581,22 @@ impl WorkflowEngine {
             .unwrap_or_else(|| self.template_root.clone());
         let git_cwd = self.get_node_worktree_dir(params.flow_id, params.node_key);
 
-        let rec = self.vault.register_artifact(RegisterInput {
-            flow_id: params.flow_id.to_string(),
-            node_key: params.node_key.to_string(),
-            spec: art_spec,
-            dir_rel_path: node_rec.dir_rel_path,
-            from_path: params.from_path,
-            content,
-            from_git: params.from_git,
-            git_cwd,
-            registered_by: params.registered_by.to_string(),
-            template_root: eff_template_root,
-            metadata: BTreeMap::new(),
-        })?;
+        let rec = self.vault.register_artifact_with_lineage(
+            RegisterInput {
+                flow_id: params.flow_id.to_string(),
+                node_key: params.node_key.to_string(),
+                spec: art_spec,
+                dir_rel_path: node_rec.dir_rel_path,
+                from_path: params.from_path,
+                content,
+                from_git: params.from_git,
+                git_cwd,
+                registered_by: params.registered_by.to_string(),
+                template_root: eff_template_root,
+                metadata: BTreeMap::new(),
+            },
+            lineage,
+        )?;
 
         if rec.version >= 2 && rec.artifact_type != zf_contracts::model::ArtifactType::Binary {
             if let Some(old_text) = prev_text_opt {
@@ -1592,7 +1611,234 @@ impl WorkflowEngine {
                 }
             }
         }
+        // 当上游交付件内容哈希实际变化时，沿血缘图局部传播 `stale` 脏标记（不影响并行无关分支）
+        if rec.version >= 2
+            && prev_blake3_opt
+                .as_deref()
+                .is_some_and(|old_h| old_h != rec.blake3)
+        {
+            let _ = self.propagate_artifact_staleness(
+                params.flow_id,
+                &rec.artifact_key,
+                rec.version,
+                &rec.blake3,
+            );
+        }
         Ok(rec)
+    }
+
+    /// 采集登记交付件时的版本血缘元数据。
+    fn collect_artifact_lineage(
+        &self,
+        flow_id: &str,
+        wf: &WorkflowSpec,
+        node_rec: &NodeRecord,
+    ) -> zf_vault::ArtifactLineageInput {
+        let mut upstream_nodes: HashSet<String> = node_rec.depends_on.iter().cloned().collect();
+        if let Ok(edges) = self.store.list_edges(flow_id) {
+            for e in edges {
+                if e.scope_node_key == node_rec.parent_node_key
+                    && e.target_key == node_rec.node_key
+                    && e.source_output != "error"
+                {
+                    upstream_nodes.insert(e.source_key);
+                }
+            }
+        }
+        let consumes_specs = find_node_spec(wf, &node_rec.node_key)
+            .map(|ns| ns.consumes.clone())
+            .unwrap_or_default();
+
+        let mut latest_by_key: BTreeMap<String, ArtifactVersionRecord> = BTreeMap::new();
+        for rec in self.store.list_artifact_versions(flow_id).unwrap_or_default() {
+            latest_by_key
+                .entry(rec.artifact_key.clone())
+                .and_modify(|cur| {
+                    if rec.version > cur.version {
+                        *cur = rec.clone();
+                    }
+                })
+                .or_insert(rec);
+        }
+
+        let mut derived_set: std::collections::BTreeSet<zf_contracts::model::ArtifactLineageRef> =
+            std::collections::BTreeSet::new();
+        for art in latest_by_key.values() {
+            if art.node_key == node_rec.node_key {
+                continue;
+            }
+            let by_upstream_edge = upstream_nodes.contains(&art.node_key);
+            let by_consumes = consumes_specs.iter().any(|c| {
+                let target = c.from.trim();
+                target == art.artifact_key
+                    || target
+                        .strip_suffix(".*")
+                        .is_some_and(|prefix| art.node_key == prefix)
+            });
+            if by_upstream_edge || by_consumes {
+                derived_set.insert(zf_contracts::model::ArtifactLineageRef {
+                    artifact_key: art.artifact_key.clone(),
+                    version: art.version,
+                    blake3: art.blake3.clone(),
+                });
+            }
+        }
+
+        let model_id = node_rec.model_id.clone().or_else(|| {
+            self.store
+                .latest_agent_session_for_node(flow_id, &node_rec.node_key)
+                .ok()
+                .flatten()
+                .and_then(|s| s.model_id)
+        });
+        let template_version = self
+            .get_node_stage_dir(flow_id, &node_rec.node_key)
+            .and_then(|sd| std::fs::read_to_string(sd.join("context-manifest.json")).ok())
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("template_version")
+                    .and_then(|x| x.as_str())
+                    .map(ToString::to_string)
+            });
+        let produced_by_span_id = self
+            .store
+            .list_dev_trace_spans(flow_id, Some(&node_rec.node_key), None, false, 0, 50)
+            .ok()
+            .and_then(|spans| spans.last().map(|s| s.span_id.clone()));
+
+        zf_vault::ArtifactLineageInput {
+            produced_by_span_id,
+            derived_from: derived_set.into_iter().collect(),
+            template_version,
+            model_id,
+            active_lesson_ids: Vec::new(),
+        }
+    }
+
+    /// 交付件改版后沿血缘引用（及老版本拓扑边）BFS 局部传播 `stale` 脏标记；
+    /// 并行无关分支的交付件严格保持 `stale == false`。
+    pub fn propagate_artifact_staleness(
+        &self,
+        flow_id: &str,
+        changed_artifact_key: &str,
+        new_version: u32,
+        new_blake3: &str,
+    ) -> Result<StalePropagationReport, EngineError> {
+        let mut latest_by_key: BTreeMap<String, ArtifactVersionRecord> = BTreeMap::new();
+        for rec in self.store.list_artifact_versions(flow_id)? {
+            latest_by_key
+                .entry(rec.artifact_key.clone())
+                .and_modify(|cur| {
+                    if rec.version > cur.version {
+                        *cur = rec.clone();
+                    }
+                })
+                .or_insert(rec);
+        }
+        let Some(src_art) = latest_by_key.get(changed_artifact_key) else {
+            return Ok(StalePropagationReport {
+                source_artifact_key: changed_artifact_key.to_string(),
+                new_version,
+                stale_artifacts: Vec::new(),
+                affected_nodes: Vec::new(),
+            });
+        };
+
+        let all_edges = self.store.list_edges(flow_id)?;
+        let mut queue: VecDeque<(String, String, u32, String, bool)> = VecDeque::new();
+        queue.push_back((
+            changed_artifact_key.to_string(),
+            src_art.node_key.clone(),
+            new_version,
+            new_blake3.to_string(),
+            false,
+        ));
+        let mut visited_arts: HashSet<String> = HashSet::new();
+        visited_arts.insert(changed_artifact_key.to_string());
+
+        let mut to_mark: Vec<(String, u32)> = Vec::new();
+        let mut affected_nodes_set: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+
+        while let Some((cur_key, cur_node, cur_ver, cur_hash, cur_is_stale)) = queue.pop_front() {
+            for cand in latest_by_key.values() {
+                if visited_arts.contains(&cand.artifact_key) || cand.node_key == cur_node {
+                    continue;
+                }
+                let hit_by_lineage = cand.derived_from.iter().any(|r| {
+                    r.artifact_key == cur_key
+                        && (cur_is_stale || r.version != cur_ver || r.blake3 != cur_hash)
+                });
+                let hit_by_legacy_edge = cand.derived_from.is_empty()
+                    && all_edges.iter().any(|e| {
+                        e.source_output != "error"
+                            && e.source_key == cur_node
+                            && e.target_key == cand.node_key
+                    });
+                if hit_by_lineage || hit_by_legacy_edge {
+                    visited_arts.insert(cand.artifact_key.clone());
+                    to_mark.push((cand.artifact_key.clone(), cand.version));
+                    affected_nodes_set.insert(cand.node_key.clone());
+                    queue.push_back((
+                        cand.artifact_key.clone(),
+                        cand.node_key.clone(),
+                        cand.version,
+                        cand.blake3.clone(),
+                        true,
+                    ));
+                }
+            }
+        }
+
+        if !to_mark.is_empty() {
+            let _ = self.store.mark_artifact_versions_stale(flow_id, &to_mark)?;
+            let stale_keys: Vec<String> = to_mark.iter().map(|(k, _)| k.clone()).collect();
+            let affected_nodes: Vec<String> = affected_nodes_set.iter().cloned().collect();
+            let _ = self.vault.append_event_and_refresh(
+                flow_id,
+                "artifact_stale_propagated",
+                "engine",
+                Some(&src_art.node_key),
+                &serde_json::json!({
+                    "source_artifact_key": changed_artifact_key,
+                    "new_version": new_version,
+                    "stale_artifacts": stale_keys,
+                    "affected_nodes": affected_nodes,
+                }),
+            );
+            return Ok(StalePropagationReport {
+                source_artifact_key: changed_artifact_key.to_string(),
+                new_version,
+                stale_artifacts: stale_keys,
+                affected_nodes,
+            });
+        }
+
+        Ok(StalePropagationReport {
+            source_artifact_key: changed_artifact_key.to_string(),
+            new_version,
+            stale_artifacts: Vec::new(),
+            affected_nodes: Vec::new(),
+        })
+    }
+
+    /// 检查指定作用域的并发 Wave 分组与波次屏障状态。
+    pub fn inspect_scope_waves(
+        &self,
+        flow_id: &str,
+        scope_node_key: Option<&str>,
+    ) -> Result<crate::wave::ScopeWavePlan, EngineError> {
+        crate::wave::compute_scope_waves(self, flow_id, scope_node_key)
+    }
+
+    /// 收集指定 Wave 内已完成节点的 `HandoffPacket` 交接包列表。
+    pub fn collect_wave_handoffs(
+        &self,
+        flow_id: &str,
+        scope_node_key: Option<&str>,
+        wave_index: usize,
+    ) -> Vec<(String, HandoffPacket)> {
+        crate::wave::collect_wave_handoffs_for_index(self, flow_id, scope_node_key, wave_index)
     }
 
     /// 尝试以默认 `"next"` 输出端口完成节点。
@@ -1945,6 +2191,8 @@ impl WorkflowEngine {
                 model: t.model.clone(),
                 depends_on: t.depends_on.clone(),
                 inputs: t.inputs.clone(),
+                scope: t.scope.clone(),
+                verify: t.verify.clone(),
             })
             .collect();
         self.instantiate_dynamic_items(
@@ -2166,7 +2414,7 @@ impl WorkflowEngine {
                 model_id: model,
                 resume_session_id: None,
                 last_summary: item.brief.clone(),
-                // 持久化动态子任务规格快照，供派发路径渲染子节点 `{{task.*}}` 模板
+                // 持久化动态子任务规格快照，供派发路径渲染子节点 `{{task.*}}` 模板并保留 scope / verify
                 task_inputs_json: serde_json::to_string(&zf_contracts::plan::DynamicTaskSpec {
                     id: item.id.clone(),
                     title: item.title.clone(),
@@ -2175,7 +2423,8 @@ impl WorkflowEngine {
                     runtime: item.runtime.clone(),
                     model: item.model.clone(),
                     inputs: item.inputs.clone(),
-                    ..Default::default()
+                    scope: item.scope.clone(),
+                    verify: item.verify.clone(),
                 })
                 .ok(),
                 attempts: 0,
@@ -2983,6 +3232,13 @@ impl WorkflowEngine {
         };
 
         let all_nodes = self.store.list_nodes(flow_id)?;
+        let wf_opt = parse_workflow_yaml(&flow.workflow_yaml).ok();
+        let scope_constraints = scope.and_then(|sc| {
+            wf_opt
+                .as_ref()
+                .and_then(|w| find_node_spec(w, sc))
+                .and_then(|ns| ns.constraints.clone())
+        });
         let mut sim_nodes: HashMap<String, NodeStatus> = all_nodes
             .iter()
             .filter(|n| n.parent_node_key.as_deref() == scope)
@@ -3001,10 +3257,26 @@ impl WorkflowEngine {
                 GraphPatchOp::InsertNode {
                     id,
                     title,
+                    agent,
                     depends_on,
                     insert_before,
                     ..
                 } => {
+                    if let Some(ref c) = scope_constraints {
+                        if !c.allowed_agents.is_empty() {
+                            if let Some(ag) = agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                let norm_ag = zf_contracts::agent::normalize_agent_id(ag);
+                                let allowed = c.allowed_agents.iter().any(|a| {
+                                    zf_contracts::agent::normalize_agent_id(a) == norm_ag
+                                });
+                                if !allowed {
+                                    return Err(EngineError::Rejected(format!(
+                                        "受控活图围栏拦截：Agent `{ag}` 不在 `constraints.allowed_agents` 白名单内"
+                                    )));
+                                }
+                            }
+                        }
+                    }
                     let clean_id = id.trim();
                     if !is_valid_slug(clean_id) || clean_id == "start" || clean_id == "end" {
                         return Err(EngineError::Plan(PlanError::InvalidTaskId(
@@ -3135,6 +3407,38 @@ impl WorkflowEngine {
                     }
                     sim_edges.retain(|(s, t)| !(s == &src && t == &tgt));
                 }
+                GraphPatchOp::UpdateNodeFocus { node_key, .. } => {
+                    let key = qualify(node_key);
+                    let Some(&st) = sim_nodes.get(&key) else {
+                        return Err(EngineError::Rejected(format!("未知节点 `{key}`")));
+                    };
+                    if matches!(
+                        st,
+                        NodeStatus::Running
+                            | NodeStatus::Expanding
+                            | NodeStatus::Verifying
+                            | NodeStatus::WaitingForApproval
+                            | NodeStatus::Completed
+                    ) {
+                        return Err(EngineError::Rejected(format!(
+                            "受控活图围栏拦截：节点 `{key}` 当前处于 `{st:?}` 状态，禁止修改焦点指令"
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 受控活图围栏：检查作用域节点总量上限（排除 start / end 控制节点）
+        if let Some(ref c) = scope_constraints {
+            let business_count = sim_nodes
+                .keys()
+                .filter(|k| !(*k == "start" || *k == "end" || k.ends_with("/start") || k.ends_with("/end")))
+                .count();
+            if business_count > c.max_nodes as usize {
+                return Err(EngineError::Rejected(format!(
+                    "受控活图围栏拦截：补丁后节点数 {business_count} 超过 `constraints.max_nodes` 上限 {}",
+                    c.max_nodes
+                )));
             }
         }
 
@@ -3617,6 +3921,28 @@ impl WorkflowEngine {
                     affected_nodes.push(tgt);
                     applied_ops += 1;
                 }
+                GraphPatchOp::UpdateNodeFocus {
+                    node_key,
+                    prompt_brief,
+                } => {
+                    let key = qualify(node_key);
+                    let clean_brief = prompt_brief
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let mut n = self.store.get_node(flow_id, &key)?;
+                    n.last_summary = clean_brief.clone();
+                    self.store.upsert_node(&n)?;
+                    if scope.is_none() {
+                        if let Some(ns) = wf.nodes.iter_mut().find(|x| x.id == key) {
+                            ns.prompt_brief = clean_brief;
+                            yaml_dirty = true;
+                        }
+                    }
+                    affected_nodes.push(key);
+                    applied_ops += 1;
+                }
             }
         }
 
@@ -3641,6 +3967,18 @@ impl WorkflowEngine {
                 "affected_nodes": affected_nodes,
             }),
         )?;
+        let _ = self.add_ledger_entry(
+            flow_id,
+            scope.as_deref(),
+            zf_contracts::model::LedgerEntryKind::Ruling,
+            actor,
+            &format!(
+                "活图补丁已生效（{applied_ops} 项操作，影响：{}）",
+                affected_nodes.join(", ")
+            ),
+            (!patch.reason.trim().is_empty()).then_some(patch.reason.as_str()),
+            None,
+        );
 
         Ok(GraphPatchOutcome {
             flow_id: flow_id.to_string(),

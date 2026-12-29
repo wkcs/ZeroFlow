@@ -11,8 +11,8 @@ use thiserror::Error;
 use zf_contracts::dsl::{find_node_spec, ArtifactSpec, NodeKind, NodeSpec, WorkflowSpec};
 use zf_contracts::ipc::RecallLevel;
 use zf_contracts::model::{
-    ArtifactType, CommentSeverity, DevTraceSpan, HandoffPacket, HandoffSignalKind,
-    InlineCommentThread, ThreadStatus,
+    ArtifactLineageRef, ArtifactType, CommentSeverity, DevTraceSpan, HandoffPacket,
+    HandoffSignalKind, InlineCommentThread, ThreadStatus,
 };
 use zf_contracts::verifier::{
     detect_stale_verification_artifacts, ArtifactDigestRef, NodeVerificationDeliverable,
@@ -69,6 +69,16 @@ pub struct WorkspaceToml {
     pub hooks: Vec<String>,
     #[serde(default)]
     pub cli_tools: Vec<String>,
+}
+
+/// 登记交付件时附带的版本血缘元数据。
+#[derive(Debug, Clone, Default)]
+pub struct ArtifactLineageInput {
+    pub produced_by_span_id: Option<String>,
+    pub derived_from: Vec<ArtifactLineageRef>,
+    pub template_version: Option<String>,
+    pub model_id: Option<String>,
+    pub active_lesson_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -264,6 +274,9 @@ pub struct DeliverableCompleteness {
     /// 已落盘验证报告因交付件版本或哈希变更而过期的 `artifact_key` 列表。
     #[serde(default)]
     pub stale_verifications: Vec<String>,
+    /// 因上游交付件改版而被血缘脏标记传播波及的 `artifact_key` 列表。
+    #[serde(default)]
+    pub stale_artifacts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,8 +427,17 @@ impl ArtifactVault {
         Ok(())
     }
 
-    /// 登记交付件：校验类型/模板、落盘 `.versions/`、更新工作副本并记录私有 BLAKE3 基线。
+    /// 登记交付件（无显式血缘上下文的兼容入口）。
     pub fn register_artifact(&self, input: RegisterInput) -> Result<ArtifactVersionRecord, VaultError> {
+        self.register_artifact_with_lineage(input, ArtifactLineageInput::default())
+    }
+
+    /// 登记交付件并写入版本血缘元数据：校验类型/模板、落盘 `.versions/`、更新工作副本并记录私有 BLAKE3 基线。
+    pub fn register_artifact_with_lineage(
+        &self,
+        input: RegisterInput,
+        lineage: ArtifactLineageInput,
+    ) -> Result<ArtifactVersionRecord, VaultError> {
         let artifact_key = format!("{}.{}", input.node_key, input.spec.name);
         let prev = self
             .store
@@ -566,6 +588,12 @@ impl ArtifactVault {
             registered_by: input.registered_by.clone(),
             metadata: input.metadata,
             created_at: now,
+            produced_by_span_id: lineage.produced_by_span_id,
+            derived_from: lineage.derived_from,
+            template_version: lineage.template_version,
+            model_id: lineage.model_id,
+            active_lesson_ids: lineage.active_lesson_ids,
+            stale: false,
         };
 
         let meta_json = serde_json::to_vec_pretty(&record)
@@ -1287,6 +1315,20 @@ impl ArtifactVault {
         let integrity_ok = tampered_files.is_empty();
         let review_ok = missing_reviews.is_empty() && stale_reviews.is_empty();
         let children_ok = incomplete_children.is_empty();
+        let mut stale_artifacts: Vec<String> = self
+            .store
+            .list_stale_artifact_versions(flow_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| {
+                target_node.is_none_or(|tn| {
+                    a.node_key == tn || a.node_key.starts_with(&format!("{tn}/"))
+                })
+            })
+            .map(|a| a.artifact_key)
+            .collect();
+        stale_artifacts.sort();
+        stale_artifacts.dedup();
         Ok(DeliverableCompleteness {
             passed: complete && integrity_ok && review_ok && children_ok,
             complete,
@@ -1307,6 +1349,7 @@ impl ArtifactVault {
             child_node_checks,
             inherited_from_nodes,
             stale_verifications: Vec::new(),
+            stale_artifacts,
         })
     }
 

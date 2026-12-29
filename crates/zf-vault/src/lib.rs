@@ -6,8 +6,8 @@ pub mod template;
 pub mod vault;
 
 pub use vault::{
-    ArtifactVault, ChildNodeCheckItem, DeliverableAcceptanceItem, DeliverableCompleteness,
-    FlowArchiveBundle, HumanReviewCheckItem, HumanReviewDeliverable, JournalMaterializeResult,
-    NodeCompletionDeliverable, RecallOutput, RegisterInput, VaultError, WorkspaceToml,
-    WriteCompletionDeliverableInput, WriteReviewDeliverableInput,
+    ArtifactLineageInput, ArtifactVault, ChildNodeCheckItem, DeliverableAcceptanceItem,
+    DeliverableCompleteness, FlowArchiveBundle, HumanReviewCheckItem, HumanReviewDeliverable,
+    JournalMaterializeResult, NodeCompletionDeliverable, RecallOutput, RegisterInput, VaultError,
+    WorkspaceToml, WriteCompletionDeliverableInput, WriteReviewDeliverableInput,
 };

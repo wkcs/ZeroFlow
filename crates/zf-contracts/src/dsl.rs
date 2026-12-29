@@ -222,6 +222,39 @@ impl SessionReminderSpec {
     }
 }
 
+/// 工作流/子工作流可声明的三档编排模式（v7.0）。
+/// 未显式声明时默认回退 `Autonomous`，确保所有历史工作流 100% 向后兼容。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrationMode {
+    /// 常规边由 Rust 确定性内核自动推进，仅在异常/刹车信号/用户插话时唤醒编排。
+    Deterministic,
+    /// 常规边（`gate: auto`）自动推进，在显式 `gate: orchestrator` 或 Wave 波次屏障处唤醒编排。
+    Supervised,
+    /// 全程由编排 Agent 主导调度（历史默认行为）。
+    #[default]
+    Autonomous,
+}
+
+impl OrchestrationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deterministic => "deterministic",
+            Self::Supervised => "supervised",
+            Self::Autonomous => "autonomous",
+        }
+    }
+}
+
+/// 节点完成后是否显式唤醒上级编排 LLM（仅在 `Supervised` 模式下生效）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeGate {
+    #[default]
+    Auto,
+    Orchestrator,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowSpec {
     pub schema: String,
@@ -230,6 +263,9 @@ pub struct WorkflowSpec {
     pub version: String,
     #[serde(default)]
     pub description: Option<String>,
+    /// 顶层工作流三档编排模式（未显式声明时按 `Autonomous` 兼容历史流）。
+    #[serde(default)]
+    pub orchestration_mode: Option<OrchestrationMode>,
     #[serde(default)]
     pub inputs: BTreeMap<String, InputSpec>,
     #[serde(default)]
@@ -247,6 +283,13 @@ pub struct WorkflowSpec {
     pub nodes: Vec<NodeSpec>,
     #[serde(default)]
     pub edges: Vec<EdgeSpec>,
+}
+
+impl WorkflowSpec {
+    /// 返回生效的顶层编排模式（未显式声明时回退 `Autonomous` 保持向后兼容）。
+    pub fn effective_orchestration_mode(&self) -> OrchestrationMode {
+        self.orchestration_mode.unwrap_or(OrchestrationMode::Autonomous)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +316,9 @@ pub struct OrchestratorSpec {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub extra_prompt: Option<String>,
+    /// 是否允许编排在围栏保护下执行受控活图修改（可与 `security_floor.allow_orchestrator_patch` 取并集）。
+    #[serde(default)]
+    pub allow_live_patch: bool,
 }
 
 impl Default for OrchestratorSpec {
@@ -283,6 +329,7 @@ impl Default for OrchestratorSpec {
             model: None,
             reasoning_effort: None,
             extra_prompt: None,
+            allow_live_patch: false,
         }
     }
 }
@@ -396,9 +443,19 @@ pub struct SubWorkflowSpec {
     /// 子工作流节点专属编排 Agent（缺省使用 `builtins/agents/sub-orchestrator.md`）
     #[serde(default)]
     pub orchestrator: Option<OrchestratorSpec>,
+    /// 子工作流级可选编排模式覆写（缺省继承父级）。
+    #[serde(default)]
+    pub orchestration_mode: Option<OrchestrationMode>,
     pub nodes: Vec<NodeSpec>,
     #[serde(default)]
     pub edges: Vec<EdgeSpec>,
+}
+
+impl SubWorkflowSpec {
+    /// 返回生效的子工作流编排模式（未声明时继承父级）。
+    pub fn effective_orchestration_mode(&self, parent: OrchestrationMode) -> OrchestrationMode {
+        self.orchestration_mode.unwrap_or(parent)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -548,6 +605,9 @@ pub struct NodeSpec {
     /// 节点级 L1/L2 可选验证门禁列表（默认为空，不强制提前绑定）。
     #[serde(default)]
     pub verify: Vec<VerifierSpec>,
+    /// 节点完成闸门策略（`auto` 自动推进 / `orchestrator` 唤醒编排过目）。
+    #[serde(default)]
+    pub gate: NodeGate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -752,6 +812,7 @@ pub fn make_control_node(kind: NodeKind, order: u32) -> NodeSpec {
         isolation: None,
         role_contract: None,
         verify: Vec::new(),
+        gate: NodeGate::Auto,
     }
 }
 
