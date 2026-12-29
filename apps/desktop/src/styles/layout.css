@@ -2377,15 +2377,6 @@
   font-weight: 500;
 }
 
-.zf-tl-runtime-switch-model {
-  color: var(--zf-text-muted);
-  font-size: var(--zf-text-2xs);
-}
-
-.zf-tl-runtime-switch-model.is-raw {
-  font-family: var(--zf-font-mono);
-}
-
 .zf-tl-runtime-switch-arrow {
   flex-shrink: 0;
   color: var(--zf-text-faint);
