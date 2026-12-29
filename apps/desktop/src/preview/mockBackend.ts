@@ -3262,9 +3262,27 @@ export const mockBackend = {
   },
 
   revertOrchestratorTurn: async (_ws: string, flowId: string, transcriptItemId: number): Promise<number> => {
+    const isRuntimeSwitchItem = (t: TranscriptItemRecord): boolean => {
+      if (!t.metadata_json || t.metadata_json === "{}") return false;
+      try {
+        const meta = JSON.parse(t.metadata_json) as { runtime_switch?: unknown };
+        return meta.runtime_switch !== null && meta.runtime_switch !== undefined;
+      } catch {
+        return false;
+      }
+    };
+    const prior = state.transcripts
+      .filter((t) => t.flow_id === flowId && t.channel === "orchestrator" && t.id < transcriptItemId)
+      .sort((a, b) => a.id - b.id);
+    // 紧邻回退目标之前的连续运行时切换分割线属于被回退的回合，随之一并移除
+    let deleteFromId = transcriptItemId;
+    for (let i = prior.length - 1; i >= 0; i--) {
+      if (!isRuntimeSwitchItem(prior[i])) break;
+      deleteFromId = prior[i].id;
+    }
     const before = state.transcripts.length;
     state.transcripts = state.transcripts.filter(
-      (t) => !(t.flow_id === flowId && t.channel === "orchestrator" && t.id >= transcriptItemId)
+      (t) => !(t.flow_id === flowId && t.channel === "orchestrator" && t.id >= deleteFromId)
     );
     return before - state.transcripts.length;
   },

@@ -50,9 +50,9 @@ use crate::session_binding::{
     SessionLaunchDecision,
 };
 use crate::session_handoff::{
-    build_handoff_payload, build_plain_chat_handoff_block, normalize_orchestrator_transcript,
-    normalize_subagent_transcript, BuildHandoffInput, ManifestHandoffInfo, PreparedHandoffPayload,
-    PLAIN_CHAT_HANDOFF_MAX_BYTES,
+    build_handoff_payload, build_plain_chat_handoff_block, is_runtime_switch_item,
+    is_session_boundary_item, normalize_orchestrator_transcript, normalize_subagent_transcript,
+    BuildHandoffInput, ManifestHandoffInfo, PreparedHandoffPayload, PLAIN_CHAT_HANDOFF_MAX_BYTES,
 };
 use crate::watchdog::{drain_events_with_watchdog_cancelable, WatchdogError};
 
@@ -2249,6 +2249,8 @@ impl OrchestratorService {
         )?;
         // 跨运行时切换：仅携带此前对话正文作为上下文（不注入任何 ZeroFlow 协议文本）
         let cross_runtime_handoff = launch.handoff.as_ref().map(|h| h.inline_template.clone());
+        let initial_sent_prompt =
+            compose_plain_chat_prompt(&prompt_text, cross_runtime_handoff.as_deref());
         // 原生会话失效降级为冷启动时同样需要携带此前对话正文，按本轮消息之前的历史预先计算
         let (prior_turns, _) = normalize_orchestrator_transcript(
             &store.list_transcript_items(flow_id, Some("orchestrator"), None)?,
@@ -2270,6 +2272,14 @@ impl OrchestratorService {
         if let Some(cmd) = slash_cmd {
             human_meta.insert("slash_command".into(), serde_json::json!(cmd));
         }
+        // 首轮实际发送给 Runtime 的完整消息（含自动带入的历史上下文）立即随用户消息落盘
+        human_meta.insert(
+            "prompt_trace".into(),
+            serde_json::json!({
+                "user_prompt": initial_sent_prompt,
+                "user_prompt_bytes": initial_sent_prompt.len(),
+            }),
+        );
         let human_rec = store.append_transcript_item(&NewTranscriptItem {
             flow_id,
             channel: "orchestrator",
@@ -2281,6 +2291,8 @@ impl OrchestratorService {
             content: trimmed_msg,
             metadata: serde_json::Value::Object(human_meta),
         })?;
+        // 用户消息与紧随其前的运行时切换分割线已落盘，立即广播让时间线在回合开始时就能展示，而非等到回合结束
+        self.notify_flow_updated(flow_id);
 
         // 与工作流会话一致：首条有效用户消息写入 inputs_json，供会话标题回退推导使用
         if !trimmed_msg.is_empty()
@@ -2323,10 +2335,7 @@ impl OrchestratorService {
             .collect();
         let build_exec_req = |resume_sid: Option<String>, handoff: Option<&str>| {
             // 交接块（如有）置于用户消息之前，其余内容均为用户原文与中性附件清单
-            let prompt = match handoff {
-                Some(block) if !block.trim().is_empty() => format!("{block}\n\n{prompt_text}"),
-                _ => prompt_text.clone(),
-            };
+            let prompt = compose_plain_chat_prompt(&prompt_text, handoff);
             ExecRequest {
                 cwd: self.engine.workspace_root().display().to_string(),
                 stage_dir: stage_dir.display().to_string(),
@@ -2383,24 +2392,42 @@ impl OrchestratorService {
         // 最多尝试 2 次：原生 resume 失败且零副作用时，作废失效句柄并携带此前对话正文冷启动重试
         let mut used_resume_sid = launch.resume_session_id.clone();
         let mut active_handoff = cross_runtime_handoff.clone();
+        let mut last_traced_prompt = initial_sent_prompt;
         let mut attempt_idx = 0usize;
         let mut outcome: Option<Result<PlainChatRunOutcome, String>> = None;
         while attempt_idx < 2 {
             attempt_idx += 1;
+            let exec_req = build_exec_req(used_resume_sid.clone(), active_handoff.as_deref());
+            // 若降级重试导致实际发送文本变化（例如带入 fallback_handoff），立即回写 prompt_trace 并广播
+            if exec_req.prompt != last_traced_prompt {
+                let _ = store.patch_transcript_item_metadata(
+                    human_rec.id,
+                    &serde_json::json!({
+                        "prompt_trace": {
+                            "user_prompt": exec_req.prompt,
+                            "user_prompt_bytes": exec_req.prompt.len(),
+                        }
+                    }),
+                    None,
+                );
+                last_traced_prompt = exec_req.prompt.clone();
+                self.notify_flow_updated(flow_id);
+            }
             let attempt = self
                 .run_plain_runtime_once(
                     &adapter,
                     flow_id,
                     &rt_id,
                     model.as_deref(),
-                    build_exec_req(used_resume_sid.clone(), active_handoff.as_deref()),
+                    exec_req,
                     on_delta.clone(),
                 )
                 .await;
             let is_retryable_failure = match &attempt {
                 Err(_) => used_resume_sid.is_some(),
                 Ok(out) => {
-                    !out.interrupted
+                    used_resume_sid.is_some()
+                        && !out.interrupted
                         && out.runtime_failure.is_some()
                         && out.recorded_tools.is_empty()
                         && out.recorded_work.iter().all(|w| {
@@ -2432,6 +2459,7 @@ impl OrchestratorService {
                     HandoffReason::NativeResumeFailed,
                     fallback_handoff.is_some(),
                 );
+                self.notify_flow_updated(flow_id);
                 used_resume_sid = None;
                 active_handoff = fallback_handoff.clone();
                 outcome = Some(attempt);
@@ -2535,17 +2563,6 @@ impl OrchestratorService {
             content: &reply_text,
             metadata: metadata_out,
         })?;
-        // 立即将实际发送给 Runtime 的用户消息全文回写到对应用话卡片（纯原生：无系统提示词）
-        let _ = store.patch_transcript_item_metadata(
-            human_rec.id,
-            &serde_json::json!({
-                "prompt_trace": {
-                    "user_prompt": prompt_text,
-                    "user_prompt_bytes": prompt_text.len(),
-                }
-            }),
-            None,
-        );
         if let Some(sid_opt) = commit_sid {
             self.commit_scope_turn(
                 flow_id,
@@ -2952,13 +2969,23 @@ impl OrchestratorService {
                 "目标对话记录 `{transcript_item_id}` 不属于工作流 `{flow_id}` 的编排会话"
             )));
         }
+        // 紧邻回退目标之前的连续运行时切换分割线属于被回退的回合，应随之一并移除，避免留下无主分割线
+        let delete_from_id = store
+            .list_transcript_items(flow_id, Some("orchestrator"), None)?
+            .into_iter()
+            .filter(|item| item.id < transcript_item_id)
+            .rev()
+            .take_while(is_runtime_switch_item)
+            .last()
+            .map(|item| item.id)
+            .unwrap_or(transcript_item_id);
         let deleted =
-            store.delete_transcript_items_from(flow_id, "orchestrator", transcript_item_id)?;
+            store.delete_transcript_items_from(flow_id, "orchestrator", delete_from_id)?;
         store.update_flow_orchestrator_session(flow_id, None)?;
         if let Ok(Some(existing)) = store.latest_agent_session_for_node(flow_id, "_orchestrator") {
             let _ = store.clear_agent_session_vendor_id(&existing.run_id);
         }
-        let _ = store.reset_session_runtime_epoch(flow_id, "_orchestrator");
+        sync_orchestrator_binding_active_runtime_from_transcript(store, flow_id)?;
         self.notify_flow_updated(flow_id);
         Ok(deleted)
     }
@@ -2979,7 +3006,12 @@ impl OrchestratorService {
         if let Some(existing) = store.latest_agent_session_for_node(flow_id, "_orchestrator")? {
             store.clear_agent_session_vendor_id(&existing.run_id)?;
         }
-        let _ = store.reset_session_runtime_epoch(flow_id, "_orchestrator");
+        if let Ok(mut binding) = store.reset_session_runtime_epoch(flow_id, "_orchestrator") {
+            // 开启新会话后清空活跃运行时与模型，防止下一轮误判跨运行时切换
+            binding.active_runtime_id = None;
+            binding.active_model_id = None;
+            let _ = store.upsert_session_runtime_binding(&binding);
+        }
         let rec = store.append_transcript_item(&NewTranscriptItem {
             flow_id,
             channel: "orchestrator",
@@ -3271,6 +3303,8 @@ impl OrchestratorService {
             content: trimmed_msg,
             metadata: serde_json::Value::Object(human_meta),
         })?;
+        // 用户消息与紧随其前的运行时切换分割线已落盘，立即广播让时间线在回合开始时就能展示，而非等到回合结束
+        self.notify_flow_updated(flow_id);
 
         // v3.0：引擎自动将首条人类真实需求写入 inputs_json 并刷新 README.md，无需 LLM 手动调用已废弃的 zf_flow_init
         let request_summary = if !trimmed_msg.is_empty() {
@@ -4360,6 +4394,15 @@ impl OrchestratorService {
                 ScopeHandoffMode::Orchestrator,
                 trace_transcript_id,
             )?;
+            if matches!(
+                node_launch.decision,
+                SessionLaunchDecision::CrossRuntimeHandoff {
+                    should_write_divider: true,
+                    ..
+                }
+            ) {
+                self.notify_flow_updated(flow_id);
+            }
             match self
                 .run_runtime_target(
                     ExecutionTarget {
@@ -5479,6 +5522,15 @@ impl OrchestratorService {
                             handoff: None,
                         },
                     };
+                    if matches!(
+                        launch.decision,
+                        SessionLaunchDecision::CrossRuntimeHandoff {
+                            should_write_divider: true,
+                            ..
+                        }
+                    ) {
+                        orch.notify_flow_updated(&flow_id_owned);
+                    }
                     let final_prompt = wake_prompt;
 
                     let _ =
@@ -7298,6 +7350,15 @@ impl OrchestratorService {
                 resume_session_id: None,
                 handoff: None,
             });
+        if matches!(
+            launch.decision,
+            SessionLaunchDecision::CrossRuntimeHandoff {
+                should_write_divider: true,
+                ..
+            }
+        ) {
+            self.notify_flow_updated(flow_id);
+        }
 
         let run_res = self
             .run_runtime_target(
@@ -8150,20 +8211,8 @@ impl OrchestratorService {
                     });
                 }
                 let node_filter = (target.node_key != "_orchestrator").then_some(target.node_key);
-                let _ = self.append_runtime_switch_divider(
-                    target.flow_id,
-                    target.channel,
-                    node_filter,
-                    target.attempt,
-                    Some(&target.eff.runtime),
-                    target.eff.model.as_deref(),
-                    &target.eff.runtime,
-                    target.eff.model.as_deref(),
-                    HandoffReason::NativeResumeFailed,
-                    target.handoff.is_some(),
-                );
 
-                // 5. 重建双轨交接包，清零 resume_session_id 后单次重试
+                // 5. 先重建双轨交接包（确保分割线能准确反映 carried_context），再写入降级分割线并广播
                 let mut raw_items = self
                     .engine
                     .store()
@@ -8199,6 +8248,19 @@ impl OrchestratorService {
                     turns: &turns,
                     allow_snapshot_file: true,
                 });
+                let _ = self.append_runtime_switch_divider(
+                    target.flow_id,
+                    target.channel,
+                    node_filter,
+                    target.attempt,
+                    Some(&target.eff.runtime),
+                    target.eff.model.as_deref(),
+                    &target.eff.runtime,
+                    target.eff.model.as_deref(),
+                    HandoffReason::NativeResumeFailed,
+                    target.handoff.is_some(),
+                );
+                self.notify_flow_updated(target.flow_id);
 
                 self.run_runtime_target_once(&mut target, on_delta)
                     .await
@@ -10524,6 +10586,61 @@ fn parse_tool_spec(spec: &str) -> (String, String, Option<String>) {
     });
 
     (kind.to_string(), raw_title.to_string(), target)
+}
+
+/// 拼接普通对话实际发送给运行时的 prompt（如有跨运行时或降级交接块则置于用户消息之前）。
+fn compose_plain_chat_prompt(prompt_text: &str, handoff: Option<&str>) -> String {
+    match handoff {
+        Some(block) if !block.trim().is_empty() => format!("{block}\n\n{prompt_text}"),
+        _ => prompt_text.to_string(),
+    }
+}
+
+/// 在回退消息后，依据最新 `session_boundary` 之后残留的最后一条有效对话记录同步活跃运行时与模型。
+fn sync_orchestrator_binding_active_runtime_from_transcript(
+    store: &Store,
+    flow_id: &str,
+) -> Result<(), OrchestratorError> {
+    let items = store.list_transcript_items(flow_id, Some("orchestrator"), None)?;
+    let start = items
+        .iter()
+        .rposition(is_session_boundary_item)
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let last_active = items[start..].iter().rev().find_map(|item| {
+        if is_session_boundary_item(item) || is_runtime_switch_item(item) {
+            return None;
+        }
+        if item.role != "assistant" && item.role != "human" {
+            return None;
+        }
+        let rt = item
+            .runtime_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let model = item
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        Some((rt, model))
+    });
+    let mut binding = store.reset_session_runtime_epoch(flow_id, "_orchestrator")?;
+    match last_active {
+        Some((rt, model)) => {
+            binding.active_runtime_id = Some(rt);
+            binding.active_model_id = model;
+        }
+        None => {
+            binding.active_runtime_id = None;
+            binding.active_model_id = None;
+        }
+    }
+    store.upsert_session_runtime_binding(&binding)?;
+    Ok(())
 }
 
 /// 构造实际发送给模型的消息快照（仅包含本轮 user prompt，不附带系统提示词或装配清单）。

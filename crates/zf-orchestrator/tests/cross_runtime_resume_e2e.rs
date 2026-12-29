@@ -1103,3 +1103,372 @@ async fn clear_session_enforces_hard_boundary_across_runtimes() {
 
     env.shutdown().await;
 }
+
+/// 构造普通对话模式的测试环境（注册 stub-a / stub-b 运行时配置并创建普通对话会话）。
+async fn new_plain_chat_test_env(
+    tag: &str,
+    flow_id: &str,
+    notified_snapshots: Arc<Mutex<Vec<Vec<zf_store::TranscriptItemRecord>>>>,
+) -> TestEnv {
+    use zf_contracts::dsl::{
+        PLAIN_CHAT_WORKFLOW_ID, PLAIN_CHAT_WORKFLOW_NAME, PLAIN_CHAT_WORKFLOW_YAML,
+    };
+    use zf_store::{FlowRecord, RuntimeConfigRecord};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("host.db")).unwrap();
+    let engine = WorkflowEngine::new(
+        &format!("ws-{tag}"),
+        "PlainChatCrossRuntimeTest",
+        dir.path(),
+        &root,
+        store.clone(),
+    )
+    .unwrap();
+
+    let now = chrono::Utc::now().to_rfc3339();
+    for (rt_id, model_id) in [("stub-a", "stub-a/v1"), ("stub-b", "stub-b/v1")] {
+        store
+            .upsert_runtime_config(&RuntimeConfigRecord {
+                runtime_id: rt_id.into(),
+                display_name: format!("Stub {rt_id}"),
+                adapter_id: rt_id.into(),
+                enabled: true,
+                binary_path: None,
+                default_model: Some(model_id.into()),
+                default_reasoning_effort: None,
+                env: std::collections::BTreeMap::new(),
+                extra_args: Vec::new(),
+                last_scanned_at: None,
+                cached_scan_json: None,
+                updated_at: now.clone(),
+            })
+            .unwrap();
+    }
+
+    store
+        .insert_flow(&FlowRecord {
+            flow_id: flow_id.to_string(),
+            workspace_id: format!("ws-{tag}"),
+            workflow_id: PLAIN_CHAT_WORKFLOW_ID.to_string(),
+            workflow_name: PLAIN_CHAT_WORKFLOW_NAME.to_string(),
+            workflow_version: "0.0.1".into(),
+            status: "running".into(),
+            workflow_yaml: PLAIN_CHAT_WORKFLOW_YAML.to_string(),
+            inputs_json: "{}".into(),
+            session_title: None,
+            orchestrator_session_id: None,
+            active_node_key: None,
+            total_reworks: 0,
+            total_human_turns: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .unwrap();
+
+    let zpf_dir = dir.path().join("zpf_rt");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let market_dir = zpf_dir.join("market");
+    let zpf_host = Arc::new(
+        ZeroFlowZpfHost::boot_with_extra_plugins(
+            &zpf_dir,
+            dir.path(),
+            &market_dir,
+            &[
+                ("zf.test.stub-a", &PLUGIN_A),
+                ("zf.test.stub-b", &PLUGIN_B),
+            ],
+        )
+        .await
+        .unwrap(),
+    );
+
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint(&format!("cross-rt-{tag}"));
+    let ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer.clone(),
+        Arc::new(EngineIpcHandler {
+            engine: engine.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let store_for_cb = store.clone();
+    let flow_id_for_cb = flow_id.to_string();
+    let snaps_for_cb = Arc::clone(&notified_snapshots);
+    let orch = OrchestratorService::new(
+        engine,
+        Arc::clone(&zpf_host),
+        signer,
+        &endpoint,
+        &format!("ws-{tag}"),
+    )
+    .with_flow_updated_callback(Arc::new(move |fid| {
+        if fid == flow_id_for_cb {
+            if let Ok(items) = store_for_cb.list_transcript_items(&fid, Some("orchestrator"), None)
+            {
+                snaps_for_cb.lock().unwrap().push(items);
+            }
+        }
+    }));
+
+    TestEnv {
+        _dir: dir,
+        store,
+        zpf_host,
+        ipc_srv,
+        orch,
+    }
+}
+
+/// 普通对话：切换分割线在回合开始即广播、prompt_trace 与实际发送文本一致、回退彻底清理且绑定状态恢复。
+#[tokio::test]
+async fn plain_chat_runtime_switch_notifies_early_traces_handoff_and_reverts_cleanly() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-plain-switch-1";
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let env = new_plain_chat_test_env("plain-sw", flow_id, Arc::clone(&snapshots)).await;
+
+    // 第 1 轮：stub-a 建立原生会话
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "plain-a-sess-1".into(),
+            reply: "PLAIN_T1_REPLY_A".into(),
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "PLAIN_T1_USER", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    snapshots.lock().unwrap().clear();
+
+    // 第 2 轮：切换到 stub-b
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "plain-b-sess-1".into(),
+            reply: "PLAIN_T2_REPLY_B".into(),
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "PLAIN_T2_USER", &[], Some("stub-b"), None, None, None)
+        .await
+        .unwrap();
+
+    // 验证回合开始广播时，在 stub-b 回复落盘前 DB 中就已同时包含 runtime_switch 与第 2 轮 human 消息
+    let turn2_snaps = snapshots.lock().unwrap().clone();
+    assert!(
+        turn2_snaps.iter().any(|items| {
+            let has_switch = items.iter().any(is_runtime_switch_item);
+            let has_t2_human = items
+                .iter()
+                .any(|i| i.role == "human" && i.content == "PLAIN_T2_USER");
+            let has_t2_reply = items
+                .iter()
+                .any(|i| i.role == "assistant" && i.content.contains("PLAIN_T2_REPLY_B"));
+            has_switch && has_t2_human && !has_t2_reply
+        }),
+        "切换到 stub-b 时应在回复写入之前广播包含 runtime_switch 与第 2 轮 human 消息的状态"
+    );
+
+    // 验证第 2 轮 human 消息的 prompt_trace 与 stub-b 实际收到的 prompt 逐字节一致
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 2);
+    let actual_sent = &calls[1].prompt;
+    assert!(
+        actual_sent.contains("PLAIN_T1_USER") && actual_sent.contains("PLAIN_T1_REPLY_A"),
+        "stub-b 实际收到的 prompt 应包含第 1 轮历史上下文，实际:\n{actual_sent}"
+    );
+    let items_after_t2 = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    let t2_human = items_after_t2
+        .iter()
+        .find(|i| i.role == "human" && i.content == "PLAIN_T2_USER")
+        .expect("应存在第 2 轮 human 记录");
+    let t2_meta: serde_json::Value = serde_json::from_str(&t2_human.metadata_json).unwrap();
+    let traced_prompt = t2_meta["prompt_trace"]["user_prompt"]
+        .as_str()
+        .expect("第 2 轮 human 记录必须包含 prompt_trace.user_prompt");
+    let traced_bytes = t2_meta["prompt_trace"]["user_prompt_bytes"]
+        .as_u64()
+        .expect("第 2 轮 human 记录必须包含 prompt_trace.user_prompt_bytes");
+    assert_eq!(
+        traced_prompt, actual_sent,
+        "prompt_trace.user_prompt 必须与运行时实际收到的 prompt 完全一致"
+    );
+    assert_eq!(traced_bytes as usize, traced_prompt.len());
+
+    // 回退第 2 轮：切换分割线应一并清除，活跃运行时应恢复为 stub-a
+    env.orch
+        .revert_orchestrator_turn(flow_id, t2_human.id)
+        .await
+        .unwrap();
+    let items_after_revert = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    assert!(
+        !items_after_revert.iter().any(is_runtime_switch_item),
+        "回退第 2 轮后不应残留任何 runtime_switch 分割线"
+    );
+    let binding_after_revert = env
+        .store
+        .get_session_runtime_binding(flow_id, "_orchestrator")
+        .unwrap()
+        .expect("回退后应保留 binding 记录");
+    assert_eq!(
+        binding_after_revert.active_runtime_id.as_deref(),
+        Some("stub-a"),
+        "回退第 2 轮后活跃运行时应恢复为 stub-a"
+    );
+
+    // 撤回后继续使用 stub-a：不应产生虚假的 stub-b -> stub-a 切换分割线
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "plain-a-sess-2".into(),
+            reply: "PLAIN_T3_REPLY_A".into(),
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "PLAIN_T3_USER_A", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+    let items_after_t3 = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    assert!(
+        !items_after_t3.iter().any(is_runtime_switch_item),
+        "回退后继续用 stub-a 不应产生虚假的跨运行时切换分割线"
+    );
+
+    // 再次切到 stub-b：应重新生成 stub-a -> stub-b 分割线并携带完整交接上下文
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "plain-b-sess-2".into(),
+            reply: "PLAIN_T4_REPLY_B".into(),
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "PLAIN_T4_USER_B", &[], Some("stub-b"), None, None, None)
+        .await
+        .unwrap();
+    let calls_final = recorded_calls();
+    assert_eq!(calls_final.len(), 4);
+    let items_after_t4 = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    let switch_count = items_after_t4
+        .iter()
+        .filter(|i| is_runtime_switch_item(i))
+        .count();
+    assert_eq!(switch_count, 1, "再次切到 stub-b 应重新产生 1 条切换分割线");
+    let t4_human = items_after_t4
+        .iter()
+        .find(|i| i.role == "human" && i.content == "PLAIN_T4_USER_B")
+        .unwrap();
+    let t4_meta: serde_json::Value = serde_json::from_str(&t4_human.metadata_json).unwrap();
+    assert_eq!(
+        t4_meta["prompt_trace"]["user_prompt"].as_str(),
+        Some(calls_final[3].prompt.as_str()),
+        "再次切到 stub-b 时 prompt_trace 必须与实际发送内容一致"
+    );
+    assert!(calls_final[3].prompt.contains("PLAIN_T3_USER_A"));
+
+    env.shutdown().await;
+}
+
+/// 普通对话：同运行时原生 resume 失败降级冷启动重试时，prompt_trace 必须更新为含 fallback_handoff 的完整 prompt。
+#[tokio::test]
+async fn plain_chat_native_resume_failure_updates_prompt_trace_with_fallback_handoff() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-plain-fallback-1";
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let env = new_plain_chat_test_env("plain-fb", flow_id, Arc::clone(&snapshots)).await;
+
+    // 第 1 轮：stub-a 建立原生会话
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "plain-fb-sess-1".into(),
+            reply: "PLAIN_FB_T1_REPLY".into(),
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "PLAIN_FB_T1_USER", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    // 第 2 轮：继续使用 stub-a，首试原生 resume 零副作用失败，降级携带历史上下文冷启动重试成功
+    push_action(
+        "stub-a",
+        StubAction::FailOnResumeZeroSideEffect {
+            expected_resume_id: "plain-fb-sess-1".into(),
+            error: "session expired".into(),
+            fallback_session_id: "unexpected".into(),
+            fallback_reply: "unexpected".into(),
+        },
+    );
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "plain-fb-sess-2".into(),
+            reply: "PLAIN_FB_T2_RECOVERED".into(),
+        },
+    );
+    let reply = env
+        .orch
+        .chat_with_plain_runtime(flow_id, "PLAIN_FB_T2_USER", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+    assert!(reply.content.contains("PLAIN_FB_T2_RECOVERED"));
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 3, "应包含第 1 轮、第 2 轮失败首试、第 2 轮降级重试共 3 次调用");
+    let retry_prompt = &calls[2].prompt;
+    assert!(
+        retry_prompt.contains("PLAIN_FB_T1_USER") && retry_prompt.contains("PLAIN_FB_T1_REPLY"),
+        "降级重试的 prompt 应包含第 1 轮历史上下文，实际:\n{retry_prompt}"
+    );
+
+    let items = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    assert!(
+        items.iter().any(is_runtime_switch_item),
+        "原生 resume 失败降级重试应写入 runtime_switch 分割线"
+    );
+    let t2_human = items
+        .iter()
+        .find(|i| i.role == "human" && i.content == "PLAIN_FB_T2_USER")
+        .expect("应存在第 2 轮 human 记录");
+    let t2_meta: serde_json::Value = serde_json::from_str(&t2_human.metadata_json).unwrap();
+    let traced = t2_meta["prompt_trace"]["user_prompt"]
+        .as_str()
+        .expect("第 2 轮 human 记录必须包含 prompt_trace.user_prompt");
+    assert_eq!(
+        traced, retry_prompt,
+        "降级重试后 prompt_trace.user_prompt 必须更新为实际重试发送的完整 prompt"
+    );
+    assert_eq!(
+        t2_meta["prompt_trace"]["user_prompt_bytes"].as_u64(),
+        Some(retry_prompt.len() as u64)
+    );
+
+    env.shutdown().await;
+}
