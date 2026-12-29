@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import {
+  ArrowLeftRight,
   ArrowRight,
   Check,
   ChevronDown,
@@ -30,6 +31,7 @@ import {
 import { formatModCombo, formatShortcut, matchesModKey, matchesShortcut } from "../../platform";
 import { useImeCompositionGuard } from "../../utils/ime";
 import type {
+  HandoffStrategy,
   ModelDescriptor,
   RuntimeStatus,
   RuntimeView,
@@ -108,8 +110,40 @@ interface Props {
   onPromoteQueuedToSteer?: (item: QueuedFollowupItem) => void;
   /** 按会话隔离持久化输入草稿的键名（例如 `plain:${flowId}` 或 `flow:${flowId}`） */
   draftKey?: string;
+  /** 仅在检测到跨运行时切换时显示紧凑的交接模式选择器 */
+  showHandoffPicker?: boolean;
+  /** 当前选择的跨运行时交接模式（默认 `auto`） */
+  handoffMode?: HandoffStrategy;
+  /** 切换交接模式回调 */
+  onSelectHandoffMode?: (mode: HandoffStrategy) => void;
   disabled?: boolean;
 }
+
+const HANDOFF_MODE_OPTIONS: ReadonlyArray<{
+  value: HandoffStrategy;
+  shortLabel: string;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "auto",
+    shortLabel: "自动交接",
+    label: "自动交接",
+    description: "保留高信号历史，切回原运行时自动增量补课",
+  },
+  {
+    value: "briefing",
+    shortLabel: "简报交接",
+    label: "提炼简报",
+    description: "切换前由模型提炼中文简报，失败自动回退",
+  },
+  {
+    value: "fresh",
+    shortLabel: "全新开始",
+    label: "全新开始",
+    description: "不携带前序历史，以干净上下文启动",
+  },
+];
 
 const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
 const MAX_LOCAL_TEXT_PREVIEW_BYTES = 256 * 1024;
@@ -322,6 +356,9 @@ export function ChatComposer({
   onRemoveQueued,
   onPromoteQueuedToSteer,
   draftKey,
+  showHandoffPicker = false,
+  handoffMode = "auto",
+  onSelectHandoffMode,
   disabled = false,
 }: Props) {
   const [text, setText] = useState(() => (draftKey ? getDraft(draftKey).text : ""));
@@ -332,6 +369,7 @@ export function ChatComposer({
   const activeDraftKeyRef = useRef<string | undefined>(draftKey);
   const [dragging, setDragging] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
+  const [handoffOpen, setHandoffOpen] = useState(false);
   const [railRuntimeId, setRailRuntimeId] = useState<string>("all");
   const [modelSearch, setModelSearch] = useState("");
   const [hoveredModelKey, setHoveredModelKey] = useState<string | null>(null);
@@ -347,6 +385,7 @@ export function ChatComposer({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerRef = useRef<HTMLDivElement | null>(null);
   const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const handoffTriggerRef = useRef<HTMLButtonElement | null>(null);
   const modelSearchRef = useRef<HTMLInputElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
@@ -1695,6 +1734,67 @@ export function ChatComposer({
                     )}
                   </div>
             </Popover>
+
+            {showHandoffPicker && onSelectHandoffMode && (
+              <>
+                <button
+                  ref={handoffTriggerRef}
+                  type="button"
+                  className={`zf-composer-handoff-trigger ${handoffOpen ? "is-active" : ""} ${
+                    handoffMode !== "auto" ? "is-custom" : ""
+                  }`.trim()}
+                  title="选择本次跨运行时切换的上下文交接方式"
+                  aria-label="选择跨运行时交接方式"
+                  aria-expanded={handoffOpen}
+                  onClick={() => setHandoffOpen((prev) => !prev)}
+                >
+                  <ArrowLeftRight size={13} strokeWidth={1.5} aria-hidden="true" />
+                  <span>
+                    {HANDOFF_MODE_OPTIONS.find((o) => o.value === handoffMode)?.shortLabel ??
+                      "自动交接"}
+                  </span>
+                </button>
+                <Popover
+                  open={handoffOpen}
+                  onOpenChange={setHandoffOpen}
+                  triggerRef={handoffTriggerRef}
+                  placement="top"
+                  align="start"
+                  sideOffset={8}
+                  maxWidth={292}
+                  role="menu"
+                  ariaLabel="跨运行时交接方式"
+                  className="zf-composer-handoff-menu"
+                >
+                  <div className="zf-composer-handoff-list">
+                    {HANDOFF_MODE_OPTIONS.map((opt) => {
+                      const active = opt.value === handoffMode;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={active}
+                          className={`zf-composer-handoff-option ${active ? "is-active" : ""}`.trim()}
+                          onClick={() => {
+                            onSelectHandoffMode(opt.value);
+                            setHandoffOpen(false);
+                          }}
+                        >
+                          <div className="zf-composer-handoff-option-head">
+                            <span className="zf-composer-handoff-option-label">{opt.label}</span>
+                            {active && <Check size={13} strokeWidth={1.5} aria-hidden="true" />}
+                          </div>
+                          <span className="zf-composer-handoff-option-desc">
+                            {opt.description}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </Popover>
+              </>
+            )}
           </div>
 
           <div className="zf-composer-submit-group">

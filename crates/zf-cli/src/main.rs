@@ -367,6 +367,11 @@ enum TopCmd {
         #[command(subcommand)]
         sub: JournalCmd,
     },
+    /// 按需分页回查当前作用域会话历史（用于跨运行时截断后精准召回）
+    History {
+        #[command(subcommand)]
+        sub: HistoryCmd,
+    },
     /// RSI 正则化自我进化闭环（7 维度分析 / 提案 / 门禁验证 / 审批 / 应用 / 回滚）
     Rsi {
         #[command(subcommand)]
@@ -770,6 +775,34 @@ enum JournalCmd {
     Export {
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HistoryCmd {
+    /// 分页按需回查当前会话历史（支持游标翻页、工具证据开关、长文本字符切片与关键词过滤）
+    Read {
+        /// 目标作用域（缺省自动按当前令牌决定：总编排为 `_orchestrator`，节点为自身 node_key）
+        #[arg(long)]
+        scope: Option<String>,
+        /// 仅返回 seq 大于该值的条目（用于向后翻页）
+        #[arg(long)]
+        after_seq: Option<i64>,
+        /// 单页最多返回条数（默认 10，上限 50）
+        #[arg(long)]
+        limit: Option<usize>,
+        /// 附带每轮的工具调用摘要
+        #[arg(long)]
+        include_tools: bool,
+        /// 单条消息正文最大字符数（默认 4000）
+        #[arg(long)]
+        max_chars: Option<usize>,
+        /// 单条超长正文的分段字符偏移（默认 0）
+        #[arg(long)]
+        text_offset: Option<usize>,
+        /// 按关键词过滤（大小写不敏感）
+        #[arg(long)]
+        keyword: Option<String>,
     },
 }
 
@@ -1817,6 +1850,78 @@ fn print_dry_run_report(report: &WfDryRunReport, format: CliOutputFormat) -> Res
         }
     }
     Ok(())
+}
+
+fn print_history_read_text(data: &serde_json::Value) {
+    let scope = data["scope_key"].as_str().unwrap_or("_orchestrator");
+    let channel = data["channel"].as_str().unwrap_or("orchestrator");
+    let total_in_epoch = data["total_in_epoch"].as_u64().unwrap_or(0);
+    let total_matching = data["total_matching"].as_u64().unwrap_or(0);
+    let returned = data["returned"].as_u64().unwrap_or(0);
+    let has_more = data["has_more"].as_bool().unwrap_or(false);
+    println!(
+        "会话历史回查 [scope={scope}, channel={channel}] 返回 {returned} 条（匹配 {total_matching} / 当前纪元共 {total_in_epoch} 条）"
+    );
+    if let Some(items) = data["items"].as_array() {
+        for item in items {
+            let seq = item["seq"].as_i64().unwrap_or(0);
+            let role = item["role"].as_str().unwrap_or("unknown");
+            let rt = item["runtime_id"].as_str().unwrap_or("");
+            let interrupted = item["interrupted"].as_bool().unwrap_or(false);
+            let header = match (rt.is_empty(), interrupted) {
+                (false, true) => format!("#{seq} [{role} · {rt} · 已中止]"),
+                (false, false) => format!("#{seq} [{role} · {rt}]"),
+                (true, true) => format!("#{seq} [{role} · 已中止]"),
+                (true, false) => format!("#{seq} [{role}]"),
+            };
+            println!("\n{header}");
+            if let Some(text) = item["text"].as_str() {
+                if !text.is_empty() {
+                    println!("{text}");
+                }
+            }
+            if item["truncated"].as_bool().unwrap_or(false) {
+                let total_chars = item["total_chars"].as_u64().unwrap_or(0);
+                let next_offset = item["next_text_offset"].as_u64().unwrap_or(0);
+                println!(
+                    "（正文已截断，总长 {total_chars} 字符；续读请传 `--text-offset {next_offset}`）"
+                );
+            }
+            if let Some(atts) = item["attachments"].as_array() {
+                if !atts.is_empty() {
+                    let names: Vec<&str> = atts.iter().filter_map(|v| v.as_str()).collect();
+                    println!("附件: {}", names.join(", "));
+                }
+            }
+            if let Some(tools) = item["tools"].as_array() {
+                for tool in tools {
+                    let name = tool["name"].as_str().unwrap_or("tool");
+                    let err_tag = if tool["is_error"].as_bool().unwrap_or(false) {
+                        " [错误]"
+                    } else {
+                        ""
+                    };
+                    let target = tool["target"].as_str().unwrap_or("");
+                    if target.is_empty() {
+                        println!("  - 工具 `{name}`{err_tag}");
+                    } else {
+                        println!("  - 工具 `{name}`: {target}{err_tag}");
+                    }
+                    if let Some(inp) = tool["input_preview"].as_str().filter(|s| !s.is_empty()) {
+                        println!("    入参: {inp}");
+                    }
+                    if let Some(out) = tool["output_preview"].as_str().filter(|s| !s.is_empty()) {
+                        println!("    输出: {out}");
+                    }
+                }
+            }
+        }
+    }
+    if has_more {
+        if let Some(next_seq) = data["next_after_seq"].as_i64() {
+            println!("\n（还有更多记录；继续翻页请运行: zf history read --after-seq {next_seq}）");
+        }
+    }
 }
 
 fn print_ipc_response(resp: &IpcResponse, format: CliOutputFormat) -> Result<()> {
@@ -2914,6 +3019,25 @@ async fn main() -> Result<()> {
                 out_path: out.map(|p| p.display().to_string()),
             },
         },
+        TopCmd::History { sub } => match sub {
+            HistoryCmd::Read {
+                scope,
+                after_seq,
+                limit,
+                include_tools,
+                max_chars,
+                text_offset,
+                keyword,
+            } => IpcCommand::HistoryRead {
+                scope_key: scope,
+                after_seq,
+                limit,
+                include_tools,
+                max_chars_per_item: max_chars,
+                text_offset,
+                keyword,
+            },
+        },
         TopCmd::Rsi { sub } => match sub {
             RsiCmd::Analyze { include_spans } => IpcCommand::RsiAnalyze { include_spans },
             RsiCmd::Propose {
@@ -3048,6 +3172,7 @@ async fn main() -> Result<()> {
         | TopCmd::Plugin { .. } => unreachable!(),
     };
 
+    let is_history_read = matches!(command, IpcCommand::HistoryRead { .. });
     let resp = match send_ipc_request(&socket, &IpcEnvelope { token, command }).await {
         Ok(r) => r,
         Err(err) => {
@@ -3064,7 +3189,15 @@ async fn main() -> Result<()> {
             std::process::exit(1);
         }
     };
-    print_ipc_response(&resp, output_format)?;
+    if is_history_read && output_format == CliOutputFormat::Text {
+        if let IpcResponse::Ok { ref data } = resp {
+            print_history_read_text(data);
+        } else {
+            print_ipc_response(&resp, output_format)?;
+        }
+    } else {
+        print_ipc_response(&resp, output_format)?;
+    }
     let code = exit_code_for_ipc_response(&resp);
     if code != 0 {
         std::process::exit(code);
@@ -3349,6 +3482,27 @@ mod v7_cli_tests {
             Cli::try_parse_from(["zf", "trace", "summary"]).unwrap().cmd,
             TopCmd::Journal {
                 sub: JournalCmd::Summary { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "zf",
+                "history",
+                "read",
+                "--limit",
+                "5",
+                "--include-tools",
+                "--keyword",
+                "auth",
+            ])
+            .unwrap()
+            .cmd,
+            TopCmd::History {
+                sub: HistoryCmd::Read {
+                    limit: Some(5),
+                    include_tools: true,
+                    ..
+                }
             }
         ));
     }

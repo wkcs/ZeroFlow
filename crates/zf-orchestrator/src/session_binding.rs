@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use zf_contracts::zeroflow_runtime::types::RuntimeCapability;
 use zf_store::{
     HandoffReason, PendingRuntimeHandoff, RuntimeHandleEntry, SessionRuntimeBindingRecord, Store,
@@ -43,6 +44,38 @@ pub enum SessionLaunchDecision {
     },
 }
 
+/// 用户可控的跨运行时交接策略。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffStrategy {
+    /// 默认混合自适应：切回原运行时满足门禁走 Delta 增量补课，否则结构化全量交接。
+    #[default]
+    Auto,
+    /// 切换前由轻量无工具模型提炼高密度中文交接简报（失败/超时自动静默降级为 Auto）。
+    Briefing,
+    /// 全新上下文切换：不携带前序历史、不复用旧原生句柄。
+    Fresh,
+}
+
+impl HandoffStrategy {
+    /// 将可选字符串参数解析为交接策略（未识别值统一回落 `Auto`）。
+    pub fn parse_opt(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("briefing") => Self::Briefing,
+            Some("fresh") => Self::Fresh,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Briefing => "briefing",
+            Self::Fresh => "fresh",
+        }
+    }
+}
+
 /// 供 `resolve_session_launch_v2` 判定 Delta 安全门槛的可选运行时与缺席区间上下文。
 #[derive(Debug, Clone, Default)]
 pub struct SessionLaunchOptions {
@@ -60,6 +93,8 @@ pub struct SessionLaunchOptions {
     pub intervening_runtimes: Vec<String>,
     /// 可选当前时间覆盖（仅测试用于验证 24h TTL 门槛）。
     pub now_rfc3339: Option<String>,
+    /// 用户本次请求选择的交接策略（默认 `Auto`）。
+    pub strategy: HandoffStrategy,
 }
 
 /// 判断两个可选指纹/标识是否兼容：仅当两者均有非空值时要求严格相等。
@@ -143,6 +178,26 @@ pub fn resolve_session_launch_v2(
     // 1. 尚无任何历史消息时直接冷启动，避免无意义的上下文交接。
     if latest_prior_transcript_id <= 0 {
         return SessionLaunchDecision::FreshColdStart;
+    }
+
+    // 1.5 用户显式选择 `Fresh` 且确实发生跨运行时切换时，跳过 Delta / 旧句柄复用，直接进入全新重建分支；
+    //     若仍处于同一活跃运行时，则无视残留策略并保持正常续聊，避免连续多轮意外失忆。
+    let active_rt = binding.and_then(|b| b.active_runtime_id.as_deref());
+    let is_runtime_switch = match active_rt {
+        Some(active) => active != target_runtime,
+        None => legacy_hint
+            .and_then(|h| h.inferred_runtime_id.as_deref())
+            .is_some_and(|inferred| inferred != target_runtime),
+    };
+    if opts.strategy == HandoffStrategy::Fresh && is_runtime_switch {
+        let (from_runtime, from_model, reason, should_write_divider) =
+            resolve_handoff_meta(binding, target_runtime, default_reason);
+        return SessionLaunchDecision::CrossRuntimeHandoff {
+            from_runtime,
+            from_model,
+            reason,
+            should_write_divider,
+        };
     }
 
     // 2. 检查目标运行时在当前绑定中的原生句柄（严格校验账号指纹与 Agent 角色兼容性）。
@@ -752,6 +807,7 @@ mod tests {
             gap_turn_count: 6,
             intervening_runtimes: vec!["rt-b".into(), "rt-c".into()],
             now_rfc3339: Some("2026-12-27T01:00:00Z".into()),
+            strategy: HandoffStrategy::Auto,
         };
         let dec = resolve_session_launch_v2(
             Some(&binding),
@@ -792,6 +848,7 @@ mod tests {
             gap_turn_count: 4,
             intervening_runtimes: vec!["rt-c".into()],
             now_rfc3339: Some("2026-12-27T01:00:00Z".into()),
+            strategy: HandoffStrategy::Auto,
         };
         assert!(matches!(
             resolve_session_launch_v2(Some(&binding), None, "rt-a", None, 11, HandoffReason::ManualSwitch, &base_opts),
@@ -853,6 +910,35 @@ mod tests {
             resolve_session_launch_v2(Some(&binding), None, "rt-a", None, 5, HandoffReason::ManualSwitch, &opts),
             SessionLaunchDecision::NativeResume {
                 vendor_session_id: "sa-1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn fresh_strategy_skips_delta_on_switch_but_keeps_same_runtime_resume() {
+        let binding = make_binding("rt-b", vec![("rt-a", "sa-1", 5), ("rt-b", "sb-1", 10)]);
+        let opts = SessionLaunchOptions {
+            target_supports_resume: true,
+            gap_turn_count: 5,
+            intervening_runtimes: vec!["rt-b".into()],
+            now_rfc3339: Some("2026-12-27T00:05:00Z".into()),
+            strategy: HandoffStrategy::Fresh,
+            ..Default::default()
+        };
+        // 跨运行时切回 rt-a：即使满足 Delta 全部门槛，Fresh 仍强制走 CrossRuntimeHandoff（调用方将跳过历史注入）
+        assert!(matches!(
+            resolve_session_launch_v2(Some(&binding), None, "rt-a", None, 10, HandoffReason::ManualSwitch, &opts),
+            SessionLaunchDecision::CrossRuntimeHandoff {
+                from_runtime: Some(ref fr),
+                should_write_divider: true,
+                ..
+            } if fr == "rt-b"
+        ));
+        // 同运行时继续 rt-b：双重防呆，忽视 Fresh 保持 NativeResume
+        assert_eq!(
+            resolve_session_launch_v2(Some(&binding), None, "rt-b", None, 10, HandoffReason::ManualSwitch, &opts),
+            SessionLaunchDecision::NativeResume {
+                vendor_session_id: "sb-1".into()
             }
         );
     }

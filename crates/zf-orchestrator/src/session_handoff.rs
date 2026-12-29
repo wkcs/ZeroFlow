@@ -960,7 +960,7 @@ fn is_plan_tool_name(name: &str) -> bool {
         || lower.contains("task_create")
 }
 
-fn display_runtime_name(
+pub(crate) fn display_runtime_name(
     rt_id: Option<&str>,
     display_names: Option<&BTreeMap<String, String>>,
 ) -> Option<String> {
@@ -979,7 +979,7 @@ fn display_runtime_name(
 }
 
 /// 渲染带多源归因与中断标记的轮次前缀标签。
-fn format_turn_header(
+pub(crate) fn format_turn_header(
     turn: &HandoffTurn,
     display_names: Option<&BTreeMap<String, String>>,
 ) -> String {
@@ -1328,7 +1328,7 @@ pub fn build_universal_state_header(
     }
 }
 
-fn build_snapshot_markdown(
+pub(crate) fn build_snapshot_markdown(
     input: &BuildHandoffInput<'_>,
     state_header: Option<&str>,
 ) -> String {
@@ -1415,6 +1415,7 @@ fn build_codex_inject_items(
     input: &BuildHandoffInput<'_>,
     header_block: &str,
     snapshot_hint: Option<&str>,
+    recall_cmd_hint: Option<&str>,
     selected_turns: &[(usize, String, Vec<String>)],
     is_delta: bool,
     intervening_label: &str,
@@ -1444,6 +1445,11 @@ fn build_codex_inject_items(
     if let Some(hint) = snapshot_hint {
         dev_lines.push(format!(
             "完整历史快照已保存至：`{hint}`（只读）。若需查阅被省略的细节或完整工具输出，可按需 `Read` 该文件，请勿修改或删除。"
+        ));
+    }
+    if let Some(cmd) = recall_cmd_hint {
+        dev_lines.push(format!(
+            "若需按需分页检索更早历史或完整工具输出，也可运行：`{cmd}`（支持 `--after-seq <seq>`、`--include-tools`、`--keyword <词>` 与 `--text-offset <偏移>`）。"
         ));
     }
     items.push(serde_json::json!({
@@ -1589,6 +1595,7 @@ pub fn build_handoff_payload(input: &BuildHandoffInput<'_>) -> Option<PreparedHa
             fence: "```".into(),
             intervening_label: intervening_label.clone(),
             delta_from_turn,
+            recall_cmd_hint: (!input.neutral_style).then(|| "zf history read --limit 10".to_string()),
         },
     )
     .text
@@ -1786,6 +1793,9 @@ pub fn build_handoff_payload(input: &BuildHandoffInput<'_>) -> Option<PreparedHa
     } else {
         (None, None)
     };
+    // 仅非中性模式（编排/节点）且发生截断时注入 `zf history read` 回查指针，普通对话保持纯净
+    let recall_cmd_hint = (any_truncated && !input.neutral_style)
+        .then(|| "zf history read --limit 10".to_string());
 
     let inline = zf_contracts::prompts::render_prompt(
         zf_contracts::prompts::PromptTemplate::CrossRuntimeHandoff,
@@ -1800,6 +1810,7 @@ pub fn build_handoff_payload(input: &BuildHandoffInput<'_>) -> Option<PreparedHa
             fence,
             intervening_label: intervening_label.clone(),
             delta_from_turn,
+            recall_cmd_hint: recall_cmd_hint.clone(),
         },
     )
     .text;
@@ -1808,6 +1819,7 @@ pub fn build_handoff_payload(input: &BuildHandoffInput<'_>) -> Option<PreparedHa
         input,
         &header_block,
         snapshot_hint_opt.as_deref(),
+        recall_cmd_hint.as_deref(),
         &inject_entries,
         is_delta,
         &intervening_label,

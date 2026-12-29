@@ -6748,6 +6748,100 @@
   color: var(--zf-text-primary);
 }
 
+.zf-composer-handoff-trigger {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-subtle);
+  background: transparent;
+  color: var(--zf-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-composer-handoff-trigger:hover,
+.zf-composer-handoff-trigger.is-active {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-border-default);
+  color: var(--zf-text-primary);
+}
+
+.zf-composer-handoff-trigger.is-custom {
+  background: var(--zf-bg-surface);
+  border-color: var(--zf-accent-border);
+  color: var(--zf-text-primary);
+}
+
+.zf-composer-handoff-trigger:focus-visible,
+.zf-composer-handoff-option:focus-visible {
+  outline: none;
+  box-shadow: var(--zf-focus-ring);
+}
+
+.zf-composer-handoff-menu {
+  padding: 4px;
+}
+
+.zf-composer-handoff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.zf-composer-handoff-option {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-composer-handoff-option:hover {
+  background: var(--zf-bg-hover);
+}
+
+.zf-composer-handoff-option.is-active {
+  background: var(--zf-bg-active);
+  border-color: var(--zf-border-subtle);
+}
+
+.zf-composer-handoff-option-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.zf-composer-handoff-option-label {
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  color: var(--zf-text-primary);
+}
+
+.zf-composer-handoff-option-desc {
+  font-size: var(--zf-text-2xs);
+  line-height: 1.4;
+  color: var(--zf-text-muted);
+}
+
 .zf-composer-model-label {
   overflow: hidden;
   text-overflow: ellipsis;

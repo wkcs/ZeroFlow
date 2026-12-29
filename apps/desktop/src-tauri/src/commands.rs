@@ -977,13 +977,14 @@ pub async fn chat_orchestrator(
     runtime_override: Option<String>,
     model_override: Option<String>,
     reasoning_effort: Option<String>,
+    handoff_mode: Option<String>,
 ) -> Result<TranscriptItemRecord, String> {
     let atts = attachments.unwrap_or_default();
     match router.resolve_backend(window.label())? {
         WindowBackend::Local => {
             router
                 .local
-                .svc_chat_orchestrator_with_attachments(
+                .svc_chat_orchestrator_with_handoff(
                     &workspace_id,
                     &flow_id,
                     &message,
@@ -991,6 +992,7 @@ pub async fn chat_orchestrator(
                     runtime_override.as_deref(),
                     model_override.as_deref(),
                     reasoning_effort.as_deref(),
+                    handoff_mode.as_deref(),
                 )
                 .await
         }
@@ -1005,6 +1007,7 @@ pub async fn chat_orchestrator(
                     "runtime_override": runtime_override,
                     "model_override": model_override,
                     "reasoning_effort": reasoning_effort,
+                    "handoff_mode": handoff_mode,
                 }),
             )
             .await

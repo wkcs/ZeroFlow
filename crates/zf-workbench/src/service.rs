@@ -3031,6 +3031,32 @@ impl WorkbenchBackend {
         model_override: Option<&str>,
         effort_override: Option<&str>,
     ) -> Result<TranscriptItemRecord, String> {
+        self.svc_chat_orchestrator_with_handoff(
+            workspace_id,
+            flow_id,
+            message,
+            attachments,
+            runtime_override,
+            model_override,
+            effort_override,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn svc_chat_orchestrator_with_handoff(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        message: &str,
+        attachments: &[ChatAttachmentInput],
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+        handoff_mode: Option<&str>,
+    ) -> Result<TranscriptItemRecord, String> {
+        let strategy = zf_orchestrator::HandoffStrategy::parse_opt(handoff_mode);
         let (engine, orch) = self
             .get_workspace_services(workspace_id)
             .await
@@ -3054,13 +3080,14 @@ impl WorkbenchBackend {
         if is_plain_chat {
             let cb = self.make_delta_callback();
             let res = orch
-                .chat_with_plain_runtime(
+                .chat_with_plain_runtime_with_strategy(
                     flow_id,
                     message,
                     attachments,
                     runtime_override,
                     model_override,
                     effort_override,
+                    strategy,
                     Some(cb),
                 )
                 .await
@@ -3070,13 +3097,14 @@ impl WorkbenchBackend {
         }
         let cb = self.make_delta_callback();
         let res = orch
-            .chat_with_orchestrator_with_attachments(
+            .chat_with_orchestrator_with_strategy(
                 flow_id,
                 message,
                 attachments,
                 runtime_override,
                 model_override,
                 effort_override,
+                strategy,
                 Some(cb),
             )
             .await

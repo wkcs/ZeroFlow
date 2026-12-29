@@ -1295,6 +1295,9 @@ export interface StudioCopilotDeltaPayload {
   content: string;
 }
 
+/** 用户可控的跨运行时交接策略 */
+export type HandoffStrategy = "auto" | "briefing" | "fresh";
+
 export interface RuntimeSwitchMeta {
   from_runtime: string;
   from_model?: string | null;
@@ -1302,7 +1305,13 @@ export interface RuntimeSwitchMeta {
   to_model?: string | null;
   reason: string;
   carried_context?: boolean;
-  handoff_mode?: "fresh_full" | "delta_resume" | "native_resume_fallback" | string;
+  handoff_mode?:
+    | "fresh_full"
+    | "delta_resume"
+    | "native_resume_fallback"
+    | "briefing"
+    | "fresh_empty"
+    | string;
   turns_carried?: number;
   total_turns?: number;
   tool_evidence_count?: number;

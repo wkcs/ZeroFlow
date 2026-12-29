@@ -49,10 +49,15 @@ use crate::execenv::{
     ExecEnvError, ExecEnvSpec, NodeContractArtifact, NodeContractContext, NodeContractOutput,
     ResolvedMcpServer, ResolvedSkillContent,
 };
+use crate::handoff_briefing::{
+    build_briefing_exec_request, build_briefing_handoff_payload, build_briefing_prompt,
+    parse_generated_briefing, HANDOFF_BRIEFING_SYSTEM_PROMPT,
+};
 use crate::session_binding::{
     apply_commit_session_turn_with_meta, apply_invalidate_runtime_handle,
     apply_mark_divider_written, infer_legacy_handle_for_scope, resolve_session_launch_v2,
-    sanitize_cross_runtime_options, CommitSessionMeta, SessionLaunchDecision, SessionLaunchOptions,
+    sanitize_cross_runtime_options, CommitSessionMeta, HandoffStrategy, SessionLaunchDecision,
+    SessionLaunchOptions,
 };
 use crate::session_handoff::{
     build_handoff_payload, compute_gap_summary, is_runtime_switch_item, is_session_boundary_item,
@@ -2248,6 +2253,7 @@ impl OrchestratorService {
         allow_divider: bool,
         handoff_mode: ScopeHandoffMode,
         exclude_from_transcript_id: Option<i64>,
+        strategy: HandoffStrategy,
     ) -> Result<PreparedScopeLaunch, OrchestratorError> {
         let store = self.engine.store();
         let binding = store.get_session_runtime_binding(flow_id, scope_key)?;
@@ -2300,6 +2306,7 @@ impl OrchestratorService {
             gap_turn_count,
             intervening_runtimes,
             now_rfc3339: None,
+            strategy,
         };
 
         let decision = resolve_session_launch_v2(
@@ -2415,7 +2422,11 @@ impl OrchestratorService {
                 reason,
                 should_write_divider,
             } => {
-                let handoff = if allow_handoff {
+                let is_fresh_strategy = strategy == HandoffStrategy::Fresh;
+                if is_fresh_strategy {
+                    remove_scope_handoff_snapshot(flow_id, scope_key);
+                }
+                let handoff = if allow_handoff && !is_fresh_strategy {
                     build_handoff_payload(&BuildHandoffInput {
                         mode: if neutral_style {
                             "plain_chat_handoff"
@@ -2455,6 +2466,20 @@ impl OrchestratorService {
                         handoff.as_ref().map(|h| &h.manifest_info),
                         &[],
                     ) {
+                        if is_fresh_strategy {
+                            let from_label = from_runtime.as_deref().unwrap_or("上一运行时");
+                            let mut patch = serde_json::Map::new();
+                            patch.insert("handoff_mode".into(), serde_json::json!("fresh_empty"));
+                            patch.insert("carried_context".into(), serde_json::json!(false));
+                            Self::merge_runtime_switch_divider_metadata(
+                                store,
+                                div_rec.id,
+                                &patch,
+                                Some(&format!(
+                                    "已从 `{from_label}` 切换至 `{target_runtime}`（全新上下文，未携带前序历史）"
+                                )),
+                            );
+                        }
                         switch_divider_item_id = Some(div_rec.id);
                     }
                     let marked = apply_mark_divider_written(
@@ -2478,6 +2503,213 @@ impl OrchestratorService {
                 })
             }
         }
+    }
+
+    /// 当用户显式选择 `HandoffStrategy::Briefing` 且已生成确定性交接包时，
+    /// 调用目标运行时执行一次轻量无工具单轮简报提炼；成功则原地升级载荷与分割线，
+    /// 失败、超时或输出无效时静默保留原 `Auto` 载荷，绝不阻塞主对话流程。
+    #[allow(clippy::too_many_arguments)]
+    async fn maybe_upgrade_launch_to_briefing(
+        &self,
+        flow_id: &str,
+        scope_key: &str,
+        channel: &str,
+        target_eff: &EffectiveNodeConfig,
+        neutral_style: bool,
+        state_header: Option<&str>,
+        strategy: HandoffStrategy,
+        exclude_from_transcript_id: Option<i64>,
+        launch: &mut PreparedScopeLaunch,
+    ) {
+        if strategy != HandoffStrategy::Briefing || launch.handoff.is_none() {
+            return;
+        }
+        let store = self.engine.store();
+        if let Ok(Some(cfg)) = store.get_runtime_config(&target_eff.runtime) {
+            if !cfg.enabled {
+                return;
+            }
+        }
+        let Ok(adapter) = self.zpf_host.runtime_adapter(&target_eff.runtime) else {
+            return;
+        };
+
+        let node_filter = (scope_key != "_orchestrator").then_some(scope_key);
+        let Ok(mut raw_items) = store.list_transcript_items(flow_id, Some(channel), node_filter)
+        else {
+            return;
+        };
+        if let Some(cutoff_id) = exclude_from_transcript_id {
+            raw_items.retain(|it| it.id < cutoff_id);
+        }
+        let (turns, _) = if channel == "orchestrator" {
+            normalize_orchestrator_transcript(&raw_items)
+        } else {
+            normalize_subagent_transcript(&raw_items)
+        };
+        if turns.is_empty() {
+            return;
+        }
+
+        let (from_runtime, reason, delta_from_seq, intervening_runtimes) = match &launch.decision {
+            SessionLaunchDecision::CrossRuntimeHandoff {
+                from_runtime,
+                reason,
+                ..
+            } => (from_runtime.as_deref(), *reason, None, Vec::new()),
+            SessionLaunchDecision::DeltaResumeHandoff {
+                from_runtime,
+                reason,
+                from_seq,
+                intervening_runtimes,
+                ..
+            } => (
+                from_runtime.as_deref(),
+                *reason,
+                Some(*from_seq),
+                intervening_runtimes.clone(),
+            ),
+            _ => return,
+        };
+
+        let display_names = Self::load_runtime_display_name_map(store);
+        let target_context_window = Self::resolve_runtime_model_context_window(
+            store,
+            &target_eff.runtime,
+            target_eff.model.as_deref(),
+        );
+        let input = BuildHandoffInput {
+            mode: if neutral_style {
+                "plain_chat_briefing"
+            } else {
+                "briefing_handoff"
+            },
+            from_runtime,
+            to_runtime: &target_eff.runtime,
+            reason,
+            state_header,
+            turns: &turns,
+            allow_snapshot_file: true,
+            delta_from_seq,
+            intervening_runtimes: &intervening_runtimes,
+            neutral_style,
+            workspace_root: Some(self.engine.workspace_root()),
+            context_window: target_context_window,
+            runtime_display_names: Some(&display_names),
+        };
+        let prompt = build_briefing_prompt(&input);
+
+        struct StageDirGuard(PathBuf);
+        impl Drop for StageDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let stage_dir = std::env::temp_dir().join(format!(
+            "zf-briefing-stage-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        if std::fs::create_dir_all(&stage_dir).is_err() {
+            return;
+        }
+        let _stage_guard = StageDirGuard(stage_dir.clone());
+
+        let req = build_briefing_exec_request(
+            &self.engine.workspace_root().display().to_string(),
+            &stage_dir.display().to_string(),
+            target_eff,
+            HANDOFF_BRIEFING_SYSTEM_PROMPT,
+            &prompt,
+        );
+        let session = match tokio::time::timeout(
+            Duration::from_secs(15),
+            adapter.execute(req, InvokeOpts::default()),
+        )
+        .await
+        {
+            Ok(Ok(WitResult::Ok(session))) => session,
+            _ => return,
+        };
+        let rx = match tokio::time::timeout(
+            Duration::from_secs(5),
+            session.events(InvokeOpts::default()),
+        )
+        .await
+        {
+            Ok(Ok(rx)) => rx,
+            _ => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    session.interrupt(InvokeOpts::default()),
+                )
+                .await;
+                return;
+            }
+        };
+
+        let mut text = String::new();
+        let mut final_summary: Option<String> = None;
+        let mut failed = false;
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let drain = drain_events_with_watchdog_cancelable(&session, rx, cancel_rx, |ev| match ev {
+            AgentEvent::TextDelta(chunk) => text.push_str(chunk),
+            AgentEvent::Completed(summary) => {
+                if let Some(s) = summary {
+                    final_summary = Some(s.clone());
+                }
+            }
+            AgentEvent::Failed(_) => {
+                failed = true;
+            }
+            _ => {}
+        });
+        if tokio::time::timeout(Duration::from_secs(25), drain)
+            .await
+            .is_err()
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                session.interrupt(InvokeOpts::default()),
+            )
+            .await;
+            return;
+        }
+        if failed {
+            return;
+        }
+        let raw = if text.trim().is_empty() {
+            final_summary.unwrap_or_default()
+        } else {
+            text
+        };
+        let Some(briefing_text) = parse_generated_briefing(&raw) else {
+            return;
+        };
+
+        let upgraded = build_briefing_handoff_payload(&input, &briefing_text);
+        if let Some(div_id) = launch.switch_divider_item_id {
+            let from_label = from_runtime.unwrap_or("上一运行时");
+            let mut patch = serde_json::Map::new();
+            patch.insert("handoff_mode".into(), serde_json::json!("briefing"));
+            patch.insert("carried_context".into(), serde_json::json!(true));
+            patch.insert(
+                "truncated".into(),
+                serde_json::json!(upgraded.manifest_info.truncated),
+            );
+            if let Some(ref pv) = upgraded.manifest_info.preview_excerpt {
+                patch.insert("handoff_preview".into(), serde_json::json!(pv));
+            }
+            Self::merge_runtime_switch_divider_metadata(
+                store,
+                div_id,
+                &patch,
+                Some(&format!(
+                    "已从 `{from_label}` 切换至 `{}`（已由 AI 提炼交接简报）",
+                    target_eff.runtime
+                )),
+            );
+        }
+        launch.handoff = Some(upgraded);
     }
 
     /// 轮次成功结束后提交活跃运行时、厂商句柄、同步水位及扩展元信息。
@@ -2958,6 +3190,31 @@ impl OrchestratorService {
         effort_override: Option<&str>,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<TranscriptItemRecord, OrchestratorError> {
+        self.chat_with_plain_runtime_with_strategy(
+            flow_id,
+            user_message,
+            attachments,
+            runtime_override,
+            model_override,
+            effort_override,
+            HandoffStrategy::Auto,
+            on_delta,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_with_plain_runtime_with_strategy(
+        &self,
+        flow_id: &str,
+        user_message: &str,
+        attachments: &[ChatAttachmentInput],
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+        handoff_strategy: HandoffStrategy,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<TranscriptItemRecord, OrchestratorError> {
         let store = self.engine.store();
         let trimmed_msg = user_message.trim();
         let first_token = trimmed_msg
@@ -3015,7 +3272,7 @@ impl OrchestratorService {
         let prompt_text = build_plain_chat_attachment_prompt(trimmed_msg, &runtime_atts);
 
         // 必须在追加 human 记录之前完成启动决策与分割线写入，保证 latest_prior_transcript_id 不含本轮消息
-        let launch = self.prepare_scope_launch(
+        let mut launch = self.prepare_scope_launch(
             flow_id,
             "_orchestrator",
             "orchestrator",
@@ -3029,7 +3286,30 @@ impl OrchestratorService {
             true,
             ScopeHandoffMode::PlainChat,
             None,
+            handoff_strategy,
         )?;
+        if handoff_strategy == HandoffStrategy::Briefing && launch.handoff.is_some() {
+            let plain_briefing_eff = EffectiveNodeConfig {
+                runtime: rt_id.clone(),
+                model: model.clone(),
+                env: rt_cfg.env.clone(),
+                binary_path: rt_cfg.binary_path.clone(),
+                extra_args: rt_cfg.extra_args.clone(),
+                ..Default::default()
+            };
+            self.maybe_upgrade_launch_to_briefing(
+                flow_id,
+                "_orchestrator",
+                "orchestrator",
+                &plain_briefing_eff,
+                true,
+                None,
+                handoff_strategy,
+                None,
+                &mut launch,
+            )
+            .await;
+        }
         let stage_dir = std::env::temp_dir().join(format!(
             "zf-plain-chat-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -4097,6 +4377,31 @@ impl OrchestratorService {
         effort_override: Option<&str>,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<TranscriptItemRecord, OrchestratorError> {
+        self.chat_with_orchestrator_with_strategy(
+            flow_id,
+            user_message,
+            attachments,
+            runtime_override,
+            model_override,
+            effort_override,
+            HandoffStrategy::Auto,
+            on_delta,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_with_orchestrator_with_strategy(
+        &self,
+        flow_id: &str,
+        user_message: &str,
+        attachments: &[ChatAttachmentInput],
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+        handoff_strategy: HandoffStrategy,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<TranscriptItemRecord, OrchestratorError> {
         let store = self.engine.store();
         let trimmed_msg = user_message.trim();
         let msg_lower = trimmed_msg.to_ascii_lowercase();
@@ -4173,6 +4478,7 @@ impl OrchestratorService {
                     ScopeHandoffMode::None
                 },
                 None,
+                handoff_strategy,
             )?)
         } else {
             None
@@ -4387,12 +4693,28 @@ impl OrchestratorService {
                 orch_model.as_deref(),
                 Some(&wf.orchestrator.agent),
             )?;
-            let launch = prepared_launch.unwrap_or(PreparedScopeLaunch {
+            let mut launch = prepared_launch.unwrap_or(PreparedScopeLaunch {
                 decision: SessionLaunchDecision::FreshColdStart,
                 resume_session_id: None,
                 handoff: None,
                 switch_divider_item_id: None,
             });
+            if handoff_strategy == HandoffStrategy::Briefing && launch.handoff.is_some() {
+                let briefing_header = self.build_orchestrator_state_header(flow_id);
+                self.maybe_upgrade_launch_to_briefing(
+                    flow_id,
+                    "_orchestrator",
+                    "orchestrator",
+                    &orch_eff,
+                    false,
+                    briefing_header.as_deref(),
+                    handoff_strategy,
+                    Some(human_rec.id),
+                    &mut launch,
+                )
+                .await;
+                self.notify_flow_updated(flow_id);
+            }
             let is_native_resume =
                 matches!(launch.decision, SessionLaunchDecision::NativeResume { .. });
             if is_compact_cmd && !is_native_resume {
@@ -5370,6 +5692,7 @@ impl OrchestratorService {
                 true,
                 ScopeHandoffMode::Orchestrator,
                 trace_transcript_id,
+                HandoffStrategy::Auto,
             )?;
             if matches!(
                 node_launch.decision,
@@ -6498,6 +6821,7 @@ impl OrchestratorService {
                         true,
                         ScopeHandoffMode::Orchestrator,
                         Some(tool_item.id),
+                        HandoffStrategy::Auto,
                     ) {
                         Ok(l) => l,
                         Err(_) => PreparedScopeLaunch {
@@ -8310,6 +8634,7 @@ impl OrchestratorService {
                 true,
                 ScopeHandoffMode::Orchestrator,
                 incoming_orch_item_id,
+                HandoffStrategy::Auto,
             )
             .unwrap_or(PreparedScopeLaunch {
                 decision: SessionLaunchDecision::FreshColdStart,

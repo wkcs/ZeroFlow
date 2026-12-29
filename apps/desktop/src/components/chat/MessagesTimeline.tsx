@@ -90,6 +90,16 @@ function formatRuntimeSwitchSummary(sw: RuntimeSwitchMeta): string | null {
     if (stale > 0) parts.push(`${stale} 处文件变更`);
     return parts.join(" · ");
   }
+  if (mode === "briefing") {
+    const parts = ["简报交接"];
+    if (carried > 0) parts.push(`提炼自 ${carried} 轮`);
+    if (tools > 0) parts.push(`${tools} 项工具`);
+    if (sw.snapshot_path) parts.push("含快照");
+    return parts.join(" · ");
+  }
+  if (mode === "fresh_empty") {
+    return "全新上下文";
+  }
   if (mode === "native_resume_fallback") {
     if (carried > 0) return `原会话已失效，已重建并承接 ${carried} 轮`;
     return "原会话已失效，已重建";

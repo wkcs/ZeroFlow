@@ -50,6 +50,7 @@ import {
   type UndoAssistantPayload,
 } from "../components/chat/MessagesTimeline";
 import {
+  deriveLastActiveRuntimeId,
   latestTranscriptId,
   mergeOptimisticHumanMessage,
   type ChatAttachment,
@@ -105,6 +106,7 @@ import type {
   FlowDetail,
   FlowRecord,
   GraphPatchTx,
+  HandoffStrategy,
   NodeOverrideInput,
   ResiliencePolicy,
   RuntimeView,
@@ -288,6 +290,17 @@ export function FlowDetailView({
     inputsJson: detail?.flow.flow_id === flowId ? detail.flow.inputs_json : undefined,
     preferCodexOrClaude: true,
   });
+  const [handoffMode, setHandoffMode] = useState<HandoffStrategy>("auto");
+  const lastActiveRuntimeId = useMemo(
+    () => deriveLastActiveRuntimeId(orchMessages),
+    [orchMessages]
+  );
+  const willSwitchRuntime = Boolean(
+    lastActiveRuntimeId && runtimeChoice && lastActiveRuntimeId !== runtimeChoice
+  );
+  useEffect(() => {
+    setHandoffMode("auto");
+  }, [flowId, willSwitchRuntime]);
   const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
   const [providerCommandsLoading, setProviderCommandsLoading] = useState<boolean>(false);
   const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
@@ -996,6 +1009,12 @@ export function FlowDetailView({
 
       setFlowSending(flowId, true);
       const sendFlowId = flowId;
+      const sendHandoffMode: HandoffStrategy | undefined = willSwitchRuntime
+        ? handoffMode
+        : undefined;
+      if (willSwitchRuntime) {
+        setHandoffMode("auto");
+      }
       try {
         await api.chatOrchestrator(
           workspaceId,
@@ -1004,7 +1023,8 @@ export function FlowDetailView({
           runtimeChoice || undefined,
           modelChoice || undefined,
           effortChoice || undefined,
-          uploads
+          uploads,
+          sendHandoffMode
         );
         setFlowSending(sendFlowId, false);
         if (activeFlowIdRef.current === sendFlowId) {
@@ -1039,6 +1059,8 @@ export function FlowDetailView({
       runtimeChoice,
       modelChoice,
       effortChoice,
+      willSwitchRuntime,
+      handoffMode,
       loadAll,
       loadRuntimeCommands,
       orchMessages,
@@ -1908,6 +1930,9 @@ export function FlowDetailView({
             }
             onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
             draftKey={`flow:${flowId}`}
+            showHandoffPicker={willSwitchRuntime}
+            handoffMode={handoffMode}
+            onSelectHandoffMode={setHandoffMode}
           />
         </>
       )}

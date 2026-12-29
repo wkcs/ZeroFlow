@@ -3512,7 +3512,8 @@ export const mockBackend = {
     _ws: string,
     flowId: string,
     message: string,
-    uploadedAttachments: ChatAttachmentUpload[] = []
+    uploadedAttachments: ChatAttachmentUpload[] = [],
+    _handoffMode?: string
   ): Promise<TranscriptItemRecord> => {
     const now = new Date().toISOString();
     const flowRec = state.flows.find((f) => f.flow_id === flowId);

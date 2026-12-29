@@ -21,7 +21,7 @@ use zf_contracts::zeroflow_runtime::types::{
 use zf_engine::{EngineIpcHandler, WorkflowEngine};
 use zf_host::{default_socket_endpoint, start_ipc_server, RunTokenSigner, ZeroFlowZpfHost};
 use zf_orchestrator::session_handoff::is_runtime_switch_item;
-use zf_orchestrator::OrchestratorService;
+use zf_orchestrator::{HandoffStrategy, OrchestratorService};
 use zf_store::Store;
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -95,6 +95,8 @@ struct RecordedCall {
     prompt: String,
     system_prompt: String,
     handoff_file_exists: bool,
+    allow_shell: bool,
+    allow_file_write: bool,
 }
 
 /// 单个 Stub 运行时的确定性行为脚本。
@@ -199,6 +201,8 @@ fn record_call(runtime_id: &str, req: &ExecRequest) {
         prompt: req.prompt.clone(),
         system_prompt: req.system_prompt.clone(),
         handoff_file_exists,
+        allow_shell: req.tool_policy.allow_shell,
+        allow_file_write: req.tool_policy.allow_file_write,
     });
 }
 
@@ -1992,6 +1996,372 @@ async fn plain_chat_persistent_snapshot_survives_turn_and_clears_on_reset() {
     );
 
     env.shutdown().await;
+    match prev_home {
+        Some(v) => std::env::set_var("ZEROFLOW_HOME", v),
+        None => std::env::remove_var("ZEROFLOW_HOME"),
+    }
+}
+
+/// P2：`HandoffStrategy::Fresh` 切换运行时时跳过历史交接与旧句柄，写入 `fresh_empty` 分割线。
+#[tokio::test]
+async fn handoff_strategy_fresh_skips_history_and_writes_fresh_empty_divider() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-p2-fresh";
+    let env = TestEnv::new("p2-fresh", flow_id, base_workflow_yaml()).await;
+
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "fresh-a-1".into(),
+            reply: "SECRET_TURN1_MARKER_FRESH".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_with_strategy(
+            flow_id,
+            "FIRST_TURN_SECRET_FRESH",
+            &[],
+            Some("stub-a"),
+            None,
+            None,
+            HandoffStrategy::Auto,
+            None,
+        )
+        .await
+        .unwrap();
+
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "fresh-b-1".into(),
+            reply: "已用全新上下文开始".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_with_strategy(
+            flow_id,
+            "请全新开始",
+            &[],
+            Some("stub-b"),
+            None,
+            None,
+            HandoffStrategy::Fresh,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].runtime_id, "stub-b");
+    assert_eq!(calls[1].resume_session_id, None);
+    assert!(!calls[1].prompt.contains("SECRET_TURN1_MARKER_FRESH"));
+    assert!(!calls[1].prompt.contains("FIRST_TURN_SECRET_FRESH"));
+
+    let items = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    let sw_item = items
+        .iter()
+        .find(|i| is_runtime_switch_item(i))
+        .expect("应存在切换分割线");
+    let sw_meta: serde_json::Value = serde_json::from_str(&sw_item.metadata_json).unwrap();
+    assert_eq!(sw_meta["runtime_switch"]["handoff_mode"], "fresh_empty");
+    assert_eq!(sw_meta["runtime_switch"]["carried_context"], false);
+
+    env.shutdown().await;
+}
+
+/// P2：`HandoffStrategy::Briefing` 先执行无工具单轮提炼，再将简报 + 快照路径 + CLI 回查提示交给主轮次，并标记 `briefing` 分割线。
+#[tokio::test]
+async fn handoff_strategy_briefing_distills_context_and_marks_briefing_divider() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let home_dir = tempfile::tempdir().unwrap();
+    let prev_home = std::env::var_os("ZEROFLOW_HOME");
+    std::env::set_var("ZEROFLOW_HOME", home_dir.path());
+
+    let flow_id = "flow-p2-briefing";
+    let env = TestEnv::new("p2-briefing", flow_id, base_workflow_yaml()).await;
+
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "brief-a-1".into(),
+            reply: "已完成鉴权模块重构并发现时钟偏移风险".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_with_strategy(
+            flow_id,
+            "重构鉴权模块",
+            &[],
+            Some("stub-a"),
+            None,
+            None,
+            HandoffStrategy::Auto,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // stub-b 第 1 次为无工具简报提炼，第 2 次为主轮次执行
+    let briefing_md = "## 当前目标\n重构鉴权模块并消除时钟偏移风险。\n\n## 建议下一步\n补充边界单测。";
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "brief-tmp".into(),
+            reply: briefing_md.into(),
+        },
+    );
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "brief-b-main".into(),
+            reply: "已收到简报，开始补充单测".into(),
+        },
+    );
+
+    env.orch
+        .chat_with_orchestrator_with_strategy(
+            flow_id,
+            "继续推进单测",
+            &[],
+            Some("stub-b"),
+            None,
+            None,
+            HandoffStrategy::Briefing,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 3, "预期 stub-a 1 次 + stub-b(提炼+主轮) 2 次");
+    let distill = &calls[1];
+    let main_call = &calls[2];
+    assert_eq!(distill.runtime_id, "stub-b");
+    assert!(!distill.allow_shell);
+    assert!(!distill.allow_file_write);
+    assert!(distill.system_prompt.contains("交接简报提炼器"));
+
+    assert_eq!(main_call.runtime_id, "stub-b");
+    assert!(main_call.prompt.contains("重构鉴权模块并消除时钟偏移风险"));
+    assert!(main_call.prompt.contains("zf history read --limit 10"));
+    assert!(main_call.prompt.contains("handoff-snapshots"));
+
+    let items = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    let sw_item = items
+        .iter()
+        .find(|i| is_runtime_switch_item(i))
+        .expect("应存在切换分割线");
+    let sw_meta: serde_json::Value = serde_json::from_str(&sw_item.metadata_json).unwrap();
+    assert_eq!(sw_meta["runtime_switch"]["handoff_mode"], "briefing");
+    assert!(sw_meta["runtime_switch"]["snapshot_path"]
+        .as_str()
+        .is_some_and(|p| !p.is_empty()));
+    assert!(sw_meta["runtime_switch"]["handoff_preview"]
+        .as_str()
+        .is_some_and(|p| p.contains("重构鉴权模块并消除时钟偏移风险")));
+
+    env.shutdown().await;
+    match prev_home {
+        Some(v) => std::env::set_var("ZEROFLOW_HOME", v),
+        None => std::env::remove_var("ZEROFLOW_HOME"),
+    }
+}
+
+/// P2：`HandoffStrategy::Briefing` 提炼失败时自动静默降级为确定性 `Auto` 交接，不中断主轮次。
+#[tokio::test]
+async fn handoff_strategy_briefing_failure_falls_back_to_auto_handoff() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-p2-briefing-fb";
+    let env = TestEnv::new("p2-briefing-fb", flow_id, base_workflow_yaml()).await;
+
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "bfb-a-1".into(),
+            reply: "AUTO_FALLBACK_KEYWORD_9876".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_with_strategy(
+            flow_id,
+            "首轮任务",
+            &[],
+            Some("stub-a"),
+            None,
+            None,
+            HandoffStrategy::Auto,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // stub-b 第 1 次提炼失败，第 2 次主轮次正常成功
+    push_action(
+        "stub-b",
+        StubAction::FailZeroSideEffect {
+            error: "briefing model timeout".into(),
+        },
+    );
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "bfb-b-main".into(),
+            reply: "已降级承接并继续".into(),
+        },
+    );
+
+    let reply = env
+        .orch
+        .chat_with_orchestrator_with_strategy(
+            flow_id,
+            "请继续",
+            &[],
+            Some("stub-b"),
+            None,
+            None,
+            HandoffStrategy::Briefing,
+            None,
+        )
+        .await
+        .expect("简报提炼失败时主轮次不应失败");
+    assert!(reply.content.contains("已降级承接并继续"));
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls[2].prompt.contains("AUTO_FALLBACK_KEYWORD_9876"),
+        "降级后主轮次必须包含确定性 Auto 交接内容"
+    );
+
+    let items = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    let sw_item = items
+        .iter()
+        .find(|i| is_runtime_switch_item(i))
+        .expect("应存在切换分割线");
+    let sw_meta: serde_json::Value = serde_json::from_str(&sw_item.metadata_json).unwrap();
+    assert_eq!(sw_meta["runtime_switch"]["handoff_mode"], "fresh_full");
+
+    env.shutdown().await;
+}
+
+/// P2：截断交接时编排器注入 `zf history read --limit 10` 回查指针，普通对话保持中性且仍保留快照路径。
+#[tokio::test]
+async fn truncated_orchestrator_handoff_includes_zf_history_read_hint_but_plain_chat_stays_neutral() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let home_dir = tempfile::tempdir().unwrap();
+    let prev_home = std::env::var_os("ZEROFLOW_HOME");
+    std::env::set_var("ZEROFLOW_HOME", home_dir.path());
+
+    let huge_reply = "超长历史记录片段。".repeat(3200);
+
+    // 1. 工作流编排器
+    let orch_flow_id = "flow-p2-hint-orch";
+    let orch_env = TestEnv::new("p2-hint-orch", orch_flow_id, base_workflow_yaml()).await;
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "ho-a-1".into(),
+            reply: huge_reply.clone(),
+        },
+    );
+    orch_env
+        .orch
+        .chat_with_orchestrator_with_strategy(
+            orch_flow_id,
+            "生成超长编排记录",
+            &[],
+            Some("stub-a"),
+            None,
+            None,
+            HandoffStrategy::Auto,
+            None,
+        )
+        .await
+        .unwrap();
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "ho-b-1".into(),
+            reply: "编排已切换".into(),
+        },
+    );
+    orch_env
+        .orch
+        .chat_with_orchestrator_with_strategy(
+            orch_flow_id,
+            "切到B",
+            &[],
+            Some("stub-b"),
+            None,
+            None,
+            HandoffStrategy::Auto,
+            None,
+        )
+        .await
+        .unwrap();
+    let orch_calls = recorded_calls();
+    assert!(
+        orch_calls[1].prompt.contains("zf history read --limit 10"),
+        "编排器截断交接应包含 zf history read --limit 10"
+    );
+    assert!(orch_calls[1].prompt.contains("handoff-snapshots"));
+    orch_env.shutdown().await;
+
+    // 2. 普通对话
+    reset_harness();
+    let plain_flow_id = "flow-p2-hint-plain";
+    let snaps = Arc::new(Mutex::new(Vec::new()));
+    let plain_env = new_plain_chat_test_env("p2-hint-plain", plain_flow_id, snaps).await;
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "hp-a-1".into(),
+            reply: huge_reply,
+        },
+    );
+    plain_env
+        .orch
+        .chat_with_plain_runtime(plain_flow_id, "生成超长普通对话", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "hp-b-1".into(),
+            reply: "普通对话已切换".into(),
+        },
+    );
+    plain_env
+        .orch
+        .chat_with_plain_runtime(plain_flow_id, "切到B", &[], Some("stub-b"), None, None, None)
+        .await
+        .unwrap();
+    let plain_calls = recorded_calls();
+    assert!(
+        !plain_calls[1].prompt.contains("zf history read"),
+        "普通对话应保持中性，不应包含 zf history read CLI 术语"
+    );
+    assert!(plain_calls[1].prompt.contains("handoff-snapshots"));
+    plain_env.shutdown().await;
+
     match prev_home {
         Some(v) => std::env::set_var("ZEROFLOW_HOME", v),
         None => std::env::remove_var("ZEROFLOW_HOME"),
