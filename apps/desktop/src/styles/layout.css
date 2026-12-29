@@ -4590,6 +4590,7 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
   padding: 18px 20px 32px;
   overscroll-behavior: contain;
 }
@@ -5379,6 +5380,535 @@
   max-height: 560px;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+/* 编辑工具 Diff 徽标与紧凑展开面板（借鉴 t3code DiffStatLabel / FileToolResult） */
+.zf-tl-diff-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.zf-tl-diff-stat .is-add {
+  color: var(--zf-diff-add-fg);
+}
+
+.zf-tl-diff-stat .is-del {
+  color: var(--zf-diff-del-fg);
+}
+
+.zf-edit-diff-panel {
+  margin: 4px 0 8px 23px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.zf-edit-diff-card {
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-canvas);
+  overflow: hidden;
+}
+
+.zf-edit-diff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+  min-width: 0;
+}
+
+.zf-edit-diff-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.zf-edit-diff-op {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--zf-radius-xs);
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.zf-edit-diff-op.is-create {
+  background: var(--zf-ok-soft);
+  color: var(--zf-ok-fg);
+}
+
+.zf-edit-diff-op.is-delete {
+  background: var(--zf-err-soft);
+  color: var(--zf-err-fg);
+}
+
+.zf-edit-diff-path {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  line-height: 1.4;
+}
+
+.zf-edit-diff-dir {
+  color: var(--zf-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-edit-diff-file {
+  color: var(--zf-text-primary);
+  font-weight: 500;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.zf-edit-diff-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.zf-edit-diff-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--zf-radius-xs);
+  background: transparent;
+  color: var(--zf-text-muted);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-edit-diff-copy:hover {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-border-subtle);
+  color: var(--zf-text-primary);
+}
+
+.zf-edit-diff-copy:focus-visible,
+.zf-edit-diff-more:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: -2px;
+}
+
+.zf-edit-diff-body {
+  max-height: 420px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--zf-bg-inset);
+}
+
+.zf-edit-diff-table {
+  display: flex;
+  flex-direction: column;
+  min-width: fit-content;
+  font-family: var(--zf-font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  padding: 4px 0;
+}
+
+.zf-edit-diff-row {
+  display: grid;
+  grid-template-columns: 36px 36px 16px minmax(0, 1fr);
+  align-items: start;
+  padding-right: 12px;
+}
+
+.zf-edit-diff-row.is-add {
+  background: var(--zf-diff-add-bg);
+}
+
+.zf-edit-diff-row.is-add .zf-edit-diff-ln {
+  background: var(--zf-diff-add-gutter);
+  color: var(--zf-diff-add-fg);
+}
+
+.zf-edit-diff-row.is-add .zf-edit-diff-sign {
+  color: var(--zf-diff-add-fg);
+}
+
+.zf-edit-diff-row.is-del {
+  background: var(--zf-diff-del-bg);
+}
+
+.zf-edit-diff-row.is-del .zf-edit-diff-ln {
+  background: var(--zf-diff-del-gutter);
+  color: var(--zf-diff-del-fg);
+}
+
+.zf-edit-diff-row.is-del .zf-edit-diff-sign {
+  color: var(--zf-diff-del-fg);
+}
+
+.zf-edit-diff-row.is-hunk {
+  background: var(--zf-diff-hunk-bg);
+  color: var(--zf-diff-hunk-fg);
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.zf-edit-diff-ln {
+  text-align: right;
+  padding: 0 6px;
+  color: var(--zf-text-faint);
+  user-select: none;
+}
+
+.zf-edit-diff-sign {
+  text-align: center;
+  color: var(--zf-text-faint);
+  user-select: none;
+}
+
+.zf-edit-diff-code {
+  white-space: pre;
+  color: var(--zf-text-primary);
+  font-family: inherit;
+  min-height: 1.55em;
+}
+
+.zf-edit-diff-row.is-hunk .zf-edit-diff-code {
+  color: var(--zf-diff-hunk-fg);
+}
+
+.zf-edit-diff-more {
+  width: 100%;
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-top: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-edit-diff-more:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-edit-diff-extra {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-inset);
+  color: var(--zf-text-secondary);
+  font-family: var(--zf-font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.zf-edit-diff-extra.is-error {
+  border-color: var(--zf-err-border);
+  background: var(--zf-err-soft);
+  color: var(--zf-err-fg);
+}
+
+/* 非编辑工具展开卡片（Read / Command / Search / MCP，与 Diff 卡片视觉统一） */
+.zf-tool-detail-wrap {
+  margin: 4px 0 8px 23px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.zf-tool-card {
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-canvas);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.zf-tool-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+  min-width: 0;
+}
+
+.zf-tool-card-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.zf-tool-card-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zf-tool-card-meta {
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-2xs);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.zf-tool-card-body {
+  max-height: 420px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--zf-bg-inset);
+}
+
+.zf-tool-card-pre {
+  margin: 0;
+  padding: 8px 10px;
+  font-family: var(--zf-font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--zf-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.zf-tool-card-pre.is-error {
+  color: var(--zf-err-fg);
+  background: var(--zf-err-soft);
+}
+
+.zf-tool-card-empty {
+  padding: 8px 10px;
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-2xs);
+  background: var(--zf-bg-inset);
+}
+
+/* Read 文件读取与 Grep 共享的双列行号表 */
+.zf-tool-read-table {
+  display: flex;
+  flex-direction: column;
+  min-width: fit-content;
+  font-family: var(--zf-font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  padding: 4px 0;
+}
+
+.zf-tool-read-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  align-items: start;
+  padding-right: 12px;
+}
+
+.zf-tool-read-ln {
+  text-align: right;
+  padding: 0 8px 0 6px;
+  color: var(--zf-text-faint);
+  user-select: none;
+}
+
+.zf-tool-read-code {
+  white-space: pre;
+  color: var(--zf-text-primary);
+  font-family: inherit;
+  min-height: 1.55em;
+}
+
+/* Command 命令执行块 */
+.zf-tool-cmd-bar {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 10px;
+  background: var(--zf-bg-surface);
+  min-width: 0;
+}
+
+.zf-tool-cmd-prompt {
+  color: var(--zf-text-faint);
+  font-family: var(--zf-font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.zf-tool-cmd-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.zf-tool-cmd-code {
+  font-family: var(--zf-font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--zf-text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.zf-tool-cmd-toggle {
+  align-self: flex-start;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-tool-cmd-toggle:hover {
+  color: var(--zf-text-primary);
+}
+
+.zf-tool-cmd-toggle:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--zf-radius-xs);
+}
+
+.zf-tool-cmd-cwd {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.zf-tool-cmd-out-wrap {
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-tool-cmd-out-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-canvas);
+}
+
+/* Search 搜索结果块 */
+.zf-tool-search-pattern {
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  color: var(--zf-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-tool-search-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-canvas);
+}
+
+.zf-tool-filter-tag {
+  padding: 1px 6px;
+  border-radius: var(--zf-radius-xs);
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-secondary);
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  line-height: 1.4;
+}
+
+.zf-tool-search-group + .zf-tool-search-group {
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-tool-search-file {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--zf-bg-canvas);
+  border-bottom: 1px solid var(--zf-border-subtle);
+}
+
+.zf-tool-search-line {
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--zf-text-secondary);
+  font-family: inherit;
+  min-height: 1.55em;
+}
+
+.zf-search-mark {
+  background: var(--zf-warn-soft);
+  color: var(--zf-text-primary);
+  border-radius: var(--zf-radius-xs);
+  padding: 0 2px;
+}
+
+.zf-tool-search-paths {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 0;
+}
+
+.zf-tool-search-path-item {
+  padding: 3px 10px;
+}
+
+.zf-tool-search-path-item + .zf-tool-search-path-item {
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+/* 通用工具入参 / 输出分段 */
+.zf-tool-kv-section + .zf-tool-kv-section {
+  border-top: 1px solid var(--zf-border-subtle);
 }
 
 /* 实际发送给 AI 的消息展示（PromptTrace & 派发卡片） */

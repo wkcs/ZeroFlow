@@ -1274,6 +1274,7 @@ export interface StudioCopilotDeltaPayload {
   model_id?: string | null;
   call_id?: string | null;
   tool_name?: string | null;
+  tool_input?: string | null;
   is_error?: boolean | null;
   content: string;
 }

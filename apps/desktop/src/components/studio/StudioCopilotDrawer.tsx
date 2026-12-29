@@ -323,6 +323,7 @@ function applyStudioDelta(
       kind: inferToolKind(title),
       title,
       target: d.content || undefined,
+      input: d.tool_input || undefined,
       status: "running",
     };
     next.tool_calls.push(tool);

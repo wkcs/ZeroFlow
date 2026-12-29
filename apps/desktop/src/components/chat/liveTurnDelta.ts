@@ -94,19 +94,20 @@ export function applyDeltaBatchToLiveTurn(
         const cid = d.call_id ?? `tc-${Date.now()}-${next.tool_calls.length}`;
         const title = d.tool_name ?? "tool";
         const idx = next.tool_calls.findIndex((t) => t.id === cid);
+        const existingTool = idx >= 0 ? next.tool_calls[idx] : undefined;
+        const resolvedInput = d.tool_input || existingTool?.input;
         const tcObj = {
           id: cid,
           kind: inferToolKind(title),
           title,
-          target: d.content || undefined,
+          target: d.content || existingTool?.target || undefined,
+          input: resolvedInput || undefined,
           status: "running" as const,
         };
         if (idx >= 0) {
           next.tool_calls[idx] = {
             ...next.tool_calls[idx],
-            title,
-            target: d.content || next.tool_calls[idx].target,
-            status: "running",
+            ...tcObj,
           };
         } else {
           next.tool_calls.push(tcObj);

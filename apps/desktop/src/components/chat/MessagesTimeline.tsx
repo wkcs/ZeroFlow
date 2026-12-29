@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -36,7 +45,10 @@ import {
 import { Card, EmptyState, RuntimeBrandIcon } from "../ui";
 import { HumanMessageAttachments } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
+import { parseEditToolContent } from "./editToolDiff";
+import { DiffStatBadge, EditToolDiffPanel } from "./EditToolDiffView";
 import { MarkdownContent } from "./MarkdownContent";
+import { ToolDetailView } from "./ToolDetailView";
 import { DispatchPromptCardBody, PromptTracePanel } from "./PromptTracePanel";
 import {
   buildTimelineTurns,
@@ -275,6 +287,11 @@ function ActionIcon({ kind, status }: { kind: ActionIconKind; status?: string })
   }
 }
 
+/** 在工具/思考/步骤块展开或折叠前通知时间线解除贴底并锚定触发按钮位置，避免内容向上顶飞 */
+const TimelineDisclosureContext = createContext<((triggerEl: HTMLElement | null) => void) | null>(
+  null
+);
+
 function ThinkingTimelineRow({
   content,
   isActiveStreaming = false,
@@ -282,6 +299,7 @@ function ThinkingTimelineRow({
   content: string;
   isActiveStreaming?: boolean;
 }) {
+  const onBeforeToggle = useContext(TimelineDisclosureContext);
   const [expanded, setExpanded] = useState(isActiveStreaming);
   const userToggledRef = useRef(false);
 
@@ -299,7 +317,8 @@ function ThinkingTimelineRow({
       <button
         type="button"
         className="zf-tl-entry-row"
-        onClick={() => {
+        onClick={(e) => {
+          onBeforeToggle?.(e.currentTarget);
           userToggledRef.current = true;
           setExpanded((prev) => !prev);
         }}
@@ -339,11 +358,21 @@ function ToolActionRow({
   tool: ToolCallItem;
   childStatus?: string;
 }) {
+  const onBeforeToggle = useContext(TimelineDisclosureContext);
   const [expanded, setExpanded] = useState(false);
   const fmt = useMemo(() => formatActionRow(tool, childStatus), [tool, childStatus]);
-  const hasDetail = Boolean(
-    (fmt.detail && fmt.detail.trim()) || (tool.output && tool.output.trim())
+  const editContent = useMemo(
+    () => (fmt.iconKind === "edit" ? parseEditToolContent(tool) : null),
+    [fmt.iconKind, tool]
   );
+  const hasEditDiff = Boolean(editContent && editContent.files.length > 0);
+  const hasDetail =
+    hasEditDiff ||
+    Boolean(
+      (fmt.detail && fmt.detail.trim()) ||
+        (tool.input && tool.input.trim()) ||
+        (tool.output && tool.output.trim())
+    );
 
   return (
     <div className="zf-tl-entry">
@@ -351,7 +380,11 @@ function ToolActionRow({
         type="button"
         className={`zf-tl-entry-row ${tool.status === "error" ? "is-error" : ""}`.trim()}
         disabled={!hasDetail}
-        onClick={() => hasDetail && setExpanded((prev) => !prev)}
+        onClick={(e) => {
+          if (!hasDetail) return;
+          onBeforeToggle?.(e.currentTarget);
+          setExpanded((prev) => !prev);
+        }}
       >
         <span className="zf-tl-entry-icon">
           <ActionIcon kind={fmt.iconKind} status={tool.status} />
@@ -359,6 +392,12 @@ function ToolActionRow({
         <span className="zf-tl-entry-text" title={fmt.label}>
           {fmt.label}
         </span>
+        {editContent && (
+          <DiffStatBadge
+            additions={editContent.totalAdditions}
+            deletions={editContent.totalDeletions}
+          />
+        )}
         {hasDetail && (
           <span className="zf-tl-entry-chevron">
             {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -367,9 +406,11 @@ function ToolActionRow({
       </button>
 
       {expanded && hasDetail && (
-        <pre className="zf-tl-entry-detail">
-          {[fmt.detail?.trim(), tool.output?.trim()].filter(Boolean).join("\n\n")}
-        </pre>
+        hasEditDiff && editContent ? (
+          <EditToolDiffPanel content={editContent} isError={tool.status === "error"} />
+        ) : (
+          <ToolDetailView tool={tool} fmt={fmt} />
+        )
       )}
     </div>
   );
@@ -420,6 +461,7 @@ function HumanMessageCard({
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(turn.content);
   const [savingEdit, setSavingEdit] = useState(false);
+  const onBeforeToggle = useContext(TimelineDisclosureContext);
   const [promptOpen, setPromptOpen] = useState(false);
   const editRef = useRef<HTMLTextAreaElement | null>(null);
   const hasText = turn.content.trim().length > 0;
@@ -550,7 +592,10 @@ function HumanMessageCard({
                 title={promptOpen ? "切回原始消息" : "查看实际发送给 AI 的消息"}
                 aria-label={promptOpen ? "切回原始消息" : "查看实际发送给 AI 的消息"}
                 aria-pressed={promptOpen}
-                onClick={() => setPromptOpen((v) => !v)}
+                onClick={(e) => {
+                  onBeforeToggle?.(e.currentTarget);
+                  setPromptOpen((v) => !v);
+                }}
               >
                 <ScrollText size={13} strokeWidth={1.5} />
               </button>
@@ -644,6 +689,7 @@ function ToolMessageCard({
   turn: TimelineTurn;
   highlighted?: boolean;
 }) {
+  const onBeforeToggle = useContext(TimelineDisclosureContext);
   const [promptOpen, setPromptOpen] = useState(false);
   const toolEntries = turn.work.entries.filter(
     (e): e is Extract<WorkEntryItem, { kind: "tool" }> => e.kind === "tool"
@@ -675,7 +721,10 @@ function ToolMessageCard({
               title={promptOpen ? "切回工具调用详情" : "查看实际发送给 AI 的唤醒消息"}
               aria-label={promptOpen ? "切回工具调用详情" : "查看实际发送给 AI 的唤醒消息"}
               aria-pressed={promptOpen}
-              onClick={() => setPromptOpen((v) => !v)}
+              onClick={(e) => {
+                onBeforeToggle?.(e.currentTarget);
+                setPromptOpen((v) => !v);
+              }}
             >
               <ScrollText size={13} strokeWidth={1.5} />
             </button>
@@ -776,6 +825,7 @@ function StepGroupBlock({
   liveElapsedMs?: number;
   lastEntryIdx: number;
 }) {
+  const onBeforeToggle = useContext(TimelineDisclosureContext);
   const [open, setOpen] = useState(true);
   const segEntries = useMemo(() => items.map((x) => x.entry), [items]);
   const summaryText = useMemo(() => formatWorkSummaryZh(segEntries), [segEntries]);
@@ -799,7 +849,10 @@ function StepGroupBlock({
       <button
         type="button"
         className="zf-tl-step-header"
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={(e) => {
+          onBeforeToggle?.(e.currentTarget);
+          setOpen((prev) => !prev);
+        }}
       >
         <span className="zf-tl-step-header-left">
           {isStreamingSegment ? (
@@ -866,6 +919,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   onFork?: (transcriptItemId: number) => Promise<void> | void;
   onUndo?: (payload: UndoAssistantPayload) => Promise<void> | void;
 }) {
+  const onBeforeToggle = useContext(TimelineDisclosureContext);
   const [copied, setCopied] = useState(false);
   const [forking, setForking] = useState(false);
   const [undoing, setUndoing] = useState(false);
@@ -1018,7 +1072,10 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
               title={promptOpen ? "切回回复内容" : "查看本轮实际发送给 AI 的消息"}
               aria-label={promptOpen ? "切回回复内容" : "查看本轮实际发送给 AI 的消息"}
               aria-pressed={promptOpen}
-              onClick={() => setPromptOpen((v) => !v)}
+              onClick={(e) => {
+                onBeforeToggle?.(e.currentTarget);
+                setPromptOpen((v) => !v);
+              }}
             >
               <ScrollText size={13} strokeWidth={1.5} />
             </button>
@@ -1082,6 +1139,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const lastScrollHeightRef = useRef(0);
   const touchStartYRef = useRef<number | null>(null);
   const rafScrollIdRef = useRef<number | null>(null);
+  const anchorRef = useRef<{ el: HTMLElement; top: number } | null>(null);
+  const anchorRafRef = useRef<number | null>(null);
   const prevFlowIdRef = useRef<string | undefined>(flowId);
   const prevLastHumanIdRef = useRef<number | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -1117,11 +1176,63 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     });
   }, [snapToBottom]);
 
+  // 展开或折叠内部面板后，立即将触发按钮复位到点击前的视口 Y 坐标，确保内容严格向下展开
+  const restoreDisclosureAnchor = useCallback(() => {
+    const scrollEl = scrollRef.current;
+    const anchor = anchorRef.current;
+    if (!scrollEl || !anchor || !anchor.el.isConnected) return false;
+    const afterTop = anchor.el.getBoundingClientRect().top;
+    const delta = afterTop - anchor.top;
+    if (Math.abs(delta) > 0.5) {
+      scrollEl.scrollTop += delta;
+    }
+    lastScrollTopRef.current = scrollEl.scrollTop;
+    lastClientHeightRef.current = scrollEl.clientHeight;
+    lastScrollHeightRef.current = scrollEl.scrollHeight;
+    const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+    setShowScrollBottom(dist > BOTTOM_THRESHOLD_PX);
+    return true;
+  }, []);
+
+  const handleBeforeDisclosureToggle = useCallback(
+    (triggerEl: HTMLElement | null) => {
+      stickBottomRef.current = false;
+      if (rafScrollIdRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(rafScrollIdRef.current);
+        rafScrollIdRef.current = null;
+      }
+      if (!triggerEl || typeof window === "undefined") {
+        anchorRef.current = null;
+        return;
+      }
+      anchorRef.current = {
+        el: triggerEl,
+        top: triggerEl.getBoundingClientRect().top,
+      };
+      if (anchorRafRef.current !== null) {
+        window.cancelAnimationFrame(anchorRafRef.current);
+      }
+      anchorRafRef.current = window.requestAnimationFrame(() => {
+        restoreDisclosureAnchor();
+        anchorRafRef.current = window.requestAnimationFrame(() => {
+          anchorRafRef.current = null;
+          restoreDisclosureAnchor();
+          anchorRef.current = null;
+        });
+      });
+    },
+    [restoreDisclosureAnchor]
+  );
+
   useEffect(() => {
     return () => {
       if (rafScrollIdRef.current !== null && typeof window !== "undefined") {
         window.cancelAnimationFrame(rafScrollIdRef.current);
         rafScrollIdRef.current = null;
+      }
+      if (anchorRafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(anchorRafRef.current);
+        anchorRafRef.current = null;
       }
     };
   }, []);
@@ -1235,6 +1346,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     if (!el || typeof ResizeObserver === "undefined") return;
     const contentEl = contentRef.current;
     const ro = new ResizeObserver(() => {
+      if (anchorRef.current) {
+        restoreDisclosureAnchor();
+        return;
+      }
       if (stickBottomRef.current) {
         snapToBottom();
       } else {
@@ -1251,7 +1366,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     return () => {
       ro.disconnect();
     };
-  }, [hasTurns, snapToBottom]);
+  }, [hasTurns, snapToBottom, restoreDisclosureAnchor]);
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     const el = scrollRef.current;
@@ -1319,7 +1434,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   }
 
   return (
-    <div className="zf-tl-viewport-shell">
+    <TimelineDisclosureContext.Provider value={handleBeforeDisclosureToggle}>
+      <div className="zf-tl-viewport-shell">
       <div
         ref={scrollRef}
         className="zf-tl-viewport"
@@ -1415,6 +1531,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         flowId={flowId}
         onClose={() => setPreviewAtt(null)}
       />
-    </div>
+      </div>
+    </TimelineDisclosureContext.Provider>
   );
 });

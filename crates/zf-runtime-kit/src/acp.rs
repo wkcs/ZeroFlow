@@ -1181,9 +1181,67 @@ impl AcpToolCallState {
         }
     }
 
+    fn has_edit_payload(&self) -> bool {
+        let Some(obj) = self.raw_input.as_ref().and_then(Value::as_object) else {
+            return false;
+        };
+        [
+            "old_string",
+            "new_string",
+            "oldString",
+            "newString",
+            "oldText",
+            "newText",
+            "old_str",
+            "new_str",
+            "content",
+            "file_content",
+            "patch",
+            "patchText",
+            "edits",
+            "changes",
+            "new_source",
+            "replacement",
+        ]
+        .iter()
+        .any(|key| match obj.get(*key) {
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(Value::Object(o)) => !o.is_empty(),
+            _ => false,
+        })
+    }
+
+    /// 非 cwd 的有效字段数量 >= 2 时保留完整 JSON，避免丢弃 read 的 offset/limit、grep 的 path/glob 或 MCP 多字段入参
+    fn has_multi_field_input(&self) -> bool {
+        let Some(obj) = self.raw_input.as_ref().and_then(Value::as_object) else {
+            return false;
+        };
+        let meaningful_count = obj
+            .iter()
+            .filter(|(k, v)| {
+                if k.eq_ignore_ascii_case("cwd") {
+                    return false;
+                }
+                match v {
+                    Value::Null => false,
+                    Value::String(s) => !s.trim().is_empty(),
+                    Value::Array(a) => !a.is_empty(),
+                    Value::Object(o) => !o.is_empty(),
+                    _ => true,
+                }
+            })
+            .count();
+        meaningful_count >= 2
+    }
+
     fn extract_primary_detail(&self, tool_name: &str) -> Option<String> {
         if let Some(input) = self.raw_input.as_ref() {
             if let Some(obj) = input.as_object() {
+                // 编辑类工具含正文/Diff 字段，或多字段结构化入参时保留完整 JSON，供前端展示详情
+                if self.has_edit_payload() || self.has_multi_field_input() {
+                    return Some(input.to_string());
+                }
                 for key in [
                     "command",
                     "cmd",
@@ -1325,14 +1383,35 @@ fn format_acp_content_item(item: &Value) -> Option<String> {
             let old_text = obj.get("oldText").and_then(Value::as_str).unwrap_or("");
             let new_text = obj.get("newText").and_then(Value::as_str).unwrap_or("");
             let mut lines = vec![format!("[diff] {path}")];
+            const MAX_DIFF_SIDE_LINES: usize = 200;
             if !old_text.is_empty() {
-                for l in old_text.lines().take(20) {
+                let mut count = 0usize;
+                let mut truncated = false;
+                for l in old_text.lines() {
+                    if count >= MAX_DIFF_SIDE_LINES {
+                        truncated = true;
+                        break;
+                    }
                     lines.push(format!("- {l}"));
+                    count += 1;
+                }
+                if truncated {
+                    lines.push("- …（已截断）".to_string());
                 }
             }
             if !new_text.is_empty() {
-                for l in new_text.lines().take(20) {
+                let mut count = 0usize;
+                let mut truncated = false;
+                for l in new_text.lines() {
+                    if count >= MAX_DIFF_SIDE_LINES {
+                        truncated = true;
+                        break;
+                    }
                     lines.push(format!("+ {l}"));
+                    count += 1;
+                }
+                if truncated {
+                    lines.push("+ …（已截断）".to_string());
                 }
             }
             Some(lines.join("\n"))
@@ -3466,6 +3545,123 @@ echo '{{}}'
                 "[diff] /repo/src/main.rs\n- a\n+ b".into()
             ))
         );
+
+        // 7. edit 工具携带 oldString/newString 时保留完整 JSON；25 行 diff 不得被 20 行截断
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_5",
+                    "name": "edit",
+                    "kind": "edit",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "filePath": "/repo/src/edit.rs",
+                        "oldString": "let x = 1;",
+                        "newString": "let x = 2;"
+                    }
+                }
+            }),
+            &tx,
+            &mut states,
+        );
+        match rx.try_recv().unwrap() {
+            AgentEvent::ToolStarted((cid, spec)) => {
+                assert_eq!(cid, "call_5");
+                let (name, rest) = spec.split_once(':').unwrap();
+                assert_eq!(name, "edit");
+                let parsed: Value = serde_json::from_str(rest).unwrap();
+                assert_eq!(parsed["filePath"], "/repo/src/edit.rs");
+                assert_eq!(parsed["oldString"], "let x = 1;");
+                assert_eq!(parsed["newString"], "let x = 2;");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let twenty_five_lines = (1..=25)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_5",
+                    "status": "completed",
+                    "content": [{
+                        "type": "diff",
+                        "path": "/repo/src/edit.rs",
+                        "oldText": twenty_five_lines,
+                        "newText": twenty_five_lines,
+                    }]
+                }
+            }),
+            &tx,
+            &mut states,
+        );
+        match rx.try_recv().unwrap() {
+            AgentEvent::ToolFinished((cid, is_err, out)) => {
+                assert_eq!(cid, "call_5");
+                assert!(!is_err);
+                assert!(out.contains("- line 25"), "25 行 oldText 不应被 20 行截断");
+                assert!(out.contains("+ line 25"), "25 行 newText 不应被 20 行截断");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 8. 多字段 read 与 grep 工具完整保留 JSON 入参，避免丢弃 offset/limit 或 path/glob
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_6",
+                    "name": "read",
+                    "kind": "read",
+                    "status": "in_progress",
+                    "rawInput": { "filePath": "/repo/src/lib.rs", "offset": 10, "limit": 20 }
+                }
+            }),
+            &tx,
+            &mut states,
+        );
+        match rx.try_recv().unwrap() {
+            AgentEvent::ToolStarted((cid, spec)) => {
+                assert_eq!(cid, "call_6");
+                let (name, rest) = spec.split_once(':').unwrap();
+                assert_eq!(name, "read");
+                let parsed: Value = serde_json::from_str(rest).unwrap();
+                assert_eq!(parsed["filePath"], "/repo/src/lib.rs");
+                assert_eq!(parsed["offset"], 10);
+                assert_eq!(parsed["limit"], 20);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_7",
+                    "name": "grep",
+                    "kind": "search",
+                    "status": "in_progress",
+                    "rawInput": { "pattern": "TODO", "path": "src", "glob": "*.rs" }
+                }
+            }),
+            &tx,
+            &mut states,
+        );
+        match rx.try_recv().unwrap() {
+            AgentEvent::ToolStarted((cid, spec)) => {
+                assert_eq!(cid, "call_7");
+                let (name, rest) = spec.split_once(':').unwrap();
+                assert_eq!(name, "grep");
+                let parsed: Value = serde_json::from_str(rest).unwrap();
+                assert_eq!(parsed["pattern"], "TODO");
+                assert_eq!(parsed["path"], "src");
+                assert_eq!(parsed["glob"], "*.rs");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 
     #[tokio::test]

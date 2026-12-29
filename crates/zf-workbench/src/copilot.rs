@@ -1194,6 +1194,9 @@ pub struct StudioCopilotDeltaPayload {
     pub call_id: Option<String>,
     #[serde(default)]
     pub tool_name: Option<String>,
+    /// 工具调用原始输入（仅 role == "tool_call" 时透传，用于流式阶段即时展示编辑内容）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_input: Option<String>,
     #[serde(default)]
     pub is_error: Option<bool>,
     pub content: String,
@@ -1716,7 +1719,70 @@ fn build_available_assets_snapshot(store: &Store) -> serde_json::Value {
     })
 }
 
-fn parse_copilot_tool_spec(spec: &str) -> (String, String, Option<String>) {
+/// 按 UTF-8 字符边界安全截断文本
+fn truncate_copilot_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const SUFFIX: &str = "\n…（已截断）";
+    let budget = max_bytes.saturating_sub(SUFFIX.len());
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_string();
+    out.push_str(SUFFIX);
+    out
+}
+
+fn cap_copilot_json_strings(v: &mut serde_json::Value, per_str_max: usize) {
+    match v {
+        serde_json::Value::String(s) => {
+            if s.len() > per_str_max {
+                *s = truncate_copilot_utf8_bytes(s, per_str_max);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                cap_copilot_json_strings(item, per_str_max);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, val) in map.iter_mut() {
+                cap_copilot_json_strings(val, per_str_max);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn cap_copilot_tool_input(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    if raw.trim_start().starts_with('{') || raw.trim_start().starts_with('[') {
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+            for per_str_max in [24_576usize, 12_288, 6_144, 3_072, 1_536, 512, 256] {
+                let mut cloned = parsed.clone();
+                cap_copilot_json_strings(&mut cloned, per_str_max);
+                if let Ok(s) = serde_json::to_string(&cloned) {
+                    if s.len() <= max_bytes {
+                        return s;
+                    }
+                }
+            }
+            cap_copilot_json_strings(&mut parsed, 128);
+            if let Ok(s) = serde_json::to_string(&parsed) {
+                if s.len() <= max_bytes {
+                    return s;
+                }
+            }
+        }
+    }
+    truncate_copilot_utf8_bytes(raw, max_bytes)
+}
+
+fn parse_copilot_tool_spec(spec: &str) -> (String, String, Option<String>, Option<String>) {
     let (raw_title, raw_rest) = match spec.split_once(':') {
         Some((t, r)) => (t.trim(), Some(r.trim())),
         None => (spec.trim(), None),
@@ -1724,7 +1790,16 @@ fn parse_copilot_tool_spec(spec: &str) -> (String, String, Option<String>) {
     let lower = raw_title.to_ascii_lowercase();
     let kind = if lower.contains("read") || lower.contains("view") || lower.contains("cat") {
         "read"
-    } else if lower.contains("edit") || lower.contains("write") || lower.contains("patch") {
+    } else if lower.contains("edit")
+        || lower.contains("write")
+        || lower.contains("patch")
+        || lower.contains("file_change")
+        || lower.contains("filechange")
+        || lower.contains("notebookedit")
+        || lower.contains("create_file")
+        || lower.contains("delete_file")
+        || lower.contains("replace_file")
+    {
         "edit"
     } else if lower.contains("grep")
         || lower.contains("glob")
@@ -1744,6 +1819,7 @@ fn parse_copilot_tool_spec(spec: &str) -> (String, String, Option<String>) {
                 for key in [
                     "file_path",
                     "filePath",
+                    "notebook_path",
                     "path",
                     "command",
                     "cmd",
@@ -1756,11 +1832,30 @@ fn parse_copilot_tool_spec(spec: &str) -> (String, String, Option<String>) {
                         return Some(s.to_string());
                     }
                 }
+                if let Some(first_path) = v
+                    .get("changes")
+                    .and_then(|c| c.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|item| item.get("path"))
+                    .and_then(|x| x.as_str())
+                {
+                    return Some(first_path.to_string());
+                }
             }
         }
         Some(rest.to_string())
     });
-    (kind.to_string(), raw_title.to_string(), target)
+    let input = raw_rest.and_then(|rest| {
+        if rest.is_empty() || rest == "{}" {
+            return None;
+        }
+        if target.as_deref() == Some(rest) {
+            return None;
+        }
+        let max_bytes = if kind == "edit" { 65_536 } else { 8_192 };
+        Some(cap_copilot_tool_input(rest, max_bytes))
+    });
+    (kind.to_string(), raw_title.to_string(), target, input)
 }
 
 fn emit_copilot_delta(
@@ -1979,6 +2074,7 @@ async fn execute_copilot_runtime_once(
                         model_id: model_id_opt.clone(),
                         call_id: None,
                         tool_name: None,
+                        tool_input: None,
                         is_error: None,
                         content: t.clone(),
                     },
@@ -2015,6 +2111,7 @@ async fn execute_copilot_runtime_once(
                         model_id: model_id_opt.clone(),
                         call_id: None,
                         tool_name: None,
+                        tool_input: None,
                         is_error: None,
                         content: t.clone(),
                     },
@@ -2030,13 +2127,14 @@ async fn execute_copilot_runtime_once(
                         }
                     }
                 }
-                let (kind, title, target_str) = parse_copilot_tool_spec(spec);
+                let (kind, title, target_str, input_str) = parse_copilot_tool_spec(spec);
                 tool_start_times.insert(cid.clone(), Instant::now());
                 let tc = RecordedToolCall {
                     id: cid.clone(),
                     kind,
                     title: title.clone(),
                     target: target_str.clone(),
+                    input: input_str.clone(),
                     status: "running".into(),
                     duration_ms: None,
                     output: None,
@@ -2052,6 +2150,7 @@ async fn execute_copilot_runtime_once(
                         model_id: model_id_opt.clone(),
                         call_id: Some(cid.clone()),
                         tool_name: Some(title),
+                        tool_input: input_str,
                         is_error: None,
                         content: target_str.unwrap_or_else(|| spec.clone()),
                     },
@@ -2090,6 +2189,7 @@ async fn execute_copilot_runtime_once(
                         model_id: model_id_opt.clone(),
                         call_id: Some(cid.clone()),
                         tool_name: None,
+                        tool_input: None,
                         is_error: Some(*is_err),
                         content: full_out,
                     },
@@ -2111,6 +2211,7 @@ async fn execute_copilot_runtime_once(
                         model_id: model_id_opt.clone(),
                         call_id: None,
                         tool_name: Some("warning".into()),
+                        tool_input: None,
                         is_error: Some(false),
                         content: msg,
                     },
@@ -2132,6 +2233,7 @@ async fn execute_copilot_runtime_once(
                         model_id: model_id_opt.clone(),
                         call_id: None,
                         tool_name: Some("warning".into()),
+                        tool_input: None,
                         is_error: Some(false),
                         content: msg,
                     },
@@ -2642,6 +2744,7 @@ async fn fallback_deterministic_chat(
             model_id: None,
             call_id: None,
             tool_name: None,
+            tool_input: None,
             is_error: None,
             content: reply.clone(),
         },

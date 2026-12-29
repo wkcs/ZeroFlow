@@ -8,6 +8,8 @@ export interface ToolCallItem {
   kind: ToolKind;
   title: string;
   target?: string;
+  /** 工具原始结构化参数（用于编辑类工具展开展示 Diff/写入内容） */
+  input?: string;
   status: ToolStatus;
   duration_ms?: number;
   diff_stat?: string;
@@ -43,6 +45,7 @@ export interface AgentStreamDeltaPayload {
   model_id?: string | null;
   call_id?: string | null;
   tool_name?: string | null;
+  tool_input?: string | null;
   is_error?: boolean | null;
   content: string;
 }
@@ -109,7 +112,17 @@ export function inferToolKind(name: string): ToolKind {
   if (lower.includes("read") || lower.includes("view") || lower.includes("cat")) {
     return "read";
   }
-  if (lower.includes("write") || lower.includes("edit") || lower.includes("patch")) {
+  if (
+    lower.includes("write") ||
+    lower.includes("edit") ||
+    lower.includes("patch") ||
+    lower.includes("file_change") ||
+    lower.includes("filechange") ||
+    lower.includes("notebookedit") ||
+    lower.includes("create_file") ||
+    lower.includes("delete_file") ||
+    lower.includes("replace_file")
+  ) {
     return "edit";
   }
   if (
@@ -559,6 +572,7 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
           kind: inferToolKind(entry.tool.title ?? entry.tool.kind ?? ""),
           title: entry.tool.title ?? "tool",
           target: entry.tool.target,
+          input: entry.tool.input,
           status: entry.tool.status ?? "done",
           duration_ms: entry.tool.duration_ms,
           diff_stat: entry.tool.diff_stat,
@@ -724,19 +738,54 @@ function parseRawToolCall(item: TranscriptItemRecord): ToolCallItem {
   const specColonIdx = spec.indexOf(":");
   const specSpaceIdx = spec.indexOf(" ");
   let title = spec || "tool";
-  let target: string | undefined;
+  let rawRest: string | undefined;
   if (specColonIdx > 0) {
     title = spec.slice(0, specColonIdx).trim();
-    target = spec.slice(specColonIdx + 1).trim() || undefined;
+    rawRest = spec.slice(specColonIdx + 1).trim() || undefined;
   } else if (specSpaceIdx > 0) {
     title = spec.slice(0, specSpaceIdx).trim();
-    target = spec.slice(specSpaceIdx + 1).trim() || undefined;
+    rawRest = spec.slice(specSpaceIdx + 1).trim() || undefined;
+  }
+  let target = rawRest;
+  let input: string | undefined;
+  if (rawRest && rawRest.startsWith("{")) {
+    input = rawRest;
+    try {
+      const parsed = JSON.parse(rawRest) as Record<string, unknown>;
+      for (const key of [
+        "file_path",
+        "filePath",
+        "notebook_path",
+        "path",
+        "command",
+        "cmd",
+        "script",
+        "pattern",
+        "query",
+        "url",
+      ]) {
+        const val = parsed[key];
+        if (typeof val === "string" && val.trim()) {
+          target = val.trim();
+          break;
+        }
+      }
+      if (target === rawRest && Array.isArray(parsed.changes) && parsed.changes.length > 0) {
+        const first = parsed.changes[0] as Record<string, unknown> | undefined;
+        if (first && typeof first.path === "string" && first.path.trim()) {
+          target = first.path.trim();
+        }
+      }
+    } catch {
+      // 保留原始字符串，避免非法 JSON 导致解析中断
+    }
   }
   return {
     id: callId,
     kind: inferToolKind(title),
     title,
     target,
+    input,
     status: "done",
   };
 }

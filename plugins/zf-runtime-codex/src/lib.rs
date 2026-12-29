@@ -807,30 +807,18 @@ impl AgentSessionResource for CodexSession {
                                 "context_compaction:正在压缩 Codex 会话上下文...".into(),
                             )))
                             .await;
+                    } else if is_codex_file_change_kind(kind) {
+                        if let Some(item) = params.get("item") {
+                            let spec = extract_codex_file_change_spec(item)
+                                .unwrap_or_else(|| "file_change".to_string());
+                            let _ = out.send(&AgentEvent::ToolStarted((cid, spec))).await;
+                        }
                     } else if kind != "agentMessage" && kind != "reasoning" && kind != "userMessage"
                     {
-                        let item = params.get("item");
-                        let detail_part = item
-                            .and_then(|i| {
-                                i.get("command")
-                                    .or_else(|| i.get("path"))
-                                    .or_else(|| i.get("query"))
-                                    .or_else(|| i.get("name"))
-                                    .or_else(|| i.get("tool"))
-                                    .and_then(|v| v.as_str())
-                                    .map(ToString::to_string)
-                                    .or_else(|| {
-                                        i.get("arguments").map(|a| a.to_string())
-                                    })
-                            });
-                        let tool_name = item
-                            .and_then(|i| i.get("tool").or_else(|| i.get("name")).and_then(|v| v.as_str()))
-                            .unwrap_or(kind);
-                        let detail = match detail_part {
-                            Some(d) if d != tool_name => format!("{tool_name}:{d}"),
-                            _ => tool_name.to_string(),
-                        };
-                        let _ = out.send(&AgentEvent::ToolStarted((cid, detail))).await;
+                        if let Some(item) = params.get("item") {
+                            let detail = extract_codex_item_spec(kind, item);
+                            let _ = out.send(&AgentEvent::ToolStarted((cid, detail))).await;
+                        }
                     }
                 }
                 "item/completed" => {
@@ -872,20 +860,35 @@ impl AgentSessionResource for CodexSession {
                                     .await;
                             }
                         }
+                    } else if is_codex_file_change_kind(kind) {
+                        let status_s = params
+                            .pointer("/item/status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("completed");
+                        let is_err = status_s == "failed" || status_s == "declined";
+                        let output = params
+                            .get("item")
+                            .and_then(extract_codex_file_change_output)
+                            .unwrap_or_else(|| status_s.to_string());
+                        let _ = out
+                            .send(&AgentEvent::ToolFinished((cid, is_err, output)))
+                            .await;
                     } else if kind != "agentMessage" && kind != "reasoning" && kind != "userMessage"
                     {
                         let status_s = params
                             .pointer("/item/status")
                             .and_then(|v| v.as_str())
                             .unwrap_or("completed");
-                        let is_err = status_s == "failed" || status_s == "declined";
-                        let summary = params
-                            .pointer("/item/aggregatedOutput")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.chars().take(500).collect::<String>())
+                        let has_err_field = params
+                            .pointer("/item/error")
+                            .is_some_and(|v| !v.is_null());
+                        let is_err = status_s == "failed" || status_s == "declined" || has_err_field;
+                        let output = params
+                            .get("item")
+                            .map(|item| extract_codex_item_output(kind, item, status_s))
                             .unwrap_or_else(|| status_s.to_string());
                         let _ = out
-                            .send(&AgentEvent::ToolFinished((cid, is_err, summary)))
+                            .send(&AgentEvent::ToolFinished((cid, is_err, output)))
                             .await;
                     }
                 }
@@ -2562,4 +2565,485 @@ done
             "回合结束后 send_followup 应返回 Err，实际: {late:?}"
         );
     }
+
+    #[test]
+    fn codex_file_change_helpers_extract_spec_and_full_diff_output() {
+        let item = json!({
+            "id": "fc_1",
+            "type": "fileChange",
+            "status": "completed",
+            "changes": [
+                {
+                    "path": "src/main.rs",
+                    "kind": "update",
+                    "diff": "@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = 2;\n"
+                },
+                {
+                    "path": "src/extra.rs",
+                    "kind": { "type": "add" },
+                    "diff": "@@ -0,0 +1 @@\n+pub fn hi() {}\n"
+                }
+            ]
+        });
+
+        let spec = extract_codex_file_change_spec(&item).unwrap();
+        let (title, rest) = spec.split_once(':').unwrap();
+        assert_eq!(title, "file_change");
+        let parsed: Value = serde_json::from_str(rest).unwrap();
+        assert_eq!(parsed["file_path"], "src/main.rs");
+        assert_eq!(parsed["changes"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["changes"][1]["kind"], "add");
+
+        let output = extract_codex_file_change_output(&item).unwrap();
+        assert!(output.contains("diff --git a/src/main.rs b/src/main.rs"));
+        assert!(output.contains("+let a = 2;"));
+        assert!(output.contains("diff --git a/src/extra.rs b/src/extra.rs"));
+        assert!(output.contains("+pub fn hi() {}"));
+    }
+
+    #[test]
+    fn codex_non_edit_helpers_preserve_args_and_full_outputs() {
+        // 1. commandExecution 保留超过 500 字符的输出及非零 exitCode，并兼容数组命令与 cwd
+        let cmd_item = json!({
+            "id": "cmd_1",
+            "type": "commandExecution",
+            "command": ["/bin/zsh", "-lc", "cargo test"],
+            "cwd": "/repo",
+            "status": "failed",
+            "exitCode": 101,
+            "aggregatedOutput": format!("{}TAIL_ERROR_LINE", "a".repeat(800)),
+        });
+        let cmd_spec = extract_codex_item_spec("commandExecution", &cmd_item);
+        let (cmd_name, cmd_rest) = cmd_spec.split_once(':').unwrap();
+        assert_eq!(cmd_name, "command");
+        let cmd_json: Value = serde_json::from_str(cmd_rest).unwrap();
+        assert_eq!(cmd_json["command"], "/bin/zsh -lc cargo test");
+        assert_eq!(cmd_json["cwd"], "/repo");
+        let cmd_out = extract_codex_item_output("commandExecution", &cmd_item, "failed");
+        assert!(cmd_out.contains("TAIL_ERROR_LINE"));
+        assert!(cmd_out.contains("[exit=101]"));
+
+        // 2. mcpToolCall 保留 server/tool 命名与 arguments，并从 result.content[].text 解码输出
+        let mcp_item = json!({
+            "id": "mcp_1",
+            "type": "mcpToolCall",
+            "server": "zeroflow-core",
+            "tool": "zf_flow_status",
+            "arguments": { "flow_id": "f-1", "verbose": true },
+            "result": {
+                "content": [
+                    { "type": "text", "text": "line 1\nline 2" },
+                    { "type": "text", "text": "line 3" }
+                ]
+            }
+        });
+        let mcp_spec = extract_codex_item_spec("mcpToolCall", &mcp_item);
+        let (mcp_name, mcp_rest) = mcp_spec.split_once(':').unwrap();
+        assert_eq!(mcp_name, "mcp__zeroflow-core__zf_flow_status");
+        let mcp_args: Value = serde_json::from_str(mcp_rest).unwrap();
+        assert_eq!(mcp_args["flow_id"], "f-1");
+        assert_eq!(mcp_args["verbose"], true);
+        let mcp_out = extract_codex_item_output("mcpToolCall", &mcp_item, "completed");
+        assert_eq!(mcp_out, "line 1\nline 2\nline 3");
+
+        // 3. webSearch 保留 query 并格式化 results
+        let ws_item = json!({
+            "id": "ws_1",
+            "type": "webSearch",
+            "query": "rust utf8 boundary",
+            "results": [
+                { "title": "str::is_char_boundary", "url": "https://doc.rust-lang.org", "snippet": "Checks char boundary" }
+            ]
+        });
+        assert_eq!(extract_codex_item_spec("webSearch", &ws_item), "web_search:rust utf8 boundary");
+        let ws_out = extract_codex_item_output("webSearch", &ws_item, "completed");
+        assert!(ws_out.contains("str::is_char_boundary — https://doc.rust-lang.org"));
+        assert!(ws_out.contains("Checks char boundary"));
+
+        // 4. 头尾截断按 UTF-8 字符边界安全保留头部与尾部报错
+        let long_zh = format!("头部内容{}尾部报错信息", "中".repeat(500));
+        let truncated = truncate_head_tail_utf8(&long_zh, 400);
+        assert!(truncated.len() <= 400);
+        assert!(truncated.contains("头部内容"));
+        assert!(truncated.contains("尾部报错信息"));
+        assert!(truncated.contains("已省略中间内容"));
+    }
+}
+
+/// 按 UTF-8 字符边界安全保留头部（约 40%）与尾部（约 60%），避免命令日志丢失末尾报错
+fn truncate_head_tail_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const SEP: &str = "\n…（已省略中间内容）…\n";
+    if max_bytes <= SEP.len() + 16 {
+        return truncate_codex_utf8_bytes(s, max_bytes);
+    }
+    let avail = max_bytes - SEP.len();
+    let head_budget = avail * 2 / 5;
+    let tail_budget = avail - head_budget;
+
+    let mut head_end = head_budget.min(s.len());
+    while head_end > 0 && !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = s.len().saturating_sub(tail_budget);
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(head_end + SEP.len() + (s.len() - tail_start));
+    out.push_str(&s[..head_end]);
+    out.push_str(SEP);
+    out.push_str(&s[tail_start..]);
+    out
+}
+
+fn extract_codex_command_text(item: &Value) -> Option<String> {
+    match item.get("command") {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        Some(Value::Array(arr)) => {
+            let parts: Vec<&str> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
+        _ => None,
+    }
+}
+
+fn extract_codex_item_spec(kind: &str, item: &Value) -> String {
+    match kind {
+        "mcpToolCall" => {
+            let raw_tool = item
+                .get("tool")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let server = item
+                .get("server")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let tool_name = match (server, raw_tool) {
+                (Some(s), Some(t)) if !t.starts_with("mcp__") => format!("mcp__{s}__{t}"),
+                (_, Some(t)) => t.to_string(),
+                _ => kind.to_string(),
+            };
+            let args = item.get("arguments").or_else(|| item.get("input"));
+            match args.filter(|v| !v.is_null()) {
+                Some(Value::String(s)) if !s.trim().is_empty() => format!("{tool_name}:{}", s.trim()),
+                Some(v) if v.is_object() || v.is_array() => format!("{tool_name}:{v}"),
+                _ => tool_name,
+            }
+        }
+        "commandExecution" => {
+            let cmd = extract_codex_command_text(item);
+            let cwd = item
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (cmd, cwd) {
+                (Some(c), Some(d)) => {
+                    let payload = json!({ "command": c, "cwd": d });
+                    format!("command:{payload}")
+                }
+                (Some(c), None) => format!("command:{c}"),
+                _ => "command".to_string(),
+            }
+        }
+        "webSearch" => {
+            if let Some(q) = item
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("web_search:{q}")
+            } else {
+                format!("web_search:{item}")
+            }
+        }
+        _ => {
+            let tool_name = item
+                .get("tool")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(kind);
+            let detail = item
+                .get("arguments")
+                .or_else(|| item.get("input"))
+                .filter(|v| !v.is_null())
+                .map(|v| match v {
+                    Value::String(s) => s.to_string(),
+                    other => other.to_string(),
+                })
+                .or_else(|| extract_codex_command_text(item))
+                .or_else(|| {
+                    item.get("path")
+                        .or_else(|| item.get("file_path"))
+                        .or_else(|| item.get("query"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                });
+            match detail.filter(|d| !d.trim().is_empty() && d.trim() != tool_name) {
+                Some(d) => format!("{tool_name}:{d}"),
+                None => tool_name.to_string(),
+            }
+        }
+    }
+}
+
+fn format_codex_value_text(val: &Value) -> Option<String> {
+    if val.is_null() {
+        return None;
+    }
+    if let Some(s) = val.as_str() {
+        return (!s.trim().is_empty()).then(|| s.to_string());
+    }
+    if let Some(arr) = val.get("content").and_then(Value::as_array) {
+        let mut parts: Vec<String> = Vec::new();
+        for entry in arr {
+            match entry.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(t) = entry.get("text").and_then(Value::as_str) {
+                        parts.push(t.to_string());
+                    }
+                }
+                Some("image") => parts.push("[image]".to_string()),
+                _ => {
+                    if let Some(s) = entry.as_str() {
+                        parts.push(s.to_string());
+                    } else if !entry.is_null() {
+                        parts.push(entry.to_string());
+                    }
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    if let Some(structured) = val.get("structuredContent").filter(|v| !v.is_null()) {
+        return serde_json::to_string_pretty(structured).ok();
+    }
+    if let Some(msg) = val.get("message").and_then(Value::as_str) {
+        if !msg.trim().is_empty() {
+            return Some(msg.to_string());
+        }
+    }
+    serde_json::to_string_pretty(val).ok()
+}
+
+fn extract_codex_item_output(kind: &str, item: &Value, status_s: &str) -> String {
+    match kind {
+        "commandExecution" => {
+            let mut body = item
+                .get("aggregatedOutput")
+                .or_else(|| item.get("output"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            if body.trim().is_empty() {
+                let stdout = item.get("stdout").and_then(Value::as_str).unwrap_or("");
+                let stderr = item.get("stderr").and_then(Value::as_str).unwrap_or("");
+                let mut joined = Vec::new();
+                if !stdout.trim().is_empty() {
+                    joined.push(stdout.trim_end());
+                }
+                if !stderr.trim().is_empty() {
+                    joined.push(stderr.trim_end());
+                }
+                if !joined.is_empty() {
+                    body = joined.join("\n");
+                }
+            }
+            let exit_code = item
+                .get("exitCode")
+                .or_else(|| item.get("exit_code"))
+                .and_then(Value::as_i64);
+            let mut out = if body.trim().is_empty() {
+                status_s.to_string()
+            } else {
+                truncate_head_tail_utf8(body.trim_end(), 32_768)
+            };
+            if let Some(code) = exit_code.filter(|&c| c != 0) {
+                out.push_str(&format!("\n[exit={code}]"));
+            }
+            out
+        }
+        "mcpToolCall" => {
+            if let Some(err) = item.get("error").filter(|v| !v.is_null()) {
+                let text = format_codex_value_text(err).unwrap_or_else(|| err.to_string());
+                return truncate_head_tail_utf8(&text, 32_768);
+            }
+            if let Some(res) = item.get("result").filter(|v| !v.is_null()) {
+                let text = format_codex_value_text(res).unwrap_or_else(|| res.to_string());
+                return truncate_head_tail_utf8(&text, 32_768);
+            }
+            if let Some(out) = item.get("aggregatedOutput").or_else(|| item.get("output")) {
+                if let Some(text) = format_codex_value_text(out) {
+                    return truncate_head_tail_utf8(&text, 32_768);
+                }
+            }
+            status_s.to_string()
+        }
+        "webSearch" => {
+            if let Some(results) = item.get("results").and_then(Value::as_array) {
+                let mut lines: Vec<String> = Vec::new();
+                for r in results {
+                    let title = r.get("title").and_then(Value::as_str).unwrap_or("").trim();
+                    let url = r.get("url").and_then(Value::as_str).unwrap_or("").trim();
+                    let snippet = r.get("snippet").and_then(Value::as_str).unwrap_or("").trim();
+                    if !title.is_empty() && !url.is_empty() {
+                        lines.push(format!("{title} — {url}"));
+                    } else if !title.is_empty() {
+                        lines.push(title.to_string());
+                    } else if !url.is_empty() {
+                        lines.push(url.to_string());
+                    } else {
+                        lines.push(r.to_string());
+                    }
+                    if !snippet.is_empty() {
+                        lines.push(snippet.to_string());
+                    }
+                    lines.push(String::new());
+                }
+                let joined = lines.join("\n").trim().to_string();
+                if !joined.is_empty() {
+                    return truncate_head_tail_utf8(&joined, 16_384);
+                }
+            }
+            for key in ["result", "output", "aggregatedOutput"] {
+                if let Some(v) = item.get(key) {
+                    if let Some(text) = format_codex_value_text(v) {
+                        return truncate_head_tail_utf8(&text, 16_384);
+                    }
+                }
+            }
+            status_s.to_string()
+        }
+        _ => {
+            for key in ["aggregatedOutput", "output", "result", "error"] {
+                if let Some(v) = item.get(key) {
+                    if let Some(text) = format_codex_value_text(v) {
+                        return truncate_head_tail_utf8(&text, 32_768);
+                    }
+                }
+            }
+            status_s.to_string()
+        }
+    }
+}
+
+fn is_codex_file_change_kind(kind: &str) -> bool {
+    matches!(kind, "fileChange" | "file_change" | "patchApply")
+}
+
+fn extract_codex_file_change_spec(item: &Value) -> Option<String> {
+    let changes = item.get("changes").and_then(Value::as_array)?;
+    let normalized: Vec<Value> = changes
+        .iter()
+        .filter_map(|c| {
+            let path = c
+                .get("path")
+                .or_else(|| c.get("file_path"))
+                .and_then(Value::as_str)?
+                .trim();
+            if path.is_empty() {
+                return None;
+            }
+            let kind = c
+                .get("kind")
+                .and_then(|k| {
+                    k.as_str()
+                        .or_else(|| k.get("type").and_then(Value::as_str))
+                })
+                .unwrap_or("update");
+            let mut obj = serde_json::Map::new();
+            obj.insert("path".into(), Value::String(path.to_string()));
+            obj.insert("kind".into(), Value::String(kind.to_string()));
+            if let Some(diff) = c.get("diff").and_then(Value::as_str) {
+                if !diff.trim().is_empty() {
+                    obj.insert("diff".into(), Value::String(diff.to_string()));
+                }
+            }
+            Some(Value::Object(obj))
+        })
+        .collect();
+    if normalized.is_empty() {
+        return None;
+    }
+    let first_path = normalized[0]
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let payload = json!({
+        "file_path": first_path,
+        "changes": normalized,
+    });
+    Some(format!("file_change:{payload}"))
+}
+
+fn truncate_codex_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const SUFFIX: &str = "\n…（已截断）";
+    let budget = max_bytes.saturating_sub(SUFFIX.len());
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_string();
+    out.push_str(SUFFIX);
+    out
+}
+
+fn extract_codex_file_change_output(item: &Value) -> Option<String> {
+    let changes = item.get("changes").and_then(Value::as_array)?;
+    let mut sections: Vec<String> = Vec::new();
+    for c in changes {
+        let Some(path) = c
+            .get("path")
+            .or_else(|| c.get("file_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(diff) = c.get("diff").and_then(Value::as_str) else {
+            continue;
+        };
+        if diff.trim().is_empty() {
+            continue;
+        }
+        let trimmed = diff.trim_end();
+        if trimmed.starts_with("diff --git ")
+            || trimmed.starts_with("--- ")
+            || trimmed.starts_with("*** Begin Patch")
+        {
+            sections.push(trimmed.to_string());
+        } else {
+            sections.push(format!("diff --git a/{path} b/{path}\n{trimmed}"));
+        }
+    }
+    if sections.is_empty() {
+        return None;
+    }
+    Some(truncate_codex_utf8_bytes(&sections.join("\n\n"), 65_536))
 }

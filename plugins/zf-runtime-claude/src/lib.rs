@@ -877,11 +877,7 @@ impl AgentSessionResource for ClaudeSession {
                                     .get("is_error")
                                     .and_then(|b| b.as_bool())
                                     .unwrap_or(false);
-                                let output_txt = match block.get("content") {
-                                    Some(Value::String(s)) => s.clone(),
-                                    Some(other) => other.to_string(),
-                                    None => String::new(),
-                                };
+                                let output_txt = extract_tool_result_text(block.get("content"));
                                 let _ = out
                                     .send(&AgentEvent::ToolFinished((cid, is_err, output_txt)))
                                     .await;
@@ -2671,5 +2667,53 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"merged-d
                 .is_some_and(|t| t.contains("追加补充要求")),
             "追加消息内容应完整写入 stream-json 载荷，实际: {captured:?}"
         );
+    }
+
+    #[test]
+    fn extract_tool_result_text_decodes_text_blocks_and_fallbacks() {
+        let blocks = json!([
+            { "type": "text", "text": "a\nb" },
+            { "type": "text", "text": "c" }
+        ]);
+        assert_eq!(extract_tool_result_text(Some(&blocks)), "a\nb\nc");
+
+        let mixed = json!([
+            { "type": "text", "text": "header" },
+            { "type": "image", "source": { "type": "base64" } }
+        ]);
+        assert_eq!(extract_tool_result_text(Some(&mixed)), "header\n[image]");
+
+        let obj = json!({ "text": "single" });
+        assert_eq!(extract_tool_result_text(Some(&obj)), "single");
+        assert_eq!(extract_tool_result_text(Some(&json!("raw"))), "raw");
+        assert_eq!(extract_tool_result_text(None), "");
+    }
+}
+
+/// 将 Claude tool_result 的 content 字段（字符串或内容块数组）解码为可读纯文本
+fn extract_tool_result_text(content: Option<&Value>) -> String {
+    match content {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|item| {
+                if let Some(s) = item.as_str() {
+                    return Some(s.to_string());
+                }
+                match item.get("type").and_then(Value::as_str) {
+                    Some("text") => item.get("text").and_then(Value::as_str).map(ToString::to_string),
+                    Some("image") => Some("[image]".to_string()),
+                    _ => (!item.is_null()).then(|| item.to_string()),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(Value::Object(obj)) => obj
+            .get("text")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| Value::Object(obj.clone()).to_string()),
+        Some(other) => other.to_string(),
     }
 }

@@ -80,6 +80,7 @@ impl OrchestratorIpcHandler {
                 model_id: None,
                 call_id: Some(format!("node:{target}")),
                 tool_name: Some(target.to_string()),
+                tool_input: None,
                 is_error,
                 content,
             });

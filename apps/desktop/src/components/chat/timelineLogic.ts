@@ -208,7 +208,8 @@ export function formatActionRow(tool: ToolCallItem, childStatus?: string): Forma
   const title = (tool.title || "").trim();
   const lower = title.toLowerCase();
   const rawTarget = (tool.target || "").trim();
-  const jsonArgs = parseJsonObject(rawTarget);
+  const jsonArgs = parseJsonObject(rawTarget) ?? parseJsonObject(tool.input);
+  const fullDetail = (tool.input && tool.input.trim()) || rawTarget;
 
   const zfFn = lower.startsWith("mcp__zeroflow-ui__")
     ? lower.replace("mcp__zeroflow-ui__", "")
@@ -231,18 +232,18 @@ export function formatActionRow(tool: ToolCallItem, childStatus?: string): Forma
         return {
           iconKind: "search",
           label: `已获取节点上下文 ${targetNode}`.trim(),
-          detail: rawTarget,
+          detail: fullDetail,
         };
       case "zf_flow_status":
-        return { iconKind: "search", label: "已查询工作流状态", detail: rawTarget };
+        return { iconKind: "search", label: "已查询工作流状态", detail: fullDetail };
       case "zf_flow_note":
         return {
           iconKind: "edit",
           label: "已追加编排备注",
-          detail: typeof jsonArgs?.append === "string" ? jsonArgs.append : rawTarget,
+          detail: typeof jsonArgs?.append === "string" ? jsonArgs.append : fullDetail,
         };
       case "zf_flow_archive":
-        return { iconKind: "dispatch", label: "已打包归档工作流", detail: rawTarget };
+        return { iconKind: "dispatch", label: "已打包归档工作流", detail: fullDetail };
       case "zf_dispatch": {
         const action = typeof jsonArgs?.action === "string" ? jsonArgs.action : "run";
         const running = tool.status === "running";
@@ -251,55 +252,55 @@ export function formatActionRow(tool: ToolCallItem, childStatus?: string): Forma
           return {
             iconKind: "dispatch",
             label: `${running ? "正在异步唤醒节点" : "已异步唤醒节点"} ${targetNode || "task"}${suffix}`,
-            detail: typeof jsonArgs?.message === "string" ? jsonArgs.message : rawTarget,
+            detail: typeof jsonArgs?.message === "string" ? jsonArgs.message : fullDetail,
           };
         }
         if (action === "cancel") {
           return {
             iconKind: "dispatch",
             label: `已中止节点 ${targetNode || "task"}`,
-            detail: rawTarget,
+            detail: fullDetail,
           };
         }
         return {
           iconKind: "dispatch",
           label: `${running ? "正在异步派发节点" : "已异步派发节点"} ${targetNode || "task"}${suffix}`,
-          detail: typeof jsonArgs?.brief === "string" ? jsonArgs.brief : rawTarget,
+          detail: typeof jsonArgs?.brief === "string" ? jsonArgs.brief : fullDetail,
         };
       }
       case "zf_node_rework":
         return {
           iconKind: "dispatch",
           label: `已触发节点返工 ${targetNode}`.trim(),
-          detail: typeof jsonArgs?.reason === "string" ? jsonArgs.reason : rawTarget,
+          detail: typeof jsonArgs?.reason === "string" ? jsonArgs.reason : fullDetail,
         };
       case "zf_node_report":
         return {
           iconKind: "dispatch",
           label: `已上报节点完成（出口: ${typeof jsonArgs?.output === "string" ? jsonArgs.output : "next"}）`,
-          detail: typeof jsonArgs?.summary === "string" ? jsonArgs.summary : rawTarget,
+          detail: typeof jsonArgs?.summary === "string" ? jsonArgs.summary : fullDetail,
         };
       case "zf_node_block":
         return {
           iconKind: "dispatch",
           label: "已上报节点阻断",
-          detail: typeof jsonArgs?.reason === "string" ? jsonArgs.reason : rawTarget,
+          detail: typeof jsonArgs?.reason === "string" ? jsonArgs.reason : fullDetail,
         };
       case "zf_dynamic_expand":
-        return { iconKind: "dispatch", label: `已展开动态节点 ${targetNode}`.trim(), detail: rawTarget };
+        return { iconKind: "dispatch", label: `已展开动态节点 ${targetNode}`.trim(), detail: fullDetail };
       case "zf_node_complete":
         return {
           iconKind: "dispatch",
           label: `${tool.status === "running" ? "等待评审/提交节点" : "已完成节点"} ${targetNode}`.trim(),
-          detail: rawTarget,
+          detail: fullDetail,
         };
       case "zf_graph_patch":
-        return { iconKind: "edit", label: "已提交受控图补丁", detail: rawTarget };
+        return { iconKind: "edit", label: "已提交受控图补丁", detail: fullDetail };
       case "zf_artifact_register":
         return {
           iconKind: "edit",
           label: `已登记交付件 ${typeof jsonArgs?.name === "string" ? jsonArgs.name : ""}`.trim(),
-          detail: rawTarget,
+          detail: fullDetail,
         };
       case "zf_artifact_read": {
         const mode = typeof jsonArgs?.mode === "string" ? jsonArgs.mode : "list";
@@ -309,7 +310,7 @@ export function formatActionRow(tool: ToolCallItem, childStatus?: string): Forma
             : mode === "diff"
               ? `已对比交付件 Diff ${targetNode}`.trim()
               : `已读取交付件(${mode}) ${targetNode}`.trim();
-        return { iconKind: mode === "list" ? "search" : "read", label: modeLabel, detail: rawTarget };
+        return { iconKind: mode === "list" ? "search" : "read", label: modeLabel, detail: fullDetail };
       }
       case "zf_ask": {
         const titlePart =
@@ -317,20 +318,20 @@ export function formatActionRow(tool: ToolCallItem, childStatus?: string): Forma
             ? ` · ${jsonArgs.title.trim()}`
             : "";
         if (tool.status === "running") {
-          return { iconKind: "tool", label: `等待人工回答${titlePart}`, detail: rawTarget };
+          return { iconKind: "tool", label: `等待人工回答${titlePart}`, detail: fullDetail };
         }
         if (isSuspendedApprovalOutput(tool.output)) {
           return {
             iconKind: "tool",
             label: `已挂起等待人工回答${titlePart}`,
-            detail: rawTarget,
+            detail: fullDetail,
           };
         }
         const verdictSummary = summarizeApprovalVerdict(tool.output);
         return {
           iconKind: "tool",
           label: `已完成人工确认${titlePart}${verdictSummary ? `：${verdictSummary}` : ""}`,
-          detail: rawTarget,
+          detail: fullDetail,
         };
       }
       case "zf_permission_request": {
@@ -339,20 +340,20 @@ export function formatActionRow(tool: ToolCallItem, childStatus?: string): Forma
             ? ` · ${jsonArgs.title.trim()}`
             : "";
         if (tool.status === "running") {
-          return { iconKind: "tool", label: `等待权限审批${titlePart}`, detail: rawTarget };
+          return { iconKind: "tool", label: `等待权限审批${titlePart}`, detail: fullDetail };
         }
         if (isSuspendedApprovalOutput(tool.output)) {
           return {
             iconKind: "tool",
             label: `已挂起等待权限审批${titlePart}`,
-            detail: rawTarget,
+            detail: fullDetail,
           };
         }
         const verdictSummary = summarizeApprovalVerdict(tool.output);
         return {
           iconKind: "tool",
           label: `已完成权限审批${titlePart}${verdictSummary ? `：${verdictSummary}` : ""}`,
-          detail: rawTarget,
+          detail: fullDetail,
         };
       }
       // 历史会话兼容回显
@@ -429,7 +430,7 @@ export function formatActionRow(tool: ToolCallItem, childStatus?: string): Forma
         };
       }
       default:
-        return { iconKind: "tool", label: fn, detail: rawTarget };
+        return { iconKind: "tool", label: fn, detail: fullDetail };
     }
   }
 
@@ -437,26 +438,154 @@ export function formatActionRow(tool: ToolCallItem, childStatus?: string): Forma
     return {
       iconKind: "search",
       label: `已发现工具 ${rawTarget ? rawTarget.replace(/^select:/, "") : ""}`.trim(),
-      detail: rawTarget,
+      detail: fullDetail,
+    };
+  }
+  if (lower === "webfetch" || lower === "web_fetch") {
+    const url = (typeof jsonArgs?.url === "string" && jsonArgs.url) || rawTarget;
+    return {
+      iconKind: "read",
+      label: `${tool.status === "running" ? "正在获取" : "已获取"} ${url || "网页"}`,
+      detail: fullDetail,
     };
   }
   if (lower === "read" || tool.kind === "read") {
-    const p = (typeof jsonArgs?.file_path === "string" && jsonArgs.file_path) || rawTarget;
-    return { iconKind: "read", label: `已读取 ${shortenPath(p) || "文件"}`, detail: rawTarget };
+    const p =
+      (typeof jsonArgs?.file_path === "string" && jsonArgs.file_path) ||
+      (typeof jsonArgs?.filePath === "string" && jsonArgs.filePath) ||
+      (typeof jsonArgs?.path === "string" && jsonArgs.path) ||
+      (rawTarget.startsWith("{") ? "" : rawTarget);
+    const offsetRaw =
+      typeof jsonArgs?.offset === "number"
+        ? jsonArgs.offset
+        : typeof jsonArgs?.start_line === "number"
+          ? jsonArgs.start_line
+          : undefined;
+    const limitRaw = typeof jsonArgs?.limit === "number" ? jsonArgs.limit : undefined;
+    const endRaw = typeof jsonArgs?.end_line === "number" ? jsonArgs.end_line : undefined;
+    let rangeSuffix = "";
+    if (offsetRaw !== undefined && endRaw !== undefined && endRaw >= offsetRaw) {
+      rangeSuffix = ` (L${offsetRaw}-${endRaw})`;
+    } else if (offsetRaw !== undefined && limitRaw !== undefined && limitRaw > 0) {
+      rangeSuffix = ` (L${offsetRaw}-${offsetRaw + limitRaw - 1})`;
+    } else if (offsetRaw !== undefined) {
+      rangeSuffix = ` (L${offsetRaw}+)`;
+    } else if (limitRaw !== undefined && limitRaw > 0) {
+      rangeSuffix = ` (前 ${limitRaw} 行)`;
+    }
+    const verb = tool.status === "running" ? "正在读取" : "已读取";
+    return {
+      iconKind: "read",
+      label: `${verb} ${shortenPath(p) || "文件"}${rangeSuffix}`,
+      detail: fullDetail,
+    };
+  }
+  if (lower === "web_search" || lower === "websearch") {
+    const q =
+      (typeof jsonArgs?.query === "string" && jsonArgs.query) ||
+      (typeof jsonArgs?.pattern === "string" && jsonArgs.pattern) ||
+      (rawTarget.startsWith("{") ? "" : rawTarget);
+    return {
+      iconKind: "search",
+      label: `${tool.status === "running" ? "正在搜索" : "已搜索"} ${q || "网页"}`,
+      detail: fullDetail,
+    };
   }
   if (lower === "grep" || lower === "glob" || tool.kind === "search") {
     const q =
       (typeof jsonArgs?.pattern === "string" && jsonArgs.pattern) ||
+      (typeof jsonArgs?.query === "string" && jsonArgs.query) ||
       (typeof jsonArgs?.path === "string" && shortenPath(jsonArgs.path)) ||
-      shortenPath(rawTarget);
-    return { iconKind: "search", label: `已搜索 ${q || "*"}`, detail: rawTarget };
+      (rawTarget.startsWith("{") ? "" : shortenPath(rawTarget));
+    return {
+      iconKind: "search",
+      label: `${tool.status === "running" ? "正在搜索" : "已搜索"} ${q || "*"}`,
+      detail: fullDetail,
+    };
   }
-  if (lower === "edit" || lower === "write" || tool.kind === "edit") {
-    const p = (typeof jsonArgs?.file_path === "string" && jsonArgs.file_path) || rawTarget;
-    return { iconKind: "edit", label: `已编辑 ${shortenPath(p) || "文件"}`, detail: rawTarget };
+  const isEditTool =
+    lower === "edit" ||
+    lower === "write" ||
+    lower === "multiedit" ||
+    lower === "notebookedit" ||
+    lower === "apply_patch" ||
+    lower === "file_change" ||
+    lower === "filechange" ||
+    lower === "create_file" ||
+    lower === "write_file" ||
+    lower === "edit_file" ||
+    lower === "delete_file" ||
+    tool.kind === "edit";
+  if (isEditTool) {
+    const inputObj = parseJsonObject(tool.input);
+    const activeArgs = jsonArgs ?? inputObj;
+    const isRunning = tool.status === "running";
+    const isDelete = lower.includes("delete") || lower.includes("remove");
+    const isWrite =
+      lower === "write" || lower === "write_file" || lower === "create_file";
+    const verb = isDelete
+      ? isRunning
+        ? "正在删除"
+        : "已删除"
+      : isWrite
+        ? isRunning
+          ? "正在写入"
+          : "已写入"
+        : isRunning
+          ? "正在编辑"
+          : "已编辑";
+
+    let primaryPath =
+      (typeof activeArgs?.file_path === "string" && activeArgs.file_path) ||
+      (typeof activeArgs?.filePath === "string" && activeArgs.filePath) ||
+      (typeof activeArgs?.notebook_path === "string" && activeArgs.notebook_path) ||
+      (typeof activeArgs?.path === "string" && activeArgs.path) ||
+      "";
+    let extraCount = 0;
+
+    if (Array.isArray(activeArgs?.changes) && activeArgs.changes.length > 0) {
+      const first = activeArgs.changes[0] as Record<string, unknown> | undefined;
+      if (!primaryPath && first && typeof first.path === "string") {
+        primaryPath = first.path;
+      }
+      extraCount = Math.max(0, activeArgs.changes.length - 1);
+    }
+
+    if (!primaryPath && rawTarget && !rawTarget.startsWith("{") && !rawTarget.includes("\n")) {
+      primaryPath = rawTarget;
+    }
+
+    const shortPath = shortenPath(primaryPath);
+    const pathLabel = shortPath
+      ? extraCount > 0
+        ? `${shortPath} 等 ${extraCount + 1} 个文件`
+        : shortPath
+      : "文件";
+    return {
+      iconKind: "edit",
+      label: `${verb} ${pathLabel}`,
+      detail: primaryPath || (rawTarget.startsWith("{") ? "" : rawTarget),
+    };
   }
-  if (lower === "bash" || lower === "ran" || tool.kind === "command") {
-    const cmd = ((typeof jsonArgs?.command === "string" && jsonArgs.command) || rawTarget || title).trim();
+  if (
+    lower === "bash" ||
+    lower === "ran" ||
+    lower === "command" ||
+    lower === "commandexecution" ||
+    lower === "shell" ||
+    tool.kind === "command"
+  ) {
+    const cmdFromJson =
+      typeof jsonArgs?.command === "string"
+        ? jsonArgs.command
+        : Array.isArray(jsonArgs?.command)
+          ? jsonArgs.command.filter((x) => typeof x === "string").join(" ")
+          : typeof jsonArgs?.cmd === "string"
+            ? jsonArgs.cmd
+            : typeof jsonArgs?.script === "string"
+              ? jsonArgs.script
+              : "";
+    const cmd = (cmdFromJson || (rawTarget.startsWith("{") ? "" : rawTarget) || title).trim();
     const zfMatch = /^(?:[^\s]*\/)?zf(?:\.exe)?\s+(.+)$/i.exec(cmd);
     if (zfMatch) {
       const rest = zfMatch[1].trim();

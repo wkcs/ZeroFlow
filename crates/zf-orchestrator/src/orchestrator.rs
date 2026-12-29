@@ -81,6 +81,9 @@ pub struct RecordedToolCall {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// 工具原始结构化参数（用于编辑类工具展开展示 Diff/写入内容，超长时安全截断）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
@@ -224,6 +227,9 @@ pub struct AgentStreamDelta {
     pub model_id: Option<String>,
     pub call_id: Option<String>,
     pub tool_name: Option<String>,
+    /// 工具调用原始输入（仅 role == "tool_call" 时透传，用于流式阶段即时展示编辑内容）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_input: Option<String>,
     pub is_error: Option<bool>,
     pub content: String,
 }
@@ -967,6 +973,7 @@ fn emit_turn_end_delta(
             model_id,
             call_id: None,
             tool_name: None,
+            tool_input: None,
             is_error: None,
             content: String::new(),
         });
@@ -2384,6 +2391,7 @@ impl OrchestratorService {
                 model_id: model.clone(),
                 call_id: None,
                 tool_name: None,
+                tool_input: None,
                 is_error: None,
                 content: "正在连接运行时…".to_string(),
             });
@@ -2652,6 +2660,7 @@ impl OrchestratorService {
         let emit_delta = |role: &str,
                           call_id: Option<String>,
                           tool_name: Option<String>,
+                          tool_input: Option<String>,
                           is_error: Option<bool>,
                           content: String| {
             if let Some(cb) = &on_delta {
@@ -2664,6 +2673,7 @@ impl OrchestratorService {
                     model_id: model_id_owned.clone(),
                     call_id,
                     tool_name,
+                    tool_input,
                     is_error,
                     content,
                 });
@@ -2696,7 +2706,7 @@ impl OrchestratorService {
                             duration_s: None,
                         });
                     }
-                    emit_delta("thinking", None, None, None, t.clone());
+                    emit_delta("thinking", None, None, None, None, t.clone());
                 }
                 AgentEvent::TextDelta(t) => {
                     if thinking_started_at.is_some() && thinking_ended_at.is_none() {
@@ -2720,7 +2730,7 @@ impl OrchestratorService {
                             content: t.clone(),
                         });
                     }
-                    emit_delta("assistant", None, None, None, t.clone());
+                    emit_delta("assistant", None, None, None, None, t.clone());
                 }
                 AgentEvent::ToolStarted((cid, spec)) => {
                     if let Some(RecordedWorkEntry::Thinking { duration_s, .. }) =
@@ -2732,13 +2742,14 @@ impl OrchestratorService {
                             }
                         }
                     }
-                    let (kind, title, target_str) = parse_tool_spec(spec);
+                    let (kind, title, target_str, input_str) = parse_tool_spec(spec);
                     tool_start_times.insert(cid.clone(), Instant::now());
                     let tc = RecordedToolCall {
                         id: cid.clone(),
                         kind,
                         title: title.clone(),
                         target: target_str.clone(),
+                        input: input_str.clone(),
                         status: "running".into(),
                         duration_ms: None,
                         output: None,
@@ -2749,6 +2760,7 @@ impl OrchestratorService {
                         "tool_call",
                         Some(cid.clone()),
                         Some(title),
+                        input_str,
                         None,
                         target_str.unwrap_or_else(|| spec.clone()),
                     );
@@ -2781,6 +2793,7 @@ impl OrchestratorService {
                         "tool_result",
                         Some(cid.clone()),
                         None,
+                        None,
                         Some(*is_err),
                         full_out,
                     );
@@ -2793,7 +2806,7 @@ impl OrchestratorService {
                         content: msg.clone(),
                         is_error: false,
                     });
-                    emit_delta("system", None, None, Some(false), msg);
+                    emit_delta("system", None, None, None, Some(false), msg);
                 }
                 AgentEvent::CapabilityDegraded(reason) => {
                     let msg = format!("[能力降级] {reason}");
@@ -2802,7 +2815,7 @@ impl OrchestratorService {
                         content: msg.clone(),
                         is_error: false,
                     });
-                    emit_delta("system", None, None, Some(false), msg);
+                    emit_delta("system", None, None, None, Some(false), msg);
                 }
                 AgentEvent::Completed(sum) => {
                     final_summary = sum.clone();
@@ -2815,7 +2828,7 @@ impl OrchestratorService {
                         content: msg.clone(),
                         is_error: true,
                     });
-                    emit_delta("system", None, None, Some(true), msg);
+                    emit_delta("system", None, None, None, Some(true), msg);
                 }
                 _ => {}
             },
@@ -3523,6 +3536,7 @@ impl OrchestratorService {
                         model_id: orch_model.clone(),
                         call_id: None,
                         tool_name: None,
+                        tool_input: None,
                         is_error: None,
                         content: if is_provider_cmd {
                             format!("正在向 {orch_rt} 发送指令 {first_token}...")
@@ -4304,6 +4318,7 @@ impl OrchestratorService {
                 model_id: eff.model.clone(),
                 call_id: None,
                 tool_name: None,
+                tool_input: None,
                 is_error: None,
                 content: if is_workflow_node {
                     format!("正在启动子工作流编排 Agent ({})...", eff.runtime)
@@ -4532,6 +4547,7 @@ impl OrchestratorService {
                                 model_id: cur_eff.model.clone(),
                                 call_id: None,
                                 tool_name: None,
+                                tool_input: None,
                                 is_error: None,
                                 content: retry_msg.clone(),
                             });
@@ -4655,6 +4671,7 @@ impl OrchestratorService {
                             model_id: model_name.clone(),
                             call_id: None,
                             tool_name: None,
+                            tool_input: None,
                             is_error: Some(true),
                             content: err_msg.clone(),
                         });
@@ -5545,6 +5562,7 @@ impl OrchestratorService {
                             model_id: orch_eff.model.clone(),
                             call_id: None,
                             tool_name: None,
+                            tool_input: None,
                             is_error: None,
                             content: format!(
                                 "收到审批单 `{approval_id}` 裁决结果，正在唤醒总编排 Agent..."
@@ -7200,6 +7218,7 @@ impl OrchestratorService {
                         model_id: latest_target.model_id.clone(),
                         call_id: None,
                         tool_name: None,
+                        tool_input: None,
                         is_error: None,
                         content: format!(
                             "收到来自 `{}` 的消息，正在唤醒继续执行...",
@@ -7316,6 +7335,7 @@ impl OrchestratorService {
                 model_id: orch_eff.model.clone(),
                 call_id: None,
                 tool_name: None,
+                tool_input: None,
                 is_error: None,
                 content: format!(
                     "收到来自 `{}` 的消息，正在唤醒总编排 Agent...",
@@ -8203,6 +8223,7 @@ impl OrchestratorService {
                         model_id: target.eff.model.clone(),
                         call_id: None,
                         tool_name: None,
+                        tool_input: None,
                         is_error: None,
                         content: format!(
                             "运行时 `{}` 原生会话恢复失败，已自动降级为上下文交接重试...",
@@ -8748,6 +8769,7 @@ impl OrchestratorService {
         let emit_delta = |role: &str,
                           call_id: Option<String>,
                           tool_name: Option<String>,
+                          tool_input: Option<String>,
                           is_error: Option<bool>,
                           content: String| {
             if let Some(cb) = &on_delta {
@@ -8760,6 +8782,7 @@ impl OrchestratorService {
                     model_id: model_id_owned.clone(),
                     call_id,
                     tool_name,
+                    tool_input,
                     is_error,
                     content,
                 });
@@ -8806,7 +8829,7 @@ impl OrchestratorService {
                             duration_s: None,
                         });
                     }
-                    emit_delta("thinking", None, None, None, t.clone());
+                    emit_delta("thinking", None, None, None, None, t.clone());
                     recorded_events.push(("thinking".into(), t.clone()));
                 }
                 AgentEvent::TextDelta(t) => {
@@ -8831,7 +8854,7 @@ impl OrchestratorService {
                             content: t.clone(),
                         });
                     }
-                    emit_delta("assistant", None, None, None, t.clone());
+                    emit_delta("assistant", None, None, None, None, t.clone());
                     recorded_events.push(("assistant".into(), t.clone()));
                 }
                 AgentEvent::ToolStarted((cid, spec)) => {
@@ -8844,13 +8867,14 @@ impl OrchestratorService {
                             }
                         }
                     }
-                    let (kind, title, target_str) = parse_tool_spec(spec);
+                    let (kind, title, target_str, input_str) = parse_tool_spec(spec);
                     tool_start_times.insert(cid.clone(), Instant::now());
                     let tc = RecordedToolCall {
                         id: cid.clone(),
                         kind,
                         title: title.clone(),
                         target: target_str.clone(),
+                        input: input_str.clone(),
                         status: "running".into(),
                         duration_ms: None,
                         output: None,
@@ -8862,6 +8886,7 @@ impl OrchestratorService {
                         "tool_call",
                         Some(cid.clone()),
                         Some(title),
+                        input_str,
                         None,
                         display_target,
                     );
@@ -8896,6 +8921,7 @@ impl OrchestratorService {
                         "tool_result",
                         Some(cid.clone()),
                         None,
+                        None,
                         Some(*is_err),
                         full_out,
                     );
@@ -8913,7 +8939,7 @@ impl OrchestratorService {
                         content: msg.clone(),
                         is_error: false,
                     });
-                    emit_delta("system", None, None, Some(false), msg.clone());
+                    emit_delta("system", None, None, None, Some(false), msg.clone());
                     recorded_events.push(("system".into(), msg));
                 }
                 AgentEvent::CapabilityDegraded(reason) => {
@@ -8958,7 +8984,7 @@ impl OrchestratorService {
                         content: msg.clone(),
                         is_error: false,
                     });
-                    emit_delta("system", None, None, Some(false), msg.clone());
+                    emit_delta("system", None, None, None, Some(false), msg.clone());
                     recorded_events.push(("warning".into(), msg));
                 }
                 AgentEvent::Completed(sum) => {
@@ -8973,7 +8999,7 @@ impl OrchestratorService {
                         content: msg.clone(),
                         is_error: true,
                     });
-                    emit_delta("system", None, None, Some(true), msg.clone());
+                    emit_delta("system", None, None, None, Some(true), msg.clone());
                     recorded_events.push(("system".into(), msg));
                 }
                 _ => {}
@@ -9633,6 +9659,7 @@ fn build_approval_tool_message(
         kind: "command".to_string(),
         title: tool_name.to_string(),
         target: Some(target_json),
+        input: None,
         status: "done".to_string(),
         duration_ms: None,
         output: Some(output_json.clone()),
@@ -10536,7 +10563,73 @@ pub fn default_mandatory_agent_hooks() -> Vec<AgentHookConfig> {
         .collect()
 }
 
-fn parse_tool_spec(spec: &str) -> (String, String, Option<String>) {
+/// 按 UTF-8 字符边界安全截断文本（绝不按原始字节切片导致 panic）
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const SUFFIX: &str = "\n…（已截断）";
+    let budget = max_bytes.saturating_sub(SUFFIX.len());
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_string();
+    out.push_str(SUFFIX);
+    out
+}
+
+/// 截断 JSON 对象或数组中超长的字符串字段，尽量保持返回值为合法 JSON
+fn cap_json_value_strings(v: &mut serde_json::Value, per_str_max: usize) {
+    match v {
+        serde_json::Value::String(s) => {
+            if s.len() > per_str_max {
+                *s = truncate_utf8_bytes(s, per_str_max);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                cap_json_value_strings(item, per_str_max);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, val) in map.iter_mut() {
+                cap_json_value_strings(val, per_str_max);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 限制工具输入字符串大小；若为合法 JSON，则优先按字段预算截断以保证序列化结果仍可被前端 JSON.parse
+fn cap_tool_input_json(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    if raw.trim_start().starts_with('{') || raw.trim_start().starts_with('[') {
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+            for per_str_max in [24_576usize, 12_288, 6_144, 3_072, 1_536, 512, 256] {
+                let mut cloned = parsed.clone();
+                cap_json_value_strings(&mut cloned, per_str_max);
+                if let Ok(s) = serde_json::to_string(&cloned) {
+                    if s.len() <= max_bytes {
+                        return s;
+                    }
+                }
+            }
+            // 若字段数量极多导致截断单个字符串仍超限，退化为顶层截断
+            cap_json_value_strings(&mut parsed, 128);
+            if let Ok(s) = serde_json::to_string(&parsed) {
+                if s.len() <= max_bytes {
+                    return s;
+                }
+            }
+        }
+    }
+    truncate_utf8_bytes(raw, max_bytes)
+}
+
+fn parse_tool_spec(spec: &str) -> (String, String, Option<String>, Option<String>) {
     let (raw_title, raw_rest) = match spec.split_once(':') {
         Some((t, r)) => (t.trim(), Some(r.trim())),
         None => (spec.trim(), None),
@@ -10544,7 +10637,16 @@ fn parse_tool_spec(spec: &str) -> (String, String, Option<String>) {
     let lower = raw_title.to_ascii_lowercase();
     let kind = if lower.contains("read") || lower.contains("view") || lower.contains("cat") {
         "read"
-    } else if lower.contains("edit") || lower.contains("write") || lower.contains("patch") {
+    } else if lower.contains("edit")
+        || lower.contains("write")
+        || lower.contains("patch")
+        || lower.contains("file_change")
+        || lower.contains("filechange")
+        || lower.contains("notebookedit")
+        || lower.contains("create_file")
+        || lower.contains("delete_file")
+        || lower.contains("replace_file")
+    {
         "edit"
     } else if lower.contains("grep")
         || lower.contains("glob")
@@ -10567,6 +10669,7 @@ fn parse_tool_spec(spec: &str) -> (String, String, Option<String>) {
                 for key in [
                     "file_path",
                     "filePath",
+                    "notebook_path",
                     "path",
                     "command",
                     "cmd",
@@ -10580,12 +10683,34 @@ fn parse_tool_spec(spec: &str) -> (String, String, Option<String>) {
                         return Some(s.to_string());
                     }
                 }
+                // 兼容 Codex fileChange: { changes: [{ path, kind, diff }] }
+                if let Some(first_path) = v
+                    .get("changes")
+                    .and_then(|c| c.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|item| item.get("path"))
+                    .and_then(|x| x.as_str())
+                {
+                    return Some(first_path.to_string());
+                }
             }
         }
         Some(rest.to_string())
     });
 
-    (kind.to_string(), raw_title.to_string(), target)
+    // 保留完整结构化参数用于编辑类工具展开展示 Diff/写入内容；与 target 相同的短字符串无需重复存储
+    let input = raw_rest.and_then(|rest| {
+        if rest.is_empty() || rest == "{}" {
+            return None;
+        }
+        if target.as_deref() == Some(rest) {
+            return None;
+        }
+        let max_bytes = if kind == "edit" { 65_536 } else { 8_192 };
+        Some(cap_tool_input_json(rest, max_bytes))
+    });
+
+    (kind.to_string(), raw_title.to_string(), target, input)
 }
 
 /// 拼接普通对话实际发送给运行时的 prompt（如有跨运行时或降级交接块则置于用户消息之前）。
@@ -11192,5 +11317,53 @@ nodes:
             .as_str()
             .unwrap()
             .contains("暂停工作流，等待运行时维护"));
+    }
+
+    #[test]
+    fn parse_tool_spec_preserves_edit_input_and_caps_safely() {
+        // 1. Claude Edit：提取 file_path 到 target，完整保留 old_string/new_string JSON 到 input
+        let edit_spec = r#"Edit:{"file_path":"src/main.rs","old_string":"let a = 1;","new_string":"let a = 2;"}"#;
+        let (kind, title, target, input) = parse_tool_spec(edit_spec);
+        assert_eq!(kind, "edit");
+        assert_eq!(title, "Edit");
+        assert_eq!(target.as_deref(), Some("src/main.rs"));
+        let parsed: serde_json::Value = serde_json::from_str(input.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["old_string"], "let a = 1;");
+        assert_eq!(parsed["new_string"], "let a = 2;");
+
+        // 2. Claude Write / MultiEdit 均归类为 edit 并保留 input
+        let write_spec = r#"Write:{"file_path":"docs/readme.md","content":"hello"}"#;
+        let (wk, _, wt, wi) = parse_tool_spec(write_spec);
+        assert_eq!(wk, "edit");
+        assert_eq!(wt.as_deref(), Some("docs/readme.md"));
+        assert!(wi.is_some());
+
+        let multi_spec = r#"MultiEdit:{"file_path":"src/lib.rs","edits":[{"old_string":"x","new_string":"y"}]}"#;
+        let (mk, _, mt, mi) = parse_tool_spec(multi_spec);
+        assert_eq!(mk, "edit");
+        assert_eq!(mt.as_deref(), Some("src/lib.rs"));
+        assert!(mi.is_some());
+
+        // 3. Codex file_change：从 changes[0].path 提取 target，保留完整 changes JSON
+        let fc_spec = r#"file_change:{"changes":[{"path":"src/app.ts","kind":"update","diff":"@@ -1 +1 @@\n-a\n+b"}]}"#;
+        let (fk, _, ft, fi) = parse_tool_spec(fc_spec);
+        assert_eq!(fk, "edit");
+        assert_eq!(ft.as_deref(), Some("src/app.ts"));
+        let fc_parsed: serde_json::Value = serde_json::from_str(fi.as_deref().unwrap()).unwrap();
+        assert_eq!(fc_parsed["changes"][0]["path"], "src/app.ts");
+
+        // 4. 超长中文 JSON 截断后必须保持合法 JSON 且长度不超限
+        let big_zh = "中文内容测试".repeat(15_000);
+        let big_json = serde_json::json!({
+            "file_path": "docs/zh.md",
+            "content": big_zh,
+        })
+        .to_string();
+        assert!(big_json.len() > 65_536);
+        let capped = cap_tool_input_json(&big_json, 65_536);
+        assert!(capped.len() <= 65_536);
+        let capped_val: serde_json::Value = serde_json::from_str(&capped).unwrap();
+        assert_eq!(capped_val["file_path"], "docs/zh.md");
+        assert!(capped_val["content"].as_str().unwrap().contains("已截断"));
     }
 }
