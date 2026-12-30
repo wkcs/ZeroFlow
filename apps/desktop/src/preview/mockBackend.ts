@@ -4755,6 +4755,10 @@ export const mockBackend = {
         ["PreCompact", "recovery/pre_compact.md.j2", "压缩前锚点 {{ checkpoint_id }}"],
         ["CrossRuntimeHandoff", "handoff/cross_runtime.md.j2", "跨运行时交接 {{ flow_id }}"],
         ["HookAdvisories", "cli/hook_advisories.md.j2", "实时提醒 {{ advice }}"],
+        ["BotSystemPrompt", "bot/system_prompt.md.j2", "你运行在 ZeroFlow Bot 底座上。\n- Bot ID: `{{ bot_id }}`\n- 显示名称: `{{ bot_name }}`\n- 当前会话作用域: `{{ session_scope }}`"],
+        ["BotRoomContext", "bot/room_context.md.j2", "你正在协作群聊「{{ room_name }}」中参与讨论。\n{% for m in members %}- [{{ m.kind_label }}] {{ m.display_name }}\n{% endfor %}"],
+        ["BotHeartbeat", "bot/heartbeat.md.j2", "请执行一次轻量周期自检。\n静默标记: `{{ silence_token }}`\n当前未闭环行动项（共 {{ active_actions_total }} 项）"],
+        ["BotEventTrigger", "bot/event_trigger.md.j2", "{% if action_prompt %}{{ action_prompt }}{% else %}请评估该事件并判断是否有需要跟进或提醒用户的事项。{% endif %}\n- event: `{{ event_name }}`\n- trigger_id: `{{ trigger_id }}`"],
       ];
       mockPromptTemplatesState = specs.map(([key, rel, src]) => ({
         key,

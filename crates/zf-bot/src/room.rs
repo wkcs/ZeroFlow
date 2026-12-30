@@ -12,6 +12,9 @@ use zf_contracts::bot::{
     ActionItemRecord, AutonomyDecision, BotConfig, CollaborationRoomRecord, RiskLevel,
     RoomBlackboard, RoomMemberRecord, RoomMentionRef, RoomMessageRecord,
 };
+use zf_contracts::prompts::{
+    render_prompt_with_home, BotRoomContextVm, BotRoomMemberVm, BotRoomMessageVm, PromptTemplate,
+};
 use zf_contracts::zeroflow_channel::types::{InboundEvent, MentionTarget};
 use zf_host::ZeroFlowZpfHost;
 use zf_store::{ActionItemFilter, ChannelAccountRecord, Store};
@@ -20,8 +23,19 @@ use zpf_sdk::InvokeOpts;
 
 use crate::channel::ChannelEventEmitter;
 use crate::executor::{run_bot_turn, BotTurnRequest};
+use crate::memory::resolve_prompt_home;
 use crate::policy::BotPolicyGuard;
 use crate::registry::BotManager;
+
+/// 群聊触发 Bot 的上下文模式与来源元数据。
+struct RoomTriggerContext {
+    target_bot_id: String,
+    mode: &'static str,
+    from_bot_name: Option<String>,
+    hop_depth: u32,
+    text: String,
+    reply_to_id: Option<String>,
+}
 
 /// 站内主人成员固定 ID 与默认显示称呼。
 pub const OWNER_MEMBER_ID: &str = "owner";
@@ -745,7 +759,7 @@ impl RoomManager {
         let mut bot_replies = Vec::new();
         if trigger_bots && matches!(sender_kind, "human" | "bot") {
             let mut visited: HashSet<String> = HashSet::new();
-            let mut queue: VecDeque<(String, String, u32, Option<String>)> = VecDeque::new();
+            let mut queue: VecDeque<RoomTriggerContext> = VecDeque::new();
 
             if sender_kind == "human" {
                 let targets = select_target_bots(
@@ -759,7 +773,14 @@ impl RoomManager {
                 );
                 for tid in targets {
                     if visited.insert(tid.clone()) {
-                        queue.push_back((tid, text.to_string(), hop_depth, Some(posted.id.clone())));
+                        queue.push_back(RoomTriggerContext {
+                            target_bot_id: tid,
+                            mode: "message",
+                            from_bot_name: None,
+                            hop_depth,
+                            text: text.to_string(),
+                            reply_to_id: Some(posted.id.clone()),
+                        });
                     }
                 }
             } else {
@@ -830,10 +851,6 @@ impl RoomManager {
 
         let (members, bot_configs, contact_names, _) =
             self.load_room_directory(room_id, &room.created_at);
-        let prompt = format!(
-            "来自群内助手「{}」的委托（hop={next_hop}）：\n{brief}",
-            from_cfg.name
-        );
         let reply_message = self
             .invoke_bot_in_room(
                 &room,
@@ -841,7 +858,9 @@ impl RoomManager {
                 &bot_configs,
                 &contact_names,
                 target_bot_id,
-                &prompt,
+                "delegate",
+                Some(from_cfg.name.as_str()),
+                brief,
                 next_hop,
                 None,
             )
@@ -900,10 +919,17 @@ impl RoomManager {
         let targets =
             select_target_bots(room, &members, &bot_configs, &accounts, &ev.mentions, &ev.text, true);
         let mut visited: HashSet<String> = HashSet::new();
-        let mut queue: VecDeque<(String, String, u32, Option<String>)> = VecDeque::new();
+        let mut queue: VecDeque<RoomTriggerContext> = VecDeque::new();
         for bot_id in targets {
             if visited.insert(bot_id.clone()) {
-                queue.push_back((bot_id, ev.text.clone(), 0, Some(posted.id.clone())));
+                queue.push_back(RoomTriggerContext {
+                    target_bot_id: bot_id,
+                    mode: "message",
+                    from_bot_name: None,
+                    hop_depth: 0,
+                    text: ev.text.clone(),
+                    reply_to_id: Some(posted.id.clone()),
+                });
             }
         }
         let _ = self
@@ -921,20 +947,22 @@ impl RoomManager {
         contact_names: &HashMap<String, String>,
         accounts: &HashMap<String, ChannelAccountRecord>,
         visited: &mut HashSet<String>,
-        queue: &mut VecDeque<(String, String, u32, Option<String>)>,
+        queue: &mut VecDeque<RoomTriggerContext>,
     ) -> Vec<RoomMessageRecord> {
         let mut replies = Vec::new();
-        while let Some((target_bot_id, trigger_text, hop_depth, reply_to_id)) = queue.pop_front() {
+        while let Some(task) = queue.pop_front() {
             let Ok(reply_msg) = self
                 .invoke_bot_in_room(
                     room,
                     members,
                     bot_configs,
                     contact_names,
-                    &target_bot_id,
-                    &trigger_text,
-                    hop_depth,
-                    reply_to_id,
+                    &task.target_bot_id,
+                    task.mode,
+                    task.from_bot_name.as_deref(),
+                    &task.text,
+                    task.hop_depth,
+                    task.reply_to_id,
                 )
                 .await
             else {
@@ -950,10 +978,10 @@ impl RoomManager {
             if !explicit_next.is_empty() {
                 self.enqueue_bot_relay_targets(
                     room,
-                    &target_bot_id,
+                    &task.target_bot_id,
                     &explicit_next,
                     bot_configs,
-                    hop_depth,
+                    task.hop_depth,
                     &reply_msg.content,
                     Some(reply_msg.id.clone()),
                     visited,
@@ -977,7 +1005,7 @@ impl RoomManager {
         trigger_text: &str,
         reply_to_id: Option<String>,
         visited: &mut HashSet<String>,
-        queue: &mut VecDeque<(String, String, u32, Option<String>)>,
+        queue: &mut VecDeque<RoomTriggerContext>,
     ) {
         let Some(from_cfg) = bot_configs.get(from_bot_id) else {
             return;
@@ -1006,11 +1034,14 @@ impl RoomManager {
                 continue;
             }
             visited.insert(tid.clone());
-            let prompt = format!(
-                "群内助手「{}」刚才 @ 了你（hop={next_hop}）：\n{trigger_text}",
-                from_cfg.name
-            );
-            queue.push_back((tid.clone(), prompt, next_hop, reply_to_id.clone()));
+            queue.push_back(RoomTriggerContext {
+                target_bot_id: tid.clone(),
+                mode: "mention_relay",
+                from_bot_name: Some(from_cfg.name.clone()),
+                hop_depth: next_hop,
+                text: trigger_text.to_string(),
+                reply_to_id: reply_to_id.clone(),
+            });
         }
     }
 
@@ -1048,12 +1079,23 @@ impl RoomManager {
         bot_configs: &HashMap<String, BotConfig>,
         contact_names: &HashMap<String, String>,
         bot_id: &str,
+        trigger_mode: &str,
+        from_bot_name: Option<&str>,
         trigger_text: &str,
         hop_depth: u32,
         reply_to_id: Option<String>,
     ) -> Result<RoomMessageRecord, String> {
-        let context_prompt =
-            self.build_room_context_prompt(room, members, bot_configs, contact_names, trigger_text);
+        let context_prompt = self.build_room_context_prompt(
+            room,
+            members,
+            bot_configs,
+            contact_names,
+            bot_id,
+            trigger_mode,
+            from_bot_name,
+            hop_depth,
+            trigger_text,
+        );
         let resp = run_bot_turn(
             &self.zpf_host,
             &self.store,
@@ -1143,49 +1185,41 @@ impl RoomManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_room_context_prompt(
         &self,
         room: &CollaborationRoomRecord,
         members: &[RoomMemberRecord],
         bot_configs: &HashMap<String, BotConfig>,
         contact_names: &HashMap<String, String>,
+        bot_id: &str,
+        trigger_mode: &str,
+        from_bot_name: Option<&str>,
+        hop_depth: u32,
         trigger_text: &str,
     ) -> String {
-        let mut buf = format!("你正在协作群聊「{}」中参与讨论。\n", room.name);
-        if !room.blackboard.goal.trim().is_empty() {
-            buf.push_str(&format!("- 群目标：{}\n", room.blackboard.goal.trim()));
-        }
-        if !room.blackboard.linked_flow_ids.is_empty() {
-            buf.push_str(&format!(
-                "- 关联工作流：{}\n",
-                room.blackboard.linked_flow_ids.join(", ")
-            ));
-        }
+        let member_vms: Vec<BotRoomMemberVm> = members
+            .iter()
+            .map(|m| BotRoomMemberVm {
+                kind_label: if m.member_kind == "human" {
+                    "人".to_string()
+                } else {
+                    "助手".to_string()
+                },
+                display_name: member_prompt_display_name(m, bot_configs, contact_names),
+            })
+            .collect();
 
-        // 明确告知 Bot 群内人与助手角色对等，并提供可 @ 的显示名称清单
-        buf.push_str("\n## 群成员（人与助手角色对等，可用 @显示名称 互相提及）\n");
-        for m in members {
-            if m.member_kind == "human" {
-                let name = member_prompt_display_name(m, bot_configs, contact_names);
-                buf.push_str(&format!("- [人] {name}（在消息中写作 @{name}）\n"));
-            } else {
-                let name = member_prompt_display_name(m, bot_configs, contact_names);
-                buf.push_str(&format!("- [助手] {name}（在消息中写作 @{name}）\n"));
-            }
-        }
-        buf.push_str(
-            "\n## 群聊协作规范\n\
-             - 群聊中人与助手角色对等：需要某位人类确认、拍板、审核或查看时，请直接用 `@显示名称`（例如 `@主人`）提及对方，系统会向对方发出未读提醒；\n\
-             - 需要其他助手协助接力时，请直接用 `@助手显示名称`（受防循环跳数上限保护）；\n\
-             - 回复中始终使用成员的显示名称，不要裸露内部 ID（如 `bot-xxx` / `ou_xxx`）。\n",
-        );
-
-        let recent = self.store.list_room_messages(&room.id, 10).unwrap_or_default();
-        if !recent.is_empty() {
-            buf.push_str("\n## 近期群聊上下文\n");
-            for m in recent {
+        let recent_vms: Vec<BotRoomMessageVm> = self
+            .store
+            .list_room_messages(&room.id, 10)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| {
                 let sender_label = match m.sender_kind.as_str() {
-                    "human" if m.sender_id == OWNER_MEMBER_ID => OWNER_DISPLAY_NAME_PROMPT.to_string(),
+                    "human" if m.sender_id == OWNER_MEMBER_ID => {
+                        OWNER_DISPLAY_NAME_PROMPT.to_string()
+                    }
                     "human" => contact_names
                         .get(&m.sender_id)
                         .cloned()
@@ -1196,11 +1230,29 @@ impl RoomManager {
                         .unwrap_or_else(|| m.sender_id.clone()),
                     _ => "系统".to_string(),
                 };
-                buf.push_str(&format!("[{}] {}\n", sender_label, m.content));
-            }
-        }
-        buf.push_str(&format!("\n## 当前需回应的消息\n{trigger_text}"));
-        buf
+                BotRoomMessageVm {
+                    sender_label,
+                    content: m.content,
+                }
+            })
+            .collect();
+
+        let vm = BotRoomContextVm {
+            room_name: room.name.clone(),
+            goal: Some(room.blackboard.goal.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            linked_flow_ids: room.blackboard.linked_flow_ids.clone(),
+            members: member_vms,
+            recent_messages: recent_vms,
+            trigger_mode: trigger_mode.to_string(),
+            from_bot_name: from_bot_name.map(ToString::to_string),
+            hop_depth,
+            trigger_text: trigger_text.to_string(),
+        };
+
+        let home = resolve_prompt_home(&self.bots.bot_dir(bot_id));
+        render_prompt_with_home(home.as_deref(), PromptTemplate::BotRoomContext, &vm).text
     }
 }
 

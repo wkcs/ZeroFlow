@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 
 use chrono::{FixedOffset, Utc};
 use tokio::sync::Mutex;
+use zf_contracts::prompts::{render_prompt_with_home, BotEventTriggerVm, PromptTemplate};
 use zf_host::ZeroFlowZpfHost;
 use zf_store::Store;
 
 use crate::executor::{run_bot_turn, BotTurnRequest};
-use crate::memory::append_daily_log;
+use crate::memory::{append_daily_log, resolve_prompt_home};
 use crate::registry::BotManager;
 use crate::scheduler::is_in_quiet_hours;
 
@@ -143,15 +144,19 @@ impl EventTriggerDispatcher {
                     continue;
                 }
 
-                let action_prompt = if trigger.action_prompt.trim().is_empty() {
-                    "请评估该事件并判断是否有需要跟进或提醒用户的事项。".to_string()
-                } else {
-                    trigger.action_prompt.trim().to_string()
+                let bot_dir = self.bots.bot_dir(&cfg.id);
+                let vm = BotEventTriggerVm {
+                    action_prompt: Some(trigger.action_prompt.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    event_name: event_name.to_string(),
+                    trigger_id: trigger.id.clone(),
+                    payload_json: payload_text.clone(),
                 };
-                let message = format!(
-                    "{action_prompt}\n\n## 触发事件\n- event: `{event_name}`\n- trigger_id: `{}`\n- payload:\n```json\n{payload_text}\n```",
-                    trigger.id
-                );
+                let home = resolve_prompt_home(&bot_dir);
+                let message =
+                    render_prompt_with_home(home.as_deref(), PromptTemplate::BotEventTrigger, &vm)
+                        .text;
 
                 let zpf_host = Arc::clone(&self.zpf_host);
                 let store = self.store.clone();

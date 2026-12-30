@@ -8,13 +8,18 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use zf_contracts::bot::BotConfig;
+use zf_contracts::prompts::{
+    render_prompt_with_home, BotActionItemVm, BotHeartbeatVm, PromptTemplate,
+};
 use zf_contracts::zeroflow_runtime::types::{AgentEvent, EnvPair, ExecRequest, ToolPolicySpec};
 use zf_host::ZeroFlowZpfHost;
 use zf_store::{ActionItemFilter, NewBotMessage, RuntimeConfigRecord, Store};
 use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
 
-use crate::memory::{append_daily_log, assemble_system_prompt, read_memory_file};
+use crate::memory::{
+    append_daily_log, assemble_system_prompt, read_memory_file, resolve_prompt_home,
+};
 use crate::registry::BotManager;
 
 /// 发起一轮 Bot 对话的请求载荷。
@@ -763,29 +768,26 @@ pub async fn run_heartbeat(
         })
         .unwrap_or_default();
 
-    let mut prompt = String::from(
-        "请执行一次轻量周期自检。若当前没有需要用户立即关注的阻塞、到期行动项或异常，请仅回复静默标记。\n",
-    );
-    prompt.push_str(&format!(
-        "静默标记: `{}`\n\n",
-        cfg.work_mode.heartbeat.silence_token
-    ));
-    if !checklist.trim().is_empty() {
-        prompt.push_str("## 自检清单\n");
-        prompt.push_str(checklist.trim());
-        prompt.push_str("\n\n");
-    }
-    prompt.push_str(&format!("## 当前未闭环行动项（共 {} 项）\n", active_actions.len()));
-    for item in active_actions.iter().take(15) {
-        prompt.push_str(&format!(
-            "- [{}][{}] {} (owner={}:{})\n",
-            item.priority.as_str(),
-            item.status.as_str(),
-            item.title,
-            item.owner_kind,
-            item.owner_ref
-        ));
-    }
+    let vm = BotHeartbeatVm {
+        silence_token: cfg.work_mode.heartbeat.silence_token.clone(),
+        checklist: Some(checklist.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        active_actions_total: active_actions.len(),
+        active_actions: active_actions
+            .iter()
+            .take(15)
+            .map(|item| BotActionItemVm {
+                priority: item.priority.as_str().to_string(),
+                status: item.status.as_str().to_string(),
+                title: item.title.clone(),
+                owner_kind: item.owner_kind.clone(),
+                owner_ref: item.owner_ref.clone(),
+            })
+            .collect(),
+    };
+    let home = resolve_prompt_home(&bot_dir);
+    let prompt = render_prompt_with_home(home.as_deref(), PromptTemplate::BotHeartbeat, &vm).text;
 
     let resp = run_bot_turn(
         zpf_host,

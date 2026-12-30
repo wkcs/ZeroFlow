@@ -2154,7 +2154,7 @@ impl WorkbenchBackend {
             .ok_or_else(|| format!("未知内置系统提示词模板 `{rel_path}`"))
     }
 
-    /// 列出全部 11 个内置 `.md.j2` 系统提示词模板及覆写状态。
+    /// 列出全部 15 个内置 `.md.j2` 系统提示词模板及覆写状态。
     pub fn svc_list_prompt_templates(&self) -> Result<Vec<PromptTemplateItemDto>, String> {
         Ok(zf_contracts::prompts::PromptTemplate::ALL
             .into_iter()

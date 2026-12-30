@@ -4,7 +4,7 @@
 
 面向人类的 UI / CLI 文案（如时间线标题、`/status` 输出、错误提示）**严禁**放入本目录。
 
-## 模板清单（11 个通用、领域无关模板）
+## 模板清单（15 个通用、领域无关模板）
 
 | 模板文件 | 对应 ViewModel | 引用 Crate | 用途 |
 | --- | --- | --- | --- |
@@ -19,6 +19,10 @@
 | [`recovery/pre_compact.md.j2`](recovery/pre_compact.md.j2) | `PreCompactVm` | `zf-engine` | `PreCompact` 压缩前锚点保留提示 |
 | [`handoff/cross_runtime.md.j2`](handoff/cross_runtime.md.j2) | `CrossRuntimeHandoffVm` | `zf-orchestrator` | 跨运行时会话切换交接壳 |
 | [`cli/hook_advisories.md.j2`](cli/hook_advisories.md.j2) | `HookAdvisoryVm` | `zf-cli` | CLI 角色横幅与本地 Hook 告警 |
+| [`bot/system_prompt.md.j2`](bot/system_prompt.md.j2) | `BotSystemPromptVm` | `zf-bot` | 助手基础系统提示词（身份、记忆、渠道绑定与控制面能力） |
+| [`bot/room_context.md.j2`](bot/room_context.md.j2) | `BotRoomContextVm` | `zf-bot` | 助手群聊协作上下文（成员名单、对等协作规范、委托与接力） |
+| [`bot/heartbeat.md.j2`](bot/heartbeat.md.j2) | `BotHeartbeatVm` | `zf-bot` | 助手周期自检（Heartbeat）提示词与未闭环行动项清单 |
+| [`bot/event_trigger.md.j2`](bot/event_trigger.md.j2) | `BotEventTriggerVm` | `zf-bot` | 助手事件驱动触发器提示词与载荷封装 |
 
 ## 三级加载与版本追踪
 

@@ -1,7 +1,7 @@
 //! ZeroFlow v7.0 内置提示词模板引擎（`minijinja` 整页强类型 `.md.j2` 模板）。
 //!
 //! 设计原则：
-//! 1. 一类完整提示词对应一个整页 `.md.j2` 模板文件（共 11 个，全部领域无关）；
+//! 1. 一类完整提示词对应一个整页 `.md.j2` 模板文件（共 15 个，全部领域无关，含工作流与 Bot）；
 //! 2. 每个模板绑定一个 `#[derive(Serialize)]` 强类型 ViewModel，通过 `UndefinedBehavior::Strict`
 //!    渲染，任何缺失字段或拼错变量名都会立即报错，严禁静默输出空串；
 //! 3. 支持三级加载优先级：`$ZEROFLOW_HOME/evolution/prompts/` → `$ZEROFLOW_HOME/prompts/` →
@@ -46,7 +46,7 @@ pub struct RenderedPrompt {
     pub source: TemplateSource,
 }
 
-/// ZeroFlow 内置 11 个整页 `.md.j2` 提示词模板。
+/// ZeroFlow 内置 15 个整页 `.md.j2` 提示词模板（11 个工作流控制面 + 4 个 Bot 系统提示词）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PromptTemplate {
     NodeContract,
@@ -60,10 +60,14 @@ pub enum PromptTemplate {
     PreCompact,
     CrossRuntimeHandoff,
     HookAdvisories,
+    BotSystemPrompt,
+    BotRoomContext,
+    BotHeartbeat,
+    BotEventTrigger,
 }
 
 impl PromptTemplate {
-    pub const ALL: [PromptTemplate; 11] = [
+    pub const ALL: [PromptTemplate; 15] = [
         PromptTemplate::NodeContract,
         PromptTemplate::OrchestratorContract,
         PromptTemplate::SkillsNav,
@@ -75,6 +79,10 @@ impl PromptTemplate {
         PromptTemplate::PreCompact,
         PromptTemplate::CrossRuntimeHandoff,
         PromptTemplate::HookAdvisories,
+        PromptTemplate::BotSystemPrompt,
+        PromptTemplate::BotRoomContext,
+        PromptTemplate::BotHeartbeat,
+        PromptTemplate::BotEventTrigger,
     ];
 
     /// 返回模板相对于 `prompts/` 根目录的路径。
@@ -91,6 +99,10 @@ impl PromptTemplate {
             PromptTemplate::PreCompact => "recovery/pre_compact.md.j2",
             PromptTemplate::CrossRuntimeHandoff => "handoff/cross_runtime.md.j2",
             PromptTemplate::HookAdvisories => "cli/hook_advisories.md.j2",
+            PromptTemplate::BotSystemPrompt => "bot/system_prompt.md.j2",
+            PromptTemplate::BotRoomContext => "bot/room_context.md.j2",
+            PromptTemplate::BotHeartbeat => "bot/heartbeat.md.j2",
+            PromptTemplate::BotEventTrigger => "bot/event_trigger.md.j2",
         }
     }
 
@@ -119,6 +131,18 @@ impl PromptTemplate {
             }
             PromptTemplate::HookAdvisories => {
                 include_str!("../prompts/cli/hook_advisories.md.j2")
+            }
+            PromptTemplate::BotSystemPrompt => {
+                include_str!("../prompts/bot/system_prompt.md.j2")
+            }
+            PromptTemplate::BotRoomContext => {
+                include_str!("../prompts/bot/room_context.md.j2")
+            }
+            PromptTemplate::BotHeartbeat => {
+                include_str!("../prompts/bot/heartbeat.md.j2")
+            }
+            PromptTemplate::BotEventTrigger => {
+                include_str!("../prompts/bot/event_trigger.md.j2")
             }
         }
     }
@@ -646,12 +670,102 @@ pub struct HookAdvisoryVm {
     pub detail: String,
 }
 
+// ───────────────────────────── 4 个 Bot 系统提示词 ViewModel ─────────────────────────────
+
+/// Bot 记忆/附加说明章节条目。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BotPromptSectionVm {
+    pub heading: String,
+    pub content: String,
+}
+
+/// Bot 外部 IM 通道绑定摘要条目。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BotChannelBindingVm {
+    pub account_id: String,
+    pub dm_policy: String,
+    pub group_policy: String,
+    pub is_primary: bool,
+}
+
+/// 对应 `bot/system_prompt.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BotSystemPromptVm {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub session_scope: String,
+    pub is_room_scope: bool,
+    pub description: Option<String>,
+    pub response_style: Option<String>,
+    pub memory_sections: Vec<BotPromptSectionVm>,
+    pub extra_instructions: Vec<BotPromptSectionVm>,
+    pub channel_bindings: Vec<BotChannelBindingVm>,
+}
+
+/// Bot 群聊成员条目。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BotRoomMemberVm {
+    /// `"人"` 或 `"助手"`
+    pub kind_label: String,
+    pub display_name: String,
+}
+
+/// Bot 群聊近期消息条目。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BotRoomMessageVm {
+    pub sender_label: String,
+    pub content: String,
+}
+
+/// 对应 `bot/room_context.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BotRoomContextVm {
+    pub room_name: String,
+    pub goal: Option<String>,
+    pub linked_flow_ids: Vec<String>,
+    pub members: Vec<BotRoomMemberVm>,
+    pub recent_messages: Vec<BotRoomMessageVm>,
+    /// `"message"` | `"delegate"` | `"mention_relay"`
+    pub trigger_mode: String,
+    pub from_bot_name: Option<String>,
+    pub hop_depth: u32,
+    pub trigger_text: String,
+}
+
+/// Bot 自检行动项摘要条目。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BotActionItemVm {
+    pub priority: String,
+    pub status: String,
+    pub title: String,
+    pub owner_kind: String,
+    pub owner_ref: String,
+}
+
+/// 对应 `bot/heartbeat.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BotHeartbeatVm {
+    pub silence_token: String,
+    pub checklist: Option<String>,
+    pub active_actions_total: usize,
+    pub active_actions: Vec<BotActionItemVm>,
+}
+
+/// 对应 `bot/event_trigger.md.j2`。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BotEventTriggerVm {
+    pub action_prompt: Option<String>,
+    pub event_name: String,
+    pub trigger_id: String,
+    pub payload_json: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn all_eleven_templates_render_strictly_without_leftover_syntax() {
+    fn all_builtin_templates_render_strictly_without_leftover_syntax() {
         let samples: Vec<(PromptTemplate, RenderedPrompt)> = vec![
             (
                 PromptTemplate::NodeContract,
@@ -878,6 +992,120 @@ mod tests {
                     },
                 ),
             ),
+            (
+                PromptTemplate::BotSystemPrompt,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::BotSystemPrompt,
+                    &BotSystemPromptVm {
+                        bot_id: "helper-a".into(),
+                        bot_name: "发布协调助手".into(),
+                        session_scope: "room:r1".into(),
+                        is_room_scope: true,
+                        description: Some("跟进发布与审批".into()),
+                        response_style: Some("简洁直接".into()),
+                        memory_sections: vec![BotPromptSectionVm {
+                            heading: "身份与风格（SOUL.md）".into(),
+                            content: "保持沉静。".into(),
+                        }],
+                        extra_instructions: vec![BotPromptSectionVm {
+                            heading: "附加说明（rule.md）".into(),
+                            content: "优先看日志。".into(),
+                        }],
+                        channel_bindings: vec![
+                            BotChannelBindingVm {
+                                account_id: "feishu-1".into(),
+                                dm_policy: "Pairing".into(),
+                                group_policy: "Allowlist".into(),
+                                is_primary: true,
+                            },
+                            BotChannelBindingVm {
+                                account_id: "feishu-2".into(),
+                                dm_policy: "Open".into(),
+                                group_policy: "Open".into(),
+                                is_primary: false,
+                            },
+                        ],
+                    },
+                ),
+            ),
+            (
+                PromptTemplate::BotRoomContext,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::BotRoomContext,
+                    &BotRoomContextVm {
+                        room_name: "发布群".into(),
+                        goal: Some("确认发布".into()),
+                        linked_flow_ids: vec!["flow-1".into()],
+                        members: vec![
+                            BotRoomMemberVm {
+                                kind_label: "人".into(),
+                                display_name: "主人".into(),
+                            },
+                            BotRoomMemberVm {
+                                kind_label: "助手".into(),
+                                display_name: "发布协调助手".into(),
+                            },
+                        ],
+                        recent_messages: vec![
+                            BotRoomMessageVm {
+                                sender_label: "主人".into(),
+                                content: "进度如何".into(),
+                            },
+                            BotRoomMessageVm {
+                                sender_label: "发布协调助手".into(),
+                                content: "正常推进".into(),
+                            },
+                        ],
+                        trigger_mode: "mention_relay".into(),
+                        from_bot_name: Some("质量复盘助手".into()),
+                        hop_depth: 1,
+                        trigger_text: "@发布协调助手 请同步".into(),
+                    },
+                ),
+            ),
+            (
+                PromptTemplate::BotHeartbeat,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::BotHeartbeat,
+                    &BotHeartbeatVm {
+                        silence_token: "HEARTBEAT_OK".into(),
+                        checklist: Some("- 检查 P0 审批".into()),
+                        active_actions_total: 2,
+                        active_actions: vec![
+                            BotActionItemVm {
+                                priority: "p1".into(),
+                                status: "open".into(),
+                                title: "确认发布".into(),
+                                owner_kind: "human".into(),
+                                owner_ref: "owner".into(),
+                            },
+                            BotActionItemVm {
+                                priority: "p2".into(),
+                                status: "waiting_human".into(),
+                                title: "审阅草案".into(),
+                                owner_kind: "human".into(),
+                                owner_ref: "owner".into(),
+                            },
+                        ],
+                    },
+                ),
+            ),
+            (
+                PromptTemplate::BotEventTrigger,
+                render_prompt_with_home(
+                    None,
+                    PromptTemplate::BotEventTrigger,
+                    &BotEventTriggerVm {
+                        action_prompt: None,
+                        event_name: "flow-updated".into(),
+                        trigger_id: "evt-1".into(),
+                        payload_json: "{\"status\":\"running\"}".into(),
+                    },
+                ),
+            ),
         ];
 
         assert_eq!(samples.len(), PromptTemplate::ALL.len());
@@ -895,6 +1123,18 @@ mod tests {
         assert!(samples[7].1.text.contains("绝对禁止调用 `zf node accept`"));
         assert!(samples[0].1.text.contains("<zeroflow_session_reminders>"));
         assert!(samples[0].1.text.contains("禁止直接修改受管工作区业务文件"));
+        // 核验 4 个 Bot 模板关键段落与换行不粘连
+        assert!(samples[11].1.text.contains("群聊对等协作规则"));
+        assert!(samples[11].1.text.contains("- `feishu-1`（"));
+        assert!(samples[11].1.text.contains("\n- `feishu-2`（"));
+        assert!(samples[12].1.text.contains("- [人] 主人（在消息中写作 @主人）\n"));
+        assert!(samples[12].1.text.contains("- [助手] 发布协调助手"));
+        assert!(samples[12].1.text.contains("群内助手「质量复盘助手」刚才 @ 了你（hop=1）："));
+        assert!(samples[13].1.text.contains("静默标记: `HEARTBEAT_OK`"));
+        assert!(samples[13].1.text.contains("确认发布"));
+        assert!(samples[13].1.text.contains("\n- [p2][waiting_human] 审阅草案"));
+        assert!(samples[14].1.text.contains("请评估该事件并判断是否有需要跟进或提醒用户的事项。"));
+        assert!(samples[14].1.text.contains("- event: `flow-updated`"));
     }
 
     #[test]

@@ -11,6 +11,10 @@ use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
 use zf_contracts::bot::BotConfig;
+use zf_contracts::prompts::{
+    render_prompt_with_home, BotChannelBindingVm, BotPromptSectionVm, BotSystemPromptVm,
+    PromptTemplate,
+};
 
 /// 核心顶层记忆文件清单（初始化时写入中性空白骨架，绝不预设业务角色）。
 pub const CORE_MEMORY_FILES: &[&str] = &[
@@ -173,35 +177,32 @@ pub fn append_daily_log(bot_dir: &Path, entry: &str) -> Result<String, String> {
     Ok(rel)
 }
 
-/// 组装 Bot 系统提示词：将核心透明记忆与额外说明拼装为高信噪比上下文。
+/// 解析提示词模板覆写根目录（优先 `ZEROFLOW_HOME`，回退 `$data_dir/bots/<bot_id>` 上两级目录）。
+pub fn resolve_prompt_home(bot_dir: &Path) -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("ZEROFLOW_HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    bot_dir.parent().and_then(|p| p.parent()).map(Path::to_path_buf)
+}
+
+/// 组装 Bot 系统提示词：通过 `bot/system_prompt.md.j2` 强类型模板渲染，支持三级覆写。
 /// 遵守零写死角色原则：仅注入用户自身编写的内容与客观运行边界。
 pub fn assemble_system_prompt(bot_dir: &Path, cfg: &BotConfig, session_scope: &str) -> String {
-    let mut sections = Vec::new();
-    sections.push(format!(
-        "你运行在 ZeroFlow Bot 底座上。\n- Bot ID: `{}`\n- 显示名称: `{}`\n- 当前会话作用域: `{}`\n- 作用域提示: 仅在授权工作区与工作流范围内操作；不得擅自绕过策略或调用原生提问工具。{}",
-        cfg.id,
-        cfg.name,
-        session_scope,
-        if session_scope.starts_with("room:") {
-            "\n- 群聊对等协作规则: 群聊中人类成员与助手角色对等。需要人类确认、查看或决策时，请直接在回复中使用 `@显示名称`（例如 `@主人`）提及对方；需要其他助手接力时同样使用 `@助手显示名称`，不要在回复中裸露内部 ID。"
-        } else {
-            ""
-        }
-    ));
-
-    if !cfg.description.trim().is_empty() {
-        sections.push(format!("## 简介\n{}", cfg.description.trim()));
-    }
-    if let Some(style) = cfg
+    let description = Some(cfg.description.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let response_style = cfg
         .work_mode
         .response_style
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        sections.push(format!("## 表达风格偏好\n{style}"));
-    }
+        .map(ToString::to_string);
 
+    let mut memory_sections = Vec::new();
     for (file, heading) in [
         ("SOUL.md", "身份与风格（SOUL.md）"),
         ("USER.md", "协作对象偏好（USER.md）"),
@@ -211,12 +212,16 @@ pub fn assemble_system_prompt(bot_dir: &Path, cfg: &BotConfig, session_scope: &s
         if let Ok(content) = read_memory_file(bot_dir, file) {
             let trimmed = content.trim();
             if !trimmed.is_empty() {
-                sections.push(format!("## {heading}\n{trimmed}"));
+                memory_sections.push(BotPromptSectionVm {
+                    heading: heading.to_string(),
+                    content: trimmed.to_string(),
+                });
             }
         }
     }
 
-    // 注入 `extra_instructions/*.md`
+    // 收集 `extra_instructions/*.md`
+    let mut extra_instructions = Vec::new();
     let extra_dir = bot_dir.join("extra_instructions");
     if extra_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(&extra_dir) {
@@ -234,39 +239,41 @@ pub fn assemble_system_prompt(bot_dir: &Path, cfg: &BotConfig, session_scope: &s
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("extra.md");
-                        sections.push(format!("## 附加说明（{name}）\n{trimmed}"));
+                        extra_instructions.push(BotPromptSectionVm {
+                            heading: format!("附加说明（{name}）"),
+                            content: trimmed.to_string(),
+                        });
                     }
                 }
             }
         }
     }
 
-    if !cfg.channel_bindings.is_empty() {
-        let mut ch_lines = vec!["## 已绑定的外部 IM 通道账号".to_string()];
-        for cb in &cfg.channel_bindings {
-            ch_lines.push(format!(
-                "- `{}`（私聊策略: `{:?}`，群聊策略: `{:?}`，主通道: {}）",
-                cb.account_id, cb.dm_policy, cb.group_policy, cb.is_primary
-            ));
-        }
-        sections.push(ch_lines.join("\n"));
-    }
+    let channel_bindings = cfg
+        .channel_bindings
+        .iter()
+        .map(|cb| BotChannelBindingVm {
+            account_id: cb.account_id.clone(),
+            dm_policy: format!("{:?}", cb.dm_policy),
+            group_policy: format!("{:?}", cb.group_policy),
+            is_primary: cb.is_primary,
+        })
+        .collect();
 
-    sections.push(
-        "## 可用控制面能力（<zeroflow_bot_capabilities>）\n\
-         - 全局态势与推进：`zf ctl overview` / `flows` / `inspect-flow` / `start-flow` / `steer-flow` / `recover-flow` / `approvals`\n\
-         - 工作流优化闭环：`zf ctl optimize-workflow --bot <id> --workflow <wf_id>` / `metrics` / `rsi`\n\
-         - 行动项与群聊协同：`zf action add/list/update/done`、`zf room create/invite/send/delegate/archive`\n\
-         - 外部 IM 主动联系与发消息（`--to` 支持 `ou_` 用户 ID 私聊或 `oc_` 群 ID 群聊）：\n\
-           - `zf channel contacts [--account <id>]`（查看最近互动过的外部联系人与已批准配对用户）\n\
-           - `zf channel lookup-users --account <id> <姓名或关键词>`（查询通讯录中的 `open_id`）\n\
-           - `zf channel pairing list`（查看陌生私聊配对记录与 `external_user_id`）\n\
-           - `zf channel send --account <id> --to <open_id|chat_id> \"<消息内容>\"`（或用 `--bot <bot_id>` 自动选用主绑定账号直接发送）\n\
-         - 涉及外部建群、发消息、审批或修改工作流时必须经策略护栏与人工确认。"
-            .to_string(),
-    );
+    let vm = BotSystemPromptVm {
+        bot_id: cfg.id.clone(),
+        bot_name: cfg.name.clone(),
+        session_scope: session_scope.to_string(),
+        is_room_scope: session_scope.starts_with("room:"),
+        description,
+        response_style,
+        memory_sections,
+        extra_instructions,
+        channel_bindings,
+    };
 
-    sections.join("\n\n")
+    let home = resolve_prompt_home(bot_dir);
+    render_prompt_with_home(home.as_deref(), PromptTemplate::BotSystemPrompt, &vm).text
 }
 
 #[cfg(test)]
@@ -305,5 +312,33 @@ mod tests {
         assert!(prompt.contains("简洁、直接、以事实为依据。"));
         assert!(prompt.contains("优先检查日志。"));
         assert!(prompt.contains("desktop:main"));
+    }
+
+    #[test]
+    fn assemble_system_prompt_respects_user_override_template() {
+        let home = tempfile::tempdir().unwrap();
+        let bot_dir = home.path().join("bots").join("helper-ov");
+        let cfg = BotConfig::new_blank("helper-ov", "覆写测试助手");
+        init_bot_home_files(&bot_dir, &cfg).unwrap();
+
+        let tpl_path = home
+            .path()
+            .join("prompts")
+            .join(PromptTemplate::BotSystemPrompt.rel_path());
+        std::fs::create_dir_all(tpl_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tpl_path,
+            "CUSTOM_BOT={{ bot_name }} ({{ bot_id }}) scope={{ session_scope }}",
+        )
+        .unwrap();
+
+        // 若外部设置 ZEROFLOW_HOME 会影响优先路径，这里直接通过 render_prompt_with_home 验证并测试无 env 时推导
+        let prev = std::env::var_os("ZEROFLOW_HOME");
+        std::env::remove_var("ZEROFLOW_HOME");
+        let rendered = assemble_system_prompt(&bot_dir, &cfg, "room:r9");
+        if let Some(val) = prev {
+            std::env::set_var("ZEROFLOW_HOME", val);
+        }
+        assert_eq!(rendered, "CUSTOM_BOT=覆写测试助手 (helper-ov) scope=room:r9");
     }
 }

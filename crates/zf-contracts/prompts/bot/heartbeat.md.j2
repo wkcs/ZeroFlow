@@ -1,0 +1,13 @@
+请执行一次轻量周期自检。若当前没有需要用户立即关注的阻塞、到期行动项或异常，请仅回复静默标记。
+静默标记: `{{ silence_token }}`
+{% if checklist %}
+
+## 自检清单
+{{ checklist }}
+{% endif %}
+
+## 当前未闭环行动项（共 {{ active_actions_total }} 项）
+{% for item in active_actions %}
+- [{{ item.priority }}][{{ item.status }}] {{ item.title }} (owner={{ item.owner_kind }}:{{ item.owner_ref }})
+
+{% endfor %}

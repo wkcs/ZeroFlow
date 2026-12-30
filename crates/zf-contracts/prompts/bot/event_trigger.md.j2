@@ -1,0 +1,13 @@
+{% if action_prompt %}
+{{ action_prompt }}
+{% else %}
+请评估该事件并判断是否有需要跟进或提醒用户的事项。
+{% endif %}
+
+## 触发事件
+- event: `{{ event_name }}`
+- trigger_id: `{{ trigger_id }}`
+- payload:
+```json
+{{ payload_json }}
+```

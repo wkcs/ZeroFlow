@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Eye, FileCode2, RefreshCw, RotateCcw, Save } from "lucide-react";
 import { api } from "../../api";
+import { useI18n, type MessageKey } from "../../i18n";
 import {
   Badge,
   Button,
@@ -17,13 +18,39 @@ import {
 import { ResizableConfigSplit } from "./ResizableConfigSplit";
 import type { PromptTemplateItem } from "../../types";
 
-const SOURCE_META: Record<string, { label: string; variant: "neutral" | "info" | "dynamic" }> = {
-  builtin: { label: "内置", variant: "neutral" },
-  user_override: { label: "用户覆写", variant: "info" },
-  evolution_overlay: { label: "演化覆写", variant: "dynamic" },
+/** 全部内置系统提示词模板 key 与 i18n 词条键映射。 */
+const PROMPT_NAME_KEYS: Record<string, MessageKey> = {
+  NodeContract: "prompts.name.NodeContract",
+  OrchestratorContract: "prompts.name.OrchestratorContract",
+  SkillsNav: "prompts.name.SkillsNav",
+  TaskTurn: "prompts.name.TaskTurn",
+  OrchestratorWake: "prompts.name.OrchestratorWake",
+  NodeEvent: "prompts.name.NodeEvent",
+  FinishNudge: "prompts.name.FinishNudge",
+  SessionResume: "prompts.name.SessionResume",
+  PreCompact: "prompts.name.PreCompact",
+  CrossRuntimeHandoff: "prompts.name.CrossRuntimeHandoff",
+  HookAdvisories: "prompts.name.HookAdvisories",
+  BotSystemPrompt: "prompts.name.BotSystemPrompt",
+  BotRoomContext: "prompts.name.BotRoomContext",
+  BotHeartbeat: "prompts.name.BotHeartbeat",
+  BotEventTrigger: "prompts.name.BotEventTrigger",
+};
+
+const SOURCE_VARIANTS: Record<string, "neutral" | "info" | "dynamic"> = {
+  builtin: "neutral",
+  user_override: "info",
+  evolution_overlay: "dynamic",
+};
+
+const SOURCE_LABEL_KEYS: Record<string, MessageKey> = {
+  builtin: "prompts.sourceBuiltin",
+  user_override: "prompts.sourceUserOverride",
+  evolution_overlay: "prompts.sourceEvolutionOverlay",
 };
 
 export function PromptOverridesPane() {
+  const { t } = useI18n();
   const [items, setItems] = useState<PromptTemplateItem[]>([]);
   const [selectedRel, setSelectedRel] = useState<string>("");
   const [draft, setDraft] = useState<string>("");
@@ -33,13 +60,30 @@ export function PromptOverridesPane() {
   const [resetting, setResetting] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
+  // 根据当前界面语言解析模板友好显示名称，未知模板回退原始 key
+  const resolveTemplateTitle = useCallback(
+    (key: string): string => {
+      const msgKey = PROMPT_NAME_KEYS[key];
+      return msgKey ? t(msgKey) : key;
+    },
+    [t]
+  );
+
+  const resolveSourceMeta = useCallback(
+    (source: string): { label: string; variant: "neutral" | "info" | "dynamic" } => ({
+      label: t(SOURCE_LABEL_KEYS[source] ?? "prompts.sourceBuiltin"),
+      variant: SOURCE_VARIANTS[source] ?? "neutral",
+    }),
+    [t]
+  );
+
   const loadTemplates = useCallback(async () => {
     setLoading(true);
     try {
       const list = await api.listPromptTemplates();
       setItems(list);
       setSelectedRel((prev) => {
-        const picked = list.find((t) => t.rel_path === prev) ?? list[0];
+        const picked = list.find((item) => item.rel_path === prev) ?? list[0];
         if (picked) {
           setDraft(picked.active_content);
           setValidationError(null);
@@ -48,18 +92,18 @@ export function PromptOverridesPane() {
         return "";
       });
     } catch (e) {
-      toast.err(`加载系统提示词模板失败：${String(e)}`);
+      toast.err(t("prompts.loadFailed", { error: String(e) }));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     void loadTemplates();
   }, [loadTemplates]);
 
   const selected = useMemo(
-    () => items.find((t) => t.rel_path === selectedRel) ?? null,
+    () => items.find((item) => item.rel_path === selectedRel) ?? null,
     [items, selectedRel]
   );
 
@@ -78,17 +122,17 @@ export function PromptOverridesPane() {
     setValidationError(null);
     try {
       const updated = await api.savePromptTemplateOverride(selected.rel_path, draft);
-      setItems((prev) => prev.map((t) => (t.rel_path === updated.rel_path ? updated : t)));
+      setItems((prev) => prev.map((item) => (item.rel_path === updated.rel_path ? updated : item)));
       setDraft(updated.active_content);
-      toast.ok(`已校验并保存「${updated.rel_path}」用户覆写`);
+      toast.ok(t("prompts.savedToast", { name: resolveTemplateTitle(updated.key) }));
     } catch (e) {
       const msg = String(e);
       setValidationError(msg);
-      toast.err(`保存失败：${msg}`);
+      toast.err(t("prompts.saveFailed", { error: msg }));
     } finally {
       setSaving(false);
     }
-  }, [selected, draft]);
+  }, [selected, draft, resolveTemplateTitle, t]);
 
   const handleReset = useCallback(async () => {
     if (!selected) return;
@@ -96,28 +140,31 @@ export function PromptOverridesPane() {
     setValidationError(null);
     try {
       const updated = await api.resetPromptTemplateOverride(selected.rel_path);
-      setItems((prev) => prev.map((t) => (t.rel_path === updated.rel_path ? updated : t)));
+      setItems((prev) => prev.map((item) => (item.rel_path === updated.rel_path ? updated : item)));
       setDraft(updated.active_content);
-      toast.ok(`已移除「${updated.rel_path}」用户覆写`);
+      toast.ok(t("prompts.resetToast", { name: resolveTemplateTitle(updated.key) }));
     } catch (e) {
-      toast.err(`恢复失败：${String(e)}`);
+      toast.err(t("prompts.resetFailed", { error: String(e) }));
     } finally {
       setResetting(false);
     }
-  }, [selected]);
+  }, [selected, resolveTemplateTitle, t]);
+
+  const selectedTitle = selected ? resolveTemplateTitle(selected.key) : "";
+  const selectedSourceMeta = selected ? resolveSourceMeta(selected.source) : null;
 
   return (
-    <ResizableConfigSplit storageKey="zf_prompt_overrides_split" ariaLabel="系统提示词模板列表分栏">
+    <ResizableConfigSplit storageKey="zf_prompt_overrides_split" ariaLabel={t("prompts.splitAria")}>
       <Panel style={{ height: "100%", display: "flex", flexDirection: "column" }}>
         <PanelHeader
-          title="系统提示词模板"
+          title={t("prompts.paneTitle")}
           icon={<FileCode2 size={14} strokeWidth={1.5} />}
           actions={
             <Button
               variant="ghost"
               size="icon"
-              title="刷新模板清单"
-              aria-label="刷新模板清单"
+              title={t("prompts.refresh")}
+              aria-label={t("prompts.refresh")}
               disabled={loading}
               onClick={() => void loadTemplates()}
             >
@@ -129,19 +176,19 @@ export function PromptOverridesPane() {
           {items.length === 0 ? (
             <EmptyState
               icon={<FileCode2 size={20} strokeWidth={1.5} />}
-              title={loading ? "加载中…" : "暂无可用模板"}
-              description="检查工作台服务是否正常初始化内置模板"
+              title={loading ? t("prompts.loading") : t("prompts.emptyTitle")}
+              description={t("prompts.emptyDesc")}
             />
           ) : (
             items.map((item) => {
-              const meta = SOURCE_META[item.source] ?? SOURCE_META.builtin;
+              const meta = resolveSourceMeta(item.source);
               return (
                 <ListItem
                   key={item.rel_path}
                   bordered
                   selected={item.rel_path === selectedRel}
                   onClick={() => handleSelect(item)}
-                  title={item.key}
+                  title={resolveTemplateTitle(item.key)}
                   subtitle={
                     <span style={{ fontFamily: "var(--zf-font-mono)", fontSize: "var(--zf-text-2xs)" }}>
                       {item.rel_path}
@@ -165,20 +212,14 @@ export function PromptOverridesPane() {
 
       <Panel style={{ height: "100%", display: "flex", flexDirection: "column" }}>
         <PanelHeader
-          title={selected ? selected.rel_path : "选择左侧模板"}
+          title={selected ? selectedTitle : t("prompts.selectPlaceholder")}
           actions={
-            selected && (
+            selected && selectedSourceMeta && (
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <Badge variant={(SOURCE_META[selected.source] ?? SOURCE_META.builtin).variant}>
-                  {(SOURCE_META[selected.source] ?? SOURCE_META.builtin).label}
-                </Badge>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setShowBuiltin((v) => !v)}
-                >
+                <Badge variant={selectedSourceMeta.variant}>{selectedSourceMeta.label}</Badge>
+                <Button variant="ghost" size="sm" onClick={() => setShowBuiltin((v) => !v)}>
                   <Eye size={13} strokeWidth={1.5} />
-                  {showBuiltin ? "返回编辑" : "查看内置原文"}
+                  {showBuiltin ? t("prompts.backToEdit") : t("prompts.viewBuiltin")}
                 </Button>
               </div>
             )
@@ -188,19 +229,26 @@ export function PromptOverridesPane() {
           {!selected ? (
             <EmptyState
               icon={<FileCode2 size={20} strokeWidth={1.5} />}
-              title="未选中模板"
-              description="从左侧选择任意内置 .md.j2 系统提示词模板进行查看或安全覆写"
+              title={t("prompts.unselectedTitle")}
+              description={t("prompts.unselectedDesc")}
             />
           ) : (
             <>
+              <div
+                style={{
+                  fontFamily: "var(--zf-font-mono)",
+                  fontSize: "var(--zf-text-2xs)",
+                  color: "var(--zf-text-muted)",
+                }}
+              >
+                {selected.rel_path}
+              </div>
               {selected.has_evolution_override && (
-                <NoticeBanner tone="info">
-                  当前存在生效的演化覆写，优先级高于用户覆写；若需切换回用户覆写或内置原文，请先在 RSI 中回滚对应提案。
-                </NoticeBanner>
+                <NoticeBanner tone="info">{t("prompts.evolutionBanner")}</NoticeBanner>
               )}
               {validationError && (
                 <NoticeBanner tone="err">
-                  minijinja 严格语法校验未通过：{validationError}
+                  {t("prompts.validationError", { error: validationError })}
                 </NoticeBanner>
               )}
               <Textarea
@@ -228,8 +276,8 @@ export function PromptOverridesPane() {
                 fontFamily: "var(--zf-font-mono)",
               }}
             >
-              版本 {selected.template_version}
-              {selected.has_user_override ? " · 已保存用户覆写" : ""}
+              {t("prompts.versionLabel", { version: selected.template_version })}
+              {selected.has_user_override ? ` · ${t("prompts.userOverrideSaved")}` : ""}
             </span>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Button
@@ -239,7 +287,7 @@ export function PromptOverridesPane() {
                 onClick={() => void handleReset()}
               >
                 <RotateCcw size={13} strokeWidth={1.5} />
-                {resetting ? "恢复中…" : "恢复内置"}
+                {resetting ? t("prompts.resetting") : t("prompts.resetBuiltin")}
               </Button>
               <Button
                 variant="primary"
@@ -248,7 +296,7 @@ export function PromptOverridesPane() {
                 onClick={() => void handleSave()}
               >
                 <Save size={13} strokeWidth={1.5} />
-                {saving ? "保存中…" : "校验并保存覆写"}
+                {saving ? t("prompts.saving") : t("prompts.saveOverride")}
               </Button>
             </div>
           </PanelFooter>
