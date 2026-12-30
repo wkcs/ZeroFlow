@@ -79,6 +79,10 @@ import { NodeInspectorPanel } from "../components/studio/NodeInspectorPanel";
 import { PackageAssetsPane } from "../components/studio/PackageAssetsPane";
 import { StudioCopilotDrawer } from "../components/studio/StudioCopilotDrawer";
 import {
+  setStudioCopilotOpen,
+  useStudioCopilot,
+} from "../components/studio/studioCopilotStore";
+import {
   StudioFlowEdge,
   type StudioFlowEdgeData,
 } from "../components/studio/StudioFlowEdge";
@@ -203,6 +207,7 @@ interface Props {
   onInitialEntryConsumed?: () => void;
   initialDraftYaml?: string | null;
   onInitialDraftConsumed?: () => void;
+  isVisible?: boolean;
   onPublished: () => Promise<void>;
   onAgentsUpdated?: (next: AgentProfile[]) => void;
   onRunWorkflowYaml?: (
@@ -269,6 +274,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       onInitialEntryConsumed,
       initialDraftYaml,
       onInitialDraftConsumed,
+      isVisible = true,
       onPublished,
       onAgentsUpdated,
       onRunWorkflowYaml,
@@ -320,7 +326,9 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const [inspectorTab, setInspectorTab] = useState<"props" | "workflow" | "yaml" | "package">(
       "workflow"
     );
-    const [copilotOpen, setCopilotOpen] = useState(false);
+    const { open: copilotOpen } = useStudioCopilot();
+    const isVisibleRef = useRef(isVisible);
+    isVisibleRef.current = isVisible;
     const [exportingImage, setExportingImage] = useState(false);
 
     useEffect(() => {
@@ -2769,6 +2777,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     // 跨平台快捷键：保存发布 / 撤销 / 重做 / 复制 / 粘贴 / 克隆 / 适配视图 / 方向键微调
     useEffect(() => {
       const onKeyDown = (e: KeyboardEvent) => {
+        // 页面保活隐藏时不响应全局画布快捷键，避免误操作隐藏草稿
+        if (!isVisibleRef.current) return;
         const el = e.target as HTMLElement | null;
         const tag = el?.tagName;
         const isTyping =
@@ -3015,7 +3025,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     return (
       <div className="zf-studio-root" ref={studioRootRef}>
         {/* 顶部两段式融合顶栏：左侧工具栏，右侧属性看板标签栏（宽度实时对齐） */}
-        <TitlebarPortal>
+        <TitlebarPortal active={isVisible}>
           <div className="zf-studio-titlebar-split" data-tauri-drag-region>
             <div className="zf-studio-titlebar-left" data-tauri-drag-region>
               <HorizontalScrollStrip
@@ -3725,8 +3735,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 runtimeConfigs={runtimeConfigs}
                 sharedSkills={sharedSkills}
                 readOnly={isCurrentBuiltin}
-                onToggleOpen={setCopilotOpen}
-                onClose={() => setCopilotOpen(false)}
+                onToggleOpen={setStudioCopilotOpen}
+                onClose={() => setStudioCopilotOpen(false)}
                 onApplyYaml={(nextYaml, applyMode) => {
                   const nextScope = applyMode === "replace" ? [] : scopePath;
                   const snap = captureSnapshot();

@@ -1339,6 +1339,19 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.svc_studio_copilot_chat(&p.request).await?)
         }
+        "studio_copilot_get_state" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                session_id: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_studio_copilot_get_state(p.session_id.as_deref())
+                    .await?,
+            )
+        }
         "studio_copilot_interrupt" => {
             #[derive(Deserialize)]
             struct P {

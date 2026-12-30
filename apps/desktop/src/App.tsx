@@ -38,6 +38,12 @@ import {
   clearFlowSession,
   ingestAgentDeltaBatch,
 } from "./components/chat/flowSessionStore";
+import {
+  hydrateStudioCopilotFromBackend,
+  ingestStudioCopilotDelta,
+  setStudioCopilotPageVisible,
+  useStudioCopilot,
+} from "./components/studio/studioCopilotStore";
 import type { AgentStreamDeltaPayload } from "./components/chat/chatTypes";
 import { AboutModal } from "./components/AboutModal";
 import { CommandPalette } from "./components/CommandPalette";
@@ -226,6 +232,8 @@ export function App() {
   const [approvalsReturnToTower, setApprovalsReturnToTower] = useState(false);
   const [marketSection, setMarketSection] = useState<AssetsSection>("workflows");
   const [studioDirty, setStudioDirty] = useState(false);
+  const [studioMounted, setStudioMounted] = useState(false);
+  const studioCopilot = useStudioCopilot();
   const [studioTargetEntryKey, setStudioTargetEntryKey] = useState<string | null>(null);
   const [studioDraftYaml, setStudioDraftYaml] = useState<string | null>(null);
   const [focusNodeKey, setFocusNodeKey] = useState<string | null>(null);
@@ -273,6 +281,14 @@ export function App() {
       setApprovalsReturnToTower(false);
     }
   }, [tab, approvalsReturnToTower]);
+
+  // 首次进入编排工坊后保持挂载，同时同步可见性给全局编排助手 store
+  useEffect(() => {
+    setStudioCopilotPageVisible(tab === "studio");
+    if (tab === "studio") {
+      setStudioMounted(true);
+    }
+  }, [tab]);
 
   // 记录最近一次聚焦的可编辑控件，保障非 macOS 顶栏「编辑」菜单命令作用于正确目标
   useEffect(() => {
@@ -931,6 +947,21 @@ export function App() {
       cleanups.push(fn);
     });
 
+    // 顶层全局订阅编排工坊助手流式增量，并恢复上次或仍在运行中的会话
+    void api
+      .onStudioCopilotDelta((payload) => {
+        if (!active) return;
+        ingestStudioCopilotDelta(payload);
+      })
+      .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
+        cleanups.push(fn);
+      });
+    void hydrateStudioCopilotFromBackend();
+
     // 其他窗口删除项目后同步刷新项目/会话列表与当前选中项
     void subscribeTauriEvent<string>("zeroflow://workspace-updated", () => {
       if (!active) return;
@@ -1554,7 +1585,15 @@ export function App() {
 
             <button
               type="button"
-              title={`${studioDirty ? t("nav.studioDirty") : t("nav.studio")} (${formatShortcut("navStudio")})`}
+              title={`${
+                studioCopilot.isBusy
+                  ? `${t("nav.studio")} · 编排助手运行中`
+                  : studioCopilot.hasUnreadProposal
+                  ? `${t("nav.studio")} · 编排助手有新提案`
+                  : studioDirty
+                  ? t("nav.studioDirty")
+                  : t("nav.studio")
+              } (${formatShortcut("navStudio")})`}
               className={`zf-nav-item ${tab === "studio" ? "is-active" : ""}`.trim()}
               onClick={() => setTab("studio")}
             >
@@ -1562,12 +1601,29 @@ export function App() {
                 <Workflow size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
                 {!sidebarCollapsed && <span className="zf-nav-label">{t("nav.studio")}</span>}
               </span>
-              {studioDirty && (
-                <span
-                  className="zf-studio-nav-dirty-dot"
-                  title={t("common.unsaved")}
-                  aria-label={t("nav.studioDirty")}
-                />
+              {(studioCopilot.isBusy || studioCopilot.hasUnreadProposal || studioDirty) && (
+                <span className="zf-studio-nav-indicators">
+                  {studioCopilot.isBusy ? (
+                    <span
+                      className="zf-studio-nav-busy-dot"
+                      title="编排助手运行中"
+                      aria-label="编排助手运行中"
+                    />
+                  ) : studioCopilot.hasUnreadProposal ? (
+                    <span
+                      className="zf-studio-nav-unread-dot"
+                      title="编排助手有新提案"
+                      aria-label="编排助手有新提案"
+                    />
+                  ) : null}
+                  {studioDirty && (
+                    <span
+                      className="zf-studio-nav-dirty-dot"
+                      title={t("common.unsaved")}
+                      aria-label={t("nav.studioDirty")}
+                    />
+                  )}
+                </span>
               )}
             </button>
 
@@ -2210,27 +2266,36 @@ export function App() {
             </div>
           )}
 
-          {tab === "studio" && (
-            <div key="studio" className="zf-view-enter">
-            <WorkflowStudioView
-              ref={studioRef}
-              marketEntries={marketEntries}
-              assetPlugins={assetCatalog.plugins}
-              runtimeConfigs={runtimeConfigs}
-              agents={agents}
-              sharedSkills={sharedSkills}
-              sharedMcps={sharedMcps}
-              workspaces={workspaces}
-              activeWorkspaceId={activeWsId}
-              initialEntryKey={studioTargetEntryKey}
-              onInitialEntryConsumed={() => setStudioTargetEntryKey(null)}
-              initialDraftYaml={studioDraftYaml}
-              onInitialDraftConsumed={() => setStudioDraftYaml(null)}
-              onDirtyChange={setStudioDirty}
-              onAgentsUpdated={setAgents}
-              onRunWorkflowYaml={handleStartFromYaml}
-              onPublished={refreshAllAssetsAndPlugins}
-            />
+          {(studioMounted || tab === "studio") && (
+            <div
+              className={tab === "studio" ? "zf-view-enter" : ""}
+              style={{
+                display: tab === "studio" ? "flex" : "none",
+                flexDirection: "column",
+                flex: 1,
+                minHeight: 0,
+              }}
+            >
+              <WorkflowStudioView
+                ref={studioRef}
+                marketEntries={marketEntries}
+                assetPlugins={assetCatalog.plugins}
+                runtimeConfigs={runtimeConfigs}
+                agents={agents}
+                sharedSkills={sharedSkills}
+                sharedMcps={sharedMcps}
+                workspaces={workspaces}
+                activeWorkspaceId={activeWsId}
+                initialEntryKey={studioTargetEntryKey}
+                onInitialEntryConsumed={() => setStudioTargetEntryKey(null)}
+                initialDraftYaml={studioDraftYaml}
+                onInitialDraftConsumed={() => setStudioDraftYaml(null)}
+                isVisible={tab === "studio"}
+                onDirtyChange={setStudioDirty}
+                onAgentsUpdated={setAgents}
+                onRunWorkflowYaml={handleStartFromYaml}
+                onPublished={refreshAllAssetsAndPlugins}
+              />
             </div>
           )}
 

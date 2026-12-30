@@ -2928,6 +2928,31 @@
   box-shadow: 0 0 0 2px var(--zf-warn-soft);
 }
 
+.zf-studio-nav-indicators {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.zf-studio-nav-busy-dot,
+.zf-studio-nav-unread-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.zf-studio-nav-busy-dot {
+  background: var(--zf-accent);
+  box-shadow: 0 0 0 2px var(--zf-accent-soft);
+}
+
+.zf-studio-nav-unread-dot {
+  background: var(--zf-ok);
+  box-shadow: 0 0 0 2px var(--zf-ok-soft);
+}
+
 .zf-studio-status-pill {
   display: inline-flex;
   align-items: center;

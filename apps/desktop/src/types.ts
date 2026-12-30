@@ -1351,6 +1351,65 @@ export interface StudioCopilotChatResponse {
   runtime_switch?: RuntimeSwitchMeta | null;
 }
 
+export interface StudioCopilotHistoryRecord {
+  seq: number;
+  user_message: string;
+  assistant_reply: string;
+  runtime_id: string;
+  model_id?: string | null;
+  created_at: string;
+  thinking?: string | null;
+  thinking_duration_s?: number | null;
+  tool_calls: unknown[];
+  work_entries: unknown[];
+  duration_ms?: number | null;
+  engine_used?: string | null;
+  prompt_trace?: {
+    user_prompt: string;
+    user_prompt_bytes?: number;
+  } | null;
+  runtime_switch?: RuntimeSwitchMeta | null;
+  proposed_yaml?: string | null;
+  proposal_base_yaml?: string | null;
+  proposal_valid: boolean;
+  proposal_error?: string | null;
+  changes: string[];
+  warnings: string[];
+}
+
+export interface StudioCopilotActiveTurnSnapshot {
+  user_message: string;
+  runtime_id: string;
+  model_id?: string | null;
+  started_at_ms: number;
+  thinking: string;
+  content: string;
+  tool_calls: unknown[];
+  work_entries: unknown[];
+}
+
+export interface StudioCopilotProposalSnapshot {
+  seq: number;
+  proposed_yaml: string;
+  base_yaml?: string | null;
+  valid: boolean;
+  error?: string | null;
+  changes: string[];
+  warnings: string[];
+  engine_used: string;
+}
+
+export interface StudioCopilotSessionSnapshot {
+  session_id?: string | null;
+  workspace_dir: string;
+  busy: boolean;
+  runtime_id?: string | null;
+  model_id?: string | null;
+  turns: StudioCopilotHistoryRecord[];
+  active_turn?: StudioCopilotActiveTurnSnapshot | null;
+  latest_proposal?: StudioCopilotProposalSnapshot | null;
+}
+
 export interface FsFileContent {
   path: string;
   name: string;

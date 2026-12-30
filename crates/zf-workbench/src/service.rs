@@ -7044,6 +7044,19 @@ impl WorkbenchBackend {
         .await
     }
 
+    /// 查询编排助手会话历史、活跃流式缓冲与最新提案（支持刷新或重启后无损恢复）。
+    pub async fn svc_studio_copilot_get_state(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<crate::copilot::StudioCopilotSessionSnapshot, String> {
+        Ok(crate::copilot::get_studio_copilot_state(
+            &self.data_dir,
+            &self.studio_copilot_sessions,
+            session_id,
+        )
+        .await)
+    }
+
     /// 中断正在执行的编排助手会话。
     pub async fn svc_studio_copilot_interrupt(&self, session_id: &str) -> Result<(), String> {
         let (cancel_opt, rt_opt) = {

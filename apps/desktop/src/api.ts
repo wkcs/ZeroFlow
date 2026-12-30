@@ -74,6 +74,7 @@ import type {
   StudioCopilotRequest,
   PtyOpenResult,
   StudioCopilotResult,
+  StudioCopilotSessionSnapshot,
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
@@ -847,6 +848,13 @@ export const api = {
     isTauriEnv()
       ? call<StudioCopilotChatResponse>("studio_copilot_chat", { request })
       : mockBackend.studioCopilotChat(request),
+
+  studioCopilotGetState: (sessionId?: string | null) =>
+    isTauriEnv()
+      ? call<StudioCopilotSessionSnapshot>("studio_copilot_get_state", {
+          sessionId: sessionId ?? null,
+        })
+      : mockBackend.studioCopilotGetState(sessionId ?? null),
 
   studioCopilotInterrupt: (sessionId: string) =>
     isTauriEnv()

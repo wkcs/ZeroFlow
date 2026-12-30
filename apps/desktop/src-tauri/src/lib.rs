@@ -295,6 +295,7 @@ pub fn run() {
             commands::market_delete_package_file,
             commands::studio_copilot_generate,
             commands::studio_copilot_chat,
+            commands::studio_copilot_get_state,
             commands::studio_copilot_interrupt,
             commands::studio_copilot_reset,
             commands::asset_market_catalog,

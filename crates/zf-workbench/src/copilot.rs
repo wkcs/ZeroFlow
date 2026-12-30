@@ -1082,6 +1082,154 @@ mod tests {
         assert!(!session_dir.join("history.jsonl").exists());
         assert!(!stage_dir.join("handoff-transcript.md").exists());
     }
+
+    #[tokio::test]
+    async fn studio_copilot_get_state_restores_legacy_and_full_history_plus_proposal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let session_dir = data_dir
+            .join("studio_workspace")
+            .join("sessions")
+            .join("restore-s1");
+        std::fs::create_dir_all(&session_dir).unwrap();
+
+        // 1. 写入一条旧版格式 JSONL（不含 thinking/work_entries/proposed_yaml 等新字段）
+        let legacy_line = serde_json::json!({
+            "seq": 1,
+            "user_message": "先看看现有节点",
+            "assistant_reply": "当前有 start 和 end 节点。",
+            "tool_calls": [{
+                "call_id": "old-1",
+                "name": "Read",
+                "kind": "read",
+                "target": "draft.workflow.yaml",
+                "input_preview": "draft.workflow.yaml",
+                "output_preview": "ok",
+                "is_error": false
+            }],
+            "runtime_id": "claude-code",
+            "model_id": "claude-sonnet-4-6",
+            "created_at": "2026-12-30T00:00:00Z"
+        });
+        std::fs::write(
+            session_dir.join("history.jsonl"),
+            format!("{}\n", serde_json::to_string(&legacy_line).unwrap()),
+        )
+        .unwrap();
+
+        // 2. 追加一条包含完整恢复字段的新版记录
+        let seq2 = append_studio_copilot_history_entry(
+            &session_dir,
+            "加上安全审计节点",
+            "已在 draft.workflow.yaml 中添加安全审计节点。",
+            vec![],
+            "codex",
+            Some("gpt-5.3-codex"),
+            StudioCopilotHistoryExtras {
+                thinking: Some("分析 DAG 拓扑并插入审计门禁".into()),
+                thinking_duration_s: Some(1.2),
+                full_tool_calls: vec![serde_json::json!({
+                    "id": "tc-2",
+                    "kind": "edit",
+                    "title": "Write",
+                    "target": "draft.workflow.yaml",
+                    "status": "done",
+                    "output": "written"
+                })],
+                work_entries: vec![serde_json::json!({
+                    "entry_kind": "text",
+                    "id": "txt-1",
+                    "content": "已完成"
+                })],
+                duration_ms: Some(2500),
+                engine_used: Some("runtime:codex".into()),
+                proposed_yaml: Some("schema: zeroflow/v1\nid: demo\n".into()),
+                proposal_base_yaml: Some("schema: zeroflow/v1\nid: base\n".into()),
+                proposal_valid: true,
+                changes: vec!["新增 security-audit".into()],
+                ..Default::default()
+            },
+        )
+        .expect("append full entry");
+        assert_eq!(seq2, 2);
+
+        let sessions = tokio::sync::Mutex::new(std::collections::HashMap::new());
+        // 不传 session_id，验证可自动定位最新历史会话
+        let snap = get_studio_copilot_state(&data_dir, &sessions, None).await;
+        assert_eq!(snap.session_id.as_deref(), Some("restore-s1"));
+        assert!(!snap.busy);
+        assert_eq!(snap.runtime_id.as_deref(), Some("codex"));
+        assert_eq!(snap.model_id.as_deref(), Some("gpt-5.3-codex"));
+        assert_eq!(snap.turns.len(), 2);
+        // 旧记录工具证据兜底转换成功
+        assert_eq!(snap.turns[0].tool_calls.len(), 1);
+        assert_eq!(snap.turns[0].tool_calls[0]["title"], "Read");
+        // 新记录完整字段无损还原
+        assert_eq!(
+            snap.turns[1].thinking.as_deref(),
+            Some("分析 DAG 拓扑并插入审计门禁")
+        );
+        assert_eq!(snap.turns[1].tool_calls[0]["output"], "written");
+        let prop = snap.latest_proposal.expect("should restore latest proposal");
+        assert_eq!(prop.seq, 2);
+        assert_eq!(prop.proposed_yaml, "schema: zeroflow/v1\nid: demo\n");
+        assert_eq!(prop.base_yaml.as_deref(), Some("schema: zeroflow/v1\nid: base\n"));
+        assert_eq!(prop.changes, vec!["新增 security-audit".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn studio_copilot_get_state_prefers_busy_session_and_returns_live_buffer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let buf = Arc::new(std::sync::Mutex::new(ActiveCopilotStreamBuffer {
+            runtime_id: "claude-code".into(),
+            model_id: Some("claude-sonnet-4-6".into()),
+            thinking: "正在检查拓扑…".into(),
+            content: "已分析完成一半".into(),
+            tool_calls: vec![RecordedToolCall {
+                id: "tc-live-1".into(),
+                kind: "read".into(),
+                title: "Read".into(),
+                target: Some("draft.workflow.yaml".into()),
+                input: None,
+                status: "running".into(),
+                duration_ms: None,
+                output: None,
+            }],
+            work_entries: vec![RecordedWorkEntry::Thinking {
+                id: "th-1".into(),
+                content: "正在检查拓扑…".into(),
+                duration_s: None,
+            }],
+        }));
+
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "live-s1".to_string(),
+            StudioCopilotSessionState {
+                runtime_id: Some("claude-code".into()),
+                model_id: Some("claude-sonnet-4-6".into()),
+                busy: true,
+                active_user_message: Some("优化并发实现节点".into()),
+                active_started_at_ms: Some(1_700_000_000_000),
+                active_buffer: Some(buf),
+                ..Default::default()
+            },
+        );
+        let sessions = tokio::sync::Mutex::new(map);
+
+        // 即使前端传入了已不存在的旧 session_id，也自动接管后台正在运行的活跃会话
+        let snap = get_studio_copilot_state(&data_dir, &sessions, Some("stale-empty")).await;
+        assert_eq!(snap.session_id.as_deref(), Some("live-s1"));
+        assert!(snap.busy);
+        let active = snap.active_turn.expect("active turn present");
+        assert_eq!(active.user_message, "优化并发实现节点");
+        assert_eq!(active.thinking, "正在检查拓扑…");
+        assert_eq!(active.content, "已分析完成一半");
+        assert_eq!(active.tool_calls.len(), 1);
+        assert_eq!(active.tool_calls[0]["status"], "running");
+        assert_eq!(active.work_entries.len(), 1);
+    }
 }
 
 // ============================================================================
@@ -1182,6 +1330,8 @@ impl StudioCopilotRuntimeSwitchInfo {
 }
 
 /// 编排助手对话历史持久化条目（写入 `<session_dir>/history.jsonl`）。
+///
+/// 新增的恢复字段全部使用 `#[serde(default)]`，保持对历史版本 JSONL 文件的向后兼容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StudioCopilotHistoryEntry {
     seq: i64,
@@ -1193,6 +1343,155 @@ struct StudioCopilotHistoryEntry {
     #[serde(default)]
     model_id: Option<String>,
     created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thinking_duration_s: Option<f64>,
+    /// 完整工具调用记录（含 `output` / `input` / `duration_ms`），区别于交接摘要 `tool_calls`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    full_tool_calls: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    work_entries: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    engine_used: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_trace: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_switch: Option<StudioCopilotRuntimeSwitchInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proposed_yaml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proposal_base_yaml: Option<String>,
+    #[serde(default = "default_proposal_valid")]
+    proposal_valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proposal_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+}
+
+fn default_proposal_valid() -> bool {
+    true
+}
+
+/// 编排助手历史轮次对外快照（供前端刷新或重启后无损还原对话记录）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCopilotHistoryRecord {
+    pub seq: i64,
+    pub user_message: String,
+    pub assistant_reply: String,
+    pub runtime_id: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub thinking: Option<String>,
+    #[serde(default)]
+    pub thinking_duration_s: Option<f64>,
+    #[serde(default)]
+    pub tool_calls: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub work_entries: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub engine_used: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_trace: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_switch: Option<StudioCopilotRuntimeSwitchInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_yaml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_base_yaml: Option<String>,
+    #[serde(default = "default_proposal_valid")]
+    pub proposal_valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_error: Option<String>,
+    #[serde(default)]
+    pub changes: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// 编排助手正在执行中的轮次实时快照（供 WebView 刷新后即时恢复流式输出）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCopilotActiveTurnSnapshot {
+    pub user_message: String,
+    pub runtime_id: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub thinking: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub tool_calls: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub work_entries: Vec<serde_json::Value>,
+}
+
+/// 编排助手最近一次工作流变更提案快照。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCopilotProposalSnapshot {
+    pub seq: i64,
+    pub proposed_yaml: String,
+    #[serde(default)]
+    pub base_yaml: Option<String>,
+    pub valid: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub changes: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub engine_used: String,
+}
+
+/// 编排助手完整会话状态快照（支持跨切页、刷新 WebView 与应用重启后恢复）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCopilotSessionSnapshot {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub workspace_dir: String,
+    pub busy: bool,
+    #[serde(default)]
+    pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub turns: Vec<StudioCopilotHistoryRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn: Option<StudioCopilotActiveTurnSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_proposal: Option<StudioCopilotProposalSnapshot>,
+}
+
+/// 单个活跃轮次的内存流式缓冲（使用短锁 `std::sync::Mutex`，绝不跨 `.await` 持有）。
+#[derive(Debug, Clone, Default)]
+pub struct ActiveCopilotStreamBuffer {
+    pub runtime_id: String,
+    pub model_id: Option<String>,
+    pub thinking: String,
+    pub content: String,
+    pub tool_calls: Vec<RecordedToolCall>,
+    pub work_entries: Vec<RecordedWorkEntry>,
+}
+
+impl ActiveCopilotStreamBuffer {
+    fn reset_for_attempt(&mut self, runtime_id: &str, model_id: Option<String>) {
+        self.runtime_id = runtime_id.to_string();
+        self.model_id = model_id;
+        self.thinking.clear();
+        self.content.clear();
+        self.tool_calls.clear();
+        self.work_entries.clear();
+    }
 }
 
 /// 编排助手单次启动的会话恢复与交接上下文。
@@ -1290,13 +1589,19 @@ pub struct StudioCopilotChatResponse {
     pub runtime_switch: Option<StudioCopilotRuntimeSwitchInfo>,
 }
 
-/// 单个编排助手会话的运行时状态（支持真正多轮上下文续接与实时中断）。
+/// 单个编排助手会话的运行时状态（支持真正多轮上下文续接、实时中断与刷新后状态接管）。
 #[derive(Default)]
 pub struct StudioCopilotSessionState {
     pub runtime_id: Option<String>,
+    pub model_id: Option<String>,
     pub vendor_session_id: Option<String>,
     pub active_cancel: Option<Arc<watch::Sender<bool>>>,
     pub active_runtime_session: Option<Arc<AgentSession>>,
+    pub busy: bool,
+    pub active_user_message: Option<String>,
+    pub active_base_yaml: Option<String>,
+    pub active_started_at_ms: Option<i64>,
+    pub active_buffer: Option<Arc<std::sync::Mutex<ActiveCopilotStreamBuffer>>>,
 }
 
 /// 已准备好的 ZeroFlow 内置编排工作区上下文。
@@ -1390,13 +1695,13 @@ fn save_studio_copilot_binding(
     Ok(())
 }
 
-/// 从 `<session_dir>/history.jsonl` 读取历史对话并转换为 `(Vec<HandoffTurn>, latest_seq)`。
-fn load_studio_copilot_history(session_dir: &Path) -> (Vec<HandoffTurn>, i64) {
+/// 从 `<session_dir>/history.jsonl` 读取原始历史条目列表。
+fn load_studio_copilot_history_entries(session_dir: &Path) -> (Vec<StudioCopilotHistoryEntry>, i64) {
     let path = session_dir.join("history.jsonl");
     let Ok(raw) = fs::read_to_string(&path) else {
         return (Vec::new(), 0);
     };
-    let mut turns = Vec::new();
+    let mut entries = Vec::new();
     let mut latest_seq = 0_i64;
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -1409,6 +1714,16 @@ fn load_studio_copilot_history(session_dir: &Path) -> (Vec<HandoffTurn>, i64) {
         if entry.seq > latest_seq {
             latest_seq = entry.seq;
         }
+        entries.push(entry);
+    }
+    (entries, latest_seq)
+}
+
+/// 从 `<session_dir>/history.jsonl` 读取历史对话并转换为 `(Vec<HandoffTurn>, latest_seq)`。
+fn load_studio_copilot_history(session_dir: &Path) -> (Vec<HandoffTurn>, i64) {
+    let (entries, latest_seq) = load_studio_copilot_history_entries(session_dir);
+    let mut turns = Vec::new();
+    for entry in entries {
         if !entry.user_message.trim().is_empty() {
             turns.push(HandoffTurn {
                 seq: entry.seq,
@@ -1437,17 +1752,37 @@ fn load_studio_copilot_history(session_dir: &Path) -> (Vec<HandoffTurn>, i64) {
     (turns, latest_seq)
 }
 
-/// 向 `<session_dir>/history.jsonl` 追加一轮对话并返回新写入的递增 `seq`。
-fn append_studio_copilot_history_turn(
+/// 构造用于持久化写入 `history.jsonl` 的完整轮次扩展载荷。
+#[derive(Debug, Clone, Default)]
+struct StudioCopilotHistoryExtras {
+    thinking: Option<String>,
+    thinking_duration_s: Option<f64>,
+    full_tool_calls: Vec<serde_json::Value>,
+    work_entries: Vec<serde_json::Value>,
+    duration_ms: Option<u64>,
+    engine_used: Option<String>,
+    prompt_trace: Option<serde_json::Value>,
+    runtime_switch: Option<StudioCopilotRuntimeSwitchInfo>,
+    proposed_yaml: Option<String>,
+    proposal_base_yaml: Option<String>,
+    proposal_valid: bool,
+    proposal_error: Option<String>,
+    changes: Vec<String>,
+    warnings: Vec<String>,
+}
+
+/// 向 `<session_dir>/history.jsonl` 追加一轮完整对话并返回新写入的递增 `seq`。
+fn append_studio_copilot_history_entry(
     session_dir: &Path,
     user_message: &str,
     assistant_reply: &str,
     tool_calls: Vec<HandoffToolEvidence>,
     runtime_id: &str,
     model_id: Option<&str>,
+    extras: StudioCopilotHistoryExtras,
 ) -> std::io::Result<i64> {
     fs::create_dir_all(session_dir)?;
-    let (_, latest_seq) = load_studio_copilot_history(session_dir);
+    let (_, latest_seq) = load_studio_copilot_history_entries(session_dir);
     let next_seq = latest_seq + 1;
     let entry = StudioCopilotHistoryEntry {
         seq: next_seq,
@@ -1460,6 +1795,20 @@ fn append_studio_copilot_history_turn(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
         created_at: chrono::Utc::now().to_rfc3339(),
+        thinking: extras.thinking,
+        thinking_duration_s: extras.thinking_duration_s,
+        full_tool_calls: extras.full_tool_calls,
+        work_entries: extras.work_entries,
+        duration_ms: extras.duration_ms,
+        engine_used: extras.engine_used,
+        prompt_trace: extras.prompt_trace,
+        runtime_switch: extras.runtime_switch,
+        proposed_yaml: extras.proposed_yaml,
+        proposal_base_yaml: extras.proposal_base_yaml,
+        proposal_valid: extras.proposal_valid,
+        proposal_error: extras.proposal_error,
+        changes: extras.changes,
+        warnings: extras.warnings,
     };
     let line = serde_json::to_string(&entry)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -1476,6 +1825,262 @@ fn append_studio_copilot_history_turn(
     writeln!(file, "{line}")?;
     file.flush()?;
     Ok(next_seq)
+}
+
+/// 向 `<session_dir>/history.jsonl` 追加一轮基础对话（供精简调用点与单元测试复用）。
+#[allow(dead_code)]
+fn append_studio_copilot_history_turn(
+    session_dir: &Path,
+    user_message: &str,
+    assistant_reply: &str,
+    tool_calls: Vec<HandoffToolEvidence>,
+    runtime_id: &str,
+    model_id: Option<&str>,
+) -> std::io::Result<i64> {
+    append_studio_copilot_history_entry(
+        session_dir,
+        user_message,
+        assistant_reply,
+        tool_calls,
+        runtime_id,
+        model_id,
+        StudioCopilotHistoryExtras {
+            proposal_valid: true,
+            ..Default::default()
+        },
+    )
+}
+
+/// 将 `HandoffToolEvidence` 兜底转换为前端时间线兼容的工具记录 JSON（兼容旧版 `history.jsonl`）。
+fn handoff_evidence_to_tool_json(ev: &HandoffToolEvidence, idx: usize) -> serde_json::Value {
+    serde_json::json!({
+        "id": ev.call_id.clone().unwrap_or_else(|| format!("hist-tool-{}", idx + 1)),
+        "kind": ev.kind.clone().unwrap_or_else(|| "command".into()),
+        "title": ev.name,
+        "target": ev.target,
+        "status": if ev.is_error { "error" } else { "done" },
+        "output": ev.output_preview,
+    })
+}
+
+/// 查询编排助手会话状态（支持按指定 `session_id` 查询，未指定时自动优先挑选正在运行的会话或最近有历史的会话）。
+pub async fn get_studio_copilot_state(
+    data_dir: &Path,
+    sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
+    requested_session_id: Option<&str>,
+) -> StudioCopilotSessionSnapshot {
+    let sessions_root = data_dir.join("studio_workspace").join("sessions");
+    let cleaned_req = requested_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    // 1. 决定目标 session_id：优先使用调用方指定值，其次挑内存正在运行的会话，最后挑磁盘最近修改的历史会话
+    let (target_sid, mem_snapshot) = {
+        let map = sessions.lock().await;
+        let pick_busy = || {
+            map.iter()
+                .filter(|(_, st)| st.busy)
+                .max_by_key(|(_, st)| st.active_started_at_ms.unwrap_or(0))
+                .map(|(k, _)| k.clone())
+        };
+        let resolved_sid = if let Some(req_sid) = cleaned_req.clone() {
+            let safe_req = sanitize_session_id(&req_sid);
+            let exists_mem = map.contains_key(&req_sid);
+            let exists_disk = sessions_root.join(&safe_req).join("history.jsonl").is_file();
+            if exists_mem || exists_disk {
+                Some(req_sid)
+            } else if let Some(busy_sid) = pick_busy() {
+                // 若前端缓存的旧 ID 已无记录且后台有另一活跃会话，自动接管活跃会话
+                Some(busy_sid)
+            } else {
+                Some(req_sid)
+            }
+        } else if let Some(busy_sid) = pick_busy() {
+            Some(busy_sid)
+        } else {
+            find_latest_studio_copilot_session_id(&sessions_root)
+        };
+
+        let snap = resolved_sid.as_ref().and_then(|sid| {
+            map.get(sid).map(|st| {
+                (
+                    st.busy,
+                    st.runtime_id.clone(),
+                    st.model_id.clone(),
+                    st.active_user_message.clone(),
+                    st.active_started_at_ms,
+                    st.active_buffer.clone(),
+                )
+            })
+        });
+        (resolved_sid, snap)
+    };
+
+    let Some(sid) = target_sid else {
+        return StudioCopilotSessionSnapshot {
+            session_id: None,
+            workspace_dir: sessions_root.display().to_string(),
+            busy: false,
+            runtime_id: None,
+            model_id: None,
+            turns: Vec::new(),
+            active_turn: None,
+            latest_proposal: None,
+        };
+    };
+
+    let safe_sid = sanitize_session_id(&sid);
+    let session_dir = sessions_root.join(&safe_sid);
+    let (entries, _) = load_studio_copilot_history_entries(&session_dir);
+
+    let mut latest_proposal: Option<StudioCopilotProposalSnapshot> = None;
+    let mut last_runtime_id: Option<String> = None;
+    let mut last_model_id: Option<String> = None;
+    let mut turns: Vec<StudioCopilotHistoryRecord> = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        last_runtime_id = Some(entry.runtime_id.clone());
+        last_model_id = entry.model_id.clone();
+
+        if let Some(ref pyaml) = entry.proposed_yaml {
+            latest_proposal = Some(StudioCopilotProposalSnapshot {
+                seq: entry.seq,
+                proposed_yaml: pyaml.clone(),
+                base_yaml: entry.proposal_base_yaml.clone(),
+                valid: entry.proposal_valid,
+                error: entry.proposal_error.clone(),
+                changes: entry.changes.clone(),
+                warnings: entry.warnings.clone(),
+                engine_used: entry
+                    .engine_used
+                    .clone()
+                    .unwrap_or_else(|| format!("runtime:{}", entry.runtime_id)),
+            });
+        }
+
+        let tool_calls_json = if !entry.full_tool_calls.is_empty() {
+            entry.full_tool_calls
+        } else {
+            entry
+                .tool_calls
+                .iter()
+                .enumerate()
+                .map(|(i, ev)| handoff_evidence_to_tool_json(ev, i))
+                .collect()
+        };
+
+        turns.push(StudioCopilotHistoryRecord {
+            seq: entry.seq,
+            user_message: entry.user_message,
+            assistant_reply: entry.assistant_reply,
+            runtime_id: entry.runtime_id,
+            model_id: entry.model_id,
+            created_at: entry.created_at,
+            thinking: entry.thinking,
+            thinking_duration_s: entry.thinking_duration_s,
+            tool_calls: tool_calls_json,
+            work_entries: entry.work_entries,
+            duration_ms: entry.duration_ms,
+            engine_used: entry.engine_used,
+            prompt_trace: entry.prompt_trace,
+            runtime_switch: entry.runtime_switch,
+            proposed_yaml: entry.proposed_yaml,
+            proposal_base_yaml: entry.proposal_base_yaml,
+            proposal_valid: entry.proposal_valid,
+            proposal_error: entry.proposal_error,
+            changes: entry.changes,
+            warnings: entry.warnings,
+        });
+    }
+
+    let (busy, mem_rt, mem_model, active_turn) = match mem_snapshot {
+        Some((true, rt, model, user_msg, started_at, buf_opt)) => {
+            let (buf_rt, buf_model, thinking, content, tool_calls, work_entries) = match buf_opt {
+                Some(buf_arc) => {
+                    if let Ok(guard) = buf_arc.lock() {
+                        (
+                            if guard.runtime_id.is_empty() {
+                                rt.clone()
+                            } else {
+                                Some(guard.runtime_id.clone())
+                            },
+                            guard.model_id.clone().or_else(|| model.clone()),
+                            guard.thinking.clone(),
+                            guard.content.clone(),
+                            guard
+                                .tool_calls
+                                .iter()
+                                .filter_map(|t| serde_json::to_value(t).ok())
+                                .collect::<Vec<_>>(),
+                            guard
+                                .work_entries
+                                .iter()
+                                .filter_map(|w| serde_json::to_value(w).ok())
+                                .collect::<Vec<_>>(),
+                        )
+                    } else {
+                        (rt.clone(), model.clone(), String::new(), String::new(), Vec::new(), Vec::new())
+                    }
+                }
+                None => (rt.clone(), model.clone(), String::new(), String::new(), Vec::new(), Vec::new()),
+            };
+            let active = StudioCopilotActiveTurnSnapshot {
+                user_message: user_msg.unwrap_or_default(),
+                runtime_id: buf_rt
+                    .clone()
+                    .or_else(|| last_runtime_id.clone())
+                    .unwrap_or_else(|| "studio-copilot".into()),
+                model_id: buf_model.clone().or_else(|| last_model_id.clone()),
+                started_at_ms: started_at.unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+                thinking,
+                content,
+                tool_calls,
+                work_entries,
+            };
+            (true, buf_rt.or(rt), buf_model.or(model), Some(active))
+        }
+        Some((false, rt, model, _, _, _)) => (false, rt, model, None),
+        None => (false, None, None, None),
+    };
+
+    StudioCopilotSessionSnapshot {
+        session_id: Some(sid),
+        workspace_dir: session_dir.display().to_string(),
+        busy,
+        runtime_id: mem_rt.or(last_runtime_id),
+        model_id: mem_model.or(last_model_id),
+        turns,
+        active_turn,
+        latest_proposal,
+    }
+}
+
+/// 扫描 `$ZEROFLOW_HOME/studio_workspace/sessions/` 下最近更新的带 `history.jsonl` 的会话目录名。
+fn find_latest_studio_copilot_session_id(sessions_root: &Path) -> Option<String> {
+    let dir_iter = fs::read_dir(sessions_root).ok()?;
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for entry in dir_iter.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let history_path = path.join("history.jsonl");
+        let Ok(meta) = fs::metadata(&history_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+            best = Some((mtime, name.to_string()));
+        }
+    }
+    best.map(|(_, name)| name)
 }
 
 /// 为 Studio Copilot 交接块构建当前工作流草稿概况状态头。
@@ -2001,6 +2606,31 @@ fn emit_copilot_delta(
     }
 }
 
+/// 在轮次结束（完成、中止、失败或降级）时广播统一的 `turn_end` 事件，
+/// 便于刷新 WebView 后重连的前端及时感知结束并同步已落盘历史与提案。
+fn emit_copilot_turn_end(
+    event_tx: &broadcast::Sender<WorkbenchEvent>,
+    session_id: &str,
+    runtime_id: &str,
+    model_id: Option<String>,
+    is_error: bool,
+) {
+    emit_copilot_delta(
+        event_tx,
+        StudioCopilotDeltaPayload {
+            session_id: session_id.to_string(),
+            role: "turn_end".into(),
+            runtime_id: runtime_id.to_string(),
+            model_id,
+            call_id: None,
+            tool_name: None,
+            tool_input: None,
+            is_error: Some(is_error),
+            content: String::new(),
+        },
+    );
+}
+
 /// 解析候选 YAML（优先检测草稿文件是否被 Agent 改写，否则提取回复中的 ```yaml 代码块）。
 fn resolve_candidate_yaml(
     ws: &PreparedStudioWorkspace,
@@ -2071,17 +2701,21 @@ impl CopilotRuntimeAttemptOutcome {
     }
 }
 
-/// 执行单次 Studio Copilot 运行时调用并消费流式事件。
+/// 执行单次 Studio Copilot 运行时调用并消费流式事件，同时实时同步活跃内存缓冲。
 #[allow(clippy::too_many_arguments)]
 async fn execute_copilot_runtime_once(
     adapter: &zf_contracts::zeroflow_runtime::adapter::AdapterClient,
     event_tx: &broadcast::Sender<WorkbenchEvent>,
     sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
+    active_buffer: &Arc<std::sync::Mutex<ActiveCopilotStreamBuffer>>,
     session_id: &str,
     runtime_id: &str,
     model_id_opt: Option<String>,
     exec_req: ExecRequest,
 ) -> CopilotRuntimeAttemptOutcome {
+    if let Ok(mut guard) = active_buffer.lock() {
+        guard.reset_for_attempt(runtime_id, model_id_opt.clone());
+    }
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let cancel_tx = Arc::new(cancel_tx);
 
@@ -2196,6 +2830,10 @@ async fn execute_copilot_runtime_once(
                         duration_s: None,
                     });
                 }
+                if let Ok(mut guard) = active_buffer.lock() {
+                    guard.thinking.push_str(t);
+                    guard.work_entries = recorded_work.clone();
+                }
                 emit_copilot_delta(
                     event_tx,
                     StudioCopilotDeltaPayload {
@@ -2232,6 +2870,10 @@ async fn execute_copilot_runtime_once(
                         id: format!("txt-{}", recorded_work.len() + 1),
                         content: t.clone(),
                     });
+                }
+                if let Ok(mut guard) = active_buffer.lock() {
+                    guard.content.push_str(t);
+                    guard.work_entries = recorded_work.clone();
                 }
                 emit_copilot_delta(
                     event_tx,
@@ -2272,6 +2914,10 @@ async fn execute_copilot_runtime_once(
                 };
                 recorded_tools.push(tc.clone());
                 recorded_work.push(RecordedWorkEntry::Tool { tool: tc });
+                if let Ok(mut guard) = active_buffer.lock() {
+                    guard.tool_calls = recorded_tools.clone();
+                    guard.work_entries = recorded_work.clone();
+                }
                 emit_copilot_delta(
                     event_tx,
                     StudioCopilotDeltaPayload {
@@ -2311,6 +2957,10 @@ async fn execute_copilot_runtime_once(
                         tc.output = Some(full_out.clone());
                     }
                 }
+                if let Ok(mut guard) = active_buffer.lock() {
+                    guard.tool_calls = recorded_tools.clone();
+                    guard.work_entries = recorded_work.clone();
+                }
                 emit_copilot_delta(
                     event_tx,
                     StudioCopilotDeltaPayload {
@@ -2333,6 +2983,9 @@ async fn execute_copilot_runtime_once(
                     content: msg.clone(),
                     is_error: false,
                 });
+                if let Ok(mut guard) = active_buffer.lock() {
+                    guard.work_entries = recorded_work.clone();
+                }
                 emit_copilot_delta(
                     event_tx,
                     StudioCopilotDeltaPayload {
@@ -2355,6 +3008,9 @@ async fn execute_copilot_runtime_once(
                     content: msg.clone(),
                     is_error: false,
                 });
+                if let Ok(mut guard) = active_buffer.lock() {
+                    guard.work_entries = recorded_work.clone();
+                }
                 emit_copilot_delta(
                     event_tx,
                     StudioCopilotDeltaPayload {
@@ -2440,6 +3096,93 @@ pub async fn run_studio_copilot_chat(
         return Err("请输入编排需求或问题".into());
     }
 
+    // 注册本轮活跃态与内存流式缓冲；防止同会话并发重入覆盖状态
+    let active_buffer = Arc::new(std::sync::Mutex::new(ActiveCopilotStreamBuffer {
+        runtime_id: req
+            .runtime_id
+            .clone()
+            .unwrap_or_else(|| "studio-copilot".into()),
+        model_id: req.model_id.clone(),
+        ..Default::default()
+    }));
+    {
+        let mut map = sessions.lock().await;
+        let entry = map.entry(req.session_id.clone()).or_default();
+        if entry.busy {
+            return Err("当前编排助手会话正在处理上一轮请求，请稍候或先中止".into());
+        }
+        entry.busy = true;
+        entry.runtime_id = req.runtime_id.clone().or_else(|| entry.runtime_id.clone());
+        entry.model_id = req.model_id.clone().or_else(|| entry.model_id.clone());
+        entry.active_user_message = Some(msg.to_string());
+        entry.active_base_yaml = req.current_yaml.clone();
+        entry.active_started_at_ms = Some(chrono::Utc::now().timestamp_millis());
+        entry.active_buffer = Some(Arc::clone(&active_buffer));
+    }
+
+    let result = run_studio_copilot_chat_inner(
+        data_dir,
+        builtins_root,
+        store,
+        zpf_host,
+        event_tx,
+        sessions,
+        &active_buffer,
+        req,
+        msg,
+        t0,
+    )
+    .await;
+
+    // 统一在所有退出路径清理活跃态并广播 turn_end，确保刷新重连的前端可靠收尾
+    let (end_rt, end_model, is_err) = match &result {
+        Ok(resp) => (
+            resp.runtime_id.clone(),
+            resp.model_id.clone(),
+            resp.interrupted && resp.reply_markdown.trim().is_empty(),
+        ),
+        Err(_) => (
+            req.runtime_id
+                .clone()
+                .unwrap_or_else(|| "studio-copilot".into()),
+            req.model_id.clone(),
+            true,
+        ),
+    };
+    {
+        let mut map = sessions.lock().await;
+        if let Some(entry) = map.get_mut(&req.session_id) {
+            entry.busy = false;
+            entry.active_cancel = None;
+            entry.active_runtime_session = None;
+            entry.active_user_message = None;
+            entry.active_base_yaml = None;
+            entry.active_started_at_ms = None;
+            entry.active_buffer = None;
+            if let Ok(ref resp) = result {
+                entry.runtime_id = Some(resp.runtime_id.clone());
+                entry.model_id = resp.model_id.clone();
+            }
+        }
+    }
+    emit_copilot_turn_end(event_tx, &req.session_id, &end_rt, end_model, is_err);
+
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_studio_copilot_chat_inner(
+    data_dir: &Path,
+    builtins_root: &Path,
+    store: &Store,
+    zpf_host: &ZeroFlowZpfHost,
+    event_tx: &broadcast::Sender<WorkbenchEvent>,
+    sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
+    active_buffer: &Arc<std::sync::Mutex<ActiveCopilotStreamBuffer>>,
+    req: &StudioCopilotChatRequest,
+    msg: &str,
+    t0: Instant,
+) -> Result<StudioCopilotChatResponse, String> {
     let ws = prepare_studio_workspace(
         data_dir,
         builtins_root,
@@ -2652,6 +3395,7 @@ pub async fn run_studio_copilot_chat(
         &adapter,
         event_tx,
         sessions,
+        active_buffer,
         &req.session_id,
         &cfg.runtime_id,
         model_id_opt.clone(),
@@ -2701,6 +3445,7 @@ pub async fn run_studio_copilot_chat(
             &adapter,
             event_tx,
             sessions,
+            active_buffer,
             &req.session_id,
             &cfg.runtime_id,
             model_id_opt.clone(),
@@ -2772,7 +3517,23 @@ pub async fn run_studio_copilot_chat(
         };
     }
 
-    // 成功交付才消账（Consume-on-Accept）：仅在未取消且无运行时错误时追加 history.jsonl 并落盘 session-binding.json
+    let tool_calls_json: Vec<serde_json::Value> = recorded_tools
+        .iter()
+        .filter_map(|t| serde_json::to_value(t).ok())
+        .collect();
+    let work_entries_json: Vec<serde_json::Value> = recorded_work
+        .iter()
+        .filter_map(|w| serde_json::to_value(w).ok())
+        .collect();
+    let thinking_opt = if outcome.thinking_buf.trim().is_empty() {
+        None
+    } else {
+        Some(outcome.thinking_buf)
+    };
+    let duration_ms = t0.elapsed().as_millis() as u64;
+    let engine_used = format!("runtime:{}", cfg.runtime_id);
+
+    // 成功交付才消账（Consume-on-Accept）：仅在未取消且无运行时错误时追加完整 history.jsonl 并落盘 session-binding.json
     if !interrupted && !has_runtime_err {
         let tool_evidences: Vec<HandoffToolEvidence> = recorded_tools
             .iter()
@@ -2786,13 +3547,30 @@ pub async fn run_studio_copilot_chat(
                 is_error: t.status == "error",
             })
             .collect();
-        if let Ok(turn_end_seq) = append_studio_copilot_history_turn(
+        let extras = StudioCopilotHistoryExtras {
+            thinking: thinking_opt.clone(),
+            thinking_duration_s: outcome.thinking_duration_s,
+            full_tool_calls: tool_calls_json.clone(),
+            work_entries: work_entries_json.clone(),
+            duration_ms: Some(duration_ms),
+            engine_used: Some(engine_used.clone()),
+            prompt_trace: Some(prompt_trace_val.clone()),
+            runtime_switch: runtime_switch.clone(),
+            proposed_yaml: proposed_yaml.clone(),
+            proposal_base_yaml: req.current_yaml.clone(),
+            proposal_valid,
+            proposal_error: proposal_error.clone(),
+            changes: changes.clone(),
+            warnings: warnings.clone(),
+        };
+        if let Ok(turn_end_seq) = append_studio_copilot_history_entry(
             &ws.session_dir,
             msg,
             &reply_buf,
             tool_evidences,
             &cfg.runtime_id,
             model_id_opt.as_deref(),
+            extras,
         ) {
             let effective_vendor_sid = outcome.new_vendor_sid.clone().or(used_resume_sid);
             let safe_scope = sanitize_session_id(&req.session_id);
@@ -2818,23 +3596,13 @@ pub async fn run_studio_copilot_chat(
     Ok(StudioCopilotChatResponse {
         session_id: req.session_id.clone(),
         reply_markdown: reply_buf,
-        thinking: if outcome.thinking_buf.trim().is_empty() {
-            None
-        } else {
-            Some(outcome.thinking_buf)
-        },
+        thinking: thinking_opt,
         thinking_duration_s: outcome.thinking_duration_s,
-        tool_calls: recorded_tools
-            .into_iter()
-            .filter_map(|t| serde_json::to_value(t).ok())
-            .collect(),
-        work_entries: recorded_work
-            .into_iter()
-            .filter_map(|w| serde_json::to_value(w).ok())
-            .collect(),
+        tool_calls: tool_calls_json,
+        work_entries: work_entries_json,
         runtime_id: cfg.runtime_id.clone(),
         model_id: model_id_opt,
-        duration_ms: t0.elapsed().as_millis() as u64,
+        duration_ms,
         interrupted,
         workspace_dir: ws.session_dir.display().to_string(),
         proposed_yaml,
@@ -2842,7 +3610,7 @@ pub async fn run_studio_copilot_chat(
         proposal_error,
         changes,
         warnings,
-        engine_used: format!("runtime:{}", cfg.runtime_id),
+        engine_used,
         prompt_trace: Some(prompt_trace_val),
         runtime_switch,
     })
@@ -2873,6 +3641,39 @@ async fn fallback_deterministic_chat(
         }
     }
 
+    let work_entries = vec![serde_json::json!({
+        "entry_kind": "text",
+        "id": "txt-1",
+        "content": reply,
+    })];
+    let prompt_trace = serde_json::json!({
+        "user_prompt": req.message,
+        "user_prompt_bytes": req.message.len(),
+    });
+    let duration_ms = t0.elapsed().as_millis() as u64;
+
+    // 确定性引擎回复同样落盘到 history.jsonl，确保刷新/重启后完整还原回复与提案
+    let _ = append_studio_copilot_history_entry(
+        &ws.session_dir,
+        req.message.trim(),
+        &reply,
+        Vec::new(),
+        "deterministic",
+        None,
+        StudioCopilotHistoryExtras {
+            work_entries: work_entries.clone(),
+            duration_ms: Some(duration_ms),
+            engine_used: Some(det.engine_used.clone()),
+            prompt_trace: Some(prompt_trace.clone()),
+            proposed_yaml: Some(det.proposed_yaml.clone()),
+            proposal_base_yaml: req.current_yaml.clone(),
+            proposal_valid: true,
+            changes: det.changes.clone(),
+            warnings: det.warnings.clone(),
+            ..Default::default()
+        },
+    );
+
     emit_copilot_delta(
         event_tx,
         StudioCopilotDeltaPayload {
@@ -2890,18 +3691,14 @@ async fn fallback_deterministic_chat(
 
     Ok(StudioCopilotChatResponse {
         session_id: req.session_id.clone(),
-        reply_markdown: reply.clone(),
+        reply_markdown: reply,
         thinking: None,
         thinking_duration_s: None,
         tool_calls: Vec::new(),
-        work_entries: vec![serde_json::json!({
-            "type": "text",
-            "id": "txt-1",
-            "content": reply,
-        })],
+        work_entries,
         runtime_id: "deterministic".into(),
         model_id: None,
-        duration_ms: t0.elapsed().as_millis() as u64,
+        duration_ms,
         interrupted: false,
         workspace_dir: ws.session_dir.display().to_string(),
         proposed_yaml: Some(det.proposed_yaml),
@@ -2910,10 +3707,7 @@ async fn fallback_deterministic_chat(
         changes: det.changes,
         warnings: det.warnings,
         engine_used: det.engine_used,
-        prompt_trace: Some(serde_json::json!({
-            "user_prompt": req.message,
-            "user_prompt_bytes": req.message.len(),
-        })),
+        prompt_trace: Some(prompt_trace),
         runtime_switch: None,
     })
 }

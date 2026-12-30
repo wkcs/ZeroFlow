@@ -75,9 +75,11 @@ import type {
   StudioCopilotChatRequest,
   StudioCopilotChatResponse,
   StudioCopilotDeltaPayload,
+  StudioCopilotHistoryRecord,
   StudioCopilotRequest,
   PtyOpenResult,
   StudioCopilotResult,
+  StudioCopilotSessionSnapshot,
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
@@ -2489,6 +2491,8 @@ function ensureEdgesForFlow(flowId: string): EdgeRecord[] {
 }
 
 const mockChatAttachmentStore = new Map<string, ChatAttachmentPreview>();
+// 模拟编排助手历史记录，支持预览模式下验证切页与刷新恢复
+const mockStudioCopilotHistory = new Map<string, StudioCopilotHistoryRecord[]>();
 
 function decodeMockBase64Utf8(b64: string): string | null {
   try {
@@ -5136,7 +5140,42 @@ export const mockBackend = {
 
   studioCopilotInterrupt: async (_sessionId: string): Promise<void> => {},
 
-  studioCopilotReset: async (_sessionId: string): Promise<void> => {},
+  studioCopilotReset: async (sessionId: string): Promise<void> => {
+    mockStudioCopilotHistory.delete(sessionId);
+  },
+
+  studioCopilotGetState: async (sessionId?: string | null): Promise<StudioCopilotSessionSnapshot> => {
+    const resolvedSid =
+      sessionId && mockStudioCopilotHistory.has(sessionId)
+        ? sessionId
+        : Array.from(mockStudioCopilotHistory.keys()).pop() ?? sessionId ?? null;
+    const turns = resolvedSid ? mockStudioCopilotHistory.get(resolvedSid) ?? [] : [];
+    const lastTurn = turns[turns.length - 1];
+    const latestProposalTurn = [...turns].reverse().find((t) => Boolean(t.proposed_yaml));
+    return {
+      session_id: resolvedSid,
+      workspace_dir: resolvedSid
+        ? `~/.zeroflow/studio_workspace/sessions/${resolvedSid}`
+        : "~/.zeroflow/studio_workspace/sessions",
+      busy: false,
+      runtime_id: lastTurn?.runtime_id ?? null,
+      model_id: lastTurn?.model_id ?? null,
+      turns,
+      active_turn: null,
+      latest_proposal: latestProposalTurn?.proposed_yaml
+        ? {
+            seq: latestProposalTurn.seq,
+            proposed_yaml: latestProposalTurn.proposed_yaml,
+            base_yaml: latestProposalTurn.proposal_base_yaml ?? null,
+            valid: latestProposalTurn.proposal_valid,
+            error: latestProposalTurn.proposal_error ?? null,
+            changes: latestProposalTurn.changes,
+            warnings: latestProposalTurn.warnings,
+            engine_used: latestProposalTurn.engine_used ?? "mock:studio-copilot",
+          }
+        : null,
+    };
+  },
 
   studioCopilotChat: async (request: StudioCopilotChatRequest): Promise<StudioCopilotChatResponse> => {
     const emit = (payload: StudioCopilotDeltaPayload) => {
@@ -5216,39 +5255,76 @@ export const mockBackend = {
       content: reply,
     });
 
+    const toolCalls = [
+      { id: "mock-read-1", kind: "read", title: "Read", target: "draft.workflow.yaml", status: "done", duration_ms: 120 },
+      { id: "mock-write-1", kind: "edit", title: "Write", target: "draft.workflow.yaml", status: "done", duration_ms: 120 },
+    ];
+    const workEntries = [
+      {
+        entry_kind: "thinking",
+        id: "th-1",
+        content:
+          "正在读取内置工作区中的 `draft.workflow.yaml` 与 `reference/available-assets.json`，规划符合 `zeroflow/v1` DAG 校验规范的增量变更...",
+        duration_s: 0.4,
+      },
+      {
+        entry_kind: "tool",
+        tool: toolCalls[0],
+      },
+      {
+        entry_kind: "tool",
+        tool: toolCalls[1],
+      },
+      { entry_kind: "text", id: "txt-1", content: reply },
+    ];
+
+    const list = mockStudioCopilotHistory.get(request.session_id) ?? [];
+    const nextSeq = list.length + 1;
+    list.push({
+      seq: nextSeq,
+      user_message: request.message,
+      assistant_reply: reply,
+      runtime_id: rtId,
+      model_id: modelId,
+      created_at: new Date().toISOString(),
+      thinking:
+        "正在读取内置工作区中的 `draft.workflow.yaml` 与 `reference/available-assets.json`，规划符合 `zeroflow/v1` DAG 校验规范的增量变更...",
+      thinking_duration_s: 0.4,
+      tool_calls: toolCalls,
+      work_entries: workEntries,
+      duration_ms: 520,
+      engine_used: "mock:studio-copilot",
+      proposed_yaml: gen.proposed_yaml,
+      proposal_base_yaml: request.current_yaml ?? null,
+      proposal_valid: true,
+      proposal_error: null,
+      changes: gen.changes,
+      warnings: gen.warnings,
+    });
+    mockStudioCopilotHistory.set(request.session_id, list);
+
+    emit({
+      session_id: request.session_id,
+      role: "turn_end",
+      runtime_id: rtId,
+      model_id: modelId,
+      is_error: false,
+      content: "",
+    });
+
     return {
       session_id: request.session_id,
       reply_markdown: reply,
       thinking:
         "正在读取内置工作区中的 `draft.workflow.yaml` 与 `reference/available-assets.json`，规划符合 `zeroflow/v1` DAG 校验规范的增量变更...",
       thinking_duration_s: 0.4,
-      tool_calls: [
-        { id: "mock-read-1", kind: "read", title: "Read", target: "draft.workflow.yaml", status: "done", duration_ms: 120 },
-        { id: "mock-write-1", kind: "edit", title: "Write", target: "draft.workflow.yaml", status: "done", duration_ms: 120 },
-      ],
-      work_entries: [
-        {
-          entry_kind: "thinking",
-          id: "th-1",
-          content:
-            "正在读取内置工作区中的 `draft.workflow.yaml` 与 `reference/available-assets.json`，规划符合 `zeroflow/v1` DAG 校验规范的增量变更...",
-          duration_s: 0.4,
-        },
-        {
-          entry_kind: "tool",
-          tool: { id: "mock-read-1", kind: "read", title: "Read", target: "draft.workflow.yaml", status: "done", duration_ms: 120 },
-        },
-        {
-          entry_kind: "tool",
-          tool: { id: "mock-write-1", kind: "edit", title: "Write", target: "draft.workflow.yaml", status: "done", duration_ms: 120 },
-        },
-        { entry_kind: "text", id: "txt-1", content: reply },
-      ],
+      tool_calls: toolCalls,
+      work_entries: workEntries,
       runtime_id: rtId,
       model_id: modelId,
       duration_ms: 520,
       interrupted: false,
-      workspace_dir: "~/.zeroflow/studio_workspace/sessions/studio-default",
+      workspace_dir: `~/.zeroflow/studio_workspace/sessions/${request.session_id}`,
       proposed_yaml: gen.proposed_yaml,
       proposal_valid: true,
       proposal_error: null,

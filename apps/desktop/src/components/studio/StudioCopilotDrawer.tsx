@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import yaml from "js-yaml";
 import {
   AlertTriangle,
@@ -20,24 +20,28 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { api } from "../../api";
-import type {
-  RuntimeView,
-  SharedSkill,
-  StudioCopilotAttachment,
-  StudioCopilotDeltaPayload,
-  TranscriptItemRecord,
-} from "../../types";
+import type { RuntimeView, SharedSkill } from "../../types";
 import { ChatComposer } from "../chat/ChatComposer";
 import { MessagesTimeline } from "../chat/MessagesTimeline";
-import {
-  inferToolKind,
-  type ChatAttachment,
-  type LiveStreamingTurn,
-  type QueuedFollowupItem,
-  type ToolCallItem,
-} from "../chat/chatTypes";
+import type { ChatAttachment } from "../chat/chatTypes";
 import { Badge, Button, Card, toast } from "../ui";
+import {
+  dismissStudioCopilotProposal,
+  ensureStudioCopilotDefaultRuntime,
+  interruptStudioCopilot,
+  markStudioCopilotProposalApplied,
+  queueStudioCopilotMessage,
+  removeStudioCopilotQueuedMessage,
+  resetStudioCopilotSession,
+  sendStudioCopilotMessage,
+  setStudioCopilotCurrentYaml,
+  setStudioCopilotEffort,
+  setStudioCopilotExpanded,
+  setStudioCopilotProposalExpanded,
+  setStudioCopilotRuntimeSelection,
+  setStudioCopilotShowYamlPreview,
+  useStudioCopilot,
+} from "./studioCopilotStore";
 import type { StudioEdgeData, StudioNodeData, StudioWorkflowDoc } from "./studioModel";
 
 interface Props {
@@ -73,18 +77,6 @@ interface GraphDiffSummary {
   addedCount: number;
   modifiedCount: number;
   removedCount: number;
-}
-
-interface CopilotProposal {
-  id: number;
-  proposedYaml: string;
-  baseYaml: string | null;
-  valid: boolean;
-  error: string | null;
-  changes: string[];
-  warnings: string[];
-  engineUsed: string;
-  applied: boolean;
 }
 
 const QUICK_PROMPTS: { label: string; prompt: string }[] = [
@@ -244,151 +236,10 @@ function computeVisualGraphDiff(
   };
 }
 
-/** 将后端流式增量合并到与项目对话一致的 LiveStreamingTurn 状态中 */
-function applyStudioDelta(
-  prev: LiveStreamingTurn | null,
-  d: StudioCopilotDeltaPayload
-): LiveStreamingTurn {
-  const next: LiveStreamingTurn = prev
-    ? {
-        ...prev,
-        tool_calls: prev.tool_calls.map((t) => ({ ...t })),
-        child_nodes: [...prev.child_nodes],
-        work_entries: prev.work_entries.map((w) =>
-          w.kind === "tool" ? { ...w, tool: { ...w.tool } } : { ...w }
-        ),
-        warnings: [...prev.warnings],
-      }
-    : {
-        runtime_id: d.runtime_id,
-        model_id: d.model_id ?? null,
-        startedAt: Date.now(),
-        thinking: "",
-        thinkingStartedAt: null,
-        thinkingDoneAt: null,
-        tool_calls: [],
-        child_nodes: [],
-        work_entries: [],
-        content: "",
-        statusText: null,
-        warnings: [],
-      };
-
-  if (d.model_id) next.model_id = d.model_id;
-
-  if (d.role === "thinking") {
-    if (next.thinkingStartedAt == null) next.thinkingStartedAt = Date.now();
-    next.thinking += d.content;
-    const last = next.work_entries[next.work_entries.length - 1];
-    if (last && last.kind === "thinking") {
-      last.content += d.content;
-    } else {
-      next.work_entries.push({
-        kind: "thinking",
-        id: `th-${next.work_entries.length + 1}`,
-        content: d.content,
-        startedAt: Date.now(),
-      });
-    }
-  } else if (d.role === "assistant") {
-    if (next.thinkingStartedAt != null && next.thinkingDoneAt == null) {
-      next.thinkingDoneAt = Date.now();
-    }
-    const last = next.work_entries[next.work_entries.length - 1];
-    if (last && last.kind === "thinking" && !last.duration_s && last.startedAt) {
-      last.doneAt = Date.now();
-      last.duration_s = Math.max(0.1, (last.doneAt - last.startedAt) / 1000);
-    }
-    next.content += d.content;
-    const tail = next.work_entries[next.work_entries.length - 1];
-    if (tail && tail.kind === "text") {
-      tail.content += d.content;
-    } else {
-      next.work_entries.push({
-        kind: "text",
-        id: `txt-${next.work_entries.length + 1}`,
-        content: d.content,
-      });
-    }
-  } else if (d.role === "tool_call") {
-    const last = next.work_entries[next.work_entries.length - 1];
-    if (last && last.kind === "thinking" && !last.duration_s && last.startedAt) {
-      last.doneAt = Date.now();
-      last.duration_s = Math.max(0.1, (last.doneAt - last.startedAt) / 1000);
-    }
-    const callId = d.call_id || `tool-${next.tool_calls.length + 1}`;
-    const title = d.tool_name || "Tool";
-    const tool: ToolCallItem = {
-      id: callId,
-      kind: inferToolKind(title),
-      title,
-      target: d.content || undefined,
-      input: d.tool_input || undefined,
-      status: "running",
-    };
-    next.tool_calls.push(tool);
-    next.work_entries.push({ kind: "tool", id: callId, tool });
-  } else if (d.role === "tool_result") {
-    const callId = d.call_id;
-    const status = d.is_error ? "error" : "done";
-    const found = [...next.tool_calls].reverse().find((t) => !callId || t.id === callId);
-    if (found) {
-      found.status = status;
-      if (d.content) found.output = d.content;
-    }
-    const entry = [...next.work_entries]
-      .reverse()
-      .find((w) => w.kind === "tool" && (!callId || w.tool.id === callId));
-    if (entry && entry.kind === "tool") {
-      entry.tool.status = status;
-      if (d.content) entry.tool.output = d.content;
-    }
-  }
-
-  return next;
-}
-
-/** 将后端返回的 work_entries 归一化为 MessagesTimeline 支持的 entry_kind 结构 */
-function normalizeRawWorkEntries(raw: unknown[]): unknown[] {
-  return raw
-    .map((item, idx) => {
-      if (!item || typeof item !== "object") return null;
-      const obj = item as Record<string, unknown>;
-      const kind = String(obj.entry_kind ?? obj.type ?? "");
-      if (kind === "thinking") {
-        return {
-          entry_kind: "thinking",
-          id: obj.id ?? `th-${idx + 1}`,
-          content: String(obj.content ?? ""),
-          duration_s: typeof obj.duration_s === "number" ? obj.duration_s : undefined,
-        };
-      }
-      if (kind === "tool" && obj.tool && typeof obj.tool === "object") {
-        return { entry_kind: "tool", tool: obj.tool };
-      }
-      if (kind === "text") {
-        return {
-          entry_kind: "text",
-          id: obj.id ?? `txt-${idx + 1}`,
-          content: String(obj.content ?? ""),
-        };
-      }
-      if (kind === "system") {
-        return {
-          entry_kind: "system",
-          id: obj.id ?? `sys-${idx + 1}`,
-          content: String(obj.content ?? ""),
-          is_error: Boolean(obj.is_error),
-        };
-      }
-      return null;
-    })
-    .filter(Boolean);
-}
-
 /**
  * 编排工坊右下角悬浮智能体气泡 + 类项目对话悬浮窗口。
  * 后端在 ZeroFlow 内置工作区（`$ZEROFLOW_HOME/studio_workspace/`）中携带内置 `zf-workflow-studio` 技能运行。
+ * 对话状态、流式进度与提案托管于 `studioCopilotStore`，切页/刷新/重启后均可无损接续。
  */
 export function StudioCopilotDrawer({
   open,
@@ -400,264 +251,62 @@ export function StudioCopilotDrawer({
   onClose,
   onApplyYaml,
 }: Props) {
-  const [sessionId, setSessionId] = useState(() => `studio-${Date.now().toString(36)}`);
-  const [expanded, setExpanded] = useState(false);
-  const [messages, setMessages] = useState<TranscriptItemRecord[]>([]);
-  const [liveTurn, setLiveTurn] = useState<LiveStreamingTurn | null>(null);
-  const [isBusy, setIsBusy] = useState(false);
-  const [queuedMessages, setQueuedMessages] = useState<QueuedFollowupItem[]>([]);
-  const interruptedByUserRef = useRef(false);
-  const [workspaceDir, setWorkspaceDir] = useState<string>(
-    "~/.zeroflow/studio_workspace"
-  );
-  const [proposal, setProposal] = useState<CopilotProposal | null>(null);
-  const [proposalExpanded, setProposalExpanded] = useState(false);
-  const [showYamlPreview, setShowYamlPreview] = useState(false);
-  const [hasUnreadProposal, setHasUnreadProposal] = useState(false);
-  const nextMsgIdRef = useRef(1);
-  const openRef = useRef(open);
-  openRef.current = open;
+  const {
+    expanded,
+    messages,
+    liveTurn,
+    isBusy,
+    queuedMessages,
+    workspaceDir,
+    proposal,
+    proposalExpanded,
+    showYamlPreview,
+    hasUnreadProposal,
+    selectedRuntimeId,
+    selectedModelId,
+    selectedEffort,
+  } = useStudioCopilot();
 
-  const readyRuntimes = useMemo(
-    () => runtimeConfigs.filter((r) => r.enabled && r.status === "ready"),
-    [runtimeConfigs]
-  );
-
-  const [selectedRuntimeId, setSelectedRuntimeId] = useState<string>(
-    () => readyRuntimes[0]?.runtime_id ?? runtimeConfigs[0]?.runtime_id ?? ""
-  );
-  const [selectedModelId, setSelectedModelId] = useState<string>(
-    () =>
-      readyRuntimes[0]?.default_model ??
-      readyRuntimes[0]?.scan?.models?.[0]?.id ??
-      runtimeConfigs[0]?.default_model ??
-      ""
-  );
-  const [selectedEffort, setSelectedEffort] = useState<string>(
-    () => readyRuntimes[0]?.default_reasoning_effort ?? ""
-  );
+  // 同步当前画布 YAML 给全局 store，确保排队消息在组件卸载期间出队仍携带最新草稿
+  useEffect(() => {
+    setStudioCopilotCurrentYaml(currentYaml);
+  }, [currentYaml]);
 
   // 当运行时列表首次就绪且尚未选择时自动补默认
   useEffect(() => {
-    if (!selectedRuntimeId && readyRuntimes.length > 0) {
-      const first = readyRuntimes[0];
-      setSelectedRuntimeId(first.runtime_id);
-      setSelectedModelId(first.default_model ?? first.scan?.models?.[0]?.id ?? "");
-      setSelectedEffort(first.default_reasoning_effort ?? "");
-    }
-  }, [readyRuntimes, selectedRuntimeId]);
-
-  // 订阅流式增量事件
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    void api
-      .onStudioCopilotDelta((payload) => {
-        if (disposed || payload.session_id !== sessionId) return;
-        setLiveTurn((prev) => applyStudioDelta(prev, payload));
-      })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [sessionId]);
+    ensureStudioCopilotDefaultRuntime(runtimeConfigs);
+  }, [runtimeConfigs]);
 
   const graphDiff = useMemo(() => {
     if (!proposal || !proposal.valid) return null;
     return computeVisualGraphDiff(proposal.baseYaml, proposal.proposedYaml);
   }, [proposal]);
 
-  const appendMessage = useCallback(
-    (role: "human" | "assistant" | "system", content: string, metadata: Record<string, unknown>, runtimeId?: string, modelId?: string | null) => {
-      const id = nextMsgIdRef.current++;
-      const rec: TranscriptItemRecord = {
-        id,
-        flow_id: sessionId,
-        channel: "studio_copilot",
-        node_key: null,
-        attempt: 1,
-        role,
-        runtime_id: runtimeId ?? null,
-        model_id: modelId ?? null,
-        content,
-        metadata_json: JSON.stringify(metadata),
-        created_at: new Date().toISOString(),
-      };
-      setMessages((prev) => [...prev, rec]);
-      return id;
-    },
-    [sessionId]
-  );
-
   const handleSend = useCallback(
     async ({ text, attachments }: { text: string; attachments: ChatAttachment[] }) => {
-      const trimmed = text.trim();
-      if (!trimmed || isBusy) return;
-      interruptedByUserRef.current = false;
-
-      const humanMsgId = appendMessage("human", trimmed, { attachments });
-      setIsBusy(true);
-      setLiveTurn({
-        runtime_id: selectedRuntimeId || "studio-copilot",
-        model_id: selectedModelId || null,
-        startedAt: Date.now(),
-        thinking: "",
-        thinkingStartedAt: null,
-        thinkingDoneAt: null,
-        tool_calls: [],
-        child_nodes: [],
-        work_entries: [],
-        content: "",
-        statusText: null,
-        warnings: [],
+      await sendStudioCopilotMessage({
+        text,
+        attachments,
+        currentYaml,
       });
-
-      const wireAttachments: StudioCopilotAttachment[] = attachments.map((a) => ({
-        name: a.name,
-        mime_type: a.mime || "application/octet-stream",
-        content_base64: a.dataBase64 ?? null,
-        text_preview: a.textPreview ?? null,
-        path: a.relative_path ?? null,
-      }));
-
-      try {
-        const res = await api.studioCopilotChat({
-          session_id: sessionId,
-          message: trimmed,
-          current_yaml: currentYaml,
-          runtime_id: selectedRuntimeId || null,
-          model_id: selectedModelId || null,
-          reasoning_effort: selectedEffort || null,
-          attachments: wireAttachments,
-        });
-
-        setWorkspaceDir(res.workspace_dir);
-        setLiveTurn(null);
-
-        // 若本轮触发了跨运行时切换或原生会话降级重建，将分割线精确插入到本轮用户消息之前
-        if (res.runtime_switch) {
-          const switchRec: TranscriptItemRecord = {
-            id: nextMsgIdRef.current++,
-            flow_id: sessionId,
-            channel: "studio_copilot",
-            node_key: null,
-            attempt: 1,
-            role: "system",
-            runtime_id: res.runtime_id ?? null,
-            model_id: res.model_id ?? null,
-            content: "",
-            metadata_json: JSON.stringify({ runtime_switch: res.runtime_switch }),
-            created_at: new Date().toISOString(),
-          };
-          setMessages((prev) => {
-            const idx = prev.findIndex((m) => m.id === humanMsgId);
-            if (idx < 0) return [...prev, switchRec];
-            return [...prev.slice(0, idx), switchRec, ...prev.slice(idx)];
-          });
-        }
-
-        const metadata: Record<string, unknown> = {
-          model_id: res.model_id ?? undefined,
-          duration_ms: res.duration_ms,
-          interrupted: res.interrupted,
-          tool_calls: res.tool_calls,
-          work_entries: normalizeRawWorkEntries(res.work_entries),
-          thinking: res.thinking
-            ? {
-                content: res.thinking,
-                duration_s: res.thinking_duration_s ?? undefined,
-              }
-            : undefined,
-          prompt_trace: res.prompt_trace ?? undefined,
-        };
-        appendMessage(
-          "assistant",
-          res.reply_markdown || (res.interrupted ? "已中止本轮编排推理。" : ""),
-          metadata,
-          res.runtime_id,
-          res.model_id
-        );
-
-        if (res.proposed_yaml) {
-          setProposal({
-            id: Date.now(),
-            proposedYaml: res.proposed_yaml,
-            baseYaml: currentYaml,
-            valid: res.proposal_valid,
-            error: res.proposal_error ?? null,
-            changes: res.changes,
-            warnings: res.warnings,
-            engineUsed: res.engine_used,
-            applied: false,
-          });
-          setProposalExpanded(true);
-          if (!openRef.current) setHasUnreadProposal(true);
-        } else if (res.warnings.length > 0) {
-          toast.warn(res.warnings[0]);
-        }
-      } catch (err) {
-        setLiveTurn(null);
-        appendMessage(
-          "system",
-          `编排助手调用失败：${String(err)}`,
-          { is_error: true },
-          selectedRuntimeId || undefined,
-          selectedModelId || null
-        );
-      } finally {
-        setIsBusy(false);
-      }
     },
-    [appendMessage, currentYaml, isBusy, selectedEffort, selectedModelId, selectedRuntimeId, sessionId]
+    [currentYaml]
   );
-
-  // 当前轮次结束后自动发出编排助手队列中的下一条追加消息
-  useEffect(() => {
-    if (!isBusy && queuedMessages.length > 0 && !interruptedByUserRef.current) {
-      const [nextItem, ...rest] = queuedMessages;
-      setQueuedMessages(rest);
-      void handleSend({ text: nextItem.text, attachments: nextItem.attachments });
-    }
-  }, [isBusy, queuedMessages, handleSend]);
 
   const handleQueueMessage = useCallback(
     (payload: { text: string; attachments: ChatAttachment[] }) => {
-      interruptedByUserRef.current = false;
-      setQueuedMessages((prev) => [
-        ...prev,
-        {
-          id: `studio-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          text: payload.text,
-          attachments: payload.attachments,
-          createdAt: Date.now(),
-        },
-      ]);
+      queueStudioCopilotMessage(payload);
     },
     []
   );
 
   const handleInterrupt = useCallback(() => {
-    interruptedByUserRef.current = true;
-    void api.studioCopilotInterrupt(sessionId).catch(() => {});
-  }, [sessionId]);
+    interruptStudioCopilot();
+  }, []);
 
   const handleResetSession = useCallback(async () => {
-    await api.studioCopilotReset(sessionId).catch(() => {});
-    setMessages([]);
-    setQueuedMessages([]);
-    setLiveTurn(null);
-    setProposal(null);
-    setProposalExpanded(false);
-    setShowYamlPreview(false);
-    setHasUnreadProposal(false);
-    setIsBusy(false);
-    setSessionId(`studio-${Date.now().toString(36)}`);
-    toast.info("已开启新的编排助手会话");
-  }, [sessionId]);
+    await resetStudioCopilotSession();
+  }, []);
 
   const handleApplyProposal = useCallback(() => {
     if (!proposal || !proposal.valid) return;
@@ -666,15 +315,12 @@ export function StudioCopilotDrawer({
       return;
     }
     onApplyYaml(proposal.proposedYaml, "mutate");
-    setProposal((prev) => (prev ? { ...prev, applied: true } : null));
-    setProposalExpanded(false);
+    markStudioCopilotProposalApplied();
     toast.ok("已将提案应用到画布（支持撤销）");
   }, [onApplyYaml, proposal, readOnly]);
 
   const handleToggleBubble = () => {
-    const next = !open;
-    if (next) setHasUnreadProposal(false);
-    onToggleOpen(next);
+    onToggleOpen(!open);
   };
 
   return (
@@ -717,7 +363,7 @@ export function StudioCopilotDrawer({
                 size="icon"
                 title={expanded ? "还原尺寸" : "放大窗口"}
                 aria-label={expanded ? "还原尺寸" : "放大窗口"}
-                onClick={() => setExpanded((v) => !v)}
+                onClick={() => setStudioCopilotExpanded(!expanded)}
               >
                 {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
               </Button>
@@ -783,7 +429,7 @@ export function StudioCopilotDrawer({
               <button
                 type="button"
                 className="zf-studio-copilot-proposal-bar"
-                onClick={() => setProposalExpanded((v) => !v)}
+                onClick={() => setStudioCopilotProposalExpanded(!proposalExpanded)}
               >
                 <span className="zf-copilot-diff-title">
                   {!proposal.valid ? (
@@ -869,7 +515,11 @@ export function StudioCopilotDrawer({
                   )}
 
                   <div className="zf-copilot-yaml-toggle-row">
-                    <Button variant="ghost" size="xs" onClick={() => setShowYamlPreview((v) => !v)}>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setStudioCopilotShowYamlPreview(!showYamlPreview)}
+                    >
                       <Code2 size={12} />
                       {showYamlPreview ? "收起 YAML" : "查看 YAML"}
                     </Button>
@@ -882,7 +532,7 @@ export function StudioCopilotDrawer({
                   )}
 
                   <div className="zf-copilot-diff-footer">
-                    <Button variant="ghost" size="xs" onClick={() => setProposal(null)}>
+                    <Button variant="ghost" size="xs" onClick={() => dismissStudioCopilotProposal()}>
                       关闭提案
                     </Button>
                     {proposal.valid ? (
@@ -924,20 +574,16 @@ export function StudioCopilotDrawer({
               selectedEffort={selectedEffort}
               sharedSkills={sharedSkills}
               onSelectModel={(rt, model, eff) => {
-                setSelectedRuntimeId(rt);
-                setSelectedModelId(model);
-                if (eff !== undefined) setSelectedEffort(eff);
+                setStudioCopilotRuntimeSelection(rt, model, eff);
               }}
-              onSelectEffort={setSelectedEffort}
+              onSelectEffort={setStudioCopilotEffort}
               onSend={handleSend}
               onClearSession={handleResetSession}
               onInterrupt={handleInterrupt}
               isBusy={isBusy}
               queuedMessages={queuedMessages}
               onQueueMessage={handleQueueMessage}
-              onRemoveQueued={(id) =>
-                setQueuedMessages((prev) => prev.filter((q) => q.id !== id))
-              }
+              onRemoveQueued={removeStudioCopilotQueuedMessage}
             />
           </div>
         </div>

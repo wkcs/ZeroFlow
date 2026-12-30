@@ -2924,6 +2924,29 @@ pub async fn studio_copilot_chat(
 }
 
 #[tauri::command]
+pub async fn studio_copilot_get_state(
+    window: Window,
+    router: State<'_, AppRouter>,
+    session_id: Option<String>,
+) -> Result<zf_workbench::copilot::StudioCopilotSessionSnapshot, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_studio_copilot_get_state(session_id.as_deref())
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "studio_copilot_get_state",
+                serde_json::json!({ "session_id": session_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn studio_copilot_interrupt(
     window: Window,
     router: State<'_, AppRouter>,
