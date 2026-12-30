@@ -1285,6 +1285,10 @@ export interface StudioCopilotChatRequest {
   model_id?: string | null;
   reasoning_effort?: string | null;
   attachments?: StudioCopilotAttachment[];
+  workflow_id?: string | null;
+  workflow_name?: string | null;
+  entry_key?: string | null;
+  is_draft?: boolean;
 }
 
 export interface StudioCopilotDeltaPayload {
@@ -1404,6 +1408,23 @@ export interface StudioCopilotApprovalEventPayload {
   approvals: ApprovalRecord[];
 }
 
+export interface StudioCopilotSessionSummary {
+  session_id: string;
+  title: string;
+  title_custom: boolean;
+  workflow_id?: string | null;
+  workflow_name?: string | null;
+  entry_key?: string | null;
+  is_draft: boolean;
+  created_at: string;
+  updated_at: string;
+  turn_count: number;
+  last_runtime_id?: string | null;
+  last_model_id?: string | null;
+  has_proposal: boolean;
+  busy: boolean;
+}
+
 export interface StudioCopilotSessionSnapshot {
   session_id?: string | null;
   workspace_dir: string;
@@ -1414,6 +1435,7 @@ export interface StudioCopilotSessionSnapshot {
   active_turn?: StudioCopilotActiveTurnSnapshot | null;
   latest_proposal?: StudioCopilotProposalSnapshot | null;
   pending_approvals?: ApprovalRecord[];
+  meta?: StudioCopilotSessionSummary | null;
 }
 
 export interface FsFileContent {

@@ -1,9 +1,12 @@
 /**
- * 编排工坊智能体助手（Studio Copilot）全局状态存储。
+ * 编排工坊智能体助手（Studio Copilot）多会话全局状态存储。
  *
- * 解决切换页面（卸载 `StudioCopilotDrawer` / `WorkflowStudioView`）、刷新 WebView
- * 或重启应用后，进行中的编排对话、流式输出、排队消息与变更提案丢失的问题。
- * 架构与 `flowSessionStore.ts` 保持一致：模块级单例状态 + React 19 `useSyncExternalStore`。
+ * 设计原则：
+ * 1. 物理工作目录保留在 `$ZEROFLOW_HOME/studio_workspace/sessions/<session_id>/` 隔离区；
+ * 2. 逻辑上通过 `workflow_id`（不含 `@version`）与画布工作流绑定，切换画布自动切换会话；
+ * 3. 多会话 bucket 严格隔离 `messages` / `liveTurn` / `queuedMessages` / `proposal` / `pendingApprovals`，
+ *    A 在后台运行期间切到 B 继续对话或查看历史绝不串线；
+ * 4. 配合 React 19 `useSyncExternalStore` 提供引用稳定的快照。
  */
 
 import { useSyncExternalStore } from "react";
@@ -18,6 +21,7 @@ import type {
   StudioCopilotDeltaPayload,
   StudioCopilotHistoryRecord,
   StudioCopilotSessionSnapshot,
+  StudioCopilotSessionSummary,
   TranscriptItemRecord,
 } from "../../types";
 import {
@@ -30,6 +34,7 @@ import {
 import { toast } from "../ui";
 
 const SESSION_ID_STORAGE_KEY = "zeroflow.studioCopilot.sessionId.v1";
+const LAST_BY_WORKFLOW_STORAGE_KEY = "zeroflow.studioCopilot.lastByWorkflow.v1";
 const DEFAULT_WORKSPACE_DIR = "~/.zeroflow/studio_workspace";
 
 export interface CopilotProposal {
@@ -45,10 +50,15 @@ export interface CopilotProposal {
   applied: boolean;
 }
 
-export interface StudioCopilotSnapshot {
+export interface StudioWorkflowContext {
+  workflowId: string | null;
+  workflowName: string;
+  entryKey: string | null;
+  isDraft: boolean;
+}
+
+interface StudioCopilotSessionBucket {
   sessionId: string;
-  open: boolean;
-  expanded: boolean;
   messages: TranscriptItemRecord[];
   liveTurn: LiveStreamingTurn | null;
   isBusy: boolean;
@@ -59,29 +69,99 @@ export interface StudioCopilotSnapshot {
   showYamlPreview: boolean;
   hasUnreadProposal: boolean;
   pendingApprovals: ApprovalRecord[];
+  meta: StudioCopilotSessionSummary | null;
+  hydrated: boolean;
+}
+
+export interface StudioCopilotSnapshot {
+  sessionId: string;
+  open: boolean;
+  expanded: boolean;
+  drawerView: "chat" | "history";
+  historyScope: "workflow" | "all";
+  historyLoading: boolean;
+  summaries: StudioCopilotSessionSummary[];
+  activeMeta: StudioCopilotSessionSummary | null;
+  currentWorkflow: StudioWorkflowContext;
+  messages: TranscriptItemRecord[];
+  liveTurn: LiveStreamingTurn | null;
+  isBusy: boolean;
+  anyBusy: boolean;
+  otherBusyCount: number;
+  queuedMessages: QueuedFollowupItem[];
+  workspaceDir: string;
+  proposal: CopilotProposal | null;
+  proposalExpanded: boolean;
+  showYamlPreview: boolean;
+  hasUnreadProposal: boolean;
+  anyUnreadProposal: boolean;
+  pendingApprovals: ApprovalRecord[];
+  anyPendingApprovals: boolean;
   selectedRuntimeId: string;
   selectedModelId: string;
   selectedEffort: string;
   hydrated: boolean;
 }
 
-function readPersistedSessionId(): string | null {
+const EMPTY_WORKFLOW_CTX: StudioWorkflowContext = {
+  workflowId: null,
+  workflowName: "",
+  entryKey: null,
+  isDraft: false,
+};
+
+function readStorageItem(key: string): string | null {
   try {
     if (typeof window === "undefined" || !window.localStorage) return null;
-    const raw = window.localStorage.getItem(SESSION_ID_STORAGE_KEY);
+    const raw = window.localStorage.getItem(key);
     return raw && raw.trim() ? raw.trim() : null;
   } catch {
     return null;
   }
 }
 
-function persistSessionId(sessionId: string): void {
+function writeStorageItem(key: string, value: string): void {
   try {
     if (typeof window === "undefined" || !window.localStorage) return;
-    window.localStorage.setItem(SESSION_ID_STORAGE_KEY, sessionId);
+    window.localStorage.setItem(key, value);
   } catch {
     // 忽略本地存储配额或隐私模式异常
   }
+}
+
+function removeStorageItem(key: string): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    window.localStorage.removeItem(key);
+  } catch {
+    // 忽略存储异常
+  }
+}
+
+function readLastSessionByWorkflow(): Record<string, string> {
+  const raw = readStorageItem(LAST_BY_WORKFLOW_STORAGE_KEY);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (k.trim() && typeof v === "string" && v.trim()) {
+        out[k.trim()] = v.trim();
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistLastSessionByWorkflow(map: Record<string, string>): void {
+  writeStorageItem(LAST_BY_WORKFLOW_STORAGE_KEY, JSON.stringify(map));
+}
+
+function persistSessionId(sessionId: string): void {
+  writeStorageItem(SESSION_ID_STORAGE_KEY, sessionId);
 }
 
 function generateSessionId(prevSessionId?: string): string {
@@ -104,11 +184,18 @@ function notifyInfo(message: string): void {
   }
 }
 
-function createInitialSnapshot(sessionId?: string): StudioCopilotSnapshot {
+function deriveLocalTitle(raw: string): string {
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .find(Boolean) ?? "";
+  if (!firstLine) return "新对话";
+  return firstLine.length <= 36 ? firstLine : `${firstLine.slice(0, 36)}…`;
+}
+
+function createEmptyBucket(sessionId: string): StudioCopilotSessionBucket {
   return {
-    sessionId: sessionId ?? readPersistedSessionId() ?? generateSessionId(),
-    open: false,
-    expanded: false,
+    sessionId,
     messages: [],
     liveTurn: null,
     isBusy: false,
@@ -119,34 +206,155 @@ function createInitialSnapshot(sessionId?: string): StudioCopilotSnapshot {
     showYamlPreview: false,
     hasUnreadProposal: false,
     pendingApprovals: [],
-    selectedRuntimeId: "",
-    selectedModelId: "",
-    selectedEffort: "",
+    meta: null,
     hydrated: false,
   };
 }
 
-let state: StudioCopilotSnapshot = createInitialSnapshot();
+function sortSummaries(list: StudioCopilotSessionSummary[]): StudioCopilotSessionSummary[] {
+  return [...list].sort((a, b) => {
+    if (a.busy !== b.busy) return a.busy ? -1 : 1;
+    const tCmp = b.updated_at.localeCompare(a.updated_at);
+    if (tCmp !== 0) return tCmp;
+    return a.session_id.localeCompare(b.session_id);
+  });
+}
+
+// ===== 模块级状态 =====
+let activeSessionId: string = readStorageItem(SESSION_ID_STORAGE_KEY) ?? generateSessionId();
+const buckets = new Map<string, StudioCopilotSessionBucket>();
+buckets.set(activeSessionId, createEmptyBucket(activeSessionId));
+
+let openState = false;
+let expandedState = false;
+let drawerViewState: "chat" | "history" = "chat";
+let historyScopeState: "workflow" | "all" = "workflow";
+let historyLoadingState = false;
+let summariesState: StudioCopilotSessionSummary[] = [];
+let currentWorkflowState: StudioWorkflowContext = { ...EMPTY_WORKFLOW_CTX };
+let lastSessionByWorkflow: Record<string, string> = readLastSessionByWorkflow();
+let selectedRuntimeId = "";
+let selectedModelId = "";
+let selectedEffort = "";
+let globalHydrated = false;
+let hasInitializedWorkflow = false;
+
 const listeners = new Set<() => void>();
 let nextMsgId = 1;
 let turnSeq = 0;
-let inFlightTurnToken: number | null = null;
-let hydrateSeq = 0;
-let interruptedByUser = false;
+const inFlightBySession = new Map<string, number>();
+const hydrateSeqBySession = new Map<string, number>();
+const interruptedBySession = new Set<string>();
+let globalHydrateSeq = 0;
 let studioPageVisible = false;
 let latestCurrentYaml = "";
 
-function emitChange(): void {
+function getOrCreateBucket(sessionId: string): StudioCopilotSessionBucket {
+  let b = buckets.get(sessionId);
+  if (!b) {
+    b = createEmptyBucket(sessionId);
+    buckets.set(sessionId, b);
+  }
+  return b;
+}
+
+function updateBucket(
+  sessionId: string,
+  updater: (cur: StudioCopilotSessionBucket) => StudioCopilotSessionBucket
+): void {
+  const cur = getOrCreateBucket(sessionId);
+  const next = updater(cur);
+  if (next === cur) return;
+  buckets.set(sessionId, next);
+}
+
+function buildSnapshot(): StudioCopilotSnapshot {
+  const active = getOrCreateBucket(activeSessionId);
+  const busyIds = new Set<string>();
+  let anyUnreadProposal = false;
+  let anyPendingApprovals = false;
+
+  for (const b of buckets.values()) {
+    if (b.isBusy) busyIds.add(b.sessionId);
+    if (b.hasUnreadProposal) anyUnreadProposal = true;
+    if (b.pendingApprovals.length > 0) anyPendingApprovals = true;
+  }
+  for (const s of summariesState) {
+    if (s.busy) busyIds.add(s.session_id);
+  }
+  const otherBusyCount = Array.from(busyIds).filter((id) => id !== activeSessionId).length;
+  const activeSummary =
+    active.meta ?? summariesState.find((s) => s.session_id === activeSessionId) ?? null;
+
+  return {
+    sessionId: activeSessionId,
+    open: openState,
+    expanded: expandedState,
+    drawerView: drawerViewState,
+    historyScope: historyScopeState,
+    historyLoading: historyLoadingState,
+    summaries: summariesState,
+    activeMeta: activeSummary,
+    currentWorkflow: currentWorkflowState,
+    messages: active.messages,
+    liveTurn: active.liveTurn,
+    isBusy: active.isBusy,
+    anyBusy: busyIds.size > 0,
+    otherBusyCount,
+    queuedMessages: active.queuedMessages,
+    workspaceDir: active.workspaceDir,
+    proposal: active.proposal,
+    proposalExpanded: active.proposalExpanded,
+    showYamlPreview: active.showYamlPreview,
+    hasUnreadProposal: active.hasUnreadProposal,
+    anyUnreadProposal,
+    pendingApprovals: active.pendingApprovals,
+    anyPendingApprovals,
+    selectedRuntimeId,
+    selectedModelId,
+    selectedEffort,
+    hydrated: globalHydrated && active.hydrated,
+  };
+}
+
+let cachedSnapshot: StudioCopilotSnapshot = buildSnapshot();
+
+function commit(): void {
+  cachedSnapshot = buildSnapshot();
   for (const listener of listeners) {
     listener();
   }
 }
 
-function setState(updater: (cur: StudioCopilotSnapshot) => StudioCopilotSnapshot): void {
-  const next = updater(state);
-  if (next === state) return;
-  state = next;
-  emitChange();
+function upsertSummary(summary: StudioCopilotSessionSummary): void {
+  const idx = summariesState.findIndex((s) => s.session_id === summary.session_id);
+  if (idx >= 0) {
+    const next = [...summariesState];
+    next[idx] = summary;
+    summariesState = sortSummaries(next);
+  } else {
+    summariesState = sortSummaries([summary, ...summariesState]);
+  }
+}
+
+function recordLastSession(workflowId: string | null | undefined, sessionId: string): void {
+  const cleanWf = workflowId?.trim();
+  if (!cleanWf || !sessionId) return;
+  if (lastSessionByWorkflow[cleanWf] === sessionId) return;
+  lastSessionByWorkflow = { ...lastSessionByWorkflow, [cleanWf]: sessionId };
+  persistLastSessionByWorkflow(lastSessionByWorkflow);
+}
+
+function isBucketFreshAndEmpty(b: StudioCopilotSessionBucket): boolean {
+  return (
+    !b.isBusy &&
+    b.messages.length === 0 &&
+    !b.liveTurn &&
+    b.queuedMessages.length === 0 &&
+    !b.proposal &&
+    !b.meta &&
+    !summariesState.some((s) => s.session_id === b.sessionId)
+  );
 }
 
 /** 订阅编排助手状态变化。 */
@@ -159,7 +367,7 @@ export function subscribeStudioCopilot(listener: () => void): () => void {
 
 /** 读取当前编排助手稳定快照引用。 */
 export function getStudioCopilotSnapshot(): StudioCopilotSnapshot {
-  return state;
+  return cachedSnapshot;
 }
 
 /** React Hook：订阅编排助手全局状态。 */
@@ -174,15 +382,148 @@ export function useStudioCopilot(): StudioCopilotSnapshot {
 /** 同步编排工坊页面当前是否可见（用于在离开页面期间标记未读结果/提案）。 */
 export function setStudioCopilotPageVisible(visible: boolean): void {
   studioPageVisible = visible;
-  // 若回到编排工坊时对话窗本身处于展开状态，视为已查看新提案
-  if (visible && state.open && state.hasUnreadProposal) {
-    setState((cur) => (cur.hasUnreadProposal ? { ...cur, hasUnreadProposal: false } : cur));
+  const active = getOrCreateBucket(activeSessionId);
+  if (visible && openState && active.hasUnreadProposal) {
+    updateBucket(activeSessionId, (cur) => ({ ...cur, hasUnreadProposal: false }));
+    commit();
   }
 }
 
 /** 同步当前画布 YAML（用于排队消息自动出队发送时携带最新草稿）。 */
 export function setStudioCopilotCurrentYaml(yamlText: string): void {
   latestCurrentYaml = yamlText;
+}
+
+function pickBestSessionForWorkflow(workflowId: string): string | null {
+  // 1. 优先接管该工作流下正在运行的活跃会话
+  const busyMatch = summariesState.find(
+    (s) => s.workflow_id === workflowId && s.busy
+  );
+  if (busyMatch) return busyMatch.session_id;
+  for (const b of buckets.values()) {
+    if (b.isBusy && b.meta?.workflow_id === workflowId) {
+      return b.sessionId;
+    }
+  }
+  // 2. 其次恢复该工作流上次打开的会话（校验其归属未被改绑到其他工作流）
+  const remembered = lastSessionByWorkflow[workflowId];
+  if (remembered) {
+    const remSummary = summariesState.find((s) => s.session_id === remembered);
+    const remBucket = buckets.get(remembered);
+    const remWfId = remSummary?.workflow_id ?? remBucket?.meta?.workflow_id ?? null;
+    if ((remSummary || remBucket) && (!remWfId || remWfId === workflowId)) {
+      return remembered;
+    }
+  }
+  // 3. 否则取该工作流最近更新的一条历史会话
+  const latest = summariesState.find((s) => s.workflow_id === workflowId);
+  return latest?.session_id ?? null;
+}
+
+/**
+ * 同步当前编排工坊画布工作流上下文。
+ * 当画布从工作流 A 切换到 B 时，编排助手会话自动随画布切换：
+ * - 保存 A 的上次会话（若 A 仍在运行则在后台继续跑）；
+ * - 切到 B 的最近会话（无历史则进入 B 的空新对话）。
+ */
+export function setStudioCopilotCurrentWorkflow(ctx: StudioWorkflowContext): void {
+  const normalized: StudioWorkflowContext = {
+    workflowId: ctx.workflowId?.trim() || null,
+    workflowName: ctx.workflowName?.trim() || ctx.workflowId?.trim() || "",
+    entryKey: ctx.entryKey?.trim() || null,
+    isDraft: Boolean(ctx.isDraft),
+  };
+
+  const prevWfId = currentWorkflowState.workflowId;
+  const nextWfId = normalized.workflowId;
+  const sameMeta =
+    prevWfId === nextWfId &&
+    currentWorkflowState.workflowName === normalized.workflowName &&
+    currentWorkflowState.entryKey === normalized.entryKey &&
+    currentWorkflowState.isDraft === normalized.isDraft;
+  if (sameMeta) return;
+
+  currentWorkflowState = normalized;
+
+  // 若仅是同一工作流改名、版本变化或草稿状态变化，不切换当前会话
+  if (prevWfId === nextWfId) {
+    if (hasInitializedWorkflow) {
+      commit();
+    }
+    return;
+  }
+
+  const isFirstInit = !hasInitializedWorkflow;
+  hasInitializedWorkflow = true;
+
+  // 首次同步画布工作流时：若当前恢复的会话正忙或已属于该工作流或未绑定任何工作流，直接保留
+  const curBucket = getOrCreateBucket(activeSessionId);
+  const curBoundWf =
+    curBucket.meta?.workflow_id ??
+    summariesState.find((s) => s.session_id === activeSessionId)?.workflow_id ??
+    null;
+
+  if (isFirstInit) {
+    if (
+      !nextWfId ||
+      curBucket.isBusy ||
+      !curBoundWf ||
+      curBoundWf === nextWfId
+    ) {
+      if (nextWfId && !isBucketFreshAndEmpty(curBucket)) {
+        recordLastSession(nextWfId, activeSessionId);
+      }
+      commit();
+      return;
+    }
+  }
+
+  // 仅当当前会话确实属于 prevWfId 或未绑定时，才将其记录为 prevWfId 的上次会话（防止查看跨流历史污染记忆）
+  if (prevWfId && !isBucketFreshAndEmpty(curBucket) && (!curBoundWf || curBoundWf === prevWfId)) {
+    recordLastSession(prevWfId, activeSessionId);
+  }
+
+  // 若切换到未指定工作流的新空画布
+  if (!nextWfId) {
+    if (isBucketFreshAndEmpty(curBucket)) {
+      commit();
+      return;
+    }
+    const freshSid = generateSessionId(activeSessionId);
+    buckets.set(freshSid, { ...createEmptyBucket(freshSid), hydrated: true });
+    activeSessionId = freshSid;
+    persistSessionId(freshSid);
+    commit();
+    return;
+  }
+
+  // 寻找目标工作流 B 的最佳会话
+  const targetSid = pickBestSessionForWorkflow(nextWfId);
+  if (targetSid) {
+    activeSessionId = targetSid;
+    persistSessionId(targetSid);
+    recordLastSession(nextWfId, targetSid);
+    const targetBucket = getOrCreateBucket(targetSid);
+    if (openState && studioPageVisible && targetBucket.hasUnreadProposal) {
+      updateBucket(targetSid, (cur) => ({ ...cur, hasUnreadProposal: false }));
+    }
+    commit();
+    if (!targetBucket.hydrated && !targetBucket.isBusy) {
+      void hydrateSessionFromBackend(targetSid, { force: true });
+    }
+    return;
+  }
+
+  // B 暂无任何历史会话：若当前会话还是未使用的空会话则直接复用，否则新建空会话
+  if (isBucketFreshAndEmpty(curBucket) && !curBoundWf) {
+    commit();
+    return;
+  }
+  const freshSid = generateSessionId(activeSessionId);
+  buckets.set(freshSid, { ...createEmptyBucket(freshSid), hydrated: true });
+  activeSessionId = freshSid;
+  persistSessionId(freshSid);
+  commit();
 }
 
 /** 将后端返回的 `work_entries` 归一化为 `MessagesTimeline` 支持的 `entry_kind` 结构。 */
@@ -373,7 +714,6 @@ function buildToolCallFromRaw(raw: unknown, idx: number): ToolCallItem | null {
   };
 }
 
-/** 将后端的活跃流式轮次快照重建为前端 `LiveStreamingTurn`。 */
 function activeTurnSnapshotToLiveTurn(snap: StudioCopilotActiveTurnSnapshot): LiveStreamingTurn {
   const toolCalls = (snap.tool_calls ?? [])
     .map((t, idx) => buildToolCallFromRaw(t, idx))
@@ -429,7 +769,6 @@ function activeTurnSnapshotToLiveTurn(snap: StudioCopilotActiveTurnSnapshot): Li
   };
 }
 
-/** 将后端历史轮次转换为 `MessagesTimeline` 可渲染的 `TranscriptItemRecord[]`。 */
 function historyTurnsToTranscriptItems(
   sessionId: string,
   turns: StudioCopilotHistoryRecord[]
@@ -502,10 +841,24 @@ function historyTurnsToTranscriptItems(
 
 function applyBackendSnapshot(
   snap: StudioCopilotSessionSnapshot,
-  options?: { markUnreadIfNewProposal?: boolean }
-): void {
-  const resolvedSid = snap.session_id?.trim() || state.sessionId;
-  persistSessionId(resolvedSid);
+  options?: {
+    activate?: boolean;
+    markUnreadIfNewProposal?: boolean;
+    preserveExistingOnEmpty?: boolean;
+  }
+): string {
+  const resolvedSid = snap.session_id?.trim() || activeSessionId;
+  const existing = getOrCreateBucket(resolvedSid);
+
+  if (
+    options?.preserveExistingOnEmpty &&
+    existing.messages.length > 0 &&
+    (snap.turns?.length ?? 0) === 0 &&
+    !snap.busy
+  ) {
+    updateBucket(resolvedSid, (cur) => (cur.hydrated ? cur : { ...cur, hydrated: true }));
+    return resolvedSid;
+  }
 
   const rebuiltMessages = historyTurnsToTranscriptItems(resolvedSid, snap.turns ?? []);
   let liveTurn: LiveStreamingTurn | null = null;
@@ -533,19 +886,21 @@ function applyBackendSnapshot(
     busy = true;
   }
 
-  let nextProposal = state.proposal;
-  let nextHasUnread = state.hasUnreadProposal;
-  let nextProposalExpanded = state.proposalExpanded;
+  let nextProposal = existing.proposal;
+  let nextHasUnread = existing.hasUnreadProposal;
+  let nextProposalExpanded = existing.proposalExpanded;
 
   if (snap.latest_proposal) {
     const lp = snap.latest_proposal;
     const isSame =
-      state.proposal &&
-      state.proposal.proposedYaml === lp.proposed_yaml &&
-      (state.proposal.seq === lp.seq || state.proposal.applied);
-    if (isSame && state.proposal) {
+      existing.proposal &&
+      existing.proposal.proposedYaml === lp.proposed_yaml &&
+      (existing.proposal.seq === lp.seq || existing.proposal.applied);
+    if (isSame && existing.proposal) {
       nextProposal =
-        state.proposal.seq === undefined ? { ...state.proposal, seq: lp.seq } : state.proposal;
+        existing.proposal.seq === undefined
+          ? { ...existing.proposal, seq: lp.seq }
+          : existing.proposal;
     } else {
       nextProposal = {
         id: lp.seq > 0 ? lp.seq : Date.now(),
@@ -560,18 +915,19 @@ function applyBackendSnapshot(
         applied: false,
       };
       nextProposalExpanded = Boolean(options?.markUnreadIfNewProposal);
-      if (options?.markUnreadIfNewProposal && (!studioPageVisible || !state.open)) {
+      const isViewingThis =
+        studioPageVisible && openState && activeSessionId === resolvedSid;
+      if (options?.markUnreadIfNewProposal && !isViewingThis) {
         nextHasUnread = true;
       }
     }
-  } else if (resolvedSid !== state.sessionId) {
+  } else if (!existing.proposal) {
     nextProposal = null;
     nextProposalExpanded = false;
   }
 
-  setState((cur) => ({
+  updateBucket(resolvedSid, (cur) => ({
     ...cur,
-    sessionId: resolvedSid,
     workspaceDir: snap.workspace_dir || cur.workspaceDir,
     messages: rebuiltMessages,
     liveTurn,
@@ -580,55 +936,155 @@ function applyBackendSnapshot(
     proposalExpanded: nextProposalExpanded,
     hasUnreadProposal: nextHasUnread,
     pendingApprovals: snap.pending_approvals ?? [],
-    selectedRuntimeId: cur.selectedRuntimeId || snap.runtime_id || "",
-    selectedModelId: cur.selectedModelId || snap.model_id || "",
+    meta: snap.meta ?? cur.meta,
     hydrated: true,
   }));
+
+  if (snap.meta) {
+    upsertSummary(snap.meta);
+    if (snap.meta.workflow_id) {
+      recordLastSession(snap.meta.workflow_id, resolvedSid);
+    }
+  }
+
+  if (options?.activate) {
+    activeSessionId = resolvedSid;
+    persistSessionId(resolvedSid);
+  }
+  if (!selectedRuntimeId && snap.runtime_id) selectedRuntimeId = snap.runtime_id;
+  if (!selectedModelId && snap.model_id) selectedModelId = snap.model_id;
+
+  return resolvedSid;
 }
 
-/**
- * 从后端恢复编排助手会话历史、活跃流式缓冲与最新变更提案。
- * 在应用启动（后端就绪）时调用一次，并在刷新重连后收到 `turn_end` 时自动同步。
- */
-export async function hydrateStudioCopilotFromBackend(
+/** 刷新后端历史会话摘要列表。 */
+export async function refreshStudioCopilotSessions(): Promise<StudioCopilotSessionSummary[]> {
+  historyLoadingState = true;
+  commit();
+  try {
+    const list = await api.studioCopilotListSessions(null);
+    const merged = new Map<string, StudioCopilotSessionSummary>();
+    for (const s of list) {
+      merged.set(s.session_id, s);
+    }
+    // 保留本地尚在途、但后端快照可能尚未返回的活跃会话摘要，避免列表闪烁
+    for (const sid of inFlightBySession.keys()) {
+      if (!merged.has(sid)) {
+        const b = buckets.get(sid);
+        if (b?.meta) merged.set(sid, b.meta);
+      }
+    }
+    summariesState = sortSummaries(Array.from(merged.values()));
+    // 同步已缓存 bucket 的 meta（保留本地 busy 视图）
+    for (const s of summariesState) {
+      const b = buckets.get(s.session_id);
+      if (b) {
+        updateBucket(s.session_id, (cur) => ({ ...cur, meta: s }));
+      }
+    }
+    return summariesState;
+  } catch {
+    return summariesState;
+  } finally {
+    historyLoadingState = false;
+    commit();
+  }
+}
+
+/** 从后端按指定 `sessionId` 恢复单个会话的历史、活跃流式缓冲与最新提案。 */
+export async function hydrateSessionFromBackend(
+  sessionId: string,
   options?: { force?: boolean; markUnreadIfNewProposal?: boolean }
 ): Promise<void> {
-  if (inFlightTurnToken !== null) return;
-  if (state.hydrated && !options?.force) return;
+  if (inFlightBySession.has(sessionId)) return;
+  const curBucket = getOrCreateBucket(sessionId);
+  if (curBucket.hydrated && !options?.force) return;
 
-  const seq = ++hydrateSeq;
-  const reqSid = readPersistedSessionId() ?? state.sessionId;
+  const seq = (hydrateSeqBySession.get(sessionId) ?? 0) + 1;
+  hydrateSeqBySession.set(sessionId, seq);
+
   try {
-    const snap = await api.studioCopilotGetState(reqSid);
-    if (seq !== hydrateSeq || inFlightTurnToken !== null) return;
-    // 若本地已有内存消息且非强制刷新、后端为空历史且空闲，保留本地状态
-    if (
-      !options?.force &&
-      state.messages.length > 0 &&
-      (snap.turns?.length ?? 0) === 0 &&
-      !snap.busy
-    ) {
-      setState((cur) => (cur.hydrated ? cur : { ...cur, hydrated: true }));
-      return;
-    }
+    const snap = await api.studioCopilotGetState(sessionId);
+    if (hydrateSeqBySession.get(sessionId) !== seq || inFlightBySession.has(sessionId)) return;
     applyBackendSnapshot(snap, {
+      activate: false,
       markUnreadIfNewProposal: options?.markUnreadIfNewProposal,
+      preserveExistingOnEmpty: !options?.force,
     });
+    commit();
   } catch {
-    if (seq === hydrateSeq) {
-      setState((cur) => (cur.hydrated ? cur : { ...cur, hydrated: true }));
+    if (hydrateSeqBySession.get(sessionId) === seq) {
+      updateBucket(sessionId, (cur) => (cur.hydrated ? cur : { ...cur, hydrated: true }));
+      commit();
     }
   }
 }
 
-/** 全局消费 `zeroflow://studio-copilot-approval` 事件，实时同步编排助手待处理提问与权限审批。 */
+/**
+ * 应用启动（后端就绪）时恢复历史会话列表与上次激活（或正在运行中）的会话。
+ */
+export async function hydrateStudioCopilotFromBackend(
+  options?: { force?: boolean; markUnreadIfNewProposal?: boolean }
+): Promise<void> {
+  if (inFlightBySession.has(activeSessionId)) return;
+  if (globalHydrated && !options?.force) return;
+
+  const seq = ++globalHydrateSeq;
+  const reqSid = readStorageItem(SESSION_ID_STORAGE_KEY) ?? activeSessionId;
+  try {
+    const [listRes, stateRes] = await Promise.allSettled([
+      api.studioCopilotListSessions(null),
+      api.studioCopilotGetState(reqSid),
+    ]);
+    if (seq !== globalHydrateSeq) return;
+
+    if (listRes.status === "fulfilled") {
+      summariesState = sortSummaries(listRes.value);
+    }
+
+    if (stateRes.status === "fulfilled" && !inFlightBySession.has(activeSessionId)) {
+      const snap = stateRes.value;
+      const resolvedSid = snap.session_id?.trim() || activeSessionId;
+      // 若画布已经打开了特定工作流，且刚恢复的旧会话空闲并绑定了别的工作流，则优先切回当前画布工作流
+      const curWfId = currentWorkflowState.workflowId;
+      const snapWfId = snap.meta?.workflow_id ?? null;
+      const shouldKeepRecovered =
+        !curWfId || snap.busy || !snapWfId || snapWfId === curWfId;
+
+      applyBackendSnapshot(snap, {
+        activate: shouldKeepRecovered,
+        markUnreadIfNewProposal: options?.markUnreadIfNewProposal,
+        preserveExistingOnEmpty: !options?.force,
+      });
+
+      if (!shouldKeepRecovered && curWfId) {
+        const match = pickBestSessionForWorkflow(curWfId);
+        if (match && match !== resolvedSid) {
+          activeSessionId = match;
+          persistSessionId(match);
+          void hydrateSessionFromBackend(match, { force: true });
+        }
+      }
+    }
+    globalHydrated = true;
+    commit();
+  } catch {
+    if (seq === globalHydrateSeq) {
+      globalHydrated = true;
+      commit();
+    }
+  }
+}
+
+/** 全局消费 `zeroflow://studio-copilot-approval` 事件，按 `session_id` 隔离待处理提问与权限审批。 */
 export function ingestStudioCopilotApproval(payload: StudioCopilotApprovalEventPayload): void {
-  if (!payload || payload.session_id !== state.sessionId) return;
+  if (!payload?.session_id) return;
   const nextApprovals = Array.isArray(payload.approvals) ? payload.approvals : [];
-  setState((cur) => ({
+  updateBucket(payload.session_id, (cur) => ({
     ...cur,
     pendingApprovals: nextApprovals,
   }));
+  commit();
 }
 
 /** 提交编排助手独立审批通道的提问回答或权限裁决，唤醒挂起的 `zf_ask` / `zf_permission_request`。 */
@@ -636,60 +1092,63 @@ export async function submitStudioCopilotApproval(
   approvalId: string,
   verdict: ApprovalVerdict
 ): Promise<void> {
-  const sid = state.sessionId;
+  const sid = activeSessionId;
   await api.studioCopilotSubmitApproval(sid, approvalId, verdict);
-  setState((cur) =>
-    cur.sessionId === sid
-      ? {
-          ...cur,
-          pendingApprovals: cur.pendingApprovals.filter((a) => a.approval_id !== approvalId),
-        }
-      : cur
-  );
+  updateBucket(sid, (cur) => ({
+    ...cur,
+    pendingApprovals: cur.pendingApprovals.filter((a) => a.approval_id !== approvalId),
+  }));
+  commit();
 }
 
-/** 全局消费 `zeroflow://studio-copilot-delta` 事件。 */
+/** 全局消费 `zeroflow://studio-copilot-delta` 事件，按 `session_id` 路由到对应会话 bucket。 */
 export function ingestStudioCopilotDelta(payload: StudioCopilotDeltaPayload): void {
-  if (!payload || payload.session_id !== state.sessionId) return;
+  if (!payload?.session_id) return;
+  const sid = payload.session_id;
 
   if (payload.role === "turn_end") {
-    // 若本页面存在在途 Promise，交由 `sendStudioCopilotMessage` 统一落盘更新，避免重复插入消息
-    if (inFlightTurnToken !== null) return;
-    setState((cur) => ({
+    // 若本页面存在该会话在途 Promise，交由 `sendStudioCopilotMessage` 统一落盘收尾，避免重复插入消息
+    if (inFlightBySession.has(sid)) return;
+    updateBucket(sid, (cur) => ({
       ...cur,
       liveTurn: null,
       isBusy: false,
     }));
-    void hydrateStudioCopilotFromBackend({
+    const existingSum = summariesState.find((s) => s.session_id === sid);
+    if (existingSum) {
+      upsertSummary({ ...existingSum, busy: false });
+    }
+    commit();
+    void hydrateSessionFromBackend(sid, {
       force: true,
       markUnreadIfNewProposal: true,
-    });
+    }).then(() => refreshStudioCopilotSessions());
     return;
   }
 
-  // 若本地 Promise 已结束且尚未收到下一次发送，仍持续拼接以兼容刷新重连的活跃轮次
-  setState((cur) => ({
+  // 后台其他会话也独立累加流式增量，切回即可无缝看到最新进度
+  updateBucket(sid, (cur) => ({
     ...cur,
     isBusy: true,
     liveTurn: applyStudioDelta(cur.liveTurn, payload),
   }));
+  const existingSum = summariesState.find((s) => s.session_id === sid);
+  if (existingSum && !existingSum.busy) {
+    upsertSummary({ ...existingSum, busy: true });
+  }
+  commit();
 }
 
 /** 在运行时列表就绪且尚未选择运行时时，自动补齐默认运行时/模型/思考等级。 */
 export function ensureStudioCopilotDefaultRuntime(runtimeConfigs: RuntimeView[]): void {
-  if (state.selectedRuntimeId) return;
+  if (selectedRuntimeId) return;
   const ready = runtimeConfigs.filter((r) => r.enabled && r.status === "ready");
   const first = ready[0];
   if (!first) return;
-  setState((cur) => {
-    if (cur.selectedRuntimeId) return cur;
-    return {
-      ...cur,
-      selectedRuntimeId: first.runtime_id,
-      selectedModelId: first.default_model ?? first.scan?.models?.[0]?.id ?? "",
-      selectedEffort: first.default_reasoning_effort ?? "",
-    };
-  });
+  selectedRuntimeId = first.runtime_id;
+  selectedModelId = first.default_model ?? first.scan?.models?.[0]?.id ?? "";
+  selectedEffort = first.default_reasoning_effort ?? "";
+  commit();
 }
 
 export function setStudioCopilotRuntimeSelection(
@@ -697,86 +1156,114 @@ export function setStudioCopilotRuntimeSelection(
   modelId: string,
   effort?: string
 ): void {
-  setState((cur) => ({
-    ...cur,
-    selectedRuntimeId: runtimeId,
-    selectedModelId: modelId,
-    selectedEffort: effort !== undefined ? effort : cur.selectedEffort,
-  }));
+  selectedRuntimeId = runtimeId;
+  selectedModelId = modelId;
+  if (effort !== undefined) selectedEffort = effort;
+  commit();
 }
 
 export function setStudioCopilotEffort(effort: string): void {
-  setState((cur) => (cur.selectedEffort === effort ? cur : { ...cur, selectedEffort: effort }));
+  if (selectedEffort === effort) return;
+  selectedEffort = effort;
+  commit();
 }
 
 export function setStudioCopilotOpen(open: boolean): void {
-  setState((cur) => {
-    const nextUnread = open ? false : cur.hasUnreadProposal;
-    if (cur.open === open && cur.hasUnreadProposal === nextUnread) return cur;
-    return {
-      ...cur,
-      open,
-      hasUnreadProposal: nextUnread,
-    };
-  });
+  const active = getOrCreateBucket(activeSessionId);
+  const clearUnread = open && active.hasUnreadProposal;
+  if (openState === open && !clearUnread) return;
+  openState = open;
+  if (clearUnread) {
+    updateBucket(activeSessionId, (cur) => ({ ...cur, hasUnreadProposal: false }));
+  }
+  commit();
 }
 
 export function setStudioCopilotExpanded(expanded: boolean): void {
-  setState((cur) => (cur.expanded === expanded ? cur : { ...cur, expanded }));
+  if (expandedState === expanded) return;
+  expandedState = expanded;
+  commit();
+}
+
+export function setStudioCopilotDrawerView(view: "chat" | "history"): void {
+  if (drawerViewState === view) return;
+  drawerViewState = view;
+  commit();
+  if (view === "history") {
+    void refreshStudioCopilotSessions();
+  }
+}
+
+export function setStudioCopilotHistoryScope(scope: "workflow" | "all"): void {
+  if (historyScopeState === scope) return;
+  historyScopeState = scope;
+  commit();
 }
 
 export function setStudioCopilotProposalExpanded(expanded: boolean): void {
-  setState((cur) =>
-    cur.proposalExpanded === expanded ? cur : { ...cur, proposalExpanded: expanded }
-  );
+  const active = getOrCreateBucket(activeSessionId);
+  if (active.proposalExpanded === expanded) return;
+  updateBucket(activeSessionId, (cur) => ({ ...cur, proposalExpanded: expanded }));
+  commit();
 }
 
 export function setStudioCopilotShowYamlPreview(show: boolean): void {
-  setState((cur) => (cur.showYamlPreview === show ? cur : { ...cur, showYamlPreview: show }));
+  const active = getOrCreateBucket(activeSessionId);
+  if (active.showYamlPreview === show) return;
+  updateBucket(activeSessionId, (cur) => ({ ...cur, showYamlPreview: show }));
+  commit();
 }
 
 export function markStudioCopilotProposalApplied(): void {
-  setState((cur) => {
-    if (!cur.proposal) return cur;
-    return {
-      ...cur,
-      proposal: { ...cur.proposal, applied: true },
-      proposalExpanded: false,
-      hasUnreadProposal: false,
-    };
-  });
+  const active = getOrCreateBucket(activeSessionId);
+  if (!active.proposal) return;
+  updateBucket(activeSessionId, (cur) => ({
+    ...cur,
+    proposal: cur.proposal ? { ...cur.proposal, applied: true } : null,
+    proposalExpanded: false,
+    hasUnreadProposal: false,
+  }));
+  commit();
 }
 
 export function dismissStudioCopilotProposal(): void {
-  setState((cur) => (cur.proposal === null ? cur : { ...cur, proposal: null }));
+  const active = getOrCreateBucket(activeSessionId);
+  if (active.proposal === null) return;
+  updateBucket(activeSessionId, (cur) => ({ ...cur, proposal: null }));
+  commit();
 }
 
 export function clearStudioCopilotUnread(): void {
-  setState((cur) => (cur.hasUnreadProposal ? { ...cur, hasUnreadProposal: false } : cur));
+  const active = getOrCreateBucket(activeSessionId);
+  if (!active.hasUnreadProposal) return;
+  updateBucket(activeSessionId, (cur) => ({ ...cur, hasUnreadProposal: false }));
+  commit();
 }
 
 export function queueStudioCopilotMessage(payload: {
   text: string;
   attachments: ChatAttachment[];
 }): void {
-  interruptedByUser = false;
+  interruptedBySession.delete(activeSessionId);
   const item: QueuedFollowupItem = {
     id: `studio-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     text: payload.text,
     attachments: payload.attachments,
     createdAt: Date.now(),
   };
-  setState((cur) => ({
+  updateBucket(activeSessionId, (cur) => ({
     ...cur,
     queuedMessages: [...cur.queuedMessages, item],
   }));
+  commit();
 }
 
 export function removeStudioCopilotQueuedMessage(id: string): void {
-  setState((cur) => ({
+  updateBucket(activeSessionId, (cur) => ({
     ...cur,
     queuedMessages: cur.queuedMessages.filter((q) => q.id !== id),
   }));
+  commit();
 }
 
 function appendMessageRecord(
@@ -801,39 +1288,56 @@ function appendMessageRecord(
     metadata_json: JSON.stringify(metadata),
     created_at: new Date().toISOString(),
   };
-  setState((cur) => {
-    if (cur.sessionId !== sessionId) return cur;
-    return {
-      ...cur,
-      messages: [...cur.messages, rec],
-    };
-  });
+  updateBucket(sessionId, (cur) => ({
+    ...cur,
+    messages: [...cur.messages, rec],
+  }));
   return id;
 }
 
 /**
- * 发起一轮编排助手对话。
- * 请求生命周期独立于组件挂载状态，切换页面后仍可正常接收流式增量、保存结果与提案并自动消费排队消息。
+ * 发起一轮编排助手对话（绑定到触发时的会话 bucket，支持多会话并发后台运行不串线）。
  */
 export async function sendStudioCopilotMessage(params: {
   text: string;
   attachments: ChatAttachment[];
   currentYaml?: string;
+  targetSessionId?: string;
 }): Promise<void> {
   const trimmed = params.text.trim();
-  if (!trimmed || state.isBusy || inFlightTurnToken !== null) return;
+  const reqSessionId = params.targetSessionId ?? activeSessionId;
+  const bucket = getOrCreateBucket(reqSessionId);
+  if (!trimmed || bucket.isBusy || inFlightBySession.has(reqSessionId)) return;
 
-  interruptedByUser = false;
-  const reqSessionId = state.sessionId;
-  const reqRuntimeId = state.selectedRuntimeId;
-  const reqModelId = state.selectedModelId;
-  const reqEffort = state.selectedEffort;
+  // 防串线保护：已正式绑定工作流 A 的会话禁止直接改写画布工作流 B
+  const boundWfId = bucket.meta && !bucket.meta.is_draft ? bucket.meta.workflow_id : null;
+  const curWfId = currentWorkflowState.workflowId;
+  if (boundWfId && curWfId && boundWfId !== curWfId) {
+    notifyWarn(
+      `当前会话已绑定工作流「${bucket.meta?.workflow_name || boundWfId}」，请先新建对话或切回原工作流`
+    );
+    return;
+  }
+
+  interruptedBySession.delete(reqSessionId);
+  const reqRuntimeId = selectedRuntimeId;
+  const reqModelId = selectedModelId;
+  const reqEffort = selectedEffort;
   const reqYaml = params.currentYaml !== undefined ? params.currentYaml : latestCurrentYaml;
+  const reqWfId = currentWorkflowState.workflowId;
+  const reqWfName = currentWorkflowState.workflowName || reqWfId || null;
+  const reqEntryKey = currentWorkflowState.entryKey;
+  const reqIsDraft = currentWorkflowState.isDraft;
   latestCurrentYaml = reqYaml;
-  persistSessionId(reqSessionId);
+  if (reqSessionId === activeSessionId) {
+    persistSessionId(reqSessionId);
+  }
+  if (reqWfId) {
+    recordLastSession(reqWfId, reqSessionId);
+  }
 
   const myToken = ++turnSeq;
-  inFlightTurnToken = myToken;
+  inFlightBySession.set(reqSessionId, myToken);
 
   const humanMsgId = appendMessageRecord(
     reqSessionId,
@@ -844,10 +1348,36 @@ export async function sendStudioCopilotMessage(params: {
     reqModelId || null
   );
 
-  setState((cur) => ({
+  const nowIso = new Date().toISOString();
+  const existingSum =
+    bucket.meta ?? summariesState.find((s) => s.session_id === reqSessionId) ?? null;
+  const optimisticMeta: StudioCopilotSessionSummary = {
+    session_id: reqSessionId,
+    title:
+      existingSum?.title_custom
+        ? existingSum.title
+        : existingSum?.title && existingSum.title !== "新对话"
+        ? existingSum.title
+        : deriveLocalTitle(trimmed),
+    title_custom: Boolean(existingSum?.title_custom),
+    workflow_id: existingSum?.workflow_id ?? reqWfId,
+    workflow_name: existingSum?.workflow_name ?? reqWfName,
+    entry_key: reqEntryKey ?? existingSum?.entry_key ?? null,
+    is_draft: reqWfId ? reqIsDraft : Boolean(existingSum?.is_draft),
+    created_at: existingSum?.created_at ?? nowIso,
+    updated_at: nowIso,
+    turn_count: existingSum?.turn_count ?? 0,
+    last_runtime_id: reqRuntimeId || existingSum?.last_runtime_id || null,
+    last_model_id: reqModelId || existingSum?.last_model_id || null,
+    has_proposal: Boolean(existingSum?.has_proposal),
+    busy: true,
+  };
+
+  updateBucket(reqSessionId, (cur) => ({
     ...cur,
     isBusy: true,
     hydrated: true,
+    meta: optimisticMeta,
     liveTurn: {
       runtime_id: reqRuntimeId || "studio-copilot",
       model_id: reqModelId || null,
@@ -863,6 +1393,8 @@ export async function sendStudioCopilotMessage(params: {
       warnings: [],
     },
   }));
+  upsertSummary(optimisticMeta);
+  commit();
 
   const wireAttachments: StudioCopilotAttachment[] = params.attachments.map((a) => ({
     name: a.name,
@@ -882,10 +1414,14 @@ export async function sendStudioCopilotMessage(params: {
       model_id: reqModelId || null,
       reasoning_effort: reqEffort || null,
       attachments: wireAttachments,
+      workflow_id: reqWfId,
+      workflow_name: reqWfName,
+      entry_key: reqEntryKey,
+      is_draft: reqIsDraft,
     });
 
-    // 若本轮期间用户已重置并开启新会话，丢弃过期响应以免污染新会话
-    if (inFlightTurnToken !== myToken || state.sessionId !== reqSessionId) return;
+    // 若本轮期间该会话被删除或重置，丢弃过期响应以免复活脏状态
+    if (inFlightBySession.get(reqSessionId) !== myToken || !buckets.has(reqSessionId)) return;
 
     if (res.runtime_switch) {
       const switchRec: TranscriptItemRecord = {
@@ -901,8 +1437,7 @@ export async function sendStudioCopilotMessage(params: {
         metadata_json: JSON.stringify({ runtime_switch: res.runtime_switch }),
         created_at: new Date().toISOString(),
       };
-      setState((cur) => {
-        if (cur.sessionId !== reqSessionId) return cur;
+      updateBucket(reqSessionId, (cur) => {
         const idx = cur.messages.findIndex((m) => m.id === humanMsgId);
         const messages =
           idx < 0
@@ -941,40 +1476,56 @@ export async function sendStudioCopilotMessage(params: {
       created_at: new Date().toISOString(),
     };
 
-    const unread = Boolean(res.proposed_yaml) && (!studioPageVisible || !state.open);
+    const isViewingThis =
+      studioPageVisible && openState && activeSessionId === reqSessionId && drawerViewState === "chat";
+    const unread = Boolean(res.proposed_yaml) && !isViewingThis;
 
-    setState((cur) => {
-      if (cur.sessionId !== reqSessionId) return cur;
-      return {
-        ...cur,
-        workspaceDir: res.workspace_dir || cur.workspaceDir,
-        liveTurn: null,
-        messages: [...cur.messages, assistantRec],
-        proposal: res.proposed_yaml
-          ? {
-              id: Date.now(),
-              proposedYaml: res.proposed_yaml,
-              baseYaml: reqYaml,
-              valid: res.proposal_valid,
-              error: res.proposal_error ?? null,
-              changes: res.changes,
-              warnings: res.warnings,
-              engineUsed: res.engine_used,
-              applied: false,
-            }
-          : cur.proposal,
-        proposalExpanded: res.proposed_yaml ? true : cur.proposalExpanded,
-        hasUnreadProposal: unread ? true : cur.hasUnreadProposal,
-      };
-    });
+    const committedMeta: StudioCopilotSessionSummary = {
+      ...optimisticMeta,
+      updated_at: new Date().toISOString(),
+      turn_count: optimisticMeta.turn_count + (res.interrupted ? 0 : 1),
+      last_runtime_id: res.runtime_id ?? optimisticMeta.last_runtime_id,
+      last_model_id: res.model_id ?? optimisticMeta.last_model_id,
+      has_proposal: optimisticMeta.has_proposal || Boolean(res.proposed_yaml),
+      busy: false,
+    };
+
+    updateBucket(reqSessionId, (cur) => ({
+      ...cur,
+      workspaceDir: res.workspace_dir || cur.workspaceDir,
+      liveTurn: null,
+      messages: [...cur.messages, assistantRec],
+      meta: committedMeta,
+      proposal: res.proposed_yaml
+        ? {
+            id: Date.now(),
+            proposedYaml: res.proposed_yaml,
+            baseYaml: reqYaml,
+            valid: res.proposal_valid,
+            error: res.proposal_error ?? null,
+            changes: res.changes,
+            warnings: res.warnings,
+            engineUsed: res.engine_used,
+            applied: false,
+          }
+        : cur.proposal,
+      proposalExpanded: res.proposed_yaml ? true : cur.proposalExpanded,
+      hasUnreadProposal: unread ? true : cur.hasUnreadProposal,
+    }));
+    upsertSummary(committedMeta);
+    commit();
 
     if (!res.proposed_yaml && res.warnings.length > 0) {
       notifyWarn(res.warnings[0]);
     }
-    shouldDequeueNext = !res.interrupted && !interruptedByUser;
+    shouldDequeueNext = !res.interrupted && !interruptedBySession.has(reqSessionId);
   } catch (err) {
-    if (inFlightTurnToken !== myToken || state.sessionId !== reqSessionId) return;
-    setState((cur) => (cur.sessionId === reqSessionId ? { ...cur, liveTurn: null } : cur));
+    if (inFlightBySession.get(reqSessionId) !== myToken || !buckets.has(reqSessionId)) return;
+    updateBucket(reqSessionId, (cur) => ({
+      ...cur,
+      liveTurn: null,
+      meta: cur.meta ? { ...cur.meta, busy: false } : cur.meta,
+    }));
     appendMessageRecord(
       reqSessionId,
       "system",
@@ -983,59 +1534,207 @@ export async function sendStudioCopilotMessage(params: {
       reqRuntimeId || undefined,
       reqModelId || null
     );
+    upsertSummary({ ...optimisticMeta, busy: false });
+    commit();
   } finally {
-    if (inFlightTurnToken === myToken) {
-      inFlightTurnToken = null;
-      setState((cur) => (cur.sessionId === reqSessionId ? { ...cur, isBusy: false } : cur));
+    if (inFlightBySession.get(reqSessionId) === myToken) {
+      inFlightBySession.delete(reqSessionId);
+      if (buckets.has(reqSessionId)) {
+        updateBucket(reqSessionId, (cur) => ({
+          ...cur,
+          isBusy: false,
+          meta: cur.meta ? { ...cur.meta, busy: false } : cur.meta,
+        }));
+        const curSum = summariesState.find((s) => s.session_id === reqSessionId);
+        if (curSum && curSum.busy) {
+          upsertSummary({ ...curSum, busy: false });
+        }
+        commit();
+      }
+      // 仅在真正有历史产出时静默同步后端摘要
+      void refreshStudioCopilotSessions();
     }
   }
 
-  // 在 store 层自动出队下一条追加消息，避免依赖组件挂载态
+  // 在 store 层自动出队该会话的下一条追加消息，避免依赖组件挂载态
+  const afterBucket = buckets.get(reqSessionId);
   if (
     shouldDequeueNext &&
-    !interruptedByUser &&
-    state.sessionId === reqSessionId &&
-    state.queuedMessages.length > 0 &&
-    inFlightTurnToken === null &&
-    !state.isBusy
+    afterBucket &&
+    !interruptedBySession.has(reqSessionId) &&
+    afterBucket.queuedMessages.length > 0 &&
+    !inFlightBySession.has(reqSessionId) &&
+    !afterBucket.isBusy
   ) {
-    const [nextItem, ...rest] = state.queuedMessages;
-    setState((cur) => ({ ...cur, queuedMessages: rest }));
+    const [nextItem, ...rest] = afterBucket.queuedMessages;
+    updateBucket(reqSessionId, (cur) => ({ ...cur, queuedMessages: rest }));
+    commit();
     void sendStudioCopilotMessage({
       text: nextItem.text,
       attachments: nextItem.attachments,
       currentYaml: latestCurrentYaml,
+      targetSessionId: reqSessionId,
     });
   }
 }
 
-export function interruptStudioCopilot(): void {
-  interruptedByUser = true;
-  void api.studioCopilotInterrupt(state.sessionId).catch(() => {});
+export function interruptStudioCopilot(sessionId?: string): void {
+  const sid = sessionId ?? activeSessionId;
+  interruptedBySession.add(sid);
+  void api.studioCopilotInterrupt(sid).catch(() => {});
 }
 
-export async function resetStudioCopilotSession(): Promise<void> {
-  const prevSid = state.sessionId;
-  interruptedByUser = true;
-  inFlightTurnToken = null;
-  hydrateSeq += 1;
+/**
+ * 开启一条新的编排助手对话：**保留**旧会话到历史列表（若旧会话仍在运行则在后台继续跑）。
+ */
+export function startNewStudioCopilotSession(): void {
+  const prevSid = activeSessionId;
+  const prevBucket = getOrCreateBucket(prevSid);
+  if (currentWorkflowState.workflowId && !isBucketFreshAndEmpty(prevBucket)) {
+    recordLastSession(currentWorkflowState.workflowId, prevSid);
+  }
   const nextSid = generateSessionId(prevSid);
+  buckets.set(nextSid, { ...createEmptyBucket(nextSid), hydrated: true });
+  activeSessionId = nextSid;
+  drawerViewState = "chat";
   persistSessionId(nextSid);
+  commit();
+  notifyInfo("已开启新的编排助手对话（原会话已保留在历史中）");
+}
 
-  setState((cur) => ({
-    ...cur,
-    sessionId: nextSid,
-    messages: [],
-    queuedMessages: [],
-    liveTurn: null,
-    isBusy: false,
-    proposal: null,
-    proposalExpanded: false,
-    showYamlPreview: false,
-    hasUnreadProposal: false,
-    pendingApprovals: [],
-    hydrated: true,
-  }));
+/** 切换到指定的历史会话并按需从后端加载完整对话与提案。 */
+export async function selectStudioCopilotSession(sessionId: string): Promise<void> {
+  const sid = sessionId.trim();
+  if (!sid) return;
+  activeSessionId = sid;
+  drawerViewState = "chat";
+  persistSessionId(sid);
+
+  const summary = summariesState.find((s) => s.session_id === sid) ?? null;
+  const b = getOrCreateBucket(sid);
+  if (summary && !b.meta) {
+    updateBucket(sid, (cur) => ({ ...cur, meta: summary }));
+  }
+  if (openState && studioPageVisible && b.hasUnreadProposal) {
+    updateBucket(sid, (cur) => ({ ...cur, hasUnreadProposal: false }));
+  }
+  const bindWf = summary?.workflow_id ?? b.meta?.workflow_id ?? null;
+  if (bindWf) {
+    recordLastSession(bindWf, sid);
+  }
+  commit();
+
+  if (!b.hydrated && !b.isBusy) {
+    await hydrateSessionFromBackend(sid, { force: true });
+  }
+}
+
+/** 重命名指定历史会话。 */
+export async function renameStudioCopilotSession(
+  sessionId: string,
+  title: string
+): Promise<StudioCopilotSessionSummary> {
+  const updated = await api.studioCopilotRenameSession(sessionId, title);
+  upsertSummary(updated);
+  if (buckets.has(sessionId)) {
+    updateBucket(sessionId, (cur) => ({ ...cur, meta: updated }));
+  }
+  commit();
+  return updated;
+}
+
+/** 将指定会话重绑到正式工作流（如草稿发布或应用提案后调用）。 */
+export async function bindStudioCopilotSessionWorkflow(params: {
+  sessionId?: string;
+  workflowId: string;
+  workflowName?: string | null;
+  entryKey?: string | null;
+  isDraft?: boolean;
+}): Promise<void> {
+  const sid = params.sessionId ?? activeSessionId;
+  const cleanWf = params.workflowId.trim();
+  if (!cleanWf) return;
+  recordLastSession(cleanWf, sid);
+
+  const hasPersisted =
+    summariesState.some((s) => s.session_id === sid) ||
+    (buckets.get(sid)?.messages.length ?? 0) > 0;
+  if (!hasPersisted) return;
+
+  try {
+    const updated = await api.studioCopilotBindWorkflow({
+      sessionId: sid,
+      workflowId: cleanWf,
+      workflowName: params.workflowName,
+      entryKey: params.entryKey,
+      isDraft: params.isDraft,
+    });
+    upsertSummary(updated);
+    if (buckets.has(sid)) {
+      updateBucket(sid, (cur) => ({ ...cur, meta: updated }));
+    }
+    commit();
+  } catch {
+    // 会话尚未落盘或瞬时失败时静默忽略，下次发送会自动携带工作流信息
+  }
+}
+
+/** 删除指定历史会话（若正在运行则先中止任务并移除）。 */
+export async function deleteStudioCopilotSession(sessionId: string): Promise<void> {
+  interruptedBySession.add(sessionId);
+  inFlightBySession.delete(sessionId);
+  hydrateSeqBySession.delete(sessionId);
+  await api.studioCopilotDeleteSession(sessionId);
+
+  buckets.delete(sessionId);
+  summariesState = summariesState.filter((s) => s.session_id !== sessionId);
+
+  const nextLast: Record<string, string> = {};
+  for (const [wfId, sid] of Object.entries(lastSessionByWorkflow)) {
+    if (sid !== sessionId) nextLast[wfId] = sid;
+  }
+  lastSessionByWorkflow = nextLast;
+  persistLastSessionByWorkflow(nextLast);
+
+  if (activeSessionId === sessionId) {
+    const fallbackSid = currentWorkflowState.workflowId
+      ? pickBestSessionForWorkflow(currentWorkflowState.workflowId)
+      : summariesState[0]?.session_id ?? null;
+    if (fallbackSid && fallbackSid !== sessionId) {
+      activeSessionId = fallbackSid;
+      persistSessionId(fallbackSid);
+      commit();
+      if (!getOrCreateBucket(fallbackSid).hydrated) {
+        void hydrateSessionFromBackend(fallbackSid, { force: true });
+      }
+    } else {
+      const freshSid = generateSessionId(sessionId);
+      buckets.set(freshSid, { ...createEmptyBucket(freshSid), hydrated: true });
+      activeSessionId = freshSid;
+      persistSessionId(freshSid);
+      commit();
+    }
+  } else {
+    commit();
+  }
+  notifyInfo("已删除编排助手历史会话");
+}
+
+/**
+ * 清空并删除当前会话（兼容保留接口；前端「新对话」按钮已改为 `startNewStudioCopilotSession`）。
+ */
+export async function resetStudioCopilotSession(): Promise<void> {
+  const prevSid = activeSessionId;
+  interruptedBySession.add(prevSid);
+  inFlightBySession.delete(prevSid);
+  hydrateSeqBySession.delete(prevSid);
+  const nextSid = generateSessionId(prevSid);
+  buckets.delete(prevSid);
+  buckets.set(nextSid, { ...createEmptyBucket(nextSid), hydrated: true });
+  summariesState = summariesState.filter((s) => s.session_id !== prevSid);
+  activeSessionId = nextSid;
+  persistSessionId(nextSid);
+  commit();
 
   await api.studioCopilotReset(prevSid).catch(() => {});
   notifyInfo("已开启新的编排助手会话");
@@ -1044,19 +1743,33 @@ export async function resetStudioCopilotSession(): Promise<void> {
 /** 仅用于单元测试：彻底重置模块状态与持久化缓存。 */
 export function resetStudioCopilotStoreForTests(sessionId?: string): void {
   listeners.clear();
+  buckets.clear();
+  inFlightBySession.clear();
+  hydrateSeqBySession.clear();
+  interruptedBySession.clear();
   nextMsgId = 1;
   turnSeq = 0;
-  inFlightTurnToken = null;
-  hydrateSeq = 0;
-  interruptedByUser = false;
+  globalHydrateSeq = 0;
   studioPageVisible = false;
   latestCurrentYaml = "";
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      window.localStorage.removeItem(SESSION_ID_STORAGE_KEY);
-    }
-  } catch {
-    // 忽略存储异常
-  }
-  state = createInitialSnapshot(sessionId ?? "studio-test");
+  openState = false;
+  expandedState = false;
+  drawerViewState = "chat";
+  historyScopeState = "workflow";
+  historyLoadingState = false;
+  summariesState = [];
+  currentWorkflowState = { ...EMPTY_WORKFLOW_CTX };
+  lastSessionByWorkflow = {};
+  selectedRuntimeId = "";
+  selectedModelId = "";
+  selectedEffort = "";
+  globalHydrated = false;
+  hasInitializedWorkflow = false;
+
+  removeStorageItem(SESSION_ID_STORAGE_KEY);
+  removeStorageItem(LAST_BY_WORKFLOW_STORAGE_KEY);
+
+  activeSessionId = sessionId ?? "studio-test";
+  buckets.set(activeSessionId, createEmptyBucket(activeSessionId));
+  cachedSnapshot = buildSnapshot();
 }

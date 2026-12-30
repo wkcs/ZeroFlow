@@ -1382,6 +1382,203 @@ mod tests {
         ));
         assert!(hub.list_pending("studio-s-ask").is_empty());
     }
+
+    #[tokio::test]
+    async fn studio_copilot_meta_list_rename_bind_and_delete_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let sessions_root = studio_sessions_root(&data_dir);
+        let legacy_dir = sessions_root.join("legacy-wf-a");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+
+        // 1. 构造无 meta.json 的旧版会话目录（含 history.jsonl 与 draft.workflow.yaml）
+        append_studio_copilot_history_turn(
+            &legacy_dir,
+            "帮我给发布流加一个灰度验证节点\n详细说明第二行",
+            "已添加灰度验证节点。",
+            vec![],
+            "claude-code",
+            Some("claude-sonnet-4-6"),
+        )
+        .expect("append legacy turn");
+        std::fs::write(
+            legacy_dir.join("draft.workflow.yaml"),
+            "schema: zeroflow/v1\nid: wf-alpha\nname: 发布流 Alpha\nversion: 1.0.0\nnodes:\n  - id: start\n    name: 开始\n    kind: start\n  - id: end\n    name: 结束\n    kind: end\nedges:\n  - id: e1\n    source: start\n    source_output: next\n    target: end\n",
+        )
+        .unwrap();
+
+        // 2. 构造第二个已写入 meta.json 的会话（绑定 wf-beta）
+        let beta_dir = sessions_root.join("meta-wf-b");
+        std::fs::create_dir_all(&beta_dir).unwrap();
+        append_studio_copilot_history_turn(
+            &beta_dir,
+            "重构测试流水线",
+            "完成。",
+            vec![],
+            "codex",
+            Some("gpt-5.3-codex"),
+        )
+        .expect("append beta turn");
+        update_studio_copilot_meta_on_commit(
+            &beta_dir,
+            "meta-wf-b",
+            "重构测试流水线",
+            "codex",
+            Some("gpt-5.3-codex"),
+            true,
+            Some("wf-beta"),
+            Some("测试流 Beta"),
+            Some("wf-beta@1.0.0"),
+            false,
+        );
+
+        let sessions = tokio::sync::Mutex::new(std::collections::HashMap::new());
+        // 内存中加入一个首轮尚未落盘的 busy 会话，验证置顶显示
+        {
+            let mut map = sessions.lock().await;
+            map.insert(
+                "busy-new".into(),
+                StudioCopilotSessionState {
+                    busy: true,
+                    runtime_id: Some("claude-code".into()),
+                    active_user_message: Some("从零生成一个巡检流".into()),
+                    active_workflow_id: Some("wf-alpha".into()),
+                    active_workflow_name: Some("发布流 Alpha".into()),
+                    active_started_at_ms: Some(1_700_000_000_000),
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 3. 列出全部：busy 会话置顶，旧目录自动回填标题与 workflow_id
+        let all = list_studio_copilot_sessions(&data_dir, &sessions, None).await;
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].session_id, "busy-new");
+        assert!(all[0].busy);
+
+        let alpha_only = list_studio_copilot_sessions(&data_dir, &sessions, Some("wf-alpha")).await;
+        assert_eq!(alpha_only.len(), 2);
+        let legacy_sum = alpha_only
+            .iter()
+            .find(|s| s.session_id == "legacy-wf-a")
+            .expect("legacy summary");
+        assert_eq!(legacy_sum.title, "帮我给发布流加一个灰度验证节点");
+        assert_eq!(legacy_sum.workflow_name.as_deref(), Some("发布流 Alpha"));
+        assert_eq!(legacy_sum.turn_count, 1);
+
+        // 4. 重命名后标记 title_custom = true，后续提交不覆盖自定义标题
+        let renamed = rename_studio_copilot_session(&data_dir, &sessions, "meta-wf-b", "压测与回归优化")
+            .await
+            .expect("rename");
+        assert_eq!(renamed.title, "压测与回归优化");
+        assert!(renamed.title_custom);
+        update_studio_copilot_meta_on_commit(
+            &beta_dir,
+            "meta-wf-b",
+            "追加一个无关首行",
+            "codex",
+            Some("gpt-5.3-codex"),
+            false,
+            Some("wf-beta"),
+            Some("测试流 Beta"),
+            Some("wf-beta@1.1.0"),
+            false,
+        );
+        let after_update = list_studio_copilot_sessions(&data_dir, &sessions, Some("wf-beta")).await;
+        assert_eq!(after_update[0].title, "压测与回归优化");
+        assert_eq!(after_update[0].entry_key.as_deref(), Some("wf-beta@1.1.0"));
+
+        // 5. 重绑工作流
+        let rebound = bind_studio_copilot_session_workflow(
+            &data_dir,
+            &sessions,
+            "meta-wf-b",
+            "wf-gamma",
+            Some("新发布流 Gamma"),
+            Some("wf-gamma@1.0.0"),
+            false,
+        )
+        .await
+        .expect("bind");
+        assert_eq!(rebound.workflow_id.as_deref(), Some("wf-gamma"));
+        assert!(!rebound.is_draft);
+
+        // 6. 删除会话（含取消审批与清理内存/目录）
+        let (tx, _rx) = broadcast::channel::<WorkbenchEvent>(8);
+        let hub = StudioApprovalHub::new(tx);
+        delete_studio_copilot_session(&data_dir, &sessions, &hub, "busy-new")
+            .await
+            .expect("delete busy");
+        delete_studio_copilot_session(&data_dir, &sessions, &hub, "meta-wf-b")
+            .await
+            .expect("delete disk");
+        assert!(!beta_dir.exists());
+        let remaining = list_studio_copilot_sessions(&data_dir, &sessions, None).await;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].session_id, "legacy-wf-a");
+    }
+
+    #[tokio::test]
+    async fn studio_copilot_chat_rejects_cross_workflow_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let builtins_root = dir.path().join("builtins");
+        let session_dir = studio_sessions_root(&data_dir).join("bound-s1");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        update_studio_copilot_meta_on_commit(
+            &session_dir,
+            "bound-s1",
+            "优化工作流 A",
+            "claude-code",
+            None,
+            false,
+            Some("wf-a"),
+            Some("工作流 A"),
+            Some("wf-a@1.0.0"),
+            false,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let zpf_dir = dir.path().join("zpf");
+        std::fs::create_dir_all(&zpf_dir).unwrap();
+        std::fs::create_dir_all(&builtins_root).unwrap();
+        let zpf_host = ZeroFlowZpfHost::boot(&zpf_dir, &builtins_root)
+            .await
+            .expect("host");
+        let signer = zf_host::RunTokenSigner::random();
+        let (tx, _rx) = broadcast::channel::<WorkbenchEvent>(8);
+        let hub = StudioApprovalHub::new(tx.clone());
+        let sessions = tokio::sync::Mutex::new(std::collections::HashMap::new());
+
+        let err = run_studio_copilot_chat(
+            &data_dir,
+            &builtins_root,
+            &store,
+            &zpf_host,
+            &signer,
+            "127.0.0.1:0",
+            &hub,
+            &tx,
+            &sessions,
+            &StudioCopilotChatRequest {
+                session_id: "bound-s1".into(),
+                message: "误发给工作流 B".into(),
+                current_yaml: None,
+                runtime_id: None,
+                model_id: None,
+                reasoning_effort: None,
+                attachments: vec![],
+                workflow_id: Some("wf-b".into()),
+                workflow_name: Some("工作流 B".into()),
+                entry_key: Some("wf-b@1.0.0".into()),
+                is_draft: false,
+            },
+        )
+        .await
+        .expect_err("must reject cross-workflow write");
+        assert!(err.contains("wf-a"));
+        assert!(err.contains("wf-b"));
+    }
 }
 
 // ============================================================================
@@ -1605,6 +1802,90 @@ pub struct StudioCopilotProposalSnapshot {
     pub engine_used: String,
 }
 
+/// 编排助手会话逻辑归属与列表元数据（写入 `<session_dir>/meta.json`）。
+///
+/// 物理工作目录保持扁平隔离在 `$ZEROFLOW_HOME/studio_workspace/sessions/<session_id>/`，
+/// 通过 `workflow_id` 建立逻辑绑定，避免工作流改名或版本升级时搬迁目录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCopilotSessionMeta {
+    pub session_id: String,
+    pub title: String,
+    /// 用户是否手动重命名过；为 `true` 时后续轮次不再自动覆盖标题
+    #[serde(default)]
+    pub title_custom: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_key: Option<String>,
+    #[serde(default)]
+    pub is_draft: bool,
+    /// 预留：可选关联的只读参考项目 ID（本期不绑定外部工作目录，保持前向兼容）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_workspace_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub turn_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model_id: Option<String>,
+    #[serde(default)]
+    pub has_proposal: bool,
+}
+
+/// 编排助手会话列表摘要（合并磁盘元数据与内存实时运行态）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCopilotSessionSummary {
+    pub session_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub title_custom: bool,
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub workflow_name: Option<String>,
+    #[serde(default)]
+    pub entry_key: Option<String>,
+    #[serde(default)]
+    pub is_draft: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub turn_count: usize,
+    #[serde(default)]
+    pub last_runtime_id: Option<String>,
+    #[serde(default)]
+    pub last_model_id: Option<String>,
+    #[serde(default)]
+    pub has_proposal: bool,
+    #[serde(default)]
+    pub busy: bool,
+}
+
+impl StudioCopilotSessionMeta {
+    fn into_summary(self, busy: bool) -> StudioCopilotSessionSummary {
+        StudioCopilotSessionSummary {
+            session_id: self.session_id,
+            title: self.title,
+            title_custom: self.title_custom,
+            workflow_id: self.workflow_id,
+            workflow_name: self.workflow_name,
+            entry_key: self.entry_key,
+            is_draft: self.is_draft,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            turn_count: self.turn_count,
+            last_runtime_id: self.last_runtime_id,
+            last_model_id: self.last_model_id,
+            has_proposal: self.has_proposal,
+            busy,
+        }
+    }
+}
+
 /// 编排助手完整会话状态快照（支持跨切页、刷新 WebView 与应用重启后恢复）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudioCopilotSessionSnapshot {
@@ -1624,6 +1905,8 @@ pub struct StudioCopilotSessionSnapshot {
     pub latest_proposal: Option<StudioCopilotProposalSnapshot>,
     #[serde(default)]
     pub pending_approvals: Vec<zf_store::ApprovalRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<StudioCopilotSessionSummary>,
 }
 
 /// 编排助手独立审批通道状态变更事件载荷（事件名：`zeroflow://studio-copilot-approval`）。
@@ -1997,6 +2280,15 @@ pub struct StudioCopilotChatRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub attachments: Vec<StudioCopilotAttachment>,
+    /// 当前画布绑定的工作流 ID（不含 `@version`）；用于逻辑归属与防串线保护
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub workflow_name: Option<String>,
+    #[serde(default)]
+    pub entry_key: Option<String>,
+    #[serde(default)]
+    pub is_draft: bool,
 }
 
 /// 编排助手实时流式增量事件载荷（事件名：`zeroflow://studio-copilot-delta`）。
@@ -2066,6 +2358,10 @@ pub struct StudioCopilotSessionState {
     pub active_user_message: Option<String>,
     pub active_base_yaml: Option<String>,
     pub active_started_at_ms: Option<i64>,
+    pub active_workflow_id: Option<String>,
+    pub active_workflow_name: Option<String>,
+    pub active_entry_key: Option<String>,
+    pub active_is_draft: bool,
     pub active_buffer: Option<Arc<std::sync::Mutex<ActiveCopilotStreamBuffer>>>,
 }
 
@@ -2108,6 +2404,7 @@ pub fn reset_studio_copilot_session_files(data_dir: &Path, session_id: &str) {
         .join("sessions")
         .join(&safe_sid);
     for path in [
+        session_dir.join("meta.json"),
         session_dir.join("session-binding.json"),
         session_dir.join("history.jsonl"),
         session_dir.join(".zf-stage").join("handoff-transcript.md"),
@@ -2117,6 +2414,445 @@ pub fn reset_studio_copilot_session_files(data_dir: &Path, session_id: &str) {
         }
     }
     remove_scope_handoff_snapshot("studio_copilot", &safe_sid);
+}
+
+fn studio_sessions_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("studio_workspace").join("sessions")
+}
+
+/// 解析并校验指定会话目录严格位于 `sessions` 根目录下，杜绝路径穿越。
+fn resolve_studio_session_dir(data_dir: &Path, session_id: &str) -> (String, PathBuf) {
+    let safe_sid = sanitize_session_id(session_id);
+    let root = studio_sessions_root(data_dir);
+    (safe_sid.clone(), root.join(safe_sid))
+}
+
+/// 根据首条用户消息生成简洁会话标题（UTF-8 安全截断至 36 个字符）。
+fn derive_studio_session_title(raw: &str) -> String {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if first_line.is_empty() {
+        return "新对话".into();
+    }
+    let char_count = first_line.chars().count();
+    if char_count <= 36 {
+        first_line.to_string()
+    } else {
+        let mut out: String = first_line.chars().take(36).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// 从 `<session_dir>/meta.json` 读取会话元数据。
+fn load_studio_copilot_meta(session_dir: &Path) -> Option<StudioCopilotSessionMeta> {
+    let path = session_dir.join("meta.json");
+    let raw = fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// 将会话元数据原子写入 `<session_dir>/meta.json`（POSIX `0o600`）。
+fn save_studio_copilot_meta(
+    session_dir: &Path,
+    meta: &StudioCopilotSessionMeta,
+) -> std::io::Result<()> {
+    fs::create_dir_all(session_dir)?;
+    let target = session_dir.join("meta.json");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = session_dir.join(format!("meta.json.tmp.{}.{}", std::process::id(), nanos));
+    let bytes = serde_json::to_vec_pretty(meta)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(&bytes)?;
+    file.flush()?;
+    drop(file);
+    fs::rename(&tmp, &target)?;
+    Ok(())
+}
+
+/// 从磁盘 `meta.json` 或回退由 `history.jsonl` + `draft.workflow.yaml` 推导会话元数据（兼容旧目录）。
+fn derive_studio_copilot_meta(
+    session_dir: &Path,
+    session_id: &str,
+    preloaded_entries: Option<&[StudioCopilotHistoryEntry]>,
+) -> Option<StudioCopilotSessionMeta> {
+    let owned_entries;
+    let entries = if let Some(slice) = preloaded_entries {
+        slice
+    } else {
+        owned_entries = load_studio_copilot_history_entries(session_dir).0;
+        &owned_entries
+    };
+
+    let existing = load_studio_copilot_meta(session_dir);
+    if existing.is_none() && entries.is_empty() {
+        return None;
+    }
+
+    let first_entry = entries.first();
+    let last_entry = entries.last();
+    let has_proposal = entries.iter().any(|e| e.proposed_yaml.is_some());
+    let now_rfc = chrono::Utc::now().to_rfc3339();
+
+    if let Some(mut meta) = existing {
+        if meta.session_id.trim().is_empty() {
+            meta.session_id = session_id.to_string();
+        }
+        if !meta.title_custom && (meta.title.trim().is_empty() || meta.title == "新对话") {
+            if let Some(first) = first_entry {
+                meta.title = derive_studio_session_title(&first.user_message);
+            }
+        }
+        if !entries.is_empty() {
+            meta.turn_count = entries.len();
+            if has_proposal {
+                meta.has_proposal = true;
+            }
+            if let Some(last) = last_entry {
+                if meta.last_runtime_id.is_none() {
+                    meta.last_runtime_id = Some(last.runtime_id.clone());
+                }
+                if meta.last_model_id.is_none() {
+                    meta.last_model_id = last.model_id.clone();
+                }
+                if last.created_at > meta.updated_at {
+                    meta.updated_at = last.created_at.clone();
+                }
+            }
+        }
+        return Some(meta);
+    }
+
+    // 兼容旧版无 `meta.json` 目录：从 `history.jsonl` 与 `draft.workflow.yaml` 自动推导
+    let (draft_wf_id, draft_wf_name) = fs::read_to_string(session_dir.join("draft.workflow.yaml"))
+        .ok()
+        .and_then(|raw| parse_workflow_yaml(&raw).ok())
+        .map(|wf| {
+            let id = (!wf.id.trim().is_empty()).then_some(wf.id);
+            let name = (!wf.name.trim().is_empty()).then_some(wf.name);
+            (id, name)
+        })
+        .unwrap_or((None, None));
+
+    let title = first_entry
+        .map(|e| derive_studio_session_title(&e.user_message))
+        .unwrap_or_else(|| "新对话".into());
+    let created_at = first_entry
+        .map(|e| e.created_at.clone())
+        .unwrap_or_else(|| now_rfc.clone());
+    let updated_at = last_entry
+        .map(|e| e.created_at.clone())
+        .unwrap_or_else(|| created_at.clone());
+
+    Some(StudioCopilotSessionMeta {
+        session_id: session_id.to_string(),
+        title,
+        title_custom: false,
+        workflow_id: draft_wf_id,
+        workflow_name: draft_wf_name,
+        entry_key: None,
+        is_draft: false,
+        reference_workspace_id: None,
+        created_at,
+        updated_at,
+        turn_count: entries.len(),
+        last_runtime_id: last_entry.map(|e| e.runtime_id.clone()),
+        last_model_id: last_entry.and_then(|e| e.model_id.clone()),
+        has_proposal,
+    })
+}
+
+fn clean_opt_string(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+/// 在成功提交一轮对话后原子更新 `meta.json`。
+#[allow(clippy::too_many_arguments)]
+fn update_studio_copilot_meta_on_commit(
+    session_dir: &Path,
+    session_id: &str,
+    user_message: &str,
+    runtime_id: &str,
+    model_id: Option<&str>,
+    has_proposal_this_turn: bool,
+    workflow_id: Option<&str>,
+    workflow_name: Option<&str>,
+    entry_key: Option<&str>,
+    is_draft: bool,
+) {
+    let now_rfc = chrono::Utc::now().to_rfc3339();
+    let (entries, _) = load_studio_copilot_history_entries(session_dir);
+    let mut meta = derive_studio_copilot_meta(session_dir, session_id, Some(&entries)).unwrap_or(
+        StudioCopilotSessionMeta {
+            session_id: session_id.to_string(),
+            title: derive_studio_session_title(user_message),
+            title_custom: false,
+            workflow_id: None,
+            workflow_name: None,
+            entry_key: None,
+            is_draft,
+            reference_workspace_id: None,
+            created_at: now_rfc.clone(),
+            updated_at: now_rfc.clone(),
+            turn_count: entries.len(),
+            last_runtime_id: None,
+            last_model_id: None,
+            has_proposal: false,
+        },
+    );
+
+    if !meta.title_custom && (meta.title.trim().is_empty() || meta.title == "新对话") {
+        meta.title = derive_studio_session_title(user_message);
+    }
+    if let Some(wf_id) = clean_opt_string(workflow_id) {
+        meta.workflow_id = Some(wf_id);
+        meta.is_draft = is_draft;
+    }
+    if let Some(wf_name) = clean_opt_string(workflow_name) {
+        meta.workflow_name = Some(wf_name);
+    }
+    if let Some(ek) = clean_opt_string(entry_key) {
+        meta.entry_key = Some(ek);
+    }
+    meta.updated_at = now_rfc;
+    meta.turn_count = entries.len().max(meta.turn_count);
+    meta.last_runtime_id = Some(runtime_id.to_string());
+    meta.last_model_id = clean_opt_string(model_id);
+    if has_proposal_this_turn {
+        meta.has_proposal = true;
+    }
+    let _ = save_studio_copilot_meta(session_dir, &meta);
+}
+
+/// 列出编排助手历史会话摘要（合并磁盘目录与内存中尚未落盘的 `busy` 会话）。
+pub async fn list_studio_copilot_sessions(
+    data_dir: &Path,
+    sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
+    workflow_id_filter: Option<&str>,
+) -> Vec<StudioCopilotSessionSummary> {
+    let sessions_root = studio_sessions_root(data_dir);
+    let filter_wf = clean_opt_string(workflow_id_filter);
+
+    let mut by_sid: std::collections::HashMap<String, StudioCopilotSessionSummary> =
+        std::collections::HashMap::new();
+
+    if let Ok(dir_iter) = fs::read_dir(&sessions_root) {
+        for entry in dir_iter.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some(meta) = derive_studio_copilot_meta(&path, name, None) {
+                by_sid.insert(meta.session_id.clone(), meta.into_summary(false));
+            }
+        }
+    }
+
+    // 合并内存中的实时运行态（含首轮尚未落盘的 `busy` 会话）
+    {
+        let map = sessions.lock().await;
+        for (sid, st) in map.iter() {
+            let safe_sid = sanitize_session_id(sid);
+            let existing_key = if by_sid.contains_key(sid) {
+                Some(sid.clone())
+            } else if by_sid.contains_key(&safe_sid) {
+                Some(safe_sid.clone())
+            } else {
+                None
+            };
+            if let Some(k) = existing_key {
+                if let Some(sum) = by_sid.get_mut(&k) {
+                    sum.busy = st.busy;
+                    if st.busy {
+                        if let Some(rt) = st.runtime_id.as_ref() {
+                            sum.last_runtime_id = Some(rt.clone());
+                        }
+                        if let Some(m) = st.model_id.as_ref() {
+                            sum.last_model_id = Some(m.clone());
+                        }
+                    }
+                }
+            } else if st.busy {
+                let ts = st
+                    .active_started_at_ms
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|dt| dt.to_rfc3339())
+                    .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+                let title = st
+                    .active_user_message
+                    .as_deref()
+                    .map(derive_studio_session_title)
+                    .unwrap_or_else(|| "新对话".into());
+                by_sid.insert(
+                    safe_sid.clone(),
+                    StudioCopilotSessionSummary {
+                        session_id: safe_sid,
+                        title,
+                        title_custom: false,
+                        workflow_id: st.active_workflow_id.clone(),
+                        workflow_name: st.active_workflow_name.clone(),
+                        entry_key: st.active_entry_key.clone(),
+                        is_draft: st.active_is_draft,
+                        created_at: ts.clone(),
+                        updated_at: ts,
+                        turn_count: 0,
+                        last_runtime_id: st.runtime_id.clone(),
+                        last_model_id: st.model_id.clone(),
+                        has_proposal: false,
+                        busy: true,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut list: Vec<StudioCopilotSessionSummary> = by_sid
+        .into_values()
+        .filter(|s| match filter_wf.as_deref() {
+            Some(wf) => s.workflow_id.as_deref() == Some(wf),
+            None => true,
+        })
+        .collect();
+
+    list.sort_by(|a, b| {
+        b.busy
+            .cmp(&a.busy)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    list
+}
+
+/// 重命名指定编排助手会话（写入 `title_custom = true`）。
+pub async fn rename_studio_copilot_session(
+    data_dir: &Path,
+    sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
+    session_id: &str,
+    new_title: &str,
+) -> Result<StudioCopilotSessionSummary, String> {
+    let cleaned = new_title.trim();
+    if cleaned.is_empty() {
+        return Err("会话标题不能为空".into());
+    }
+    let capped: String = cleaned.chars().take(80).collect();
+    let (safe_sid, session_dir) = resolve_studio_session_dir(data_dir, session_id);
+    if !session_dir.is_dir() {
+        return Err("未找到对应的历史会话".into());
+    }
+    let mut meta = derive_studio_copilot_meta(&session_dir, &safe_sid, None)
+        .ok_or_else(|| "未找到对应的历史会话".to_string())?;
+    meta.title = capped;
+    meta.title_custom = true;
+    meta.updated_at = chrono::Utc::now().to_rfc3339();
+    save_studio_copilot_meta(&session_dir, &meta)
+        .map_err(|e| format!("保存会话标题失败: {e}"))?;
+
+    let busy = {
+        let map = sessions.lock().await;
+        map.get(session_id)
+            .or_else(|| map.get(&safe_sid))
+            .is_some_and(|st| st.busy)
+    };
+    Ok(meta.into_summary(busy))
+}
+
+/// 将指定会话重绑到目标工作流（如草稿发布或提案应用到具体工作流后）。
+pub async fn bind_studio_copilot_session_workflow(
+    data_dir: &Path,
+    sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
+    session_id: &str,
+    workflow_id: &str,
+    workflow_name: Option<&str>,
+    entry_key: Option<&str>,
+    is_draft: bool,
+) -> Result<StudioCopilotSessionSummary, String> {
+    let clean_wf_id = workflow_id.trim();
+    if clean_wf_id.is_empty() {
+        return Err("工作流 ID 不能为空".into());
+    }
+    let (safe_sid, session_dir) = resolve_studio_session_dir(data_dir, session_id);
+    if !session_dir.is_dir() {
+        return Err("未找到对应的历史会话".into());
+    }
+    let mut meta = derive_studio_copilot_meta(&session_dir, &safe_sid, None)
+        .ok_or_else(|| "未找到对应的历史会话".to_string())?;
+    meta.workflow_id = Some(clean_wf_id.to_string());
+    if let Some(name) = clean_opt_string(workflow_name) {
+        meta.workflow_name = Some(name);
+    }
+    if let Some(ek) = clean_opt_string(entry_key) {
+        meta.entry_key = Some(ek);
+    }
+    meta.is_draft = is_draft;
+    meta.updated_at = chrono::Utc::now().to_rfc3339();
+    save_studio_copilot_meta(&session_dir, &meta)
+        .map_err(|e| format!("更新会话工作流绑定失败: {e}"))?;
+
+    let busy = {
+        let map = sessions.lock().await;
+        map.get(session_id)
+            .or_else(|| map.get(&safe_sid))
+            .is_some_and(|st| st.busy)
+    };
+    Ok(meta.into_summary(busy))
+}
+
+/// 删除指定编排助手会话（若正在运行则先中止并取消挂起审批，再清理磁盘目录与快照）。
+pub async fn delete_studio_copilot_session(
+    data_dir: &Path,
+    sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
+    approval_hub: &StudioApprovalHub,
+    session_id: &str,
+) -> Result<(), String> {
+    let (safe_sid, session_dir) = resolve_studio_session_dir(data_dir, session_id);
+    approval_hub.cancel_session(session_id);
+    if safe_sid != session_id {
+        approval_hub.cancel_session(&safe_sid);
+    }
+
+    let (cancel_opt, rt_opt) = {
+        let mut map = sessions.lock().await;
+        let removed = map.remove(session_id).or_else(|| map.remove(&safe_sid));
+        match removed {
+            Some(st) => (st.active_cancel, st.active_runtime_session),
+            None => (None, None),
+        }
+    };
+    if let Some(cancel) = cancel_opt {
+        let _ = cancel.send(true);
+    }
+    if let Some(rt) = rt_opt {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rt.interrupt(zpf_sdk::InvokeOpts::default()),
+        )
+        .await;
+    }
+
+    remove_scope_handoff_snapshot("studio_copilot", &safe_sid);
+    if session_dir.is_dir() {
+        fs::remove_dir_all(&session_dir).map_err(|e| format!("删除会话目录失败: {e}"))?;
+    }
+    Ok(())
 }
 
 /// 从 `<session_dir>/session-binding.json` 加载会话运行时绑定记录。
@@ -2394,12 +3130,14 @@ pub async fn get_studio_copilot_state(
             active_turn: None,
             latest_proposal: None,
             pending_approvals: Vec::new(),
+            meta: None,
         };
     };
 
     let safe_sid = sanitize_session_id(&sid);
     let session_dir = sessions_root.join(&safe_sid);
     let (entries, _) = load_studio_copilot_history_entries(&session_dir);
+    let derived_meta = derive_studio_copilot_meta(&session_dir, &safe_sid, Some(&entries));
 
     let mut latest_proposal: Option<StudioCopilotProposalSnapshot> = None;
     let mut last_runtime_id: Option<String> = None;
@@ -2515,6 +3253,8 @@ pub async fn get_studio_copilot_state(
         .map(|h| h.list_pending(&sid))
         .unwrap_or_default();
 
+    let meta_summary = derived_meta.map(|m| m.into_summary(busy));
+
     StudioCopilotSessionSnapshot {
         session_id: Some(sid),
         workspace_dir: session_dir.display().to_string(),
@@ -2525,6 +3265,7 @@ pub async fn get_studio_copilot_state(
         active_turn,
         latest_proposal,
         pending_approvals,
+        meta: meta_summary,
     }
 }
 
@@ -3573,6 +4314,24 @@ pub async fn run_studio_copilot_chat(
         return Err("请输入编排需求或问题".into());
     }
 
+    // 防串线校验：若该会话已正式绑定工作流 A，拒绝直接覆写到另一个工作流 B
+    let (safe_sid_check, session_dir_check) = resolve_studio_session_dir(data_dir, &req.session_id);
+    if let Some(req_wf_id) = clean_opt_string(req.workflow_id.as_deref()) {
+        if let Some(existing_meta) =
+            derive_studio_copilot_meta(&session_dir_check, &safe_sid_check, None)
+        {
+            if !existing_meta.is_draft {
+                if let Some(bound_wf_id) = existing_meta.workflow_id.as_deref() {
+                    if bound_wf_id != req_wf_id {
+                        return Err(format!(
+                            "当前编排助手会话已绑定工作流 `{bound_wf_id}`，无法直接修改 `{req_wf_id}`；请新建对话或切回原工作流"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     // 注册本轮活跃态与内存流式缓冲；防止同会话并发重入覆盖状态
     let active_buffer = Arc::new(std::sync::Mutex::new(ActiveCopilotStreamBuffer {
         runtime_id: req
@@ -3594,6 +4353,10 @@ pub async fn run_studio_copilot_chat(
         entry.active_user_message = Some(msg.to_string());
         entry.active_base_yaml = req.current_yaml.clone();
         entry.active_started_at_ms = Some(chrono::Utc::now().timestamp_millis());
+        entry.active_workflow_id = clean_opt_string(req.workflow_id.as_deref());
+        entry.active_workflow_name = clean_opt_string(req.workflow_name.as_deref());
+        entry.active_entry_key = clean_opt_string(req.entry_key.as_deref());
+        entry.active_is_draft = req.is_draft;
         entry.active_buffer = Some(Arc::clone(&active_buffer));
     }
 
@@ -3641,6 +4404,10 @@ pub async fn run_studio_copilot_chat(
             entry.active_user_message = None;
             entry.active_base_yaml = None;
             entry.active_started_at_ms = None;
+            entry.active_workflow_id = None;
+            entry.active_workflow_name = None;
+            entry.active_entry_key = None;
+            entry.active_is_draft = false;
             entry.active_buffer = None;
             if let Ok(ref resp) = result {
                 entry.runtime_id = Some(resp.runtime_id.clone());
@@ -4114,6 +4881,18 @@ async fn run_studio_copilot_chat_inner(
                 turn_end_seq,
             );
             let _ = save_studio_copilot_binding(&ws.session_dir, &committed);
+            update_studio_copilot_meta_on_commit(
+                &ws.session_dir,
+                &safe_scope,
+                msg,
+                &cfg.runtime_id,
+                model_id_opt.as_deref(),
+                proposed_yaml.is_some(),
+                req.workflow_id.as_deref(),
+                req.workflow_name.as_deref(),
+                req.entry_key.as_deref(),
+                req.is_draft,
+            );
             let mut map = sessions.lock().await;
             let entry = map.entry(req.session_id.clone()).or_default();
             entry.runtime_id = Some(cfg.runtime_id.clone());
@@ -4182,8 +4961,8 @@ async fn fallback_deterministic_chat(
     });
     let duration_ms = t0.elapsed().as_millis() as u64;
 
-    // 确定性引擎回复同样落盘到 history.jsonl，确保刷新/重启后完整还原回复与提案
-    let _ = append_studio_copilot_history_entry(
+    // 确定性引擎回复同样落盘到 history.jsonl 与 meta.json，确保刷新/重启后完整还原回复与提案
+    if append_studio_copilot_history_entry(
         &ws.session_dir,
         req.message.trim(),
         &reply,
@@ -4202,7 +4981,23 @@ async fn fallback_deterministic_chat(
             warnings: det.warnings.clone(),
             ..Default::default()
         },
-    );
+    )
+    .is_ok()
+    {
+        let safe_scope = sanitize_session_id(&req.session_id);
+        update_studio_copilot_meta_on_commit(
+            &ws.session_dir,
+            &safe_scope,
+            req.message.trim(),
+            "deterministic",
+            None,
+            true,
+            req.workflow_id.as_deref(),
+            req.workflow_name.as_deref(),
+            req.entry_key.as_deref(),
+            req.is_draft,
+        );
+    }
 
     emit_copilot_delta(
         event_tx,

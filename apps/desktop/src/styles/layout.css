@@ -10715,6 +10715,111 @@ button.zf-telemetry-cell:focus-visible {
   border: 2px solid var(--zf-bg-surface);
 }
 
+.zf-studio-copilot-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.zf-studio-copilot-mini-dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--zf-accent);
+}
+
+.zf-studio-copilot-notice-wrap {
+  padding: 8px 12px 0;
+  flex-shrink: 0;
+}
+
+.zf-studio-copilot-history {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.zf-studio-copilot-history-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  flex-shrink: 0;
+}
+
+.zf-studio-copilot-history-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.zf-studio-copilot-history-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 32px 12px;
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-xs);
+}
+
+.zf-studio-copilot-history-item {
+  width: 100%;
+}
+
+.zf-studio-copilot-history-title {
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  color: var(--zf-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-studio-copilot-history-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-studio-copilot-history-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0.7;
+  transition: opacity 140ms var(--zf-ease);
+}
+
+.zf-studio-copilot-history-item:hover .zf-studio-copilot-history-actions,
+.zf-studio-copilot-history-item:focus-within .zf-studio-copilot-history-actions {
+  opacity: 1;
+}
+
+.zf-studio-copilot-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
 .zf-studio-copilot-popover {
   position: absolute;
   right: 18px;

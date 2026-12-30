@@ -1352,6 +1352,68 @@ pub async fn dispatch_rpc(
                     .await?,
             )
         }
+        "studio_copilot_list_sessions" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                workflow_id: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_studio_copilot_list_sessions(p.workflow_id.as_deref())
+                    .await?,
+            )
+        }
+        "studio_copilot_rename_session" => {
+            #[derive(Deserialize)]
+            struct P {
+                session_id: String,
+                title: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_studio_copilot_rename_session(&p.session_id, &p.title)
+                    .await?,
+            )
+        }
+        "studio_copilot_bind_workflow" => {
+            #[derive(Deserialize)]
+            struct P {
+                session_id: String,
+                workflow_id: String,
+                #[serde(default)]
+                workflow_name: Option<String>,
+                #[serde(default)]
+                entry_key: Option<String>,
+                #[serde(default)]
+                is_draft: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_studio_copilot_bind_workflow(
+                        &p.session_id,
+                        &p.workflow_id,
+                        p.workflow_name.as_deref(),
+                        p.entry_key.as_deref(),
+                        p.is_draft,
+                    )
+                    .await?,
+            )
+        }
+        "studio_copilot_delete_session" => {
+            #[derive(Deserialize)]
+            struct P {
+                session_id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend
+                .svc_studio_copilot_delete_session(&p.session_id)
+                .await?;
+            to_json(serde_json::json!({ "ok": true }))
+        }
         "studio_copilot_interrupt" => {
             #[derive(Deserialize)]
             struct P {

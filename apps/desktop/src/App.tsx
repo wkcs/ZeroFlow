@@ -1599,9 +1599,11 @@ export function App() {
             <button
               type="button"
               title={`${
-                studioCopilot.isBusy
+                studioCopilot.anyBusy
                   ? `${t("nav.studio")} · 编排助手运行中`
-                  : studioCopilot.hasUnreadProposal
+                  : studioCopilot.anyPendingApprovals
+                  ? `${t("nav.studio")} · 编排助手待确认`
+                  : studioCopilot.anyUnreadProposal
                   ? `${t("nav.studio")} · 编排助手有新提案`
                   : studioDirty
                   ? t("nav.studioDirty")
@@ -1614,19 +1616,30 @@ export function App() {
                 <Workflow size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
                 {!sidebarCollapsed && <span className="zf-nav-label">{t("nav.studio")}</span>}
               </span>
-              {(studioCopilot.isBusy || studioCopilot.hasUnreadProposal || studioDirty) && (
+              {(studioCopilot.anyBusy ||
+                studioCopilot.anyPendingApprovals ||
+                studioCopilot.anyUnreadProposal ||
+                studioDirty) && (
                 <span className="zf-studio-nav-indicators">
-                  {studioCopilot.isBusy ? (
+                  {studioCopilot.anyBusy ? (
                     <span
                       className="zf-studio-nav-busy-dot"
                       title="编排助手运行中"
                       aria-label="编排助手运行中"
                     />
-                  ) : studioCopilot.hasUnreadProposal ? (
+                  ) : studioCopilot.anyPendingApprovals || studioCopilot.anyUnreadProposal ? (
                     <span
                       className="zf-studio-nav-unread-dot"
-                      title="编排助手有新提案"
-                      aria-label="编排助手有新提案"
+                      title={
+                        studioCopilot.anyPendingApprovals
+                          ? "编排助手待确认"
+                          : "编排助手有新提案"
+                      }
+                      aria-label={
+                        studioCopilot.anyPendingApprovals
+                          ? "编排助手待确认"
+                          : "编排助手有新提案"
+                      }
                     />
                   ) : null}
                   {studioDirty && (

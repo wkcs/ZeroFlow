@@ -76,6 +76,7 @@ import type {
   PtyOpenResult,
   StudioCopilotResult,
   StudioCopilotSessionSnapshot,
+  StudioCopilotSessionSummary,
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
@@ -856,6 +857,43 @@ export const api = {
           sessionId: sessionId ?? null,
         })
       : mockBackend.studioCopilotGetState(sessionId ?? null),
+
+  studioCopilotListSessions: (workflowId?: string | null) =>
+    isTauriEnv()
+      ? call<StudioCopilotSessionSummary[]>("studio_copilot_list_sessions", {
+          workflowId: workflowId ?? null,
+        })
+      : mockBackend.studioCopilotListSessions(workflowId ?? null),
+
+  studioCopilotRenameSession: (sessionId: string, title: string) =>
+    isTauriEnv()
+      ? call<StudioCopilotSessionSummary>("studio_copilot_rename_session", {
+          sessionId,
+          title,
+        })
+      : mockBackend.studioCopilotRenameSession(sessionId, title),
+
+  studioCopilotBindWorkflow: (params: {
+    sessionId: string;
+    workflowId: string;
+    workflowName?: string | null;
+    entryKey?: string | null;
+    isDraft?: boolean;
+  }) =>
+    isTauriEnv()
+      ? call<StudioCopilotSessionSummary>("studio_copilot_bind_workflow", {
+          sessionId: params.sessionId,
+          workflowId: params.workflowId,
+          workflowName: params.workflowName ?? null,
+          entryKey: params.entryKey ?? null,
+          isDraft: Boolean(params.isDraft),
+        })
+      : mockBackend.studioCopilotBindWorkflow(params),
+
+  studioCopilotDeleteSession: (sessionId: string) =>
+    isTauriEnv()
+      ? call<void>("studio_copilot_delete_session", { sessionId })
+      : mockBackend.studioCopilotDeleteSession(sessionId),
 
   studioCopilotInterrupt: (sessionId: string) =>
     isTauriEnv()

@@ -2947,6 +2947,118 @@ pub async fn studio_copilot_get_state(
 }
 
 #[tauri::command]
+pub async fn studio_copilot_list_sessions(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workflow_id: Option<String>,
+) -> Result<Vec<zf_workbench::copilot::StudioCopilotSessionSummary>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_studio_copilot_list_sessions(workflow_id.as_deref())
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "studio_copilot_list_sessions",
+                serde_json::json!({ "workflow_id": workflow_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn studio_copilot_rename_session(
+    window: Window,
+    router: State<'_, AppRouter>,
+    session_id: String,
+    title: String,
+) -> Result<zf_workbench::copilot::StudioCopilotSessionSummary, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_studio_copilot_rename_session(&session_id, &title)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "studio_copilot_rename_session",
+                serde_json::json!({ "session_id": session_id, "title": title }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn studio_copilot_bind_workflow(
+    window: Window,
+    router: State<'_, AppRouter>,
+    session_id: String,
+    workflow_id: String,
+    workflow_name: Option<String>,
+    entry_key: Option<String>,
+    is_draft: Option<bool>,
+) -> Result<zf_workbench::copilot::StudioCopilotSessionSummary, String> {
+    let draft = is_draft.unwrap_or(false);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_studio_copilot_bind_workflow(
+                    &session_id,
+                    &workflow_id,
+                    workflow_name.as_deref(),
+                    entry_key.as_deref(),
+                    draft,
+                )
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "studio_copilot_bind_workflow",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "workflow_id": workflow_id,
+                    "workflow_name": workflow_name,
+                    "entry_key": entry_key,
+                    "is_draft": draft,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn studio_copilot_delete_session(
+    window: Window,
+    router: State<'_, AppRouter>,
+    session_id: String,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_studio_copilot_delete_session(&session_id)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed(
+                    "studio_copilot_delete_session",
+                    serde_json::json!({ "session_id": session_id }),
+                )
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn studio_copilot_interrupt(
     window: Window,
     router: State<'_, AppRouter>,

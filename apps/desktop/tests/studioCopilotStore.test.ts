@@ -2,23 +2,30 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { api } from "../src/api";
 import {
   applyStudioDelta,
+  bindStudioCopilotSessionWorkflow,
+  deleteStudioCopilotSession,
   getStudioCopilotSnapshot,
   hydrateStudioCopilotFromBackend,
   ingestStudioCopilotApproval,
   ingestStudioCopilotDelta,
   markStudioCopilotProposalApplied,
   queueStudioCopilotMessage,
+  renameStudioCopilotSession,
   resetStudioCopilotSession,
   resetStudioCopilotStoreForTests,
+  selectStudioCopilotSession,
   sendStudioCopilotMessage,
+  setStudioCopilotCurrentWorkflow,
   setStudioCopilotOpen,
   setStudioCopilotPageVisible,
+  startNewStudioCopilotSession,
   submitStudioCopilotApproval,
 } from "../src/components/studio/studioCopilotStore";
 import type {
   StudioCopilotChatRequest,
   StudioCopilotChatResponse,
   StudioCopilotSessionSnapshot,
+  StudioCopilotSessionSummary,
 } from "../src/types";
 
 function makeResponse(
@@ -435,6 +442,244 @@ describe("studioCopilotStore", () => {
     } finally {
       api.studioCopilotSubmitApproval = origSubmit;
       api.studioCopilotReset = origReset;
+    }
+  });
+
+  test("会话随画布切换：A 后台运行时切到 B 自动切换且互不串扰，新对话保留旧历史", async () => {
+    const origChat = api.studioCopilotChat;
+    const origList = api.studioCopilotListSessions;
+    const origGetState = api.studioCopilotGetState;
+    let resolveA!: (val: StudioCopilotChatResponse) => void;
+    const summaryMap = new Map<string, StudioCopilotSessionSummary>();
+
+    api.studioCopilotListSessions = async () => Array.from(summaryMap.values());
+    api.studioCopilotGetState = async (sid) => ({
+      session_id: sid ?? null,
+      workspace_dir: "~/.zeroflow/studio_workspace/sessions/" + (sid ?? ""),
+      busy: false,
+      runtime_id: "claude-code",
+      model_id: "claude-sonnet-4-6",
+      turns: [],
+      active_turn: null,
+      latest_proposal: null,
+      pending_approvals: [],
+      meta: sid ? summaryMap.get(sid) ?? null : null,
+    });
+    api.studioCopilotChat = async (req) => {
+      if (req.workflow_id === "wf-a") {
+        return new Promise<StudioCopilotChatResponse>((resolve) => {
+          resolveA = (val) => {
+            summaryMap.set(req.session_id, {
+              session_id: req.session_id,
+              title: req.message,
+              title_custom: false,
+              workflow_id: req.workflow_id ?? null,
+              workflow_name: req.workflow_name ?? null,
+              entry_key: req.entry_key ?? null,
+              is_draft: Boolean(req.is_draft),
+              created_at: "2026-12-30T00:00:00Z",
+              updated_at: "2026-12-30T00:01:00Z",
+              turn_count: 1,
+              has_proposal: Boolean(val.proposed_yaml),
+              busy: false,
+            });
+            resolve(val);
+          };
+        });
+      }
+      const res = makeResponse(req, { reply_markdown: "工作流 B 的回复", proposed_yaml: null });
+      summaryMap.set(req.session_id, {
+        session_id: req.session_id,
+        title: req.message,
+        title_custom: false,
+        workflow_id: req.workflow_id ?? null,
+        workflow_name: req.workflow_name ?? null,
+        entry_key: req.entry_key ?? null,
+        is_draft: Boolean(req.is_draft),
+        created_at: "2026-12-30T00:00:00Z",
+        updated_at: "2026-12-30T00:02:00Z",
+        turn_count: 1,
+        has_proposal: false,
+        busy: false,
+      });
+      return res;
+    };
+
+    try {
+      // 在工作流 A 发起请求
+      setStudioCopilotCurrentWorkflow({
+        workflowId: "wf-a",
+        workflowName: "工作流 A",
+        entryKey: "wf-a@1.0.0",
+        isDraft: false,
+      });
+      const sidA = getStudioCopilotSnapshot().sessionId;
+      const pendingA = sendStudioCopilotMessage({
+        text: "优化工作流 A",
+        attachments: [],
+        currentYaml: "id: wf-a\n",
+      });
+      expect(getStudioCopilotSnapshot().isBusy).toBe(true);
+
+      // 切换到工作流 B：A 在后台继续跑，当前视图切到 B 的新空会话
+      setStudioCopilotCurrentWorkflow({
+        workflowId: "wf-b",
+        workflowName: "工作流 B",
+        entryKey: "wf-b@1.0.0",
+        isDraft: false,
+      });
+      const snapB = getStudioCopilotSnapshot();
+      expect(snapB.sessionId).not.toBe(sidA);
+      expect(snapB.isBusy).toBe(false);
+      expect(snapB.anyBusy).toBe(true);
+      expect(snapB.otherBusyCount).toBe(1);
+      expect(snapB.messages).toEqual([]);
+
+      // 在 B 上发送消息不干扰 A
+      await sendStudioCopilotMessage({
+        text: "优化工作流 B",
+        attachments: [],
+        currentYaml: "id: wf-b\n",
+      });
+      const sidB1 = getStudioCopilotSnapshot().sessionId;
+      expect(getStudioCopilotSnapshot().messages[1]?.content).toBe("工作流 B 的回复");
+
+      // 在 B 上「新对话」：保留 sidB1 到历史列表
+      startNewStudioCopilotSession();
+      const sidB2 = getStudioCopilotSnapshot().sessionId;
+      expect(sidB2).not.toBe(sidB1);
+      expect(getStudioCopilotSnapshot().summaries.some((s) => s.session_id === sidB1)).toBe(true);
+
+      // A 在后台完成并返回提案：应标为未读且切回 A 可完整看到结果
+      resolveA(
+        makeResponse({
+          session_id: sidA,
+          message: "优化工作流 A",
+          workflow_id: "wf-a",
+        })
+      );
+      await pendingA;
+      expect(getStudioCopilotSnapshot().anyUnreadProposal).toBe(true);
+
+      await selectStudioCopilotSession(sidA);
+      expect(getStudioCopilotSnapshot().sessionId).toBe(sidA);
+      expect(getStudioCopilotSnapshot().messages[1]?.content).toBe("已完成草稿更新");
+      expect(getStudioCopilotSnapshot().proposal?.proposedYaml).toBe("schema: zeroflow/v1\nid: demo\n");
+
+      // 先切到工作流 A，再切回工作流 B，应恢复 B 的上次会话 sidB1
+      setStudioCopilotCurrentWorkflow({
+        workflowId: "wf-a",
+        workflowName: "工作流 A",
+        entryKey: "wf-a@1.0.0",
+        isDraft: false,
+      });
+      setStudioCopilotCurrentWorkflow({
+        workflowId: "wf-b",
+        workflowName: "工作流 B",
+        entryKey: "wf-b@1.0.0",
+        isDraft: false,
+      });
+      expect(getStudioCopilotSnapshot().sessionId).toBe(sidB1);
+    } finally {
+      api.studioCopilotChat = origChat;
+      api.studioCopilotListSessions = origList;
+      api.studioCopilotGetState = origGetState;
+    }
+  });
+
+  test("重命名、重绑工作流与删除当前会话能正确同步状态并回退", async () => {
+    const origRename = api.studioCopilotRenameSession;
+    const origBind = api.studioCopilotBindWorkflow;
+    const origDelete = api.studioCopilotDeleteSession;
+    const origList = api.studioCopilotListSessions;
+    const origGetState = api.studioCopilotGetState;
+    const origChat = api.studioCopilotChat;
+    const deletedIds: string[] = [];
+
+    api.studioCopilotChat = async (req) => makeResponse(req, { proposed_yaml: null });
+    api.studioCopilotListSessions = async () => [];
+    api.studioCopilotGetState = async (sid) => ({
+      session_id: sid ?? null,
+      workspace_dir: "~/.zeroflow/studio_workspace/sessions/" + (sid ?? ""),
+      busy: false,
+      runtime_id: "claude-code",
+      model_id: "claude-sonnet-4-6",
+      turns: [],
+      active_turn: null,
+      latest_proposal: null,
+      pending_approvals: [],
+      meta: null,
+    });
+    api.studioCopilotRenameSession = async (sessionId, title) => ({
+      session_id: sessionId,
+      title,
+      title_custom: true,
+      workflow_id: "wf-c",
+      workflow_name: "工作流 C",
+      entry_key: "wf-c@1.0.0",
+      is_draft: false,
+      created_at: "2026-12-30T00:00:00Z",
+      updated_at: "2026-12-30T00:01:00Z",
+      turn_count: 1,
+      has_proposal: false,
+      busy: false,
+    });
+    api.studioCopilotBindWorkflow = async (params) => ({
+      session_id: params.sessionId,
+      title: "已重命名标题",
+      title_custom: true,
+      workflow_id: params.workflowId,
+      workflow_name: params.workflowName ?? null,
+      entry_key: params.entryKey ?? null,
+      is_draft: Boolean(params.isDraft),
+      created_at: "2026-12-30T00:00:00Z",
+      updated_at: "2026-12-30T00:02:00Z",
+      turn_count: 1,
+      has_proposal: false,
+      busy: false,
+    });
+    api.studioCopilotDeleteSession = async (sid) => {
+      deletedIds.push(sid);
+    };
+
+    try {
+      setStudioCopilotCurrentWorkflow({
+        workflowId: "wf-c",
+        workflowName: "工作流 C",
+        entryKey: "wf-c@1.0.0",
+        isDraft: true,
+      });
+      await sendStudioCopilotMessage({
+        text: "初始化工作流 C",
+        attachments: [],
+        currentYaml: "id: wf-c\n",
+      });
+      const sid = getStudioCopilotSnapshot().sessionId;
+
+      await renameStudioCopilotSession(sid, "已重命名标题");
+      expect(getStudioCopilotSnapshot().activeMeta?.title).toBe("已重命名标题");
+
+      await bindStudioCopilotSessionWorkflow({
+        sessionId: sid,
+        workflowId: "wf-c-prod",
+        workflowName: "正式流 C",
+        entryKey: "wf-c-prod@1.0.0",
+        isDraft: false,
+      });
+      expect(getStudioCopilotSnapshot().activeMeta?.workflow_id).toBe("wf-c-prod");
+      expect(getStudioCopilotSnapshot().activeMeta?.is_draft).toBe(false);
+
+      await deleteStudioCopilotSession(sid);
+      expect(deletedIds).toEqual([sid]);
+      expect(getStudioCopilotSnapshot().sessionId).not.toBe(sid);
+      expect(getStudioCopilotSnapshot().messages).toEqual([]);
+    } finally {
+      api.studioCopilotRenameSession = origRename;
+      api.studioCopilotBindWorkflow = origBind;
+      api.studioCopilotDeleteSession = origDelete;
+      api.studioCopilotListSessions = origList;
+      api.studioCopilotGetState = origGetState;
+      api.studioCopilotChat = origChat;
     }
   });
 });

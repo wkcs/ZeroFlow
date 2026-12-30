@@ -79,6 +79,8 @@ import { NodeInspectorPanel } from "../components/studio/NodeInspectorPanel";
 import { PackageAssetsPane } from "../components/studio/PackageAssetsPane";
 import { StudioCopilotDrawer } from "../components/studio/StudioCopilotDrawer";
 import {
+  bindStudioCopilotSessionWorkflow,
+  setStudioCopilotCurrentWorkflow,
   setStudioCopilotOpen,
   useStudioCopilot,
 } from "../components/studio/studioCopilotStore";
@@ -544,6 +546,18 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       activeEntryNs ??
       (parsedDocMemo?.id ? splitNamespacedId(parsedDocMemo.id).namespace || parsedDocMemo.id : null);
     isReadonlyRef.current = isCurrentBuiltin;
+
+    // 同步当前画布工作流上下文给编排助手，实现会话随画布自动切换且防串线
+    useEffect(() => {
+      const wfId = parsedDocMemo?.id?.trim() || null;
+      const wfName = parsedDocMemo?.name?.trim() || wfId || "";
+      setStudioCopilotCurrentWorkflow({
+        workflowId: wfId,
+        workflowName: wfName,
+        entryKey: activeEntryKey,
+        isDraft: isNewDraft,
+      });
+    }, [parsedDocMemo?.id, parsedDocMemo?.name, activeEntryKey, isNewDraft]);
 
     /** 深拷贝当前画布快照（YAML + 坐标 + 方向 + 边路由）。 */
     const captureSnapshot = useCallback((): CanvasHistorySnapshot => {
@@ -2698,6 +2712,13 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           setLayoutSig(curSig);
           setActiveEntryKey(publishedKey);
           setIsNewDraft(false);
+          // 草稿发布成功后，将当前编排助手会话重绑为正式工作流
+          void bindStudioCopilotSessionWorkflow({
+            workflowId: entry.id,
+            workflowName: entry.name || entry.id,
+            entryKey: publishedKey,
+            isDraft: false,
+          });
           await onPublished();
           toast.ok(`${successPrefix} ${entry.name} (${publishedKey})`);
           return true;

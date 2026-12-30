@@ -7062,6 +7062,66 @@ impl WorkbenchBackend {
         .await)
     }
 
+    /// 列出编排助手历史会话摘要（可选按 `workflow_id` 过滤）。
+    pub async fn svc_studio_copilot_list_sessions(
+        &self,
+        workflow_id: Option<&str>,
+    ) -> Result<Vec<crate::copilot::StudioCopilotSessionSummary>, String> {
+        Ok(crate::copilot::list_studio_copilot_sessions(
+            &self.data_dir,
+            &self.studio_copilot_sessions,
+            workflow_id,
+        )
+        .await)
+    }
+
+    /// 重命名编排助手历史会话。
+    pub async fn svc_studio_copilot_rename_session(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<crate::copilot::StudioCopilotSessionSummary, String> {
+        crate::copilot::rename_studio_copilot_session(
+            &self.data_dir,
+            &self.studio_copilot_sessions,
+            session_id,
+            title,
+        )
+        .await
+    }
+
+    /// 重绑编排助手会话所属工作流（用于新建草稿发布或提案应用到具体工作流后）。
+    pub async fn svc_studio_copilot_bind_workflow(
+        &self,
+        session_id: &str,
+        workflow_id: &str,
+        workflow_name: Option<&str>,
+        entry_key: Option<&str>,
+        is_draft: bool,
+    ) -> Result<crate::copilot::StudioCopilotSessionSummary, String> {
+        crate::copilot::bind_studio_copilot_session_workflow(
+            &self.data_dir,
+            &self.studio_copilot_sessions,
+            session_id,
+            workflow_id,
+            workflow_name,
+            entry_key,
+            is_draft,
+        )
+        .await
+    }
+
+    /// 删除指定编排助手历史会话（若正在运行则先中止并取消挂起审批，再移除会话目录）。
+    pub async fn svc_studio_copilot_delete_session(&self, session_id: &str) -> Result<(), String> {
+        crate::copilot::delete_studio_copilot_session(
+            &self.data_dir,
+            &self.studio_copilot_sessions,
+            &self.studio_approval_hub,
+            session_id,
+        )
+        .await
+    }
+
     /// 提交编排助手独立审批通道的提问回答或权限裁决，立即唤醒挂起的 `zf_ask` / `zf_permission_request`。
     pub fn svc_studio_copilot_submit_approval(
         &self,

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import yaml from "js-yaml";
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Bot,
   Check,
@@ -10,37 +11,62 @@ import {
   Code2,
   FolderGit2,
   GitCompare,
+  History,
   Loader2,
   Maximize2,
+  MessageSquare,
   Minimize2,
   Minus,
+  Pencil,
   Plus,
-  RotateCcw,
   Sparkles,
+  Trash2,
   Wrench,
   X,
 } from "lucide-react";
-import type { RuntimeView, SharedSkill } from "../../types";
+import { useI18n } from "../../i18n";
+import type {
+  RuntimeView,
+  SharedSkill,
+  StudioCopilotSessionSummary,
+} from "../../types";
 import { ChatComposer } from "../chat/ChatComposer";
 import { InlineApprovalDock } from "../chat/InlineApprovalDock";
 import { MessagesTimeline } from "../chat/MessagesTimeline";
 import type { ChatAttachment } from "../chat/chatTypes";
-import { Badge, Button, Card, toast } from "../ui";
 import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  Input,
+  ListItem,
+  Modal,
+  NoticeBanner,
+  SegmentedControl,
+  toast,
+} from "../ui";
+import {
+  bindStudioCopilotSessionWorkflow,
+  deleteStudioCopilotSession,
   dismissStudioCopilotProposal,
   ensureStudioCopilotDefaultRuntime,
   interruptStudioCopilot,
   markStudioCopilotProposalApplied,
   queueStudioCopilotMessage,
   removeStudioCopilotQueuedMessage,
-  resetStudioCopilotSession,
+  renameStudioCopilotSession,
+  selectStudioCopilotSession,
   sendStudioCopilotMessage,
   setStudioCopilotCurrentYaml,
+  setStudioCopilotDrawerView,
   setStudioCopilotEffort,
   setStudioCopilotExpanded,
+  setStudioCopilotHistoryScope,
   setStudioCopilotProposalExpanded,
   setStudioCopilotRuntimeSelection,
   setStudioCopilotShowYamlPreview,
+  startNewStudioCopilotSession,
   submitStudioCopilotApproval,
   useStudioCopilot,
 } from "./studioCopilotStore";
@@ -253,22 +279,39 @@ export function StudioCopilotDrawer({
   onClose,
   onApplyYaml,
 }: Props) {
+  const { formatRelativeTime } = useI18n();
   const {
+    sessionId,
     expanded,
+    drawerView,
+    historyScope,
+    historyLoading,
+    summaries,
+    activeMeta,
+    currentWorkflow,
     messages,
     liveTurn,
     isBusy,
+    anyBusy,
+    otherBusyCount,
     queuedMessages,
     workspaceDir,
     proposal,
     proposalExpanded,
     showYamlPreview,
-    hasUnreadProposal,
+    anyUnreadProposal,
     pendingApprovals,
+    anyPendingApprovals,
     selectedRuntimeId,
     selectedModelId,
     selectedEffort,
   } = useStudioCopilot();
+
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renamingTitle, setRenamingTitle] = useState("");
+  const [savingRename, setSavingRename] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<StudioCopilotSessionSummary | null>(null);
+  const [deletingSession, setDeletingSession] = useState(false);
 
   // 同步当前画布 YAML 给全局 store，确保排队消息在组件卸载期间出队仍携带最新草稿
   useEffect(() => {
@@ -284,6 +327,34 @@ export function StudioCopilotDrawer({
     if (!proposal || !proposal.valid) return null;
     return computeVisualGraphDiff(proposal.baseYaml, proposal.proposedYaml);
   }, [proposal]);
+
+  const visibleHistoryItems = useMemo(() => {
+    if (historyScope === "all" || !currentWorkflow.workflowId) {
+      return summaries;
+    }
+    return summaries.filter((s) => s.workflow_id === currentWorkflow.workflowId);
+  }, [summaries, historyScope, currentWorkflow.workflowId]);
+
+  const effectiveScope: "workflow" | "all" =
+    currentWorkflow.workflowId ? historyScope : "all";
+
+  // 判断当前展示会话是否正式绑定了与画布不同的另一工作流（用于展示安静的跨流提示条）
+  const boundOtherWorkflow = useMemo(() => {
+    if (!activeMeta || activeMeta.is_draft || !activeMeta.workflow_id) return null;
+    if (!currentWorkflow.workflowId) return null;
+    if (activeMeta.workflow_id === currentWorkflow.workflowId) return null;
+    return {
+      id: activeMeta.workflow_id,
+      name: activeMeta.workflow_name || activeMeta.workflow_id,
+    };
+  }, [activeMeta, currentWorkflow.workflowId]);
+
+  const headerWorkflowLabel =
+    activeMeta?.workflow_name ||
+    activeMeta?.workflow_id ||
+    currentWorkflow.workflowName ||
+    currentWorkflow.workflowId ||
+    "未绑定";
 
   const handleSend = useCallback(
     async ({ text, attachments }: { text: string; attachments: ChatAttachment[] }) => {
@@ -307,9 +378,50 @@ export function StudioCopilotDrawer({
     interruptStudioCopilot();
   }, []);
 
-  const handleResetSession = useCallback(async () => {
-    await resetStudioCopilotSession();
+  const handleNewSession = useCallback(() => {
+    startNewStudioCopilotSession();
   }, []);
+
+  const handleOpenHistoryToggle = useCallback(() => {
+    setStudioCopilotDrawerView(drawerView === "history" ? "chat" : "history");
+  }, [drawerView]);
+
+  const handleStartRename = useCallback((item: StudioCopilotSessionSummary) => {
+    setRenamingSessionId(item.session_id);
+    setRenamingTitle(item.title);
+  }, []);
+
+  const handleCommitRename = useCallback(async () => {
+    if (!renamingSessionId) return;
+    const cleaned = renamingTitle.trim();
+    if (!cleaned) {
+      toast.warn("会话标题不能为空");
+      return;
+    }
+    setSavingRename(true);
+    try {
+      await renameStudioCopilotSession(renamingSessionId, cleaned);
+      setRenamingSessionId(null);
+      setRenamingTitle("");
+    } catch (err) {
+      toast.err(`重命名失败：${String(err)}`);
+    } finally {
+      setSavingRename(false);
+    }
+  }, [renamingSessionId, renamingTitle]);
+
+  const handleConfirmDelete = useCallback(async () => {
+    if (!deleteTarget) return;
+    setDeletingSession(true);
+    try {
+      await deleteStudioCopilotSession(deleteTarget.session_id);
+      setDeleteTarget(null);
+    } catch (err) {
+      toast.err(`删除会话失败：${String(err)}`);
+    } finally {
+      setDeletingSession(false);
+    }
+  }, [deleteTarget]);
 
   const handleApplyProposal = useCallback(() => {
     if (!proposal || !proposal.valid) return;
@@ -319,8 +431,17 @@ export function StudioCopilotDrawer({
     }
     onApplyYaml(proposal.proposedYaml, "mutate");
     markStudioCopilotProposalApplied();
+    // 若当前会话尚未绑定正式工作流且提案 YAML 含有效 id，自动绑定
+    if (currentWorkflow.workflowId && !activeMeta?.workflow_id) {
+      void bindStudioCopilotSessionWorkflow({
+        workflowId: currentWorkflow.workflowId,
+        workflowName: currentWorkflow.workflowName,
+        entryKey: currentWorkflow.entryKey,
+        isDraft: currentWorkflow.isDraft,
+      });
+    }
     toast.ok("已将提案应用到画布（支持撤销）");
-  }, [onApplyYaml, proposal, readOnly]);
+  }, [activeMeta?.workflow_id, currentWorkflow, onApplyYaml, proposal, readOnly]);
 
   const handleToggleBubble = () => {
     onToggleOpen(!open);
@@ -341,25 +462,53 @@ export function StudioCopilotDrawer({
                 <Bot size={14} strokeWidth={1.7} />
               </span>
               <strong>编排助手</strong>
-              <Badge variant="accent">zf-workflow-studio</Badge>
+              <Badge
+                variant={activeMeta?.workflow_id || currentWorkflow.workflowId ? "accent" : "neutral"}
+                title={
+                  activeMeta?.workflow_id
+                    ? `会话归属工作流：${activeMeta.workflow_id}`
+                    : currentWorkflow.workflowId
+                    ? `当前画布工作流：${currentWorkflow.workflowId}`
+                    : "未绑定工作流"
+                }
+              >
+                {headerWorkflowLabel}
+              </Badge>
               <span
                 className="zf-studio-copilot-ws-pill zf-mono"
-                title={`内置编排工作区：${workspaceDir}`}
+                title={`内置隔离工作区：${workspaceDir}`}
               >
                 <FolderGit2 size={11} />
-                内置工作区
+                隔离区
               </span>
             </div>
             <div className="zf-studio-copilot-header-actions">
               <Button
+                variant={drawerView === "history" ? "secondary" : "ghost"}
+                size="icon"
+                title={
+                  otherBusyCount > 0
+                    ? `历史会话（另有 ${otherBusyCount} 个会话正在后台运行）`
+                    : "历史会话"
+                }
+                aria-label="历史会话"
+                onClick={handleOpenHistoryToggle}
+              >
+                <span className="zf-studio-copilot-icon-wrap">
+                  <History size={13} strokeWidth={1.6} />
+                  {otherBusyCount > 0 && (
+                    <span className="zf-studio-copilot-mini-dot" aria-hidden="true" />
+                  )}
+                </span>
+              </Button>
+              <Button
                 variant="ghost"
                 size="icon"
-                title="新对话（清空内置会话上下文）"
+                title="新对话（保留当前会话到历史）"
                 aria-label="新对话"
-                disabled={isBusy}
-                onClick={() => void handleResetSession()}
+                onClick={handleNewSession}
               >
-                <RotateCcw size={13} strokeWidth={1.6} />
+                <Plus size={14} strokeWidth={1.6} />
               </Button>
               <Button
                 variant="ghost"
@@ -382,8 +531,215 @@ export function StudioCopilotDrawer({
             </div>
           </div>
 
-          {/* 对话时间线（与项目会话共用 MessagesTimeline） */}
-          <div className="zf-studio-copilot-timeline">
+          {drawerView === "history" ? (
+            <div className="zf-studio-copilot-history">
+              <div className="zf-studio-copilot-history-toolbar">
+                <SegmentedControl
+                  size="sm"
+                  value={effectiveScope}
+                  onChange={(v) => setStudioCopilotHistoryScope(v as "workflow" | "all")}
+                  options={
+                    currentWorkflow.workflowId
+                      ? [
+                          { value: "workflow", label: "当前工作流" },
+                          { value: "all", label: "全部会话" },
+                        ]
+                      : [{ value: "all", label: "全部会话" }]
+                  }
+                />
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => setStudioCopilotDrawerView("chat")}
+                >
+                  <ArrowLeft size={12} /> 返回对话
+                </Button>
+              </div>
+
+              <div className="zf-studio-copilot-history-list">
+                {historyLoading && visibleHistoryItems.length === 0 ? (
+                  <div className="zf-studio-copilot-history-loading">
+                    <Loader2 size={14} className="zf-spin" />
+                    <span>加载历史会话中…</span>
+                  </div>
+                ) : visibleHistoryItems.length === 0 ? (
+                  <EmptyState
+                    icon={<MessageSquare size={18} strokeWidth={1.5} />}
+                    title={
+                      effectiveScope === "workflow"
+                        ? "当前工作流暂无历史对话"
+                        : "暂无历史对话"
+                    }
+                    description="发起的新对话会自动保留在这里，按工作流归类且可随时恢复或删除。"
+                    action={
+                      <Button variant="primary" size="sm" onClick={handleNewSession}>
+                        <Plus size={13} /> 开始新对话
+                      </Button>
+                    }
+                  />
+                ) : (
+                  visibleHistoryItems.map((item) => {
+                    const isCurrent = item.session_id === sessionId;
+                    const isRenaming = renamingSessionId === item.session_id;
+                    const relTime = formatRelativeTime(item.updated_at);
+                    const wfLabel =
+                      item.workflow_name || item.workflow_id || "未绑定";
+                    return (
+                      <ListItem
+                        key={item.session_id}
+                        bordered
+                        selected={isCurrent}
+                        className="zf-studio-copilot-history-item"
+                        onClick={() => {
+                          if (!isRenaming) {
+                            void selectStudioCopilotSession(item.session_id);
+                          }
+                        }}
+                        leading={
+                          item.busy ? (
+                            <span
+                              className="zf-studio-nav-busy-dot"
+                              title="运行中"
+                              aria-label="运行中"
+                            />
+                          ) : item.has_proposal ? (
+                            <span
+                              className="zf-studio-nav-unread-dot"
+                              title="包含变更提案"
+                              aria-label="包含变更提案"
+                            />
+                          ) : undefined
+                        }
+                        title={
+                          isRenaming ? (
+                            <div
+                              className="zf-studio-copilot-rename-row"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <Input
+                                autoFocus
+                                value={renamingTitle}
+                                maxLength={80}
+                                disabled={savingRename}
+                                onChange={(e) => setRenamingTitle(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    void handleCommitRename();
+                                  } else if (e.key === "Escape") {
+                                    setRenamingSessionId(null);
+                                    setRenamingTitle("");
+                                  }
+                                }}
+                              />
+                              <Button
+                                variant="primary"
+                                size="icon"
+                                title="保存标题"
+                                aria-label="保存标题"
+                                disabled={savingRename}
+                                onClick={() => void handleCommitRename()}
+                              >
+                                <Check size={12} />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                title="取消重命名"
+                                aria-label="取消重命名"
+                                disabled={savingRename}
+                                onClick={() => {
+                                  setRenamingSessionId(null);
+                                  setRenamingTitle("");
+                                }}
+                              >
+                                <X size={12} />
+                              </Button>
+                            </div>
+                          ) : (
+                            <span
+                              className="zf-studio-copilot-history-title"
+                              title={item.title}
+                            >
+                              {item.title}
+                            </span>
+                          )
+                        }
+                        subtitle={
+                          <span className="zf-studio-copilot-history-meta">
+                            {effectiveScope === "all" && (
+                              <Badge
+                                variant={item.workflow_id ? "neutral" : "accent"}
+                              >
+                                {wfLabel}
+                              </Badge>
+                            )}
+                            <span className="zf-tabular">{relTime}</span>
+                            <span className="zf-tabular">
+                              {item.turn_count} 轮
+                            </span>
+                            {item.is_draft && <span>草稿</span>}
+                          </span>
+                        }
+                        trailing={
+                          !isRenaming ? (
+                            <div
+                              className="zf-studio-copilot-history-actions"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                title="重命名会话"
+                                aria-label="重命名会话"
+                                onClick={() => handleStartRename(item)}
+                              >
+                                <Pencil size={12} strokeWidth={1.6} />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                title="删除会话"
+                                aria-label="删除会话"
+                                onClick={() => setDeleteTarget(item)}
+                              >
+                                <Trash2 size={12} strokeWidth={1.6} />
+                              </Button>
+                            </div>
+                          ) : undefined
+                        }
+                      />
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* 跨工作流提示条：当用户主动打开了绑定其他工作流的历史会话时防止误改 */}
+              {boundOtherWorkflow && (
+                <div className="zf-studio-copilot-notice-wrap">
+                  <NoticeBanner
+                    tone="info"
+                    icon={<GitCompare size={13} strokeWidth={1.6} />}
+                    action={
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        onClick={handleNewSession}
+                      >
+                        为当前工作流新建
+                      </Button>
+                    }
+                  >
+                    此对话关联「{boundOtherWorkflow.name}」，当前画布为「
+                    {currentWorkflow.workflowName || currentWorkflow.workflowId}」。
+                  </NoticeBanner>
+                </div>
+              )}
+
+              {/* 对话时间线（与项目会话共用 MessagesTimeline） */}
+              <div className="zf-studio-copilot-timeline">
             {messages.length === 0 && !liveTurn ? (
               <div className="zf-studio-copilot-empty">
                 <div className="zf-studio-copilot-empty-icon">
@@ -593,7 +949,7 @@ export function StudioCopilotDrawer({
               }}
               onSelectEffort={setStudioCopilotEffort}
               onSend={handleSend}
-              onClearSession={handleResetSession}
+              onClearSession={handleNewSession}
               onInterrupt={handleInterrupt}
               isBusy={isBusy}
               queuedMessages={queuedMessages}
@@ -601,14 +957,55 @@ export function StudioCopilotDrawer({
               onRemoveQueued={removeStudioCopilotQueuedMessage}
             />
           </div>
+            </>
+          )}
         </div>
       )}
+
+      {/* 删除历史会话确认弹窗 */}
+      <Modal
+        open={deleteTarget !== null}
+        onClose={() => {
+          if (!deletingSession) setDeleteTarget(null);
+        }}
+        title="删除历史会话"
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              disabled={deletingSession}
+              onClick={() => setDeleteTarget(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              disabled={deletingSession}
+              onClick={() => void handleConfirmDelete()}
+            >
+              <Trash2 size={13} /> {deletingSession ? "删除中…" : "删除"}
+            </Button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, lineHeight: 1.6 }}>
+          {deleteTarget?.busy
+            ? `会话「${deleteTarget.title}」正在运行中。删除将立即中止当前推理并永久移除其对话记录与草稿快照。`
+            : `确认永久删除会话「${deleteTarget?.title ?? ""}」？删除后无法恢复。`}
+        </p>
+      </Modal>
 
       {/* 画布右下角悬浮智能体气泡 */}
       <button
         type="button"
-        className={`zf-studio-copilot-fab ${open ? "is-open" : ""} ${isBusy ? "is-busy" : ""}`.trim()}
-        title={open ? "收起编排助手" : "打开编排助手（在内置工作区中编辑画布）"}
+        className={`zf-studio-copilot-fab ${open ? "is-open" : ""} ${anyBusy ? "is-busy" : ""}`.trim()}
+        title={
+          open
+            ? "收起编排助手"
+            : anyBusy
+            ? "打开编排助手（有会话正在运行中）"
+            : "打开编排助手（在内置工作区中编辑画布）"
+        }
         aria-label="编排助手"
         onClick={handleToggleBubble}
       >
@@ -619,7 +1016,7 @@ export function StudioCopilotDrawer({
         ) : (
           <Bot size={20} strokeWidth={1.8} />
         )}
-        {(hasUnreadProposal || pendingApprovals.length > 0) && !open && (
+        {(anyUnreadProposal || anyPendingApprovals || otherBusyCount > 0) && !open && (
           <span className="zf-studio-copilot-fab-dot" aria-hidden="true" />
         )}
       </button>

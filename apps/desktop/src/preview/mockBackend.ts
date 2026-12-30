@@ -81,6 +81,7 @@ import type {
   PtyOpenResult,
   StudioCopilotResult,
   StudioCopilotSessionSnapshot,
+  StudioCopilotSessionSummary,
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
@@ -2492,8 +2493,15 @@ function ensureEdgesForFlow(flowId: string): EdgeRecord[] {
 }
 
 const mockChatAttachmentStore = new Map<string, ChatAttachmentPreview>();
-// 模拟编排助手历史记录，支持预览模式下验证切页与刷新恢复
+// 模拟编排助手历史记录与元数据，支持预览模式下验证多会话切换、重命名、删除与刷新恢复
 const mockStudioCopilotHistory = new Map<string, StudioCopilotHistoryRecord[]>();
+const mockStudioCopilotMeta = new Map<string, StudioCopilotSessionSummary>();
+
+function mockDeriveSessionTitle(raw: string): string {
+  const firstLine = raw.split(/\r?\n/).map((s) => s.trim()).find(Boolean) ?? "";
+  if (!firstLine) return "新对话";
+  return firstLine.length <= 36 ? firstLine : `${firstLine.slice(0, 36)}…`;
+}
 
 function decodeMockBase64Utf8(b64: string): string | null {
   try {
@@ -5170,13 +5178,73 @@ export const mockBackend = {
 
   studioCopilotReset: async (sessionId: string): Promise<void> => {
     mockStudioCopilotHistory.delete(sessionId);
+    mockStudioCopilotMeta.delete(sessionId);
+  },
+
+  studioCopilotListSessions: async (
+    workflowId?: string | null
+  ): Promise<StudioCopilotSessionSummary[]> => {
+    const filter = workflowId?.trim() || null;
+    const list = Array.from(mockStudioCopilotMeta.values()).filter((s) =>
+      filter ? s.workflow_id === filter : true
+    );
+    return list.sort((a, b) => {
+      if (a.busy !== b.busy) return a.busy ? -1 : 1;
+      return b.updated_at.localeCompare(a.updated_at);
+    });
+  },
+
+  studioCopilotRenameSession: async (
+    sessionId: string,
+    title: string
+  ): Promise<StudioCopilotSessionSummary> => {
+    const cleaned = title.trim().slice(0, 80);
+    if (!cleaned) throw new Error("会话标题不能为空");
+    const existing = mockStudioCopilotMeta.get(sessionId);
+    if (!existing) throw new Error("未找到对应的历史会话");
+    const next: StudioCopilotSessionSummary = {
+      ...existing,
+      title: cleaned,
+      title_custom: true,
+      updated_at: new Date().toISOString(),
+    };
+    mockStudioCopilotMeta.set(sessionId, next);
+    return next;
+  },
+
+  studioCopilotBindWorkflow: async (params: {
+    sessionId: string;
+    workflowId: string;
+    workflowName?: string | null;
+    entryKey?: string | null;
+    isDraft?: boolean;
+  }): Promise<StudioCopilotSessionSummary> => {
+    const cleanWf = params.workflowId.trim();
+    if (!cleanWf) throw new Error("工作流 ID 不能为空");
+    const existing = mockStudioCopilotMeta.get(params.sessionId);
+    if (!existing) throw new Error("未找到对应的历史会话");
+    const next: StudioCopilotSessionSummary = {
+      ...existing,
+      workflow_id: cleanWf,
+      workflow_name: params.workflowName?.trim() || existing.workflow_name || null,
+      entry_key: params.entryKey?.trim() || existing.entry_key || null,
+      is_draft: Boolean(params.isDraft),
+      updated_at: new Date().toISOString(),
+    };
+    mockStudioCopilotMeta.set(params.sessionId, next);
+    return next;
+  },
+
+  studioCopilotDeleteSession: async (sessionId: string): Promise<void> => {
+    mockStudioCopilotHistory.delete(sessionId);
+    mockStudioCopilotMeta.delete(sessionId);
   },
 
   studioCopilotGetState: async (sessionId?: string | null): Promise<StudioCopilotSessionSnapshot> => {
     const resolvedSid =
-      sessionId && mockStudioCopilotHistory.has(sessionId)
+      sessionId && (mockStudioCopilotHistory.has(sessionId) || mockStudioCopilotMeta.has(sessionId))
         ? sessionId
-        : Array.from(mockStudioCopilotHistory.keys()).pop() ?? sessionId ?? null;
+        : sessionId ?? Array.from(mockStudioCopilotHistory.keys()).pop() ?? null;
     const turns = resolvedSid ? mockStudioCopilotHistory.get(resolvedSid) ?? [] : [];
     const lastTurn = turns[turns.length - 1];
     const latestProposalTurn = [...turns].reverse().find((t) => Boolean(t.proposed_yaml));
@@ -5203,6 +5271,7 @@ export const mockBackend = {
           }
         : null,
       pending_approvals: [],
+      meta: resolvedSid ? mockStudioCopilotMeta.get(resolvedSid) ?? null : null,
     };
   },
 
@@ -5213,6 +5282,18 @@ export const mockBackend = {
     const sleep = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
     const rtId = request.runtime_id || "claude-code";
     const modelId = request.model_id || "claude-sonnet-4-6";
+    const existingMeta = mockStudioCopilotMeta.get(request.session_id);
+    if (
+      existingMeta &&
+      !existingMeta.is_draft &&
+      existingMeta.workflow_id &&
+      request.workflow_id &&
+      existingMeta.workflow_id !== request.workflow_id
+    ) {
+      throw new Error(
+        `当前编排助手会话已绑定工作流 \`${existingMeta.workflow_id}\`，无法直接修改 \`${request.workflow_id}\`；请新建对话或切回原工作流`
+      );
+    }
 
     emit({
       session_id: request.session_id,
@@ -5331,6 +5412,28 @@ export const mockBackend = {
       warnings: gen.warnings,
     });
     mockStudioCopilotHistory.set(request.session_id, list);
+    const nowIso = new Date().toISOString();
+    mockStudioCopilotMeta.set(request.session_id, {
+      session_id: request.session_id,
+      title:
+        existingMeta?.title_custom
+          ? existingMeta.title
+          : existingMeta?.title && existingMeta.title !== "新对话"
+          ? existingMeta.title
+          : mockDeriveSessionTitle(request.message),
+      title_custom: Boolean(existingMeta?.title_custom),
+      workflow_id: request.workflow_id?.trim() || existingMeta?.workflow_id || null,
+      workflow_name: request.workflow_name?.trim() || existingMeta?.workflow_name || null,
+      entry_key: request.entry_key?.trim() || existingMeta?.entry_key || null,
+      is_draft: Boolean(request.is_draft),
+      created_at: existingMeta?.created_at ?? nowIso,
+      updated_at: nowIso,
+      turn_count: list.length,
+      last_runtime_id: rtId,
+      last_model_id: modelId,
+      has_proposal: true,
+      busy: false,
+    });
 
     emit({
       session_id: request.session_id,
