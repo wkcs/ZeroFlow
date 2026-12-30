@@ -555,6 +555,7 @@ CREATE TABLE IF NOT EXISTS bots (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    avatar TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     tags_json TEXT NOT NULL DEFAULT '[]',
     runtime_id TEXT,

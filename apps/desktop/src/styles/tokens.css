@@ -166,6 +166,16 @@
   --zf-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.4);
   --zf-shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.56);
   --zf-backdrop: rgba(8, 8, 10, 0.72);
+
+  /* 群聊实色温润气泡令牌（暗色：暖炭与深灰层级，柔和克制无蓝色） */
+  --zf-chat-stage-bg: var(--zf-bg-canvas);
+  --zf-chat-bubble-self-bg: #2b2927;
+  --zf-chat-bubble-self-fg: #f2efe9;
+  --zf-chat-bubble-self-border: #3d3935;
+  --zf-chat-bubble-peer-bg: #1e1f22;
+  --zf-chat-bubble-peer-border: #2e3036;
+  --zf-chat-mention-bg: rgba(232, 174, 134, 0.14);
+  --zf-chat-mention-fg: #efb894;
 }
 
 [data-mode="light"] {
@@ -220,6 +230,16 @@
   --zf-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.08);
   --zf-shadow-lg: 0 20px 44px rgba(0, 0, 0, 0.14);
   --zf-backdrop: rgba(15, 16, 18, 0.36);
+
+  /* 群聊实色温润气泡令牌（亮色：暖砂米与纯白纸面，告别浅天蓝与死黑块） */
+  --zf-chat-stage-bg: var(--zf-bg-canvas);
+  --zf-chat-bubble-self-bg: #f2ede6;
+  --zf-chat-bubble-self-fg: #1f1c18;
+  --zf-chat-bubble-self-border: #e4dcd0;
+  --zf-chat-bubble-peer-bg: #ffffff;
+  --zf-chat-bubble-peer-border: #e7e5e0;
+  --zf-chat-mention-bg: rgba(154, 79, 37, 0.10);
+  --zf-chat-mention-fg: #9a4f25;
 }
 
 /* ==========================================================================

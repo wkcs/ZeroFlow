@@ -1,58 +1,46 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
-  Archive,
-  ArrowRightLeft,
   Bot,
-  Check,
-  Copy,
-  FileCode2,
   HeartPulse,
-  Link2,
-  MessageSquare,
-  PanelRightClose,
-  PanelRightOpen,
-  Pencil,
   Plus,
-  Power,
-  Send,
   ServerCog,
-  ShieldCheck,
-  Sparkles,
-  Trash2,
-  UserPlus,
+  Settings2,
   Users,
 } from "lucide-react";
 import { api } from "../api";
+import { AssistantConfigModal } from "../components/assistants/AssistantConfigModal";
+import { BOT_AVATAR_PRESETS, BotAvatar } from "../components/assistants/BotAvatar";
+import { RoomChatStage } from "../components/assistants/RoomChatStage";
+import { RoomInfoDrawer } from "../components/assistants/RoomInfoDrawer";
+import { ChatComposer } from "../components/chat/ChatComposer";
+import { MessagesTimeline } from "../components/chat/MessagesTimeline";
+import type { ChatAttachment, LiveStreamingTurn } from "../components/chat/chatTypes";
 import {
-  Badge,
   Button,
+  DropdownMenu,
   EmptyState,
   Field,
   Input,
   Modal,
+  Popover,
   Select,
-  Tabs,
   Textarea,
   TitlebarPortal,
   toast,
 } from "../components/ui";
 import type {
   ActionItemRecord,
-  AutonomyDecision,
   BotAuditLogRecord,
-  BotAutonomyConfig,
-  BotConfig,
   BotDetailView,
   BotSummaryRecord,
-  BotWorkflowBindingMode,
   ChannelAccountRecord,
+  ChannelPluginInfo,
   CollaborationRoomRecord,
   DaemonServiceInstallDto,
   DaemonStatusDto,
   RoomDetailView,
   RuntimeView,
-  WorkflowOptimizationReportDto,
+  TranscriptItemRecord,
 } from "../types";
 import {
   resolveModelDisplayInfo,
@@ -64,47 +52,26 @@ interface Props {
 }
 
 type SelectionKind = "bot" | "room";
-type InspectorTab = "mode" | "actions" | "bindings" | "memory" | "audit";
+type ListFilterKind = "all" | "bot" | "room";
 
-type EditableAutonomyKey = Exclude<
-  keyof BotAutonomyConfig,
-  "delete_resources" | "custom"
->;
-
-const AUTONOMY_ACTION_ROWS: Array<{ key: EditableAutonomyKey; label: string }> = [
-  { key: "start_workflow", label: "发起工作流" },
-  { key: "steer_workflow", label: "调控运行中流" },
-  { key: "submit_approval", label: "提交审批决策" },
-  { key: "propose_workflow_edit", label: "生成工作流优化草案" },
-  { key: "publish_workflow_edit", label: "发布工作流变更" },
-  { key: "create_external_group", label: "拉起外部飞书群" },
-  { key: "send_external_message", label: "向外部通道发消息" },
-  { key: "delegate_to_bot", label: "向其他助手委托任务" },
-];
-
-const AUTONOMY_DECISION_OPTIONS: Array<{ value: AutonomyDecision; label: string }> = [
-  { value: "allow", label: "自动允许" },
-  { value: "confirm", label: "需人工确认" },
-  { value: "deny", label: "禁止" },
-];
-
-interface LocalChatMsg {
-  id: string;
-  role: "user" | "assistant" | "system";
-  content: string;
-  meta?: string;
-}
+const EFFORT_OPTIONS_FALLBACK = ["low", "medium", "high"];
 
 /**
- * ZeroFlow v8.0「助手（Assistants）」一级全贴边无缝工作台视图：
- * - 零写死角色枚举：用户可自由创建、克隆、启停、删除任意数量 Bot；
- * - 左栏同时管理自定义助手与协作群聊（支持站内多 Bot 群与真实拉起飞书群双向桥接）；
- * - 选中群聊时支持群内 @bot_id 点名、群共享黑板、邀请成员与受 max_bot_hops 保护的 Bot 委托。
+ * ZeroFlow v8.0「助手与群聊」极简两栏 IM 工作台：
+ * - 左栏：微信 / 飞书式清爽会话列表（圆角头像、飞书在线小绿点、模型/目标副标题）；
+ * - 1v1 助手对话：直接复用 ZeroFlow 原生 MessagesTimeline 与 ChatComposer（可实时切换运行时 / 模型 / 推理强度）；
+ * - 协作群聊：采用 RoomChatStage（仅显示最终消息，省略工具轨迹）；
+ * - 所有低频配置收进按需展开的右侧设置抽屉（AssistantSettingsDrawer / RoomInfoDrawer）。
  */
 export function AssistantsView({ runtimeConfigs }: Props) {
   const [daemon, setDaemon] = useState<DaemonStatusDto | null>(null);
+  const [daemonBusy, setDaemonBusy] = useState(false);
+  const [daemonPopOpen, setDaemonPopOpen] = useState(false);
+  const daemonTriggerRef = useRef<HTMLButtonElement | null>(null);
+
   const [bots, setBots] = useState<BotSummaryRecord[]>([]);
   const [rooms, setRooms] = useState<CollaborationRoomRecord[]>([]);
+  const [channelPlugins, setChannelPlugins] = useState<ChannelPluginInfo[]>([]);
   const [channelAccounts, setChannelAccounts] = useState<ChannelAccountRecord[]>([]);
 
   const [selectionKind, setSelectionKind] = useState<SelectionKind>("bot");
@@ -113,34 +80,33 @@ export function AssistantsView({ runtimeConfigs }: Props) {
   const [detail, setDetail] = useState<BotDetailView | null>(null);
   const [roomDetail, setRoomDetail] = useState<RoomDetailView | null>(null);
   const [actions, setActions] = useState<ActionItemRecord[]>([]);
-
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("mode");
-  const [tagFilter, setTagFilter] = useState("");
-  const [messagesByBot, setMessagesByBot] = useState<Record<string, LocalChatMsg[]>>({});
-  const [draft, setDraft] = useState("");
-  const [roomDraft, setRoomDraft] = useState("");
-  const [sending, setSending] = useState(false);
-
-  // 记忆编辑状态
-  const [selectedMemFile, setSelectedMemFile] = useState("SOUL.md");
-  const [memContent, setMemContent] = useState("");
-  const [memSaving, setMemSaving] = useState(false);
-
-  // M4: 工作流优化体检、审计日志与 Daemon 启停
   const [auditLogs, setAuditLogs] = useState<BotAuditLogRecord[]>([]);
-  const [optWfId, setOptWfId] = useState("demo-workflow");
-  const [optInstruction, setOptInstruction] = useState("");
-  const [optBusy, setOptBusy] = useState(false);
-  const [optReport, setOptReport] = useState<WorkflowOptimizationReportDto | null>(null);
-  const [daemonBusy, setDaemonBusy] = useState(false);
 
-  // 新建助手弹窗
+  const [searchQuery, setSearchQuery] = useState("");
+  const [listFilter, setListFilter] = useState<ListFilterKind>("all");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
+  // 1v1 对话时间线（按 bot_id 缓存标准 TranscriptItemRecord，复用 MessagesTimeline）
+  const [transcriptsByBot, setTranscriptsByBot] = useState<
+    Record<string, TranscriptItemRecord[]>
+  >({});
+  const nextMsgIdRef = useRef(1);
+  const [sending, setSending] = useState(false);
+  const [liveTurn, setLiveTurn] = useState<LiveStreamingTurn | null>(null);
+
+  // 群聊输入草稿
+  const [roomDraft, setRoomDraft] = useState("");
+
+  // 新建助手弹窗（支持直接选择运行时、模型与推理强度）
   const [createOpen, setCreateOpen] = useState(false);
   const [newId, setNewId] = useState("");
   const [newName, setNewName] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [newTags, setNewTags] = useState("");
+  const [newAvatar, setNewAvatar] = useState("preset:hoodie");
   const [newRuntime, setNewRuntime] = useState("");
+  const [newModel, setNewModel] = useState("");
+  const [newEffort, setNewEffort] = useState("");
 
   // 新建协作群聊 / 拉飞书群弹窗
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
@@ -152,80 +118,31 @@ export function AssistantsView({ runtimeConfigs }: Props) {
   const [newRoomExtAcc, setNewRoomExtAcc] = useState("");
   const [newRoomMaxHops, setNewRoomMaxHops] = useState("3");
 
-  // 群聊右栏操作（邀请 Bot / 快捷委托）
-  const [inviteBotId, setInviteBotId] = useState("");
-  const [delegateFrom, setDelegateFrom] = useState("");
-  const [delegateTo, setDelegateTo] = useState("");
-  const [delegateBrief, setDelegateBrief] = useState("");
-
-  // 快捷新增行动项 / 工作流绑定 / 通道绑定
-  const [newActionTitle, setNewActionTitle] = useState("");
-  const [bindWfId, setBindWfId] = useState("*");
-  const [bindWfMode, setBindWfMode] = useState<BotWorkflowBindingMode>("supervisor");
-  const [bindNotifyTarget, setBindNotifyTarget] = useState("");
-  const [bindChAccount, setBindChAccount] = useState("");
-
-  // 阶段 5：定时例程 / 事件触发器表单与 bot.toml 原始编辑 Modal
-  const [newRoutineCron, setNewRoutineCron] = useState("0 18 * * 5");
-  const [newRoutinePrompt, setNewRoutinePrompt] = useState("");
-  const [newRoutineTarget, setNewRoutineTarget] = useState("");
-  const [newTriggerEvents, setNewTriggerEvents] = useState("approval-updated, flow-updated");
-  const [newTriggerCooldown, setNewTriggerCooldown] = useState("60");
-  const [newTriggerPrompt, setNewTriggerPrompt] = useState("");
-  const [configSaving, setConfigSaving] = useState(false);
+  // bot.toml 原文编辑 Modal
   const [tomlModalOpen, setTomlModalOpen] = useState(false);
   const [tomlPath, setTomlPath] = useState("");
   const [tomlDraft, setTomlDraft] = useState("");
   const [tomlError, setTomlError] = useState<string | null>(null);
   const [tomlSaving, setTomlSaving] = useState(false);
 
-  // 阶段 7：窄屏响应式折叠、群共享黑板在线编辑与开机自启服务弹窗
-  const [viewportWidth, setViewportWidth] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth : 1440
-  );
-  const [inspectorOpen, setInspectorOpen] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 1040 : true
-  );
-  const [editingBlackboard, setEditingBlackboard] = useState(false);
-  const [bbGoalDraft, setBbGoalDraft] = useState("");
-  const [bbFlowsDraft, setBbFlowsDraft] = useState("");
-  const [bbNotesDraft, setBbNotesDraft] = useState("");
-  const [bbSaving, setBbSaving] = useState(false);
+  // Daemon 开机自启服务 Modal
   const [serviceModalOpen, setServiceModalOpen] = useState(false);
   const [serviceBusy, setServiceBusy] = useState(false);
   const [serviceInfo, setServiceInfo] = useState<DaemonServiceInstallDto | null>(null);
 
-  useEffect(() => {
-    const onResize = () => {
-      const w = window.innerWidth;
-      setViewportWidth((prev) => {
-        // 从宽屏跨入窄屏（<1040px）时自动折叠右栏，防止挤压中栏对话区
-        if (prev >= 1040 && w < 1040) {
-          setInspectorOpen(false);
-        }
-        return w;
-      });
-    };
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-
-  useEffect(() => {
-    // 切换群聊时重置黑板编辑态
-    setEditingBlackboard(false);
-  }, [selectedRoomId]);
-
   const loadList = useCallback(async () => {
     try {
-      const [ds, botList, roomList, accs] = await Promise.all([
+      const [ds, botList, roomList, plugs, accs] = await Promise.all([
         api.daemonStatus(),
         api.listBots(),
         api.listRooms(false),
+        api.listChannelPlugins(),
         api.listChannelAccounts(),
       ]);
       setDaemon(ds);
       setBots(botList);
       setRooms(roomList);
+      setChannelPlugins(plugs);
       setChannelAccounts(accs);
       setSelectedBotId((prev) => {
         if (prev && botList.some((b) => b.id === prev)) return prev;
@@ -242,12 +159,14 @@ export function AssistantsView({ runtimeConfigs }: Props) {
 
   const loadBotDetail = useCallback(async (botId: string) => {
     try {
-      const [d, acts] = await Promise.all([
+      const [d, acts, logs] = await Promise.all([
         api.showBot(botId),
         api.listActionItems({ active_only: false }),
+        api.listBotAuditLogs(botId, 30),
       ]);
       setDetail(d);
       setActions(acts);
+      setAuditLogs(logs);
     } catch (e) {
       toast.err(`读取助手详情失败：${String(e)}`);
     }
@@ -257,28 +176,27 @@ export function AssistantsView({ runtimeConfigs }: Props) {
     try {
       const d = await api.showRoom(roomId);
       setRoomDetail(d);
-      const roomBotIds = d.members.filter((m) => m.member_kind === "bot").map((m) => m.member_id);
-      if (roomBotIds.length >= 1) {
-        setDelegateFrom((prev) => (prev && roomBotIds.includes(prev) ? prev : roomBotIds[0]));
-      }
-      if (roomBotIds.length >= 2) {
-        setDelegateTo((prev) => (prev && roomBotIds.includes(prev) ? prev : roomBotIds[1]));
-      } else if (roomBotIds.length === 1) {
-        setDelegateTo(roomBotIds[0]);
-      }
     } catch (e) {
       toast.err(`读取群聊详情失败：${String(e)}`);
     }
   }, []);
 
-  const loadMemory = useCallback(async (botId: string, file: string) => {
+  const refreshActions = useCallback(async () => {
     try {
-      const content = await api.readBotMemoryFile(botId, file);
-      setMemContent(content);
+      setActions(await api.listActionItems({ active_only: false }));
     } catch {
-      setMemContent("");
+      // 忽略次要刷新异常
     }
   }, []);
+
+  const refreshAudit = useCallback(async () => {
+    if (!detail) return;
+    try {
+      setAuditLogs(await api.listBotAuditLogs(detail.config.id, 30));
+    } catch {
+      // 忽略次要刷新异常
+    }
+  }, [detail]);
 
   useEffect(() => {
     void loadList();
@@ -300,117 +218,353 @@ export function AssistantsView({ runtimeConfigs }: Props) {
     }
   }, [selectionKind, selectedRoomId, loadRoomDetail]);
 
-  useEffect(() => {
-    if (selectionKind === "bot" && selectedBotId && inspectorTab === "memory") {
-      void loadMemory(selectedBotId, selectedMemFile);
+  // 汇总每个助手的飞书在线状态（用于头像绿点）
+  const onlineBotIds = useMemo(() => {
+    const connectedAccIds = new Set(
+      channelAccounts.filter((a) => a.status === "connected").map((a) => a.id)
+    );
+    const set = new Set<string>();
+    if (detail && detail.config.channel_bindings.some((cb) => connectedAccIds.has(cb.account_id))) {
+      set.add(detail.config.id);
     }
-  }, [selectionKind, selectedBotId, selectedMemFile, inspectorTab, loadMemory]);
-
-  useEffect(() => {
-    if (selectionKind === "bot" && selectedBotId && inspectorTab === "audit") {
-      void api
-        .listBotAuditLogs(selectedBotId, 30)
-        .then(setAuditLogs)
-        .catch(() => setAuditLogs([]));
-    }
-  }, [selectionKind, selectedBotId, inspectorTab]);
+    return set;
+  }, [channelAccounts, detail]);
 
   const filteredBots = useMemo(() => {
-    const q = tagFilter.trim().toLowerCase();
+    if (listFilter === "room") return [];
+    const q = searchQuery.trim().toLowerCase();
     if (!q) return bots;
     return bots.filter(
       (b) =>
-        b.id.toLowerCase().includes(q) ||
         b.name.toLowerCase().includes(q) ||
+        b.id.toLowerCase().includes(q) ||
         b.tags.some((t) => t.toLowerCase().includes(q))
     );
-  }, [bots, tagFilter]);
+  }, [bots, searchQuery, listFilter]);
 
   const filteredRooms = useMemo(() => {
-    const q = tagFilter.trim().toLowerCase();
+    if (listFilter === "bot") return [];
+    const q = searchQuery.trim().toLowerCase();
     if (!q) return rooms;
     return rooms.filter(
       (r) =>
         r.name.toLowerCase().includes(q) ||
-        r.blackboard.goal.toLowerCase().includes(q) ||
-        (r.external_chat_id ?? "").toLowerCase().includes(q)
+        r.id.toLowerCase().includes(q) ||
+        r.blackboard.goal.toLowerCase().includes(q)
     );
-  }, [rooms, tagFilter]);
+  }, [rooms, searchQuery, listFilter]);
 
-  const runtimeOptions = useMemo(() => {
-    return [
-      { value: "", label: "自动选择已启用运行时" },
-      ...runtimeConfigs.map((r) => ({
-        value: r.runtime_id,
-        label: r.display_name || r.runtime_id,
+  // 计算当前选中助手给 ChatComposer 使用的运行时 / 模型 / 推理强度
+  const effectiveRuntimeId = useMemo(() => {
+    const configured = detail?.config.execution.runtime_id?.trim() ?? "";
+    if (configured && runtimeConfigs.some((r) => r.runtime_id === configured)) {
+      return configured;
+    }
+    return runtimeConfigs.find((r) => r.enabled)?.runtime_id ?? runtimeConfigs[0]?.runtime_id ?? "";
+  }, [detail?.config.execution.runtime_id, runtimeConfigs]);
+
+  const effectiveRuntimeObj = useMemo(
+    () => runtimeConfigs.find((r) => r.runtime_id === effectiveRuntimeId) ?? null,
+    [runtimeConfigs, effectiveRuntimeId]
+  );
+
+  const effectiveModelId = useMemo(() => {
+    const configured = detail?.config.execution.model?.trim() ?? "";
+    if (configured) return configured;
+    return (
+      effectiveRuntimeObj?.default_model ??
+      effectiveRuntimeObj?.scan?.models?.[0]?.id ??
+      ""
+    );
+  }, [detail?.config.execution.model, effectiveRuntimeObj]);
+
+  const effectiveEffort = useMemo(() => {
+    const configured = detail?.config.execution.reasoning_effort?.trim() ?? "";
+    if (configured) return configured;
+    const modelObj = effectiveRuntimeObj?.scan?.models?.find((m) => m.id === effectiveModelId);
+    return (
+      modelObj?.default_reasoning_effort ??
+      effectiveRuntimeObj?.default_reasoning_effort ??
+      ""
+    );
+  }, [detail?.config.execution.reasoning_effort, effectiveRuntimeObj, effectiveModelId]);
+
+  // 顶栏副标题友好展示信息（禁止裸露原始 ID）
+  const activeRuntimeLabel = effectiveRuntimeId
+    ? resolveRuntimeDisplayName(runtimeConfigs, effectiveRuntimeId)
+    : "";
+  const activeModelInfo = effectiveModelId
+    ? resolveModelDisplayInfo(runtimeConfigs, effectiveRuntimeId, effectiveModelId)
+    : null;
+
+  // 新建助手弹窗内的联动选项
+  const createRtObj = useMemo(
+    () => runtimeConfigs.find((r) => r.runtime_id === newRuntime) ?? null,
+    [runtimeConfigs, newRuntime]
+  );
+  const createModelOptions = useMemo(
+    () => [
+      { value: "", label: "跟随运行时默认模型" },
+      ...(createRtObj?.scan?.models ?? []).map((m) => ({
+        value: m.id,
+        label: resolveModelDisplayInfo(runtimeConfigs, createRtObj?.runtime_id, m.id).label,
       })),
+    ],
+    [createRtObj, runtimeConfigs]
+  );
+  const createEffortOptions = useMemo(() => {
+    const matched = createRtObj?.scan?.models?.find((m) => m.id === newModel);
+    const list =
+      matched?.supported_reasoning_efforts && matched.supported_reasoning_efforts.length > 0
+        ? matched.supported_reasoning_efforts
+        : EFFORT_OPTIONS_FALLBACK;
+    return [
+      { value: "", label: "跟随默认推理强度" },
+      ...list.map((eff) => ({ value: eff, label: eff })),
     ];
-  }, [runtimeConfigs]);
+  }, [createRtObj, newModel]);
 
-  const currentMessages = selectedBotId ? messagesByBot[selectedBotId] ?? [] : [];
+  const activeBotTranscript = useMemo(
+    () => (detail ? transcriptsByBot[detail.config.id] ?? [] : []),
+    [detail, transcriptsByBot]
+  );
+
+  const appendTranscriptItem = useCallback(
+    (botId: string, item: Omit<TranscriptItemRecord, "id">) => {
+      const id = nextMsgIdRef.current++;
+      const full: TranscriptItemRecord = { id, ...item };
+      setTranscriptsByBot((prev) => ({
+        ...prev,
+        [botId]: [...(prev[botId] ?? []), full],
+      }));
+    },
+    []
+  );
+
+  // 通过 ChatComposer 实时切换运行时 / 模型 / 推理强度
+  const handleComposerSelectModel = async (
+    runtimeId: string,
+    modelId: string,
+    defaultEffort?: string
+  ) => {
+    if (!detail) return;
+    try {
+      const updated = await api.updateBotConfig({
+        ...detail.config,
+        execution: {
+          ...detail.config.execution,
+          runtime_id: runtimeId || null,
+          model: modelId || null,
+          reasoning_effort: defaultEffort || null,
+        },
+      });
+      setDetail(updated);
+      await loadList();
+    } catch (e) {
+      toast.err(`切换模型失败：${String(e)}`);
+    }
+  };
+
+  const handleComposerSelectEffort = async (effort: string) => {
+    if (!detail) return;
+    try {
+      const updated = await api.updateBotConfig({
+        ...detail.config,
+        execution: {
+          ...detail.config.execution,
+          reasoning_effort: effort || null,
+        },
+      });
+      setDetail(updated);
+    } catch (e) {
+      toast.err(`切换推理强度失败：${String(e)}`);
+    }
+  };
+
+  const handleSendBotChat = async (payload: {
+    text: string;
+    attachments: ChatAttachment[];
+    slashCommand?: string;
+  }) => {
+    const text = payload.text.trim();
+    if (!detail || !text || sending) return;
+    const botId = detail.config.id;
+    const now = new Date().toISOString();
+
+    appendTranscriptItem(botId, {
+      flow_id: `bot:${botId}`,
+      channel: "plain",
+      node_key: null,
+      attempt: 1,
+      role: "human",
+      runtime_id: null,
+      model_id: null,
+      content: text,
+      metadata_json: "{}",
+      created_at: now,
+    });
+
+    setSending(true);
+    setLiveTurn({
+      runtime_id: effectiveRuntimeId || "default",
+      model_id: effectiveModelId || null,
+      startedAt: Date.now(),
+      thinking: "",
+      thinkingStartedAt: null,
+      thinkingDoneAt: null,
+      tool_calls: [],
+      child_nodes: [],
+      work_entries: [],
+      content: "",
+      statusText: "正在思考…",
+      warnings: [],
+    });
+
+    try {
+      const resp = await api.chatWithBot({
+        bot_id: botId,
+        message: text,
+        session_scope: "desktop:main",
+        profile: "interactive",
+      });
+      appendTranscriptItem(botId, {
+        flow_id: `bot:${botId}`,
+        channel: "plain",
+        node_key: null,
+        attempt: 1,
+        role: "assistant",
+        runtime_id: resp.runtime_id,
+        model_id: resp.model,
+        content: resp.reply || "（无回复内容）",
+        metadata_json: "{}",
+        created_at: new Date().toISOString(),
+      });
+    } catch (e) {
+      appendTranscriptItem(botId, {
+        flow_id: `bot:${botId}`,
+        channel: "plain",
+        node_key: null,
+        attempt: 1,
+        role: "system",
+        runtime_id: null,
+        model_id: null,
+        content: `调用失败：${String(e)}`,
+        metadata_json: "{}",
+        created_at: new Date().toISOString(),
+      });
+    } finally {
+      setLiveTurn(null);
+      setSending(false);
+    }
+  };
+
+  const handleRunHeartbeat = async () => {
+    if (!detail || sending) return;
+    const botId = detail.config.id;
+    setSending(true);
+    try {
+      const res = await api.runBotHeartbeat(botId);
+      appendTranscriptItem(botId, {
+        flow_id: `bot:${botId}`,
+        channel: "plain",
+        node_key: null,
+        attempt: 1,
+        role: res.silent ? "system" : "assistant",
+        runtime_id: res.runtime_id,
+        model_id: res.model,
+        content: res.silent ? `自检完成：无异常（${res.silence_token}）` : res.output,
+        metadata_json: "{}",
+        created_at: new Date().toISOString(),
+      });
+    } catch (e) {
+      toast.err(`自检失败：${String(e)}`);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleSendRoom = async () => {
+    if (!roomDetail || !roomDraft.trim() || sending) return;
+    const text = roomDraft.trim();
+    setRoomDraft("");
+    setSending(true);
+    try {
+      await api.sendRoomMessage(roomDetail.room.id, text, {
+        senderKind: "human",
+        senderId: "owner",
+        triggerBots: true,
+      });
+      await loadRoomDetail(roomDetail.room.id);
+    } catch (e) {
+      toast.err(`群消息发送失败：${String(e)}`);
+    } finally {
+      setSending(false);
+    }
+  };
 
   const handleCreateBot = async () => {
-    if (!newId.trim() || !newName.trim()) {
+    const id = newId.trim();
+    const name = newName.trim();
+    if (!id || !name) {
       toast.err("请填写助手 ID 与名称");
       return;
     }
     try {
-      const tags = newTags
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
       const created = await api.createBot({
-        id: newId.trim(),
-        name: newName.trim(),
+        id,
+        name,
         description: newDesc.trim(),
-        tags,
+        avatar: newAvatar || null,
+        tags: newTags
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean),
         runtime_id: newRuntime || null,
+        model: newModel || null,
       });
-      toast.ok(`已创建助手「${created.config.name}」`);
+      if (newEffort) {
+        await api.updateBotConfig({
+          ...created.config,
+          execution: { ...created.config.execution, reasoning_effort: newEffort },
+        });
+      }
       setCreateOpen(false);
       setNewId("");
       setNewName("");
       setNewDesc("");
       setNewTags("");
+      setNewAvatar("preset:hoodie");
       setNewRuntime("");
+      setNewModel("");
+      setNewEffort("");
       await loadList();
       setSelectionKind("bot");
       setSelectedBotId(created.config.id);
+      toast.ok(`已创建助手「${created.config.name}」`);
     } catch (e) {
-      toast.err(`创建失败：${String(e)}`);
+      toast.err(`创建助手失败：${String(e)}`);
     }
   };
 
   const handleCreateRoom = async () => {
-    if (!newRoomName.trim()) {
-      toast.err("请填写群聊名称");
-      return;
-    }
-    if (newRoomBots.length === 0) {
-      toast.err("请至少选择一个助手加入群聊");
+    const name = newRoomName.trim();
+    if (!name || newRoomBots.length === 0) {
+      toast.err("请填写群聊名称并至少选择 1 个助手");
       return;
     }
     try {
-      const memberIds = newRoomMembers
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const maxHops = Number.parseInt(newRoomMaxHops, 10);
       const created = await api.createRoom({
-        name: newRoomName.trim(),
+        name,
         goal: newRoomGoal.trim(),
         bot_ids: newRoomBots,
-        member_ids: memberIds,
-        primary_bot_id: newRoomBots[0],
+        member_ids: newRoomMembers
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
         linked_flow_id: newRoomFlowId.trim() || null,
         external_account_id: newRoomExtAcc || null,
-        max_bot_hops: Number.isFinite(maxHops) && maxHops > 0 ? maxHops : 3,
+        max_bot_hops: Number.parseInt(newRoomMaxHops, 10) || 3,
       });
-      toast.ok(
-        created.room.external_chat_id
-          ? `已拉起飞书协作群「${created.room.name}」`
-          : `已创建站内协作群「${created.room.name}」`
-      );
       setCreateRoomOpen(false);
       setNewRoomName("");
       setNewRoomGoal("");
@@ -423,244 +577,13 @@ export function AssistantsView({ runtimeConfigs }: Props) {
       setSelectionKind("room");
       setSelectedRoomId(created.room.id);
       setRoomDetail(created);
+      toast.ok(
+        created.room.external_chat_id
+          ? `已拉起飞书群「${created.room.name}」`
+          : `已创建站内协作群「${created.room.name}」`
+      );
     } catch (e) {
       toast.err(`创建群聊失败：${String(e)}`);
-    }
-  };
-
-  const handleToggleRoomBot = (botId: string) => {
-    setNewRoomBots((prev) =>
-      prev.includes(botId) ? prev.filter((id) => id !== botId) : [...prev, botId]
-    );
-  };
-
-  const handleSendBot = async () => {
-    if (!selectedBotId || !draft.trim() || sending) return;
-    const text = draft.trim();
-    setDraft("");
-    setSending(true);
-    setMessagesByBot((prev) => ({
-      ...prev,
-      [selectedBotId]: [
-        ...(prev[selectedBotId] ?? []),
-        { id: `u-${Date.now()}`, role: "user", content: text },
-      ],
-    }));
-    try {
-      const resp = await api.chatWithBot({
-        bot_id: selectedBotId,
-        message: text,
-        session_scope: `desktop:${selectedBotId}`,
-        profile: "interactive",
-      });
-      const rtName = resolveRuntimeDisplayName(runtimeConfigs, resp.runtime_id);
-      const modelInfo = resolveModelDisplayInfo(runtimeConfigs, resp.runtime_id, resp.model);
-      setMessagesByBot((prev) => ({
-        ...prev,
-        [selectedBotId]: [
-          ...(prev[selectedBotId] ?? []),
-          {
-            id: `a-${Date.now()}`,
-            role: "assistant",
-            content: resp.reply,
-            meta: `${rtName} · ${modelInfo.label}`,
-          },
-        ],
-      }));
-    } catch (e) {
-      setMessagesByBot((prev) => ({
-        ...prev,
-        [selectedBotId]: [
-          ...(prev[selectedBotId] ?? []),
-          { id: `e-${Date.now()}`, role: "system", content: `调用失败：${String(e)}` },
-        ],
-      }));
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const handleSendRoom = async () => {
-    if (!selectedRoomId || !roomDraft.trim() || sending) return;
-    const text = roomDraft.trim();
-    setRoomDraft("");
-    setSending(true);
-    try {
-      await api.sendRoomMessage(selectedRoomId, text, {
-        senderKind: "human",
-        senderId: "owner",
-        triggerBots: true,
-      });
-      await loadRoomDetail(selectedRoomId);
-    } catch (e) {
-      toast.err(`群消息发送失败：${String(e)}`);
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const handleDelegate = async () => {
-    if (!selectedRoomId || !delegateFrom || !delegateTo || !delegateBrief.trim() || sending) return;
-    setSending(true);
-    try {
-      await api.delegateRoomBot(selectedRoomId, delegateFrom, delegateTo, delegateBrief.trim(), 0);
-      setDelegateBrief("");
-      await loadRoomDetail(selectedRoomId);
-      toast.ok(`已完成委托：${delegateFrom} → ${delegateTo}`);
-    } catch (e) {
-      toast.err(String(e));
-      await loadRoomDetail(selectedRoomId);
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const handleInviteRoomBot = async () => {
-    if (!selectedRoomId || !inviteBotId) return;
-    try {
-      const next = await api.inviteRoomMembers(selectedRoomId, [inviteBotId], []);
-      setRoomDetail(next);
-      setInviteBotId("");
-      toast.ok("已邀请助手入群");
-    } catch (e) {
-      toast.err(`邀请失败：${String(e)}`);
-    }
-  };
-
-  const handleArchiveRoom = async () => {
-    if (!roomDetail) return;
-    try {
-      await api.archiveRoom(roomDetail.room.id, false);
-      toast.ok(`已归档群聊「${roomDetail.room.name}」`);
-      setSelectedRoomId(null);
-      setRoomDetail(null);
-      await loadList();
-    } catch (e) {
-      toast.err(`归档失败：${String(e)}`);
-    }
-  };
-
-  const handleHeartbeat = async () => {
-    if (!selectedBotId || sending) return;
-    setSending(true);
-    try {
-      const res = await api.runBotHeartbeat(selectedBotId);
-      setMessagesByBot((prev) => ({
-        ...prev,
-        [selectedBotId]: [
-          ...(prev[selectedBotId] ?? []),
-          {
-            id: `hb-${Date.now()}`,
-            role: "system",
-            content: res.silent
-              ? `周期自检完成：无待办阻塞（${res.silence_token}）`
-              : `周期自检反馈：\n${res.output}`,
-          },
-        ],
-      }));
-    } catch (e) {
-      toast.err(`自检失败：${String(e)}`);
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const handleToggleEnabled = async () => {
-    if (!detail) return;
-    try {
-      const next = await api.setBotEnabled(detail.config.id, !detail.config.enabled);
-      setDetail(next);
-      await loadList();
-    } catch (e) {
-      toast.err(`切换状态失败：${String(e)}`);
-    }
-  };
-
-  const handleClone = async () => {
-    if (!detail) return;
-    try {
-      const cloned = await api.cloneBot(detail.config.id, `${detail.config.id}-copy`);
-      toast.ok(`已克隆为「${cloned.config.name}」`);
-      await loadList();
-      setSelectionKind("bot");
-      setSelectedBotId(cloned.config.id);
-    } catch (e) {
-      toast.err(`克隆失败：${String(e)}`);
-    }
-  };
-
-  const handleDelete = async () => {
-    if (!detail) return;
-    try {
-      await api.deleteBot(detail.config.id, false);
-      toast.ok(`已归档助手「${detail.config.name}」`);
-      setSelectedBotId(null);
-      await loadList();
-    } catch (e) {
-      toast.err(`删除失败：${String(e)}`);
-    }
-  };
-
-  const handleSaveMemory = async () => {
-    if (!selectedBotId) return;
-    setMemSaving(true);
-    try {
-      await api.writeBotMemoryFile(selectedBotId, selectedMemFile, memContent);
-      toast.ok(`已保存 ${selectedMemFile}`);
-    } catch (e) {
-      toast.err(`保存记忆失败：${String(e)}`);
-    } finally {
-      setMemSaving(false);
-    }
-  };
-
-  const handleAddAction = async () => {
-    if (!newActionTitle.trim()) return;
-    try {
-      await api.addActionItem({
-        title: newActionTitle.trim(),
-        owner_kind: "human",
-        owner_ref: "owner",
-        creator_bot_id: selectionKind === "bot" ? selectedBotId : null,
-        linked_room_id: selectionKind === "room" ? selectedRoomId : null,
-      });
-      setNewActionTitle("");
-      if (selectionKind === "bot" && selectedBotId) await loadBotDetail(selectedBotId);
-      if (selectionKind === "room" && selectedRoomId) await loadRoomDetail(selectedRoomId);
-    } catch (e) {
-      toast.err(`新增行动项失败：${String(e)}`);
-    }
-  };
-
-  const handleBindWf = async () => {
-    if (!detail || !bindWfId.trim()) return;
-    try {
-      const next = await api.bindBotWorkflow(detail.config.id, {
-        id: "",
-        workflow_id: bindWfId.trim(),
-        mode: bindWfMode,
-        description: "",
-        events: bindWfMode === "supervisor" ? ["approval_requested", "review_requested"] : [],
-        notify_target: bindNotifyTarget.trim() || null,
-        auto_create_room: false,
-        enabled: true,
-      });
-      setDetail(next);
-      setBindNotifyTarget("");
-      toast.ok("已绑定工作流");
-    } catch (e) {
-      toast.err(`绑定失败：${String(e)}`);
-    }
-  };
-
-  const handleBindCh = async () => {
-    if (!detail || !bindChAccount) return;
-    try {
-      const next = await api.bindBotChannel(detail.config.id, bindChAccount, "pairing", "allowlist", true);
-      setDetail(next);
-      toast.ok("已绑定外部通道账号");
-    } catch (e) {
-      toast.err(`绑定通道失败：${String(e)}`);
     }
   };
 
@@ -676,174 +599,23 @@ export function AssistantsView({ runtimeConfigs }: Props) {
       }
       await loadList();
     } catch (e) {
-      toast.err(`Daemon 操作失败：${String(e)}`);
+      toast.err(`操作 Daemon 失败：${String(e)}`);
     } finally {
       setDaemonBusy(false);
     }
   };
 
-  const handleRunOptimize = async () => {
-    if (!detail || !optWfId.trim()) return;
-    setOptBusy(true);
+  const handleOpenServiceModal = async () => {
+    setDaemonPopOpen(false);
+    setServiceModalOpen(true);
+    setServiceBusy(true);
     try {
-      const rep = await api.optimizeWorkflowWithBot({
-        botId: detail.config.id,
-        workflowId: optWfId.trim(),
-        instruction: optInstruction.trim() || null,
-      });
-      setOptReport(rep);
-      toast.ok(rep.validation_ok ? "已生成通过 DAG 校验的优化草案" : "已生成优化草案（含校验警告）");
+      setServiceInfo(await api.installDaemonService(true));
     } catch (e) {
-      toast.err(`优化体检失败：${String(e)}`);
+      toast.err(`读取系统服务配置失败：${String(e)}`);
     } finally {
-      setOptBusy(false);
+      setServiceBusy(false);
     }
-  };
-
-  // 保存完整 BotConfig（用于自主权矩阵、定时例程与事件触发器即时更新）
-  const persistBotConfig = async (next: BotConfig, okMsg: string) => {
-    setConfigSaving(true);
-    try {
-      const updated = await api.updateBotConfig(next);
-      setDetail(updated);
-      await loadList();
-      toast.ok(okMsg);
-    } catch (e) {
-      toast.err(`保存助手配置失败：${String(e)}`);
-    } finally {
-      setConfigSaving(false);
-    }
-  };
-
-  const handleAutonomyChange = (key: EditableAutonomyKey, decision: AutonomyDecision) => {
-    if (!detail) return;
-    const next: BotConfig = {
-      ...detail.config,
-      autonomy: {
-        ...detail.config.autonomy,
-        [key]: decision,
-      },
-    };
-    void persistBotConfig(next, "已更新自主权策略");
-  };
-
-  const handleAddRoutine = () => {
-    if (!detail) return;
-    const cron = newRoutineCron.trim();
-    const prompt = newRoutinePrompt.trim();
-    if (!cron || !prompt) {
-      toast.err("请填写 Cron 表达式与执行提示词");
-      return;
-    }
-    const id = `routine-${Date.now().toString(36).slice(-5)}`;
-    const deliver_to = newRoutineTarget.trim() ? [newRoutineTarget.trim()] : [];
-    const next: BotConfig = {
-      ...detail.config,
-      work_mode: {
-        ...detail.config.work_mode,
-        routines: [
-          ...detail.config.work_mode.routines,
-          {
-            id,
-            cron,
-            timezone: "Asia/Shanghai",
-            prompt,
-            deliver_to,
-            profile: "background",
-            enabled: true,
-          },
-        ],
-      },
-    };
-    setNewRoutinePrompt("");
-    setNewRoutineTarget("");
-    void persistBotConfig(next, "已新增定时例程");
-  };
-
-  const handleToggleRoutine = (routineId: string) => {
-    if (!detail) return;
-    const next: BotConfig = {
-      ...detail.config,
-      work_mode: {
-        ...detail.config.work_mode,
-        routines: detail.config.work_mode.routines.map((r) =>
-          r.id === routineId ? { ...r, enabled: !r.enabled } : r
-        ),
-      },
-    };
-    void persistBotConfig(next, "已更新例程状态");
-  };
-
-  const handleRemoveRoutine = (routineId: string) => {
-    if (!detail) return;
-    const next: BotConfig = {
-      ...detail.config,
-      work_mode: {
-        ...detail.config.work_mode,
-        routines: detail.config.work_mode.routines.filter((r) => r.id !== routineId),
-      },
-    };
-    void persistBotConfig(next, "已删除定时例程");
-  };
-
-  const handleAddEventTrigger = () => {
-    if (!detail) return;
-    const events = newTriggerEvents
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const prompt = newTriggerPrompt.trim();
-    if (events.length === 0 || !prompt) {
-      toast.err("请填写至少一个事件模式与触发提示词");
-      return;
-    }
-    const cooldown = Math.max(0, Number.parseInt(newTriggerCooldown, 10) || 60);
-    const id = `evt-${Date.now().toString(36).slice(-5)}`;
-    const next: BotConfig = {
-      ...detail.config,
-      work_mode: {
-        ...detail.config.work_mode,
-        event_triggers: [
-          ...detail.config.work_mode.event_triggers,
-          {
-            id,
-            source: "zeroflow_event",
-            events,
-            action_prompt: prompt,
-            cooldown_secs: cooldown,
-            enabled: true,
-          },
-        ],
-      },
-    };
-    setNewTriggerPrompt("");
-    void persistBotConfig(next, "已新增事件触发器");
-  };
-
-  const handleToggleEventTrigger = (triggerId: string) => {
-    if (!detail) return;
-    const next: BotConfig = {
-      ...detail.config,
-      work_mode: {
-        ...detail.config.work_mode,
-        event_triggers: detail.config.work_mode.event_triggers.map((t) =>
-          t.id === triggerId ? { ...t, enabled: !t.enabled } : t
-        ),
-      },
-    };
-    void persistBotConfig(next, "已更新触发器状态");
-  };
-
-  const handleRemoveEventTrigger = (triggerId: string) => {
-    if (!detail) return;
-    const next: BotConfig = {
-      ...detail.config,
-      work_mode: {
-        ...detail.config.work_mode,
-        event_triggers: detail.config.work_mode.event_triggers.filter((t) => t.id !== triggerId),
-      },
-    };
-    void persistBotConfig(next, "已删除事件触发器");
   };
 
   const handleOpenTomlModal = async () => {
@@ -876,613 +648,293 @@ export function AssistantsView({ runtimeConfigs }: Props) {
     }
   };
 
-  // 打开群共享黑板编辑态并填充当前值
-  const handleStartEditBlackboard = () => {
-    if (!roomDetail) return;
-    setBbGoalDraft(roomDetail.room.blackboard.goal ?? "");
-    setBbFlowsDraft(roomDetail.room.blackboard.linked_flow_ids.join(", "));
-    setBbNotesDraft(roomDetail.room.blackboard.notes.join("\n"));
-    setEditingBlackboard(true);
-  };
-
-  const handleSaveBlackboard = async () => {
-    if (!roomDetail) return;
-    setBbSaving(true);
-    try {
-      const nextBlackboard = {
-        ...roomDetail.room.blackboard,
-        goal: bbGoalDraft.trim(),
-        linked_flow_ids: bbFlowsDraft
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean),
-        notes: bbNotesDraft
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean),
-      };
-      const updated = await api.updateRoomBlackboard(roomDetail.room.id, nextBlackboard);
-      setRoomDetail(updated);
-      setEditingBlackboard(false);
-      await loadList();
-      toast.ok("已更新群共享黑板");
-    } catch (e) {
-      toast.err(`更新群共享黑板失败：${String(e)}`);
-    } finally {
-      setBbSaving(false);
-    }
-  };
-
-  const handleAppendMention = (botId: string) => {
-    const token = `@${botId} `;
-    setRoomDraft((prev) => (prev.endsWith(" ") || prev.length === 0 ? `${prev}${token}` : `${prev} ${token}`));
-  };
-
-  const handleOpenServiceModal = async () => {
-    setServiceModalOpen(true);
-    setServiceBusy(true);
-    try {
-      const preview = await api.installDaemonService(true);
-      setServiceInfo(preview);
-    } catch (e) {
-      toast.err(`读取系统服务配置失败：${String(e)}`);
-    } finally {
-      setServiceBusy(false);
-    }
-  };
-
-  const handleInstallService = async () => {
-    setServiceBusy(true);
-    try {
-      const res = await api.installDaemonService(false);
-      setServiceInfo(res);
-      toast.ok(res.message || "已安装开机自启服务");
-    } catch (e) {
-      toast.err(`安装开机自启服务失败：${String(e)}`);
-    } finally {
-      setServiceBusy(false);
-    }
-  };
-
-  const handleUninstallService = async () => {
-    setServiceBusy(true);
-    try {
-      const res = await api.uninstallDaemonService(false);
-      setServiceInfo(res);
-      toast.ok(res.message || "已卸载开机自启服务");
-    } catch (e) {
-      toast.err(`卸载开机自启服务失败：${String(e)}`);
-    } finally {
-      setServiceBusy(false);
-    }
-  };
-
-  const selectedRtDisplay = detail?.config.execution.runtime_id
-    ? resolveRuntimeDisplayName(runtimeConfigs, detail.config.execution.runtime_id)
-    : "";
-  const selectedModelInfo = detail?.config.execution.model
-    ? resolveModelDisplayInfo(
-        runtimeConfigs,
-        detail.config.execution.runtime_id,
-        detail.config.execution.model
+  const boundAccountConnected = Boolean(
+    detail &&
+      detail.config.channel_bindings.some((cb) =>
+        channelAccounts.some((a) => a.id === cb.account_id && a.status === "connected")
       )
-    : null;
-
-  const roomBotOptions = useMemo(() => {
-    if (!roomDetail) return [];
-    return roomDetail.members
-      .filter((m) => m.member_kind === "bot")
-      .map((m) => {
-        const b = bots.find((x) => x.id === m.member_id);
-        return { value: m.member_id, label: b ? `${b.name} (${b.id})` : m.member_id };
-      });
-  }, [roomDetail, bots]);
-
-  const invitableBotOptions = useMemo(() => {
-    if (!roomDetail) return [];
-    const joined = new Set(
-      roomDetail.members.filter((m) => m.member_kind === "bot").map((m) => m.member_id)
-    );
-    return [
-      { value: "", label: "选择要邀请的助手" },
-      ...bots
-        .filter((b) => !joined.has(b.id))
-        .map((b) => ({ value: b.id, label: `${b.name} (${b.id})` })),
-    ];
-  }, [roomDetail, bots]);
+  );
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flex: 1,
-        minHeight: 0,
-        width: "100%",
-        background: "var(--zf-bg-canvas)",
-      }}
-    >
+    <div className="zf-asst-shell">
+      {/* 极简顶栏：仅保留标题 + 克制 Daemon 状态点 + 新建菜单 */}
       <TitlebarPortal>
         <div
-          className="zf-titlebar-page-bar"
           data-tauri-drag-region
           style={{
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
             width: "100%",
+            height: "100%",
             padding: "0 12px",
-            gap: 12,
+            gap: 8,
           }}
         >
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }} data-tauri-drag-region>
-            <Bot size={15} strokeWidth={1.5} />
+          <div
+            data-tauri-drag-region
+            style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+          >
             <span
+              data-tauri-drag-region
               style={{
                 fontSize: "var(--zf-text-sm)",
                 fontWeight: 600,
                 color: "var(--zf-text-primary)",
               }}
             >
-              助手与群聊
+              助手
             </span>
-            <Badge variant={daemon?.running ? "ok" : "neutral"}>
-              <Activity size={11} strokeWidth={1.5} />{" "}
-              {daemon?.running ? `Daemon 在线 (${daemon.connected_clients})` : "本地直连模式"}
-            </Badge>
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={daemonBusy}
-              onClick={() => void handleToggleDaemon()}
+            <button
+              ref={daemonTriggerRef}
+              type="button"
+              className="zf-asst-daemon-trigger"
+              title="查看守护进程状态"
+              onClick={() => setDaemonPopOpen((v) => !v)}
             >
-              {daemon?.running ? "停止 Daemon" : "启动 Daemon"}
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => void handleOpenServiceModal()}
+              <span
+                className={`zf-asst-status-dot ${daemon?.running ? "is-online" : ""}`.trim()}
+              />
+              <span>{daemon?.running ? "常驻在线" : "本地直连"}</span>
+            </button>
+            <Popover
+              open={daemonPopOpen}
+              onOpenChange={setDaemonPopOpen}
+              triggerRef={daemonTriggerRef}
             >
-              <ServerCog size={13} strokeWidth={1.5} /> 自启服务
-            </Button>
+              <div className="zf-asst-daemon-pop">
+                <div className="zf-asst-daemon-pop-meta">
+                  <strong style={{ color: "var(--zf-text-primary)" }}>
+                    {daemon?.running ? "zf daemon 运行中" : "当前为本地直连模式"}
+                  </strong>
+                  <span className="zf-tabular">
+                    {daemon?.running
+                      ? `已连接 ${daemon.connected_clients} 个客户端 · 助手 ${daemon.bot_count}`
+                      : "关闭桌面窗口后如需保持 IM 在线，可启动守护进程"}
+                  </span>
+                </div>
+                <div className="zf-asst-daemon-pop-actions">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={daemonBusy}
+                    onClick={() => void handleToggleDaemon()}
+                  >
+                    {daemon?.running ? "停止 Daemon" : "启动 Daemon"}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => void handleOpenServiceModal()}
+                  >
+                    <ServerCog size={13} strokeWidth={1.5} /> 开机自启服务
+                  </Button>
+                </div>
+              </div>
+            </Popover>
           </div>
-          <div style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
-            <Button
-              variant="ghost"
-              size="icon"
-              title={inspectorOpen ? "收起右侧详情栏" : "展开右侧详情栏"}
-              aria-label={inspectorOpen ? "收起右侧详情栏" : "展开右侧详情栏"}
-              onClick={() => setInspectorOpen((v) => !v)}
-            >
-              {inspectorOpen ? (
-                <PanelRightClose size={14} strokeWidth={1.5} />
-              ) : (
-                <PanelRightOpen size={14} strokeWidth={1.5} />
-              )}
-            </Button>
-            <Button variant="secondary" size="sm" onClick={() => setCreateRoomOpen(true)}>
-              <Users size={13} strokeWidth={1.5} /> 拉群
-            </Button>
-            <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-              <Plus size={13} strokeWidth={1.5} /> 新建助手
-            </Button>
-          </div>
+
+          <DropdownMenu
+            align="end"
+            trigger={({ ref, toggle, ariaProps }) => (
+              <Button ref={ref} variant="primary" size="sm" onClick={toggle} {...ariaProps}>
+                <Plus size={13} strokeWidth={1.5} /> 新建
+              </Button>
+            )}
+            items={[
+              {
+                id: "new-bot",
+                label: "新建助手",
+                icon: <Bot size={14} strokeWidth={1.5} />,
+                onSelect: () => setCreateOpen(true),
+              },
+              {
+                id: "new-room",
+                label: "发起协作群聊",
+                icon: <Users size={14} strokeWidth={1.5} />,
+                onSelect: () => setCreateRoomOpen(true),
+              },
+            ]}
+          />
         </div>
       </TitlebarPortal>
 
-      {/* 左栏：助手列表 + 协作群聊列表（窄屏自动收窄避免挤压中栏） */}
-      <aside
-        style={{
-          width: viewportWidth < 900 ? 204 : 256,
-          flexShrink: 0,
-          borderRight: "1px solid var(--zf-border-subtle)",
-          background: "var(--zf-bg-surface)",
-          display: "flex",
-          flexDirection: "column",
-          minHeight: 0,
-        }}
-      >
-        <div style={{ padding: 8, borderBottom: "1px solid var(--zf-border-subtle)" }}>
+      {/* 左栏：微信 / 飞书式清爽会话列表 */}
+      <aside className="zf-asst-sidebar">
+        <div className="zf-asst-sidebar-top">
           <Input
-            value={tagFilter}
-            onChange={(e) => setTagFilter(e.target.value)}
-            placeholder="筛选助手、标签或群聊…"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="搜索助手或群聊"
           />
+          <div className="zf-asst-filter-tabs" role="tablist" aria-label="筛选会话类型">
+            {(
+              [
+                { id: "all", label: "全部" },
+                { id: "bot", label: "助手" },
+                { id: "room", label: "群聊" },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={listFilter === tab.id}
+                className={`zf-asst-filter-tab ${listFilter === tab.id ? "is-active" : ""}`.trim()}
+                onClick={() => setListFilter(tab.id)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
-        <div
-          style={{
-            flex: 1,
-            overflowY: "auto",
-            overscrollBehavior: "contain",
-            padding: 8,
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-          }}
-        >
-          {/* 自定义助手段 */}
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <div
-              style={{
-                padding: "0 6px",
-                fontSize: "var(--zf-text-2xs)",
-                fontWeight: 600,
-                color: "var(--zf-text-muted)",
-              }}
-            >
-              助手（{filteredBots.length}）
-            </div>
-            {filteredBots.length === 0 ? (
-              <div
-                style={{
-                  padding: "10px 6px",
-                  fontSize: "var(--zf-text-xs)",
-                  color: "var(--zf-text-muted)",
-                }}
-              >
-                暂无助手
-              </div>
-            ) : (
-              filteredBots.map((b) => {
-                const active = selectionKind === "bot" && b.id === selectedBotId;
-                const rtLabel = b.runtime_id
-                  ? resolveRuntimeDisplayName(runtimeConfigs, b.runtime_id)
-                  : "";
-                return (
-                  <button
-                    key={b.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectionKind("bot");
-                      setSelectedBotId(b.id);
-                    }}
-                    style={{
-                      textAlign: "left",
-                      padding: "8px 10px",
-                      borderRadius: "var(--zf-radius-md)",
-                      border: active
-                        ? "1px solid var(--zf-accent-border)"
-                        : "1px solid transparent",
-                      background: active ? "var(--zf-bg-elevated)" : "transparent",
-                      cursor: "pointer",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 4,
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 6,
-                      }}
-                    >
-                      <span
-                        style={{
-                          fontSize: "var(--zf-text-sm)",
-                          fontWeight: 500,
-                          color: "var(--zf-text-primary)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {b.name}
-                      </span>
-                      <Badge variant={b.enabled ? "ok" : "neutral"}>
-                        {b.enabled ? "启用" : "停用"}
-                      </Badge>
-                    </div>
-                    <div
-                      style={{
-                        fontSize: "var(--zf-text-2xs)",
-                        color: "var(--zf-text-muted)",
-                      }}
-                    >
-                      {rtLabel || "自动运行时"}
-                      {b.tags.length > 0 ? ` · ${b.tags.join(" / ")}` : ""}
-                    </div>
-                  </button>
-                );
-              })
-            )}
-          </div>
 
-          {/* 协作群聊段 */}
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <div className="zf-asst-conv-list">
+          {filteredBots.map((b) => {
+            const active = selectionKind === "bot" && b.id === selectedBotId;
+            const rtLabel = b.runtime_id
+              ? resolveRuntimeDisplayName(runtimeConfigs, b.runtime_id)
+              : "";
+            const modelInfo = b.model
+              ? resolveModelDisplayInfo(runtimeConfigs, b.runtime_id, b.model)
+              : null;
+            // 卡片低调小字同时展示运行时与友好模型名，不喧宾夺主
+            const subParts = [rtLabel, modelInfo?.label].filter(Boolean);
+            const sub = subParts.length > 0 ? subParts.join(" · ") : "自动选择运行时与模型";
+            const subTitle = modelInfo?.tooltip
+              ? `${rtLabel || "自动运行时"} · ${modelInfo.tooltip}`
+              : sub;
+            const isOnline = onlineBotIds.has(b.id);
+            return (
+              <button
+                key={`bot:${b.id}`}
+                type="button"
+                className={`zf-asst-conv-item ${active ? "is-active" : ""}`.trim()}
+                onClick={() => {
+                  setSelectionKind("bot");
+                  setSelectedBotId(b.id);
+                }}
+              >
+                <BotAvatar
+                  botId={b.id}
+                  avatar={b.avatar}
+                  size={32}
+                  online={isOnline}
+                  disabled={!b.enabled}
+                  title={b.name}
+                />
+                <div className="zf-asst-conv-main">
+                  <div className="zf-asst-conv-row">
+                    <span className="zf-asst-conv-name">{b.name}</span>
+                    {!b.enabled && <span className="zf-asst-conv-tag">已停用</span>}
+                  </div>
+                  <div className="zf-asst-conv-sub" title={subTitle}>
+                    {sub}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+
+          {filteredRooms.map((r) => {
+            const active = selectionKind === "room" && r.id === selectedRoomId;
+            return (
+              <button
+                key={`room:${r.id}`}
+                type="button"
+                className={`zf-asst-conv-item ${active ? "is-active" : ""}`.trim()}
+                onClick={() => {
+                  setSelectionKind("room");
+                  setSelectedRoomId(r.id);
+                }}
+              >
+                <div className="zf-asst-avatar is-room">
+                  <Users size={15} strokeWidth={1.5} />
+                </div>
+                <div className="zf-asst-conv-main">
+                  <div className="zf-asst-conv-row">
+                    <span className="zf-asst-conv-name">{r.name}</span>
+                    <span className="zf-asst-conv-tag">
+                      {r.external_chat_id ? "飞书群" : "群聊"}
+                    </span>
+                  </div>
+                  <div className="zf-asst-conv-sub">
+                    {r.blackboard.goal || `协作群聊 · 上限 ${r.max_bot_hops} 跳`}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+
+          {filteredBots.length === 0 && filteredRooms.length === 0 && (
             <div
               style={{
-                padding: "0 6px",
-                fontSize: "var(--zf-text-2xs)",
-                fontWeight: 600,
+                padding: "24px 12px",
+                textAlign: "center",
+                fontSize: "var(--zf-text-xs)",
                 color: "var(--zf-text-muted)",
               }}
             >
-              协作群聊（{filteredRooms.length}）
+              未找到匹配会话
             </div>
-            {filteredRooms.length === 0 ? (
-              <div
-                style={{
-                  padding: "10px 6px",
-                  fontSize: "var(--zf-text-xs)",
-                  color: "var(--zf-text-muted)",
-                }}
-              >
-                暂无群聊，点击右上角拉群
-              </div>
-            ) : (
-              filteredRooms.map((r) => {
-                const active = selectionKind === "room" && r.id === selectedRoomId;
-                return (
-                  <button
-                    key={r.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectionKind("room");
-                      setSelectedRoomId(r.id);
-                    }}
-                    style={{
-                      textAlign: "left",
-                      padding: "8px 10px",
-                      borderRadius: "var(--zf-radius-md)",
-                      border: active
-                        ? "1px solid var(--zf-accent-border)"
-                        : "1px solid transparent",
-                      background: active ? "var(--zf-bg-elevated)" : "transparent",
-                      cursor: "pointer",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 4,
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 6,
-                      }}
-                    >
-                      <span
-                        style={{
-                          fontSize: "var(--zf-text-sm)",
-                          fontWeight: 500,
-                          color: "var(--zf-text-primary)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {r.name}
-                      </span>
-                      {r.external_chat_id ? (
-                        <Badge variant="info">飞书</Badge>
-                      ) : (
-                        <Badge variant="neutral">站内</Badge>
-                      )}
-                    </div>
-                    <div
-                      style={{
-                        fontSize: "var(--zf-text-2xs)",
-                        color: "var(--zf-text-muted)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {r.blackboard.goal || `上限 ${r.max_bot_hops} 跳`}
-                    </div>
-                  </button>
-                );
-              })
-            )}
-          </div>
+          )}
         </div>
       </aside>
 
-      {/* 中栏：Bot 私聊舞台 或 多 Bot 协作群聊舞台 */}
-      <main
-        style={{
-          flex: 1,
-          minWidth: 260,
-          display: "flex",
-          flexDirection: "column",
-          borderRight: inspectorOpen ? "1px solid var(--zf-border-subtle)" : "none",
-        }}
-      >
+      {/* 主舞台：1v1 对话（与 ZeroFlow 普通对话完全一致）或 微信/飞书风格群聊 */}
+      <main className="zf-asst-stage">
         {selectionKind === "room" ? (
           !roomDetail ? (
             <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
               <EmptyState
                 icon={<Users size={22} strokeWidth={1.5} />}
-                title="选择或新建协作群聊"
-                description="把多个自定义助手拉到同一个群聊，可选同时拉起真实飞书群并邀请同事。"
+                title="选择或发起协作群聊"
+                description="将多个助手拉入同一群聊协作，可选同步拉起真实飞书群。"
                 action={
                   <Button variant="primary" size="sm" onClick={() => setCreateRoomOpen(true)}>
-                    <Users size={13} strokeWidth={1.5} /> 新建协作群聊
+                    <Plus size={13} strokeWidth={1.5} /> 发起协作群聊
                   </Button>
                 }
               />
             </div>
           ) : (
             <>
-              <header
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  padding: "10px 16px",
-                  borderBottom: "1px solid var(--zf-border-subtle)",
-                  background: "var(--zf-bg-surface)",
-                  gap: 12,
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <MessageSquare size={15} strokeWidth={1.5} />
-                    <span
-                      style={{
-                        fontSize: "var(--zf-text-base)",
-                        fontWeight: 600,
-                        color: "var(--zf-text-primary)",
-                      }}
-                    >
-                      {roomDetail.room.name}
-                    </span>
-                    {roomDetail.room.external_chat_id && (
-                      <Badge variant="info">{roomDetail.room.external_chat_id}</Badge>
-                    )}
-                    <Badge variant="neutral">最多 {roomDetail.room.max_bot_hops} 跳</Badge>
+              <header className="zf-asst-stage-head">
+                <div className="zf-asst-stage-identity">
+                  <div className="zf-asst-avatar is-room">
+                    <Users size={15} strokeWidth={1.5} />
                   </div>
-                  {roomDetail.room.blackboard.goal && (
-                    <div
-                      style={{
-                        fontSize: "var(--zf-text-xs)",
-                        color: "var(--zf-text-secondary)",
-                        marginTop: 2,
-                      }}
-                    >
-                      目标：{roomDetail.room.blackboard.goal}
+                  <div className="zf-asst-stage-titles">
+                    <div className="zf-asst-stage-name">{roomDetail.room.name}</div>
+                    <div className="zf-asst-stage-meta">
+                      <span className="zf-tabular">{roomDetail.members.length} 名成员</span>
+                      {roomDetail.room.external_chat_id && <span>· 已桥接飞书</span>}
+                      {roomDetail.room.blackboard.goal && (
+                        <span>· {roomDetail.room.blackboard.goal}</span>
+                      )}
                     </div>
-                  )}
+                  </div>
                 </div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => void handleArchiveRoom()}
-                >
-                  <Archive size={13} strokeWidth={1.5} /> 归档群聊
-                </Button>
-              </header>
-
-              <div
-                style={{
-                  flex: 1,
-                  overflowY: "auto",
-                  overscrollBehavior: "contain",
-                  padding: 16,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 10,
-                }}
-              >
-                {roomDetail.recent_messages.length === 0 ? (
-                  <div
-                    style={{
-                      fontSize: "var(--zf-text-xs)",
-                      color: "var(--zf-text-muted)",
-                      textAlign: "center",
-                      marginTop: 40,
-                    }}
-                  >
-                    在群内发消息即可触发主助手，或使用 @助手ID 精准点名指定助手。
-                  </div>
-                ) : (
-                  roomDetail.recent_messages.map((m) => (
-                    <div
-                      key={m.id}
-                      style={{
-                        alignSelf: m.sender_kind === "human" ? "flex-end" : "flex-start",
-                        maxWidth: "82%",
-                        padding: "10px 14px",
-                        borderRadius: "var(--zf-radius-lg)",
-                        border: "1px solid var(--zf-border-subtle)",
-                        background:
-                          m.sender_kind === "human"
-                            ? "var(--zf-accent)"
-                            : m.sender_kind === "system"
-                            ? "var(--zf-bg-surface)"
-                            : "var(--zf-bg-elevated)",
-                        color:
-                          m.sender_kind === "human"
-                            ? "var(--zf-accent-fg)"
-                            : "var(--zf-text-primary)",
-                        fontSize: "var(--zf-text-sm)",
-                        whiteSpace: "pre-wrap",
-                        lineHeight: 1.55,
-                      }}
-                    >
-                      <div
-                        style={{
-                          marginBottom: 4,
-                          fontSize: "var(--zf-text-2xs)",
-                          fontWeight: 500,
-                          opacity: 0.8,
-                        }}
-                      >
-                        {m.sender_kind === "bot"
-                          ? `助手 · ${m.sender_id}`
-                          : m.sender_kind === "system"
-                          ? `系统 · ${m.sender_id}`
-                          : m.sender_id}
-                        {m.hop_depth > 0 ? ` · hop ${m.hop_depth}` : ""}
-                      </div>
-                      {m.content}
-                    </div>
-                  ))
-                )}
-              </div>
-
-              <div
-                style={{
-                  padding: 12,
-                  borderTop: "1px solid var(--zf-border-subtle)",
-                  background: "var(--zf-bg-surface)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 8,
-                }}
-              >
-                {/* 快捷 @助手 点名 Chip */}
-                {roomBotOptions.length > 0 && (
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-                    <span style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
-                      快捷点名：
-                    </span>
-                    {roomBotOptions.map((opt) => (
-                      <Button
-                        key={opt.value}
-                        variant="ghost"
-                        size="sm"
-                        title={`插入 @${opt.value}`}
-                        onClick={() => handleAppendMention(opt.value)}
-                        style={{
-                          padding: "2px 8px",
-                          height: 22,
-                          fontSize: "var(--zf-text-2xs)",
-                          fontFamily: "var(--zf-font-mono)",
-                          border: "1px solid var(--zf-border-subtle)",
-                          borderRadius: "var(--zf-radius-sm)",
-                        }}
-                      >
-                        @{opt.value}
-                      </Button>
-                    ))}
-                  </div>
-                )}
-                <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
-                  <Textarea
-                    rows={2}
-                    value={roomDraft}
-                    onChange={(e) => setRoomDraft(e.target.value)}
-                    placeholder="发送群消息（可用 @助手ID 点名）…"
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey) {
-                        e.preventDefault();
-                        void handleSendRoom();
-                      }
-                    }}
-                  />
+                <div className="zf-asst-stage-actions">
                   <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={sending || !roomDraft.trim()}
-                    onClick={() => void handleSendRoom()}
+                    variant="ghost"
+                    size="icon"
+                    title="群聊信息与黑板"
+                    aria-label="群聊信息与黑板"
+                    onClick={() => setDrawerOpen(true)}
                   >
-                    <Send size={13} strokeWidth={1.5} /> {sending ? "发送中…" : "发送"}
+                    <Settings2 size={15} strokeWidth={1.5} />
                   </Button>
                 </div>
-              </div>
+              </header>
+              <RoomChatStage
+                roomDetail={roomDetail}
+                bots={bots}
+                draft={roomDraft}
+                sending={sending}
+                onDraftChange={setRoomDraft}
+                onSend={() => void handleSendRoom()}
+              />
             </>
           )
         ) : !detail ? (
@@ -1490,1272 +942,157 @@ export function AssistantsView({ runtimeConfigs }: Props) {
             <EmptyState
               icon={<Bot size={22} strokeWidth={1.5} />}
               title="选择或创建一个助手"
-              description="ZeroFlow 提供记忆、工作模式、工作流与飞书通道等能力原语，不预定义固定角色。"
+              description="ZeroFlow 提供记忆、工作模式、工作流与飞书接入等能力，不预定义固定角色。"
               action={
                 <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-                  <Plus size={13} strokeWidth={1.5} /> 创建第一个助手
+                  <Plus size={13} strokeWidth={1.5} /> 新建助手
                 </Button>
               }
             />
           </div>
         ) : (
           <>
-            <header
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                padding: "10px 16px",
-                borderBottom: "1px solid var(--zf-border-subtle)",
-                background: "var(--zf-bg-surface)",
-                gap: 12,
-              }}
-            >
-              <div style={{ minWidth: 0 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span
-                    style={{
-                      fontSize: "var(--zf-text-base)",
-                      fontWeight: 600,
-                      color: "var(--zf-text-primary)",
-                    }}
-                  >
-                    {detail.config.name}
-                  </span>
-                  <span
-                    style={{
-                      fontSize: "var(--zf-text-xs)",
-                      color: "var(--zf-text-muted)",
-                      fontFamily: "var(--zf-font-mono)",
-                    }}
-                  >
-                    {detail.config.id}
-                  </span>
-                </div>
-                <div
-                  style={{
-                    fontSize: "var(--zf-text-xs)",
-                    color: "var(--zf-text-secondary)",
-                    marginTop: 2,
-                  }}
-                >
-                  {selectedRtDisplay || "自动运行时"}
-                  {selectedModelInfo && (
-                    <span
-                      title={selectedModelInfo.tooltip}
-                      style={{
-                        fontFamily: selectedModelInfo.isFriendly
-                          ? "var(--zf-font-sans)"
-                          : "var(--zf-font-mono)",
-                      }}
-                    >
-                      {` · ${selectedModelInfo.label}`}
-                    </span>
-                  )}
-                  {detail.config.description ? ` · ${detail.config.description}` : ""}
+            <header className="zf-asst-stage-head">
+              <div className="zf-asst-stage-identity">
+                <BotAvatar
+                  botId={detail.config.id}
+                  avatar={detail.config.avatar}
+                  size={34}
+                  online={boundAccountConnected}
+                  title={detail.config.name}
+                />
+                <div className="zf-asst-stage-titles">
+                  <div className="zf-asst-stage-name">{detail.config.name}</div>
+                  <div className="zf-asst-stage-meta">
+                    <span>{activeRuntimeLabel || "自动运行时"}</span>
+                    {activeModelInfo && (
+                      <span title={activeModelInfo.tooltip}>· {activeModelInfo.label}</span>
+                    )}
+                    {effectiveEffort && <span>· {effectiveEffort}</span>}
+                    {boundAccountConnected && <span>· IM 在线</span>}
+                  </div>
                 </div>
               </div>
-              <div style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
+              <div className="zf-asst-stage-actions">
                 <Button
-                  variant="secondary"
-                  size="sm"
+                  variant="ghost"
+                  size="icon"
+                  title="执行一次周期自检"
+                  aria-label="执行一次周期自检"
                   disabled={sending}
-                  onClick={() => void handleHeartbeat()}
+                  onClick={() => void handleRunHeartbeat()}
                 >
-                  <HeartPulse size={13} strokeWidth={1.5} /> 自检
+                  <HeartPulse size={15} strokeWidth={1.5} />
                 </Button>
                 <Button
                   variant="ghost"
                   size="icon"
-                  title={detail.config.enabled ? "停用助手" : "启用助手"}
-                  aria-label={detail.config.enabled ? "停用助手" : "启用助手"}
-                  onClick={() => void handleToggleEnabled()}
+                  title="助手设置"
+                  aria-label="助手设置"
+                  onClick={() => setDrawerOpen(true)}
                 >
-                  <Power size={14} strokeWidth={1.5} />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  title="克隆助手"
-                  aria-label="克隆助手"
-                  onClick={() => void handleClone()}
-                >
-                  <Copy size={14} strokeWidth={1.5} />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  title="归档删除助手"
-                  aria-label="归档删除助手"
-                  onClick={() => void handleDelete()}
-                >
-                  <Trash2 size={14} strokeWidth={1.5} />
+                  <Settings2 size={15} strokeWidth={1.5} />
                 </Button>
               </div>
             </header>
 
-            <div
-              style={{
-                flex: 1,
-                overflowY: "auto",
-                overscrollBehavior: "contain",
-                padding: 16,
-                display: "flex",
-                flexDirection: "column",
-                gap: 12,
-              }}
-            >
-              {currentMessages.length === 0 ? (
-                <div
-                  style={{
-                    fontSize: "var(--zf-text-xs)",
-                    color: "var(--zf-text-muted)",
-                    textAlign: "center",
-                    marginTop: 40,
-                  }}
-                >
-                  开始与「{detail.config.name}」对话；所有消息将加载其长期记忆与绑定策略。
-                </div>
-              ) : (
-                currentMessages.map((m) => (
-                  <div
-                    key={m.id}
-                    style={{
-                      alignSelf: m.role === "user" ? "flex-end" : "flex-start",
-                      maxWidth: "82%",
-                      padding: "10px 14px",
-                      borderRadius: "var(--zf-radius-lg)",
-                      border: "1px solid var(--zf-border-subtle)",
-                      background:
-                        m.role === "user"
-                          ? "var(--zf-accent)"
-                          : m.role === "system"
-                          ? "var(--zf-bg-surface)"
-                          : "var(--zf-bg-elevated)",
-                      color:
-                        m.role === "user"
-                          ? "var(--zf-accent-fg)"
-                          : "var(--zf-text-primary)",
-                      fontSize: "var(--zf-text-sm)",
-                      whiteSpace: "pre-wrap",
-                      lineHeight: 1.55,
-                    }}
-                  >
-                    {m.content}
-                    {m.meta && (
-                      <div
-                        style={{
-                          marginTop: 6,
-                          fontSize: "var(--zf-text-2xs)",
-                          color: "var(--zf-text-muted)",
-                        }}
-                      >
-                        {m.meta}
-                      </div>
-                    )}
-                  </div>
-                ))
-              )}
+            {/* 1v1 时间线直接复用 ZeroFlow 原生 MessagesTimeline */}
+            <div className="zf-asst-direct-timeline">
+              <MessagesTimeline
+                items={activeBotTranscript}
+                liveTurn={liveTurn}
+                emptyTitle={`向「${detail.config.name}」发送消息开始对话`}
+                runtimeConfigs={runtimeConfigs}
+              />
             </div>
 
-            <div
-              style={{
-                padding: 12,
-                borderTop: "1px solid var(--zf-border-subtle)",
-                background: "var(--zf-bg-surface)",
-                display: "flex",
-                gap: 8,
-                alignItems: "flex-end",
-              }}
-            >
-              <Textarea
-                rows={2}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                placeholder={`给「${detail.config.name}」发消息…`}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void handleSendBot();
-                  }
+            {/* 底部输入栏直接复用 ZeroFlow 原生 ChatComposer（含运行时 / 模型 / 推理强度选择） */}
+            <div className="zf-asst-direct-composer">
+              <ChatComposer
+                runtimeConfigs={runtimeConfigs}
+                selectedRuntimeId={effectiveRuntimeId}
+                selectedModelId={effectiveModelId}
+                selectedEffort={effectiveEffort}
+                onSelectModel={(rt, model, eff) => {
+                  void handleComposerSelectModel(rt, model, eff);
                 }}
+                onSelectEffort={(eff) => {
+                  void handleComposerSelectEffort(eff);
+                }}
+                onSend={handleSendBotChat}
+                isBusy={sending}
+                draftKey={`bot:${detail.config.id}`}
               />
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={sending || !draft.trim()}
-                onClick={() => void handleSendBot()}
-              >
-                <Send size={13} strokeWidth={1.5} /> {sending ? "发送中…" : "发送"}
-              </Button>
             </div>
           </>
         )}
       </main>
 
-      {/* 右栏：Bot 配置面板 或 群聊黑板/成员/委托面板（支持窄屏折叠与手动开关） */}
-      {inspectorOpen && (
-      <aside
-        style={{
-          width: viewportWidth < 1200 ? 296 : 340,
-          flexShrink: 0,
-          background: "var(--zf-bg-surface)",
-          display: "flex",
-          flexDirection: "column",
-          minHeight: 0,
-        }}
-      >
-        {selectionKind === "room" ? (
-          <div
-            style={{
-              flex: 1,
-              overflowY: "auto",
-              overscrollBehavior: "contain",
-              padding: 12,
-              display: "flex",
-              flexDirection: "column",
-              gap: 14,
-            }}
-          >
-            {!roomDetail ? (
-              <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                选择协作群聊后可查看共享黑板、成员与发起 Bot 委托。
-              </div>
-            ) : (
-              <>
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 6,
-                    }}
-                  >
-                    <span
-                      style={{
-                        fontSize: "var(--zf-text-xs)",
-                        fontWeight: 600,
-                        color: "var(--zf-text-primary)",
-                      }}
-                    >
-                      群共享黑板
-                    </span>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() =>
-                        editingBlackboard
-                          ? setEditingBlackboard(false)
-                          : handleStartEditBlackboard()
-                      }
-                    >
-                      <Pencil size={12} strokeWidth={1.5} />{" "}
-                      {editingBlackboard ? "取消" : "编辑"}
-                    </Button>
-                  </div>
-                  {editingBlackboard ? (
-                    <div
-                      style={{
-                        padding: 10,
-                        borderRadius: "var(--zf-radius-md)",
-                        border: "1px solid var(--zf-border-default)",
-                        background: "var(--zf-bg-canvas)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 8,
-                      }}
-                    >
-                      <Field label="群目标">
-                        <Input
-                          value={bbGoalDraft}
-                          onChange={(e) => setBbGoalDraft(e.target.value)}
-                          placeholder="一句话描述本群要达成的目标"
-                        />
-                      </Field>
-                      <Field label="关联工作流 ID（逗号分隔）">
-                        <Input
-                          value={bbFlowsDraft}
-                          onChange={(e) => setBbFlowsDraft(e.target.value)}
-                          placeholder="flow-1, demo-workflow"
-                        />
-                      </Field>
-                      <Field label="协作共识 / 笔记（每行一条）">
-                        <Textarea
-                          rows={4}
-                          value={bbNotesDraft}
-                          onChange={(e) => setBbNotesDraft(e.target.value)}
-                          placeholder="记录群内达成的关键结论或约束…"
-                        />
-                      </Field>
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        disabled={bbSaving}
-                        onClick={() => void handleSaveBlackboard()}
-                      >
-                        <Check size={13} strokeWidth={1.5} />{" "}
-                        {bbSaving ? "保存中…" : "保存黑板"}
-                      </Button>
-                    </div>
-                  ) : (
-                    <div
-                      style={{
-                        padding: "10px 12px",
-                        borderRadius: "var(--zf-radius-md)",
-                        border: "1px solid var(--zf-border-subtle)",
-                        background: "var(--zf-bg-canvas)",
-                        fontSize: "var(--zf-text-xs)",
-                        color: "var(--zf-text-secondary)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 4,
-                      }}
-                    >
-                      <div>目标：{roomDetail.room.blackboard.goal || "（未设置）"}</div>
-                      <div>
-                        关联工作流：
-                        {roomDetail.room.blackboard.linked_flow_ids.length > 0
-                          ? roomDetail.room.blackboard.linked_flow_ids.join(", ")
-                          : "（未绑定）"}
-                      </div>
-                      <div>主路由助手：{roomDetail.room.primary_bot_id || "（无）"}</div>
-                      {roomDetail.room.external_account_id && (
-                        <div>
-                          外部账号：{roomDetail.room.external_account_id}
-                        </div>
-                      )}
-                      {roomDetail.room.blackboard.notes.length > 0 && (
-                        <div
-                          style={{
-                            marginTop: 4,
-                            paddingTop: 6,
-                            borderTop: "1px solid var(--zf-border-subtle)",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 2,
-                          }}
-                        >
-                          <span style={{ color: "var(--zf-text-muted)" }}>共识笔记：</span>
-                          {roomDetail.room.blackboard.notes.map((n, idx) => (
-                            <div key={`${idx}-${n}`}>· {n}</div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <div
-                    style={{
-                      fontSize: "var(--zf-text-xs)",
-                      fontWeight: 600,
-                      color: "var(--zf-text-primary)",
-                    }}
-                  >
-                    群成员（{roomDetail.members.length}）
-                  </div>
-                  {roomDetail.members.map((m) => (
-                    <div
-                      key={`${m.member_kind}:${m.member_id}`}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        padding: "6px 10px",
-                        borderRadius: "var(--zf-radius-md)",
-                        border: "1px solid var(--zf-border-subtle)",
-                        fontSize: "var(--zf-text-xs)",
-                      }}
-                    >
-                      <span>{m.member_id}</span>
-                      <Badge variant={m.member_kind === "bot" ? "accent" : "neutral"}>
-                        {m.member_kind === "bot"
-                          ? m.bound_account_id
-                            ? `助手 · ${m.bound_account_id}`
-                            : "助手"
-                          : "成员"}
-                      </Badge>
-                    </div>
-                  ))}
-                  {invitableBotOptions.length > 1 && (
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <Select
-                        value={inviteBotId}
-                        onValueChange={setInviteBotId}
-                        options={invitableBotOptions}
-                      />
-                      <Button variant="secondary" size="sm" onClick={() => void handleInviteRoomBot()}>
-                        <UserPlus size={13} strokeWidth={1.5} /> 邀请
-                      </Button>
-                    </div>
-                  )}
-                </div>
-
-                {roomBotOptions.length >= 2 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <div
-                      style={{
-                        fontSize: "var(--zf-text-xs)",
-                        fontWeight: 600,
-                        color: "var(--zf-text-primary)",
-                      }}
-                    >
-                      助手间显式委托（防循环上限 {roomDetail.room.max_bot_hops} 跳）
-                    </div>
-                    <Select
-                      value={delegateFrom}
-                      onValueChange={setDelegateFrom}
-                      options={roomBotOptions}
-                    />
-                    <Select
-                      value={delegateTo}
-                      onValueChange={setDelegateTo}
-                      options={roomBotOptions}
-                    />
-                    <Textarea
-                      rows={2}
-                      value={delegateBrief}
-                      onChange={(e) => setDelegateBrief(e.target.value)}
-                      placeholder="委托任务简报…"
-                    />
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={sending || !delegateBrief.trim()}
-                      onClick={() => void handleDelegate()}
-                    >
-                      <ArrowRightLeft size={13} strokeWidth={1.5} /> 发起委托
-                    </Button>
-                  </div>
-                )}
-
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <div
-                    style={{
-                      fontSize: "var(--zf-text-xs)",
-                      fontWeight: 600,
-                      color: "var(--zf-text-primary)",
-                    }}
-                  >
-                    群行动项（{roomDetail.active_actions.length}）
-                  </div>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <Input
-                      value={newActionTitle}
-                      onChange={(e) => setNewActionTitle(e.target.value)}
-                      placeholder="新增群行动项…"
-                    />
-                    <Button variant="primary" size="sm" onClick={() => void handleAddAction()}>
-                      <Plus size={13} strokeWidth={1.5} />
-                    </Button>
-                  </div>
-                  {roomDetail.active_actions.map((a) => (
-                    <div
-                      key={a.id}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        padding: "6px 10px",
-                        borderRadius: "var(--zf-radius-md)",
-                        border: "1px solid var(--zf-border-subtle)",
-                        fontSize: "var(--zf-text-xs)",
-                      }}
-                    >
-                      <span>{a.title}</span>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        title="完成行动项"
-                        aria-label="完成行动项"
-                        onClick={() => {
-                          void api.doneActionItem(a.id).then(() => {
-                            if (selectedRoomId) void loadRoomDetail(selectedRoomId);
-                          });
-                        }}
-                      >
-                        <Check size={12} strokeWidth={1.5} />
-                      </Button>
-                    </div>
-                  ))}
-                </div>
-              </>
-            )}
-          </div>
-        ) : (
-          <>
-            <div style={{ padding: 8, borderBottom: "1px solid var(--zf-border-subtle)" }}>
-              <Tabs<InspectorTab>
-                variant="pill"
-                value={inspectorTab}
-                onChange={setInspectorTab}
-                ariaLabel="助手面板标签"
-                items={[
-                  { value: "mode", label: "模式" },
-                  { value: "actions", label: "行动项" },
-                  { value: "bindings", label: "绑定" },
-                  { value: "memory", label: "记忆" },
-                  { value: "audit", label: "审计" },
-                ]}
-              />
-            </div>
-
-            <div
-              style={{
-                flex: 1,
-                overflowY: "auto",
-                overscrollBehavior: "contain",
-                padding: 12,
-                display: "flex",
-                flexDirection: "column",
-                gap: 12,
-              }}
-            >
-              {!detail ? (
-                <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                  选择助手后可在此配置其工作模式、行动项、绑定关系与长期记忆。
-                </div>
-              ) : inspectorTab === "mode" ? (
-                <>
-                  <Field label="默认运行时">
-                    <Select
-                      value={detail.config.execution.runtime_id ?? ""}
-                      onValueChange={(v) => {
-                        void api
-                          .patchBot(detail.config.id, "execution.runtime_id", v)
-                          .then(setDetail)
-                          .then(loadList);
-                      }}
-                      options={runtimeOptions}
-                    />
-                  </Field>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      padding: "8px 10px",
-                      borderRadius: "var(--zf-radius-md)",
-                      border: "1px solid var(--zf-border-subtle)",
-                    }}
-                  >
-                    <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-primary)" }}>
-                      被动响应（私聊 / 群聊触发）
-                    </span>
-                    <Button
-                      variant={detail.config.work_mode.reactive ? "primary" : "secondary"}
-                      size="sm"
-                      onClick={() => {
-                        void api
-                          .setBotMode(detail.config.id, {
-                            reactive: !detail.config.work_mode.reactive,
-                          })
-                          .then(setDetail);
-                      }}
-                    >
-                      {detail.config.work_mode.reactive ? "已开启" : "已关闭"}
-                    </Button>
-                  </div>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      padding: "8px 10px",
-                      borderRadius: "var(--zf-radius-md)",
-                      border: "1px solid var(--zf-border-subtle)",
-                    }}
-                  >
-                    <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-primary)" }}>
-                      Heartbeat 周期自检
-                    </span>
-                    <Button
-                      variant={detail.config.work_mode.heartbeat.enabled ? "primary" : "secondary"}
-                      size="sm"
-                      onClick={() => {
-                        void api
-                          .setBotMode(detail.config.id, {
-                            heartbeat_enabled: !detail.config.work_mode.heartbeat.enabled,
-                            heartbeat_interval_secs:
-                              detail.config.work_mode.heartbeat.interval_secs || 900,
-                          })
-                          .then(setDetail);
-                      }}
-                    >
-                      {detail.config.work_mode.heartbeat.enabled ? "已开启" : "已关闭"}
-                    </Button>
-                  </div>
-
-                  {/* 编辑完整 bot.toml 原文 */}
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => void handleOpenTomlModal()}
-                  >
-                    <FileCode2 size={13} strokeWidth={1.5} /> 编辑 bot.toml
-                  </Button>
-
-                  {/* 自主权策略矩阵（对齐 Rust BotAutonomyConfig 原子动作） */}
-                  <div
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                      padding: 10,
-                      borderRadius: "var(--zf-radius-md)",
-                      border: "1px solid var(--zf-border-subtle)",
-                      background: "var(--zf-bg-canvas)",
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                        fontSize: "var(--zf-text-xs)",
-                        fontWeight: 600,
-                        color: "var(--zf-text-primary)",
-                      }}
-                    >
-                      <ShieldCheck size={13} strokeWidth={1.5} /> 自主权策略矩阵
-                    </div>
-                    {AUTONOMY_ACTION_ROWS.map((row) => (
-                      <div
-                        key={row.key}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                        }}
-                      >
-                        <span
-                          style={{
-                            fontSize: "var(--zf-text-xs)",
-                            color: "var(--zf-text-secondary)",
-                            minWidth: 0,
-                          }}
-                          title={row.key}
-                        >
-                          {row.label}
-                        </span>
-                        <div style={{ width: 112, flexShrink: 0 }}>
-                          <Select
-                            value={detail.config.autonomy[row.key] ?? "confirm"}
-                            disabled={configSaving}
-                            onValueChange={(v) =>
-                              handleAutonomyChange(row.key, v as AutonomyDecision)
-                            }
-                            options={AUTONOMY_DECISION_OPTIONS}
-                          />
-                        </div>
-                      </div>
-                    ))}
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        paddingTop: 6,
-                        borderTop: "1px solid var(--zf-border-subtle)",
-                      }}
-                    >
-                      <span
-                        style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}
-                        title="delete_resources"
-                      >
-                        删除资源等破坏性操作
-                      </span>
-                      <Badge variant="err">L3 硬底线：禁止自动执行</Badge>
-                    </div>
-                  </div>
-
-                  {/* 定时例程（Cron Routines） */}
-                  <div
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                      padding: 10,
-                      borderRadius: "var(--zf-radius-md)",
-                      border: "1px solid var(--zf-border-subtle)",
-                      background: "var(--zf-bg-canvas)",
-                    }}
-                  >
-                    <div
-                      style={{
-                        fontSize: "var(--zf-text-xs)",
-                        fontWeight: 600,
-                        color: "var(--zf-text-primary)",
-                      }}
-                    >
-                      定时例程（{detail.config.work_mode.routines.length}）
-                    </div>
-                    {detail.config.work_mode.routines.map((r) => (
-                      <div
-                        key={r.id}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 6,
-                          padding: "6px 8px",
-                          borderRadius: "var(--zf-radius-sm)",
-                          border: "1px solid var(--zf-border-subtle)",
-                          background: "var(--zf-bg-surface)",
-                        }}
-                      >
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div
-                            style={{
-                              fontSize: "var(--zf-text-xs)",
-                              color: "var(--zf-text-primary)",
-                              fontFamily: "var(--zf-font-mono)",
-                            }}
-                          >
-                            {r.cron}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: "var(--zf-text-2xs)",
-                              color: "var(--zf-text-muted)",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                            title={`${r.id} · ${r.timezone} · ${r.prompt}`}
-                          >
-                            {r.id} · {r.timezone}
-                          </div>
-                        </div>
-                        <Button
-                          variant={r.enabled ? "primary" : "secondary"}
-                          size="sm"
-                          disabled={configSaving}
-                          onClick={() => handleToggleRoutine(r.id)}
-                        >
-                          {r.enabled ? "启用" : "停用"}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          title={`删除例程 ${r.id}`}
-                          aria-label={`删除例程 ${r.id}`}
-                          disabled={configSaving}
-                          onClick={() => handleRemoveRoutine(r.id)}
-                        >
-                          <Trash2 size={13} strokeWidth={1.5} />
-                        </Button>
-                      </div>
-                    ))}
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      <Input
-                        value={newRoutineCron}
-                        onChange={(e) => setNewRoutineCron(e.target.value)}
-                        placeholder="Cron 表达式（如 0 18 * * 5）"
-                      />
-                      <Input
-                        value={newRoutinePrompt}
-                        onChange={(e) => setNewRoutinePrompt(e.target.value)}
-                        placeholder="执行提示词"
-                      />
-                      <Input
-                        value={newRoutineTarget}
-                        onChange={(e) => setNewRoutineTarget(e.target.value)}
-                        placeholder="投递目标（可选，如 room:<id>）"
-                      />
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={configSaving}
-                        onClick={handleAddRoutine}
-                      >
-                        <Plus size={13} strokeWidth={1.5} /> 新增例程
-                      </Button>
-                    </div>
-                  </div>
-
-                  {/* 事件触发器（Event Triggers） */}
-                  <div
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                      padding: 10,
-                      borderRadius: "var(--zf-radius-md)",
-                      border: "1px solid var(--zf-border-subtle)",
-                      background: "var(--zf-bg-canvas)",
-                    }}
-                  >
-                    <div
-                      style={{
-                        fontSize: "var(--zf-text-xs)",
-                        fontWeight: 600,
-                        color: "var(--zf-text-primary)",
-                      }}
-                    >
-                      事件触发器（{detail.config.work_mode.event_triggers.length}）
-                    </div>
-                    {detail.config.work_mode.event_triggers.map((t) => (
-                      <div
-                        key={t.id}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 6,
-                          padding: "6px 8px",
-                          borderRadius: "var(--zf-radius-sm)",
-                          border: "1px solid var(--zf-border-subtle)",
-                          background: "var(--zf-bg-surface)",
-                        }}
-                      >
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div
-                            style={{
-                              fontSize: "var(--zf-text-xs)",
-                              color: "var(--zf-text-primary)",
-                              fontFamily: "var(--zf-font-mono)",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                            title={t.events.join(", ")}
-                          >
-                            {t.events.join(", ")}
-                          </div>
-                          <div
-                            className="zf-tabular"
-                            style={{
-                              fontSize: "var(--zf-text-2xs)",
-                              color: "var(--zf-text-muted)",
-                            }}
-                            title={t.action_prompt}
-                          >
-                            {t.id} · 冷却 {t.cooldown_secs}s
-                          </div>
-                        </div>
-                        <Button
-                          variant={t.enabled ? "primary" : "secondary"}
-                          size="sm"
-                          disabled={configSaving}
-                          onClick={() => handleToggleEventTrigger(t.id)}
-                        >
-                          {t.enabled ? "启用" : "停用"}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          title={`删除触发器 ${t.id}`}
-                          aria-label={`删除触发器 ${t.id}`}
-                          disabled={configSaving}
-                          onClick={() => handleRemoveEventTrigger(t.id)}
-                        >
-                          <Trash2 size={13} strokeWidth={1.5} />
-                        </Button>
-                      </div>
-                    ))}
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      <Input
-                        value={newTriggerEvents}
-                        onChange={(e) => setNewTriggerEvents(e.target.value)}
-                        placeholder="事件模式（逗号分隔，如 approval-updated, flow-updated）"
-                      />
-                      <Input
-                        value={newTriggerCooldown}
-                        onChange={(e) => setNewTriggerCooldown(e.target.value)}
-                        placeholder="冷却秒数（默认 60）"
-                      />
-                      <Input
-                        value={newTriggerPrompt}
-                        onChange={(e) => setNewTriggerPrompt(e.target.value)}
-                        placeholder="触发后执行的提示词"
-                      />
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={configSaving}
-                        onClick={handleAddEventTrigger}
-                      >
-                        <Plus size={13} strokeWidth={1.5} /> 新增触发器
-                      </Button>
-                    </div>
-                  </div>
-                </>
-              ) : inspectorTab === "actions" ? (
-                <>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <Input
-                      value={newActionTitle}
-                      onChange={(e) => setNewActionTitle(e.target.value)}
-                      placeholder="快速记一条行动项…"
-                    />
-                    <Button variant="primary" size="sm" onClick={() => void handleAddAction()}>
-                      <Plus size={13} strokeWidth={1.5} />
-                    </Button>
-                  </div>
-                  {actions.length === 0 ? (
-                    <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                      暂无行动项
-                    </div>
-                  ) : (
-                    actions.map((a) => (
-                      <div
-                        key={a.id}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          padding: "8px 10px",
-                          borderRadius: "var(--zf-radius-md)",
-                          border: "1px solid var(--zf-border-subtle)",
-                          background: "var(--zf-bg-canvas)",
-                        }}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div
-                            style={{
-                              fontSize: "var(--zf-text-xs)",
-                              color: "var(--zf-text-primary)",
-                              textDecoration: a.status === "done" ? "line-through" : "none",
-                            }}
-                          >
-                            {a.title}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: "var(--zf-text-2xs)",
-                              color: "var(--zf-text-muted)",
-                            }}
-                          >
-                            {a.priority} · {a.status}
-                          </div>
-                        </div>
-                        {a.status !== "done" && (
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            title="标记完成"
-                            aria-label="标记完成"
-                            onClick={() => {
-                              void api.doneActionItem(a.id).then(() => {
-                                if (selectedBotId) void loadBotDetail(selectedBotId);
-                              });
-                            }}
-                          >
-                            <Check size={13} strokeWidth={1.5} />
-                          </Button>
-                        )}
-                      </div>
-                    ))
-                  )}
-                </>
-              ) : inspectorTab === "bindings" ? (
-                <>
-                  <div
-                    style={{
-                      fontSize: "var(--zf-text-xs)",
-                      fontWeight: 600,
-                      color: "var(--zf-text-primary)",
-                    }}
-                  >
-                    工作流绑定（{detail.config.workflow_bindings.length}）
-                  </div>
-                  {detail.config.workflow_bindings.map((wb) => (
-                    <div
-                      key={wb.id}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        padding: "8px 10px",
-                        borderRadius: "var(--zf-radius-md)",
-                        border: "1px solid var(--zf-border-subtle)",
-                      }}
-                    >
-                      <div style={{ minWidth: 0, fontSize: "var(--zf-text-xs)" }}>
-                        <div style={{ color: "var(--zf-text-primary)", fontWeight: 500 }}>
-                          {wb.workflow_id} · {wb.mode}
-                        </div>
-                        {wb.notify_target && (
-                          <div
-                            style={{
-                              color: "var(--zf-text-muted)",
-                              fontSize: "var(--zf-text-2xs)",
-                            }}
-                          >
-                            {wb.notify_target}
-                          </div>
-                        )}
-                      </div>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        title="解绑工作流"
-                        aria-label="解绑工作流"
-                        onClick={() => {
-                          void api.unbindBotWorkflow(detail.config.id, wb.id).then(setDetail);
-                        }}
-                      >
-                        <Trash2 size={12} strokeWidth={1.5} />
-                      </Button>
-                    </div>
-                  ))}
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <Input
-                      value={bindWfId}
-                      onChange={(e) => setBindWfId(e.target.value)}
-                      placeholder="工作流 ID 或 *"
-                    />
-                    <Select
-                      value={bindWfMode}
-                      onValueChange={(v) => setBindWfMode(v as BotWorkflowBindingMode)}
-                      options={[
-                        { value: "trigger", label: "trigger（触发执行）" },
-                        { value: "supervisor", label: "supervisor（监护与推送审批）" },
-                        { value: "optimizer", label: "optimizer（定期优化）" },
-                      ]}
-                    />
-                    <Input
-                      value={bindNotifyTarget}
-                      onChange={(e) => setBindNotifyTarget(e.target.value)}
-                      placeholder="通知目标（如 channel:feishu-main:oc_xxx）"
-                    />
-                    <Button variant="secondary" size="sm" onClick={() => void handleBindWf()}>
-                      <Link2 size={13} strokeWidth={1.5} /> 添加工作流绑定
-                    </Button>
-                  </div>
-
-                  <div
-                    style={{
-                      fontSize: "var(--zf-text-xs)",
-                      fontWeight: 600,
-                      color: "var(--zf-text-primary)",
-                      marginTop: 8,
-                    }}
-                  >
-                    飞书 / IM 账号绑定（{detail.config.channel_bindings.length}）
-                  </div>
-                  {detail.config.channel_bindings.map((cb) => (
-                    <div
-                      key={cb.account_id}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        padding: "8px 10px",
-                        borderRadius: "var(--zf-radius-md)",
-                        border: "1px solid var(--zf-border-subtle)",
-                        fontSize: "var(--zf-text-xs)",
-                      }}
-                    >
-                      <span>
-                        {cb.account_id}（{cb.dm_policy}）
-                      </span>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        title="解绑通道账号"
-                        aria-label="解绑通道账号"
-                        onClick={() => {
-                          void api
-                            .unbindBotChannel(detail.config.id, cb.account_id)
-                            .then(setDetail);
-                        }}
-                      >
-                        <Trash2 size={12} strokeWidth={1.5} />
-                      </Button>
-                    </div>
-                  ))}
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <Select
-                      value={bindChAccount}
-                      onValueChange={setBindChAccount}
-                      options={[
-                        { value: "", label: "选择已配置的飞书账号" },
-                        ...channelAccounts.map((a) => ({
-                          value: a.id,
-                          label: `${a.display_name} (${a.id})`,
-                        })),
-                      ]}
-                    />
-                    <Button variant="secondary" size="sm" onClick={() => void handleBindCh()}>
-                      绑定
-                    </Button>
-                  </div>
-
-                  <div
-                    style={{
-                      fontSize: "var(--zf-text-xs)",
-                      fontWeight: 600,
-                      color: "var(--zf-text-primary)",
-                      marginTop: 10,
-                    }}
-                  >
-                    工作流优化体检
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <Input
-                      value={optWfId}
-                      onChange={(e) => setOptWfId(e.target.value)}
-                      placeholder="目标工作流 ID"
-                    />
-                    <Input
-                      value={optInstruction}
-                      onChange={(e) => setOptInstruction(e.target.value)}
-                      placeholder="优化诉求（可选，如开启自愈策略）"
-                    />
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={optBusy || !optWfId.trim()}
-                      onClick={() => void handleRunOptimize()}
-                    >
-                      <Sparkles size={13} strokeWidth={1.5} />{" "}
-                      {optBusy ? "体检中…" : "运行优化体检"}
-                    </Button>
-                    {optReport && (
-                      <div
-                        style={{
-                          padding: "8px 10px",
-                          borderRadius: "var(--zf-radius-md)",
-                          border: "1px solid var(--zf-border-subtle)",
-                          background: "var(--zf-bg-canvas)",
-                          fontSize: "var(--zf-text-xs)",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 4,
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <Badge variant={optReport.validation_ok ? "ok" : "err"}>
-                            {optReport.validation_ok ? "DAG 校验通过" : "校验未通过"}
-                          </Badge>
-                          <span className="zf-tabular" style={{ color: "var(--zf-text-muted)" }}>
-                            通过率 {(optReport.audit_first_pass_rate * 100).toFixed(0)}% · RSI {optReport.open_rsi_proposals}
-                          </span>
-                        </div>
-                        <div style={{ color: "var(--zf-text-secondary)" }}>{optReport.summary}</div>
-                        <details>
-                          <summary style={{ cursor: "pointer", color: "var(--zf-text-muted)" }}>
-                            展开 YAML 草案
-                          </summary>
-                          <pre
-                            style={{
-                              margin: "6px 0 0",
-                              maxHeight: 180,
-                              overflow: "auto",
-                              fontSize: "var(--zf-text-2xs)",
-                              fontFamily: "var(--zf-font-mono)",
-                              whiteSpace: "pre-wrap",
-                            }}
-                          >
-                            {optReport.proposed_yaml}
-                          </pre>
-                        </details>
-                      </div>
-                    )}
-                  </div>
-                </>
-              ) : inspectorTab === "audit" ? (
-                <>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 6,
-                      fontSize: "var(--zf-text-xs)",
-                      fontWeight: 600,
-                      color: "var(--zf-text-primary)",
-                    }}
-                  >
-                    <ShieldCheck size={13} strokeWidth={1.5} /> 策略护栏审计日志（{auditLogs.length}）
-                  </div>
-                  {auditLogs.length === 0 ? (
-                    <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                      暂无审计记录
-                    </div>
-                  ) : (
-                    auditLogs.map((log) => (
-                      <div
-                        key={log.id}
-                        style={{
-                          padding: "8px 10px",
-                          borderRadius: "var(--zf-radius-md)",
-                          border: "1px solid var(--zf-border-subtle)",
-                          background: "var(--zf-bg-canvas)",
-                          fontSize: "var(--zf-text-xs)",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 2,
-                        }}
-                      >
-                        <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
-                          <span style={{ fontFamily: "var(--zf-font-mono)", fontWeight: 500 }}>
-                            {log.action}
-                          </span>
-                          <Badge
-                            variant={
-                              log.decision === "allow"
-                                ? "ok"
-                                : log.decision === "deny"
-                                ? "err"
-                                : "warn"
-                            }
-                          >
-                            {log.risk_level.toUpperCase()} · {log.decision}
-                          </Badge>
-                        </div>
-                        {log.payload_summary && (
-                          <div style={{ color: "var(--zf-text-muted)", fontSize: "var(--zf-text-2xs)" }}>
-                            {log.payload_summary}
-                          </div>
-                        )}
-                      </div>
-                    ))
-                  )}
-                </>
-              ) : (
-                <>
-                  <Select
-                    value={selectedMemFile}
-                    onValueChange={setSelectedMemFile}
-                    options={detail.memory_files.map((f) => ({ value: f, label: f }))}
-                  />
-                  <Textarea
-                    rows={16}
-                    value={memContent}
-                    onChange={(e) => setMemContent(e.target.value)}
-                    style={{ fontFamily: "var(--zf-font-mono)", fontSize: "var(--zf-text-xs)" }}
-                  />
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={memSaving}
-                    onClick={() => void handleSaveMemory()}
-                  >
-                    {memSaving ? "保存中…" : `保存 ${selectedMemFile}`}
-                  </Button>
-                </>
-              )}
-            </div>
-          </>
-        )}
-      </aside>
+      {/* 助手配置大弹窗（Antigravity 风格纵向标签页）或 群聊信息抽屉 */}
+      {selectionKind === "room" ? (
+        <RoomInfoDrawer
+          open={drawerOpen}
+          onClose={() => setDrawerOpen(false)}
+          roomDetail={roomDetail}
+          bots={bots}
+          onRoomUpdated={setRoomDetail}
+          onRefreshList={loadList}
+          onRoomArchived={async () => {
+            setSelectedRoomId(null);
+            await loadList();
+          }}
+        />
+      ) : (
+        <AssistantConfigModal
+          open={drawerOpen}
+          onClose={() => setDrawerOpen(false)}
+          detail={detail}
+          runtimeConfigs={runtimeConfigs}
+          channelPlugins={channelPlugins}
+          channelAccounts={channelAccounts}
+          actions={actions}
+          auditLogs={auditLogs}
+          onDetailChange={setDetail}
+          onRefreshList={loadList}
+          onRefreshActions={refreshActions}
+          onRefreshAudit={refreshAudit}
+          onRunHeartbeat={() => void handleRunHeartbeat()}
+          onCloneBot={() => {
+            if (!detail) return;
+            const newBotId = `${detail.config.id}-copy`;
+            void api
+              .cloneBot(detail.config.id, newBotId, `${detail.config.name} 副本`)
+              .then(async (cloned) => {
+                await loadList();
+                setSelectedBotId(cloned.config.id);
+                toast.ok(`已克隆为「${cloned.config.name}」`);
+              })
+              .catch((e) => toast.err(`克隆失败：${String(e)}`));
+          }}
+          onDeleteBot={() => {
+            if (!detail) return;
+            const targetId = detail.config.id;
+            const targetName = detail.config.name;
+            void api
+              .deleteBot(targetId, false)
+              .then(async () => {
+                setDrawerOpen(false);
+                setSelectedBotId(null);
+                await loadList();
+                toast.ok(`已归档删除「${targetName}」`);
+              })
+              .catch((e) => toast.err(`删除失败：${String(e)}`));
+          }}
+          onOpenTomlEditor={() => void handleOpenTomlModal()}
+        />
       )}
 
-      {/* 新建助手弹窗 */}
+      {/* 新建助手弹窗（支持直接指定运行时 / 模型 / 推理强度） */}
       <Modal
         open={createOpen}
         onClose={() => setCreateOpen(false)}
-        title="新建自定义助手"
-        subtitle="助手能力完全由你自由组合，没有预设写死的角色分类。"
+        title="新建助手"
+        subtitle="自由创建并组合运行时、模型、推理强度、飞书接入与记忆。"
         footer={
           <>
             <Button variant="ghost" size="sm" onClick={() => setCreateOpen(false)}>
@@ -2768,46 +1105,72 @@ export function AssistantsView({ runtimeConfigs }: Props) {
         }
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <Field label="助手 ID" hint="小写字母、数字、- 或 _">
-            <Input
-              value={newId}
-              onChange={(e) => setNewId(e.target.value)}
-              placeholder="release-buddy"
+          <div className="zf-asst-field-grid-2">
+            <Field label="助手 ID" hint="字母、数字、连字符">
+              <Input value={newId} onChange={(e) => setNewId(e.target.value)} placeholder="my-helper" />
+            </Field>
+            <Field label="显示名称">
+              <Input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="项目协调助手" />
+            </Field>
+          </div>
+          <Field label="默认头像">
+            <div className="zf-bot-avatar-grid">
+              {BOT_AVATAR_PRESETS.map((preset) => {
+                const val = `preset:${preset.id}`;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`zf-bot-avatar-option ${newAvatar === val ? "is-selected" : ""}`.trim()}
+                    title={preset.label}
+                    onClick={() => setNewAvatar(val)}
+                  >
+                    <BotAvatar botId={newId || preset.id} avatar={val} size={30} />
+                  </button>
+                );
+              })}
+            </div>
+          </Field>
+          <Field label="简介">
+            <Input value={newDesc} onChange={(e) => setNewDesc(e.target.value)} placeholder="一句话说明职责" />
+          </Field>
+          <Field label="运行时">
+            <Select
+              value={newRuntime}
+              onValueChange={(v) => {
+                setNewRuntime(v);
+                setNewModel("");
+                setNewEffort("");
+              }}
+              options={[
+                { value: "", label: "自动选择已启用运行时" },
+                ...runtimeConfigs.map((r) => ({
+                  value: r.runtime_id,
+                  label: resolveRuntimeDisplayName(runtimeConfigs, r.runtime_id),
+                })),
+              ]}
             />
           </Field>
-          <Field label="显示名称">
-            <Input
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              placeholder="发布跟进助手"
-            />
-          </Field>
-          <Field label="简介（可选）">
-            <Input
-              value={newDesc}
-              onChange={(e) => setNewDesc(e.target.value)}
-              placeholder="负责推进发布与跟踪阻塞"
-            />
-          </Field>
+          <div className="zf-asst-field-grid-2">
+            <Field label="模型">
+              <Select value={newModel} onValueChange={setNewModel} options={createModelOptions} />
+            </Field>
+            <Field label="推理强度">
+              <Select value={newEffort} onValueChange={setNewEffort} options={createEffortOptions} />
+            </Field>
+          </div>
           <Field label="标签（可选，逗号分隔）">
-            <Input
-              value={newTags}
-              onChange={(e) => setNewTags(e.target.value)}
-              placeholder="发布, 值守"
-            />
-          </Field>
-          <Field label="默认运行时">
-            <Select value={newRuntime} onValueChange={setNewRuntime} options={runtimeOptions} />
+            <Input value={newTags} onChange={(e) => setNewTags(e.target.value)} placeholder="ops, release" />
           </Field>
         </div>
       </Modal>
 
-      {/* 新建协作群聊 / 拉飞书群弹窗 */}
+      {/* 发起协作群聊 / 拉飞书群弹窗 */}
       <Modal
         open={createRoomOpen}
         onClose={() => setCreateRoomOpen(false)}
-        title="新建协作群聊 / 拉飞书群"
-        subtitle="可组建站内多助手群，或选择飞书主账号将同事与多个独立飞书机器人一并拉入真实飞书群。"
+        title="发起协作群聊"
+        subtitle="将多个自定义助手拉到同一群聊协作，可选同步拉起真实飞书群。"
         footer={
           <>
             <Button variant="ghost" size="sm" onClick={() => setCreateRoomOpen(false)}>
@@ -2824,51 +1187,59 @@ export function AssistantsView({ runtimeConfigs }: Props) {
             <Input
               value={newRoomName}
               onChange={(e) => setNewRoomName(e.target.value)}
-              placeholder="支付重构作战群"
+              placeholder="例如：版本发布协同群"
             />
           </Field>
-          <Field label="群目标（写入共享黑板）">
+          <Field label="群目标">
             <Input
               value={newRoomGoal}
               onChange={(e) => setNewRoomGoal(e.target.value)}
-              placeholder="推进重构并跟踪阻塞审批"
+              placeholder="例如：跟进联调阻塞并确认发布"
             />
           </Field>
-          <Field label="选择加入的助手（可多选）">
+          <Field label="邀请助手（至少 1 个）">
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
               {bots.map((b) => {
-                const picked = newRoomBots.includes(b.id);
+                const selected = newRoomBots.includes(b.id);
                 return (
                   <Button
                     key={b.id}
-                    variant={picked ? "primary" : "secondary"}
+                    variant={selected ? "primary" : "secondary"}
                     size="sm"
-                    onClick={() => handleToggleRoomBot(b.id)}
+                    onClick={() =>
+                      setNewRoomBots((prev) =>
+                        selected ? prev.filter((x) => x !== b.id) : [...prev, b.id]
+                      )
+                    }
                   >
-                    {picked && <Check size={12} strokeWidth={1.5} />} {b.name}
+                    {b.name}
                   </Button>
                 );
               })}
-              {bots.length === 0 && (
-                <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                  请先创建至少一个助手
-                </span>
-              )}
             </div>
           </Field>
-          <Field label="关联工作流 ID（可选）">
-            <Input
-              value={newRoomFlowId}
-              onChange={(e) => setNewRoomFlowId(e.target.value)}
-              placeholder="flow-xxxxxxxx"
-            />
-          </Field>
-          <Field label="同步拉起真实飞书群（可选）" hint="留空则仅创建 ZeroFlow 站内多助手群">
+          <div className="zf-asst-field-grid-2">
+            <Field label="关联工作流 ID（可选）">
+              <Input
+                value={newRoomFlowId}
+                onChange={(e) => setNewRoomFlowId(e.target.value)}
+                placeholder="flow-xxxxxxxx"
+              />
+            </Field>
+            <Field label="最大委托跳数">
+              <Input
+                value={newRoomMaxHops}
+                onChange={(e) => setNewRoomMaxHops(e.target.value)}
+                placeholder="3"
+              />
+            </Field>
+          </div>
+          <Field label="同步拉起真实飞书群（可选）">
             <Select
               value={newRoomExtAcc}
               onValueChange={setNewRoomExtAcc}
               options={[
-                { value: "", label: "仅站内群聊（不创建飞书群）" },
+                { value: "", label: "仅站内群聊" },
                 ...channelAccounts.map((a) => ({
                   value: a.id,
                   label: `${a.display_name} (${a.id})`,
@@ -2885,32 +1256,21 @@ export function AssistantsView({ runtimeConfigs }: Props) {
               />
             </Field>
           )}
-          <Field label="防循环委托最大跳数（max_bot_hops）">
-            <Input
-              value={newRoomMaxHops}
-              onChange={(e) => setNewRoomMaxHops(e.target.value)}
-              placeholder="3"
-            />
-          </Field>
         </div>
       </Modal>
 
-      {/* bot.toml 原始配置编辑器 Modal */}
+      {/* bot.toml 原文编辑器 Modal */}
       <Modal
         open={tomlModalOpen}
         onClose={() => setTomlModalOpen(false)}
         title={detail ? `编辑 ${detail.config.id} 的 bot.toml` : "编辑 bot.toml"}
-        subtitle="直接修改声明式配置原文，保存时自动执行结构与主键校验"
+        subtitle="直接修改声明式配置原文，保存时自动执行结构与主键校验。"
         footer={
           <>
             <Button variant="secondary" onClick={() => setTomlModalOpen(false)}>
               取消
             </Button>
-            <Button
-              variant="primary"
-              disabled={tomlSaving}
-              onClick={() => void handleSaveToml()}
-            >
+            <Button variant="primary" disabled={tomlSaving} onClick={() => void handleSaveToml()}>
               {tomlSaving ? "保存中…" : "校验并保存"}
             </Button>
           </>
@@ -2933,11 +1293,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
             rows={18}
             value={tomlDraft}
             onChange={(e) => setTomlDraft(e.target.value)}
-            style={{
-              fontFamily: "var(--zf-font-mono)",
-              fontSize: "var(--zf-text-xs)",
-              lineHeight: 1.5,
-            }}
+            style={{ fontFamily: "var(--zf-font-mono)", fontSize: "var(--zf-text-xs)" }}
           />
           {tomlError && (
             <div
@@ -2958,12 +1314,12 @@ export function AssistantsView({ runtimeConfigs }: Props) {
         </div>
       </Modal>
 
-      {/* 开机自启系统服务管理 Modal */}
+      {/* Daemon 开机自启系统服务 Modal */}
       <Modal
         open={serviceModalOpen}
         onClose={() => setServiceModalOpen(false)}
         title="Daemon 开机自启服务"
-        subtitle="将无头守护进程（zf daemon）注册为用户级后台服务，关闭窗口后仍保持 IM 连接与定时巡检"
+        subtitle="将无头守护进程注册为用户级后台服务，关闭窗口后仍保持飞书长连接与定时巡检。"
         footer={
           <>
             <Button variant="secondary" onClick={() => setServiceModalOpen(false)}>
@@ -2972,14 +1328,34 @@ export function AssistantsView({ runtimeConfigs }: Props) {
             <Button
               variant="secondary"
               disabled={serviceBusy}
-              onClick={() => void handleUninstallService()}
+              onClick={() => {
+                setServiceBusy(true);
+                void api
+                  .uninstallDaemonService(false)
+                  .then((res) => {
+                    setServiceInfo(res);
+                    toast.ok(res.message || "已卸载自启服务");
+                  })
+                  .catch((e) => toast.err(`卸载失败：${String(e)}`))
+                  .finally(() => setServiceBusy(false));
+              }}
             >
-              卸载自启服务
+              卸载
             </Button>
             <Button
               variant="primary"
               disabled={serviceBusy}
-              onClick={() => void handleInstallService()}
+              onClick={() => {
+                setServiceBusy(true);
+                void api
+                  .installDaemonService(false)
+                  .then((res) => {
+                    setServiceInfo(res);
+                    toast.ok(res.message || "已安装开机自启服务");
+                  })
+                  .catch((e) => toast.err(`安装失败：${String(e)}`))
+                  .finally(() => setServiceBusy(false));
+              }}
             >
               {serviceBusy ? "处理中…" : "安装开机自启"}
             </Button>
@@ -2989,29 +1365,11 @@ export function AssistantsView({ runtimeConfigs }: Props) {
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {serviceInfo ? (
             <>
-              <div
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 4,
-                  padding: "8px 10px",
-                  borderRadius: "var(--zf-radius-md)",
-                  border: "1px solid var(--zf-border-subtle)",
-                  background: "var(--zf-bg-canvas)",
-                  fontSize: "var(--zf-text-xs)",
-                  color: "var(--zf-text-secondary)",
-                }}
-              >
+              <div className="zf-room-blackboard-card">
                 <div>
-                  平台 / 服务：{serviceInfo.platform} ·{" "}
-                  <span style={{ fontFamily: "var(--zf-font-mono)", color: "var(--zf-text-primary)" }}>
-                    {serviceInfo.service_name}
-                  </span>
+                  平台 / 服务：{serviceInfo.platform} · {serviceInfo.service_name}
                 </div>
-                <div style={{ wordBreak: "break-all" }}>
-                  配置路径：
-                  <span style={{ fontFamily: "var(--zf-font-mono)" }}>{serviceInfo.config_path}</span>
-                </div>
+                <div style={{ wordBreak: "break-all" }}>路径：{serviceInfo.config_path}</div>
                 <div>状态：{serviceInfo.message}</div>
               </div>
               {serviceInfo.rendered_config && (
@@ -3019,7 +1377,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                   style={{
                     margin: 0,
                     padding: 10,
-                    maxHeight: 280,
+                    maxHeight: 260,
                     overflow: "auto",
                     borderRadius: "var(--zf-radius-md)",
                     border: "1px solid var(--zf-border-subtle)",
@@ -3036,7 +1394,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
             </>
           ) : (
             <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-              {serviceBusy ? "加载服务配置预览中…" : "暂无配置预览信息"}
+              {serviceBusy ? "加载服务配置预览中…" : "暂无配置预览"}
             </div>
           )}
         </div>

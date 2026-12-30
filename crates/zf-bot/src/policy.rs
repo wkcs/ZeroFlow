@@ -173,6 +173,7 @@ mod tests {
                 id: cfg.id.clone(),
                 name: cfg.name.clone(),
                 description: String::new(),
+                avatar: None,
                 enabled: true,
                 tags: vec![],
                 runtime_id: None,

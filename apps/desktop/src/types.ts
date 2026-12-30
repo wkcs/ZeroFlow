@@ -1664,6 +1664,7 @@ export interface BotSummaryRecord {
   id: string;
   name: string;
   description: string;
+  avatar?: string | null;
   enabled: boolean;
   tags: string[];
   runtime_id?: string | null;
@@ -1778,6 +1779,7 @@ export interface BotConfig {
   id: string;
   name: string;
   description: string;
+  avatar?: string | null;
   enabled: boolean;
   tags: string[];
   execution: BotExecutionConfig;
@@ -1813,6 +1815,7 @@ export interface CreateBotInput {
   id: string;
   name: string;
   description?: string;
+  avatar?: string | null;
   tags?: string[];
   runtime_id?: string | null;
   model?: string | null;
@@ -1879,6 +1882,25 @@ export interface CreateActionItemInput {
   due_at?: string | null;
 }
 
+export interface ChannelRegionOption {
+  value: string;
+  label: string;
+}
+
+export interface ChannelPluginInfo {
+  plugin_id: string;
+  kind: string;
+  display_name: string;
+  description: string;
+  loaded: boolean;
+  state: string;
+  app_id_label: string;
+  app_id_placeholder: string;
+  secret_label: string;
+  secret_placeholder: string;
+  regions: ChannelRegionOption[];
+}
+
 export interface ChannelAccountRecord {
   id: string;
   kind: string;
@@ -1901,7 +1923,10 @@ export interface UpsertChannelAccountInput {
   region?: string;
   transport?: string;
   app_id: string;
-  secret_ref: string;
+  /** 可选密钥引用（例如 `env:VAR_NAME` 或 `vault:<key>`）；留空时由 `app_secret` 加密托管或保留原有密钥。 */
+  secret_ref?: string;
+  /** 直接传入的明文密钥：写入后立即由 ZeroFlow 内置保险箱（AES-256-GCM）加密落盘，绝不明文落库。 */
+  app_secret?: string | null;
   enabled?: boolean;
 }
 

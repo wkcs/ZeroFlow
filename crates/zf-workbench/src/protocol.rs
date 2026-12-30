@@ -1819,6 +1819,7 @@ pub async fn dispatch_rpc(
         // ============================================================
         // v8.0 M2 IM 通道账号与配对管理 RPC
         // ============================================================
+        "channel_plugin_list" => to_json(backend.channels.list_channel_plugins()),
         "channel_account_list" => to_json(backend.channels.list_accounts()?),
         "channel_account_upsert" => {
             let input: zf_bot::UpsertChannelAccountInput = parse_params(params)?;

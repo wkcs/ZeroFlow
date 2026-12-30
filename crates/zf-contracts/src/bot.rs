@@ -573,6 +573,9 @@ pub struct BotConfig {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// 可选自定义头像（支持 `preset:<id>`、`data:image/...` 或图片 URL）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -601,6 +604,7 @@ impl BotConfig {
             id: id.into(),
             name: name.into(),
             description: String::new(),
+            avatar: None,
             enabled: true,
             tags: Vec::new(),
             execution: BotExecutionConfig::default(),

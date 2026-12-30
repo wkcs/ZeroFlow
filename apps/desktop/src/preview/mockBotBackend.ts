@@ -11,6 +11,7 @@ import type {
   BotWorkflowBindingConfig,
   ChannelAccountRecord,
   ChannelPairingRecord,
+  ChannelPluginInfo,
   CollaborationRoomRecord,
   CreateActionItemInput,
   CreateBotInput,
@@ -61,11 +62,12 @@ function makeBotConfig(overrides: Partial<BotConfig> & { id: string; name: strin
   return {
     schema: "zeroflow-bot/v1",
     description: "",
+    avatar: null,
     enabled: true,
     tags: [],
     execution: {
       runtime_id: "claude-code",
-      model: "claude-sonnet-4-5",
+      model: "sonnet",
       reasoning_effort: "medium",
       fallback_runtimes: ["codex"],
       working_dir_mode: "bot_home",
@@ -119,6 +121,7 @@ const mockBots = new Map<string, BotConfig>([
       id: "helper-ops",
       name: "发布协调助手",
       description: "协助跟踪运行中工作流、审批进度与每周回顾例程",
+      avatar: "preset:hoodie",
       tags: ["ops", "release"],
       work_mode: {
         reactive: true,
@@ -188,6 +191,7 @@ const mockBots = new Map<string, BotConfig>([
       id: "helper-review",
       name: "质量复盘助手",
       description: "协助排查工作流返工热点并起草 YAML 优化草案",
+      avatar: "preset:bob",
       tags: ["quality", "rsi"],
       workflow_bindings: [
         {
@@ -300,7 +304,7 @@ const mockChannels: ChannelAccountRecord[] = [
     region: "feishu",
     transport: "websocket",
     app_id: "cli_demo_feishu_ops",
-    secret_ref: "env:FEISHU_SECRET_OPS",
+    secret_ref: "vault:channel:feishu-ops-app:app_secret",
     bot_external_id: "ou_bot_ops_demo",
     enabled: true,
     status: "connected",
@@ -384,6 +388,18 @@ const mockRoomMessages = new Map<string, RoomMessageRecord[]>([
         card_state_json: null,
         created_at: nowIso(),
       },
+      {
+        id: "msg-demo-3",
+        room_id: "room-demo-01",
+        sender_kind: "bot",
+        sender_id: "helper-review",
+        external_message_id: null,
+        reply_to_id: "msg-demo-2",
+        hop_depth: 1,
+        content: "优化草案已通过 DAG 静态校验，首次通过率预计可从 86% 提升至 93%。",
+        card_state_json: null,
+        created_at: nowIso(),
+      },
     ],
   ],
 ]);
@@ -393,6 +409,7 @@ function toSummary(cfg: BotConfig): BotSummaryRecord {
     id: cfg.id,
     name: cfg.name,
     description: cfg.description,
+    avatar: cfg.avatar ?? null,
     enabled: cfg.enabled,
     tags: [...cfg.tags],
     runtime_id: cfg.execution.runtime_id ?? null,
@@ -495,6 +512,7 @@ export const mockBotBackend = {
       id,
       name: input.name.trim() || id,
       description: input.description ?? "",
+      avatar: input.avatar ?? null,
       tags: input.tags ?? [],
     });
     if (input.runtime_id) cfg.execution.runtime_id = input.runtime_id;
@@ -715,11 +733,42 @@ export const mockBotBackend = {
   doneActionItem: async (id: string): Promise<ActionItemRecord> =>
     mockBotBackend.updateActionItem(id, "done"),
 
+  listChannelPlugins: async (): Promise<ChannelPluginInfo[]> => [
+    {
+      plugin_id: "zf.channel.feishu",
+      kind: "feishu",
+      display_name: "飞书 / Lark",
+      description: "全双工多机器人通道插件（WebSocket 长连接、交互卡片、真实拉群）",
+      loaded: true,
+      state: "Active",
+      app_id_label: "App ID",
+      app_id_placeholder: "cli_xxxxxxxxxx",
+      secret_label: "App Secret",
+      secret_placeholder: "粘贴飞书 App Secret（ZeroFlow 自动加密托管）",
+      regions: [
+        { value: "feishu", label: "飞书（中国大陆）" },
+        { value: "lark", label: "Lark（国际版）" },
+      ],
+    },
+  ],
+
   listChannelAccounts: async (): Promise<ChannelAccountRecord[]> =>
     mockChannels.map((c) => ({ ...c })),
 
   upsertChannelAccount: async (input: UpsertChannelAccountInput): Promise<ChannelAccountRecord> => {
     const existing = mockChannels.find((c) => c.id === input.id);
+    const trimmedSecret = input.app_secret?.trim();
+    const trimmedRef = input.secret_ref?.trim();
+    let resolvedRef = "";
+    if (trimmedSecret) {
+      resolvedRef = `vault:channel:${input.id}:app_secret`;
+    } else if (trimmedRef) {
+      resolvedRef = trimmedRef;
+    } else if (existing?.secret_ref) {
+      resolvedRef = existing.secret_ref;
+    } else {
+      throw new Error("请填写飞书 App Secret（将由 ZeroFlow 内置保险箱加密保存）");
+    }
     const rec: ChannelAccountRecord = {
       id: input.id,
       kind: input.kind ?? "feishu",
@@ -727,7 +776,7 @@ export const mockBotBackend = {
       region: input.region ?? "feishu",
       transport: input.transport ?? "websocket",
       app_id: input.app_id,
-      secret_ref: input.secret_ref,
+      secret_ref: resolvedRef,
       bot_external_id: existing?.bot_external_id ?? null,
       enabled: input.enabled ?? true,
       status: existing?.status ?? "disconnected",

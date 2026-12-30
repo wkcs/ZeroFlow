@@ -14,11 +14,12 @@ pub mod policy;
 pub mod registry;
 pub mod room;
 pub mod scheduler;
+pub mod secrets;
 
 pub use channel::{
     build_approval_feishu_card, build_approval_resolved_card, parse_approval_card_action,
-    should_handle_group_message, ApprovalSubmitCallback, ChannelGateway,
-    ParsedCardApprovalAction, UpsertChannelAccountInput,
+    should_handle_group_message, ApprovalSubmitCallback, ChannelGateway, ChannelPluginInfo,
+    ChannelRegionOption, ParsedCardApprovalAction, UpsertChannelAccountInput,
 };
 pub use event_triggers::{
     event_name_matches, should_fire_with_cooldown, EventTriggerDispatcher,
@@ -28,6 +29,7 @@ pub use room::{
     RoomSendResult,
 };
 pub use scheduler::{cron_matches, is_in_quiet_hours, BotScheduler};
+pub use secrets::{SecretVault, VAULT_SECRET_PREFIX};
 
 pub use executor::{
     build_bot_exec_env, resolve_runtime_candidate, run_bot_turn, run_heartbeat, BotTurnRequest,

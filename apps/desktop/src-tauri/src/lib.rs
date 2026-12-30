@@ -361,6 +361,7 @@ pub fn run() {
             commands::action_add,
             commands::action_update,
             commands::action_done,
+            commands::channel_plugin_list,
             commands::channel_account_list,
             commands::channel_account_upsert,
             commands::channel_account_remove,

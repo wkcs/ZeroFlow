@@ -498,6 +498,7 @@ impl Store {
         ensure_node_metric_columns(&conn)?;
         ensure_flow_columns(&conn)?;
         ensure_artifact_version_columns(&conn)?;
+        ensure_bot_columns(&conn)?;
         ensure_dev_trace_span_columns(&conn)?;
         ensure_asset_plugin_columns(&conn)?;
         Ok(Self {
@@ -513,6 +514,7 @@ impl Store {
         ensure_node_metric_columns(&conn)?;
         ensure_flow_columns(&conn)?;
         ensure_artifact_version_columns(&conn)?;
+        ensure_bot_columns(&conn)?;
         ensure_dev_trace_span_columns(&conn)?;
         ensure_asset_plugin_columns(&conn)?;
         Ok(Self {
@@ -4666,6 +4668,18 @@ fn ensure_flow_columns(conn: &Connection) -> Result<(), StoreError> {
         if !cols.iter().any(|c| c == col_name) {
             conn.execute(sql, [])?;
         }
+    }
+    Ok(())
+}
+
+/// 幂等迁移 `bots` 表自定义头像列（v8.0）。
+fn ensure_bot_columns(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(bots)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "avatar") {
+        conn.execute("ALTER TABLE bots ADD COLUMN avatar TEXT", [])?;
     }
     Ok(())
 }

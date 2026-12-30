@@ -23,6 +23,8 @@ pub struct CreateBotInput {
     #[serde(default)]
     pub description: String,
     #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub runtime_id: Option<String>,
@@ -178,6 +180,7 @@ impl BotManager {
             id: cfg.id.clone(),
             name: cfg.name.clone(),
             description: cfg.description.clone(),
+            avatar: cfg.avatar.clone(),
             enabled: cfg.enabled,
             tags: cfg.tags.clone(),
             runtime_id: cfg.execution.runtime_id.clone(),
@@ -236,6 +239,9 @@ impl BotManager {
 
         if !input.description.trim().is_empty() {
             cfg.description = input.description.trim().to_string();
+        }
+        if let Some(av) = input.avatar.filter(|s| !s.trim().is_empty()) {
+            cfg.avatar = Some(av.trim().to_string());
         }
         if !input.tags.is_empty() {
             cfg.tags = input.tags;
@@ -304,6 +310,13 @@ impl BotManager {
         match k {
             "name" => cfg.name = v.to_string(),
             "description" => cfg.description = v.to_string(),
+            "avatar" => {
+                cfg.avatar = if v.is_empty() {
+                    None
+                } else {
+                    Some(v.to_string())
+                };
+            }
             "enabled" => cfg.enabled = parse_bool(k, v)?,
             "tags" => {
                 cfg.tags = v
@@ -649,6 +662,7 @@ mod tests {
                 id: "my-helper".into(),
                 name: "我的助手".into(),
                 description: "自由定义".into(),
+                avatar: None,
                 tags: vec!["personal".into()],
                 runtime_id: Some("codex".into()),
                 model: Some("default".into()),

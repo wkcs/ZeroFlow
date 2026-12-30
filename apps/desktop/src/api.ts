@@ -26,6 +26,7 @@ import type {
   BotWorkflowBindingConfig,
   ChannelAccountRecord,
   ChannelPairingRecord,
+  ChannelPluginInfo,
   CollaborationRoomRecord,
   CreateActionItemInput,
   CreateBotInput,
@@ -1154,6 +1155,11 @@ export const api = {
     isTauriEnv()
       ? call<ActionItemRecord>("action_done", { id, note: note ?? null })
       : mockBotBackend.doneActionItem(id),
+
+  listChannelPlugins: () =>
+    isTauriEnv()
+      ? call<ChannelPluginInfo[]>("channel_plugin_list")
+      : mockBotBackend.listChannelPlugins(),
 
   listChannelAccounts: () =>
     isTauriEnv()

@@ -19,6 +19,30 @@ use zpf_sdk::InvokeOpts;
 use crate::executor::{run_bot_turn, BotTurnRequest};
 use crate::registry::BotManager;
 use crate::room::RoomManager;
+use crate::secrets::{SecretVault, VAULT_SECRET_PREFIX};
+
+/// IM 通道插件支持的区域选项（供前端动态渲染下拉）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelRegionOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// 已发现的 IM 通道插件描述符（完全由 `zeroflow:channel@1.0.0` 插件动态驱动，不硬编码特定平台）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelPluginInfo {
+    pub plugin_id: String,
+    pub kind: String,
+    pub display_name: String,
+    pub description: String,
+    pub loaded: bool,
+    pub state: String,
+    pub app_id_label: String,
+    pub app_id_placeholder: String,
+    pub secret_label: String,
+    pub secret_placeholder: String,
+    pub regions: Vec<ChannelRegionOption>,
+}
 
 /// 新增或更新外部通道账号的输入载荷。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,8 +56,12 @@ pub struct UpsertChannelAccountInput {
     #[serde(default = "default_transport")]
     pub transport: String,
     pub app_id: String,
-    /// 支持 `env:VAR_NAME` 或直接密钥引用（建议用环境变量避免明文落库）。
+    /// 可选密钥引用（例如 `env:VAR_NAME` 或 `vault:<key>`）；留空时由 `app_secret` 加密托管或保留原有密钥。
+    #[serde(default)]
     pub secret_ref: String,
+    /// 直接传入的明文密钥：写入后立即通过 `SecretVault`（AES-256-GCM）加密落盘，绝不写入 SQLite。
+    #[serde(default)]
+    pub app_secret: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -95,6 +123,7 @@ pub struct ChannelGateway {
     store: Store,
     bots: Arc<BotManager>,
     zpf_host: Arc<ZeroFlowZpfHost>,
+    secrets: SecretVault,
     sessions: RwLock<HashMap<String, ActiveChannelSession>>,
     /// 记录 `approval_id -> 已发送的外部卡片列表`，用于双端同步原地更新。
     sent_cards: RwLock<HashMap<String, Vec<SentApprovalCard>>>,
@@ -106,16 +135,147 @@ pub struct ChannelGateway {
 
 impl ChannelGateway {
     pub fn new(store: Store, bots: Arc<BotManager>, zpf_host: Arc<ZeroFlowZpfHost>) -> Self {
+        let secrets_dir = bots
+            .bots_root()
+            .parent()
+            .unwrap_or_else(|| bots.bots_root())
+            .join("secrets");
         Self {
             store,
             bots,
             zpf_host,
+            secrets: SecretVault::new(secrets_dir),
             sessions: RwLock::new(HashMap::new()),
             sent_cards: RwLock::new(HashMap::new()),
             approval_cb: RwLock::new(None),
             chat_locks: Mutex::new(HashMap::new()),
             rooms: RwLock::new(None),
         }
+    }
+
+    pub fn secrets(&self) -> &SecretVault {
+        &self.secrets
+    }
+
+    /// 列出宿主中已发现的全部 `category == "channel"` 插件描述符（彻底解耦特定 IM 平台）。
+    pub fn list_channel_plugins(&self) -> Vec<ChannelPluginInfo> {
+        let mut out = Vec::new();
+        for p in self.zpf_host.list_plugins() {
+            if p.category != "channel" {
+                continue;
+            }
+            let kind = p
+                .attributes
+                .get("channel")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| p.name.clone());
+            let display_name = p
+                .attributes
+                .get("display_name")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| kind.clone());
+            let (def_id_label, def_id_ph, def_sec_label, def_sec_ph, def_regions) = match kind.as_str() {
+                "feishu" => (
+                    "App ID",
+                    "cli_xxxxxxxxxx",
+                    "App Secret",
+                    "粘贴飞书 App Secret",
+                    vec![
+                        ChannelRegionOption {
+                            value: "feishu".into(),
+                            label: "飞书（中国大陆）".into(),
+                        },
+                        ChannelRegionOption {
+                            value: "lark".into(),
+                            label: "Lark（国际版）".into(),
+                        },
+                    ],
+                ),
+                "dingtalk" => (
+                    "Client ID / AppKey",
+                    "dingxxxxxxxx",
+                    "Client Secret / AppSecret",
+                    "粘贴钉钉密钥",
+                    vec![ChannelRegionOption {
+                        value: "default".into(),
+                        label: "默认区域".into(),
+                    }],
+                ),
+                "wecom" => (
+                    "Corp ID / Bot ID",
+                    "wwxxxxxxxx",
+                    "Secret / Token",
+                    "粘贴企业微信密钥",
+                    vec![ChannelRegionOption {
+                        value: "default".into(),
+                        label: "默认区域".into(),
+                    }],
+                ),
+                _ => (
+                    "App ID / Bot ID",
+                    "输入通道应用或机器人 ID",
+                    "App Secret / Token",
+                    "粘贴通道密钥（ZeroFlow 自动加密保存）",
+                    vec![ChannelRegionOption {
+                        value: "default".into(),
+                        label: "默认区域".into(),
+                    }],
+                ),
+            };
+            let regions = p
+                .attributes
+                .get("regions")
+                .map(|raw| {
+                    raw.split(',')
+                        .filter_map(|item| {
+                            let t = item.trim();
+                            if t.is_empty() {
+                                return None;
+                            }
+                            let (v, l) = t.split_once(':').unwrap_or((t, t));
+                            Some(ChannelRegionOption {
+                                value: v.trim().to_string(),
+                                label: l.trim().to_string(),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty())
+                .unwrap_or(def_regions);
+
+            out.push(ChannelPluginInfo {
+                plugin_id: p.name.clone(),
+                kind,
+                display_name,
+                description: p.description.clone(),
+                loaded: p.loaded,
+                state: p.state.clone(),
+                app_id_label: p
+                    .attributes
+                    .get("app_id_label")
+                    .cloned()
+                    .unwrap_or_else(|| def_id_label.into()),
+                app_id_placeholder: p
+                    .attributes
+                    .get("app_id_placeholder")
+                    .cloned()
+                    .unwrap_or_else(|| def_id_ph.into()),
+                secret_label: p
+                    .attributes
+                    .get("secret_label")
+                    .cloned()
+                    .unwrap_or_else(|| def_sec_label.into()),
+                secret_placeholder: p
+                    .attributes
+                    .get("secret_placeholder")
+                    .cloned()
+                    .unwrap_or_else(|| def_sec_ph.into()),
+                regions,
+            });
+        }
+        out
     }
 
     pub async fn set_room_manager(&self, rooms: Arc<RoomManager>) {
@@ -133,13 +293,19 @@ impl ChannelGateway {
             .clone()
     }
 
-    fn account_config_json(acc: &ChannelAccountRecord) -> String {
-        serde_json::json!({
+    /// 生成传递给通道插件的账号配置 JSON；对 `vault:` 引用仅在内存中解密，不落盘、不回传前端。
+    fn account_config_json(&self, acc: &ChannelAccountRecord) -> Result<String, String> {
+        let mut obj = serde_json::json!({
             "app_id": acc.app_id,
-            "secret_ref": acc.secret_ref,
             "region": acc.region,
-        })
-        .to_string()
+        });
+        if acc.secret_ref.trim().starts_with(VAULT_SECRET_PREFIX) {
+            let plaintext = self.secrets.resolve_ref(&acc.secret_ref)?;
+            obj["app_secret"] = serde_json::Value::String(plaintext);
+        } else {
+            obj["secret_ref"] = serde_json::Value::String(acc.secret_ref.clone());
+        }
+        Ok(obj.to_string())
     }
 
     // ------------------------------------------------------------
@@ -167,6 +333,26 @@ impl ChannelGateway {
             .store
             .get_channel_account(id)
             .map_err(|e| format!("读取通道账号失败: {e}"))?;
+        let resolved_secret_ref = if let Some(secret) = input
+            .app_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            // 直接传入的 App Secret 写入 ZeroFlow 内置加密保险箱，数据库仅存不透明 vault: 引用
+            self.secrets
+                .set(&format!("channel:{id}:app_secret"), secret)?
+        } else if !input.secret_ref.trim().is_empty() {
+            input.secret_ref.trim().to_string()
+        } else if let Some(prev) = existing
+            .as_ref()
+            .map(|e| e.secret_ref.trim())
+            .filter(|s| !s.is_empty())
+        {
+            prev.to_string()
+        } else {
+            return Err("请填写通道密钥（将由 ZeroFlow 内置保险箱加密保存）".into());
+        };
         let rec = ChannelAccountRecord {
             id: id.to_string(),
             kind: input.kind.trim().to_ascii_lowercase(),
@@ -178,7 +364,7 @@ impl ChannelGateway {
             region: input.region.trim().to_ascii_lowercase(),
             transport: input.transport.trim().to_ascii_lowercase(),
             app_id: input.app_id.trim().to_string(),
-            secret_ref: input.secret_ref.trim().to_string(),
+            secret_ref: resolved_secret_ref,
             bot_external_id: existing.as_ref().and_then(|e| e.bot_external_id.clone()),
             enabled: input.enabled,
             status: existing
@@ -196,6 +382,15 @@ impl ChannelGateway {
 
     pub async fn remove_account(&self, account_id: &str) -> Result<(), String> {
         let _ = self.disconnect_account(account_id).await;
+        if let Ok(Some(existing)) = self.store.get_channel_account(account_id) {
+            if let Some(vault_key) = existing
+                .secret_ref
+                .trim()
+                .strip_prefix(VAULT_SECRET_PREFIX)
+            {
+                let _ = self.secrets.delete(vault_key);
+            }
+        }
         self.store
             .delete_channel_account(account_id)
             .map_err(|e| format!("删除通道账号失败: {e}"))
@@ -212,7 +407,7 @@ impl ChannelGateway {
             .zpf_host
             .channel_adapter(&acc.kind)
             .map_err(|e| e.to_string())?;
-        let cfg_json = Self::account_config_json(&acc);
+        let cfg_json = self.account_config_json(&acc)?;
         match adapter
             .probe_account(acc.id.clone(), cfg_json, InvokeOpts::default())
             .await
@@ -262,7 +457,7 @@ impl ChannelGateway {
             .zpf_host
             .channel_adapter(&acc.kind)
             .map_err(|e| e.to_string())?;
-        let cfg_json = Self::account_config_json(&acc);
+        let cfg_json = self.account_config_json(&acc)?;
         let session = match adapter
             .connect(acc.id.clone(), cfg_json, InvokeOpts::default())
             .await
@@ -1084,5 +1279,80 @@ mod tests {
 
         let resolved = build_approval_resolved_card("权限申请", "push", "已批准");
         assert_eq!(resolved["header"]["template"], "green");
+    }
+
+    #[tokio::test]
+    async fn channel_gateway_encrypts_app_secret_in_vault_and_cleans_on_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("channel.db")).unwrap();
+        let bots = Arc::new(BotManager::new(dir.path().join("bots"), store.clone()).unwrap());
+        let zpf_rt = dir.path().join("zpf_rt");
+        let builtins = dir.path().join("builtins");
+        std::fs::create_dir_all(&zpf_rt).unwrap();
+        std::fs::create_dir_all(&builtins).unwrap();
+        let zpf_host = Arc::new(
+            ZeroFlowZpfHost::boot_with_options(
+                &zpf_rt,
+                &builtins,
+                zf_host::HostBootOptions {
+                    market_dir: Some(dir.path().join("market")),
+                    plugins_dir: Some(dir.path().join("plugins")),
+                    bundled_plugins_dir: None,
+                    autoload_dynamic_plugins: false,
+                },
+                &[],
+            )
+            .await
+            .unwrap(),
+        );
+        let gw = ChannelGateway::new(store.clone(), bots, zpf_host);
+
+        let raw_secret = "feishu_direct_secret_xyz987";
+        let acc = gw
+            .upsert_account(UpsertChannelAccountInput {
+                id: "bot-ops-feishu".into(),
+                kind: "feishu".into(),
+                display_name: "Ops Bot".into(),
+                region: "feishu".into(),
+                transport: "websocket".into(),
+                app_id: "cli_test_001".into(),
+                secret_ref: String::new(),
+                app_secret: Some(raw_secret.into()),
+                enabled: true,
+            })
+            .unwrap();
+        assert_eq!(acc.secret_ref, "vault:channel:bot-ops-feishu:app_secret");
+        assert!(!acc.secret_ref.contains(raw_secret));
+
+        // 留空 app_secret 与 secret_ref 更新名称时，必须保留原加密密钥
+        let updated = gw
+            .upsert_account(UpsertChannelAccountInput {
+                id: "bot-ops-feishu".into(),
+                kind: "feishu".into(),
+                display_name: "Ops Bot v2".into(),
+                region: "lark".into(),
+                transport: "websocket".into(),
+                app_id: "cli_test_001".into(),
+                secret_ref: String::new(),
+                app_secret: None,
+                enabled: true,
+            })
+            .unwrap();
+        assert_eq!(updated.secret_ref, "vault:channel:bot-ops-feishu:app_secret");
+
+        // 内存构造插件配置 JSON 时能正确解密还原明文
+        let cfg_json = gw.account_config_json(&updated).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&cfg_json).unwrap();
+        assert_eq!(parsed["app_secret"], raw_secret);
+        assert_eq!(parsed["region"], "lark");
+
+        // 删除账号时同步清理保险箱密文
+        gw.remove_account("bot-ops-feishu").await.unwrap();
+        assert_eq!(
+            gw.secrets()
+                .get("channel:bot-ops-feishu:app_secret")
+                .unwrap(),
+            None
+        );
     }
 }

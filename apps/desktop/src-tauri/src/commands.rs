@@ -3859,6 +3859,20 @@ pub async fn action_done(
 }
 
 #[tauri::command]
+pub async fn channel_plugin_list(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<Vec<zf_bot::ChannelPluginInfo>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => Ok(router.local.channels.list_channel_plugins()),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("channel_plugin_list", serde_json::json!({}))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn channel_account_list(
     window: Window,
     router: State<'_, AppRouter>,

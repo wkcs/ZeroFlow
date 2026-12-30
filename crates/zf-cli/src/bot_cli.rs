@@ -213,6 +213,29 @@ pub enum BotCmd {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// 一键为指定 Bot 独立配置并绑定飞书机器人（App Secret 加密存入 ZeroFlow 内置保险箱）
+    SetupFeishu {
+        id: String,
+        #[arg(long)]
+        app_id: String,
+        /// 推荐直接传入，由 ZeroFlow 内置保险箱（AES-256-GCM）加密托管
+        #[arg(long)]
+        app_secret: Option<String>,
+        /// 高级选项：外部密钥引用（例如 `env:FEISHU_SECRET_XXX`）
+        #[arg(long)]
+        secret_ref: Option<String>,
+        #[arg(long, default_value = "feishu")]
+        region: String,
+        #[arg(long, default_value = "pairing")]
+        dm_policy: String,
+        #[arg(long, default_value = "allowlist")]
+        group_policy: String,
+        /// 保存绑定后立即建立 WebSocket 长连接
+        #[arg(long)]
+        connect: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// 解绑 Bot 上的外部通道账号绑定
     UnbindChannel {
         id: String,
@@ -386,9 +409,12 @@ pub enum ChannelAccountCmd {
         region: String,
         #[arg(long)]
         app_id: String,
-        /// 推荐格式：`env:FEISHU_SECRET_XXX`
+        /// 推荐直接传入，由 ZeroFlow 内置保险箱加密托管（绝不明文落库）
         #[arg(long)]
-        secret_ref: String,
+        app_secret: Option<String>,
+        /// 高级选项：外部密钥引用（如 `env:FEISHU_SECRET_XXX`）
+        #[arg(long)]
+        secret_ref: Option<String>,
         #[arg(long, default_value_t = true)]
         enabled: bool,
         #[arg(long)]
@@ -907,6 +933,7 @@ pub async fn run_bot_command(sub: &BotCmd, as_json: bool) -> Result<()> {
                 id: id.clone(),
                 name: name.clone(),
                 description: description.clone(),
+                avatar: None,
                 tags: tags.clone(),
                 runtime_id: runtime.clone(),
                 model: model.clone(),
@@ -1378,6 +1405,139 @@ pub async fn run_bot_command(sub: &BotCmd, as_json: bool) -> Result<()> {
             print_value(&val, as_json);
             Ok(())
         }
+        BotCmd::SetupFeishu {
+            id,
+            app_id,
+            app_secret,
+            secret_ref,
+            region,
+            dm_policy,
+            group_policy,
+            connect,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let dm = parse_dm_policy(dm_policy)?;
+            let gp = parse_group_policy(group_policy)?;
+            let bot_detail = if let Some(res) =
+                try_daemon_call(&dir, "bot_show", serde_json::json!({ "bot_id": id })).await
+            {
+                res?
+            } else {
+                serde_json::to_value(open_local_bot_manager(&dir)?.get_bot_detail(id).map_err(|e| anyhow!(e))?)?
+            };
+            let existing_acc = bot_detail["config"]["channel_bindings"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|b| b["account_id"].as_str())
+                .map(str::to_string);
+            let account_id = existing_acc.unwrap_or_else(|| format!("bot-{id}-feishu"));
+            let bot_name = bot_detail["config"]["name"].as_str().unwrap_or(id);
+
+            let input = UpsertChannelAccountInput {
+                id: account_id.clone(),
+                kind: "feishu".to_string(),
+                display_name: format!("{bot_name} · 飞书"),
+                region: region.clone(),
+                transport: "websocket".to_string(),
+                app_id: app_id.clone(),
+                secret_ref: secret_ref.clone().unwrap_or_default(),
+                app_secret: app_secret.clone(),
+                enabled: true,
+            };
+
+            let acc_val = if let Some(res) =
+                try_daemon_call(&dir, "channel_account_upsert", serde_json::to_value(&input)?)
+                    .await
+            {
+                let acc = res?;
+                let _ = try_daemon_call(
+                    &dir,
+                    "bot_bind_channel",
+                    serde_json::json!({
+                        "bot_id": id,
+                        "account_id": account_id,
+                        "dm_policy": dm,
+                        "group_policy": gp,
+                        "is_primary": true,
+                    }),
+                )
+                .await
+                .ok_or_else(|| anyhow!("daemon 连接中断"))??;
+                if *connect {
+                    let _ = try_daemon_call(
+                        &dir,
+                        "channel_account_connect",
+                        serde_json::json!({ "account_id": account_id }),
+                    )
+                    .await
+                    .ok_or_else(|| anyhow!("daemon 连接中断"))??;
+                }
+                acc
+            } else {
+                let store = Store::open(&dir.join("desktop.db"))?;
+                let prev = store.get_channel_account(&account_id)?;
+                let vault = zf_bot::SecretVault::new(dir.join("secrets"));
+                let resolved_ref = if let Some(sec) = app_secret
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    vault
+                        .set(&format!("channel:{account_id}:app_secret"), sec)
+                        .map_err(|e| anyhow!(e))?
+                } else if let Some(r) = secret_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    r.to_string()
+                } else if let Some(p) = prev
+                    .as_ref()
+                    .map(|e| e.secret_ref.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    p.to_string()
+                } else {
+                    return Err(anyhow!(
+                        "请通过 `--app-secret` 填写飞书 App Secret（将由 ZeroFlow 内置保险箱加密保存）"
+                    ));
+                };
+                let rec = zf_store::ChannelAccountRecord {
+                    id: account_id.clone(),
+                    kind: "feishu".to_string(),
+                    display_name: format!("{bot_name} · 飞书"),
+                    region: region.clone(),
+                    transport: "websocket".to_string(),
+                    app_id: app_id.clone(),
+                    secret_ref: resolved_ref,
+                    bot_external_id: prev.and_then(|p| p.bot_external_id),
+                    enabled: true,
+                    status: "disconnected".into(),
+                    last_error: None,
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                };
+                store.upsert_channel_account(&rec)?;
+                let mgr = open_local_bot_manager(&dir)?;
+                mgr.bind_channel(id, &account_id, dm, gp, true)
+                    .map_err(|e| anyhow!(e))?;
+                if *connect {
+                    let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                    let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                    let connected = backend
+                        .channels
+                        .connect_account(&account_id)
+                        .await
+                        .map_err(|e| anyhow!(e))?;
+                    backend.shutdown_shared().await;
+                    serde_json::to_value(connected)?
+                } else {
+                    serde_json::to_value(rec)?
+                }
+            };
+            print_value(&acc_val, as_json);
+            Ok(())
+        }
         BotCmd::Audit {
             id,
             limit,
@@ -1540,6 +1700,7 @@ pub async fn run_channel_command(sub: &ChannelCmd, as_json: bool) -> Result<()> 
                 name,
                 region,
                 app_id,
+                app_secret,
                 secret_ref,
                 enabled,
                 data_dir,
@@ -1552,7 +1713,8 @@ pub async fn run_channel_command(sub: &ChannelCmd, as_json: bool) -> Result<()> 
                     region: region.clone(),
                     transport: "websocket".to_string(),
                     app_id: app_id.clone(),
-                    secret_ref: secret_ref.clone(),
+                    secret_ref: secret_ref.clone().unwrap_or_default(),
+                    app_secret: app_secret.clone(),
                     enabled: *enabled,
                 };
                 let val = if let Some(res) =
@@ -1562,6 +1724,30 @@ pub async fn run_channel_command(sub: &ChannelCmd, as_json: bool) -> Result<()> 
                     res?
                 } else {
                     let store = Store::open(&dir.join("desktop.db"))?;
+                    let prev = store.get_channel_account(&input.id)?;
+                    let vault = zf_bot::SecretVault::new(dir.join("secrets"));
+                    let resolved_ref = if let Some(sec) = input
+                        .app_secret
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        vault
+                            .set(&format!("channel:{}:app_secret", input.id), sec)
+                            .map_err(|e| anyhow!(e))?
+                    } else if !input.secret_ref.trim().is_empty() {
+                        input.secret_ref.trim().to_string()
+                    } else if let Some(p) = prev
+                        .as_ref()
+                        .map(|e| e.secret_ref.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        p.to_string()
+                    } else {
+                        return Err(anyhow!(
+                            "请通过 `--app-secret` 填写飞书 App Secret（将由 ZeroFlow 内置保险箱加密保存）"
+                        ));
+                    };
                     let rec = zf_store::ChannelAccountRecord {
                         id: input.id,
                         kind: input.kind,
@@ -1569,8 +1755,8 @@ pub async fn run_channel_command(sub: &ChannelCmd, as_json: bool) -> Result<()> 
                         region: input.region,
                         transport: input.transport,
                         app_id: input.app_id,
-                        secret_ref: input.secret_ref,
-                        bot_external_id: None,
+                        secret_ref: resolved_ref,
+                        bot_external_id: prev.and_then(|p| p.bot_external_id),
                         enabled: input.enabled,
                         status: "disconnected".into(),
                         last_error: None,

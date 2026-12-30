@@ -5,6 +5,7 @@ import "./styles/tokens.css";
 import "./styles/base.css";
 import "./styles/primitives.css";
 import "./styles/layout.css";
+import "./styles/assistants.css";
 import "./styles/xyflow.css";
 import "./styles/review-ask.css";
 import { I18nProvider } from "./i18n";

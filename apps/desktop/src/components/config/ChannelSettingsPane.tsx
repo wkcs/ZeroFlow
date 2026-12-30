@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Check,
   Link2,
+  Pencil,
   Plug,
   Plus,
   RefreshCw,
@@ -25,32 +26,44 @@ import {
   toast,
   type BadgeVariant,
 } from "../ui";
-import type { ChannelAccountRecord, ChannelPairingRecord } from "../../types";
+import type {
+  ChannelAccountRecord,
+  ChannelPairingRecord,
+  ChannelPluginInfo,
+} from "../../types";
 
 /**
- * 设置页「IM 通道与配对」独立圆角卡片页：
- * 管理多个独立飞书机器人账号（各自独立 WS 长连接）与陌生私聊配对审批。
+ * 设置页「IM 通道与配对」独立圆角卡片页（完全由 `zeroflow:channel` 插件驱动）：
+ * - 动态展示已加载的 IM 通道插件（如飞书 / Lark 及未来任意插件化通道）；
+ * - 集中查看所有自定义助手绑定的通道连接状态；
+ * - 集中审批陌生私聊配对码。
  */
 export function ChannelSettingsPane() {
+  const [plugins, setPlugins] = useState<ChannelPluginInfo[]>([]);
   const [accounts, setAccounts] = useState<ChannelAccountRecord[]>([]);
   const [pairings, setPairings] = useState<ChannelPairingRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
 
+  const [formKind, setFormKind] = useState("feishu");
   const [formId, setFormId] = useState("");
   const [formName, setFormName] = useState("");
-  const [formRegion, setFormRegion] = useState("feishu");
+  const [formRegion, setFormRegion] = useState("");
   const [formAppId, setFormAppId] = useState("");
-  const [formSecretRef, setFormSecretRef] = useState("env:FEISHU_SECRET_");
+  const [formAppSecret, setFormAppSecret] = useState("");
+  const [formSecretRef, setFormSecretRef] = useState("");
+  const [editingAccount, setEditingAccount] = useState<ChannelAccountRecord | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [accs, pairs] = await Promise.all([
+      const [plugs, accs, pairs] = await Promise.all([
+        api.listChannelPlugins(),
         api.listChannelAccounts(),
         api.listChannelPairings(false),
       ]);
+      setPlugins(plugs);
       setAccounts(accs);
       setPairings(pairs);
     } catch (e) {
@@ -64,29 +77,85 @@ export function ChannelSettingsPane() {
     void loadAll();
   }, [loadAll]);
 
+  const activePlugin = useMemo(
+    () => plugins.find((p) => p.kind === formKind) ?? plugins[0] ?? null,
+    [plugins, formKind]
+  );
+
+  const pluginOptions = useMemo(() => {
+    if (plugins.length > 0) {
+      return plugins.map((p) => ({
+        value: p.kind,
+        label: p.loaded ? p.display_name : `${p.display_name}（未加载）`,
+      }));
+    }
+    return [{ value: "feishu", label: "飞书 / Lark（待加载插件）" }];
+  }, [plugins]);
+
+  const regionOptions = useMemo(() => {
+    if (activePlugin && activePlugin.regions.length > 0) {
+      return activePlugin.regions;
+    }
+    return [{ value: "default", label: "默认区域" }];
+  }, [activePlugin]);
+
+  const resolvePluginLabel = (kind: string) =>
+    plugins.find((p) => p.kind === kind)?.display_name ?? kind;
+
+  const resolveRegionLabel = (kind: string, region: string) =>
+    plugins.find((p) => p.kind === kind)?.regions.find((r) => r.value === region)?.label ?? region;
+
+  const openCreateModal = () => {
+    const firstPlugin = plugins[0];
+    setEditingAccount(null);
+    setFormKind(firstPlugin?.kind ?? "feishu");
+    setFormId("");
+    setFormName("");
+    setFormRegion(firstPlugin?.regions[0]?.value ?? "default");
+    setFormAppId("");
+    setFormAppSecret("");
+    setFormSecretRef("");
+    setModalOpen(true);
+  };
+
+  const openEditModal = (acc: ChannelAccountRecord) => {
+    setEditingAccount(acc);
+    setFormKind(acc.kind);
+    setFormId(acc.id);
+    setFormName(acc.display_name);
+    setFormRegion(acc.region);
+    setFormAppId(acc.app_id);
+    setFormAppSecret("");
+    setFormSecretRef(acc.secret_ref.startsWith("vault:") ? "" : acc.secret_ref);
+    setModalOpen(true);
+  };
+
   const handleSaveAccount = async () => {
-    if (!formId.trim() || !formAppId.trim() || !formSecretRef.trim()) {
-      toast.err("请填写账号 ID、App ID 与密钥引用");
+    if (!formId.trim() || !formAppId.trim()) {
+      toast.err("请填写账号 ID 与应用 / 机器人 ID");
+      return;
+    }
+    const isEditing = editingAccount !== null;
+    if (!isEditing && !formAppSecret.trim() && !formSecretRef.trim()) {
+      toast.err("请填写通道密钥（将由 ZeroFlow 内置保险箱加密保存）");
       return;
     }
     setBusyId("__save__");
     try {
       await api.upsertChannelAccount({
         id: formId.trim(),
-        kind: "feishu",
+        kind: formKind,
         display_name: formName.trim() || formId.trim(),
-        region: formRegion,
+        region: formRegion || regionOptions[0]?.value || "default",
         transport: "websocket",
         app_id: formAppId.trim(),
-        secret_ref: formSecretRef.trim(),
-        enabled: true,
+        app_secret: formAppSecret.trim() || null,
+        secret_ref: formSecretRef.trim() || "",
+        enabled: editingAccount?.enabled ?? true,
       });
-      toast.ok("已保存飞书机器人账号");
+      toast.ok(isEditing ? "已更新 IM 通道账号" : "已保存 IM 通道账号");
       setModalOpen(false);
-      setFormId("");
-      setFormName("");
-      setFormAppId("");
-      setFormSecretRef("env:FEISHU_SECRET_");
+      setEditingAccount(null);
       await loadAll();
     } catch (e) {
       toast.err(`保存失败：${String(e)}`);
@@ -153,25 +222,34 @@ export function ChannelSettingsPane() {
       }
       await loadAll();
     } catch (e) {
-      toast.err(`处理配对失败：${String(e)}`);
+      toast.err(`审批失败：${String(e)}`);
     } finally {
       setBusyId(null);
     }
   };
 
   const statusVariant = (status: string): BadgeVariant => {
-    if (status === "connected" || status === "approved") return "ok";
-    if (status === "ready" || status === "pending") return "warn";
-    if (status === "error" || status === "rejected") return "err";
-    return "neutral";
+    switch (status) {
+      case "connected":
+      case "approved":
+        return "ok";
+      case "ready":
+      case "pending":
+        return "warn";
+      case "error":
+      case "rejected":
+        return "err";
+      default:
+        return "neutral";
+    }
   };
 
-  const statusLabel = (status: string) => {
+  const statusLabel = (status: string): string => {
     switch (status) {
       case "connected":
         return "已连接";
       case "ready":
-        return "凭据就绪";
+        return "就绪";
       case "error":
         return "异常";
       case "pending":
@@ -187,31 +265,74 @@ export function ChannelSettingsPane() {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)" }}>
+      {/* 已发现的 IM 通道插件清单 */}
       <Panel>
         <PanelHeader
-          title="IM 通道账号（多飞书机器人长连接）"
+          title="已接入的 IM 通道插件"
           actions={
-            <div style={{ display: "inline-flex", gap: 8 }}>
-              <Button variant="ghost" size="sm" onClick={() => void loadAll()} disabled={loading}>
-                <RefreshCw size={13} strokeWidth={1.5} /> 刷新
-              </Button>
-              <Button variant="primary" size="sm" onClick={() => setModalOpen(true)}>
-                <Plus size={13} strokeWidth={1.5} /> 添加飞书机器人
-              </Button>
-            </div>
+            <Button variant="ghost" size="sm" onClick={() => void loadAll()} disabled={loading}>
+              <RefreshCw size={13} strokeWidth={1.5} /> 刷新
+            </Button>
           }
         />
         <PanelBody style={{ gap: 8 }}>
           <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-            每个账号对应独立的飞书 / Lark 自建应用与 WebSocket 长连接，可分别绑定到不同的自定义助手。仅单向事件推送或对接外部 Webhook 请前往「运维台 → 出站 Webhook」。
+            IM 通道能力完全通过 zeroflow:channel 插件接入；安装新的通道插件（如钉钉、企业微信、Slack、Telegram）后，将自动出现在此处与各助手的「IM 通道」配置中。
+          </div>
+          {plugins.length === 0 ? (
+            <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+              暂未发现已加载的 IM 通道插件，请先在「系统扩展」中安装并启用通道插件。
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              {plugins.map((p) => (
+                <div
+                  key={p.plugin_id}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
+                    padding: "8px 12px",
+                    borderRadius: "var(--zf-radius-md)",
+                    border: "1px solid var(--zf-border-subtle)",
+                    background: "var(--zf-bg-canvas)",
+                    fontSize: "var(--zf-text-xs)",
+                  }}
+                >
+                  <span style={{ fontWeight: 500, color: "var(--zf-text-primary)" }}>
+                    {p.display_name}
+                  </span>
+                  <Badge variant={p.loaded ? "ok" : "neutral"}>
+                    {p.loaded ? "已加载" : "未加载"}
+                  </Badge>
+                </div>
+              ))}
+            </div>
+          )}
+        </PanelBody>
+      </Panel>
+
+      {/* IM 通道账号总览 */}
+      <Panel>
+        <PanelHeader
+          title="IM 通道账号"
+          actions={
+            <Button variant="primary" size="sm" onClick={openCreateModal}>
+              <Plus size={13} strokeWidth={1.5} /> 添加通道账号
+            </Button>
+          }
+        />
+        <PanelBody style={{ gap: 8 }}>
+          <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+            也可直接在「助手 → 设置 → IM 通道」中为每个助手独立配置专属账号（密钥由 ZeroFlow 内置保险箱加密托管）；仅单向事件推送请前往「运维台 → 出站 Webhook」。
           </div>
           {accounts.length === 0 ? (
             <EmptyState
               icon={<Link2 size={20} strokeWidth={1.5} />}
-              title="尚未配置飞书机器人账号"
-              description="添加飞书自建应用（App ID + 环境变量密钥引用）后，即可将其绑定到任意助手并启用双向消息与审批卡片。"
+              title="尚未配置 IM 通道账号"
+              description="选择已加载的通道插件并填写凭据后，即可绑定到任意助手并启用双向对话。"
               action={
-                <Button variant="secondary" size="sm" onClick={() => setModalOpen(true)}>
+                <Button variant="secondary" size="sm" onClick={openCreateModal}>
                   <Plus size={13} strokeWidth={1.5} /> 添加第一个账号
                 </Button>
               }
@@ -232,7 +353,7 @@ export function ChannelSettingsPane() {
                 }}
               >
                 <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span
                       style={{
                         fontSize: "var(--zf-text-sm)",
@@ -243,7 +364,11 @@ export function ChannelSettingsPane() {
                       {acc.display_name}
                     </span>
                     <Badge variant={statusVariant(acc.status)}>{statusLabel(acc.status)}</Badge>
-                    <Badge variant="neutral">{acc.region === "lark" ? "Lark 国际" : "飞书"}</Badge>
+                    <Badge variant="info">{resolvePluginLabel(acc.kind)}</Badge>
+                    <Badge variant="neutral">{resolveRegionLabel(acc.kind, acc.region)}</Badge>
+                    <Badge variant={acc.secret_ref.startsWith("vault:") ? "ok" : "neutral"}>
+                      {acc.secret_ref.startsWith("vault:") ? "ZeroFlow 加密托管" : "环境变量引用"}
+                    </Badge>
                   </div>
                   <div
                     className="zf-tabular"
@@ -257,18 +382,23 @@ export function ChannelSettingsPane() {
                     {acc.bot_external_id ? ` · open_id=${acc.bot_external_id}` : ""}
                   </div>
                   {acc.last_error && (
-                    <div
-                      style={{
-                        fontSize: "var(--zf-text-xs)",
-                        color: "var(--zf-err)",
-                      }}
-                    >
+                    <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-err)" }}>
                       {acc.last_error}
                     </div>
                   )}
                 </div>
 
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title="编辑账号"
+                    aria-label="编辑账号"
+                    disabled={busyId === acc.id}
+                    onClick={() => openEditModal(acc)}
+                  >
+                    <Pencil size={13} strokeWidth={1.5} />
+                  </Button>
                   <Button
                     variant="secondary"
                     size="sm"
@@ -310,20 +440,15 @@ export function ChannelSettingsPane() {
         </PanelBody>
       </Panel>
 
+      {/* 私聊配对审批 */}
       <Panel>
         <PanelHeader title="私聊配对审批" />
         <PanelBody style={{ gap: 8 }}>
           <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-            陌生飞书用户首次私聊启用 pairing 策略的助手时会生成 6 位配对码，经批准后方可建立信任。
+            陌生用户首次私聊启用配对策略的助手时会生成 6 位配对码，经批准后方可建立信任。
           </div>
           {pairings.length === 0 ? (
-            <div
-              style={{
-                fontSize: "var(--zf-text-xs)",
-                color: "var(--zf-text-muted)",
-                padding: "8px 0",
-              }}
-            >
+            <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)", padding: "8px 0" }}>
               暂无配对审批记录
             </div>
           ) : (
@@ -387,8 +512,8 @@ export function ChannelSettingsPane() {
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title="添加飞书 / Lark 机器人账号"
-        subtitle="建议使用 env:环境变量名 方式引用 App Secret，避免明文密钥落盘。"
+        title={editingAccount ? `编辑通道账号：${editingAccount.display_name}` : "添加 IM 通道账号"}
+        subtitle="密钥由 ZeroFlow 内置保险箱以 AES-256-GCM 加密保存，绝不明文落库。"
         footer={
           <>
             <Button variant="ghost" size="sm" onClick={() => setModalOpen(false)}>
@@ -406,44 +531,74 @@ export function ChannelSettingsPane() {
         }
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <Field label="账号 ID" hint="唯一标识，例如 feishu-main">
+          <Field label="IM 通道插件">
+            <Select
+              value={formKind}
+              disabled={editingAccount !== null}
+              onValueChange={(nextKind) => {
+                setFormKind(nextKind);
+                const plug = plugins.find((p) => p.kind === nextKind);
+                setFormRegion(plug?.regions[0]?.value ?? "default");
+              }}
+              options={pluginOptions}
+            />
+          </Field>
+          <Field label="账号 ID" hint="唯一标识，例如 my-im-bot">
             <Input
               value={formId}
+              disabled={editingAccount !== null}
               onChange={(e) => setFormId(e.target.value)}
-              placeholder="feishu-main"
+              placeholder="my-im-bot"
             />
           </Field>
           <Field label="显示名称">
             <Input
               value={formName}
               onChange={(e) => setFormName(e.target.value)}
-              placeholder="主飞书机器人"
+              placeholder="协作机器人"
             />
           </Field>
-          <Field label="服务区域">
-            <Select
-              value={formRegion}
-              onValueChange={setFormRegion}
-              options={[
-                { value: "feishu", label: "飞书（中国大陆 open.feishu.cn）" },
-                { value: "lark", label: "Lark（国际版 open.larksuite.com）" },
-              ]}
-            />
-          </Field>
-          <Field label="App ID">
+          {regionOptions.length > 1 && (
+            <Field label="服务区域">
+              <Select value={formRegion} onValueChange={setFormRegion} options={regionOptions} />
+            </Field>
+          )}
+          <Field label={activePlugin?.app_id_label ?? "App ID / Bot ID"}>
             <Input
               value={formAppId}
               onChange={(e) => setFormAppId(e.target.value)}
-              placeholder="cli_xxxxxxxxxx"
+              placeholder={activePlugin?.app_id_placeholder ?? "输入应用或机器人 ID"}
             />
           </Field>
-          <Field label="App Secret 引用" hint="推荐填写 env:FEISHU_SECRET_MAIN">
+          <Field
+            label={activePlugin?.secret_label ?? "App Secret / Token"}
+            hint={editingAccount ? "留空保持当前已加密密钥不变" : "直接粘贴密钥，ZeroFlow 自动加密托管"}
+          >
             <Input
-              value={formSecretRef}
-              onChange={(e) => setFormSecretRef(e.target.value)}
-              placeholder="env:FEISHU_SECRET_MAIN"
+              type="password"
+              value={formAppSecret}
+              onChange={(e) => setFormAppSecret(e.target.value)}
+              placeholder={
+                editingAccount
+                  ? "已加密保存（留空保持不变）"
+                  : activePlugin?.secret_placeholder ?? "粘贴通道密钥"
+              }
             />
           </Field>
+          <details style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+            <summary style={{ cursor: "pointer", userSelect: "none" }}>
+              高级选项：使用外部环境变量引用
+            </summary>
+            <div style={{ marginTop: 8 }}>
+              <Field label="密钥引用（可选）" hint="仅在未填写密钥明文时生效，如 env:IM_BOT_SECRET">
+                <Input
+                  value={formSecretRef}
+                  onChange={(e) => setFormSecretRef(e.target.value)}
+                  placeholder="env:IM_BOT_SECRET"
+                />
+              </Field>
+            </div>
+          </details>
         </div>
       </Modal>
     </div>

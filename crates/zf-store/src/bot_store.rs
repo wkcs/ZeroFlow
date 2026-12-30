@@ -18,6 +18,8 @@ pub struct BotSummaryRecord {
     pub id: String,
     pub name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     pub enabled: bool,
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,11 +177,12 @@ impl Store {
         let tags_json = serde_json::to_string(&rec.tags)?;
         conn.execute(
             r#"
-            INSERT INTO bots (id, name, description, enabled, tags_json, runtime_id, model, config_path, config_hash, created_at, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            INSERT INTO bots (id, name, description, avatar, enabled, tags_json, runtime_id, model, config_path, config_hash, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 description = excluded.description,
+                avatar = excluded.avatar,
                 enabled = excluded.enabled,
                 tags_json = excluded.tags_json,
                 runtime_id = excluded.runtime_id,
@@ -192,6 +195,7 @@ impl Store {
                 rec.id,
                 rec.name,
                 rec.description,
+                rec.avatar,
                 if rec.enabled { 1 } else { 0 },
                 tags_json,
                 rec.runtime_id,
@@ -210,25 +214,26 @@ impl Store {
         let row = conn
             .query_row(
                 r#"
-                SELECT id, name, description, enabled, tags_json, runtime_id, model, config_path, config_hash, created_at, updated_at
+                SELECT id, name, description, avatar, enabled, tags_json, runtime_id, model, config_path, config_hash, created_at, updated_at
                 FROM bots WHERE id = ?1
                 "#,
                 params![bot_id],
                 |r| {
-                    let tags_json: String = r.get(4)?;
+                    let tags_json: String = r.get(5)?;
                     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
                     Ok(BotSummaryRecord {
                         id: r.get(0)?,
                         name: r.get(1)?,
                         description: r.get(2)?,
-                        enabled: r.get::<_, i64>(3)? != 0,
+                        avatar: r.get(3)?,
+                        enabled: r.get::<_, i64>(4)? != 0,
                         tags,
-                        runtime_id: r.get(5)?,
-                        model: r.get(6)?,
-                        config_path: r.get(7)?,
-                        config_hash: r.get(8)?,
-                        created_at: r.get(9)?,
-                        updated_at: r.get(10)?,
+                        runtime_id: r.get(6)?,
+                        model: r.get(7)?,
+                        config_path: r.get(8)?,
+                        config_hash: r.get(9)?,
+                        created_at: r.get(10)?,
+                        updated_at: r.get(11)?,
                     })
                 },
             )
@@ -244,26 +249,27 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             r#"
-            SELECT id, name, description, enabled, tags_json, runtime_id, model, config_path, config_hash, created_at, updated_at
+            SELECT id, name, description, avatar, enabled, tags_json, runtime_id, model, config_path, config_hash, created_at, updated_at
             FROM bots
             ORDER BY id ASC
             "#,
         )?;
         let rows = stmt.query_map([], |r| {
-            let tags_json: String = r.get(4)?;
+            let tags_json: String = r.get(5)?;
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
             Ok(BotSummaryRecord {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 description: r.get(2)?,
-                enabled: r.get::<_, i64>(3)? != 0,
+                avatar: r.get(3)?,
+                enabled: r.get::<_, i64>(4)? != 0,
                 tags,
-                runtime_id: r.get(5)?,
-                model: r.get(6)?,
-                config_path: r.get(7)?,
-                config_hash: r.get(8)?,
-                created_at: r.get(9)?,
-                updated_at: r.get(10)?,
+                runtime_id: r.get(6)?,
+                model: r.get(7)?,
+                config_path: r.get(8)?,
+                config_hash: r.get(9)?,
+                created_at: r.get(10)?,
+                updated_at: r.get(11)?,
             })
         })?;
 
@@ -1320,6 +1326,7 @@ mod tests {
             id: "alpha".into(),
             name: "Alpha 助手".into(),
             description: "测试".into(),
+            avatar: None,
             enabled: true,
             tags: vec!["ops".into(), "release".into()],
             runtime_id: Some("codex".into()),
@@ -1578,6 +1585,7 @@ mod tests {
                 id: "bot-a".into(),
                 name: "Bot A".into(),
                 description: String::new(),
+                avatar: None,
                 enabled: true,
                 tags: vec![],
                 runtime_id: None,
