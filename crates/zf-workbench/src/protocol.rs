@@ -1764,6 +1764,73 @@ pub async fn dispatch_rpc(
                 p.note.as_deref(),
             )?)
         }
+        // ============================================================
+        // v8.0 M2 IM 通道账号与配对管理 RPC
+        // ============================================================
+        "channel_account_list" => to_json(backend.channels.list_accounts()?),
+        "channel_account_upsert" => {
+            let input: zf_bot::UpsertChannelAccountInput = parse_params(params)?;
+            to_json(backend.channels.upsert_account(input)?)
+        }
+        "channel_account_remove" => {
+            #[derive(Deserialize)]
+            struct P {
+                account_id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.channels.remove_account(&p.account_id).await?;
+            Ok(serde_json::Value::Null)
+        }
+        "channel_account_test" => {
+            #[derive(Deserialize)]
+            struct P {
+                account_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.channels.test_account(&p.account_id).await?)
+        }
+        "channel_account_connect" => {
+            #[derive(Deserialize)]
+            struct P {
+                account_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.channels.connect_account(&p.account_id).await?)
+        }
+        "channel_account_disconnect" => {
+            #[derive(Deserialize)]
+            struct P {
+                account_id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.channels.disconnect_account(&p.account_id).await?;
+            Ok(serde_json::Value::Null)
+        }
+        "channel_pairing_list" => {
+            #[derive(Deserialize, Default)]
+            struct P {
+                #[serde(default)]
+                pending_only: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.channels.list_pairings(p.pending_only)?)
+        }
+        "channel_pairing_approve" => {
+            #[derive(Deserialize)]
+            struct P {
+                code: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.channels.resolve_pairing(&p.code, true)?)
+        }
+        "channel_pairing_reject" => {
+            #[derive(Deserialize)]
+            struct P {
+                code: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.channels.resolve_pairing(&p.code, false)?)
+        }
         other => Err(format!("未知远端 RPC 方法: `{other}`")),
     }
 }

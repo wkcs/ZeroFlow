@@ -6,10 +6,17 @@
 //! - `registry`：`BotManager` 磁盘真相管理、CRUD、绑定关系与 ActionItem 代理；
 //! - `executor`：完全复用 `zeroflow:runtime@2.0.0` BYOS 插件的推理与 Heartbeat 自检执行器。
 
+pub mod channel;
 pub mod executor;
 pub mod memory;
 pub mod policy;
 pub mod registry;
+
+pub use channel::{
+    build_approval_feishu_card, build_approval_resolved_card, parse_approval_card_action,
+    should_handle_group_message, ApprovalSubmitCallback, ChannelGateway,
+    ParsedCardApprovalAction, UpsertChannelAccountInput,
+};
 
 pub use executor::{
     resolve_runtime_candidate, run_bot_turn, run_heartbeat, BotTurnRequest, BotTurnResponse,

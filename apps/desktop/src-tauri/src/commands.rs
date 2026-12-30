@@ -3327,6 +3327,626 @@ pub async fn import_template_from_path(
     }
 }
 
+// ============================================================================
+// v8.0 M2：zf daemon / Bot 可组合助手 / ActionItem / IM 通道与配对桥接命令
+// ============================================================================
+
+#[tauri::command]
+pub async fn daemon_status(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<zf_workbench::daemon::DaemonStatusDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => Ok(router.local.daemon_status_dto().await),
+        WindowBackend::Remote(sess) => sess.call_typed("daemon_status", serde_json::json!({})).await,
+    }
+}
+
+#[tauri::command]
+pub async fn bot_list(
+    window: Window,
+    router: State<'_, AppRouter>,
+    tag: Option<String>,
+    enabled_only: Option<bool>,
+) -> Result<Vec<zf_store::BotSummaryRecord>, String> {
+    let en = enabled_only.unwrap_or(false);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.list_bots(tag.as_deref(), en),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "bot_list",
+                serde_json::json!({ "tag": tag, "enabled_only": en }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_show(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+) -> Result<zf_bot::BotDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.get_bot_detail(&bot_id),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("bot_show", serde_json::json!({ "bot_id": bot_id }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_create(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: zf_bot::CreateBotInput,
+) -> Result<zf_bot::BotDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.create_bot(input),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("bot_create", serde_json::to_value(input).map_err(|e| e.to_string())?)
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_patch(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    key: String,
+    value: String,
+) -> Result<zf_bot::BotDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.patch_bot_config(&bot_id, &key, &value),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "bot_patch",
+                serde_json::json!({ "bot_id": bot_id, "key": key, "value": value }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_mode_set(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    input: zf_bot::UpdateBotModeInput,
+) -> Result<zf_bot::BotDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.update_bot_mode(&bot_id, input),
+        WindowBackend::Remote(sess) => {
+            let mut val = serde_json::to_value(input).map_err(|e| e.to_string())?;
+            val["bot_id"] = serde_json::Value::String(bot_id);
+            sess.call_typed("bot_mode_set", val).await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_clone(
+    window: Window,
+    router: State<'_, AppRouter>,
+    src_bot_id: String,
+    new_bot_id: String,
+    new_name: Option<String>,
+) -> Result<zf_bot::BotDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .bots
+                .clone_bot(&src_bot_id, &new_bot_id, new_name.as_deref())
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "bot_clone",
+                serde_json::json!({
+                    "src_bot_id": src_bot_id,
+                    "new_bot_id": new_bot_id,
+                    "new_name": new_name
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_delete(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    purge_memory: Option<bool>,
+) -> Result<(), String> {
+    let purge = purge_memory.unwrap_or(false);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.delete_bot(&bot_id, purge),
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed(
+                    "bot_delete",
+                    serde_json::json!({ "bot_id": bot_id, "purge_memory": purge }),
+                )
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_set_enabled(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    enabled: bool,
+) -> Result<zf_bot::BotDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.set_enabled(&bot_id, enabled),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "bot_set_enabled",
+                serde_json::json!({ "bot_id": bot_id, "enabled": enabled }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_bind_workflow(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    binding: zf_contracts::bot::BotWorkflowBindingConfig,
+) -> Result<zf_bot::BotDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.bind_workflow(&bot_id, binding),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "bot_bind_workflow",
+                serde_json::json!({ "bot_id": bot_id, "binding": binding }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_unbind_workflow(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    binding_id: String,
+) -> Result<zf_bot::BotDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.unbind_workflow(&bot_id, &binding_id),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "bot_unbind_workflow",
+                serde_json::json!({ "bot_id": bot_id, "binding_id": binding_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_bind_channel(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    account_id: String,
+    dm_policy: Option<zf_contracts::bot::DmPolicy>,
+    group_policy: Option<zf_contracts::bot::GroupAccessPolicy>,
+    is_primary: Option<bool>,
+) -> Result<zf_bot::BotDetailView, String> {
+    let dm = dm_policy.unwrap_or_default();
+    let gp = group_policy.unwrap_or_default();
+    let primary = is_primary.unwrap_or(false);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router
+            .local
+            .bots
+            .bind_channel(&bot_id, &account_id, dm, gp, primary),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "bot_bind_channel",
+                serde_json::json!({
+                    "bot_id": bot_id,
+                    "account_id": account_id,
+                    "dm_policy": dm,
+                    "group_policy": gp,
+                    "is_primary": primary,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_unbind_channel(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    account_id: String,
+) -> Result<zf_bot::BotDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.unbind_channel(&bot_id, &account_id),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "bot_unbind_channel",
+                serde_json::json!({ "bot_id": bot_id, "account_id": account_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_memory_list(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+) -> Result<Vec<String>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.list_memory_files(&bot_id),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("bot_memory_list", serde_json::json!({ "bot_id": bot_id }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_memory_read(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    file: String,
+) -> Result<String, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.read_memory_file(&bot_id, &file),
+        WindowBackend::Remote(sess) => {
+            let v: serde_json::Value = sess
+                .call_typed(
+                    "bot_memory_read",
+                    serde_json::json!({ "bot_id": bot_id, "file": file }),
+                )
+                .await?;
+            Ok(v["content"].as_str().unwrap_or("").to_string())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_memory_write(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    file: String,
+    content: String,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.write_memory_file(&bot_id, &file, &content),
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed(
+                    "bot_memory_write",
+                    serde_json::json!({ "bot_id": bot_id, "file": file, "content": content }),
+                )
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_chat(
+    window: Window,
+    router: State<'_, AppRouter>,
+    req: zf_bot::BotTurnRequest,
+) -> Result<zf_bot::BotTurnResponse, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            zf_bot::run_bot_turn(
+                &router.local.zpf_host,
+                &router.local.store,
+                &router.local.bots,
+                req,
+            )
+            .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("bot_chat", serde_json::to_value(req).map_err(|e| e.to_string())?)
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_run_heartbeat(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+) -> Result<zf_bot::HeartbeatRunResult, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            zf_bot::run_heartbeat(
+                &router.local.zpf_host,
+                &router.local.store,
+                &router.local.bots,
+                &bot_id,
+            )
+            .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("bot_run_heartbeat", serde_json::json!({ "bot_id": bot_id }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_audit_list(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    limit: Option<usize>,
+) -> Result<Vec<zf_contracts::bot::BotAuditLogRecord>, String> {
+    let lim = limit.unwrap_or(50);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.list_audit_logs(&bot_id, lim),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "bot_audit_list",
+                serde_json::json!({ "bot_id": bot_id, "limit": lim }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn action_list(
+    window: Window,
+    router: State<'_, AppRouter>,
+    filter: Option<zf_store::ActionItemFilter>,
+) -> Result<Vec<zf_contracts::bot::ActionItemRecord>, String> {
+    let f = filter.unwrap_or_default();
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.list_action_items(&f),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("action_list", serde_json::to_value(f).map_err(|e| e.to_string())?)
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn action_add(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: zf_bot::CreateActionItemInput,
+) -> Result<zf_contracts::bot::ActionItemRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.create_action_item(input),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("action_add", serde_json::to_value(input).map_err(|e| e.to_string())?)
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn action_update(
+    window: Window,
+    router: State<'_, AppRouter>,
+    id: String,
+    status: zf_contracts::bot::ActionItemStatus,
+    note: Option<String>,
+) -> Result<zf_contracts::bot::ActionItemRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .bots
+                .update_action_item_status(&id, status, note.as_deref())
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "action_update",
+                serde_json::json!({ "id": id, "status": status, "note": note }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn action_done(
+    window: Window,
+    router: State<'_, AppRouter>,
+    id: String,
+    note: Option<String>,
+) -> Result<zf_contracts::bot::ActionItemRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.update_action_item_status(
+            &id,
+            zf_contracts::bot::ActionItemStatus::Done,
+            note.as_deref(),
+        ),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("action_done", serde_json::json!({ "id": id, "note": note }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn channel_account_list(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<Vec<zf_store::ChannelAccountRecord>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.channels.list_accounts(),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("channel_account_list", serde_json::json!({}))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn channel_account_upsert(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: zf_bot::UpsertChannelAccountInput,
+) -> Result<zf_store::ChannelAccountRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.channels.upsert_account(input),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "channel_account_upsert",
+                serde_json::to_value(input).map_err(|e| e.to_string())?,
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn channel_account_remove(
+    window: Window,
+    router: State<'_, AppRouter>,
+    account_id: String,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.channels.remove_account(&account_id).await,
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed(
+                    "channel_account_remove",
+                    serde_json::json!({ "account_id": account_id }),
+                )
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn channel_account_test(
+    window: Window,
+    router: State<'_, AppRouter>,
+    account_id: String,
+) -> Result<zf_store::ChannelAccountRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.channels.test_account(&account_id).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "channel_account_test",
+                serde_json::json!({ "account_id": account_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn channel_account_connect(
+    window: Window,
+    router: State<'_, AppRouter>,
+    account_id: String,
+) -> Result<zf_store::ChannelAccountRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.channels.connect_account(&account_id).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "channel_account_connect",
+                serde_json::json!({ "account_id": account_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn channel_account_disconnect(
+    window: Window,
+    router: State<'_, AppRouter>,
+    account_id: String,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.channels.disconnect_account(&account_id).await,
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed(
+                    "channel_account_disconnect",
+                    serde_json::json!({ "account_id": account_id }),
+                )
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn channel_pairing_list(
+    window: Window,
+    router: State<'_, AppRouter>,
+    pending_only: Option<bool>,
+) -> Result<Vec<zf_store::ChannelPairingRecord>, String> {
+    let pend = pending_only.unwrap_or(false);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.channels.list_pairings(pend),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "channel_pairing_list",
+                serde_json::json!({ "pending_only": pend }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn channel_pairing_approve(
+    window: Window,
+    router: State<'_, AppRouter>,
+    code: String,
+) -> Result<zf_store::ChannelPairingRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.channels.resolve_pairing(&code, true),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("channel_pairing_approve", serde_json::json!({ "code": code }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn channel_pairing_reject(
+    window: Window,
+    router: State<'_, AppRouter>,
+    code: String,
+) -> Result<zf_store::ChannelPairingRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.channels.resolve_pairing(&code, false),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("channel_pairing_reject", serde_json::json!({ "code": code }))
+                .await
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{save_export_image, validate_external_url};

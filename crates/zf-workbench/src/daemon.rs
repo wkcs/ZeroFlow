@@ -123,6 +123,44 @@ pub async fn run_daemon(
     };
 
     let backend = Arc::new(WorkbenchBackend::boot(data_dir.clone(), resolved_builtins).await?);
+
+    // 挂载飞书卡片回调 -> WorkbenchBackend::svc_submit_approval 双向闭环，并自动拉起已启用通道账号
+    struct BackendApprovalCallback {
+        backend: std::sync::Weak<WorkbenchBackend>,
+    }
+    #[async_trait::async_trait]
+    impl zf_bot::ApprovalSubmitCallback for BackendApprovalCallback {
+        async fn submit_approval(
+            &self,
+            flow_id: &str,
+            approval_id: &str,
+            verdict: zf_contracts::model::ApprovalVerdict,
+            _actor: &str,
+        ) -> std::result::Result<(), String> {
+            let Some(backend) = self.backend.upgrade() else {
+                return Err("宿主后端已关闭".into());
+            };
+            let flow = backend
+                .store
+                .get_flow(flow_id)
+                .map_err(|e| format!("查询流 `{flow_id}` 失败: {e}"))?;
+            let _ = backend
+                .svc_submit_approval(&flow.workspace_id, approval_id, verdict)
+                .await?;
+            Ok(())
+        }
+    }
+    backend
+        .channels
+        .set_approval_callback(Arc::new(BackendApprovalCallback {
+            backend: Arc::downgrade(&backend),
+        }))
+        .await;
+    let boot_channels = Arc::clone(&backend.channels);
+    tokio::spawn(async move {
+        boot_channels.connect_enabled_accounts().await;
+    });
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let connected_clients = Arc::new(AtomicUsize::new(0));
 

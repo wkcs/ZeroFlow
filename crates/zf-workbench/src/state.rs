@@ -46,6 +46,7 @@ pub struct WorkbenchBackend {
     pub builtins_root: PathBuf,
     pub store: Store,
     pub bots: Arc<zf_bot::BotManager>,
+    pub channels: Arc<zf_bot::ChannelGateway>,
     pub zpf_host: Arc<ZeroFlowZpfHost>,
     pub signer: RunTokenSigner,
     pub market: LocalMarketCatalog,
@@ -163,6 +164,12 @@ impl WorkbenchBackend {
 
         let notify_tx = event_tx.clone();
         let notify_store = store.clone();
+        let channels = Arc::new(zf_bot::ChannelGateway::new(
+            store.clone(),
+            Arc::clone(&bots),
+            Arc::clone(&zpf_host),
+        ));
+        let notify_channels = Arc::clone(&channels);
         let mut rx_notify = zpf_host.subscribe_notifications();
         let notify_task = tokio::spawn(async move {
             while let Ok(msg) = rx_notify.recv().await {
@@ -180,6 +187,18 @@ impl WorkbenchBackend {
                         event: "zeroflow://notification".into(),
                         payload,
                     });
+                }
+                // v8.0 M2: 审批/评审事件同步推送至绑定了 supervisor 模式的飞书通道
+                if matches!(kind_str.as_str(), "ApprovalRequested" | "ReviewRequested") {
+                    if let Some(apr_id) = msg.action_id.as_deref() {
+                        if let Ok(apr) = notify_store.get_approval(apr_id) {
+                            let gw = Arc::clone(&notify_channels);
+                            let ws_name = msg.workspace_name.clone();
+                            tokio::spawn(async move {
+                                gw.dispatch_approval_cards(&apr, &ws_name).await;
+                            });
+                        }
+                    }
                 }
                 // v4.0 M3: 异步转发匹配事件至已启用的外部通知通道（Webhook / 飞书 / 钉钉 / Slack / 企微）
                 if let Ok(channels) = notify_store.list_notification_channels() {
@@ -207,6 +226,7 @@ impl WorkbenchBackend {
             builtins_root,
             store,
             bots,
+            channels,
             zpf_host,
             signer,
             market,

@@ -3675,6 +3675,14 @@ impl WorkbenchBackend {
         }
         self.emit_event("zeroflow://flow-updated", out.record.flow_id.clone());
         self.emit_event("zeroflow://approval-updated", out.record.flow_id.clone());
+        // 同步将所有已推送到飞书/IM 的该审批卡片原地更新为已处理态
+        let channels = std::sync::Arc::clone(&self.channels);
+        let apr_id = out.record.approval_id.clone();
+        tokio::spawn(async move {
+            channels
+                .mark_approval_cards_resolved(&apr_id, "已在桌面端或外部通道完成裁决")
+                .await;
+        });
         Ok(out.record)
     }
 

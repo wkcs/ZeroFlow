@@ -1,0 +1,17 @@
+schema = 1
+
+[plugin]
+name = "zf.channel.feishu"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "飞书/Lark 全双工多机器人通道插件（独立 WebSocket 长连接池、交互卡片、建群与查人）"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.channel" = "^1.0"
+
+[[provides]]
+interface = "zeroflow.channel/adapter@1.0.0"
+attributes = { channel = "feishu", display_name = "飞书 / Lark 多机器人通道" }

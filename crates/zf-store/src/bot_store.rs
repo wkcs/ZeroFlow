@@ -28,7 +28,7 @@ pub struct BotSummaryRecord {
     pub updated_at: String,
 }
 
-/// 外部 IM 通道账号持久化记录（预留给 M2 `zf-channel-feishu`）。
+/// 外部 IM 通道账号持久化记录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelAccountRecord {
     pub id: String,
@@ -45,6 +45,19 @@ pub struct ChannelAccountRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub updated_at: String,
+}
+
+/// 陌生私聊用户配对审批记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelPairingRecord {
+    pub code: String,
+    pub account_id: String,
+    pub external_user_id: String,
+    pub display_name: String,
+    /// `pending` | `approved` | `rejected`
+    pub status: String,
+    pub expires_at: String,
+    pub created_at: String,
 }
 
 /// ActionItem 查询过滤条件。
@@ -725,6 +738,174 @@ impl Store {
         conn.execute("DELETE FROM channel_accounts WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    // ------------------------------------------------------------
+    // Channel Pairings 陌生私聊配对审批
+    // ------------------------------------------------------------
+
+    pub fn create_channel_pairing(&self, rec: &ChannelPairingRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO channel_pairings
+                (code, account_id, external_user_id, display_name, status, expires_at, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(code) DO UPDATE SET
+                display_name = excluded.display_name,
+                status = excluded.status,
+                expires_at = excluded.expires_at
+            "#,
+            params![
+                rec.code,
+                rec.account_id,
+                rec.external_user_id,
+                rec.display_name,
+                rec.status,
+                rec.expires_at,
+                rec.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_channel_pairing(&self, code: &str) -> Result<Option<ChannelPairingRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            r#"
+            SELECT code, account_id, external_user_id, display_name, status, expires_at, created_at
+            FROM channel_pairings WHERE code = ?1
+            "#,
+            params![code],
+            row_to_channel_pairing,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_channel_pairings(
+        &self,
+        pending_only: bool,
+    ) -> Result<Vec<ChannelPairingRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if pending_only {
+            r#"
+            SELECT code, account_id, external_user_id, display_name, status, expires_at, created_at
+            FROM channel_pairings WHERE status = 'pending' ORDER BY created_at DESC
+            "#
+        } else {
+            r#"
+            SELECT code, account_id, external_user_id, display_name, status, expires_at, created_at
+            FROM channel_pairings ORDER BY created_at DESC
+            "#
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], row_to_channel_pairing)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn resolve_channel_pairing(
+        &self,
+        code: &str,
+        approved: bool,
+    ) -> Result<ChannelPairingRecord, StoreError> {
+        let status = if approved { "approved" } else { "rejected" };
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "UPDATE channel_pairings SET status = ?1 WHERE code = ?2",
+            params![status, code],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(format!("channel_pairing `{code}`")));
+        }
+        conn.query_row(
+            r#"
+            SELECT code, account_id, external_user_id, display_name, status, expires_at, created_at
+            FROM channel_pairings WHERE code = ?1
+            "#,
+            params![code],
+            row_to_channel_pairing,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn is_channel_user_approved(
+        &self,
+        account_id: &str,
+        external_user_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let exists: Option<i64> = conn
+            .query_row(
+                r#"
+                SELECT 1 FROM channel_pairings
+                WHERE account_id = ?1 AND external_user_id = ?2 AND status = 'approved'
+                LIMIT 1
+                "#,
+                params![account_id, external_user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    // ------------------------------------------------------------
+    // Inbound Dedup 多机器人同群入站全局去重
+    // ------------------------------------------------------------
+
+    /// 原子登记入站消息去重键：首次写入返回 `true`，重复到达返回 `false`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_record_inbound_dedup(
+        &self,
+        dedup_key: &str,
+        channel_kind: &str,
+        external_chat_id: &str,
+        external_message_id: &str,
+        first_account_id: &str,
+        resolved_room_id: Option<&str>,
+        mentions_json: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let inserted = conn.execute(
+            r#"
+            INSERT OR IGNORE INTO inbound_dedup
+                (dedup_key, channel_kind, external_chat_id, external_message_id, first_account_id, resolved_room_id, mentions_json, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
+            params![
+                dedup_key,
+                channel_kind,
+                external_chat_id,
+                external_message_id,
+                first_account_id,
+                resolved_room_id,
+                mentions_json,
+                now,
+            ],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    pub fn prune_inbound_dedup_before(&self, cutoff_iso: &str) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM inbound_dedup WHERE created_at < ?1",
+            params![cutoff_iso],
+        )?;
+        Ok(n)
+    }
+}
+
+fn row_to_channel_pairing(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelPairingRecord> {
+    Ok(ChannelPairingRecord {
+        code: r.get(0)?,
+        account_id: r.get(1)?,
+        external_user_id: r.get(2)?,
+        display_name: r.get(3)?,
+        status: r.get(4)?,
+        expires_at: r.get(5)?,
+        created_at: r.get(6)?,
+    })
 }
 
 fn row_to_action_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActionItemRecord> {
@@ -921,5 +1102,55 @@ mod tests {
         assert!(store.list_bot_workflow_bindings("alpha").unwrap().is_empty());
         assert!(store.list_bot_channel_bindings("alpha").unwrap().is_empty());
         assert!(store.list_bot_audit_logs("alpha", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn channel_pairings_and_inbound_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("pairing.db")).unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_channel_account(&ChannelAccountRecord {
+                id: "feishu-a".into(),
+                kind: "feishu".into(),
+                display_name: "飞书 A".into(),
+                region: "feishu".into(),
+                transport: "websocket".into(),
+                app_id: "cli_a".into(),
+                secret_ref: "env:A".into(),
+                bot_external_id: None,
+                enabled: true,
+                status: "disconnected".into(),
+                last_error: None,
+                updated_at: now.clone(),
+            })
+            .unwrap();
+
+        store
+            .create_channel_pairing(&ChannelPairingRecord {
+                code: "123456".into(),
+                account_id: "feishu-a".into(),
+                external_user_id: "ou_guest".into(),
+                display_name: "访客".into(),
+                status: "pending".into(),
+                expires_at: now.clone(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        assert!(!store.is_channel_user_approved("feishu-a", "ou_guest").unwrap());
+        assert_eq!(store.list_channel_pairings(true).unwrap().len(), 1);
+
+        let resolved = store.resolve_channel_pairing("123456", true).unwrap();
+        assert_eq!(resolved.status, "approved");
+        assert!(store.is_channel_user_approved("feishu-a", "ou_guest").unwrap());
+        assert!(store.list_channel_pairings(true).unwrap().is_empty());
+
+        // 入站全局去重
+        assert!(store
+            .try_record_inbound_dedup("feishu:oc_1:om_1", "feishu", "oc_1", "om_1", "feishu-a", None, "[]")
+            .unwrap());
+        assert!(!store
+            .try_record_inbound_dedup("feishu:oc_1:om_1", "feishu", "oc_1", "om_1", "feishu-b", None, "[]")
+            .unwrap());
     }
 }

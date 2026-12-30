@@ -366,3 +366,106 @@ package zeroflow:notifier@1.0.0 {
     send: func(msg: notification) -> result<_, string>;
   }
 }
+
+package zeroflow:channel@1.0.0 {
+  interface types {
+    enum chat-kind {
+      direct,
+      group,
+      thread,
+    }
+
+    record channel-capabilities {
+      supports-long-connection: bool,
+      supports-interactive-cards: bool,
+      supports-streaming-update: bool,
+      supports-group-management: bool,
+      supports-user-lookup: bool,
+      supports-file-transfer: bool,
+      supports-multi-bot-in-group: bool,
+    }
+
+    record mention-target {
+      id: string,
+      name: option<string>,
+      is-bot: bool,
+      is-all: bool,
+    }
+
+    record inbound-event {
+      event-id: string,
+      account-id: string,
+      channel-kind: string,
+      chat-id: string,
+      message-id: option<string>,
+      chat-kind: chat-kind,
+      sender-id: string,
+      sender-name: option<string>,
+      sender-is-bot: bool,
+      mentions: list<mention-target>,
+      text: string,
+      attachments: list<string>,
+      card-action-json: option<string>,
+      reply-to-message-id: option<string>,
+      timestamp-ms: u64,
+    }
+
+    record user-summary {
+      external-id: string,
+      display-name: string,
+      email: option<string>,
+      department: option<string>,
+    }
+
+    record connection-status {
+      account-id: string,
+      connected: bool,
+      bot-external-id: option<string>,
+      bot-display-name: option<string>,
+      last-error: option<string>,
+      updated-at-ms: u64,
+    }
+  }
+
+  interface adapter {
+    use types.{channel-capabilities, inbound-event, user-summary, connection-status};
+
+    /// @idempotent
+    capabilities: func() -> channel-capabilities;
+
+    /// 独立账号长连接会话（每个飞书 App 独立调用一次，彼此故障隔离）。
+    resource channel-session {
+      /// @timeout(none)
+      events: func() -> stream<inbound-event>;
+      status: func() -> connection-status;
+      disconnect: func() -> result<_, string>;
+    }
+
+    /// @timeout(30s)
+    connect: func(account-id: string, config-json: string) -> result<own<channel-session>, string>;
+
+    /// @timeout(15s)
+    probe-account: func(account-id: string, config-json: string) -> result<connection-status, string>;
+
+    /// @timeout(20s)
+    send-message: func(account-id: string, chat-id: string, content-json: string) -> result<string, string>;
+
+    /// @timeout(20s)
+    update-message: func(account-id: string, message-id: string, content-json: string) -> result<_, string>;
+
+    /// @timeout(20s)
+    reply-message: func(account-id: string, reply-to-message-id: string, content-json: string) -> result<string, string>;
+
+    /// @timeout(30s)
+    create-group: func(account-id: string, name: string, member-ids: list<string>, bot-app-ids: list<string>, description: option<string>) -> result<string, string>;
+
+    /// @timeout(30s)
+    manage-group-members: func(account-id: string, chat-id: string, add-user-ids: list<string>, add-bot-app-ids: list<string>, remove-ids: list<string>) -> result<_, string>;
+
+    /// @timeout(20s)
+    archive-group: func(account-id: string, chat-id: string) -> result<_, string>;
+
+    /// @timeout(20s)
+    lookup-users: func(account-id: string, query: string) -> result<list<user-summary>, string>;
+  }
+}

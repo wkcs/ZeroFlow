@@ -14,6 +14,22 @@ import type {
   AssetPluginExportResult,
   AssetPluginSummary,
   AssetTemplate,
+  ActionItemRecord,
+  ActionItemStatus,
+  BotDetailView,
+  BotSummaryRecord,
+  BotTurnResponse,
+  BotWorkflowBindingConfig,
+  ChannelAccountRecord,
+  ChannelPairingRecord,
+  CreateActionItemInput,
+  CreateBotInput,
+  DaemonStatusDto,
+  DmPolicy,
+  GroupAccessPolicy,
+  HeartbeatRunResult,
+  UpdateBotModeInput,
+  UpsertChannelAccountInput,
   AutonomyProfile,
   ChatAttachmentPreview,
   ChatAttachmentUpload,
@@ -986,4 +1002,141 @@ export const api = {
     isTauriEnv()
       ? call<AssetTemplate[]>("import_template_from_path", { sourcePath })
       : mockBackend.importTemplateFromPath(sourcePath),
+
+  // v8.0 M2：zf daemon / Bot 可组合助手 / ActionItem / IM 通道与配对
+  daemonStatus: () =>
+    isTauriEnv()
+      ? call<DaemonStatusDto>("daemon_status")
+      : Promise.resolve({
+          running: false,
+          protocol: 1,
+          version: "0.1.0",
+          data_dir: "~/.zeroflow",
+          endpoint: "~/.zeroflow/daemon.sock",
+          connected_clients: 0,
+          bot_count: 0,
+          enabled_bot_count: 0,
+          os: "browser",
+          arch: "wasm",
+        }),
+
+  listBots: (tag?: string, enabledOnly = false) =>
+    isTauriEnv()
+      ? call<BotSummaryRecord[]>("bot_list", { tag: tag ?? null, enabledOnly })
+      : Promise.resolve([]),
+
+  showBot: (botId: string) =>
+    call<BotDetailView>("bot_show", { botId }),
+
+  createBot: (input: CreateBotInput) =>
+    call<BotDetailView>("bot_create", { input }),
+
+  patchBot: (botId: string, key: string, value: string) =>
+    call<BotDetailView>("bot_patch", { botId, key, value }),
+
+  setBotMode: (botId: string, input: UpdateBotModeInput) =>
+    call<BotDetailView>("bot_mode_set", { botId, input }),
+
+  cloneBot: (srcBotId: string, newBotId: string, newName?: string) =>
+    call<BotDetailView>("bot_clone", { srcBotId, newBotId, newName: newName ?? null }),
+
+  deleteBot: (botId: string, purgeMemory = false) =>
+    call<void>("bot_delete", { botId, purgeMemory }),
+
+  setBotEnabled: (botId: string, enabled: boolean) =>
+    call<BotDetailView>("bot_set_enabled", { botId, enabled }),
+
+  bindBotWorkflow: (botId: string, binding: BotWorkflowBindingConfig) =>
+    call<BotDetailView>("bot_bind_workflow", { botId, binding }),
+
+  unbindBotWorkflow: (botId: string, bindingId: string) =>
+    call<BotDetailView>("bot_unbind_workflow", { botId, bindingId }),
+
+  bindBotChannel: (
+    botId: string,
+    accountId: string,
+    dmPolicy: DmPolicy = "pairing",
+    groupPolicy: GroupAccessPolicy = "allowlist",
+    isPrimary = false
+  ) =>
+    call<BotDetailView>("bot_bind_channel", {
+      botId,
+      accountId,
+      dmPolicy,
+      groupPolicy,
+      isPrimary,
+    }),
+
+  unbindBotChannel: (botId: string, accountId: string) =>
+    call<BotDetailView>("bot_unbind_channel", { botId, accountId }),
+
+  listBotMemoryFiles: (botId: string) =>
+    call<string[]>("bot_memory_list", { botId }),
+
+  readBotMemoryFile: (botId: string, file: string) =>
+    call<string>("bot_memory_read", { botId, file }),
+
+  writeBotMemoryFile: (botId: string, file: string, content: string) =>
+    call<void>("bot_memory_write", { botId, file, content }),
+
+  chatWithBot: (req: {
+    bot_id: string;
+    message: string;
+    session_scope?: string;
+    profile?: string | null;
+  }) => call<BotTurnResponse>("bot_chat", { req }),
+
+  runBotHeartbeat: (botId: string) =>
+    call<HeartbeatRunResult>("bot_run_heartbeat", { botId }),
+
+  listActionItems: (filter?: {
+    status?: ActionItemStatus | null;
+    owner_ref?: string | null;
+    flow_id?: string | null;
+    room_id?: string | null;
+    active_only?: boolean;
+  }) =>
+    isTauriEnv()
+      ? call<ActionItemRecord[]>("action_list", { filter: filter ?? {} })
+      : Promise.resolve([]),
+
+  addActionItem: (input: CreateActionItemInput) =>
+    call<ActionItemRecord>("action_add", { input }),
+
+  updateActionItem: (id: string, status: ActionItemStatus, note?: string) =>
+    call<ActionItemRecord>("action_update", { id, status, note: note ?? null }),
+
+  doneActionItem: (id: string, note?: string) =>
+    call<ActionItemRecord>("action_done", { id, note: note ?? null }),
+
+  listChannelAccounts: () =>
+    isTauriEnv()
+      ? call<ChannelAccountRecord[]>("channel_account_list")
+      : Promise.resolve([]),
+
+  upsertChannelAccount: (input: UpsertChannelAccountInput) =>
+    call<ChannelAccountRecord>("channel_account_upsert", { input }),
+
+  removeChannelAccount: (accountId: string) =>
+    call<void>("channel_account_remove", { accountId }),
+
+  testChannelAccount: (accountId: string) =>
+    call<ChannelAccountRecord>("channel_account_test", { accountId }),
+
+  connectChannelAccount: (accountId: string) =>
+    call<ChannelAccountRecord>("channel_account_connect", { accountId }),
+
+  disconnectChannelAccount: (accountId: string) =>
+    call<void>("channel_account_disconnect", { accountId }),
+
+  listChannelPairings: (pendingOnly = false) =>
+    isTauriEnv()
+      ? call<ChannelPairingRecord[]>("channel_pairing_list", { pendingOnly })
+      : Promise.resolve([]),
+
+  approveChannelPairing: (code: string) =>
+    call<ChannelPairingRecord>("channel_pairing_approve", { code }),
+
+  rejectChannelPairing: (code: string) =>
+    call<ChannelPairingRecord>("channel_pairing_reject", { code }),
 };

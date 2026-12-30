@@ -12,6 +12,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use zf_contracts::contracts_dir;
+use zf_contracts::zeroflow_channel::adapter::AdapterClient as ChannelAdapterClient;
 use zf_contracts::zeroflow_checker::checker::{self, CheckerClient};
 use zf_contracts::zeroflow_hook::interceptor::InterceptorClient;
 use zf_contracts::zeroflow_market::registry_source::{self, RegistrySourceClient};
@@ -195,6 +196,7 @@ loader = "native"
 "zeroflow.market" = "^1.0"
 "zeroflow.checker" = "^1.0"
 "zeroflow.notifier" = "^1.0"
+"zeroflow.channel" = "^1.0"
 
 [[requires]]
 interface = "zeroflow.hook/interceptor@^1.0"
@@ -342,6 +344,9 @@ pub fn infer_category_from_interfaces(interfaces: &[String]) -> &'static str {
         }
         if iface.starts_with("zeroflow.notifier/") {
             return "notifier";
+        }
+        if iface.starts_with("zeroflow.channel/") {
+            return "channel";
         }
     }
     "extension"
@@ -556,6 +561,7 @@ impl ZeroFlowZpfHost {
             ("zeroflow-market", "zeroflow.market", "zeroflow:market", "1.0.0"),
             ("zeroflow-checker", "zeroflow.checker", "zeroflow:checker", "1.0.0"),
             ("zeroflow-notifier", "zeroflow.notifier", "zeroflow:notifier", "1.0.0"),
+            ("zeroflow-channel", "zeroflow.channel", "zeroflow:channel", "1.0.0"),
         ] {
             let pdir = runtime_dir.join("plugins").join(dir_name);
             fs::create_dir_all(&pdir)?;
@@ -597,6 +603,7 @@ catalogs = ["dir:./plugins"]
 "zeroflow.market"     = {{ version = "^1.0", publisher = "zeroflow" }}
 "zeroflow.checker"    = {{ version = "^1.0", publisher = "zeroflow" }}
 "zeroflow.notifier"   = {{ version = "^1.0", publisher = "zeroflow" }}
+"zeroflow.channel"    = {{ version = "^1.0", publisher = "zeroflow" }}
 "zf.hook.builtin"     = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.vcs.git"          = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.checker.builtin"  = {{ version = "^0.1", publisher = "zeroflow" }}
@@ -1246,6 +1253,36 @@ catalogs = ["dir:./plugins"]
             .into_iter()
             .map(|svc| NotifierClient::with_service(&self.ctx, svc))
             .collect())
+    }
+
+    /// 按通道标识（如 `feishu`）查询已加载的 `zeroflow:channel@1.0.0` 适配器。
+    pub fn channel_adapter(&self, channel_kind: &str) -> Result<ChannelAdapterClient> {
+        let selector = format!("channel={channel_kind}");
+        ChannelAdapterClient::lookup(&self.ctx, Some(&selector)).map_err(|e| {
+            anyhow::anyhow!(
+                "查找通道插件 `{channel_kind}` 失败（请确认对应通道插件已加载）: {e}"
+            )
+        })
+    }
+
+    /// 列出全部已加载的 `zeroflow:channel@1.0.0` 插件及其 `channel` 属性标识。
+    pub fn list_loaded_channel_adapters(&self) -> Vec<(String, String)> {
+        self.list_plugins()
+            .into_iter()
+            .filter(|p| p.category == "channel" && p.loaded && p.state == "Active")
+            .filter_map(|p| {
+                let kind = p.attributes.get("channel")?.trim().to_string();
+                if kind.is_empty() {
+                    return None;
+                }
+                let display = p
+                    .attributes
+                    .get("display_name")
+                    .cloned()
+                    .unwrap_or_else(|| kind.clone());
+                Some((kind, display))
+            })
+            .collect()
     }
 
     pub async fn shutdown(self) {

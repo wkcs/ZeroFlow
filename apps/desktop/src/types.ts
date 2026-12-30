@@ -1627,3 +1627,265 @@ export interface FlowReplayReport {
   divergences: string[];
   passed: boolean;
 }
+
+// ============================================================================
+// v8.0 M2：zf daemon / Bot 可组合助手 / ActionItem / IM 通道与配对类型
+// ============================================================================
+
+export type AutonomyDecision = "allow" | "confirm" | "deny";
+export type DmPolicy = "pairing" | "allowlist" | "open" | "disabled";
+export type GroupAccessPolicy = "allowlist" | "open" | "disabled";
+export type BotWorkflowBindingMode = "trigger" | "supervisor" | "optimizer";
+export type ActionPriority = "p0" | "p1" | "p2" | "p3";
+export type ActionItemStatus =
+  | "open"
+  | "in_progress"
+  | "waiting_human"
+  | "waiting_external"
+  | "done"
+  | "cancelled";
+
+export interface DaemonStatusDto {
+  running: boolean;
+  pid?: number | null;
+  protocol: number;
+  version: string;
+  data_dir: string;
+  endpoint: string;
+  started_at?: string | null;
+  connected_clients: number;
+  bot_count: number;
+  enabled_bot_count: number;
+  os: string;
+  arch: string;
+}
+
+export interface BotSummaryRecord {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  tags: string[];
+  runtime_id?: string | null;
+  model?: string | null;
+  config_path: string;
+  config_hash: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BotWorkflowBindingConfig {
+  id: string;
+  workflow_id: string;
+  mode: BotWorkflowBindingMode;
+  workspace_id?: string | null;
+  description: string;
+  events: string[];
+  schedule?: string | null;
+  notify_target?: string | null;
+  auto_create_room: boolean;
+  enabled: boolean;
+}
+
+export interface BotChannelBindingConfig {
+  account_id: string;
+  dm_policy: DmPolicy;
+  group_policy: GroupAccessPolicy;
+  require_mention_in_group: boolean;
+  ignore_mention_all: boolean;
+  allowed_chats: string[];
+  allowed_users: string[];
+  is_primary: boolean;
+}
+
+export interface BotHeartbeatConfig {
+  enabled: boolean;
+  interval_secs: number;
+  checklist_file: string;
+  silence_token: string;
+  max_daily_nudges: number;
+}
+
+export interface BotWorkModeConfig {
+  reactive: boolean;
+  quiet_hours: string[];
+  response_style?: string | null;
+  memory_write_policy: "trusted_only" | "manual_confirm" | "open";
+  heartbeat: BotHeartbeatConfig;
+  event_triggers: Array<{
+    id: string;
+    source: string;
+    events: string[];
+    action_prompt: string;
+    cooldown_secs: number;
+    enabled: boolean;
+  }>;
+  routines: Array<{
+    id: string;
+    cron: string;
+    timezone: string;
+    prompt: string;
+    deliver_to: string[];
+    profile?: string | null;
+    enabled: boolean;
+  }>;
+}
+
+export interface BotExecutionConfig {
+  runtime_id?: string | null;
+  model?: string | null;
+  reasoning_effort?: string | null;
+  fallback_runtimes: string[];
+  working_dir_mode: string;
+  max_concurrent_runs: number;
+  profiles: Record<
+    string,
+    {
+      runtime_id?: string | null;
+      model?: string | null;
+      reasoning_effort?: string | null;
+    }
+  >;
+}
+
+export interface BotConfig {
+  schema: string;
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  tags: string[];
+  execution: BotExecutionConfig;
+  work_mode: BotWorkModeConfig;
+  scopes: {
+    workspaces: string[];
+    workflows: string[];
+    allow_shell_in_bot_home: boolean;
+    extra_skills: string[];
+    extra_mcps: string[];
+  };
+  autonomy: Record<string, AutonomyDecision | Record<string, AutonomyDecision>>;
+  group_policy: {
+    respond_when: string;
+    topics: string[];
+    allow_delegate_out: boolean;
+    allow_delegate_in: boolean;
+    max_bot_hops: number;
+    allow_create_group: boolean;
+  };
+  workflow_bindings: BotWorkflowBindingConfig[];
+  channel_bindings: BotChannelBindingConfig[];
+}
+
+export interface BotDetailView {
+  config: BotConfig;
+  bot_dir: string;
+  config_path: string;
+  memory_files: string[];
+}
+
+export interface CreateBotInput {
+  id: string;
+  name: string;
+  description?: string;
+  tags?: string[];
+  runtime_id?: string | null;
+  model?: string | null;
+  bot_toml_override?: string | null;
+}
+
+export interface UpdateBotModeInput {
+  reactive?: boolean | null;
+  heartbeat_enabled?: boolean | null;
+  heartbeat_interval_secs?: number | null;
+  quiet_hours?: string[] | null;
+  response_style?: string | null;
+}
+
+export interface BotTurnResponse {
+  bot_id: string;
+  session_scope: string;
+  runtime_id: string;
+  model: string;
+  reply: string;
+  runtime_session_id?: string | null;
+}
+
+export interface HeartbeatRunResult {
+  bot_id: string;
+  silent: boolean;
+  silence_token: string;
+  output: string;
+  runtime_id: string;
+  model: string;
+}
+
+export interface ActionItemRecord {
+  id: string;
+  title: string;
+  description: string;
+  priority: ActionPriority;
+  status: ActionItemStatus;
+  owner_kind: string;
+  owner_ref: string;
+  creator_bot_id?: string | null;
+  source: string;
+  linked_workspace_id?: string | null;
+  linked_flow_id?: string | null;
+  linked_room_id?: string | null;
+  linked_external_chat_id?: string | null;
+  due_at?: string | null;
+  next_followup_at?: string | null;
+  last_nudged_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateActionItemInput {
+  title: string;
+  description?: string;
+  priority?: ActionPriority;
+  owner_kind?: string;
+  owner_ref?: string;
+  creator_bot_id?: string | null;
+  source?: string;
+  linked_flow_id?: string | null;
+  linked_room_id?: string | null;
+  due_at?: string | null;
+}
+
+export interface ChannelAccountRecord {
+  id: string;
+  kind: string;
+  display_name: string;
+  region: string;
+  transport: string;
+  app_id: string;
+  secret_ref: string;
+  bot_external_id?: string | null;
+  enabled: boolean;
+  status: string;
+  last_error?: string | null;
+  updated_at: string;
+}
+
+export interface UpsertChannelAccountInput {
+  id: string;
+  kind?: string;
+  display_name: string;
+  region?: string;
+  transport?: string;
+  app_id: string;
+  secret_ref: string;
+  enabled?: boolean;
+}
+
+export interface ChannelPairingRecord {
+  code: string;
+  account_id: string;
+  external_user_id: string;
+  display_name: string;
+  status: string;
+  expires_at: string;
+  created_at: string;
+}

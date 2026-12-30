@@ -425,6 +425,11 @@ enum TopCmd {
         #[command(subcommand)]
         sub: zf_cli::bot_cli::ActionCmd,
     },
+    /// 管理多外部 IM 通道账号（如多个独立飞书机器人）与私聊配对审批
+    Channel {
+        #[command(subcommand)]
+        sub: zf_cli::bot_cli::ChannelCmd,
+    },
     /// 启动 ZeroFlow 远端无头工作台服务（供桌面端 SSH / WSL 远程窗口直连，零开放端口）
     #[command(hide = true)]
     Serve {
@@ -2229,6 +2234,11 @@ async fn main() -> Result<()> {
             .await;
     }
 
+    if let TopCmd::Channel { sub } = &cli.cmd {
+        return zf_cli::bot_cli::run_channel_command(sub, output_format == CliOutputFormat::Json)
+            .await;
+    }
+
     if let TopCmd::Serve {
         stdio: _,
         attach,
@@ -3218,6 +3228,7 @@ async fn main() -> Result<()> {
         | TopCmd::Daemon { .. }
         | TopCmd::Bot { .. }
         | TopCmd::Action { .. }
+        | TopCmd::Channel { .. }
         | TopCmd::Market { .. }
         | TopCmd::UiMcp { .. }
         | TopCmd::Hook { .. }

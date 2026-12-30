@@ -12,7 +12,7 @@ use anyhow::{anyhow, Context, Result};
 use clap::Subcommand;
 use zf_bot::{
     run_bot_turn, run_heartbeat, BotManager, BotTurnRequest, CreateActionItemInput, CreateBotInput,
-    UpdateBotModeInput,
+    UpdateBotModeInput, UpsertChannelAccountInput,
 };
 use zf_contracts::bot::{
     ActionItemStatus, ActionPriority, BotWorkflowBindingConfig, BotWorkflowBindingMode, DmPolicy,
@@ -339,6 +339,95 @@ pub enum ActionCmd {
         id: String,
         #[arg(long)]
         note: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ChannelCmd {
+    /// 管理多外部 IM 通道账号（如多个独立飞书机器人 App）
+    Account {
+        #[command(subcommand)]
+        sub: ChannelAccountCmd,
+    },
+    /// 管理陌生私聊配对码审批
+    Pairing {
+        #[command(subcommand)]
+        sub: ChannelPairingCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ChannelAccountCmd {
+    /// 添加或更新 IM 通道账号
+    Add {
+        id: String,
+        #[arg(long, default_value = "feishu")]
+        kind: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "feishu")]
+        region: String,
+        #[arg(long)]
+        app_id: String,
+        /// 推荐格式：`env:FEISHU_SECRET_XXX`
+        #[arg(long)]
+        secret_ref: String,
+        #[arg(long, default_value_t = true)]
+        enabled: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 列出全部 IM 通道账号与连接状态
+    List {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 测试通道账号凭据有效性
+    Test {
+        id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 连接通道账号长连接
+    Connect {
+        id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 断开通道账号长连接
+    Disconnect {
+        id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 删除通道账号
+    Remove {
+        id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ChannelPairingCmd {
+    /// 列出私聊配对请求
+    List {
+        #[arg(long)]
+        pending: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 批准指定 6 位配对码
+    Approve {
+        code: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 拒绝指定 6 位配对码
+    Reject {
+        code: String,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -1201,5 +1290,195 @@ pub async fn run_action_command(sub: &ActionCmd, as_json: bool) -> Result<()> {
             print_value(&val, as_json);
             Ok(())
         }
+    }
+}
+
+pub async fn run_channel_command(sub: &ChannelCmd, as_json: bool) -> Result<()> {
+    match sub {
+        ChannelCmd::Account { sub: acc_sub } => match acc_sub {
+            ChannelAccountCmd::Add {
+                id,
+                kind,
+                name,
+                region,
+                app_id,
+                secret_ref,
+                enabled,
+                data_dir,
+            } => {
+                let dir = resolve_data_dir(data_dir.as_ref());
+                let input = UpsertChannelAccountInput {
+                    id: id.clone(),
+                    kind: kind.clone(),
+                    display_name: name.clone().unwrap_or_else(|| id.clone()),
+                    region: region.clone(),
+                    transport: "websocket".to_string(),
+                    app_id: app_id.clone(),
+                    secret_ref: secret_ref.clone(),
+                    enabled: *enabled,
+                };
+                let val = if let Some(res) =
+                    try_daemon_call(&dir, "channel_account_upsert", serde_json::to_value(&input)?)
+                        .await
+                {
+                    res?
+                } else {
+                    let store = Store::open(&dir.join("desktop.db"))?;
+                    let rec = zf_store::ChannelAccountRecord {
+                        id: input.id,
+                        kind: input.kind,
+                        display_name: input.display_name,
+                        region: input.region,
+                        transport: input.transport,
+                        app_id: input.app_id,
+                        secret_ref: input.secret_ref,
+                        bot_external_id: None,
+                        enabled: input.enabled,
+                        status: "disconnected".into(),
+                        last_error: None,
+                        updated_at: chrono::Utc::now().to_rfc3339(),
+                    };
+                    store.upsert_channel_account(&rec)?;
+                    serde_json::to_value(rec)?
+                };
+                print_value(&val, as_json);
+                Ok(())
+            }
+            ChannelAccountCmd::List { data_dir } => {
+                let dir = resolve_data_dir(data_dir.as_ref());
+                let val = if let Some(res) =
+                    try_daemon_call(&dir, "channel_account_list", serde_json::json!({})).await
+                {
+                    res?
+                } else {
+                    let store = Store::open(&dir.join("desktop.db"))?;
+                    serde_json::to_value(store.list_channel_accounts()?)?
+                };
+                print_value(&val, as_json);
+                Ok(())
+            }
+            ChannelAccountCmd::Test { id, data_dir } => {
+                let dir = resolve_data_dir(data_dir.as_ref());
+                let val = if let Some(res) = try_daemon_call(
+                    &dir,
+                    "channel_account_test",
+                    serde_json::json!({ "account_id": id }),
+                )
+                .await
+                {
+                    res?
+                } else {
+                    let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                    let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                    let res = backend
+                        .channels
+                        .test_account(id)
+                        .await
+                        .map_err(|e| anyhow!(e))?;
+                    backend.shutdown_shared().await;
+                    serde_json::to_value(res)?
+                };
+                print_value(&val, as_json);
+                Ok(())
+            }
+            ChannelAccountCmd::Connect { id, data_dir } => {
+                let dir = resolve_data_dir(data_dir.as_ref());
+                let mut client = DaemonClient::connect(&dir)
+                    .await
+                    .context("建立长连接需要先启动 `zf daemon start`")?;
+                let val = client
+                    .call(
+                        "channel_account_connect",
+                        serde_json::json!({ "account_id": id }),
+                    )
+                    .await?;
+                print_value(&val, as_json);
+                Ok(())
+            }
+            ChannelAccountCmd::Disconnect { id, data_dir } => {
+                let dir = resolve_data_dir(data_dir.as_ref());
+                if let Some(res) = try_daemon_call(
+                    &dir,
+                    "channel_account_disconnect",
+                    serde_json::json!({ "account_id": id }),
+                )
+                .await
+                {
+                    res?;
+                }
+                print_value(&serde_json::json!({ "ok": true, "account_id": id }), as_json);
+                Ok(())
+            }
+            ChannelAccountCmd::Remove { id, data_dir } => {
+                let dir = resolve_data_dir(data_dir.as_ref());
+                if let Some(res) = try_daemon_call(
+                    &dir,
+                    "channel_account_remove",
+                    serde_json::json!({ "account_id": id }),
+                )
+                .await
+                {
+                    res?;
+                } else {
+                    let store = Store::open(&dir.join("desktop.db"))?;
+                    store.delete_channel_account(id)?;
+                }
+                print_value(&serde_json::json!({ "ok": true, "account_id": id }), as_json);
+                Ok(())
+            }
+        },
+        ChannelCmd::Pairing { sub: p_sub } => match p_sub {
+            ChannelPairingCmd::List { pending, data_dir } => {
+                let dir = resolve_data_dir(data_dir.as_ref());
+                let val = if let Some(res) = try_daemon_call(
+                    &dir,
+                    "channel_pairing_list",
+                    serde_json::json!({ "pending_only": pending }),
+                )
+                .await
+                {
+                    res?
+                } else {
+                    let store = Store::open(&dir.join("desktop.db"))?;
+                    serde_json::to_value(store.list_channel_pairings(*pending)?)?
+                };
+                print_value(&val, as_json);
+                Ok(())
+            }
+            ChannelPairingCmd::Approve { code, data_dir } => {
+                let dir = resolve_data_dir(data_dir.as_ref());
+                let val = if let Some(res) = try_daemon_call(
+                    &dir,
+                    "channel_pairing_approve",
+                    serde_json::json!({ "code": code }),
+                )
+                .await
+                {
+                    res?
+                } else {
+                    let store = Store::open(&dir.join("desktop.db"))?;
+                    serde_json::to_value(store.resolve_channel_pairing(code, true)?)?
+                };
+                print_value(&val, as_json);
+                Ok(())
+            }
+            ChannelPairingCmd::Reject { code, data_dir } => {
+                let dir = resolve_data_dir(data_dir.as_ref());
+                let val = if let Some(res) = try_daemon_call(
+                    &dir,
+                    "channel_pairing_reject",
+                    serde_json::json!({ "code": code }),
+                )
+                .await
+                {
+                    res?
+                } else {
+                    let store = Store::open(&dir.join("desktop.db"))?;
+                    serde_json::to_value(store.resolve_channel_pairing(code, false)?)?
+                };
+                print_value(&val, as_json);
+                Ok(())
+            }
+        },
     }
 }

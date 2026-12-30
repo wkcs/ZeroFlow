@@ -19,6 +19,7 @@ members = [
     "plugins/zf-market-git",
     "plugins/zf-checker-builtin",
     "plugins/zf-notifier-desktop",
+    "plugins/zf-channel-feishu",
     "plugins/zf-runtime-claude",
     "plugins/zf-runtime-codex",
     "plugins/zf-runtime-opencode",

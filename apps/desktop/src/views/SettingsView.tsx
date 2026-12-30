@@ -3,6 +3,7 @@ import {
   Check,
   Cpu,
   FileCode2,
+  Link2,
   Monitor,
   Moon,
   Palette,
@@ -10,6 +11,7 @@ import {
   SlidersHorizontal,
   Sun,
 } from "lucide-react";
+import { ChannelSettingsPane } from "../components/config/ChannelSettingsPane";
 import { PromptOverridesPane } from "../components/config/PromptOverridesPane";
 import {
   Badge,
@@ -36,7 +38,7 @@ import type { PluginDescriptor, RuntimeView } from "../types";
 import { PluginsView } from "./PluginsView";
 import { RuntimesView } from "./RuntimesView";
 
-export type SettingsSection = "appearance" | "runtimes" | "prompts" | "extensions";
+export type SettingsSection = "appearance" | "runtimes" | "channels" | "prompts" | "extensions";
 
 interface Props {
   initialSection?: SettingsSection;
@@ -93,6 +95,11 @@ export function SettingsView({
       id: "prompts",
       label: t("settings.tabPrompts"),
       icon: <FileCode2 size={14} strokeWidth={1.5} />,
+    },
+    {
+      id: "channels",
+      label: "IM 通道与配对",
+      icon: <Link2 size={14} strokeWidth={1.5} />,
     },
     {
       id: "extensions",
@@ -321,6 +328,8 @@ export function SettingsView({
         )}
 
         {section === "prompts" && <PromptOverridesPane />}
+
+        {section === "channels" && <ChannelSettingsPane />}
 
         {section === "extensions" && (
           <PluginsView

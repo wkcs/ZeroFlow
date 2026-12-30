@@ -8,6 +8,7 @@ import {
   Archive,
   ArchiveRestore,
   Blocks,
+  Bot,
   CheckSquare,
   ChevronDown,
   ChevronRight,
@@ -114,6 +115,7 @@ import type {
   WorkspaceRecord,
 } from "./types";
 import { ApprovalCenterView } from "./views/ApprovalCenterView";
+import { AssistantsView } from "./views/AssistantsView";
 import { ControlTowerView } from "./views/ControlTowerView";
 import { FlowDetailView } from "./views/FlowDetailView";
 import { PlainChatView } from "./views/PlainChatView";
@@ -125,7 +127,7 @@ import {
   type WorkflowStudioHandle,
 } from "./views/WorkflowStudioView";
 
-type Tab = "tower" | "flow" | "approvals" | "ops" | "studio" | "market" | "settings";
+type Tab = "tower" | "assistants" | "flow" | "approvals" | "ops" | "studio" | "market" | "settings";
 const ONBOARDING_DISMISSED_KEY = "zeroflow.onboarding.dismissed.v4";
 
 const DEFAULT_VISIBLE_SESSIONS = 6;
@@ -1260,6 +1262,8 @@ export function App() {
     switch (tab) {
       case "tower":
         return { sub: null, title: t("nav.tower") };
+      case "assistants":
+        return { sub: null, title: "助手" };
       case "flow":
         return {
           sub: activeWs?.name ?? null,
@@ -1564,6 +1568,18 @@ export function App() {
               <span className="zf-nav-item-main">
                 <Activity size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
                 {!sidebarCollapsed && <span className="zf-nav-label">{t("nav.tower")}</span>}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              title="助手（可组合 Bot 与 IM 通道）"
+              className={`zf-nav-item ${tab === "assistants" ? "is-active" : ""}`.trim()}
+              onClick={() => runWithStudioGuard(() => setTab("assistants"))}
+            >
+              <span className="zf-nav-item-main">
+                <Bot size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
+                {!sidebarCollapsed && <span className="zf-nav-label">助手</span>}
               </span>
             </button>
 
@@ -2075,9 +2091,13 @@ export function App() {
       <main className="zf-main-shell">
         <div
           className={`zf-content-viewport ${
-            tab === "flow" || tab === "studio" ? "is-flow-viewport" : ""
+            tab === "flow" || tab === "studio" || tab === "assistants" ? "is-flow-viewport" : ""
           }`.trim()}
         >
+          {tab === "assistants" && (
+            <AssistantsView runtimeConfigs={runtimeConfigs} />
+          )}
+
           {tab === "tower" && (
             <div key="tower" className="zf-view-enter">
             <ControlTowerView
