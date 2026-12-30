@@ -560,6 +560,23 @@ pub enum RoomCmd {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// 更新协作群聊共享黑板（目标、关联工作流 ID 与共识笔记）
+    Blackboard {
+        room_id: String,
+        #[arg(long)]
+        goal: Option<String>,
+        /// 替换关联工作流 ID 列表（可重复传入）
+        #[arg(long = "flow")]
+        flows: Vec<String>,
+        /// 替换共识笔记列表（可重复传入）
+        #[arg(long = "note")]
+        notes: Vec<String>,
+        /// 在现有笔记末尾追加一条共识
+        #[arg(long)]
+        add_note: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
 }
 
 /// 高内聚正交控制面命令（供 Bot 与人类统一操纵 ZeroFlow 全量能力）。
@@ -2013,6 +2030,67 @@ pub async fn run_room_command(sub: &RoomCmd, as_json: bool) -> Result<()> {
                     .map_err(|e| anyhow!(e))?;
                 backend.shutdown_shared().await;
                 serde_json::to_value(res)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        RoomCmd::Blackboard {
+            room_id,
+            goal,
+            flows,
+            notes,
+            add_note,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(show_res) =
+                try_daemon_call(&dir, "room_show", serde_json::json!({ "room_id": room_id })).await
+            {
+                let detail_val = show_res?;
+                let mut bb: zf_contracts::bot::RoomBlackboard =
+                    serde_json::from_value(detail_val["room"]["blackboard"].clone())
+                        .unwrap_or_default();
+                if let Some(g) = goal {
+                    bb.goal = g.clone();
+                }
+                if !flows.is_empty() {
+                    bb.linked_flow_ids = flows.clone();
+                }
+                if !notes.is_empty() {
+                    bb.notes = notes.clone();
+                }
+                if let Some(n) = add_note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    bb.notes.push(n.to_string());
+                }
+                let updated = try_daemon_call(
+                    &dir,
+                    "room_update_blackboard",
+                    serde_json::json!({ "room_id": room_id, "blackboard": bb }),
+                )
+                .await
+                .ok_or_else(|| anyhow!("daemon 连接中断"))??;
+                updated
+            } else {
+                let store = Store::open(&dir.join("desktop.db"))?;
+                let room = store
+                    .get_room(room_id)?
+                    .ok_or_else(|| anyhow!("群聊 `{room_id}` 不存在"))?;
+                let mut bb = room.blackboard;
+                if let Some(g) = goal {
+                    bb.goal = g.clone();
+                }
+                if !flows.is_empty() {
+                    bb.linked_flow_ids = flows.clone();
+                }
+                if !notes.is_empty() {
+                    bb.notes = notes.clone();
+                }
+                if let Some(n) = add_note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    bb.notes.push(n.to_string());
+                }
+                store.update_room_blackboard(room_id, bb)?;
+                let refreshed = store.get_room(room_id)?;
+                serde_json::to_value(refreshed)?
             };
             print_value(&val, as_json);
             Ok(())

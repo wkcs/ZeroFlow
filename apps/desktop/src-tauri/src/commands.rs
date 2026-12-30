@@ -4343,6 +4343,69 @@ pub async fn daemon_stop(
     }
 }
 
+#[tauri::command]
+pub async fn room_update_blackboard(
+    window: Window,
+    router: State<'_, AppRouter>,
+    room_id: String,
+    blackboard: zf_contracts::bot::RoomBlackboard,
+) -> Result<zf_bot::RoomDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.rooms.update_blackboard(&room_id, blackboard),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "room_update_blackboard",
+                serde_json::json!({ "room_id": room_id, "blackboard": blackboard }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn daemon_install_service(
+    window: Window,
+    router: State<'_, AppRouter>,
+    dry_run: Option<bool>,
+) -> Result<zf_workbench::daemon::DaemonServiceInstallDto, String> {
+    let dry = dry_run.unwrap_or(false);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            zf_workbench::daemon::install_daemon_service(&router.local.data_dir, dry)
+                .map_err(|e| e.to_string())
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "daemon_install_service",
+                serde_json::json!({ "dry_run": dry }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn daemon_uninstall_service(
+    window: Window,
+    router: State<'_, AppRouter>,
+    dry_run: Option<bool>,
+) -> Result<zf_workbench::daemon::DaemonServiceInstallDto, String> {
+    let dry = dry_run.unwrap_or(false);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            zf_workbench::daemon::uninstall_daemon_service(&router.local.data_dir, dry)
+                .map_err(|e| e.to_string())
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "daemon_uninstall_service",
+                serde_json::json!({ "dry_run": dry }),
+            )
+            .await
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{save_export_image, validate_external_url};

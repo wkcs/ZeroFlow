@@ -10,9 +10,13 @@ import {
   HeartPulse,
   Link2,
   MessageSquare,
+  PanelRightClose,
+  PanelRightOpen,
+  Pencil,
   Plus,
   Power,
   Send,
+  ServerCog,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -44,6 +48,7 @@ import type {
   BotWorkflowBindingMode,
   ChannelAccountRecord,
   CollaborationRoomRecord,
+  DaemonServiceInstallDto,
   DaemonStatusDto,
   RoomDetailView,
   RuntimeView,
@@ -173,6 +178,42 @@ export function AssistantsView({ runtimeConfigs }: Props) {
   const [tomlDraft, setTomlDraft] = useState("");
   const [tomlError, setTomlError] = useState<string | null>(null);
   const [tomlSaving, setTomlSaving] = useState(false);
+
+  // 阶段 7：窄屏响应式折叠、群共享黑板在线编辑与开机自启服务弹窗
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1440
+  );
+  const [inspectorOpen, setInspectorOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1040 : true
+  );
+  const [editingBlackboard, setEditingBlackboard] = useState(false);
+  const [bbGoalDraft, setBbGoalDraft] = useState("");
+  const [bbFlowsDraft, setBbFlowsDraft] = useState("");
+  const [bbNotesDraft, setBbNotesDraft] = useState("");
+  const [bbSaving, setBbSaving] = useState(false);
+  const [serviceModalOpen, setServiceModalOpen] = useState(false);
+  const [serviceBusy, setServiceBusy] = useState(false);
+  const [serviceInfo, setServiceInfo] = useState<DaemonServiceInstallDto | null>(null);
+
+  useEffect(() => {
+    const onResize = () => {
+      const w = window.innerWidth;
+      setViewportWidth((prev) => {
+        // 从宽屏跨入窄屏（<1040px）时自动折叠右栏，防止挤压中栏对话区
+        if (prev >= 1040 && w < 1040) {
+          setInspectorOpen(false);
+        }
+        return w;
+      });
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  useEffect(() => {
+    // 切换群聊时重置黑板编辑态
+    setEditingBlackboard(false);
+  }, [selectedRoomId]);
 
   const loadList = useCallback(async () => {
     try {
@@ -835,6 +876,87 @@ export function AssistantsView({ runtimeConfigs }: Props) {
     }
   };
 
+  // 打开群共享黑板编辑态并填充当前值
+  const handleStartEditBlackboard = () => {
+    if (!roomDetail) return;
+    setBbGoalDraft(roomDetail.room.blackboard.goal ?? "");
+    setBbFlowsDraft(roomDetail.room.blackboard.linked_flow_ids.join(", "));
+    setBbNotesDraft(roomDetail.room.blackboard.notes.join("\n"));
+    setEditingBlackboard(true);
+  };
+
+  const handleSaveBlackboard = async () => {
+    if (!roomDetail) return;
+    setBbSaving(true);
+    try {
+      const nextBlackboard = {
+        ...roomDetail.room.blackboard,
+        goal: bbGoalDraft.trim(),
+        linked_flow_ids: bbFlowsDraft
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        notes: bbNotesDraft
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      };
+      const updated = await api.updateRoomBlackboard(roomDetail.room.id, nextBlackboard);
+      setRoomDetail(updated);
+      setEditingBlackboard(false);
+      await loadList();
+      toast.ok("已更新群共享黑板");
+    } catch (e) {
+      toast.err(`更新群共享黑板失败：${String(e)}`);
+    } finally {
+      setBbSaving(false);
+    }
+  };
+
+  const handleAppendMention = (botId: string) => {
+    const token = `@${botId} `;
+    setRoomDraft((prev) => (prev.endsWith(" ") || prev.length === 0 ? `${prev}${token}` : `${prev} ${token}`));
+  };
+
+  const handleOpenServiceModal = async () => {
+    setServiceModalOpen(true);
+    setServiceBusy(true);
+    try {
+      const preview = await api.installDaemonService(true);
+      setServiceInfo(preview);
+    } catch (e) {
+      toast.err(`读取系统服务配置失败：${String(e)}`);
+    } finally {
+      setServiceBusy(false);
+    }
+  };
+
+  const handleInstallService = async () => {
+    setServiceBusy(true);
+    try {
+      const res = await api.installDaemonService(false);
+      setServiceInfo(res);
+      toast.ok(res.message || "已安装开机自启服务");
+    } catch (e) {
+      toast.err(`安装开机自启服务失败：${String(e)}`);
+    } finally {
+      setServiceBusy(false);
+    }
+  };
+
+  const handleUninstallService = async () => {
+    setServiceBusy(true);
+    try {
+      const res = await api.uninstallDaemonService(false);
+      setServiceInfo(res);
+      toast.ok(res.message || "已卸载开机自启服务");
+    } catch (e) {
+      toast.err(`卸载开机自启服务失败：${String(e)}`);
+    } finally {
+      setServiceBusy(false);
+    }
+  };
+
   const selectedRtDisplay = detail?.config.execution.runtime_id
     ? resolveRuntimeDisplayName(runtimeConfigs, detail.config.execution.runtime_id)
     : "";
@@ -915,8 +1037,28 @@ export function AssistantsView({ runtimeConfigs }: Props) {
             >
               {daemon?.running ? "停止 Daemon" : "启动 Daemon"}
             </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void handleOpenServiceModal()}
+            >
+              <ServerCog size={13} strokeWidth={1.5} /> 自启服务
+            </Button>
           </div>
-          <div style={{ display: "inline-flex", gap: 6 }}>
+          <div style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+            <Button
+              variant="ghost"
+              size="icon"
+              title={inspectorOpen ? "收起右侧详情栏" : "展开右侧详情栏"}
+              aria-label={inspectorOpen ? "收起右侧详情栏" : "展开右侧详情栏"}
+              onClick={() => setInspectorOpen((v) => !v)}
+            >
+              {inspectorOpen ? (
+                <PanelRightClose size={14} strokeWidth={1.5} />
+              ) : (
+                <PanelRightOpen size={14} strokeWidth={1.5} />
+              )}
+            </Button>
             <Button variant="secondary" size="sm" onClick={() => setCreateRoomOpen(true)}>
               <Users size={13} strokeWidth={1.5} /> 拉群
             </Button>
@@ -927,10 +1069,10 @@ export function AssistantsView({ runtimeConfigs }: Props) {
         </div>
       </TitlebarPortal>
 
-      {/* 左栏：助手列表 + 协作群聊列表 */}
+      {/* 左栏：助手列表 + 协作群聊列表（窄屏自动收窄避免挤压中栏） */}
       <aside
         style={{
-          width: 256,
+          width: viewportWidth < 900 ? 204 : 256,
           flexShrink: 0,
           borderRight: "1px solid var(--zf-border-subtle)",
           background: "var(--zf-bg-surface)",
@@ -1142,10 +1284,10 @@ export function AssistantsView({ runtimeConfigs }: Props) {
       <main
         style={{
           flex: 1,
-          minWidth: 0,
+          minWidth: 260,
           display: "flex",
           flexDirection: "column",
-          borderRight: "1px solid var(--zf-border-subtle)",
+          borderRight: inspectorOpen ? "1px solid var(--zf-border-subtle)" : "none",
         }}
       >
         {selectionKind === "room" ? (
@@ -1287,30 +1429,59 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                   borderTop: "1px solid var(--zf-border-subtle)",
                   background: "var(--zf-bg-surface)",
                   display: "flex",
+                  flexDirection: "column",
                   gap: 8,
-                  alignItems: "flex-end",
                 }}
               >
-                <Textarea
-                  rows={2}
-                  value={roomDraft}
-                  onChange={(e) => setRoomDraft(e.target.value)}
-                  placeholder="发送群消息（可用 @助手ID 点名）…"
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault();
-                      void handleSendRoom();
-                    }
-                  }}
-                />
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={sending || !roomDraft.trim()}
-                  onClick={() => void handleSendRoom()}
-                >
-                  <Send size={13} strokeWidth={1.5} /> {sending ? "发送中…" : "发送"}
-                </Button>
+                {/* 快捷 @助手 点名 Chip */}
+                {roomBotOptions.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                    <span style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
+                      快捷点名：
+                    </span>
+                    {roomBotOptions.map((opt) => (
+                      <Button
+                        key={opt.value}
+                        variant="ghost"
+                        size="sm"
+                        title={`插入 @${opt.value}`}
+                        onClick={() => handleAppendMention(opt.value)}
+                        style={{
+                          padding: "2px 8px",
+                          height: 22,
+                          fontSize: "var(--zf-text-2xs)",
+                          fontFamily: "var(--zf-font-mono)",
+                          border: "1px solid var(--zf-border-subtle)",
+                          borderRadius: "var(--zf-radius-sm)",
+                        }}
+                      >
+                        @{opt.value}
+                      </Button>
+                    ))}
+                  </div>
+                )}
+                <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
+                  <Textarea
+                    rows={2}
+                    value={roomDraft}
+                    onChange={(e) => setRoomDraft(e.target.value)}
+                    placeholder="发送群消息（可用 @助手ID 点名）…"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        void handleSendRoom();
+                      }
+                    }}
+                  />
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={sending || !roomDraft.trim()}
+                    onClick={() => void handleSendRoom()}
+                  >
+                    <Send size={13} strokeWidth={1.5} /> {sending ? "发送中…" : "发送"}
+                  </Button>
+                </div>
               </div>
             </>
           )
@@ -1522,10 +1693,11 @@ export function AssistantsView({ runtimeConfigs }: Props) {
         )}
       </main>
 
-      {/* 右栏：Bot 配置面板 或 群聊黑板/成员/委托面板 */}
+      {/* 右栏：Bot 配置面板 或 群聊黑板/成员/委托面板（支持窄屏折叠与手动开关） */}
+      {inspectorOpen && (
       <aside
         style={{
-          width: 340,
+          width: viewportWidth < 1200 ? 296 : 340,
           flexShrink: 0,
           background: "var(--zf-bg-surface)",
           display: "flex",
@@ -1554,40 +1726,124 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                   <div
                     style={{
-                      fontSize: "var(--zf-text-xs)",
-                      fontWeight: 600,
-                      color: "var(--zf-text-primary)",
-                    }}
-                  >
-                    群共享黑板
-                  </div>
-                  <div
-                    style={{
-                      padding: "10px 12px",
-                      borderRadius: "var(--zf-radius-md)",
-                      border: "1px solid var(--zf-border-subtle)",
-                      background: "var(--zf-bg-canvas)",
-                      fontSize: "var(--zf-text-xs)",
-                      color: "var(--zf-text-secondary)",
                       display: "flex",
-                      flexDirection: "column",
-                      gap: 4,
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
                     }}
                   >
-                    <div>目标：{roomDetail.room.blackboard.goal || "（未设置）"}</div>
-                    <div>
-                      关联工作流：
-                      {roomDetail.room.blackboard.linked_flow_ids.length > 0
-                        ? roomDetail.room.blackboard.linked_flow_ids.join(", ")
-                        : "（未绑定）"}
-                    </div>
-                    <div>主路由助手：{roomDetail.room.primary_bot_id || "（无）"}</div>
-                    {roomDetail.room.external_account_id && (
-                      <div>
-                        外部账号：{roomDetail.room.external_account_id}
-                      </div>
-                    )}
+                    <span
+                      style={{
+                        fontSize: "var(--zf-text-xs)",
+                        fontWeight: 600,
+                        color: "var(--zf-text-primary)",
+                      }}
+                    >
+                      群共享黑板
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() =>
+                        editingBlackboard
+                          ? setEditingBlackboard(false)
+                          : handleStartEditBlackboard()
+                      }
+                    >
+                      <Pencil size={12} strokeWidth={1.5} />{" "}
+                      {editingBlackboard ? "取消" : "编辑"}
+                    </Button>
                   </div>
+                  {editingBlackboard ? (
+                    <div
+                      style={{
+                        padding: 10,
+                        borderRadius: "var(--zf-radius-md)",
+                        border: "1px solid var(--zf-border-default)",
+                        background: "var(--zf-bg-canvas)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <Field label="群目标">
+                        <Input
+                          value={bbGoalDraft}
+                          onChange={(e) => setBbGoalDraft(e.target.value)}
+                          placeholder="一句话描述本群要达成的目标"
+                        />
+                      </Field>
+                      <Field label="关联工作流 ID（逗号分隔）">
+                        <Input
+                          value={bbFlowsDraft}
+                          onChange={(e) => setBbFlowsDraft(e.target.value)}
+                          placeholder="flow-1, demo-workflow"
+                        />
+                      </Field>
+                      <Field label="协作共识 / 笔记（每行一条）">
+                        <Textarea
+                          rows={4}
+                          value={bbNotesDraft}
+                          onChange={(e) => setBbNotesDraft(e.target.value)}
+                          placeholder="记录群内达成的关键结论或约束…"
+                        />
+                      </Field>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={bbSaving}
+                        onClick={() => void handleSaveBlackboard()}
+                      >
+                        <Check size={13} strokeWidth={1.5} />{" "}
+                        {bbSaving ? "保存中…" : "保存黑板"}
+                      </Button>
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        padding: "10px 12px",
+                        borderRadius: "var(--zf-radius-md)",
+                        border: "1px solid var(--zf-border-subtle)",
+                        background: "var(--zf-bg-canvas)",
+                        fontSize: "var(--zf-text-xs)",
+                        color: "var(--zf-text-secondary)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                      }}
+                    >
+                      <div>目标：{roomDetail.room.blackboard.goal || "（未设置）"}</div>
+                      <div>
+                        关联工作流：
+                        {roomDetail.room.blackboard.linked_flow_ids.length > 0
+                          ? roomDetail.room.blackboard.linked_flow_ids.join(", ")
+                          : "（未绑定）"}
+                      </div>
+                      <div>主路由助手：{roomDetail.room.primary_bot_id || "（无）"}</div>
+                      {roomDetail.room.external_account_id && (
+                        <div>
+                          外部账号：{roomDetail.room.external_account_id}
+                        </div>
+                      )}
+                      {roomDetail.room.blackboard.notes.length > 0 && (
+                        <div
+                          style={{
+                            marginTop: 4,
+                            paddingTop: 6,
+                            borderTop: "1px solid var(--zf-border-subtle)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
+                          }}
+                        >
+                          <span style={{ color: "var(--zf-text-muted)" }}>共识笔记：</span>
+                          {roomDetail.room.blackboard.notes.map((n, idx) => (
+                            <div key={`${idx}-${n}`}>· {n}</div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -2492,6 +2748,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
           </>
         )}
       </aside>
+      )}
 
       {/* 新建助手弹窗 */}
       <Modal
@@ -2696,6 +2953,90 @@ export function AssistantsView({ runtimeConfigs }: Props) {
               }}
             >
               {tomlError}
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* 开机自启系统服务管理 Modal */}
+      <Modal
+        open={serviceModalOpen}
+        onClose={() => setServiceModalOpen(false)}
+        title="Daemon 开机自启服务"
+        subtitle="将无头守护进程（zf daemon）注册为用户级后台服务，关闭窗口后仍保持 IM 连接与定时巡检"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setServiceModalOpen(false)}>
+              关闭
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={serviceBusy}
+              onClick={() => void handleUninstallService()}
+            >
+              卸载自启服务
+            </Button>
+            <Button
+              variant="primary"
+              disabled={serviceBusy}
+              onClick={() => void handleInstallService()}
+            >
+              {serviceBusy ? "处理中…" : "安装开机自启"}
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {serviceInfo ? (
+            <>
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                  padding: "8px 10px",
+                  borderRadius: "var(--zf-radius-md)",
+                  border: "1px solid var(--zf-border-subtle)",
+                  background: "var(--zf-bg-canvas)",
+                  fontSize: "var(--zf-text-xs)",
+                  color: "var(--zf-text-secondary)",
+                }}
+              >
+                <div>
+                  平台 / 服务：{serviceInfo.platform} ·{" "}
+                  <span style={{ fontFamily: "var(--zf-font-mono)", color: "var(--zf-text-primary)" }}>
+                    {serviceInfo.service_name}
+                  </span>
+                </div>
+                <div style={{ wordBreak: "break-all" }}>
+                  配置路径：
+                  <span style={{ fontFamily: "var(--zf-font-mono)" }}>{serviceInfo.config_path}</span>
+                </div>
+                <div>状态：{serviceInfo.message}</div>
+              </div>
+              {serviceInfo.rendered_config && (
+                <pre
+                  style={{
+                    margin: 0,
+                    padding: 10,
+                    maxHeight: 280,
+                    overflow: "auto",
+                    borderRadius: "var(--zf-radius-md)",
+                    border: "1px solid var(--zf-border-subtle)",
+                    background: "var(--zf-bg-canvas)",
+                    color: "var(--zf-text-primary)",
+                    fontSize: "var(--zf-text-2xs)",
+                    fontFamily: "var(--zf-font-mono)",
+                    whiteSpace: "pre-wrap",
+                  }}
+                >
+                  {serviceInfo.rendered_config}
+                </pre>
+              )}
+            </>
+          ) : (
+            <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+              {serviceBusy ? "加载服务配置预览中…" : "暂无配置预览信息"}
             </div>
           )}
         </div>

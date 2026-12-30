@@ -30,10 +30,12 @@ import type {
   CreateActionItemInput,
   CreateBotInput,
   CreateRoomInput,
+  DaemonServiceInstallDto,
   DaemonStatusDto,
   DmPolicy,
   GroupAccessPolicy,
   HeartbeatRunResult,
+  RoomBlackboard,
   RoomDelegateResult,
   RoomDetailView,
   RoomMessageRecord,
@@ -1269,7 +1271,12 @@ export const api = {
       ? call<CollaborationRoomRecord>("room_archive", { roomId, archiveExternal })
       : mockBotBackend.archiveRoom(roomId),
 
-  // v8.0 M4：工作流优化体检、审计日志与 Daemon 启停
+  updateRoomBlackboard: (roomId: string, blackboard: RoomBlackboard) =>
+    isTauriEnv()
+      ? call<RoomDetailView>("room_update_blackboard", { roomId, blackboard })
+      : mockBotBackend.updateRoomBlackboard(roomId, blackboard),
+
+  // v8.0 M4：工作流优化体检、审计日志与 Daemon 启停/开机自启
   optimizeWorkflowWithBot: (params: {
     botId: string;
     workflowId: string;
@@ -1292,4 +1299,14 @@ export const api = {
       : mockBotBackend.startDaemonBackground(),
 
   stopDaemon: () => (isTauriEnv() ? call<void>("daemon_stop") : mockBotBackend.stopDaemon()),
+
+  installDaemonService: (dryRun = false) =>
+    isTauriEnv()
+      ? call<DaemonServiceInstallDto>("daemon_install_service", { dryRun })
+      : mockBotBackend.installDaemonService(dryRun),
+
+  uninstallDaemonService: (dryRun = false) =>
+    isTauriEnv()
+      ? call<DaemonServiceInstallDto>("daemon_uninstall_service", { dryRun })
+      : mockBotBackend.uninstallDaemonService(dryRun),
 };

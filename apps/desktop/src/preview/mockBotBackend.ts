@@ -15,10 +15,12 @@ import type {
   CreateActionItemInput,
   CreateBotInput,
   CreateRoomInput,
+  DaemonServiceInstallDto,
   DaemonStatusDto,
   DmPolicy,
   GroupAccessPolicy,
   HeartbeatRunResult,
+  RoomBlackboard,
   RoomDelegateResult,
   RoomDetailView,
   RoomMemberRecord,
@@ -954,6 +956,40 @@ export const mockBotBackend = {
     room.archived = true;
     return { ...room };
   },
+
+  updateRoomBlackboard: async (
+    roomId: string,
+    blackboard: RoomBlackboard
+  ): Promise<RoomDetailView> => {
+    const room = mockRooms.get(roomId);
+    if (!room) throw new Error(`未找到群聊：${roomId}`);
+    room.blackboard = structuredClone(blackboard);
+    return mockBotBackend.showRoom(roomId);
+  },
+
+  installDaemonService: async (dryRun = false): Promise<DaemonServiceInstallDto> => ({
+    platform: "macos",
+    service_name: "io.zeroflow.daemon",
+    config_path: "~/Library/LaunchAgents/io.zeroflow.daemon.plist",
+    installed: !dryRun,
+    dry_run: dryRun,
+    message: dryRun
+      ? "预览 macOS launchd 服务配置（浏览器预览模式）"
+      : "已模拟安装开机自启服务 io.zeroflow.daemon",
+    rendered_config: `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n  <dict>\n    <key>Label</key>\n    <string>io.zeroflow.daemon</string>\n    <key>RunAtLoad</key><true/>\n    <key>KeepAlive</key><true/>\n  </dict>\n</plist>`,
+  }),
+
+  uninstallDaemonService: async (dryRun = false): Promise<DaemonServiceInstallDto> => ({
+    platform: "macos",
+    service_name: "io.zeroflow.daemon",
+    config_path: "~/Library/LaunchAgents/io.zeroflow.daemon.plist",
+    installed: false,
+    dry_run: dryRun,
+    message: dryRun
+      ? "预览卸载 macOS launchd 服务（浏览器预览模式）"
+      : "已模拟卸载开机自启服务 io.zeroflow.daemon",
+    rendered_config: null,
+  }),
 
   optimizeWorkflowWithBot: async (params: {
     botId: string;

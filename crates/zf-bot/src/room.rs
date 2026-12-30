@@ -370,6 +370,26 @@ impl RoomManager {
             .map_err(|e| format!("查询群消息失败: {e}"))
     }
 
+    /// 更新协作群聊共享黑板（目标、关联工作流 ID 与共识笔记）。
+    pub fn update_blackboard(
+        &self,
+        room_id: &str,
+        blackboard: RoomBlackboard,
+    ) -> Result<RoomDetailView, String> {
+        let exists = self
+            .store
+            .get_room(room_id)
+            .map_err(|e| format!("查询群聊失败: {e}"))?
+            .is_some();
+        if !exists {
+            return Err(format!("群聊 `{room_id}` 不存在"));
+        }
+        self.store
+            .update_room_blackboard(room_id, blackboard)
+            .map_err(|e| format!("更新群共享黑板失败: {e}"))?;
+        self.get_room_detail(room_id)
+    }
+
     pub async fn invite_members(
         &self,
         room_id: &str,
@@ -1070,5 +1090,21 @@ mod tests {
         assert!(err.contains("防循环保护"));
         let msgs = mgr.list_messages(&detail.room.id, 10).unwrap();
         assert!(msgs.iter().any(|m| m.sender_id == "moderator"));
+
+        // 更新群共享黑板后应可立即读回最新内容
+        let updated = mgr
+            .update_blackboard(
+                &detail.room.id,
+                RoomBlackboard {
+                    goal: "验证黑板在线更新".into(),
+                    linked_workspace_id: Some("ws-demo".into()),
+                    linked_flow_ids: vec!["flow-1".into(), "flow-2".into()],
+                    notes: vec!["达成发布共识".into()],
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.room.blackboard.goal, "验证黑板在线更新");
+        assert_eq!(updated.room.blackboard.linked_flow_ids, vec!["flow-1", "flow-2"]);
+        assert_eq!(updated.room.blackboard.notes, vec!["达成发布共识"]);
     }
 }

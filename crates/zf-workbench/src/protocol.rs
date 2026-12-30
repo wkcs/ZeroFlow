@@ -1534,6 +1534,28 @@ pub async fn dispatch_rpc(
             backend.request_daemon_shutdown().await?;
             Ok(serde_json::Value::Null)
         }
+        "daemon_install_service" => {
+            #[derive(Deserialize, Default)]
+            struct P {
+                #[serde(default)]
+                dry_run: bool,
+            }
+            let p: P = parse_params(params)?;
+            let res = crate::daemon::install_daemon_service(&backend.data_dir, p.dry_run)
+                .map_err(|e| e.to_string())?;
+            to_json(res)
+        }
+        "daemon_uninstall_service" => {
+            #[derive(Deserialize, Default)]
+            struct P {
+                #[serde(default)]
+                dry_run: bool,
+            }
+            let p: P = parse_params(params)?;
+            let res = crate::daemon::uninstall_daemon_service(&backend.data_dir, p.dry_run)
+                .map_err(|e| e.to_string())?;
+            to_json(res)
+        }
         "bot_create" => {
             let input: zf_bot::CreateBotInput = parse_params(params)?;
             to_json(backend.bots.create_bot(input)?)
@@ -2021,6 +2043,15 @@ pub async fn dispatch_rpc(
                     .archive_room(&p.room_id, p.archive_external)
                     .await?,
             )
+        }
+        "room_update_blackboard" => {
+            #[derive(Deserialize)]
+            struct P {
+                room_id: String,
+                blackboard: zf_contracts::bot::RoomBlackboard,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.rooms.update_blackboard(&p.room_id, p.blackboard)?)
         }
         // ============================================================
         // v8.0 M4 Bot 策略检查与工作流优化闭环 RPC

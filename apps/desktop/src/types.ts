@@ -2025,3 +2025,13 @@ export interface BotAuditLogRecord {
   payload_summary: string;
   created_at: string;
 }
+
+export interface DaemonServiceInstallDto {
+  platform: string;
+  service_name: string;
+  config_path: string;
+  installed: boolean;
+  dry_run: boolean;
+  message: string;
+  rendered_config?: string | null;
+}
