@@ -1216,6 +1216,7 @@ impl Store {
                 room_id: r.get(0)?,
                 member_kind: r.get(1)?,
                 member_id: r.get(2)?,
+                display_name: None,
                 external_id: r.get(3)?,
                 bound_account_id: r.get(4)?,
                 joined_at: r.get(5)?,
@@ -1226,7 +1227,11 @@ impl Store {
 
     pub fn insert_room_message(&self, msg: &RoomMessageRecord) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
-        let content_json = serde_json::json!({ "text": msg.content }).to_string();
+        let content_json = if msg.mentions.is_empty() {
+            serde_json::json!({ "text": msg.content }).to_string()
+        } else {
+            serde_json::json!({ "text": msg.content, "mentions": msg.mentions }).to_string()
+        };
         conn.execute(
             r#"
             INSERT INTO room_messages (
@@ -1270,10 +1275,16 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![room_id, limit as i64], |r| {
             let content_json: String = r.get(7)?;
-            let content = serde_json::from_str::<serde_json::Value>(&content_json)
-                .ok()
+            let parsed_json = serde_json::from_str::<serde_json::Value>(&content_json).ok();
+            let content = parsed_json
+                .as_ref()
                 .and_then(|v| v["text"].as_str().map(ToString::to_string))
                 .unwrap_or(content_json);
+            let mentions = parsed_json
+                .as_ref()
+                .and_then(|v| v.get("mentions"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
             Ok(RoomMessageRecord {
                 id: r.get(0)?,
                 room_id: r.get(1)?,
@@ -1283,6 +1294,7 @@ impl Store {
                 reply_to_id: r.get(5)?,
                 hop_depth: r.get::<_, i64>(6)?.max(0) as u32,
                 content,
+                mentions,
                 card_state_json: r.get(8)?,
                 created_at: r.get(9)?,
             })
@@ -1665,6 +1677,7 @@ mod tests {
                 room_id: "room-1".into(),
                 member_kind: "bot".into(),
                 member_id: "bot-a".into(),
+                display_name: Some("助手 A".into()),
                 external_id: Some("ou_bot_a".into()),
                 bound_account_id: Some("feishu-a".into()),
                 joined_at: now.clone(),
@@ -1682,6 +1695,11 @@ mod tests {
                 reply_to_id: None,
                 hop_depth: 0,
                 content: "开始推进".into(),
+                mentions: vec![zf_contracts::bot::RoomMentionRef {
+                    kind: "bot".into(),
+                    id: "bot-a".into(),
+                    display_name: "助手 A".into(),
+                }],
                 card_state_json: None,
                 created_at: now.clone(),
             })
@@ -1689,6 +1707,8 @@ mod tests {
         let msgs = store.list_room_messages("room-1", 20).unwrap();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].content, "开始推进");
+        assert_eq!(msgs[0].mentions.len(), 1);
+        assert_eq!(msgs[0].mentions[0].display_name, "助手 A");
 
         store.set_room_archived("room-1", true).unwrap();
         assert!(store.list_rooms(false).unwrap().is_empty());

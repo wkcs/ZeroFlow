@@ -38,7 +38,11 @@ function findMatchingDelimiter(
   return -1;
 }
 
-function renderInline(text: string, keyPrefix = "in"): ReactNode[] {
+function renderInline(
+  text: string,
+  keyPrefix = "in",
+  transformText?: (text: string, keyPrefix: string) => ReactNode[]
+): ReactNode[] {
   const out: ReactNode[] = [];
   let buf = "";
   let idx = 0;
@@ -46,7 +50,11 @@ function renderInline(text: string, keyPrefix = "in"): ReactNode[] {
 
   const flushText = () => {
     if (buf) {
-      out.push(buf);
+      if (transformText) {
+        out.push(...transformText(buf, `${keyPrefix}-tx-${k++}`));
+      } else {
+        out.push(buf);
+      }
       buf = "";
     }
   };
@@ -132,7 +140,7 @@ function renderInline(text: string, keyPrefix = "in"): ReactNode[] {
                 target="_blank"
                 rel="noreferrer"
               >
-                {renderInline(label, `${keyPrefix}-al-${k}`)}
+                {renderInline(label, `${keyPrefix}-al-${k}`, transformText)}
               </a>
             );
             idx = closeParen + 1;
@@ -172,7 +180,7 @@ function renderInline(text: string, keyPrefix = "in"): ReactNode[] {
         const inner = text.slice(idx + 3, end);
         out.push(
           <strong key={`${keyPrefix}-bi-${k++}`}>
-            <em>{renderInline(inner, `${keyPrefix}-bii-${k}`)}</em>
+            <em>{renderInline(inner, `${keyPrefix}-bii-${k}`, transformText)}</em>
           </strong>
         );
         idx = end + 3;
@@ -188,7 +196,7 @@ function renderInline(text: string, keyPrefix = "in"): ReactNode[] {
         const inner = text.slice(idx + 2, end);
         out.push(
           <strong key={`${keyPrefix}-b-${k++}`}>
-            {renderInline(inner, `${keyPrefix}-bi-${k}`)}
+            {renderInline(inner, `${keyPrefix}-bi-${k}`, transformText)}
           </strong>
         );
         idx = end + 2;
@@ -204,7 +212,7 @@ function renderInline(text: string, keyPrefix = "in"): ReactNode[] {
         const inner = text.slice(idx + 2, end);
         out.push(
           <del key={`${keyPrefix}-s-${k++}`}>
-            {renderInline(inner, `${keyPrefix}-si-${k}`)}
+            {renderInline(inner, `${keyPrefix}-si-${k}`, transformText)}
           </del>
         );
         idx = end + 2;
@@ -220,7 +228,7 @@ function renderInline(text: string, keyPrefix = "in"): ReactNode[] {
         const inner = text.slice(idx + 1, end);
         out.push(
           <em key={`${keyPrefix}-e-${k++}`}>
-            {renderInline(inner, `${keyPrefix}-ei-${k}`)}
+            {renderInline(inner, `${keyPrefix}-ei-${k}`, transformText)}
           </em>
         );
         idx = end + 1;
@@ -242,7 +250,7 @@ function renderInline(text: string, keyPrefix = "in"): ReactNode[] {
         const inner = text.slice(idx + 1, end);
         out.push(
           <em key={`${keyPrefix}-eu-${k++}`}>
-            {renderInline(inner, `${keyPrefix}-eui-${k}`)}
+            {renderInline(inner, `${keyPrefix}-eui-${k}`, transformText)}
           </em>
         );
         idx = end + 1;
@@ -317,7 +325,8 @@ function parseList(
   lines: string[],
   startIdx: number,
   baseIndent: number,
-  keyPrefix: string
+  keyPrefix: string,
+  transformText?: (text: string, keyPrefix: string) => ReactNode[]
 ): { node: ReactNode; nextIdx: number } {
   const firstMatch = LIST_ITEM_RE.exec(lines[startIdx])!;
   const ordered = /^\d+/.test(firstMatch[2]);
@@ -355,7 +364,7 @@ function parseList(
 
     if (indent > baseIndent) {
       if (items.length > 0) {
-        const sub = parseList(lines, i, indent, `${keyPrefix}-sub-${i}`);
+        const sub = parseList(lines, i, indent, `${keyPrefix}-sub-${i}`, transformText);
         items[items.length - 1].children.push(sub.node);
         i = sub.nextIdx;
         continue;
@@ -394,7 +403,7 @@ function parseList(
           {item.text.split("\n").map((seg, si) => (
             <Fragment key={si}>
               {si > 0 && <br />}
-              {renderInline(seg, `${keyPrefix}-li-${idx}-${si}`)}
+              {renderInline(seg, `${keyPrefix}-li-${idx}-${si}`, transformText)}
             </Fragment>
           ))}
           {item.children}
@@ -559,7 +568,8 @@ function parseBlocks(
   codeMaxHeight: number,
   keyPrefix = "b",
   lineOffset = 0,
-  wrapBlock?: MarkdownBlockWrapper
+  wrapBlock?: MarkdownBlockWrapper,
+  transformText?: (text: string, keyPrefix: string) => ReactNode[]
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   let i = 0;
@@ -644,7 +654,7 @@ function parseBlocks(
         startI,
         i,
         <HeadingTag key={`${keyPrefix}-h-${startI}`}>
-          {renderInline(heading[2], `${keyPrefix}-hi-${startI}`)}
+          {renderInline(heading[2], `${keyPrefix}-hi-${startI}`, transformText)}
         </HeadingTag>
       );
       continue;
@@ -681,7 +691,7 @@ function parseBlocks(
               <tr>
                 {headers.map((h, ci) => (
                   <th key={ci} style={aligns[ci] ? { textAlign: aligns[ci] } : undefined}>
-                    {renderInline(h, `${keyPrefix}-th-${startI}-${ci}`)}
+                    {renderInline(h, `${keyPrefix}-th-${startI}-${ci}`, transformText)}
                   </th>
                 ))}
               </tr>
@@ -695,7 +705,7 @@ function parseBlocks(
                         key={ci}
                         style={aligns[ci] ? { textAlign: aligns[ci] } : undefined}
                       >
-                        {renderInline(row[ci] ?? "", `${keyPrefix}-td-${startI}-${ri}-${ci}`)}
+                        {renderInline(row[ci] ?? "", `${keyPrefix}-td-${startI}-${ri}-${ci}`, transformText)}
                       </td>
                     ))}
                   </tr>
@@ -721,7 +731,7 @@ function parseBlocks(
         startI,
         i,
         <blockquote key={`${keyPrefix}-q-${startI}`} className="zf-md-quote">
-          {parseBlocks(innerLines, compact, codeMaxHeight, `${keyPrefix}-qi-${startI}`)}
+          {parseBlocks(innerLines, compact, codeMaxHeight, `${keyPrefix}-qi-${startI}`, 0, undefined, transformText)}
         </blockquote>
       );
       continue;
@@ -730,7 +740,7 @@ function parseBlocks(
     // 6. List (ordered, unordered, nested, task)
     const lm = LIST_ITEM_RE.exec(line);
     if (lm) {
-      const parsed = parseList(lines, i, lm[1].length, `${keyPrefix}-lst-${i}`);
+      const parsed = parseList(lines, i, lm[1].length, `${keyPrefix}-lst-${i}`, transformText);
       i = parsed.nextIdx;
       pushBlock(startI, i, parsed.node);
       continue;
@@ -750,7 +760,7 @@ function parseBlocks(
           {paraLines.map((pl, pi) => (
             <Fragment key={pi}>
               {pi > 0 && <br />}
-              {renderInline(pl, `${keyPrefix}-pi-${startI}-${pi}`)}
+              {renderInline(pl, `${keyPrefix}-pi-${startI}-${pi}`, transformText)}
             </Fragment>
           ))}
         </p>
@@ -768,12 +778,15 @@ export const MarkdownContent = memo(function MarkdownContent({
   compact = false,
   variant = "chat",
   renderBlockWrapper,
+  transformText,
 }: {
   content: string;
   compact?: boolean;
   variant?: "chat" | "document";
   /** 可选块级包装器：用于 Gerrit 风格 Markdown 原位批注，接收精确原文 1-indexed 行区间 */
   renderBlockWrapper?: MarkdownBlockWrapper;
+  /** 可选纯文本转换器：用于群聊 `@成员` 显示名高亮等行内渲染（自动跳过代码与 URL）。 */
+  transformText?: (text: string, keyPrefix: string) => ReactNode[];
 }) {
   if (!content.trim()) return null;
   const rawLines = content.replace(/\r\n/g, "\n").split("\n");
@@ -807,7 +820,8 @@ export const MarkdownContent = memo(function MarkdownContent({
         codeMaxHeight,
         "b",
         bodyLineOffset,
-        renderBlockWrapper
+        renderBlockWrapper,
+        transformText
       )}
     </div>
   );

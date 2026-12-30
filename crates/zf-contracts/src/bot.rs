@@ -720,13 +720,24 @@ pub struct CollaborationRoomRecord {
     pub created_at: String,
 }
 
-/// 协作群聊成员记录（支持人类成员与任意自定义 Bot 混编）。
+/// 协作群聊中的结构化 `@提及` 目标（统一覆盖人类与 Bot，前端据此显示名称并高亮）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMentionRef {
+    /// `human` | `bot`
+    pub kind: String,
+    pub id: String,
+    pub display_name: String,
+}
+
+/// 协作群聊成员记录（支持人类成员与任意自定义 Bot 混编，角色对等）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomMemberRecord {
     pub room_id: String,
     /// `human` | `bot`
     pub member_kind: String,
     pub member_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -749,6 +760,8 @@ pub struct RoomMessageRecord {
     #[serde(default)]
     pub hop_depth: u32,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<RoomMentionRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_state_json: Option<String>,
     pub created_at: String,

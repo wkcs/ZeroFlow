@@ -1,7 +1,7 @@
 //! `RoomManager` / `RoomModerator`：站内多 Bot 协作群聊、飞书真实拉群双向桥接、
-//! 全局入站汇聚去重、回声抑制、显式委托与 `max_bot_hops` 防循环调度器。
+//! 全局入站汇聚去重、回声抑制、人与 Bot 对等 `@提及`、显式委托与 `max_bot_hops` 防循环调度器。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -10,7 +10,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 use zf_contracts::bot::{
     ActionItemRecord, AutonomyDecision, BotConfig, CollaborationRoomRecord, RiskLevel,
-    RoomBlackboard, RoomMemberRecord, RoomMessageRecord,
+    RoomBlackboard, RoomMemberRecord, RoomMentionRef, RoomMessageRecord,
 };
 use zf_contracts::zeroflow_channel::types::{InboundEvent, MentionTarget};
 use zf_host::ZeroFlowZpfHost;
@@ -18,9 +18,15 @@ use zf_store::{ActionItemFilter, ChannelAccountRecord, Store};
 use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
 
+use crate::channel::ChannelEventEmitter;
 use crate::executor::{run_bot_turn, BotTurnRequest};
 use crate::policy::BotPolicyGuard;
 use crate::registry::BotManager;
+
+/// 站内主人成员固定 ID 与默认显示称呼。
+pub const OWNER_MEMBER_ID: &str = "owner";
+const OWNER_DISPLAY_NAME_UI: &str = "我";
+const OWNER_DISPLAY_NAME_PROMPT: &str = "主人";
 
 /// 创建协作群聊的输入载荷（同时支持站内多 Bot 群与真实拉飞书群）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -81,6 +87,8 @@ pub struct RoomManager {
     zpf_host: Arc<ZeroFlowZpfHost>,
     /// 记录本宿主已发出到外部 IM 的消息 ID（用于回声抑制，杜绝多 Bot 互相触发）。
     outbound_msg_ids: RwLock<HashSet<String>>,
+    /// 宿主事件广播回调（向桌面端推送 `zeroflow://room-messages-updated`）。
+    event_emitter: RwLock<Option<ChannelEventEmitter>>,
 }
 
 impl RoomManager {
@@ -90,7 +98,36 @@ impl RoomManager {
             bots,
             zpf_host,
             outbound_msg_ids: RwLock::new(HashSet::new()),
+            event_emitter: RwLock::new(None),
         }
+    }
+
+    /// 绑定事件广播器，在群消息落库后实时推送到桌面端 UI（驱动实时刷新与未读红泡）。
+    pub async fn set_event_emitter(&self, emitter: ChannelEventEmitter) {
+        *self.event_emitter.write().await = Some(emitter);
+    }
+
+    async fn emit_room_updated(&self, room_id: &str, msg: Option<&RoomMessageRecord>) {
+        let emitter_opt = self.event_emitter.read().await.clone();
+        let Some(em) = emitter_opt else {
+            return;
+        };
+        let payload = if let Some(m) = msg {
+            let preview: String = m.content.trim().chars().take(80).collect();
+            serde_json::json!({
+                "room_id": room_id,
+                "message_id": m.id,
+                "sender_kind": m.sender_kind,
+                "sender_id": m.sender_id,
+                "mentions_owner": mention_refs_include_owner(&m.mentions),
+                "mentions": m.mentions,
+                "content_preview": preview,
+                "created_at": m.created_at,
+            })
+        } else {
+            serde_json::json!({ "room_id": room_id })
+        };
+        em("zeroflow://room-messages-updated", payload);
     }
 
     pub async fn record_outbound_message(&self, msg_id: &str) {
@@ -113,7 +150,80 @@ impl RoomManager {
         self.outbound_msg_ids.read().await.contains(trimmed)
     }
 
-    /// 创建协作群聊；当传入 `external_account_id` 时同步拉起真实飞书群并邀请其他成员机器人。
+    /// 加载群成员、Bot 配置与外部联系人显示名映射（确保旧群聊兜底包含 `human:owner`）。
+    fn load_room_directory(
+        &self,
+        room_id: &str,
+        fallback_joined_at: &str,
+    ) -> (
+        Vec<RoomMemberRecord>,
+        HashMap<String, BotConfig>,
+        HashMap<String, String>,
+        HashMap<String, ChannelAccountRecord>,
+    ) {
+        let mut members = self.store.list_room_members(room_id).unwrap_or_default();
+        let contacts_list = self.store.list_channel_contacts(None, 200).unwrap_or_default();
+        let mut contact_names: HashMap<String, String> = HashMap::new();
+        for c in contacts_list {
+            let disp = c.display_name.trim();
+            if !disp.is_empty() {
+                contact_names
+                    .entry(c.external_user_id)
+                    .or_insert_with(|| disp.to_string());
+            }
+        }
+        let accounts: HashMap<String, ChannelAccountRecord> = self
+            .store
+            .list_channel_accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| (a.id.clone(), a))
+            .collect();
+
+        let mut bot_configs: HashMap<String, BotConfig> = HashMap::new();
+        let has_owner = members
+            .iter()
+            .any(|m| m.member_kind == "human" && m.member_id == OWNER_MEMBER_ID);
+        if !has_owner {
+            members.insert(
+                0,
+                RoomMemberRecord {
+                    room_id: room_id.to_string(),
+                    member_kind: "human".into(),
+                    member_id: OWNER_MEMBER_ID.into(),
+                    display_name: Some(OWNER_DISPLAY_NAME_UI.into()),
+                    external_id: None,
+                    bound_account_id: None,
+                    joined_at: fallback_joined_at.to_string(),
+                },
+            );
+        }
+
+        for m in &mut members {
+            if m.member_kind == "bot" {
+                if let Ok(cfg) = self.bots.get_bot_config(&m.member_id) {
+                    m.display_name = Some(cfg.name.clone());
+                    bot_configs.insert(cfg.id.clone(), cfg);
+                } else if m.display_name.is_none() {
+                    m.display_name = Some(m.member_id.clone());
+                }
+            } else if m.member_id == OWNER_MEMBER_ID {
+                m.display_name = Some(OWNER_DISPLAY_NAME_UI.into());
+            } else if let Some(name) = contact_names
+                .get(&m.member_id)
+                .or_else(|| m.external_id.as_ref().and_then(|eid| contact_names.get(eid)))
+            {
+                m.display_name = Some(name.clone());
+            } else if m.display_name.is_none() {
+                m.display_name = Some(m.member_id.clone());
+            }
+        }
+
+        (members, bot_configs, contact_names, accounts)
+    }
+
+    /// 创建协作群聊；默认将站内人类 `owner` 一并加入成员列表，实现人与 Bot 对等。
+    /// 当传入 `external_account_id` 时同步拉起真实飞书群并邀请其他成员机器人。
     pub async fn create_room(&self, input: CreateRoomInput) -> Result<RoomDetailView, String> {
         if input.name.trim().is_empty() {
             return Err("群聊名称不能为空".into());
@@ -131,19 +241,26 @@ impl RoomManager {
             linked_flow_ids.push(fid.to_string());
         }
 
-        // 若需要真实拉起外部飞书群，收集各成员 Bot 对应的飞书 app_id
         let mut external_channel_kind: Option<String> = None;
         let mut external_account_id: Option<String> = None;
         let mut external_chat_id: Option<String> = None;
         let mut partial_warning: Option<String> = None;
 
-        // 预加载机器人配置与绑定账号
         let accounts = self.store.list_channel_accounts().unwrap_or_default();
         let acc_map: HashMap<String, ChannelAccountRecord> =
             accounts.into_iter().map(|a| (a.id.clone(), a)).collect();
 
-        let mut member_records: Vec<RoomMemberRecord> = Vec::new();
+        let mut member_records: Vec<RoomMemberRecord> = vec![RoomMemberRecord {
+            room_id: room_id.clone(),
+            member_kind: "human".into(),
+            member_id: OWNER_MEMBER_ID.into(),
+            display_name: Some(OWNER_DISPLAY_NAME_UI.into()),
+            external_id: None,
+            bound_account_id: None,
+            joined_at: now.clone(),
+        }];
         let mut other_bot_app_ids: Vec<String> = Vec::new();
+        let mut bot_display_names: Vec<String> = Vec::new();
 
         for bid in &input.bot_ids {
             let b_trim = bid.trim();
@@ -174,10 +291,12 @@ impl RoomManager {
                 }
             }
 
+            bot_display_names.push(cfg.name.clone());
             member_records.push(RoomMemberRecord {
                 room_id: room_id.clone(),
                 member_kind: "bot".into(),
                 member_id: cfg.id,
+                display_name: Some(cfg.name),
                 external_id: ext_id,
                 bound_account_id: bound_acc,
                 joined_at: now.clone(),
@@ -186,13 +305,14 @@ impl RoomManager {
 
         for uid in &input.member_ids {
             let u_trim = uid.trim();
-            if u_trim.is_empty() {
+            if u_trim.is_empty() || u_trim == OWNER_MEMBER_ID {
                 continue;
             }
             member_records.push(RoomMemberRecord {
                 room_id: room_id.clone(),
                 member_kind: "human".into(),
                 member_id: u_trim.to_string(),
+                display_name: None,
                 external_id: Some(u_trim.to_string()),
                 bound_account_id: None,
                 joined_at: now.clone(),
@@ -209,7 +329,6 @@ impl RoomManager {
                 .get(ext_acc_id)
                 .ok_or_else(|| format!("未找到外部通道账号 `{ext_acc_id}`"))?;
 
-            // 若有主 Bot，则走 BotPolicyGuard 记录审计（绝不绕过护栏）
             if let Some(pbid) = primary_bot_id.as_deref() {
                 if let Ok(cfg) = self.bots.get_bot_config(pbid) {
                     let check = BotPolicyGuard::evaluate_and_audit(
@@ -258,13 +377,12 @@ impl RoomManager {
                     external_account_id = Some(acc.id.clone());
                     external_chat_id = Some(chat_id.clone());
 
-                    // 向新建飞书群发送开场置顶说明卡片
                     let opening = format!(
                         "【ZeroFlow 协作群已创建】\n主题：{}\n目标：{}\n关联工作流：{}\n成员助手：{}",
                         input.name.trim(),
                         if input.goal.trim().is_empty() { "（未指定）" } else { input.goal.trim() },
                         if linked_flow_ids.is_empty() { "（未绑定）".to_string() } else { linked_flow_ids.join(", ") },
-                        input.bot_ids.join(", "),
+                        bot_display_names.join("、"),
                     );
                     if let Ok(WitResult::Ok(mid)) = adapter
                         .send_message(
@@ -312,13 +430,12 @@ impl RoomManager {
             let _ = self.store.upsert_room_member(m);
         }
 
-        // 记录系统开场消息（若有外部建群警告一并留痕）
         let sys_text = if let Some(w) = partial_warning {
             format!("群聊「{}」已建立。提示：{w}", room.name)
         } else {
             format!("群聊「{}」已建立。", room.name)
         };
-        let _ = self.store.insert_room_message(&RoomMessageRecord {
+        let sys_msg = RoomMessageRecord {
             id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..10]),
             room_id: room_id.clone(),
             sender_kind: "system".into(),
@@ -327,9 +444,12 @@ impl RoomManager {
             reply_to_id: None,
             hop_depth: 0,
             content: sys_text,
+            mentions: Vec::new(),
             card_state_json: None,
             created_at: now,
-        });
+        };
+        let _ = self.store.insert_room_message(&sys_msg);
+        self.emit_room_updated(&room_id, Some(&sys_msg)).await;
 
         self.get_room_detail(&room_id)
     }
@@ -346,7 +466,7 @@ impl RoomManager {
             .get_room(room_id)
             .map_err(|e| format!("查询群聊失败: {e}"))?
             .ok_or_else(|| format!("群聊 `{room_id}` 不存在"))?;
-        let members = self.store.list_room_members(room_id).unwrap_or_default();
+        let (members, _, _, _) = self.load_room_directory(room_id, &room.created_at);
         let recent_messages = self.store.list_room_messages(room_id, 50).unwrap_or_default();
         let active_actions = self
             .store
@@ -435,6 +555,7 @@ impl RoomManager {
                     room_id: room_id.to_string(),
                     member_kind: "bot".into(),
                     member_id: cfg.id,
+                    display_name: Some(cfg.name),
                     external_id: ext_id,
                     bound_account_id: bound_acc,
                     joined_at: now.clone(),
@@ -451,6 +572,7 @@ impl RoomManager {
                     room_id: room_id.to_string(),
                     member_kind: "human".into(),
                     member_id: u_trim.to_string(),
+                    display_name: None,
                     external_id: Some(u_trim.to_string()),
                     bound_account_id: None,
                     joined_at: now.clone(),
@@ -561,7 +683,12 @@ impl RoomManager {
         Ok(room)
     }
 
-    /// 在群内发送消息（人类发言默认触发路由到的群内 Bot 回复；Bot 发言优先用各自飞书账号同步外部群）。
+    /// 在群内发送消息（人与 Bot 角色对等）：
+    /// - 人类或 Bot 发言均自动解析结构化 `mentions`（含 `@显示名称` / `@ID` / `@主人` / `@我`）并广播 UI 事件；
+    /// - 当 `trigger_bots == true` 时：
+    ///   - 人类发言触发被 `@` 的 Bot（未显式点名时回退主 Bot）；
+    ///   - Bot 发言若显式 `@` 了其他 Bot，则在 `allow_delegate_out/in` 与 `max_bot_hops` 硬护栏内自动接力；
+    ///   - 任何 Bot 回复若显式 `@` 了其他 Bot，同样按防循环上限与单链去重接力，超限时提醒人类接手。
     pub async fn send_message(
         &self,
         room_id: &str,
@@ -581,6 +708,10 @@ impl RoomManager {
             return Err(format!("群聊 `{room_id}` 已归档，不能继续发言"));
         }
 
+        let (members, bot_configs, contact_names, accounts) =
+            self.load_room_directory(room_id, &room.created_at);
+        let mentions = resolve_room_mentions(&members, &bot_configs, &contact_names, &[], text);
+
         let mut posted = RoomMessageRecord {
             id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..10]),
             room_id: room_id.to_string(),
@@ -590,31 +721,69 @@ impl RoomManager {
             reply_to_id: None,
             hop_depth,
             content: text.to_string(),
+            mentions,
             card_state_json: None,
             created_at: Utc::now().to_rfc3339(),
         };
 
-        // 如果是 Bot 发言且桥接了外部飞书群，则优先用该 Bot 绑定的专属飞书账号发送（独立头像）
+        // 如果是 Bot 发言且桥接了外部飞书群，则优先用该 Bot 绑定的专属飞书账号发送（并替换为显示名称）
         if sender_kind == "bot" && external_message_id.is_none() {
-            if let Some(ext_mid) = self.mirror_bot_message_to_external(&room, sender_id, text).await {
+            let outbound_text =
+                replace_internal_mentions_with_names(text, &members, &bot_configs, &contact_names);
+            if let Some(ext_mid) = self
+                .mirror_bot_message_to_external(&room, sender_id, &outbound_text)
+                .await
+            {
                 posted.external_message_id = Some(ext_mid);
             }
         }
         self.store
             .insert_room_message(&posted)
             .map_err(|e| format!("写入群消息失败: {e}"))?;
+        self.emit_room_updated(room_id, Some(&posted)).await;
 
         let mut bot_replies = Vec::new();
-        if trigger_bots && sender_kind == "human" {
-            let targets = self.resolve_targets_for_room(&room, &[], text, false);
-            for target_bot_id in targets {
-                if let Ok(reply_msg) = self
-                    .invoke_bot_in_room(&room, &target_bot_id, text, 0, Some(posted.id.clone()))
-                    .await
-                {
-                    bot_replies.push(reply_msg);
+        if trigger_bots && matches!(sender_kind, "human" | "bot") {
+            let mut visited: HashSet<String> = HashSet::new();
+            let mut queue: VecDeque<(String, String, u32, Option<String>)> = VecDeque::new();
+
+            if sender_kind == "human" {
+                let targets = select_target_bots(
+                    &room,
+                    &members,
+                    &bot_configs,
+                    &accounts,
+                    &[],
+                    text,
+                    false,
+                );
+                for tid in targets {
+                    if visited.insert(tid.clone()) {
+                        queue.push_back((tid, text.to_string(), hop_depth, Some(posted.id.clone())));
+                    }
                 }
+            } else {
+                // Bot 主动发言：严禁走主 Bot 兜底，仅对显式 @ 到的其他 Bot 在护栏内发起接力
+                visited.insert(sender_id.to_string());
+                let explicit_targets =
+                    select_explicit_bot_mentions(&members, &bot_configs, &accounts, &[], text);
+                self.enqueue_bot_relay_targets(
+                    &room,
+                    sender_id,
+                    &explicit_targets,
+                    &bot_configs,
+                    hop_depth,
+                    text,
+                    Some(posted.id.clone()),
+                    &mut visited,
+                    &mut queue,
+                )
+                .await;
             }
+
+            bot_replies = self
+                .run_bot_relay_queue(&room, &members, &bot_configs, &contact_names, &accounts, &mut visited, &mut queue)
+                .await;
         }
 
         Ok(RoomSendResult {
@@ -641,36 +810,41 @@ impl RoomManager {
         let target_cfg = self.bots.get_bot_config(target_bot_id)?;
 
         if !from_cfg.group_policy.allow_delegate_out {
-            return Err(format!("Bot `{from_bot_id}` 的 group_policy.allow_delegate_out 已关闭"));
+            return Err(format!("Bot `{}` 的 group_policy.allow_delegate_out 已关闭", from_cfg.name));
         }
         if !target_cfg.group_policy.allow_delegate_in {
-            return Err(format!("Bot `{target_bot_id}` 的 group_policy.allow_delegate_in 已关闭"));
+            return Err(format!("Bot `{}` 的 group_policy.allow_delegate_in 已关闭", target_cfg.name));
         }
 
         let next_hop = current_hop_depth + 1;
         let max_allowed = room.max_bot_hops.min(target_cfg.group_policy.max_bot_hops);
         if next_hop > max_allowed {
             let notice = format!(
-                "已触发防循环保护：Bot `{from_bot_id}` → `{target_bot_id}` 委托深度（{next_hop}）超出上限（{max_allowed}），已收敛交回人类处理。"
+                "@{} 已触发防循环保护：「{}」→「{}」委托深度（{next_hop}）超出上限（{max_allowed}），已收敛交回你处理。",
+                OWNER_DISPLAY_NAME_PROMPT, from_cfg.name, target_cfg.name
             );
-            let _ = self.store.insert_room_message(&RoomMessageRecord {
-                id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..10]),
-                room_id: room_id.to_string(),
-                sender_kind: "system".into(),
-                sender_id: "moderator".into(),
-                external_message_id: None,
-                reply_to_id: None,
-                hop_depth: next_hop,
-                content: notice.clone(),
-                card_state_json: None,
-                created_at: Utc::now().to_rfc3339(),
-            });
+            self.post_moderator_notice(&room, notice.clone(), next_hop)
+                .await;
             return Err(notice);
         }
 
-        let prompt = format!("来自群内助手 `{from_bot_id}` 的委托（hop={next_hop}）：\n{brief}");
+        let (members, bot_configs, contact_names, _) =
+            self.load_room_directory(room_id, &room.created_at);
+        let prompt = format!(
+            "来自群内助手「{}」的委托（hop={next_hop}）：\n{brief}",
+            from_cfg.name
+        );
         let reply_message = self
-            .invoke_bot_in_room(&room, target_bot_id, &prompt, next_hop, None)
+            .invoke_bot_in_room(
+                &room,
+                &members,
+                &bot_configs,
+                &contact_names,
+                target_bot_id,
+                &prompt,
+                next_hop,
+                None,
+            )
             .await?;
 
         Ok(RoomDelegateResult {
@@ -697,6 +871,11 @@ impl RoomManager {
             return Ok(());
         }
 
+        let (members, bot_configs, contact_names, accounts) =
+            self.load_room_directory(&room.id, &room.created_at);
+        let mentions =
+            resolve_room_mentions(&members, &bot_configs, &contact_names, &ev.mentions, &ev.text);
+
         let posted = RoomMessageRecord {
             id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..10]),
             room_id: room.id.clone(),
@@ -709,31 +888,172 @@ impl RoomManager {
             reply_to_id: ev.reply_to_message_id.clone(),
             hop_depth: 0,
             content: ev.text.clone(),
+            mentions,
             card_state_json: None,
             created_at: Utc::now().to_rfc3339(),
         };
         self.store
             .insert_room_message(&posted)
             .map_err(|e| e.to_string())?;
+        self.emit_room_updated(&room.id, Some(&posted)).await;
 
-        let targets = self.resolve_targets_for_room(room, &ev.mentions, &ev.text, true);
+        let targets =
+            select_target_bots(room, &members, &bot_configs, &accounts, &ev.mentions, &ev.text, true);
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<(String, String, u32, Option<String>)> = VecDeque::new();
         for bot_id in targets {
-            let _ = self
-                .invoke_bot_in_room(room, &bot_id, &ev.text, 0, Some(posted.id.clone()))
-                .await;
+            if visited.insert(bot_id.clone()) {
+                queue.push_back((bot_id, ev.text.clone(), 0, Some(posted.id.clone())));
+            }
         }
+        let _ = self
+            .run_bot_relay_queue(room, &members, &bot_configs, &contact_names, &accounts, &mut visited, &mut queue)
+            .await;
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn run_bot_relay_queue(
+        &self,
+        room: &CollaborationRoomRecord,
+        members: &[RoomMemberRecord],
+        bot_configs: &HashMap<String, BotConfig>,
+        contact_names: &HashMap<String, String>,
+        accounts: &HashMap<String, ChannelAccountRecord>,
+        visited: &mut HashSet<String>,
+        queue: &mut VecDeque<(String, String, u32, Option<String>)>,
+    ) -> Vec<RoomMessageRecord> {
+        let mut replies = Vec::new();
+        while let Some((target_bot_id, trigger_text, hop_depth, reply_to_id)) = queue.pop_front() {
+            let Ok(reply_msg) = self
+                .invoke_bot_in_room(
+                    room,
+                    members,
+                    bot_configs,
+                    contact_names,
+                    &target_bot_id,
+                    &trigger_text,
+                    hop_depth,
+                    reply_to_id,
+                )
+                .await
+            else {
+                continue;
+            };
+            let explicit_next = select_explicit_bot_mentions(
+                members,
+                bot_configs,
+                accounts,
+                &[],
+                &reply_msg.content,
+            );
+            if !explicit_next.is_empty() {
+                self.enqueue_bot_relay_targets(
+                    room,
+                    &target_bot_id,
+                    &explicit_next,
+                    bot_configs,
+                    hop_depth,
+                    &reply_msg.content,
+                    Some(reply_msg.id.clone()),
+                    visited,
+                    queue,
+                )
+                .await;
+            }
+            replies.push(reply_msg);
+        }
+        replies
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_bot_relay_targets(
+        &self,
+        room: &CollaborationRoomRecord,
+        from_bot_id: &str,
+        targets: &[String],
+        bot_configs: &HashMap<String, BotConfig>,
+        current_hop_depth: u32,
+        trigger_text: &str,
+        reply_to_id: Option<String>,
+        visited: &mut HashSet<String>,
+        queue: &mut VecDeque<(String, String, u32, Option<String>)>,
+    ) {
+        let Some(from_cfg) = bot_configs.get(from_bot_id) else {
+            return;
+        };
+        if !from_cfg.group_policy.allow_delegate_out {
+            return;
+        }
+        let next_hop = current_hop_depth + 1;
+        for tid in targets {
+            if tid == from_bot_id || visited.contains(tid) {
+                continue;
+            }
+            let Some(target_cfg) = bot_configs.get(tid) else {
+                continue;
+            };
+            if !target_cfg.group_policy.allow_delegate_in {
+                continue;
+            }
+            let max_allowed = room.max_bot_hops.min(target_cfg.group_policy.max_bot_hops);
+            if next_hop > max_allowed {
+                let notice = format!(
+                    "@{} 已触发防循环保护：「{}」→「{}」接力深度（{next_hop}）超出上限（{max_allowed}），已收敛交回你处理。",
+                    OWNER_DISPLAY_NAME_PROMPT, from_cfg.name, target_cfg.name
+                );
+                self.post_moderator_notice(room, notice, next_hop).await;
+                continue;
+            }
+            visited.insert(tid.clone());
+            let prompt = format!(
+                "群内助手「{}」刚才 @ 了你（hop={next_hop}）：\n{trigger_text}",
+                from_cfg.name
+            );
+            queue.push_back((tid.clone(), prompt, next_hop, reply_to_id.clone()));
+        }
+    }
+
+    async fn post_moderator_notice(
+        &self,
+        room: &CollaborationRoomRecord,
+        notice: String,
+        hop_depth: u32,
+    ) {
+        let (members, bot_configs, contact_names, _) =
+            self.load_room_directory(&room.id, &room.created_at);
+        let mentions = resolve_room_mentions(&members, &bot_configs, &contact_names, &[], &notice);
+        let sys_msg = RoomMessageRecord {
+            id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            room_id: room.id.clone(),
+            sender_kind: "system".into(),
+            sender_id: "moderator".into(),
+            external_message_id: None,
+            reply_to_id: None,
+            hop_depth,
+            content: notice,
+            mentions,
+            card_state_json: None,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let _ = self.store.insert_room_message(&sys_msg);
+        self.emit_room_updated(&room.id, Some(&sys_msg)).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_bot_in_room(
         &self,
         room: &CollaborationRoomRecord,
+        members: &[RoomMemberRecord],
+        bot_configs: &HashMap<String, BotConfig>,
+        contact_names: &HashMap<String, String>,
         bot_id: &str,
         trigger_text: &str,
         hop_depth: u32,
         reply_to_id: Option<String>,
     ) -> Result<RoomMessageRecord, String> {
-        let context_prompt = self.build_room_context_prompt(room, trigger_text);
+        let context_prompt =
+            self.build_room_context_prompt(room, members, bot_configs, contact_names, trigger_text);
         let resp = run_bot_turn(
             &self.zpf_host,
             &self.store,
@@ -747,8 +1067,16 @@ impl RoomManager {
         )
         .await?;
 
+        let mentions =
+            resolve_room_mentions(members, bot_configs, contact_names, &[], &resp.reply);
+        let outbound_text = replace_internal_mentions_with_names(
+            &resp.reply,
+            members,
+            bot_configs,
+            contact_names,
+        );
         let ext_mid = self
-            .mirror_bot_message_to_external(room, bot_id, &resp.reply)
+            .mirror_bot_message_to_external(room, bot_id, &outbound_text)
             .await;
 
         let msg = RoomMessageRecord {
@@ -760,12 +1088,14 @@ impl RoomManager {
             reply_to_id,
             hop_depth,
             content: resp.reply,
+            mentions,
             card_state_json: None,
             created_at: Utc::now().to_rfc3339(),
         };
         self.store
             .insert_room_message(&msg)
             .map_err(|e| format!("写入 Bot 群回复失败: {e}"))?;
+        self.emit_room_updated(&room.id, Some(&msg)).await;
         Ok(msg)
     }
 
@@ -813,11 +1143,15 @@ impl RoomManager {
         }
     }
 
-    fn build_room_context_prompt(&self, room: &CollaborationRoomRecord, trigger_text: &str) -> String {
-        let mut buf = format!(
-            "你正在协作群聊「{}」（room_id={}）中参与讨论。\n",
-            room.name, room.id
-        );
+    fn build_room_context_prompt(
+        &self,
+        room: &CollaborationRoomRecord,
+        members: &[RoomMemberRecord],
+        bot_configs: &HashMap<String, BotConfig>,
+        contact_names: &HashMap<String, String>,
+        trigger_text: &str,
+    ) -> String {
+        let mut buf = format!("你正在协作群聊「{}」中参与讨论。\n", room.name);
         if !room.blackboard.goal.trim().is_empty() {
             buf.push_str(&format!("- 群目标：{}\n", room.blackboard.goal.trim()));
         }
@@ -827,57 +1161,301 @@ impl RoomManager {
                 room.blackboard.linked_flow_ids.join(", ")
             ));
         }
+
+        // 明确告知 Bot 群内人与助手角色对等，并提供可 @ 的显示名称清单
+        buf.push_str("\n## 群成员（人与助手角色对等，可用 @显示名称 互相提及）\n");
+        for m in members {
+            if m.member_kind == "human" {
+                let name = member_prompt_display_name(m, bot_configs, contact_names);
+                buf.push_str(&format!("- [人] {name}（在消息中写作 @{name}）\n"));
+            } else {
+                let name = member_prompt_display_name(m, bot_configs, contact_names);
+                buf.push_str(&format!("- [助手] {name}（在消息中写作 @{name}）\n"));
+            }
+        }
+        buf.push_str(
+            "\n## 群聊协作规范\n\
+             - 群聊中人与助手角色对等：需要某位人类确认、拍板、审核或查看时，请直接用 `@显示名称`（例如 `@主人`）提及对方，系统会向对方发出未读提醒；\n\
+             - 需要其他助手协助接力时，请直接用 `@助手显示名称`（受防循环跳数上限保护）；\n\
+             - 回复中始终使用成员的显示名称，不要裸露内部 ID（如 `bot-xxx` / `ou_xxx`）。\n",
+        );
+
         let recent = self.store.list_room_messages(&room.id, 10).unwrap_or_default();
         if !recent.is_empty() {
             buf.push_str("\n## 近期群聊上下文\n");
             for m in recent {
-                buf.push_str(&format!("[{}:{}] {}\n", m.sender_kind, m.sender_id, m.content));
+                let sender_label = match m.sender_kind.as_str() {
+                    "human" if m.sender_id == OWNER_MEMBER_ID => OWNER_DISPLAY_NAME_PROMPT.to_string(),
+                    "human" => contact_names
+                        .get(&m.sender_id)
+                        .cloned()
+                        .unwrap_or_else(|| m.sender_id.clone()),
+                    "bot" => bot_configs
+                        .get(&m.sender_id)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| m.sender_id.clone()),
+                    _ => "系统".to_string(),
+                };
+                buf.push_str(&format!("[{}] {}\n", sender_label, m.content));
             }
         }
         buf.push_str(&format!("\n## 当前需回应的消息\n{trigger_text}"));
         buf
     }
+}
 
-    fn resolve_targets_for_room(
-        &self,
-        room: &CollaborationRoomRecord,
-        mentions: &[MentionTarget],
-        text: &str,
-        is_external: bool,
-    ) -> Vec<String> {
-        let members = self.store.list_room_members(&room.id).unwrap_or_default();
-        let mut bot_configs: HashMap<String, BotConfig> = HashMap::new();
-        for m in &members {
-            if m.member_kind == "bot" {
-                if let Ok(cfg) = self.bots.get_bot_config(&m.member_id) {
-                    if cfg.enabled {
-                        bot_configs.insert(cfg.id.clone(), cfg);
-                    }
-                }
-            }
+/// 生成供 LLM 上下文使用的成员友好显示名称（主人统一称作「主人」，避免模型困惑「我」指谁）。
+fn member_prompt_display_name(
+    member: &RoomMemberRecord,
+    bot_configs: &HashMap<String, BotConfig>,
+    contact_names: &HashMap<String, String>,
+) -> String {
+    if member.member_kind == "human" {
+        if member.member_id == OWNER_MEMBER_ID {
+            return OWNER_DISPLAY_NAME_PROMPT.to_string();
         }
-        let accounts: HashMap<String, ChannelAccountRecord> = self
-            .store
-            .list_channel_accounts()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|a| (a.id.clone(), a))
-            .collect();
-        select_target_bots(room, &members, &bot_configs, &accounts, mentions, text, is_external)
+        return member
+            .display_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| contact_names.get(&member.member_id).cloned())
+            .or_else(|| {
+                member
+                    .external_id
+                    .as_ref()
+                    .and_then(|eid| contact_names.get(eid).cloned())
+            })
+            .unwrap_or_else(|| member.member_id.clone());
+    }
+    bot_configs
+        .get(&member.member_id)
+        .map(|c| c.name.clone())
+        .or_else(|| member.display_name.clone().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| member.member_id.clone())
+}
+
+/// 生成供 UI / 外部消息展示的成员友好显示名称（`owner` 显示为「我」）。
+fn member_ui_display_name(
+    member: &RoomMemberRecord,
+    bot_configs: &HashMap<String, BotConfig>,
+    contact_names: &HashMap<String, String>,
+) -> String {
+    if member.member_kind == "human" && member.member_id == OWNER_MEMBER_ID {
+        return OWNER_DISPLAY_NAME_UI.to_string();
+    }
+    member_prompt_display_name(member, bot_configs, contact_names)
+}
+
+/// 判断给定结构化提及列表中是否包含站内人类 `owner`。
+pub fn mention_refs_include_owner(mentions: &[RoomMentionRef]) -> bool {
+    mentions
+        .iter()
+        .any(|m| m.kind == "human" && m.id == OWNER_MEMBER_ID)
+}
+
+/// 校验 `@` 左侧字符边界，防止邮箱地址（如 `foo@bar.com`）被误判为提及。
+fn is_valid_mention_left_boundary(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(c) => !(c.is_ascii_alphanumeric() || c == '_' || c == '.'),
     }
 }
 
-/// 纯函数：根据 `@all` 过滤、显式 `@mention` 与主 Bot 策略精准选择本条消息的响应 Bot，杜绝群起抢答。
-pub fn select_target_bots(
-    room: &CollaborationRoomRecord,
+/// 校验 `@别名` 右侧字符边界：ASCII 别名防止前缀撞名（如 `@bot-a` 误命中 `@bot-ab`）。
+fn is_valid_mention_right_boundary(alias: &str, next: Option<char>) -> bool {
+    let last_is_ascii_word = alias
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !last_is_ascii_word {
+        return true;
+    }
+    match next {
+        None => true,
+        Some(c) => !(c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+    }
+}
+
+/// 判断文本中是否包含受边界保护的 `@alias` 提及。
+fn text_mentions_alias(text: &str, alias: &str) -> bool {
+    let trimmed = alias.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let needle = format!("@{trimmed}");
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = text[search_from..].find(&needle) {
+        let abs_start = search_from + rel_idx;
+        let prev = text[..abs_start].chars().next_back();
+        let abs_end = abs_start + needle.len();
+        let next = text[abs_end..].chars().next();
+        if is_valid_mention_left_boundary(prev) && is_valid_mention_right_boundary(trimmed, next) {
+            return true;
+        }
+        search_from = abs_start + '@'.len_utf8();
+    }
+    false
+}
+
+/// 收集某成员可用于 `@` 匹配的全部别名（显示名称、ID、外部 ID 及 owner 别名）。
+fn member_mention_aliases(
+    member: &RoomMemberRecord,
+    bot_configs: &HashMap<String, BotConfig>,
+    contact_names: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut aliases = Vec::new();
+    let mut push_unique = |val: &str| {
+        let t = val.trim();
+        if !t.is_empty() && !aliases.iter().any(|x: &String| x == t) {
+            aliases.push(t.to_string());
+        }
+    };
+    if member.member_kind == "human" && member.member_id == OWNER_MEMBER_ID {
+        push_unique(OWNER_DISPLAY_NAME_UI);
+        push_unique(OWNER_DISPLAY_NAME_PROMPT);
+        push_unique(OWNER_MEMBER_ID);
+    } else if member.member_kind == "bot" {
+        if let Some(cfg) = bot_configs.get(&member.member_id) {
+            push_unique(&cfg.name);
+            push_unique(&cfg.id);
+        } else {
+            if let Some(name) = member.display_name.as_deref() {
+                push_unique(name);
+            }
+            push_unique(&member.member_id);
+        }
+        if let Some(eid) = member.external_id.as_deref() {
+            push_unique(eid);
+        }
+    } else {
+        let disp = member_prompt_display_name(member, bot_configs, contact_names);
+        push_unique(&disp);
+        push_unique(&member.member_id);
+        if let Some(eid) = member.external_id.as_deref() {
+            push_unique(eid);
+        }
+    }
+    aliases
+}
+
+/// 纯函数：解析消息中显式 `@` 到的全部群成员（同时覆盖人类与 Bot，统一返回显示名称）。
+pub fn resolve_room_mentions(
+    members: &[RoomMemberRecord],
+    bot_configs: &HashMap<String, BotConfig>,
+    contact_names: &HashMap<String, String>,
+    explicit_mentions: &[MentionTarget],
+    text: &str,
+) -> Vec<RoomMentionRef> {
+    let mut out: Vec<RoomMentionRef> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    let mut push_ref = |m: &RoomMemberRecord| {
+        let key = (m.member_kind.clone(), m.member_id.clone());
+        if seen.insert(key) {
+            out.push(RoomMentionRef {
+                kind: m.member_kind.clone(),
+                id: m.member_id.clone(),
+                display_name: member_ui_display_name(m, bot_configs, contact_names),
+            });
+        }
+    };
+
+    // 1. 优先命中外部 IM 平台的结构化 @mentions
+    for target in explicit_mentions {
+        if target.is_all {
+            continue;
+        }
+        for m in members {
+            let hit_ext = m.external_id.as_deref() == Some(target.id.as_str())
+                || m.member_id == target.id;
+            let hit_name = target.name.as_deref().is_some_and(|n| {
+                member_mention_aliases(m, bot_configs, contact_names)
+                    .iter()
+                    .any(|a| a == n)
+            });
+            if hit_ext || hit_name {
+                push_ref(m);
+            }
+        }
+    }
+
+    // 2. 扫描消息文本中的 `@显示名称` / `@ID` / `@主人` / `@我`（按别名长度降序避免前缀误匹配）
+    let mut alias_pairs: Vec<(String, &RoomMemberRecord)> = Vec::new();
+    for m in members {
+        for alias in member_mention_aliases(m, bot_configs, contact_names) {
+            alias_pairs.push((alias, m));
+        }
+    }
+    alias_pairs.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+    for (alias, m) in alias_pairs {
+        if text_mentions_alias(text, &alias) {
+            push_ref(m);
+        }
+    }
+    out
+}
+
+/// 纯函数：将出站外部群聊消息中的 `@bot_id` / `@owner` 等内部 ID 替换为成员友好显示名称。
+pub fn replace_internal_mentions_with_names(
+    text: &str,
+    members: &[RoomMemberRecord],
+    bot_configs: &HashMap<String, BotConfig>,
+    contact_names: &HashMap<String, String>,
+) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for m in members {
+        let display = if m.member_kind == "human" && m.member_id == OWNER_MEMBER_ID {
+            OWNER_DISPLAY_NAME_PROMPT.to_string()
+        } else {
+            member_prompt_display_name(m, bot_configs, contact_names)
+        };
+        if m.member_id != display {
+            pairs.push((m.member_id.clone(), display.clone()));
+        }
+        if let Some(eid) = m.external_id.as_deref() {
+            if !eid.trim().is_empty() && eid != display {
+                pairs.push((eid.to_string(), display.clone()));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+
+    let mut result = text.to_string();
+    for (raw_id, display) in pairs {
+        let needle = format!("@{raw_id}");
+        let replacement = format!("@{display}");
+        let mut rebuilt = String::with_capacity(result.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = result[cursor..].find(&needle) {
+            let abs_start = cursor + rel;
+            let abs_end = abs_start + needle.len();
+            let prev = result[..abs_start].chars().next_back();
+            let next = result[abs_end..].chars().next();
+            if is_valid_mention_left_boundary(prev) && is_valid_mention_right_boundary(&raw_id, next)
+            {
+                rebuilt.push_str(&result[cursor..abs_start]);
+                rebuilt.push_str(&replacement);
+                cursor = abs_end;
+            } else {
+                let step = '@'.len_utf8();
+                rebuilt.push_str(&result[cursor..abs_start + step]);
+                cursor = abs_start + step;
+            }
+        }
+        rebuilt.push_str(&result[cursor..]);
+        result = rebuilt;
+    }
+    result
+}
+
+/// 纯函数：仅返回消息中被显式 `@` 点名的 Bot 列表（不走主 Bot 兜底，供 Bot→Bot 接力使用）。
+pub fn select_explicit_bot_mentions(
     members: &[RoomMemberRecord],
     bot_configs: &HashMap<String, BotConfig>,
     accounts: &HashMap<String, ChannelAccountRecord>,
     mentions: &[MentionTarget],
     text: &str,
-    _is_external: bool,
 ) -> Vec<String> {
-    // 1. 若仅 @所有人，直接忽略，避免广播消息误唤醒全部机器人
     if !mentions.is_empty() && mentions.iter().all(|m| m.is_all) {
         return Vec::new();
     }
@@ -890,7 +1468,6 @@ pub fn select_target_bots(
         return Vec::new();
     }
 
-    // 2. 精确匹配外部平台的 @mention（通过 bot_external_id 或显示名）
     let mut matched: Vec<String> = Vec::new();
     for mention in mentions {
         if mention.is_all {
@@ -904,14 +1481,11 @@ pub fn select_target_bots(
                     .and_then(|a| a.bot_external_id.as_deref())
             });
             let hit_id = ext_id.is_some() && ext_id == Some(mention.id.as_str());
-            let hit_name = mention
-                .name
-                .as_deref()
-                .is_some_and(|n| {
-                    bot_configs
-                        .get(&m.member_id)
-                        .is_some_and(|c| c.name == n || c.id == n)
-                });
+            let hit_name = mention.name.as_deref().is_some_and(|n| {
+                bot_configs
+                    .get(&m.member_id)
+                    .is_some_and(|c| c.name == n || c.id == n)
+            });
             if (hit_id || hit_name) && !matched.contains(&m.member_id) {
                 matched.push(m.member_id.clone());
             }
@@ -921,19 +1495,54 @@ pub fn select_target_bots(
         return matched;
     }
 
-    // 3. 文本内显式 `@bot_id` 或 `@Bot名称` 匹配（站内与飞书通用兜底）
+    // 文本内按别名长度降序匹配显式 `@显示名称` / `@bot_id`（带边界保护）
+    let mut alias_pairs: Vec<(String, String)> = Vec::new();
     for m in &bot_members {
         if let Some(cfg) = bot_configs.get(&m.member_id) {
-            if text.contains(&format!("@{}", cfg.id)) || text.contains(&format!("@{}", cfg.name)) {
-                matched.push(cfg.id.clone());
+            alias_pairs.push((cfg.name.clone(), cfg.id.clone()));
+            if cfg.id != cfg.name {
+                alias_pairs.push((cfg.id.clone(), cfg.id.clone()));
             }
         }
     }
-    if !matched.is_empty() {
-        return matched;
+    alias_pairs.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+    for (alias, bot_id) in alias_pairs {
+        if text_mentions_alias(text, &alias) && !matched.contains(&bot_id) {
+            matched.push(bot_id);
+        }
+    }
+    matched
+}
+
+/// 纯函数：根据 `@all` 过滤、显式 `@mention` 与主 Bot 策略精准选择本条人类消息的响应 Bot，杜绝群起抢答。
+pub fn select_target_bots(
+    room: &CollaborationRoomRecord,
+    members: &[RoomMemberRecord],
+    bot_configs: &HashMap<String, BotConfig>,
+    accounts: &HashMap<String, ChannelAccountRecord>,
+    mentions: &[MentionTarget],
+    text: &str,
+    _is_external: bool,
+) -> Vec<String> {
+    if !mentions.is_empty() && mentions.iter().all(|m| m.is_all) {
+        return Vec::new();
     }
 
-    // 4. 未显式点名时：只路由给主 Bot 或首个 `respond_when == "open"` 的 Bot，禁止群起抢答
+    let explicit = select_explicit_bot_mentions(members, bot_configs, accounts, mentions, text);
+    if !explicit.is_empty() {
+        return explicit;
+    }
+
+    // 若文本显式 @ 了人类成员（未同时 @ 任何 bot），仍然按默认策略决定是否交由主 Bot 响应
+    let bot_members: Vec<&RoomMemberRecord> = members
+        .iter()
+        .filter(|m| m.member_kind == "bot" && bot_configs.contains_key(&m.member_id))
+        .collect();
+    if bot_members.is_empty() {
+        return Vec::new();
+    }
+
+    // 未显式点名 Bot 时：只路由给主 Bot 或首个 `respond_when == "open"` 的 Bot，禁止群起抢答
     if let Some(primary) = room.primary_bot_id.as_deref() {
         if bot_configs.contains_key(primary) {
             return vec![primary.to_string()];
@@ -973,8 +1582,18 @@ mod tests {
         let members = vec![
             RoomMemberRecord {
                 room_id: "r1".into(),
+                member_kind: "human".into(),
+                member_id: "owner".into(),
+                display_name: Some("我".into()),
+                external_id: None,
+                bound_account_id: None,
+                joined_at: now.clone(),
+            },
+            RoomMemberRecord {
+                room_id: "r1".into(),
                 member_kind: "bot".into(),
                 member_id: "bot-a".into(),
+                display_name: Some("助手A".into()),
                 external_id: Some("ou_a".into()),
                 bound_account_id: Some("acc-a".into()),
                 joined_at: now.clone(),
@@ -983,6 +1602,7 @@ mod tests {
                 room_id: "r1".into(),
                 member_kind: "bot".into(),
                 member_id: "bot-b".into(),
+                display_name: Some("助手B".into()),
                 external_id: Some("ou_b".into()),
                 bound_account_id: Some("acc-b".into()),
                 joined_at: now,
@@ -1014,16 +1634,27 @@ mod tests {
             vec!["bot-b".to_string()]
         );
 
-        // 文本 @bot-a 只命中 bot-a
+        // 文本 @显示名称 只命中对应 bot，且不误伤邮箱
         assert_eq!(
-            select_target_bots(&room, &members, &cfgs, &accs, &[], "@bot-a 总结一下", false),
-            vec!["bot-a".to_string()]
+            select_target_bots(&room, &members, &cfgs, &accs, &[], "@助手B 看下这个问题", false),
+            vec!["bot-b".to_string()]
         );
+        assert!(select_explicit_bot_mentions(&members, &cfgs, &accs, &[], "发邮件给 test@bot-a.com").is_empty());
 
         // 未点名时只路由给 primary_bot_id
         assert_eq!(
             select_target_bots(&room, &members, &cfgs, &accs, &[], "今天进度如何", false),
             vec!["bot-a".to_string()]
+        );
+
+        // resolve_room_mentions 能同时识别人类（@主人 / @owner / @我）与助手（@助手B / @bot-a）
+        let contacts = HashMap::new();
+        let refs = resolve_room_mentions(&members, &cfgs, &contacts, &[], "@主人 请确认，@助手B 同步补充");
+        assert!(mention_refs_include_owner(&refs));
+        assert!(refs.iter().any(|r| r.kind == "bot" && r.id == "bot-b" && r.display_name == "助手B"));
+        assert_eq!(
+            replace_internal_mentions_with_names("@owner 请和 @bot-b 确认", &members, &cfgs, &contacts),
+            "@主人 请和 @助手B 确认"
         );
     }
 
@@ -1055,13 +1686,13 @@ mod tests {
 
         bots.create_bot(crate::registry::CreateBotInput {
             id: "alpha".into(),
-            name: "Alpha".into(),
+            name: "Alpha 助手".into(),
             ..Default::default()
         })
         .unwrap();
         bots.create_bot(crate::registry::CreateBotInput {
             id: "beta".into(),
-            name: "Beta".into(),
+            name: "Beta 助手".into(),
             ..Default::default()
         })
         .unwrap();
@@ -1077,19 +1708,46 @@ mod tests {
             .await
             .unwrap();
 
+        // 建群后人类 owner 与 Bot 应作为对等成员同时在册，并填充 display_name
+        assert!(detail
+            .members
+            .iter()
+            .any(|m| m.member_kind == "human" && m.member_id == "owner" && m.display_name.as_deref() == Some("我")));
+        assert!(detail
+            .members
+            .iter()
+            .any(|m| m.member_kind == "bot" && m.member_id == "alpha" && m.display_name.as_deref() == Some("Alpha 助手")));
+
+        // Bot 发言 @主人 应写入结构化 mentions
+        let sent = mgr
+            .send_message(
+                &detail.room.id,
+                "bot",
+                "alpha",
+                "@主人 方案已就绪，请帮忙确认。",
+                0,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(mention_refs_include_owner(&sent.posted.mentions));
+
         // 回声抑制登记与命中
         assert!(!mgr.is_known_outbound_message("om_out_1").await);
         mgr.record_outbound_message("om_out_1").await;
         assert!(mgr.is_known_outbound_message("om_out_1").await);
 
-        // 超过 max_bot_hops 必须硬拒绝并记录系统收敛提示
+        // 超过 max_bot_hops 必须硬拒绝并记录系统收敛提示（且 @主人 提醒）
         let err = mgr
             .delegate_bot(&detail.room.id, "alpha", "beta", "继续接力", 2)
             .await
             .unwrap_err();
         assert!(err.contains("防循环保护"));
         let msgs = mgr.list_messages(&detail.room.id, 10).unwrap();
-        assert!(msgs.iter().any(|m| m.sender_id == "moderator"));
+        assert!(msgs
+            .iter()
+            .any(|m| m.sender_id == "moderator" && mention_refs_include_owner(&m.mentions)));
 
         // 更新群共享黑板后应可立即读回最新内容
         let updated = mgr

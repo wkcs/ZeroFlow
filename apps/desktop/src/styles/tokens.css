@@ -174,8 +174,14 @@
   --zf-chat-bubble-self-border: #3d3935;
   --zf-chat-bubble-peer-bg: #1e1f22;
   --zf-chat-bubble-peer-border: #2e3036;
-  --zf-chat-mention-bg: rgba(232, 174, 134, 0.14);
-  --zf-chat-mention-fg: #efb894;
+  --zf-chat-mention-bg: rgba(232, 174, 134, 0.16);
+  --zf-chat-mention-fg: #f2be98;
+  --zf-chat-mention-self-bg: rgba(242, 190, 152, 0.22);
+  --zf-chat-mention-self-fg: #f6c9a7;
+  --zf-chat-mention-me-bg: rgba(229, 72, 77, 0.2);
+  --zf-chat-mention-me-fg: #ff9a9e;
+  --zf-unread-bg: #d93025;
+  --zf-unread-fg: #ffffff;
 }
 
 [data-mode="light"] {
@@ -238,8 +244,14 @@
   --zf-chat-bubble-self-border: #e4dcd0;
   --zf-chat-bubble-peer-bg: #ffffff;
   --zf-chat-bubble-peer-border: #e7e5e0;
-  --zf-chat-mention-bg: rgba(154, 79, 37, 0.10);
-  --zf-chat-mention-fg: #9a4f25;
+  --zf-chat-mention-bg: rgba(154, 79, 37, 0.11);
+  --zf-chat-mention-fg: #8c451e;
+  --zf-chat-mention-self-bg: rgba(140, 69, 30, 0.14);
+  --zf-chat-mention-self-fg: #7c3b17;
+  --zf-chat-mention-me-bg: rgba(220, 38, 38, 0.11);
+  --zf-chat-mention-me-fg: #b91c1c;
+  --zf-unread-bg: #dc2626;
+  --zf-unread-fg: #ffffff;
 }
 
 /* ==========================================================================

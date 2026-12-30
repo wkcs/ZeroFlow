@@ -12,6 +12,7 @@ import { api } from "../../api";
 import type { BotSummaryRecord, RoomDetailView } from "../../types";
 import { Button, Field, Input, Select, Textarea, toast } from "../ui";
 import { BotAvatar, HumanSelfAvatar } from "./BotAvatar";
+import { buildDirectoryFromRoomDetail } from "./roomMentions";
 
 interface Props {
   open: boolean;
@@ -54,6 +55,11 @@ export function RoomInfoDrawer({
   useEffect(() => {
     setEditingBb(false);
   }, [roomDetail?.room.id]);
+
+  const memberDirectory = useMemo(
+    () => (roomDetail ? buildDirectoryFromRoomDetail(roomDetail, bots) : []),
+    [roomDetail, bots]
+  );
 
   const botNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -198,34 +204,34 @@ export function RoomInfoDrawer({
           {/* 板块 1：群成员头像网格 */}
           <div className="zf-asst-drawer-section">
             <div className="zf-asst-section-title">
-              <span>群成员（{roomDetail.members.length}）</span>
+              <span>群成员（{memberDirectory.length}）</span>
             </div>
             <div className="zf-room-member-grid">
-              {roomDetail.members.map((m) => {
-                const isSelf = m.member_kind === "human" && m.member_id === "owner";
-                const botInfo = m.member_kind === "bot" ? bots.find((b) => b.id === m.member_id) : undefined;
-                const label = isSelf
-                  ? "我"
-                  : m.member_kind === "bot"
-                    ? botNameMap.get(m.member_id) ?? m.member_id
-                    : m.member_id;
+              {memberDirectory.map((member) => {
+                const tooltip =
+                  member.displayName !== member.id
+                    ? `${member.displayName} (${member.id})`
+                    : member.displayName;
                 return (
-                  <div key={`${m.member_kind}:${m.member_id}`} className="zf-room-member-tile">
-                    {m.member_kind === "bot" ? (
+                  <div key={`${member.kind}:${member.id}`} className="zf-room-member-tile">
+                    {member.kind === "bot" ? (
                       <BotAvatar
-                        botId={m.member_id}
-                        avatar={botInfo?.avatar}
+                        botId={member.id}
+                        avatar={member.avatar}
                         size={36}
-                        title={label}
+                        title={tooltip}
                       />
-                    ) : isSelf ? (
-                      <HumanSelfAvatar size={36} title={label} />
+                    ) : member.isSelf ? (
+                      <HumanSelfAvatar size={36} title={tooltip} />
                     ) : (
-                      <div className="zf-asst-avatar is-lg">{label.slice(0, 1)}</div>
+                      <div className="zf-asst-avatar is-lg" title={tooltip}>
+                        {member.displayName.slice(0, 1)}
+                      </div>
                     )}
-                    <span className="zf-room-member-name" title={label}>
-                      {label}
+                    <span className="zf-room-member-name" title={tooltip}>
+                      {member.displayName}
                     </span>
+                    <span className="zf-room-member-role">{member.roleLabel}</span>
                   </div>
                 );
               })}

@@ -178,12 +178,84 @@
   flex-shrink: 0;
 }
 
+.zf-asst-conv-time {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-faint);
+  flex-shrink: 0;
+}
+
 .zf-asst-conv-sub {
   font-size: var(--zf-text-2xs);
   color: var(--zf-text-faint);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.zf-asst-conv-at-flag {
+  color: var(--zf-err-fg);
+  font-weight: 500;
+}
+
+/* 头像外层包装（承载右上角未读红泡与右下角在线绿点，互不遮挡） */
+.zf-asst-avatar-wrap {
+  position: relative;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 聊天软件风格红色未读消息个数圆气泡（字号严格 ≥ 11px） */
+.zf-unread-badge {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--zf-unread-bg);
+  color: var(--zf-unread-fg);
+  border: 2px solid var(--zf-bg-surface);
+  font-size: var(--zf-text-2xs);
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.zf-asst-conv-item.is-active .zf-unread-badge {
+  border-color: var(--zf-bg-elevated);
+}
+
+.zf-unread-badge.is-inline {
+  position: static;
+  border: none;
+  flex-shrink: 0;
+}
+
+.zf-unread-badge.is-sm {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+}
+
+.zf-unread-badge.is-nav-collapsed {
+  top: -5px;
+  right: -8px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-color: var(--zf-bg-app);
+}
+
+.zf-nav-item.is-active .zf-unread-badge.is-nav-collapsed {
+  border-color: var(--zf-bg-active);
 }
 
 /* Grokbot 风格扁平温暖角色头像容器（无生硬彩色描边） */
@@ -622,11 +694,110 @@
 }
 
 .zf-room-mention {
-  font-weight: 600;
-  padding: 0 4px;
+  display: inline;
+  font-weight: 500;
+  padding: 1px 5px;
+  margin: 0 1px;
   border-radius: var(--zf-radius-xs);
   background: var(--zf-chat-mention-bg);
   color: var(--zf-chat-mention-fg);
+  white-space: nowrap;
+}
+
+.zf-room-row.is-self .zf-room-mention {
+  background: var(--zf-chat-mention-self-bg);
+  color: var(--zf-chat-mention-self-fg);
+}
+
+.zf-room-mention.is-mention-me {
+  background: var(--zf-chat-mention-me-bg);
+  color: var(--zf-chat-mention-me-fg);
+  font-weight: 600;
+}
+
+.zf-room-mention-me-tag {
+  padding: 0 5px;
+  border-radius: var(--zf-radius-xs);
+  background: var(--zf-err-soft);
+  color: var(--zf-err-fg);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  line-height: 16px;
+}
+
+/* 输入框相对定位锚点与 @ 成员弹出列表 */
+.zf-room-composer-anchor {
+  position: relative;
+}
+
+.zf-room-mention-popover {
+  left: 0;
+  right: auto;
+  width: min(300px, 100%);
+  max-height: 248px;
+  padding: 4px;
+}
+
+.zf-room-mention-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 6px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 600;
+  color: var(--zf-text-muted);
+  border-bottom: 1px solid var(--zf-border-subtle);
+  margin-bottom: 4px;
+}
+
+.zf-room-mention-empty {
+  padding: 10px 8px;
+  text-align: center;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-room-mention-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--zf-radius-md);
+  border: none;
+  background: transparent;
+  color: var(--zf-text-primary);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 120ms var(--zf-ease);
+}
+
+.zf-room-mention-option:hover,
+.zf-room-mention-option.is-active {
+  background: var(--zf-bg-hover);
+}
+
+.zf-room-mention-option:focus-visible {
+  outline: none;
+  box-shadow: var(--zf-focus-ring);
+}
+
+.zf-room-mention-option-name {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  color: var(--zf-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-room-mention-option-role {
+  flex-shrink: 0;
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-faint);
 }
 
 /* 群聊底部一体化悬浮输入壳（对齐 ChatComposer 质感） */
@@ -866,6 +1037,12 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.zf-room-member-role {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-faint);
+  line-height: 1.1;
 }
 
 .zf-room-blackboard-card {

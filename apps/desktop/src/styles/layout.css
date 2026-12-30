@@ -574,6 +574,18 @@
   overflow: hidden;
 }
 
+.zf-nav-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.zf-app-shell.is-collapsed .zf-nav-item-main {
+  overflow: visible;
+}
+
 .zf-nav-label {
   overflow: hidden;
   text-overflow: ellipsis;

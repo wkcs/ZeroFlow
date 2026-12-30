@@ -138,6 +138,15 @@ impl WorkbenchBackend {
             }))
             .await;
 
+        let room_ev_backend = Arc::downgrade(self);
+        self.rooms
+            .set_event_emitter(Arc::new(move |event, payload| {
+                if let Some(b) = room_ev_backend.upgrade() {
+                    b.emit_event(event, payload);
+                }
+            }))
+            .await;
+
         if !connect_channels {
             return;
         }

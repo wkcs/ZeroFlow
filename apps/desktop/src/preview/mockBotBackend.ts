@@ -355,9 +355,10 @@ const mockRoomMembers = new Map<string, RoomMemberRecord[]>([
   [
     "room-demo-01",
     [
-      { room_id: "room-demo-01", member_kind: "human", member_id: "owner", external_id: null, bound_account_id: null, joined_at: nowIso() },
-      { room_id: "room-demo-01", member_kind: "bot", member_id: "helper-ops", external_id: null, bound_account_id: "feishu-ops-app", joined_at: nowIso() },
-      { room_id: "room-demo-01", member_kind: "bot", member_id: "helper-review", external_id: null, bound_account_id: null, joined_at: nowIso() },
+      { room_id: "room-demo-01", member_kind: "human", member_id: "owner", display_name: "我", external_id: null, bound_account_id: null, joined_at: nowIso() },
+      { room_id: "room-demo-01", member_kind: "human", member_id: "ou_alice_demo", display_name: "Alice", external_id: "ou_alice_demo", bound_account_id: null, joined_at: nowIso() },
+      { room_id: "room-demo-01", member_kind: "bot", member_id: "helper-ops", display_name: "发布协调助手", external_id: null, bound_account_id: "feishu-ops-app", joined_at: nowIso() },
+      { room_id: "room-demo-01", member_kind: "bot", member_id: "helper-review", display_name: "质量复盘助手", external_id: null, bound_account_id: null, joined_at: nowIso() },
     ],
   ],
 ]);
@@ -375,8 +376,9 @@ const mockRoomMessages = new Map<string, RoomMessageRecord[]>([
         reply_to_id: null,
         hop_depth: 0,
         content: "@helper-ops 请同步一下当前待办进度。",
+        mentions: [{ kind: "bot", id: "helper-ops", display_name: "发布协调助手" }],
         card_state_json: null,
-        created_at: nowIso(),
+        created_at: new Date(Date.now() - 8 * 60_000).toISOString(),
       },
       {
         id: "msg-demo-2",
@@ -386,9 +388,10 @@ const mockRoomMessages = new Map<string, RoomMessageRecord[]>([
         external_message_id: null,
         reply_to_id: "msg-demo-1",
         hop_depth: 0,
-        content: "当前共有 2 项未闭环行动项：飞书测试机器人回调域名放行（P1）、demo-workflow 优化草案审阅（P2）。",
+        content: "当前共有 2 项未闭环行动项：飞书测试机器人回调域名放行（P1）、demo-workflow 优化草案审阅（P2）。@质量复盘助手 请补充最新校验结论。",
+        mentions: [{ kind: "bot", id: "helper-review", display_name: "质量复盘助手" }],
         card_state_json: null,
-        created_at: nowIso(),
+        created_at: new Date(Date.now() - 5 * 60_000).toISOString(),
       },
       {
         id: "msg-demo-3",
@@ -398,9 +401,13 @@ const mockRoomMessages = new Map<string, RoomMessageRecord[]>([
         external_message_id: null,
         reply_to_id: "msg-demo-2",
         hop_depth: 1,
-        content: "优化草案已通过 DAG 静态校验，首次通过率预计可从 86% 提升至 93%。",
+        content: "@发布协调助手 收到！另外 @主人 优化草案已通过 DAG 静态校验，首次通过率预计可从 86% 提升至 93%，请确认是否安排本周灰度。",
+        mentions: [
+          { kind: "bot", id: "helper-ops", display_name: "发布协调助手" },
+          { kind: "human", id: "owner", display_name: "我" },
+        ],
         card_state_json: null,
-        created_at: nowIso(),
+        created_at: new Date(Date.now() - 2 * 60_000).toISOString(),
       },
     ],
   ],
@@ -518,6 +525,15 @@ appendMockBotMessage({
       },
     ],
   }),
+});
+appendMockBotMessage({
+  bot_id: "helper-review",
+  session_scope: "desktop:main",
+  role: "assistant",
+  runtime_id: "claude-code",
+  model_id: "sonnet",
+  content: "有 1 份工作流优化草案已完成静态校验，方便时请帮我审阅确认。",
+  metadata_json: "{}",
 });
 appendMockBotMessage({
   bot_id: "helper-ops",
@@ -1218,7 +1234,17 @@ export const mockBotBackend = {
     msgs.push(posted);
     const botReplies: RoomMessageRecord[] = [];
     if (options?.triggerBots !== false) {
-      const targetBot = (mockRoomMembers.get(roomId) ?? []).find((m) => m.member_kind === "bot");
+      const members = mockRoomMembers.get(roomId) ?? [];
+      const botMembers = members.filter((m) => m.member_kind === "bot");
+      const matched = botMembers.find((m) => {
+        const cfg = mockBots.get(m.member_id);
+        return (
+          text.includes(`@${m.member_id}`) ||
+          (cfg?.name && text.includes(`@${cfg.name}`)) ||
+          (m.display_name && text.includes(`@${m.display_name}`))
+        );
+      });
+      const targetBot = matched ?? botMembers[0];
       if (targetBot) {
         const reply: RoomMessageRecord = {
           id: `msg-${Date.now().toString(36).slice(-5)}-r`,
@@ -1228,7 +1254,8 @@ export const mockBotBackend = {
           external_message_id: null,
           reply_to_id: posted.id,
           hop_depth: 0,
-          content: `（预览模拟）已收到群消息：「${text}」`,
+          content: `@主人 已收到你的消息：「${text}」。如有需要我确认的细节请直接告诉我。`,
+          mentions: [{ kind: "human", id: "owner", display_name: "我" }],
           card_state_json: null,
           created_at: nowIso(),
         };

@@ -40,9 +40,14 @@ import {
   ingestAgentDeltaBatch,
 } from "./components/chat/flowSessionStore";
 import {
+  hydrateAssistantSummaries,
   hydrateBotMessages,
   hydrateBotScopes,
   ingestBotDeltaBatch,
+  ingestRoomUpdatedEvent,
+  setAssistantsViewVisible,
+  useBotChatStore,
+  type RoomUpdatedEventPayload,
 } from "./components/assistants/botChatStore";
 import {
   hydrateStudioCopilotFromBackend,
@@ -244,6 +249,7 @@ export function App() {
   const [studioDirty, setStudioDirty] = useState(false);
   const [studioMounted, setStudioMounted] = useState(false);
   const studioCopilot = useStudioCopilot();
+  const botChat = useBotChatStore();
   const [studioTargetEntryKey, setStudioTargetEntryKey] = useState<string | null>(null);
   const [studioDraftYaml, setStudioDraftYaml] = useState<string | null>(null);
   const [focusNodeKey, setFocusNodeKey] = useState<string | null>(null);
@@ -292,9 +298,10 @@ export function App() {
     }
   }, [tab, approvalsReturnToTower]);
 
-  // 首次进入编排工坊后保持挂载，同时同步可见性给全局编排助手 store
+  // 首次进入编排工坊后保持挂载，同时同步可见性给全局编排助手 store 与助手未读 store
   useEffect(() => {
     setStudioCopilotPageVisible(tab === "studio");
+    setAssistantsViewVisible(tab === "assistants");
     if (tab === "studio") {
       setStudioMounted(true);
     }
@@ -968,7 +975,7 @@ export function App() {
       "zeroflow://bot-messages-updated",
       (payload) => {
         if (!active || !payload?.bot_id) return;
-        void hydrateBotMessages(payload.bot_id, true);
+        void hydrateBotMessages(payload.bot_id, true, payload.session_scope);
         void hydrateBotScopes(payload.bot_id);
       }
     ).then((fn) => {
@@ -978,6 +985,21 @@ export function App() {
       }
       cleanups.push(fn);
     });
+
+    void subscribeTauriEvent<RoomUpdatedEventPayload>(
+      "zeroflow://room-messages-updated",
+      (payload) => {
+        if (!active) return;
+        ingestRoomUpdatedEvent(payload ?? {});
+      }
+    ).then((fn) => {
+      if (!active) {
+        fn();
+        return;
+      }
+      cleanups.push(fn);
+    });
+    void hydrateAssistantSummaries();
 
     // 顶层全局订阅编排工坊助手流式增量与独立审批通道，并恢复上次或仍在运行中的会话
     void api
@@ -1602,14 +1624,36 @@ export function App() {
 
             <button
               type="button"
-              title="助手（可组合 Bot 与 IM 通道）"
+              title={
+                botChat.totalUnread > 0
+                  ? `助手 · ${botChat.totalUnread} 条未读${botChat.totalHasMentionMe ? "（有人@我）" : ""}`
+                  : "助手（可组合 Bot 与 IM 通道）"
+              }
               className={`zf-nav-item ${tab === "assistants" ? "is-active" : ""}`.trim()}
               onClick={() => runWithStudioGuard(() => setTab("assistants"))}
             >
               <span className="zf-nav-item-main">
-                <Bot size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
+                <span className="zf-nav-icon-wrap">
+                  <Bot size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
+                  {sidebarCollapsed && botChat.totalUnread > 0 && (
+                    <span
+                      className="zf-unread-badge is-nav-collapsed zf-tabular"
+                      aria-label={`${botChat.totalUnread} 条未读消息`}
+                    >
+                      {botChat.totalUnread > 99 ? "99+" : botChat.totalUnread}
+                    </span>
+                  )}
+                </span>
                 {!sidebarCollapsed && <span className="zf-nav-label">助手</span>}
               </span>
+              {!sidebarCollapsed && botChat.totalUnread > 0 && (
+                <span
+                  className="zf-unread-badge is-inline zf-tabular"
+                  aria-label={`${botChat.totalUnread} 条未读消息`}
+                >
+                  {botChat.totalUnread > 99 ? "99+" : botChat.totalUnread}
+                </span>
+              )}
             </button>
 
             <button

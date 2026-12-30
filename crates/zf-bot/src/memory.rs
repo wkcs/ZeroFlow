@@ -178,8 +178,15 @@ pub fn append_daily_log(bot_dir: &Path, entry: &str) -> Result<String, String> {
 pub fn assemble_system_prompt(bot_dir: &Path, cfg: &BotConfig, session_scope: &str) -> String {
     let mut sections = Vec::new();
     sections.push(format!(
-        "你运行在 ZeroFlow Bot 底座上。\n- Bot ID: `{}`\n- 显示名称: `{}`\n- 当前会话作用域: `{}`\n- 作用域提示: 仅在授权工作区与工作流范围内操作；不得擅自绕过策略或调用原生提问工具。",
-        cfg.id, cfg.name, session_scope
+        "你运行在 ZeroFlow Bot 底座上。\n- Bot ID: `{}`\n- 显示名称: `{}`\n- 当前会话作用域: `{}`\n- 作用域提示: 仅在授权工作区与工作流范围内操作；不得擅自绕过策略或调用原生提问工具。{}",
+        cfg.id,
+        cfg.name,
+        session_scope,
+        if session_scope.starts_with("room:") {
+            "\n- 群聊对等协作规则: 群聊中人类成员与助手角色对等。需要人类确认、查看或决策时，请直接在回复中使用 `@显示名称`（例如 `@主人`）提及对方；需要其他助手接力时同样使用 `@助手显示名称`，不要在回复中裸露内部 ID。"
+        } else {
+            ""
+        }
     ));
 
     if !cfg.description.trim().is_empty() {

@@ -11,24 +11,30 @@ import {
   Settings2,
   Users,
 } from "lucide-react";
-import { api } from "../api";
+import { api, subscribeTauriEvent } from "../api";
 import { AssistantConfigModal } from "../components/assistants/AssistantConfigModal";
 import { BOT_AVATAR_PRESETS, BotAvatar } from "../components/assistants/BotAvatar";
 import {
   DESKTOP_SCOPE,
   formatBotScopeLabel,
   formatBotScopeSubtitle,
+  hydrateAssistantSummaries,
   hydrateBotMessages,
   isBotScopeWorking,
   isBotWorking,
   makeBotScopeKey,
+  markBotScopeRead,
+  markRoomRead,
+  registerAssistantsDirectory,
   runBotHeartbeatInStore,
   sendBotMessageInStore,
   setBotActiveScope,
   setLastAssistantSelection,
   setTargetSending,
+  syncRoomMessagesSnapshot,
   useBotChatStore,
 } from "../components/assistants/botChatStore";
+import { buildDirectoryFromRoomDetail } from "../components/assistants/roomMentions";
 import { RoomChatStage } from "../components/assistants/RoomChatStage";
 import { RoomInfoDrawer } from "../components/assistants/RoomInfoDrawer";
 import { ChatComposer } from "../components/chat/ChatComposer";
@@ -70,6 +76,27 @@ type SelectionKind = "bot" | "room";
 type ListFilterKind = "all" | "bot" | "room";
 
 const EFFORT_OPTIONS_FALLBACK = ["low", "medium", "high"];
+
+/** 格式化左侧会话列表紧凑时间（当天显示 HH:mm，往日显示 MM/DD）。 */
+function formatConvTime(iso: string | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+  return `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/** 格式化未读消息个数（超过 99 显示 99+）。 */
+function formatUnreadCount(count: number): string {
+  return count > 99 ? "99+" : String(count);
+}
 
 /**
  * ZeroFlow v8.0「助手与群聊」极简两栏 IM 工作台：
@@ -147,6 +174,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
       setRooms(roomList);
       setChannelPlugins(plugs);
       setChannelAccounts(accs);
+      registerAssistantsDirectory(botList, roomList);
       setSelectedBotId((prev) => {
         if (prev && botList.some((b) => b.id === prev)) return prev;
         return botList[0]?.id ?? null;
@@ -179,6 +207,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
     try {
       const d = await api.showRoom(roomId);
       setRoomDetail(d);
+      syncRoomMessagesSnapshot(roomId, d.recent_messages);
     } catch (e) {
       toast.err(`读取群聊详情失败：${String(e)}`);
     }
@@ -202,8 +231,34 @@ export function AssistantsView({ runtimeConfigs }: Props) {
   }, [detail]);
 
   useEffect(() => {
-    void loadList();
+    void loadList().then(() => hydrateAssistantSummaries());
   }, [loadList]);
+
+  // 订阅实时群消息更新：若正是当前打开的群聊立即刷新消息舞台并自动已读
+  useEffect(() => {
+    let active = true;
+    let cleanup: (() => void) | null = null;
+    void subscribeTauriEvent<{ room_id?: string }>(
+      "zeroflow://room-messages-updated",
+      (payload) => {
+        if (!active) return;
+        const rid = payload?.room_id?.trim();
+        if (selectionKind === "room" && selectedRoomId && (!rid || rid === selectedRoomId)) {
+          void loadRoomDetail(selectedRoomId);
+        }
+      }
+    ).then((fn) => {
+      if (!active) {
+        fn();
+        return;
+      }
+      cleanup = fn;
+    });
+    return () => {
+      active = false;
+      cleanup?.();
+    };
+  }, [selectionKind, selectedRoomId, loadRoomDetail]);
 
   useEffect(() => {
     setLastAssistantSelection({
@@ -217,6 +272,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
     if (selectionKind === "bot" && selectedBotId) {
       void loadBotDetail(selectedBotId);
       void hydrateBotMessages(selectedBotId);
+      markBotScopeRead(selectedBotId);
     } else if (selectionKind === "bot") {
       setDetail(null);
     }
@@ -225,6 +281,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
   useEffect(() => {
     if (selectionKind === "room" && selectedRoomId) {
       void loadRoomDetail(selectedRoomId);
+      markRoomRead(selectedRoomId);
     } else if (selectionKind === "room") {
       setRoomDetail(null);
     }
@@ -717,12 +774,19 @@ export function AssistantsView({ runtimeConfigs }: Props) {
             const modelInfo = b.model
               ? resolveModelDisplayInfo(runtimeConfigs, b.runtime_id, b.model)
               : null;
-            // 卡片低调小字同时展示运行时与友好模型名，不喧宾夺主
-            const subParts = [rtLabel, modelInfo?.label].filter(Boolean);
-            const sub = subParts.length > 0 ? subParts.join(" · ") : "自动选择运行时与模型";
-            const subTitle = modelInfo?.tooltip
-              ? `${rtLabel || "自动运行时"} · ${modelInfo.tooltip}`
-              : sub;
+            const fallbackSubParts = [rtLabel, modelInfo?.label].filter(Boolean);
+            const fallbackSub =
+              fallbackSubParts.length > 0 ? fallbackSubParts.join(" · ") : "自动选择运行时与模型";
+            const summary = botChat.botSummaryById[b.id];
+            const unreadCount = summary?.count ?? 0;
+            const previewText = summary?.latestText || fallbackSub;
+            const subTitle =
+              summary?.latestText
+                ? summary.latestText
+                : modelInfo?.tooltip
+                  ? `${rtLabel || "自动运行时"} · ${modelInfo.tooltip}`
+                  : fallbackSub;
+            const timeText = formatConvTime(summary?.latestAt);
             const isOnline = onlineBotIds.has(b.id);
             const isWorking = isBotWorking(botChat, b.id);
             return (
@@ -733,16 +797,28 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                 onClick={() => {
                   setSelectionKind("bot");
                   setSelectedBotId(b.id);
+                  markBotScopeRead(b.id);
                 }}
               >
-                <BotAvatar
-                  botId={b.id}
-                  avatar={b.avatar}
-                  size={32}
-                  online={isOnline}
-                  disabled={!b.enabled}
-                  title={b.name}
-                />
+                <div className="zf-asst-avatar-wrap">
+                  <BotAvatar
+                    botId={b.id}
+                    avatar={b.avatar}
+                    size={36}
+                    online={isOnline}
+                    disabled={!b.enabled}
+                    title={b.name}
+                  />
+                  {unreadCount > 0 && (
+                    <span
+                      className="zf-unread-badge zf-tabular"
+                      aria-label={`${unreadCount} 条未读消息`}
+                      title={`${unreadCount} 条未读消息`}
+                    >
+                      {formatUnreadCount(unreadCount)}
+                    </span>
+                  )}
+                </div>
                 <div className="zf-asst-conv-main">
                   <div className="zf-asst-conv-row">
                     <span className="zf-asst-conv-name">{b.name}</span>
@@ -750,10 +826,12 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                       <span className="zf-asst-conv-tag">已停用</span>
                     ) : isWorking ? (
                       <span className="zf-asst-conv-tag">思考中…</span>
+                    ) : timeText ? (
+                      <span className="zf-asst-conv-time zf-tabular">{timeText}</span>
                     ) : null}
                   </div>
                   <div className="zf-asst-conv-sub" title={subTitle}>
-                    {sub}
+                    {previewText}
                   </div>
                 </div>
               </button>
@@ -762,6 +840,14 @@ export function AssistantsView({ runtimeConfigs }: Props) {
 
           {filteredRooms.map((r) => {
             const active = selectionKind === "room" && r.id === selectedRoomId;
+            const summary = botChat.roomSummaryById[r.id];
+            const unreadCount = summary?.count ?? 0;
+            const hasMentionMe = Boolean(summary?.hasMentionMe);
+            const timeText = formatConvTime(summary?.latestAt);
+            const previewText =
+              summary?.latestText ||
+              r.blackboard.goal ||
+              `协作群聊 · 上限 ${r.max_bot_hops} 跳`;
             return (
               <button
                 key={`room:${r.id}`}
@@ -770,20 +856,47 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                 onClick={() => {
                   setSelectionKind("room");
                   setSelectedRoomId(r.id);
+                  markRoomRead(r.id);
                 }}
               >
-                <div className="zf-asst-avatar is-room">
-                  <Users size={15} strokeWidth={1.5} />
+                <div className="zf-asst-avatar-wrap">
+                  <div className="zf-asst-avatar is-room is-lg">
+                    <Users size={16} strokeWidth={1.5} />
+                  </div>
+                  {unreadCount > 0 && (
+                    <span
+                      className="zf-unread-badge zf-tabular"
+                      aria-label={
+                        hasMentionMe
+                          ? `${unreadCount} 条未读消息，有人 @ 了你`
+                          : `${unreadCount} 条未读消息`
+                      }
+                      title={
+                        hasMentionMe
+                          ? `${unreadCount} 条未读消息（有人 @ 了你）`
+                          : `${unreadCount} 条未读消息`
+                      }
+                    >
+                      {formatUnreadCount(unreadCount)}
+                    </span>
+                  )}
                 </div>
                 <div className="zf-asst-conv-main">
                   <div className="zf-asst-conv-row">
                     <span className="zf-asst-conv-name">{r.name}</span>
-                    <span className="zf-asst-conv-tag">
-                      {r.external_chat_id ? "飞书群" : "群聊"}
-                    </span>
+                    {timeText ? (
+                      <span className="zf-asst-conv-time zf-tabular">{timeText}</span>
+                    ) : (
+                      <span className="zf-asst-conv-tag">
+                        {r.external_chat_id ? "飞书群" : "群聊"}
+                      </span>
+                    )}
                   </div>
-                  <div className="zf-asst-conv-sub">
-                    {r.blackboard.goal || `协作群聊 · 上限 ${r.max_bot_hops} 跳`}
+                  <div className="zf-asst-conv-sub" title={previewText}>
+                    {hasMentionMe && (
+                      <span className="zf-asst-conv-at-flag">[有人@我] </span>
+                    )}
+                    {previewText}
                   </div>
                 </div>
               </button>
@@ -831,7 +944,9 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                   <div className="zf-asst-stage-titles">
                     <div className="zf-asst-stage-name">{roomDetail.room.name}</div>
                     <div className="zf-asst-stage-meta">
-                      <span className="zf-tabular">{roomDetail.members.length} 名成员</span>
+                      <span className="zf-tabular">
+                        {buildDirectoryFromRoomDetail(roomDetail, bots).length} 名成员
+                      </span>
                       {roomDetail.room.external_chat_id && <span>· 已桥接飞书</span>}
                       {roomDetail.room.blackboard.goal && (
                         <span>· {roomDetail.room.blackboard.goal}</span>
@@ -943,6 +1058,8 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                     {[desktopScopeSummary, ...extraBotScopes].map((s) => {
                       const isActive = activeBotScope === s.session_scope;
                       const isWorking = isBotScopeWorking(botChat, detail.config.id, s.session_scope);
+                      const scopeUnread =
+                        botChat.botUnreadByScope[makeBotScopeKey(detail.config.id, s.session_scope)] ?? 0;
                       const label = formatBotScopeLabel(s, channelPlugins);
                       const subLabel = formatBotScopeSubtitle(s, channelPlugins);
                       const subText =
@@ -960,13 +1077,20 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                           <div className="zf-asst-scope-main">
                             <div className="zf-asst-scope-title-row">
                               <span className="zf-asst-scope-title">{label}</span>
-                              {isWorking && (
+                              {scopeUnread > 0 ? (
+                                <span
+                                  className="zf-unread-badge is-inline is-sm zf-tabular"
+                                  aria-label={`${scopeUnread} 条未读`}
+                                >
+                                  {formatUnreadCount(scopeUnread)}
+                                </span>
+                              ) : isWorking ? (
                                 <span
                                   className="zf-asst-scope-working-dot"
                                   aria-label="思考中"
                                   title="思考中…"
                                 />
-                              )}
+                              ) : null}
                             </div>
                             <span className="zf-asst-scope-sub zf-tabular">{subText}</span>
                           </div>

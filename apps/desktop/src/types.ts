@@ -1987,10 +1987,17 @@ export interface CollaborationRoomRecord {
   created_at: string;
 }
 
+export interface RoomMentionRef {
+  kind: "human" | "bot" | string;
+  id: string;
+  display_name: string;
+}
+
 export interface RoomMemberRecord {
   room_id: string;
   member_kind: string;
   member_id: string;
+  display_name?: string | null;
   external_id?: string | null;
   bound_account_id?: string | null;
   joined_at: string;
@@ -2005,6 +2012,7 @@ export interface RoomMessageRecord {
   reply_to_id?: string | null;
   hop_depth: number;
   content: string;
+  mentions?: RoomMentionRef[];
   card_state_json?: string | null;
   created_at: string;
 }

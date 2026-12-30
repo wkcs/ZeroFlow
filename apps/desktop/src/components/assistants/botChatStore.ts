@@ -1,8 +1,9 @@
 /**
- * 助手 1v1 与外部 IM 会话模块级状态 Store：
- * - 组件卸载（切换左侧导航页）后仍完整保留会话记录、在途请求与上次选中项；
+ * 助手 1v1、外部 IM 会话与协作群聊模块级状态 Store：
+ * - 组件卸载（切换左侧导航页）后仍完整保留会话记录、在途请求、上次选中项与未读计数；
  * - 严格按 `(botId, sessionScope)` 隔离消息缓存与流式思考/工具态，绝不混排、绝不串台；
- * - 默认选中 `desktop:main`，外部 IM 私聊与群 @ 线程按独立会话切换查看，平台名称动态源自通道插件。
+ * - 统一计算并持久化助手/群聊的已读水位线与未读消息数（含「是否有人 @ 我」与最新消息预览），
+ *   驱动助手左栏头像右上角与主导航「助手」入口的红色圆形未读气泡。
  */
 import { useSyncExternalStore } from "react";
 import { api } from "../../api";
@@ -11,9 +12,19 @@ import { applyDeltaBatchToLiveTurn } from "../chat/liveTurnDelta";
 import type {
   BotMessageRecord,
   BotSessionScopeSummary,
+  BotSummaryRecord,
   ChannelPluginInfo,
+  CollaborationRoomRecord,
+  RoomMentionRef,
+  RoomMessageRecord,
   TranscriptItemRecord,
 } from "../../types";
+import {
+  buildRoomMemberDirectory,
+  formatMentionsAsPlainDisplay,
+  isRoomMessageMentioningOwner,
+  OWNER_MEMBER_ID,
+} from "./roomMentions";
 
 export type AssistantSelectionKind = "bot" | "room";
 
@@ -21,6 +32,24 @@ export interface BotChatSelection {
   kind: AssistantSelectionKind;
   botId: string | null;
   roomId: string | null;
+}
+
+export interface ConversationUnreadSummary {
+  count: number;
+  hasMentionMe: boolean;
+  latestText: string;
+  latestAt: string;
+}
+
+export interface RoomUpdatedEventPayload {
+  room_id?: string;
+  message_id?: string;
+  sender_kind?: string;
+  sender_id?: string;
+  mentions_owner?: boolean;
+  mentions?: RoomMentionRef[];
+  content_preview?: string;
+  created_at?: string;
 }
 
 export interface BotChatStoreSnapshot {
@@ -31,13 +60,64 @@ export interface BotChatStoreSnapshot {
   liveTurnByScope: Record<string, LiveStreamingTurn | undefined>;
   sendingByTarget: Record<string, boolean>;
   lastSelection: BotChatSelection;
+  /** 助手页面当前是否处于可见前台（离开时新消息保留红泡且累计到左侧主导航）。 */
+  viewVisible: boolean;
+  /** 每个 `(botId, sessionScope)` 的未读消息数。 */
+  botUnreadByScope: Record<string, number>;
+  /** 每个助手汇总后的未读数与最新预览。 */
+  botSummaryById: Record<string, ConversationUnreadSummary>;
+  /** 每个协作群聊的未读数、是否有人 @ 我与最新预览。 */
+  roomSummaryById: Record<string, ConversationUnreadSummary>;
+  /** 全部助手与群聊的未读总数。 */
+  totalUnread: number;
+  /** 是否有任意未读群消息显式 @ 了人类自己。 */
+  totalHasMentionMe: boolean;
 }
 
+interface ReadCursors {
+  botScopes: Record<string, { lastId: number; lastAt: string }>;
+  rooms: Record<string, { lastId: string; lastAt: string }>;
+}
+
+const READ_CURSORS_STORAGE_KEY = "zeroflow.assistants.read_cursors.v1";
 export const DESKTOP_SCOPE = "desktop:main";
 
 export function makeBotScopeKey(botId: string, scope: string): string {
   return `${botId}::${scope || DESKTOP_SCOPE}`;
 }
+
+function loadReadCursors(): ReadCursors {
+  if (typeof window === "undefined") {
+    return { botScopes: {}, rooms: {} };
+  }
+  try {
+    const raw = window.localStorage.getItem(READ_CURSORS_STORAGE_KEY);
+    if (!raw) return { botScopes: {}, rooms: {} };
+    const parsed = JSON.parse(raw) as Partial<ReadCursors>;
+    return {
+      botScopes: parsed.botScopes && typeof parsed.botScopes === "object" ? parsed.botScopes : {},
+      rooms: parsed.rooms && typeof parsed.rooms === "object" ? parsed.rooms : {},
+    };
+  } catch {
+    return { botScopes: {}, rooms: {} };
+  }
+}
+
+function persistReadCursors(cursors: ReadCursors): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(READ_CURSORS_STORAGE_KEY, JSON.stringify(cursors));
+  } catch {
+    // 忽略隐私模式或配额限制异常
+  }
+}
+
+let readCursors: ReadCursors = loadReadCursors();
+let cachedBots: BotSummaryRecord[] = [];
+let cachedRooms: CollaborationRoomRecord[] = [];
+const cachedRoomMessages = new Map<string, RoomMessageRecord[]>();
+const cachedBotMessages = new Map<string, BotMessageRecord[]>();
+let hydrateSummariesPromise: Promise<void> | null = null;
 
 let state: BotChatStoreSnapshot = {
   transcriptsByScope: {},
@@ -51,6 +131,12 @@ let state: BotChatStoreSnapshot = {
     botId: null,
     roomId: null,
   },
+  viewVisible: false,
+  botUnreadByScope: {},
+  botSummaryById: {},
+  roomSummaryById: {},
+  totalUnread: 0,
+  totalHasMentionMe: false,
 };
 
 let nextOptimisticId = -1;
@@ -73,6 +159,301 @@ function getSnapshot(): BotChatStoreSnapshot {
   return state;
 }
 
+/** 清理消息中的思考/工具标签，生成清爽的单行预览文案。 */
+function cleanPreviewText(raw: string): string {
+  const stripped = raw
+    .replace(/<(thinking|thought|tool_call|tool_use|tool_result|function_calls|invoke)>[\s\S]*?<\/\1>/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return stripped.length > 64 ? `${stripped.slice(0, 64)}…` : stripped;
+}
+
+/** 判断一条 Bot 消息是否属于「需要人看」的未读消息。 */
+function isBotMessageActionable(msg: BotMessageRecord, scope: string): boolean {
+  if (msg.role === "system") {
+    // 静默自检无异常留痕不打扰用户
+    if (msg.content.trim().startsWith("自检完成：无异常")) return false;
+    return true;
+  }
+  if (scope === DESKTOP_SCOPE) {
+    return msg.role === "assistant";
+  }
+  // 外部 IM 会话线程中的 human 来自外部用户/同事，同样需要人关注
+  return msg.role === "assistant" || msg.role === "human";
+}
+
+/** 判断一条群聊消息是否属于「需要人看」的未读消息。 */
+function isRoomMessageActionable(
+  msg: RoomMessageRecord,
+  directory: ReturnType<typeof buildRoomMemberDirectory>
+): boolean {
+  if (msg.sender_kind === "tool") return false;
+  if (msg.sender_kind === "human" && msg.sender_id === OWNER_MEMBER_ID) return false;
+  if (msg.sender_kind === "system") {
+    // 普通建群通知不产生未读红点；防循环交回人类或明确 @ 人的系统消息需要人看
+    return msg.sender_id === "moderator" || isRoomMessageMentioningOwner(msg, directory);
+  }
+  return Boolean(cleanPreviewText(msg.content));
+}
+
+function computeBotScopeUnread(
+  botId: string,
+  scope: string,
+  records: BotMessageRecord[]
+): { count: number; latestText: string; latestAt: string } {
+  const visibleRecords = records.filter((r) => cleanPreviewText(r.content).length > 0);
+  const latest = visibleRecords[visibleRecords.length - 1];
+  const latestText = latest ? cleanPreviewText(latest.content) : "";
+  const latestAt = latest?.created_at ?? "";
+
+  const scopeKey = makeBotScopeKey(botId, scope);
+  const isCurrentlyViewing =
+    state.viewVisible &&
+    state.lastSelection.kind === "bot" &&
+    state.lastSelection.botId === botId &&
+    (state.activeScopeByBot[botId] ?? DESKTOP_SCOPE) === scope;
+
+  if (isCurrentlyViewing) {
+    if (latest && latest.id > 0) {
+      readCursors.botScopes[scopeKey] = { lastId: latest.id, lastAt: latest.created_at };
+      persistReadCursors(readCursors);
+    }
+    return { count: 0, latestText, latestAt };
+  }
+
+  const cursor = readCursors.botScopes[scopeKey];
+  let count = 0;
+  if (cursor) {
+    for (const msg of visibleRecords) {
+      const isAfter = msg.id > 0 && cursor.lastId > 0
+        ? msg.id > cursor.lastId
+        : msg.created_at > cursor.lastAt;
+      if (isAfter && isBotMessageActionable(msg, scope)) {
+        count += 1;
+      }
+    }
+  } else {
+    // 首次无已读水位线时：桌面主会话统计自己最后一次发言之后的助手回复/提醒；外部线程统计最新他人/助手消息
+    let startIdx = 0;
+    if (scope === DESKTOP_SCOPE) {
+      for (let i = visibleRecords.length - 1; i >= 0; i -= 1) {
+        if (visibleRecords[i].role === "human") {
+          startIdx = i + 1;
+          break;
+        }
+      }
+    }
+    for (let i = startIdx; i < visibleRecords.length; i += 1) {
+      if (isBotMessageActionable(visibleRecords[i], scope)) {
+        count += 1;
+      }
+    }
+  }
+
+  return { count, latestText, latestAt };
+}
+
+function computeRoomUnread(
+  roomId: string,
+  records: RoomMessageRecord[]
+): ConversationUnreadSummary {
+  const directory = buildRoomMemberDirectory([], cachedBots);
+  const visibleRecords = records.filter(
+    (m) => m.sender_kind !== "tool" && cleanPreviewText(m.content).length > 0
+  );
+  const latest = visibleRecords[visibleRecords.length - 1];
+  const latestText = latest
+    ? cleanPreviewText(formatMentionsAsPlainDisplay(latest.content, directory, latest.mentions))
+    : "";
+  const latestAt = latest?.created_at ?? "";
+
+  const isCurrentlyViewing =
+    state.viewVisible &&
+    state.lastSelection.kind === "room" &&
+    state.lastSelection.roomId === roomId;
+
+  if (isCurrentlyViewing) {
+    if (latest) {
+      readCursors.rooms[roomId] = { lastId: latest.id, lastAt: latest.created_at };
+      persistReadCursors(readCursors);
+    }
+    return { count: 0, hasMentionMe: false, latestText, latestAt };
+  }
+
+  const cursor = readCursors.rooms[roomId];
+  let unreadSlice: RoomMessageRecord[] = [];
+  if (cursor) {
+    const idx = visibleRecords.findIndex((m) => m.id === cursor.lastId);
+    if (idx >= 0) {
+      unreadSlice = visibleRecords.slice(idx + 1);
+    } else {
+      unreadSlice = visibleRecords.filter((m) => m.created_at > cursor.lastAt);
+    }
+  } else {
+    // 首次无水位线：统计自己最后一条发言之后的全部他人/助手消息（未发言则统计需关注消息）
+    let startIdx = 0;
+    for (let i = visibleRecords.length - 1; i >= 0; i -= 1) {
+      const m = visibleRecords[i];
+      if (m.sender_kind === "human" && m.sender_id === OWNER_MEMBER_ID) {
+        startIdx = i + 1;
+        break;
+      }
+    }
+    unreadSlice = visibleRecords.slice(startIdx);
+  }
+
+  let count = 0;
+  let hasMentionMe = false;
+  for (const msg of unreadSlice) {
+    if (!isRoomMessageActionable(msg, directory)) continue;
+    count += 1;
+    if (isRoomMessageMentioningOwner(msg, directory)) {
+      hasMentionMe = true;
+    }
+  }
+
+  return { count, hasMentionMe, latestText, latestAt };
+}
+
+/** 重新汇总全部助手与群聊的未读统计、最新预览与全局总红点数。 */
+function recomputeAllUnreadSummaries(): void {
+  const nextBotUnreadByScope: Record<string, number> = {};
+  const nextBotSummaryById: Record<string, ConversationUnreadSummary> = {};
+  const nextRoomSummaryById: Record<string, ConversationUnreadSummary> = {};
+
+  const botIds = new Set<string>(cachedBots.map((b) => b.id));
+  for (const key of Object.keys(state.scopesByBot)) {
+    botIds.add(key);
+  }
+  for (const key of cachedBotMessages.keys()) {
+    const idx = key.indexOf("::");
+    if (idx > 0) botIds.add(key.slice(0, idx));
+  }
+
+  let totalUnread = 0;
+  let totalHasMentionMe = false;
+
+  for (const botId of botIds) {
+    const scopes = new Set<string>([DESKTOP_SCOPE]);
+    for (const s of state.scopesByBot[botId] ?? []) {
+      scopes.add(s.session_scope);
+    }
+    for (const key of cachedBotMessages.keys()) {
+      if (key.startsWith(`${botId}::`)) {
+        scopes.add(key.slice(botId.length + 2));
+      }
+    }
+
+    let botTotal = 0;
+    let latestText = "";
+    let latestAt = "";
+
+    for (const scope of scopes) {
+      const scopeKey = makeBotScopeKey(botId, scope);
+      const msgs = cachedBotMessages.get(scopeKey) ?? [];
+      const info = computeBotScopeUnread(botId, scope, msgs);
+      if (info.count > 0) {
+        nextBotUnreadByScope[scopeKey] = info.count;
+      }
+      botTotal += info.count;
+      if (info.latestAt && info.latestAt >= latestAt) {
+        latestAt = info.latestAt;
+        latestText = info.latestText;
+      }
+    }
+
+    nextBotSummaryById[botId] = {
+      count: botTotal,
+      hasMentionMe: false,
+      latestText,
+      latestAt,
+    };
+    totalUnread += botTotal;
+  }
+
+  const roomIds = new Set<string>(cachedRooms.map((r) => r.id));
+  for (const rid of cachedRoomMessages.keys()) {
+    roomIds.add(rid);
+  }
+
+  for (const roomId of roomIds) {
+    const msgs = cachedRoomMessages.get(roomId) ?? [];
+    const info = computeRoomUnread(roomId, msgs);
+    nextRoomSummaryById[roomId] = info;
+    totalUnread += info.count;
+    if (info.hasMentionMe) {
+      totalHasMentionMe = true;
+    }
+  }
+
+  state = {
+    ...state,
+    botUnreadByScope: nextBotUnreadByScope,
+    botSummaryById: nextBotSummaryById,
+    roomSummaryById: nextRoomSummaryById,
+    totalUnread,
+    totalHasMentionMe,
+  };
+  emit();
+}
+
+/** 同步外部加载的助手与群聊清单，并确保内存缓存与红点计算对齐。 */
+export function registerAssistantsDirectory(
+  bots: BotSummaryRecord[],
+  rooms: CollaborationRoomRecord[]
+): void {
+  cachedBots = bots;
+  cachedRooms = rooms;
+  recomputeAllUnreadSummaries();
+}
+
+/** 更新「助手」页面可见性；进入且已选中某会话时自动清除该会话未读。 */
+export function setAssistantsViewVisible(visible: boolean): void {
+  if (state.viewVisible === visible) return;
+  state = { ...state, viewVisible: visible };
+  if (visible) {
+    recomputeAllUnreadSummaries();
+  } else {
+    emit();
+  }
+}
+
+/** 显式将某个 `(botId, scope)` 标记为已读。 */
+export function markBotScopeRead(botId: string, scope?: string): void {
+  if (!botId) return;
+  const normalized = scope?.trim() || state.activeScopeByBot[botId] || DESKTOP_SCOPE;
+  const scopeKey = makeBotScopeKey(botId, normalized);
+  const msgs = cachedBotMessages.get(scopeKey) ?? [];
+  const latest = msgs[msgs.length - 1];
+  if (latest && latest.id > 0) {
+    readCursors.botScopes[scopeKey] = { lastId: latest.id, lastAt: latest.created_at };
+    persistReadCursors(readCursors);
+  }
+  recomputeAllUnreadSummaries();
+}
+
+/** 显式将某个协作群聊标记为已读。 */
+export function markRoomRead(roomId: string, explicitMessages?: RoomMessageRecord[]): void {
+  if (!roomId) return;
+  if (explicitMessages) {
+    cachedRoomMessages.set(roomId, explicitMessages);
+  }
+  const msgs = cachedRoomMessages.get(roomId) ?? [];
+  const latest = msgs[msgs.length - 1];
+  if (latest) {
+    readCursors.rooms[roomId] = { lastId: latest.id, lastAt: latest.created_at };
+    persistReadCursors(readCursors);
+  }
+  recomputeAllUnreadSummaries();
+}
+
+/** 更新某个群聊的消息快照并重算未读状态（供 `AssistantsView` 在拉取详情后同步）。 */
+export function syncRoomMessagesSnapshot(roomId: string, messages: RoomMessageRecord[]): void {
+  if (!roomId) return;
+  cachedRoomMessages.set(roomId, messages);
+  recomputeAllUnreadSummaries();
+}
+
 /** 通用解析通道插件简称（彻底不硬编码特定 IM 平台）。 */
 function resolveChannelShortLabel(
   channelKind: string | null | undefined,
@@ -82,7 +463,6 @@ function resolveChannelShortLabel(
   if (!kind) return "IM";
   const matched = channelPlugins.find((p) => p.kind.toLowerCase() === kind);
   if (matched?.display_name) {
-    // 取简洁平台名（如「飞书 / Lark 多机器人通道」→「飞书 / Lark」）
     return matched.display_name
       .replace(/多机器人通道|通道|机器人/g, "")
       .trim() || matched.display_name;
@@ -128,7 +508,6 @@ export function formatBotScopeSubtitle(
     return "本地主会话";
   }
   const channelLabel = resolveChannelShortLabel(summary.channel_kind, channelPlugins);
-  // 英文/数字结尾（如「飞书 / Lark」）与中文后缀之间留一个半角空格，排版更舒展
   const sep = /[A-Za-z0-9]$/.test(channelLabel) ? " " : "";
   switch (summary.scope_kind) {
     case "dm":
@@ -204,7 +583,7 @@ export function setLastAssistantSelection(patch: Partial<BotChatSelection>) {
     return;
   }
   state = { ...state, lastSelection: next };
-  emit();
+  recomputeAllUnreadSummaries();
 }
 
 export function setTargetSending(targetKey: string, busy: boolean) {
@@ -223,7 +602,10 @@ export function setTargetSending(targetKey: string, busy: boolean) {
 export function setBotActiveScope(botId: string, scope: string): void {
   if (!botId) return;
   const normalized = scope.trim() || DESKTOP_SCOPE;
-  if ((state.activeScopeByBot[botId] ?? DESKTOP_SCOPE) === normalized) return;
+  if ((state.activeScopeByBot[botId] ?? DESKTOP_SCOPE) === normalized) {
+    markBotScopeRead(botId, normalized);
+    return;
+  }
   state = {
     ...state,
     activeScopeByBot: {
@@ -231,7 +613,7 @@ export function setBotActiveScope(botId: string, scope: string): void {
       [botId]: normalized,
     },
   };
-  emit();
+  recomputeAllUnreadSummaries();
   void hydrateBotMessages(botId, true, normalized);
 }
 
@@ -247,10 +629,89 @@ export async function hydrateBotScopes(botId: string): Promise<void> {
         [botId]: scopes,
       },
     };
-    emit();
+    recomputeAllUnreadSummaries();
   } catch {
     // 忽略瞬时读取异常
   }
+}
+
+/** 拉取指定单个群聊的最新消息并刷新未读状态。 */
+export async function hydrateRoomSummary(roomId: string): Promise<void> {
+  if (!roomId) return;
+  try {
+    const msgs = await api.listRoomMessages(roomId, 50);
+    cachedRoomMessages.set(roomId, msgs);
+    recomputeAllUnreadSummaries();
+  } catch {
+    // 忽略瞬时读取异常
+  }
+}
+
+/** 响应全局 `zeroflow://room-messages-updated` 事件：刷新目标群聊未读红泡与预览。 */
+export function ingestRoomUpdatedEvent(payload: RoomUpdatedEventPayload): void {
+  const roomId = payload?.room_id?.trim();
+  if (!roomId) {
+    void hydrateAssistantSummaries();
+    return;
+  }
+  void hydrateRoomSummary(roomId);
+}
+
+/** 批量拉取所有助手与群聊的消息摘要，刷新未读红泡与最新消息预览。 */
+export async function hydrateAssistantSummaries(): Promise<void> {
+  if (hydrateSummariesPromise) {
+    return hydrateSummariesPromise;
+  }
+  hydrateSummariesPromise = (async () => {
+    try {
+      const [bots, rooms] = await Promise.all([
+        api.listBots().catch(() => cachedBots),
+        api.listRooms(false).catch(() => cachedRooms),
+      ]);
+      cachedBots = bots;
+      cachedRooms = rooms;
+
+      const nextScopesByBot: Record<string, BotSessionScopeSummary[]> = { ...state.scopesByBot };
+      await Promise.all([
+        ...bots.map(async (b) => {
+          try {
+            const scopes = await api.listBotSessionScopes(b.id);
+            nextScopesByBot[b.id] = scopes;
+            const scopeSet = new Set<string>([DESKTOP_SCOPE]);
+            for (const s of scopes) {
+              scopeSet.add(s.session_scope);
+            }
+            await Promise.all(
+              Array.from(scopeSet).map(async (scope) => {
+                try {
+                  const recs = await api.listBotMessages(b.id, scope, 50);
+                  cachedBotMessages.set(makeBotScopeKey(b.id, scope), recs);
+                } catch {
+                  // 忽略单个线程读取异常
+                }
+              })
+            );
+          } catch {
+            // 忽略单个助手摘要异常
+          }
+        }),
+        ...rooms.map(async (r) => {
+          try {
+            const msgs = await api.listRoomMessages(r.id, 50);
+            cachedRoomMessages.set(r.id, msgs);
+          } catch {
+            // 忽略单个群聊读取异常
+          }
+        }),
+      ]);
+
+      state = { ...state, scopesByBot: nextScopesByBot };
+      recomputeAllUnreadSummaries();
+    } finally {
+      hydrateSummariesPromise = null;
+    }
+  })();
+  return hydrateSummariesPromise;
 }
 
 /** 批量合入来自全局 `zeroflow://agent-delta` 的流式思考与工具调用增量，按 `(botId, session_scope)` 严格隔离。 */
@@ -318,6 +779,7 @@ export async function hydrateBotMessages(
       api.listBotSessionScopes(botId).catch(() => state.scopesByBot[botId] ?? []),
     ]);
     if (!force && state.sendingByTarget[targetKey]) return;
+    cachedBotMessages.set(scopeKey, records);
     state = {
       ...state,
       transcriptsByScope: {
@@ -333,7 +795,7 @@ export async function hydrateBotMessages(
         [scopeKey]: true,
       },
     };
-    emit();
+    recomputeAllUnreadSummaries();
   } catch {
     // 忽略瞬时读取失败，保留已有内存消息
   }
