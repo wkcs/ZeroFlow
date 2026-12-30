@@ -72,6 +72,7 @@ import type {
   SharedMcpServer,
   SharedSkill,
   SharedTemplateInput,
+  StudioCopilotApprovalEventPayload,
   StudioCopilotChatRequest,
   StudioCopilotChatResponse,
   StudioCopilotDeltaPayload,
@@ -5138,6 +5139,33 @@ export const mockBackend = {
     return () => window.removeEventListener("zf-mock-studio-copilot-delta", fn);
   },
 
+  subscribeStudioCopilotApproval: (
+    handler: (payload: StudioCopilotApprovalEventPayload) => void
+  ) => {
+    const fn = (ev: Event) => {
+      handler((ev as CustomEvent<StudioCopilotApprovalEventPayload>).detail);
+    };
+    window.addEventListener("zf-mock-studio-copilot-approval", fn);
+    return () => window.removeEventListener("zf-mock-studio-copilot-approval", fn);
+  },
+
+  studioCopilotSubmitApproval: async (
+    sessionId: string,
+    approvalId: string,
+    verdict: ApprovalVerdict
+  ): Promise<ApprovalRecord> => ({
+    approval_id: approvalId,
+    flow_id: sessionId,
+    node_key: "studio-copilot",
+    kind: "question",
+    status: "resolved",
+    payload: { kind: "question", title: "编排助手提问", prompt: "", fields: [] },
+    verdict,
+    resume_session_id: null,
+    created_at: new Date().toISOString(),
+    resolved_at: new Date().toISOString(),
+  }),
+
   studioCopilotInterrupt: async (_sessionId: string): Promise<void> => {},
 
   studioCopilotReset: async (sessionId: string): Promise<void> => {
@@ -5174,6 +5202,7 @@ export const mockBackend = {
             engine_used: latestProposalTurn.engine_used ?? "mock:studio-copilot",
           }
         : null,
+      pending_approvals: [],
     };
   },
 

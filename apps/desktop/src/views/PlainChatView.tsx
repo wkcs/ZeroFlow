@@ -11,6 +11,7 @@ import { WorkspaceFileTreePane } from "../components/browser/WorkspaceFileTreePa
 import { WorkspaceFileViewerPane } from "../components/browser/WorkspaceFileViewerPane";
 import { WorkspaceTerminalPane } from "../components/browser/WorkspaceTerminalPane";
 import { ChatComposer } from "../components/chat/ChatComposer";
+import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
 import {
   MessagesTimeline,
   type UndoAssistantPayload,
@@ -67,6 +68,7 @@ interface Props {
   activeWorkspace: WorkspaceRecord | null;
   isVisible?: boolean;
   onOpenSettings?: () => void;
+  onOpenApprovals?: () => void;
 }
 
 const RIGHT_PANE_WIDTH_STORAGE_KEY = "zeroflow.plainChat.browserWidth.v1";
@@ -80,8 +82,8 @@ function createPlainChatBrowserTabs(): ContentBrowserTab[] {
 }
 
 /**
- * 非工作流模式「普通对话」页：直接把用户消息透传给所选运行时的原生能力，
- * 不附加任何 Agent、Skill、Hook 或 MCP；复用主编排通道的 transcript、流式 delta 与会话事件。
+ * 非工作流模式「普通对话」页：不编排工作流，透传运行时的常规开发能力，
+ * 同时接入 ZeroFlow 统一提问/权限审批（禁用原生提问，内置 `zeroflow-ui` MCP 与 `zf-chat` 规范）；
  * 右侧内容浏览器仅开放工作区文件与终端（不含画布、交付件、节点轨迹等工作流特有面板）。
  */
 export function PlainChatView({
@@ -92,6 +94,7 @@ export function PlainChatView({
   activeWorkspace,
   isVisible = true,
   onOpenSettings,
+  onOpenApprovals,
 }: Props) {
   // 从全局会话存储订阅本会话的实时流式态、乐观消息、排队消息与已缓存记录
   const sessionSnap = useFlowSession(flowId);
@@ -208,6 +211,12 @@ export function PlainChatView({
     };
 
     void subscribeTauriEvent<string>("zeroflow://flow-updated", (fid) => {
+      if (active && (fid === flowId || fid === "*")) {
+        void loadAll();
+      }
+    }).then(registerCleanup);
+
+    void subscribeTauriEvent<string>("zeroflow://approval-updated", (fid) => {
       if (active && (fid === flowId || fid === "*")) {
         void loadAll();
       }
@@ -762,12 +771,20 @@ export function PlainChatView({
             <MessagesTimeline
               items={displayedMessages}
               liveTurn={liveTurn}
-              emptyTitle="直接输入消息，开始与运行时原生能力对话"
+              emptyTitle="直接输入消息，开始普通对话"
               workspaceId={workspaceId}
               flowId={flowId}
               runtimeConfigs={runtimeConfigs}
               onEditHumanTurn={handleEditHumanTurn}
               onUndoAssistantTurn={handleUndoAssistantTurn}
+            />
+            <InlineApprovalDock
+              workspaceId={workspaceId}
+              approvals={detail?.approvals ?? []}
+              onResolved={loadAll}
+              onOpenApprovalCenter={onOpenApprovals}
+              permissionScopeMode="session"
+              hideNodeBadge
             />
             <ChatComposer
               runtimeConfigs={runtimeConfigs}

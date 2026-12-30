@@ -19,8 +19,9 @@ use zf_contracts::zeroflow_runtime::types::{
 };
 
 pub use exec_spec_builder::{
-    append_manifest_degradation, prepare_exec_env, ContextManifest, ManifestHookEntry,
-    ManifestSkillEntry,
+    append_manifest_degradation, build_native_ask_guard_hooks, build_non_workflow_zf_env,
+    build_zeroflow_ui_mcp_spec, native_ask_disallowed_tools, prepare_exec_env, resolve_zf_binary,
+    ContextManifest, ManifestHookEntry, ManifestSkillEntry,
 };
 
 /// 执行环境装配错误。

@@ -53,6 +53,9 @@ pub struct WorkbenchBackend {
     pub(crate) terminals: Mutex<HashMap<String, Arc<Mutex<crate::terminal::TerminalSession>>>>,
     pub(crate) studio_copilot_sessions:
         Mutex<HashMap<String, crate::copilot::StudioCopilotSessionState>>,
+    pub(crate) studio_approval_hub: crate::copilot::StudioApprovalHub,
+    pub(crate) studio_ipc_endpoint: String,
+    _studio_ipc_guard: Arc<Mutex<IpcServerHandle>>,
     pub(crate) event_tx: broadcast::Sender<WorkbenchEvent>,
     /// 串行化会话标题总结的首次触发判定，避免并发首条消息重复调度
     pub(crate) title_schedule_lock: std::sync::Mutex<()>,
@@ -137,6 +140,19 @@ impl WorkbenchBackend {
         sync_loaded_runtime_configs(&store, &zpf_host)?;
         let signer = RunTokenSigner::random();
         let (event_tx, _) = broadcast::channel::<WorkbenchEvent>(4096);
+        let studio_approval_hub = crate::copilot::StudioApprovalHub::new(event_tx.clone());
+        let studio_ipc_endpoint = default_socket_endpoint(&format!(
+            "studio-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let studio_ipc_srv = start_ipc_server(
+            studio_ipc_endpoint.clone(),
+            signer.clone(),
+            Arc::new(crate::copilot::StudioApprovalIpcHandler::new(
+                studio_approval_hub.clone(),
+            )),
+        )
+        .await?;
 
         let notify_tx = event_tx.clone();
         let notify_store = store.clone();
@@ -190,6 +206,9 @@ impl WorkbenchBackend {
             runtime_commands_cache: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
             studio_copilot_sessions: Mutex::new(HashMap::new()),
+            studio_approval_hub,
+            studio_ipc_endpoint,
+            _studio_ipc_guard: Arc::new(Mutex::new(studio_ipc_srv)),
             event_tx,
             title_schedule_lock: std::sync::Mutex::new(()),
             notify_task: Mutex::new(Some(notify_task)),
@@ -479,6 +498,7 @@ impl WorkbenchBackend {
             let _ = item.endpoint;
         }
         drop(guard);
+        self._studio_ipc_guard.lock().await.shutdown();
         if let Ok(host) = Arc::try_unwrap(self.zpf_host) {
             host.shutdown().await;
         }
@@ -493,6 +513,8 @@ impl WorkbenchBackend {
             item._ipc_guard.lock().await.shutdown();
             let _ = item.endpoint;
         }
+        drop(guard);
+        self._studio_ipc_guard.lock().await.shutdown();
     }
 }
 

@@ -86,7 +86,7 @@ pub async fn try_llm_copilot_generate(
             allow_shell: false,
             allow_file_write: false,
             allowed_tools: Vec::new(),
-            disallowed_tools: Vec::new(),
+            disallowed_tools: zf_orchestrator::execenv::native_ask_disallowed_tools(),
             zf_bin_path: String::new(),
         },
         resume_session_id: None,
@@ -1155,7 +1155,7 @@ mod tests {
 
         let sessions = tokio::sync::Mutex::new(std::collections::HashMap::new());
         // 不传 session_id，验证可自动定位最新历史会话
-        let snap = get_studio_copilot_state(&data_dir, &sessions, None).await;
+        let snap = get_studio_copilot_state(&data_dir, &sessions, None, None).await;
         assert_eq!(snap.session_id.as_deref(), Some("restore-s1"));
         assert!(!snap.busy);
         assert_eq!(snap.runtime_id.as_deref(), Some("codex"));
@@ -1219,7 +1219,7 @@ mod tests {
         let sessions = tokio::sync::Mutex::new(map);
 
         // 即使前端传入了已不存在的旧 session_id，也自动接管后台正在运行的活跃会话
-        let snap = get_studio_copilot_state(&data_dir, &sessions, Some("stale-empty")).await;
+        let snap = get_studio_copilot_state(&data_dir, &sessions, Some("stale-empty"), None).await;
         assert_eq!(snap.session_id.as_deref(), Some("live-s1"));
         assert!(snap.busy);
         let active = snap.active_turn.expect("active turn present");
@@ -1229,6 +1229,158 @@ mod tests {
         assert_eq!(active.tool_calls.len(), 1);
         assert_eq!(active.tool_calls[0]["status"], "running");
         assert_eq!(active.work_entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn studio_approval_hub_roundtrip_hook_and_cancel() {
+        use zf_contracts::ipc::{IpcCommand, IpcResponse};
+        use zf_contracts::model::{
+            ApprovalPayload, ApprovalVerdict, AskOption, AskQuestionItem, RunRole, RunTokenClaims,
+        };
+        use zf_host::IpcCommandHandler;
+
+        let (tx, mut rx) = broadcast::channel::<WorkbenchEvent>(32);
+        let hub = StudioApprovalHub::new(tx);
+        let handler = StudioApprovalIpcHandler::new(hub.clone());
+        let claims = RunTokenClaims {
+            token_id: "stok-test".into(),
+            role: RunRole::Orchestrator,
+            workspace_id: "_studio_workspace".into(),
+            flow_id: "studio-s-ask".into(),
+            node_key: Some("studio-copilot".into()),
+            agent_run_id: None,
+            parent_run_id: None,
+            allowed_artifacts: Vec::new(),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        };
+
+        // 1. HookPreTool：原生提问工具必须拦截，常规 Bash 放行
+        let deny_ask = handler
+            .handle(
+                &claims,
+                IpcCommand::HookPreTool {
+                    tool_name: "AskUserQuestion".into(),
+                    arguments_json: "{}".into(),
+                    call_id: None,
+                },
+            )
+            .await;
+        match deny_ask {
+            IpcResponse::Ok { data } => assert_eq!(data["decision"], "deny"),
+            other => panic!("预期 deny，实际 {other:?}"),
+        }
+        let allow_bash = handler
+            .handle(
+                &claims,
+                IpcCommand::HookPreTool {
+                    tool_name: "Bash".into(),
+                    arguments_json: r#"{"command":"zf wf lint draft.workflow.yaml"}"#.into(),
+                    call_id: None,
+                },
+            )
+            .await;
+        match allow_bash {
+            IpcResponse::Ok { data } => assert_eq!(data["decision"], "allow"),
+            other => panic!("预期 allow，实际 {other:?}"),
+        }
+
+        // 2. Ask 挂起 -> 广播审批事件 -> 前端 submit 立即唤醒返回裁决
+        let handler_arc = Arc::new(handler);
+        let h_ask = Arc::clone(&handler_arc);
+        let claims_ask = claims.clone();
+        let ask_task = tokio::spawn(async move {
+            h_ask
+                .handle(
+                    &claims_ask,
+                    IpcCommand::Ask {
+                        payload: ApprovalPayload::ask(vec![AskQuestionItem {
+                            header: "审批策略".into(),
+                            question: "上线前是否需要人工门禁？".into(),
+                            options: vec![
+                                AskOption {
+                                    label: "需要（推荐）".into(),
+                                    description: "关键节点人工把关".into(),
+                                    preview: None,
+                                },
+                                AskOption {
+                                    label: "全自动".into(),
+                                    description: "无人工阻塞".into(),
+                                    preview: None,
+                                },
+                            ],
+                            multi_select: false,
+                        }]),
+                        resume_session_id: None,
+                    },
+                )
+                .await
+        });
+
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("应及时收到 studio-copilot-approval 事件")
+            .unwrap();
+        assert_eq!(ev.event, "zeroflow://studio-copilot-approval");
+        let pending = hub.list_pending("studio-s-ask");
+        assert_eq!(pending.len(), 1);
+        let apr_id = pending[0].approval_id.clone();
+
+        hub.submit(
+            "studio-s-ask",
+            &apr_id,
+            ApprovalVerdict::Answered {
+                answers: serde_json::json!({ "审批策略": "需要（推荐）" }),
+                notes: std::collections::BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let ask_resp = ask_task.await.unwrap();
+        match ask_resp {
+            IpcResponse::Approved {
+                approval_id,
+                verdict: ApprovalVerdict::Answered { answers, .. },
+                ..
+            } => {
+                assert_eq!(approval_id, apr_id);
+                assert_eq!(answers["审批策略"].as_str(), Some("需要（推荐）"));
+            }
+            other => panic!("预期 Approved::Answered，实际 {other:?}"),
+        }
+        assert!(hub.list_pending("studio-s-ask").is_empty());
+
+        // 3. PermissionRequest 挂起后 cancel_session 应立即解除阻塞并返回 Deny
+        let h_perm = Arc::clone(&handler_arc);
+        let claims_perm = claims.clone();
+        let perm_task = tokio::spawn(async move {
+            h_perm
+                .handle(
+                    &claims_perm,
+                    IpcCommand::PermissionRequest {
+                        payload: ApprovalPayload::Permission {
+                            title: "覆盖草稿".into(),
+                            action: "file:overwrite".into(),
+                            resource: "draft.workflow.yaml".into(),
+                            reason: "全量重建工作流".into(),
+                        },
+                        resume_session_id: None,
+                    },
+                )
+                .await
+        });
+        while hub.list_pending("studio-s-ask").is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        hub.cancel_session("studio-s-ask");
+        let perm_resp = perm_task.await.unwrap();
+        assert!(matches!(
+            perm_resp,
+            IpcResponse::Approved {
+                verdict: ApprovalVerdict::Deny { .. },
+                ..
+            }
+        ));
+        assert!(hub.list_pending("studio-s-ask").is_empty());
     }
 }
 
@@ -1470,6 +1622,319 @@ pub struct StudioCopilotSessionSnapshot {
     pub active_turn: Option<StudioCopilotActiveTurnSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_proposal: Option<StudioCopilotProposalSnapshot>,
+    #[serde(default)]
+    pub pending_approvals: Vec<zf_store::ApprovalRecord>,
+}
+
+/// 编排助手独立审批通道状态变更事件载荷（事件名：`zeroflow://studio-copilot-approval`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCopilotApprovalEventPayload {
+    pub session_id: String,
+    pub approvals: Vec<zf_store::ApprovalRecord>,
+}
+
+struct StudioApprovalEntry {
+    record: zf_store::ApprovalRecord,
+    waiter: Option<tokio::sync::oneshot::Sender<zf_contracts::model::ApprovalVerdict>>,
+}
+
+/// 编排助手专属轻量内存审批中心（仅服务编排助手抽屉内的 `zf_ask` / `zf_permission_request`，
+/// 不写入业务工作区 SQLite `approvals` 表，也不污染全局决策收件箱）。
+#[derive(Clone)]
+pub struct StudioApprovalHub {
+    entries: Arc<std::sync::Mutex<std::collections::HashMap<String, StudioApprovalEntry>>>,
+    event_tx: broadcast::Sender<WorkbenchEvent>,
+}
+
+impl StudioApprovalHub {
+    pub fn new(event_tx: broadcast::Sender<WorkbenchEvent>) -> Self {
+        Self {
+            entries: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            event_tx,
+        }
+    }
+
+    /// 列出指定编排助手会话当前待处理的全部提问与权限申请（按创建时间升序）。
+    pub fn list_pending(&self, session_id: &str) -> Vec<zf_store::ApprovalRecord> {
+        let guard = match self.entries.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut list: Vec<zf_store::ApprovalRecord> = guard
+            .values()
+            .filter(|e| {
+                e.record.flow_id == session_id
+                    && e.record.status == zf_contracts::model::ApprovalStatus::Pending
+            })
+            .map(|e| e.record.clone())
+            .collect();
+        list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        list
+    }
+
+    fn emit_session_approvals(&self, session_id: &str) {
+        let payload = StudioCopilotApprovalEventPayload {
+            session_id: session_id.to_string(),
+            approvals: self.list_pending(session_id),
+        };
+        if let Ok(val) = serde_json::to_value(payload) {
+            let _ = self.event_tx.send(WorkbenchEvent {
+                event: "zeroflow://studio-copilot-approval".into(),
+                payload: val,
+            });
+        }
+    }
+
+    /// 创建一条编排助手待审批项并阻塞等待前端抽屉提交裁决（或会话中止取消）。
+    pub async fn request_blocking(
+        &self,
+        session_id: &str,
+        node_key: &str,
+        kind: zf_contracts::model::ApprovalKind,
+        payload: zf_contracts::model::ApprovalPayload,
+        resume_session_id: Option<&str>,
+    ) -> Result<(String, zf_contracts::model::ApprovalVerdict), String> {
+        let approval_id = format!(
+            "sapr-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        );
+        let record = zf_store::ApprovalRecord {
+            approval_id: approval_id.clone(),
+            flow_id: session_id.to_string(),
+            node_key: node_key.to_string(),
+            kind,
+            status: zf_contracts::model::ApprovalStatus::Pending,
+            payload,
+            verdict: None,
+            resume_session_id: resume_session_id.map(ToString::to_string),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            resolved_at: None,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut guard = match self.entries.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.insert(
+                approval_id.clone(),
+                StudioApprovalEntry {
+                    record,
+                    waiter: Some(tx),
+                },
+            );
+        }
+        self.emit_session_approvals(session_id);
+
+        match rx.await {
+            Ok(verdict) => Ok((approval_id, verdict)),
+            Err(_) => {
+                // 等待者被意外丢弃时确保清理条目并通知前端
+                let mut guard = match self.entries.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                guard.remove(&approval_id);
+                drop(guard);
+                self.emit_session_approvals(session_id);
+                Err("编排助手会话已中止或重置，提问/审批已取消".into())
+            }
+        }
+    }
+
+    /// 由前端抽屉提交提问回答或权限裁决，立即唤醒挂起的 `zf_ask` / `zf_permission_request`。
+    pub fn submit(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        verdict: zf_contracts::model::ApprovalVerdict,
+    ) -> Result<zf_store::ApprovalRecord, String> {
+        let mut entry = {
+            let mut guard = match self.entries.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let matched = guard
+                .get(approval_id)
+                .is_some_and(|e| session_id.is_empty() || e.record.flow_id == session_id);
+            if !matched {
+                return Err(format!("编排助手待审批项 `{approval_id}` 不存在或已处理"));
+            }
+            guard
+                .remove(approval_id)
+                .ok_or_else(|| format!("编排助手待审批项 `{approval_id}` 不存在或已处理"))?
+        };
+        let target_sid = entry.record.flow_id.clone();
+        entry.record.status = zf_contracts::model::ApprovalStatus::Resolved;
+        entry.record.verdict = Some(verdict.clone());
+        entry.record.resolved_at = Some(chrono::Utc::now().to_rfc3339());
+        if let Some(tx) = entry.waiter.take() {
+            let _ = tx.send(verdict);
+        }
+        self.emit_session_approvals(&target_sid);
+        Ok(entry.record)
+    }
+
+    /// 中止、重置或退出编排助手会话时取消该会话全部挂起的提问/审批，避免子进程阻塞泄漏。
+    pub fn cancel_session(&self, session_id: &str) {
+        let removed: Vec<StudioApprovalEntry> = {
+            let mut guard = match self.entries.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, e)| e.record.flow_id == session_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        if removed.is_empty() {
+            return;
+        }
+        for mut entry in removed {
+            if let Some(tx) = entry.waiter.take() {
+                let fallback = match entry.record.kind {
+                    zf_contracts::model::ApprovalKind::Permission => {
+                        zf_contracts::model::ApprovalVerdict::Deny {
+                            reason: "编排助手会话已中止".into(),
+                        }
+                    }
+                    _ => zf_contracts::model::ApprovalVerdict::Dismissed {
+                        reason: Some("编排助手会话已中止".into()),
+                    },
+                };
+                let _ = tx.send(fallback);
+            }
+        }
+        self.emit_session_approvals(session_id);
+    }
+}
+
+/// 编排助手专属 IPC 处理器（仅承接 `zf_ask`、`zf_permission_request` 与原生提问拦截 Hook）。
+pub struct StudioApprovalIpcHandler {
+    hub: StudioApprovalHub,
+}
+
+impl StudioApprovalIpcHandler {
+    pub fn new(hub: StudioApprovalHub) -> Self {
+        Self { hub }
+    }
+}
+
+#[async_trait::async_trait]
+impl zf_host::IpcCommandHandler for StudioApprovalIpcHandler {
+    async fn handle(
+        &self,
+        claims: &zf_contracts::model::RunTokenClaims,
+        cmd: zf_contracts::ipc::IpcCommand,
+    ) -> zf_contracts::ipc::IpcResponse {
+        use zf_contracts::ipc::{IpcCommand, IpcResponse};
+        use zf_contracts::model::ApprovalKind;
+
+        let node_key = claims.node_key.as_deref().unwrap_or("studio-copilot");
+        match cmd {
+            IpcCommand::Ask {
+                payload,
+                resume_session_id,
+            } => match self
+                .hub
+                .request_blocking(
+                    &claims.flow_id,
+                    node_key,
+                    ApprovalKind::Question,
+                    payload,
+                    resume_session_id.as_deref(),
+                )
+                .await
+            {
+                Ok((approval_id, verdict)) => IpcResponse::Approved {
+                    approval_id,
+                    verdict,
+                    threads: Vec::new(),
+                },
+                Err(message) => IpcResponse::Err {
+                    code: "STUDIO_ASK_CANCELLED".into(),
+                    message,
+                },
+            },
+            IpcCommand::PermissionRequest {
+                payload,
+                resume_session_id,
+            } => match self
+                .hub
+                .request_blocking(
+                    &claims.flow_id,
+                    node_key,
+                    ApprovalKind::Permission,
+                    payload,
+                    resume_session_id.as_deref(),
+                )
+                .await
+            {
+                Ok((approval_id, verdict)) => IpcResponse::Approved {
+                    approval_id,
+                    verdict,
+                    threads: Vec::new(),
+                },
+                Err(message) => IpcResponse::Err {
+                    code: "STUDIO_PERMISSION_CANCELLED".into(),
+                    message,
+                },
+            },
+            IpcCommand::HookPreTool {
+                tool_name,
+                arguments_json,
+                ..
+            } => {
+                let opts = zf_contracts::hook_rules::PreToolRuleOptions {
+                    workspace_root: None,
+                    disallow_native_ask: true,
+                    disallow_native_subagent: false,
+                    readonly_zeroflow: false,
+                    allow_shell: true,
+                    zf_bin: None,
+                    protect_secrets: false,
+                    forbidden_write_paths: Vec::new(),
+                    shell_mode: Some(zf_contracts::agent::ShellMode::Full),
+                    write_scope: Some(zf_contracts::agent::WriteScope::Workspace),
+                    stage_dir: None,
+                    allowed_write_paths: Vec::new(),
+                    extra_denied_shell_patterns: Vec::new(),
+                };
+                match zf_contracts::hook_rules::evaluate_pre_tool(
+                    &tool_name,
+                    &arguments_json,
+                    &opts,
+                ) {
+                    zf_contracts::hook_rules::PreToolVerdict::Allow => IpcResponse::Ok {
+                        data: serde_json::json!({ "decision": "allow" }),
+                    },
+                    zf_contracts::hook_rules::PreToolVerdict::Deny(reason) => IpcResponse::Ok {
+                        data: serde_json::json!({
+                            "decision": "deny",
+                            "reason": reason,
+                        }),
+                    },
+                }
+            }
+            _ => IpcResponse::Err {
+                code: "STUDIO_UNSUPPORTED".into(),
+                message: "编排工坊内置助手仅支持 `zf_ask`、`zf_permission_request` 与 `zf wf lint/dry-run` 等本地工作流工具，不支持运行期节点编排命令".into(),
+            },
+        }
+    }
+}
+
+struct StudioTokenRevokeGuard {
+    signer: zf_host::RunTokenSigner,
+    token_id: String,
+}
+
+impl Drop for StudioTokenRevokeGuard {
+    fn drop(&mut self) {
+        self.signer.revoke_token_id(&self.token_id);
+    }
 }
 
 /// 单个活跃轮次的内存流式缓冲（使用短锁 `std::sync::Mutex`，绝不跨 `.await` 持有）。
@@ -1868,6 +2333,7 @@ pub async fn get_studio_copilot_state(
     data_dir: &Path,
     sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
     requested_session_id: Option<&str>,
+    approval_hub: Option<&StudioApprovalHub>,
 ) -> StudioCopilotSessionSnapshot {
     let sessions_root = data_dir.join("studio_workspace").join("sessions");
     let cleaned_req = requested_session_id
@@ -1927,6 +2393,7 @@ pub async fn get_studio_copilot_state(
             turns: Vec::new(),
             active_turn: None,
             latest_proposal: None,
+            pending_approvals: Vec::new(),
         };
     };
 
@@ -2044,6 +2511,10 @@ pub async fn get_studio_copilot_state(
         None => (false, None, None, None),
     };
 
+    let pending_approvals = approval_hub
+        .map(|h| h.list_pending(&sid))
+        .unwrap_or_default();
+
     StudioCopilotSessionSnapshot {
         session_id: Some(sid),
         workspace_dir: session_dir.display().to_string(),
@@ -2053,6 +2524,7 @@ pub async fn get_studio_copilot_state(
         turns,
         active_turn,
         latest_proposal,
+        pending_approvals,
     }
 }
 
@@ -2331,7 +2803,9 @@ pub fn prepare_studio_workspace(
 ## 修改规范\n\
 1. 优先读取 `draft.workflow.yaml`，修改时保留无关节点、连线、门禁与配置。\n\
 2. 需要改动画布时，直接更新 `draft.workflow.yaml`；若无文件写入权限，请在回复中给出唯一一个完整的 ```yaml 代码块。\n\
-3. 严禁修改工作区外的文件，使用清晰的中文回复。\n";
+3. 严禁调用原生提问工具（`AskUserQuestion` / `ask_user` / `request_user_input`）；需向用户提问确认或申请高风险操作权限时，统一调用 `zeroflow-ui` MCP 的 `zf_ask` / `zf_permission_request`（或同源 CLI `zf ask` / `zf permission request`）。\n\
+4. `zf` 已预置在当前环境 `PATH` 与 `$ZF_BIN` 中，修改草稿后必须运行 `zf wf lint draft.workflow.yaml` 与 `zf wf dry-run draft.workflow.yaml` 验证。\n\
+5. 严禁修改工作区外的文件，使用清晰的中文回复。\n";
     for target_dir in [&ws_root, &session_dir] {
         let _ = fs::write(target_dir.join("AGENTS.md"), guide_md);
         let _ = fs::write(target_dir.join("CLAUDE.md"), guide_md);
@@ -3086,6 +3560,9 @@ pub async fn run_studio_copilot_chat(
     builtins_root: &Path,
     store: &Store,
     zpf_host: &ZeroFlowZpfHost,
+    signer: &zf_host::RunTokenSigner,
+    studio_ipc_endpoint: &str,
+    approval_hub: &StudioApprovalHub,
     event_tx: &broadcast::Sender<WorkbenchEvent>,
     sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
     req: &StudioCopilotChatRequest,
@@ -3125,6 +3602,9 @@ pub async fn run_studio_copilot_chat(
         builtins_root,
         store,
         zpf_host,
+        signer,
+        studio_ipc_endpoint,
+        approval_hub,
         event_tx,
         sessions,
         &active_buffer,
@@ -3133,6 +3613,9 @@ pub async fn run_studio_copilot_chat(
         t0,
     )
     .await;
+
+    // 退出时兜底清理可能残留的挂起审批，避免异常/中断路径下前端残留无效提问卡片
+    approval_hub.cancel_session(&req.session_id);
 
     // 统一在所有退出路径清理活跃态并广播 turn_end，确保刷新重连的前端可靠收尾
     let (end_rt, end_model, is_err) = match &result {
@@ -3176,6 +3659,9 @@ async fn run_studio_copilot_chat_inner(
     builtins_root: &Path,
     store: &Store,
     zpf_host: &ZeroFlowZpfHost,
+    signer: &zf_host::RunTokenSigner,
+    studio_ipc_endpoint: &str,
+    _approval_hub: &StudioApprovalHub,
     event_tx: &broadcast::Sender<WorkbenchEvent>,
     sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
     active_buffer: &Arc<std::sync::Mutex<ActiveCopilotStreamBuffer>>,
@@ -3328,32 +3814,76 @@ async fn run_studio_copilot_chat_inner(
         }
     }
 
-    let env: Vec<EnvPair> = cfg
-        .env
-        .iter()
-        .map(|(key, value)| EnvPair {
-            key: key.clone(),
-            value: value.clone(),
+    // 解析同版本 `zf` 二进制并签发编排助手专属 RunToken（退出自动吊销）
+    let zf_bin = zf_orchestrator::execenv::resolve_zf_binary(builtins_root);
+    let token_id = format!("stok-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let run_token = signer
+        .sign(&zf_contracts::model::RunTokenClaims {
+            token_id: token_id.clone(),
+            role: zf_contracts::model::RunRole::Orchestrator,
+            workspace_id: "_studio_workspace".to_string(),
+            flow_id: req.session_id.clone(),
+            node_key: Some("studio-copilot".to_string()),
+            agent_run_id: None,
+            parent_run_id: None,
+            allowed_artifacts: Vec::new(),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(24),
         })
-        .collect();
+        .map_err(|e| format!("签发编排助手会话令牌失败: {e}"))?;
+    let _token_guard = StudioTokenRevokeGuard {
+        signer: signer.clone(),
+        token_id,
+    };
 
     // 在独立暂存目录构建无污染双形态 Skill 挂载包（flat/ + plugin/），避免把工作区 CLAUDE.md/AGENTS.md 混入 --add-dir
     let copilot_skill_ids = vec!["zf-workflow-studio".to_string()];
-    let skill_roots = match zf_orchestrator::execenv::skill_bundle::build_skill_bundle(
-        &stage_dir,
-        &copilot_skill_ids,
-        &[],
-        None,
-        &ws.session_dir,
-        builtins_root,
-    ) {
-        Ok(bundle) if !bundle.skills.is_empty() => vec![bundle.root_spec],
-        Ok(_) => Vec::new(),
-        Err(err) => {
-            eprintln!("[zf-copilot] 警告: 构建 Studio 技能挂载包失败，将降级为空 skill_roots: {err}");
-            Vec::new()
-        }
+    let (skill_roots, skills_flat_dir) =
+        match zf_orchestrator::execenv::skill_bundle::build_skill_bundle(
+            &stage_dir,
+            &copilot_skill_ids,
+            &[],
+            None,
+            &ws.session_dir,
+            builtins_root,
+        ) {
+            Ok(bundle) if !bundle.skills.is_empty() => {
+                let flat_dir = bundle.root_spec.root_dir.clone();
+                (vec![bundle.root_spec], Some(flat_dir))
+            }
+            Ok(_) => (Vec::new(), None),
+            Err(err) => {
+                eprintln!("[zf-copilot] 警告: 构建 Studio 技能挂载包失败，将降级为空 skill_roots: {err}");
+                (Vec::new(), None)
+            }
+        };
+
+    let mcp_servers = if target_caps.supports_mcp {
+        vec![zf_orchestrator::execenv::build_zeroflow_ui_mcp_spec(
+            &zf_bin,
+            studio_ipc_endpoint,
+            &run_token,
+            &req.session_id,
+            "studio-copilot",
+            &stage_dir,
+            &ws.session_dir,
+            Some("ask,permission"),
+        )]
+    } else {
+        Vec::new()
     };
+    let hooks = zf_orchestrator::execenv::build_native_ask_guard_hooks(&target_caps.hooks, &zf_bin);
+    let disallowed_tools = zf_orchestrator::execenv::native_ask_disallowed_tools();
+    let env = zf_orchestrator::execenv::build_non_workflow_zf_env(
+        &cfg.env,
+        &zf_bin,
+        studio_ipc_endpoint,
+        &run_token,
+        &req.session_id,
+        "studio-copilot",
+        &stage_dir,
+        &ws.session_dir,
+        skills_flat_dir.as_deref(),
+    );
 
     let build_exec_req = |handoff: Option<&str>, resume_sid: Option<String>| -> ExecRequest {
         let prompt = match handoff {
@@ -3371,16 +3901,16 @@ async fn run_studio_copilot_chat_inner(
             prompt,
             attachments: exec_attachments.clone(),
             env: env.clone(),
-            mcp_servers: Vec::new(),
-            hooks: Vec::new(),
+            mcp_servers: mcp_servers.clone(),
+            hooks: hooks.clone(),
             skill_roots: skill_roots.clone(),
-            // Studio Copilot 运行于独立内置工作区 `ws.session_dir`，必须保持允许 Shell 与文件读写、无禁用工具列表。
+            // Studio Copilot 运行于独立内置工作区 `ws.session_dir`：保持允许 Shell 与文件读写，同时禁用原生提问工具并注入 `zf` 路径
             tool_policy: ToolPolicySpec {
                 allow_shell: true,
                 allow_file_write: true,
                 allowed_tools: Vec::new(),
-                disallowed_tools: Vec::new(),
-                zf_bin_path: String::new(),
+                disallowed_tools: disallowed_tools.clone(),
+                zf_bin_path: zf_bin.clone(),
             },
             resume_session_id: resume_sid,
         }

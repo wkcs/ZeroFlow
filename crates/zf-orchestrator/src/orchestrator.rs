@@ -31,7 +31,7 @@ use zf_contracts::zeroflow_checker::checker::{ArtifactKind, CheckRequest, Severi
 use zf_contracts::zeroflow_notifier::notifier::{Notification, NotifyKind};
 use zf_contracts::zeroflow_runtime::adapter::AgentSession;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ToolPolicySpec,
+    AgentEvent, AttachmentItem, ExecRequest, ToolPolicySpec,
 };
 use zf_contracts::zeroflow_vcs::vcs::{WorktreeLease, WorktreeSpec};
 use zf_engine::{render_review_feedback, EngineError, NodeReportOutcome, WorkflowEngine};
@@ -3443,14 +3443,82 @@ impl OrchestratorService {
             }
         }
 
-        let env: Vec<EnvPair> = rt_cfg
-            .env
-            .iter()
-            .map(|(key, value)| EnvPair {
-                key: key.clone(),
-                value: value.clone(),
+        let zf_bin = crate::execenv::resolve_zf_binary(self.engine.template_root());
+        let token_id = format!("tok-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let run_token = self
+            .signer
+            .sign(&RunTokenClaims {
+                token_id: token_id.clone(),
+                role: RunRole::Orchestrator,
+                workspace_id: self.workspace_id.clone(),
+                flow_id: flow_id.to_string(),
+                node_key: Some("_orchestrator".to_string()),
+                agent_run_id: None,
+                parent_run_id: None,
+                allowed_artifacts: Vec::new(),
+                expires_at: Utc::now() + chrono::Duration::hours(24),
             })
-            .collect();
+            .map_err(|e| OrchestratorError::Runtime(e.to_string()))?;
+        let _token_guard = TokenRevokeGuard {
+            signer: self.signer.clone(),
+            token_id: token_id.clone(),
+        };
+
+        // 在独立暂存目录构建普通对话内置规范技能（`zf-chat`）挂载包
+        let chat_skill_ids = vec!["zf-chat".to_string()];
+        let (skill_roots, skills_flat_dir, chat_skill_md_path) =
+            match crate::execenv::skill_bundle::build_skill_bundle(
+                &stage_dir,
+                &chat_skill_ids,
+                &[],
+                None,
+                self.engine.workspace_root(),
+                self.engine.template_root(),
+            ) {
+                Ok(bundle) if !bundle.skills.is_empty() => {
+                    let flat_dir = bundle.root_spec.root_dir.clone();
+                    let skill_md = bundle
+                        .skills
+                        .first()
+                        .map(|s| s.skill_md_path.display().to_string());
+                    (vec![bundle.root_spec], Some(flat_dir), skill_md)
+                }
+                _ => (Vec::new(), None, None),
+            };
+
+        let mcp_servers = if target_caps.supports_mcp {
+            vec![crate::execenv::build_zeroflow_ui_mcp_spec(
+                &zf_bin,
+                &self.socket_endpoint,
+                &run_token,
+                flow_id,
+                "_orchestrator",
+                &stage_dir,
+                self.engine.workspace_root(),
+                Some("ask,permission"),
+            )]
+        } else {
+            Vec::new()
+        };
+        let hooks = crate::execenv::build_native_ask_guard_hooks(&target_caps.hooks, &zf_bin);
+        let disallowed_tools = crate::execenv::native_ask_disallowed_tools();
+        let env = crate::execenv::build_non_workflow_zf_env(
+            &rt_cfg.env,
+            &zf_bin,
+            &self.socket_endpoint,
+            &run_token,
+            flow_id,
+            "_orchestrator",
+            &stage_dir,
+            self.engine.workspace_root(),
+            skills_flat_dir.as_deref(),
+        );
+        let plain_system_prompt = build_plain_chat_system_prompt(
+            target_caps.supports_mcp,
+            target_caps.skill_delivery,
+            chat_skill_md_path.as_deref(),
+        );
+
         let build_exec_req = |resume_sid: Option<String>, handoff: Option<&str>| {
             // 交接块（如有）置于用户消息之前，其余内容均为用户原文与中性附件清单
             let prompt = compose_plain_chat_prompt(&prompt_text, handoff);
@@ -3461,20 +3529,20 @@ impl OrchestratorService {
                 reasoning_effort: effort.clone(),
                 binary_path: rt_cfg.binary_path.clone(),
                 extra_args: rt_cfg.extra_args.clone(),
-                // 纯原生：不注入任何系统提示词、Skill、Hook 或 MCP，工具策略不附加任何限制
-                system_prompt: String::new(),
+                // 普通对话保持开发工具自由度，仅注入 `zf-chat` 交互规范、禁用原生提问并接入 `zeroflow-ui` MCP 与 `zf` CLI PATH
+                system_prompt: plain_system_prompt.clone(),
                 prompt,
                 attachments: runtime_atts.clone(),
                 env: env.clone(),
-                mcp_servers: Vec::new(),
-                hooks: Vec::new(),
-                skill_roots: Vec::new(),
+                mcp_servers: mcp_servers.clone(),
+                hooks: hooks.clone(),
+                skill_roots: skill_roots.clone(),
                 tool_policy: ToolPolicySpec {
                     allow_shell: true,
                     allow_file_write: true,
                     allowed_tools: Vec::new(),
-                    disallowed_tools: Vec::new(),
-                    zf_bin_path: String::new(),
+                    disallowed_tools: disallowed_tools.clone(),
+                    zf_bin_path: zf_bin.clone(),
                 },
                 resume_session_id: resume_sid,
             }
@@ -3552,6 +3620,7 @@ impl OrchestratorService {
                     flow_id,
                     &rt_id,
                     model.as_deref(),
+                    &token_id,
                     exec_req,
                     on_delta.clone(),
                 )
@@ -3772,6 +3841,7 @@ impl OrchestratorService {
         flow_id: &str,
         runtime_id: &str,
         model_id: Option<&str>,
+        token_id: &str,
         exec_req: ExecRequest,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<PlainChatRunOutcome, String> {
@@ -3783,6 +3853,13 @@ impl OrchestratorService {
             runtime_id.to_string(),
         );
         let active_token = active_guard.token;
+        let _ = self.active_runs.attach_token_id(
+            flow_id,
+            None,
+            None,
+            active_token,
+            token_id.to_string(),
+        );
         let session = match adapter.execute(exec_req, InvokeOpts::default()).await {
             Ok(WitResult::Ok(s)) => Arc::new(s),
             Ok(WitResult::Err(err)) => return Err(err),
@@ -12323,6 +12400,35 @@ fn compose_plain_chat_prompt(prompt_text: &str, handoff: Option<&str>) -> String
         Some(block) if !block.trim().is_empty() => format!("{block}\n\n{prompt_text}"),
         _ => prompt_text.to_string(),
     }
+}
+
+/// 组装普通对话模式的轻量系统提示词：保持普通开发自由度，仅收口人机交互与 `zf` 工具规范（`zf-chat`）。
+fn build_plain_chat_system_prompt(
+    supports_mcp: bool,
+    skill_delivery: zf_contracts::zeroflow_runtime::types::SkillDeliveryMode,
+    chat_skill_md_path: Option<&str>,
+) -> String {
+    let mut out = String::from(
+        "你在 ZeroFlow 桌面端的普通对话模式中运行，遵循内置交互规范技能 `zf-chat`：\n\
+         - 严禁调用运行时原生提问工具（`AskUserQuestion`、`ask_user`、`question`、`request_user_input`、`ask_human`），它们已被 ZeroFlow 禁用。\n",
+    );
+    if supports_mcp {
+        out.push_str(
+            "- 需要向人类做多选澄清、方案拍板或申请高风险/越界操作授权时，优先调用 `zeroflow-ui` MCP 的 `zf_ask` 或 `zf_permission_request`（阻塞等待桌面端卡片裁决并直接返回结果）；`zf` CLI 亦已预置在 `PATH` 与 `$ZF_BIN` 中，必要时可使用同源命令 `zf ask` / `zf permission request`。\n",
+        );
+    } else {
+        out.push_str(
+            "- 当前运行时不支持 MCP；需要向人类做多选澄清、方案拍板或申请高风险/越界操作授权时，请直接通过 Shell 运行已预置在 `PATH` / `$ZF_BIN` 中的 `zf ask` 或 `zf permission request`（阻塞等待桌面端卡片裁决并直接返回结果）。\n",
+        );
+    }
+    if skill_delivery == zf_contracts::zeroflow_runtime::types::SkillDeliveryMode::PromptIndexOnly {
+        if let Some(path) = chat_skill_md_path.filter(|s| !s.trim().is_empty()) {
+            out.push_str(&format!(
+                "- 完整交互配方与细则见技能文件：`{path}`（按需读取）。\n"
+            ));
+        }
+    }
+    out
 }
 
 /// 在回退消息后，依据最新 `session_boundary` 之后残留的最后一条有效对话记录同步活跃运行时与模型，

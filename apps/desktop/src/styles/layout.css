@@ -10899,6 +10899,11 @@ button.zf-telemetry-cell:focus-visible {
   padding: 8px 10px 10px;
 }
 
+.zf-studio-copilot-popover .zf-inline-approval-shell {
+  max-width: none;
+  padding: 6px 10px 4px;
+}
+
 /* .zfw 多文件工作流包资产编辑器 */
 .zf-pkg-studio {
   display: flex;

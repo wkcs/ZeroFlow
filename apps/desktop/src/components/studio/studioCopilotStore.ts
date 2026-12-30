@@ -9,8 +9,11 @@
 import { useSyncExternalStore } from "react";
 import { api } from "../../api";
 import type {
+  ApprovalRecord,
+  ApprovalVerdict,
   RuntimeView,
   StudioCopilotActiveTurnSnapshot,
+  StudioCopilotApprovalEventPayload,
   StudioCopilotAttachment,
   StudioCopilotDeltaPayload,
   StudioCopilotHistoryRecord,
@@ -55,6 +58,7 @@ export interface StudioCopilotSnapshot {
   proposalExpanded: boolean;
   showYamlPreview: boolean;
   hasUnreadProposal: boolean;
+  pendingApprovals: ApprovalRecord[];
   selectedRuntimeId: string;
   selectedModelId: string;
   selectedEffort: string;
@@ -114,6 +118,7 @@ function createInitialSnapshot(sessionId?: string): StudioCopilotSnapshot {
     proposalExpanded: false,
     showYamlPreview: false,
     hasUnreadProposal: false,
+    pendingApprovals: [],
     selectedRuntimeId: "",
     selectedModelId: "",
     selectedEffort: "",
@@ -574,6 +579,7 @@ function applyBackendSnapshot(
     proposal: nextProposal,
     proposalExpanded: nextProposalExpanded,
     hasUnreadProposal: nextHasUnread,
+    pendingApprovals: snap.pending_approvals ?? [],
     selectedRuntimeId: cur.selectedRuntimeId || snap.runtime_id || "",
     selectedModelId: cur.selectedModelId || snap.model_id || "",
     hydrated: true,
@@ -613,6 +619,33 @@ export async function hydrateStudioCopilotFromBackend(
       setState((cur) => (cur.hydrated ? cur : { ...cur, hydrated: true }));
     }
   }
+}
+
+/** 全局消费 `zeroflow://studio-copilot-approval` 事件，实时同步编排助手待处理提问与权限审批。 */
+export function ingestStudioCopilotApproval(payload: StudioCopilotApprovalEventPayload): void {
+  if (!payload || payload.session_id !== state.sessionId) return;
+  const nextApprovals = Array.isArray(payload.approvals) ? payload.approvals : [];
+  setState((cur) => ({
+    ...cur,
+    pendingApprovals: nextApprovals,
+  }));
+}
+
+/** 提交编排助手独立审批通道的提问回答或权限裁决，唤醒挂起的 `zf_ask` / `zf_permission_request`。 */
+export async function submitStudioCopilotApproval(
+  approvalId: string,
+  verdict: ApprovalVerdict
+): Promise<void> {
+  const sid = state.sessionId;
+  await api.studioCopilotSubmitApproval(sid, approvalId, verdict);
+  setState((cur) =>
+    cur.sessionId === sid
+      ? {
+          ...cur,
+          pendingApprovals: cur.pendingApprovals.filter((a) => a.approval_id !== approvalId),
+        }
+      : cur
+  );
 }
 
 /** 全局消费 `zeroflow://studio-copilot-delta` 事件。 */
@@ -1000,6 +1033,7 @@ export async function resetStudioCopilotSession(): Promise<void> {
     proposalExpanded: false,
     showYamlPreview: false,
     hasUnreadProposal: false,
+    pendingApprovals: [],
     hydrated: true,
   }));
 

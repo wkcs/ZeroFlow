@@ -337,9 +337,13 @@ enum TopCmd {
         #[command(subcommand)]
         sub: MarketCmd,
     },
-    /// 以 stdio 模式运行 ZeroFlow 极简 UI 交互 MCP Server（仅 3 工具：zf_ask / zf_review_request / zf_permission_request）
+    /// 以 stdio 模式运行 ZeroFlow 极简 UI 交互 MCP Server（默认 3 工具：zf_ask / zf_review_request / zf_permission_request）
     #[command(name = "ui-mcp", hide = true)]
-    UiMcp,
+    UiMcp {
+        /// 可选裁剪暴露的工具列表（逗号分隔，例如 `ask,permission`）
+        #[arg(long)]
+        tools: Option<String>,
+    },
     /// ZeroFlow 原生实时钩子执行器（供 Runtime PreToolUse / SessionStart / PostToolUse 调用）
     #[command(hide = true)]
     Hook {
@@ -2310,8 +2314,8 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::var("ZF_RUN_TOKEN").ok())
         .context("缺少作用域令牌：请传入 `--token` 或设置环境变量 `ZF_RUN_TOKEN`")?;
 
-    if matches!(cli.cmd, TopCmd::UiMcp) {
-        return zf_cli::mcp::run_stdio_mcp(socket, token).await;
+    if let TopCmd::UiMcp { tools } = cli.cmd {
+        return zf_cli::mcp::run_stdio_mcp_with_tools(socket, token, tools.as_deref()).await;
     }
 
     let command = match cli.cmd {
@@ -3173,7 +3177,7 @@ async fn main() -> Result<()> {
         | TopCmd::Doctor
         | TopCmd::Serve { .. }
         | TopCmd::Market { .. }
-        | TopCmd::UiMcp
+        | TopCmd::UiMcp { .. }
         | TopCmd::Hook { .. }
         | TopCmd::Plugin { .. } => unreachable!(),
     };

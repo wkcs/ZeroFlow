@@ -34,7 +34,13 @@ interface Props {
   workspaceId: string;
   approvals: ApprovalRecord[];
   onResolved: () => Promise<void>;
-  onOpenApprovalCenter: () => void;
+  onOpenApprovalCenter?: () => void;
+  /** 可选自定义审批提交处理（用于编排助手独立审批通道等非业务工作区场景） */
+  onSubmitVerdict?: (approvalId: string, verdict: ApprovalVerdict) => Promise<void>;
+  /** 权限审批按钮文案范围：workflow 显示「本节点/本工作流允许」，session 仅显示「本会话允许」 */
+  permissionScopeMode?: "workflow" | "session";
+  /** 非工作流会话可隐藏 `_orchestrator` / `studio-copilot` 内部节点标识 */
+  hideNodeBadge?: boolean;
 }
 
 const KIND_META: Record<ApprovalKind, { label: string; tone: "accent" | "warn" | "info" }> = {
@@ -50,6 +56,9 @@ export function InlineApprovalDock({
   approvals,
   onResolved,
   onOpenApprovalCenter,
+  onSubmitVerdict,
+  permissionScopeMode = "workflow",
+  hideNodeBadge = false,
 }: Props) {
   const pending = approvals.filter((a) => a.status === "pending");
   const [index, setIndex] = useState(0);
@@ -174,7 +183,11 @@ export function InlineApprovalDock({
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      await api.submitApproval(workspaceId, active.approval_id, verdict);
+      if (onSubmitVerdict) {
+        await onSubmitVerdict(active.approval_id, verdict);
+      } else {
+        await api.submitApproval(workspaceId, active.approval_id, verdict);
+      }
       await onResolved();
       return true;
     } catch (e) {
@@ -237,7 +250,9 @@ export function InlineApprovalDock({
               <FileCode2 size={13} strokeWidth={1.5} />
             )}
             <span className="zf-inline-approval-kind">{meta.label}</span>
-            <code className="zf-inline-approval-node">{active.node_key}</code>
+            {!hideNodeBadge && (
+              <code className="zf-inline-approval-node">{active.node_key}</code>
+            )}
             {collapsed && (
               <span className="zf-inline-approval-collapsed-title zf-truncate">
                 {activeTitle}
@@ -273,15 +288,17 @@ export function InlineApprovalDock({
                 </button>
               </div>
             )}
-            <button
-              type="button"
-              className="zf-inline-pager-btn"
-              onClick={onOpenApprovalCenter}
-              title="打开决策收件箱"
-              aria-label="打开决策收件箱"
-            >
-              <ExternalLink size={12} />
-            </button>
+            {onOpenApprovalCenter && (
+              <button
+                type="button"
+                className="zf-inline-pager-btn"
+                onClick={onOpenApprovalCenter}
+                title="打开决策收件箱"
+                aria-label="打开决策收件箱"
+              >
+                <ExternalLink size={12} />
+              </button>
+            )}
             <button
               type="button"
               className="zf-inline-pager-btn"
@@ -333,22 +350,35 @@ export function InlineApprovalDock({
               >
                 <CheckCircle2 size={13} /> 允许本次
               </button>
-              <button
-                type="button"
-                className="zf-inline-act-btn is-secondary"
-                disabled={submitting}
-                onClick={() => void submit({ verdict: "allow_for_node" })}
-              >
-                本节点允许
-              </button>
-              <button
-                type="button"
-                className="zf-inline-act-btn is-secondary"
-                disabled={submitting}
-                onClick={() => void submit({ verdict: "allow_for_flow" })}
-              >
-                本工作流允许
-              </button>
+              {permissionScopeMode === "workflow" ? (
+                <>
+                  <button
+                    type="button"
+                    className="zf-inline-act-btn is-secondary"
+                    disabled={submitting}
+                    onClick={() => void submit({ verdict: "allow_for_node" })}
+                  >
+                    本节点允许
+                  </button>
+                  <button
+                    type="button"
+                    className="zf-inline-act-btn is-secondary"
+                    disabled={submitting}
+                    onClick={() => void submit({ verdict: "allow_for_flow" })}
+                  >
+                    本工作流允许
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="zf-inline-act-btn is-secondary"
+                  disabled={submitting}
+                  onClick={() => void submit({ verdict: "allow_for_flow" })}
+                >
+                  本会话允许
+                </button>
+              )}
               <button
                 type="button"
                 className="zf-inline-act-btn is-danger"
@@ -529,13 +559,15 @@ export function InlineApprovalDock({
               >
                 <XCircle size={13} /> 拒绝
               </button>
-              <button
-                type="button"
-                className="zf-inline-act-btn is-ghost"
-                onClick={onOpenApprovalCenter}
-              >
-                查看补丁详情
-              </button>
+              {onOpenApprovalCenter && (
+                <button
+                  type="button"
+                  className="zf-inline-act-btn is-ghost"
+                  onClick={onOpenApprovalCenter}
+                >
+                  查看补丁详情
+                </button>
+              )}
             </div>
           </>
         )}

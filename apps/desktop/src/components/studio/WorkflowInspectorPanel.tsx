@@ -60,7 +60,7 @@ const INPUT_TYPES: Array<{ value: WorkflowInputType; label: string }> = [
 ];
 
 /** 内核强制自动挂载的 Skill 标识，不重复出现在工作流共享候选列表中 */
-const CORE_SKILL_IDS = new Set(["zf-core", "zf-orchestrator", "zf-workflow-studio"]);
+const CORE_SKILL_IDS = new Set(["zf-chat", "zf-core", "zf-orchestrator", "zf-workflow-studio"]);
 
 /** 内核自动挂载的 MCP 标识，不重复出现在工作流共享候选列表中 */
 const CORE_MCP_IDS = new Set(["zeroflow-ui", "zeroflow-core"]);

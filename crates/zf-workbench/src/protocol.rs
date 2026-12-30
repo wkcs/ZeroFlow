@@ -1370,6 +1370,20 @@ pub async fn dispatch_rpc(
             backend.svc_studio_copilot_reset(&p.session_id).await?;
             to_json(serde_json::json!({ "ok": true }))
         }
+        "studio_copilot_submit_approval" => {
+            #[derive(Deserialize)]
+            struct P {
+                session_id: String,
+                approval_id: String,
+                verdict: zf_contracts::model::ApprovalVerdict,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_studio_copilot_submit_approval(
+                &p.session_id,
+                &p.approval_id,
+                p.verdict,
+            )?)
+        }
         "asset_market_catalog" => {
             #[derive(Deserialize)]
             struct P {

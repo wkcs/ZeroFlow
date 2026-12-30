@@ -57,11 +57,116 @@ fn canonical_id_key(id: &Value) -> String {
     serde_json::to_string(id).unwrap_or_default()
 }
 
+/// `zf ui-mcp` 可暴露工具过滤器（缺省全部 3 个；非工作流模式可通过 `--tools ask,permission` 裁剪掉交付件评审工具）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiMcpToolFilter {
+    pub ask: bool,
+    pub review: bool,
+    pub permission: bool,
+}
+
+impl Default for UiMcpToolFilter {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl UiMcpToolFilter {
+    pub const fn all() -> Self {
+        Self {
+            ask: true,
+            review: true,
+            permission: true,
+        }
+    }
+
+    /// 解析逗号分隔的工具白名单（如 `ask,permission` 或 `zf_ask,zf_permission_request`）。
+    /// 空输入或 `all` 返回全量 3 工具。
+    pub fn parse(raw: Option<&str>) -> Self {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::all();
+        };
+        let mut filter = Self {
+            ask: false,
+            review: false,
+            permission: false,
+        };
+        let mut matched_any = false;
+        for part in trimmed.split(',') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "all" | "*" => return Self::all(),
+                "ask" | "zf_ask" => {
+                    filter.ask = true;
+                    matched_any = true;
+                }
+                "review" | "review_request" | "zf_review_request" => {
+                    filter.review = true;
+                    matched_any = true;
+                }
+                "permission" | "permission_request" | "zf_permission_request" => {
+                    filter.permission = true;
+                    matched_any = true;
+                }
+                _ => {}
+            }
+        }
+        if matched_any {
+            filter
+        } else {
+            Self::all()
+        }
+    }
+
+    pub fn allows(&self, tool_name: &str) -> bool {
+        match tool_name {
+            "zf_ask" => self.ask,
+            "zf_review_request" => self.review,
+            "zf_permission_request" => self.permission,
+            _ => false,
+        }
+    }
+
+    pub fn enabled_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.ask {
+            names.push("zf_ask");
+        }
+        if self.review {
+            names.push("zf_review_request");
+        }
+        if self.permission {
+            names.push("zf_permission_request");
+        }
+        names
+    }
+}
+
 pub async fn run_mcp_loop<R, W>(
+    reader: R,
+    writer: W,
+    socket_endpoint: String,
+    run_token: String,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_mcp_loop_with_filter(
+        reader,
+        writer,
+        socket_endpoint,
+        run_token,
+        UiMcpToolFilter::all(),
+    )
+    .await
+}
+
+pub async fn run_mcp_loop_with_filter<R, W>(
     reader: R,
     mut writer: W,
     socket_endpoint: String,
     run_token: String,
+    tool_filter: UiMcpToolFilter,
 ) -> Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -169,7 +274,7 @@ where
                         let resp = JsonRpcResponse {
                             jsonrpc: "2.0",
                             id,
-                            result: Some(json!({ "tools": ui_mcp_tools() })),
+                            result: Some(json!({ "tools": ui_mcp_tools_filtered(tool_filter) })),
                             error: None,
                         };
                         write_json_line(&mut writer, &resp).await?;
@@ -195,6 +300,22 @@ where
                                 id,
                                 format!(
                                     "[MIGRATED_TO_CLI] `{tool_name}` 已从内置 MCP 移除；ZeroFlow v5.0 `zeroflow-ui` 仅保留强 UI 交互工具（zf_ask / zf_review_request / zf_permission_request）。请改用 CLI：`{cli_hint}`"
+                                ),
+                            );
+                            write_json_line(&mut writer, &resp).await?;
+                            continue;
+                        }
+
+                        if matches!(
+                            tool_name.as_str(),
+                            "zf_ask" | "zf_review_request" | "zf_permission_request"
+                        ) && !tool_filter.allows(&tool_name)
+                        {
+                            let enabled = tool_filter.enabled_names().join(" / ");
+                            let resp = tool_error_response(
+                                id,
+                                format!(
+                                    "当前会话模式未启用 `{tool_name}`（当前可用 UI MCP 工具：{enabled}）"
                                 ),
                             );
                             write_json_line(&mut writer, &resp).await?;
@@ -819,8 +940,54 @@ async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, val: &impl Seria
     Ok(())
 }
 
+fn ui_mcp_tools_filtered(filter: UiMcpToolFilter) -> Vec<Value> {
+    ui_mcp_tools()
+        .into_iter()
+        .filter(|tool| {
+            tool.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|name| filter.allows(name))
+        })
+        .collect()
+}
+
 pub async fn run_stdio_mcp(socket_endpoint: String, run_token: String) -> Result<()> {
+    run_stdio_mcp_with_tools(socket_endpoint, run_token, None).await
+}
+
+pub async fn run_stdio_mcp_with_tools(
+    socket_endpoint: String,
+    run_token: String,
+    tools_spec: Option<&str>,
+) -> Result<()> {
+    let env_tools = std::env::var("ZF_UI_MCP_TOOLS").ok();
+    let effective = tools_spec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(env_tools.as_deref());
+    let filter = UiMcpToolFilter::parse(effective);
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
-    run_mcp_loop(stdin, stdout, socket_endpoint, run_token).await
+    run_mcp_loop_with_filter(stdin, stdout, socket_endpoint, run_token, filter).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_filter_parses_default_and_scoped_lists() {
+        assert_eq!(UiMcpToolFilter::parse(None), UiMcpToolFilter::all());
+        assert_eq!(UiMcpToolFilter::parse(Some("")), UiMcpToolFilter::all());
+
+        let f = UiMcpToolFilter::parse(Some("ask,permission"));
+        assert!(f.ask);
+        assert!(f.permission);
+        assert!(!f.review);
+        let names: Vec<String> = ui_mcp_tools_filtered(f)
+            .into_iter()
+            .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(ToString::to_string))
+            .collect();
+        assert_eq!(names, vec!["zf_ask", "zf_permission_request"]);
+    }
 }

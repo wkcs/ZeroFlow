@@ -1983,11 +1983,47 @@ impl EngineIpcHandler {
         tool_name: &str,
         arguments_json: &str,
     ) -> IpcResponse {
-        let floor = self
-            .engine
-            .store()
-            .get_flow(&claims.flow_id)
-            .ok()
+        let flow_rec = self.engine.store().get_flow(&claims.flow_id).ok();
+        // 普通对话模式保持开发自由度，仅强制拦截运行时原生提问工具，不套用工作流安全围栏或 orchestrator zf-only 限制
+        if flow_rec
+            .as_ref()
+            .is_some_and(|f| zf_contracts::dsl::is_plain_chat_workflow_id(&f.workflow_id))
+        {
+            let plain_opts = zf_contracts::hook_rules::PreToolRuleOptions {
+                workspace_root: Some(self.engine.workspace_root().to_path_buf()),
+                disallow_native_ask: true,
+                disallow_native_subagent: false,
+                readonly_zeroflow: false,
+                allow_shell: true,
+                zf_bin: std::env::var("ZF_BIN")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                protect_secrets: false,
+                forbidden_write_paths: Vec::new(),
+                shell_mode: Some(zf_contracts::agent::ShellMode::Full),
+                write_scope: Some(zf_contracts::agent::WriteScope::Workspace),
+                stage_dir: None,
+                allowed_write_paths: Vec::new(),
+                extra_denied_shell_patterns: Vec::new(),
+            };
+            return match zf_contracts::hook_rules::evaluate_pre_tool(
+                tool_name,
+                arguments_json,
+                &plain_opts,
+            ) {
+                zf_contracts::hook_rules::PreToolVerdict::Allow => IpcResponse::Ok {
+                    data: serde_json::json!({ "decision": "allow" }),
+                },
+                zf_contracts::hook_rules::PreToolVerdict::Deny(reason) => IpcResponse::Ok {
+                    data: serde_json::json!({
+                        "decision": "deny",
+                        "reason": reason,
+                    }),
+                },
+            };
+        }
+        let floor = flow_rec
             .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok())
             .map(|wf| wf.security_floor)
             .unwrap_or_default();

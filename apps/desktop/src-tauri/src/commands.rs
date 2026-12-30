@@ -2987,6 +2987,34 @@ pub async fn studio_copilot_reset(
 }
 
 #[tauri::command]
+pub async fn studio_copilot_submit_approval(
+    window: Window,
+    router: State<'_, AppRouter>,
+    session_id: String,
+    approval_id: String,
+    verdict: zf_contracts::model::ApprovalVerdict,
+) -> Result<zf_store::ApprovalRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_studio_copilot_submit_approval(&session_id, &approval_id, verdict)
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "studio_copilot_submit_approval",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "approval_id": approval_id,
+                    "verdict": verdict,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn asset_market_catalog(
     window: Window,
     router: State<'_, AppRouter>,

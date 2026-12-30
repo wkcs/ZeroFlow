@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import type { RuntimeView, SharedSkill } from "../../types";
 import { ChatComposer } from "../chat/ChatComposer";
+import { InlineApprovalDock } from "../chat/InlineApprovalDock";
 import { MessagesTimeline } from "../chat/MessagesTimeline";
 import type { ChatAttachment } from "../chat/chatTypes";
 import { Badge, Button, Card, toast } from "../ui";
@@ -40,6 +41,7 @@ import {
   setStudioCopilotProposalExpanded,
   setStudioCopilotRuntimeSelection,
   setStudioCopilotShowYamlPreview,
+  submitStudioCopilotApproval,
   useStudioCopilot,
 } from "./studioCopilotStore";
 import type { StudioEdgeData, StudioNodeData, StudioWorkflowDoc } from "./studioModel";
@@ -262,6 +264,7 @@ export function StudioCopilotDrawer({
     proposalExpanded,
     showYamlPreview,
     hasUnreadProposal,
+    pendingApprovals,
     selectedRuntimeId,
     selectedModelId,
     selectedEffort,
@@ -565,6 +568,18 @@ export function StudioCopilotDrawer({
             </Card>
           )}
 
+          {/* 独立轻量提问与权限审批卡片（不写入业务工作区决策收件箱） */}
+          {pendingApprovals.length > 0 && (
+            <InlineApprovalDock
+              workspaceId="_studio_workspace"
+              approvals={pendingApprovals}
+              onResolved={async () => {}}
+              onSubmitVerdict={submitStudioCopilotApproval}
+              permissionScopeMode="session"
+              hideNodeBadge
+            />
+          )}
+
           {/* 底部输入区（与项目会话共用 ChatComposer） */}
           <div className="zf-studio-copilot-composer">
             <ChatComposer
@@ -604,7 +619,9 @@ export function StudioCopilotDrawer({
         ) : (
           <Bot size={20} strokeWidth={1.8} />
         )}
-        {hasUnreadProposal && !open && <span className="zf-studio-copilot-fab-dot" aria-hidden="true" />}
+        {(hasUnreadProposal || pendingApprovals.length > 0) && !open && (
+          <span className="zf-studio-copilot-fab-dot" aria-hidden="true" />
+        )}
       </button>
     </>
   );

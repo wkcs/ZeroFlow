@@ -40,6 +40,7 @@ import {
 } from "./components/chat/flowSessionStore";
 import {
   hydrateStudioCopilotFromBackend,
+  ingestStudioCopilotApproval,
   ingestStudioCopilotDelta,
   setStudioCopilotPageVisible,
   useStudioCopilot,
@@ -947,11 +948,23 @@ export function App() {
       cleanups.push(fn);
     });
 
-    // 顶层全局订阅编排工坊助手流式增量，并恢复上次或仍在运行中的会话
+    // 顶层全局订阅编排工坊助手流式增量与独立审批通道，并恢复上次或仍在运行中的会话
     void api
       .onStudioCopilotDelta((payload) => {
         if (!active) return;
         ingestStudioCopilotDelta(payload);
+      })
+      .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
+        cleanups.push(fn);
+      });
+    void api
+      .onStudioCopilotApproval((payload) => {
+        if (!active) return;
+        ingestStudioCopilotApproval(payload);
       })
       .then((fn) => {
         if (!active) {
@@ -2162,6 +2175,7 @@ export function App() {
                 }
                 isVisible={tab === "flow"}
                 onOpenSettings={() => runWithStudioGuard(() => setTab("settings"))}
+                onOpenApprovals={() => runWithStudioGuard(() => setTab("approvals"))}
               />
             </div>
           )}
@@ -2449,7 +2463,7 @@ export function App() {
         />
         {newSessionMode === "chat" ? (
           <NoticeBanner tone="info" icon={<MessageSquare size={14} strokeWidth={1.5} />}>
-            普通对话不编排工作流，不附加任何 Agent、Skill、Hook 或 MCP，直接使用运行时的原生能力在当前项目目录中工作；运行时与模型在对话输入框中按需选择，创建后即可直接开始对话。
+            普通对话不编排工作流，直接使用运行时的开发能力在当前项目目录中工作，并自动接入 ZeroFlow 统一提问与权限审批（禁用原生提问，内置 `zeroflow-ui` MCP 与 `zf` 工具）；运行时与模型在对话输入框中按需选择，创建后即可直接开始对话。
           </NoticeBanner>
         ) : (
           <>

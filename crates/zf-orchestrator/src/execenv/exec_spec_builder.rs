@@ -451,9 +451,9 @@ fn build_tool_policy(
     // 否则会连同 `Bash(zf *)` 一并封杀；改为仅授予 `Bash(zf *)` + `zf hook pre-tool` 词法白名单双重保护。
     let mut disallowed_tools = spec.eff.disallowed_tools.clone();
     if spec.security_floor.disallow_native_ask {
-        for mandatory in ["AskUserQuestion", "ask_user"] {
+        for mandatory in zf_contracts::hook_rules::NATIVE_ASK_TOOLS {
             if !disallowed_tools.iter().any(|t| t == mandatory) {
-                disallowed_tools.push(mandatory.to_string());
+                disallowed_tools.push((*mandatory).to_string());
             }
         }
     }
@@ -783,7 +783,151 @@ fn hook_event_label(kind: HookEventKind) -> &'static str {
     }
 }
 
-fn resolve_zf_binary(templates_root: &Path) -> String {
+/// 构造全套需禁用的运行时原生提问工具列表（来自 `zf_contracts::hook_rules::NATIVE_ASK_TOOLS`）。
+pub fn native_ask_disallowed_tools() -> Vec<String> {
+    zf_contracts::hook_rules::NATIVE_ASK_TOOLS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// 为非工作流交互场景（普通对话、编排助手）构造核心 `zeroflow-ui` MCP 规格。
+/// `tools_profile` 传 `Some("ask,permission")` 时仅暴露 `zf_ask` 与 `zf_permission_request`。
+#[allow(clippy::too_many_arguments)]
+pub fn build_zeroflow_ui_mcp_spec(
+    zf_bin: &str,
+    socket_endpoint: &str,
+    run_token: &str,
+    flow_id: &str,
+    node_key: &str,
+    stage_dir: &Path,
+    workspace_root: &Path,
+    tools_profile: Option<&str>,
+) -> McpServerSpec {
+    let mut env = vec![
+        EnvPair {
+            key: "ZF_SOCKET".into(),
+            value: socket_endpoint.to_string(),
+        },
+        EnvPair {
+            key: "ZF_RUN_TOKEN".into(),
+            value: run_token.to_string(),
+        },
+        EnvPair {
+            key: "ZF_FLOW_ID".into(),
+            value: flow_id.to_string(),
+        },
+        EnvPair {
+            key: "ZF_NODE_ID".into(),
+            value: node_key.to_string(),
+        },
+        EnvPair {
+            key: "ZF_STAGE_DIR".into(),
+            value: stage_dir.display().to_string(),
+        },
+        EnvPair {
+            key: "ZF_WORKSPACE".into(),
+            value: workspace_root.display().to_string(),
+        },
+    ];
+    let mut args = vec!["ui-mcp".to_string()];
+    if let Some(profile) = tools_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--tools".to_string());
+        args.push(profile.to_string());
+        env.push(EnvPair {
+            key: "ZF_UI_MCP_TOOLS".into(),
+            value: profile.to_string(),
+        });
+    }
+    McpServerSpec {
+        id: zf_contracts::CORE_UI_MCP_ID.to_string(),
+        transport: McpTransport::Stdio,
+        command: Some(zf_bin.to_string()),
+        args,
+        url: None,
+        headers: Vec::new(),
+        env,
+        priority: true,
+    }
+}
+
+/// 为非工作流场景构造仅用于拦截原生提问工具的轻量 `PreToolUse` Hook（按运行时能力裁剪）。
+pub fn build_native_ask_guard_hooks(hook_caps: &HookCapabilities, zf_bin: &str) -> Vec<HookSpec> {
+    if !hook_caps.pre_tool_use {
+        return Vec::new();
+    }
+    vec![HookSpec {
+        event: HookEventKind::PreToolUse,
+        matcher: Some("*".to_string()),
+        command: zf_bin.to_string(),
+        args: vec!["hook".into(), "pre-tool".into()],
+        timeout_secs: 5,
+    }]
+}
+
+/// 为非工作流会话（普通对话、编排助手）组装包含 `zf` PATH、`ZF_BIN`、IPC 凭证与“仅禁原生提问”安全标志的环境变量。
+#[allow(clippy::too_many_arguments)]
+pub fn build_non_workflow_zf_env(
+    base_env: &std::collections::BTreeMap<String, String>,
+    zf_bin: &str,
+    socket_endpoint: &str,
+    run_token: &str,
+    flow_id: &str,
+    node_key: &str,
+    stage_dir: &Path,
+    workspace_root: &Path,
+    skills_dir: Option<&str>,
+) -> Vec<EnvPair> {
+    let mut merged = base_env.clone();
+    if let Some(zf_parent) = Path::new(zf_bin)
+        .parent()
+        .filter(|_| Path::new(zf_bin).is_absolute())
+    {
+        let mut paths = vec![zf_parent.to_path_buf()];
+        let existing_path = merged
+            .get("PATH")
+            .cloned()
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
+        if !existing_path.is_empty() {
+            paths.extend(std::env::split_paths(&existing_path));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            merged.insert("PATH".into(), joined.to_string_lossy().into_owned());
+        }
+    }
+    merged
+        .entry("BASH_MAX_TIMEOUT_MS".into())
+        .or_insert_with(|| "3600000".into());
+    merged.insert("ZF_BIN".into(), zf_bin.to_string());
+    merged.insert("ZF_SOCKET".into(), socket_endpoint.to_string());
+    merged.insert("ZF_RUN_TOKEN".into(), run_token.to_string());
+    merged.insert("ZF_FLOW_ID".into(), flow_id.to_string());
+    merged.insert("ZF_NODE_ID".into(), node_key.to_string());
+    merged.insert("ZF_STAGE_DIR".into(), stage_dir.display().to_string());
+    merged.insert("ZF_WORKSPACE".into(), workspace_root.display().to_string());
+    if let Some(sd) = skills_dir.filter(|s| !s.trim().is_empty()) {
+        merged.insert("ZF_SKILLS_DIR".into(), sd.to_string());
+    }
+    // 普通对话与编排助手保持完整的开发与工具自由度，仅强制拦截运行时原生提问工具
+    merged.insert("ZF_ALLOW_SHELL".into(), "1".into());
+    merged.insert("ZF_SHELL_MODE".into(), "full".into());
+    merged.insert("ZF_WRITE_SCOPE".into(), "workspace".into());
+    merged.insert("ZF_DISALLOW_NATIVE_ASK".into(), "1".into());
+    merged.insert("ZF_READONLY_ZEROFLOW".into(), "0".into());
+    merged.insert("ZF_DISALLOW_NATIVE_SUBAGENT".into(), "0".into());
+    merged.insert("ZF_PROTECT_SECRETS".into(), "0".into());
+    merged.remove("ZF_FORBIDDEN_WRITE_PATHS");
+    merged.remove("ZF_WRITE_PATHS");
+
+    merged
+        .into_iter()
+        .map(|(key, value)| EnvPair { key, value })
+        .collect()
+}
+
+/// 解析当前宿主同版本的 `zf` 可执行文件路径（优先 `$ZF_BIN` -> 同级二进制 -> 开发构建产物 -> 兜底 `"zf"`）。
+pub fn resolve_zf_binary(templates_root: &Path) -> String {
     if let Ok(env_bin) = std::env::var("ZF_BIN") {
         let p = PathBuf::from(env_bin.trim());
         if p.is_file() {

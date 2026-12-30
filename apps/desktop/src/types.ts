@@ -1399,6 +1399,11 @@ export interface StudioCopilotProposalSnapshot {
   engine_used: string;
 }
 
+export interface StudioCopilotApprovalEventPayload {
+  session_id: string;
+  approvals: ApprovalRecord[];
+}
+
 export interface StudioCopilotSessionSnapshot {
   session_id?: string | null;
   workspace_dir: string;
@@ -1408,6 +1413,7 @@ export interface StudioCopilotSessionSnapshot {
   turns: StudioCopilotHistoryRecord[];
   active_turn?: StudioCopilotActiveTurnSnapshot | null;
   latest_proposal?: StudioCopilotProposalSnapshot | null;
+  pending_approvals?: ApprovalRecord[];
 }
 
 export interface FsFileContent {

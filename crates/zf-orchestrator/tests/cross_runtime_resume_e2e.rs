@@ -97,6 +97,12 @@ struct RecordedCall {
     handoff_file_exists: bool,
     allow_shell: bool,
     allow_file_write: bool,
+    mcp_server_ids: Vec<String>,
+    mcp_ui_args: Vec<String>,
+    disallowed_tools: Vec<String>,
+    zf_bin_path: String,
+    skill_roots_count: usize,
+    env_map: HashMap<String, String>,
 }
 
 /// 单个 Stub 运行时的确定性行为脚本。
@@ -203,6 +209,21 @@ fn record_call(runtime_id: &str, req: &ExecRequest) {
         handoff_file_exists,
         allow_shell: req.tool_policy.allow_shell,
         allow_file_write: req.tool_policy.allow_file_write,
+        mcp_server_ids: req.mcp_servers.iter().map(|m| m.id.clone()).collect(),
+        mcp_ui_args: req
+            .mcp_servers
+            .iter()
+            .find(|m| m.id == zf_contracts::CORE_UI_MCP_ID)
+            .map(|m| m.args.clone())
+            .unwrap_or_default(),
+        disallowed_tools: req.tool_policy.disallowed_tools.clone(),
+        zf_bin_path: req.tool_policy.zf_bin_path.clone(),
+        skill_roots_count: req.skill_roots.len(),
+        env_map: req
+            .env
+            .iter()
+            .map(|kv| (kv.key.clone(), kv.value.clone()))
+            .collect(),
     });
 }
 
@@ -2509,6 +2530,84 @@ async fn plain_chat_revert_turn2_preserves_turn1_handle_and_uses_delta_on_return
         .expect("切回 stub-a 应存在切换分割线");
     let sw_meta: serde_json::Value = serde_json::from_str(&return_divider.metadata_json).unwrap();
     assert_eq!(sw_meta["runtime_switch"]["handoff_mode"], "delta_resume");
+
+    env.shutdown().await;
+}
+
+/// 普通对话模式：必须禁用原生提问工具、挂载 `zeroflow-ui` MCP（ask+permission）、
+/// 注入 `zf` 工具路径（`PATH`/`ZF_BIN`/`zf_bin_path`）与内置规范技能 `zf-chat`。
+#[tokio::test]
+async fn plain_chat_mounts_zeroflow_ui_mcp_zf_path_skill_and_disallows_native_ask() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-plain-ui-mcp-1";
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let env = new_plain_chat_test_env("plain-ui-mcp", flow_id, snapshots).await;
+
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "plain-ui-sess-1".into(),
+            reply: "PLAIN_UI_OK".into(),
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "帮我评估架构方案", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 1);
+    let call = &calls[0];
+
+    // 1. 禁用全部运行时原生提问工具，同时保持普通对话开发自由度
+    assert!(call.allow_shell);
+    assert!(call.allow_file_write);
+    for tool in ["AskUserQuestion", "ask_user", "question", "request_user_input", "ask_human"] {
+        assert!(
+            call.disallowed_tools.iter().any(|t| t == tool),
+            "普通对话必须禁用原生提问工具 `{tool}`，实际: {:?}",
+            call.disallowed_tools
+        );
+    }
+
+    // 2. 接入 zeroflow-ui MCP（同时暴露 zf_ask 与 zf_permission_request）
+    assert!(
+        call.mcp_server_ids
+            .iter()
+            .any(|id| id == zf_contracts::CORE_UI_MCP_ID),
+        "普通对话必须接入 zeroflow-ui MCP，实际: {:?}",
+        call.mcp_server_ids
+    );
+    assert_eq!(
+        call.mcp_ui_args,
+        vec![
+            "ui-mcp".to_string(),
+            "--tools".to_string(),
+            "ask,permission".to_string()
+        ]
+    );
+
+    // 3. 注入 zf 工具路径与非工作流安全标志（仅禁原生提问，不误伤普通对话正常读写与子代理）
+    assert!(!call.zf_bin_path.trim().is_empty(), "zf_bin_path 不得为空");
+    assert_eq!(call.env_map.get("ZF_BIN").map(String::as_str), Some(call.zf_bin_path.as_str()));
+    assert_eq!(call.env_map.get("ZF_DISALLOW_NATIVE_ASK").map(String::as_str), Some("1"));
+    assert_eq!(call.env_map.get("ZF_READONLY_ZEROFLOW").map(String::as_str), Some("0"));
+    assert_eq!(call.env_map.get("ZF_DISALLOW_NATIVE_SUBAGENT").map(String::as_str), Some("0"));
+    assert_eq!(call.env_map.get("ZF_PROTECT_SECRETS").map(String::as_str), Some("0"));
+    assert!(call.env_map.get("ZF_SOCKET").is_some_and(|s| !s.is_empty()));
+    assert!(call.env_map.get("ZF_RUN_TOKEN").is_some_and(|s| !s.is_empty()));
+
+    // 4. 挂载内置规范技能 `zf-chat` 及轻量系统提示词引导
+    assert_eq!(call.skill_roots_count, 1, "普通对话应挂载内置 zf-chat 技能根");
+    assert!(
+        call.system_prompt.contains("zf-chat")
+            && call.system_prompt.contains("zf_ask")
+            && call.system_prompt.contains("zf_permission_request"),
+        "普通对话系统提示词应包含 zf-chat 与 zf_ask/zf_permission_request 引导，实际:\n{}",
+        call.system_prompt
+    );
 
     env.shutdown().await;
 }

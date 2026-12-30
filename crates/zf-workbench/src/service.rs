@@ -1323,7 +1323,7 @@ impl WorkbenchBackend {
     }
 
     /// 创建非工作流模式「普通对话」会话：仅落盘 `flows` 行（不实例化节点、不初始化金库空间），
-    /// 后续消息由 `chat_with_plain_runtime` 原样透传给所选 Runtime 的原生能力，不注入任何 Agent / Skill / Hook / MCP。
+    /// 后续消息由 `chat_with_plain_runtime` 透传所选 Runtime 的开发能力，同时禁用原生提问并接入 `zeroflow-ui` MCP、`zf` PATH 与 `zf-chat` 交互规范。
     pub async fn svc_start_plain_chat(
         &self,
         workspace_id: &str,
@@ -3068,7 +3068,7 @@ impl WorkbenchBackend {
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
-        // 非工作流模式「普通对话」：原样透传给原生 Runtime，不注入任何 Agent / Skill / Hook / MCP
+        // 非工作流模式「普通对话」：不编排工作流，禁用原生提问并接入 `zeroflow-ui` MCP、`zf` PATH 与 `zf-chat` 交互规范
         let is_plain_chat = engine
             .store()
             .get_flow(flow_id)
@@ -3100,6 +3100,7 @@ impl WorkbenchBackend {
                 .await
                 .map_err(|e| e.to_string());
             self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+            self.emit_event("zeroflow://approval-updated", flow_id.to_string());
             return res;
         }
         let cb = self.make_delta_callback();
@@ -7037,6 +7038,9 @@ impl WorkbenchBackend {
             &self.builtins_root,
             &self.store,
             &self.zpf_host,
+            &self.signer,
+            &self.studio_ipc_endpoint,
+            &self.studio_approval_hub,
             &self.event_tx,
             &self.studio_copilot_sessions,
             req,
@@ -7044,7 +7048,7 @@ impl WorkbenchBackend {
         .await
     }
 
-    /// 查询编排助手会话历史、活跃流式缓冲与最新提案（支持刷新或重启后无损恢复）。
+    /// 查询编排助手会话历史、活跃流式缓冲、最新提案与待处理提问/权限审批（支持刷新或重启后无损恢复）。
     pub async fn svc_studio_copilot_get_state(
         &self,
         session_id: Option<&str>,
@@ -7053,12 +7057,25 @@ impl WorkbenchBackend {
             &self.data_dir,
             &self.studio_copilot_sessions,
             session_id,
+            Some(&self.studio_approval_hub),
         )
         .await)
     }
 
-    /// 中断正在执行的编排助手会话。
+    /// 提交编排助手独立审批通道的提问回答或权限裁决，立即唤醒挂起的 `zf_ask` / `zf_permission_request`。
+    pub fn svc_studio_copilot_submit_approval(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        verdict: zf_contracts::model::ApprovalVerdict,
+    ) -> Result<zf_store::ApprovalRecord, String> {
+        self.studio_approval_hub
+            .submit(session_id, approval_id, verdict)
+    }
+
+    /// 中断正在执行的编排助手会话（同时取消其挂起的提问/审批）。
     pub async fn svc_studio_copilot_interrupt(&self, session_id: &str) -> Result<(), String> {
+        self.studio_approval_hub.cancel_session(session_id);
         let (cancel_opt, rt_opt) = {
             let map = self.studio_copilot_sessions.lock().await;
             match map.get(session_id) {

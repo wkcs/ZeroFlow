@@ -552,6 +552,12 @@ pub fn wf_assets(
     );
     push_unique(
         "skill",
+        "zf-chat".into(),
+        "builtin",
+        "普通对话模式统一交互与 zf 工具规范 Skill".into(),
+    );
+    push_unique(
+        "skill",
         "zf-core".into(),
         "builtin",
         "L0 核心节点执行与交付协议 Skill".into(),

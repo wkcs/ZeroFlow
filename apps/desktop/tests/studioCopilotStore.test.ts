@@ -4,6 +4,7 @@ import {
   applyStudioDelta,
   getStudioCopilotSnapshot,
   hydrateStudioCopilotFromBackend,
+  ingestStudioCopilotApproval,
   ingestStudioCopilotDelta,
   markStudioCopilotProposalApplied,
   queueStudioCopilotMessage,
@@ -12,6 +13,7 @@ import {
   sendStudioCopilotMessage,
   setStudioCopilotOpen,
   setStudioCopilotPageVisible,
+  submitStudioCopilotApproval,
 } from "../src/components/studio/studioCopilotStore";
 import type {
   StudioCopilotChatRequest,
@@ -327,6 +329,112 @@ describe("studioCopilotStore", () => {
       expect(done.hasUnreadProposal).toBe(true);
     } finally {
       api.studioCopilotGetState = origGetState;
+    }
+  });
+
+  test("独立审批通道事件实时同步并在提交或重置后清理待审列表", async () => {
+    const origSubmit = api.studioCopilotSubmitApproval;
+    const origReset = api.studioCopilotReset;
+    const submitted: Array<{ sid: string; aid: string; verdict: unknown }> = [];
+    api.studioCopilotSubmitApproval = async (sid, aid, verdict) => {
+      submitted.push({ sid, aid, verdict });
+      return {
+        approval_id: aid,
+        flow_id: sid,
+        node_key: "studio-copilot",
+        kind: "question",
+        status: "resolved",
+        payload: { kind: "question", title: "确认阶段", prompt: "", fields: [] },
+        verdict,
+        resume_session_id: null,
+        created_at: new Date().toISOString(),
+        resolved_at: new Date().toISOString(),
+      };
+    };
+    api.studioCopilotReset = async () => {};
+
+    try {
+      const sid = getStudioCopilotSnapshot().sessionId;
+      // 非当前会话事件应被忽略
+      ingestStudioCopilotApproval({
+        session_id: "other-session",
+        approvals: [
+          {
+            approval_id: "sapr-other",
+            flow_id: "other-session",
+            node_key: "studio-copilot",
+            kind: "question",
+            status: "pending",
+            payload: { kind: "question", title: "忽略", prompt: "", fields: [] },
+            verdict: null,
+            resume_session_id: null,
+            created_at: new Date().toISOString(),
+            resolved_at: null,
+          },
+        ],
+      });
+      expect(getStudioCopilotSnapshot().pendingApprovals).toEqual([]);
+
+      // 当前会话收到待回答提问
+      ingestStudioCopilotApproval({
+        session_id: sid,
+        approvals: [
+          {
+            approval_id: "sapr-1",
+            flow_id: sid,
+            node_key: "studio-copilot",
+            kind: "question",
+            status: "pending",
+            payload: { kind: "question", title: "是否需要人工门禁？", prompt: "", fields: [] },
+            verdict: null,
+            resume_session_id: null,
+            created_at: new Date().toISOString(),
+            resolved_at: null,
+          },
+        ],
+      });
+      expect(getStudioCopilotSnapshot().pendingApprovals.map((a) => a.approval_id)).toEqual([
+        "sapr-1",
+      ]);
+
+      // 提交裁决后应立即调用后端并移除本地待审项
+      await submitStudioCopilotApproval("sapr-1", {
+        verdict: "answered",
+        answers: { 门禁: "需要（推荐）" },
+      });
+      expect(submitted.length).toBe(1);
+      expect(submitted[0].aid).toBe("sapr-1");
+      expect(getStudioCopilotSnapshot().pendingApprovals).toEqual([]);
+
+      // 再次注入待审后重置会话应彻底清空
+      ingestStudioCopilotApproval({
+        session_id: sid,
+        approvals: [
+          {
+            approval_id: "sapr-2",
+            flow_id: sid,
+            node_key: "studio-copilot",
+            kind: "permission",
+            status: "pending",
+            payload: {
+              kind: "permission",
+              title: "覆盖草稿",
+              action: "file:overwrite",
+              resource: "draft.workflow.yaml",
+              reason: "重建工作流",
+            },
+            verdict: null,
+            resume_session_id: null,
+            created_at: new Date().toISOString(),
+            resolved_at: null,
+          },
+        ],
+      });
+      await resetStudioCopilotSession();
+      expect(getStudioCopilotSnapshot().pendingApprovals).toEqual([]);
+    } finally {
+      api.studioCopilotSubmitApproval = origSubmit;
+      api.studioCopilotReset = origReset;
     }
   });
 });

@@ -68,6 +68,7 @@ import type {
   SharedMcpServer,
   SharedSkill,
   SharedTemplateInput,
+  StudioCopilotApprovalEventPayload,
   StudioCopilotChatRequest,
   StudioCopilotChatResponse,
   StudioCopilotDeltaPayload,
@@ -866,10 +867,31 @@ export const api = {
       ? call<void>("studio_copilot_reset", { sessionId })
       : mockBackend.studioCopilotReset(sessionId),
 
+  studioCopilotSubmitApproval: (
+    sessionId: string,
+    approvalId: string,
+    verdict: ApprovalVerdict
+  ) =>
+    isTauriEnv()
+      ? call<ApprovalRecord>("studio_copilot_submit_approval", {
+          sessionId,
+          approvalId,
+          verdict,
+        })
+      : mockBackend.studioCopilotSubmitApproval(sessionId, approvalId, verdict),
+
   onStudioCopilotDelta: (handler: (payload: StudioCopilotDeltaPayload) => void) =>
     isTauriEnv()
       ? subscribeTauriEvent<StudioCopilotDeltaPayload>("zeroflow://studio-copilot-delta", handler)
       : Promise.resolve(mockBackend.subscribeStudioCopilotDelta(handler)),
+
+  onStudioCopilotApproval: (handler: (payload: StudioCopilotApprovalEventPayload) => void) =>
+    isTauriEnv()
+      ? subscribeTauriEvent<StudioCopilotApprovalEventPayload>(
+          "zeroflow://studio-copilot-approval",
+          handler
+        )
+      : Promise.resolve(mockBackend.subscribeStudioCopilotApproval(handler)),
 
   assetMarketCatalog: (query = "") =>
     isTauriEnv()

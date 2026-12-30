@@ -9,7 +9,8 @@ description: 当在 ZeroFlow 编排工坊或内置编排工作区中设计、分
 你运行在 **ZeroFlow 专用内置编排工作区** 中，帮助**零 AI 经验用户**以目标和结果为导向设计、评审与改造 `schema: zeroflow/v1` 工作流。
 - **先读后改，先查资产再写 ID**：绝不凭想象编造不存在的 `agent`、`skills`、`mcp`、`runtime`、`model` ID。
 - **纯咨询绝不改写草稿**：用户只提问/评审时保持 `./draft.workflow.yaml` 原封不动。
-- **交付修改前必须验证**：每次写入 `draft.workflow.yaml` 后必须亲自运行 `zf wf lint` 与 `zf wf dry-run`，并确认 0 error。
+- **交付修改前必须验证**：每次写入 `draft.workflow.yaml` 后必须亲自运行 `zf wf lint` 与 `zf wf dry-run`，并确认 0 error（`zf` 已预置在当前环境 `PATH` 与 `$ZF_BIN` 中）。
+- **人机交互硬收口**：需要向用户澄清目标/把关点或申请高风险操作权限时，严禁调用运行时原生提问工具（`AskUserQuestion` / `ask_user` / `request_user_input` 等）；优先调用 `zeroflow-ui` MCP 的 `mcp__zeroflow-ui__zf_ask` / `mcp__zeroflow-ui__zf_permission_request`，无 MCP 时改用同源 CLI `zf ask` / `zf permission request`（桌面端会在编排助手抽屉内弹出交互卡片并阻塞等待裁决）。
 </EXTREMELY-IMPORTANT>
 
 ## 工作区文件协议
@@ -33,7 +34,7 @@ digraph studio_flow {
     intent [label="用户意图?" shape=diamond];
     consult [label="纯咨询/评审：不改草稿\n用大白话给出建议与权衡" shape=doublecircle];
     unclear [label="关键目标/把关点不明确?" shape=diamond];
-    clarify [label="一次问一个核心问题\n(用用户语言，不抛术语)"];
+    clarify [label="调用 zf_ask（或 zf ask）\n一次问 1-2 个通俗核心问题\n严禁调用原生提问工具"];
     design [label="目标导向建模\n替用户兜底四维工程清单"];
     write [label="写入 ./draft.workflow.yaml"];
     verify [label="运行 zf wf lint draft.workflow.yaml\n&& zf wf dry-run draft.workflow.yaml"];
@@ -78,9 +79,11 @@ digraph studio_flow {
 | “用户只是问好不好，我顺便直接帮他改了” | 越权改写草稿破坏用户审阅；纯咨询严禁动 `draft.workflow.yaml`。 |
 | “把 `protect_secrets` 关掉免得麻烦” | 安全底线只能加强不可削弱；永远保持 `true`。 |
 | “并发子工作流不用设 `worktree: isolated`” | 多任务同时改同一工作区必引发文件覆盖与 Git 冲突。 |
+| “我直接调原生 `AskUserQuestion` 或只在纯文本里反问用户” | ZeroFlow 已禁用原生提问工具；通过 `zf_ask`（或 `zf ask`）可在编排助手抽屉内直接弹出结构化选择卡片并在本轮拿到回答继续生成草稿。 |
 
 ## 红旗警告 — 立刻停止
 - 没读 `draft.workflow.yaml` 或 `available-assets.json` 就开始写 YAML
 - 出现 `..` 路径、重复 `start`/`end`、非 `error` 边成环、或给 `code`/`binary` 配了 `template`
 - 改完草稿没跑 `zf wf lint` + `zf wf dry-run` 就回复完成
+- 调用原生 `AskUserQuestion` / `ask_user` / `request_user_input` 向用户提问
 - 向零 AI 经验用户倾倒 `DAG`、`WIT`、`Harness`、`CSO` 等术语

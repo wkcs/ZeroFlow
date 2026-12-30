@@ -298,6 +298,7 @@ pub fn run() {
             commands::studio_copilot_get_state,
             commands::studio_copilot_interrupt,
             commands::studio_copilot_reset,
+            commands::studio_copilot_submit_approval,
             commands::asset_market_catalog,
             commands::list_asset_plugins,
             commands::import_asset_plugin,
