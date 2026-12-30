@@ -18,6 +18,7 @@ use zpf_sdk::InvokeOpts;
 
 use crate::executor::{run_bot_turn, BotTurnRequest};
 use crate::registry::BotManager;
+use crate::room::RoomManager;
 
 /// 新增或更新外部通道账号的输入载荷。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,8 +99,9 @@ pub struct ChannelGateway {
     /// 记录 `approval_id -> 已发送的外部卡片列表`，用于双端同步原地更新。
     sent_cards: RwLock<HashMap<String, Vec<SentApprovalCard>>>,
     approval_cb: RwLock<Option<Arc<dyn ApprovalSubmitCallback>>>,
-    /// 每个 `(account_id, chat_id)` 一把异步锁，保证入站消息 FIFO 串行处理。
+    /// 每个 `(channel_kind, chat_id)` 一把异步锁，保证入站消息 FIFO 串行处理。
     chat_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    rooms: RwLock<Option<Arc<RoomManager>>>,
 }
 
 impl ChannelGateway {
@@ -112,7 +114,12 @@ impl ChannelGateway {
             sent_cards: RwLock::new(HashMap::new()),
             approval_cb: RwLock::new(None),
             chat_locks: Mutex::new(HashMap::new()),
+            rooms: RwLock::new(None),
         }
+    }
+
+    pub async fn set_room_manager(&self, rooms: Arc<RoomManager>) {
+        *self.rooms.write().await = Some(rooms);
     }
 
     pub async fn set_approval_callback(&self, cb: Arc<dyn ApprovalSubmitCallback>) {
@@ -370,9 +377,15 @@ impl ChannelGateway {
     // ------------------------------------------------------------
 
     pub async fn handle_inbound_event(&self, ev: InboundEvent) -> Result<(), String> {
-        // 1. 过滤所有机器人自己发出的消息（防回声死循环）
+        // 1. 过滤所有机器人自己发出的消息与已知己方出站消息 ID（防回声死循环）
         if ev.sender_is_bot {
             return Ok(());
+        }
+        let rooms_opt = self.rooms.read().await.clone();
+        if let (Some(rooms), Some(mid)) = (rooms_opt.as_ref(), ev.message_id.as_deref()) {
+            if rooms.is_known_outbound_message(mid).await {
+                return Ok(());
+            }
         }
 
         // 2. 全局入站去重键（多机器人同群防重复触发）
@@ -416,11 +429,23 @@ impl ChannelGateway {
             return self.handle_card_action(&ev, card_json).await;
         }
 
-        // 4. 每群 FIFO 串行处理
+        // 4. 按群 `(channel_kind, chat_id)` FIFO 串行处理
         let lock = self
-            .chat_lock(&format!("{}:{}", ev.account_id, ev.chat_id))
+            .chat_lock(&format!("{}:{}", ev.channel_kind, ev.chat_id))
             .await;
         let _guard = lock.lock().await;
+
+        // 4.5 若该外部群已桥接至本地 CollaborationRoom，则统一交由 RoomManager 调度（支持多飞书机器人同群）
+        if matches!(ev.chat_kind, ChatKind::Group | ChatKind::Thread) {
+            if let Some(rooms) = rooms_opt.as_ref() {
+                if let Ok(Some(room)) = self
+                    .store
+                    .find_room_by_external_chat(&ev.channel_kind, &ev.chat_id)
+                {
+                    return rooms.handle_external_inbound_event(&room, &ev).await;
+                }
+            }
+        }
 
         // 查找绑定了该 `account_id` 的启用 Bot
         let Some((bot_cfg, binding)) = self.find_bound_bot(&ev.account_id) else {
@@ -605,8 +630,31 @@ impl ChannelGateway {
     // 审批卡片双向推送与同步更新
     // ------------------------------------------------------------
 
-    /// 向订阅了该工作流事件的绑定 Bot 所关联的飞书会话投递审批交互卡片。
+    /// 向订阅了该工作流事件的绑定 Bot 所关联的飞书会话投递审批交互卡片，并自动幂等生成 `WaitingHuman` 行动项。
     pub async fn dispatch_approval_cards(&self, approval: &ApprovalRecord, workspace_name: &str) {
+        let (title, summary) = approval_title_and_summary(approval);
+        let now = Utc::now().to_rfc3339();
+        let _ = self.store.upsert_action_item(&zf_contracts::bot::ActionItemRecord {
+            id: format!("gate-{}", approval.approval_id),
+            title: format!("[审批] {title}"),
+            description: summary,
+            priority: zf_contracts::bot::ActionPriority::P1,
+            status: zf_contracts::bot::ActionItemStatus::WaitingHuman,
+            owner_kind: "human".into(),
+            owner_ref: "owner".into(),
+            creator_bot_id: None,
+            source: "flow_gate".into(),
+            linked_workspace_id: None,
+            linked_flow_id: Some(approval.flow_id.clone()),
+            linked_room_id: None,
+            linked_external_chat_id: None,
+            due_at: None,
+            next_followup_at: None,
+            last_nudged_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+        });
+
         let card = build_approval_feishu_card(approval, workspace_name);
         let card_str = serde_json::to_string(&card).unwrap_or_default();
         let bots = self.bots.list_bots(None, true).unwrap_or_default();
@@ -667,8 +715,13 @@ impl ChannelGateway {
         }
     }
 
-    /// 审批在桌面端或飞书任意一端处理后，原地更新所有关联的飞书交互卡片。
+    /// 审批在桌面端或飞书任意一端处理后，原地更新所有关联的飞书交互卡片并自动消项对应行动项。
     pub async fn mark_approval_cards_resolved(&self, approval_id: &str, verdict_summary: &str) {
+        let _ = self.store.update_action_item_status(
+            &format!("gate-{approval_id}"),
+            zf_contracts::bot::ActionItemStatus::Done,
+            Some(verdict_summary),
+        );
         let cards = self.sent_cards.write().await.remove(approval_id);
         let Some(cards) = cards else {
             return;

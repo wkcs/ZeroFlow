@@ -1889,3 +1889,83 @@ export interface ChannelPairingRecord {
   expires_at: string;
   created_at: string;
 }
+
+// ============================================================================
+// v8.0 M3：CollaborationRoom 多 Bot 群聊与飞书真实拉群类型
+// ============================================================================
+
+export interface RoomBlackboard {
+  goal: string;
+  linked_workspace_id?: string | null;
+  linked_flow_ids: string[];
+  notes: string[];
+}
+
+export interface CollaborationRoomRecord {
+  id: string;
+  name: string;
+  topic: string;
+  blackboard: RoomBlackboard;
+  primary_bot_id?: string | null;
+  external_channel_kind?: string | null;
+  external_account_id?: string | null;
+  external_chat_id?: string | null;
+  max_bot_hops: number;
+  archived: boolean;
+  created_at: string;
+}
+
+export interface RoomMemberRecord {
+  room_id: string;
+  member_kind: string;
+  member_id: string;
+  external_id?: string | null;
+  bound_account_id?: string | null;
+  joined_at: string;
+}
+
+export interface RoomMessageRecord {
+  id: string;
+  room_id: string;
+  sender_kind: string;
+  sender_id: string;
+  external_message_id?: string | null;
+  reply_to_id?: string | null;
+  hop_depth: number;
+  content: string;
+  card_state_json?: string | null;
+  created_at: string;
+}
+
+export interface RoomDetailView {
+  room: CollaborationRoomRecord;
+  members: RoomMemberRecord[];
+  recent_messages: RoomMessageRecord[];
+  active_actions: ActionItemRecord[];
+}
+
+export interface CreateRoomInput {
+  name: string;
+  topic?: string;
+  goal?: string;
+  bot_ids: string[];
+  member_ids?: string[];
+  primary_bot_id?: string | null;
+  linked_workspace_id?: string | null;
+  linked_flow_id?: string | null;
+  external_account_id?: string | null;
+  max_bot_hops?: number | null;
+}
+
+export interface RoomSendResult {
+  posted: RoomMessageRecord;
+  bot_replies: RoomMessageRecord[];
+}
+
+export interface RoomDelegateResult {
+  room_id: string;
+  from_bot_id: string;
+  target_bot_id: string;
+  hop_depth: number;
+  reply_message: RoomMessageRecord;
+}

@@ -1831,6 +1831,167 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.channels.resolve_pairing(&p.code, false)?)
         }
+        // ============================================================
+        // v8.0 M3 CollaborationRoom 多 Bot 群聊与飞书真实拉群 RPC
+        // ============================================================
+        "room_create" => {
+            let input: zf_bot::CreateRoomInput = parse_params(params)?;
+            to_json(backend.rooms.create_room(input).await?)
+        }
+        "room_list" => {
+            #[derive(Deserialize, Default)]
+            struct P {
+                #[serde(default)]
+                include_archived: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.rooms.list_rooms(p.include_archived)?)
+        }
+        "room_show" => {
+            #[derive(Deserialize)]
+            struct P {
+                room_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.rooms.get_room_detail(&p.room_id)?)
+        }
+        "room_invite" => {
+            #[derive(Deserialize)]
+            struct P {
+                room_id: String,
+                #[serde(default)]
+                bot_ids: Vec<String>,
+                #[serde(default)]
+                member_ids: Vec<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .rooms
+                    .invite_members(&p.room_id, &p.bot_ids, &p.member_ids)
+                    .await?,
+            )
+        }
+        "room_kick" => {
+            #[derive(Deserialize)]
+            struct P {
+                room_id: String,
+                #[serde(default)]
+                bot_ids: Vec<String>,
+                #[serde(default)]
+                member_ids: Vec<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .rooms
+                    .kick_members(&p.room_id, &p.bot_ids, &p.member_ids)
+                    .await?,
+            )
+        }
+        "room_bind_external" => {
+            #[derive(Deserialize)]
+            struct P {
+                room_id: String,
+                account_id: String,
+                external_chat_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .rooms
+                    .bind_external_chat(&p.room_id, &p.account_id, &p.external_chat_id)?,
+            )
+        }
+        "room_send" => {
+            #[derive(Deserialize)]
+            struct P {
+                room_id: String,
+                #[serde(default = "default_sender_kind")]
+                sender_kind: String,
+                #[serde(default = "default_sender_id")]
+                sender_id: String,
+                text: String,
+                #[serde(default = "default_true_flag")]
+                trigger_bots: bool,
+            }
+            fn default_sender_kind() -> String {
+                "human".into()
+            }
+            fn default_sender_id() -> String {
+                "owner".into()
+            }
+            fn default_true_flag() -> bool {
+                true
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .rooms
+                    .send_message(
+                        &p.room_id,
+                        &p.sender_kind,
+                        &p.sender_id,
+                        &p.text,
+                        0,
+                        None,
+                        p.trigger_bots,
+                    )
+                    .await?,
+            )
+        }
+        "room_delegate" => {
+            #[derive(Deserialize)]
+            struct P {
+                room_id: String,
+                from_bot_id: String,
+                target_bot_id: String,
+                brief: String,
+                #[serde(default)]
+                current_hop_depth: u32,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .rooms
+                    .delegate_bot(
+                        &p.room_id,
+                        &p.from_bot_id,
+                        &p.target_bot_id,
+                        &p.brief,
+                        p.current_hop_depth,
+                    )
+                    .await?,
+            )
+        }
+        "room_messages" => {
+            #[derive(Deserialize)]
+            struct P {
+                room_id: String,
+                #[serde(default = "default_room_msg_limit")]
+                limit: usize,
+            }
+            fn default_room_msg_limit() -> usize {
+                50
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.rooms.list_messages(&p.room_id, p.limit)?)
+        }
+        "room_archive" => {
+            #[derive(Deserialize)]
+            struct P {
+                room_id: String,
+                #[serde(default)]
+                archive_external: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .rooms
+                    .archive_room(&p.room_id, p.archive_external)
+                    .await?,
+            )
+        }
         other => Err(format!("未知远端 RPC 方法: `{other}`")),
     }
 }

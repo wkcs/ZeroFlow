@@ -162,6 +162,19 @@ pub async fn run_daemon(
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // 启动后台 Heartbeat 与 5 段 Cron Routine 调度器（随 daemon 优雅退出）
+    let scheduler = Arc::new(zf_bot::BotScheduler::new(
+        backend.store.clone(),
+        Arc::clone(&backend.bots),
+        Arc::clone(&backend.rooms),
+        Arc::clone(&backend.zpf_host),
+    ));
+    let sched_rx = shutdown_rx.clone();
+    tokio::spawn(async move {
+        scheduler.run_loop(sched_rx).await;
+    });
+
     let connected_clients = Arc::new(AtomicUsize::new(0));
 
     let info = DaemonInfo {

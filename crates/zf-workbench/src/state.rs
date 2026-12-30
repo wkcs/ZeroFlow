@@ -46,6 +46,7 @@ pub struct WorkbenchBackend {
     pub builtins_root: PathBuf,
     pub store: Store,
     pub bots: Arc<zf_bot::BotManager>,
+    pub rooms: Arc<zf_bot::RoomManager>,
     pub channels: Arc<zf_bot::ChannelGateway>,
     pub zpf_host: Arc<ZeroFlowZpfHost>,
     pub signer: RunTokenSigner,
@@ -169,6 +170,12 @@ impl WorkbenchBackend {
             Arc::clone(&bots),
             Arc::clone(&zpf_host),
         ));
+        let rooms = Arc::new(zf_bot::RoomManager::new(
+            store.clone(),
+            Arc::clone(&bots),
+            Arc::clone(&zpf_host),
+        ));
+        channels.set_room_manager(Arc::clone(&rooms)).await;
         let notify_channels = Arc::clone(&channels);
         let mut rx_notify = zpf_host.subscribe_notifications();
         let notify_task = tokio::spawn(async move {
@@ -226,6 +233,7 @@ impl WorkbenchBackend {
             builtins_root,
             store,
             bots,
+            rooms,
             channels,
             zpf_host,
             signer,

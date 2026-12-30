@@ -12,7 +12,7 @@ use anyhow::{anyhow, Context, Result};
 use clap::Subcommand;
 use zf_bot::{
     run_bot_turn, run_heartbeat, BotManager, BotTurnRequest, CreateActionItemInput, CreateBotInput,
-    UpdateBotModeInput, UpsertChannelAccountInput,
+    CreateRoomInput, UpdateBotModeInput, UpsertChannelAccountInput,
 };
 use zf_contracts::bot::{
     ActionItemStatus, ActionPriority, BotWorkflowBindingConfig, BotWorkflowBindingMode, DmPolicy,
@@ -428,6 +428,120 @@ pub enum ChannelPairingCmd {
     /// 拒绝指定 6 位配对码
     Reject {
         code: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RoomCmd {
+    /// 创建多 Bot 协作群聊（可选绑定飞书账号真实拉群）
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        topic: String,
+        #[arg(long, default_value = "")]
+        goal: String,
+        /// 逗号分隔的 Bot ID 列表
+        #[arg(long)]
+        bots: String,
+        /// 逗号分隔的外部同事 ID（如飞书 open_id）
+        #[arg(long)]
+        members: Option<String>,
+        #[arg(long)]
+        primary_bot: Option<String>,
+        #[arg(long)]
+        bind_flow: Option<String>,
+        /// 指定外部主账号 ID（如 feishu-main）以真实拉起飞书群
+        #[arg(long)]
+        external_account: Option<String>,
+        #[arg(long)]
+        max_hops: Option<u32>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 列出协作群聊
+    List {
+        #[arg(long)]
+        archived: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 查看协作群聊详情（黑板、成员、近期消息、行动项）
+    Show {
+        room_id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 邀请更多 Bot 或外部成员入群
+    Invite {
+        room_id: String,
+        #[arg(long)]
+        bots: Option<String>,
+        #[arg(long)]
+        members: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 移除群成员
+    Kick {
+        room_id: String,
+        #[arg(long)]
+        bots: Option<String>,
+        #[arg(long)]
+        members: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 将站内协作群聊绑定到已有外部飞书群
+    BindExternal {
+        room_id: String,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        chat_id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 在群聊中发送消息
+    Send {
+        room_id: String,
+        message: String,
+        #[arg(long)]
+        as_bot: Option<String>,
+        #[arg(long)]
+        no_trigger: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 在群内执行显式 Bot → Bot 委托接力（受 max_bot_hops 防循环保护）
+    Delegate {
+        room_id: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        brief: String,
+        #[arg(long, default_value_t = 0)]
+        hop: u32,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 查看群聊消息历史
+    Messages {
+        room_id: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 归档协作群聊（可选同时归档外部飞书群）
+    Archive {
+        room_id: String,
+        #[arg(long)]
+        archive_external: bool,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -1480,5 +1594,321 @@ pub async fn run_channel_command(sub: &ChannelCmd, as_json: bool) -> Result<()> 
                 Ok(())
             }
         },
+    }
+}
+
+fn split_csv(opt: Option<&str>) -> Vec<String> {
+    opt.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub async fn run_room_command(sub: &RoomCmd, as_json: bool) -> Result<()> {
+    match sub {
+        RoomCmd::Create {
+            name,
+            topic,
+            goal,
+            bots,
+            members,
+            primary_bot,
+            bind_flow,
+            external_account,
+            max_hops,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let input = CreateRoomInput {
+                name: name.clone(),
+                topic: topic.clone(),
+                goal: goal.clone(),
+                bot_ids: split_csv(Some(bots)),
+                member_ids: split_csv(members.as_deref()),
+                primary_bot_id: primary_bot.clone(),
+                linked_workspace_id: None,
+                linked_flow_id: bind_flow.clone(),
+                external_account_id: external_account.clone(),
+                max_bot_hops: *max_hops,
+            };
+            let val = if let Some(res) =
+                try_daemon_call(&dir, "room_create", serde_json::to_value(&input)?).await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let res = backend
+                    .rooms
+                    .create_room(input)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(res)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        RoomCmd::List { archived, data_dir } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "room_list",
+                serde_json::json!({ "include_archived": archived }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let store = Store::open(&dir.join("desktop.db"))?;
+                serde_json::to_value(store.list_rooms(*archived)?)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        RoomCmd::Show { room_id, data_dir } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) =
+                try_daemon_call(&dir, "room_show", serde_json::json!({ "room_id": room_id })).await
+            {
+                res?
+            } else {
+                let store = Store::open(&dir.join("desktop.db"))?;
+                let room = store
+                    .get_room(room_id)?
+                    .ok_or_else(|| anyhow!("群聊 `{room_id}` 不存在"))?;
+                let members = store.list_room_members(room_id)?;
+                let recent_messages = store.list_room_messages(room_id, 50)?;
+                let active_actions = store.list_action_items(&ActionItemFilter {
+                    room_id: Some(room_id.clone()),
+                    active_only: true,
+                    ..Default::default()
+                })?;
+                serde_json::json!({
+                    "room": room,
+                    "members": members,
+                    "recent_messages": recent_messages,
+                    "active_actions": active_actions,
+                })
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        RoomCmd::Invite {
+            room_id,
+            bots,
+            members,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let bot_ids = split_csv(bots.as_deref());
+            let member_ids = split_csv(members.as_deref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "room_invite",
+                serde_json::json!({ "room_id": room_id, "bot_ids": bot_ids, "member_ids": member_ids }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let res = backend
+                    .rooms
+                    .invite_members(room_id, &bot_ids, &member_ids)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(res)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        RoomCmd::Kick {
+            room_id,
+            bots,
+            members,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let bot_ids = split_csv(bots.as_deref());
+            let member_ids = split_csv(members.as_deref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "room_kick",
+                serde_json::json!({ "room_id": room_id, "bot_ids": bot_ids, "member_ids": member_ids }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let res = backend
+                    .rooms
+                    .kick_members(room_id, &bot_ids, &member_ids)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(res)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        RoomCmd::BindExternal {
+            room_id,
+            account,
+            chat_id,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "room_bind_external",
+                serde_json::json!({ "room_id": room_id, "account_id": account, "external_chat_id": chat_id }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let store = Store::open(&dir.join("desktop.db"))?;
+                let acc = store
+                    .get_channel_account(account)?
+                    .ok_or_else(|| anyhow!("通道账号 `{account}` 不存在"))?;
+                serde_json::to_value(store.bind_room_external_chat(room_id, &acc.kind, &acc.id, chat_id)?)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        RoomCmd::Send {
+            room_id,
+            message,
+            as_bot,
+            no_trigger,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let (sender_kind, sender_id) = match as_bot {
+                Some(b) => ("bot".to_string(), b.clone()),
+                None => ("human".to_string(), "owner".to_string()),
+            };
+            let trigger_bots = !no_trigger && as_bot.is_none();
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "room_send",
+                serde_json::json!({
+                    "room_id": room_id,
+                    "sender_kind": sender_kind,
+                    "sender_id": sender_id,
+                    "text": message,
+                    "trigger_bots": trigger_bots,
+                }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let res = backend
+                    .rooms
+                    .send_message(room_id, &sender_kind, &sender_id, message, 0, None, trigger_bots)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(res)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        RoomCmd::Delegate {
+            room_id,
+            from,
+            to,
+            brief,
+            hop,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "room_delegate",
+                serde_json::json!({
+                    "room_id": room_id,
+                    "from_bot_id": from,
+                    "target_bot_id": to,
+                    "brief": brief,
+                    "current_hop_depth": hop,
+                }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let res = backend
+                    .rooms
+                    .delegate_bot(room_id, from, to, brief, *hop)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(res)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        RoomCmd::Messages {
+            room_id,
+            limit,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "room_messages",
+                serde_json::json!({ "room_id": room_id, "limit": limit }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let store = Store::open(&dir.join("desktop.db"))?;
+                serde_json::to_value(store.list_room_messages(room_id, *limit)?)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        RoomCmd::Archive {
+            room_id,
+            archive_external,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "room_archive",
+                serde_json::json!({ "room_id": room_id, "archive_external": archive_external }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let res = backend
+                    .rooms
+                    .archive_room(room_id, *archive_external)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(res)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
     }
 }

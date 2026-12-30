@@ -11,12 +11,19 @@ pub mod executor;
 pub mod memory;
 pub mod policy;
 pub mod registry;
+pub mod room;
+pub mod scheduler;
 
 pub use channel::{
     build_approval_feishu_card, build_approval_resolved_card, parse_approval_card_action,
     should_handle_group_message, ApprovalSubmitCallback, ChannelGateway,
     ParsedCardApprovalAction, UpsertChannelAccountInput,
 };
+pub use room::{
+    select_target_bots, CreateRoomInput, RoomDelegateResult, RoomDetailView, RoomManager,
+    RoomSendResult,
+};
+pub use scheduler::{cron_matches, is_in_quiet_hours, BotScheduler};
 
 pub use executor::{
     resolve_runtime_candidate, run_bot_turn, run_heartbeat, BotTurnRequest, BotTurnResponse,

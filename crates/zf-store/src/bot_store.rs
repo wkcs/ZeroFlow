@@ -5,7 +5,9 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use zf_contracts::bot::{
     ActionItemRecord, ActionItemStatus, ActionPriority, BotAuditLogRecord, BotChannelBindingConfig,
-    BotWorkflowBindingConfig, BotWorkflowBindingMode, DmPolicy, GroupAccessPolicy, RiskLevel,
+    BotRoutineStateRecord, BotWorkflowBindingConfig, BotWorkflowBindingMode,
+    CollaborationRoomRecord, DmPolicy, GroupAccessPolicy, RiskLevel, RoomBlackboard,
+    RoomMemberRecord, RoomMessageRecord,
 };
 
 use crate::store::{Store, StoreError};
@@ -894,6 +896,357 @@ impl Store {
         )?;
         Ok(n)
     }
+
+    // ------------------------------------------------------------
+    // Collaboration Rooms 统一协作群聊（站内 + 飞书双向桥接）
+    // ------------------------------------------------------------
+
+    pub fn upsert_room(&self, room: &CollaborationRoomRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let bb_json = serde_json::to_string(&room.blackboard)?;
+        conn.execute(
+            r#"
+            INSERT INTO collaboration_rooms (
+                id, name, topic, blackboard_json, primary_bot_id,
+                external_channel_kind, external_account_id, external_chat_id,
+                max_bot_hops, archived, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                topic = excluded.topic,
+                blackboard_json = excluded.blackboard_json,
+                primary_bot_id = excluded.primary_bot_id,
+                external_channel_kind = excluded.external_channel_kind,
+                external_account_id = excluded.external_account_id,
+                external_chat_id = excluded.external_chat_id,
+                max_bot_hops = excluded.max_bot_hops,
+                archived = excluded.archived
+            "#,
+            params![
+                room.id,
+                room.name,
+                room.topic,
+                bb_json,
+                room.primary_bot_id,
+                room.external_channel_kind,
+                room.external_account_id,
+                room.external_chat_id,
+                room.max_bot_hops as i64,
+                if room.archived { 1 } else { 0 },
+                room.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_room(&self, room_id: &str) -> Result<Option<CollaborationRoomRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            r#"
+            SELECT id, name, topic, blackboard_json, primary_bot_id,
+                   external_channel_kind, external_account_id, external_chat_id,
+                   max_bot_hops, archived, created_at
+            FROM collaboration_rooms WHERE id = ?1
+            "#,
+            params![room_id],
+            row_to_room,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn find_room_by_external_chat(
+        &self,
+        channel_kind: &str,
+        external_chat_id: &str,
+    ) -> Result<Option<CollaborationRoomRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            r#"
+            SELECT id, name, topic, blackboard_json, primary_bot_id,
+                   external_channel_kind, external_account_id, external_chat_id,
+                   max_bot_hops, archived, created_at
+            FROM collaboration_rooms
+            WHERE external_channel_kind = ?1 AND external_chat_id = ?2 AND archived = 0
+            LIMIT 1
+            "#,
+            params![channel_kind, external_chat_id],
+            row_to_room,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_rooms(
+        &self,
+        include_archived: bool,
+    ) -> Result<Vec<CollaborationRoomRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if include_archived {
+            r#"
+            SELECT id, name, topic, blackboard_json, primary_bot_id,
+                   external_channel_kind, external_account_id, external_chat_id,
+                   max_bot_hops, archived, created_at
+            FROM collaboration_rooms ORDER BY created_at DESC
+            "#
+        } else {
+            r#"
+            SELECT id, name, topic, blackboard_json, primary_bot_id,
+                   external_channel_kind, external_account_id, external_chat_id,
+                   max_bot_hops, archived, created_at
+            FROM collaboration_rooms WHERE archived = 0 ORDER BY created_at DESC
+            "#
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], row_to_room)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn set_room_archived(
+        &self,
+        room_id: &str,
+        archived: bool,
+    ) -> Result<CollaborationRoomRecord, StoreError> {
+        let mut room = self
+            .get_room(room_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("room `{room_id}`")))?;
+        room.archived = archived;
+        self.upsert_room(&room)?;
+        Ok(room)
+    }
+
+    pub fn update_room_blackboard(
+        &self,
+        room_id: &str,
+        blackboard: RoomBlackboard,
+    ) -> Result<CollaborationRoomRecord, StoreError> {
+        let mut room = self
+            .get_room(room_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("room `{room_id}`")))?;
+        room.blackboard = blackboard;
+        self.upsert_room(&room)?;
+        Ok(room)
+    }
+
+    pub fn bind_room_external_chat(
+        &self,
+        room_id: &str,
+        channel_kind: &str,
+        account_id: &str,
+        external_chat_id: &str,
+    ) -> Result<CollaborationRoomRecord, StoreError> {
+        let mut room = self
+            .get_room(room_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("room `{room_id}`")))?;
+        room.external_channel_kind = Some(channel_kind.to_string());
+        room.external_account_id = Some(account_id.to_string());
+        room.external_chat_id = Some(external_chat_id.to_string());
+        self.upsert_room(&room)?;
+        Ok(room)
+    }
+
+    pub fn upsert_room_member(&self, m: &RoomMemberRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO room_members
+                (room_id, member_kind, member_id, external_id, bound_account_id, joined_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(room_id, member_kind, member_id) DO UPDATE SET
+                external_id = excluded.external_id,
+                bound_account_id = excluded.bound_account_id
+            "#,
+            params![
+                m.room_id,
+                m.member_kind,
+                m.member_id,
+                m.external_id,
+                m.bound_account_id,
+                m.joined_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_room_member(
+        &self,
+        room_id: &str,
+        member_kind: &str,
+        member_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM room_members WHERE room_id = ?1 AND member_kind = ?2 AND member_id = ?3",
+            params![room_id, member_kind, member_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_room_members(&self, room_id: &str) -> Result<Vec<RoomMemberRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT room_id, member_kind, member_id, external_id, bound_account_id, joined_at
+            FROM room_members WHERE room_id = ?1 ORDER BY member_kind ASC, joined_at ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![room_id], |r| {
+            Ok(RoomMemberRecord {
+                room_id: r.get(0)?,
+                member_kind: r.get(1)?,
+                member_id: r.get(2)?,
+                external_id: r.get(3)?,
+                bound_account_id: r.get(4)?,
+                joined_at: r.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn insert_room_message(&self, msg: &RoomMessageRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let content_json = serde_json::json!({ "text": msg.content }).to_string();
+        conn.execute(
+            r#"
+            INSERT INTO room_messages (
+                id, room_id, sender_kind, sender_id, external_message_id,
+                reply_to_id, hop_depth, content_json, card_state_json, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "#,
+            params![
+                msg.id,
+                msg.room_id,
+                msg.sender_kind,
+                msg.sender_id,
+                msg.external_message_id,
+                msg.reply_to_id,
+                msg.hop_depth as i64,
+                content_json,
+                msg.card_state_json,
+                msg.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_room_messages(
+        &self,
+        room_id: &str,
+        limit: usize,
+    ) -> Result<Vec<RoomMessageRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, room_id, sender_kind, sender_id, external_message_id,
+                   reply_to_id, hop_depth, content_json, card_state_json, created_at
+            FROM (
+                SELECT * FROM room_messages
+                WHERE room_id = ?1
+                ORDER BY created_at DESC
+                LIMIT ?2
+            ) ORDER BY created_at ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![room_id, limit as i64], |r| {
+            let content_json: String = r.get(7)?;
+            let content = serde_json::from_str::<serde_json::Value>(&content_json)
+                .ok()
+                .and_then(|v| v["text"].as_str().map(ToString::to_string))
+                .unwrap_or(content_json);
+            Ok(RoomMessageRecord {
+                id: r.get(0)?,
+                room_id: r.get(1)?,
+                sender_kind: r.get(2)?,
+                sender_id: r.get(3)?,
+                external_message_id: r.get(4)?,
+                reply_to_id: r.get(5)?,
+                hop_depth: r.get::<_, i64>(6)?.max(0) as u32,
+                content,
+                card_state_json: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    // ------------------------------------------------------------
+    // Bot Routines 运行态记录
+    // ------------------------------------------------------------
+
+    pub fn upsert_bot_routine_state(&self, rec: &BotRoutineStateRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO bot_routines
+                (id, bot_id, routine_key, cron_expr, timezone, enabled, last_run_at, next_run_at, last_status)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(id) DO UPDATE SET
+                cron_expr = excluded.cron_expr,
+                timezone = excluded.timezone,
+                enabled = excluded.enabled,
+                last_run_at = excluded.last_run_at,
+                next_run_at = excluded.next_run_at,
+                last_status = excluded.last_status
+            "#,
+            params![
+                rec.id,
+                rec.bot_id,
+                rec.routine_key,
+                rec.cron_expr,
+                rec.timezone,
+                if rec.enabled { 1 } else { 0 },
+                rec.last_run_at,
+                rec.next_run_at,
+                rec.last_status,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_bot_routine_states(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<BotRoutineStateRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, bot_id, routine_key, cron_expr, timezone, enabled, last_run_at, next_run_at, last_status
+            FROM bot_routines WHERE bot_id = ?1 ORDER BY routine_key ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![bot_id], |r| {
+            Ok(BotRoutineStateRecord {
+                id: r.get(0)?,
+                bot_id: r.get(1)?,
+                routine_key: r.get(2)?,
+                cron_expr: r.get(3)?,
+                timezone: r.get(4)?,
+                enabled: r.get::<_, i64>(5)? != 0,
+                last_run_at: r.get(6)?,
+                next_run_at: r.get(7)?,
+                last_status: r.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+}
+
+fn row_to_room(r: &rusqlite::Row<'_>) -> rusqlite::Result<CollaborationRoomRecord> {
+    let bb_json: String = r.get(3)?;
+    let blackboard: RoomBlackboard = serde_json::from_str(&bb_json).unwrap_or_default();
+    Ok(CollaborationRoomRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        topic: r.get(2)?,
+        blackboard,
+        primary_bot_id: r.get(4)?,
+        external_channel_kind: r.get(5)?,
+        external_account_id: r.get(6)?,
+        external_chat_id: r.get(7)?,
+        max_bot_hops: r.get::<_, i64>(8)?.max(1) as u32,
+        archived: r.get::<_, i64>(9)? != 0,
+        created_at: r.get(10)?,
+    })
 }
 
 fn row_to_channel_pairing(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelPairingRecord> {
@@ -1152,5 +1505,102 @@ mod tests {
         assert!(!store
             .try_record_inbound_dedup("feishu:oc_1:om_1", "feishu", "oc_1", "om_1", "feishu-b", None, "[]")
             .unwrap());
+    }
+
+    #[test]
+    fn collaboration_room_members_messages_and_routines_crud() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("rooms.db")).unwrap();
+        let now = Utc::now().to_rfc3339();
+
+        let room = CollaborationRoomRecord {
+            id: "room-1".into(),
+            name: "支付重构作战群".into(),
+            topic: "推进重构".into(),
+            blackboard: RoomBlackboard {
+                goal: "完成支付网关迁移".into(),
+                linked_workspace_id: Some("ws-1".into()),
+                linked_flow_ids: vec!["flow-pay".into()],
+                notes: vec!["注意灰度".into()],
+            },
+            primary_bot_id: Some("bot-a".into()),
+            external_channel_kind: Some("feishu".into()),
+            external_account_id: Some("feishu-a".into()),
+            external_chat_id: Some("oc_pay".into()),
+            max_bot_hops: 3,
+            archived: false,
+            created_at: now.clone(),
+        };
+        store.upsert_room(&room).unwrap();
+        assert_eq!(store.list_rooms(false).unwrap().len(), 1);
+        assert!(store
+            .find_room_by_external_chat("feishu", "oc_pay")
+            .unwrap()
+            .is_some());
+
+        store
+            .upsert_room_member(&RoomMemberRecord {
+                room_id: "room-1".into(),
+                member_kind: "bot".into(),
+                member_id: "bot-a".into(),
+                external_id: Some("ou_bot_a".into()),
+                bound_account_id: Some("feishu-a".into()),
+                joined_at: now.clone(),
+            })
+            .unwrap();
+        assert_eq!(store.list_room_members("room-1").unwrap().len(), 1);
+
+        store
+            .insert_room_message(&RoomMessageRecord {
+                id: "msg-1".into(),
+                room_id: "room-1".into(),
+                sender_kind: "human".into(),
+                sender_id: "owner".into(),
+                external_message_id: Some("om_1".into()),
+                reply_to_id: None,
+                hop_depth: 0,
+                content: "开始推进".into(),
+                card_state_json: None,
+                created_at: now.clone(),
+            })
+            .unwrap();
+        let msgs = store.list_room_messages("room-1", 20).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "开始推进");
+
+        store.set_room_archived("room-1", true).unwrap();
+        assert!(store.list_rooms(false).unwrap().is_empty());
+        assert_eq!(store.list_rooms(true).unwrap().len(), 1);
+
+        // Bot Routine state
+        store
+            .upsert_bot(&BotSummaryRecord {
+                id: "bot-a".into(),
+                name: "Bot A".into(),
+                description: String::new(),
+                enabled: true,
+                tags: vec![],
+                runtime_id: None,
+                model: None,
+                config_path: "/tmp/bot-a.toml".into(),
+                config_hash: "h".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .upsert_bot_routine_state(&BotRoutineStateRecord {
+                id: "bot-a::weekly".into(),
+                bot_id: "bot-a".into(),
+                routine_key: "weekly".into(),
+                cron_expr: "0 18 * * 5".into(),
+                timezone: "Asia/Shanghai".into(),
+                enabled: true,
+                last_run_at: Some(now),
+                next_run_at: None,
+                last_status: Some("ok".into()),
+            })
+            .unwrap();
+        assert_eq!(store.list_bot_routine_states("bot-a").unwrap().len(), 1);
     }
 }

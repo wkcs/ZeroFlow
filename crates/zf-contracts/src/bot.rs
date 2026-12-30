@@ -671,6 +671,102 @@ pub struct BotAuditLogRecord {
     pub created_at: String,
 }
 
+// ============================================================
+// v8.0 M3：CollaborationRoom 多 Bot 群聊与 BotRoutine 运行态契约
+// ============================================================
+
+fn default_room_max_hops() -> u32 {
+    3
+}
+
+/// 协作群聊共享黑板（精简结构化公共上下文，避免群聊历史无限膨胀）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoomBlackboard {
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_workspace_id: Option<String>,
+    #[serde(default)]
+    pub linked_flow_ids: Vec<String>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// 统一协作群聊主记录（以本地真相源为准，可双向桥接外部飞书群）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollaborationRoomRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub topic: String,
+    #[serde(default)]
+    pub blackboard: RoomBlackboard,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_channel_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_chat_id: Option<String>,
+    #[serde(default = "default_room_max_hops")]
+    pub max_bot_hops: u32,
+    #[serde(default)]
+    pub archived: bool,
+    pub created_at: String,
+}
+
+/// 协作群聊成员记录（支持人类成员与任意自定义 Bot 混编）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomMemberRecord {
+    pub room_id: String,
+    /// `human` | `bot`
+    pub member_kind: String,
+    pub member_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_account_id: Option<String>,
+    pub joined_at: String,
+}
+
+/// 协作群聊统一消息流水记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomMessageRecord {
+    pub id: String,
+    pub room_id: String,
+    /// `human` | `bot` | `system`
+    pub sender_kind: String,
+    pub sender_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+    #[serde(default)]
+    pub hop_depth: u32,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_state_json: Option<String>,
+    pub created_at: String,
+}
+
+/// 定时例程运行态记录（对应 `bot_routines` 表）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotRoutineStateRecord {
+    pub id: String,
+    pub bot_id: String,
+    pub routine_key: String,
+    pub cron_expr: String,
+    pub timezone: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+}
+
 /// 校验 Bot ID 格式：`^[a-z0-9][a-z0-9_-]*$`，长度 1..=64，且不能是保留名。
 pub fn validate_bot_id(id: &str) -> Result<(), String> {
     let trimmed = id.trim();

@@ -346,6 +346,16 @@ pub fn run() {
             commands::channel_pairing_list,
             commands::channel_pairing_approve,
             commands::channel_pairing_reject,
+            commands::room_list,
+            commands::room_show,
+            commands::room_create,
+            commands::room_invite,
+            commands::room_kick,
+            commands::room_bind_external,
+            commands::room_send,
+            commands::room_delegate,
+            commands::room_messages,
+            commands::room_archive,
         ])
         .run(tauri::generate_context!())
         .expect("启动 ZeroFlow Tauri 桌面工作台失败");

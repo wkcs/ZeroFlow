@@ -3947,6 +3947,249 @@ pub async fn channel_pairing_reject(
     }
 }
 
+// ============================================================================
+// v8.0 M3：CollaborationRoom 多 Bot 协作群聊与飞书真实拉群桥接命令
+// ============================================================================
+
+#[tauri::command]
+pub async fn room_list(
+    window: Window,
+    router: State<'_, AppRouter>,
+    include_archived: Option<bool>,
+) -> Result<Vec<zf_contracts::bot::CollaborationRoomRecord>, String> {
+    let inc = include_archived.unwrap_or(false);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.rooms.list_rooms(inc),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("room_list", serde_json::json!({ "include_archived": inc }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn room_show(
+    window: Window,
+    router: State<'_, AppRouter>,
+    room_id: String,
+) -> Result<zf_bot::RoomDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.rooms.get_room_detail(&room_id),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("room_show", serde_json::json!({ "room_id": room_id }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn room_create(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: zf_bot::CreateRoomInput,
+) -> Result<zf_bot::RoomDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.rooms.create_room(input).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("room_create", serde_json::to_value(input).map_err(|e| e.to_string())?)
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn room_invite(
+    window: Window,
+    router: State<'_, AppRouter>,
+    room_id: String,
+    bot_ids: Vec<String>,
+    member_ids: Vec<String>,
+) -> Result<zf_bot::RoomDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .rooms
+                .invite_members(&room_id, &bot_ids, &member_ids)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "room_invite",
+                serde_json::json!({ "room_id": room_id, "bot_ids": bot_ids, "member_ids": member_ids }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn room_kick(
+    window: Window,
+    router: State<'_, AppRouter>,
+    room_id: String,
+    bot_ids: Vec<String>,
+    member_ids: Vec<String>,
+) -> Result<zf_bot::RoomDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .rooms
+                .kick_members(&room_id, &bot_ids, &member_ids)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "room_kick",
+                serde_json::json!({ "room_id": room_id, "bot_ids": bot_ids, "member_ids": member_ids }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn room_bind_external(
+    window: Window,
+    router: State<'_, AppRouter>,
+    room_id: String,
+    account_id: String,
+    external_chat_id: String,
+) -> Result<zf_bot::RoomDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .rooms
+                .bind_external_chat(&room_id, &account_id, &external_chat_id)
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "room_bind_external",
+                serde_json::json!({
+                    "room_id": room_id,
+                    "account_id": account_id,
+                    "external_chat_id": external_chat_id
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn room_send(
+    window: Window,
+    router: State<'_, AppRouter>,
+    room_id: String,
+    text: String,
+    sender_kind: Option<String>,
+    sender_id: Option<String>,
+    trigger_bots: Option<bool>,
+) -> Result<zf_bot::RoomSendResult, String> {
+    let sk = sender_kind.unwrap_or_else(|| "human".into());
+    let sid = sender_id.unwrap_or_else(|| "owner".into());
+    let trig = trigger_bots.unwrap_or(true);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .rooms
+                .send_message(&room_id, &sk, &sid, &text, 0, None, trig)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "room_send",
+                serde_json::json!({
+                    "room_id": room_id,
+                    "sender_kind": sk,
+                    "sender_id": sid,
+                    "text": text,
+                    "trigger_bots": trig,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn room_delegate(
+    window: Window,
+    router: State<'_, AppRouter>,
+    room_id: String,
+    from_bot_id: String,
+    target_bot_id: String,
+    brief: String,
+    current_hop_depth: Option<u32>,
+) -> Result<zf_bot::RoomDelegateResult, String> {
+    let hop = current_hop_depth.unwrap_or(0);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .rooms
+                .delegate_bot(&room_id, &from_bot_id, &target_bot_id, &brief, hop)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "room_delegate",
+                serde_json::json!({
+                    "room_id": room_id,
+                    "from_bot_id": from_bot_id,
+                    "target_bot_id": target_bot_id,
+                    "brief": brief,
+                    "current_hop_depth": hop,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn room_messages(
+    window: Window,
+    router: State<'_, AppRouter>,
+    room_id: String,
+    limit: Option<usize>,
+) -> Result<Vec<zf_contracts::bot::RoomMessageRecord>, String> {
+    let lim = limit.unwrap_or(50);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.rooms.list_messages(&room_id, lim),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "room_messages",
+                serde_json::json!({ "room_id": room_id, "limit": lim }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn room_archive(
+    window: Window,
+    router: State<'_, AppRouter>,
+    room_id: String,
+    archive_external: Option<bool>,
+) -> Result<zf_contracts::bot::CollaborationRoomRecord, String> {
+    let ext = archive_external.unwrap_or(false);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.rooms.archive_room(&room_id, ext).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "room_archive",
+                serde_json::json!({ "room_id": room_id, "archive_external": ext }),
+            )
+            .await
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{save_export_image, validate_external_url};

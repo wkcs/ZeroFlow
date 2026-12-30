@@ -22,12 +22,18 @@ import type {
   BotWorkflowBindingConfig,
   ChannelAccountRecord,
   ChannelPairingRecord,
+  CollaborationRoomRecord,
   CreateActionItemInput,
   CreateBotInput,
+  CreateRoomInput,
   DaemonStatusDto,
   DmPolicy,
   GroupAccessPolicy,
   HeartbeatRunResult,
+  RoomDelegateResult,
+  RoomDetailView,
+  RoomMessageRecord,
+  RoomSendResult,
   UpdateBotModeInput,
   UpsertChannelAccountInput,
   AutonomyProfile,
@@ -1139,4 +1145,59 @@ export const api = {
 
   rejectChannelPairing: (code: string) =>
     call<ChannelPairingRecord>("channel_pairing_reject", { code }),
+
+  // v8.0 M3：CollaborationRoom 多 Bot 群聊与飞书真实拉群
+  listRooms: (includeArchived = false) =>
+    isTauriEnv()
+      ? call<CollaborationRoomRecord[]>("room_list", { includeArchived })
+      : Promise.resolve([]),
+
+  showRoom: (roomId: string) =>
+    call<RoomDetailView>("room_show", { roomId }),
+
+  createRoom: (input: CreateRoomInput) =>
+    call<RoomDetailView>("room_create", { input }),
+
+  inviteRoomMembers: (roomId: string, botIds: string[], memberIds: string[]) =>
+    call<RoomDetailView>("room_invite", { roomId, botIds, memberIds }),
+
+  kickRoomMembers: (roomId: string, botIds: string[], memberIds: string[]) =>
+    call<RoomDetailView>("room_kick", { roomId, botIds, memberIds }),
+
+  bindRoomExternal: (roomId: string, accountId: string, externalChatId: string) =>
+    call<RoomDetailView>("room_bind_external", { roomId, accountId, externalChatId }),
+
+  sendRoomMessage: (
+    roomId: string,
+    text: string,
+    options?: { senderKind?: string; senderId?: string; triggerBots?: boolean }
+  ) =>
+    call<RoomSendResult>("room_send", {
+      roomId,
+      text,
+      senderKind: options?.senderKind ?? "human",
+      senderId: options?.senderId ?? "owner",
+      triggerBots: options?.triggerBots ?? true,
+    }),
+
+  delegateRoomBot: (
+    roomId: string,
+    fromBotId: string,
+    targetBotId: string,
+    brief: string,
+    currentHopDepth = 0
+  ) =>
+    call<RoomDelegateResult>("room_delegate", {
+      roomId,
+      fromBotId,
+      targetBotId,
+      brief,
+      currentHopDepth,
+    }),
+
+  listRoomMessages: (roomId: string, limit = 50) =>
+    call<RoomMessageRecord[]>("room_messages", { roomId, limit }),
+
+  archiveRoom: (roomId: string, archiveExternal = false) =>
+    call<CollaborationRoomRecord>("room_archive", { roomId, archiveExternal }),
 };
