@@ -62,6 +62,7 @@ interface Props {
   flowOverviews: FlowOverview[];
   runtimeConfigs?: RuntimeView[];
   onJumpToFlowNode: (workspaceId: string, flowId: string, nodeKey?: string) => void;
+  onOpenChannelSettings?: () => void;
 }
 
 const CHANNEL_KIND_OPTIONS: Array<{
@@ -139,6 +140,7 @@ export function OpsConsoleView({
   flowOverviews,
   runtimeConfigs,
   onJumpToFlowNode,
+  onOpenChannelSettings,
 }: Props) {
   const [section, setSection] = useState<OpsSection>(initialSection);
 
@@ -230,7 +232,7 @@ export function OpsConsoleView({
       const list = await api.listNotificationChannels();
       setChannels(list);
     } catch (e) {
-      toast.err(`加载外部告警通道失败：${String(e)}`);
+      toast.err(`加载出站 Webhook 失败：${String(e)}`);
     }
   }, []);
 
@@ -422,7 +424,7 @@ export function OpsConsoleView({
                   { value: "audit", label: "审计与演化", icon: <ShieldAlert size={13} strokeWidth={1.5} /> },
                   {
                     value: "notifications",
-                    label: "告警通道",
+                    label: "出站 Webhook",
                     icon: <Bell size={13} strokeWidth={1.5} />,
                     count: enabledChannelsCount > 0 ? enabledChannelsCount : undefined,
                   },
@@ -838,17 +840,41 @@ export function OpsConsoleView({
         />
       )}
 
-      {/* Tab 5: 告警通道 */}
+      {/* Tab 5: 出站 Webhook（纯单向事件推送与第三方系统集成） */}
       {section === "notifications" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)" }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              padding: "10px 14px",
+              borderRadius: "var(--zf-radius-lg)",
+              border: "1px solid var(--zf-border-subtle)",
+              background: "var(--zf-bg-surface)",
+              fontSize: "var(--zf-text-xs)",
+              color: "var(--zf-text-secondary)",
+            }}
+          >
+            <span>
+              纯单向事件推送与第三方系统集成（零 Token、无需企业自建应用，适合群 Webhook 与 HMAC 回调）；如需飞书双向对话、交互审批卡片与拉群，请前往「设置 → IM 通道与配对」。
+            </span>
+            {onOpenChannelSettings && (
+              <Button variant="secondary" size="sm" onClick={onOpenChannelSettings}>
+                前往 IM 通道与配对
+              </Button>
+            )}
+          </div>
         <div className="zf-config-split">
           <Panel>
-            <PanelHeader title="已配置通道" icon={<Bell size={14} strokeWidth={1.5} />} />
+            <PanelHeader title="已配置 Webhook" icon={<Bell size={14} strokeWidth={1.5} />} />
             <PanelBody className="zf-market-list-body">
               {channels.length === 0 ? (
                 <EmptyState
                   icon={<Bell size={18} strokeWidth={1.5} />}
-                  title="暂未配置告警通道"
-                  description="支持飞书、钉钉、企业微信、Slack 与自定义 Webhook。"
+                  title="暂未配置出站 Webhook"
+                  description="用于单向事件推送与第三方系统集成（飞书/钉钉/企微群 Webhook、Slack、通用 HMAC Webhook），无需企业自建应用。"
                 />
               ) : (
                 channels.map((ch) => (
@@ -881,7 +907,7 @@ export function OpsConsoleView({
 
           <Panel>
             <PanelHeader
-              title={selectedChId ? "编辑通道" : "新建通道"}
+              title={selectedChId ? "编辑出站 Webhook" : "新建出站 Webhook"}
               icon={<Send size={14} strokeWidth={1.5} />}
               actions={
                 selectedChId ? (
@@ -892,7 +918,7 @@ export function OpsConsoleView({
                       disabled={testingChId === selectedChId}
                       onClick={() => void handleTestChannel(selectedChId)}
                     >
-                      <Send size={12} strokeWidth={1.5} /> {testingChId === selectedChId ? "发送中..." : "测试推送"}
+                      <Send size={12} strokeWidth={1.5} /> {testingChId === selectedChId ? "发送中…" : "测试推送"}
                     </Button>
                     <Button
                       variant="danger"
@@ -901,7 +927,7 @@ export function OpsConsoleView({
                         await api.deleteNotificationChannel(selectedChId);
                         await loadChannels();
                         selectChannelForEdit(null);
-                        toast.info("已删除告警通道");
+                        toast.info("已删除出站 Webhook");
                       }}
                     >
                       <Trash2 size={12} strokeWidth={1.5} /> 删除
@@ -912,7 +938,7 @@ export function OpsConsoleView({
             />
             <PanelBody style={{ gap: 12 }}>
               <div className="zf-form-grid-2">
-                <Field label="通道名称">
+                <Field label="名称">
                   <Input
                     value={chName}
                     onChange={(e) => setChName(e.target.value)}
@@ -953,7 +979,10 @@ export function OpsConsoleView({
                 />
               </Field>
 
-              <Field label="订阅事件">
+              <Field
+                label="订阅事件"
+                hint="若同一飞书群已接入助手交互卡片，建议取消勾选“待审批”避免重复推送"
+              >
                 <div className="zf-studio-toggle-chips">
                   {NOTIF_EVENT_OPTIONS.map((ev) => {
                     const active = chEvents.includes(ev.id);
@@ -977,16 +1006,17 @@ export function OpsConsoleView({
               <Checkbox
                 checked={chEnabled}
                 onChange={setChEnabled}
-                label="启用通道"
+                label="启用此 Webhook"
               />
             </PanelBody>
             <PanelFooter>
               <div />
               <Button variant="primary" size="md" disabled={savingCh} onClick={() => void handleSaveChannel()}>
-                <Save size={14} strokeWidth={1.5} /> {savingCh ? "保存中..." : "保存"}
+                <Save size={14} strokeWidth={1.5} /> {savingCh ? "保存中…" : "保存"}
               </Button>
             </PanelFooter>
           </Panel>
+        </div>
         </div>
       )}
     </div>

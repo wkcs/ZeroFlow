@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import {
   Check,
   Cpu,
@@ -64,6 +64,11 @@ export function SettingsView({
   onOpenOnboarding,
 }: Props) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
+
+  // 支持从其他视图（如运维台出站 Webhook）定向跳转至指定设置分区
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
   const { mode, resolvedMode, theme, density, setMode, setTheme, setDensity } = useTheme();
   const { locale, resolvedLocale, setLocale, t } = useI18n();
 

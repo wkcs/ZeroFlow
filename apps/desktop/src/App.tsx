@@ -121,7 +121,7 @@ import { FlowDetailView } from "./views/FlowDetailView";
 import { PlainChatView } from "./views/PlainChatView";
 import { MarketView, type AssetsSection } from "./views/MarketView";
 import { OpsConsoleView } from "./views/OpsConsoleView";
-import { SettingsView } from "./views/SettingsView";
+import { type SettingsSection, SettingsView } from "./views/SettingsView";
 import {
   WorkflowStudioView,
   type WorkflowStudioHandle,
@@ -234,6 +234,8 @@ export function App() {
   // 记录是否从运行态势卡片跳转至决策收件箱，用于展示返回入口
   const [approvalsReturnToTower, setApprovalsReturnToTower] = useState(false);
   const [marketSection, setMarketSection] = useState<AssetsSection>("workflows");
+  const [settingsInitialSection, setSettingsInitialSection] =
+    useState<SettingsSection>("appearance");
   const [studioDirty, setStudioDirty] = useState(false);
   const [studioMounted, setStudioMounted] = useState(false);
   const studioCopilot = useStudioCopilot();
@@ -2303,6 +2305,10 @@ export function App() {
               activeWorkspaceId={activeWsId}
               flowOverviews={flowOverviews}
               runtimeConfigs={runtimeConfigs}
+              onOpenChannelSettings={() => {
+                setSettingsInitialSection("channels");
+                setTab("settings");
+              }}
               onJumpToFlowNode={(wsId, flowId, nodeKey) => {
                 setActiveWsId(wsId);
                 setActiveFlowId(flowId);
@@ -2377,6 +2383,7 @@ export function App() {
           {tab === "settings" && (
             <div key="settings" className="zf-view-enter">
             <SettingsView
+              initialSection={settingsInitialSection}
               runtimeConfigs={runtimeConfigs}
               onRuntimeConfigsUpdated={setRuntimeConfigs}
               plugins={plugins}

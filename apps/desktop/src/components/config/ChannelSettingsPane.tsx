@@ -203,7 +203,7 @@ export function ChannelSettingsPane() {
         />
         <PanelBody style={{ gap: 8 }}>
           <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-            每个账号对应独立的飞书 / Lark 自建应用与 WebSocket 长连接，可分别绑定到不同的自定义助手。仅单向告警推送请前往「运维台 → 告警通道」。
+            每个账号对应独立的飞书 / Lark 自建应用与 WebSocket 长连接，可分别绑定到不同的自定义助手。仅单向事件推送或对接外部 Webhook 请前往「运维台 → 出站 Webhook」。
           </div>
           {accounts.length === 0 ? (
             <EmptyState
