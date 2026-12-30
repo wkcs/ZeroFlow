@@ -18,14 +18,19 @@ use crate::scheduler::is_in_quiet_hours;
 /// 事件载荷附带到提示词时的最大字符数，避免大事件撑爆上下文。
 const MAX_EVENT_PAYLOAD_CHARS: usize = 2000;
 
-/// 判断事件名是否命中触发器模式（大小写不敏感）。
+/// 判断事件名是否命中触发器模式（大小写不敏感，自动归一化 `zeroflow://` 前缀）。
 ///
 /// - `"*"` 匹配全部事件；
 /// - 以 `*` 结尾（如 `"flow*"` / `"approval-*"`）按前缀匹配；
 /// - 其余情况按精确相等匹配。
 pub fn event_name_matches(pattern: &str, event_name: &str) -> bool {
-    let p = pattern.trim().to_ascii_lowercase();
-    let e = event_name.trim().to_ascii_lowercase();
+    let p_raw = pattern.trim().to_ascii_lowercase();
+    let e_raw = event_name.trim().to_ascii_lowercase();
+    if p_raw.is_empty() || e_raw.is_empty() {
+        return false;
+    }
+    let p = p_raw.strip_prefix("zeroflow://").unwrap_or(&p_raw);
+    let e = e_raw.strip_prefix("zeroflow://").unwrap_or(&e_raw);
     if p.is_empty() || e.is_empty() {
         return false;
     }
@@ -202,9 +207,14 @@ mod tests {
         assert!(event_name_matches("flow*", "flow-updated"));
         assert!(event_name_matches("approval-*", "Approval-Updated"));
         assert!(event_name_matches("notification", " notification "));
+        // 兼容 `zeroflow://` 广播事件前缀归一化
+        assert!(event_name_matches("flow-updated", "zeroflow://flow-updated"));
+        assert!(event_name_matches("approval-*", "zeroflow://approval-updated"));
+        assert!(event_name_matches("zeroflow://notification", "notification"));
         assert!(!event_name_matches("flow-updated", "flow-created"));
         assert!(!event_name_matches("approval-*", "flow-updated"));
         assert!(!event_name_matches("", "flow-updated"));
+        assert!(!event_name_matches("zeroflow://", "flow-updated"));
     }
 
     #[test]

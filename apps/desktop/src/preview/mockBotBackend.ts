@@ -1,0 +1,980 @@
+// ZeroFlow v8.0 浏览器预览模式内存模拟后端（仅提供可自由增删改的演示数据，无写死角色枚举）。
+import type {
+  ActionItemRecord,
+  ActionItemStatus,
+  BotAuditLogRecord,
+  BotConfig,
+  BotDetailView,
+  BotSummaryRecord,
+  BotTomlView,
+  BotTurnResponse,
+  BotWorkflowBindingConfig,
+  ChannelAccountRecord,
+  ChannelPairingRecord,
+  CollaborationRoomRecord,
+  CreateActionItemInput,
+  CreateBotInput,
+  CreateRoomInput,
+  DaemonStatusDto,
+  DmPolicy,
+  GroupAccessPolicy,
+  HeartbeatRunResult,
+  RoomDelegateResult,
+  RoomDetailView,
+  RoomMemberRecord,
+  RoomMessageRecord,
+  RoomSendResult,
+  UpdateBotModeInput,
+  UpsertChannelAccountInput,
+  WorkflowOptimizationReportDto,
+} from "../types";
+
+const nowIso = () => new Date().toISOString();
+
+let mockDaemonRunning = true;
+const mockDaemonStartedAt = nowIso();
+
+function makeDefaultAutonomy(): BotConfig["autonomy"] {
+  return {
+    read_state: "allow",
+    write_memory: "allow",
+    manage_action_items: "allow",
+    start_plain_chat: "allow",
+    start_workflow: "confirm",
+    steer_workflow: "confirm",
+    submit_approval: "confirm",
+    propose_workflow_edit: "allow",
+    publish_workflow_edit: "confirm",
+    create_room: "allow",
+    create_external_group: "confirm",
+    send_external_message: "confirm",
+    invite_external_member: "confirm",
+    delegate_to_bot: "allow",
+    delete_resources: "deny",
+    custom: {},
+  };
+}
+
+function makeBotConfig(overrides: Partial<BotConfig> & { id: string; name: string }): BotConfig {
+  return {
+    schema: "zeroflow-bot/v1",
+    description: "",
+    enabled: true,
+    tags: [],
+    execution: {
+      runtime_id: "claude-code",
+      model: "claude-sonnet-4-5",
+      reasoning_effort: "medium",
+      fallback_runtimes: ["codex"],
+      working_dir_mode: "bot_home",
+      max_concurrent_runs: 2,
+      profiles: {
+        heartbeat: { runtime_id: "claude-code", model: "claude-haiku-4-5", reasoning_effort: "low" },
+      },
+    },
+    work_mode: {
+      reactive: true,
+      quiet_hours: ["23:00-08:00"],
+      response_style: "简洁直接、先给结论",
+      memory_write_policy: "trusted_only",
+      heartbeat: {
+        enabled: true,
+        interval_secs: 900,
+        checklist_file: "HEARTBEAT.md",
+        silence_token: "HEARTBEAT_OK",
+        max_daily_nudges: 12,
+      },
+      event_triggers: [],
+      routines: [],
+    },
+    scopes: {
+      workspaces: ["*"],
+      workflows: ["*"],
+      allow_shell_in_bot_home: false,
+      extra_skills: [],
+      extra_mcps: [],
+    },
+    autonomy: makeDefaultAutonomy(),
+    group_policy: {
+      respond_when: "mentioned_or_relevant",
+      topics: [],
+      allow_delegate_out: true,
+      allow_delegate_in: true,
+      max_bot_hops: 3,
+      allow_create_group: true,
+    },
+    workflow_bindings: [],
+    channel_bindings: [],
+    ...overrides,
+  };
+}
+
+// 两个可自由编辑/删除的示例自定义助手（非预设固定角色）
+const mockBots = new Map<string, BotConfig>([
+  [
+    "helper-ops",
+    makeBotConfig({
+      id: "helper-ops",
+      name: "发布协调助手",
+      description: "协助跟踪运行中工作流、审批进度与每周回顾例程",
+      tags: ["ops", "release"],
+      work_mode: {
+        reactive: true,
+        quiet_hours: ["23:00-08:00"],
+        response_style: "简洁直接、列清待办与负责人",
+        memory_write_policy: "trusted_only",
+        heartbeat: {
+          enabled: true,
+          interval_secs: 900,
+          checklist_file: "HEARTBEAT.md",
+          silence_token: "HEARTBEAT_OK",
+          max_daily_nudges: 12,
+        },
+        event_triggers: [
+          {
+            id: "evt-apr-watch",
+            source: "zeroflow_event",
+            events: ["approval-updated", "flow-updated"],
+            action_prompt: "检查最新审批或流状态变更，如有阻塞则更新行动项。",
+            cooldown_secs: 60,
+            enabled: true,
+          },
+        ],
+        routines: [
+          {
+            id: "routine-weekly",
+            cron: "0 18 * * 5",
+            timezone: "Asia/Shanghai",
+            prompt: "汇总本周未闭环行动项与工作流首次通过率。",
+            deliver_to: ["room:room-demo-01"],
+            profile: "background",
+            enabled: true,
+          },
+        ],
+      },
+      workflow_bindings: [
+        {
+          id: "wb-demo-1",
+          workflow_id: "*",
+          mode: "supervisor",
+          workspace_id: null,
+          description: "监听全站审批与异常事件",
+          events: ["approval-updated", "flow-updated"],
+          schedule: null,
+          notify_target: "feishu-ops-app",
+          auto_create_room: false,
+          enabled: true,
+        },
+      ],
+      channel_bindings: [
+        {
+          account_id: "feishu-ops-app",
+          dm_policy: "pairing",
+          group_policy: "allowlist",
+          require_mention_in_group: true,
+          ignore_mention_all: true,
+          allowed_chats: [],
+          allowed_users: [],
+          is_primary: true,
+        },
+      ],
+    }),
+  ],
+  [
+    "helper-review",
+    makeBotConfig({
+      id: "helper-review",
+      name: "质量复盘助手",
+      description: "协助排查工作流返工热点并起草 YAML 优化草案",
+      tags: ["quality", "rsi"],
+      workflow_bindings: [
+        {
+          id: "wb-demo-2",
+          workflow_id: "demo-workflow",
+          mode: "optimizer",
+          workspace_id: null,
+          description: "定时分析返工日志并提交优化建议",
+          events: ["flow-updated"],
+          schedule: null,
+          notify_target: null,
+          auto_create_room: false,
+          enabled: true,
+        },
+      ],
+    }),
+  ],
+]);
+
+const mockMemory = new Map<string, Record<string, string>>([
+  [
+    "helper-ops",
+    {
+      "SOUL.md": "# helper-ops\n\n面向工程师的沉静发布协调助手：先给结论，再给待办与风险。",
+      "MEMORY.md": "- 本周重点：完成 v8.0 桌面端与飞书多账号联调验收。\n",
+      "HEARTBEAT.md": "- 检查是否存在超过 2 小时未处理的 P0/P1 审批。\n- 检查失败或阻塞的工作流。\n",
+    },
+  ],
+  [
+    "helper-review",
+    {
+      "SOUL.md": "# helper-review\n\n聚焦指标与证据，每次优化提案附带量化依据与 DAG 校验结果。",
+      "MEMORY.md": "- 优先关注首次通过率低于 80% 的节点。\n",
+      "HEARTBEAT.md": "- 扫描待审 RSI 提案。\n",
+    },
+  ],
+]);
+
+const mockActions: ActionItemRecord[] = [
+  {
+    id: "act-demo-1",
+    title: "确认飞书测试机器人 WS 回调域名已放行",
+    description: "联调环境验证多账号并发连接稳定性",
+    priority: "p1",
+    status: "open",
+    owner_kind: "human",
+    owner_ref: "owner",
+    creator_bot_id: "helper-ops",
+    source: "desktop",
+    linked_workspace_id: null,
+    linked_flow_id: "demo-workflow",
+    linked_room_id: "room-demo-01",
+    linked_external_chat_id: null,
+    due_at: null,
+    next_followup_at: null,
+    last_nudged_at: null,
+    created_at: nowIso(),
+    updated_at: nowIso(),
+  },
+  {
+    id: "act-demo-2",
+    title: "审阅 demo-workflow 自愈策略优化草案",
+    description: "由质量复盘助手生成的 DAG 校验通过草案",
+    priority: "p2",
+    status: "in_progress",
+    owner_kind: "bot",
+    owner_ref: "helper-review",
+    creator_bot_id: "helper-review",
+    source: "optimizer",
+    linked_workspace_id: null,
+    linked_flow_id: "demo-workflow",
+    linked_room_id: "room-demo-01",
+    linked_external_chat_id: null,
+    due_at: null,
+    next_followup_at: null,
+    last_nudged_at: null,
+    created_at: nowIso(),
+    updated_at: nowIso(),
+  },
+];
+
+const mockAuditLogs: BotAuditLogRecord[] = [
+  {
+    id: "aud-demo-1",
+    bot_id: "helper-ops",
+    action: "read_state",
+    risk_level: "l0",
+    decision: "allow",
+    target_ref: "overview",
+    payload_summary: "读取全局态势与待审批列表",
+    created_at: nowIso(),
+  },
+  {
+    id: "aud-demo-2",
+    bot_id: "helper-ops",
+    action: "propose_workflow_edit",
+    risk_level: "l1",
+    decision: "allow",
+    target_ref: "demo-workflow",
+    payload_summary: "生成工作流优化体检草案",
+    created_at: nowIso(),
+  },
+];
+
+const mockChannels: ChannelAccountRecord[] = [
+  {
+    id: "feishu-ops-app",
+    kind: "feishu",
+    display_name: "ZeroFlow 协调机器人",
+    region: "feishu",
+    transport: "websocket",
+    app_id: "cli_demo_feishu_ops",
+    secret_ref: "env:FEISHU_SECRET_OPS",
+    bot_external_id: "ou_bot_ops_demo",
+    enabled: true,
+    status: "connected",
+    last_error: null,
+    updated_at: nowIso(),
+  },
+];
+
+const mockPairings: ChannelPairingRecord[] = [
+  {
+    code: "839421",
+    account_id: "feishu-ops-app",
+    external_user_id: "ou_alice_demo",
+    display_name: "Alice（示例待审）",
+    status: "pending",
+    expires_at: new Date(Date.now() + 3600_000).toISOString(),
+    created_at: nowIso(),
+  },
+];
+
+const mockRooms = new Map<string, CollaborationRoomRecord>([
+  [
+    "room-demo-01",
+    {
+      id: "room-demo-01",
+      name: "v8.0 发布协作群",
+      topic: "对齐飞书联调、审批闭环与工作流优化",
+      blackboard: {
+        goal: "完成 ZeroFlow v8.0 桌面端与 IM 通道端到端验收",
+        linked_workspace_id: null,
+        linked_flow_ids: ["demo-workflow"],
+        notes: ["所有破坏性操作保持 L3 硬禁止", "群内 Bot 委托跳数上限为 3"],
+      },
+      primary_bot_id: "helper-ops",
+      external_channel_kind: null,
+      external_account_id: null,
+      external_chat_id: null,
+      max_bot_hops: 3,
+      archived: false,
+      created_at: nowIso(),
+    },
+  ],
+]);
+
+const mockRoomMembers = new Map<string, RoomMemberRecord[]>([
+  [
+    "room-demo-01",
+    [
+      { room_id: "room-demo-01", member_kind: "human", member_id: "owner", external_id: null, bound_account_id: null, joined_at: nowIso() },
+      { room_id: "room-demo-01", member_kind: "bot", member_id: "helper-ops", external_id: null, bound_account_id: "feishu-ops-app", joined_at: nowIso() },
+      { room_id: "room-demo-01", member_kind: "bot", member_id: "helper-review", external_id: null, bound_account_id: null, joined_at: nowIso() },
+    ],
+  ],
+]);
+
+const mockRoomMessages = new Map<string, RoomMessageRecord[]>([
+  [
+    "room-demo-01",
+    [
+      {
+        id: "msg-demo-1",
+        room_id: "room-demo-01",
+        sender_kind: "human",
+        sender_id: "owner",
+        external_message_id: null,
+        reply_to_id: null,
+        hop_depth: 0,
+        content: "@helper-ops 请同步一下当前待办进度。",
+        card_state_json: null,
+        created_at: nowIso(),
+      },
+      {
+        id: "msg-demo-2",
+        room_id: "room-demo-01",
+        sender_kind: "bot",
+        sender_id: "helper-ops",
+        external_message_id: null,
+        reply_to_id: "msg-demo-1",
+        hop_depth: 0,
+        content: "当前共有 2 项未闭环行动项：飞书测试机器人回调域名放行（P1）、demo-workflow 优化草案审阅（P2）。",
+        card_state_json: null,
+        created_at: nowIso(),
+      },
+    ],
+  ],
+]);
+
+function toSummary(cfg: BotConfig): BotSummaryRecord {
+  return {
+    id: cfg.id,
+    name: cfg.name,
+    description: cfg.description,
+    enabled: cfg.enabled,
+    tags: [...cfg.tags],
+    runtime_id: cfg.execution.runtime_id ?? null,
+    model: cfg.execution.model ?? null,
+    config_path: `~/.zeroflow/bots/${cfg.id}/bot.toml`,
+    config_hash: "preview",
+    created_at: nowIso(),
+    updated_at: nowIso(),
+  };
+}
+
+function toDetail(cfg: BotConfig): BotDetailView {
+  const mem = mockMemory.get(cfg.id) ?? { "SOUL.md": "", "MEMORY.md": "", "HEARTBEAT.md": "" };
+  return {
+    config: structuredClone(cfg),
+    bot_dir: `~/.zeroflow/bots/${cfg.id}`,
+    config_path: `~/.zeroflow/bots/${cfg.id}/bot.toml`,
+    memory_files: Object.keys(mem),
+  };
+}
+
+function serializeSimpleToml(cfg: BotConfig): string {
+  return [
+    `schema = "${cfg.schema}"`,
+    `id = "${cfg.id}"`,
+    `name = "${cfg.name}"`,
+    `description = "${cfg.description}"`,
+    `enabled = ${cfg.enabled}`,
+    `tags = [${cfg.tags.map((t) => `"${t}"`).join(", ")}]`,
+    "",
+    "[execution]",
+    `runtime_id = "${cfg.execution.runtime_id ?? "claude-code"}"`,
+    `model = "${cfg.execution.model ?? "claude-sonnet-4-5"}"`,
+    "",
+    "[work_mode]",
+    `reactive = ${cfg.work_mode.reactive}`,
+    `memory_write_policy = "${cfg.work_mode.memory_write_policy}"`,
+    "",
+    "[work_mode.heartbeat]",
+    `enabled = ${cfg.work_mode.heartbeat.enabled}`,
+    `interval_secs = ${cfg.work_mode.heartbeat.interval_secs}`,
+    "",
+    "[autonomy]",
+    `start_workflow = "${cfg.autonomy.start_workflow}"`,
+    `steer_workflow = "${cfg.autonomy.steer_workflow}"`,
+    `submit_approval = "${cfg.autonomy.submit_approval}"`,
+    `propose_workflow_edit = "${cfg.autonomy.propose_workflow_edit}"`,
+    `publish_workflow_edit = "${cfg.autonomy.publish_workflow_edit}"`,
+    `create_external_group = "${cfg.autonomy.create_external_group}"`,
+    `send_external_message = "${cfg.autonomy.send_external_message}"`,
+    `delegate_to_bot = "${cfg.autonomy.delegate_to_bot}"`,
+    `delete_resources = "${cfg.autonomy.delete_resources}"`,
+    "",
+  ].join("\n");
+}
+
+function requireBot(botId: string): BotConfig {
+  const cfg = mockBots.get(botId);
+  if (!cfg) throw new Error(`未找到助手：${botId}`);
+  return cfg;
+}
+
+export const mockBotBackend = {
+  daemonStatus: async (): Promise<DaemonStatusDto> => ({
+    running: mockDaemonRunning,
+    pid: mockDaemonRunning ? 48210 : null,
+    protocol: 1,
+    version: "0.1.0",
+    data_dir: "~/.zeroflow",
+    endpoint: "~/.zeroflow/daemon.sock",
+    started_at: mockDaemonRunning ? mockDaemonStartedAt : null,
+    connected_clients: mockDaemonRunning ? 1 : 0,
+    bot_count: mockBots.size,
+    enabled_bot_count: Array.from(mockBots.values()).filter((b) => b.enabled).length,
+    os: "browser-preview",
+    arch: "wasm",
+  }),
+
+  startDaemonBackground: async (): Promise<DaemonStatusDto> => {
+    mockDaemonRunning = true;
+    return mockBotBackend.daemonStatus();
+  },
+
+  stopDaemon: async (): Promise<void> => {
+    mockDaemonRunning = false;
+  },
+
+  listBots: async (tag?: string, enabledOnly = false): Promise<BotSummaryRecord[]> =>
+    Array.from(mockBots.values())
+      .filter((b) => (!enabledOnly || b.enabled) && (!tag || b.tags.includes(tag)))
+      .map(toSummary),
+
+  showBot: async (botId: string): Promise<BotDetailView> => toDetail(requireBot(botId)),
+
+  createBot: async (input: CreateBotInput): Promise<BotDetailView> => {
+    const id = input.id.trim();
+    if (!id) throw new Error("助手 ID 不能为空");
+    if (mockBots.has(id)) throw new Error(`助手 ${id} 已存在`);
+    const cfg = makeBotConfig({
+      id,
+      name: input.name.trim() || id,
+      description: input.description ?? "",
+      tags: input.tags ?? [],
+    });
+    if (input.runtime_id) cfg.execution.runtime_id = input.runtime_id;
+    if (input.model) cfg.execution.model = input.model;
+    mockBots.set(id, cfg);
+    mockMemory.set(id, { "SOUL.md": `# ${cfg.name}\n`, "MEMORY.md": "", "HEARTBEAT.md": "" });
+    return toDetail(cfg);
+  },
+
+  updateBotConfig: async (config: BotConfig): Promise<BotDetailView> => {
+    requireBot(config.id);
+    const cloned = structuredClone(config);
+    mockBots.set(cloned.id, cloned);
+    return toDetail(cloned);
+  },
+
+  getBotToml: async (botId: string): Promise<BotTomlView> => {
+    const cfg = requireBot(botId);
+    return {
+      bot_id: botId,
+      path: `~/.zeroflow/bots/${botId}/bot.toml`,
+      content: serializeSimpleToml(cfg),
+    };
+  },
+
+  updateBotToml: async (botId: string, content: string): Promise<BotDetailView> => {
+    const cfg = requireBot(botId);
+    const idMatch = content.match(/^\s*id\s*=\s*"([^"]+)"/m);
+    if (idMatch && idMatch[1] !== botId) {
+      throw new Error("bot.toml 中的 id 与当前助手不一致，禁止修改主键 ID");
+    }
+    const nameMatch = content.match(/^\s*name\s*=\s*"([^"]*)"/m);
+    if (nameMatch) cfg.name = nameMatch[1];
+    const descMatch = content.match(/^\s*description\s*=\s*"([^"]*)"/m);
+    if (descMatch) cfg.description = descMatch[1];
+    mockBots.set(botId, cfg);
+    return toDetail(cfg);
+  },
+
+  patchBot: async (botId: string, key: string, value: string): Promise<BotDetailView> => {
+    const cfg = requireBot(botId);
+    if (key === "execution.runtime_id") cfg.execution.runtime_id = value || null;
+    else if (key === "execution.model") cfg.execution.model = value || null;
+    else if (key === "name") cfg.name = value;
+    else if (key === "description") cfg.description = value;
+    mockBots.set(botId, cfg);
+    return toDetail(cfg);
+  },
+
+  setBotMode: async (botId: string, input: UpdateBotModeInput): Promise<BotDetailView> => {
+    const cfg = requireBot(botId);
+    if (typeof input.reactive === "boolean") cfg.work_mode.reactive = input.reactive;
+    if (typeof input.heartbeat_enabled === "boolean") cfg.work_mode.heartbeat.enabled = input.heartbeat_enabled;
+    if (typeof input.heartbeat_interval_secs === "number") {
+      cfg.work_mode.heartbeat.interval_secs = input.heartbeat_interval_secs;
+    }
+    if (Array.isArray(input.quiet_hours)) cfg.work_mode.quiet_hours = input.quiet_hours;
+    if (typeof input.response_style === "string") cfg.work_mode.response_style = input.response_style;
+    mockBots.set(botId, cfg);
+    return toDetail(cfg);
+  },
+
+  cloneBot: async (srcBotId: string, newBotId: string, newName?: string): Promise<BotDetailView> => {
+    const src = requireBot(srcBotId);
+    const cloned = structuredClone(src);
+    cloned.id = newBotId;
+    cloned.name = newName?.trim() || `${src.name} 副本`;
+    cloned.workflow_bindings = cloned.workflow_bindings.map((wb, i) => ({
+      ...wb,
+      id: `wb-${newBotId}-${i}`,
+    }));
+    mockBots.set(newBotId, cloned);
+    mockMemory.set(newBotId, { ...(mockMemory.get(srcBotId) ?? {}) });
+    return toDetail(cloned);
+  },
+
+  deleteBot: async (botId: string): Promise<void> => {
+    mockBots.delete(botId);
+    mockMemory.delete(botId);
+  },
+
+  setBotEnabled: async (botId: string, enabled: boolean): Promise<BotDetailView> => {
+    const cfg = requireBot(botId);
+    cfg.enabled = enabled;
+    return toDetail(cfg);
+  },
+
+  bindBotWorkflow: async (botId: string, binding: BotWorkflowBindingConfig): Promise<BotDetailView> => {
+    const cfg = requireBot(botId);
+    cfg.workflow_bindings.push({ ...binding });
+    return toDetail(cfg);
+  },
+
+  unbindBotWorkflow: async (botId: string, bindingId: string): Promise<BotDetailView> => {
+    const cfg = requireBot(botId);
+    cfg.workflow_bindings = cfg.workflow_bindings.filter((b) => b.id !== bindingId);
+    return toDetail(cfg);
+  },
+
+  bindBotChannel: async (
+    botId: string,
+    accountId: string,
+    dmPolicy: DmPolicy = "pairing",
+    groupPolicy: GroupAccessPolicy = "allowlist",
+    isPrimary = false
+  ): Promise<BotDetailView> => {
+    const cfg = requireBot(botId);
+    cfg.channel_bindings = cfg.channel_bindings.filter((c) => c.account_id !== accountId);
+    cfg.channel_bindings.push({
+      account_id: accountId,
+      dm_policy: dmPolicy,
+      group_policy: groupPolicy,
+      require_mention_in_group: true,
+      ignore_mention_all: true,
+      allowed_chats: [],
+      allowed_users: [],
+      is_primary: isPrimary,
+    });
+    return toDetail(cfg);
+  },
+
+  unbindBotChannel: async (botId: string, accountId: string): Promise<BotDetailView> => {
+    const cfg = requireBot(botId);
+    cfg.channel_bindings = cfg.channel_bindings.filter((c) => c.account_id !== accountId);
+    return toDetail(cfg);
+  },
+
+  listBotMemoryFiles: async (botId: string): Promise<string[]> =>
+    Object.keys(mockMemory.get(botId) ?? { "SOUL.md": "", "MEMORY.md": "", "HEARTBEAT.md": "" }),
+
+  readBotMemoryFile: async (botId: string, file: string): Promise<string> =>
+    mockMemory.get(botId)?.[file] ?? "",
+
+  writeBotMemoryFile: async (botId: string, file: string, content: string): Promise<void> => {
+    const cur = mockMemory.get(botId) ?? {};
+    cur[file] = content;
+    mockMemory.set(botId, cur);
+  },
+
+  chatWithBot: async (req: {
+    bot_id: string;
+    message: string;
+    session_scope?: string;
+    profile?: string | null;
+  }): Promise<BotTurnResponse> => {
+    const cfg = requireBot(req.bot_id);
+    return {
+      bot_id: cfg.id,
+      session_scope: req.session_scope ?? "desktop:main",
+      runtime_id: cfg.execution.runtime_id ?? "claude-code",
+      model: cfg.execution.model ?? "claude-sonnet-4-5",
+      reply: `（预览模式模拟回复）已收到「${req.message}」。当前启用 ${mockActions.filter((a) => a.status !== "done").length} 条待办行动项，可通过右侧面板调整自主权、例程与触发器。`,
+      runtime_session_id: "mock-session-01",
+    };
+  },
+
+  runBotHeartbeat: async (botId: string): Promise<HeartbeatRunResult> => {
+    const cfg = requireBot(botId);
+    return {
+      bot_id: cfg.id,
+      silent: false,
+      silence_token: cfg.work_mode.heartbeat.silence_token,
+      output: `自检完成：当前有 ${mockActions.filter((a) => a.status !== "done").length} 项未闭环行动项。`,
+      runtime_id: cfg.execution.runtime_id ?? "claude-code",
+      model: cfg.execution.model ?? "claude-haiku-4-5",
+    };
+  },
+
+  listActionItems: async (filter?: {
+    status?: ActionItemStatus | null;
+    owner_ref?: string | null;
+    flow_id?: string | null;
+    room_id?: string | null;
+    active_only?: boolean;
+  }): Promise<ActionItemRecord[]> =>
+    mockActions.filter((a) => {
+      if (filter?.active_only && (a.status === "done" || a.status === "cancelled")) return false;
+      if (filter?.status && a.status !== filter.status) return false;
+      if (filter?.owner_ref && a.owner_ref !== filter.owner_ref) return false;
+      if (filter?.flow_id && a.linked_flow_id !== filter.flow_id) return false;
+      if (filter?.room_id && a.linked_room_id !== filter.room_id) return false;
+      return true;
+    }),
+
+  addActionItem: async (input: CreateActionItemInput): Promise<ActionItemRecord> => {
+    const rec: ActionItemRecord = {
+      id: `act-${Date.now().toString(36).slice(-5)}`,
+      title: input.title,
+      description: input.description ?? "",
+      priority: input.priority ?? "p2",
+      status: "open",
+      owner_kind: input.owner_kind ?? "human",
+      owner_ref: input.owner_ref ?? "owner",
+      creator_bot_id: input.creator_bot_id ?? null,
+      source: input.source ?? "desktop",
+      linked_workspace_id: null,
+      linked_flow_id: input.linked_flow_id ?? null,
+      linked_room_id: input.linked_room_id ?? null,
+      linked_external_chat_id: null,
+      due_at: input.due_at ?? null,
+      next_followup_at: null,
+      last_nudged_at: null,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    };
+    mockActions.unshift(rec);
+    return rec;
+  },
+
+  updateActionItem: async (id: string, status: ActionItemStatus): Promise<ActionItemRecord> => {
+    const item = mockActions.find((a) => a.id === id);
+    if (!item) throw new Error(`未找到行动项：${id}`);
+    item.status = status;
+    item.updated_at = nowIso();
+    return { ...item };
+  },
+
+  doneActionItem: async (id: string): Promise<ActionItemRecord> =>
+    mockBotBackend.updateActionItem(id, "done"),
+
+  listChannelAccounts: async (): Promise<ChannelAccountRecord[]> =>
+    mockChannels.map((c) => ({ ...c })),
+
+  upsertChannelAccount: async (input: UpsertChannelAccountInput): Promise<ChannelAccountRecord> => {
+    const existing = mockChannels.find((c) => c.id === input.id);
+    const rec: ChannelAccountRecord = {
+      id: input.id,
+      kind: input.kind ?? "feishu",
+      display_name: input.display_name,
+      region: input.region ?? "feishu",
+      transport: input.transport ?? "websocket",
+      app_id: input.app_id,
+      secret_ref: input.secret_ref,
+      bot_external_id: existing?.bot_external_id ?? null,
+      enabled: input.enabled ?? true,
+      status: existing?.status ?? "disconnected",
+      last_error: null,
+      updated_at: nowIso(),
+    };
+    if (existing) Object.assign(existing, rec);
+    else mockChannels.push(rec);
+    return { ...rec };
+  },
+
+  removeChannelAccount: async (accountId: string): Promise<void> => {
+    const idx = mockChannels.findIndex((c) => c.id === accountId);
+    if (idx >= 0) mockChannels.splice(idx, 1);
+  },
+
+  testChannelAccount: async (accountId: string): Promise<ChannelAccountRecord> => {
+    const acc = mockChannels.find((c) => c.id === accountId);
+    if (!acc) throw new Error(`未找到通道账号：${accountId}`);
+    acc.last_error = null;
+    acc.updated_at = nowIso();
+    return { ...acc };
+  },
+
+  connectChannelAccount: async (accountId: string): Promise<ChannelAccountRecord> => {
+    const acc = mockChannels.find((c) => c.id === accountId);
+    if (!acc) throw new Error(`未找到通道账号：${accountId}`);
+    acc.status = "connected";
+    acc.updated_at = nowIso();
+    return { ...acc };
+  },
+
+  disconnectChannelAccount: async (accountId: string): Promise<void> => {
+    const acc = mockChannels.find((c) => c.id === accountId);
+    if (acc) {
+      acc.status = "disconnected";
+      acc.updated_at = nowIso();
+    }
+  },
+
+  listChannelPairings: async (pendingOnly = false): Promise<ChannelPairingRecord[]> =>
+    mockPairings.filter((p) => !pendingOnly || p.status === "pending").map((p) => ({ ...p })),
+
+  approveChannelPairing: async (code: string): Promise<ChannelPairingRecord> => {
+    const p = mockPairings.find((x) => x.code === code);
+    if (!p) throw new Error(`未找到配对码：${code}`);
+    p.status = "approved";
+    return { ...p };
+  },
+
+  rejectChannelPairing: async (code: string): Promise<ChannelPairingRecord> => {
+    const p = mockPairings.find((x) => x.code === code);
+    if (!p) throw new Error(`未找到配对码：${code}`);
+    p.status = "rejected";
+    return { ...p };
+  },
+
+  listRooms: async (includeArchived = false): Promise<CollaborationRoomRecord[]> =>
+    Array.from(mockRooms.values()).filter((r) => includeArchived || !r.archived),
+
+  showRoom: async (roomId: string): Promise<RoomDetailView> => {
+    const room = mockRooms.get(roomId);
+    if (!room) throw new Error(`未找到群聊：${roomId}`);
+    return {
+      room: structuredClone(room),
+      members: (mockRoomMembers.get(roomId) ?? []).map((m) => ({ ...m })),
+      recent_messages: (mockRoomMessages.get(roomId) ?? []).map((m) => ({ ...m })),
+      active_actions: mockActions.filter((a) => a.linked_room_id === roomId && a.status !== "done"),
+    };
+  },
+
+  createRoom: async (input: CreateRoomInput): Promise<RoomDetailView> => {
+    const id = `room-${Date.now().toString(36).slice(-5)}`;
+    const room: CollaborationRoomRecord = {
+      id,
+      name: input.name,
+      topic: input.topic ?? "",
+      blackboard: {
+        goal: input.goal ?? "",
+        linked_workspace_id: input.linked_workspace_id ?? null,
+        linked_flow_ids: input.linked_flow_id ? [input.linked_flow_id] : [],
+        notes: [],
+      },
+      primary_bot_id: input.primary_bot_id ?? input.bot_ids[0] ?? null,
+      external_channel_kind: input.external_account_id ? "feishu" : null,
+      external_account_id: input.external_account_id ?? null,
+      external_chat_id: input.external_account_id ? `oc_mock_${id}` : null,
+      max_bot_hops: input.max_bot_hops ?? 3,
+      archived: false,
+      created_at: nowIso(),
+    };
+    mockRooms.set(id, room);
+    mockRoomMembers.set(id, [
+      { room_id: id, member_kind: "human", member_id: "owner", external_id: null, bound_account_id: null, joined_at: nowIso() },
+      ...input.bot_ids.map((b) => ({
+        room_id: id,
+        member_kind: "bot",
+        member_id: b,
+        external_id: null,
+        bound_account_id: null,
+        joined_at: nowIso(),
+      })),
+    ]);
+    mockRoomMessages.set(id, []);
+    return mockBotBackend.showRoom(id);
+  },
+
+  inviteRoomMembers: async (roomId: string, botIds: string[], memberIds: string[]): Promise<RoomDetailView> => {
+    const list = mockRoomMembers.get(roomId) ?? [];
+    for (const b of botIds) {
+      if (!list.some((m) => m.member_kind === "bot" && m.member_id === b)) {
+        list.push({ room_id: roomId, member_kind: "bot", member_id: b, external_id: null, bound_account_id: null, joined_at: nowIso() });
+      }
+    }
+    for (const h of memberIds) {
+      if (!list.some((m) => m.member_kind === "human" && m.member_id === h)) {
+        list.push({ room_id: roomId, member_kind: "human", member_id: h, external_id: null, bound_account_id: null, joined_at: nowIso() });
+      }
+    }
+    mockRoomMembers.set(roomId, list);
+    return mockBotBackend.showRoom(roomId);
+  },
+
+  kickRoomMembers: async (roomId: string, botIds: string[], memberIds: string[]): Promise<RoomDetailView> => {
+    const list = mockRoomMembers.get(roomId) ?? [];
+    mockRoomMembers.set(
+      roomId,
+      list.filter(
+        (m) =>
+          !(m.member_kind === "bot" && botIds.includes(m.member_id)) &&
+          !(m.member_kind === "human" && memberIds.includes(m.member_id))
+      )
+    );
+    return mockBotBackend.showRoom(roomId);
+  },
+
+  bindRoomExternal: async (roomId: string, accountId: string, externalChatId: string): Promise<RoomDetailView> => {
+    const room = mockRooms.get(roomId);
+    if (!room) throw new Error(`未找到群聊：${roomId}`);
+    room.external_channel_kind = "feishu";
+    room.external_account_id = accountId;
+    room.external_chat_id = externalChatId;
+    return mockBotBackend.showRoom(roomId);
+  },
+
+  sendRoomMessage: async (
+    roomId: string,
+    text: string,
+    options?: { senderKind?: string; senderId?: string; triggerBots?: boolean }
+  ): Promise<RoomSendResult> => {
+    const msgs = mockRoomMessages.get(roomId) ?? [];
+    const posted: RoomMessageRecord = {
+      id: `msg-${Date.now().toString(36).slice(-5)}`,
+      room_id: roomId,
+      sender_kind: options?.senderKind ?? "human",
+      sender_id: options?.senderId ?? "owner",
+      external_message_id: null,
+      reply_to_id: null,
+      hop_depth: 0,
+      content: text,
+      card_state_json: null,
+      created_at: nowIso(),
+    };
+    msgs.push(posted);
+    const botReplies: RoomMessageRecord[] = [];
+    if (options?.triggerBots !== false) {
+      const targetBot = (mockRoomMembers.get(roomId) ?? []).find((m) => m.member_kind === "bot");
+      if (targetBot) {
+        const reply: RoomMessageRecord = {
+          id: `msg-${Date.now().toString(36).slice(-5)}-r`,
+          room_id: roomId,
+          sender_kind: "bot",
+          sender_id: targetBot.member_id,
+          external_message_id: null,
+          reply_to_id: posted.id,
+          hop_depth: 0,
+          content: `（预览模拟）已收到群消息：「${text}」`,
+          card_state_json: null,
+          created_at: nowIso(),
+        };
+        msgs.push(reply);
+        botReplies.push(reply);
+      }
+    }
+    mockRoomMessages.set(roomId, msgs);
+    return { posted, bot_replies: botReplies };
+  },
+
+  delegateRoomBot: async (
+    roomId: string,
+    fromBotId: string,
+    targetBotId: string,
+    brief: string,
+    currentHopDepth = 0
+  ): Promise<RoomDelegateResult> => {
+    const msgs = mockRoomMessages.get(roomId) ?? [];
+    const reply: RoomMessageRecord = {
+      id: `msg-del-${Date.now().toString(36).slice(-5)}`,
+      room_id: roomId,
+      sender_kind: "bot",
+      sender_id: targetBotId,
+      external_message_id: null,
+      reply_to_id: null,
+      hop_depth: currentHopDepth + 1,
+      content: `（预览模拟委托回复，来自 ${fromBotId} → ${targetBotId}）已处理：${brief}`,
+      card_state_json: null,
+      created_at: nowIso(),
+    };
+    msgs.push(reply);
+    mockRoomMessages.set(roomId, msgs);
+    return {
+      room_id: roomId,
+      from_bot_id: fromBotId,
+      target_bot_id: targetBotId,
+      hop_depth: currentHopDepth + 1,
+      reply_message: reply,
+    };
+  },
+
+  listRoomMessages: async (roomId: string, limit = 50): Promise<RoomMessageRecord[]> =>
+    (mockRoomMessages.get(roomId) ?? []).slice(-limit),
+
+  archiveRoom: async (roomId: string): Promise<CollaborationRoomRecord> => {
+    const room = mockRooms.get(roomId);
+    if (!room) throw new Error(`未找到群聊：${roomId}`);
+    room.archived = true;
+    return { ...room };
+  },
+
+  optimizeWorkflowWithBot: async (params: {
+    botId: string;
+    workflowId: string;
+    instruction?: string | null;
+  }): Promise<WorkflowOptimizationReportDto> => ({
+    bot_id: params.botId,
+    workflow_id: params.workflowId,
+    audit_first_pass_rate: 0.86,
+    audit_total_runs: 14,
+    top_incident_count: 2,
+    open_rsi_proposals: 1,
+    summary: `基于近 14 次运行数据（首次通过率 86%），建议为 ${params.workflowId} 补充自动重试与门禁摘要检查。`,
+    engine_used: "preview-mock",
+    changes: ["增加节点超时自愈策略", "补充验收摘要检查项"],
+    warnings: [],
+    validation_ok: true,
+    validation_errors: [],
+    proposed_yaml: `name: ${params.workflowId}\nversion: "1.1"\nresilience:\n  max_retries: 2\n`,
+  }),
+
+  listBotAuditLogs: async (botId: string, limit = 30): Promise<BotAuditLogRecord[]> =>
+    mockAuditLogs.filter((l) => l.bot_id === botId).slice(0, limit),
+};

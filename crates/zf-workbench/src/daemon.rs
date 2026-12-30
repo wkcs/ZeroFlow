@@ -87,6 +87,100 @@ fn cleanup_daemon_files(data_dir: &Path, endpoint: &str) {
     }
 }
 
+impl WorkbenchBackend {
+    /// 统一挂载 Bot 后台服务（供 `zf daemon` 与桌面端 Local 模式复用）：
+    /// - 始终注册飞书审批卡片回调 -> `svc_submit_approval` 双向闭环；
+    /// - 仅当 `connect_channels == true` 时拉起已启用 IM 长连接池、Heartbeat/Cron 调度器与事件驱动触发器，
+    ///   避免桌面端与独立运行的 `zf daemon` 双开抢占飞书 WS 长连接与重复执行例程。
+    pub async fn start_bot_services(
+        self: &Arc<Self>,
+        connect_channels: bool,
+        shutdown_rx: watch::Receiver<bool>,
+    ) {
+        struct BackendApprovalCallback {
+            backend: std::sync::Weak<WorkbenchBackend>,
+        }
+        #[async_trait::async_trait]
+        impl zf_bot::ApprovalSubmitCallback for BackendApprovalCallback {
+            async fn submit_approval(
+                &self,
+                flow_id: &str,
+                approval_id: &str,
+                verdict: zf_contracts::model::ApprovalVerdict,
+                _actor: &str,
+            ) -> std::result::Result<(), String> {
+                let Some(backend) = self.backend.upgrade() else {
+                    return Err("宿主后端已关闭".into());
+                };
+                let flow = backend
+                    .store
+                    .get_flow(flow_id)
+                    .map_err(|e| format!("查询流 `{flow_id}` 失败: {e}"))?;
+                let _ = backend
+                    .svc_submit_approval(&flow.workspace_id, approval_id, verdict)
+                    .await?;
+                Ok(())
+            }
+        }
+
+        self.channels
+            .set_approval_callback(Arc::new(BackendApprovalCallback {
+                backend: Arc::downgrade(self),
+            }))
+            .await;
+
+        if !connect_channels {
+            return;
+        }
+
+        let boot_channels = Arc::clone(&self.channels);
+        tokio::spawn(async move {
+            boot_channels.connect_enabled_accounts().await;
+        });
+
+        // 启动后台 Heartbeat 与 5 段 Cron Routine 调度器（随关停信号优雅退出）
+        let scheduler = Arc::new(zf_bot::BotScheduler::new(
+            self.store.clone(),
+            Arc::clone(&self.bots),
+            Arc::clone(&self.rooms),
+            Arc::clone(&self.zpf_host),
+        ));
+        let sched_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            scheduler.run_loop(sched_rx).await;
+        });
+
+        // 挂载事件驱动触发器分发器，订阅 WorkbenchBackend 广播事件（随关停信号优雅退出）
+        let event_dispatcher = Arc::new(zf_bot::EventTriggerDispatcher::new(
+            self.store.clone(),
+            Arc::clone(&self.bots),
+            Arc::clone(&self.zpf_host),
+        ));
+        let mut ev_rx = self.subscribe_events();
+        let mut ev_shutdown_rx = shutdown_rx;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = ev_shutdown_rx.changed() => {
+                        if *ev_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    recv = ev_rx.recv() => {
+                        match recv {
+                            Ok(ev) => {
+                                event_dispatcher.handle_event(&ev.event, &ev.payload).await;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
 /// 在当前任务中启动单例 `zf daemon` 主循环并阻塞直至收到优雅关停信号。
 pub async fn run_daemon(
     data_dir: PathBuf,
@@ -124,85 +218,8 @@ pub async fn run_daemon(
 
     let backend = Arc::new(WorkbenchBackend::boot(data_dir.clone(), resolved_builtins).await?);
 
-    // 挂载飞书卡片回调 -> WorkbenchBackend::svc_submit_approval 双向闭环，并自动拉起已启用通道账号
-    struct BackendApprovalCallback {
-        backend: std::sync::Weak<WorkbenchBackend>,
-    }
-    #[async_trait::async_trait]
-    impl zf_bot::ApprovalSubmitCallback for BackendApprovalCallback {
-        async fn submit_approval(
-            &self,
-            flow_id: &str,
-            approval_id: &str,
-            verdict: zf_contracts::model::ApprovalVerdict,
-            _actor: &str,
-        ) -> std::result::Result<(), String> {
-            let Some(backend) = self.backend.upgrade() else {
-                return Err("宿主后端已关闭".into());
-            };
-            let flow = backend
-                .store
-                .get_flow(flow_id)
-                .map_err(|e| format!("查询流 `{flow_id}` 失败: {e}"))?;
-            let _ = backend
-                .svc_submit_approval(&flow.workspace_id, approval_id, verdict)
-                .await?;
-            Ok(())
-        }
-    }
-    backend
-        .channels
-        .set_approval_callback(Arc::new(BackendApprovalCallback {
-            backend: Arc::downgrade(&backend),
-        }))
-        .await;
-    let boot_channels = Arc::clone(&backend.channels);
-    tokio::spawn(async move {
-        boot_channels.connect_enabled_accounts().await;
-    });
-
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-    // 启动后台 Heartbeat 与 5 段 Cron Routine 调度器（随 daemon 优雅退出）
-    let scheduler = Arc::new(zf_bot::BotScheduler::new(
-        backend.store.clone(),
-        Arc::clone(&backend.bots),
-        Arc::clone(&backend.rooms),
-        Arc::clone(&backend.zpf_host),
-    ));
-    let sched_rx = shutdown_rx.clone();
-    tokio::spawn(async move {
-        scheduler.run_loop(sched_rx).await;
-    });
-
-    // 挂载事件驱动触发器分发器，订阅 WorkbenchBackend 广播事件（随 daemon 优雅退出）
-    let event_dispatcher = Arc::new(zf_bot::EventTriggerDispatcher::new(
-        backend.store.clone(),
-        Arc::clone(&backend.bots),
-        Arc::clone(&backend.zpf_host),
-    ));
-    let mut ev_rx = backend.subscribe_events();
-    let mut ev_shutdown_rx = shutdown_rx.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = ev_shutdown_rx.changed() => {
-                    if *ev_shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                recv = ev_rx.recv() => {
-                    match recv {
-                        Ok(ev) => {
-                            event_dispatcher.handle_event(&ev.event, &ev.payload).await;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        }
-    });
+    backend.start_bot_services(true, shutdown_rx.clone()).await;
 
     let connected_clients = Arc::new(AtomicUsize::new(0));
 

@@ -102,9 +102,30 @@ pub fn run() {
             let data_dir = resolve_zeroflow_home_dir(legacy_app_data.as_deref());
             let builtins_root = resolve_or_materialize_builtins_root(&data_dir)?;
             let local_backend = Arc::new(tauri::async_runtime::block_on(WorkbenchBackend::boot(
-                data_dir,
+                data_dir.clone(),
                 builtins_root,
             ))?);
+
+            // 持有 Bot 后台服务关停句柄：退出时通知调度器与事件监听任务优雅停止
+            struct BotServicesGuard(tokio::sync::watch::Sender<bool>);
+            impl Drop for BotServicesGuard {
+                fn drop(&mut self) {
+                    let _ = self.0.send(true);
+                }
+            }
+            let (bot_shutdown_tx, bot_shutdown_rx) = tokio::sync::watch::channel(false);
+            let bot_backend = Arc::clone(&local_backend);
+            let bot_data_dir = data_dir;
+            tauri::async_runtime::spawn(async move {
+                // 若已有独立 `zf daemon` 在运行，仅挂本地审批回调，避免双开抢占 IM 长连接或重复执行例程
+                let has_daemon = zf_workbench::daemon::probe_status(&bot_data_dir)
+                    .await
+                    .is_some();
+                bot_backend
+                    .start_bot_services(!has_daemon, bot_shutdown_rx)
+                    .await;
+            });
+            app.manage(BotServicesGuard(bot_shutdown_tx));
 
             let router = AppRouter::new(Arc::clone(&local_backend));
 

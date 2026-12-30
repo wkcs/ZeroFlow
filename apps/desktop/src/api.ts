@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { mockBackend } from "./preview/mockBackend";
+import { mockBotBackend } from "./preview/mockBotBackend";
 import type {
   AgentProfile,
   AgentProfileInput,
@@ -1013,63 +1014,68 @@ export const api = {
       ? call<AssetTemplate[]>("import_template_from_path", { sourcePath })
       : mockBackend.importTemplateFromPath(sourcePath),
 
-  // v8.0 M2：zf daemon / Bot 可组合助手 / ActionItem / IM 通道与配对
+  // v8.0 M2–M6：zf daemon / Bot 可组合助手 / ActionItem / IM 通道与配对 / 协作群聊
   daemonStatus: () =>
-    isTauriEnv()
-      ? call<DaemonStatusDto>("daemon_status")
-      : Promise.resolve({
-          running: false,
-          protocol: 1,
-          version: "0.1.0",
-          data_dir: "~/.zeroflow",
-          endpoint: "~/.zeroflow/daemon.sock",
-          connected_clients: 0,
-          bot_count: 0,
-          enabled_bot_count: 0,
-          os: "browser",
-          arch: "wasm",
-        }),
+    isTauriEnv() ? call<DaemonStatusDto>("daemon_status") : mockBotBackend.daemonStatus(),
 
   listBots: (tag?: string, enabledOnly = false) =>
     isTauriEnv()
       ? call<BotSummaryRecord[]>("bot_list", { tag: tag ?? null, enabledOnly })
-      : Promise.resolve([]),
+      : mockBotBackend.listBots(tag, enabledOnly),
 
   showBot: (botId: string) =>
-    call<BotDetailView>("bot_show", { botId }),
+    isTauriEnv() ? call<BotDetailView>("bot_show", { botId }) : mockBotBackend.showBot(botId),
 
   createBot: (input: CreateBotInput) =>
-    call<BotDetailView>("bot_create", { input }),
+    isTauriEnv() ? call<BotDetailView>("bot_create", { input }) : mockBotBackend.createBot(input),
 
   updateBotConfig: (config: BotConfig) =>
-    call<BotDetailView>("bot_update", { config }),
+    isTauriEnv()
+      ? call<BotDetailView>("bot_update", { config })
+      : mockBotBackend.updateBotConfig(config),
 
   getBotToml: (botId: string) =>
-    call<BotTomlView>("bot_get_toml", { botId }),
+    isTauriEnv() ? call<BotTomlView>("bot_get_toml", { botId }) : mockBotBackend.getBotToml(botId),
 
   updateBotToml: (botId: string, content: string) =>
-    call<BotDetailView>("bot_update_toml", { botId, content }),
+    isTauriEnv()
+      ? call<BotDetailView>("bot_update_toml", { botId, content })
+      : mockBotBackend.updateBotToml(botId, content),
 
   patchBot: (botId: string, key: string, value: string) =>
-    call<BotDetailView>("bot_patch", { botId, key, value }),
+    isTauriEnv()
+      ? call<BotDetailView>("bot_patch", { botId, key, value })
+      : mockBotBackend.patchBot(botId, key, value),
 
   setBotMode: (botId: string, input: UpdateBotModeInput) =>
-    call<BotDetailView>("bot_mode_set", { botId, input }),
+    isTauriEnv()
+      ? call<BotDetailView>("bot_mode_set", { botId, input })
+      : mockBotBackend.setBotMode(botId, input),
 
   cloneBot: (srcBotId: string, newBotId: string, newName?: string) =>
-    call<BotDetailView>("bot_clone", { srcBotId, newBotId, newName: newName ?? null }),
+    isTauriEnv()
+      ? call<BotDetailView>("bot_clone", { srcBotId, newBotId, newName: newName ?? null })
+      : mockBotBackend.cloneBot(srcBotId, newBotId, newName),
 
   deleteBot: (botId: string, purgeMemory = false) =>
-    call<void>("bot_delete", { botId, purgeMemory }),
+    isTauriEnv()
+      ? call<void>("bot_delete", { botId, purgeMemory })
+      : mockBotBackend.deleteBot(botId),
 
   setBotEnabled: (botId: string, enabled: boolean) =>
-    call<BotDetailView>("bot_set_enabled", { botId, enabled }),
+    isTauriEnv()
+      ? call<BotDetailView>("bot_set_enabled", { botId, enabled })
+      : mockBotBackend.setBotEnabled(botId, enabled),
 
   bindBotWorkflow: (botId: string, binding: BotWorkflowBindingConfig) =>
-    call<BotDetailView>("bot_bind_workflow", { botId, binding }),
+    isTauriEnv()
+      ? call<BotDetailView>("bot_bind_workflow", { botId, binding })
+      : mockBotBackend.bindBotWorkflow(botId, binding),
 
   unbindBotWorkflow: (botId: string, bindingId: string) =>
-    call<BotDetailView>("bot_unbind_workflow", { botId, bindingId }),
+    isTauriEnv()
+      ? call<BotDetailView>("bot_unbind_workflow", { botId, bindingId })
+      : mockBotBackend.unbindBotWorkflow(botId, bindingId),
 
   bindBotChannel: (
     botId: string,
@@ -1078,35 +1084,48 @@ export const api = {
     groupPolicy: GroupAccessPolicy = "allowlist",
     isPrimary = false
   ) =>
-    call<BotDetailView>("bot_bind_channel", {
-      botId,
-      accountId,
-      dmPolicy,
-      groupPolicy,
-      isPrimary,
-    }),
+    isTauriEnv()
+      ? call<BotDetailView>("bot_bind_channel", {
+          botId,
+          accountId,
+          dmPolicy,
+          groupPolicy,
+          isPrimary,
+        })
+      : mockBotBackend.bindBotChannel(botId, accountId, dmPolicy, groupPolicy, isPrimary),
 
   unbindBotChannel: (botId: string, accountId: string) =>
-    call<BotDetailView>("bot_unbind_channel", { botId, accountId }),
+    isTauriEnv()
+      ? call<BotDetailView>("bot_unbind_channel", { botId, accountId })
+      : mockBotBackend.unbindBotChannel(botId, accountId),
 
   listBotMemoryFiles: (botId: string) =>
-    call<string[]>("bot_memory_list", { botId }),
+    isTauriEnv()
+      ? call<string[]>("bot_memory_list", { botId })
+      : mockBotBackend.listBotMemoryFiles(botId),
 
   readBotMemoryFile: (botId: string, file: string) =>
-    call<string>("bot_memory_read", { botId, file }),
+    isTauriEnv()
+      ? call<string>("bot_memory_read", { botId, file })
+      : mockBotBackend.readBotMemoryFile(botId, file),
 
   writeBotMemoryFile: (botId: string, file: string, content: string) =>
-    call<void>("bot_memory_write", { botId, file, content }),
+    isTauriEnv()
+      ? call<void>("bot_memory_write", { botId, file, content })
+      : mockBotBackend.writeBotMemoryFile(botId, file, content),
 
   chatWithBot: (req: {
     bot_id: string;
     message: string;
     session_scope?: string;
     profile?: string | null;
-  }) => call<BotTurnResponse>("bot_chat", { req }),
+  }) =>
+    isTauriEnv() ? call<BotTurnResponse>("bot_chat", { req }) : mockBotBackend.chatWithBot(req),
 
   runBotHeartbeat: (botId: string) =>
-    call<HeartbeatRunResult>("bot_run_heartbeat", { botId }),
+    isTauriEnv()
+      ? call<HeartbeatRunResult>("bot_run_heartbeat", { botId })
+      : mockBotBackend.runBotHeartbeat(botId),
 
   listActionItems: (filter?: {
     status?: ActionItemStatus | null;
@@ -1117,81 +1136,111 @@ export const api = {
   }) =>
     isTauriEnv()
       ? call<ActionItemRecord[]>("action_list", { filter: filter ?? {} })
-      : Promise.resolve([]),
+      : mockBotBackend.listActionItems(filter),
 
   addActionItem: (input: CreateActionItemInput) =>
-    call<ActionItemRecord>("action_add", { input }),
+    isTauriEnv()
+      ? call<ActionItemRecord>("action_add", { input })
+      : mockBotBackend.addActionItem(input),
 
   updateActionItem: (id: string, status: ActionItemStatus, note?: string) =>
-    call<ActionItemRecord>("action_update", { id, status, note: note ?? null }),
+    isTauriEnv()
+      ? call<ActionItemRecord>("action_update", { id, status, note: note ?? null })
+      : mockBotBackend.updateActionItem(id, status),
 
   doneActionItem: (id: string, note?: string) =>
-    call<ActionItemRecord>("action_done", { id, note: note ?? null }),
+    isTauriEnv()
+      ? call<ActionItemRecord>("action_done", { id, note: note ?? null })
+      : mockBotBackend.doneActionItem(id),
 
   listChannelAccounts: () =>
     isTauriEnv()
       ? call<ChannelAccountRecord[]>("channel_account_list")
-      : Promise.resolve([]),
+      : mockBotBackend.listChannelAccounts(),
 
   upsertChannelAccount: (input: UpsertChannelAccountInput) =>
-    call<ChannelAccountRecord>("channel_account_upsert", { input }),
+    isTauriEnv()
+      ? call<ChannelAccountRecord>("channel_account_upsert", { input })
+      : mockBotBackend.upsertChannelAccount(input),
 
   removeChannelAccount: (accountId: string) =>
-    call<void>("channel_account_remove", { accountId }),
+    isTauriEnv()
+      ? call<void>("channel_account_remove", { accountId })
+      : mockBotBackend.removeChannelAccount(accountId),
 
   testChannelAccount: (accountId: string) =>
-    call<ChannelAccountRecord>("channel_account_test", { accountId }),
+    isTauriEnv()
+      ? call<ChannelAccountRecord>("channel_account_test", { accountId })
+      : mockBotBackend.testChannelAccount(accountId),
 
   connectChannelAccount: (accountId: string) =>
-    call<ChannelAccountRecord>("channel_account_connect", { accountId }),
+    isTauriEnv()
+      ? call<ChannelAccountRecord>("channel_account_connect", { accountId })
+      : mockBotBackend.connectChannelAccount(accountId),
 
   disconnectChannelAccount: (accountId: string) =>
-    call<void>("channel_account_disconnect", { accountId }),
+    isTauriEnv()
+      ? call<void>("channel_account_disconnect", { accountId })
+      : mockBotBackend.disconnectChannelAccount(accountId),
 
   listChannelPairings: (pendingOnly = false) =>
     isTauriEnv()
       ? call<ChannelPairingRecord[]>("channel_pairing_list", { pendingOnly })
-      : Promise.resolve([]),
+      : mockBotBackend.listChannelPairings(pendingOnly),
 
   approveChannelPairing: (code: string) =>
-    call<ChannelPairingRecord>("channel_pairing_approve", { code }),
+    isTauriEnv()
+      ? call<ChannelPairingRecord>("channel_pairing_approve", { code })
+      : mockBotBackend.approveChannelPairing(code),
 
   rejectChannelPairing: (code: string) =>
-    call<ChannelPairingRecord>("channel_pairing_reject", { code }),
+    isTauriEnv()
+      ? call<ChannelPairingRecord>("channel_pairing_reject", { code })
+      : mockBotBackend.rejectChannelPairing(code),
 
   // v8.0 M3：CollaborationRoom 多 Bot 群聊与飞书真实拉群
   listRooms: (includeArchived = false) =>
     isTauriEnv()
       ? call<CollaborationRoomRecord[]>("room_list", { includeArchived })
-      : Promise.resolve([]),
+      : mockBotBackend.listRooms(includeArchived),
 
   showRoom: (roomId: string) =>
-    call<RoomDetailView>("room_show", { roomId }),
+    isTauriEnv() ? call<RoomDetailView>("room_show", { roomId }) : mockBotBackend.showRoom(roomId),
 
   createRoom: (input: CreateRoomInput) =>
-    call<RoomDetailView>("room_create", { input }),
+    isTauriEnv()
+      ? call<RoomDetailView>("room_create", { input })
+      : mockBotBackend.createRoom(input),
 
   inviteRoomMembers: (roomId: string, botIds: string[], memberIds: string[]) =>
-    call<RoomDetailView>("room_invite", { roomId, botIds, memberIds }),
+    isTauriEnv()
+      ? call<RoomDetailView>("room_invite", { roomId, botIds, memberIds })
+      : mockBotBackend.inviteRoomMembers(roomId, botIds, memberIds),
 
   kickRoomMembers: (roomId: string, botIds: string[], memberIds: string[]) =>
-    call<RoomDetailView>("room_kick", { roomId, botIds, memberIds }),
+    isTauriEnv()
+      ? call<RoomDetailView>("room_kick", { roomId, botIds, memberIds })
+      : mockBotBackend.kickRoomMembers(roomId, botIds, memberIds),
 
   bindRoomExternal: (roomId: string, accountId: string, externalChatId: string) =>
-    call<RoomDetailView>("room_bind_external", { roomId, accountId, externalChatId }),
+    isTauriEnv()
+      ? call<RoomDetailView>("room_bind_external", { roomId, accountId, externalChatId })
+      : mockBotBackend.bindRoomExternal(roomId, accountId, externalChatId),
 
   sendRoomMessage: (
     roomId: string,
     text: string,
     options?: { senderKind?: string; senderId?: string; triggerBots?: boolean }
   ) =>
-    call<RoomSendResult>("room_send", {
-      roomId,
-      text,
-      senderKind: options?.senderKind ?? "human",
-      senderId: options?.senderId ?? "owner",
-      triggerBots: options?.triggerBots ?? true,
-    }),
+    isTauriEnv()
+      ? call<RoomSendResult>("room_send", {
+          roomId,
+          text,
+          senderKind: options?.senderKind ?? "human",
+          senderId: options?.senderId ?? "owner",
+          triggerBots: options?.triggerBots ?? true,
+        })
+      : mockBotBackend.sendRoomMessage(roomId, text, options),
 
   delegateRoomBot: (
     roomId: string,
@@ -1200,19 +1249,25 @@ export const api = {
     brief: string,
     currentHopDepth = 0
   ) =>
-    call<RoomDelegateResult>("room_delegate", {
-      roomId,
-      fromBotId,
-      targetBotId,
-      brief,
-      currentHopDepth,
-    }),
+    isTauriEnv()
+      ? call<RoomDelegateResult>("room_delegate", {
+          roomId,
+          fromBotId,
+          targetBotId,
+          brief,
+          currentHopDepth,
+        })
+      : mockBotBackend.delegateRoomBot(roomId, fromBotId, targetBotId, brief, currentHopDepth),
 
   listRoomMessages: (roomId: string, limit = 50) =>
-    call<RoomMessageRecord[]>("room_messages", { roomId, limit }),
+    isTauriEnv()
+      ? call<RoomMessageRecord[]>("room_messages", { roomId, limit })
+      : mockBotBackend.listRoomMessages(roomId, limit),
 
   archiveRoom: (roomId: string, archiveExternal = false) =>
-    call<CollaborationRoomRecord>("room_archive", { roomId, archiveExternal }),
+    isTauriEnv()
+      ? call<CollaborationRoomRecord>("room_archive", { roomId, archiveExternal })
+      : mockBotBackend.archiveRoom(roomId),
 
   // v8.0 M4：工作流优化体检、审计日志与 Daemon 启停
   optimizeWorkflowWithBot: (params: {
@@ -1221,16 +1276,20 @@ export const api = {
     instruction?: string | null;
     currentYamlOverride?: string | null;
     runtimeIdOverride?: string | null;
-  }) => call<WorkflowOptimizationReportDto>("bot_optimize_workflow", params),
+  }) =>
+    isTauriEnv()
+      ? call<WorkflowOptimizationReportDto>("bot_optimize_workflow", params)
+      : mockBotBackend.optimizeWorkflowWithBot(params),
 
   listBotAuditLogs: (botId: string, limit = 30) =>
     isTauriEnv()
       ? call<BotAuditLogRecord[]>("bot_audit_list", { botId, limit })
-      : Promise.resolve([]),
+      : mockBotBackend.listBotAuditLogs(botId, limit),
 
   startDaemonBackground: () =>
-    call<DaemonStatusDto>("daemon_start_background"),
+    isTauriEnv()
+      ? call<DaemonStatusDto>("daemon_start_background")
+      : mockBotBackend.startDaemonBackground(),
 
-  stopDaemon: () =>
-    call<void>("daemon_stop"),
+  stopDaemon: () => (isTauriEnv() ? call<void>("daemon_stop") : mockBotBackend.stopDaemon()),
 };

@@ -711,3 +711,58 @@ apps/desktop/              # 新增「助手」一级全贴边工作台视图、
 | 单机并发运行多个 BYOS Runtime CLI 打爆内存/配额 | 稳定性下降 | 每个 Bot 配 `max_concurrent_runs`，`ChannelGateway` 支持全局并发池上限与 `profiles.heartbeat` 轻量模型降本 |
 | Windows 拉起 `zf daemon` 弹出黑框 | 桌面体验缺陷 | 严格遵循 `AGENTS.md` 红线：所有子进程拉起点统一设置 `CREATE_NO_WINDOW` |
 | 外部飞书建群时企业租户未授权机器人可见范围 | 建群后缺少部分机器人 | 诚实返回部分成功状态与缺失机器人指引，不静默吞错 |
+
+---
+
+## 10. v8.0 落地交付清单与快速上手
+
+### 10.1 核心交付路径（M1–M6）
+
+| 模块 | 关键文件 | 核心职责 |
+| --- | --- | --- |
+| 声明式契约与存储 | `crates/zf-contracts/src/bot.rs`、`crates/zf-store/src/bot_store.rs` | `zeroflow-bot/v1` 配置解析校验、15 项原子动作 `BotAutonomyConfig`、`ActionItem`、`CollaborationRoom`、`bot_routines`、`bot_audit_logs`、`channel_pairings` 等 12 张表 |
+| Bot 底座 | `crates/zf-bot/src/{registry,memory,policy,executor,channel,room,scheduler,event_triggers}.rs` | 自由 CRUD/克隆、`One-Memory-Per-Bot` 透明文件记忆、`BotPolicyGuard` 四级硬护栏、复用 `zeroflow:runtime@2.0.0`、`ZF_BOT_ID` 自动穿透、`ChannelGateway`、`RoomModerator` 防回声、5 段 Cron `BotScheduler` 与 `EventTriggerDispatcher`（自动归一化 `zeroflow://` 事件前缀） |
+| 飞书动态插件 | `contracts/zeroflow.wit`、`plugins/zf-channel-feishu/` | `zeroflow:channel@1.0.0` 契约、多账号独立 WebSocket 长连接池、纯 Rust Protobuf `pbbp2` 编解码、审批交互卡片双向闭环与真实拉群；通过 `node scripts/build-plugins.mjs --plugins zf-channel-feishu` 打包为动态库 |
+| 无头守护进程与控制面 | `crates/zf-workbench/src/{daemon,bot_ops,protocol}.rs` | 单例 `zf daemon`（零端口本地 IPC）、`WorkbenchBackend::start_bot_services` 统一启动逻辑、工作流优化闭环、`bot_get_toml` / `bot_update_toml` RPC 与跨平台开机自启服务模板 |
+| CLI 一等公民 | `crates/zf-cli/src/{bot_cli,main}.rs` | `zf daemon` / `zf bot` / `zf channel` / `zf room` / `zf action` / `zf ctl`（自动读取 `ZF_BOT_ID` 过护栏与审计）/ `zf serve --attach` |
+| 桌面端工作台 | `apps/desktop/src-tauri/src/{commands,lib}.rs`、`apps/desktop/src/views/AssistantsView.tsx`、`apps/desktop/src/components/config/ChannelSettingsPane.tsx`、`apps/desktop/src/preview/mockBotBackend.ts` | 「助手」一级全贴边工作台（助手/群聊双段列表、自主权矩阵、定时例程、事件触发器、`bot.toml` 编辑弹窗、工作流优化体检、审计日志）与「设置 → IM 通道与配对」；浏览器预览模式完整支持交互演示 |
+
+### 10.2 常用 CLI 速查
+
+```bash
+# 守护进程与开机自启
+zf daemon start
+zf daemon status
+zf daemon install-service --dry-run
+zf daemon stop
+
+# 自由创建与管理自定义助手（无预定义角色枚举）
+zf bot create my-helper --name "项目协调助手" --runtime claude
+zf bot list
+zf bot mode set my-helper --reactive true --heartbeat-interval 15m --quiet-hours 23:00-08:00
+zf bot memory write my-helper SOUL.md --content "简洁直接，先给结论。"
+zf bot chat my-helper "帮我查看当前未闭环行动项"
+
+# 多飞书机器人账号与配对审批
+zf channel account add feishu-a --kind feishu --name "协调机器人" --app-id cli_xxx --secret-ref env:FEISHU_SECRET_A
+zf channel account connect feishu-a
+zf channel pairing list --pending-only
+
+# 站内多助手协作群聊与飞书真实拉群
+zf room create "发布协同群" --bot my-helper --bot qa-helper --max-bot-hops 3
+zf room send <room_id> "@my-helper 同步一下阻塞审批"
+zf room delegate <room_id> --from my-helper --to qa-helper --brief "检查近期返工热点"
+
+# 受护栏审计的统一控制面（在 Bot 运行时内自动读取 ZF_BOT_ID）
+zf ctl overview
+zf ctl --as-bot my-helper optimize-workflow --bot my-helper --workflow demo-workflow
+```
+
+### 10.3 桌面端启动与防双开冲突机制
+
+- 桌面端入口位于左侧导航 **「助手」** 与 **「设置 → IM 通道与配对」**。
+- 桌面端 Local 模式启动后会自动探测本机 `$ZEROFLOW_HOME/daemon.sock`（Windows 为 Named Pipe）：
+  - **未检测到独立 `zf daemon`**：自动调用 `local_backend.start_bot_services(true, shutdown_rx)`，飞书 WS 长连接、审批卡片回调、`BotScheduler` 与 `EventTriggerDispatcher` 开箱即用；
+  - **已检测到独立 `zf daemon`**：仅调用 `local_backend.start_bot_services(false, shutdown_rx)`（仅挂本地审批回调），杜绝双开抢占飞书长连接或重复触发例程。
+- 远程 SSH 场景可通过 `zf serve --attach` 复用远端常驻 `zf daemon` 的全部 Bot 与 IM 连接。
+
