@@ -17,32 +17,20 @@
   background: var(--zf-bg-canvas);
 }
 
-/* 顶栏左侧 Daemon 状态微触发按钮 */
-.zf-asst-daemon-trigger {
+/* 顶栏左侧自动运行 / IM 在线状态胶囊 */
+.zf-asst-status-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 24px;
+  height: 22px;
   padding: 0 8px;
   border-radius: var(--zf-radius-sm);
   border: 1px solid var(--zf-border-subtle);
   background: transparent;
-  color: var(--zf-text-secondary);
+  color: var(--zf-text-muted);
   font-size: var(--zf-text-2xs);
   font-weight: 500;
-  cursor: pointer;
-  touch-action: manipulation;
-  transition: background-color 140ms var(--zf-ease), border-color 140ms var(--zf-ease), color 140ms var(--zf-ease);
-}
-
-.zf-asst-daemon-trigger:hover {
-  background: var(--zf-bg-hover);
-  color: var(--zf-text-primary);
-}
-
-.zf-asst-daemon-trigger:focus-visible {
-  outline: none;
-  box-shadow: var(--zf-focus-ring);
+  user-select: none;
 }
 
 .zf-asst-status-dot {
@@ -55,30 +43,6 @@
 
 .zf-asst-status-dot.is-online {
   background: var(--zf-ok);
-}
-
-.zf-asst-daemon-pop {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px;
-  width: 240px;
-}
-
-.zf-asst-daemon-pop-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-secondary);
-}
-
-.zf-asst-daemon-pop-actions {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding-top: 8px;
-  border-top: 1px solid var(--zf-border-subtle);
 }
 
 /* 左栏：微信 / 飞书式清爽会话列表 */
@@ -359,6 +323,141 @@
 }
 
 /* 1v1 助手对话：保持与 ZeroFlow 普通会话（FlowDetailView）完全一致的居中时间线与底部输入区 */
+.zf-asst-stage-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+/* 舞台内嵌可折叠独立会话线程栏（仅存在外部 IM / 例程会话时按需展示） */
+.zf-asst-scope-rail {
+  width: 212px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-canvas);
+}
+
+.zf-asst-scope-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 12px 8px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 600;
+  color: var(--zf-text-muted);
+}
+
+.zf-asst-scope-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.zf-asst-scope-item {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-secondary);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 140ms var(--zf-ease), border-color 140ms var(--zf-ease), color 140ms var(--zf-ease);
+}
+
+.zf-asst-scope-item:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-asst-scope-item.is-active {
+  background: var(--zf-bg-elevated);
+  border-color: var(--zf-border-subtle);
+  color: var(--zf-text-primary);
+}
+
+.zf-asst-scope-item:focus-visible {
+  outline: none;
+  box-shadow: var(--zf-focus-ring);
+}
+
+.zf-asst-scope-icon {
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: var(--zf-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.zf-asst-scope-item.is-active .zf-asst-scope-icon {
+  color: var(--zf-text-primary);
+}
+
+.zf-asst-scope-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.zf-asst-scope-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.zf-asst-scope-title {
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  color: var(--zf-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-asst-scope-sub {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-asst-scope-working-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--zf-ok);
+}
+
+.zf-asst-stage-chat {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .zf-asst-direct-timeline {
   flex: 1;
   min-height: 0;
@@ -373,6 +472,31 @@
   width: 100%;
   max-width: 840px;
   margin: 0 auto;
+}
+
+.zf-asst-external-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-radius: var(--zf-radius-lg);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-asst-external-banner-text {
+  min-width: 0;
+  flex: 1 1 140px;
+  line-height: 1.45;
+}
+
+.zf-asst-external-banner-strong {
+  color: var(--zf-text-secondary);
+  font-weight: 500;
 }
 
 /* ==========================================================================

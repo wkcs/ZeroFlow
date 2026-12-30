@@ -5,9 +5,11 @@ mod menu;
 #[cfg(target_os = "macos")]
 mod platform_macos;
 pub mod remote;
+pub mod single_instance;
 pub mod state;
 mod window_chrome;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tauri::{Emitter, Manager, WindowEvent};
@@ -18,11 +20,12 @@ use zf_workbench::{
 use crate::remote::{RemoteKind, RemoteOpenRequest, RemoteTarget};
 use crate::state::{AppRouter, WindowBackend};
 
-fn parse_cli_remote_target() -> Option<RemoteTarget> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
+/// 从命令行参数中解析 `--remote-ssh` / `--remote-wsl` 目标。
+pub(crate) fn parse_cli_remote_target_from(args: &[String]) -> Option<RemoteTarget> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         if arg == "--remote-ssh" {
-            if let Some(host) = args.next().filter(|s| !s.trim().is_empty()) {
+            if let Some(host) = iter.next().filter(|s| !s.trim().is_empty()) {
                 return Some(RemoteTarget {
                     id: format!("ssh:{}", host.trim().to_lowercase()),
                     kind: RemoteKind::Ssh,
@@ -43,7 +46,7 @@ fn parse_cli_remote_target() -> Option<RemoteTarget> {
                 });
             }
         } else if arg == "--remote-wsl" {
-            if let Some(distro) = args.next().filter(|s| !s.trim().is_empty()) {
+            if let Some(distro) = iter.next().filter(|s| !s.trim().is_empty()) {
                 return Some(RemoteTarget {
                     id: format!("wsl:{}", distro.trim()),
                     kind: RemoteKind::Wsl,
@@ -68,8 +71,61 @@ fn parse_cli_remote_target() -> Option<RemoteTarget> {
     None
 }
 
+/// 当桌面二进制被以 `daemon start --foreground ...` 形式拉起时，直接运行无头守护进程，绝不开 GUI 窗口。
+fn try_parse_headless_daemon_args(args: &[String]) -> Option<(PathBuf, Option<PathBuf>)> {
+    if args.first().map(String::as_str) != Some("daemon") {
+        return None;
+    }
+    let mut data_dir: Option<PathBuf> = None;
+    let mut builtins_root: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                if let Some(v) = args.get(i + 1).filter(|s| !s.trim().is_empty()) {
+                    data_dir = Some(PathBuf::from(v));
+                }
+                i += 2;
+            }
+            "--builtins-root" => {
+                if let Some(v) = args.get(i + 1).filter(|s| !s.trim().is_empty()) {
+                    builtins_root = Some(PathBuf::from(v));
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let resolved_dir = data_dir.unwrap_or_else(|| resolve_zeroflow_home_dir(None));
+    Some((resolved_dir, builtins_root))
+}
+
 pub fn run() {
-    let cli_remote = parse_cli_remote_target();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+
+    // 1. 无头 `daemon` 子命令分流：不抢占 GUI 单实例锁、不初始化窗口
+    if let Some((daemon_data_dir, daemon_builtins_root)) =
+        try_parse_headless_daemon_args(&raw_args)
+    {
+        let rt = tokio::runtime::Runtime::new().expect("创建无头 daemon 运行时失败");
+        if let Err(e) = rt.block_on(zf_workbench::daemon::run_daemon(
+            daemon_data_dir,
+            daemon_builtins_root,
+        )) {
+            eprintln!("[ZeroFlow] 无头 daemon 启动失败: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // 2. 桌面单实例检查：若已有运行中的 ZeroFlow，则唤醒现有窗口并立即退出
+    let instance_data_dir = resolve_zeroflow_home_dir(None);
+    if single_instance::try_handover_to_existing_instance(&instance_data_dir, &raw_args) {
+        return;
+    }
+
+    let cli_remote = parse_cli_remote_target_from(&raw_args);
+    let listener_data_dir = instance_data_dir;
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -153,6 +209,14 @@ pub fn run() {
             });
 
             app.manage(router);
+
+            // 绑定桌面单实例监听守卫，阻止后续重复启动多开窗口
+            if let Ok(guard) = single_instance::spawn_single_instance_listener(
+                app.handle().clone(),
+                listener_data_dir.clone(),
+            ) {
+                app.manage(guard);
+            }
 
             // 若通过命令行 `--remote-ssh <host>` / `--remote-wsl <distro>` 启动，直接打开远端窗口；否则通过统一窗口工厂创建本地主窗
             if let Some(target) = cli_remote {
@@ -355,6 +419,8 @@ pub fn run() {
             commands::bot_memory_read,
             commands::bot_memory_write,
             commands::bot_chat,
+            commands::bot_messages,
+            commands::bot_session_scopes,
             commands::bot_run_heartbeat,
             commands::bot_audit_list,
             commands::action_list,

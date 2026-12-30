@@ -1753,7 +1753,57 @@ pub async fn dispatch_rpc(
         }
         "bot_chat" => {
             let req: zf_bot::BotTurnRequest = parse_params(params)?;
-            to_json(zf_bot::run_bot_turn(&backend.zpf_host, &backend.store, &backend.bots, req).await?)
+            let tx = backend.event_tx.clone();
+            let cb: zf_bot::BotDeltaCallback = std::sync::Arc::new(move |payload| {
+                let _ = tx.send(crate::state::WorkbenchEvent {
+                    event: "zeroflow://agent-delta".into(),
+                    payload,
+                });
+            });
+            to_json(
+                zf_bot::run_bot_turn_with_delta(
+                    &backend.zpf_host,
+                    &backend.store,
+                    &backend.bots,
+                    req,
+                    Some(cb),
+                )
+                .await?,
+            )
+        }
+        "bot_messages" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                #[serde(default = "default_bot_scope")]
+                session_scope: String,
+                #[serde(default = "default_bot_msg_limit")]
+                limit: usize,
+            }
+            fn default_bot_scope() -> String {
+                "desktop:main".to_string()
+            }
+            fn default_bot_msg_limit() -> usize {
+                200
+            }
+            let p: P = parse_params(params)?;
+            let msgs = backend
+                .store
+                .list_bot_messages(&p.bot_id, &p.session_scope, p.limit)
+                .map_err(|e| format!("读取助手对话历史失败: {e}"))?;
+            to_json(msgs)
+        }
+        "bot_session_scopes" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+            }
+            let p: P = parse_params(params)?;
+            let scopes = backend
+                .store
+                .list_bot_session_scopes(&p.bot_id)
+                .map_err(|e| format!("读取助手会话来源失败: {e}"))?;
+            to_json(scopes)
         }
         "bot_run_heartbeat" => {
             #[derive(Deserialize)]
@@ -1883,6 +1933,48 @@ pub async fn dispatch_rpc(
             }
             let p: P = parse_params(params)?;
             to_json(backend.channels.resolve_pairing(&p.code, false)?)
+        }
+        "channel_send_message" => {
+            #[derive(Deserialize)]
+            struct P {
+                account_id: String,
+                to: String,
+                message: String,
+            }
+            let p: P = parse_params(params)?;
+            let message_id = backend
+                .channels
+                .send_direct_message(&p.account_id, &p.to, &p.message)
+                .await?;
+            to_json(serde_json::json!({
+                "ok": true,
+                "account_id": p.account_id,
+                "to": p.to,
+                "message_id": message_id,
+            }))
+        }
+        "channel_lookup_users" => {
+            #[derive(Deserialize)]
+            struct P {
+                account_id: String,
+                query: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.channels.lookup_users(&p.account_id, &p.query).await?)
+        }
+        "channel_contacts_list" => {
+            #[derive(Deserialize, Default)]
+            struct P {
+                #[serde(default)]
+                account_id: Option<String>,
+                #[serde(default = "default_contacts_limit")]
+                limit: usize,
+            }
+            fn default_contacts_limit() -> usize {
+                50
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.channels.list_contacts(p.account_id.as_deref(), p.limit)?)
         }
         // ============================================================
         // v8.0 M3 CollaborationRoom 多 Bot 群聊与飞书真实拉群 RPC

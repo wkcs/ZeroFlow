@@ -37,11 +37,7 @@ pub fn apply_app_menu(app: &AppHandle, locale: &str) -> tauri::Result<()> {
         .item(&PredefinedMenuItem::quit(app, Some(t("退出 ZeroFlow", "Quit ZeroFlow")))?)
         .build()?;
 
-    // 2. 文件菜单
-    let new_window_item =
-        MenuItemBuilder::with_id("menu:new-local-window", t("新建窗口", "New Window"))
-            .accelerator("CmdOrCtrl+Shift+N")
-            .build(app)?;
+    // 2. 文件菜单（本地工作台仅允许单窗口实例，不提供「新建本地窗口」入口）
     let remote_item =
         MenuItemBuilder::with_id("menu:remote-connect", t("远程连接…", "Remote Connect…"))
             .accelerator("CmdOrCtrl+Shift+R")
@@ -52,7 +48,6 @@ pub fn apply_app_menu(app: &AppHandle, locale: &str) -> tauri::Result<()> {
             .build(app)?;
 
     let file_submenu = SubmenuBuilder::new(app, t("文件", "File"))
-        .item(&new_window_item)
         .item(&remote_item)
         .item(&add_ws_item)
         .separator()
@@ -142,16 +137,8 @@ pub fn apply_app_menu(_app: &AppHandle, _locale: &str) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 统一分发原生菜单事件：本地新建窗口由宿主直接执行，其余动作发送至当前聚焦窗口。
+/// 统一分发原生菜单事件至当前聚焦窗口。
 pub fn handle_menu_event(app: &AppHandle, event_id: &str) {
-    if event_id == "menu:new-local-window" {
-        let app_clone = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let _ = crate::commands::open_new_local_window_internal(&app_clone);
-        });
-        return;
-    }
-
     if !event_id.starts_with("menu:") {
         return;
     }

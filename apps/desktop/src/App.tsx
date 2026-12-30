@@ -40,6 +40,11 @@ import {
   ingestAgentDeltaBatch,
 } from "./components/chat/flowSessionStore";
 import {
+  hydrateBotMessages,
+  hydrateBotScopes,
+  ingestBotDeltaBatch,
+} from "./components/assistants/botChatStore";
+import {
   hydrateStudioCopilotFromBackend,
   ingestStudioCopilotApproval,
   ingestStudioCopilotDelta,
@@ -940,11 +945,33 @@ export function App() {
           if (!active) return;
           const batch = pendingDeltas.splice(0);
           if (batch.length > 0) {
-            ingestAgentDeltaBatch(batch);
+            const botBatch = batch.filter((d) => d.flow_id?.startsWith("bot:"));
+            const flowBatch = batch.filter((d) => !d.flow_id?.startsWith("bot:"));
+            if (botBatch.length > 0) {
+              ingestBotDeltaBatch(botBatch);
+            }
+            if (flowBatch.length > 0) {
+              ingestAgentDeltaBatch(flowBatch);
+            }
           }
         });
       }
     }).then((fn) => {
+      if (!active) {
+        fn();
+        return;
+      }
+      cleanups.push(fn);
+    });
+
+    void subscribeTauriEvent<{ bot_id?: string; session_scope?: string }>(
+      "zeroflow://bot-messages-updated",
+      (payload) => {
+        if (!active || !payload?.bot_id) return;
+        void hydrateBotMessages(payload.bot_id, true);
+        void hydrateBotScopes(payload.bot_id);
+      }
+    ).then((fn) => {
       if (!active) {
         fn();
         return;

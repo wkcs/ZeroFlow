@@ -22,6 +22,8 @@ import type {
   BotDetailView,
   BotSummaryRecord,
   BotTomlView,
+  BotMessageRecord,
+  BotSessionScopeSummary,
   BotTurnResponse,
   BotWorkflowBindingConfig,
   ChannelAccountRecord,
@@ -1124,6 +1126,16 @@ export const api = {
     profile?: string | null;
   }) =>
     isTauriEnv() ? call<BotTurnResponse>("bot_chat", { req }) : mockBotBackend.chatWithBot(req),
+
+  listBotMessages: (botId: string, sessionScope = "desktop:main", limit = 200) =>
+    isTauriEnv()
+      ? call<BotMessageRecord[]>("bot_messages", { botId, sessionScope, limit })
+      : mockBotBackend.listBotMessages(botId, sessionScope, limit),
+
+  listBotSessionScopes: (botId: string) =>
+    isTauriEnv()
+      ? call<BotSessionScopeSummary[]>("bot_session_scopes", { botId })
+      : mockBotBackend.listBotSessionScopes(botId),
 
   runBotHeartbeat: (botId: string) =>
     isTauriEnv()

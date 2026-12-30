@@ -1,6 +1,7 @@
 //! `ChannelGateway`：多外部 IM 通道账号连接池、安全配对门禁、入站全局去重路由与审批卡片双端同步闭环。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,13 +11,15 @@ use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 use zf_contracts::bot::{DmPolicy, GroupAccessPolicy};
 use zf_contracts::model::{ApprovalPayload, ApprovalVerdict};
-use zf_contracts::zeroflow_channel::types::{ChatKind, InboundEvent};
+use zf_contracts::zeroflow_channel::types::{ChatKind, InboundEvent, UserSummary};
 use zf_host::ZeroFlowZpfHost;
-use zf_store::{ApprovalRecord, ChannelAccountRecord, ChannelPairingRecord, Store};
+use zf_store::{
+    ApprovalRecord, ChannelAccountRecord, ChannelContactRecord, ChannelPairingRecord, Store,
+};
 use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
 
-use crate::executor::{run_bot_turn, BotTurnRequest};
+use crate::executor::{run_bot_turn_with_delta, BotDeltaCallback, BotTurnRequest};
 use crate::registry::BotManager;
 use crate::room::RoomManager;
 use crate::secrets::{SecretVault, VAULT_SECRET_PREFIX};
@@ -115,8 +118,13 @@ struct SentApprovalCard {
 }
 
 struct ActiveChannelSession {
+    /// 每次建立连接分配单调递增代次，防止旧监听任务退出时误覆写新连接状态。
+    generation: u64,
     cancel_task: tokio::task::JoinHandle<()>,
 }
+
+/// 宿主事件广播回调（将入站消息更新与流式思考推送给桌面端 UI）。
+pub type ChannelEventEmitter = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 
 /// 多通道账号长连接网关（按 `account_id` 完全隔离，单账号异常互不影响）。
 pub struct ChannelGateway {
@@ -124,10 +132,12 @@ pub struct ChannelGateway {
     bots: Arc<BotManager>,
     zpf_host: Arc<ZeroFlowZpfHost>,
     secrets: SecretVault,
+    next_session_gen: AtomicU64,
     sessions: RwLock<HashMap<String, ActiveChannelSession>>,
     /// 记录 `approval_id -> 已发送的外部卡片列表`，用于双端同步原地更新。
     sent_cards: RwLock<HashMap<String, Vec<SentApprovalCard>>>,
     approval_cb: RwLock<Option<Arc<dyn ApprovalSubmitCallback>>>,
+    event_emitter: RwLock<Option<ChannelEventEmitter>>,
     /// 每个 `(channel_kind, chat_id)` 一把异步锁，保证入站消息 FIFO 串行处理。
     chat_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     rooms: RwLock<Option<Arc<RoomManager>>>,
@@ -145,12 +155,18 @@ impl ChannelGateway {
             bots,
             zpf_host,
             secrets: SecretVault::new(secrets_dir),
+            next_session_gen: AtomicU64::new(1),
             sessions: RwLock::new(HashMap::new()),
             sent_cards: RwLock::new(HashMap::new()),
             approval_cb: RwLock::new(None),
+            event_emitter: RwLock::new(None),
             chat_locks: Mutex::new(HashMap::new()),
             rooms: RwLock::new(None),
         }
+    }
+
+    pub async fn set_event_emitter(&self, emitter: ChannelEventEmitter) {
+        *self.event_emitter.write().await = Some(emitter);
     }
 
     pub fn secrets(&self) -> &SecretVault {
@@ -458,20 +474,30 @@ impl ChannelGateway {
             .channel_adapter(&acc.kind)
             .map_err(|e| e.to_string())?;
         let cfg_json = self.account_config_json(&acc)?;
-        let session = match adapter
-            .connect(acc.id.clone(), cfg_json, InvokeOpts::default())
-            .await
+        let session = match tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            adapter.connect(acc.id.clone(), cfg_json, InvokeOpts::default()),
+        )
+        .await
         {
-            Ok(WitResult::Ok(s)) => s,
-            Ok(WitResult::Err(err)) => {
+            Ok(Ok(WitResult::Ok(s))) => s,
+            Ok(Ok(WitResult::Err(err))) => {
                 acc.status = "error".into();
                 acc.last_error = Some(err.clone());
                 acc.updated_at = Utc::now().to_rfc3339();
                 let _ = self.store.upsert_channel_account(&acc);
                 return Err(err);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 let msg = format!("建立通道长连接失败: {e}");
+                acc.status = "error".into();
+                acc.last_error = Some(msg.clone());
+                acc.updated_at = Utc::now().to_rfc3339();
+                let _ = self.store.upsert_channel_account(&acc);
+                return Err(msg);
+            }
+            Err(_) => {
+                let msg = "建立通道长连接超时（20s）".to_string();
                 acc.status = "error".into();
                 acc.last_error = Some(msg.clone());
                 acc.updated_at = Utc::now().to_rfc3339();
@@ -486,10 +512,32 @@ impl ChannelGateway {
             }
         }
 
-        let mut stream = session
-            .events(InvokeOpts::default())
-            .await
-            .map_err(|e| format!("打开通道事件流失败: {e}"))?;
+        let mut stream = match tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            session.events(InvokeOpts::default()),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                let msg = format!("打开通道事件流失败: {e}");
+                let _ = session.disconnect(InvokeOpts::default()).await;
+                acc.status = "error".into();
+                acc.last_error = Some(msg.clone());
+                acc.updated_at = Utc::now().to_rfc3339();
+                let _ = self.store.upsert_channel_account(&acc);
+                return Err(msg);
+            }
+            Err(_) => {
+                let msg = "打开通道事件流超时（20s，请检查飞书长连接订阅与网络）".to_string();
+                let _ = session.disconnect(InvokeOpts::default()).await;
+                acc.status = "error".into();
+                acc.last_error = Some(msg.clone());
+                acc.updated_at = Utc::now().to_rfc3339();
+                let _ = self.store.upsert_channel_account(&acc);
+                return Err(msg);
+            }
+        };
 
         acc.status = "connected".into();
         acc.last_error = None;
@@ -498,29 +546,52 @@ impl ChannelGateway {
 
         let gw = Arc::clone(self);
         let acc_id = acc.id.clone();
+        let my_gen = self.next_session_gen.fetch_add(1, Ordering::Relaxed);
         let task = tokio::spawn(async move {
             while let Some(item) = stream.recv().await {
                 if let Ok(ev) = item {
                     let gw_c = Arc::clone(&gw);
+                    let err_acc_id = acc_id.clone();
                     tokio::spawn(async move {
-                        let _ = gw_c.handle_inbound_event(ev).await;
+                        if let Err(err) = gw_c.handle_inbound_event(ev).await {
+                            eprintln!("[channel:{err_acc_id}] 处理入站消息失败: {err}");
+                            if let Ok(Some(mut rec)) = gw_c.store.get_channel_account(&err_acc_id) {
+                                rec.last_error = Some(err);
+                                rec.updated_at = Utc::now().to_rfc3339();
+                                let _ = gw_c.store.upsert_channel_account(&rec);
+                            }
+                        }
                     });
                 }
             }
             let _ = session.disconnect(InvokeOpts::default()).await;
-            if let Ok(Some(mut rec)) = gw.store.get_channel_account(&acc_id) {
-                if rec.status == "connected" {
-                    rec.status = "disconnected".into();
-                    rec.updated_at = Utc::now().to_rfc3339();
-                    let _ = gw.store.upsert_channel_account(&rec);
+            // 仅当当前仍是同一代次连接时才移除记录并回写 disconnected，避免重连竞态覆盖新连接状态
+            let mut should_mark_disconnected = false;
+            {
+                let mut sessions = gw.sessions.write().await;
+                if matches!(sessions.get(&acc_id), Some(cur) if cur.generation == my_gen) {
+                    sessions.remove(&acc_id);
+                    should_mark_disconnected = true;
+                }
+            }
+            if should_mark_disconnected {
+                if let Ok(Some(mut rec)) = gw.store.get_channel_account(&acc_id) {
+                    if rec.status == "connected" {
+                        rec.status = "disconnected".into();
+                        rec.updated_at = Utc::now().to_rfc3339();
+                        let _ = gw.store.upsert_channel_account(&rec);
+                    }
                 }
             }
         });
 
-        self.sessions
-            .write()
-            .await
-            .insert(acc.id.clone(), ActiveChannelSession { cancel_task: task });
+        self.sessions.write().await.insert(
+            acc.id.clone(),
+            ActiveChannelSession {
+                generation: my_gen,
+                cancel_task: task,
+            },
+        );
 
         Ok(acc)
     }
@@ -575,6 +646,22 @@ impl ChannelGateway {
         // 1. 过滤所有机器人自己发出的消息与已知己方出站消息 ID（防回声死循环）
         if ev.sender_is_bot {
             return Ok(());
+        }
+        // 无论访问策略为何，先记录真实互动联系人（供 Bot 主动联系时查询 open_id / chat_id）
+        if !ev.sender_id.trim().is_empty() && !ev.chat_id.trim().is_empty() {
+            let chat_kind_str = match ev.chat_kind {
+                ChatKind::Direct => "direct",
+                ChatKind::Group => "group",
+                ChatKind::Thread => "thread",
+            };
+            let _ = self.store.upsert_channel_contact(&ChannelContactRecord {
+                account_id: ev.account_id.clone(),
+                external_user_id: ev.sender_id.clone(),
+                external_chat_id: ev.chat_id.clone(),
+                chat_kind: chat_kind_str.to_string(),
+                display_name: ev.sender_name.clone().unwrap_or_default(),
+                last_seen_at: Utc::now().to_rfc3339(),
+            });
         }
         let rooms_opt = self.rooms.read().await.clone();
         if let (Some(rooms), Some(mid)) = (rooms_opt.as_ref(), ev.message_id.as_deref()) {
@@ -708,29 +795,71 @@ impl ChannelGateway {
             }
         }
 
-        // 6. 执行 Bot 对话并原路回复
+        // 6. 执行 Bot 对话并原路回复（同时向桌面端实时广播思考/工具增量与消息刷新事件）
         let session_scope = match ev.chat_kind {
             ChatKind::Direct => format!("dm:{}:{}", ev.channel_kind, ev.sender_id),
-            ChatKind::Group | ChatKind::Thread => format!("group:{}:{}", ev.channel_kind, ev.chat_id),
+            ChatKind::Group => format!("group:{}:{}", ev.channel_kind, ev.chat_id),
+            ChatKind::Thread => {
+                // 话题消息优先按根消息 ID 隔离，确保同一群内的不同话题互不混排
+                let tid = ev
+                    .reply_to_message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        ev.message_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("main");
+                format!("thread:{}:{}:{}", ev.channel_kind, ev.chat_id, tid)
+            }
         };
-        let resp = run_bot_turn(
+        let emitter_opt = self.event_emitter.read().await.clone();
+        if let Some(ref em) = emitter_opt {
+            em(
+                "zeroflow://bot-messages-updated",
+                serde_json::json!({
+                    "bot_id": bot_cfg.id,
+                    "session_scope": session_scope,
+                }),
+            );
+        }
+        let delta_cb: Option<BotDeltaCallback> = emitter_opt.as_ref().map(|em| {
+            let em_c = Arc::clone(em);
+            Arc::new(move |payload: serde_json::Value| {
+                em_c("zeroflow://agent-delta", payload);
+            }) as BotDeltaCallback
+        });
+        let resp = run_bot_turn_with_delta(
             &self.zpf_host,
             &self.store,
             &self.bots,
             BotTurnRequest {
-                bot_id: bot_cfg.id,
+                bot_id: bot_cfg.id.clone(),
                 message: ev.text.clone(),
-                session_scope,
+                session_scope: session_scope.clone(),
                 profile: Some("interactive".into()),
             },
+            delta_cb,
         )
         .await;
+        if let Some(ref em) = emitter_opt {
+            em(
+                "zeroflow://bot-messages-updated",
+                serde_json::json!({
+                    "bot_id": bot_cfg.id,
+                    "session_scope": session_scope,
+                }),
+            );
+        }
 
         let reply_text = match resp {
             Ok(r) => r.reply,
             Err(e) => format!("处理消息时遇到错误：{e}"),
         };
-        let _ = self
+        if let Err(err) = self
             .send_text_reply(
                 &ev.channel_kind,
                 &ev.account_id,
@@ -738,7 +867,19 @@ impl ChannelGateway {
                 ev.message_id.as_deref(),
                 &reply_text,
             )
-            .await;
+            .await
+        {
+            eprintln!(
+                "[channel:{}] 回复飞书消息失败（chat={}）: {err}",
+                ev.account_id, ev.chat_id
+            );
+            if let Ok(Some(mut rec)) = self.store.get_channel_account(&ev.account_id) {
+                rec.last_error = Some(format!("回复消息失败: {err}"));
+                rec.updated_at = Utc::now().to_rfc3339();
+                let _ = self.store.upsert_channel_account(&rec);
+            }
+            return Err(format!("回复消息失败: {err}"));
+        }
         Ok(())
     }
 
@@ -788,6 +929,106 @@ impl ChannelGateway {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// 确保目标账号在当前进程的通道插件客户端池中已初始化（无 daemon 的 CLI 直发也可无缝复用）。
+    async fn ensure_account_client_ready(
+        &self,
+        account_id: &str,
+    ) -> Result<ChannelAccountRecord, String> {
+        let acc = self
+            .store
+            .get_channel_account(account_id)
+            .map_err(|e| format!("读取通道账号失败: {e}"))?
+            .ok_or_else(|| format!("通道账号 `{account_id}` 不存在"))?;
+        if self.sessions.read().await.contains_key(account_id) {
+            return Ok(acc);
+        }
+        let adapter = self
+            .zpf_host
+            .channel_adapter(&acc.kind)
+            .map_err(|e| e.to_string())?;
+        let cfg_json = self.account_config_json(&acc)?;
+        match adapter
+            .probe_account(acc.id.clone(), cfg_json, InvokeOpts::default())
+            .await
+        {
+            Ok(WitResult::Ok(_)) => Ok(acc),
+            Ok(WitResult::Err(err)) => Err(format!("初始化通道账号 `{account_id}` 失败: {err}")),
+            Err(e) => Err(format!("调用通道插件初始化失败: {e}")),
+        }
+    }
+
+    /// 主动向指定外部用户（`ou_...`）或群（`oc_...`）发送纯文本消息。
+    pub async fn send_direct_message(
+        &self,
+        account_id: &str,
+        target_id: &str,
+        text: &str,
+    ) -> Result<String, String> {
+        let target = target_id.trim();
+        let body = text.trim();
+        if target.is_empty() {
+            return Err("目标 ID（--to）不能为空（支持 ou_ 私聊或 oc_ 群聊）".into());
+        }
+        if body.is_empty() {
+            return Err("消息内容不能为空".into());
+        }
+        let acc = self.ensure_account_client_ready(account_id).await?;
+        let adapter = self
+            .zpf_host
+            .channel_adapter(&acc.kind)
+            .map_err(|e| e.to_string())?;
+        let payload = serde_json::json!({ "text": body }).to_string();
+        match adapter
+            .send_message(
+                acc.id.clone(),
+                target.to_string(),
+                payload,
+                InvokeOpts::default(),
+            )
+            .await
+        {
+            Ok(WitResult::Ok(mid)) => Ok(mid),
+            Ok(WitResult::Err(err)) => Err(err),
+            Err(e) => Err(format!("发送通道消息失败: {e}")),
+        }
+    }
+
+    /// 通过通道插件检索外部通讯录用户（如按姓名或邮箱查飞书 `open_id`）。
+    pub async fn lookup_users(
+        &self,
+        account_id: &str,
+        query: &str,
+    ) -> Result<Vec<UserSummary>, String> {
+        let acc = self.ensure_account_client_ready(account_id).await?;
+        let adapter = self
+            .zpf_host
+            .channel_adapter(&acc.kind)
+            .map_err(|e| e.to_string())?;
+        match adapter
+            .lookup_users(
+                acc.id.clone(),
+                query.trim().to_string(),
+                InvokeOpts::default(),
+            )
+            .await
+        {
+            Ok(WitResult::Ok(users)) => Ok(users),
+            Ok(WitResult::Err(err)) => Err(err),
+            Err(e) => Err(format!("查询通道用户失败: {e}")),
+        }
+    }
+
+    /// 查询最近互动过的外部 IM 联系人列表。
+    pub fn list_contacts(
+        &self,
+        account_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ChannelContactRecord>, String> {
+        self.store
+            .list_channel_contacts(account_id, limit)
+            .map_err(|e| format!("查询联系人列表失败: {e}"))
     }
 
     async fn send_text_reply(

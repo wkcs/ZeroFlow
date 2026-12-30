@@ -223,6 +223,11 @@ when = "lazy"
 interface = "zeroflow.notifier/notifier@^1.0"
 cardinality = "many"
 when = "lazy"
+
+[[requires]]
+interface = "zeroflow.channel/adapter@^1.0"
+cardinality = "many"
+when = "lazy"
 "#
     );
     let manifest = Manifest::parse(&raw, "<zf.host.driver>").expect("内置驱动清单合法");

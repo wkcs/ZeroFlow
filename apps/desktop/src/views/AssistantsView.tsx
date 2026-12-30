@@ -1,20 +1,39 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Bot,
+  Clock,
   HeartPulse,
+  MessageCircle,
+  MessageSquareText,
+  Monitor,
+  PanelLeft,
   Plus,
-  ServerCog,
   Settings2,
   Users,
 } from "lucide-react";
 import { api } from "../api";
 import { AssistantConfigModal } from "../components/assistants/AssistantConfigModal";
 import { BOT_AVATAR_PRESETS, BotAvatar } from "../components/assistants/BotAvatar";
+import {
+  DESKTOP_SCOPE,
+  formatBotScopeLabel,
+  formatBotScopeSubtitle,
+  hydrateBotMessages,
+  isBotScopeWorking,
+  isBotWorking,
+  makeBotScopeKey,
+  runBotHeartbeatInStore,
+  sendBotMessageInStore,
+  setBotActiveScope,
+  setLastAssistantSelection,
+  setTargetSending,
+  useBotChatStore,
+} from "../components/assistants/botChatStore";
 import { RoomChatStage } from "../components/assistants/RoomChatStage";
 import { RoomInfoDrawer } from "../components/assistants/RoomInfoDrawer";
 import { ChatComposer } from "../components/chat/ChatComposer";
 import { MessagesTimeline } from "../components/chat/MessagesTimeline";
-import type { ChatAttachment, LiveStreamingTurn } from "../components/chat/chatTypes";
+import type { ChatAttachment } from "../components/chat/chatTypes";
 import {
   Button,
   DropdownMenu,
@@ -22,7 +41,6 @@ import {
   Field,
   Input,
   Modal,
-  Popover,
   Select,
   Textarea,
   TitlebarPortal,
@@ -36,11 +54,8 @@ import type {
   ChannelAccountRecord,
   ChannelPluginInfo,
   CollaborationRoomRecord,
-  DaemonServiceInstallDto,
-  DaemonStatusDto,
   RoomDetailView,
   RuntimeView,
-  TranscriptItemRecord,
 } from "../types";
 import {
   resolveModelDisplayInfo,
@@ -64,19 +79,21 @@ const EFFORT_OPTIONS_FALLBACK = ["low", "medium", "high"];
  * - 所有低频配置收进按需展开的右侧设置抽屉（AssistantSettingsDrawer / RoomInfoDrawer）。
  */
 export function AssistantsView({ runtimeConfigs }: Props) {
-  const [daemon, setDaemon] = useState<DaemonStatusDto | null>(null);
-  const [daemonBusy, setDaemonBusy] = useState(false);
-  const [daemonPopOpen, setDaemonPopOpen] = useState(false);
-  const daemonTriggerRef = useRef<HTMLButtonElement | null>(null);
-
+  const botChat = useBotChatStore();
   const [bots, setBots] = useState<BotSummaryRecord[]>([]);
   const [rooms, setRooms] = useState<CollaborationRoomRecord[]>([]);
   const [channelPlugins, setChannelPlugins] = useState<ChannelPluginInfo[]>([]);
   const [channelAccounts, setChannelAccounts] = useState<ChannelAccountRecord[]>([]);
 
-  const [selectionKind, setSelectionKind] = useState<SelectionKind>("bot");
-  const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
-  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
+  const [selectionKind, setSelectionKind] = useState<SelectionKind>(
+    () => botChat.lastSelection.kind
+  );
+  const [selectedBotId, setSelectedBotId] = useState<string | null>(
+    () => botChat.lastSelection.botId
+  );
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(
+    () => botChat.lastSelection.roomId
+  );
   const [detail, setDetail] = useState<BotDetailView | null>(null);
   const [roomDetail, setRoomDetail] = useState<RoomDetailView | null>(null);
   const [actions, setActions] = useState<ActionItemRecord[]>([]);
@@ -85,14 +102,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
   const [searchQuery, setSearchQuery] = useState("");
   const [listFilter, setListFilter] = useState<ListFilterKind>("all");
   const [drawerOpen, setDrawerOpen] = useState(false);
-
-  // 1v1 对话时间线（按 bot_id 缓存标准 TranscriptItemRecord，复用 MessagesTimeline）
-  const [transcriptsByBot, setTranscriptsByBot] = useState<
-    Record<string, TranscriptItemRecord[]>
-  >({});
-  const nextMsgIdRef = useRef(1);
-  const [sending, setSending] = useState(false);
-  const [liveTurn, setLiveTurn] = useState<LiveStreamingTurn | null>(null);
+  const [scopeRailOpen, setScopeRailOpen] = useState(true);
 
   // 群聊输入草稿
   const [roomDraft, setRoomDraft] = useState("");
@@ -125,21 +135,14 @@ export function AssistantsView({ runtimeConfigs }: Props) {
   const [tomlError, setTomlError] = useState<string | null>(null);
   const [tomlSaving, setTomlSaving] = useState(false);
 
-  // Daemon 开机自启服务 Modal
-  const [serviceModalOpen, setServiceModalOpen] = useState(false);
-  const [serviceBusy, setServiceBusy] = useState(false);
-  const [serviceInfo, setServiceInfo] = useState<DaemonServiceInstallDto | null>(null);
-
   const loadList = useCallback(async () => {
     try {
-      const [ds, botList, roomList, plugs, accs] = await Promise.all([
-        api.daemonStatus(),
+      const [botList, roomList, plugs, accs] = await Promise.all([
         api.listBots(),
         api.listRooms(false),
         api.listChannelPlugins(),
         api.listChannelAccounts(),
       ]);
-      setDaemon(ds);
       setBots(botList);
       setRooms(roomList);
       setChannelPlugins(plugs);
@@ -203,8 +206,17 @@ export function AssistantsView({ runtimeConfigs }: Props) {
   }, [loadList]);
 
   useEffect(() => {
+    setLastAssistantSelection({
+      kind: selectionKind,
+      botId: selectedBotId,
+      roomId: selectedRoomId,
+    });
+  }, [selectionKind, selectedBotId, selectedRoomId]);
+
+  useEffect(() => {
     if (selectionKind === "bot" && selectedBotId) {
       void loadBotDetail(selectedBotId);
+      void hydrateBotMessages(selectedBotId);
     } else if (selectionKind === "bot") {
       setDetail(null);
     }
@@ -324,22 +336,67 @@ export function AssistantsView({ runtimeConfigs }: Props) {
     ];
   }, [createRtObj, newModel]);
 
+  const activeBotScope = detail
+    ? botChat.activeScopeByBot[detail.config.id] ?? DESKTOP_SCOPE
+    : DESKTOP_SCOPE;
+  const activeScopeKey = detail ? makeBotScopeKey(detail.config.id, activeBotScope) : "";
+  const isViewingExternalScope = activeBotScope !== DESKTOP_SCOPE;
+
   const activeBotTranscript = useMemo(
-    () => (detail ? transcriptsByBot[detail.config.id] ?? [] : []),
-    [detail, transcriptsByBot]
+    () => (activeScopeKey ? botChat.transcriptsByScope[activeScopeKey] ?? [] : []),
+    [activeScopeKey, botChat.transcriptsByScope]
   );
 
-  const appendTranscriptItem = useCallback(
-    (botId: string, item: Omit<TranscriptItemRecord, "id">) => {
-      const id = nextMsgIdRef.current++;
-      const full: TranscriptItemRecord = { id, ...item };
-      setTranscriptsByBot((prev) => ({
-        ...prev,
-        [botId]: [...(prev[botId] ?? []), full],
-      }));
-    },
-    []
+  const activeBotLiveTurn = useMemo(
+    () => (activeScopeKey ? botChat.liveTurnByScope[activeScopeKey] ?? null : null),
+    [activeScopeKey, botChat.liveTurnByScope]
   );
+
+  const activeBotSending = useMemo(
+    () => (activeScopeKey ? Boolean(botChat.sendingByTarget[`bot:${activeScopeKey}`]) : false),
+    [activeScopeKey, botChat.sendingByTarget]
+  );
+
+  const activeRoomSending = useMemo(
+    () => (roomDetail ? Boolean(botChat.sendingByTarget[`room:${roomDetail.room.id}`]) : false),
+    [roomDetail, botChat.sendingByTarget]
+  );
+
+  const activeBotScopes = detail ? botChat.scopesByBot[detail.config.id] ?? [] : [];
+  const extraBotScopes = useMemo(
+    () => activeBotScopes.filter((s) => s.session_scope !== DESKTOP_SCOPE),
+    [activeBotScopes]
+  );
+  const hasExtraScopes = extraBotScopes.length > 0;
+  const desktopScopeSummary = useMemo(
+    () =>
+      activeBotScopes.find((s) => s.session_scope === DESKTOP_SCOPE) ?? {
+        session_scope: DESKTOP_SCOPE,
+        scope_kind: "desktop" as const,
+        message_count: 0,
+        last_message_at: "",
+        display_name: null,
+      },
+    [activeBotScopes]
+  );
+  const activeScopeSummary = activeBotScopes.find((s) => s.session_scope === activeBotScope) ?? null;
+
+  const renderScopeIcon = (scopeKind: string) => {
+    switch (scopeKind) {
+      case "desktop":
+        return <Monitor size={14} strokeWidth={1.5} />;
+      case "dm":
+        return <MessageCircle size={14} strokeWidth={1.5} />;
+      case "group":
+        return <Users size={14} strokeWidth={1.5} />;
+      case "thread":
+        return <MessageSquareText size={14} strokeWidth={1.5} />;
+      case "routine":
+        return <Clock size={14} strokeWidth={1.5} />;
+      default:
+        return <MessageCircle size={14} strokeWidth={1.5} />;
+    }
+  };
 
   // 通过 ChatComposer 实时切换运行时 / 模型 / 推理强度
   const handleComposerSelectModel = async (
@@ -387,118 +444,43 @@ export function AssistantsView({ runtimeConfigs }: Props) {
     slashCommand?: string;
   }) => {
     const text = payload.text.trim();
-    if (!detail || !text || sending) return;
-    const botId = detail.config.id;
-    const now = new Date().toISOString();
-
-    appendTranscriptItem(botId, {
-      flow_id: `bot:${botId}`,
-      channel: "plain",
-      node_key: null,
-      attempt: 1,
-      role: "human",
-      runtime_id: null,
-      model_id: null,
-      content: text,
-      metadata_json: "{}",
-      created_at: now,
+    if (!detail || !text) return;
+    await sendBotMessageInStore({
+      botId: detail.config.id,
+      text,
+      runtimeId: effectiveRuntimeId || "default",
+      modelId: effectiveModelId || null,
     });
-
-    setSending(true);
-    setLiveTurn({
-      runtime_id: effectiveRuntimeId || "default",
-      model_id: effectiveModelId || null,
-      startedAt: Date.now(),
-      thinking: "",
-      thinkingStartedAt: null,
-      thinkingDoneAt: null,
-      tool_calls: [],
-      child_nodes: [],
-      work_entries: [],
-      content: "",
-      statusText: "正在思考…",
-      warnings: [],
-    });
-
-    try {
-      const resp = await api.chatWithBot({
-        bot_id: botId,
-        message: text,
-        session_scope: "desktop:main",
-        profile: "interactive",
-      });
-      appendTranscriptItem(botId, {
-        flow_id: `bot:${botId}`,
-        channel: "plain",
-        node_key: null,
-        attempt: 1,
-        role: "assistant",
-        runtime_id: resp.runtime_id,
-        model_id: resp.model,
-        content: resp.reply || "（无回复内容）",
-        metadata_json: "{}",
-        created_at: new Date().toISOString(),
-      });
-    } catch (e) {
-      appendTranscriptItem(botId, {
-        flow_id: `bot:${botId}`,
-        channel: "plain",
-        node_key: null,
-        attempt: 1,
-        role: "system",
-        runtime_id: null,
-        model_id: null,
-        content: `调用失败：${String(e)}`,
-        metadata_json: "{}",
-        created_at: new Date().toISOString(),
-      });
-    } finally {
-      setLiveTurn(null);
-      setSending(false);
-    }
   };
 
   const handleRunHeartbeat = async () => {
-    if (!detail || sending) return;
-    const botId = detail.config.id;
-    setSending(true);
+    if (!detail) return;
     try {
-      const res = await api.runBotHeartbeat(botId);
-      appendTranscriptItem(botId, {
-        flow_id: `bot:${botId}`,
-        channel: "plain",
-        node_key: null,
-        attempt: 1,
-        role: res.silent ? "system" : "assistant",
-        runtime_id: res.runtime_id,
-        model_id: res.model,
-        content: res.silent ? `自检完成：无异常（${res.silence_token}）` : res.output,
-        metadata_json: "{}",
-        created_at: new Date().toISOString(),
-      });
+      await runBotHeartbeatInStore(detail.config.id);
     } catch (e) {
       toast.err(`自检失败：${String(e)}`);
-    } finally {
-      setSending(false);
     }
   };
 
   const handleSendRoom = async () => {
-    if (!roomDetail || !roomDraft.trim() || sending) return;
+    if (!roomDetail || !roomDraft.trim()) return;
+    const roomId = roomDetail.room.id;
+    const targetKey = `room:${roomId}`;
+    if (botChat.sendingByTarget[targetKey]) return;
     const text = roomDraft.trim();
     setRoomDraft("");
-    setSending(true);
+    setTargetSending(targetKey, true);
     try {
-      await api.sendRoomMessage(roomDetail.room.id, text, {
+      await api.sendRoomMessage(roomId, text, {
         senderKind: "human",
         senderId: "owner",
         triggerBots: true,
       });
-      await loadRoomDetail(roomDetail.room.id);
+      await loadRoomDetail(roomId);
     } catch (e) {
       toast.err(`群消息发送失败：${String(e)}`);
     } finally {
-      setSending(false);
+      setTargetSending(targetKey, false);
     }
   };
 
@@ -587,37 +569,6 @@ export function AssistantsView({ runtimeConfigs }: Props) {
     }
   };
 
-  const handleToggleDaemon = async () => {
-    setDaemonBusy(true);
-    try {
-      if (daemon?.running) {
-        await api.stopDaemon();
-        toast.ok("已停止 zf daemon");
-      } else {
-        await api.startDaemonBackground();
-        toast.ok("已在后台启动 zf daemon");
-      }
-      await loadList();
-    } catch (e) {
-      toast.err(`操作 Daemon 失败：${String(e)}`);
-    } finally {
-      setDaemonBusy(false);
-    }
-  };
-
-  const handleOpenServiceModal = async () => {
-    setDaemonPopOpen(false);
-    setServiceModalOpen(true);
-    setServiceBusy(true);
-    try {
-      setServiceInfo(await api.installDaemonService(true));
-    } catch (e) {
-      toast.err(`读取系统服务配置失败：${String(e)}`);
-    } finally {
-      setServiceBusy(false);
-    }
-  };
-
   const handleOpenTomlModal = async () => {
     if (!detail) return;
     setTomlError(null);
@@ -685,53 +636,21 @@ export function AssistantsView({ runtimeConfigs }: Props) {
             >
               助手
             </span>
-            <button
-              ref={daemonTriggerRef}
-              type="button"
-              className="zf-asst-daemon-trigger"
-              title="查看守护进程状态"
-              onClick={() => setDaemonPopOpen((v) => !v)}
-            >
-              <span
-                className={`zf-asst-status-dot ${daemon?.running ? "is-online" : ""}`.trim()}
-              />
-              <span>{daemon?.running ? "常驻在线" : "本地直连"}</span>
-            </button>
-            <Popover
-              open={daemonPopOpen}
-              onOpenChange={setDaemonPopOpen}
-              triggerRef={daemonTriggerRef}
-            >
-              <div className="zf-asst-daemon-pop">
-                <div className="zf-asst-daemon-pop-meta">
-                  <strong style={{ color: "var(--zf-text-primary)" }}>
-                    {daemon?.running ? "zf daemon 运行中" : "当前为本地直连模式"}
-                  </strong>
+            {(() => {
+              const connectedCount = channelAccounts.filter((a) => a.status === "connected").length;
+              return (
+                <span
+                  data-tauri-drag-region
+                  className="zf-asst-status-pill"
+                  title="打开桌面端时助手与 IM 通道自动运行，无需手动启动"
+                >
+                  <span className="zf-asst-status-dot is-online" />
                   <span className="zf-tabular">
-                    {daemon?.running
-                      ? `已连接 ${daemon.connected_clients} 个客户端 · 助手 ${daemon.bot_count}`
-                      : "关闭桌面窗口后如需保持 IM 在线，可启动守护进程"}
+                    {connectedCount > 0 ? `IM 已连接 ${connectedCount}` : "后台自动运行"}
                   </span>
-                </div>
-                <div className="zf-asst-daemon-pop-actions">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={daemonBusy}
-                    onClick={() => void handleToggleDaemon()}
-                  >
-                    {daemon?.running ? "停止 Daemon" : "启动 Daemon"}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => void handleOpenServiceModal()}
-                  >
-                    <ServerCog size={13} strokeWidth={1.5} /> 开机自启服务
-                  </Button>
-                </div>
-              </div>
-            </Popover>
+                </span>
+              );
+            })()}
           </div>
 
           <DropdownMenu
@@ -805,6 +724,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
               ? `${rtLabel || "自动运行时"} · ${modelInfo.tooltip}`
               : sub;
             const isOnline = onlineBotIds.has(b.id);
+            const isWorking = isBotWorking(botChat, b.id);
             return (
               <button
                 key={`bot:${b.id}`}
@@ -826,7 +746,11 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                 <div className="zf-asst-conv-main">
                   <div className="zf-asst-conv-row">
                     <span className="zf-asst-conv-name">{b.name}</span>
-                    {!b.enabled && <span className="zf-asst-conv-tag">已停用</span>}
+                    {!b.enabled ? (
+                      <span className="zf-asst-conv-tag">已停用</span>
+                    ) : isWorking ? (
+                      <span className="zf-asst-conv-tag">思考中…</span>
+                    ) : null}
                   </div>
                   <div className="zf-asst-conv-sub" title={subTitle}>
                     {sub}
@@ -931,7 +855,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                 roomDetail={roomDetail}
                 bots={bots}
                 draft={roomDraft}
-                sending={sending}
+                sending={activeRoomSending}
                 onDraftChange={setRoomDraft}
                 onSend={() => void handleSendRoom()}
               />
@@ -974,12 +898,23 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                 </div>
               </div>
               <div className="zf-asst-stage-actions">
+                {hasExtraScopes && (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title={scopeRailOpen ? "收起会话线程栏" : "展开会话线程栏"}
+                    aria-label={scopeRailOpen ? "收起会话线程栏" : "展开会话线程栏"}
+                    onClick={() => setScopeRailOpen((v) => !v)}
+                  >
+                    <PanelLeft size={15} strokeWidth={1.5} />
+                  </Button>
+                )}
                 <Button
                   variant="ghost"
                   size="icon"
                   title="执行一次周期自检"
                   aria-label="执行一次周期自检"
-                  disabled={sending}
+                  disabled={activeBotSending}
                   onClick={() => void handleRunHeartbeat()}
                 >
                   <HeartPulse size={15} strokeWidth={1.5} />
@@ -996,33 +931,110 @@ export function AssistantsView({ runtimeConfigs }: Props) {
               </div>
             </header>
 
-            {/* 1v1 时间线直接复用 ZeroFlow 原生 MessagesTimeline */}
-            <div className="zf-asst-direct-timeline">
-              <MessagesTimeline
-                items={activeBotTranscript}
-                liveTurn={liveTurn}
-                emptyTitle={`向「${detail.config.name}」发送消息开始对话`}
-                runtimeConfigs={runtimeConfigs}
-              />
-            </div>
+            <div className="zf-asst-stage-body">
+              {/* 舞台内嵌可折叠独立会话线程栏：仅在有外部 IM 或例程会话时按需出现 */}
+              {hasExtraScopes && scopeRailOpen && (
+                <nav className="zf-asst-scope-rail" aria-label="独立会话线程">
+                  <div className="zf-asst-scope-rail-head">
+                    <span>会话线程</span>
+                    <span className="zf-tabular">{extraBotScopes.length + 1}</span>
+                  </div>
+                  <div className="zf-asst-scope-list">
+                    {[desktopScopeSummary, ...extraBotScopes].map((s) => {
+                      const isActive = activeBotScope === s.session_scope;
+                      const isWorking = isBotScopeWorking(botChat, detail.config.id, s.session_scope);
+                      const label = formatBotScopeLabel(s, channelPlugins);
+                      const subLabel = formatBotScopeSubtitle(s, channelPlugins);
+                      const subText =
+                        s.message_count > 0 ? `${subLabel} · ${s.message_count} 条` : subLabel;
+                      return (
+                        <button
+                          key={s.session_scope}
+                          type="button"
+                          className={`zf-asst-scope-item ${isActive ? "is-active" : ""}`.trim()}
+                          aria-current={isActive ? "true" : undefined}
+                          title={`${label} — ${subText}`}
+                          onClick={() => setBotActiveScope(detail.config.id, s.session_scope)}
+                        >
+                          <span className="zf-asst-scope-icon">{renderScopeIcon(s.scope_kind)}</span>
+                          <div className="zf-asst-scope-main">
+                            <div className="zf-asst-scope-title-row">
+                              <span className="zf-asst-scope-title">{label}</span>
+                              {isWorking && (
+                                <span
+                                  className="zf-asst-scope-working-dot"
+                                  aria-label="思考中"
+                                  title="思考中…"
+                                />
+                              )}
+                            </div>
+                            <span className="zf-asst-scope-sub zf-tabular">{subText}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </nav>
+              )}
 
-            {/* 底部输入栏直接复用 ZeroFlow 原生 ChatComposer（含运行时 / 模型 / 推理强度选择） */}
-            <div className="zf-asst-direct-composer">
-              <ChatComposer
-                runtimeConfigs={runtimeConfigs}
-                selectedRuntimeId={effectiveRuntimeId}
-                selectedModelId={effectiveModelId}
-                selectedEffort={effectiveEffort}
-                onSelectModel={(rt, model, eff) => {
-                  void handleComposerSelectModel(rt, model, eff);
-                }}
-                onSelectEffort={(eff) => {
-                  void handleComposerSelectEffort(eff);
-                }}
-                onSend={handleSendBotChat}
-                isBusy={sending}
-                draftKey={`bot:${detail.config.id}`}
-              />
+              <div className="zf-asst-stage-chat">
+                {/* 1v1 时间线直接复用 ZeroFlow 原生 MessagesTimeline */}
+                <div className="zf-asst-direct-timeline">
+                  <MessagesTimeline
+                    items={activeBotTranscript}
+                    liveTurn={activeBotLiveTurn}
+                    emptyTitle={
+                      isViewingExternalScope
+                        ? "该会话线程暂无消息"
+                        : `向「${detail.config.name}」发送消息开始对话`
+                    }
+                    runtimeConfigs={runtimeConfigs}
+                  />
+                </div>
+
+                {/* 桌面端显示完整 ChatComposer；查看外部 IM / 例程会话线程时显示克制的实时同步提示与返回按钮 */}
+                {isViewingExternalScope ? (
+                  <div className="zf-asst-direct-composer">
+                    <div className="zf-asst-external-banner">
+                      <span className="zf-asst-external-banner-text">
+                        正在查看{" "}
+                        <strong className="zf-asst-external-banner-strong">
+                          {activeScopeSummary
+                            ? formatBotScopeLabel(activeScopeSummary, channelPlugins)
+                            : activeBotScope}
+                        </strong>{" "}
+                        · 自动同步
+                      </span>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        style={{ flexShrink: 0 }}
+                        onClick={() => setBotActiveScope(detail.config.id, DESKTOP_SCOPE)}
+                      >
+                        回到桌面端
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="zf-asst-direct-composer">
+                    <ChatComposer
+                      runtimeConfigs={runtimeConfigs}
+                      selectedRuntimeId={effectiveRuntimeId}
+                      selectedModelId={effectiveModelId}
+                      selectedEffort={effectiveEffort}
+                      onSelectModel={(rt, model, eff) => {
+                        void handleComposerSelectModel(rt, model, eff);
+                      }}
+                      onSelectEffort={(eff) => {
+                        void handleComposerSelectEffort(eff);
+                      }}
+                      onSend={handleSendBotChat}
+                      isBusy={activeBotSending}
+                      draftKey={`bot:${detail.config.id}`}
+                    />
+                  </div>
+                )}
+              </div>
             </div>
           </>
         )}
@@ -1309,92 +1321,6 @@ export function AssistantsView({ runtimeConfigs }: Props) {
               }}
             >
               {tomlError}
-            </div>
-          )}
-        </div>
-      </Modal>
-
-      {/* Daemon 开机自启系统服务 Modal */}
-      <Modal
-        open={serviceModalOpen}
-        onClose={() => setServiceModalOpen(false)}
-        title="Daemon 开机自启服务"
-        subtitle="将无头守护进程注册为用户级后台服务，关闭窗口后仍保持飞书长连接与定时巡检。"
-        footer={
-          <>
-            <Button variant="secondary" onClick={() => setServiceModalOpen(false)}>
-              关闭
-            </Button>
-            <Button
-              variant="secondary"
-              disabled={serviceBusy}
-              onClick={() => {
-                setServiceBusy(true);
-                void api
-                  .uninstallDaemonService(false)
-                  .then((res) => {
-                    setServiceInfo(res);
-                    toast.ok(res.message || "已卸载自启服务");
-                  })
-                  .catch((e) => toast.err(`卸载失败：${String(e)}`))
-                  .finally(() => setServiceBusy(false));
-              }}
-            >
-              卸载
-            </Button>
-            <Button
-              variant="primary"
-              disabled={serviceBusy}
-              onClick={() => {
-                setServiceBusy(true);
-                void api
-                  .installDaemonService(false)
-                  .then((res) => {
-                    setServiceInfo(res);
-                    toast.ok(res.message || "已安装开机自启服务");
-                  })
-                  .catch((e) => toast.err(`安装失败：${String(e)}`))
-                  .finally(() => setServiceBusy(false));
-              }}
-            >
-              {serviceBusy ? "处理中…" : "安装开机自启"}
-            </Button>
-          </>
-        }
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {serviceInfo ? (
-            <>
-              <div className="zf-room-blackboard-card">
-                <div>
-                  平台 / 服务：{serviceInfo.platform} · {serviceInfo.service_name}
-                </div>
-                <div style={{ wordBreak: "break-all" }}>路径：{serviceInfo.config_path}</div>
-                <div>状态：{serviceInfo.message}</div>
-              </div>
-              {serviceInfo.rendered_config && (
-                <pre
-                  style={{
-                    margin: 0,
-                    padding: 10,
-                    maxHeight: 260,
-                    overflow: "auto",
-                    borderRadius: "var(--zf-radius-md)",
-                    border: "1px solid var(--zf-border-subtle)",
-                    background: "var(--zf-bg-canvas)",
-                    color: "var(--zf-text-primary)",
-                    fontSize: "var(--zf-text-2xs)",
-                    fontFamily: "var(--zf-font-mono)",
-                    whiteSpace: "pre-wrap",
-                  }}
-                >
-                  {serviceInfo.rendered_config}
-                </pre>
-              )}
-            </>
-          ) : (
-            <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-              {serviceBusy ? "加载服务配置预览中…" : "暂无配置预览"}
             </div>
           )}
         </div>

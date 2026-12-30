@@ -733,4 +733,31 @@ CREATE TABLE IF NOT EXISTS inbound_dedup (
 );
 
 CREATE INDEX IF NOT EXISTS idx_inbound_dedup_created ON inbound_dedup(created_at);
+
+CREATE TABLE IF NOT EXISTS bot_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    session_scope TEXT NOT NULL DEFAULT 'desktop:main',
+    role TEXT NOT NULL,
+    runtime_id TEXT,
+    model_id TEXT,
+    content TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(bot_id) REFERENCES bots(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_messages_scope ON bot_messages(bot_id, session_scope, id);
+
+CREATE TABLE IF NOT EXISTS channel_contacts (
+    account_id TEXT NOT NULL,
+    external_user_id TEXT NOT NULL,
+    external_chat_id TEXT NOT NULL,
+    chat_kind TEXT NOT NULL DEFAULT 'direct',
+    display_name TEXT NOT NULL DEFAULT '',
+    last_seen_at TEXT NOT NULL,
+    PRIMARY KEY(account_id, external_user_id, external_chat_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_channel_contacts_last_seen ON channel_contacts(account_id, last_seen_at DESC);
 "#;

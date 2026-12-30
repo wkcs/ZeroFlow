@@ -129,6 +129,15 @@ impl WorkbenchBackend {
             }))
             .await;
 
+        let ev_backend = Arc::downgrade(self);
+        self.channels
+            .set_event_emitter(Arc::new(move |event, payload| {
+                if let Some(b) = ev_backend.upgrade() {
+                    b.emit_event(event, payload);
+                }
+            }))
+            .await;
+
         if !connect_channels {
             return;
         }
@@ -487,6 +496,51 @@ pub async fn probe_status(data_dir: &Path) -> Option<DaemonStatusDto> {
     serde_json::from_value(val).ok()
 }
 
+/// 按优先级解析适合运行无头 `zf daemon` 的可执行文件路径：
+/// 1. `ZF_BIN` 环境变量（非空且文件存在）；
+/// 2. 当前可执行文件同目录下的 `zf` / `zf.exe`；
+/// 3. 当前可执行文件本身就是 `zf` / `zf.exe`；
+/// 4. 系统 `PATH` 中的 `zf` / `zf.exe`；
+/// 5. 最终兜底 `current_exe()`（桌面端二进制已内置 `daemon` 无头分流，绝不开 GUI 窗口）。
+pub fn resolve_daemon_binary() -> Result<PathBuf> {
+    let bin_name = if cfg!(windows) { "zf.exe" } else { "zf" };
+    if let Ok(explicit) = std::env::var("ZF_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+    }
+
+    let current = std::env::current_exe().ok();
+    if let Some(ref exe) = current {
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join(bin_name);
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+        if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
+            if name.eq_ignore_ascii_case("zf") || name.eq_ignore_ascii_case("zf.exe") {
+                return Ok(exe.clone());
+            }
+        }
+    }
+
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    current.ok_or_else(|| anyhow!("无法定位 `zf` 可执行文件路径"))
+}
+
 /// 后台静默拉起 `zf daemon` 并等待 IPC 就绪（最长 10 秒）。
 /// Windows 上强制通过 `zf_vault::proc::hidden_command` 启动，杜绝黑色控制台弹窗。
 pub async fn spawn_daemon_background(
@@ -497,15 +551,7 @@ pub async fn spawn_daemon_background(
         return Ok(status);
     }
 
-    let zf_bin = std::env::var("ZF_BIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .map(|p| p.display().to_string())
-        })
-        .ok_or_else(|| anyhow!("无法定位 `zf` 可执行文件路径"))?;
+    let zf_bin = resolve_daemon_binary()?;
 
     let log_path = daemon_log_path(data_dir);
     if let Some(parent) = log_path.parent() {
@@ -518,7 +564,7 @@ pub async fn spawn_daemon_background(
         .with_context(|| format!("打开 daemon 日志文件 `{}` 失败", log_path.display()))?;
     let log_err = log_file.try_clone()?;
 
-    let mut cmd = zf_vault::proc::hidden_command(&zf_bin);
+    let mut cmd = zf_vault::proc::hidden_command(&zf_bin.to_string_lossy());
     cmd.args([
         "daemon",
         "start",
@@ -534,7 +580,7 @@ pub async fn spawn_daemon_background(
         .stderr(Stdio::from(log_err));
 
     cmd.spawn()
-        .with_context(|| format!("后台拉起 zf daemon 失败（bin={zf_bin}）"))?;
+        .with_context(|| format!("后台拉起 zf daemon 失败（bin={}）", zf_bin.display()))?;
 
     // 最长等待 10 秒直到本地 IPC 握手就绪
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -679,12 +725,7 @@ fn user_home_fallback() -> PathBuf {
 
 /// 安装用户级开机自启系统服务（支持 `dry_run = true` 仅预览配置内容与目标路径）。
 pub fn install_daemon_service(data_dir: &Path, dry_run: bool) -> Result<DaemonServiceInstallDto> {
-    let zf_bin = std::env::var("ZF_BIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok())
-        .ok_or_else(|| anyhow!("无法定位 `zf` 可执行文件路径"))?;
+    let zf_bin = resolve_daemon_binary()?;
     let home = user_home_fallback();
 
     #[cfg(target_os = "macos")]
@@ -992,5 +1033,22 @@ mod tests {
 
         assert!(!daemon_pid_path(&data_dir).exists());
         assert!(!daemon_info_path(&data_dir).exists());
+    }
+
+    #[test]
+    fn resolve_daemon_binary_returns_existing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_zf = dir
+            .path()
+            .join(if cfg!(windows) { "zf.exe" } else { "zf" });
+        fs::write(&fake_zf, b"stub").unwrap();
+        let prev = std::env::var_os("ZF_BIN");
+        std::env::set_var("ZF_BIN", &fake_zf);
+        let resolved = resolve_daemon_binary().unwrap();
+        match prev {
+            Some(v) => std::env::set_var("ZF_BIN", v),
+            None => std::env::remove_var("ZF_BIN"),
+        }
+        assert_eq!(resolved, fake_zf);
     }
 }

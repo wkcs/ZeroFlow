@@ -1839,6 +1839,28 @@ export interface BotTurnResponse {
   runtime_session_id?: string | null;
 }
 
+export interface BotMessageRecord {
+  id: number;
+  bot_id: string;
+  session_scope: string;
+  role: string;
+  runtime_id?: string | null;
+  model_id?: string | null;
+  content: string;
+  metadata_json: string;
+  created_at: string;
+}
+
+export interface BotSessionScopeSummary {
+  session_scope: string;
+  scope_kind: "desktop" | "dm" | "group" | "thread" | "routine" | "other";
+  channel_kind?: string | null;
+  external_target_id?: string | null;
+  message_count: number;
+  last_message_at: string;
+  display_name?: string | null;
+}
+
 export interface HeartbeatRunResult {
   bot_id: string;
   silent: boolean;

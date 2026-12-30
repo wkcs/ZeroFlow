@@ -54,6 +54,8 @@ export function ChannelSettingsPane() {
   const [formAppSecret, setFormAppSecret] = useState("");
   const [formSecretRef, setFormSecretRef] = useState("");
   const [editingAccount, setEditingAccount] = useState<ChannelAccountRecord | null>(null);
+  const [bgServiceBusy, setBgServiceBusy] = useState(false);
+  const [bgServiceMessage, setBgServiceMessage] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -142,20 +144,33 @@ export function ChannelSettingsPane() {
     }
     setBusyId("__save__");
     try {
+      const savedId = formId.trim();
+      const shouldEnable = editingAccount?.enabled ?? true;
       await api.upsertChannelAccount({
-        id: formId.trim(),
+        id: savedId,
         kind: formKind,
-        display_name: formName.trim() || formId.trim(),
+        display_name: formName.trim() || savedId,
         region: formRegion || regionOptions[0]?.value || "default",
         transport: "websocket",
         app_id: formAppId.trim(),
         app_secret: formAppSecret.trim() || null,
         secret_ref: formSecretRef.trim() || "",
-        enabled: editingAccount?.enabled ?? true,
+        enabled: shouldEnable,
       });
-      toast.ok(isEditing ? "已更新 IM 通道账号" : "已保存 IM 通道账号");
       setModalOpen(false);
       setEditingAccount(null);
+      if (shouldEnable) {
+        try {
+          await api.connectChannelAccount(savedId);
+          toast.ok(isEditing ? "已更新并自动连接 IM 通道" : "已保存并自动连接 IM 通道");
+        } catch (connectErr) {
+          toast.err(
+            `已保存账号，但自动连接失败：${String(connectErr)}（请检查凭据或在平台后台开启长连接）`
+          );
+        }
+      } else {
+        toast.ok(isEditing ? "已更新 IM 通道账号" : "已保存 IM 通道账号");
+      }
       await loadAll();
     } catch (e) {
       toast.err(`保存失败：${String(e)}`);
@@ -225,6 +240,21 @@ export function ChannelSettingsPane() {
       toast.err(`审批失败：${String(e)}`);
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleToggleBackgroundService = async (install: boolean) => {
+    setBgServiceBusy(true);
+    try {
+      const res = install
+        ? await api.installDaemonService(false)
+        : await api.uninstallDaemonService(false);
+      setBgServiceMessage(res.message || (install ? "已开启后台常驻服务" : "已移除后台常驻服务"));
+      toast.ok(res.message || (install ? "已开启后台常驻服务" : "已移除后台常驻服务"));
+    } catch (e) {
+      toast.err(`${install ? "开启" : "移除"}后台常驻服务失败：${String(e)}`);
+    } finally {
+      setBgServiceBusy(false);
     }
   };
 
@@ -506,6 +536,39 @@ export function ChannelSettingsPane() {
               </div>
             ))
           )}
+        </PanelBody>
+      </Panel>
+
+      {/* 后台常驻服务（可选）：桌面端打开期间已自动运行 */}
+      <Panel>
+        <PanelHeader title="后台常驻服务（可选）" />
+        <PanelBody style={{ gap: 10 }}>
+          <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)", lineHeight: 1.6 }}>
+            桌面端打开期间，所有已连接的飞书 / IM 机器人与定时巡检均会自动在后台运行，无需任何手动启动操作。仅当你希望在关闭桌面窗口后仍保持机器人 24 小时在线时，才需要开启开机后台常驻服务。
+          </div>
+          {bgServiceMessage && (
+            <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
+              {bgServiceMessage}
+            </div>
+          )}
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={bgServiceBusy}
+              onClick={() => void handleToggleBackgroundService(true)}
+            >
+              {bgServiceBusy ? "处理中…" : "开启关闭窗口后保持在线"}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={bgServiceBusy}
+              onClick={() => void handleToggleBackgroundService(false)}
+            >
+              移除后台常驻服务
+            </Button>
+          </div>
         </PanelBody>
       </Panel>
 

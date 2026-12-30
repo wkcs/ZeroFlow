@@ -298,6 +298,9 @@ impl BotManager {
         if !self.bot_toml_path(&cfg.id).is_file() {
             return Err(format!("Bot `{}` 不存在", cfg.id));
         }
+        if cfg.channel_bindings.len() > 1 {
+            return Err("每个助手仅允许绑定一个外部 IM 通道".into());
+        }
         self.persist_config(&cfg)?;
         self.get_bot_detail(&cfg.id)
     }
@@ -497,11 +500,11 @@ impl BotManager {
         account_id: &str,
         dm_policy: DmPolicy,
         group_policy: GroupAccessPolicy,
-        is_primary: bool,
+        _is_primary: bool,
     ) -> Result<BotDetailView, String> {
         let mut cfg = self.get_bot_config(bot_id)?;
-        cfg.channel_bindings.retain(|c| c.account_id != account_id);
-        cfg.channel_bindings.push(BotChannelBindingConfig {
+        // 每个助手仅允许绑定一个外部 IM 通道：绑定新账号时直接替换原有绑定并设为主通道
+        cfg.channel_bindings = vec![BotChannelBindingConfig {
             account_id: account_id.to_string(),
             dm_policy,
             group_policy,
@@ -509,8 +512,8 @@ impl BotManager {
             ignore_mention_all: true,
             allowed_chats: Vec::new(),
             allowed_users: Vec::new(),
-            is_primary,
-        });
+            is_primary: true,
+        }];
         self.persist_config(&cfg)?;
         self.get_bot_detail(bot_id)
     }
@@ -716,6 +719,35 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bound_ch.config.channel_bindings.len(), 1);
+        assert!(bound_ch.config.channel_bindings[0].is_primary);
+
+        // 绑定新通道时自动替换原有绑定（单 Bot 仅允许一个 IM 通道）
+        let rebound = mgr
+            .bind_channel(
+                "my-helper",
+                "im-second",
+                DmPolicy::Open,
+                GroupAccessPolicy::Allowlist,
+                false,
+            )
+            .unwrap();
+        assert_eq!(rebound.config.channel_bindings.len(), 1);
+        assert_eq!(rebound.config.channel_bindings[0].account_id, "im-second");
+        assert!(rebound.config.channel_bindings[0].is_primary);
+
+        // update_bot_config 显式传入超过 1 个绑定应被拒绝
+        let mut invalid_cfg = rebound.config.clone();
+        invalid_cfg.channel_bindings.push(BotChannelBindingConfig {
+            account_id: "im-extra".into(),
+            dm_policy: DmPolicy::Pairing,
+            group_policy: GroupAccessPolicy::Allowlist,
+            require_mention_in_group: true,
+            ignore_mention_all: true,
+            allowed_chats: Vec::new(),
+            allowed_users: Vec::new(),
+            is_primary: false,
+        });
+        assert!(mgr.update_bot_config(invalid_cfg).is_err());
 
         // 写入记忆并克隆
         mgr.write_memory_file("my-helper", "MEMORY.md", "偏好简洁总结")

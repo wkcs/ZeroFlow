@@ -75,7 +75,7 @@ const NAV_ITEMS: Array<{
   { id: "memory", label: "人设与记忆", desc: "SOUL.md、长期记忆与自检清单", icon: FileText },
   { id: "work_mode", label: "工作模式", desc: "被动响应、Heartbeat、定时例程与事件触发", icon: SlidersHorizontal },
   { id: "workflows", label: "工作流与优化", desc: "绑定工作流并运行体检优化闭环", icon: GitBranch },
-  { id: "channels", label: "IM 通道", desc: "通过通道插件为本助手接入一个或多个 IM", icon: MessageSquare },
+  { id: "channels", label: "IM 通道", desc: "通过通道插件为本助手接入一个外部 IM 账号", icon: MessageSquare },
   { id: "security", label: "安全与审计", desc: "自主权策略、行动项、审计日志与配置源码", icon: ShieldCheck },
 ];
 
@@ -413,8 +413,15 @@ export function AssistantConfigModal({
       );
       onDetailChange(updated);
       resetChannelForm();
+      try {
+        await api.connectChannelAccount(accountId);
+        toast.ok("已保存并自动连接 IM 通道");
+      } catch (connectErr) {
+        toast.err(
+          `已保存通道，但自动连接失败：${String(connectErr)}（请检查凭据或在飞书后台开启长连接）`
+        );
+      }
       await onRefreshList();
-      toast.ok("已保存并绑定 IM 通道");
     } catch (e) {
       toast.err(`保存 IM 通道失败：${String(e)}`);
     } finally {
@@ -1126,18 +1133,22 @@ export function AssistantConfigModal({
               </>
             )}
 
-            {activeTab === "channels" && (
+            {activeTab === "channels" && (() => {
+              const activeBinding = detail.config.channel_bindings[0] ?? null;
+              const showForm = !activeBinding || editingChAccountId !== null;
+              return (
               <>
                 <div className="zf-bot-modal-card">
                   <div className="zf-asst-section-title">
-                    <span>已绑定 IM 通道（{detail.config.channel_bindings.length}）</span>
+                    <span>已绑定 IM 通道（{activeBinding ? "1 / 1" : "0 / 1"}）</span>
                   </div>
-                  {detail.config.channel_bindings.length === 0 ? (
+                  {!activeBinding ? (
                     <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                      尚未绑定任何外部 IM 通道，可在下方选择已加载的通道插件快速接入。
+                      每个助手最多接入一个外部 IM 通道，请在下方选择已加载的通道插件完成绑定。
                     </div>
                   ) : (
-                    detail.config.channel_bindings.map((cb) => {
+                    (() => {
+                      const cb = activeBinding;
                       const acc = channelAccounts.find((a) => a.id === cb.account_id);
                       return (
                         <div key={cb.account_id} className="zf-asst-list-row">
@@ -1223,6 +1234,7 @@ export function AssistantConfigModal({
                               title="解绑此通道"
                               aria-label="解绑此通道"
                               onClick={() => {
+                                resetChannelForm();
                                 void api
                                   .unbindBotChannel(detail.config.id, cb.account_id)
                                   .then(onDetailChange)
@@ -1234,11 +1246,12 @@ export function AssistantConfigModal({
                           </div>
                         </div>
                       );
-                    })
+                    })()
                   )}
                 </div>
 
-                {/* 插件化新增 / 编辑 IM 通道表单 */}
+                {/* 单 IM 规则：仅未绑定或编辑当前绑定时展示插件化配置表单 */}
+                {showForm && (
                 <div className="zf-bot-modal-card">
                   <div className="zf-asst-section-title">
                     <span>
@@ -1332,8 +1345,9 @@ export function AssistantConfigModal({
                     </Button>
                   </div>
                 </div>
+                )}
 
-                {unlinkedAccounts.length > 0 && (
+                {!activeBinding && unlinkedAccounts.length > 0 && (
                   <div className="zf-bot-modal-card">
                     <div className="zf-asst-section-title">
                       <span>或绑定已有全局通道账号</span>
@@ -1356,7 +1370,7 @@ export function AssistantConfigModal({
                         disabled={!bindExistingAccId}
                         onClick={() => {
                           void api
-                            .bindBotChannel(detail.config.id, bindExistingAccId, "pairing", "allowlist", false)
+                            .bindBotChannel(detail.config.id, bindExistingAccId, "pairing", "allowlist", true)
                             .then(onDetailChange)
                             .then(onRefreshList)
                             .then(() => {
@@ -1371,7 +1385,8 @@ export function AssistantConfigModal({
                   </div>
                 )}
               </>
-            )}
+              );
+            })()}
 
             {activeTab === "security" && (
               <>

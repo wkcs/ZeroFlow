@@ -234,11 +234,27 @@ pub fn assemble_system_prompt(bot_dir: &Path, cfg: &BotConfig, session_scope: &s
         }
     }
 
+    if !cfg.channel_bindings.is_empty() {
+        let mut ch_lines = vec!["## 已绑定的外部 IM 通道账号".to_string()];
+        for cb in &cfg.channel_bindings {
+            ch_lines.push(format!(
+                "- `{}`（私聊策略: `{:?}`，群聊策略: `{:?}`，主通道: {}）",
+                cb.account_id, cb.dm_policy, cb.group_policy, cb.is_primary
+            ));
+        }
+        sections.push(ch_lines.join("\n"));
+    }
+
     sections.push(
         "## 可用控制面能力（<zeroflow_bot_capabilities>）\n\
          - 全局态势与推进：`zf ctl overview` / `flows` / `inspect-flow` / `start-flow` / `steer-flow` / `recover-flow` / `approvals`\n\
          - 工作流优化闭环：`zf ctl optimize-workflow --bot <id> --workflow <wf_id>` / `metrics` / `rsi`\n\
          - 行动项与群聊协同：`zf action add/list/update/done`、`zf room create/invite/send/delegate/archive`\n\
+         - 外部 IM 主动联系与发消息（`--to` 支持 `ou_` 用户 ID 私聊或 `oc_` 群 ID 群聊）：\n\
+           - `zf channel contacts [--account <id>]`（查看最近互动过的外部联系人与已批准配对用户）\n\
+           - `zf channel lookup-users --account <id> <姓名或关键词>`（查询通讯录中的 `open_id`）\n\
+           - `zf channel pairing list`（查看陌生私聊配对记录与 `external_user_id`）\n\
+           - `zf channel send --account <id> --to <open_id|chat_id> \"<消息内容>\"`（或用 `--bot <bot_id>` 自动选用主绑定账号直接发送）\n\
          - 涉及外部建群、发消息、审批或修改工作流时必须经策略护栏与人工确认。"
             .to_string(),
     );

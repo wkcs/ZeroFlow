@@ -2,14 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use zf_contracts::bot::BotConfig;
 use zf_contracts::zeroflow_runtime::types::{AgentEvent, EnvPair, ExecRequest, ToolPolicySpec};
 use zf_host::ZeroFlowZpfHost;
-use zf_store::{ActionItemFilter, RuntimeConfigRecord, Store};
+use zf_store::{ActionItemFilter, NewBotMessage, RuntimeConfigRecord, Store};
 use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
 
@@ -150,8 +151,90 @@ fn save_session_id(bot_dir: &Path, scope: &str, session_id: &str) {
     }
 }
 
+/// Bot 1v1 流式增量回调（载荷与桌面端 `zeroflow://agent-delta` 协议完全一致）。
+pub type BotDeltaCallback = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
+
+/// 解析供 Bot 子进程直接调用的 `zf` CLI 路径（避免误用 `zeroflow-desktop` GUI 二进制）。
+pub fn resolve_zf_cli_binary() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) { "zf.exe" } else { "zf" };
+    if let Ok(explicit) = std::env::var("ZF_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join(bin_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+        if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
+            if name.eq_ignore_ascii_case("zf") || name.eq_ignore_ascii_case("zf.exe") {
+                return Some(exe);
+            }
+        }
+    }
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// 精简解析工具调用规格为 `(kind, title, target, input)`，供前端 `MessagesTimeline` 渲染一致卡片。
+fn parse_bot_tool_spec(spec: &str) -> (String, String, Option<String>, Option<String>) {
+    let trimmed = spec.trim();
+    let (raw_title, raw_args) = match trimmed.split_once(' ') {
+        Some((t, rest)) => (t.trim(), rest.trim()),
+        None => (trimmed, ""),
+    };
+    let lower = raw_title.to_lowercase();
+    let kind = if lower.contains("read") || lower.contains("view") || lower.contains("cat") {
+        "read"
+    } else if lower.contains("write") || lower.contains("edit") || lower.contains("patch") {
+        "edit"
+    } else if lower.contains("bash") || lower.contains("shell") || lower.contains("exec") || lower.contains("run") {
+        "shell"
+    } else if lower.contains("search") || lower.contains("grep") || lower.contains("find") || lower.contains("glob") {
+        "search"
+    } else {
+        "tool"
+    }
+    .to_string();
+    let input_opt = if raw_args.is_empty() {
+        None
+    } else {
+        let capped: String = raw_args.chars().take(2000).collect();
+        Some(capped)
+    };
+    let target_opt = if raw_args.is_empty() {
+        None
+    } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_args) {
+        v.get("command")
+            .or_else(|| v.get("cmd"))
+            .or_else(|| v.get("file_path"))
+            .or_else(|| v.get("path"))
+            .or_else(|| v.get("pattern"))
+            .or_else(|| v.get("query"))
+            .and_then(|x| x.as_str())
+            .map(|s| s.chars().take(240).collect())
+    } else {
+        Some(raw_args.chars().take(240).collect())
+    };
+    (kind, raw_title.to_string(), target_opt, input_opt)
+}
+
 /// 为 Bot 运行时子进程构造环境变量：强制注入 `ZF_BOT_ID`（防覆写），
-/// 并在未显式指定时从 `<data_dir>/bots/<bot_id>` 推导注入 `ZEROFLOW_HOME`。
+/// 并在未显式指定时从 `<data_dir>/bots/<bot_id>` 推导注入 `ZEROFLOW_HOME`，同时确保 `zf` 所在目录在 `PATH` 中。
 pub fn build_bot_exec_env(
     runtime_env: &BTreeMap<String, String>,
     bot_id: &str,
@@ -165,7 +248,7 @@ pub fn build_bot_exec_env(
             value: v.clone(),
         })
         .collect();
-    // 强制覆盖为当前执行 Bot ID，确保子进程内调用 `zf ctl` 自动过护栏与审计
+    // 强制覆盖为当前执行 Bot ID，确保子进程内调用 `zf ctl` / `zf channel` 自动过护栏与审计
     env.push(EnvPair {
         key: "ZF_BOT_ID".to_string(),
         value: bot_id.to_string(),
@@ -188,30 +271,110 @@ pub fn build_bot_exec_env(
             });
         }
     }
+    // 将解析到的 `zf` 所在目录前置注入 PATH，保证桌面端 Bot 子进程直接执行 `zf` 命令可用
+    if let Some(zf_bin) = resolve_zf_cli_binary() {
+        if let Some(zf_dir) = zf_bin.parent() {
+            let zf_dir_str = zf_dir.display().to_string();
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            if let Some(pair) = env.iter_mut().find(|p| p.key == "PATH") {
+                if !pair.value.split(sep).any(|seg| seg == zf_dir_str) {
+                    pair.value = format!("{zf_dir_str}{sep}{}", pair.value);
+                }
+            } else {
+                let base_path = std::env::var("PATH").unwrap_or_default();
+                let next_path = if base_path.is_empty() {
+                    zf_dir_str
+                } else {
+                    format!("{zf_dir_str}{sep}{base_path}")
+                };
+                env.push(EnvPair {
+                    key: "PATH".to_string(),
+                    value: next_path,
+                });
+            }
+        }
+    }
     env
 }
 
-/// 执行一轮 Bot 对话（完全复用 `zeroflow:runtime@2.0.0` 插件，不自建 LLM HTTP 客户端）。
+/// 执行一轮 Bot 对话（无流式增量回调的便捷入口）。
 pub async fn run_bot_turn(
     zpf_host: &ZeroFlowZpfHost,
     store: &Store,
     bots: &BotManager,
     req: BotTurnRequest,
 ) -> Result<BotTurnResponse, String> {
+    run_bot_turn_with_delta(zpf_host, store, bots, req, None).await
+}
+
+/// 执行一轮 Bot 对话（完全复用 `zeroflow:runtime@2.0.0` 插件），可选实时发射思考与工具执行增量并落库 `metadata_json`。
+pub async fn run_bot_turn_with_delta(
+    zpf_host: &ZeroFlowZpfHost,
+    store: &Store,
+    bots: &BotManager,
+    req: BotTurnRequest,
+    delta_cb: Option<BotDeltaCallback>,
+) -> Result<BotTurnResponse, String> {
     let cfg = bots.get_bot_config(&req.bot_id)?;
     if !cfg.enabled {
         return Err(format!("Bot `{}` 已被禁用", cfg.id));
+    }
+    let persist_turn = req.session_scope != "heartbeat";
+    if persist_turn {
+        let _ = store.append_bot_message(&NewBotMessage {
+            bot_id: cfg.id.clone(),
+            session_scope: req.session_scope.clone(),
+            role: "human".to_string(),
+            runtime_id: None,
+            model_id: None,
+            content: req.message.clone(),
+            metadata_json: "{}".to_string(),
+        });
     }
     let bot_dir = bots.bot_dir(&cfg.id);
     let runtime_configs = store
         .list_runtime_configs()
         .map_err(|e| format!("读取运行时配置失败: {e}"))?;
-    let (runtime_cfg, model, reasoning_effort) =
-        resolve_runtime_candidate(&cfg, req.profile.as_deref(), &runtime_configs)?;
+    let (runtime_cfg, model, reasoning_effort) = match resolve_runtime_candidate(
+        &cfg,
+        req.profile.as_deref(),
+        &runtime_configs,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            if persist_turn {
+                let _ = store.append_bot_message(&NewBotMessage {
+                    bot_id: cfg.id.clone(),
+                    session_scope: req.session_scope.clone(),
+                    role: "system".to_string(),
+                    runtime_id: None,
+                    model_id: None,
+                    content: format!("调用失败：{err}"),
+                    metadata_json: "{}".to_string(),
+                });
+            }
+            return Err(err);
+        }
+    };
 
-    let adapter = zpf_host
-        .runtime_adapter(&runtime_cfg.adapter_id)
-        .map_err(|e| format!("运行时插件 `{}` 未加载: {e}", runtime_cfg.adapter_id))?;
+    let adapter = match zpf_host.runtime_adapter(&runtime_cfg.adapter_id) {
+        Ok(a) => a,
+        Err(e) => {
+            let err = format!("运行时插件 `{}` 未加载: {e}", runtime_cfg.adapter_id);
+            if persist_turn {
+                let _ = store.append_bot_message(&NewBotMessage {
+                    bot_id: cfg.id.clone(),
+                    session_scope: req.session_scope.clone(),
+                    role: "system".to_string(),
+                    runtime_id: Some(runtime_cfg.runtime_id.clone()),
+                    model_id: Some(model.clone()),
+                    content: format!("调用失败：{err}"),
+                    metadata_json: "{}".to_string(),
+                });
+            }
+            return Err(err);
+        }
+    };
 
     let cwd = resolve_working_dir(&bot_dir, &cfg, store);
     let stage_dir = bot_dir.join("runtime").join("stage");
@@ -240,17 +403,26 @@ pub async fn run_bot_turn(
             allow_file_write: false,
             allowed_tools: Vec::new(),
             disallowed_tools: zf_orchestrator::execenv::native_ask_disallowed_tools(),
-            zf_bin_path: std::env::var("ZF_BIN")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::env::current_exe()
-                        .ok()
-                        .map(|p| p.display().to_string())
-                })
+            zf_bin_path: resolve_zf_cli_binary()
+                .or_else(|| std::env::current_exe().ok())
+                .map(|p| p.display().to_string())
                 .unwrap_or_default(),
         },
         resume_session_id,
+    };
+
+    let record_err = |msg: &str| {
+        if persist_turn {
+            let _ = store.append_bot_message(&NewBotMessage {
+                bot_id: cfg.id.clone(),
+                session_scope: req.session_scope.clone(),
+                role: "system".to_string(),
+                runtime_id: Some(runtime_cfg.runtime_id.clone()),
+                model_id: Some(model.clone()),
+                content: format!("调用失败：{msg}"),
+                metadata_json: "{}".to_string(),
+            });
+        }
     };
 
     let session = match tokio::time::timeout(
@@ -260,17 +432,71 @@ pub async fn run_bot_turn(
     .await
     {
         Ok(Ok(WitResult::Ok(s))) => s,
-        Ok(Ok(WitResult::Err(err))) => return Err(format!("启动 Runtime 适配器失败: {err}")),
-        Ok(Err(err)) => return Err(format!("调用 Runtime 插件失败: {err}")),
-        Err(_) => return Err("启动 Runtime 适配器超时（20s）".into()),
+        Ok(Ok(WitResult::Err(err))) => {
+            let msg = format!("启动 Runtime 适配器失败: {err}");
+            record_err(&msg);
+            return Err(msg);
+        }
+        Ok(Err(err)) => {
+            let msg = format!("调用 Runtime 插件失败: {err}");
+            record_err(&msg);
+            return Err(msg);
+        }
+        Err(_) => {
+            let msg = "启动 Runtime 适配器超时（20s）";
+            record_err(msg);
+            return Err(msg.into());
+        }
     };
 
-    let mut stream = session
-        .events(InvokeOpts::default())
-        .await
-        .map_err(|e| format!("打开 Runtime 事件流失败: {e}"))?;
+    let mut stream = match session.events(InvokeOpts::default()).await {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("打开 Runtime 事件流失败: {e}");
+            record_err(&msg);
+            return Err(msg);
+        }
+    };
 
+    let flow_key = format!("bot:{}", cfg.id);
+    let rt_id_for_delta = runtime_cfg.runtime_id.clone();
+    let model_for_delta = model.clone();
+    let emit_delta = |role: &str,
+                      call_id: Option<String>,
+                      tool_name: Option<String>,
+                      tool_input: Option<String>,
+                      is_error: Option<bool>,
+                      content: String| {
+        if persist_turn {
+            if let Some(cb) = delta_cb.as_ref() {
+                cb(serde_json::json!({
+                    "flow_id": flow_key,
+                    "session_scope": req.session_scope,
+                    "channel": "plain",
+                    "node_key": "",
+                    "role": role,
+                    "runtime_id": rt_id_for_delta,
+                    "model_id": model_for_delta,
+                    "call_id": call_id,
+                    "tool_name": tool_name,
+                    "tool_input": tool_input,
+                    "is_error": is_error,
+                    "content": content,
+                }));
+            }
+        }
+    };
+
+    let turn_started = Instant::now();
     let mut bound_sid: Option<String> = None;
+    let mut thinking_buf = String::new();
+    let mut thinking_started_at: Option<Instant> = None;
+    let mut thinking_ended_at: Option<Instant> = None;
+    let mut active_work_thinking_started: Option<Instant> = None;
+    let mut tool_start_times: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut recorded_tools: Vec<serde_json::Value> = Vec::new();
+    let mut recorded_work: Vec<serde_json::Value> = Vec::new();
+
     let outcome = tokio::time::timeout(Duration::from_secs(120), async {
         let mut buf = String::new();
         while let Some(item) = stream.recv().await {
@@ -278,11 +504,154 @@ pub async fn run_bot_turn(
                 Ok(AgentEvent::SessionBound(sid)) => {
                     bound_sid = Some(sid);
                 }
-                Ok(AgentEvent::TextDelta(t)) => buf.push_str(&t),
+                Ok(AgentEvent::ThinkingDelta(t)) => {
+                    if thinking_started_at.is_none() {
+                        thinking_started_at = Some(Instant::now());
+                    }
+                    thinking_buf.push_str(&t);
+                    if let Some(last) = recorded_work.last_mut() {
+                        if last.get("entry_kind").and_then(|v| v.as_str()) == Some("thinking") {
+                            if let Some(c) = last.get_mut("content").and_then(|v| v.as_str()).map(ToString::to_string) {
+                                last["content"] = serde_json::Value::String(format!("{c}{t}"));
+                            }
+                        } else {
+                            active_work_thinking_started = Some(Instant::now());
+                            recorded_work.push(serde_json::json!({
+                                "entry_kind": "thinking",
+                                "id": format!("th-{}", recorded_work.len() + 1),
+                                "content": t,
+                            }));
+                        }
+                    } else {
+                        active_work_thinking_started = Some(Instant::now());
+                        recorded_work.push(serde_json::json!({
+                            "entry_kind": "thinking",
+                            "id": "th-1",
+                            "content": t,
+                        }));
+                    }
+                    emit_delta("thinking", None, None, None, None, t);
+                }
+                Ok(AgentEvent::ToolStarted((cid, spec))) => {
+                    if let Some(last) = recorded_work.last_mut() {
+                        if last.get("entry_kind").and_then(|v| v.as_str()) == Some("thinking")
+                            && last.get("duration_s").is_none()
+                        {
+                            if let Some(st) = active_work_thinking_started.take() {
+                                last["duration_s"] = serde_json::json!(st.elapsed().as_secs_f64());
+                            }
+                        }
+                    }
+                    let (kind, title, target_str, input_str) = parse_bot_tool_spec(&spec);
+                    tool_start_times.insert(cid.clone(), Instant::now());
+                    let tc_json = serde_json::json!({
+                        "id": cid,
+                        "kind": kind,
+                        "title": title,
+                        "target": target_str,
+                        "input": input_str,
+                        "status": "running",
+                    });
+                    recorded_tools.push(tc_json.clone());
+                    recorded_work.push(serde_json::json!({
+                        "entry_kind": "tool",
+                        "tool": tc_json,
+                    }));
+                    emit_delta(
+                        "tool_call",
+                        Some(cid),
+                        Some(title),
+                        input_str,
+                        None,
+                        target_str.unwrap_or(spec),
+                    );
+                }
+                Ok(AgentEvent::ToolFinished((cid, is_err, out))) => {
+                    let dur_ms = tool_start_times
+                        .remove(cid.as_str())
+                        .map(|t| t.elapsed().as_millis() as u64);
+                    let status = if is_err { "error" } else { "done" };
+                    if let Some(tc) = recorded_tools
+                        .iter_mut()
+                        .rev()
+                        .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(cid.as_str()))
+                    {
+                        tc["status"] = serde_json::json!(status);
+                        if let Some(ms) = dur_ms {
+                            tc["duration_ms"] = serde_json::json!(ms);
+                        }
+                        if !out.trim().is_empty() {
+                            let capped: String = out.chars().take(4000).collect();
+                            tc["output"] = serde_json::json!(capped);
+                        }
+                    }
+                    if let Some(entry) = recorded_work.iter_mut().rev().find(|w| {
+                        w.get("entry_kind").and_then(|v| v.as_str()) == Some("tool")
+                            && w.get("tool")
+                                .and_then(|t| t.get("id"))
+                                .and_then(|v| v.as_str())
+                                == Some(cid.as_str())
+                    }) {
+                        if let Some(tc) = entry.get_mut("tool") {
+                            tc["status"] = serde_json::json!(status);
+                            if let Some(ms) = dur_ms {
+                                tc["duration_ms"] = serde_json::json!(ms);
+                            }
+                            if !out.trim().is_empty() {
+                                let capped: String = out.chars().take(4000).collect();
+                                tc["output"] = serde_json::json!(capped);
+                            }
+                        }
+                    }
+                    emit_delta(
+                        "tool_result",
+                        Some(cid),
+                        None,
+                        None,
+                        Some(is_err),
+                        out.chars().take(2000).collect(),
+                    );
+                }
+                Ok(AgentEvent::TextDelta(t)) => {
+                    if thinking_started_at.is_some() && thinking_ended_at.is_none() {
+                        thinking_ended_at = Some(Instant::now());
+                    }
+                    if let Some(last) = recorded_work.last_mut() {
+                        if last.get("entry_kind").and_then(|v| v.as_str()) == Some("thinking")
+                            && last.get("duration_s").is_none()
+                        {
+                            if let Some(st) = active_work_thinking_started.take() {
+                                last["duration_s"] = serde_json::json!(st.elapsed().as_secs_f64());
+                            }
+                        }
+                    }
+                    buf.push_str(&t);
+                    if let Some(last) = recorded_work.last_mut() {
+                        if last.get("entry_kind").and_then(|v| v.as_str()) == Some("text") {
+                            if let Some(c) = last.get("content").and_then(|v| v.as_str()).map(ToString::to_string) {
+                                last["content"] = serde_json::Value::String(format!("{c}{t}"));
+                            }
+                        } else {
+                            recorded_work.push(serde_json::json!({
+                                "entry_kind": "text",
+                                "id": format!("txt-{}", recorded_work.len() + 1),
+                                "content": t,
+                            }));
+                        }
+                    } else {
+                        recorded_work.push(serde_json::json!({
+                            "entry_kind": "text",
+                            "id": "txt-1",
+                            "content": t,
+                        }));
+                    }
+                    emit_delta("assistant", None, None, None, None, t);
+                }
                 Ok(AgentEvent::Completed(opt)) => {
                     if let Some(final_text) = opt {
                         if buf.trim().is_empty() {
                             buf.push_str(&final_text);
+                            emit_delta("assistant", None, None, None, None, final_text);
                         }
                     }
                     break;
@@ -298,9 +667,62 @@ pub async fn run_bot_turn(
 
     let reply = match outcome {
         Ok(Ok(text)) => text,
-        Ok(Err(err)) => return Err(err),
-        Err(_) => return Err("Bot 推理超时（120s）".into()),
+        Ok(Err(err)) => {
+            emit_delta("turn_end", None, None, None, Some(true), String::new());
+            record_err(&err);
+            return Err(err);
+        }
+        Err(_) => {
+            let msg = "Bot 推理超时（120s）";
+            emit_delta("turn_end", None, None, None, Some(true), String::new());
+            record_err(msg);
+            return Err(msg.into());
+        }
     };
+
+    if persist_turn {
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "duration_ms".to_string(),
+            serde_json::json!(turn_started.elapsed().as_millis() as u64),
+        );
+        if !thinking_buf.trim().is_empty() {
+            let dur_s = thinking_started_at.map(|st| {
+                thinking_ended_at
+                    .unwrap_or_else(Instant::now)
+                    .duration_since(st)
+                    .as_secs_f64()
+            });
+            meta.insert(
+                "thinking".to_string(),
+                serde_json::json!({
+                    "content": thinking_buf,
+                    "duration_s": dur_s,
+                }),
+            );
+        }
+        if !recorded_tools.is_empty() {
+            meta.insert("tool_calls".to_string(), serde_json::json!(recorded_tools));
+        }
+        if !recorded_work.is_empty() {
+            meta.insert("work_entries".to_string(), serde_json::json!(recorded_work));
+        }
+        let metadata_json = serde_json::Value::Object(meta).to_string();
+        let _ = store.append_bot_message(&NewBotMessage {
+            bot_id: cfg.id.clone(),
+            session_scope: req.session_scope.clone(),
+            role: "assistant".to_string(),
+            runtime_id: Some(runtime_cfg.runtime_id.clone()),
+            model_id: Some(model.clone()),
+            content: if reply.trim().is_empty() {
+                "（无回复内容）".to_string()
+            } else {
+                reply.clone()
+            },
+            metadata_json,
+        });
+    }
+    emit_delta("turn_end", None, None, None, Some(false), String::new());
 
     if let Some(sid) = bound_sid.as_deref() {
         save_session_id(&bot_dir, &req.session_scope, sid);
@@ -380,6 +802,19 @@ pub async fn run_heartbeat(
 
     let token = cfg.work_mode.heartbeat.silence_token.clone();
     let silent = resp.reply.trim() == token.trim();
+    let _ = store.append_bot_message(&NewBotMessage {
+        bot_id: cfg.id.clone(),
+        session_scope: "desktop:main".to_string(),
+        role: if silent { "system" } else { "assistant" }.to_string(),
+        runtime_id: Some(resp.runtime_id.clone()),
+        model_id: Some(resp.model.clone()),
+        content: if silent {
+            format!("自检完成：无异常（{token}）")
+        } else {
+            resp.reply.clone()
+        },
+        metadata_json: "{}".to_string(),
+    });
 
     Ok(HeartbeatRunResult {
         bot_id: cfg.id,

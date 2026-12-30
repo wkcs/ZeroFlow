@@ -38,6 +38,7 @@ export interface QueuedFollowupItem {
 
 export interface AgentStreamDeltaPayload {
   flow_id: string;
+  session_scope?: string;
   channel?: string;
   node_key: string;
   role: string;

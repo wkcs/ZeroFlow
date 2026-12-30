@@ -24,3 +24,12 @@ pub fn init_macos_dock_icon() {
         eprintln!("[ZeroFlow] 无法从内嵌 PNG 解码 macOS Dock 图标");
     }
 }
+
+/// 在重复启动唤醒时主动将当前唯一 ZeroFlow 应用置前显示。
+pub fn activate_app() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.activate();
+}

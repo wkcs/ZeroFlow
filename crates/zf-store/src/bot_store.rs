@@ -32,6 +32,41 @@ pub struct BotSummaryRecord {
     pub updated_at: String,
 }
 
+/// Bot 1v1 对话持久化消息记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotMessageRecord {
+    pub id: i64,
+    pub bot_id: String,
+    pub session_scope: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    pub content: String,
+    pub metadata_json: String,
+    pub created_at: String,
+}
+
+/// 追加一条 Bot 1v1 对话消息的输入载荷。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewBotMessage {
+    pub bot_id: String,
+    pub session_scope: String,
+    pub role: String,
+    #[serde(default)]
+    pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    pub content: String,
+    #[serde(default = "default_empty_json_obj")]
+    pub metadata_json: String,
+}
+
+fn default_empty_json_obj() -> String {
+    "{}".to_string()
+}
+
 /// 外部 IM 通道账号持久化记录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelAccountRecord {
@@ -49,6 +84,86 @@ pub struct ChannelAccountRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub updated_at: String,
+}
+
+/// 外部 IM 通道联系人 / 最近会话记录（供 Bot 主动联系用户时检索 `open_id` / `chat_id`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelContactRecord {
+    pub account_id: String,
+    pub external_user_id: String,
+    pub external_chat_id: String,
+    pub chat_kind: String,
+    pub display_name: String,
+    pub last_seen_at: String,
+}
+
+/// 某个 Bot 下的结构化会话来源摘要（平台无关，覆盖桌面端、任意插件化 IM 私聊 / 群聊 / 话题及定时 / 事件例程）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotSessionScopeSummary {
+    pub session_scope: String,
+    /// `"desktop" | "dm" | "group" | "thread" | "routine" | "other"`
+    pub scope_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_target_id: Option<String>,
+    pub message_count: usize,
+    pub last_message_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+/// 平台无关地解析 `session_scope` 为 `(scope_kind, channel_kind, external_target_id)`。
+pub fn parse_bot_session_scope(scope: &str) -> (String, Option<String>, Option<String>) {
+    let trimmed = scope.trim();
+    if trimmed == "desktop:main" || trimmed.starts_with("desktop:") {
+        return ("desktop".to_string(), None, None);
+    }
+    if let Some(rest) = trimmed.strip_prefix("dm:") {
+        let mut parts = rest.splitn(2, ':');
+        let ch = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let tid = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        return ("dm".to_string(), ch, tid);
+    }
+    if let Some(rest) = trimmed.strip_prefix("group:") {
+        let mut parts = rest.splitn(2, ':');
+        let ch = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let tid = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        return ("group".to_string(), ch, tid);
+    }
+    if let Some(rest) = trimmed.strip_prefix("thread:") {
+        let mut parts = rest.splitn(2, ':');
+        let ch = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let tid = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        return ("thread".to_string(), ch, tid);
+    }
+    if let Some(rest) = trimmed.strip_prefix("routine:") {
+        let tid = Some(rest).filter(|s| !s.is_empty()).map(ToString::to_string);
+        return ("routine".to_string(), None, tid);
+    }
+    if let Some(rest) = trimmed.strip_prefix("event:") {
+        let tid = Some(rest).filter(|s| !s.is_empty()).map(ToString::to_string);
+        return ("routine".to_string(), None, tid);
+    }
+    ("other".to_string(), None, None)
 }
 
 /// 陌生私聊用户配对审批记录。
@@ -1610,5 +1725,336 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.list_bot_routine_states("bot-a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bot_messages_persist_and_filter_by_scope() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_bot(&BotSummaryRecord {
+                id: "helper-a".into(),
+                name: "Helper A".into(),
+                description: String::new(),
+                avatar: None,
+                enabled: true,
+                tags: vec![],
+                runtime_id: Some("claude".into()),
+                model: Some("sonnet".into()),
+                config_path: "/tmp/helper-a.toml".into(),
+                config_hash: "h".into(),
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let m1 = store
+            .append_bot_message(&NewBotMessage {
+                bot_id: "helper-a".into(),
+                session_scope: "desktop:main".into(),
+                role: "human".into(),
+                runtime_id: None,
+                model_id: None,
+                content: "你好".into(),
+                metadata_json: "{}".into(),
+            })
+            .unwrap();
+        let _m2 = store
+            .append_bot_message(&NewBotMessage {
+                bot_id: "helper-a".into(),
+                session_scope: "desktop:main".into(),
+                role: "assistant".into(),
+                runtime_id: Some("claude".into()),
+                model_id: Some("sonnet".into()),
+                content: "你好，有什么需要协助？".into(),
+                metadata_json: "{}".into(),
+            })
+            .unwrap();
+        let _other = store
+            .append_bot_message(&NewBotMessage {
+                bot_id: "helper-a".into(),
+                session_scope: "feishu:oc_1".into(),
+                role: "human".into(),
+                runtime_id: None,
+                model_id: None,
+                content: "来自飞书".into(),
+                metadata_json: "{}".into(),
+            })
+            .unwrap();
+
+        let list = store
+            .list_bot_messages("helper-a", "desktop:main", 50)
+            .unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, m1.id);
+        assert_eq!(list[0].content, "你好");
+        assert_eq!(list[1].role, "assistant");
+        assert_eq!(list[1].model_id.as_deref(), Some("sonnet"));
+
+        // 空串默认仅查 desktop:main，绝不混入外部 IM 消息
+        let default_list = store.list_bot_messages("helper-a", "", 50).unwrap();
+        assert_eq!(default_list.len(), 2);
+
+        let ext_list = store
+            .list_bot_messages("helper-a", "feishu:oc_1", 50)
+            .unwrap();
+        assert_eq!(ext_list.len(), 1);
+
+        let scopes = store.list_bot_session_scopes("helper-a").unwrap();
+        assert_eq!(scopes.len(), 2);
+        let desktop_scope = scopes
+            .iter()
+            .find(|s| s.session_scope == "desktop:main")
+            .unwrap();
+        assert_eq!(desktop_scope.scope_kind, "desktop");
+        assert!(desktop_scope.channel_kind.is_none());
+
+        let (k, ch, tid) = parse_bot_session_scope("dm:slack:U12345");
+        assert_eq!(k, "dm");
+        assert_eq!(ch.as_deref(), Some("slack"));
+        assert_eq!(tid.as_deref(), Some("U12345"));
+
+        // 校验 thread / routine / event 解析规范
+        let (tk, tch, ttid) = parse_bot_session_scope("thread:feishu:oc_g1:om_root");
+        assert_eq!(tk, "thread");
+        assert_eq!(tch.as_deref(), Some("feishu"));
+        assert_eq!(ttid.as_deref(), Some("oc_g1:om_root"));
+
+        let (rk, rch, rtid) = parse_bot_session_scope("routine:daily-digest");
+        assert_eq!(rk, "routine");
+        assert!(rch.is_none());
+        assert_eq!(rtid.as_deref(), Some("daily-digest"));
+
+        let (ek, ech, etid) = parse_bot_session_scope("event:evt-1");
+        assert_eq!(ek, "routine");
+        assert!(ech.is_none());
+        assert_eq!(etid.as_deref(), Some("evt-1"));
+
+        // 校验 room:% 与 heartbeat 会被 list_bot_session_scopes 排除
+        store
+            .append_bot_message(&NewBotMessage {
+                bot_id: "helper-a".into(),
+                session_scope: "room:r1".into(),
+                role: "assistant".into(),
+                runtime_id: None,
+                model_id: None,
+                content: "群协作消息".into(),
+                metadata_json: "{}".into(),
+            })
+            .unwrap();
+        store
+            .append_bot_message(&NewBotMessage {
+                bot_id: "helper-a".into(),
+                session_scope: "heartbeat".into(),
+                role: "assistant".into(),
+                runtime_id: None,
+                model_id: None,
+                content: "HEARTBEAT_OK".into(),
+                metadata_json: "{}".into(),
+            })
+            .unwrap();
+        let filtered_scopes = store.list_bot_session_scopes("helper-a").unwrap();
+        assert_eq!(filtered_scopes.len(), 2);
+        assert!(!filtered_scopes
+            .iter()
+            .any(|s| s.session_scope == "room:r1" || s.session_scope == "heartbeat"));
+    }
+}
+
+impl Store {
+    /// 追加一条 Bot 1v1 持久化消息并返回完整记录。
+    pub fn append_bot_message(&self, msg: &NewBotMessage) -> Result<BotMessageRecord, StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let meta = if msg.metadata_json.trim().is_empty() {
+            "{}"
+        } else {
+            msg.metadata_json.as_str()
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO bot_messages (bot_id, session_scope, role, runtime_id, model_id, content, metadata_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                msg.bot_id,
+                msg.session_scope,
+                msg.role,
+                msg.runtime_id,
+                msg.model_id,
+                msg.content,
+                meta,
+                now
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(BotMessageRecord {
+            id,
+            bot_id: msg.bot_id.clone(),
+            session_scope: msg.session_scope.clone(),
+            role: msg.role.clone(),
+            runtime_id: msg.runtime_id.clone(),
+            model_id: msg.model_id.clone(),
+            content: msg.content.clone(),
+            metadata_json: meta.to_string(),
+            created_at: now,
+        })
+    }
+
+    /// 按时间正序严格查询指定 Bot 与单一 `session_scope` 的历史消息（空串默认 `"desktop:main"`，绝不混排）。
+    pub fn list_bot_messages(
+        &self,
+        bot_id: &str,
+        session_scope: &str,
+        limit: usize,
+    ) -> Result<Vec<BotMessageRecord>, StoreError> {
+        let cap = limit.clamp(1, 500) as i64;
+        let scope = if session_scope.trim().is_empty() {
+            "desktop:main"
+        } else {
+            session_scope.trim()
+        };
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, bot_id, session_scope, role, runtime_id, model_id, content, metadata_json, created_at
+             FROM (
+               SELECT id, bot_id, session_scope, role, runtime_id, model_id, content, metadata_json, created_at
+               FROM bot_messages
+               WHERE bot_id = ?1 AND session_scope = ?2
+               ORDER BY id DESC
+               LIMIT ?3
+             )
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![bot_id, scope, cap], |row| {
+                Ok(BotMessageRecord {
+                    id: row.get(0)?,
+                    bot_id: row.get(1)?,
+                    session_scope: row.get(2)?,
+                    role: row.get(3)?,
+                    runtime_id: row.get(4)?,
+                    model_id: row.get(5)?,
+                    content: row.get(6)?,
+                    metadata_json: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 列出指定 Bot 下已有消息的全部独立会话线程（排除内部 `heartbeat` 与协作群 `room:%`），
+    /// 按 `chat_kind` 精确匹配联系人备注名/群名，避免私聊用户名与群名串台。
+    pub fn list_bot_session_scopes(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<BotSessionScopeSummary>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.session_scope, COUNT(*) AS cnt, MAX(m.created_at) AS last_at,
+                    (SELECT c.display_name FROM channel_contacts c
+                     LEFT JOIN channel_accounts a ON a.id = c.account_id
+                     WHERE c.display_name <> ''
+                       AND ((m.session_scope = 'dm:' || COALESCE(a.kind, '') || ':' || c.external_user_id AND c.chat_kind = 'direct')
+                            OR (m.session_scope = 'group:' || COALESCE(a.kind, '') || ':' || c.external_chat_id AND c.chat_kind IN ('group', 'thread'))
+                            OR (m.session_scope LIKE 'thread:' || COALESCE(a.kind, '') || ':' || c.external_chat_id || ':%' AND c.chat_kind IN ('group', 'thread')))
+                     ORDER BY c.last_seen_at DESC LIMIT 1) AS disp
+             FROM bot_messages m
+             WHERE m.bot_id = ?1 AND m.session_scope <> 'heartbeat' AND m.session_scope NOT LIKE 'room:%'
+             GROUP BY m.session_scope
+             ORDER BY last_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![bot_id], |row| {
+                let scope: String = row.get(0)?;
+                let disp: Option<String> = row.get(3)?;
+                let (scope_kind, channel_kind, external_target_id) =
+                    parse_bot_session_scope(&scope);
+                Ok(BotSessionScopeSummary {
+                    session_scope: scope,
+                    scope_kind,
+                    channel_kind,
+                    external_target_id,
+                    message_count: row.get::<_, i64>(1)?.max(0) as usize,
+                    last_message_at: row.get(2)?,
+                    display_name: disp.filter(|s| !s.trim().is_empty()),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 记录或刷新一条外部 IM 联系人 / 会话记录。
+    pub fn upsert_channel_contact(&self, contact: &ChannelContactRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO channel_contacts (account_id, external_user_id, external_chat_id, chat_kind, display_name, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account_id, external_user_id, external_chat_id) DO UPDATE SET
+               chat_kind = excluded.chat_kind,
+               display_name = CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE channel_contacts.display_name END,
+               last_seen_at = excluded.last_seen_at",
+            params![
+                contact.account_id,
+                contact.external_user_id,
+                contact.external_chat_id,
+                contact.chat_kind,
+                contact.display_name,
+                contact.last_seen_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 查询最近互动过的外部 IM 联系人列表（按 `last_seen_at` 倒序）。
+    pub fn list_channel_contacts(
+        &self,
+        account_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ChannelContactRecord>, StoreError> {
+        let cap = limit.clamp(1, 200) as i64;
+        let conn = self.conn.lock().unwrap();
+        let rows = if let Some(acc) = account_id.filter(|s| !s.trim().is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT account_id, external_user_id, external_chat_id, chat_kind, display_name, last_seen_at
+                 FROM channel_contacts
+                 WHERE account_id = ?1
+                 ORDER BY last_seen_at DESC
+                 LIMIT ?2",
+            )?;
+            let out = stmt
+                .query_map(params![acc, cap], |row| {
+                    Ok(ChannelContactRecord {
+                        account_id: row.get(0)?,
+                        external_user_id: row.get(1)?,
+                        external_chat_id: row.get(2)?,
+                        chat_kind: row.get(3)?,
+                        display_name: row.get(4)?,
+                        last_seen_at: row.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            out
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT account_id, external_user_id, external_chat_id, chat_kind, display_name, last_seen_at
+                 FROM channel_contacts
+                 ORDER BY last_seen_at DESC
+                 LIMIT ?1",
+            )?;
+            let out = stmt
+                .query_map(params![cap], |row| {
+                    Ok(ChannelContactRecord {
+                        account_id: row.get(0)?,
+                        external_user_id: row.get(1)?,
+                        external_chat_id: row.get(2)?,
+                        chat_kind: row.get(3)?,
+                        display_name: row.get(4)?,
+                        last_seen_at: row.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            out
+        };
+        Ok(rows)
     }
 }

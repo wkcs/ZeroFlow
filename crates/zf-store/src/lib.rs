@@ -5,7 +5,10 @@ pub mod render;
 pub mod schema;
 pub mod store;
 
-pub use bot_store::{ActionItemFilter, BotSummaryRecord, ChannelAccountRecord, ChannelPairingRecord};
+pub use bot_store::{
+    ActionItemFilter, BotMessageRecord, BotSessionScopeSummary, BotSummaryRecord,
+    ChannelAccountRecord, ChannelContactRecord, ChannelPairingRecord, NewBotMessage,
+};
 
 pub use store::{
     AgentMessageRecord, AgentProfileRecord, AgentSessionRecord, ApprovalRecord,

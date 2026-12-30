@@ -373,10 +373,34 @@ pub async fn remote_focus_window(app: AppHandle, window_label: String) -> Result
     win.set_focus().map_err(|e| e.to_string())
 }
 
-/// 供原生菜单“新建窗口”与远程窗口切回本地共用的窗口创建逻辑。
+/// 聚焦已存在的本地主窗口（优先 `"main"`），返回被聚焦的窗口标签。
+pub(crate) fn focus_primary_local_window(app: &AppHandle) -> Option<String> {
+    let target_label = if app.get_webview_window("main").is_some() {
+        Some("main".to_string())
+    } else if let Some(router) = app.try_state::<AppRouter>() {
+        router.local_window_labels().into_iter().next()
+    } else {
+        None
+    };
+
+    if let Some(ref label) = target_label {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+            return Some(label.clone());
+        }
+    }
+    None
+}
+
+/// 供远端窗口切回本地共用的窗口入口：严格保证全局仅允许一个本地窗口实例。
 pub(crate) fn open_new_local_window_internal(app: &AppHandle) -> Result<String, String> {
+    if let Some(existing) = focus_primary_local_window(app) {
+        return Ok(existing);
+    }
     let router = app.state::<AppRouter>();
-    let label = router.next_local_window_label();
+    let label = "main".to_string();
     router.register_local_window(label.clone());
     if let Err(e) = crate::window_chrome::build_workbench_window(app, &label, "ZeroFlow") {
         let _ = router.remove_window(&label);
@@ -3337,7 +3361,12 @@ pub async fn daemon_status(
     router: State<'_, AppRouter>,
 ) -> Result<zf_workbench::daemon::DaemonStatusDto, String> {
     match router.resolve_backend(window.label())? {
-        WindowBackend::Local => Ok(router.local.daemon_status_dto().await),
+        WindowBackend::Local => {
+            if let Some(ext) = zf_workbench::daemon::probe_status(&router.local.data_dir).await {
+                return Ok(ext);
+            }
+            Ok(router.local.daemon_status_dto().await)
+        }
         WindowBackend::Remote(sess) => sess.call_typed("daemon_status", serde_json::json!({})).await,
     }
 }
@@ -3724,16 +3753,70 @@ pub async fn bot_chat(
 ) -> Result<zf_bot::BotTurnResponse, String> {
     match router.resolve_backend(window.label())? {
         WindowBackend::Local => {
-            zf_bot::run_bot_turn(
+            let backend = Arc::clone(&router.local);
+            let cb: zf_bot::BotDeltaCallback = Arc::new(move |payload| {
+                backend.emit_event("zeroflow://agent-delta", payload);
+            });
+            zf_bot::run_bot_turn_with_delta(
                 &router.local.zpf_host,
                 &router.local.store,
                 &router.local.bots,
                 req,
+                Some(cb),
             )
             .await
         }
         WindowBackend::Remote(sess) => {
             sess.call_typed("bot_chat", serde_json::to_value(req).map_err(|e| e.to_string())?)
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_messages(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    session_scope: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<zf_store::BotMessageRecord>, String> {
+    let scope = session_scope.unwrap_or_else(|| "desktop:main".to_string());
+    let cap = limit.unwrap_or(200);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router
+            .local
+            .store
+            .list_bot_messages(&bot_id, &scope, cap)
+            .map_err(|e| format!("读取助手对话历史失败: {e}")),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "bot_messages",
+                serde_json::json!({
+                    "bot_id": bot_id,
+                    "session_scope": scope,
+                    "limit": cap,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_session_scopes(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+) -> Result<Vec<zf_store::BotSessionScopeSummary>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router
+            .local
+            .store
+            .list_bot_session_scopes(&bot_id)
+            .map_err(|e| format!("读取助手会话来源失败: {e}")),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("bot_session_scopes", serde_json::json!({ "bot_id": bot_id }))
                 .await
         }
     }

@@ -18,8 +18,8 @@ pub mod secrets;
 
 pub use channel::{
     build_approval_feishu_card, build_approval_resolved_card, parse_approval_card_action,
-    should_handle_group_message, ApprovalSubmitCallback, ChannelGateway, ChannelPluginInfo,
-    ChannelRegionOption, ParsedCardApprovalAction, UpsertChannelAccountInput,
+    should_handle_group_message, ApprovalSubmitCallback, ChannelEventEmitter, ChannelGateway,
+    ChannelPluginInfo, ChannelRegionOption, ParsedCardApprovalAction, UpsertChannelAccountInput,
 };
 pub use event_triggers::{
     event_name_matches, should_fire_with_cooldown, EventTriggerDispatcher,
@@ -32,8 +32,9 @@ pub use scheduler::{cron_matches, is_in_quiet_hours, BotScheduler};
 pub use secrets::{SecretVault, VAULT_SECRET_PREFIX};
 
 pub use executor::{
-    build_bot_exec_env, resolve_runtime_candidate, run_bot_turn, run_heartbeat, BotTurnRequest,
-    BotTurnResponse, HeartbeatRunResult,
+    build_bot_exec_env, resolve_runtime_candidate, resolve_zf_cli_binary, run_bot_turn,
+    run_bot_turn_with_delta, run_heartbeat, BotDeltaCallback, BotTurnRequest, BotTurnResponse,
+    HeartbeatRunResult,
 };
 pub use memory::{
     append_daily_log, assemble_system_prompt, init_bot_home_files, list_memory_files,

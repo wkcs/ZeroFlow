@@ -1,5 +1,6 @@
 //! 飞书 / Lark Open API HTTP 客户端（独立账号隔离、Token 自动续期与最小权限封装）。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,9 @@ pub struct FeishuAccountConfig {
     /// `feishu`（中国大陆）| `lark`（国际版）
     #[serde(default = "default_region")]
     pub region: String,
+    /// 可选自定义 API 根地址（仅用于本地端到端测试或私有化代理，未设置时按 region 选择官方域名）。
+    #[serde(default)]
+    pub base_url: Option<String>,
 }
 
 fn default_region() -> String {
@@ -25,7 +29,15 @@ fn default_region() -> String {
 }
 
 impl FeishuAccountConfig {
-    pub fn base_url(&self) -> &'static str {
+    pub fn base_url(&self) -> &str {
+        if let Some(custom) = self
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return custom.trim_end_matches('/');
+        }
         if self.region.eq_ignore_ascii_case("lark") {
             "https://open.larksuite.com"
         } else {
@@ -82,6 +94,10 @@ pub struct FeishuApiClient {
     http: reqwest::Client,
     config: FeishuAccountConfig,
     token_cache: Arc<Mutex<Option<CachedToken>>>,
+    /// 按 `open_id` 缓存真实用户名（含 `None` 负缓存，避免权限不足时反复调用）。
+    user_name_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
+    /// 按 `chat_id` 缓存真实群名称（含 `None` 负缓存，避免权限不足时反复调用）。
+    chat_name_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
 }
 
 impl FeishuApiClient {
@@ -90,13 +106,16 @@ impl FeishuApiClient {
             return Err("飞书 app_id 不能为空".into());
         }
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| format!("初始化飞书 HTTP 客户端失败: {e}"))?;
         Ok(Self {
             http,
             config,
             token_cache: Arc::new(Mutex::new(None)),
+            user_name_cache: Arc::new(Mutex::new(HashMap::new())),
+            chat_name_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -524,6 +543,86 @@ impl FeishuApiClient {
                 })
             })
             .collect())
+    }
+
+    /// 按 `open_id` 查询并缓存飞书真实用户名（权限不足或网络异常时缓存 `None` 静默降级）。
+    pub async fn resolve_user_name(&self, open_id: &str) -> Option<String> {
+        let id = open_id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        {
+            let guard = self.user_name_cache.lock().await;
+            if let Some(cached) = guard.get(id) {
+                return cached.clone();
+            }
+        }
+        let resolved = match self.tenant_access_token().await {
+            Ok(token) => {
+                let url = format!(
+                    "{}/open-apis/contact/v3/users/{id}?user_id_type=open_id",
+                    self.config.base_url()
+                );
+                match self.http.get(&url).bearer_auth(token).send().await {
+                    Ok(resp) => resp.json::<serde_json::Value>().await.ok().and_then(|val| {
+                        if val["code"].as_i64() != Some(0) {
+                            return None;
+                        }
+                        val["data"]["user"]["name"]
+                            .as_str()
+                            .or_else(|| val["data"]["user"]["en_name"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    }),
+                    Err(_) => None,
+                }
+            }
+            Err(_) => None,
+        };
+        self.user_name_cache
+            .lock()
+            .await
+            .insert(id.to_string(), resolved.clone());
+        resolved
+    }
+
+    /// 按 `chat_id` 查询并缓存飞书真实群名称（权限不足或网络异常时缓存 `None` 静默降级）。
+    pub async fn resolve_chat_name(&self, chat_id: &str) -> Option<String> {
+        let id = chat_id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        {
+            let guard = self.chat_name_cache.lock().await;
+            if let Some(cached) = guard.get(id) {
+                return cached.clone();
+            }
+        }
+        let resolved = match self.tenant_access_token().await {
+            Ok(token) => {
+                let url = format!("{}/open-apis/im/v1/chats/{id}", self.config.base_url());
+                match self.http.get(&url).bearer_auth(token).send().await {
+                    Ok(resp) => resp.json::<serde_json::Value>().await.ok().and_then(|val| {
+                        if val["code"].as_i64() != Some(0) {
+                            return None;
+                        }
+                        val["data"]["name"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    }),
+                    Err(_) => None,
+                }
+            }
+            Err(_) => None,
+        };
+        self.chat_name_cache
+            .lock()
+            .await
+            .insert(id.to_string(), resolved.clone());
+        resolved
     }
 }
 

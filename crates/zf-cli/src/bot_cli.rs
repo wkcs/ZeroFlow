@@ -394,6 +394,37 @@ pub enum ChannelCmd {
         #[command(subcommand)]
         sub: ChannelPairingCmd,
     },
+    /// 通过指定通道账号或 Bot 主绑定账号主动发送文本消息（支持 `ou_` 私聊与 `oc_` 群聊）
+    Send {
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        to: String,
+        message: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 通过通道插件检索通讯录用户（获取飞书 `open_id`）
+    LookupUsers {
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        bot: Option<String>,
+        query: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 列出最近互动过的外部 IM 联系人与已批准配对用户
+    Contacts {
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1904,7 +1935,150 @@ pub async fn run_channel_command(sub: &ChannelCmd, as_json: bool) -> Result<()> 
                 Ok(())
             }
         },
+        ChannelCmd::Send {
+            account,
+            bot,
+            to,
+            message,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let effective_bot = bot
+                .clone()
+                .or_else(|| std::env::var("ZF_BOT_ID").ok().filter(|s| !s.trim().is_empty()));
+            let account_id = resolve_channel_account_id(&dir, account.as_deref(), effective_bot.as_deref())?;
+            if let Some(ref bid) = effective_bot {
+                if let Ok(store) = Store::open(&dir.join("desktop.db")) {
+                    let audit_id = format!(
+                        "aud-{}",
+                        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+                    );
+                    let _ = store.insert_bot_audit_log(&zf_contracts::bot::BotAuditLogRecord {
+                        id: audit_id,
+                        bot_id: bid.clone(),
+                        action: "send_external_message".into(),
+                        risk_level: zf_contracts::bot::RiskLevel::L2,
+                        decision: "allowed_cli".into(),
+                        target_ref: Some(format!("{account_id}:{to}")),
+                        payload_summary: message.chars().take(120).collect(),
+                        created_at: chrono::Utc::now().to_rfc3339(),
+                    });
+                }
+            }
+            let payload = serde_json::json!({
+                "account_id": account_id,
+                "to": to,
+                "message": message,
+            });
+            let val = if let Some(res) = try_daemon_call(&dir, "channel_send_message", payload).await {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let mid = backend
+                    .channels
+                    .send_direct_message(&account_id, to, message)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::json!({
+                    "ok": true,
+                    "account_id": account_id,
+                    "to": to,
+                    "message_id": mid,
+                })
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        ChannelCmd::LookupUsers {
+            account,
+            bot,
+            query,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let effective_bot = bot
+                .clone()
+                .or_else(|| std::env::var("ZF_BOT_ID").ok().filter(|s| !s.trim().is_empty()));
+            let account_id = resolve_channel_account_id(&dir, account.as_deref(), effective_bot.as_deref())?;
+            let payload = serde_json::json!({
+                "account_id": account_id,
+                "query": query,
+            });
+            let val = if let Some(res) = try_daemon_call(&dir, "channel_lookup_users", payload).await {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let users = backend
+                    .channels
+                    .lookup_users(&account_id, query)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(users)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        ChannelCmd::Contacts {
+            account,
+            limit,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let store = Store::open(&dir.join("desktop.db"))?;
+            let contacts = store.list_channel_contacts(account.as_deref(), *limit)?;
+            let pairings = store.list_channel_pairings(false)?;
+            let approved_pairings: Vec<_> = pairings
+                .into_iter()
+                .filter(|p| {
+                    p.status == "approved"
+                        && account
+                            .as_deref()
+                            .map(|a| a.trim().is_empty() || a == p.account_id)
+                            .unwrap_or(true)
+                })
+                .collect();
+            let val = serde_json::json!({
+                "contacts": contacts,
+                "approved_pairings": approved_pairings,
+            });
+            print_value(&val, as_json);
+            Ok(())
+        }
     }
+}
+
+fn resolve_channel_account_id(
+    data_dir: &PathBuf,
+    explicit_account: Option<&str>,
+    bot_id: Option<&str>,
+) -> Result<String> {
+    if let Some(acc) = explicit_account.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(acc.to_string());
+    }
+    if let Some(bid) = bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let bm = open_local_bot_manager(data_dir)?;
+        let cfg = bm.get_bot_config(bid).map_err(|e| anyhow!(e))?;
+        if let Some(binding) = cfg
+            .channel_bindings
+            .iter()
+            .find(|b| b.is_primary)
+            .or_else(|| cfg.channel_bindings.first())
+        {
+            return Ok(binding.account_id.clone());
+        }
+    }
+    let store = Store::open(&data_dir.join("desktop.db"))?;
+    let accounts = store.list_channel_accounts()?;
+    if accounts.len() == 1 {
+        return Ok(accounts[0].id.clone());
+    }
+    Err(anyhow!(
+        "请通过 `--account <账号ID>` 或 `--bot <BotID>` 指定要使用的 IM 通道账号"
+    ))
 }
 
 fn split_csv(opt: Option<&str>) -> Vec<String> {

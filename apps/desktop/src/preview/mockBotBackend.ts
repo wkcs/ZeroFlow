@@ -7,6 +7,8 @@ import type {
   BotDetailView,
   BotSummaryRecord,
   BotTomlView,
+  BotMessageRecord,
+  BotSessionScopeSummary,
   BotTurnResponse,
   BotWorkflowBindingConfig,
   ChannelAccountRecord,
@@ -472,6 +474,126 @@ function requireBot(botId: string): BotConfig {
   return cfg;
 }
 
+const mockBotMessages = new Map<string, BotMessageRecord[]>();
+let nextMockBotMsgId = 1;
+
+function appendMockBotMessage(input: Omit<BotMessageRecord, "id" | "created_at">): BotMessageRecord {
+  const rec: BotMessageRecord = {
+    ...input,
+    id: nextMockBotMsgId++,
+    created_at: new Date().toISOString(),
+  };
+  const list = mockBotMessages.get(input.bot_id) ?? [];
+  list.push(rec);
+  mockBotMessages.set(input.bot_id, list);
+  return rec;
+}
+
+// 分别为 desktop:main / 外部私聊 / 外部群聊预置三条严格隔离的演示会话，便于核验切换效果
+appendMockBotMessage({
+  bot_id: "helper-ops",
+  session_scope: "desktop:main",
+  role: "human",
+  runtime_id: null,
+  model_id: null,
+  content: "帮我检查当前待办清单。",
+  metadata_json: "{}",
+});
+appendMockBotMessage({
+  bot_id: "helper-ops",
+  session_scope: "desktop:main",
+  role: "assistant",
+  runtime_id: "claude-code",
+  model_id: "sonnet",
+  content: "桌面端核查完成：当前共有 2 项未闭环行动项，可点击右上角设置调整自主权与例程。",
+  metadata_json: JSON.stringify({
+    duration_ms: 420,
+    thinking: { content: "读取桌面端行动项列表并生成简明汇总。", duration_s: 0.2 },
+    work_entries: [
+      { entry_kind: "thinking", id: "th-seed-desk", content: "读取桌面端行动项列表并生成简明汇总。", duration_s: 0.2 },
+      {
+        entry_kind: "text",
+        id: "txt-seed-desk",
+        content: "桌面端核查完成：当前共有 2 项未闭环行动项，可点击右上角设置调整自主权与例程。",
+      },
+    ],
+  }),
+});
+appendMockBotMessage({
+  bot_id: "helper-ops",
+  session_scope: "dm:feishu:ou_demo_user",
+  role: "human",
+  runtime_id: null,
+  model_id: null,
+  content: "在飞书私聊问一下：今天有哪些待办？",
+  metadata_json: "{}",
+});
+appendMockBotMessage({
+  bot_id: "helper-ops",
+  session_scope: "dm:feishu:ou_demo_user",
+  role: "assistant",
+  runtime_id: "claude-code",
+  model_id: "sonnet",
+  content: "目前共有 2 项未闭环行动项：飞书测试机器人回调域名放行（P1）与工作流优化草案审阅（P2）。",
+  metadata_json: JSON.stringify({
+    duration_ms: 480,
+    thinking: { content: "检索当前未闭环行动项并简明回复外部私聊。", duration_s: 0.3 },
+    work_entries: [
+      { entry_kind: "thinking", id: "th-seed-dm", content: "检索当前未闭环行动项并简明回复外部私聊。", duration_s: 0.3 },
+      {
+        entry_kind: "text",
+        id: "txt-seed-dm",
+        content: "目前共有 2 项未闭环行动项：飞书测试机器人回调域名放行（P1）与工作流优化草案审阅（P2）。",
+      },
+    ],
+  }),
+});
+appendMockBotMessage({
+  bot_id: "helper-ops",
+  session_scope: "group:feishu:oc_demo_group",
+  role: "human",
+  runtime_id: null,
+  model_id: null,
+  content: "@ZeroBot 同步一下发布节奏。",
+  metadata_json: "{}",
+});
+appendMockBotMessage({
+  bot_id: "helper-ops",
+  session_scope: "group:feishu:oc_demo_group",
+  role: "assistant",
+  runtime_id: "claude-code",
+  model_id: "sonnet",
+  content: "群聊同步：当前 v8.0 桌面端与 IM 插件均已就绪，待完成联调验收。",
+  metadata_json: "{}",
+});
+appendMockBotMessage({
+  bot_id: "helper-ops",
+  session_scope: "thread:feishu:oc_demo_group:om_thread_01",
+  role: "human",
+  runtime_id: null,
+  model_id: null,
+  content: "这个话题专门跟踪灰度发布回滚预案。",
+  metadata_json: "{}",
+});
+appendMockBotMessage({
+  bot_id: "helper-ops",
+  session_scope: "thread:feishu:oc_demo_group:om_thread_01",
+  role: "assistant",
+  runtime_id: "claude-code",
+  model_id: "sonnet",
+  content: "收到，已将话题上下文隔离；回滚步骤确认包含插件版本回退与 SQLite 备份校验。",
+  metadata_json: "{}",
+});
+appendMockBotMessage({
+  bot_id: "helper-ops",
+  session_scope: "routine:daily-digest",
+  role: "assistant",
+  runtime_id: "claude-code",
+  model_id: "sonnet",
+  content: "每日进度例程汇总：当前 2 项未闭环行动项，全部飞书长连接账号状态正常。",
+  metadata_json: "{}",
+});
+
 export const mockBotBackend = {
   daemonStatus: async (): Promise<DaemonStatusDto> => ({
     running: mockDaemonRunning,
@@ -659,25 +781,178 @@ export const mockBotBackend = {
     profile?: string | null;
   }): Promise<BotTurnResponse> => {
     const cfg = requireBot(req.bot_id);
+    const scope = req.session_scope ?? "desktop:main";
+    const rt = cfg.execution.runtime_id ?? "claude-code";
+    const model = cfg.execution.model ?? "sonnet";
+    if (scope !== "heartbeat") {
+      appendMockBotMessage({
+        bot_id: cfg.id,
+        session_scope: scope,
+        role: "human",
+        runtime_id: null,
+        model_id: null,
+        content: req.message,
+        metadata_json: "{}",
+      });
+    }
+    // 模拟异步思考延迟，便于在预览环境下真实复现跨助手切换与切页隔离
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    const reply = `（预览模式模拟回复）已收到「${req.message}」。当前启用 ${mockActions.filter((a) => a.status !== "done").length} 条待办行动项，可通过右上角设置弹窗调整自主权、例程与触发器。`;
+    if (scope !== "heartbeat") {
+      const mockMeta = JSON.stringify({
+        duration_ms: 650,
+        thinking: {
+          content: `先检查当前助手「${cfg.name}」绑定的 IM 通道账号与联系人记录，再整理回复。`,
+          duration_s: 0.4,
+        },
+        tool_calls: [
+          {
+            id: `tc-${nextMockBotMsgId}`,
+            kind: "shell",
+            title: "Bash",
+            target: "zf channel contacts",
+            input: JSON.stringify({ command: "zf channel contacts" }),
+            status: "done",
+            duration_ms: 120,
+            output: '{"contacts":[],"approved_pairings":[]}',
+          },
+        ],
+        work_entries: [
+          {
+            entry_kind: "thinking",
+            id: "th-1",
+            content: `先检查当前助手「${cfg.name}」绑定的 IM 通道账号与联系人记录，再整理回复。`,
+            duration_s: 0.4,
+          },
+          {
+            entry_kind: "tool",
+            tool: {
+              id: `tc-${nextMockBotMsgId}`,
+              kind: "shell",
+              title: "Bash",
+              target: "zf channel contacts",
+              input: JSON.stringify({ command: "zf channel contacts" }),
+              status: "done",
+              duration_ms: 120,
+              output: '{"contacts":[],"approved_pairings":[]}',
+            },
+          },
+          {
+            entry_kind: "text",
+            id: "txt-1",
+            content: reply,
+          },
+        ],
+      });
+      appendMockBotMessage({
+        bot_id: cfg.id,
+        session_scope: scope,
+        role: "assistant",
+        runtime_id: rt,
+        model_id: model,
+        content: reply,
+        metadata_json: mockMeta,
+      });
+    }
     return {
       bot_id: cfg.id,
-      session_scope: req.session_scope ?? "desktop:main",
-      runtime_id: cfg.execution.runtime_id ?? "claude-code",
-      model: cfg.execution.model ?? "claude-sonnet-4-5",
-      reply: `（预览模式模拟回复）已收到「${req.message}」。当前启用 ${mockActions.filter((a) => a.status !== "done").length} 条待办行动项，可通过右侧面板调整自主权、例程与触发器。`,
+      session_scope: scope,
+      runtime_id: rt,
+      model,
+      reply,
       runtime_session_id: "mock-session-01",
     };
   },
 
+  listBotMessages: async (
+    botId: string,
+    sessionScope = "desktop:main",
+    limit = 200
+  ): Promise<BotMessageRecord[]> => {
+    const scope = sessionScope.trim() || "desktop:main";
+    const list = mockBotMessages.get(botId) ?? [];
+    return list.filter((m) => m.session_scope === scope).slice(-Math.max(1, limit));
+  },
+
+  listBotSessionScopes: async (botId: string): Promise<BotSessionScopeSummary[]> => {
+    const list = (mockBotMessages.get(botId) ?? []).filter(
+      (m) => m.session_scope !== "heartbeat" && !m.session_scope.startsWith("room:")
+    );
+    const grouped = new Map<string, BotSessionScopeSummary>();
+    for (const m of list) {
+      const cur = grouped.get(m.session_scope);
+      if (cur) {
+        cur.message_count += 1;
+        if (m.created_at > cur.last_message_at) cur.last_message_at = m.created_at;
+      } else {
+        let scope_kind: BotSessionScopeSummary["scope_kind"] = "other";
+        let channel_kind: string | null = null;
+        let external_target_id: string | null = null;
+        let display_name: string | null = null;
+        if (m.session_scope === "desktop:main" || m.session_scope.startsWith("desktop:")) {
+          scope_kind = "desktop";
+        } else if (m.session_scope.startsWith("dm:")) {
+          scope_kind = "dm";
+          const rest = m.session_scope.slice(3);
+          const idx = rest.indexOf(":");
+          channel_kind = idx >= 0 ? rest.slice(0, idx) || null : rest || null;
+          external_target_id = idx >= 0 ? rest.slice(idx + 1) || null : null;
+          display_name = "张明";
+        } else if (m.session_scope.startsWith("group:")) {
+          scope_kind = "group";
+          const rest = m.session_scope.slice(6);
+          const idx = rest.indexOf(":");
+          channel_kind = idx >= 0 ? rest.slice(0, idx) || null : rest || null;
+          external_target_id = idx >= 0 ? rest.slice(idx + 1) || null : null;
+          display_name = "发布协作群";
+        } else if (m.session_scope.startsWith("thread:")) {
+          scope_kind = "thread";
+          const rest = m.session_scope.slice(7);
+          const idx = rest.indexOf(":");
+          channel_kind = idx >= 0 ? rest.slice(0, idx) || null : rest || null;
+          external_target_id = idx >= 0 ? rest.slice(idx + 1) || null : null;
+          display_name = "发布协作群";
+        } else if (m.session_scope.startsWith("routine:") || m.session_scope.startsWith("event:")) {
+          scope_kind = "routine";
+          const sep = m.session_scope.indexOf(":");
+          external_target_id = sep >= 0 ? m.session_scope.slice(sep + 1) || null : null;
+          display_name = external_target_id === "daily-digest" ? "每日进度例程" : external_target_id;
+        }
+        grouped.set(m.session_scope, {
+          session_scope: m.session_scope,
+          scope_kind,
+          channel_kind,
+          external_target_id,
+          message_count: 1,
+          last_message_at: m.created_at,
+          display_name,
+        });
+      }
+    }
+    return [...grouped.values()].sort((a, b) => b.last_message_at.localeCompare(a.last_message_at));
+  },
+
   runBotHeartbeat: async (botId: string): Promise<HeartbeatRunResult> => {
     const cfg = requireBot(botId);
+    const rt = cfg.execution.runtime_id ?? "claude-code";
+    const model = cfg.execution.model ?? "sonnet";
+    const output = `自检完成：当前有 ${mockActions.filter((a) => a.status !== "done").length} 项未闭环行动项。`;
+    appendMockBotMessage({
+      bot_id: cfg.id,
+      session_scope: "desktop:main",
+      role: "assistant",
+      runtime_id: rt,
+      model_id: model,
+      content: output,
+      metadata_json: "{}",
+    });
     return {
       bot_id: cfg.id,
       silent: false,
       silence_token: cfg.work_mode.heartbeat.silence_token,
-      output: `自检完成：当前有 ${mockActions.filter((a) => a.status !== "done").length} 项未闭环行动项。`,
-      runtime_id: cfg.execution.runtime_id ?? "claude-code",
-      model: cfg.execution.model ?? "claude-haiku-4-5",
+      output,
+      runtime_id: rt,
+      model,
     };
   },
 
