@@ -55,9 +55,9 @@ use crate::handoff_briefing::{
 };
 use crate::session_binding::{
     apply_commit_session_turn_with_meta, apply_invalidate_runtime_handle,
-    apply_mark_divider_written, infer_legacy_handle_for_scope, resolve_session_launch_v2,
-    sanitize_cross_runtime_options, CommitSessionMeta, HandoffStrategy, SessionLaunchDecision,
-    SessionLaunchOptions,
+    apply_mark_divider_written, apply_prune_handles_on_revert, infer_legacy_handle_for_scope,
+    resolve_session_launch_v2, sanitize_cross_runtime_options, CommitSessionMeta, HandoffStrategy,
+    SessionLaunchDecision, SessionLaunchOptions,
 };
 use crate::session_handoff::{
     build_handoff_payload, compute_gap_summary, is_runtime_switch_item, is_session_boundary_item,
@@ -4164,22 +4164,43 @@ impl OrchestratorService {
             )));
         }
         // 紧邻回退目标之前的连续运行时切换分割线属于被回退的回合，应随之一并移除，避免留下无主分割线
-        let delete_from_id = store
-            .list_transcript_items(flow_id, Some("orchestrator"), None)?
-            .into_iter()
+        let all_items = store.list_transcript_items(flow_id, Some("orchestrator"), None)?;
+        let delete_from_id = all_items
+            .iter()
             .filter(|item| item.id < transcript_item_id)
             .rev()
-            .take_while(is_runtime_switch_item)
+            .take_while(|item| is_runtime_switch_item(item))
             .last()
             .map(|item| item.id)
             .unwrap_or(transcript_item_id);
+        // 删除前收集被回退区间内真正触碰过的运行时，仅精准作废受污染句柄，保留更早干净的其他运行时句柄
+        let tainted_runtimes: std::collections::HashSet<String> = all_items
+            .iter()
+            .filter(|item| {
+                item.id >= delete_from_id
+                    && !is_runtime_switch_item(item)
+                    && !is_session_boundary_item(item)
+            })
+            .filter_map(|item| {
+                item.runtime_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+            .collect();
         let deleted =
             store.delete_transcript_items_from(flow_id, "orchestrator", delete_from_id)?;
-        store.update_flow_orchestrator_session(flow_id, None)?;
+        let retained_active_sid = sync_orchestrator_binding_active_runtime_from_transcript(
+            store,
+            flow_id,
+            delete_from_id,
+            &tainted_runtimes,
+        )?;
+        store.update_flow_orchestrator_session(flow_id, retained_active_sid.as_deref())?;
         if let Ok(Some(existing)) = store.latest_agent_session_for_node(flow_id, "_orchestrator") {
             let _ = store.clear_agent_session_vendor_id(&existing.run_id);
         }
-        sync_orchestrator_binding_active_runtime_from_transcript(store, flow_id)?;
         remove_scope_handoff_snapshot(flow_id, "_orchestrator");
         self.notify_flow_updated(flow_id);
         Ok(deleted)
@@ -12304,11 +12325,15 @@ fn compose_plain_chat_prompt(prompt_text: &str, handoff: Option<&str>) -> String
     }
 }
 
-/// 在回退消息后，依据最新 `session_boundary` 之后残留的最后一条有效对话记录同步活跃运行时与模型。
+/// 在回退消息后，依据最新 `session_boundary` 之后残留的最后一条有效对话记录同步活跃运行时与模型，
+/// 并仅精准作废被删区间触碰过或水位落在回退点及之后的受污染句柄。
+/// 若残留活跃运行时仍保留了干净原生句柄，返回其 `vendor_session_id`。
 fn sync_orchestrator_binding_active_runtime_from_transcript(
     store: &Store,
     flow_id: &str,
-) -> Result<(), OrchestratorError> {
+    delete_from_id: i64,
+    tainted_runtimes: &std::collections::HashSet<String>,
+) -> Result<Option<String>, OrchestratorError> {
     let items = store.list_transcript_items(flow_id, Some("orchestrator"), None)?;
     let start = items
         .iter()
@@ -12336,19 +12361,29 @@ fn sync_orchestrator_binding_active_runtime_from_transcript(
             .map(ToString::to_string);
         Some((rt, model))
     });
-    let mut binding = store.reset_session_runtime_epoch(flow_id, "_orchestrator")?;
-    match last_active {
-        Some((rt, model)) => {
-            binding.active_runtime_id = Some(rt);
-            binding.active_model_id = model;
-        }
-        None => {
-            binding.active_runtime_id = None;
-            binding.active_model_id = None;
-        }
-    }
+    let existing = store.get_session_runtime_binding(flow_id, "_orchestrator")?;
+    let (last_rt, last_model) = match last_active {
+        Some((rt, model)) => (Some(rt), model),
+        None => (None, None),
+    };
+    let binding = apply_prune_handles_on_revert(
+        existing,
+        flow_id,
+        "_orchestrator",
+        delete_from_id,
+        tainted_runtimes,
+        last_rt,
+        last_model,
+    );
+    let retained_active_sid = binding
+        .active_runtime_id
+        .as_deref()
+        .and_then(|rt| binding.handles.get(rt))
+        .map(|h| h.vendor_session_id.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     store.upsert_session_runtime_binding(&binding)?;
-    Ok(())
+    Ok(retained_active_sid)
 }
 
 /// 构造实际发送给模型的消息快照（仅包含本轮 user prompt，不附带系统提示词或装配清单）。

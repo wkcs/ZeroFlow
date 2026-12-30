@@ -437,6 +437,61 @@ pub fn apply_invalidate_runtime_handle(
     removed
 }
 
+/// 在消息回退（`revert_orchestrator_turn`）后精准修剪 `SessionRuntimeBindingRecord`：
+/// - 若回退后当前纪元已无残留对话（`last_active_runtime.is_none()`），清空全部句柄并置空活跃运行时；
+/// - 否则仅移除「同步水位落在回退点及之后（`synced_transcript_id >= delete_from_id`）」
+///   或「在被删区间内被触碰过（`tainted_runtimes.contains(rt)`）」的受污染句柄，
+///   安全保留停留在回退点之前且未被污染的其他运行时原生句柄（避免回退第 2 轮误伤第 1 轮句柄导致切回退化为全量重发）。
+pub fn apply_prune_handles_on_revert(
+    existing: Option<SessionRuntimeBindingRecord>,
+    flow_id: &str,
+    scope_key: &str,
+    delete_from_id: i64,
+    tainted_runtimes: &std::collections::HashSet<String>,
+    last_active_runtime: Option<String>,
+    last_active_model: Option<String>,
+) -> SessionRuntimeBindingRecord {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut record = existing.unwrap_or_else(|| {
+        let mut r = empty_binding(flow_id, scope_key, &now);
+        r.context_epoch = 1;
+        r
+    });
+    record.flow_id = flow_id.to_string();
+    record.scope_key = scope_key.to_string();
+    record.pending_handoff = None;
+
+    match last_active_runtime {
+        None => {
+            record.handles.clear();
+            record.active_runtime_id = None;
+            record.active_model_id = None;
+            record.context_epoch = record.context_epoch.saturating_add(1);
+        }
+        Some(rt) => {
+            let prev_active = record.active_runtime_id.clone();
+            let mut had_removed = false;
+            record.handles.retain(|handle_rt, entry| {
+                let keep = entry.synced_transcript_id > 0
+                    && entry.synced_transcript_id < delete_from_id
+                    && !tainted_runtimes.contains(handle_rt.as_str());
+                if !keep {
+                    had_removed = true;
+                }
+                keep
+            });
+            record.active_runtime_id = Some(rt);
+            record.active_model_id = last_active_model;
+            if had_removed || prev_active != record.active_runtime_id {
+                record.context_epoch = record.context_epoch.saturating_add(1);
+            }
+        }
+    }
+
+    record.updated_at = now;
+    record
+}
+
 /// 记录本次跨运行时交接分隔线已写入，防止同目标失败重试时重复写入分隔线。
 #[allow(clippy::too_many_arguments)]
 pub fn apply_mark_divider_written(
@@ -941,5 +996,66 @@ mod tests {
                 vendor_session_id: "sb-1".into()
             }
         );
+    }
+
+    #[test]
+    fn prune_handles_on_revert_preserves_clean_prior_runtime_handle() {
+        let binding = make_binding("rt-b", vec![("rt-a", "sa-1", 10), ("rt-b", "sb-1", 20)]);
+        let tainted: std::collections::HashSet<String> =
+            ["rt-b".to_string()].into_iter().collect();
+        let pruned = apply_prune_handles_on_revert(
+            Some(binding),
+            "flow-1",
+            "_orchestrator",
+            15,
+            &tainted,
+            Some("rt-a".into()),
+            Some("m-a".into()),
+        );
+        assert_eq!(pruned.active_runtime_id.as_deref(), Some("rt-a"));
+        assert_eq!(pruned.active_model_id.as_deref(), Some("m-a"));
+        assert!(pruned.handles.contains_key("rt-a"));
+        assert!(!pruned.handles.contains_key("rt-b"));
+        assert_eq!(pruned.handles["rt-a"].vendor_session_id, "sa-1");
+        assert_eq!(pruned.context_epoch, 2);
+    }
+
+    #[test]
+    fn prune_handles_on_revert_invalidates_tainted_same_runtime_handle() {
+        let binding = make_binding("rt-a", vec![("rt-a", "sa-1", 10)]);
+        let tainted: std::collections::HashSet<String> =
+            ["rt-a".to_string()].into_iter().collect();
+        let pruned = apply_prune_handles_on_revert(
+            Some(binding),
+            "flow-1",
+            "_orchestrator",
+            11,
+            &tainted,
+            Some("rt-a".into()),
+            Some("m-a".into()),
+        );
+        assert_eq!(pruned.active_runtime_id.as_deref(), Some("rt-a"));
+        assert!(!pruned.handles.contains_key("rt-a"));
+        assert_eq!(pruned.context_epoch, 2);
+    }
+
+    #[test]
+    fn prune_handles_on_revert_clears_all_when_epoch_emptied() {
+        let binding = make_binding("rt-b", vec![("rt-a", "sa-1", 10), ("rt-b", "sb-1", 20)]);
+        let tainted: std::collections::HashSet<String> =
+            ["rt-a".to_string(), "rt-b".to_string()].into_iter().collect();
+        let pruned = apply_prune_handles_on_revert(
+            Some(binding),
+            "flow-1",
+            "_orchestrator",
+            1,
+            &tainted,
+            None,
+            None,
+        );
+        assert!(pruned.handles.is_empty());
+        assert_eq!(pruned.active_runtime_id, None);
+        assert_eq!(pruned.active_model_id, None);
+        assert_eq!(pruned.context_epoch, 2);
     }
 }

@@ -2367,3 +2367,148 @@ async fn truncated_orchestrator_handoff_includes_zf_history_read_hint_but_plain_
         None => std::env::remove_var("ZEROFLOW_HOME"),
     }
 }
+
+/// 回归测试：复现 `A -> (B 撤回重发) -> B -> A` 场景。
+/// 撤回第 2 轮 B 时只作废受污染的 B 句柄，保留干净的第 1 轮 A 句柄；
+/// 重发 B 后再切回 A，应走 `delta_resume` 复用 A 原生会话并仅同步缺席增量，不重复重发 A 已包含的对话。
+#[tokio::test]
+async fn plain_chat_revert_turn2_preserves_turn1_handle_and_uses_delta_on_return() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-plain-revert-delta";
+    let snaps = Arc::new(Mutex::new(Vec::new()));
+    let env = new_plain_chat_test_env("plain-rev-delta", flow_id, snaps).await;
+
+    // 第 1 轮：stub-a 建立原生会话
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "rev-a-1".into(),
+            reply: "TURN1_A_SECRET".into(),
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "TURN1_A_USER", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    // 第 2 轮（首次）：切到 stub-b 完成
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "rev-b-1".into(),
+            reply: "TURN2_B_ABORTED_DRAFT".into(),
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "TURN2_B_OLD", &[], Some("stub-b"), None, None, None)
+        .await
+        .unwrap();
+
+    // 撤回第 2 轮 B 消息
+    let items_before = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    let t2_human = items_before
+        .iter()
+        .find(|i| i.role == "human" && i.content == "TURN2_B_OLD")
+        .expect("应存在第 2 轮 B 的 human 记录");
+    env.orch
+        .revert_orchestrator_turn(flow_id, t2_human.id)
+        .await
+        .unwrap();
+
+    // 断言：仅清除 stub-b，stub-a 原生句柄必须保留
+    let binding_after_revert = env
+        .store
+        .get_session_runtime_binding(flow_id, "_orchestrator")
+        .unwrap()
+        .expect("回退后应保留 binding 记录");
+    assert_eq!(binding_after_revert.active_runtime_id.as_deref(), Some("stub-a"));
+    assert!(
+        !binding_after_revert.handles.contains_key("stub-b"),
+        "回退被删轮次中的 stub-b 句柄应被清除"
+    );
+    assert_eq!(
+        binding_after_revert
+            .handles
+            .get("stub-a")
+            .map(|h| h.vendor_session_id.as_str()),
+        Some("rev-a-1"),
+        "第 1 轮干净的 stub-a 句柄必须保留"
+    );
+    assert_eq!(
+        env.store
+            .get_flow(flow_id)
+            .unwrap()
+            .orchestrator_session_id
+            .as_deref(),
+        Some("rev-a-1"),
+        "flows.orchestrator_session_id 应回指保留的 stub-a 句柄"
+    );
+
+    // 第 2 轮（重发）：再次切到 stub-b
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "rev-b-2".into(),
+            reply: "TURN2_B_NEW_PROGRESS".into(),
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "TURN2_B_NEW", &[], Some("stub-b"), None, None, None)
+        .await
+        .unwrap();
+
+    // 第 3 轮：切回 stub-a，应命中 DeltaResumeHandoff
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "rev-a-1".into(),
+            reply: "TURN3_A_DELTA_OK".into(),
+        },
+    );
+    env.orch
+        .chat_with_plain_runtime(flow_id, "继续", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 4);
+    let return_call = &calls[3];
+    assert_eq!(return_call.runtime_id, "stub-a");
+    assert_eq!(
+        return_call.resume_session_id.as_deref(),
+        Some("rev-a-1"),
+        "切回 stub-a 必须复用保留的第 1 轮原生会话 rev-a-1"
+    );
+    assert!(
+        return_call.prompt.contains("上下文增量同步开始"),
+        "切回 stub-a 应使用 Delta 增量同步模板，实际:\n{}",
+        return_call.prompt
+    );
+    assert!(
+        return_call.prompt.contains("TURN2_B_NEW_PROGRESS"),
+        "Delta 增量应包含缺席期间 stub-b 的新进展"
+    );
+    assert!(
+        !return_call.prompt.contains("TURN1_A_SECRET"),
+        "Delta 增量不得重复发送 stub-a 原生会话已包含的第 1 轮回复"
+    );
+
+    let items_final = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    let return_divider = items_final
+        .iter()
+        .rev()
+        .find(|i| is_runtime_switch_item(i))
+        .expect("切回 stub-a 应存在切换分割线");
+    let sw_meta: serde_json::Value = serde_json::from_str(&return_divider.metadata_json).unwrap();
+    assert_eq!(sw_meta["runtime_switch"]["handoff_mode"], "delta_resume");
+
+    env.shutdown().await;
+}

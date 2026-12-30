@@ -465,25 +465,10 @@ impl AcpSessionHandle {
                             .to_string();
                         Ok((sid, v))
                     }
-                    Err(RpcError::Server(_)) => {
-                        // 仅在服务端明确返回 RPC 错误（不支持 load 或会话失效）时回落为新建会话
-                        let v = self
-                            .rpc_call(
-                                "session/new",
-                                json!({
-                                    "cwd": cfg.cwd.display().to_string(),
-                                    "mcpServers": mcp_arr,
-                                }),
-                                Duration::from_secs(30),
-                            )
-                            .await
-                            .map_err(RpcError::into_message)?;
-                        let sid = v
-                            .get("sessionId")
-                            .and_then(|s| s.as_str())
-                            .ok_or_else(|| "ACP session/new 未返回 sessionId".to_string())?
-                            .to_string();
-                        Ok((sid, v))
+                    Err(RpcError::Server(msg)) => {
+                        // 禁止在适配器层静默降级为 session/new，以免 DeltaResume/NativeResume 在空会话下丢失历史
+                        // 并绕过上层 Orchestrator 的二级全量交接重建降级。
+                        Err(format!("ACP session/load 恢复会话 `{rsid}` 失败: {msg}"))
                     }
                     Err(RpcError::Transport(err)) => Err(err),
                 }
@@ -2635,7 +2620,79 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn acp_supports_session_load_fallback_and_cancel() {
+    async fn acp_session_load_server_error_propagates_without_silent_session_new() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let new_called_flag = tmp.path().join("session_new_called.txt");
+            let fake_acp = tmp.path().join("fake-acp-load-err");
+            write_executable(
+                &fake_acp,
+                &format!(
+                    r#"#!/usr/bin/env python3
+import json, sys
+new_called_flag = {flag:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif method == "session/load":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32601,"message":"not supported"}}}}), flush=True)
+    elif method == "session/new":
+        with open(new_called_flag, "w") as f:
+            f.write("unexpected")
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"sess-fallback"}}}}), flush=True)
+"#,
+                    flag = new_called_flag.display().to_string()
+                ),
+            );
+
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let cfg = AcpLaunchConfig {
+                binary: fake_acp,
+                args: vec![],
+                cwd: tmp.path().to_path_buf(),
+                env: vec![],
+                runtime_name: "opencode".into(),
+                mcp_servers: vec![],
+                tool_policy: ToolPolicySpec {
+                    allow_shell: true,
+                    allow_file_write: true,
+                    allowed_tools: vec![],
+                    disallowed_tools: vec![],
+                    zf_bin_path: String::new(),
+                },
+                resume_session_id: Some("old-sess".into()),
+                model: Some("claude-sonnet".into()),
+                reasoning_effort: None,
+            };
+
+            let err = match AcpSessionHandle::spawn(cfg, None, "long-task".into(), vec![], tx).await
+            {
+                Ok(handle) => {
+                    handle.shutdown().await;
+                    panic!("预期 session/load 服务端错误应向上透传而非静默 session/new");
+                }
+                Err(e) => e,
+            };
+            assert!(
+                err.contains("session/load") && err.contains("old-sess"),
+                "错误信息应包含 session/load 与会话 ID，实际: {err}"
+            );
+            assert!(
+                !new_called_flag.exists(),
+                "禁止在 session/load 失败后静默调用 session/new"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_session_new_supports_cancel() {
         #[cfg(unix)]
         {
             let tmp = tempfile::tempdir().unwrap();
@@ -2657,11 +2714,8 @@ for line in sys.stdin:
     method = msg.get("method")
     if method == "initialize":
         print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
-    elif method == "session/load":
-        # 故意拒绝 load，测试回落到 session/new
-        print(json.dumps({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32601,"message":"not supported"}}}}), flush=True)
     elif method == "session/new":
-        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"sess-fallback"}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"sess-new"}}}}), flush=True)
     elif method == "session/set_model":
         print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
     elif method == "session/prompt":
@@ -2692,7 +2746,7 @@ for line in sys.stdin:
                     disallowed_tools: vec![],
                     zf_bin_path: String::new(),
                 },
-                resume_session_id: Some("old-sess".into()),
+                resume_session_id: None,
                 model: Some("claude-sonnet".into()),
                 reasoning_effort: None,
             };
@@ -2701,12 +2755,11 @@ for line in sys.stdin:
                 .await
                 .unwrap();
 
-            // 验证回落绑定到 sess-fallback
             let bound = tokio::time::timeout(Duration::from_secs(3), rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(matches!(bound, AgentEvent::SessionBound(ref s) if s == "sess-fallback"));
+            assert!(matches!(bound, AgentEvent::SessionBound(ref s) if s == "sess-new"));
 
             handle.cancel().await.unwrap();
             let completed = tokio::time::timeout(Duration::from_secs(3), rx.recv())
