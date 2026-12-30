@@ -6,6 +6,7 @@ import {
   Bot,
   Check,
   Copy,
+  FileCode2,
   HeartPulse,
   Link2,
   MessageSquare,
@@ -34,7 +35,10 @@ import {
 } from "../components/ui";
 import type {
   ActionItemRecord,
+  AutonomyDecision,
   BotAuditLogRecord,
+  BotAutonomyConfig,
+  BotConfig,
   BotDetailView,
   BotSummaryRecord,
   BotWorkflowBindingMode,
@@ -56,6 +60,28 @@ interface Props {
 
 type SelectionKind = "bot" | "room";
 type InspectorTab = "mode" | "actions" | "bindings" | "memory" | "audit";
+
+type EditableAutonomyKey = Exclude<
+  keyof BotAutonomyConfig,
+  "delete_resources" | "custom"
+>;
+
+const AUTONOMY_ACTION_ROWS: Array<{ key: EditableAutonomyKey; label: string }> = [
+  { key: "start_workflow", label: "发起工作流" },
+  { key: "steer_workflow", label: "调控运行中流" },
+  { key: "submit_approval", label: "提交审批决策" },
+  { key: "propose_workflow_edit", label: "生成工作流优化草案" },
+  { key: "publish_workflow_edit", label: "发布工作流变更" },
+  { key: "create_external_group", label: "拉起外部飞书群" },
+  { key: "send_external_message", label: "向外部通道发消息" },
+  { key: "delegate_to_bot", label: "向其他助手委托任务" },
+];
+
+const AUTONOMY_DECISION_OPTIONS: Array<{ value: AutonomyDecision; label: string }> = [
+  { value: "allow", label: "自动允许" },
+  { value: "confirm", label: "需人工确认" },
+  { value: "deny", label: "禁止" },
+];
 
 interface LocalChatMsg {
   id: string;
@@ -133,6 +159,20 @@ export function AssistantsView({ runtimeConfigs }: Props) {
   const [bindWfMode, setBindWfMode] = useState<BotWorkflowBindingMode>("supervisor");
   const [bindNotifyTarget, setBindNotifyTarget] = useState("");
   const [bindChAccount, setBindChAccount] = useState("");
+
+  // 阶段 5：定时例程 / 事件触发器表单与 bot.toml 原始编辑 Modal
+  const [newRoutineCron, setNewRoutineCron] = useState("0 18 * * 5");
+  const [newRoutinePrompt, setNewRoutinePrompt] = useState("");
+  const [newRoutineTarget, setNewRoutineTarget] = useState("");
+  const [newTriggerEvents, setNewTriggerEvents] = useState("approval-updated, flow-updated");
+  const [newTriggerCooldown, setNewTriggerCooldown] = useState("60");
+  const [newTriggerPrompt, setNewTriggerPrompt] = useState("");
+  const [configSaving, setConfigSaving] = useState(false);
+  const [tomlModalOpen, setTomlModalOpen] = useState(false);
+  const [tomlPath, setTomlPath] = useState("");
+  const [tomlDraft, setTomlDraft] = useState("");
+  const [tomlError, setTomlError] = useState<string | null>(null);
+  const [tomlSaving, setTomlSaving] = useState(false);
 
   const loadList = useCallback(async () => {
     try {
@@ -616,6 +656,182 @@ export function AssistantsView({ runtimeConfigs }: Props) {
       toast.err(`优化体检失败：${String(e)}`);
     } finally {
       setOptBusy(false);
+    }
+  };
+
+  // 保存完整 BotConfig（用于自主权矩阵、定时例程与事件触发器即时更新）
+  const persistBotConfig = async (next: BotConfig, okMsg: string) => {
+    setConfigSaving(true);
+    try {
+      const updated = await api.updateBotConfig(next);
+      setDetail(updated);
+      await loadList();
+      toast.ok(okMsg);
+    } catch (e) {
+      toast.err(`保存助手配置失败：${String(e)}`);
+    } finally {
+      setConfigSaving(false);
+    }
+  };
+
+  const handleAutonomyChange = (key: EditableAutonomyKey, decision: AutonomyDecision) => {
+    if (!detail) return;
+    const next: BotConfig = {
+      ...detail.config,
+      autonomy: {
+        ...detail.config.autonomy,
+        [key]: decision,
+      },
+    };
+    void persistBotConfig(next, "已更新自主权策略");
+  };
+
+  const handleAddRoutine = () => {
+    if (!detail) return;
+    const cron = newRoutineCron.trim();
+    const prompt = newRoutinePrompt.trim();
+    if (!cron || !prompt) {
+      toast.err("请填写 Cron 表达式与执行提示词");
+      return;
+    }
+    const id = `routine-${Date.now().toString(36).slice(-5)}`;
+    const deliver_to = newRoutineTarget.trim() ? [newRoutineTarget.trim()] : [];
+    const next: BotConfig = {
+      ...detail.config,
+      work_mode: {
+        ...detail.config.work_mode,
+        routines: [
+          ...detail.config.work_mode.routines,
+          {
+            id,
+            cron,
+            timezone: "Asia/Shanghai",
+            prompt,
+            deliver_to,
+            profile: "background",
+            enabled: true,
+          },
+        ],
+      },
+    };
+    setNewRoutinePrompt("");
+    setNewRoutineTarget("");
+    void persistBotConfig(next, "已新增定时例程");
+  };
+
+  const handleToggleRoutine = (routineId: string) => {
+    if (!detail) return;
+    const next: BotConfig = {
+      ...detail.config,
+      work_mode: {
+        ...detail.config.work_mode,
+        routines: detail.config.work_mode.routines.map((r) =>
+          r.id === routineId ? { ...r, enabled: !r.enabled } : r
+        ),
+      },
+    };
+    void persistBotConfig(next, "已更新例程状态");
+  };
+
+  const handleRemoveRoutine = (routineId: string) => {
+    if (!detail) return;
+    const next: BotConfig = {
+      ...detail.config,
+      work_mode: {
+        ...detail.config.work_mode,
+        routines: detail.config.work_mode.routines.filter((r) => r.id !== routineId),
+      },
+    };
+    void persistBotConfig(next, "已删除定时例程");
+  };
+
+  const handleAddEventTrigger = () => {
+    if (!detail) return;
+    const events = newTriggerEvents
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const prompt = newTriggerPrompt.trim();
+    if (events.length === 0 || !prompt) {
+      toast.err("请填写至少一个事件模式与触发提示词");
+      return;
+    }
+    const cooldown = Math.max(0, Number.parseInt(newTriggerCooldown, 10) || 60);
+    const id = `evt-${Date.now().toString(36).slice(-5)}`;
+    const next: BotConfig = {
+      ...detail.config,
+      work_mode: {
+        ...detail.config.work_mode,
+        event_triggers: [
+          ...detail.config.work_mode.event_triggers,
+          {
+            id,
+            source: "zeroflow_event",
+            events,
+            action_prompt: prompt,
+            cooldown_secs: cooldown,
+            enabled: true,
+          },
+        ],
+      },
+    };
+    setNewTriggerPrompt("");
+    void persistBotConfig(next, "已新增事件触发器");
+  };
+
+  const handleToggleEventTrigger = (triggerId: string) => {
+    if (!detail) return;
+    const next: BotConfig = {
+      ...detail.config,
+      work_mode: {
+        ...detail.config.work_mode,
+        event_triggers: detail.config.work_mode.event_triggers.map((t) =>
+          t.id === triggerId ? { ...t, enabled: !t.enabled } : t
+        ),
+      },
+    };
+    void persistBotConfig(next, "已更新触发器状态");
+  };
+
+  const handleRemoveEventTrigger = (triggerId: string) => {
+    if (!detail) return;
+    const next: BotConfig = {
+      ...detail.config,
+      work_mode: {
+        ...detail.config.work_mode,
+        event_triggers: detail.config.work_mode.event_triggers.filter((t) => t.id !== triggerId),
+      },
+    };
+    void persistBotConfig(next, "已删除事件触发器");
+  };
+
+  const handleOpenTomlModal = async () => {
+    if (!detail) return;
+    setTomlError(null);
+    try {
+      const view = await api.getBotToml(detail.config.id);
+      setTomlPath(view.path);
+      setTomlDraft(view.content);
+      setTomlModalOpen(true);
+    } catch (e) {
+      toast.err(`读取 bot.toml 失败：${String(e)}`);
+    }
+  };
+
+  const handleSaveToml = async () => {
+    if (!detail) return;
+    setTomlSaving(true);
+    setTomlError(null);
+    try {
+      const updated = await api.updateBotToml(detail.config.id, tomlDraft);
+      setDetail(updated);
+      await loadList();
+      setTomlModalOpen(false);
+      toast.ok("已保存 bot.toml");
+    } catch (e) {
+      setTomlError(String(e));
+    } finally {
+      setTomlSaving(false);
     }
   };
 
@@ -1615,6 +1831,303 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                       {detail.config.work_mode.heartbeat.enabled ? "已开启" : "已关闭"}
                     </Button>
                   </div>
+
+                  {/* 编辑完整 bot.toml 原文 */}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void handleOpenTomlModal()}
+                  >
+                    <FileCode2 size={13} strokeWidth={1.5} /> 编辑 bot.toml
+                  </Button>
+
+                  {/* 自主权策略矩阵（对齐 Rust BotAutonomyConfig 原子动作） */}
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: 10,
+                      borderRadius: "var(--zf-radius-md)",
+                      border: "1px solid var(--zf-border-subtle)",
+                      background: "var(--zf-bg-canvas)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: "var(--zf-text-xs)",
+                        fontWeight: 600,
+                        color: "var(--zf-text-primary)",
+                      }}
+                    >
+                      <ShieldCheck size={13} strokeWidth={1.5} /> 自主权策略矩阵
+                    </div>
+                    {AUTONOMY_ACTION_ROWS.map((row) => (
+                      <div
+                        key={row.key}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontSize: "var(--zf-text-xs)",
+                            color: "var(--zf-text-secondary)",
+                            minWidth: 0,
+                          }}
+                          title={row.key}
+                        >
+                          {row.label}
+                        </span>
+                        <div style={{ width: 112, flexShrink: 0 }}>
+                          <Select
+                            value={detail.config.autonomy[row.key] ?? "confirm"}
+                            disabled={configSaving}
+                            onValueChange={(v) =>
+                              handleAutonomyChange(row.key, v as AutonomyDecision)
+                            }
+                            options={AUTONOMY_DECISION_OPTIONS}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        paddingTop: 6,
+                        borderTop: "1px solid var(--zf-border-subtle)",
+                      }}
+                    >
+                      <span
+                        style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}
+                        title="delete_resources"
+                      >
+                        删除资源等破坏性操作
+                      </span>
+                      <Badge variant="err">L3 硬底线：禁止自动执行</Badge>
+                    </div>
+                  </div>
+
+                  {/* 定时例程（Cron Routines） */}
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: 10,
+                      borderRadius: "var(--zf-radius-md)",
+                      border: "1px solid var(--zf-border-subtle)",
+                      background: "var(--zf-bg-canvas)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: "var(--zf-text-xs)",
+                        fontWeight: 600,
+                        color: "var(--zf-text-primary)",
+                      }}
+                    >
+                      定时例程（{detail.config.work_mode.routines.length}）
+                    </div>
+                    {detail.config.work_mode.routines.map((r) => (
+                      <div
+                        key={r.id}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                          padding: "6px 8px",
+                          borderRadius: "var(--zf-radius-sm)",
+                          border: "1px solid var(--zf-border-subtle)",
+                          background: "var(--zf-bg-surface)",
+                        }}
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div
+                            style={{
+                              fontSize: "var(--zf-text-xs)",
+                              color: "var(--zf-text-primary)",
+                              fontFamily: "var(--zf-font-mono)",
+                            }}
+                          >
+                            {r.cron}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: "var(--zf-text-2xs)",
+                              color: "var(--zf-text-muted)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                            title={`${r.id} · ${r.timezone} · ${r.prompt}`}
+                          >
+                            {r.id} · {r.timezone}
+                          </div>
+                        </div>
+                        <Button
+                          variant={r.enabled ? "primary" : "secondary"}
+                          size="sm"
+                          disabled={configSaving}
+                          onClick={() => handleToggleRoutine(r.id)}
+                        >
+                          {r.enabled ? "启用" : "停用"}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title={`删除例程 ${r.id}`}
+                          aria-label={`删除例程 ${r.id}`}
+                          disabled={configSaving}
+                          onClick={() => handleRemoveRoutine(r.id)}
+                        >
+                          <Trash2 size={13} strokeWidth={1.5} />
+                        </Button>
+                      </div>
+                    ))}
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <Input
+                        value={newRoutineCron}
+                        onChange={(e) => setNewRoutineCron(e.target.value)}
+                        placeholder="Cron 表达式（如 0 18 * * 5）"
+                      />
+                      <Input
+                        value={newRoutinePrompt}
+                        onChange={(e) => setNewRoutinePrompt(e.target.value)}
+                        placeholder="执行提示词"
+                      />
+                      <Input
+                        value={newRoutineTarget}
+                        onChange={(e) => setNewRoutineTarget(e.target.value)}
+                        placeholder="投递目标（可选，如 room:<id>）"
+                      />
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={configSaving}
+                        onClick={handleAddRoutine}
+                      >
+                        <Plus size={13} strokeWidth={1.5} /> 新增例程
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* 事件触发器（Event Triggers） */}
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: 10,
+                      borderRadius: "var(--zf-radius-md)",
+                      border: "1px solid var(--zf-border-subtle)",
+                      background: "var(--zf-bg-canvas)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: "var(--zf-text-xs)",
+                        fontWeight: 600,
+                        color: "var(--zf-text-primary)",
+                      }}
+                    >
+                      事件触发器（{detail.config.work_mode.event_triggers.length}）
+                    </div>
+                    {detail.config.work_mode.event_triggers.map((t) => (
+                      <div
+                        key={t.id}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                          padding: "6px 8px",
+                          borderRadius: "var(--zf-radius-sm)",
+                          border: "1px solid var(--zf-border-subtle)",
+                          background: "var(--zf-bg-surface)",
+                        }}
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div
+                            style={{
+                              fontSize: "var(--zf-text-xs)",
+                              color: "var(--zf-text-primary)",
+                              fontFamily: "var(--zf-font-mono)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                            title={t.events.join(", ")}
+                          >
+                            {t.events.join(", ")}
+                          </div>
+                          <div
+                            className="zf-tabular"
+                            style={{
+                              fontSize: "var(--zf-text-2xs)",
+                              color: "var(--zf-text-muted)",
+                            }}
+                            title={t.action_prompt}
+                          >
+                            {t.id} · 冷却 {t.cooldown_secs}s
+                          </div>
+                        </div>
+                        <Button
+                          variant={t.enabled ? "primary" : "secondary"}
+                          size="sm"
+                          disabled={configSaving}
+                          onClick={() => handleToggleEventTrigger(t.id)}
+                        >
+                          {t.enabled ? "启用" : "停用"}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title={`删除触发器 ${t.id}`}
+                          aria-label={`删除触发器 ${t.id}`}
+                          disabled={configSaving}
+                          onClick={() => handleRemoveEventTrigger(t.id)}
+                        >
+                          <Trash2 size={13} strokeWidth={1.5} />
+                        </Button>
+                      </div>
+                    ))}
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <Input
+                        value={newTriggerEvents}
+                        onChange={(e) => setNewTriggerEvents(e.target.value)}
+                        placeholder="事件模式（逗号分隔，如 approval-updated, flow-updated）"
+                      />
+                      <Input
+                        value={newTriggerCooldown}
+                        onChange={(e) => setNewTriggerCooldown(e.target.value)}
+                        placeholder="冷却秒数（默认 60）"
+                      />
+                      <Input
+                        value={newTriggerPrompt}
+                        onChange={(e) => setNewTriggerPrompt(e.target.value)}
+                        placeholder="触发后执行的提示词"
+                      />
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={configSaving}
+                        onClick={handleAddEventTrigger}
+                      >
+                        <Plus size={13} strokeWidth={1.5} /> 新增触发器
+                      </Button>
+                    </div>
+                  </div>
                 </>
               ) : inspectorTab === "actions" ? (
                 <>
@@ -2122,6 +2635,69 @@ export function AssistantsView({ runtimeConfigs }: Props) {
               placeholder="3"
             />
           </Field>
+        </div>
+      </Modal>
+
+      {/* bot.toml 原始配置编辑器 Modal */}
+      <Modal
+        open={tomlModalOpen}
+        onClose={() => setTomlModalOpen(false)}
+        title={detail ? `编辑 ${detail.config.id} 的 bot.toml` : "编辑 bot.toml"}
+        subtitle="直接修改声明式配置原文，保存时自动执行结构与主键校验"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setTomlModalOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={tomlSaving}
+              onClick={() => void handleSaveToml()}
+            >
+              {tomlSaving ? "保存中…" : "校验并保存"}
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {tomlPath && (
+            <div
+              style={{
+                fontSize: "var(--zf-text-2xs)",
+                color: "var(--zf-text-muted)",
+                fontFamily: "var(--zf-font-mono)",
+                wordBreak: "break-all",
+              }}
+            >
+              {tomlPath}
+            </div>
+          )}
+          <Textarea
+            rows={18}
+            value={tomlDraft}
+            onChange={(e) => setTomlDraft(e.target.value)}
+            style={{
+              fontFamily: "var(--zf-font-mono)",
+              fontSize: "var(--zf-text-xs)",
+              lineHeight: 1.5,
+            }}
+          />
+          {tomlError && (
+            <div
+              style={{
+                padding: "8px 10px",
+                borderRadius: "var(--zf-radius-md)",
+                border: "1px solid var(--zf-err)",
+                background: "var(--zf-bg-canvas)",
+                color: "var(--zf-err)",
+                fontSize: "var(--zf-text-xs)",
+                whiteSpace: "pre-wrap",
+                fontFamily: "var(--zf-font-mono)",
+              }}
+            >
+              {tomlError}
+            </div>
+          )}
         </div>
       </Modal>
     </div>

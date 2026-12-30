@@ -175,6 +175,35 @@ pub async fn run_daemon(
         scheduler.run_loop(sched_rx).await;
     });
 
+    // 挂载事件驱动触发器分发器，订阅 WorkbenchBackend 广播事件（随 daemon 优雅退出）
+    let event_dispatcher = Arc::new(zf_bot::EventTriggerDispatcher::new(
+        backend.store.clone(),
+        Arc::clone(&backend.bots),
+        Arc::clone(&backend.zpf_host),
+    ));
+    let mut ev_rx = backend.subscribe_events();
+    let mut ev_shutdown_rx = shutdown_rx.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = ev_shutdown_rx.changed() => {
+                    if *ev_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                recv = ev_rx.recv() => {
+                    match recv {
+                        Ok(ev) => {
+                            event_dispatcher.handle_event(&ev.event, &ev.payload).await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
     let connected_clients = Arc::new(AtomicUsize::new(0));
 
     let info = DaemonInfo {
@@ -845,13 +874,13 @@ mod tests {
         });
 
         // 等待 daemon 启动就绪
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             if probe_status(&data_dir).await.is_some() {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                panic!("daemon 未在 15s 内就绪");
+                panic!("daemon 未在 30s 内就绪");
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

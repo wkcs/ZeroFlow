@@ -437,7 +437,8 @@ enum TopCmd {
     },
     /// 高内聚正交控制面命令（供 Bot 与人类统一操纵 ZeroFlow 全量能力）
     Ctl {
-        /// 以指定 Bot 身份执行并强制经过 `BotPolicyGuard` 风险校验与审计
+        /// 以指定 Bot 身份执行并强制经过 `BotPolicyGuard` 风险校验与审计；
+        /// 缺省自动读取 `ZF_BOT_ID` 环境变量，确保 Bot 运行时内调用 `zf ctl` 自动过护栏与审计
         #[arg(long)]
         as_bot: Option<String>,
         #[arg(long)]
@@ -2265,9 +2266,18 @@ async fn main() -> Result<()> {
         sub,
     } = &cli.cmd
     {
+        // 未显式指定 --as-bot 时自动读取 ZF_BOT_ID 环境变量，确保 Bot 子进程强制过护栏与审计
+        let resolved_bot = as_bot
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("ZF_BOT_ID")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
         return zf_cli::bot_cli::run_ctl_command(
             sub,
-            as_bot.as_deref(),
+            resolved_bot.as_deref(),
             data_dir.as_ref(),
             output_format == CliOutputFormat::Json,
         )

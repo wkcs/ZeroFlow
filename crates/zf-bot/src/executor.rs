@@ -150,6 +150,47 @@ fn save_session_id(bot_dir: &Path, scope: &str, session_id: &str) {
     }
 }
 
+/// 为 Bot 运行时子进程构造环境变量：强制注入 `ZF_BOT_ID`（防覆写），
+/// 并在未显式指定时从 `<data_dir>/bots/<bot_id>` 推导注入 `ZEROFLOW_HOME`。
+pub fn build_bot_exec_env(
+    runtime_env: &BTreeMap<String, String>,
+    bot_id: &str,
+    bot_dir: &Path,
+) -> Vec<EnvPair> {
+    let mut env: Vec<EnvPair> = runtime_env
+        .iter()
+        .filter(|(k, _)| k.as_str() != "ZF_BOT_ID")
+        .map(|(k, v)| EnvPair {
+            key: k.clone(),
+            value: v.clone(),
+        })
+        .collect();
+    // 强制覆盖为当前执行 Bot ID，确保子进程内调用 `zf ctl` 自动过护栏与审计
+    env.push(EnvPair {
+        key: "ZF_BOT_ID".to_string(),
+        value: bot_id.to_string(),
+    });
+    let has_home_in_env = env.iter().any(|p| p.key == "ZEROFLOW_HOME");
+    if !has_home_in_env {
+        let process_home = std::env::var("ZEROFLOW_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let derived_home = process_home.or_else(|| {
+            bot_dir
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.display().to_string())
+        });
+        if let Some(home) = derived_home {
+            env.push(EnvPair {
+                key: "ZEROFLOW_HOME".to_string(),
+                value: home,
+            });
+        }
+    }
+    env
+}
+
 /// 执行一轮 Bot 对话（完全复用 `zeroflow:runtime@2.0.0` 插件，不自建 LLM HTTP 客户端）。
 pub async fn run_bot_turn(
     zpf_host: &ZeroFlowZpfHost,
@@ -190,14 +231,7 @@ pub async fn run_bot_turn(
         system_prompt,
         prompt: req.message.clone(),
         attachments: Vec::new(),
-        env: runtime_cfg
-            .env
-            .iter()
-            .map(|(k, v)| EnvPair {
-                key: k.clone(),
-                value: v.clone(),
-            })
-            .collect(),
+        env: build_bot_exec_env(&runtime_cfg.env, &cfg.id, &bot_dir),
         mcp_servers: Vec::new(),
         hooks: Vec::new(),
         skill_roots: Vec::new(),
@@ -206,7 +240,15 @@ pub async fn run_bot_turn(
             allow_file_write: false,
             allowed_tools: Vec::new(),
             disallowed_tools: zf_orchestrator::execenv::native_ask_disallowed_tools(),
-            zf_bin_path: std::env::var("ZF_BIN").unwrap_or_default(),
+            zf_bin_path: std::env::var("ZF_BIN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .map(|p| p.display().to_string())
+                })
+                .unwrap_or_default(),
         },
         resume_session_id,
     };
@@ -406,5 +448,34 @@ mod tests {
         // 全部禁用时返回清晰错误
         let disabled = vec![mock_rt("codex", false, "gpt-5")];
         assert!(resolve_runtime_candidate(&cfg, None, &disabled).is_err());
+    }
+
+    #[test]
+    fn build_bot_exec_env_forces_zf_bot_id_and_preserves_zeroflow_home() {
+        let mut rt_env = BTreeMap::new();
+        rt_env.insert("ZF_BOT_ID".to_string(), "spoofed-bot".to_string());
+        rt_env.insert("ZEROFLOW_HOME".to_string(), "/custom/zf_home".to_string());
+        rt_env.insert("FOO".to_string(), "bar".to_string());
+
+        let env = build_bot_exec_env(&rt_env, "ops-bot", Path::new("/tmp/data/bots/ops-bot"));
+        let bot_ids: Vec<&str> = env
+            .iter()
+            .filter(|p| p.key == "ZF_BOT_ID")
+            .map(|p| p.value.as_str())
+            .collect();
+        // 必须强制覆写且仅保留一条真实的 ZF_BOT_ID
+        assert_eq!(bot_ids, vec!["ops-bot"]);
+        let home = env
+            .iter()
+            .find(|p| p.key == "ZEROFLOW_HOME")
+            .map(|p| p.value.as_str());
+        assert_eq!(home, Some("/custom/zf_home"));
+        assert!(env.iter().any(|p| p.key == "FOO" && p.value == "bar"));
+
+        // 未显式配置 ZEROFLOW_HOME 时应自动推导或继承进程环境变量
+        let empty_env = BTreeMap::new();
+        let env2 = build_bot_exec_env(&empty_env, "helper", Path::new("/tmp/zfdata/bots/helper"));
+        assert!(env2.iter().any(|p| p.key == "ZF_BOT_ID" && p.value == "helper"));
+        assert!(env2.iter().any(|p| p.key == "ZEROFLOW_HOME" && !p.value.is_empty()));
     }
 }

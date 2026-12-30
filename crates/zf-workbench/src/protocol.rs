@@ -1565,6 +1565,36 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.bots.update_bot_config(p.config)?)
         }
+        "bot_get_toml" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+            }
+            let p: P = parse_params(params)?;
+            // 先校验 bot_id 合法性与存在性
+            let _ = backend.bots.get_bot_config(&p.bot_id)?;
+            let path = backend.bots.bot_toml_path(&p.bot_id);
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| format!("读取 bot.toml 失败: {e}"))?;
+            to_json(serde_json::json!({
+                "bot_id": p.bot_id,
+                "path": path.display().to_string(),
+                "content": content,
+            }))
+        }
+        "bot_update_toml" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                content: String,
+            }
+            let p: P = parse_params(params)?;
+            let parsed = zf_contracts::bot::parse_bot_toml(&p.content)?;
+            if parsed.id != p.bot_id {
+                return Err("bot.toml 中的 id 与当前助手不一致，禁止修改主键 ID".into());
+            }
+            to_json(backend.bots.update_bot_config(parsed)?)
+        }
         "bot_patch" => {
             #[derive(Deserialize)]
             struct P {

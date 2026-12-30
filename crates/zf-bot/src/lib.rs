@@ -7,6 +7,7 @@
 //! - `executor`：完全复用 `zeroflow:runtime@2.0.0` BYOS 插件的推理与 Heartbeat 自检执行器。
 
 pub mod channel;
+pub mod event_triggers;
 pub mod executor;
 pub mod memory;
 pub mod policy;
@@ -19,6 +20,9 @@ pub use channel::{
     should_handle_group_message, ApprovalSubmitCallback, ChannelGateway,
     ParsedCardApprovalAction, UpsertChannelAccountInput,
 };
+pub use event_triggers::{
+    event_name_matches, should_fire_with_cooldown, EventTriggerDispatcher,
+};
 pub use room::{
     select_target_bots, CreateRoomInput, RoomDelegateResult, RoomDetailView, RoomManager,
     RoomSendResult,
@@ -26,8 +30,8 @@ pub use room::{
 pub use scheduler::{cron_matches, is_in_quiet_hours, BotScheduler};
 
 pub use executor::{
-    resolve_runtime_candidate, run_bot_turn, run_heartbeat, BotTurnRequest, BotTurnResponse,
-    HeartbeatRunResult,
+    build_bot_exec_env, resolve_runtime_candidate, run_bot_turn, run_heartbeat, BotTurnRequest,
+    BotTurnResponse, HeartbeatRunResult,
 };
 pub use memory::{
     append_daily_log, assemble_system_prompt, init_bot_home_files, list_memory_files,

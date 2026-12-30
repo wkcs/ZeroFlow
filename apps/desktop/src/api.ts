@@ -17,8 +17,10 @@ import type {
   ActionItemRecord,
   ActionItemStatus,
   BotAuditLogRecord,
+  BotConfig,
   BotDetailView,
   BotSummaryRecord,
+  BotTomlView,
   BotTurnResponse,
   BotWorkflowBindingConfig,
   ChannelAccountRecord,
@@ -1038,6 +1040,15 @@ export const api = {
 
   createBot: (input: CreateBotInput) =>
     call<BotDetailView>("bot_create", { input }),
+
+  updateBotConfig: (config: BotConfig) =>
+    call<BotDetailView>("bot_update", { config }),
+
+  getBotToml: (botId: string) =>
+    call<BotTomlView>("bot_get_toml", { botId }),
+
+  updateBotToml: (botId: string, content: string) =>
+    call<BotDetailView>("bot_update_toml", { botId, content }),
 
   patchBot: (botId: string, key: string, value: string) =>
     call<BotDetailView>("bot_patch", { botId, key, value }),

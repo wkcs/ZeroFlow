@@ -3393,6 +3393,74 @@ pub async fn bot_create(
 }
 
 #[tauri::command]
+pub async fn bot_update(
+    window: Window,
+    router: State<'_, AppRouter>,
+    config: zf_contracts::bot::BotConfig,
+) -> Result<zf_bot::BotDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.bots.update_bot_config(config),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "bot_update",
+                serde_json::json!({ "config": config }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_get_toml(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+) -> Result<serde_json::Value, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            let _ = router.local.bots.get_bot_config(&bot_id)?;
+            let path = router.local.bots.bot_toml_path(&bot_id);
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| format!("读取 bot.toml 失败: {e}"))?;
+            Ok(serde_json::json!({
+                "bot_id": bot_id,
+                "path": path.display().to_string(),
+                "content": content,
+            }))
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("bot_get_toml", serde_json::json!({ "bot_id": bot_id }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn bot_update_toml(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    content: String,
+) -> Result<zf_bot::BotDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            let parsed = zf_contracts::bot::parse_bot_toml(&content)?;
+            if parsed.id != bot_id {
+                return Err("bot.toml 中的 id 与当前助手不一致，禁止修改主键 ID".into());
+            }
+            router.local.bots.update_bot_config(parsed)
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "bot_update_toml",
+                serde_json::json!({ "bot_id": bot_id, "content": content }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn bot_patch(
     window: Window,
     router: State<'_, AppRouter>,

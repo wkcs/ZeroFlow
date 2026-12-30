@@ -1748,6 +1748,31 @@ export interface BotExecutionConfig {
   >;
 }
 
+export interface BotAutonomyConfig {
+  read_state: AutonomyDecision;
+  write_memory: AutonomyDecision;
+  manage_action_items: AutonomyDecision;
+  start_plain_chat: AutonomyDecision;
+  start_workflow: AutonomyDecision;
+  steer_workflow: AutonomyDecision;
+  submit_approval: AutonomyDecision;
+  propose_workflow_edit: AutonomyDecision;
+  publish_workflow_edit: AutonomyDecision;
+  create_room: AutonomyDecision;
+  create_external_group: AutonomyDecision;
+  send_external_message: AutonomyDecision;
+  invite_external_member: AutonomyDecision;
+  delegate_to_bot: AutonomyDecision;
+  delete_resources: AutonomyDecision;
+  custom: Record<string, AutonomyDecision>;
+}
+
+export interface BotTomlView {
+  bot_id: string;
+  path: string;
+  content: string;
+}
+
 export interface BotConfig {
   schema: string;
   id: string;
@@ -1764,7 +1789,7 @@ export interface BotConfig {
     extra_skills: string[];
     extra_mcps: string[];
   };
-  autonomy: Record<string, AutonomyDecision | Record<string, AutonomyDecision>>;
+  autonomy: BotAutonomyConfig;
   group_policy: {
     respond_when: string;
     topics: string[];
