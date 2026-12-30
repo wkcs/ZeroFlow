@@ -45,6 +45,7 @@ pub struct WorkbenchBackend {
     pub data_dir: PathBuf,
     pub builtins_root: PathBuf,
     pub store: Store,
+    pub bots: Arc<zf_bot::BotManager>,
     pub zpf_host: Arc<ZeroFlowZpfHost>,
     pub signer: RunTokenSigner,
     pub market: LocalMarketCatalog,
@@ -60,6 +61,7 @@ pub struct WorkbenchBackend {
     /// 串行化会话标题总结的首次触发判定，避免并发首条消息重复调度
     pub(crate) title_schedule_lock: std::sync::Mutex<()>,
     notify_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    daemon_runtime: Mutex<Option<crate::daemon::DaemonRuntimeState>>,
 }
 
 pub(crate) struct CachedRuntimeCommands {
@@ -110,6 +112,11 @@ impl WorkbenchBackend {
 
         let store = Store::open(&data_dir.join("desktop.db"))?;
         let _ = store.reconcile_orphaned_running_state();
+        let bots = Arc::new(
+            zf_bot::BotManager::new(data_dir.join("bots"), store.clone())
+                .map_err(|e| anyhow::anyhow!(e))?,
+        );
+        let _ = bots.sync_from_disk();
         let market = LocalMarketCatalog::open(&market_dir)?;
 
         // 自动将 official-plugins/ 中的官方自包含资产插件打包发布至本地市场、持久化安装到 workflows/ 并投影命名空间资产
@@ -199,6 +206,7 @@ impl WorkbenchBackend {
             data_dir,
             builtins_root,
             store,
+            bots,
             zpf_host,
             signer,
             market,
@@ -212,7 +220,65 @@ impl WorkbenchBackend {
             event_tx,
             title_schedule_lock: std::sync::Mutex::new(()),
             notify_task: Mutex::new(Some(notify_task)),
+            daemon_runtime: Mutex::new(None),
         })
+    }
+
+    /// 绑定 `zf daemon` 运行态句柄（仅由 `daemon::run_daemon` 调用）。
+    pub async fn attach_daemon_runtime(&self, state: crate::daemon::DaemonRuntimeState) {
+        let mut guard = self.daemon_runtime.lock().await;
+        *guard = Some(state);
+    }
+
+    /// 返回当前 `zf daemon` 状态快照（若当前为进程内嵌入式运行，`running` 为 `false`）。
+    pub async fn daemon_status_dto(&self) -> crate::daemon::DaemonStatusDto {
+        let all_bots = self.bots.list_bots(None, false).unwrap_or_default();
+        let bot_count = all_bots.len();
+        let enabled_bot_count = all_bots.iter().filter(|b| b.enabled).count();
+        let guard = self.daemon_runtime.lock().await;
+        if let Some(st) = guard.as_ref() {
+            crate::daemon::DaemonStatusDto {
+                running: true,
+                pid: Some(st.info.pid),
+                protocol: st.info.protocol,
+                version: st.info.version.clone(),
+                data_dir: st.info.data_dir.clone(),
+                endpoint: st.info.endpoint.clone(),
+                started_at: Some(st.info.started_at.clone()),
+                connected_clients: st
+                    .connected_clients
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                bot_count,
+                enabled_bot_count,
+                os: st.info.os.clone(),
+                arch: st.info.arch.clone(),
+            }
+        } else {
+            crate::daemon::DaemonStatusDto {
+                running: false,
+                pid: Some(std::process::id()),
+                protocol: crate::protocol::PROTOCOL_VERSION,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                data_dir: self.data_dir.display().to_string(),
+                endpoint: zf_host::daemon_socket_endpoint(&self.data_dir),
+                started_at: None,
+                connected_clients: 0,
+                bot_count,
+                enabled_bot_count,
+                os: std::env::consts::OS.to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+            }
+        }
+    }
+
+    /// 请求 `zf daemon` 执行优雅关停。
+    pub async fn request_daemon_shutdown(&self) -> Result<(), String> {
+        let guard = self.daemon_runtime.lock().await;
+        let st = guard
+            .as_ref()
+            .ok_or_else(|| "当前工作台不是以 zf daemon 模式运行".to_string())?;
+        let _ = st.shutdown_tx.send(true);
+        Ok(())
     }
 
     pub fn skills_dir(&self) -> PathBuf {

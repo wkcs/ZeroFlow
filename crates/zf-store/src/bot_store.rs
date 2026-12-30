@@ -1,0 +1,925 @@
+//! v8.0 Bot 可组合助手底座、绑定关系、审计日志、ActionItem 与 IM 通道账号 SQLite 仓储实现。
+
+use chrono::Utc;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use zf_contracts::bot::{
+    ActionItemRecord, ActionItemStatus, ActionPriority, BotAuditLogRecord, BotChannelBindingConfig,
+    BotWorkflowBindingConfig, BotWorkflowBindingMode, DmPolicy, GroupAccessPolicy, RiskLevel,
+};
+
+use crate::store::{Store, StoreError};
+
+/// `bots` 表摘要记录（完整声明式配置真相源在 `$ZF_HOME/bots/<id>/bot.toml`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotSummaryRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub config_path: String,
+    pub config_hash: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 外部 IM 通道账号持久化记录（预留给 M2 `zf-channel-feishu`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelAccountRecord {
+    pub id: String,
+    pub kind: String,
+    pub display_name: String,
+    pub region: String,
+    pub transport: String,
+    pub app_id: String,
+    pub secret_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_external_id: Option<String>,
+    pub enabled: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub updated_at: String,
+}
+
+/// ActionItem 查询过滤条件。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ActionItemFilter {
+    #[serde(default)]
+    pub status: Option<ActionItemStatus>,
+    #[serde(default)]
+    pub owner_ref: Option<String>,
+    #[serde(default)]
+    pub flow_id: Option<String>,
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub active_only: bool,
+}
+
+fn parse_priority(s: &str) -> ActionPriority {
+    match s {
+        "p0" => ActionPriority::P0,
+        "p1" => ActionPriority::P1,
+        "p3" => ActionPriority::P3,
+        _ => ActionPriority::P2,
+    }
+}
+
+fn parse_action_status(s: &str) -> ActionItemStatus {
+    match s {
+        "in_progress" => ActionItemStatus::InProgress,
+        "waiting_human" => ActionItemStatus::WaitingHuman,
+        "waiting_external" => ActionItemStatus::WaitingExternal,
+        "done" => ActionItemStatus::Done,
+        "cancelled" => ActionItemStatus::Cancelled,
+        _ => ActionItemStatus::Open,
+    }
+}
+
+fn parse_risk_level(s: &str) -> RiskLevel {
+    match s {
+        "l0" => RiskLevel::L0,
+        "l1" => RiskLevel::L1,
+        "l3" => RiskLevel::L3,
+        _ => RiskLevel::L2,
+    }
+}
+
+fn risk_level_str(level: RiskLevel) -> &'static str {
+    match level {
+        RiskLevel::L0 => "l0",
+        RiskLevel::L1 => "l1",
+        RiskLevel::L2 => "l2",
+        RiskLevel::L3 => "l3",
+    }
+}
+
+fn workflow_mode_str(mode: BotWorkflowBindingMode) -> &'static str {
+    match mode {
+        BotWorkflowBindingMode::Trigger => "trigger",
+        BotWorkflowBindingMode::Supervisor => "supervisor",
+        BotWorkflowBindingMode::Optimizer => "optimizer",
+    }
+}
+
+fn parse_workflow_mode(s: &str) -> BotWorkflowBindingMode {
+    match s {
+        "supervisor" => BotWorkflowBindingMode::Supervisor,
+        "optimizer" => BotWorkflowBindingMode::Optimizer,
+        _ => BotWorkflowBindingMode::Trigger,
+    }
+}
+
+fn dm_policy_str(p: DmPolicy) -> &'static str {
+    match p {
+        DmPolicy::Pairing => "pairing",
+        DmPolicy::Allowlist => "allowlist",
+        DmPolicy::Open => "open",
+        DmPolicy::Disabled => "disabled",
+    }
+}
+
+fn parse_dm_policy(s: &str) -> DmPolicy {
+    match s {
+        "allowlist" => DmPolicy::Allowlist,
+        "open" => DmPolicy::Open,
+        "disabled" => DmPolicy::Disabled,
+        _ => DmPolicy::Pairing,
+    }
+}
+
+fn group_policy_str(p: GroupAccessPolicy) -> &'static str {
+    match p {
+        GroupAccessPolicy::Allowlist => "allowlist",
+        GroupAccessPolicy::Open => "open",
+        GroupAccessPolicy::Disabled => "disabled",
+    }
+}
+
+fn parse_group_policy(s: &str) -> GroupAccessPolicy {
+    match s {
+        "open" => GroupAccessPolicy::Open,
+        "disabled" => GroupAccessPolicy::Disabled,
+        _ => GroupAccessPolicy::Allowlist,
+    }
+}
+
+impl Store {
+    // ------------------------------------------------------------
+    // Bots 主索引 CRUD
+    // ------------------------------------------------------------
+
+    pub fn upsert_bot(&self, rec: &BotSummaryRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let tags_json = serde_json::to_string(&rec.tags)?;
+        conn.execute(
+            r#"
+            INSERT INTO bots (id, name, description, enabled, tags_json, runtime_id, model, config_path, config_hash, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                enabled = excluded.enabled,
+                tags_json = excluded.tags_json,
+                runtime_id = excluded.runtime_id,
+                model = excluded.model,
+                config_path = excluded.config_path,
+                config_hash = excluded.config_hash,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                rec.id,
+                rec.name,
+                rec.description,
+                if rec.enabled { 1 } else { 0 },
+                tags_json,
+                rec.runtime_id,
+                rec.model,
+                rec.config_path,
+                rec.config_hash,
+                rec.created_at,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_bot(&self, bot_id: &str) -> Result<Option<BotSummaryRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                r#"
+                SELECT id, name, description, enabled, tags_json, runtime_id, model, config_path, config_hash, created_at, updated_at
+                FROM bots WHERE id = ?1
+                "#,
+                params![bot_id],
+                |r| {
+                    let tags_json: String = r.get(4)?;
+                    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                    Ok(BotSummaryRecord {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        description: r.get(2)?,
+                        enabled: r.get::<_, i64>(3)? != 0,
+                        tags,
+                        runtime_id: r.get(5)?,
+                        model: r.get(6)?,
+                        config_path: r.get(7)?,
+                        config_hash: r.get(8)?,
+                        created_at: r.get(9)?,
+                        updated_at: r.get(10)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_bots(
+        &self,
+        tag: Option<&str>,
+        enabled_only: bool,
+    ) -> Result<Vec<BotSummaryRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, name, description, enabled, tags_json, runtime_id, model, config_path, config_hash, created_at, updated_at
+            FROM bots
+            ORDER BY id ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let tags_json: String = r.get(4)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            Ok(BotSummaryRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                enabled: r.get::<_, i64>(3)? != 0,
+                tags,
+                runtime_id: r.get(5)?,
+                model: r.get(6)?,
+                config_path: r.get(7)?,
+                config_hash: r.get(8)?,
+                created_at: r.get(9)?,
+                updated_at: r.get(10)?,
+            })
+        })?;
+
+        let tag_filter = tag.map(str::trim).filter(|s| !s.is_empty());
+        let mut out = Vec::new();
+        for item in rows {
+            let rec = item?;
+            if enabled_only && !rec.enabled {
+                continue;
+            }
+            if let Some(t) = tag_filter {
+                if !rec.tags.iter().any(|x| x == t) {
+                    continue;
+                }
+            }
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    pub fn set_bot_enabled(&self, bot_id: &str, enabled: bool) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let affected = conn.execute(
+            "UPDATE bots SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+            params![if enabled { 1 } else { 0 }, now, bot_id],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(format!("bot `{bot_id}`")));
+        }
+        Ok(())
+    }
+
+    pub fn delete_bot(&self, bot_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------
+    // Workflow / Channel Bindings 投影同步
+    // ------------------------------------------------------------
+
+    pub fn replace_bot_workflow_bindings(
+        &self,
+        bot_id: &str,
+        bindings: &[BotWorkflowBindingConfig],
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM bot_workflow_bindings WHERE bot_id = ?1",
+            params![bot_id],
+        )?;
+        for (idx, wb) in bindings.iter().enumerate() {
+            let logical_id = if wb.id.trim().is_empty() {
+                format!("wf-{idx}")
+            } else {
+                wb.id.clone()
+            };
+            // 存储层主键带上 bot_id 命名空间，避免用户手动复制 bot.toml 时跨 Bot 冲突
+            let pk = format!("{bot_id}::{logical_id}");
+            let events_json = serde_json::to_string(&wb.events)?;
+            tx.execute(
+                r#"
+                INSERT INTO bot_workflow_bindings
+                    (id, bot_id, workflow_id, workspace_id, mode, description, events_json, schedule_cron, notify_target, auto_create_room, enabled)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "#,
+                params![
+                    pk,
+                    bot_id,
+                    wb.workflow_id,
+                    wb.workspace_id,
+                    workflow_mode_str(wb.mode),
+                    wb.description,
+                    events_json,
+                    wb.schedule,
+                    wb.notify_target,
+                    if wb.auto_create_room { 1 } else { 0 },
+                    if wb.enabled { 1 } else { 0 },
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_bot_workflow_bindings(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<BotWorkflowBindingConfig>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, workflow_id, workspace_id, mode, description, events_json, schedule_cron, notify_target, auto_create_room, enabled
+            FROM bot_workflow_bindings WHERE bot_id = ?1 ORDER BY id ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![bot_id], |r| {
+            let raw_id: String = r.get(0)?;
+            let prefix = format!("{bot_id}::");
+            let id = raw_id
+                .strip_prefix(&prefix)
+                .unwrap_or(&raw_id)
+                .to_string();
+            let mode_s: String = r.get(3)?;
+            let events_json: String = r.get(5)?;
+            let events: Vec<String> = serde_json::from_str(&events_json).unwrap_or_default();
+            Ok(BotWorkflowBindingConfig {
+                id,
+                workflow_id: r.get(1)?,
+                workspace_id: r.get(2)?,
+                mode: parse_workflow_mode(&mode_s),
+                description: r.get(4)?,
+                events,
+                schedule: r.get(6)?,
+                notify_target: r.get(7)?,
+                auto_create_room: r.get::<_, i64>(8)? != 0,
+                enabled: r.get::<_, i64>(9)? != 0,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn replace_bot_channel_bindings(
+        &self,
+        bot_id: &str,
+        bindings: &[BotChannelBindingConfig],
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM bot_channel_bindings WHERE bot_id = ?1",
+            params![bot_id],
+        )?;
+        for cb in bindings {
+            let id = format!("{bot_id}::{}", cb.account_id);
+            let allowed_chats_json = serde_json::to_string(&cb.allowed_chats)?;
+            let allowed_users_json = serde_json::to_string(&cb.allowed_users)?;
+            tx.execute(
+                r#"
+                INSERT INTO bot_channel_bindings
+                    (id, bot_id, account_id, dm_policy, group_policy, require_mention, ignore_mention_all, allowed_chats_json, allowed_users_json, is_primary)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "#,
+                params![
+                    id,
+                    bot_id,
+                    cb.account_id,
+                    dm_policy_str(cb.dm_policy),
+                    group_policy_str(cb.group_policy),
+                    if cb.require_mention_in_group { 1 } else { 0 },
+                    if cb.ignore_mention_all { 1 } else { 0 },
+                    allowed_chats_json,
+                    allowed_users_json,
+                    if cb.is_primary { 1 } else { 0 },
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_bot_channel_bindings(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<BotChannelBindingConfig>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT account_id, dm_policy, group_policy, require_mention, ignore_mention_all, allowed_chats_json, allowed_users_json, is_primary
+            FROM bot_channel_bindings WHERE bot_id = ?1 ORDER BY account_id ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![bot_id], |r| {
+            let dm_s: String = r.get(1)?;
+            let gp_s: String = r.get(2)?;
+            let chats_json: String = r.get(5)?;
+            let users_json: String = r.get(6)?;
+            Ok(BotChannelBindingConfig {
+                account_id: r.get(0)?,
+                dm_policy: parse_dm_policy(&dm_s),
+                group_policy: parse_group_policy(&gp_s),
+                require_mention_in_group: r.get::<_, i64>(3)? != 0,
+                ignore_mention_all: r.get::<_, i64>(4)? != 0,
+                allowed_chats: serde_json::from_str(&chats_json).unwrap_or_default(),
+                allowed_users: serde_json::from_str(&users_json).unwrap_or_default(),
+                is_primary: r.get::<_, i64>(7)? != 0,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    // ------------------------------------------------------------
+    // Bot Audit Logs
+    // ------------------------------------------------------------
+
+    pub fn insert_bot_audit_log(&self, rec: &BotAuditLogRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO bot_audit_logs (id, bot_id, action, risk_level, decision, target_ref, payload_summary, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
+            params![
+                rec.id,
+                rec.bot_id,
+                rec.action,
+                risk_level_str(rec.risk_level),
+                rec.decision,
+                rec.target_ref,
+                rec.payload_summary,
+                rec.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_bot_audit_logs(
+        &self,
+        bot_id: &str,
+        limit: usize,
+    ) -> Result<Vec<BotAuditLogRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, bot_id, action, risk_level, decision, target_ref, payload_summary, created_at
+            FROM bot_audit_logs
+            WHERE bot_id = ?1
+            ORDER BY created_at DESC
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt.query_map(params![bot_id, limit as i64], |r| {
+            let rl: String = r.get(3)?;
+            Ok(BotAuditLogRecord {
+                id: r.get(0)?,
+                bot_id: r.get(1)?,
+                action: r.get(2)?,
+                risk_level: parse_risk_level(&rl),
+                decision: r.get(4)?,
+                target_ref: r.get(5)?,
+                payload_summary: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    // ------------------------------------------------------------
+    // Action Items 一等行动项
+    // ------------------------------------------------------------
+
+    pub fn upsert_action_item(&self, rec: &ActionItemRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO action_items (
+                id, title, description, priority, status, owner_kind, owner_ref,
+                creator_bot_id, source, linked_workspace_id, linked_flow_id,
+                linked_room_id, linked_external_chat_id, due_at, next_followup_at,
+                last_nudged_at, created_at, updated_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                description = excluded.description,
+                priority = excluded.priority,
+                status = excluded.status,
+                owner_kind = excluded.owner_kind,
+                owner_ref = excluded.owner_ref,
+                linked_workspace_id = excluded.linked_workspace_id,
+                linked_flow_id = excluded.linked_flow_id,
+                linked_room_id = excluded.linked_room_id,
+                linked_external_chat_id = excluded.linked_external_chat_id,
+                due_at = excluded.due_at,
+                next_followup_at = excluded.next_followup_at,
+                last_nudged_at = excluded.last_nudged_at,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                rec.id,
+                rec.title,
+                rec.description,
+                rec.priority.as_str(),
+                rec.status.as_str(),
+                rec.owner_kind,
+                rec.owner_ref,
+                rec.creator_bot_id,
+                rec.source,
+                rec.linked_workspace_id,
+                rec.linked_flow_id,
+                rec.linked_room_id,
+                rec.linked_external_chat_id,
+                rec.due_at,
+                rec.next_followup_at,
+                rec.last_nudged_at,
+                rec.created_at,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_action_item(&self, id: &str) -> Result<Option<ActionItemRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                r#"
+                SELECT
+                    id, title, description, priority, status, owner_kind, owner_ref,
+                    creator_bot_id, source, linked_workspace_id, linked_flow_id,
+                    linked_room_id, linked_external_chat_id, due_at, next_followup_at,
+                    last_nudged_at, created_at, updated_at
+                FROM action_items WHERE id = ?1
+                "#,
+                params![id],
+                row_to_action_item,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_action_items(
+        &self,
+        filter: &ActionItemFilter,
+    ) -> Result<Vec<ActionItemRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT
+                id, title, description, priority, status, owner_kind, owner_ref,
+                creator_bot_id, source, linked_workspace_id, linked_flow_id,
+                linked_room_id, linked_external_chat_id, due_at, next_followup_at,
+                last_nudged_at, created_at, updated_at
+            FROM action_items
+            ORDER BY
+                CASE priority WHEN 'p0' THEN 0 WHEN 'p1' THEN 1 WHEN 'p2' THEN 2 ELSE 3 END ASC,
+                updated_at DESC
+            "#,
+        )?;
+        let rows = stmt.query_map([], row_to_action_item)?;
+        let mut out = Vec::new();
+        for item in rows {
+            let rec = item?;
+            if filter.active_only && !rec.status.is_active() {
+                continue;
+            }
+            if let Some(st) = filter.status {
+                if rec.status != st {
+                    continue;
+                }
+            }
+            if let Some(owner) = filter.owner_ref.as_deref().filter(|s| !s.is_empty()) {
+                let full_owner = format!("{}:{}", rec.owner_kind, rec.owner_ref);
+                if rec.owner_ref != owner && full_owner != owner {
+                    continue;
+                }
+            }
+            if let Some(fid) = filter.flow_id.as_deref().filter(|s| !s.is_empty()) {
+                if rec.linked_flow_id.as_deref() != Some(fid) {
+                    continue;
+                }
+            }
+            if let Some(rid) = filter.room_id.as_deref().filter(|s| !s.is_empty()) {
+                if rec.linked_room_id.as_deref() != Some(rid) {
+                    continue;
+                }
+            }
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    pub fn update_action_item_status(
+        &self,
+        id: &str,
+        status: ActionItemStatus,
+        append_note: Option<&str>,
+    ) -> Result<ActionItemRecord, StoreError> {
+        let mut item = self
+            .get_action_item(id)?
+            .ok_or_else(|| StoreError::NotFound(format!("action_item `{id}`")))?;
+        item.status = status;
+        if let Some(note) = append_note.map(str::trim).filter(|s| !s.is_empty()) {
+            if item.description.is_empty() {
+                item.description = note.to_string();
+            } else {
+                item.description.push('\n');
+                item.description.push_str(note);
+            }
+        }
+        item.updated_at = Utc::now().to_rfc3339();
+        self.upsert_action_item(&item)?;
+        Ok(item)
+    }
+
+    // ------------------------------------------------------------
+    // Channel Accounts（预留给 M2）
+    // ------------------------------------------------------------
+
+    pub fn upsert_channel_account(&self, rec: &ChannelAccountRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO channel_accounts
+                (id, kind, display_name, region, transport, app_id, secret_ref, bot_external_id, enabled, status, last_error, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(id) DO UPDATE SET
+                kind = excluded.kind,
+                display_name = excluded.display_name,
+                region = excluded.region,
+                transport = excluded.transport,
+                app_id = excluded.app_id,
+                secret_ref = excluded.secret_ref,
+                bot_external_id = excluded.bot_external_id,
+                enabled = excluded.enabled,
+                status = excluded.status,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                rec.id,
+                rec.kind,
+                rec.display_name,
+                rec.region,
+                rec.transport,
+                rec.app_id,
+                rec.secret_ref,
+                rec.bot_external_id,
+                if rec.enabled { 1 } else { 0 },
+                rec.status,
+                rec.last_error,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_channel_account(&self, id: &str) -> Result<Option<ChannelAccountRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                r#"
+                SELECT id, kind, display_name, region, transport, app_id, secret_ref, bot_external_id, enabled, status, last_error, updated_at
+                FROM channel_accounts WHERE id = ?1
+                "#,
+                params![id],
+                row_to_channel_account,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_channel_accounts(&self) -> Result<Vec<ChannelAccountRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, kind, display_name, region, transport, app_id, secret_ref, bot_external_id, enabled, status, last_error, updated_at
+            FROM channel_accounts ORDER BY id ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], row_to_channel_account)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn delete_channel_account(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM channel_accounts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+}
+
+fn row_to_action_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActionItemRecord> {
+    let prio_s: String = r.get(3)?;
+    let status_s: String = r.get(4)?;
+    Ok(ActionItemRecord {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        description: r.get(2)?,
+        priority: parse_priority(&prio_s),
+        status: parse_action_status(&status_s),
+        owner_kind: r.get(5)?,
+        owner_ref: r.get(6)?,
+        creator_bot_id: r.get(7)?,
+        source: r.get(8)?,
+        linked_workspace_id: r.get(9)?,
+        linked_flow_id: r.get(10)?,
+        linked_room_id: r.get(11)?,
+        linked_external_chat_id: r.get(12)?,
+        due_at: r.get(13)?,
+        next_followup_at: r.get(14)?,
+        last_nudged_at: r.get(15)?,
+        created_at: r.get(16)?,
+        updated_at: r.get(17)?,
+    })
+}
+
+fn row_to_channel_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelAccountRecord> {
+    Ok(ChannelAccountRecord {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        display_name: r.get(2)?,
+        region: r.get(3)?,
+        transport: r.get(4)?,
+        app_id: r.get(5)?,
+        secret_ref: r.get(6)?,
+        bot_external_id: r.get(7)?,
+        enabled: r.get::<_, i64>(8)? != 0,
+        status: r.get(9)?,
+        last_error: r.get(10)?,
+        updated_at: r.get(11)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bot_store_full_crud_and_idempotent_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let _store = Store::open(&db_path).unwrap();
+        // 再次打开验证幂等建表
+        let store = Store::open(&db_path).unwrap();
+
+        let now = Utc::now().to_rfc3339();
+        let bot = BotSummaryRecord {
+            id: "alpha".into(),
+            name: "Alpha 助手".into(),
+            description: "测试".into(),
+            enabled: true,
+            tags: vec!["ops".into(), "release".into()],
+            runtime_id: Some("codex".into()),
+            model: Some("default".into()),
+            config_path: "/tmp/bots/alpha/bot.toml".into(),
+            config_hash: "abc123".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        store.upsert_bot(&bot).unwrap();
+        assert_eq!(store.list_bots(None, false).unwrap().len(), 1);
+        assert_eq!(store.list_bots(Some("ops"), true).unwrap().len(), 1);
+        assert_eq!(store.list_bots(Some("missing"), true).unwrap().len(), 0);
+
+        store.set_bot_enabled("alpha", false).unwrap();
+        assert!(store.list_bots(None, true).unwrap().is_empty());
+        assert!(!store.get_bot("alpha").unwrap().unwrap().enabled);
+
+        // Bindings
+        store
+            .replace_bot_workflow_bindings(
+                "alpha",
+                &[BotWorkflowBindingConfig {
+                    id: "wb1".into(),
+                    workflow_id: "wf-a".into(),
+                    mode: BotWorkflowBindingMode::Supervisor,
+                    workspace_id: Some("ws-1".into()),
+                    description: "监控".into(),
+                    events: vec!["flow_failed".into()],
+                    schedule: None,
+                    notify_target: None,
+                    auto_create_room: false,
+                    enabled: true,
+                }],
+            )
+            .unwrap();
+        assert_eq!(store.list_bot_workflow_bindings("alpha").unwrap().len(), 1);
+
+        store
+            .replace_bot_channel_bindings(
+                "alpha",
+                &[BotChannelBindingConfig {
+                    account_id: "feishu-1".into(),
+                    dm_policy: DmPolicy::Pairing,
+                    group_policy: GroupAccessPolicy::Allowlist,
+                    require_mention_in_group: true,
+                    ignore_mention_all: true,
+                    allowed_chats: vec!["oc_1".into()],
+                    allowed_users: vec![],
+                    is_primary: true,
+                }],
+            )
+            .unwrap();
+        assert_eq!(store.list_bot_channel_bindings("alpha").unwrap().len(), 1);
+
+        // Audit logs
+        store
+            .insert_bot_audit_log(&BotAuditLogRecord {
+                id: "aud-1".into(),
+                bot_id: "alpha".into(),
+                action: "read_state".into(),
+                risk_level: RiskLevel::L0,
+                decision: "allow".into(),
+                target_ref: Some("ws-1".into()),
+                payload_summary: "查看状态".into(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        assert_eq!(store.list_bot_audit_logs("alpha", 10).unwrap().len(), 1);
+
+        // ActionItem
+        let action = ActionItemRecord {
+            id: "act-1".into(),
+            title: "确认发布窗口".into(),
+            description: "周五前".into(),
+            priority: ActionPriority::P1,
+            status: ActionItemStatus::Open,
+            owner_kind: "human".into(),
+            owner_ref: "ou_123".into(),
+            creator_bot_id: Some("alpha".into()),
+            source: "manual".into(),
+            linked_workspace_id: Some("ws-1".into()),
+            linked_flow_id: Some("flow-1".into()),
+            linked_room_id: None,
+            linked_external_chat_id: None,
+            due_at: None,
+            next_followup_at: None,
+            last_nudged_at: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        store.upsert_action_item(&action).unwrap();
+        let active = store
+            .list_action_items(&ActionItemFilter {
+                active_only: true,
+                flow_id: Some("flow-1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(active.len(), 1);
+
+        store
+            .update_action_item_status("act-1", ActionItemStatus::Done, Some("已确认"))
+            .unwrap();
+        let done = store.get_action_item("act-1").unwrap().unwrap();
+        assert_eq!(done.status, ActionItemStatus::Done);
+        assert!(done.description.contains("已确认"));
+
+        // ChannelAccount
+        store
+            .upsert_channel_account(&ChannelAccountRecord {
+                id: "feishu-1".into(),
+                kind: "feishu".into(),
+                display_name: "主飞书机器人".into(),
+                region: "feishu".into(),
+                transport: "websocket".into(),
+                app_id: "cli_xxx".into(),
+                secret_ref: "env:FEISHU_SECRET_1".into(),
+                bot_external_id: None,
+                enabled: true,
+                status: "disconnected".into(),
+                last_error: None,
+                updated_at: now,
+            })
+            .unwrap();
+        assert_eq!(store.list_channel_accounts().unwrap().len(), 1);
+        store.delete_channel_account("feishu-1").unwrap();
+        assert!(store.list_channel_accounts().unwrap().is_empty());
+
+        // 级联删除 Bot
+        store.delete_bot("alpha").unwrap();
+        assert!(store.get_bot("alpha").unwrap().is_none());
+        assert!(store.list_bot_workflow_bindings("alpha").unwrap().is_empty());
+        assert!(store.list_bot_channel_bindings("alpha").unwrap().is_empty());
+        assert!(store.list_bot_audit_logs("alpha", 10).unwrap().is_empty());
+    }
+}

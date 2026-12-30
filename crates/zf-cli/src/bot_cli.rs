@@ -1,0 +1,1205 @@
+//! ZeroFlow v8.0 CLI：`zf daemon` / `zf bot` / `zf action` 命令实现。
+//!
+//! 路由策略：
+//! - 优先探测并连接正在运行的 `zf daemon`（通过 `DaemonClient` 走本地 IPC，确保与常驻守护进程实时同步）；
+//! - 若 daemon 未运行，配置/记忆/行动项/审计 CRUD 自动回退至本地 `$ZF_HOME` 磁盘与 SQLite 直接执行；
+//! - `chat` / `run-heartbeat` 需要 Runtime 宿主，若 daemon 未运行则按需初始化轻量 `WorkbenchBackend`。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use clap::Subcommand;
+use zf_bot::{
+    run_bot_turn, run_heartbeat, BotManager, BotTurnRequest, CreateActionItemInput, CreateBotInput,
+    UpdateBotModeInput,
+};
+use zf_contracts::bot::{
+    ActionItemStatus, ActionPriority, BotWorkflowBindingConfig, BotWorkflowBindingMode, DmPolicy,
+    GroupAccessPolicy,
+};
+use zf_store::{ActionItemFilter, Store};
+use zf_workbench::daemon::{
+    daemon_log_path, probe_status, run_daemon, spawn_daemon_background, DaemonClient,
+};
+use zf_workbench::{
+    resolve_or_materialize_builtins_root, resolve_zeroflow_home_dir, WorkbenchBackend,
+};
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonCmd {
+    /// 启动单例无头 `zf daemon`（默认后台静默运行）
+    Start {
+        /// 在前台阻塞运行（供 systemd / launchd / 调试使用）
+        #[arg(long)]
+        foreground: bool,
+        /// 后台静默启动（默认行为）
+        #[arg(long)]
+        background: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        builtins_root: Option<PathBuf>,
+    },
+    /// 优雅停止正在运行的 `zf daemon`
+    Stop {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 重启 `zf daemon`
+    Restart {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        builtins_root: Option<PathBuf>,
+    },
+    /// 查看 `zf daemon` 运行状态、IPC 端点与在线统计
+    Status {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 查看 `zf daemon` 日志尾部
+    Logs {
+        #[arg(long, default_value_t = 100)]
+        tail: usize,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BotCmd {
+    /// 自由创建新 Bot（无预设角色枚举）
+    Create {
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// 从自定义 bot.toml 文件导入初始配置
+        #[arg(long)]
+        from_file: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 列出全部已创建的 Bot
+    List {
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        enabled_only: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 查看 Bot 完整配置与记忆文件列表
+    Show {
+        id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 修改 Bot 配置（支持多项常用字段与 `--set key=val`）
+    Edit {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// 可重复传入 `key=val`（例如 `work_mode.heartbeat.enabled=true`）
+        #[arg(long = "set")]
+        sets: Vec<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 克隆现有 Bot（复制配置与记忆，清空外部通道绑定防止冲突）
+    Clone {
+        src_id: String,
+        new_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 删除 Bot（默认归档保留记忆，传 `--purge-memory` 彻底清理）
+    Delete {
+        id: String,
+        #[arg(long)]
+        purge_memory: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 启用 Bot
+    Enable {
+        id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 禁用 Bot
+    Disable {
+        id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 灵活调整 Bot 工作模式（被动响应 / Heartbeat / 静默时段 / 风格）
+    Mode {
+        #[command(subcommand)]
+        sub: BotModeCmd,
+    },
+    /// 为 Bot 绑定工作流（trigger / supervisor / optimizer）
+    BindWorkflow {
+        id: String,
+        #[arg(long)]
+        workflow: String,
+        #[arg(long, default_value = "trigger")]
+        mode: String,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long = "event")]
+        events: Vec<String>,
+        #[arg(long)]
+        schedule: Option<String>,
+        #[arg(long)]
+        notify_target: Option<String>,
+        #[arg(long)]
+        auto_room: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 解绑 Bot 上的工作流绑定
+    UnbindWorkflow {
+        id: String,
+        #[arg(long)]
+        binding_id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 为 Bot 绑定外部 IM 通道账号（如独立飞书机器人账号 ID）
+    BindChannel {
+        id: String,
+        #[arg(long)]
+        account: String,
+        #[arg(long, default_value = "pairing")]
+        dm_policy: String,
+        #[arg(long, default_value = "allowlist")]
+        group_policy: String,
+        #[arg(long)]
+        primary: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 解绑 Bot 上的外部通道账号绑定
+    UnbindChannel {
+        id: String,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 管理 Bot 透明文件化长期记忆
+    Memory {
+        #[command(subcommand)]
+        sub: BotMemoryCmd,
+    },
+    /// 向指定 Bot 发送一条消息并获取回复（复用 Runtime 插件）
+    Chat {
+        id: String,
+        message: String,
+        #[arg(long, default_value = "cli:default")]
+        session: String,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 手动立即执行一次 Bot 的 Heartbeat 周期自检
+    RunHeartbeat {
+        id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 查看 Bot 动作权限审计日志
+    Audit {
+        id: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BotModeCmd {
+    /// 快捷更新 Bot 工作模式开关
+    Set {
+        id: String,
+        #[arg(long)]
+        reactive: Option<bool>,
+        /// 例如 `900` / `300s` / `15m` / `off`
+        #[arg(long)]
+        heartbeat_interval: Option<String>,
+        #[arg(long = "quiet-hours")]
+        quiet_hours: Vec<String>,
+        #[arg(long)]
+        style: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BotMemoryCmd {
+    /// 列出 Bot 记忆文件
+    List {
+        id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 读取指定记忆文件
+    Read {
+        id: String,
+        file: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 写入指定记忆文件（支持 `--content` 或 `--content-file`）
+    Write {
+        id: String,
+        file: String,
+        #[arg(long)]
+        content: Option<String>,
+        #[arg(long)]
+        content_file: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ActionCmd {
+    /// 新增一等行动项
+    Add {
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value = "p2")]
+        priority: String,
+        /// 负责人：`human:<id>` 或 `bot:<id>`
+        #[arg(long, default_value = "human:owner")]
+        owner: String,
+        #[arg(long)]
+        creator_bot: Option<String>,
+        #[arg(long)]
+        flow: Option<String>,
+        #[arg(long)]
+        room: Option<String>,
+        #[arg(long)]
+        due: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 查询行动项列表
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        flow: Option<String>,
+        #[arg(long)]
+        room: Option<String>,
+        #[arg(long)]
+        active_only: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 更新行动项状态或备注
+    Update {
+        id: String,
+        #[arg(long)]
+        status: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 将行动项标记为已完成
+    Done {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+}
+
+fn resolve_data_dir(opt: Option<&PathBuf>) -> PathBuf {
+    match opt {
+        Some(p) => p.clone(),
+        None => resolve_zeroflow_home_dir(None),
+    }
+}
+
+fn open_local_bot_manager(data_dir: &Path) -> Result<BotManager> {
+    fs::create_dir_all(data_dir)?;
+    let store = Store::open(&data_dir.join("desktop.db"))?;
+    let mgr = BotManager::new(data_dir.join("bots"), store)
+        .map_err(|e| anyhow!(e))?;
+    let _ = mgr.sync_from_disk();
+    Ok(mgr)
+}
+
+fn print_value(val: &serde_json::Value, as_json: bool) {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+    } else if let Some(s) = val.as_str() {
+        println!("{s}");
+    } else {
+        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+    }
+}
+
+fn parse_workflow_mode(s: &str) -> Result<BotWorkflowBindingMode> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "trigger" => Ok(BotWorkflowBindingMode::Trigger),
+        "supervisor" => Ok(BotWorkflowBindingMode::Supervisor),
+        "optimizer" => Ok(BotWorkflowBindingMode::Optimizer),
+        other => Err(anyhow!("未知工作流绑定模式 `{other}`（可选 trigger / supervisor / optimizer）")),
+    }
+}
+
+fn parse_dm_policy(s: &str) -> Result<DmPolicy> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "pairing" => Ok(DmPolicy::Pairing),
+        "allowlist" => Ok(DmPolicy::Allowlist),
+        "open" => Ok(DmPolicy::Open),
+        "disabled" => Ok(DmPolicy::Disabled),
+        other => Err(anyhow!("未知私聊策略 `{other}`（可选 pairing / allowlist / open / disabled）")),
+    }
+}
+
+fn parse_group_policy(s: &str) -> Result<GroupAccessPolicy> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "allowlist" => Ok(GroupAccessPolicy::Allowlist),
+        "open" => Ok(GroupAccessPolicy::Open),
+        "disabled" => Ok(GroupAccessPolicy::Disabled),
+        other => Err(anyhow!("未知群聊策略 `{other}`（可选 allowlist / open / disabled）")),
+    }
+}
+
+fn parse_priority(s: &str) -> Result<ActionPriority> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "p0" => Ok(ActionPriority::P0),
+        "p1" => Ok(ActionPriority::P1),
+        "p2" => Ok(ActionPriority::P2),
+        "p3" => Ok(ActionPriority::P3),
+        other => Err(anyhow!("未知优先级 `{other}`（可选 p0 / p1 / p2 / p3）")),
+    }
+}
+
+fn parse_action_status(s: &str) -> Result<ActionItemStatus> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "open" => Ok(ActionItemStatus::Open),
+        "in_progress" => Ok(ActionItemStatus::InProgress),
+        "waiting_human" => Ok(ActionItemStatus::WaitingHuman),
+        "waiting_external" => Ok(ActionItemStatus::WaitingExternal),
+        "done" => Ok(ActionItemStatus::Done),
+        "cancelled" => Ok(ActionItemStatus::Cancelled),
+        other => Err(anyhow!(
+            "未知行动项状态 `{other}`（可选 open / in_progress / waiting_human / waiting_external / done / cancelled）"
+        )),
+    }
+}
+
+fn parse_interval_opt(raw: &str) -> Result<(Option<bool>, Option<u64>)> {
+    let t = raw.trim().to_ascii_lowercase();
+    if matches!(t.as_str(), "off" | "false" | "disabled" | "0") {
+        return Ok((Some(false), None));
+    }
+    let secs = if let Some(m) = t.strip_suffix('m') {
+        m.parse::<u64>()
+            .map_err(|_| anyhow!("无效时间间隔 `{raw}`"))?
+            * 60
+    } else if let Some(h) = t.strip_suffix('h') {
+        h.parse::<u64>()
+            .map_err(|_| anyhow!("无效时间间隔 `{raw}`"))?
+            * 3600
+    } else if let Some(s) = t.strip_suffix('s') {
+        s.parse::<u64>()
+            .map_err(|_| anyhow!("无效时间间隔 `{raw}`"))?
+    } else {
+        t.parse::<u64>()
+            .map_err(|_| anyhow!("无效时间间隔 `{raw}`"))?
+    };
+    Ok((Some(true), Some(secs)))
+}
+
+fn parse_owner(owner: &str) -> (String, String) {
+    if let Some((kind, r)) = owner.split_once(':') {
+        let k = if kind == "bot" { "bot" } else { "human" };
+        (k.to_string(), r.trim().to_string())
+    } else {
+        ("human".to_string(), owner.trim().to_string())
+    }
+}
+
+async fn try_daemon_call(
+    data_dir: &Path,
+    method: &str,
+    params: serde_json::Value,
+) -> Option<Result<serde_json::Value>> {
+    let mut client = DaemonClient::connect(data_dir).await.ok()?;
+    Some(client.call(method, params).await)
+}
+
+pub async fn run_daemon_command(sub: &DaemonCmd, as_json: bool) -> Result<()> {
+    match sub {
+        DaemonCmd::Start {
+            foreground,
+            background: _,
+            data_dir,
+            builtins_root,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            if *foreground {
+                run_daemon(dir, builtins_root.clone()).await
+            } else {
+                let st = spawn_daemon_background(&dir, builtins_root.as_deref()).await?;
+                print_value(&serde_json::to_value(st)?, as_json);
+                Ok(())
+            }
+        }
+        DaemonCmd::Stop { data_dir } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            if let Ok(mut client) = DaemonClient::connect(&dir).await {
+                let _ = client.call("daemon_shutdown", serde_json::json!({})).await?;
+                print_value(
+                    &serde_json::json!({ "ok": true, "message": "已发送优雅关停信号" }),
+                    as_json,
+                );
+            } else {
+                print_value(
+                    &serde_json::json!({ "ok": true, "message": "zf daemon 当前未运行" }),
+                    as_json,
+                );
+            }
+            Ok(())
+        }
+        DaemonCmd::Restart {
+            data_dir,
+            builtins_root,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            if let Ok(mut client) = DaemonClient::connect(&dir).await {
+                let _ = client.call("daemon_shutdown", serde_json::json!({})).await;
+                for _ in 0..30 {
+                    if probe_status(&dir).await.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            let st = spawn_daemon_background(&dir, builtins_root.as_deref()).await?;
+            print_value(&serde_json::to_value(st)?, as_json);
+            Ok(())
+        }
+        DaemonCmd::Status { data_dir } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            if let Some(st) = probe_status(&dir).await {
+                print_value(&serde_json::to_value(st)?, as_json);
+            } else {
+                let val = serde_json::json!({
+                    "running": false,
+                    "data_dir": dir.display().to_string(),
+                    "endpoint": zf_host::daemon_socket_endpoint(&dir),
+                });
+                print_value(&val, as_json);
+            }
+            Ok(())
+        }
+        DaemonCmd::Logs { tail, data_dir } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let path = daemon_log_path(&dir);
+            if !path.is_file() {
+                print_value(
+                    &serde_json::json!({ "path": path.display().to_string(), "lines": [] }),
+                    as_json,
+                );
+                return Ok(());
+            }
+            let text = fs::read_to_string(&path)?;
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines.len().saturating_sub(*tail);
+            if as_json {
+                print_value(
+                    &serde_json::json!({ "path": path.display().to_string(), "lines": &lines[start..] }),
+                    true,
+                );
+            } else {
+                for l in &lines[start..] {
+                    println!("{l}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+pub async fn run_bot_command(sub: &BotCmd, as_json: bool) -> Result<()> {
+    match sub {
+        BotCmd::Create {
+            id,
+            name,
+            description,
+            runtime,
+            model,
+            tags,
+            from_file,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let bot_toml_override = match from_file {
+                Some(p) => Some(
+                    fs::read_to_string(p)
+                        .with_context(|| format!("读取配置模板 `{}` 失败", p.display()))?,
+                ),
+                None => None,
+            };
+            let input = CreateBotInput {
+                id: id.clone(),
+                name: name.clone(),
+                description: description.clone(),
+                tags: tags.clone(),
+                runtime_id: runtime.clone(),
+                model: model.clone(),
+                bot_toml_override,
+            };
+            let val = if let Some(res) =
+                try_daemon_call(&dir, "bot_create", serde_json::to_value(&input)?).await
+            {
+                res?
+            } else {
+                serde_json::to_value(open_local_bot_manager(&dir)?.create_bot(input).map_err(|e| anyhow!(e))?)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        BotCmd::List {
+            tag,
+            enabled_only,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "bot_list",
+                serde_json::json!({ "tag": tag, "enabled_only": enabled_only }),
+            )
+            .await
+            {
+                res?
+            } else {
+                serde_json::to_value(
+                    open_local_bot_manager(&dir)?
+                        .list_bots(tag.as_deref(), *enabled_only)
+                        .map_err(|e| anyhow!(e))?,
+                )?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        BotCmd::Show { id, data_dir } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) =
+                try_daemon_call(&dir, "bot_show", serde_json::json!({ "bot_id": id })).await
+            {
+                res?
+            } else {
+                serde_json::to_value(open_local_bot_manager(&dir)?.get_bot_detail(id).map_err(|e| anyhow!(e))?)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        BotCmd::Edit {
+            id,
+            name,
+            description,
+            runtime,
+            model,
+            sets,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let mut patches: Vec<(String, String)> = Vec::new();
+            if let Some(v) = name {
+                patches.push(("name".into(), v.clone()));
+            }
+            if let Some(v) = description {
+                patches.push(("description".into(), v.clone()));
+            }
+            if let Some(v) = runtime {
+                patches.push(("execution.runtime_id".into(), v.clone()));
+            }
+            if let Some(v) = model {
+                patches.push(("execution.model".into(), v.clone()));
+            }
+            for raw in sets {
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("`--set` 参数格式必须为 `key=value`，收到 `{raw}`"))?;
+                patches.push((k.trim().to_string(), v.trim().to_string()));
+            }
+            if patches.is_empty() {
+                return Err(anyhow!("请至少指定一个要修改的字段（如 `--name` 或 `--set key=val`）"));
+            }
+            let mut last = serde_json::Value::Null;
+            if let Ok(mut client) = DaemonClient::connect(&dir).await {
+                for (k, v) in patches {
+                    last = client
+                        .call(
+                            "bot_patch",
+                            serde_json::json!({ "bot_id": id, "key": k, "value": v }),
+                        )
+                        .await?;
+                }
+            } else {
+                let mgr = open_local_bot_manager(&dir)?;
+                for (k, v) in patches {
+                    last = serde_json::to_value(
+                        mgr.patch_bot_config(id, &k, &v).map_err(|e| anyhow!(e))?,
+                    )?;
+                }
+            }
+            print_value(&last, as_json);
+            Ok(())
+        }
+        BotCmd::Clone {
+            src_id,
+            new_id,
+            name,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "bot_clone",
+                serde_json::json!({ "src_bot_id": src_id, "new_bot_id": new_id, "new_name": name }),
+            )
+            .await
+            {
+                res?
+            } else {
+                serde_json::to_value(
+                    open_local_bot_manager(&dir)?
+                        .clone_bot(src_id, new_id, name.as_deref())
+                        .map_err(|e| anyhow!(e))?,
+                )?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        BotCmd::Delete {
+            id,
+            purge_memory,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            if let Some(res) = try_daemon_call(
+                &dir,
+                "bot_delete",
+                serde_json::json!({ "bot_id": id, "purge_memory": purge_memory }),
+            )
+            .await
+            {
+                res?;
+            } else {
+                open_local_bot_manager(&dir)?
+                    .delete_bot(id, *purge_memory)
+                    .map_err(|e| anyhow!(e))?;
+            }
+            print_value(
+                &serde_json::json!({ "ok": true, "bot_id": id, "purged": purge_memory }),
+                as_json,
+            );
+            Ok(())
+        }
+        BotCmd::Enable { id, data_dir } | BotCmd::Disable { id, data_dir } => {
+            let enabled = matches!(sub, BotCmd::Enable { .. });
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "bot_set_enabled",
+                serde_json::json!({ "bot_id": id, "enabled": enabled }),
+            )
+            .await
+            {
+                res?
+            } else {
+                serde_json::to_value(
+                    open_local_bot_manager(&dir)?
+                        .set_enabled(id, enabled)
+                        .map_err(|e| anyhow!(e))?,
+                )?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        BotCmd::Mode { sub: mode_sub } => match mode_sub {
+            BotModeCmd::Set {
+                id,
+                reactive,
+                heartbeat_interval,
+                quiet_hours,
+                style,
+                data_dir,
+            } => {
+                let dir = resolve_data_dir(data_dir.as_ref());
+                let (hb_en, hb_sec) = match heartbeat_interval {
+                    Some(raw) => parse_interval_opt(raw)?,
+                    None => (None, None),
+                };
+                let input = UpdateBotModeInput {
+                    reactive: *reactive,
+                    heartbeat_enabled: hb_en,
+                    heartbeat_interval_secs: hb_sec,
+                    quiet_hours: if quiet_hours.is_empty() {
+                        None
+                    } else {
+                        Some(quiet_hours.clone())
+                    },
+                    response_style: style.clone(),
+                };
+                let mut params = serde_json::to_value(&input)?;
+                params["bot_id"] = serde_json::Value::String(id.clone());
+                let val = if let Some(res) = try_daemon_call(&dir, "bot_mode_set", params).await {
+                    res?
+                } else {
+                    serde_json::to_value(
+                        open_local_bot_manager(&dir)?
+                            .update_bot_mode(id, input)
+                            .map_err(|e| anyhow!(e))?,
+                    )?
+                };
+                print_value(&val, as_json);
+                Ok(())
+            }
+        },
+        BotCmd::BindWorkflow {
+            id,
+            workflow,
+            mode,
+            workspace,
+            description,
+            events,
+            schedule,
+            notify_target,
+            auto_room,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let binding = BotWorkflowBindingConfig {
+                id: String::new(),
+                workflow_id: workflow.clone(),
+                mode: parse_workflow_mode(mode)?,
+                workspace_id: workspace.clone(),
+                description: description.clone(),
+                events: events.clone(),
+                schedule: schedule.clone(),
+                notify_target: notify_target.clone(),
+                auto_create_room: *auto_room,
+                enabled: true,
+            };
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "bot_bind_workflow",
+                serde_json::json!({ "bot_id": id, "binding": binding }),
+            )
+            .await
+            {
+                res?
+            } else {
+                serde_json::to_value(
+                    open_local_bot_manager(&dir)?
+                        .bind_workflow(id, binding)
+                        .map_err(|e| anyhow!(e))?,
+                )?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        BotCmd::UnbindWorkflow {
+            id,
+            binding_id,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "bot_unbind_workflow",
+                serde_json::json!({ "bot_id": id, "binding_id": binding_id }),
+            )
+            .await
+            {
+                res?
+            } else {
+                serde_json::to_value(
+                    open_local_bot_manager(&dir)?
+                        .unbind_workflow(id, binding_id)
+                        .map_err(|e| anyhow!(e))?,
+                )?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        BotCmd::BindChannel {
+            id,
+            account,
+            dm_policy,
+            group_policy,
+            primary,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let dm = parse_dm_policy(dm_policy)?;
+            let gp = parse_group_policy(group_policy)?;
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "bot_bind_channel",
+                serde_json::json!({
+                    "bot_id": id,
+                    "account_id": account,
+                    "dm_policy": dm,
+                    "group_policy": gp,
+                    "is_primary": primary,
+                }),
+            )
+            .await
+            {
+                res?
+            } else {
+                serde_json::to_value(
+                    open_local_bot_manager(&dir)?
+                        .bind_channel(id, account, dm, gp, *primary)
+                        .map_err(|e| anyhow!(e))?,
+                )?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        BotCmd::UnbindChannel {
+            id,
+            account,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "bot_unbind_channel",
+                serde_json::json!({ "bot_id": id, "account_id": account }),
+            )
+            .await
+            {
+                res?
+            } else {
+                serde_json::to_value(
+                    open_local_bot_manager(&dir)?
+                        .unbind_channel(id, account)
+                        .map_err(|e| anyhow!(e))?,
+                )?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        BotCmd::Memory { sub: mem_sub } => match mem_sub {
+            BotMemoryCmd::List { id, data_dir } => {
+                let dir = resolve_data_dir(data_dir.as_ref());
+                let val = if let Some(res) =
+                    try_daemon_call(&dir, "bot_memory_list", serde_json::json!({ "bot_id": id }))
+                        .await
+                {
+                    res?
+                } else {
+                    serde_json::to_value(
+                        open_local_bot_manager(&dir)?
+                            .list_memory_files(id)
+                            .map_err(|e| anyhow!(e))?,
+                    )?
+                };
+                print_value(&val, as_json);
+                Ok(())
+            }
+            BotMemoryCmd::Read { id, file, data_dir } => {
+                let dir = resolve_data_dir(data_dir.as_ref());
+                let val = if let Some(res) = try_daemon_call(
+                    &dir,
+                    "bot_memory_read",
+                    serde_json::json!({ "bot_id": id, "file": file }),
+                )
+                .await
+                {
+                    res?
+                } else {
+                    let content = open_local_bot_manager(&dir)?
+                        .read_memory_file(id, file)
+                        .map_err(|e| anyhow!(e))?;
+                    serde_json::json!({ "bot_id": id, "file": file, "content": content })
+                };
+                if as_json {
+                    print_value(&val, true);
+                } else if let Some(c) = val["content"].as_str() {
+                    print!("{c}");
+                }
+                Ok(())
+            }
+            BotMemoryCmd::Write {
+                id,
+                file,
+                content,
+                content_file,
+                data_dir,
+            } => {
+                let body = match (content, content_file) {
+                    (Some(c), _) => c.clone(),
+                    (None, Some(p)) => fs::read_to_string(p)
+                        .with_context(|| format!("读取 `{}` 失败", p.display()))?,
+                    (None, None) => {
+                        return Err(anyhow!("请提供 `--content` 或 `--content-file`"));
+                    }
+                };
+                let dir = resolve_data_dir(data_dir.as_ref());
+                if let Some(res) = try_daemon_call(
+                    &dir,
+                    "bot_memory_write",
+                    serde_json::json!({ "bot_id": id, "file": file, "content": body }),
+                )
+                .await
+                {
+                    res?;
+                } else {
+                    open_local_bot_manager(&dir)?
+                        .write_memory_file(id, file, &body)
+                        .map_err(|e| anyhow!(e))?;
+                }
+                print_value(
+                    &serde_json::json!({ "ok": true, "bot_id": id, "file": file }),
+                    as_json,
+                );
+                Ok(())
+            }
+        },
+        BotCmd::Chat {
+            id,
+            message,
+            session,
+            profile,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let req = BotTurnRequest {
+                bot_id: id.clone(),
+                message: message.clone(),
+                session_scope: session.clone(),
+                profile: profile.clone(),
+            };
+            let val = if let Some(res) =
+                try_daemon_call(&dir, "bot_chat", serde_json::to_value(&req)?).await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let resp = run_bot_turn(&backend.zpf_host, &backend.store, &backend.bots, req)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(resp)?
+            };
+            if as_json {
+                print_value(&val, true);
+            } else if let Some(reply) = val["reply"].as_str() {
+                println!("{reply}");
+            }
+            Ok(())
+        }
+        BotCmd::RunHeartbeat { id, data_dir } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) =
+                try_daemon_call(&dir, "bot_run_heartbeat", serde_json::json!({ "bot_id": id }))
+                    .await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let resp = run_heartbeat(&backend.zpf_host, &backend.store, &backend.bots, id)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(resp)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        BotCmd::Audit {
+            id,
+            limit,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "bot_audit_list",
+                serde_json::json!({ "bot_id": id, "limit": limit }),
+            )
+            .await
+            {
+                res?
+            } else {
+                serde_json::to_value(
+                    open_local_bot_manager(&dir)?
+                        .list_audit_logs(id, *limit)
+                        .map_err(|e| anyhow!(e))?,
+                )?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+    }
+}
+
+pub async fn run_action_command(sub: &ActionCmd, as_json: bool) -> Result<()> {
+    match sub {
+        ActionCmd::Add {
+            title,
+            description,
+            priority,
+            owner,
+            creator_bot,
+            flow,
+            room,
+            due,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let (owner_kind, owner_ref) = parse_owner(owner);
+            let input = CreateActionItemInput {
+                title: title.clone(),
+                description: description.clone(),
+                priority: parse_priority(priority)?,
+                owner_kind,
+                owner_ref,
+                creator_bot_id: creator_bot.clone(),
+                source: "manual".to_string(),
+                linked_workspace_id: None,
+                linked_flow_id: flow.clone(),
+                linked_room_id: room.clone(),
+                linked_external_chat_id: None,
+                due_at: due.clone(),
+                next_followup_at: None,
+            };
+            let val = if let Some(res) =
+                try_daemon_call(&dir, "action_add", serde_json::to_value(&input)?).await
+            {
+                res?
+            } else {
+                serde_json::to_value(
+                    open_local_bot_manager(&dir)?
+                        .create_action_item(input)
+                        .map_err(|e| anyhow!(e))?,
+                )?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        ActionCmd::List {
+            status,
+            owner,
+            flow,
+            room,
+            active_only,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let filter = ActionItemFilter {
+                status: match status {
+                    Some(s) => Some(parse_action_status(s)?),
+                    None => None,
+                },
+                owner_ref: owner.clone(),
+                flow_id: flow.clone(),
+                room_id: room.clone(),
+                active_only: *active_only,
+            };
+            let val = if let Some(res) =
+                try_daemon_call(&dir, "action_list", serde_json::to_value(&filter)?).await
+            {
+                res?
+            } else {
+                serde_json::to_value(
+                    open_local_bot_manager(&dir)?
+                        .list_action_items(&filter)
+                        .map_err(|e| anyhow!(e))?,
+                )?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        ActionCmd::Update {
+            id,
+            status,
+            note,
+            data_dir,
+        } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let st = parse_action_status(status)?;
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "action_update",
+                serde_json::json!({ "id": id, "status": st, "note": note }),
+            )
+            .await
+            {
+                res?
+            } else {
+                serde_json::to_value(
+                    open_local_bot_manager(&dir)?
+                        .update_action_item_status(id, st, note.as_deref())
+                        .map_err(|e| anyhow!(e))?,
+                )?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        ActionCmd::Done { id, note, data_dir } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "action_done",
+                serde_json::json!({ "id": id, "note": note }),
+            )
+            .await
+            {
+                res?
+            } else {
+                serde_json::to_value(
+                    open_local_bot_manager(&dir)?
+                        .update_action_item_status(id, ActionItemStatus::Done, note.as_deref())
+                        .map_err(|e| anyhow!(e))?,
+                )?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+    }
+}

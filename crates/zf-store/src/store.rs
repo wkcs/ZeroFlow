@@ -483,7 +483,7 @@ pub struct SessionRuntimeBindingRecord {
 
 #[derive(Clone)]
 pub struct Store {
-    conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
 }
 
 impl Store {

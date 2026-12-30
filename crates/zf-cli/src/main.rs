@@ -410,12 +410,30 @@ enum TopCmd {
         #[command(subcommand)]
         sub: PluginCmd,
     },
+    /// 管理单例无头常驻守护进程（`zf daemon`，仅监听用户级本地 IPC）
+    Daemon {
+        #[command(subcommand)]
+        sub: zf_cli::bot_cli::DaemonCmd,
+    },
+    /// 自由创建与管理可组合 Bot 助手（无写死角色与工作模式）
+    Bot {
+        #[command(subcommand)]
+        sub: zf_cli::bot_cli::BotCmd,
+    },
+    /// 管理跨会话/跨工作流/跨群聊跟踪的一等行动项
+    Action {
+        #[command(subcommand)]
+        sub: zf_cli::bot_cli::ActionCmd,
+    },
     /// 启动 ZeroFlow 远端无头工作台服务（供桌面端 SSH / WSL 远程窗口直连，零开放端口）
     #[command(hide = true)]
     Serve {
         /// 以标准输入输出多路复用 JSON-RPC + 事件流模式运行（默认模式）
         #[arg(long, default_value_t = true)]
         stdio: bool,
+        /// 附着到本机常驻 `zf daemon`（若未启动则自动后台拉起），供远端复用常驻 Bot 与 IM 连接
+        #[arg(long)]
+        attach: bool,
         /// 覆盖远端 ZEROFLOW_HOME 数据目录（缺省 ~/.zeroflow）
         #[arg(long)]
         data_dir: Option<PathBuf>,
@@ -2197,8 +2215,23 @@ async fn main() -> Result<()> {
         return run_plugin_command(sub, output_format).await;
     }
 
+    if let TopCmd::Daemon { sub } = &cli.cmd {
+        return zf_cli::bot_cli::run_daemon_command(sub, output_format == CliOutputFormat::Json)
+            .await;
+    }
+
+    if let TopCmd::Bot { sub } = &cli.cmd {
+        return zf_cli::bot_cli::run_bot_command(sub, output_format == CliOutputFormat::Json).await;
+    }
+
+    if let TopCmd::Action { sub } = &cli.cmd {
+        return zf_cli::bot_cli::run_action_command(sub, output_format == CliOutputFormat::Json)
+            .await;
+    }
+
     if let TopCmd::Serve {
         stdio: _,
+        attach,
         data_dir,
         builtins_root,
         info,
@@ -2207,6 +2240,12 @@ async fn main() -> Result<()> {
         if *info {
             println!("{}", zf_workbench::server::server_info_json());
             return Ok(());
+        }
+        if *attach {
+            let dir = data_dir
+                .clone()
+                .unwrap_or_else(|| zf_workbench::resolve_zeroflow_home_dir(None));
+            return zf_workbench::daemon::attach_stdio_to_daemon(dir, builtins_root.clone()).await;
         }
         return zf_workbench::server::run_stdio_server(data_dir.clone(), builtins_root.clone())
             .await;
@@ -3176,6 +3215,9 @@ async fn main() -> Result<()> {
         | TopCmd::Validate { .. }
         | TopCmd::Doctor
         | TopCmd::Serve { .. }
+        | TopCmd::Daemon { .. }
+        | TopCmd::Bot { .. }
+        | TopCmd::Action { .. }
         | TopCmd::Market { .. }
         | TopCmd::UiMcp { .. }
         | TopCmd::Hook { .. }

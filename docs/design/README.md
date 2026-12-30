@@ -40,8 +40,9 @@
 | 12 | [v6.0 四维工程优化：Superpowers 工作流与 RSI 自进化架构](12-v6-四维工程优化-Superpowers工作流与RSI自进化架构.md) | 官方 Superpowers 插件包、7 维 RSI 复盘与正则化提案闭环 |
 | 13 | [编排控制面审计报告与整改方案](13-编排控制面审计报告与整改方案.md) | 7 层 32 个提示词注入点全景、9 个底层功能性缺陷、三类现象根因链、三层契约整改策略与提示词模板化设计 |
 | 14 | [v7.0 通用控制面重构与五维工程架构](14-v7-通用控制面重构与五维工程架构.md) | 领域无关通用控制面重构：统一交付件血缘脊柱、三档编排与 Wave/活图、`minijinja` 整页模板、CapabilityProfile 与四层晚绑定门禁、黑匣子可维可测与真闭环 RSI、极简 CLI 与 Superpowers 去壳留魂参考案例 |
+| 15 | [v8.0 Bot 助手底座、`zf daemon` 无头常驻与全双工 IM 群聊架构](15-v8-Bot助手底座与全双工IM群聊架构.md) | 能力底座不定义 Bot、单例无头 `zf daemon`（零端口面）、复用 BYOS Runtime 插件、多飞书机器人 `zeroflow:channel@1.0.0` 契约、`CollaborationRoom` 双向桥接与全局去重、行动项与 CLI 管理规范 |
 
-关联架构决策记录见 [`docs/adr/`](../adr/README.md)（ADR-001 ~ ADR-010）。
+关联架构决策记录见 [`docs/adr/`](../adr/README.md)（ADR-001 ~ ADR-011）。
 
 ---
 
@@ -102,6 +103,11 @@ flowchart TB
 | 人工审核交付件 | Human Review Deliverable | 人类提交 `ArtifactReview` 裁决后固化的不可变文档 `.zf-reviews/<artifact>.review.v<ver>.r<round>.md`，绑定被审交付件 `version` 与 `blake3`，更新版本后旧审核件自动失效（`stale`） |
 | `zeroflow-ui` 极简 MCP | UI Interaction MCP (`zf ui-mcp`) | 仅暴露 `zf_ask`、`zf_review_request`、`zf_permission_request` 3 个全员通用强 UI 阻塞交互工具的薄 MCP 层（无角色裁剪，带 15s progress 保活心跳，同源保留 CLI 兜底） |
 | 作用域令牌 | Run Token (`ZF_RUN_TOKEN`) | 绑定活跃 `agent_run_id` 生命周期的本地 IPC 令牌，控制角色权限与作用域边界 |
+| Bot（助手） | Bot | 位于工作流之上的长期常驻可组合代理实体；ZeroFlow 只提供能力原语（记忆、工作模式、权限、绑定），不预定义写死 Bot 角色 |
+| 协作群聊 | CollaborationRoom | 以本地为真相源的多人 + 多 Bot 协同空间，含共享黑板、防循环委托调度，可双向桥接外部飞书群 |
+| 行动项 | ActionItem | 跨会话/跨工作流/跨群聊持久化跟踪的一等承诺与待办实体，支持事件自动消项与 Heartbeat 周期催办 |
+| 无头守护进程 | `zf daemon` | 独家持有 `WorkbenchBackend`、Bot 引擎与 IM 长连接的单例常驻进程，通过用户级本地 IPC 服务桌面端、CLI 与 SSH |
+| 全双工通道插件 | `zeroflow:channel@1.0.0` | 支持长连接、交互卡片回调、查人、建群与多机器人同群管理的可插拔 IM 通道 ZPF 契约 |
 
 ---
 

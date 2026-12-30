@@ -5186,6 +5186,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "zf-bot"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "uuid",
+ "zf-contracts",
+ "zf-host",
+ "zf-orchestrator",
+ "zf-store",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
 name = "zf-checker-builtin"
 version = "0.1.0"
 dependencies = [
@@ -5207,6 +5228,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "zf-bot",
  "zf-contracts",
  "zf-engine",
  "zf-host",
@@ -5227,6 +5249,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+ "toml 0.8.23",
  "yaml-rust",
  "zpf-bindgen",
  "zpf-codec",
@@ -5574,6 +5597,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "uuid",
+ "zf-bot",
  "zf-contracts",
  "zf-engine",
  "zf-host",

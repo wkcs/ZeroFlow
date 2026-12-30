@@ -36,6 +36,36 @@ pub fn default_socket_endpoint(tag: &str) -> String {
     }
 }
 
+/// 生成 `zf daemon` 单例守护进程的稳定用户级 IPC 端点（零 TCP/UDP 端口）。
+///
+/// - Unix：`<data_dir>/daemon.sock`（绑定后设为 `0600`）
+/// - Windows：`\\.\pipe\zeroflow-daemon-<data_dir 哈希前 12 位>`（绑定 SID DACL 与拒绝远端连接）
+pub fn daemon_socket_endpoint(data_dir: &std::path::Path) -> String {
+    #[cfg(windows)]
+    {
+        let canonical = data_dir
+            .canonicalize()
+            .unwrap_or_else(|_| data_dir.to_path_buf());
+        let hash = blake3::hash(canonical.to_string_lossy().as_bytes())
+            .to_hex()
+            .to_string();
+        format!(r"\\.\pipe\zeroflow-daemon-{}", &hash[..12])
+    }
+    #[cfg(not(windows))]
+    {
+        data_dir.join("daemon.sock").display().to_string()
+    }
+}
+
+/// 复用当前用户 SID DACL 策略创建受保护的 Windows Named Pipe 实例（供 `zf daemon` 复用）。
+#[cfg(windows)]
+pub fn create_secured_pipe(
+    endpoint: &str,
+    first_instance: bool,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    win_pipe_security::create_secured_pipe(endpoint, first_instance)
+}
+
 pub struct IpcServerHandle {
     pub endpoint: String,
     shutdown_tx: Option<oneshot::Sender<()>>,

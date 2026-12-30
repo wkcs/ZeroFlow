@@ -2,6 +2,7 @@
 
 pub mod assets;
 pub mod copilot;
+pub mod daemon;
 pub mod notifier;
 pub mod protocol;
 pub mod server;

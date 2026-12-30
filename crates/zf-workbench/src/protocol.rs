@@ -1526,6 +1526,244 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.svc_import_template_from_path(&p.source_path)?)
         }
+        // ============================================================
+        // v8.0 zf daemon / Bot 可组合助手底座 / ActionItem RPC
+        // ============================================================
+        "daemon_status" => to_json(backend.daemon_status_dto().await),
+        "daemon_shutdown" => {
+            backend.request_daemon_shutdown().await?;
+            Ok(serde_json::Value::Null)
+        }
+        "bot_create" => {
+            let input: zf_bot::CreateBotInput = parse_params(params)?;
+            to_json(backend.bots.create_bot(input)?)
+        }
+        "bot_list" => {
+            #[derive(Deserialize, Default)]
+            struct P {
+                #[serde(default)]
+                tag: Option<String>,
+                #[serde(default)]
+                enabled_only: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.list_bots(p.tag.as_deref(), p.enabled_only)?)
+        }
+        "bot_show" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.get_bot_detail(&p.bot_id)?)
+        }
+        "bot_update" => {
+            #[derive(Deserialize)]
+            struct P {
+                config: zf_contracts::bot::BotConfig,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.update_bot_config(p.config)?)
+        }
+        "bot_patch" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                key: String,
+                value: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.patch_bot_config(&p.bot_id, &p.key, &p.value)?)
+        }
+        "bot_mode_set" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                #[serde(flatten)]
+                input: zf_bot::UpdateBotModeInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.update_bot_mode(&p.bot_id, p.input)?)
+        }
+        "bot_clone" => {
+            #[derive(Deserialize)]
+            struct P {
+                src_bot_id: String,
+                new_bot_id: String,
+                #[serde(default)]
+                new_name: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.clone_bot(&p.src_bot_id, &p.new_bot_id, p.new_name.as_deref())?)
+        }
+        "bot_delete" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                #[serde(default)]
+                purge_memory: bool,
+            }
+            let p: P = parse_params(params)?;
+            backend.bots.delete_bot(&p.bot_id, p.purge_memory)?;
+            Ok(serde_json::Value::Null)
+        }
+        "bot_set_enabled" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                enabled: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.set_enabled(&p.bot_id, p.enabled)?)
+        }
+        "bot_bind_workflow" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                binding: zf_contracts::bot::BotWorkflowBindingConfig,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.bind_workflow(&p.bot_id, p.binding)?)
+        }
+        "bot_unbind_workflow" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                binding_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.unbind_workflow(&p.bot_id, &p.binding_id)?)
+        }
+        "bot_bind_channel" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                account_id: String,
+                #[serde(default)]
+                dm_policy: zf_contracts::bot::DmPolicy,
+                #[serde(default)]
+                group_policy: zf_contracts::bot::GroupAccessPolicy,
+                #[serde(default)]
+                is_primary: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.bind_channel(
+                &p.bot_id,
+                &p.account_id,
+                p.dm_policy,
+                p.group_policy,
+                p.is_primary,
+            )?)
+        }
+        "bot_unbind_channel" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                account_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.unbind_channel(&p.bot_id, &p.account_id)?)
+        }
+        "bot_memory_list" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.list_memory_files(&p.bot_id)?)
+        }
+        "bot_memory_read" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                file: String,
+            }
+            let p: P = parse_params(params)?;
+            let content = backend.bots.read_memory_file(&p.bot_id, &p.file)?;
+            Ok(serde_json::json!({
+                "bot_id": p.bot_id,
+                "file": p.file,
+                "content": content,
+            }))
+        }
+        "bot_memory_write" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                file: String,
+                content: String,
+            }
+            let p: P = parse_params(params)?;
+            backend
+                .bots
+                .write_memory_file(&p.bot_id, &p.file, &p.content)?;
+            Ok(serde_json::Value::Null)
+        }
+        "bot_chat" => {
+            let req: zf_bot::BotTurnRequest = parse_params(params)?;
+            to_json(zf_bot::run_bot_turn(&backend.zpf_host, &backend.store, &backend.bots, req).await?)
+        }
+        "bot_run_heartbeat" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                zf_bot::run_heartbeat(&backend.zpf_host, &backend.store, &backend.bots, &p.bot_id)
+                    .await?,
+            )
+        }
+        "bot_audit_list" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                #[serde(default = "default_audit_limit")]
+                limit: usize,
+            }
+            fn default_audit_limit() -> usize {
+                50
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.list_audit_logs(&p.bot_id, p.limit)?)
+        }
+        "action_add" => {
+            let input: zf_bot::CreateActionItemInput = parse_params(params)?;
+            to_json(backend.bots.create_action_item(input)?)
+        }
+        "action_list" => {
+            let filter: zf_store::ActionItemFilter = parse_params(params)?;
+            to_json(backend.bots.list_action_items(&filter)?)
+        }
+        "action_update" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+                status: zf_contracts::bot::ActionItemStatus,
+                #[serde(default)]
+                note: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .bots
+                    .update_action_item_status(&p.id, p.status, p.note.as_deref())?,
+            )
+        }
+        "action_done" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+                #[serde(default)]
+                note: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.bots.update_action_item_status(
+                &p.id,
+                zf_contracts::bot::ActionItemStatus::Done,
+                p.note.as_deref(),
+            )?)
+        }
         other => Err(format!("未知远端 RPC 方法: `{other}`")),
     }
 }

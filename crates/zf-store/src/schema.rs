@@ -546,4 +546,190 @@ CREATE TABLE IF NOT EXISTS session_runtime_bindings (
     PRIMARY KEY(flow_id, scope_key),
     FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
 );
+
+-- ============================================================
+-- v8.0 Bot 可组合助手底座、全双工 IM 通道、协作群聊与行动项表
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS bots (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    runtime_id TEXT,
+    model TEXT,
+    config_path TEXT NOT NULL,
+    config_hash TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS channel_accounts (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    region TEXT NOT NULL DEFAULT 'feishu',
+    transport TEXT NOT NULL DEFAULT 'websocket',
+    app_id TEXT NOT NULL DEFAULT '',
+    secret_ref TEXT NOT NULL DEFAULT '',
+    bot_external_id TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'disconnected',
+    last_error TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bot_channel_bindings (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    dm_policy TEXT NOT NULL DEFAULT 'pairing',
+    group_policy TEXT NOT NULL DEFAULT 'allowlist',
+    require_mention INTEGER NOT NULL DEFAULT 1,
+    ignore_mention_all INTEGER NOT NULL DEFAULT 1,
+    allowed_chats_json TEXT NOT NULL DEFAULT '[]',
+    allowed_users_json TEXT NOT NULL DEFAULT '[]',
+    is_primary INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY(bot_id) REFERENCES bots(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_channel_bindings_bot ON bot_channel_bindings(bot_id);
+CREATE INDEX IF NOT EXISTS idx_bot_channel_bindings_account ON bot_channel_bindings(account_id);
+
+CREATE TABLE IF NOT EXISTS bot_workflow_bindings (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    workflow_id TEXT NOT NULL,
+    workspace_id TEXT,
+    mode TEXT NOT NULL DEFAULT 'trigger',
+    description TEXT NOT NULL DEFAULT '',
+    events_json TEXT NOT NULL DEFAULT '[]',
+    schedule_cron TEXT,
+    notify_target TEXT,
+    auto_create_room INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    FOREIGN KEY(bot_id) REFERENCES bots(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_workflow_bindings_bot ON bot_workflow_bindings(bot_id);
+
+CREATE TABLE IF NOT EXISTS collaboration_rooms (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    topic TEXT NOT NULL DEFAULT '',
+    blackboard_json TEXT NOT NULL DEFAULT '{}',
+    primary_bot_id TEXT,
+    external_channel_kind TEXT,
+    external_account_id TEXT,
+    external_chat_id TEXT,
+    max_bot_hops INTEGER NOT NULL DEFAULT 3,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS room_members (
+    room_id TEXT NOT NULL,
+    member_kind TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    external_id TEXT,
+    bound_account_id TEXT,
+    joined_at TEXT NOT NULL,
+    PRIMARY KEY(room_id, member_kind, member_id),
+    FOREIGN KEY(room_id) REFERENCES collaboration_rooms(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS room_messages (
+    id TEXT PRIMARY KEY,
+    room_id TEXT NOT NULL,
+    sender_kind TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    external_message_id TEXT,
+    reply_to_id TEXT,
+    hop_depth INTEGER NOT NULL DEFAULT 0,
+    content_json TEXT NOT NULL DEFAULT '{}',
+    card_state_json TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(room_id) REFERENCES collaboration_rooms(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_room_messages_room ON room_messages(room_id, created_at);
+
+CREATE TABLE IF NOT EXISTS action_items (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    priority TEXT NOT NULL DEFAULT 'p2',
+    status TEXT NOT NULL DEFAULT 'open',
+    owner_kind TEXT NOT NULL,
+    owner_ref TEXT NOT NULL,
+    creator_bot_id TEXT,
+    source TEXT NOT NULL DEFAULT 'manual',
+    linked_workspace_id TEXT,
+    linked_flow_id TEXT,
+    linked_room_id TEXT,
+    linked_external_chat_id TEXT,
+    due_at TEXT,
+    next_followup_at TEXT,
+    last_nudged_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_action_items_status ON action_items(status, priority, due_at);
+CREATE INDEX IF NOT EXISTS idx_action_items_owner ON action_items(owner_kind, owner_ref);
+CREATE INDEX IF NOT EXISTS idx_action_items_flow ON action_items(linked_flow_id);
+
+CREATE TABLE IF NOT EXISTS bot_routines (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    routine_key TEXT NOT NULL,
+    cron_expr TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_run_at TEXT,
+    next_run_at TEXT,
+    last_status TEXT,
+    FOREIGN KEY(bot_id) REFERENCES bots(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_routines_bot ON bot_routines(bot_id);
+
+CREATE TABLE IF NOT EXISTS bot_audit_logs (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    risk_level TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    target_ref TEXT,
+    payload_summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(bot_id) REFERENCES bots(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_audit_logs_bot ON bot_audit_logs(bot_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS channel_pairings (
+    code TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    external_user_id TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(account_id) REFERENCES channel_accounts(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS inbound_dedup (
+    dedup_key TEXT PRIMARY KEY,
+    channel_kind TEXT NOT NULL,
+    external_chat_id TEXT NOT NULL,
+    external_message_id TEXT NOT NULL,
+    first_account_id TEXT NOT NULL,
+    resolved_room_id TEXT,
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbound_dedup_created ON inbound_dedup(created_at);
 "#;

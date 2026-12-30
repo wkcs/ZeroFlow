@@ -1,6 +1,7 @@
 //! ZeroFlow 领域契约、WIT 强类型绑定、DSL/Plan 解析器与协议模型。
 
 pub mod agent;
+pub mod bot;
 pub mod dsl;
 pub mod expr;
 pub mod hook_rules;
