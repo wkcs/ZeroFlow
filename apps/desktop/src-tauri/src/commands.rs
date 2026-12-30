@@ -4190,6 +4190,91 @@ pub async fn room_archive(
     }
 }
 
+// ============================================================================
+// v8.0 M4：工作流优化闭环与 Daemon 启停控制命令
+// ============================================================================
+
+#[tauri::command]
+pub async fn bot_optimize_workflow(
+    window: Window,
+    router: State<'_, AppRouter>,
+    bot_id: String,
+    workflow_id: String,
+    instruction: Option<String>,
+    current_yaml_override: Option<String>,
+    runtime_id_override: Option<String>,
+) -> Result<zf_workbench::bot_ops::WorkflowOptimizationReportDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_bot_optimize_workflow(
+                    &bot_id,
+                    &workflow_id,
+                    instruction.as_deref(),
+                    current_yaml_override.as_deref(),
+                    runtime_id_override.as_deref(),
+                )
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "bot_optimize_workflow",
+                serde_json::json!({
+                    "bot_id": bot_id,
+                    "workflow_id": workflow_id,
+                    "instruction": instruction,
+                    "current_yaml_override": current_yaml_override,
+                    "runtime_id_override": runtime_id_override,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn daemon_start_background(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<zf_workbench::daemon::DaemonStatusDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => zf_workbench::daemon::spawn_daemon_background(
+            &router.local.data_dir,
+            Some(&router.local.builtins_root),
+        )
+        .await
+        .map_err(|e| e.to_string()),
+        WindowBackend::Remote(sess) => sess.call_typed("daemon_status", serde_json::json!({})).await,
+    }
+}
+
+#[tauri::command]
+pub async fn daemon_stop(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            if let Ok(mut client) =
+                zf_workbench::daemon::DaemonClient::connect(&router.local.data_dir).await
+            {
+                let _ = client
+                    .call("daemon_shutdown", serde_json::json!({}))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed("daemon_shutdown", serde_json::json!({}))
+                .await?;
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{save_export_image, validate_external_url};

@@ -20,7 +20,8 @@ use zf_contracts::bot::{
 };
 use zf_store::{ActionItemFilter, Store};
 use zf_workbench::daemon::{
-    daemon_log_path, probe_status, run_daemon, spawn_daemon_background, DaemonClient,
+    daemon_log_path, install_daemon_service, probe_status, run_daemon, spawn_daemon_background,
+    uninstall_daemon_service, DaemonClient,
 };
 use zf_workbench::{
     resolve_or_materialize_builtins_root, resolve_zeroflow_home_dir, WorkbenchBackend,
@@ -62,6 +63,20 @@ pub enum DaemonCmd {
     Logs {
         #[arg(long, default_value_t = 100)]
         tail: usize,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 安装用户级开机自启系统服务（launchd / systemd --user / Windows 计划任务）
+    InstallService {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 卸载用户级开机自启系统服务
+    UninstallService {
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
@@ -547,6 +562,86 @@ pub enum RoomCmd {
     },
 }
 
+/// 高内聚正交控制面命令（供 Bot 与人类统一操纵 ZeroFlow 全量能力）。
+#[derive(Subcommand, Debug)]
+pub enum CtlCmd {
+    /// 查看全局态势聚合（工作区、流数量、待审批数、活跃行动项数）
+    Overview,
+    /// 列出工作流实例
+    Flows {
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+    /// 查看单条工作流详情
+    InspectFlow {
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        flow: String,
+    },
+    /// 从 YAML 文件发起新工作流
+    StartFlow {
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        workflow_yaml: PathBuf,
+        #[arg(long, default_value = "{}")]
+        inputs: String,
+    },
+    /// 发起普通对话会话
+    StartChat {
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// 向运行中的工作流编排器发送调控指令
+    SteerFlow {
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        flow: String,
+        message: String,
+    },
+    /// 恢复异常或停滞的工作流
+    RecoverFlow {
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        flow: String,
+    },
+    /// 查看待处理审批单
+    Approvals {
+        #[arg(long)]
+        flow: Option<String>,
+    },
+    /// 执行工作流优化闭环体检并生成带量化证据的 YAML 草案
+    OptimizeWorkflow {
+        #[arg(long)]
+        bot: String,
+        #[arg(long)]
+        workflow: String,
+        #[arg(long)]
+        instruction: Option<String>,
+        #[arg(long)]
+        yaml_file: Option<PathBuf>,
+    },
+    /// 查询工程度量摘要
+    Metrics {
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        flow: Option<String>,
+    },
+    /// 查询 RSI 自进化改进提案
+    Rsi {
+        #[arg(long)]
+        status: Option<String>,
+    },
+}
+
 fn resolve_data_dir(opt: Option<&PathBuf>) -> PathBuf {
     match opt {
         Some(p) => p.clone(),
@@ -754,6 +849,18 @@ pub async fn run_daemon_command(sub: &DaemonCmd, as_json: bool) -> Result<()> {
                     println!("{l}");
                 }
             }
+            Ok(())
+        }
+        DaemonCmd::InstallService { dry_run, data_dir } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let dto = install_daemon_service(&dir, *dry_run)?;
+            print_value(&serde_json::to_value(dto)?, as_json);
+            Ok(())
+        }
+        DaemonCmd::UninstallService { dry_run, data_dir } => {
+            let dir = resolve_data_dir(data_dir.as_ref());
+            let dto = uninstall_daemon_service(&dir, *dry_run)?;
+            print_value(&serde_json::to_value(dto)?, as_json);
             Ok(())
         }
     }
@@ -1906,6 +2013,420 @@ pub async fn run_room_command(sub: &RoomCmd, as_json: bool) -> Result<()> {
                     .map_err(|e| anyhow!(e))?;
                 backend.shutdown_shared().await;
                 serde_json::to_value(res)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+    }
+}
+
+async fn enforce_bot_policy_if_needed(
+    dir: &Path,
+    as_bot: Option<&str>,
+    action: &str,
+    workspace: Option<&str>,
+    workflow: Option<&str>,
+    target_ref: Option<&str>,
+    summary: &str,
+    as_json: bool,
+) -> Result<bool> {
+    let Some(bot_id) = as_bot.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(true);
+    };
+    let check_val = if let Some(res) = try_daemon_call(
+        dir,
+        "bot_policy_check",
+        serde_json::json!({
+            "bot_id": bot_id,
+            "action": action,
+            "target_workspace": workspace,
+            "target_workflow": workflow,
+            "target_ref": target_ref,
+            "summary": summary,
+        }),
+    )
+    .await
+    {
+        res?
+    } else {
+        let mgr = open_local_bot_manager(dir)?;
+        let cfg = mgr.get_bot_config(bot_id).map_err(|e| anyhow!(e))?;
+        let store = Store::open(&dir.join("desktop.db"))?;
+        let r = zf_bot::BotPolicyGuard::evaluate_and_audit(
+            &store,
+            &cfg,
+            action,
+            None,
+            workspace,
+            workflow,
+            target_ref,
+            summary,
+        )
+        .map_err(|e| anyhow!(e))?;
+        serde_json::json!({
+            "decision": match r.decision {
+                zf_contracts::bot::AutonomyDecision::Allow => "allow",
+                zf_contracts::bot::AutonomyDecision::Confirm => "confirm",
+                zf_contracts::bot::AutonomyDecision::Deny => "deny",
+            },
+            "risk_level": r.risk_level,
+            "reason": r.reason,
+            "audit_id": r.audit_id,
+        })
+    };
+
+    if check_val["decision"].as_str() != Some("allow") {
+        print_value(
+            &serde_json::json!({
+                "status": "policy_blocked",
+                "bot_id": bot_id,
+                "action": action,
+                "policy": check_val,
+            }),
+            as_json,
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+pub async fn run_ctl_command(
+    sub: &CtlCmd,
+    as_bot: Option<&str>,
+    data_dir: Option<&PathBuf>,
+    as_json: bool,
+) -> Result<()> {
+    let dir = resolve_data_dir(data_dir);
+    match sub {
+        CtlCmd::Overview => {
+            if !enforce_bot_policy_if_needed(&dir, as_bot, "read_state", None, None, None, "ctl overview", as_json).await? {
+                return Ok(());
+            }
+            let val = if let Ok(mut client) = DaemonClient::connect(&dir).await {
+                let workspaces = client.call("list_workspaces", serde_json::json!({})).await?;
+                let flows = client.call("list_all_flows_overview", serde_json::json!({})).await?;
+                let approvals = client.call("list_approvals", serde_json::json!({})).await?;
+                let actions = client
+                    .call("action_list", serde_json::json!({ "active_only": true }))
+                    .await?;
+                let bots = client.call("bot_list", serde_json::json!({})).await?;
+                serde_json::json!({
+                    "mode": "daemon",
+                    "workspace_count": workspaces.as_array().map(|a| a.len()).unwrap_or(0),
+                    "flow_count": flows.as_array().map(|a| a.len()).unwrap_or(0),
+                    "pending_approvals": approvals.as_array().map(|a| a.iter().filter(|x| x["status"] == "pending").count()).unwrap_or(0),
+                    "active_actions": actions.as_array().map(|a| a.len()).unwrap_or(0),
+                    "bot_count": bots.as_array().map(|a| a.len()).unwrap_or(0),
+                })
+            } else {
+                let store = Store::open(&dir.join("desktop.db"))?;
+                let workspaces = store.list_workspaces().unwrap_or_default();
+                let mut flow_count = 0usize;
+                for ws in &workspaces {
+                    flow_count += store.list_flows_by_workspace(&ws.id).map(|v| v.len()).unwrap_or(0);
+                }
+                let active_actions = store
+                    .list_action_items(&ActionItemFilter {
+                        active_only: true,
+                        ..Default::default()
+                    })
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let bot_count = store.list_bots(None, false).map(|v| v.len()).unwrap_or(0);
+                serde_json::json!({
+                    "mode": "local",
+                    "workspace_count": workspaces.len(),
+                    "flow_count": flow_count,
+                    "active_actions": active_actions,
+                    "bot_count": bot_count,
+                })
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        CtlCmd::Flows { workspace } => {
+            if !enforce_bot_policy_if_needed(&dir, as_bot, "read_state", workspace.as_deref(), None, None, "ctl flows", as_json).await? {
+                return Ok(());
+            }
+            let val = if let Some(res) = match workspace {
+                Some(ws) => try_daemon_call(&dir, "list_flows", serde_json::json!({ "workspace_id": ws })).await,
+                None => try_daemon_call(&dir, "list_all_flows_overview", serde_json::json!({})).await,
+            } {
+                res?
+            } else {
+                let store = Store::open(&dir.join("desktop.db"))?;
+                if let Some(ws) = workspace {
+                    serde_json::to_value(store.list_flows_by_workspace(ws)?)?
+                } else {
+                    let mut all = Vec::new();
+                    for ws in store.list_workspaces()? {
+                        all.extend(store.list_flows_by_workspace(&ws.id)?);
+                    }
+                    serde_json::to_value(all)?
+                }
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        CtlCmd::InspectFlow { workspace, flow } => {
+            if !enforce_bot_policy_if_needed(&dir, as_bot, "read_state", Some(workspace), None, Some(flow), "ctl inspect-flow", as_json).await? {
+                return Ok(());
+            }
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "get_flow_detail",
+                serde_json::json!({ "workspace_id": workspace, "flow_id": flow }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let detail = backend.svc_get_flow_detail(workspace, flow).await.map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(detail)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        CtlCmd::StartFlow {
+            workspace,
+            workflow_yaml,
+            inputs,
+        } => {
+            if !enforce_bot_policy_if_needed(&dir, as_bot, "start_workflow", Some(workspace), None, None, "ctl start-flow", as_json).await? {
+                return Ok(());
+            }
+            let yaml = fs::read_to_string(workflow_yaml)
+                .with_context(|| format!("读取工作流 YAML `{}` 失败", workflow_yaml.display()))?;
+            let inputs_val: serde_json::Value = serde_json::from_str(inputs)?;
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "start_flow",
+                serde_json::json!({
+                    "workspace_id": workspace,
+                    "workflow_yaml": yaml,
+                    "inputs": inputs_val,
+                }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let out = backend
+                    .svc_start_flow(workspace, &yaml, inputs_val, None)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(out)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        CtlCmd::StartChat {
+            workspace,
+            runtime,
+            model,
+        } => {
+            if !enforce_bot_policy_if_needed(&dir, as_bot, "start_plain_chat", Some(workspace), None, None, "ctl start-chat", as_json).await? {
+                return Ok(());
+            }
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "start_plain_chat",
+                serde_json::json!({
+                    "workspace_id": workspace,
+                    "runtime_id": runtime,
+                    "model_id": model,
+                }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let out = backend
+                    .svc_start_plain_chat(workspace, runtime.as_deref(), model.as_deref())
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(out)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        CtlCmd::SteerFlow {
+            workspace,
+            flow,
+            message,
+        } => {
+            if !enforce_bot_policy_if_needed(&dir, as_bot, "steer_workflow", Some(workspace), None, Some(flow), message, as_json).await? {
+                return Ok(());
+            }
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "chat_orchestrator",
+                serde_json::json!({
+                    "workspace_id": workspace,
+                    "flow_id": flow,
+                    "message": message,
+                }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let out = backend
+                    .svc_chat_orchestrator(workspace, flow, message)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(out)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        CtlCmd::RecoverFlow { workspace, flow } => {
+            if !enforce_bot_policy_if_needed(&dir, as_bot, "steer_workflow", Some(workspace), None, Some(flow), "ctl recover-flow", as_json).await? {
+                return Ok(());
+            }
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "recover_flow",
+                serde_json::json!({ "workspace_id": workspace, "flow_id": flow }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let out = backend
+                    .svc_recover_flow(workspace, flow)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(out)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        CtlCmd::Approvals { flow } => {
+            if !enforce_bot_policy_if_needed(&dir, as_bot, "read_state", None, None, flow.as_deref(), "ctl approvals", as_json).await? {
+                return Ok(());
+            }
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "list_approvals",
+                serde_json::json!({ "flow_id": flow }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let store = Store::open(&dir.join("desktop.db"))?;
+                if let Some(fid) = flow {
+                    serde_json::to_value(store.list_approvals(fid)?)?
+                } else {
+                    let mut all = Vec::new();
+                    for ws in store.list_workspaces()? {
+                        for f in store.list_flows_by_workspace(&ws.id)? {
+                            all.extend(store.list_approvals(&f.flow_id)?);
+                        }
+                    }
+                    serde_json::to_value(all)?
+                }
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        CtlCmd::OptimizeWorkflow {
+            bot,
+            workflow,
+            instruction,
+            yaml_file,
+        } => {
+            let yaml_override = match yaml_file {
+                Some(p) => Some(fs::read_to_string(p)?),
+                None => None,
+            };
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "bot_optimize_workflow",
+                serde_json::json!({
+                    "bot_id": bot,
+                    "workflow_id": workflow,
+                    "instruction": instruction,
+                    "current_yaml_override": yaml_override,
+                }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let report = backend
+                    .svc_bot_optimize_workflow(
+                        bot,
+                        workflow,
+                        instruction.as_deref(),
+                        yaml_override.as_deref(),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(report)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        CtlCmd::Metrics { workspace, flow } => {
+            if !enforce_bot_policy_if_needed(&dir, as_bot, "metrics", workspace.as_deref(), None, flow.as_deref(), "ctl metrics", as_json).await? {
+                return Ok(());
+            }
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "get_metrics_summary",
+                serde_json::json!({ "workspace_id": workspace, "flow_id": flow }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let builtins = resolve_or_materialize_builtins_root(&dir)?;
+                let backend = WorkbenchBackend::boot(dir, builtins).await?;
+                let out = backend
+                    .svc_get_metrics_summary(flow.as_deref())
+                    .map_err(|e| anyhow!(e))?;
+                backend.shutdown_shared().await;
+                serde_json::to_value(out)?
+            };
+            print_value(&val, as_json);
+            Ok(())
+        }
+        CtlCmd::Rsi { status } => {
+            if !enforce_bot_policy_if_needed(&dir, as_bot, "read_state", None, None, None, "ctl rsi", as_json).await? {
+                return Ok(());
+            }
+            let val = if let Some(res) = try_daemon_call(
+                &dir,
+                "list_rsi_proposals",
+                serde_json::json!({ "status": status }),
+            )
+            .await
+            {
+                res?
+            } else {
+                let store = Store::open(&dir.join("desktop.db"))?;
+                serde_json::to_value(store.list_rsi_proposals(None, status.as_deref(), None, 50)?)?
             };
             print_value(&val, as_json);
             Ok(())

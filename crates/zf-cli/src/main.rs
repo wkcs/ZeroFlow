@@ -435,6 +435,16 @@ enum TopCmd {
         #[command(subcommand)]
         sub: zf_cli::bot_cli::RoomCmd,
     },
+    /// 高内聚正交控制面命令（供 Bot 与人类统一操纵 ZeroFlow 全量能力）
+    Ctl {
+        /// 以指定 Bot 身份执行并强制经过 `BotPolicyGuard` 风险校验与审计
+        #[arg(long)]
+        as_bot: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        sub: zf_cli::bot_cli::CtlCmd,
+    },
     /// 启动 ZeroFlow 远端无头工作台服务（供桌面端 SSH / WSL 远程窗口直连，零开放端口）
     #[command(hide = true)]
     Serve {
@@ -2249,6 +2259,21 @@ async fn main() -> Result<()> {
             .await;
     }
 
+    if let TopCmd::Ctl {
+        as_bot,
+        data_dir,
+        sub,
+    } = &cli.cmd
+    {
+        return zf_cli::bot_cli::run_ctl_command(
+            sub,
+            as_bot.as_deref(),
+            data_dir.as_ref(),
+            output_format == CliOutputFormat::Json,
+        )
+        .await;
+    }
+
     if let TopCmd::Serve {
         stdio: _,
         attach,
@@ -3240,6 +3265,7 @@ async fn main() -> Result<()> {
         | TopCmd::Action { .. }
         | TopCmd::Channel { .. }
         | TopCmd::Room { .. }
+        | TopCmd::Ctl { .. }
         | TopCmd::Market { .. }
         | TopCmd::UiMcp { .. }
         | TopCmd::Hook { .. }

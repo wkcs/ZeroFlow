@@ -12,6 +12,8 @@ import {
   Plus,
   Power,
   Send,
+  ShieldCheck,
+  Sparkles,
   Trash2,
   UserPlus,
   Users,
@@ -32,6 +34,7 @@ import {
 } from "../components/ui";
 import type {
   ActionItemRecord,
+  BotAuditLogRecord,
   BotDetailView,
   BotSummaryRecord,
   BotWorkflowBindingMode,
@@ -40,6 +43,7 @@ import type {
   DaemonStatusDto,
   RoomDetailView,
   RuntimeView,
+  WorkflowOptimizationReportDto,
 } from "../types";
 import {
   resolveModelDisplayInfo,
@@ -51,7 +55,7 @@ interface Props {
 }
 
 type SelectionKind = "bot" | "room";
-type InspectorTab = "mode" | "actions" | "bindings" | "memory";
+type InspectorTab = "mode" | "actions" | "bindings" | "memory" | "audit";
 
 interface LocalChatMsg {
   id: string;
@@ -90,6 +94,14 @@ export function AssistantsView({ runtimeConfigs }: Props) {
   const [selectedMemFile, setSelectedMemFile] = useState("SOUL.md");
   const [memContent, setMemContent] = useState("");
   const [memSaving, setMemSaving] = useState(false);
+
+  // M4: 工作流优化体检、审计日志与 Daemon 启停
+  const [auditLogs, setAuditLogs] = useState<BotAuditLogRecord[]>([]);
+  const [optWfId, setOptWfId] = useState("demo-workflow");
+  const [optInstruction, setOptInstruction] = useState("");
+  const [optBusy, setOptBusy] = useState(false);
+  const [optReport, setOptReport] = useState<WorkflowOptimizationReportDto | null>(null);
+  const [daemonBusy, setDaemonBusy] = useState(false);
 
   // 新建助手弹窗
   const [createOpen, setCreateOpen] = useState(false);
@@ -212,6 +224,15 @@ export function AssistantsView({ runtimeConfigs }: Props) {
       void loadMemory(selectedBotId, selectedMemFile);
     }
   }, [selectionKind, selectedBotId, selectedMemFile, inspectorTab, loadMemory]);
+
+  useEffect(() => {
+    if (selectionKind === "bot" && selectedBotId && inspectorTab === "audit") {
+      void api
+        .listBotAuditLogs(selectedBotId, 30)
+        .then(setAuditLogs)
+        .catch(() => setAuditLogs([]));
+    }
+  }, [selectionKind, selectedBotId, inspectorTab]);
 
   const filteredBots = useMemo(() => {
     const q = tagFilter.trim().toLowerCase();
@@ -562,6 +583,42 @@ export function AssistantsView({ runtimeConfigs }: Props) {
     }
   };
 
+  const handleToggleDaemon = async () => {
+    setDaemonBusy(true);
+    try {
+      if (daemon?.running) {
+        await api.stopDaemon();
+        toast.ok("已停止 zf daemon");
+      } else {
+        await api.startDaemonBackground();
+        toast.ok("已在后台启动 zf daemon");
+      }
+      await loadList();
+    } catch (e) {
+      toast.err(`Daemon 操作失败：${String(e)}`);
+    } finally {
+      setDaemonBusy(false);
+    }
+  };
+
+  const handleRunOptimize = async () => {
+    if (!detail || !optWfId.trim()) return;
+    setOptBusy(true);
+    try {
+      const rep = await api.optimizeWorkflowWithBot({
+        botId: detail.config.id,
+        workflowId: optWfId.trim(),
+        instruction: optInstruction.trim() || null,
+      });
+      setOptReport(rep);
+      toast.ok(rep.validation_ok ? "已生成通过 DAG 校验的优化草案" : "已生成优化草案（含校验警告）");
+    } catch (e) {
+      toast.err(`优化体检失败：${String(e)}`);
+    } finally {
+      setOptBusy(false);
+    }
+  };
+
   const selectedRtDisplay = detail?.config.execution.runtime_id
     ? resolveRuntimeDisplayName(runtimeConfigs, detail.config.execution.runtime_id)
     : "";
@@ -634,6 +691,14 @@ export function AssistantsView({ runtimeConfigs }: Props) {
               <Activity size={11} strokeWidth={1.5} />{" "}
               {daemon?.running ? `Daemon 在线 (${daemon.connected_clients})` : "本地直连模式"}
             </Badge>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={daemonBusy}
+              onClick={() => void handleToggleDaemon()}
+            >
+              {daemon?.running ? "停止 Daemon" : "启动 Daemon"}
+            </Button>
           </div>
           <div style={{ display: "inline-flex", gap: 6 }}>
             <Button variant="secondary" size="sm" onClick={() => setCreateRoomOpen(true)}>
@@ -1460,6 +1525,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                   { value: "actions", label: "行动项" },
                   { value: "bindings", label: "绑定" },
                   { value: "memory", label: "记忆" },
+                  { value: "audit", label: "审计" },
                 ]}
               />
             </div>
@@ -1754,6 +1820,137 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                       绑定
                     </Button>
                   </div>
+
+                  <div
+                    style={{
+                      fontSize: "var(--zf-text-xs)",
+                      fontWeight: 600,
+                      color: "var(--zf-text-primary)",
+                      marginTop: 10,
+                    }}
+                  >
+                    工作流优化体检
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <Input
+                      value={optWfId}
+                      onChange={(e) => setOptWfId(e.target.value)}
+                      placeholder="目标工作流 ID"
+                    />
+                    <Input
+                      value={optInstruction}
+                      onChange={(e) => setOptInstruction(e.target.value)}
+                      placeholder="优化诉求（可选，如开启自愈策略）"
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={optBusy || !optWfId.trim()}
+                      onClick={() => void handleRunOptimize()}
+                    >
+                      <Sparkles size={13} strokeWidth={1.5} />{" "}
+                      {optBusy ? "体检中…" : "运行优化体检"}
+                    </Button>
+                    {optReport && (
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--zf-radius-md)",
+                          border: "1px solid var(--zf-border-subtle)",
+                          background: "var(--zf-bg-canvas)",
+                          fontSize: "var(--zf-text-xs)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <Badge variant={optReport.validation_ok ? "ok" : "err"}>
+                            {optReport.validation_ok ? "DAG 校验通过" : "校验未通过"}
+                          </Badge>
+                          <span className="zf-tabular" style={{ color: "var(--zf-text-muted)" }}>
+                            通过率 {(optReport.audit_first_pass_rate * 100).toFixed(0)}% · RSI {optReport.open_rsi_proposals}
+                          </span>
+                        </div>
+                        <div style={{ color: "var(--zf-text-secondary)" }}>{optReport.summary}</div>
+                        <details>
+                          <summary style={{ cursor: "pointer", color: "var(--zf-text-muted)" }}>
+                            展开 YAML 草案
+                          </summary>
+                          <pre
+                            style={{
+                              margin: "6px 0 0",
+                              maxHeight: 180,
+                              overflow: "auto",
+                              fontSize: "var(--zf-text-2xs)",
+                              fontFamily: "var(--zf-font-mono)",
+                              whiteSpace: "pre-wrap",
+                            }}
+                          >
+                            {optReport.proposed_yaml}
+                          </pre>
+                        </details>
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : inspectorTab === "audit" ? (
+                <>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: "var(--zf-text-xs)",
+                      fontWeight: 600,
+                      color: "var(--zf-text-primary)",
+                    }}
+                  >
+                    <ShieldCheck size={13} strokeWidth={1.5} /> 策略护栏审计日志（{auditLogs.length}）
+                  </div>
+                  {auditLogs.length === 0 ? (
+                    <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+                      暂无审计记录
+                    </div>
+                  ) : (
+                    auditLogs.map((log) => (
+                      <div
+                        key={log.id}
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--zf-radius-md)",
+                          border: "1px solid var(--zf-border-subtle)",
+                          background: "var(--zf-bg-canvas)",
+                          fontSize: "var(--zf-text-xs)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 2,
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
+                          <span style={{ fontFamily: "var(--zf-font-mono)", fontWeight: 500 }}>
+                            {log.action}
+                          </span>
+                          <Badge
+                            variant={
+                              log.decision === "allow"
+                                ? "ok"
+                                : log.decision === "deny"
+                                ? "err"
+                                : "warn"
+                            }
+                          >
+                            {log.risk_level.toUpperCase()} · {log.decision}
+                          </Badge>
+                        </div>
+                        {log.payload_summary && (
+                          <div style={{ color: "var(--zf-text-muted)", fontSize: "var(--zf-text-2xs)" }}>
+                            {log.payload_summary}
+                          </div>
+                        )}
+                      </div>
+                    ))
+                  )}
                 </>
               ) : (
                 <>

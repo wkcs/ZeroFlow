@@ -528,9 +528,311 @@ pub async fn attach_stdio_to_daemon(
     Ok(())
 }
 
+/// 跨平台系统开机自启服务安装/卸载结果 DTO。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonServiceInstallDto {
+    pub platform: String,
+    pub service_name: String,
+    pub config_path: String,
+    pub installed: bool,
+    pub dry_run: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_config: Option<String>,
+}
+
+/// 生成 macOS `launchd` LaunchAgent plist 模板。
+pub fn render_launchd_plist(zf_bin: &Path, data_dir: &Path) -> String {
+    let log_path = daemon_log_path(data_dir);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.zeroflow.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{bin}</string>
+    <string>daemon</string>
+    <string>start</string>
+    <string>--foreground</string>
+    <string>--data-dir</string>
+    <string>{data}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{log}</string>
+  <key>StandardErrorPath</key>
+  <string>{log}</string>
+</dict>
+</plist>
+"#,
+        bin = zf_bin.display(),
+        data = data_dir.display(),
+        log = log_path.display()
+    )
+}
+
+/// 生成 Linux `systemd --user` service unit 模板。
+pub fn render_systemd_user_unit(zf_bin: &Path, data_dir: &Path) -> String {
+    format!(
+        r#"[Unit]
+Description=ZeroFlow Headless Daemon (zf daemon)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart="{bin}" daemon start --foreground --data-dir "{data}"
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+"#,
+        bin = zf_bin.display(),
+        data = data_dir.display()
+    )
+}
+
+/// 生成 Windows 计划任务 XML 模板（登录触发、隐藏无窗口运行）。
+pub fn render_windows_task_xml(zf_bin: &Path, data_dir: &Path) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled></LogonTrigger>
+  </Triggers>
+  <Settings>
+    <Hidden>true</Hidden>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{bin}</Command>
+      <Arguments>daemon start --foreground --data-dir "{data}"</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        bin = zf_bin.display(),
+        data = data_dir.display()
+    )
+}
+
+fn user_home_fallback() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 安装用户级开机自启系统服务（支持 `dry_run = true` 仅预览配置内容与目标路径）。
+pub fn install_daemon_service(data_dir: &Path, dry_run: bool) -> Result<DaemonServiceInstallDto> {
+    let zf_bin = std::env::var("ZF_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())
+        .ok_or_else(|| anyhow!("无法定位 `zf` 可执行文件路径"))?;
+    let home = user_home_fallback();
+
+    #[cfg(target_os = "macos")]
+    let (platform, service_name, config_path, content) = (
+        "macos",
+        "io.zeroflow.daemon",
+        home.join("Library/LaunchAgents/io.zeroflow.daemon.plist"),
+        render_launchd_plist(&zf_bin, data_dir),
+    );
+    #[cfg(target_os = "linux")]
+    let (platform, service_name, config_path, content) = (
+        "linux",
+        "zeroflow-daemon.service",
+        home.join(".config/systemd/user/zeroflow-daemon.service"),
+        render_systemd_user_unit(&zf_bin, data_dir),
+    );
+    #[cfg(target_os = "windows")]
+    let (platform, service_name, config_path, content) = (
+        "windows",
+        "ZeroFlowDaemon",
+        data_dir.join("zeroflow-daemon-task.xml"),
+        render_windows_task_xml(&zf_bin, data_dir),
+    );
+
+    if dry_run {
+        return Ok(DaemonServiceInstallDto {
+            platform: platform.into(),
+            service_name: service_name.into(),
+            config_path: config_path.display().to_string(),
+            installed: false,
+            dry_run: true,
+            message: "dry-run 预览完成，未写入系统服务".into(),
+            rendered_config: Some(content),
+        });
+    }
+
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::create_dir_all(data_dir.join("logs"))?;
+    fs::write(&config_path, &content)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = zf_vault::proc::hidden_command("launchctl")
+            .args(["unload", &config_path.display().to_string()])
+            .status();
+        let st = zf_vault::proc::hidden_command("launchctl")
+            .args(["load", "-w", &config_path.display().to_string()])
+            .status()?;
+        if !st.success() {
+            return Err(anyhow!("launchctl load 注册失败"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = zf_vault::proc::hidden_command("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
+        let st = zf_vault::proc::hidden_command("systemctl")
+            .args(["--user", "enable", "--now", service_name])
+            .status()?;
+        if !st.success() {
+            return Err(anyhow!("systemctl --user enable --now 失败"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let st = zf_vault::proc::hidden_command("schtasks")
+            .args([
+                "/Create",
+                "/TN",
+                service_name,
+                "/XML",
+                &config_path.display().to_string(),
+                "/F",
+            ])
+            .status()?;
+        if !st.success() {
+            return Err(anyhow!("schtasks 注册开机自启任务失败"));
+        }
+    }
+
+    Ok(DaemonServiceInstallDto {
+        platform: platform.into(),
+        service_name: service_name.into(),
+        config_path: config_path.display().to_string(),
+        installed: true,
+        dry_run: false,
+        message: format!("已成功注册系统服务 `{service_name}`"),
+        rendered_config: None,
+    })
+}
+
+/// 卸载用户级开机自启系统服务（支持 `dry_run = true`）。
+#[allow(unused_variables)]
+pub fn uninstall_daemon_service(data_dir: &Path, dry_run: bool) -> Result<DaemonServiceInstallDto> {
+    let home = user_home_fallback();
+    #[cfg(target_os = "macos")]
+    let (platform, service_name, config_path) = (
+        "macos",
+        "io.zeroflow.daemon",
+        home.join("Library/LaunchAgents/io.zeroflow.daemon.plist"),
+    );
+    #[cfg(target_os = "linux")]
+    let (platform, service_name, config_path) = (
+        "linux",
+        "zeroflow-daemon.service",
+        home.join(".config/systemd/user/zeroflow-daemon.service"),
+    );
+    #[cfg(target_os = "windows")]
+    let (platform, service_name, config_path) = (
+        "windows",
+        "ZeroFlowDaemon",
+        data_dir.join("zeroflow-daemon-task.xml"),
+    );
+
+    if dry_run {
+        return Ok(DaemonServiceInstallDto {
+            platform: platform.into(),
+            service_name: service_name.into(),
+            config_path: config_path.display().to_string(),
+            installed: false,
+            dry_run: true,
+            message: "dry-run 预览完成，未卸载系统服务".into(),
+            rendered_config: None,
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if config_path.is_file() {
+            let _ = zf_vault::proc::hidden_command("launchctl")
+                .args(["unload", &config_path.display().to_string()])
+                .status();
+            let _ = fs::remove_file(&config_path);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = zf_vault::proc::hidden_command("systemctl")
+            .args(["--user", "disable", "--now", service_name])
+            .status();
+        let _ = fs::remove_file(&config_path);
+        let _ = zf_vault::proc::hidden_command("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = zf_vault::proc::hidden_command("schtasks")
+            .args(["/Delete", "/TN", service_name, "/F"])
+            .status();
+        let _ = fs::remove_file(&config_path);
+    }
+
+    Ok(DaemonServiceInstallDto {
+        platform: platform.into(),
+        service_name: service_name.into(),
+        config_path: config_path.display().to_string(),
+        installed: false,
+        dry_run: false,
+        message: format!("已卸载系统服务 `{service_name}`"),
+        rendered_config: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_templates_render_correctly_for_all_platforms() {
+        let bin = Path::new("/usr/local/bin/zf");
+        let data = Path::new("/tmp/zf_home");
+
+        let plist = render_launchd_plist(bin, data);
+        assert!(plist.contains("io.zeroflow.daemon"));
+        assert!(plist.contains("/usr/local/bin/zf"));
+        assert!(plist.contains("/tmp/zf_home"));
+
+        let unit = render_systemd_user_unit(bin, data);
+        assert!(unit.contains("ExecStart="));
+        assert!(unit.contains("Restart=on-failure"));
+
+        let xml = render_windows_task_xml(bin, data);
+        assert!(xml.contains("<Hidden>true</Hidden>"));
+        assert!(xml.contains("LogonTrigger"));
+
+        let dry = install_daemon_service(data, true).unwrap();
+        assert!(dry.dry_run);
+        assert!(!dry.installed);
+        assert!(dry.rendered_config.is_some());
+    }
 
     #[tokio::test]
     async fn daemon_multiplexed_clients_bot_action_and_graceful_shutdown() {

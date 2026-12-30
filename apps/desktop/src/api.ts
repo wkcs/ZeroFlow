@@ -16,6 +16,7 @@ import type {
   AssetTemplate,
   ActionItemRecord,
   ActionItemStatus,
+  BotAuditLogRecord,
   BotDetailView,
   BotSummaryRecord,
   BotTurnResponse,
@@ -36,6 +37,7 @@ import type {
   RoomSendResult,
   UpdateBotModeInput,
   UpsertChannelAccountInput,
+  WorkflowOptimizationReportDto,
   AutonomyProfile,
   ChatAttachmentPreview,
   ChatAttachmentUpload,
@@ -1200,4 +1202,24 @@ export const api = {
 
   archiveRoom: (roomId: string, archiveExternal = false) =>
     call<CollaborationRoomRecord>("room_archive", { roomId, archiveExternal }),
+
+  // v8.0 M4：工作流优化体检、审计日志与 Daemon 启停
+  optimizeWorkflowWithBot: (params: {
+    botId: string;
+    workflowId: string;
+    instruction?: string | null;
+    currentYamlOverride?: string | null;
+    runtimeIdOverride?: string | null;
+  }) => call<WorkflowOptimizationReportDto>("bot_optimize_workflow", params),
+
+  listBotAuditLogs: (botId: string, limit = 30) =>
+    isTauriEnv()
+      ? call<BotAuditLogRecord[]>("bot_audit_list", { botId, limit })
+      : Promise.resolve([]),
+
+  startDaemonBackground: () =>
+    call<DaemonStatusDto>("daemon_start_background"),
+
+  stopDaemon: () =>
+    call<void>("daemon_stop"),
 };

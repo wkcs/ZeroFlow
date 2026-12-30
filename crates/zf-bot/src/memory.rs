@@ -234,6 +234,15 @@ pub fn assemble_system_prompt(bot_dir: &Path, cfg: &BotConfig, session_scope: &s
         }
     }
 
+    sections.push(
+        "## 可用控制面能力（<zeroflow_bot_capabilities>）\n\
+         - 全局态势与推进：`zf ctl overview` / `flows` / `inspect-flow` / `start-flow` / `steer-flow` / `recover-flow` / `approvals`\n\
+         - 工作流优化闭环：`zf ctl optimize-workflow --bot <id> --workflow <wf_id>` / `metrics` / `rsi`\n\
+         - 行动项与群聊协同：`zf action add/list/update/done`、`zf room create/invite/send/delegate/archive`\n\
+         - 涉及外部建群、发消息、审批或修改工作流时必须经策略护栏与人工确认。"
+            .to_string(),
+    );
+
     sections.join("\n\n")
 }
 

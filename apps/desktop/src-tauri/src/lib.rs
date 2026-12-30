@@ -356,6 +356,9 @@ pub fn run() {
             commands::room_delegate,
             commands::room_messages,
             commands::room_archive,
+            commands::bot_optimize_workflow,
+            commands::daemon_start_background,
+            commands::daemon_stop,
         ])
         .run(tauri::generate_context!())
         .expect("启动 ZeroFlow Tauri 桌面工作台失败");

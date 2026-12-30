@@ -1969,3 +1969,34 @@ export interface RoomDelegateResult {
   hop_depth: number;
   reply_message: RoomMessageRecord;
 }
+
+// ============================================================================
+// v8.0 M4：工作流优化闭环报告与 Bot 审计日志类型
+// ============================================================================
+
+export interface WorkflowOptimizationReportDto {
+  bot_id: string;
+  workflow_id: string;
+  audit_first_pass_rate: number;
+  audit_total_runs: number;
+  top_incident_count: number;
+  open_rsi_proposals: number;
+  summary: string;
+  engine_used: string;
+  changes: string[];
+  warnings: string[];
+  validation_ok: boolean;
+  validation_errors: string[];
+  proposed_yaml: string;
+}
+
+export interface BotAuditLogRecord {
+  id: string;
+  bot_id: string;
+  action: string;
+  risk_level: "l0" | "l1" | "l2" | "l3";
+  decision: string;
+  target_ref?: string | null;
+  payload_summary: string;
+  created_at: string;
+}

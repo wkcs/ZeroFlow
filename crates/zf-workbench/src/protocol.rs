@@ -1992,6 +1992,58 @@ pub async fn dispatch_rpc(
                     .await?,
             )
         }
+        // ============================================================
+        // v8.0 M4 Bot 策略检查与工作流优化闭环 RPC
+        // ============================================================
+        "bot_policy_check" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                action: String,
+                #[serde(default)]
+                target_workspace: Option<String>,
+                #[serde(default)]
+                target_workflow: Option<String>,
+                #[serde(default)]
+                target_ref: Option<String>,
+                #[serde(default)]
+                summary: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_bot_policy_check(
+                &p.bot_id,
+                &p.action,
+                p.target_workspace.as_deref(),
+                p.target_workflow.as_deref(),
+                p.target_ref.as_deref(),
+                &p.summary,
+            )?)
+        }
+        "bot_optimize_workflow" => {
+            #[derive(Deserialize)]
+            struct P {
+                bot_id: String,
+                workflow_id: String,
+                #[serde(default)]
+                instruction: Option<String>,
+                #[serde(default)]
+                current_yaml_override: Option<String>,
+                #[serde(default)]
+                runtime_id_override: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_bot_optimize_workflow(
+                        &p.bot_id,
+                        &p.workflow_id,
+                        p.instruction.as_deref(),
+                        p.current_yaml_override.as_deref(),
+                        p.runtime_id_override.as_deref(),
+                    )
+                    .await?,
+            )
+        }
         other => Err(format!("未知远端 RPC 方法: `{other}`")),
     }
 }
