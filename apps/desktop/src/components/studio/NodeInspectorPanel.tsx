@@ -8,6 +8,7 @@ import {
   MoreHorizontal,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCcw,
   Trash2,
 } from "lucide-react";
@@ -119,6 +120,9 @@ export function NodeInspectorPanel({
   const [customReviewArt, setCustomReviewArt] = useState("");
   const [showOverridePanel, setShowOverridePanel] = useState(false);
   const [expandedArtIdx, setExpandedArtIdx] = useState<number | null>(null);
+  const [inspectorSlotRefreshTokens, setInspectorSlotRefreshTokens] = useState<
+    Record<string, number>
+  >({});
   const effectiveReviewGate = node.review_gate ?? node.human_review;
   const reviewChecklistJoined = (effectiveReviewGate?.checklist ?? []).join("\n");
   const [checklistDraft, setChecklistDraft] = useState(reviewChecklistJoined);
@@ -1212,25 +1216,51 @@ export function NodeInspectorPanel({
         </>
       ) : activeTab === "plugin" ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          {pluginInspectorSlots.map((slot) => (
-            <StudioSection
-              key={`${slot.plugin_name}:${slot.slot_id}`}
-              title={slot.title}
-              collapsible={false}
-            >
-              <PluginSlotHost
-                slot={slot}
-                compact
-                context={{
-                  workspaceId: activeWorkspaceId,
-                  nodeId: node.id,
-                  nodeName: node.name,
-                  nodeKind: kind,
-                  pluginNodeType: node.plugin_node_type ?? null,
-                }}
-              />
-            </StudioSection>
-          ))}
+          {pluginInspectorSlots.map((slot) => {
+            const slotKey = `${slot.plugin_name}:${slot.slot_id}`;
+            return (
+              <StudioSection
+                key={slotKey}
+                title={slot.title}
+                badge={
+                  <Badge variant="neutral" mono>
+                    {slot.plugin_name}
+                  </Badge>
+                }
+                action={
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title={`刷新「${slot.title}」`}
+                    aria-label={`刷新 ${slot.title}`}
+                    onClick={() =>
+                      setInspectorSlotRefreshTokens((prev) => ({
+                        ...prev,
+                        [slotKey]: (prev[slotKey] ?? 0) + 1,
+                      }))
+                    }
+                  >
+                    <RefreshCw size={13} strokeWidth={1.5} />
+                  </Button>
+                }
+                collapsible={false}
+              >
+                <PluginSlotHost
+                  slot={slot}
+                  compact
+                  showHeader={false}
+                  externalRefreshToken={inspectorSlotRefreshTokens[slotKey] ?? 0}
+                  context={{
+                    workspaceId: activeWorkspaceId,
+                    nodeId: node.id,
+                    nodeName: node.name,
+                    nodeKind: kind,
+                    pluginNodeType: node.plugin_node_type ?? null,
+                  }}
+                />
+              </StudioSection>
+            );
+          })}
         </div>
       ) : (
         <>

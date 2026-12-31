@@ -52,11 +52,31 @@ export function PluginSlotHost({
   className = "",
 }: PluginSlotHostProps) {
   const reqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const currentSlotKey = `${slot.plugin_name}:${slot.slot_id}`;
+  const activeSlotKeyRef = useRef(currentSlotKey);
+  activeSlotKeyRef.current = currentSlotKey;
+
   const [doc, setDoc] = useState<NormalizedDeclarativeUiDoc | null>(null);
   const [loading, setLoading] = useState<boolean>(slot.layer === "declarative");
   const [error, setError] = useState<string | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [iframeRefreshToken, setIframeRefreshToken] = useState(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeqRef.current += 1;
+    };
+  }, []);
+
+  // 切换插件插槽时立即清空上一个插槽的旧文档、错误态与动作忙碌态，杜绝旧数据残留
+  useEffect(() => {
+    setDoc(null);
+    setError(null);
+    setBusyActionId(null);
+  }, [slot.plugin_name, slot.slot_id]);
 
   const contextJson = useMemo(() => {
     try {
@@ -72,6 +92,7 @@ export function PluginSlotHost({
   const loadDeclarative = useCallback(async () => {
     if (slot.layer !== "declarative") return;
     const seq = ++reqSeqRef.current;
+    const expectedSlotKey = `${slot.plugin_name}:${slot.slot_id}`;
     setLoading(true);
     setError(null);
     try {
@@ -80,7 +101,13 @@ export function PluginSlotHost({
         slot_id: slot.slot_id,
         context: contextRef.current,
       });
-      if (seq !== reqSeqRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== reqSeqRef.current ||
+        activeSlotKeyRef.current !== expectedSlotKey
+      ) {
+        return;
+      }
       const normalized = normalizeDeclarativeUiDocument(raw);
       if (!normalized) {
         setDoc(null);
@@ -89,10 +116,20 @@ export function PluginSlotHost({
         setDoc(normalized);
       }
     } catch (e) {
-      if (seq !== reqSeqRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== reqSeqRef.current ||
+        activeSlotKeyRef.current !== expectedSlotKey
+      ) {
+        return;
+      }
       setError(String(e));
     } finally {
-      if (seq === reqSeqRef.current) {
+      if (
+        mountedRef.current &&
+        seq === reqSeqRef.current &&
+        activeSlotKeyRef.current === expectedSlotKey
+      ) {
         setLoading(false);
       }
     }
@@ -101,12 +138,17 @@ export function PluginSlotHost({
   useEffect(() => {
     if (slot.layer === "declarative") {
       void loadDeclarative();
-      return;
+      return () => {
+        reqSeqRef.current += 1;
+      };
     }
     // 切换到 L2 时推进序号以失效尚未返回的旧 L1 请求
     reqSeqRef.current += 1;
     setLoading(false);
     setError(null);
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [slot.layer, slot.plugin_name, slot.slot_id, contextJson, externalRefreshToken, loadDeclarative]);
 
   const handleRefresh = useCallback(() => {
@@ -120,24 +162,36 @@ export function PluginSlotHost({
   const handleAction = useCallback(
     async (actionId: string, payload?: unknown) => {
       if (busyActionId) return;
+      const actionSlotKey = activeSlotKeyRef.current;
+      const actionPluginName = slot.plugin_name;
+      const actionSlotId = slot.slot_id;
       setBusyActionId(actionId);
       try {
         const res = await api.invokePluginUiAction({
-          plugin_name: slot.plugin_name,
-          slot_id: slot.slot_id,
+          plugin_name: actionPluginName,
+          slot_id: actionSlotId,
           action_id: actionId,
           payload: payload ?? null,
           context: contextRef.current,
         });
+        // 仅当组件仍挂载且当前聚焦的仍是发起动作时的同一插槽，才提示并刷新视图，杜绝跨插槽写串
+        if (!mountedRef.current || activeSlotKeyRef.current !== actionSlotKey) {
+          return;
+        }
         const msg = extractActionToastMessage(res.result);
         if (msg) {
           toast.ok(msg);
         }
         await loadDeclarative();
       } catch (e) {
+        if (!mountedRef.current || activeSlotKeyRef.current !== actionSlotKey) {
+          return;
+        }
         toast.err(`执行插件动作失败：${String(e)}`);
       } finally {
-        setBusyActionId(null);
+        if (mountedRef.current && activeSlotKeyRef.current === actionSlotKey) {
+          setBusyActionId(null);
+        }
       }
     },
     [busyActionId, slot.plugin_name, slot.slot_id, loadDeclarative]
@@ -283,8 +337,26 @@ export function PluginStatusBarItem({
   refreshKey = 0,
 }: PluginStatusBarItemProps) {
   const reqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const currentSlotKey = `${slot.plugin_name}:${slot.slot_id}`;
+  const activeSlotKeyRef = useRef(currentSlotKey);
+  activeSlotKeyRef.current = currentSlotKey;
+
   const [doc, setDoc] = useState<NormalizedDeclarativeUiDoc | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    setDoc(null);
+    setBusy(false);
+  }, [slot.plugin_name, slot.slot_id]);
 
   const contextJson = useMemo(() => {
     try {
@@ -299,16 +371,27 @@ export function PluginStatusBarItem({
 
   const loadStatus = useCallback(async () => {
     const seq = ++reqSeqRef.current;
+    const expectedSlotKey = `${slot.plugin_name}:${slot.slot_id}`;
     try {
       const raw = await api.renderPluginDeclarativeUi({
         plugin_name: slot.plugin_name,
         slot_id: slot.slot_id,
         context: contextRef.current,
       });
-      if (seq !== reqSeqRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== reqSeqRef.current ||
+        activeSlotKeyRef.current !== expectedSlotKey
+      ) {
+        return;
+      }
       setDoc(normalizeDeclarativeUiDocument(raw));
     } catch {
-      if (seq === reqSeqRef.current) {
+      if (
+        mountedRef.current &&
+        seq === reqSeqRef.current &&
+        activeSlotKeyRef.current === expectedSlotKey
+      ) {
         setDoc(null);
       }
     }
@@ -316,6 +399,9 @@ export function PluginStatusBarItem({
 
   useEffect(() => {
     void loadStatus();
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [loadStatus, contextJson, refreshKey]);
 
   const item = doc?.statusItem;
@@ -327,24 +413,35 @@ export function PluginStatusBarItem({
 
   const handleClick = async () => {
     if (!actionId || busy) return;
+    const actionSlotKey = activeSlotKeyRef.current;
+    const actionPluginName = slot.plugin_name;
+    const actionSlotId = slot.slot_id;
     setBusy(true);
     try {
       const res = await api.invokePluginUiAction({
-        plugin_name: slot.plugin_name,
-        slot_id: slot.slot_id,
+        plugin_name: actionPluginName,
+        slot_id: actionSlotId,
         action_id: actionId,
         payload: item?.payload ?? null,
         context: contextRef.current,
       });
+      if (!mountedRef.current || activeSlotKeyRef.current !== actionSlotKey) {
+        return;
+      }
       const msg = extractActionToastMessage(res.result);
       if (msg) {
         toast.ok(msg);
       }
       await loadStatus();
     } catch (e) {
+      if (!mountedRef.current || activeSlotKeyRef.current !== actionSlotKey) {
+        return;
+      }
       toast.err(`执行插件状态栏动作失败：${String(e)}`);
     } finally {
-      setBusy(false);
+      if (mountedRef.current && activeSlotKeyRef.current === actionSlotKey) {
+        setBusy(false);
+      }
     }
   };
 
@@ -391,7 +488,7 @@ export function PluginStatusBarItem({
         color: "var(--zf-text-muted)",
       }}
     >
-      <span className="zf-nav-item-main" style={{ gap: 6 }}>
+      <span className="zf-nav-item-main" style={{ gap: 8 }}>
         <Puzzle size={13} strokeWidth={1.5} style={{ flexShrink: 0 }} />
         <span className="zf-nav-label">{label}</span>
       </span>

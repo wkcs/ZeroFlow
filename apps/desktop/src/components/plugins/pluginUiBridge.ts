@@ -269,6 +269,56 @@ function normalizeActionVariant(raw: unknown): DeclarativeActionVariant {
   return "secondary";
 }
 
+function parseHexNibble(code: number): number | null {
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10;
+  if (code >= 0x41 && code <= 0x46) return code - 0x41 + 10;
+  return null;
+}
+
+/**
+ * 与 Rust 侧 `audit_double_encoded_traversal` 逐字节对齐：
+ * 仅展开一次解码结果中合法的 `%[0-9a-fA-F]{2}` 序列（保留合法普通字面百分号，如 `100%-ok.png`），
+ * 杜绝借助字面 `%25` 触发 `decodeURIComponent` 异常从而绕过后续 `%252e%252e` / `%252f` / `%255c` 校验。
+ */
+function hasDoubleEncodedTraversalAfterDecode(decodedOnce: string): boolean {
+  if (!decodedOnce.includes("%")) return false;
+  const utf8Bytes = new TextEncoder().encode(decodedOnce);
+  const expanded: number[] = [];
+  let i = 0;
+  while (i < utf8Bytes.length) {
+    if (utf8Bytes[i] === 0x25 && i + 2 < utf8Bytes.length) {
+      const hi = parseHexNibble(utf8Bytes[i + 1]);
+      const lo = parseHexNibble(utf8Bytes[i + 2]);
+      if (hi !== null && lo !== null) {
+        const b = (hi << 4) | lo;
+        // 拒绝双重编码得到的 NUL、控制字符、DEL、反斜杠（\）或新增路径分隔符（/）
+        if (b === 0 || b < 0x20 || b === 0x7f || b === 0x5c || b === 0x2f) {
+          return true;
+        }
+        expanded.push(b);
+        i += 3;
+        continue;
+      }
+    }
+    expanded.push(utf8Bytes[i]);
+    i += 1;
+  }
+
+  const auditStr = new TextDecoder("utf-8", { fatal: false }).decode(
+    new Uint8Array(expanded)
+  );
+  if (CONTROL_CHAR_RE.test(auditStr) || auditStr.includes("\\")) {
+    return true;
+  }
+  for (const seg of auditStr.split("/")) {
+    if (!seg || seg === "." || seg === "..") {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasUnsafeEncodedTraversal(pathStr: string): boolean {
   if (!pathStr.includes("%")) return false;
   // 校验所有 %XX 编码合法性，并拒绝编码斜杠、反斜杠、控制字符与单/双重编码穿越
@@ -288,19 +338,7 @@ function hasUnsafeEncodedTraversal(pathStr: string): boolean {
   for (const seg of once.split("/")) {
     if (!seg || seg === "." || seg === "..") return true;
   }
-  if (once.includes("%")) {
-    try {
-      const twice = decodeURIComponent(once);
-      if (twice.includes("\\") || CONTROL_CHAR_RE.test(twice)) return true;
-      if (twice.split("/").length !== once.split("/").length) return true;
-      for (const seg of twice.split("/")) {
-        if (!seg || seg === "." || seg === "..") return true;
-      }
-    } catch {
-      // 保留普通合法字面百分号（如 100%-ok.png）
-    }
-  }
-  return false;
+  return hasDoubleEncodedTraversalAfterDecode(once);
 }
 
 /**

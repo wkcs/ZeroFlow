@@ -24,6 +24,10 @@ describe("buildPluginAssetUrl", () => {
     expect(buildPluginAssetUrl("my_plugin-1", "ui/dist/index.html", true)).toBe(
       "http://zf-plugin.localhost/my_plugin-1/ui/dist/index.html"
     );
+    // 合法百分号编码文件名（如字面百分号 %25）应正常放行
+    expect(buildPluginAssetUrl("my_plugin-1", "ui/dist/100%25-ok.png", false)).toBe(
+      "zf-plugin://localhost/my_plugin-1/ui/dist/100%25-ok.png"
+    );
   });
 
   test("拒绝非法 pluginSlug", () => {
@@ -46,6 +50,9 @@ describe("buildPluginAssetUrl", () => {
       "ui/%2e%2e/secret.mjs",
       "ui/%2E%2E/secret.mjs",
       "ui/%252e%252e/secret.mjs",
+      "ui/100%25-ok/%252e%252e/secret.mjs",
+      "ui/100%25-ok/%252f/secret.mjs",
+      "ui/100%25-ok/%255c/secret.mjs",
       "ui/dist%2findex.html",
       "ui\\dist\\index.html",
       "ui/index.html\n",

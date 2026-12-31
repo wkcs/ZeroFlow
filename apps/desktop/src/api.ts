@@ -648,15 +648,15 @@ export const api = {
       : mockBackend.listPluginWorkflowNodes(),
   listPluginUiSlots: (kind?: UiSlotKind) =>
     isTauriEnv()
-      ? invoke<IndexedUiSlot[]>("list_plugin_ui_slots", kind ? { kind } : {})
+      ? call<IndexedUiSlot[]>("list_plugin_ui_slots", kind ? { kind } : {})
       : mockBackend.listPluginUiSlots(kind),
   renderPluginDeclarativeUi: (input: RenderPluginUiInput) =>
     isTauriEnv()
-      ? invoke<Record<string, unknown>>("render_plugin_declarative_ui", { input })
+      ? call<Record<string, unknown>>("render_plugin_declarative_ui", { input })
       : mockBackend.renderPluginDeclarativeUi(input),
   invokePluginUiAction: (input: InvokePluginUiActionInput) =>
     isTauriEnv()
-      ? invoke<InvokePluginUiActionResult>("invoke_plugin_ui_action", { input })
+      ? call<InvokePluginUiActionResult>("invoke_plugin_ui_action", { input })
       : mockBackend.invokePluginUiAction(input),
 
   listRuntimeConfigs: () =>

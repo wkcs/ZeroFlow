@@ -378,6 +378,7 @@ export function App() {
   const [activePluginSlotKey, setActivePluginSlotKey] = useState<string | null>(null);
   const [pluginSlotsVersion, setPluginSlotsVersion] = useState(0);
   const [pluginViewRefreshToken, setPluginViewRefreshToken] = useState(0);
+  const pluginSlotsReqSeqRef = useRef(0);
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
   const [sharedMcps, setSharedMcps] = useState<SharedMcpServer[]>([]);
@@ -696,8 +697,10 @@ export function App() {
   }, []);
 
   const refreshPluginUiSlots = useCallback(async () => {
+    const seq = ++pluginSlotsReqSeqRef.current;
     try {
       const slots = await api.listPluginUiSlots();
+      if (seq !== pluginSlotsReqSeqRef.current) return;
       setPluginUiSlots(slots);
       setPluginSlotsVersion((prev) => prev + 1);
     } catch {
@@ -706,6 +709,7 @@ export function App() {
   }, []);
 
   const refreshAllAssetsAndPlugins = useCallback(async () => {
+    const uiSlotsSeq = ++pluginSlotsReqSeqRef.current;
     try {
       const [cat, mkts, plgs, ags, sks, mcps, uiSlots] = await Promise.all([
         api.assetMarketCatalog(""),
@@ -714,7 +718,7 @@ export function App() {
         api.listAgents(),
         api.listSharedSkills(),
         api.listSharedMcps(),
-        api.listPluginUiSlots().catch(() => [] as IndexedUiSlot[]),
+        api.listPluginUiSlots().catch(() => null),
       ]);
       setAssetCatalog(cat);
       setMarketEntries(mkts);
@@ -722,14 +726,17 @@ export function App() {
       setAgents(ags);
       setSharedSkills(sks);
       setSharedMcps(mcps);
-      setPluginUiSlots(uiSlots);
-      setPluginSlotsVersion((prev) => prev + 1);
+      if (uiSlots !== null && uiSlotsSeq === pluginSlotsReqSeqRef.current) {
+        setPluginUiSlots(uiSlots);
+        setPluginSlotsVersion((prev) => prev + 1);
+      }
     } catch (e) {
       toast.err(String(e));
     }
   }, []);
 
   const loadBootstrap = useCallback(async () => {
+    const uiSlotsSeq = ++pluginSlotsReqSeqRef.current;
     try {
       const [wsList, aprs, cat, mkts, rtConfigs, plgs, ags, sks, mcps, uiSlots] = await Promise.all([
         api.listWorkspaces(),
@@ -741,7 +748,7 @@ export function App() {
         api.listAgents(),
         api.listSharedSkills(),
         api.listSharedMcps(),
-        api.listPluginUiSlots().catch(() => [] as IndexedUiSlot[]),
+        api.listPluginUiSlots().catch(() => null),
       ]);
       setWorkspaces(wsList);
       setApprovals(aprs);
@@ -752,8 +759,10 @@ export function App() {
       setAgents(ags);
       setSharedSkills(sks);
       setSharedMcps(mcps);
-      setPluginUiSlots(uiSlots);
-      setPluginSlotsVersion((prev) => prev + 1);
+      if (uiSlots !== null && uiSlotsSeq === pluginSlotsReqSeqRef.current) {
+        setPluginUiSlots(uiSlots);
+        setPluginSlotsVersion((prev) => prev + 1);
+      }
 
       const flowsMap = await refreshAllProjectFlows(wsList);
       void refreshFlowOverviews();

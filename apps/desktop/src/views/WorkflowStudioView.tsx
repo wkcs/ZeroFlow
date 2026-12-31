@@ -334,14 +334,18 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     isVisibleRef.current = isVisible;
     const [exportingImage, setExportingImage] = useState(false);
     const [pluginInspectorSlots, setPluginInspectorSlots] = useState<IndexedUiSlot[]>([]);
+    const pluginInspectorReqSeqRef = useRef(0);
 
     useEffect(() => {
       let cancelled = false;
       const refreshInspectorSlots = () => {
+        const seq = ++pluginInspectorReqSeqRef.current;
         void api
           .listPluginUiSlots("node-inspector")
           .then((slots) => {
-            if (!cancelled) setPluginInspectorSlots(slots);
+            if (!cancelled && seq === pluginInspectorReqSeqRef.current) {
+              setPluginInspectorSlots(slots);
+            }
           })
           .catch(() => {});
       };
@@ -357,6 +361,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         .catch(() => {});
       return () => {
         cancelled = true;
+        pluginInspectorReqSeqRef.current += 1;
         unlisten?.();
       };
     }, []);

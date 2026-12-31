@@ -51,10 +51,10 @@ export function PluginIframeHost({
     [slot.plugin_slug, slot.entry_rel_path, isWindows]
   );
 
-  // 每次切换插件插槽或手动重载均生成全新的随机 sessionNonce，防止跨实例消息重放
+  // 每次切换插件插槽、入口资源 URL 或手动重载均生成全新的随机 sessionNonce，防止跨实例消息重放
   const sessionNonce = useMemo(
     () => generatePluginSessionNonce(),
-    [slot.plugin_name, slot.slot_id, refreshToken]
+    [slot.plugin_name, slot.slot_id, assetUrl, refreshToken]
   );
 
   const contextJson = useMemo(() => {
@@ -108,10 +108,14 @@ export function PluginIframeHost({
     buildThemePayload,
   ]);
 
-  // 插槽或刷新令牌变更时重置加载态
+  // 使用 ref 保存最新握手回调，避免主题/密度/语言变更重建消息监听并打断在途 L2 RPC 回复
+  const postInitHandshakeRef = useRef(postInitHandshake);
+  postInitHandshakeRef.current = postInitHandshake;
+
+  // 插槽、资源 URL 或刷新令牌变更时重置加载态
   useEffect(() => {
     setLoaded(false);
-  }, [slot.plugin_name, slot.slot_id, refreshToken]);
+  }, [slot.plugin_name, slot.slot_id, assetUrl, refreshToken]);
 
   // 主题、亮/暗模式、紧凑密度或语言切换后，等一帧确保 documentElement.dataset 落盘再采集最新 --zf-* 令牌快照并推送
   useEffect(() => {
@@ -170,7 +174,7 @@ export function PluginIframeHost({
       // 首次握手阶段允许 iframe 在拿到 nonce 前发出 zf:ready 以触发宿主重发 zf:init（含 sessionNonce 与初始主题）
       if (isPluginIframeReadyHandshake(ev.data)) {
         setLoaded(true);
-        postInitHandshake();
+        postInitHandshakeRef.current();
         return;
       }
 
@@ -178,11 +182,6 @@ export function PluginIframeHost({
       if (!msg) return;
 
       switch (msg.type) {
-        case "zf:ready":
-          setLoaded(true);
-          postInitHandshake();
-          break;
-
         case "zf:action":
           void api
             .invokePluginUiAction({
@@ -260,7 +259,7 @@ export function PluginIframeHost({
       disposed = true;
       window.removeEventListener("message", onMessage);
     };
-  }, [inTauri, assetUrl, sessionNonce, slot.plugin_name, slot.slot_id, postInitHandshake]);
+  }, [inTauri, assetUrl, sessionNonce, slot.plugin_name, slot.slot_id]);
 
   if (!inTauri) {
     return (
@@ -297,7 +296,7 @@ export function PluginIframeHost({
     >
       <iframe
         ref={iframeRef}
-        key={`${slot.plugin_name}:${slot.slot_id}:${refreshToken}`}
+        key={`${slot.plugin_name}:${slot.slot_id}:${assetUrl}:${refreshToken}`}
         src={assetUrl}
         title={`${slot.title} (${slot.plugin_name})`}
         sandbox="allow-scripts"

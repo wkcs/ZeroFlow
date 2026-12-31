@@ -256,13 +256,13 @@ export function PluginDeclarativeRenderer({
         );
 
       case "list": {
-        const renderedItems = block.items.map((item) => {
+        const renderedItems = block.items.map((item, itemIdx) => {
           const isItemBusy = Boolean(
             item.action_id && busyActionId === item.action_id
           );
           return (
             <ListItem
-              key={item.id}
+              key={`${item.id}-${itemIdx}`}
               bordered
               padding={compact ? "xs" : "sm"}
               title={item.title}

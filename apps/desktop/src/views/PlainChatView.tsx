@@ -166,21 +166,27 @@ export function PlainChatView({
   const [providerCommandsLoading, setProviderCommandsLoading] = useState(false);
   const [pluginCommands, setPluginCommands] = useState<IndexedCommand[]>([]);
   const [pluginDrawerSlots, setPluginDrawerSlots] = useState<IndexedUiSlot[]>([]);
+  const pluginExtReqSeqRef = useRef(0);
   const [pluginCmdResult, setPluginCmdResult] = useState<ExecutePluginCommandResult | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     const refreshPluginExtensions = () => {
+      const seq = ++pluginExtReqSeqRef.current;
       void api
         .listPluginCommands()
         .then((cmds) => {
-          if (!cancelled) setPluginCommands(cmds);
+          if (!cancelled && seq === pluginExtReqSeqRef.current) {
+            setPluginCommands(cmds);
+          }
         })
         .catch(() => {});
       void api
         .listPluginUiSlots("drawer-tab")
         .then((slots) => {
-          if (!cancelled) setPluginDrawerSlots(slots);
+          if (!cancelled && seq === pluginExtReqSeqRef.current) {
+            setPluginDrawerSlots(slots);
+          }
         })
         .catch(() => {});
     };
@@ -196,6 +202,7 @@ export function PlainChatView({
       .catch(() => {});
     return () => {
       cancelled = true;
+      pluginExtReqSeqRef.current += 1;
       unlisten?.();
     };
   }, []);
