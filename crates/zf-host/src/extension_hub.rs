@@ -48,6 +48,12 @@ pub const MAX_WORKFLOW_NODES_PER_PLUGIN: usize = 32;
 /// 单个插件配置 JSON Schema 允许的最大字节长度（128 KiB）。
 pub const MAX_SETTINGS_SCHEMA_BYTES: usize = 128 * 1024;
 
+/// 单次 `register_manifest` 最多保留的非致命告警条数（防恶意超大清单撑爆内存）。
+const MAX_WARNINGS_PER_MANIFEST: usize = 64;
+
+/// 单类扩展清单允许扫描的最大原始条目倍率（超出后直接截断并记录告警，避免 O(N) DoS）。
+const MAX_RAW_MANIFEST_SCAN_MULTIPLIER: usize = 4;
+
 /// 插件自定义工作流节点类型强制前缀（防止与内置节点碰撞）。
 pub const WORKFLOW_NODE_PREFIX: &str = "plugin:";
 
@@ -367,29 +373,46 @@ impl ExtensionHub {
     /// 先清空该插件的旧索引再写入新条目（防止热升级残留幽灵条目），返回非致命告警列表。
     pub fn register_manifest(&self, plugin_name: &str, manifest: ExtensionManifest) -> Vec<String> {
         let mut warnings = Vec::new();
+        let mut suppressed_warnings = 0usize;
+        let mut push_warning = |msg: String| {
+            if warnings.len() < MAX_WARNINGS_PER_MANIFEST {
+                warnings.push(msg);
+            } else {
+                suppressed_warnings += 1;
+            }
+        };
+
         if plugin_name.trim().is_empty() {
-            warnings.push("拒绝注册扩展清单：插件名不能为空".to_string());
+            push_warning("拒绝注册扩展清单：插件名不能为空".to_string());
             return warnings;
         }
 
         let mut idx = self.index.write().unwrap_or_else(|p| p.into_inner());
         idx.unregister_plugin(plugin_name);
 
-        // 1. 注册 Tools（带 plugin_slug 防碰撞与单插件配额上限）
+        // 1. 注册 Tools（带 plugin_slug 防碰撞、单插件配额与原始扫描防御上限）
         if !manifest.tools.is_empty() {
             let slug = plugin_slug(plugin_name);
             if let Some(existing_owner) = idx.slug_owners.get(&slug) {
                 if existing_owner != plugin_name {
-                    warnings.push(format!(
+                    push_warning(format!(
                         "插件 `{plugin_name}` 的工具命名空间前缀 `{slug}` 已被插件 `{existing_owner}` 占用，已拒收其全部 {} 个工具",
                         manifest.tools.len()
                     ));
                 }
             } else {
+                let raw_limit = MAX_TOOLS_PER_PLUGIN * MAX_RAW_MANIFEST_SCAN_MULTIPLIER;
+                let total_tools = manifest.tools.len();
                 let mut accepted_tools = 0usize;
-                for tool in manifest.tools {
+                for (scanned, tool) in manifest.tools.into_iter().enumerate() {
+                    if scanned >= raw_limit {
+                        push_warning(format!(
+                            "插件 `{plugin_name}` 声明的原始工具条目数（{total_tools}）超过安全扫描上限（{raw_limit}），其余已截断忽略"
+                        ));
+                        break;
+                    }
                     if accepted_tools >= MAX_TOOLS_PER_PLUGIN {
-                        warnings.push(format!(
+                        push_warning(format!(
                             "插件 `{plugin_name}` 声明的工具数量超过上限（最多 {MAX_TOOLS_PER_PLUGIN} 个），其余已忽略"
                         ));
                         break;
@@ -397,27 +420,27 @@ impl ExtensionHub {
                     let raw_name = match normalize_tool_name(&tool.name) {
                         Ok(n) => n,
                         Err(reason) => {
-                            warnings.push(format!("插件 `{plugin_name}` 拒收工具: {reason}"));
+                            push_warning(format!("插件 `{plugin_name}` 拒收工具: {reason}"));
                             continue;
                         }
                     };
                     let qualified_name = format!("{slug}__{raw_name}");
                     if is_reserved_tool_identifier(&qualified_name) {
-                        warnings.push(format!(
+                        push_warning(format!(
                             "插件 `{plugin_name}` 规范化工具名 `{qualified_name}` 命中宿主保留名或受控 MCP 前缀，已拒收"
                         ));
                         continue;
                     }
                     if let Err(reason) = validate_json_object_schema(
                         &tool.input_schema_json,
-                        None,
+                        Some(MAX_SETTINGS_SCHEMA_BYTES),
                         &format!("工具 `{raw_name}` 的 input_schema_json"),
                     ) {
-                        warnings.push(format!("插件 `{plugin_name}` 拒收工具: {reason}"));
+                        push_warning(format!("插件 `{plugin_name}` 拒收工具: {reason}"));
                         continue;
                     }
                     if let Some(conflict) = idx.tools_by_name.get(&qualified_name) {
-                        warnings.push(format!(
+                        push_warning(format!(
                             "插件 `{plugin_name}` 工具 `{qualified_name}` 与已注册工具（归属 `{}`）冲突，已拒收",
                             conflict.plugin_name
                         ));
@@ -442,11 +465,19 @@ impl ExtensionHub {
             }
         }
 
-        // 2. 注册 Slash Commands（规范化小写 `/cmd`，冲突拒收）
+        // 2. 注册 Slash Commands（规范化小写 `/cmd`，冲突拒收，带原始扫描防御上限）
+        let raw_cmd_limit = MAX_COMMANDS_PER_PLUGIN * MAX_RAW_MANIFEST_SCAN_MULTIPLIER;
+        let total_commands = manifest.commands.len();
         let mut accepted_commands = 0usize;
-        for cmd in manifest.commands {
+        for (scanned, cmd) in manifest.commands.into_iter().enumerate() {
+            if scanned >= raw_cmd_limit {
+                push_warning(format!(
+                    "插件 `{plugin_name}` 声明的原始斜杠命令条目数（{total_commands}）超过安全扫描上限（{raw_cmd_limit}），其余已截断忽略"
+                ));
+                break;
+            }
             if accepted_commands >= MAX_COMMANDS_PER_PLUGIN {
-                warnings.push(format!(
+                push_warning(format!(
                     "插件 `{plugin_name}` 声明的斜杠命令数量超过上限（最多 {MAX_COMMANDS_PER_PLUGIN} 个），其余已忽略"
                 ));
                 break;
@@ -454,12 +485,12 @@ impl ExtensionHub {
             let normalized = match normalize_command_name(&cmd.name) {
                 Ok(c) => c,
                 Err(reason) => {
-                    warnings.push(format!("插件 `{plugin_name}` 拒收斜杠命令: {reason}"));
+                    push_warning(format!("插件 `{plugin_name}` 拒收斜杠命令: {reason}"));
                     continue;
                 }
             };
             if let Some(conflict) = idx.commands_by_name.get(&normalized) {
-                warnings.push(format!(
+                push_warning(format!(
                     "插件 `{plugin_name}` 斜杠命令 `{normalized}` 与已注册命令（归属 `{}`）冲突，已拒收",
                     conflict.plugin_name
                 ));
@@ -478,24 +509,32 @@ impl ExtensionHub {
         }
 
         // 3. 注册 Hooks（仅限 8 个已声明扩展点，去重同插件重复点并按 `(priority, plugin_name)` 升序维护）
+        let raw_hook_limit = MAX_HOOKS_PER_PLUGIN * MAX_RAW_MANIFEST_SCAN_MULTIPLIER;
+        let total_hooks = manifest.hooks.len();
         let mut accepted_hooks = 0usize;
         let mut seen_hook_points = BTreeSet::new();
-        for hook in manifest.hooks {
+        for (scanned, hook) in manifest.hooks.into_iter().enumerate() {
+            if scanned >= raw_hook_limit {
+                push_warning(format!(
+                    "插件 `{plugin_name}` 声明的原始钩子条目数（{total_hooks}）超过安全扫描上限（{raw_hook_limit}），其余已截断忽略"
+                ));
+                break;
+            }
             if accepted_hooks >= MAX_HOOKS_PER_PLUGIN {
-                warnings.push(format!(
+                push_warning(format!(
                     "插件 `{plugin_name}` 声明的钩子数量超过上限（最多 {MAX_HOOKS_PER_PLUGIN} 个），其余已忽略"
                 ));
                 break;
             }
             if !is_declared_hook_point(&hook.point) {
-                warnings.push(format!(
+                push_warning(format!(
                     "插件 `{plugin_name}` 声明了未在宿主注册的未知钩子点 `{}`，已拒收",
                     hook.point
                 ));
                 continue;
             }
             if !seen_hook_points.insert(hook.point.clone()) {
-                warnings.push(format!(
+                push_warning(format!(
                     "插件 `{plugin_name}` 重复注册同一钩子点 `{}`，已忽略重复项",
                     hook.point
                 ));
@@ -515,11 +554,19 @@ impl ExtensionHub {
             accepted_hooks += 1;
         }
 
-        // 4. 注册 Workflow Nodes（强制 `plugin:` 前缀与输入/输出 JSON Schema 校验）
+        // 4. 注册 Workflow Nodes（强制 `plugin:` 前缀与输入/输出 JSON Schema 校验及大小上限）
+        let raw_node_limit = MAX_WORKFLOW_NODES_PER_PLUGIN * MAX_RAW_MANIFEST_SCAN_MULTIPLIER;
+        let total_nodes = manifest.workflow_nodes.len();
         let mut accepted_nodes = 0usize;
-        for node in manifest.workflow_nodes {
+        for (scanned, node) in manifest.workflow_nodes.into_iter().enumerate() {
+            if scanned >= raw_node_limit {
+                push_warning(format!(
+                    "插件 `{plugin_name}` 声明的原始工作流节点条目数（{total_nodes}）超过安全扫描上限（{raw_node_limit}），其余已截断忽略"
+                ));
+                break;
+            }
             if accepted_nodes >= MAX_WORKFLOW_NODES_PER_PLUGIN {
-                warnings.push(format!(
+                push_warning(format!(
                     "插件 `{plugin_name}` 声明的工作流节点数量超过上限（最多 {MAX_WORKFLOW_NODES_PER_PLUGIN} 个），其余已忽略"
                 ));
                 break;
@@ -527,28 +574,28 @@ impl ExtensionHub {
             let node_type = match validate_workflow_node_type(&node.node_type) {
                 Ok(nt) => nt,
                 Err(reason) => {
-                    warnings.push(format!("插件 `{plugin_name}` 拒收工作流节点: {reason}"));
+                    push_warning(format!("插件 `{plugin_name}` 拒收工作流节点: {reason}"));
                     continue;
                 }
             };
             if let Err(reason) = validate_json_object_schema(
                 &node.input_schema_json,
-                None,
+                Some(MAX_SETTINGS_SCHEMA_BYTES),
                 &format!("工作流节点 `{node_type}` 的 input_schema_json"),
             ) {
-                warnings.push(format!("插件 `{plugin_name}` 拒收工作流节点: {reason}"));
+                push_warning(format!("插件 `{plugin_name}` 拒收工作流节点: {reason}"));
                 continue;
             }
             if let Err(reason) = validate_json_object_schema(
                 &node.output_schema_json,
-                None,
+                Some(MAX_SETTINGS_SCHEMA_BYTES),
                 &format!("工作流节点 `{node_type}` 的 output_schema_json"),
             ) {
-                warnings.push(format!("插件 `{plugin_name}` 拒收工作流节点: {reason}"));
+                push_warning(format!("插件 `{plugin_name}` 拒收工作流节点: {reason}"));
                 continue;
             }
             if let Some(conflict) = idx.workflow_nodes_by_type.get(&node_type) {
-                warnings.push(format!(
+                push_warning(format!(
                     "插件 `{plugin_name}` 工作流节点 `{node_type}` 与已注册节点（归属 `{}`）冲突，已拒收",
                     conflict.plugin_name
                 ));
@@ -580,11 +627,17 @@ impl ExtensionHub {
                         .insert(plugin_name.to_string(), raw_schema);
                 }
                 Err(reason) => {
-                    warnings.push(format!(
+                    push_warning(format!(
                         "插件 `{plugin_name}` 忽略非法配置 Schema: {reason}"
                     ));
                 }
             }
+        }
+
+        if suppressed_warnings > 0 {
+            warnings.push(format!(
+                "插件 `{plugin_name}` 其余 {suppressed_warnings} 条扩展清单告警已折叠省略"
+            ));
         }
 
         warnings
@@ -915,6 +968,9 @@ pub fn aggregate_approval_before_responses(
             Ok(raw) => {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
+                    approval_reasons.push(format!(
+                        "插件 `{plugin_name}` approval:before 钩子返回空响应，已按安全策略转为人工审批"
+                    ));
                     continue;
                 }
                 let val: serde_json::Value = match serde_json::from_str(trimmed) {
@@ -1579,5 +1635,76 @@ mod tests {
         assert_eq!(hub.list_commands().len(), MAX_COMMANDS_PER_PLUGIN);
         assert_eq!(hub.list_workflow_nodes().len(), MAX_WORKFLOW_NODES_PER_PLUGIN);
         assert_eq!(w2.len(), 2);
+    }
+
+    #[test]
+    fn approval_before_empty_string_requires_approval_with_audit_reason() {
+        for raw in ["", "   \t\n "] {
+            let decision =
+                aggregate_approval_before_responses(&[("p-empty".into(), Ok(raw.into()))]);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalBeforeDecision::RequireApproval(ref r)
+                        if r.contains("p-empty") && r.contains("空")
+                ),
+                "approval:before 空字符串响应必须降级为显式 RequireApproval 审计理由，实际: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_tool_and_node_schemas_and_bounds_malicious_manifest_warnings() {
+        let hub = ExtensionHub::new();
+        let oversized = format!(
+            r#"{{"type":"object","description":"{}"}}"#,
+            "x".repeat(MAX_SETTINGS_SCHEMA_BYTES)
+        );
+        assert!(oversized.len() > MAX_SETTINGS_SCHEMA_BYTES);
+
+        let mut m = empty_manifest();
+        m.tools.push(ToolDescriptor {
+            name: "huge_tool".into(),
+            description: "超大 schema 工具".into(),
+            input_schema_json: oversized.clone(),
+        });
+        m.workflow_nodes.push(WorkflowNodeDescriptor {
+            node_type: "plugin:huge-in".into(),
+            display_name: "大输入".into(),
+            description: "d".into(),
+            input_schema_json: oversized.clone(),
+            output_schema_json: r#"{"type":"object"}"#.into(),
+        });
+        m.workflow_nodes.push(WorkflowNodeDescriptor {
+            node_type: "plugin:huge-out".into(),
+            display_name: "大输出".into(),
+            description: "d".into(),
+            input_schema_json: r#"{"type":"object"}"#.into(),
+            output_schema_json: oversized,
+        });
+        let w = hub.register_manifest("huge-schema-plugin", m);
+        assert_eq!(hub.tool_count(), 0, "超大工具 schema 应被拒收");
+        assert!(hub.list_workflow_nodes().is_empty(), "超大节点 schema 应被拒收");
+        assert_eq!(w.len(), 3, "应返回 3 条超限告警: {w:?}");
+
+        // 恶意超大清单（500 条非法工具）必须受原始扫描与告警数上限约束
+        let mut malicious = empty_manifest();
+        for i in 0..500 {
+            malicious.tools.push(ToolDescriptor {
+                name: format!("bad__tool_{i}"),
+                description: "恶意".into(),
+                input_schema_json: "{}".into(),
+            });
+        }
+        let mw = hub.register_manifest("malicious-plugin", malicious);
+        assert!(
+            mw.len() <= 66,
+            "告警列表必须有防御性上限，实际条数: {}",
+            mw.len()
+        );
+        assert!(
+            mw.iter().any(|s| s.contains("省略") || s.contains("上限")),
+            "应包含防御性截断/折叠提示: {mw:?}"
+        );
     }
 }

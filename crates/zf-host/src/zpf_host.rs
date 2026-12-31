@@ -490,6 +490,28 @@ pub(crate) fn is_official_publisher_manifest(manifest: &Manifest) -> bool {
     manifest.plugin.name.starts_with("zf.") && manifest.plugin.publisher == ZF_PUBLISHER
 }
 
+/// 统一推导插件数据隔离存储来源 `storage_origin`（安装、重启重载与反查共用单一真相源）：
+/// - 仅当 `trust == TrustLevel::Verified` 且（`caller_origin` 以 `ed25519:` 开头或命中官方预置
+///   `is_official_publisher_manifest(manifest)`）时，返回对应 `ed25519:` publisher；
+/// - 其余情形（含第三方 `TrustStore` 验签但非 `ed25519:` 锁插件与 `Community`/`Dev`）统一返回
+///   `derive_local_origin(dir)`，从根源消除安装态与重启/卸载态命名空间分叉。
+fn compute_plugin_storage_origin(
+    trust: TrustLevel,
+    caller_origin: &str,
+    manifest: &Manifest,
+    dir: &Path,
+) -> String {
+    if trust == TrustLevel::Verified {
+        if caller_origin.starts_with("ed25519:") {
+            return caller_origin.to_string();
+        }
+        if is_official_publisher_manifest(manifest) {
+            return manifest.plugin.publisher.clone();
+        }
+    }
+    derive_local_origin(dir)
+}
+
 /// 对未验签本地目录插件无条件覆写 `origin` 为不可伪造的 `local:<slug>-<blake3_prefix8>`，
 /// 彻底封死自报 `ed25519:...` 或冒用企业 `PolicyExemption` / `allowed_sources` 前缀。
 fn sanitize_unverified_origin(plugin_dir: &Path, manifest: &mut Manifest) {
@@ -1087,6 +1109,11 @@ impl ZeroFlowZpfHost {
         };
         match client.manifest_ext(InvokeOpts::default()).await {
             Ok(WitResult::Ok(manifest)) => {
+                // 防止异步 manifest-ext RPC 期间插件已被卸载，导致幽灵扩展索引复活
+                if !self.is_plugin_active_in_kernel(plugin_name) {
+                    self.extension_hub.unregister_plugin(plugin_name);
+                    return Ok(Vec::new());
+                }
                 Ok(self.extension_hub.register_manifest(plugin_name, manifest))
             }
             Ok(WitResult::Err(msg)) => {
@@ -1234,6 +1261,9 @@ impl ZeroFlowZpfHost {
         initial_payload_json: &str,
     ) -> (String, Vec<String>) {
         let hooks = self.extension_hub.list_hooks(point);
+        let initial_is_object = serde_json::from_str::<serde_json::Value>(initial_payload_json)
+            .ok()
+            .is_some_and(|v| v.is_object());
         let mut current = initial_payload_json.to_string();
         let mut warnings = Vec::new();
         for hook in hooks {
@@ -1259,15 +1289,29 @@ impl ZeroFlowZpfHost {
                 .await
             {
                 Ok(WitResult::Ok(next_payload)) => {
-                    if next_payload.trim().is_empty()
-                        || serde_json::from_str::<serde_json::Value>(&next_payload).is_err()
-                    {
+                    if next_payload.trim().is_empty() {
                         warnings.push(format!(
-                            "插件 `{}` 钩子 `{point}` 返回非法 JSON，已保留上一个有效载荷",
+                            "插件 `{}` 钩子 `{point}` 返回空响应，已保留上一个有效载荷",
                             hook.plugin_name
                         ));
                     } else {
-                        current = next_payload;
+                        match serde_json::from_str::<serde_json::Value>(&next_payload) {
+                            Err(_) => {
+                                warnings.push(format!(
+                                    "插件 `{}` 钩子 `{point}` 返回非法 JSON，已保留上一个有效载荷",
+                                    hook.plugin_name
+                                ));
+                            }
+                            Ok(parsed) if initial_is_object && !parsed.is_object() => {
+                                warnings.push(format!(
+                                    "插件 `{}` 钩子 `{point}` 返回非 JSON 对象载荷，已保留上一个有效载荷",
+                                    hook.plugin_name
+                                ));
+                            }
+                            Ok(_) => {
+                                current = next_payload;
+                            }
+                        }
                     }
                 }
                 Ok(WitResult::Err(msg)) => {
@@ -1447,9 +1491,9 @@ impl ZeroFlowZpfHost {
 
     /// 统一反查指定插件名对应的确定性数据存储来源 `storage_origin`（供配置/密钥管理命令复用）：
     /// 1. 优先查询已登记的 `host_api_state` 活跃调用方（唯一命中直接返回；多来源碰撞报错拒绝猜测）；
-    /// 2. 未处于运行态时，依次从 `plugins.lock.json` 与磁盘 `discover_dynamic_plugins` 定位插件目录，
-    ///    沿用与 `install_discovered_with_trust` 一致的规则（`Verified` 预置官方哈希匹配时取 `ed25519` publisher，
-    ///    其余统一取 `derive_local_origin(&dir)`）。
+    /// 2. 未处于运行态时，同时汇总 `plugins.lock.json` 与磁盘 `discover_dynamic_plugins` 中全部同名候选
+    ///    （按规范化目录路径去重，锁记录严格执行完整性与一致性 fail-closed 校验），通过
+    ///    [`compute_plugin_storage_origin`] 推导单一真相来源；存在多个不同来源时报错拒绝猜测。
     pub fn resolve_plugin_storage_origin(&self, plugin_name: &str) -> Result<String> {
         let trimmed = plugin_name.trim();
         if trimmed.is_empty() {
@@ -1467,72 +1511,117 @@ impl ZeroFlowZpfHost {
             _ => {}
         }
 
-        // 2. 插件未运行时，先查 plugins.lock.json
+        // 2. 未运行态统一收集锁文件与磁盘目录的全部候选 storage_origin（绝不因锁命中跳过未锁定同名目录）
         let lock = load_plugins_lock(&self.plugins_dir)?;
-        let locked_matches: Vec<(&str, &zpf_installer::LockedPluginEntry)> = lock
-            .plugins
-            .iter()
-            .filter(|(_, entry)| entry.name == trimmed)
-            .map(|(k, v)| (k.as_str(), v))
-            .collect();
-        if !locked_matches.is_empty() {
-            let mut resolved = BTreeSet::new();
-            for (lock_key, entry) in locked_matches {
-                if !is_safe_rel_subpath(&entry.install_dir_rel) {
-                    bail!(
-                        "锁文件中插件 `{trimmed}` 的安装路径 `{}` 非法，无法解析 storage_origin",
-                        entry.install_dir_rel
-                    );
-                }
-                let dir = self.plugins_dir.join(&entry.install_dir_rel);
-                let storage_origin = if let Ok(discovered) = parse_dynamic_plugin_dir(&dir) {
-                    match validate_and_clamp_locked_entry(
-                        lock_key,
-                        entry,
-                        &discovered,
-                        self.policy(),
-                        &self.bundled_official_hashes,
-                    ) {
-                        Ok(clamped) if clamped.trust_level == TrustLevel::Verified => {
-                            clamped.origin
-                        }
-                        _ => derive_local_origin(&dir),
-                    }
-                } else {
-                    derive_local_origin(&dir)
-                };
-                resolved.insert(storage_origin);
+        let mut candidate_origins = BTreeSet::new();
+        let mut processed_locked_dirs = BTreeSet::new();
+        let mut processed_locked_raw = BTreeSet::new();
+
+        for (lock_key, entry) in &lock.plugins {
+            if entry.name != trimmed {
+                continue;
             }
-            if resolved.len() == 1 {
-                return Ok(resolved.into_iter().next().unwrap());
+            if !is_safe_rel_subpath(&entry.install_dir_rel) {
+                bail!(
+                    "锁文件中插件 `{trimmed}` 的安装路径 `{}` 非法，无法解析 storage_origin",
+                    entry.install_dir_rel
+                );
             }
-            let joined: Vec<String> = resolved.into_iter().collect();
-            bail!(
-                "锁文件中存在多个不同存储来源的同名插件 `{trimmed}`（{}），请显式指定 storage_origin",
-                joined.join("、")
-            );
+            let dir = self.plugins_dir.join(&entry.install_dir_rel);
+            lock.verify_plugin_dir(lock_key, &self.plugins_dir)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "插件 `{trimmed}` 锁记录 `{lock_key}` 完整性校验失败（已按 fail-closed 拒绝）: {e}"
+                    )
+                })?;
+            let discovered = parse_dynamic_plugin_dir(&dir).with_context(|| {
+                format!(
+                    "解析锁记录 `{lock_key}` 对应插件目录 `{}` 失败",
+                    dir.display()
+                )
+            })?;
+            let clamped = validate_and_clamp_locked_entry(
+                lock_key,
+                entry,
+                &discovered,
+                self.policy(),
+                &self.bundled_official_hashes,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "插件 `{trimmed}` 锁记录 `{lock_key}` 一致性或信任校验失败（已按 fail-closed 拒绝）: {e}"
+                )
+            })?;
+            processed_locked_raw.insert(dir.clone());
+            if let Ok(canon) = fs::canonicalize(&dir) {
+                processed_locked_dirs.insert(canon);
+            }
+            candidate_origins.insert(compute_plugin_storage_origin(
+                clamped.trust_level,
+                &clamped.origin,
+                &discovered.manifest,
+                &discovered.dir,
+            ));
         }
 
-        // 3. 回退扫描 plugins_dir 中未锁定的磁盘动态插件目录
-        let discovered = discover_dynamic_plugins(&self.plugins_dir)?;
-        let mut disk_origins = BTreeSet::new();
-        for item in discovered {
-            if item.name == trimmed {
-                let trust = self.classify_trust_level(&item, false);
-                let origin = if trust == TrustLevel::Verified {
-                    item.manifest.plugin.publisher.clone()
-                } else {
-                    derive_local_origin(&item.dir)
-                };
-                disk_origins.insert(origin);
+        // 3. 扫描 plugins_dir 中所有同名目录：已按锁校验过的目录跳过；若目录命中锁记录但先前未处理（说明锁记录名与清单名被篡改）须 fail-closed 校验
+        let discovered_all = discover_dynamic_plugins(&self.plugins_dir)?;
+        for item in discovered_all {
+            if item.name != trimmed {
+                continue;
             }
+            let already_processed = processed_locked_raw.contains(&item.dir)
+                || fs::canonicalize(&item.dir)
+                    .ok()
+                    .is_some_and(|canon| processed_locked_dirs.contains(&canon));
+            if already_processed {
+                continue;
+            }
+            if let Some((lock_key, lock_entry)) =
+                find_locked_entry_for_dir(&lock, &self.plugins_dir, &item.dir)
+            {
+                lock.verify_plugin_dir(lock_key, &self.plugins_dir)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "插件 `{trimmed}` 锁记录 `{lock_key}` 完整性校验失败（已按 fail-closed 拒绝）: {e}"
+                        )
+                    })?;
+                let clamped = validate_and_clamp_locked_entry(
+                    lock_key,
+                    lock_entry,
+                    &item,
+                    self.policy(),
+                    &self.bundled_official_hashes,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "插件 `{trimmed}` 锁记录 `{lock_key}` 一致性或信任校验失败（已按 fail-closed 拒绝）: {e}"
+                    )
+                })?;
+                candidate_origins.insert(compute_plugin_storage_origin(
+                    clamped.trust_level,
+                    &clamped.origin,
+                    &item.manifest,
+                    &item.dir,
+                ));
+                continue;
+            }
+            let trust = self.classify_trust_level(&item, false);
+            let caller_origin = item.manifest.plugin.origin.as_deref().unwrap_or("");
+            candidate_origins.insert(compute_plugin_storage_origin(
+                trust,
+                caller_origin,
+                &item.manifest,
+                &item.dir,
+            ));
         }
-        match disk_origins.len() {
-            1 => Ok(disk_origins.into_iter().next().unwrap()),
+
+        match candidate_origins.len() {
+            1 => Ok(candidate_origins.into_iter().next().unwrap()),
             n if n > 1 => {
-                let joined: Vec<String> = disk_origins.into_iter().collect();
+                let joined: Vec<String> = candidate_origins.into_iter().collect();
                 bail!(
-                    "插件目录中存在 {n} 个不同来源的同名插件 `{trimmed}`（{}），请显式指定 storage_origin",
+                    "插件 `{trimmed}` 在锁文件与插件目录中存在 {n} 个不同存储来源（{}），请显式指定 storage_origin",
                     joined.join("、")
                 )
             }
@@ -1804,19 +1893,9 @@ impl ZeroFlowZpfHost {
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| manifest.effective_publisher().to_string());
-        // 仅真正的 Verified 预置/签名插件使用 ed25519 publisher 作为数据命名空间键源；
-        // Community/Dev 统一使用确定性 derive_local_origin(&discovered.dir)，消除重启锁钳制导致的命名空间漂移。
-        let storage_origin = if trust == TrustLevel::Verified {
-            if caller_origin.starts_with("ed25519:") {
-                caller_origin.clone()
-            } else if is_official_publisher_manifest(&manifest) {
-                manifest.plugin.publisher.clone()
-            } else {
-                caller_origin.clone()
-            }
-        } else {
-            derive_local_origin(&discovered.dir)
-        };
+        // 与 resolve_plugin_storage_origin 共用单一 storage_origin 推导函数，消除安装与重启/卸载命名空间分叉
+        let storage_origin =
+            compute_plugin_storage_origin(trust, &caller_origin, &manifest, &discovered.dir);
         let caller_tag = compute_caller_tag(manifest.effective_publisher());
         // 仅信任 declared ∩ granted_permissions 交集；未锁定本地目录插件默认零高危权限（fail-closed）
         let caller_perms = granted_permissions
@@ -2198,6 +2277,7 @@ impl ZeroFlowZpfHost {
                 ));
             }
             self.extension_hub.unregister_plugin(&entry.name);
+            self.host_api_state.unregister_caller_by_name(&entry.name);
             old_was_unloaded = true;
         }
 
@@ -2472,6 +2552,8 @@ impl ZeroFlowZpfHost {
                 .await
                 .map_err(|e| anyhow::anyhow!("卸载旧版插件 `{}` 失败: {e}", discovered.name))?;
             self.extension_hub.unregister_plugin(&discovered.name);
+            self.host_api_state
+                .unregister_caller_by_name(&discovered.name);
         }
 
         if let Some(parent) = target_dir.parent() {
@@ -2548,8 +2630,26 @@ impl ZeroFlowZpfHost {
                 }
             }
             let entry_version = entry.version.clone();
-            let entry_local_origin = is_safe_rel_subpath(&entry.install_dir_rel)
-                .then(|| derive_local_origin(&self.plugins_dir.join(&entry.install_dir_rel)));
+            let entry_trust = entry.trust_level;
+            let entry_dir_opt = is_safe_rel_subpath(&entry.install_dir_rel)
+                .then(|| self.plugins_dir.join(&entry.install_dir_rel));
+            let entry_local_origin = entry_dir_opt.as_deref().map(derive_local_origin);
+            // 在 installer.remove 删除目录之前识别官方预置 Verified 插件的 ed25519 发布者命名空间，
+            // 确保已 unload 的官方预置插件在 uninstall 时一并清理其 SQLite 配置与 SecretVault 密钥
+            let mut official_publisher_origins: Vec<String> = Vec::new();
+            if !has_other_same_name {
+                if let Some(ref entry_dir) = entry_dir_opt {
+                    if let Ok(discovered) = parse_dynamic_plugin_dir(entry_dir) {
+                        if is_official_publisher_manifest(&discovered.manifest) {
+                            official_publisher_origins
+                                .push(discovered.manifest.plugin.publisher.clone());
+                        }
+                    }
+                }
+                if entry_trust == TrustLevel::Verified && entry_name.starts_with("zf.") {
+                    official_publisher_origins.push(ZF_PUBLISHER.to_string());
+                }
+            }
             let installer = self.plugin_installer();
             installer
                 .remove(&locked_key)
@@ -2559,6 +2659,9 @@ impl ZeroFlowZpfHost {
             origins_to_purge.insert(locked_key.clone());
             if let Some(ref local_orig) = entry_local_origin {
                 origins_to_purge.insert(local_orig.clone());
+            }
+            for pub_origin in official_publisher_origins {
+                origins_to_purge.insert(pub_origin);
             }
             if !has_other_same_name {
                 for removed in self.host_api_state.unregister_caller_by_name(&entry_name) {
@@ -4004,7 +4107,7 @@ interface = "zeroflow.extension/extension@1.0.0"
             _args_json: String,
             _ctx_json: String,
         ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
-            Ok(zpf_codec::WitResult::Err("no tools".into()))
+            Ok(zpf_codec::WitResult::Err("未注册任何工具".into()))
         }
 
         async fn execute_command(
@@ -4013,7 +4116,7 @@ interface = "zeroflow.extension/extension@1.0.0"
             _args: String,
             _ctx_json: String,
         ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
-            Ok(zpf_codec::WitResult::Err("no commands".into()))
+            Ok(zpf_codec::WitResult::Err("未注册任何斜杠命令".into()))
         }
 
         async fn run_hook(
@@ -4026,6 +4129,9 @@ interface = "zeroflow.extension/extension@1.0.0"
                     let val: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
                     if val["fail_beta"].as_bool() == Some(true) {
                         return Ok(zpf_codec::WitResult::Ok("{invalid-json".into()));
+                    }
+                    if val["null_beta"].as_bool() == Some(true) {
+                        return Ok(zpf_codec::WitResult::Ok("null".into()));
                     }
                     let mut next = val.clone();
                     let cur = val["prompt"].as_str().unwrap_or("");
@@ -4070,7 +4176,7 @@ interface = "zeroflow.extension/extension@1.0.0"
             _input_json: String,
             _ctx_json: String,
         ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
-            Ok(zpf_codec::WitResult::Err("no nodes".into()))
+            Ok(zpf_codec::WitResult::Err("未注册任何工作流节点".into()))
         }
 
         async fn on_config_change(
@@ -4291,7 +4397,7 @@ interface = "zeroflow.extension/extension@1.0.0"
                     spec: "npm:@acme/locked-ext".to_string(),
                     resolved: "npm:@acme/locked-ext".to_string(),
                     integrity: None,
-                    content_hash: compute_plugin_dir_fingerprint(&locked_dir).unwrap(),
+                    content_hash: zpf_installer::staging::compute_dir_blake3(&locked_dir).unwrap(),
                     loader: "js".to_string(),
                     trust_level: TrustLevel::Community,
                     install_dir_rel: "@acme/locked-ext".to_string(),
@@ -4409,5 +4515,500 @@ interface = "zeroflow.extension/extension@1.0.0"
         );
 
         host.shutdown().await;
+    }
+
+    fn write_runnable_js_plugin(dir: &Path, name: &str, version: &str) {
+        fs::create_dir_all(dir).unwrap();
+        let pkg = format!(
+            r#"{{
+  "name": "{name}",
+  "version": "{version}",
+  "description": "热替换测试 JS 插件",
+  "main": "./index.mjs",
+  "zpf": {{
+    "loader": "js",
+    "provides": [
+      {{
+        "interface": "zeroflow.checker/checker@1.0.0",
+        "attributes": {{
+          "checker": "hot-replace-demo",
+          "display_name": "Hot Replace Demo"
+        }}
+      }}
+    ]
+  }}
+}}"#
+        );
+        fs::write(dir.join("package.json"), pkg).unwrap();
+        let entry = r#"
+import { definePlugin, ZpfError } from "@zpf/plugin-sdk";
+export default definePlugin({
+  async init(ctx) {
+    await ctx.register("zeroflow.checker/checker@1.0.0", {
+      checker: "hot-replace-demo",
+      display_name: "Hot Replace Demo",
+    });
+    return {
+      async invoke(call) {
+        throw ZpfError.notFound(`未知方法: ${call.method}`);
+      },
+    };
+  },
+});
+"#;
+        fs::write(dir.join("index.mjs"), entry).unwrap();
+    }
+
+    #[tokio::test]
+    async fn extension_review_resolve_storage_origin_rejects_mixed_locked_unlocked_and_tampered_lock(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime_dir = tmp.path().join("rt");
+        let plugins_dir = tmp.path().join("plugins");
+
+        // 1. 锁文件与未锁定目录存在同名不同源插件：必须返回 Err（严禁因锁命中而跳过未锁定目录）
+        let dup_name = "@acme/dup-ext";
+        let locked_dir = plugins_dir.join("@acme/dup-ext");
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::write(
+            locked_dir.join("package.json"),
+            r#"{"name":"@acme/dup-ext","version":"1.0.0","main":"index.js","zpf":{"loader":"js"}}"#,
+        )
+        .unwrap();
+        fs::write(locked_dir.join("index.js"), "export default {}").unwrap();
+
+        let unlocked_dir = plugins_dir.join("dup-ext-unlocked");
+        fs::create_dir_all(&unlocked_dir).unwrap();
+        fs::write(
+            unlocked_dir.join("package.json"),
+            r#"{"name":"@acme/dup-ext","version":"1.0.0","main":"index.js","zpf":{"loader":"js"}}"#,
+        )
+        .unwrap();
+        fs::write(unlocked_dir.join("index.js"), "export default {}").unwrap();
+
+        // 2. 篡改锁记录场景 A：entry.name 与磁盘清单名称不符
+        let tamper_name_dir = plugins_dir.join("tamper-name-dir");
+        fs::create_dir_all(&tamper_name_dir).unwrap();
+        fs::write(
+            tamper_name_dir.join("package.json"),
+            r#"{"name":"real.disk.name","version":"1.0.0","main":"index.js","zpf":{"loader":"js"}}"#,
+        )
+        .unwrap();
+        fs::write(tamper_name_dir.join("index.js"), "export default {}").unwrap();
+
+        // 3. 篡改锁记录场景 B：lock_key != entry.origin
+        let tamper_key_dir = plugins_dir.join("tamper-key-dir");
+        fs::create_dir_all(&tamper_key_dir).unwrap();
+        fs::write(
+            tamper_key_dir.join("package.json"),
+            r#"{"name":"tamper.key.plugin","version":"1.0.0","main":"index.js","zpf":{"loader":"js"}}"#,
+        )
+        .unwrap();
+        fs::write(tamper_key_dir.join("index.js"), "export default {}").unwrap();
+
+        // 4. 篡改锁记录场景 C：磁盘内容哈希与锁文件不匹配
+        let tamper_hash_dir = plugins_dir.join("tamper-hash-dir");
+        fs::create_dir_all(&tamper_hash_dir).unwrap();
+        fs::write(
+            tamper_hash_dir.join("package.json"),
+            r#"{"name":"tamper.hash.plugin","version":"1.0.0","main":"index.js","zpf":{"loader":"js"}}"#,
+        )
+        .unwrap();
+        fs::write(tamper_hash_dir.join("index.js"), "export default {}").unwrap();
+
+        let lock_file = zpf_installer::PluginsLockFile {
+            lock_version: zpf_installer::LOCK_VERSION,
+            plugins: BTreeMap::from([
+                (
+                    "npm:@acme/dup-ext".to_string(),
+                    zpf_installer::LockedPluginEntry {
+                        origin: "npm:@acme/dup-ext".to_string(),
+                        name: dup_name.to_string(),
+                        version: "1.0.0".to_string(),
+                        spec: "npm:@acme/dup-ext".to_string(),
+                        resolved: "npm:@acme/dup-ext".to_string(),
+                        integrity: None,
+                        content_hash: zpf_installer::staging::compute_dir_blake3(&locked_dir).unwrap(),
+                        loader: "js".to_string(),
+                        trust_level: TrustLevel::Community,
+                        install_dir_rel: "@acme/dup-ext".to_string(),
+                        granted_permissions: toml::Table::new(),
+                    },
+                ),
+                (
+                    "npm:fake-locked-name".to_string(),
+                    zpf_installer::LockedPluginEntry {
+                        origin: "npm:fake-locked-name".to_string(),
+                        name: "fake.locked.name".to_string(),
+                        version: "1.0.0".to_string(),
+                        spec: "npm:fake-locked-name".to_string(),
+                        resolved: "npm:fake-locked-name".to_string(),
+                        integrity: None,
+                        content_hash: zpf_installer::staging::compute_dir_blake3(&tamper_name_dir)
+                        .unwrap(),
+                        loader: "js".to_string(),
+                        trust_level: TrustLevel::Community,
+                        install_dir_rel: "tamper-name-dir".to_string(),
+                        granted_permissions: toml::Table::new(),
+                    },
+                ),
+                (
+                    "npm:key-mismatch-a".to_string(),
+                    zpf_installer::LockedPluginEntry {
+                        origin: "npm:key-mismatch-b".to_string(),
+                        name: "tamper.key.plugin".to_string(),
+                        version: "1.0.0".to_string(),
+                        spec: "npm:key-mismatch-b".to_string(),
+                        resolved: "npm:key-mismatch-b".to_string(),
+                        integrity: None,
+                        content_hash: zpf_installer::staging::compute_dir_blake3(&tamper_key_dir)
+                        .unwrap(),
+                        loader: "js".to_string(),
+                        trust_level: TrustLevel::Community,
+                        install_dir_rel: "tamper-key-dir".to_string(),
+                        granted_permissions: toml::Table::new(),
+                    },
+                ),
+                (
+                    "npm:tamper-hash-plugin".to_string(),
+                    zpf_installer::LockedPluginEntry {
+                        origin: "npm:tamper-hash-plugin".to_string(),
+                        name: "tamper.hash.plugin".to_string(),
+                        version: "1.0.0".to_string(),
+                        spec: "npm:tamper-hash-plugin".to_string(),
+                        resolved: "npm:tamper-hash-plugin".to_string(),
+                        integrity: None,
+                        content_hash: "0".repeat(64),
+                        loader: "js".to_string(),
+                        trust_level: TrustLevel::Community,
+                        install_dir_rel: "tamper-hash-dir".to_string(),
+                        granted_permissions: toml::Table::new(),
+                    },
+                ),
+            ]),
+        };
+        lock_file
+            .save(&plugins_dir.join("plugins.lock.json"))
+            .unwrap();
+
+        let opts = HostBootOptions {
+            market_dir: Some(tmp.path().join("market")),
+            plugins_dir: Some(plugins_dir),
+            bundled_plugins_dir: None,
+            autoload_dynamic_plugins: false,
+        };
+        let host = ZeroFlowZpfHost::boot_with_options(&runtime_dir, tmp.path(), opts, &[])
+            .await
+            .unwrap();
+
+        // 锁文件与未锁定目录同名不同源并存必须报错（verify_plugin_dir 通过后命中多源冲突）
+        let dup_err = host
+            .resolve_plugin_storage_origin(dup_name)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup_err.contains("不同存储来源"),
+            "锁文件与未锁定目录同名不同源必须报多源冲突，实际错误: {dup_err}"
+        );
+        // 锁记录 entry.name 与磁盘清单名称不符（正反两个方向查询均须命中名称不一致 fail-closed）
+        let name_err1 = host
+            .resolve_plugin_storage_origin("fake.locked.name")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            name_err1.contains("锁记录名称"),
+            "按伪造锁记录名查询应报锁记录名称不一致，实际错误: {name_err1}"
+        );
+        let name_err2 = host
+            .resolve_plugin_storage_origin("real.disk.name")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            name_err2.contains("锁记录名称"),
+            "按磁盘清单名查询被篡改锁目录也应报锁记录名称不一致，实际错误: {name_err2}"
+        );
+        // 锁记录 lock_key != entry.origin 必须命中键/origin 不一致 fail-closed
+        let key_err = host
+            .resolve_plugin_storage_origin("tamper.key.plugin")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            key_err.contains("origin"),
+            "lock_key != entry.origin 应报 origin 不一致，实际错误: {key_err}"
+        );
+        // 锁记录内容哈希不匹配必须命中完整性校验失败 fail-closed
+        let hash_err = host
+            .resolve_plugin_storage_origin("tamper.hash.plugin")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            hash_err.contains("完整性校验失败"),
+            "锁文件目录内容哈希不匹配应报完整性校验失败，实际错误: {hash_err}"
+        );
+
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn extension_review_hot_replace_running_plugin_unregisters_old_caller_and_resolves_single_origin(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime_dir = tmp.path().join("rt");
+        let plugins_dir = tmp.path().join("plugins");
+        let src_v1 = tmp.path().join("src_v1");
+        let src_v2 = tmp.path().join("src_v2");
+        let plugin_name = "demo.hot.replace";
+        write_runnable_js_plugin(&src_v1, plugin_name, "0.1.0");
+        write_runnable_js_plugin(&src_v2, plugin_name, "0.2.0");
+
+        let opts = HostBootOptions {
+            market_dir: Some(tmp.path().join("market")),
+            plugins_dir: Some(plugins_dir.clone()),
+            bundled_plugins_dir: None,
+            autoload_dynamic_plugins: true,
+        };
+        let host = ZeroFlowZpfHost::boot_with_options(&runtime_dir, tmp.path(), opts, &[])
+            .await
+            .unwrap();
+
+        // 1. 先通过 install_plugin_from_dir 安装运行 v0.1.0（落盘在 plugins_dir/demo.hot.replace）
+        host.install_plugin_from_dir(&src_v1).await.unwrap();
+        let origin_v1 = host.resolve_plugin_storage_origin(plugin_name).unwrap();
+        assert_eq!(origin_v1, derive_local_origin(&plugins_dir.join(plugin_name)));
+
+        // 2. 再通过 install_plugin_spec 跨目录热替换为 v0.2.0（落盘在独立锁目录）
+        let outcome = host
+            .install_plugin_spec(&InstallPluginRequest {
+                spec: format!("dir:{}", src_v2.display()),
+                approve_permissions: true,
+                confirm_cargo_build: false,
+                trust_store_path: None,
+            })
+            .await
+            .unwrap();
+        let locked_origin = match outcome {
+            InstallPluginOutcome::Installed { locked_origin, .. } => locked_origin,
+            other => panic!("期望 Installed，实际: {other:?}"),
+        };
+        let lock = load_plugins_lock(&plugins_dir).unwrap();
+        let entry = &lock.plugins[&locked_origin];
+        let expected_v2 = derive_local_origin(&plugins_dir.join(&entry.install_dir_rel));
+
+        // 断言旧版 caller 已同步注销，resolve_plugin_storage_origin 精确返回新版单一 storage_origin 且无多源冲突
+        let resolved_v2 = host.resolve_plugin_storage_origin(plugin_name).unwrap();
+        assert_eq!(resolved_v2, expected_v2);
+        assert_ne!(resolved_v2, origin_v1, "跨目录替换后应切换至新版目录的 storage_origin");
+
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn extension_review_uninstall_unloaded_locked_official_verified_plugin_purges_ed25519_data(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime_dir = tmp.path().join("rt");
+        let plugins_dir = tmp.path().join("plugins");
+        let bundled_dir = tmp.path().join("bundled");
+        let official_name = "zf.official.locked-purge";
+        write_test_dynamic_plugin(&bundled_dir, official_name, Some(b"official-bin-v1"));
+
+        let store = Arc::new(Store::open(&tmp.path().join("state.db")).unwrap());
+        let secrets = SecretVault::new(tmp.path().join("secrets"));
+        let opts = HostBootOptions {
+            market_dir: Some(tmp.path().join("market")),
+            plugins_dir: Some(plugins_dir.clone()),
+            bundled_plugins_dir: Some(bundled_dir),
+            autoload_dynamic_plugins: false,
+        };
+        let host = ZeroFlowZpfHost::boot_with_options(&runtime_dir, tmp.path(), opts, &[])
+            .await
+            .unwrap();
+        host.attach_host_services(store.clone(), secrets.clone(), None);
+
+        // 为已同步到 plugins_dir 的官方预置插件写入 plugins.lock.json（键为本地锁键而非 ed25519，trust_level = Verified）
+        let installed_dir = plugins_dir.join(official_name);
+        let lock_key = format!("zpk:bundled/{official_name}");
+        let lock_file = zpf_installer::PluginsLockFile {
+            lock_version: zpf_installer::LOCK_VERSION,
+            plugins: BTreeMap::from([(
+                lock_key.clone(),
+                zpf_installer::LockedPluginEntry {
+                    origin: lock_key.clone(),
+                    name: official_name.to_string(),
+                    version: "0.1.0".to_string(),
+                    spec: lock_key.clone(),
+                    resolved: lock_key.clone(),
+                    integrity: None,
+                    content_hash: zpf_installer::staging::compute_dir_blake3(&installed_dir)
+                        .unwrap(),
+                    loader: "native".to_string(),
+                    trust_level: TrustLevel::Verified,
+                    install_dir_rel: official_name.to_string(),
+                    granted_permissions: toml::Table::new(),
+                },
+            )]),
+        };
+        lock_file
+            .save(&plugins_dir.join("plugins.lock.json"))
+            .unwrap();
+
+        // 在 ZF_PUBLISHER（ed25519）命名空间下写入 SQLite 配置、KV 与 SecretVault 密钥
+        let cfg_store = host.plugin_config_store().unwrap();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "api_key": { "type": "string", "x-secret": true },
+                "endpoint": { "type": "string" }
+            }
+        });
+        let mut cfg_in = serde_json::Map::new();
+        cfg_in.insert("api_key".into(), serde_json::json!("ed25519-secret-val"));
+        cfg_in.insert("endpoint".into(), serde_json::json!("https://official.test"));
+        cfg_store
+            .save_config(ZF_PUBLISHER, official_name, Some(&schema), &cfg_in)
+            .unwrap();
+        let pub_ns = plugin_namespace(ZF_PUBLISHER, official_name);
+        store
+            .plugin_kv_set(&pub_ns, "state", r#"{"ready":true}"#)
+            .unwrap();
+
+        // 模拟插件先 unload_plugin（清除活跃 caller）再 uninstall_plugin
+        host.unload_plugin(official_name).await.unwrap();
+        host.uninstall_plugin(official_name).await.unwrap();
+
+        // 验证 ZF_PUBLISHER 命名空间下 SQLite 配置、KV 与 SecretVault 密钥全部零残留
+        assert!(
+            store
+                .plugin_config_get(ZF_PUBLISHER, official_name)
+                .unwrap()
+                .is_none(),
+            "ZF_PUBLISHER 命名空间下的 SQLite 配置应被彻底清理"
+        );
+        assert!(
+            store.plugin_kv_list_prefix(&pub_ns, "").unwrap().is_empty(),
+            "ZF_PUBLISHER 命名空间下的 KV 应被彻底清理"
+        );
+        assert!(
+            secrets
+                .list_keys_with_prefix(&secret_vault_prefix(&pub_ns))
+                .unwrap()
+                .is_empty(),
+            "ZF_PUBLISHER 命名空间下的 SecretVault 密钥应被彻底清理"
+        );
+
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn extension_review_waterfall_hook_rejects_non_object_json_when_initial_is_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let market_dir = tmp.path().join("market");
+        let extra: [(&str, &'static StaticPlugin); 2] = [
+            ("zf.test.ext.alpha", &TEST_EXT_ALPHA_STATIC),
+            ("zf.test.ext.beta", &TEST_EXT_BETA_STATIC),
+        ];
+        let host = ZeroFlowZpfHost::boot_with_extra_plugins(
+            tmp.path(),
+            tmp.path(),
+            &market_dir,
+            &extra,
+        )
+        .await
+        .unwrap();
+
+        let (payload, warnings) = host
+            .run_waterfall_hook(
+                "prompt:transform",
+                r#"{"prompt":"init","null_beta":true}"#,
+            )
+            .await;
+        assert_eq!(
+            warnings.len(),
+            1,
+            "输入为 JSON 对象而插件返回 null 时必须记录告警: {warnings:?}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            parsed["prompt"], "init|alpha",
+            "插件返回非对象 JSON 时必须保留上一个有效对象载荷"
+        );
+
+        host.shutdown().await;
+    }
+
+    #[test]
+    fn extension_review_compute_plugin_storage_origin_unified_rules() {
+        let dir = Path::new("/tmp/zf-test-plugins/demo");
+        let expected_local = derive_local_origin(dir);
+
+        let official_manifest = Manifest::parse(
+            &format!(
+                r#"
+schema = 1
+[plugin]
+name = "zf.official.demo"
+version = "1.0.0"
+publisher = "{ZF_PUBLISHER}"
+[runtime]
+loader = "native"
+"#
+            ),
+            "<test>",
+        )
+        .unwrap();
+
+        let third_party_pub = "ed25519:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let third_party_manifest = Manifest::parse(
+            &format!(
+                r#"
+schema = 1
+[plugin]
+name = "corp.signed-demo"
+version = "1.0.0"
+publisher = "{third_party_pub}"
+[runtime]
+loader = "js"
+entry = "index.js"
+"#
+            ),
+            "<test>",
+        )
+        .unwrap();
+
+        // 1. Verified + ed25519 caller_origin -> 返回该 ed25519 publisher
+        let custom_ed = third_party_pub;
+        assert_eq!(
+            compute_plugin_storage_origin(TrustLevel::Verified, custom_ed, &third_party_manifest, dir),
+            custom_ed
+        );
+        // 2. Verified + 官方预置清单（即使 caller_origin 为 local:）-> 返回 ZF_PUBLISHER
+        assert_eq!(
+            compute_plugin_storage_origin(
+                TrustLevel::Verified,
+                &expected_local,
+                &official_manifest,
+                dir
+            ),
+            ZF_PUBLISHER
+        );
+        // 3. Verified + 第三方非 ed25519: caller_origin（如 TrustStore 验签的 npm:/zpk:）-> 统一回落 derive_local_origin(dir)
+        assert_eq!(
+            compute_plugin_storage_origin(
+                TrustLevel::Verified,
+                "zpk:https://example.test/signed.zpk",
+                &third_party_manifest,
+                dir
+            ),
+            expected_local
+        );
+        // 4. Community / Dev 即使传入 ed25519: 也统一返回 derive_local_origin(dir)
+        assert_eq!(
+            compute_plugin_storage_origin(TrustLevel::Community, custom_ed, &official_manifest, dir),
+            expected_local
+        );
+        assert_eq!(
+            compute_plugin_storage_origin(TrustLevel::Dev, custom_ed, &official_manifest, dir),
+            expected_local
+        );
     }
 }
