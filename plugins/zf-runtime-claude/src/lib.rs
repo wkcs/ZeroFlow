@@ -2684,6 +2684,62 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"merged-d
     }
 
     #[test]
+    fn skill_meta_containing_local_command_xml_does_not_leak_as_agent_text() {
+        let mut streamed_text = false;
+        let mut streamed_thinking = false;
+        // 真实 Claude Code 在 Skill 工具调用后注入的 isMeta + sourceToolUseID 消息，
+        // 若技能正文恰好包含 <local-command-stdout> / <local-command-stderr> 示例，绝不可误发射为 AI 消息。
+        let v = json!({
+            "type": "user",
+            "isMeta": true,
+            "sourceToolUseID": "call_skill_doc_1",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "Base directory for this skill: /tmp/stage/.claude/skills/zf-core\n\n示例：<local-command-stdout>不应泄露</local-command-stdout><local-command-stderr>不应告警</local-command-stderr>"
+                }]
+            }
+        });
+        let (evs, saw_local) =
+            parse_claude_message_events("user", &v, &mut streamed_text, &mut streamed_thinking);
+        assert!(!saw_local);
+        assert!(evs.is_empty(), "isMeta Skill 注入不应发射任何事件，实际: {evs:?}");
+    }
+
+    #[test]
+    fn user_event_with_tool_result_and_local_command_xml_preserves_tool_finished() {
+        let mut streamed_text = false;
+        let mut streamed_thinking = false;
+        let v = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call-xml-1",
+                        "is_error": false,
+                        "content": "Launching skill: zf-core"
+                    },
+                    {
+                        "type": "text",
+                        "text": "<local-command-stdout>不应拦截 tool_result</local-command-stdout>"
+                    }
+                ]
+            }
+        });
+        let (evs, saw_local) =
+            parse_claude_message_events("user", &v, &mut streamed_text, &mut streamed_thinking);
+        assert!(!saw_local);
+        assert_eq!(evs.len(), 1, "含 tool_result 的 user 事件仅应发射 ToolFinished，实际: {evs:?}");
+        assert!(matches!(
+            &evs[0],
+            AgentEvent::ToolFinished((id, false, out)) if id == "call-xml-1" && out == "Launching skill: zf-core"
+        ));
+    }
+
+    #[test]
     fn user_event_with_mixed_tool_result_and_text_only_emits_tool_finished() {
         let mut streamed_text = false;
         let mut streamed_thinking = false;
@@ -2784,8 +2840,40 @@ fn parse_claude_message_events(
     let mut saw_local_output = false;
 
     if ev_type == "user" {
+        let content_val = v.pointer("/message/content");
+        let is_meta_injection = v.get("isMeta").and_then(Value::as_bool).unwrap_or(false)
+            || v.get("sourceToolUseID")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+
+        // 优先提取 `tool_result`：含 tool_result 或属 isMeta/sourceToolUseID 注入（如 Skill 正文）的
+        // `user` 事件绝不可扫描 `<local-command-stdout>`，既防止 Skill 正文含示例标签时误显为 AI 消息，
+        // 也避免丢弃同消息中的 ToolFinished 事件。
+        let mut has_tool_result = false;
+        if let Some(arr) = content_val.and_then(Value::as_array) {
+            for block in arr {
+                if block.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
+                    has_tool_result = true;
+                    let cid = block
+                        .get("tool_use_id")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("tool")
+                        .to_string();
+                    let is_err = block
+                        .get("is_error")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    let output_txt = extract_tool_result_text(block.get("content"));
+                    events.push(AgentEvent::ToolFinished((cid, is_err, output_txt)));
+                }
+            }
+        }
+        if is_meta_injection || has_tool_result {
+            return (events, false);
+        }
+
         let mut user_texts: Vec<String> = Vec::new();
-        match v.pointer("/message/content") {
+        match content_val {
             Some(Value::String(s)) => user_texts.push(s.clone()),
             Some(Value::Array(arr)) => {
                 for block in arr {
@@ -2798,10 +2886,8 @@ fn parse_claude_message_events(
             }
             _ => {}
         }
-        let mut handled_local_xml = false;
         for txt in user_texts {
             for stdout_chunk in extract_xml_tag_contents(&txt, "local-command-stdout") {
-                handled_local_xml = true;
                 let cleaned = strip_ansi_codes(&stdout_chunk).trim().to_string();
                 if !cleaned.is_empty() {
                     saw_local_output = true;
@@ -2809,32 +2895,9 @@ fn parse_claude_message_events(
                 }
             }
             for stderr_chunk in extract_xml_tag_contents(&txt, "local-command-stderr") {
-                handled_local_xml = true;
                 let cleaned = strip_ansi_codes(&stderr_chunk).trim().to_string();
                 if !cleaned.is_empty() {
                     events.push(AgentEvent::Warning(cleaned));
-                }
-            }
-        }
-        if handled_local_xml {
-            return (events, saw_local_output);
-        }
-
-        // 非本地命令回显的 `user` 事件仅提取 tool_result，忽略所有 text/thinking/tool_use（含 Skill meta 注入正文）
-        if let Some(arr) = v.pointer("/message/content").and_then(|c| c.as_array()) {
-            for block in arr {
-                if block.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
-                    let cid = block
-                        .get("tool_use_id")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("tool")
-                        .to_string();
-                    let is_err = block
-                        .get("is_error")
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(false);
-                    let output_txt = extract_tool_result_text(block.get("content"));
-                    events.push(AgentEvent::ToolFinished((cid, is_err, output_txt)));
                 }
             }
         }

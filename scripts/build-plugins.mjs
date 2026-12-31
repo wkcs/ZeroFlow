@@ -42,6 +42,7 @@ function parseArgs(argv) {
     target: null,
     outDir: path.join(repoRoot, "target", "zf-plugins"),
     syncHome: false,
+    staleOnly: false,
     onlyPlugins: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -50,6 +51,8 @@ function parseArgs(argv) {
       opts.release = true;
     } else if (arg === "--sync-home") {
       opts.syncHome = true;
+    } else if (arg === "--stale") {
+      opts.staleOnly = true;
     } else if (arg === "--target" && argv[i + 1]) {
       opts.target = argv[++i];
     } else if (arg === "--out-dir" && argv[i + 1]) {
@@ -63,7 +66,7 @@ function parseArgs(argv) {
       );
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "用法: node scripts/build-plugins.mjs [--release] [--target <triple|universal-apple-darwin>] [--out-dir <dir>] [--plugins <a,b>] [--sync-home]"
+        "用法: node scripts/build-plugins.mjs [--release] [--stale] [--target <triple|universal-apple-darwin>] [--out-dir <dir>] [--plugins <a,b>] [--sync-home]"
       );
       process.exit(0);
     }
@@ -138,17 +141,94 @@ function discoverNormalPluginCrates(onlyPlugins) {
   return list;
 }
 
+/**
+ * 以“同目录临时文件 + 原子重命名”方式替换目标文件，避免在 macOS Apple Silicon 上
+ * 原地覆写正在被运行中进程 `dlopen` 映射的动态库 inode 导致代码签名失效崩溃；
+ * Windows 下若目标动态库仍被占用，则先移为 `.old.<pid>` 再就位新文件。
+ */
+function atomicCopyFile(src, dst) {
+  const dir = path.dirname(dst);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(
+    dir,
+    `.${path.basename(dst)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`
+  );
+  try {
+    fs.copyFileSync(src, tmp);
+    try {
+      fs.renameSync(tmp, dst);
+    } catch (err) {
+      if (fs.existsSync(dst)) {
+        let backup = `${dst}.old.${process.pid}`;
+        let seq = 1;
+        while (fs.existsSync(backup)) {
+          backup = `${dst}.old.${process.pid}${seq}`;
+          seq += 1;
+        }
+        fs.renameSync(dst, backup);
+        fs.renameSync(tmp, dst);
+        return;
+      }
+      throw err;
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // 忽略临时文件清理失败
+    }
+    throw err;
+  }
+}
+
+function filesIdentical(src, dst) {
+  if (!fs.existsSync(dst)) return false;
+  const sStat = fs.statSync(src);
+  const dStat = fs.statSync(dst);
+  if (sStat.size !== dStat.size) return false;
+  return fs.readFileSync(src).equals(fs.readFileSync(dst));
+}
+
 function copyDirRecursive(src, dst) {
   fs.mkdirSync(dst, { recursive: true });
+  let changed = false;
   for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
     const s = path.join(src, ent.name);
     const d = path.join(dst, ent.name);
     if (ent.isDirectory()) {
-      copyDirRecursive(s, d);
+      if (copyDirRecursive(s, d)) changed = true;
     } else if (ent.isFile()) {
-      fs.copyFileSync(s, d);
+      if (!filesIdentical(s, d)) {
+        atomicCopyFile(s, d);
+        changed = true;
+      }
     }
   }
+  return changed;
+}
+
+/** 递归计算插件源码目录（src/、Cargo.toml、zpf.toml）的最新修改时间戳（毫秒）。 */
+function latestPluginSourceMtimeMs(pluginDir) {
+  let latest = 0;
+  for (const rel of ["Cargo.toml", "zpf.toml"]) {
+    const p = path.join(pluginDir, rel);
+    if (fs.existsSync(p)) {
+      latest = Math.max(latest, fs.statSync(p).mtimeMs);
+    }
+  }
+  const walk = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile()) {
+        latest = Math.max(latest, fs.statSync(full).mtimeMs);
+      }
+    }
+  };
+  walk(path.join(pluginDir, "src"));
+  return latest;
 }
 
 function resolveUserPluginsDir() {
@@ -182,14 +262,48 @@ export function resolveBuildTriples(target) {
  * - `universal-apple-darwin` 会逐架构编译并经 `lipo` 合并为同一动态库，清单中同时登记两个架构映射；
  * - 返回每个插件的 `{ crateName, pluginName, pluginDir, libFile, libPath }`，供打包脚本做签名与归集。
  */
-export function buildPlugins({ target = null, release = false, outDir, onlyPlugins = null } = {}) {
+export function buildPlugins({
+  target = null,
+  release = false,
+  outDir,
+  onlyPlugins = null,
+  staleOnly = false,
+} = {}) {
   const triples = resolveBuildTriples(target);
   const isUniversal = target === UNIVERSAL_MACOS_TRIPLE;
   const profileDir = release ? "release" : "debug";
-  const plugins = discoverNormalPluginCrates(onlyPlugins);
+  const allPlugins = discoverNormalPluginCrates(onlyPlugins);
+
+  if (allPlugins.length === 0) {
+    throw new Error("未找到任何待构建的普通插件 crate");
+  }
+
+  const plugins = staleOnly
+    ? allPlugins.filter((p) => {
+        const libFile = sharedLibFilename(p.crateName, triples[0]);
+        const existingLib = path.join(outDir, p.pluginName, "lib", libFile);
+        const existingManifest = path.join(outDir, p.pluginName, "zpf.toml");
+        if (!fs.existsSync(existingLib) || !fs.existsSync(existingManifest)) {
+          return true;
+        }
+        const artMtime = fs.statSync(existingLib).mtimeMs;
+        return latestPluginSourceMtimeMs(p.dir) > artMtime;
+      })
+    : allPlugins;
 
   if (plugins.length === 0) {
-    throw new Error("未找到任何待构建的普通插件 crate");
+    console.log(`[ZeroFlow Plugins] 全部 ${allPlugins.length} 个普通插件产物均为最新，跳过重新编译。`);
+    return allPlugins.map((p) => {
+      const libFile = sharedLibFilename(p.crateName, triples[0]);
+      const pluginDir = path.join(outDir, p.pluginName);
+      return {
+        crateName: p.crateName,
+        pluginName: p.pluginName,
+        pluginDir,
+        libFile,
+        libPath: path.join(pluginDir, "lib", libFile),
+      };
+    });
   }
 
   console.log(
@@ -233,11 +347,13 @@ export function buildPlugins({ target = null, release = false, outDir, onlyPlugi
     fs.mkdirSync(libOutDir, { recursive: true });
     const libOutPath = path.join(libOutDir, libFile);
     if (isUniversal) {
-      execFileSync("lipo", ["-create", ...builtLibs.map((b) => b.libPath), "-output", libOutPath], {
+      const tmpOut = path.join(libOutDir, `.${libFile}.lipo.${process.pid}.${Date.now()}`);
+      execFileSync("lipo", ["-create", ...builtLibs.map((b) => b.libPath), "-output", tmpOut], {
         stdio: "inherit",
       });
+      fs.renameSync(tmpOut, libOutPath);
     } else {
-      fs.copyFileSync(builtLibs[0].libPath, libOutPath);
+      atomicCopyFile(builtLibs[0].libPath, libOutPath);
     }
 
     let manifest = p.zpfContent;
@@ -256,6 +372,20 @@ export function buildPlugins({ target = null, release = false, outDir, onlyPlugi
   }
 
   console.log(`[ZeroFlow Plugins] 已输出至 ${outDir}`);
+  if (staleOnly) {
+    // 增量模式下仍返回全部插件目录描述，便于后续 `--sync-home` 对用户目录查漏补缺
+    return allPlugins.map((p) => {
+      const libFile = sharedLibFilename(p.crateName, triples[0]);
+      const pluginDir = path.join(outDir, p.pluginName);
+      return {
+        crateName: p.crateName,
+        pluginName: p.pluginName,
+        pluginDir,
+        libFile,
+        libPath: path.join(pluginDir, "lib", libFile),
+      };
+    });
+  }
   return results;
 }
 
@@ -266,15 +396,21 @@ function main() {
     release: opts.release,
     outDir: opts.outDir,
     onlyPlugins: opts.onlyPlugins,
+    staleOnly: opts.staleOnly,
   });
 
   if (opts.syncHome) {
     const userDir = resolveUserPluginsDir();
     fs.mkdirSync(userDir, { recursive: true });
+    let syncedCount = 0;
     for (const r of results) {
-      copyDirRecursive(r.pluginDir, path.join(userDir, r.pluginName));
+      if (copyDirRecursive(r.pluginDir, path.join(userDir, r.pluginName))) {
+        syncedCount += 1;
+      }
     }
-    console.log(`[ZeroFlow Plugins] 已同步 ${results.length} 个普通插件至 ${userDir}`);
+    console.log(
+      `[ZeroFlow Plugins] 已同步 ${syncedCount}/${results.length} 个变更插件至 ${userDir}`
+    );
   }
 }
 
