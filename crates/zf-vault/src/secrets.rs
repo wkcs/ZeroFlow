@@ -85,8 +85,12 @@ impl SecretVault {
             .clone()
     }
 
-    fn ensure_dir(&self) -> Result<(), String> {
-        // 仅检查末级目录本身，避免误拒 macOS /var -> /private/var 等父级系统符号链接
+    /// 检查末级密钥保险箱目录（不创建目录、不修改权限）。
+    ///
+    /// 返回 `Ok(true)` 表示目标路径存在且为普通目录，`Ok(false)` 表示目录尚未创建；
+    /// 若末级路径为符号链接或非目录文件，fail-closed 返回错误。
+    /// 仅检查末级目录本身，避免误拒 macOS `/var -> /private/var` 等父级系统符号链接。
+    fn inspect_existing_dir(&self) -> Result<bool, String> {
         match fs::symlink_metadata(&self.dir) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -101,17 +105,20 @@ impl SecretVault {
                         self.dir.display()
                     ));
                 }
+                Ok(true)
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                fs::create_dir_all(&self.dir)
-                    .map_err(|e| format!("创建密钥保险箱目录 `{}` 失败: {e}", self.dir.display()))?;
-            }
-            Err(e) => {
-                return Err(format!(
-                    "检查密钥保险箱目录 `{}` 失败: {e}",
-                    self.dir.display()
-                ));
-            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!(
+                "检查密钥保险箱目录 `{}` 失败: {e}",
+                self.dir.display()
+            )),
+        }
+    }
+
+    fn ensure_dir(&self) -> Result<(), String> {
+        if !self.inspect_existing_dir()? {
+            fs::create_dir_all(&self.dir)
+                .map_err(|e| format!("创建密钥保险箱目录 `{}` 失败: {e}", self.dir.display()))?;
         }
         #[cfg(unix)]
         {
@@ -224,6 +231,18 @@ impl SecretVault {
         Ok(key)
     }
 
+    /// 只读加载既有主密钥；若 `master.key` 缺失则明确报错，绝不自动新建主密钥。
+    fn load_existing_master_key_locked(&self) -> Result<[u8; MASTER_KEY_LEN], String> {
+        let path = self.master_key_path();
+        if Self::inspect_regular_file(&path, "主密钥")?.is_none() {
+            return Err(format!(
+                "主密钥 `{}` 缺失或已被删除，无法解密密钥保险箱中已保存的凭据",
+                path.display()
+            ));
+        }
+        Self::read_master_key_file(&path)
+    }
+
     fn load_or_create_master_key_locked(&self) -> Result<[u8; MASTER_KEY_LEN], String> {
         self.ensure_dir()?;
         let path = self.master_key_path();
@@ -327,18 +346,27 @@ impl SecretVault {
 
     /// 按键名解密读取一条密钥；不存在返回 `Ok(None)`。
     pub fn get(&self, key: &str) -> Result<Option<String>, String> {
+        if !self.inspect_existing_dir()? {
+            return Ok(None);
+        }
         let clean_key = key.trim();
-        if clean_key.is_empty() || !self.dir.exists() {
+        if clean_key.is_empty() {
             return Ok(None);
         }
         let lock = self.dir_lock();
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.inspect_existing_dir()? {
+            return Ok(None);
+        }
 
         let vault = self.load_vault_file_locked()?;
+        if vault.entries.is_empty() {
+            return Ok(None);
+        }
+        let master = self.load_existing_master_key_locked()?;
         let Some(entry) = vault.entries.get(clean_key) else {
             return Ok(None);
         };
-        let master = self.load_or_create_master_key_locked()?;
         let cipher = Self::make_key(&master)?;
 
         let nonce_vec =
@@ -363,12 +391,18 @@ impl SecretVault {
 
     /// 删除指定密钥（不存在时幂等返回 `Ok(())`）。
     pub fn delete(&self, key: &str) -> Result<(), String> {
+        if !self.inspect_existing_dir()? {
+            return Ok(());
+        }
         let clean_key = key.trim();
-        if clean_key.is_empty() || !self.dir.exists() {
+        if clean_key.is_empty() {
             return Ok(());
         }
         let lock = self.dir_lock();
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.inspect_existing_dir()? {
+            return Ok(());
+        }
 
         let mut vault = self.load_vault_file_locked()?;
         if vault.entries.remove(clean_key).is_some() {
@@ -379,11 +413,14 @@ impl SecretVault {
 
     /// 列出所有以指定前缀开头的密钥名（按字典序返回，供插件命名空间清理等场景使用）。
     pub fn list_keys_with_prefix(&self, prefix: &str) -> Result<Vec<String>, String> {
-        if !self.dir.exists() {
+        if !self.inspect_existing_dir()? {
             return Ok(Vec::new());
         }
         let lock = self.dir_lock();
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.inspect_existing_dir()? {
+            return Ok(Vec::new());
+        }
 
         let vault = self.load_vault_file_locked()?;
         Ok(vault
@@ -620,5 +657,111 @@ mod tests {
             fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn secret_vault_get_errors_without_recreating_missing_master_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_dir = dir.path().join("secrets");
+        let vault = SecretVault::new(secrets_dir.clone());
+
+        // 目录与 vault.json 均不存在时，get() 返回 Ok(None) 且不得新建目录或 master.key
+        assert_eq!(vault.get("plugin:demo:token").unwrap(), None);
+        assert!(!vault.master_key_path().exists());
+
+        // 目录存在但 vault.json 尚未创建时，get() 返回 Ok(None) 且不得新建 master.key
+        fs::create_dir_all(&secrets_dir).unwrap();
+        assert_eq!(vault.get("plugin:demo:token").unwrap(), None);
+        assert!(!vault.master_key_path().exists());
+
+        // 写入密钥后删除 master.key：vault.json 包含非空条目
+        vault.set("plugin:demo:token", "top-secret").unwrap();
+        assert!(vault.master_key_path().exists());
+        fs::remove_file(vault.master_key_path()).unwrap();
+        assert!(!vault.master_key_path().exists());
+
+        // 读取已保存密钥必须明确返回错误，且绝不重新生成 master.key
+        let err = vault
+            .get("plugin:demo:token")
+            .expect_err("主密钥缺失时读取已保存密钥必须报错");
+        assert!(
+            err.contains("主密钥") && (err.contains("缺失") || err.contains("删除")),
+            "错误信息应明确提示主密钥缺失或被删除，实际: {err}"
+        );
+        assert!(
+            !vault.master_key_path().exists(),
+            "get() 读路径绝不能重新生成缺失的 master.key"
+        );
+
+        // vault.json 非空但查询其他键时同样不得重建 master.key，并应报错提示主密钥缺失
+        let err_other = vault
+            .get("plugin:demo:other")
+            .expect_err("vault.json 非空且主密钥缺失时读取必须报错");
+        assert!(
+            err_other.contains("主密钥")
+                && (err_other.contains("缺失") || err_other.contains("删除")),
+            "错误信息应明确提示主密钥缺失或被删除，实际: {err_other}"
+        );
+        assert!(!vault.master_key_path().exists());
+
+        // 清空全部条目后（vault.json 为空映射），get() 返回 Ok(None) 且仍不新建 master.key
+        vault.delete("plugin:demo:token").unwrap();
+        assert_eq!(vault.get("plugin:demo:token").unwrap(), None);
+        assert!(!vault.master_key_path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_vault_rejects_symlink_vault_root_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let external_dir = dir.path().join("external_secrets");
+        let external_vault = SecretVault::new(external_dir.clone());
+        external_vault
+            .set("plugin:ext:token", "external-secret")
+            .unwrap();
+
+        // 1. 指向外部真实目录的符号链接作为 vault 根目录：get() 与 list_keys_with_prefix() 均须拒绝
+        let symlink_dir = dir.path().join("secrets_link");
+        symlink(&external_dir, &symlink_dir).unwrap();
+        let linked_vault = SecretVault::new(symlink_dir);
+
+        let get_err = linked_vault
+            .get("plugin:ext:token")
+            .expect_err("vault 根目录为符号链接时 get() 必须报错拒绝");
+        assert!(
+            get_err.contains("符号链接"),
+            "错误信息应包含符号链接提示，实际: {get_err}"
+        );
+        let get_missing_err = linked_vault
+            .get("plugin:ext:nonexistent")
+            .expect_err("vault 根目录为符号链接时查询不存在的键也必须报错拒绝");
+        assert!(
+            get_missing_err.contains("符号链接"),
+            "错误信息应包含符号链接提示，实际: {get_missing_err}"
+        );
+        let list_err = linked_vault
+            .list_keys_with_prefix("plugin:")
+            .expect_err("vault 根目录为符号链接时 list_keys_with_prefix() 必须报错拒绝");
+        assert!(
+            list_err.contains("符号链接"),
+            "错误信息应包含符号链接提示，实际: {list_err}"
+        );
+
+        // 2. 悬空符号链接同样必须 fail-closed 拒绝
+        let dangling_link = dir.path().join("dangling_secrets_link");
+        symlink(dir.path().join("missing_target"), &dangling_link).unwrap();
+        let dangling_vault = SecretVault::new(dangling_link);
+        assert!(dangling_vault.get("plugin:ext:token").is_err());
+        assert!(dangling_vault.list_keys_with_prefix("plugin:").is_err());
+
+        // 3. 对照：不存在的普通路径仍正常返回 Ok(None) 与空列表
+        let missing_vault = SecretVault::new(dir.path().join("nonexistent_secrets"));
+        assert_eq!(missing_vault.get("plugin:ext:token").unwrap(), None);
+        assert!(missing_vault
+            .list_keys_with_prefix("plugin:")
+            .unwrap()
+            .is_empty());
     }
 }

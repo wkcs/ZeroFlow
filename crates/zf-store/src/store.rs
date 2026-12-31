@@ -4647,8 +4647,8 @@ impl Store {
         max_keys: usize,
     ) -> Result<bool, StoreError> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
-        let tx = conn.unchecked_transaction()?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let exists: i64 = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM plugin_kv WHERE namespace = ?1 AND key = ?2)",
             params![namespace, key],
@@ -6021,5 +6021,84 @@ mod tests {
             .plugin_kv_set_with_limit("ns-limit", "refilled", r#"{"v":4}"#, max_keys)
             .unwrap());
         assert_eq!(store.plugin_kv_list_prefix("ns-limit", "").unwrap().len(), max_keys);
+    }
+
+    #[test]
+    fn plugin_kv_set_with_limit_uses_immediate_tx_avoiding_cross_connection_busy() {
+        use std::thread;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("plugin_kv_immediate.db");
+        let store1 = Store::open(&db_path).unwrap();
+        let store2 = Store::open(&db_path).unwrap();
+        // 配置 busy_timeout：IMMEDIATE 事务在 BEGIN IMMEDIATE 阶段等待写锁释放，不会触发读升写 SQLITE_BUSY
+        store2
+            .conn
+            .lock()
+            .unwrap()
+            .busy_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        // 场景 A：连接 1 持写锁插入第 1 条记录且未提交（max_keys = 2），连接 2 并发写入第 2 条记录
+        {
+            let mut conn1 = store1.conn.lock().unwrap();
+            let tx1 = conn1
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            tx1.execute(
+                "INSERT INTO plugin_kv (namespace, key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params!["ns-cross", "k1", r#"{"v":1}"#, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+
+            let s2 = store2.clone();
+            let handle = thread::spawn(move || {
+                s2.plugin_kv_set_with_limit("ns-cross", "k2", r#"{"v":2}"#, 2)
+            });
+
+            // 留出窗口让连接 2 进入事务：若为 DEFERRED 会先读后写立即 SQLITE_BUSY；若为 IMMEDIATE 则等待提交
+            thread::sleep(Duration::from_millis(80));
+            tx1.commit().unwrap();
+            drop(conn1);
+
+            let inserted = handle
+                .join()
+                .expect("并发线程不应 panic")
+                .expect("IMMEDIATE 事务等待写锁后应成功提交，绝不触发 SQLITE_BUSY");
+            assert!(inserted);
+        }
+        assert_eq!(store1.plugin_kv_list_prefix("ns-cross", "").unwrap().len(), 2);
+
+        // 场景 B：连接 1 持写锁写满上限（max_keys = 1），连接 2 等待后看到最新计数并干净返回 Ok(false)
+        {
+            let mut conn1 = store1.conn.lock().unwrap();
+            let tx1 = conn1
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            tx1.execute(
+                "INSERT INTO plugin_kv (namespace, key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params!["ns-cap", "k1", r#"{"v":1}"#, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+
+            let s2 = store2.clone();
+            let handle = thread::spawn(move || {
+                s2.plugin_kv_set_with_limit("ns-cap", "k2", r#"{"v":2}"#, 1)
+            });
+
+            thread::sleep(Duration::from_millis(80));
+            tx1.commit().unwrap();
+            drop(conn1);
+
+            let inserted = handle
+                .join()
+                .expect("并发线程不应 panic")
+                .expect("IMMEDIATE 事务等待后应干净判断上限，绝不触发 SQLITE_BUSY");
+            assert!(!inserted, "已达 max_keys 上限时应返回 Ok(false)");
+        }
+        assert_eq!(store1.plugin_kv_list_prefix("ns-cap", "").unwrap().len(), 1);
     }
 }
