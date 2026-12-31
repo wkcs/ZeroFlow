@@ -1,6 +1,7 @@
 //! ZeroFlow 宿主装配、作用域令牌与零端口本地 IPC 网关。
 
 pub mod ipc;
+pub mod policy;
 pub mod token;
 pub mod zpf_host;
 
@@ -9,6 +10,11 @@ pub use ipc::create_secured_pipe;
 pub use ipc::{
     daemon_socket_endpoint, default_socket_endpoint, send_ipc_request, start_ipc_server,
     IpcCommandHandler, IpcServerHandle, VaultIpcHandler,
+};
+pub use policy::{
+    default_system_policy_path, resolve_effective_security_policy, resolve_policy_with_inputs,
+    SecurityPolicyResolution, SecurityPolicyStatus, SECURITY_MODE_ENV, SYSTEM_POLICY_FILE_ENV,
+    ZPF_SECURITY_MODE_ENV,
 };
 pub use token::{RunTokenSigner, TokenError};
 pub use zpf_host::{
