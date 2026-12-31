@@ -40,6 +40,8 @@ import type {
   GraphPatchTx,
   HostInfo,
   InlineCommentThread,
+  InstallPluginRequest,
+  InstallPluginResponse,
   MarketEntry,
   McpTestResult,
   MergedConfigPreview,
@@ -68,6 +70,7 @@ import type {
   RuntimeInfo,
   RuntimeView,
   SaveSharedSkillInput,
+  SecurityPolicyStatus,
   SharedMcpInput,
   SharedMcpServer,
   SharedSkill,
@@ -2132,6 +2135,9 @@ const state: {
       description: "核心安全拦截器：强制保护 .zeroflow 只读金库、禁用原生交互提问与交付守卫",
       interfaces: ["zeroflow.hook/interceptor@1.0.0"],
       attributes: { display_name: "安全底线 Hook" },
+      loader: "native",
+      trust_level: "core",
+      origin: "builtin://core/zf.hook.builtin",
     },
     {
       name: "zf.vcs.git",
@@ -2144,6 +2150,9 @@ const state: {
       description: "核心版本控制：Git Worktree 隔离租约与隐藏 Checkpoint Ref 版本管理",
       interfaces: ["zeroflow.vcs/vcs@1.0.0"],
       attributes: { display_name: "Git VCS 引擎" },
+      loader: "native",
+      trust_level: "core",
+      origin: "builtin://core/zf.vcs.git",
     },
     {
       name: "zf.checker.builtin",
@@ -2156,6 +2165,9 @@ const state: {
       description: "核心合规检查器：Markdown 结构校验、秘钥脱敏扫描与 PatchSet 合规核查",
       interfaces: ["zeroflow.checker/checker@1.0.0"],
       attributes: { display_name: "内置合规检查器" },
+      loader: "native",
+      trust_level: "core",
+      origin: "builtin://core/zf.checker.builtin",
     },
     {
       name: "zf.runtime.claude",
@@ -2169,6 +2181,9 @@ const state: {
       description: "提供 Claude Code CLI 协议适配能力（需本机安装 claude CLI）",
       interfaces: ["zeroflow.runtime/adapter@2.0.0"],
       attributes: { runtime: "claude-code", display_name: "Claude Code CLI" },
+      loader: "native",
+      trust_level: "verified",
+      origin: "official://plugins/zf.runtime.claude@0.1.0",
     },
     {
       name: "zf.runtime.codex",
@@ -2182,6 +2197,26 @@ const state: {
       description: "提供 OpenAI Codex App-Server JSON-RPC 适配能力（需本机安装 codex CLI）",
       interfaces: ["zeroflow.runtime/adapter@2.0.0"],
       attributes: { runtime: "codex", display_name: "OpenAI Codex CLI" },
+      loader: "native",
+      trust_level: "verified",
+      origin: "official://plugins/zf.runtime.codex@0.1.0",
+    },
+    {
+      name: "zf.ext.pr-summary",
+      version: "0.2.0",
+      state: "Active",
+      tier: "normal",
+      removable: true,
+      loaded: true,
+      source_dir: "~/.zeroflow/plugins/zf.ext.pr-summary",
+      category: "extension",
+      description: "基于 JS 沙箱运行的社区示例扩展，用于生成结构化 PR 变更摘要",
+      interfaces: ["zeroflow.extension/command@1.0.0"],
+      attributes: { display_name: "PR 摘要扩展" },
+      loader: "js",
+      trust_level: "community",
+      origin: "npm:@zeroflow-community/pr-summary@0.2.0",
+      spec: "npm:@zeroflow-community/pr-summary@0.2.0",
     },
   ],
   agents: [
@@ -3931,6 +3966,117 @@ export const mockBackend = {
     }
     state.plugins = state.plugins.filter((p) => p.name !== name);
     return [...state.plugins];
+  },
+
+  getSecurityPolicyStatus: async (): Promise<SecurityPolicyStatus> => ({
+    mode: "permissive",
+    locked_by_policy: false,
+    lock_reason: null,
+    allowed_sources: [],
+    require_locked: false,
+    require_auditor: false,
+    allow_unsigned_native: true,
+    allow_cargo_source_build: false,
+    npm_ignore_scripts: true,
+    warnings: [],
+  }),
+
+  installPluginSpec: async (
+    req: InstallPluginRequest
+  ): Promise<InstallPluginResponse> => {
+    const spec = req.spec.trim();
+    if (!spec) {
+      throw new Error("插件安装 Spec 不能为空");
+    }
+
+    const isCargo = spec.startsWith("cargo:");
+    const isRemoteJs =
+      spec.startsWith("npm:") ||
+      spec.startsWith("github:") ||
+      spec.startsWith("zpk:");
+
+    const rawName = spec
+      .replace(/^(npm:|cargo:|github:|zpk:|dir:)/, "")
+      .split(/[\\/@]/)
+      .filter(Boolean)
+      .pop() || "zf.custom.plugin";
+
+    if (isCargo && !req.confirm_cargo_build) {
+      return {
+        status: "cargo_build_confirmation_required",
+        crate_name: rawName,
+        reasons: [
+          "将在本机执行 Cargo 编译流程并运行 crate 的 build.rs 脚本",
+          "编译产物为未签名原生动态库，拥有当前进程权限",
+        ],
+      };
+    }
+
+    if (isRemoteJs && !req.approve_permissions) {
+      return {
+        status: "permission_approval_required",
+        plugin_name: rawName,
+        origin: spec.startsWith("zpk:")
+          ? spec
+          : spec.startsWith("github:")
+          ? `https://github.com/${spec.slice("github:".length)}`
+          : `${spec}@latest`,
+        permissions: {
+          fs_read: ["workspace:/src"],
+          network_hosts: ["api.github.com"],
+          env_keys: ["GITHUB_TOKEN"],
+        },
+      };
+    }
+
+    const pluginName = isRemoteJs ? `zf.ext.${rawName}` : rawName;
+    const loader = isRemoteJs ? "js" : "native";
+    const trustLevel = isRemoteJs ? "community" : "dev";
+    const origin = spec;
+
+    const existing = state.plugins.find((p) => p.name === pluginName);
+    const plugin: PluginDescriptor = existing ?? {
+      name: pluginName,
+      version: "0.1.0",
+      state: "Active",
+      tier: "normal",
+      removable: true,
+      loaded: true,
+      source_dir: spec.startsWith("dir:")
+        ? spec.slice("dir:".length)
+        : `~/.zeroflow/plugins/${pluginName}`,
+      category: "extension",
+      description: `通过统一 Spec 安装的示例插件 (${spec})`,
+      interfaces: ["zeroflow.extension/command@1.0.0"],
+      attributes: { display_name: rawName },
+      loader,
+      trust_level: trustLevel,
+      origin,
+      spec,
+    };
+
+    if (!existing) {
+      state.plugins.push(plugin);
+    } else {
+      existing.loaded = true;
+      existing.state = "Active";
+      existing.origin = origin;
+      existing.spec = spec;
+      existing.loader = loader;
+      existing.trust_level = trustLevel;
+      existing.error = null;
+    }
+
+    return {
+      status: "installed",
+      plugin,
+      locked_origin: origin,
+      plugins: [...state.plugins],
+    };
+  },
+
+  verifyPluginsLock: async (): Promise<void> => {
+    // 浏览器预览模式下默认模拟校验通过
   },
 
   listRuntimeConfigs: async (): Promise<RuntimeView[]> => {

@@ -69,6 +69,8 @@ import type {
   HandoffStrategy,
   HostInfo,
   InlineCommentThread,
+  InstallPluginRequest,
+  InstallPluginResponse,
   MarketEntry,
   McpTestResult,
   MergedConfigPreview,
@@ -97,6 +99,7 @@ import type {
   RuntimeInfo,
   RuntimeView,
   SaveSharedSkillInput,
+  SecurityPolicyStatus,
   SharedMcpInput,
   SharedMcpServer,
   SharedSkill,
@@ -593,6 +596,18 @@ export const api = {
     isTauriEnv()
       ? call<PluginDescriptor[]>("uninstall_plugin", { name })
       : mockBackend.uninstallPlugin(name),
+  getSecurityPolicyStatus: () =>
+    isTauriEnv()
+      ? call<SecurityPolicyStatus>("get_security_policy_status")
+      : mockBackend.getSecurityPolicyStatus(),
+  installPluginSpec: (req: InstallPluginRequest) =>
+    isTauriEnv()
+      ? call<InstallPluginResponse>("install_plugin_spec", { req })
+      : mockBackend.installPluginSpec(req),
+  verifyPluginsLock: () =>
+    isTauriEnv()
+      ? call<void>("verify_plugins_lock")
+      : mockBackend.verifyPluginsLock(),
 
   listRuntimeConfigs: () =>
     isTauriEnv() ? call<RuntimeView[]>("list_runtime_configs") : mockBackend.listRuntimeConfigs(),

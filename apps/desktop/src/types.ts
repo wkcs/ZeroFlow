@@ -473,7 +473,49 @@ export interface PluginDescriptor {
   description: string;
   interfaces: string[];
   attributes: Record<string, string>;
+  origin?: string | null;
+  loader?: string | null;
+  trust_level?: "core" | "verified" | "community" | "dev" | string | null;
+  spec?: string | null;
 }
+
+export interface SecurityPolicyStatus {
+  mode: "strict" | "permissive" | "dev" | string;
+  locked_by_policy: boolean;
+  lock_reason?: string | null;
+  allowed_sources: string[];
+  require_locked: boolean;
+  require_auditor: boolean;
+  allow_unsigned_native: boolean;
+  allow_cargo_source_build: boolean;
+  npm_ignore_scripts: boolean;
+  warnings: string[];
+}
+
+export interface InstallPluginRequest {
+  spec: string;
+  approve_permissions?: boolean;
+  confirm_cargo_build?: boolean;
+}
+
+export type InstallPluginResponse =
+  | {
+      status: "installed";
+      plugin: PluginDescriptor;
+      locked_origin: string;
+      plugins: PluginDescriptor[];
+    }
+    | {
+      status: "permission_approval_required";
+      plugin_name: string;
+      origin: string;
+      permissions: Record<string, unknown>;
+    }
+  | {
+      status: "cargo_build_confirmation_required";
+      crate_name: string;
+      reasons: string[];
+    };
 
 export interface AgentHookConfig {
   id: string;

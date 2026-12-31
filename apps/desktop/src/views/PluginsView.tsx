@@ -1,15 +1,17 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   ArrowUpRight,
-  FolderPlus,
+  FolderOpen,
   Lock,
-  Package,
+  PackagePlus,
   Power,
   PowerOff,
   Puzzle,
   RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
 } from "lucide-react";
 import { api, isTauriEnv } from "../api";
@@ -28,9 +30,15 @@ import {
   PageHeader,
   SegmentedControl,
   toast,
+  type BadgeVariant,
 } from "../components/ui";
 import { useI18n } from "../i18n";
-import type { PluginDescriptor, RuntimeView } from "../types";
+import type {
+  InstallPluginResponse,
+  PluginDescriptor,
+  RuntimeView,
+  SecurityPolicyStatus,
+} from "../types";
 
 interface Props {
   plugins: PluginDescriptor[];
@@ -38,6 +46,19 @@ interface Props {
   onRuntimeConfigsUpdated?: (next: RuntimeView[]) => void;
   onOpenAssetPackages?: () => void;
   isRemote?: boolean;
+}
+
+interface PendingPermissionApproval {
+  spec: string;
+  plugin_name: string;
+  origin: string;
+  permissions: Record<string, unknown>;
+}
+
+interface PendingCargoConfirmation {
+  spec: string;
+  crate_name: string;
+  reasons: string[];
 }
 
 const SYSTEM_CATEGORY_LABELS: Record<string, string> = {
@@ -49,10 +70,61 @@ const SYSTEM_CATEGORY_LABELS: Record<string, string> = {
   extension: "扩展",
 };
 
+function resolvePolicyMeta(mode?: string) {
+  switch (mode) {
+    case "strict":
+      return { label: "严格模式", tone: "ok" as const, badge: "ok" as BadgeVariant, Icon: ShieldCheck };
+    case "dev":
+      return { label: "开发模式", tone: "warn" as const, badge: "warn" as BadgeVariant, Icon: ShieldAlert };
+    default:
+      return { label: "宽松模式", tone: "info" as const, badge: "info" as BadgeVariant, Icon: ShieldCheck };
+  }
+}
+
+function resolveTrustBadge(
+  trustLevel: string | null | undefined,
+  isCore: boolean
+): { label: string; variant: BadgeVariant } {
+  switch (trustLevel) {
+    case "core":
+      return { label: "核心", variant: "info" };
+    case "verified":
+      return { label: "已签名", variant: "ok" };
+    case "community":
+      return { label: "社区沙箱", variant: "accent" };
+    case "dev":
+      return { label: "开发", variant: "warn" };
+    default:
+      if (trustLevel) {
+        return { label: trustLevel, variant: "neutral" };
+      }
+      return isCore
+        ? { label: "核心", variant: "info" }
+        : { label: "普通插件", variant: "neutral" };
+  }
+}
+
+function formatPermissionValue(value: unknown): string {
+  if (Array.isArray(value)) {
+    return value.length === 0 ? "无" : value.map((item) => String(item)).join("、");
+  }
+  if (typeof value === "boolean") {
+    return value ? "允许" : "禁止";
+  }
+  if (value === null || value === undefined) {
+    return "无";
+  }
+  if (typeof value === "object") {
+    return JSON.stringify(value);
+  }
+  return String(value);
+}
+
 /**
  * 系统插件管理页：
- * - 严格区分「核心必须插件（不可卸载）」与「普通插件（支持运行期动态加载、卸载、目录安装与移除）」；
- * - 业务资产包（.zfw）统一在「资产中心 → 资产包」中管理。
+ * - 展示当前插件安全策略态势与锁文件完整性校验入口；
+ * - 提供统一插件安装 Spec Modal（含权限审批与 Cargo 编译风险二次确认）；
+ * - 区分核心必须插件（不可卸载）与普通插件（支持多语言/信任徽标与运行期热启停、移除）。
  */
 export function PluginsView({
   plugins,
@@ -65,10 +137,37 @@ export function PluginsView({
   const [filter, setFilter] = useState("all");
   const [loading, setLoading] = useState(false);
   const [busyPlugin, setBusyPlugin] = useState<string | null>(null);
+  const [policyStatus, setPolicyStatus] = useState<SecurityPolicyStatus | null>(null);
+  const [verifyingLock, setVerifyingLock] = useState(false);
+
   const [installModalOpen, setInstallModalOpen] = useState(false);
-  const [installDirInput, setInstallDirInput] = useState("");
+  const [installSpecInput, setInstallSpecInput] = useState("");
   const [installing, setInstalling] = useState(false);
+  const [approvedFlags, setApprovedFlags] = useState({
+    spec: "",
+    approvePermissions: false,
+    confirmCargoBuild: false,
+  });
+  const [pendingPermission, setPendingPermission] =
+    useState<PendingPermissionApproval | null>(null);
+  const [pendingCargo, setPendingCargo] = useState<PendingCargoConfirmation | null>(null);
+
   const [confirmRemove, setConfirmRemove] = useState<PluginDescriptor | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getSecurityPolicyStatus()
+      .then((status) => {
+        if (!cancelled) setPolicyStatus(status);
+      })
+      .catch(() => {
+        // 旧后端或暂不可用时静默降级展示默认状态
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const systemPlugins = useMemo(
     () => plugins.filter((p) => p.category !== "asset"),
@@ -91,16 +190,43 @@ export function PluginsView({
     }
   };
 
+  const resetInstallWorkflow = () => {
+    setInstallModalOpen(false);
+    setPendingPermission(null);
+    setPendingCargo(null);
+    setApprovedFlags({
+      spec: "",
+      approvePermissions: false,
+      confirmCargoBuild: false,
+    });
+  };
+
   const handleRefresh = async () => {
     setLoading(true);
     try {
-      const list = await api.listPlugins();
+      const [list, status] = await Promise.all([
+        api.listPlugins(),
+        api.getSecurityPolicyStatus().catch(() => null),
+      ]);
       onUpdated(list);
+      if (status) setPolicyStatus(status);
       await syncRuntimesAfterChange();
     } catch (e) {
       toast.err(String(e));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleVerifyLock = async () => {
+    setVerifyingLock(true);
+    try {
+      await api.verifyPluginsLock();
+      toast.ok("插件锁文件校验通过");
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setVerifyingLock(false);
     }
   };
 
@@ -125,46 +251,113 @@ export function PluginsView({
     }
   };
 
-  const handlePickAndInstall = async () => {
-    if (isTauriEnv() && !isRemote) {
-      try {
-        const picked = await open({
-          directory: true,
-          multiple: false,
-          title: "选择包含 zpf.toml 与动态库的普通插件目录",
-        });
-        if (!picked || typeof picked !== "string") return;
-        setInstalling(true);
-        const next = await api.installPlugin(picked);
-        onUpdated(next);
-        await syncRuntimesAfterChange();
-        toast.ok("已安装并动态加载普通插件");
-      } catch (e) {
-        toast.err(String(e));
-      } finally {
-        setInstalling(false);
-      }
+  const handleInstallOutcome = async (
+    spec: string,
+    res: InstallPluginResponse,
+    flags: { approvePermissions: boolean; confirmCargoBuild: boolean }
+  ) => {
+    setApprovedFlags({
+      spec,
+      approvePermissions: flags.approvePermissions,
+      confirmCargoBuild: flags.confirmCargoBuild,
+    });
+
+    if (res.status === "installed") {
+      onUpdated(res.plugins);
+      await syncRuntimesAfterChange();
+      resetInstallWorkflow();
+      setInstallSpecInput("");
+      toast.ok(
+        `已安装并加载插件「${res.plugin.attributes?.display_name || res.plugin.name}」`
+      );
       return;
     }
-    setInstallDirInput("");
-    setInstallModalOpen(true);
+
+    if (res.status === "permission_approval_required") {
+      setInstallModalOpen(false);
+      setPendingCargo(null);
+      setPendingPermission({
+        spec,
+        plugin_name: res.plugin_name,
+        origin: res.origin,
+        permissions: res.permissions ?? {},
+      });
+      return;
+    }
+
+    setInstallModalOpen(false);
+    setPendingPermission(null);
+    setPendingCargo({
+      spec,
+      crate_name: res.crate_name,
+      reasons: res.reasons ?? [],
+    });
   };
 
-  const handleSubmitInstallDir = async () => {
-    const dir = installDirInput.trim();
-    if (!dir) return;
+  const submitInstallSpec = async (
+    rawSpec: string,
+    flags: { approvePermissions: boolean; confirmCargoBuild: boolean }
+  ) => {
+    const spec = rawSpec.trim();
+    if (!spec) return;
     setInstalling(true);
     try {
-      const next = await api.installPlugin(dir);
-      onUpdated(next);
-      await syncRuntimesAfterChange();
-      setInstallModalOpen(false);
-      toast.ok("已安装并动态加载普通插件");
+      const res = await api.installPluginSpec({
+        spec,
+        approve_permissions: flags.approvePermissions,
+        confirm_cargo_build: flags.confirmCargoBuild,
+      });
+      await handleInstallOutcome(spec, res, flags);
     } catch (e) {
       toast.err(String(e));
     } finally {
       setInstalling(false);
     }
+  };
+
+  const handleOpenInstallModal = () => {
+    setInstallSpecInput("");
+    setPendingPermission(null);
+    setPendingCargo(null);
+    setApprovedFlags({
+      spec: "",
+      approvePermissions: false,
+      confirmCargoBuild: false,
+    });
+    setInstallModalOpen(true);
+  };
+
+  const handlePickLocalDir = async () => {
+    if (!isTauriEnv() || isRemote) return;
+    try {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: "选择包含 zpf.toml 的插件目录",
+      });
+      if (!picked || typeof picked !== "string") return;
+      setInstallSpecInput(picked.startsWith("dir:") ? picked : `dir:${picked}`);
+    } catch (e) {
+      toast.err(String(e));
+    }
+  };
+
+  const handleConfirmPermissionInstall = async () => {
+    if (!pendingPermission) return;
+    const sameSpec = approvedFlags.spec === pendingPermission.spec;
+    await submitInstallSpec(pendingPermission.spec, {
+      approvePermissions: true,
+      confirmCargoBuild: sameSpec ? approvedFlags.confirmCargoBuild : false,
+    });
+  };
+
+  const handleConfirmCargoInstall = async () => {
+    if (!pendingCargo) return;
+    const sameSpec = approvedFlags.spec === pendingCargo.spec;
+    await submitInstallSpec(pendingCargo.spec, {
+      approvePermissions: sameSpec ? approvedFlags.approvePermissions : false,
+      confirmCargoBuild: true,
+    });
   };
 
   const handleConfirmUninstall = async () => {
@@ -201,6 +394,12 @@ export function PluginsView({
   const normalLoadedCount = systemPlugins.filter((p) => p.tier !== "core" && p.loaded).length;
   const normalTotalCount = systemPlugins.filter((p) => p.tier !== "core").length;
 
+  const policyMeta = resolvePolicyMeta(policyStatus?.mode);
+  const PolicyIcon = policyMeta.Icon;
+  const allowedSources = policyStatus?.allowed_sources ?? [];
+  const policyWarnings = policyStatus?.warnings ?? [];
+  const permissionEntries = Object.entries(pendingPermission?.permissions ?? {});
+
   return (
     <div
       style={{
@@ -213,18 +412,78 @@ export function PluginsView({
       }}
     >
       <NoticeBanner
-        tone="neutral"
-        icon={<Package size={14} strokeWidth={1.5} />}
+        tone={policyStatus ? policyMeta.tone : "neutral"}
+        icon={<PolicyIcon size={14} strokeWidth={1.5} />}
         action={
-          onOpenAssetPackages ? (
-            <Button variant="secondary" size="xs" onClick={onOpenAssetPackages}>
-              {t("assets.goToPackages")} <ArrowUpRight size={12} strokeWidth={1.5} />
+          <div style={{ display: "flex", alignItems: "center", gap: "var(--zf-gap)" }}>
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={verifyingLock}
+              onClick={() => void handleVerifyLock()}
+            >
+              <ShieldCheck size={12} strokeWidth={1.5} />
+              {verifyingLock ? "校验中…" : "校验锁文件"}
             </Button>
-          ) : undefined
+            {onOpenAssetPackages && (
+              <Button variant="secondary" size="xs" onClick={onOpenAssetPackages}>
+                {t("assets.goToPackages")} <ArrowUpRight size={12} strokeWidth={1.5} />
+              </Button>
+            )}
+          </div>
         }
       >
-        核心必须插件（{coreCount} 项）随内核静态嵌入且禁止卸载；普通插件（{normalLoadedCount}/{normalTotalCount} 已加载，含各运行时适配器、市场与通知插件）支持运行期热加载与热卸载。
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <Badge variant={policyStatus ? policyMeta.badge : "neutral"}>
+            {policyMeta.label}
+          </Badge>
+          {policyStatus?.locked_by_policy && (
+            <Badge
+              variant="warn"
+              title={policyStatus.lock_reason || "当前安全模式由系统或组织策略锁定"}
+            >
+              <Lock size={11} strokeWidth={1.5} />
+              策略已锁定
+            </Badge>
+          )}
+          {allowedSources.length > 0 && (
+            <Badge
+              variant="neutral"
+              title={allowedSources.join("\n")}
+            >
+              来源白名单 <span className="zf-tabular">{allowedSources.length}</span> 项
+            </Badge>
+          )}
+          <span>
+            核心插件 <span className="zf-tabular">{coreCount}</span> 项不可卸载；普通插件{" "}
+            <span className="zf-tabular">
+              {normalLoadedCount}/{normalTotalCount}
+            </span>{" "}
+            已加载，支持运行期热加载与热卸载
+          </span>
+          {policyStatus?.locked_by_policy && policyStatus.lock_reason && (
+            <span style={{ color: "var(--zf-text-muted)" }}>
+              （{policyStatus.lock_reason}）
+            </span>
+          )}
+        </div>
       </NoticeBanner>
+
+      {policyWarnings.length > 0 && (
+        <NoticeBanner
+          tone="warn"
+          icon={<AlertTriangle size={14} strokeWidth={1.5} />}
+        >
+          {policyWarnings.join("；")}
+        </NoticeBanner>
+      )}
 
       <PageHeader
         left={
@@ -237,13 +496,13 @@ export function PluginsView({
         right={
           <div style={{ display: "flex", alignItems: "center", gap: "var(--zf-gap)" }}>
             <Button
-              variant="secondary"
+              variant="primary"
               size="sm"
               disabled={installing}
-              onClick={() => void handlePickAndInstall()}
+              onClick={handleOpenInstallModal}
             >
-              <FolderPlus size={14} strokeWidth={1.5} />
-              {installing ? "安装中…" : "从目录安装"}
+              <PackagePlus size={14} strokeWidth={1.5} />
+              {installing ? "安装中…" : "安装插件"}
             </Button>
             <Button
               variant="ghost"
@@ -263,7 +522,7 @@ export function PluginsView({
         <EmptyState
           icon={<Puzzle size={18} strokeWidth={1.5} />}
           title={t("plugins.empty")}
-          description="可通过「从目录安装」导入动态插件，或执行 `node scripts/build-plugins.mjs --sync-home` 同步官方普通插件。"
+          description="可通过右上角「安装插件」按统一 Spec 安装（支持 npm / cargo / github / zpk / 本地目录）。"
         />
       ) : (
         <div className="zf-card-grid">
@@ -273,6 +532,7 @@ export function PluginsView({
             const isFailed = p.state === "Failed" || Boolean(p.error);
             const isBusy = busyPlugin === p.name;
             const displayName = p.attributes?.display_name || p.name;
+            const trustBadge = resolveTrustBadge(p.trust_level, isCore);
 
             return (
               <Card
@@ -299,9 +559,12 @@ export function PluginsView({
                 />
 
                 <div className="zf-plugin-card-tags">
-                  <Badge variant={isCore ? "info" : "accent"}>
-                    {isCore ? "核心必须" : "普通插件"}
-                  </Badge>
+                  <Badge variant={trustBadge.variant}>{trustBadge.label}</Badge>
+                  {p.loader && (
+                    <Badge variant="neutral" mono>
+                      {p.loader}
+                    </Badge>
+                  )}
                   <Badge variant="neutral">
                     {SYSTEM_CATEGORY_LABELS[p.category] ?? p.category}
                   </Badge>
@@ -313,6 +576,34 @@ export function PluginsView({
                 <CardDescription className="zf-plugin-card-desc">
                   {p.description}
                 </CardDescription>
+
+                {p.origin && (
+                  <div
+                    title={p.origin}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      minWidth: 0,
+                      fontSize: "var(--zf-text-xs)",
+                      color: "var(--zf-text-muted)",
+                    }}
+                  >
+                    <span style={{ flexShrink: 0 }}>来源</span>
+                    <code
+                      className="zf-mono"
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        minWidth: 0,
+                        color: "var(--zf-text-secondary)",
+                      }}
+                    >
+                      {p.origin}
+                    </code>
+                  </div>
+                )}
 
                 <div className="zf-plugin-card-ifaces">
                   {p.interfaces.map((iface) => (
@@ -396,8 +687,8 @@ export function PluginsView({
 
       <Modal
         open={installModalOpen}
-        onClose={() => !installing && setInstallModalOpen(false)}
-        title="从目录安装普通插件"
+        onClose={() => !installing && resetInstallWorkflow()}
+        title="安装插件"
         size="md"
         footer={
           <>
@@ -405,15 +696,20 @@ export function PluginsView({
               variant="secondary"
               size="sm"
               disabled={installing}
-              onClick={() => setInstallModalOpen(false)}
+              onClick={resetInstallWorkflow}
             >
               取消
             </Button>
             <Button
               variant="primary"
               size="sm"
-              disabled={installing || !installDirInput.trim()}
-              onClick={() => void handleSubmitInstallDir()}
+              disabled={installing || !installSpecInput.trim()}
+              onClick={() =>
+                void submitInstallSpec(installSpecInput, {
+                  approvePermissions: false,
+                  confirmCargoBuild: false,
+                })
+              }
             >
               {installing ? "安装中…" : "安装并加载"}
             </Button>
@@ -421,16 +717,222 @@ export function PluginsView({
         }
       >
         <Field
-          label="插件目录路径"
-          hint="目录内需包含合法的 zpf.toml 清单及当前目标平台的动态库产物（.dylib / .so / .dll）"
+          label="插件安装 Spec"
+          hint="支持 npm:@scope/pkg、cargo:crate-name、github:owner/repo、zpk:https://… 或本地目录路径；涉及权限声明或源码编译时将弹出二次确认"
         >
-          <Input
-            value={installDirInput}
-            onChange={(e) => setInstallDirInput(e.target.value)}
-            placeholder="/path/to/zf.runtime.claude"
-            autoFocus
-          />
+          <div style={{ display: "flex", alignItems: "center", gap: "var(--zf-gap)" }}>
+            <Input
+              style={{ flex: 1, minWidth: 0 }}
+              value={installSpecInput}
+              onChange={(e) => setInstallSpecInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && installSpecInput.trim() && !installing) {
+                  void submitInstallSpec(installSpecInput, {
+                    approvePermissions: false,
+                    confirmCargoBuild: false,
+                  });
+                }
+              }}
+              placeholder="npm:@scope/pkg、cargo:crate-name、github:owner/repo、zpk:https://… 或本地目录路径"
+              autoFocus
+            />
+            {isTauriEnv() && !isRemote && (
+              <Button
+                variant="secondary"
+                size="sm"
+                style={{ flexShrink: 0 }}
+                disabled={installing}
+                onClick={() => void handlePickLocalDir()}
+              >
+                <FolderOpen size={14} strokeWidth={1.5} />
+                选择本地目录
+              </Button>
+            )}
+          </div>
         </Field>
+      </Modal>
+
+      <Modal
+        open={Boolean(pendingPermission)}
+        onClose={() => !installing && resetInstallWorkflow()}
+        title="批准插件权限"
+        size="md"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={installing}
+              onClick={resetInstallWorkflow}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={installing}
+              onClick={() => void handleConfirmPermissionInstall()}
+            >
+              {installing ? "安装中…" : "批准并安装"}
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <NoticeBanner
+            tone="info"
+            icon={<ShieldCheck size={14} strokeWidth={1.5} />}
+          >
+            插件「{pendingPermission?.plugin_name}」申请以下运行权限，确认来源可信后再继续安装
+          </NoticeBanner>
+
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+              fontSize: "var(--zf-text-xs)",
+              color: "var(--zf-text-muted)",
+            }}
+          >
+            <span>实际来源</span>
+            <code
+              className="zf-mono"
+              style={{
+                padding: "6px 8px",
+                borderRadius: "var(--zf-radius-sm)",
+                background: "var(--zf-bg-surface)",
+                border: "1px solid var(--zf-border-subtle)",
+                color: "var(--zf-text-primary)",
+                wordBreak: "break-all",
+              }}
+            >
+              {pendingPermission?.origin}
+            </code>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <span
+              style={{
+                fontSize: "var(--zf-text-xs)",
+                color: "var(--zf-text-muted)",
+                fontWeight: 500,
+              }}
+            >
+              声明权限清单
+            </span>
+            {permissionEntries.length === 0 ? (
+              <div
+                style={{
+                  fontSize: "var(--zf-text-xs)",
+                  color: "var(--zf-text-secondary)",
+                }}
+              >
+                未声明额外高危权限
+              </div>
+            ) : (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  padding: "8px 10px",
+                  borderRadius: "var(--zf-radius-md)",
+                  background: "var(--zf-bg-surface)",
+                  border: "1px solid var(--zf-border-subtle)",
+                }}
+              >
+                {permissionEntries.map(([key, value]) => (
+                  <div
+                    key={key}
+                    style={{
+                      display: "flex",
+                      alignItems: "flex-start",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      fontSize: "var(--zf-text-xs)",
+                    }}
+                  >
+                    <code
+                      className="zf-mono"
+                      style={{ color: "var(--zf-text-muted)", flexShrink: 0 }}
+                    >
+                      {key}
+                    </code>
+                    <span
+                      style={{
+                        color: "var(--zf-text-primary)",
+                        textAlign: "right",
+                        wordBreak: "break-word",
+                      }}
+                    >
+                      {formatPermissionValue(value)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(pendingCargo)}
+        onClose={() => !installing && resetInstallWorkflow()}
+        title="确认 Cargo 源码编译风险"
+        size="md"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={installing}
+              onClick={resetInstallWorkflow}
+            >
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={installing}
+              onClick={() => void handleConfirmCargoInstall()}
+            >
+              {installing ? "编译安装中…" : "已知悉风险并安装"}
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <NoticeBanner
+            tone="warn"
+            icon={<ShieldAlert size={14} strokeWidth={1.5} />}
+          >
+            即将从源码编译原生插件{" "}
+            <code className="zf-mono">{pendingCargo?.crate_name}</code>，请核对以下风险项
+          </NoticeBanner>
+
+          <ul
+            style={{
+              margin: 0,
+              paddingLeft: 18,
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              fontSize: "var(--zf-text-sm)",
+              color: "var(--zf-text-secondary)",
+            }}
+          >
+            {(pendingCargo?.reasons ?? []).map((reason, idx) => (
+              <li key={idx}>{reason}</li>
+            ))}
+          </ul>
+        </div>
       </Modal>
 
       <Modal
