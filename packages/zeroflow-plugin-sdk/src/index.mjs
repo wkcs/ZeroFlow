@@ -345,7 +345,11 @@ function formatErrorMessage(err) {
 function serializeOutput(value, emptyDefault = "") {
   if (value === undefined) return emptyDefault;
   if (typeof value === "string") return value;
-  return JSON.stringify(value);
+  const json = JSON.stringify(value);
+  if (typeof json !== "string") {
+    throw new TypeError("插件返回值无法序列化为合法 JSON 字符串（不支持函数或 Symbol）");
+  }
+  return json;
 }
 
 function encodeOk(desc, val) {
@@ -406,10 +410,31 @@ export function defineZeroFlowPlugin(setupOrOptions) {
       const configListeners = [];
       let hookSeq = 0;
 
-      // 惰性查找并缓存 zeroflow.host/host-api@^1.0 ServiceRef，作用域销毁时自动 release
+      // 在调用 setupFn 之前无条件先登记宿主能力句柄释放副作用：
+      // 利用 EffectScope LIFO 逆序特性，保证用户 setup() 内注册的清理 effect 仍可安全使用 ctx.storage/ctx.secrets，
+      // 随后才释放 hostApiRef；同时确保在途 lookupOne 完成后立即静默释放句柄、绝不悬空泄漏。
       let hostApiRefPromise = null;
       let hostApiRef = null;
       let hostApiDisposed = false;
+      const releasedHostApiHandles = new Set();
+
+      async function releaseHostApiOnce(ref) {
+        if (!ref) return;
+        const key = ref.id ?? ref;
+        if (releasedHostApiHandles.has(key)) return;
+        releasedHostApiHandles.add(key);
+        await zpfCtx.release(ref).catch(() => {});
+      }
+
+      zpfCtx.effect(async () => {
+        hostApiDisposed = true;
+        const ref = hostApiRef;
+        hostApiRef = null;
+        hostApiRefPromise = null;
+        if (ref) {
+          await releaseHostApiOnce(ref);
+        }
+      });
 
       async function getHostApiService() {
         if (hostApiDisposed) {
@@ -419,31 +444,28 @@ export function defineZeroFlowPlugin(setupOrOptions) {
           return hostApiRef;
         }
         if (!hostApiRefPromise) {
-          hostApiRefPromise = zpfCtx
+          const lookupPromise = zpfCtx
             .lookupOne(HOST_API_REQUIREMENT, "", "rebindable")
-            .then((svc) => {
+            .then(async (svc) => {
               if (hostApiDisposed) {
-                void zpfCtx.release(svc).catch(() => {});
+                await releaseHostApiOnce(svc);
                 throw ZpfError.unavailable("插件作用域已释放，无法继续调用宿主逆向能力");
               }
               hostApiRef = svc;
-              zpfCtx.effect(async () => {
-                hostApiDisposed = true;
-                const ref = hostApiRef;
-                hostApiRef = null;
-                hostApiRefPromise = null;
-                if (ref) {
-                  await zpfCtx.release(ref).catch(() => {});
-                }
-              });
               return svc;
             })
             .catch((err) => {
-              hostApiRefPromise = null;
+              if (hostApiRefPromise === lookupPromise) {
+                hostApiRefPromise = null;
+              }
+              if (hostApiDisposed && err instanceof ZpfError) {
+                throw err;
+              }
               throw new Error(
                 `获取宿主能力服务 ${HOST_API_REQUIREMENT} 失败（请确认插件清单已声明 requires）: ${formatErrorMessage(err)}`,
               );
             });
+          hostApiRefPromise = lookupPromise;
         }
         return await hostApiRefPromise;
       }
@@ -620,6 +642,11 @@ export function defineZeroFlowPlugin(setupOrOptions) {
           },
           async set(key, value) {
             const valueJson = value === undefined ? "null" : JSON.stringify(value);
+            if (typeof valueJson !== "string") {
+              throw new TypeError(
+                "ctx.storage.set 的值无法序列化为合法 JSON 字符串（不支持函数或 Symbol）",
+              );
+            }
             await callHostApi(
               "storage-set",
               HOST_STORAGE_SET_ARGS,
@@ -772,7 +799,13 @@ export function defineZeroFlowPlugin(setupOrOptions) {
       };
 
       await setupFn(zfCtx);
-      await zpfCtx.register(EXTENSION_INTERFACE, {});
+      const regId = await zpfCtx.register(EXTENSION_INTERFACE, {});
+      // 在 setup 之后登记主动反注册：LIFO 销毁时最先摘除对外扩展服务，再运行用户清理 effect，最后释放 hostApiRef
+      zpfCtx.effect(async () => {
+        if (typeof zpfCtx.unregister === "function") {
+          await zpfCtx.unregister(regId).catch(() => {});
+        }
+      });
 
       function buildManifest() {
         const hookRegistrations = [];

@@ -250,7 +250,11 @@ export default defineZeroFlowPlugin((ctx) => {
 
 #[tokio::test]
 async fn fullstack_zero_build_js_plugin_e2e_covers_all_extensions_isolation_secrets_and_cleanup() {
-    // 确认宿主不依赖也不污染进程全局 ZPF_JS_EXTRA_MODULES 环境变量
+    // 确认宿主启动前进程全局未设置 ZPF_JS_EXTRA_MODULES 环境变量
+    assert!(
+        std::env::var_os("ZPF_JS_EXTRA_MODULES").is_none(),
+        "测试启动前不应预设全局 ZPF_JS_EXTRA_MODULES 环境变量"
+    );
     let sdk_entry = zf_host::zpf_host::detect_zeroflow_plugin_sdk_entry()
         .expect("应能自动探测到工作区 @zeroflow/plugin-sdk/src/index.mjs");
     assert!(sdk_entry.is_file(), "探测到的 SDK 入口必须为文件: {sdk_entry:?}");
@@ -280,6 +284,12 @@ async fn fullstack_zero_build_js_plugin_e2e_covers_all_extensions_isolation_secr
     )
     .await
     .expect("启动 ZeroFlowZpfHost 失败");
+
+    // 确认宿主启动后零全局环境变量污染（通过 EmbeddedKernelBuilder::with_loader_plugin_config 实例级隔离注入）
+    assert!(
+        std::env::var_os("ZPF_JS_EXTRA_MODULES").is_none(),
+        "宿主启动后不得污染进程全局 ZPF_JS_EXTRA_MODULES 环境变量"
+    );
 
     host.attach_host_services(store.clone(), secrets.clone(), None);
 

@@ -8,13 +8,27 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function resolveZpfSdkEntry() {
-  const candidates = [
-    process.env.ZPF_PLUGIN_SDK_ENTRY,
+  const candidates = [];
+  if (process.env.ZPF_PLUGIN_SDK_ENTRY) {
+    candidates.push(process.env.ZPF_PLUGIN_SDK_ENTRY);
+  }
+  // 优先从本仓库根 Cargo.toml 中读取 zpf-sdk 的本地 path 依赖，推导 ZeroPluginFW 根目录（零个人路径硬编码）
+  const workspaceCargoToml = path.resolve(__dirname, "../../../Cargo.toml");
+  if (fs.existsSync(workspaceCargoToml)) {
+    const rawToml = fs.readFileSync(workspaceCargoToml, "utf8");
+    const match = rawToml.match(/^\s*zpf-sdk\s*=\s*\{[^}]*\bpath\s*=\s*"([^"]+)"/m);
+    if (match?.[1]) {
+      const zpfSdkCrateDir = path.resolve(path.dirname(workspaceCargoToml), match[1]);
+      candidates.push(path.resolve(zpfSdkCrateDir, "../../packages/plugin-sdk/src/index.mjs"));
+    }
+  }
+  // 兄弟目录兜底
+  candidates.push(
     path.resolve(__dirname, "../../../../ZeroPluginFW/packages/plugin-sdk/src/index.mjs"),
-    "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/packages/plugin-sdk/src/index.mjs",
-  ].filter(Boolean);
+    path.resolve(__dirname, "../../../ZeroPluginFW/packages/plugin-sdk/src/index.mjs"),
+  );
   for (const p of candidates) {
-    if (fs.existsSync(p)) {
+    if (p && fs.existsSync(p)) {
       return pathToFileURL(fs.realpathSync(p)).href;
     }
   }
@@ -825,4 +839,163 @@ test("业务异常统一封装为 WitResult::Err 且 EffectScope 取消与 stop 
 
   await hostConn.request(ZppMethod.ZPP_SHUTDOWN, {});
   await sessionTask;
+});
+
+test("EffectScope LIFO 顺序：先反注册服务、再执行用户 ctx.effect(storage.set)、最后释放 hostApiRef", async () => {
+  const events = [];
+  const written = new Map();
+
+  const fakeConn = {
+    allocCallId: (() => {
+      let id = 1n;
+      return () => id++;
+    })(),
+    async request(method, params) {
+      if (method === ZppMethod.HOST_REGISTER) {
+        events.push(`register:${params.interface}`);
+        return { registration: 11n };
+      }
+      if (method === ZppMethod.HOST_UNREGISTER) {
+        events.push(`unregister:${params.registration}`);
+        return {};
+      }
+      if (method === ZppMethod.HOST_LOOKUP_ONE) {
+        events.push("lookup-host-api");
+        return { handle: 88n };
+      }
+      if (method === ZppMethod.HOST_INVOKE) {
+        assert.equal(params.target, 88n);
+        assert.equal(params.method, "storage-set");
+        const args = decodeCborValue(
+          {
+            k: "record",
+            fields: [
+              { wit: "key", js: "key", ty: STR, optional: false },
+              { wit: "value-json", js: "valueJson", ty: STR, optional: false },
+            ],
+          },
+          params.payload,
+        );
+        written.set(args.key, args.valueJson);
+        events.push(`storage-set:${args.key}`);
+        return { payload: encodeCborValue(RES_UNIT, { tag: "ok", val: null }), codec: Codec.CBOR };
+      }
+      if (method === ZppMethod.HOST_RELEASE) {
+        events.push(`release:${params.handle}`);
+        return {};
+      }
+      return {};
+    },
+    async notify() {},
+  };
+
+  const zpfCtx = new HostContext(fakeConn, "@test/lifo@1.0.0#local");
+  let capturedCtx = null;
+
+  const plugin = defineZeroFlowPlugin((ctx) => {
+    capturedCtx = ctx;
+    // 在 setup 内登记清理副作用：销毁时写入退出状态至 ctx.storage
+    ctx.effect(async () => {
+      await ctx.storage.set("graceful_bye", { flushed: true });
+    });
+  });
+
+  await plugin.init(zpfCtx);
+  // 运行期预先触发一次 storage.set 缓存 hostApiRef（即便在此处延迟 lookup，也不得破坏 LIFO 顺序！）
+  await capturedCtx.storage.set("before_exit", "ok");
+
+  await zpfCtx.disposeEffects();
+
+  assert.equal(written.get("graceful_bye"), '{"flushed":true}');
+  // 验证严格 LIFO 顺序：unregister(11) -> user effect storage-set:graceful_bye -> release(88)
+  const unregIdx = events.indexOf("unregister:11");
+  const byeIdx = events.indexOf("storage-set:graceful_bye");
+  const relIdx = events.indexOf("release:88");
+  assert.ok(unregIdx >= 0, `应主动调用 unregister，实际事件: ${events.join(", ")}`);
+  assert.ok(byeIdx > unregIdx, `应在 unregister 后执行用户清理 effect: ${events.join(", ")}`);
+  assert.ok(relIdx > byeIdx, `hostApiRef 必须在用户清理 effect 之后释放: ${events.join(", ")}`);
+});
+
+test("卸载竞态：在途 lookupOne 未 resolve 时触发 disposeEffects，resolve 后句柄自动释放不泄漏", async () => {
+  let resolveLookup;
+  const released = [];
+  const unregistered = [];
+
+  const fakeConn = {
+    allocCallId: () => 1n,
+    async request(method, params) {
+      if (method === ZppMethod.HOST_REGISTER) {
+        return { registration: 22n };
+      }
+      if (method === ZppMethod.HOST_UNREGISTER) {
+        unregistered.push(params.registration);
+        return {};
+      }
+      if (method === ZppMethod.HOST_LOOKUP_ONE) {
+        return await new Promise((resolve) => {
+          resolveLookup = resolve;
+        });
+      }
+      if (method === ZppMethod.HOST_RELEASE) {
+        released.push(params.handle);
+        return {};
+      }
+      return {};
+    },
+    async notify() {},
+  };
+
+  const zpfCtx = new HostContext(fakeConn, "@test/race@1.0.0#local");
+  let capturedCtx = null;
+
+  const plugin = defineZeroFlowPlugin((ctx) => {
+    capturedCtx = ctx;
+  });
+  await plugin.init(zpfCtx);
+
+  // 发起在途 lookupOne（尚未 resolve）
+  const pendingRead = capturedCtx.storage.get("inflight");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(typeof resolveLookup, "function", "lookupOne 应已发出并挂起");
+
+  // 此时触发卸载清理（必须立即完成，不得死锁卡等 lookupOne）
+  await zpfCtx.disposeEffects();
+  assert.deepEqual(unregistered, [22n]);
+  assert.deepEqual(released, []);
+
+  // 延迟 resolve 在途 lookupOne：应自动释放 99n 恰好一次，并拒绝原请求
+  resolveLookup({ handle: 99n });
+  await assert.rejects(() => pendingRead, /作用域已释放/);
+  assert.deepEqual(released, [99n]);
+});
+
+test("ctx.storage.set 与插件返回值遇到不可 JSON 序列化值时返回清晰中文错误", async () => {
+  const fake = createFakeHostContext();
+  let capturedCtx = null;
+  const plugin = defineZeroFlowPlugin((ctx) => {
+    capturedCtx = ctx;
+    ctx.tool("bad_symbol", { description: "返回 Symbol" }, () => Symbol("nope"));
+    ctx.tool("bad_fn", { description: "返回函数" }, () => () => {});
+  });
+  const inst = await plugin.init(fake.ctx);
+
+  await assert.rejects(
+    () => capturedCtx.storage.set("k", Symbol("s")),
+    (err) => err instanceof TypeError && /无法序列化为合法 JSON/.test(err.message),
+  );
+  await assert.rejects(
+    () => capturedCtx.storage.set("k", () => 1),
+    (err) => err instanceof TypeError && /无法序列化为合法 JSON/.test(err.message),
+  );
+
+  for (const toolName of ["bad_symbol", "bad_fn"]) {
+    const rep = await inst.invoke({
+      method: "execute-tool",
+      payload: encodeCborValue(EXEC_TOOL_ARGS, { toolName, argsJson: "{}", ctxJson: "{}" }),
+      codec: Codec.CBOR,
+    });
+    const decoded = decodeCborValue(RES_STR, rep.payload);
+    assert.equal(decoded.tag, "err");
+    assert.match(decoded.val, /无法序列化为合法 JSON/);
+  }
 });
