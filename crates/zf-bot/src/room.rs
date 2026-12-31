@@ -79,6 +79,9 @@ pub struct CreateRoomInput {
     pub external_account_id: Option<String>,
     #[serde(default)]
     pub max_bot_hops: Option<u32>,
+    /// 群聊头像（`mark:` / `seal:` / 图片地址）。
+    #[serde(default)]
+    pub avatar: Option<String>,
 }
 
 /// 群聊详情视图（含共享黑板、成员列表、近期消息与活跃行动项）。
@@ -505,6 +508,10 @@ impl RoomManager {
             max_bot_hops: input.max_bot_hops.unwrap_or(3).max(1),
             archived: false,
             created_at: now.clone(),
+            avatar: input
+                .avatar
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         };
         self.store
             .upsert_room(&room)
@@ -591,6 +598,26 @@ impl RoomManager {
         self.store
             .update_room_blackboard(room_id, blackboard)
             .map_err(|e| format!("更新群共享黑板失败: {e}"))?;
+        self.get_room_detail(room_id)
+    }
+
+    /// 更新群聊头像。空字符串视为恢复默认（按群 ID 稳定取一枚群印）。
+    pub fn set_avatar(
+        &self,
+        room_id: &str,
+        avatar: Option<String>,
+    ) -> Result<RoomDetailView, String> {
+        let mut room = self
+            .store
+            .get_room(room_id)
+            .map_err(|e| format!("查询群聊失败: {e}"))?
+            .ok_or_else(|| format!("群聊 `{room_id}` 不存在"))?;
+        room.avatar = avatar
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.store
+            .upsert_room(&room)
+            .map_err(|e| format!("更新群聊头像失败: {e}"))?;
         self.get_room_detail(room_id)
     }
 
@@ -2158,6 +2185,7 @@ mod tests {
             max_bot_hops: 3,
             archived: false,
             created_at: now.clone(),
+            avatar: None,
         };
         let members = vec![
             RoomMemberRecord {

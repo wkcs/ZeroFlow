@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowRightLeft,
@@ -15,6 +15,8 @@ import { api } from "../../api";
 import type { BotSummaryRecord, RoomDetailView } from "../../types";
 import { Button, Field, Input, Select, Textarea, toast } from "../ui";
 import { BotAvatar, HumanSelfAvatar } from "./BotAvatar";
+import { BotAvatarEditor } from "./BotAvatarEditor";
+import { RoomAvatar } from "./roomAvatar";
 import { buildDirectoryFromRoomDetail } from "./roomMentions";
 
 type RoomSettingsTab = "members" | "blackboard" | "actions" | "advanced";
@@ -88,6 +90,12 @@ export function RoomInfoDrawer({
   const [delegateTo, setDelegateTo] = useState("");
   const [delegateBrief, setDelegateBrief] = useState("");
   const [delegating, setDelegating] = useState(false);
+  const avatarSaveSeq = useRef(0);
+  const confirmedRoomRef = useRef(roomDetail);
+
+  useEffect(() => {
+    if (avatarSaveSeq.current === 0) confirmedRoomRef.current = roomDetail;
+  }, [roomDetail]);
 
   useEffect(() => {
     setEditingBb(false);
@@ -150,6 +158,26 @@ export function RoomInfoDrawer({
   if (!open || !roomDetail) return null;
 
   const currentNav = NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0];
+
+  const persistAvatar = (avatar: string | null) => {
+    const seq = ++avatarSaveSeq.current;
+    onRoomUpdated({ ...roomDetail, room: { ...roomDetail.room, avatar } });
+    void api
+      .setRoomAvatar(roomDetail.room.id, avatar)
+      .then((updated) => {
+        if (seq !== avatarSaveSeq.current) return;
+        avatarSaveSeq.current = 0;
+        confirmedRoomRef.current = updated;
+        onRoomUpdated(updated);
+        void onRefreshList();
+      })
+      .catch((e) => {
+        if (seq !== avatarSaveSeq.current) return;
+        avatarSaveSeq.current = 0;
+        if (confirmedRoomRef.current) onRoomUpdated(confirmedRoomRef.current);
+        toast.err(`保存群聊头像失败：${String(e)}`);
+      });
+  };
 
   const startEditBb = () => {
     setBbGoal(roomDetail.room.blackboard.goal ?? "");
@@ -241,9 +269,12 @@ export function RoomInfoDrawer({
         {/* 左侧纵向标签导航（对齐 AssistantConfigModal） */}
         <nav className="zf-bot-modal-nav" aria-label="群聊设置分区">
           <div className="zf-bot-modal-nav-head">
-            <div className="zf-asst-avatar is-room" title={roomDetail.room.name}>
-              <Users size={16} strokeWidth={1.5} />
-            </div>
+            <RoomAvatar
+              roomId={roomDetail.room.id}
+              avatar={roomDetail.room.avatar}
+              size={34}
+              title={roomDetail.room.name}
+            />
             <div className="zf-bot-modal-nav-titles">
               <span className="zf-bot-modal-nav-name">{roomDetail.room.name}</span>
               <span className="zf-bot-modal-nav-id">{roomDetail.room.id}</span>
@@ -290,6 +321,13 @@ export function RoomInfoDrawer({
           <div className="zf-bot-modal-body">
             {activeTab === "members" && (
               <>
+                <BotAvatarEditor
+                  subject="room"
+                  botId={roomDetail.room.id}
+                  title={roomDetail.room.name}
+                  avatar={roomDetail.room.avatar}
+                  onChange={persistAvatar}
+                />
                 <div className="zf-bot-modal-card">
                   <div className="zf-asst-section-title">
                     <span className="zf-tabular">当前成员（{memberDirectory.length}）</span>

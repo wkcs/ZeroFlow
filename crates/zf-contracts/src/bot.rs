@@ -718,6 +718,9 @@ pub struct CollaborationRoomRecord {
     #[serde(default)]
     pub archived: bool,
     pub created_at: String,
+    /// 群聊头像。`mark:<id>` / `seal:<hex>` / 图片地址，风格与助手人物头像分开。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 /// 协作群聊中的结构化 `@提及` 目标（统一覆盖人类与 Bot，前端据此显示名称并高亮）。

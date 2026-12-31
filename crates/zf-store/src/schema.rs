@@ -629,7 +629,8 @@ CREATE TABLE IF NOT EXISTS collaboration_rooms (
     external_chat_id TEXT,
     max_bot_hops INTEGER NOT NULL DEFAULT 3,
     archived INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    avatar TEXT
 );
 
 CREATE TABLE IF NOT EXISTS room_members (

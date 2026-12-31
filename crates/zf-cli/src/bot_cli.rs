@@ -2121,6 +2121,7 @@ pub async fn run_room_command(sub: &RoomCmd, as_json: bool) -> Result<()> {
                 linked_flow_id: bind_flow.clone(),
                 external_account_id: external_account.clone(),
                 max_bot_hops: *max_hops,
+                avatar: None,
             };
             let val = if let Some(res) =
                 try_daemon_call(&dir, "room_create", serde_json::to_value(&input)?).await

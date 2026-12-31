@@ -449,6 +449,7 @@ pub fn run() {
             commands::room_messages,
             commands::room_archive,
             commands::room_update_blackboard,
+            commands::room_set_avatar,
             commands::bot_optimize_workflow,
             commands::daemon_start_background,
             commands::daemon_stop,

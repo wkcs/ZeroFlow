@@ -1078,8 +1078,8 @@ impl Store {
             INSERT INTO collaboration_rooms (
                 id, name, topic, blackboard_json, primary_bot_id,
                 external_channel_kind, external_account_id, external_chat_id,
-                max_bot_hops, archived, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                max_bot_hops, archived, created_at, avatar
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 topic = excluded.topic,
@@ -1089,7 +1089,8 @@ impl Store {
                 external_account_id = excluded.external_account_id,
                 external_chat_id = excluded.external_chat_id,
                 max_bot_hops = excluded.max_bot_hops,
-                archived = excluded.archived
+                archived = excluded.archived,
+                avatar = excluded.avatar
             "#,
             params![
                 room.id,
@@ -1103,6 +1104,7 @@ impl Store {
                 room.max_bot_hops as i64,
                 if room.archived { 1 } else { 0 },
                 room.created_at,
+                room.avatar,
             ],
         )?;
         Ok(())
@@ -1114,7 +1116,7 @@ impl Store {
             r#"
             SELECT id, name, topic, blackboard_json, primary_bot_id,
                    external_channel_kind, external_account_id, external_chat_id,
-                   max_bot_hops, archived, created_at
+                   max_bot_hops, archived, created_at, avatar
             FROM collaboration_rooms WHERE id = ?1
             "#,
             params![room_id],
@@ -1134,7 +1136,7 @@ impl Store {
             r#"
             SELECT id, name, topic, blackboard_json, primary_bot_id,
                    external_channel_kind, external_account_id, external_chat_id,
-                   max_bot_hops, archived, created_at
+                   max_bot_hops, archived, created_at, avatar
             FROM collaboration_rooms
             WHERE external_channel_kind = ?1 AND external_chat_id = ?2 AND archived = 0
             LIMIT 1
@@ -1155,14 +1157,14 @@ impl Store {
             r#"
             SELECT id, name, topic, blackboard_json, primary_bot_id,
                    external_channel_kind, external_account_id, external_chat_id,
-                   max_bot_hops, archived, created_at
+                   max_bot_hops, archived, created_at, avatar
             FROM collaboration_rooms ORDER BY created_at DESC
             "#
         } else {
             r#"
             SELECT id, name, topic, blackboard_json, primary_bot_id,
                    external_channel_kind, external_account_id, external_chat_id,
-                   max_bot_hops, archived, created_at
+                   max_bot_hops, archived, created_at, avatar
             FROM collaboration_rooms WHERE archived = 0 ORDER BY created_at DESC
             "#
         };
@@ -1553,6 +1555,7 @@ fn row_to_room(r: &rusqlite::Row<'_>) -> rusqlite::Result<CollaborationRoomRecor
         max_bot_hops: r.get::<_, i64>(8)?.max(1) as u32,
         archived: r.get::<_, i64>(9)? != 0,
         created_at: r.get(10)?,
+        avatar: r.get(11)?,
     })
 }
 
@@ -1872,8 +1875,13 @@ mod tests {
             max_bot_hops: 3,
             archived: false,
             created_at: now.clone(),
+            avatar: Some("mark:rings".into()),
         };
         store.upsert_room(&room).unwrap();
+        assert_eq!(
+            store.get_room("room-1").unwrap().unwrap().avatar.as_deref(),
+            Some("mark:rings")
+        );
         assert_eq!(store.list_rooms(false).unwrap().len(), 1);
         assert!(store
             .find_room_by_external_chat("feishu", "oc_pay")
@@ -2128,6 +2136,7 @@ mod tests {
                 max_bot_hops: 3,
                 archived: false,
                 created_at: Utc::now().to_rfc3339(),
+                avatar: None,
             })
             .unwrap();
         store

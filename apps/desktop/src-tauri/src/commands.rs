@@ -4467,6 +4467,25 @@ pub async fn daemon_stop(
 }
 
 #[tauri::command]
+pub async fn room_set_avatar(
+    window: Window,
+    router: State<'_, AppRouter>,
+    room_id: String,
+    avatar: Option<String>,
+) -> Result<zf_bot::RoomDetailView, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.rooms.set_avatar(&room_id, avatar),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "room_set_avatar",
+                serde_json::json!({ "room_id": room_id, "avatar": avatar }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn room_update_blackboard(
     window: Window,
     router: State<'_, AppRouter>,

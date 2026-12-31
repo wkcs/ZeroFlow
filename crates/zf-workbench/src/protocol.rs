@@ -2149,6 +2149,16 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.rooms.update_blackboard(&p.room_id, p.blackboard)?)
         }
+        "room_set_avatar" => {
+            #[derive(Deserialize)]
+            struct P {
+                room_id: String,
+                #[serde(default)]
+                avatar: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.rooms.set_avatar(&p.room_id, p.avatar)?)
+        }
         // ============================================================
         // v8.0 M4 Bot 策略检查与工作流优化闭环 RPC
         // ============================================================

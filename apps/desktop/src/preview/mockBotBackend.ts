@@ -395,6 +395,7 @@ const mockRooms = new Map<string, CollaborationRoomRecord>([
       max_bot_hops: 3,
       archived: false,
       created_at: nowIso(),
+      avatar: "mark:trio",
     },
   ],
 ]);
@@ -1301,6 +1302,7 @@ export const mockBotBackend = {
       max_bot_hops: input.max_bot_hops ?? 3,
       archived: false,
       created_at: nowIso(),
+      avatar: input.avatar?.trim() || null,
     };
     mockRooms.set(id, room);
     mockRoomMembers.set(id, [
@@ -1668,6 +1670,13 @@ export const mockBotBackend = {
     if (!room) throw new Error(`未找到群聊：${roomId}`);
     room.archived = true;
     return { ...room };
+  },
+
+  setRoomAvatar: async (roomId: string, avatar: string | null): Promise<RoomDetailView> => {
+    const room = mockRooms.get(roomId);
+    if (!room) throw new Error(`未找到群聊：${roomId}`);
+    room.avatar = avatar?.trim() || null;
+    return mockBotBackend.showRoom(roomId);
   },
 
   updateRoomBlackboard: async (

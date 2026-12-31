@@ -16,6 +16,7 @@ import { api, subscribeTauriEvent } from "../api";
 import { AssistantConfigModal } from "../components/assistants/AssistantConfigModal";
 import { BotAvatar } from "../components/assistants/BotAvatar";
 import { BotAvatarEditor } from "../components/assistants/BotAvatarEditor";
+import { defaultRoomMark, RoomAvatar } from "../components/assistants/roomAvatar";
 import {
   DESKTOP_SCOPE,
   formatBotScopeLabel,
@@ -157,6 +158,7 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
   const [newRoomMembers, setNewRoomMembers] = useState("");
   const [newRoomExtAcc, setNewRoomExtAcc] = useState("");
   const [newRoomMaxHops, setNewRoomMaxHops] = useState("3");
+  const [newRoomAvatar, setNewRoomAvatar] = useState<string | null>("mark:trio");
 
   // bot.toml 原文编辑 Modal
   const [tomlModalOpen, setTomlModalOpen] = useState(false);
@@ -569,6 +571,7 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
         linked_flow_id: newRoomFlowId.trim() || null,
         external_account_id: newRoomExtAcc || null,
         max_bot_hops: Number.parseInt(newRoomMaxHops, 10) || 3,
+        avatar: newRoomAvatar ?? defaultRoomMark(name),
       });
       setCreateRoomOpen(false);
       setNewRoomName("");
@@ -578,6 +581,7 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
       setNewRoomMembers("");
       setNewRoomExtAcc("");
       setNewRoomMaxHops("3");
+      setNewRoomAvatar("mark:trio");
       await loadList();
       setSelectionKind("room");
       setSelectedRoomId(created.room.id);
@@ -826,9 +830,7 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
                 }}
               >
                 <div className="zf-asst-avatar-wrap">
-                  <div className="zf-asst-avatar is-room is-lg">
-                    <Users size={16} strokeWidth={1.5} />
-                  </div>
+                  <RoomAvatar roomId={r.id} avatar={r.avatar} size={36} title={r.name} />
                   {unreadCount > 0 && (
                     <span
                       className="zf-unread-badge zf-tabular"
@@ -904,9 +906,12 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
             <>
               <header className="zf-asst-stage-head">
                 <div className="zf-asst-stage-identity">
-                  <div className="zf-asst-avatar is-room">
-                    <Users size={15} strokeWidth={1.5} />
-                  </div>
+                  <RoomAvatar
+                    roomId={roomDetail.room.id}
+                    avatar={roomDetail.room.avatar}
+                    size={32}
+                    title={roomDetail.room.name}
+                  />
                   <div className="zf-asst-stage-titles">
                     <div className="zf-asst-stage-name">{roomDetail.room.name}</div>
                     <div className="zf-asst-stage-meta">
@@ -1315,6 +1320,7 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
         onClose={() => setCreateRoomOpen(false)}
         title="发起协作群聊"
         subtitle="将多个自定义助手拉到同一群聊协作，可选同步拉起真实飞书群。"
+        size="lg"
         footer={
           <>
             <Button variant="ghost" size="sm" onClick={() => setCreateRoomOpen(false)}>
@@ -1327,6 +1333,13 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
         }
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <BotAvatarEditor
+            subject="room"
+            botId={newRoomName.trim() || "new-room"}
+            title={newRoomName.trim() || "群聊头像"}
+            avatar={newRoomAvatar}
+            onChange={setNewRoomAvatar}
+          />
           <Field label="群聊名称">
             <Input
               value={newRoomName}

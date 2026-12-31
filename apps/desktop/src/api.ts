@@ -1327,6 +1327,11 @@ export const api = {
       ? call<RoomDetailView>("room_update_blackboard", { roomId, blackboard })
       : mockBotBackend.updateRoomBlackboard(roomId, blackboard),
 
+  setRoomAvatar: (roomId: string, avatar: string | null) =>
+    isTauriEnv()
+      ? call<RoomDetailView>("room_set_avatar", { roomId, avatar })
+      : mockBotBackend.setRoomAvatar(roomId, avatar),
+
   // v8.0 M4：工作流优化体检、审计日志与 Daemon 启停/开机自启
   optimizeWorkflowWithBot: (params: {
     botId: string;

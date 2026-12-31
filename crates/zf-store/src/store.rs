@@ -500,6 +500,7 @@ impl Store {
         ensure_flow_columns(&conn)?;
         ensure_artifact_version_columns(&conn)?;
         ensure_bot_columns(&conn)?;
+        ensure_room_columns(&conn)?;
         ensure_dev_trace_span_columns(&conn)?;
         ensure_asset_plugin_columns(&conn)?;
         Ok(Self {
@@ -517,6 +518,7 @@ impl Store {
         ensure_flow_columns(&conn)?;
         ensure_artifact_version_columns(&conn)?;
         ensure_bot_columns(&conn)?;
+        ensure_room_columns(&conn)?;
         ensure_dev_trace_span_columns(&conn)?;
         ensure_asset_plugin_columns(&conn)?;
         Ok(Self {
@@ -4723,6 +4725,21 @@ fn ensure_flow_columns(conn: &Connection) -> Result<(), StoreError> {
         if !cols.iter().any(|c| c == col_name) {
             conn.execute(sql, [])?;
         }
+    }
+    Ok(())
+}
+
+/// 幂等迁移 `collaboration_rooms` 表群聊头像列。
+fn ensure_room_columns(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(collaboration_rooms)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "avatar") {
+        conn.execute(
+            "ALTER TABLE collaboration_rooms ADD COLUMN avatar TEXT",
+            [],
+        )?;
     }
     Ok(())
 }

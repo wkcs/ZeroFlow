@@ -2008,6 +2008,8 @@ export interface CollaborationRoomRecord {
   max_bot_hops: number;
   archived: boolean;
   created_at: string;
+  /** 群聊头像：`mark:<id>`、`seal:<hex>` 或图片地址。 */
+  avatar?: string | null;
 }
 
 export interface RoomMentionRef {
@@ -2080,6 +2082,7 @@ export interface CreateRoomInput {
   linked_flow_id?: string | null;
   external_account_id?: string | null;
   max_bot_hops?: number | null;
+  avatar?: string | null;
 }
 
 export interface RoomSendResult {
