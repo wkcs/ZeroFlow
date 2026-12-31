@@ -105,6 +105,46 @@ pub enum InstallPluginServiceResult {
     },
 }
 
+/// 插件配置视图 DTO（所有 `x-secret` 字段仅返回掩码，绝不泄露明文）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginConfigViewDto {
+    pub plugin_name: String,
+    pub settings_schema: Option<serde_json::Value>,
+    pub values: serde_json::Map<String, serde_json::Value>,
+    pub secret_fields_set: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// 保存插件配置入参 DTO（严格拒绝未知字段）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavePluginConfigInput {
+    pub plugin_name: String,
+    pub values: serde_json::Map<String, serde_json::Value>,
+}
+
+/// 执行插件斜杠命令入参 DTO（严格拒绝未知字段）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutePluginCommandInput {
+    pub command: String,
+    #[serde(default)]
+    pub args: String,
+    #[serde(default)]
+    pub flow_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+/// 执行插件斜杠命令返回结果 DTO。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutePluginCommandResultDto {
+    pub command: String,
+    pub plugin_name: String,
+    pub output: String,
+}
+
 /// 资产插件摘要 DTO（用于资产集市与插件管理视图）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetPluginSummaryDto {
@@ -5753,6 +5793,204 @@ impl WorkbenchBackend {
             .map_err(|e| e.to_string())
     }
 
+    /// 列出全部或指定插件已注册的动态扩展点快照（Tool / Command / Hook / WorkflowNode / SettingsSchema）。
+    pub fn svc_list_plugin_extensions(
+        &self,
+        plugin_name: Option<&str>,
+    ) -> Vec<zf_host::PluginExtensionSnapshot> {
+        if let Some(name) = plugin_name.map(str::trim).filter(|s| !s.is_empty()) {
+            self.zpf_host
+                .extension_hub()
+                .snapshot_plugin(name)
+                .into_iter()
+                .collect()
+        } else {
+            self.zpf_host.extension_hub().list_snapshots()
+        }
+    }
+
+    /// 查询指定插件的声明式设置 Schema 与脱敏配置值（绝不返回任何 `x-secret` 明文）。
+    pub fn svc_get_plugin_config(&self, plugin_name: &str) -> Result<PluginConfigViewDto, String> {
+        let trimmed = plugin_name.trim();
+        if trimmed.is_empty() {
+            return Err("插件名称不能为空".into());
+        }
+        let storage_origin = self
+            .zpf_host
+            .resolve_plugin_storage_origin(trimmed)
+            .map_err(|e| e.to_string())?;
+        let cfg_store = self
+            .zpf_host
+            .plugin_config_store()
+            .ok_or_else(|| "插件配置存储未挂载".to_string())?;
+        let settings_schema = self
+            .zpf_host
+            .extension_hub()
+            .get_settings_schema(trimmed)
+            .map(|raw| {
+                serde_json::from_str::<serde_json::Value>(&raw)
+                    .map_err(|e| format!("解析插件 `{trimmed}` 配置 Schema 失败: {e}"))
+            })
+            .transpose()?;
+        let empty_schema = serde_json::json!({});
+        let schema_val = settings_schema.as_ref().unwrap_or(&empty_schema);
+        let masked = cfg_store
+            .get_masked_config(&storage_origin, trimmed, Some(schema_val))
+            .map_err(|e| e.to_string())?;
+        Ok(PluginConfigViewDto {
+            plugin_name: trimmed.to_string(),
+            settings_schema,
+            values: masked.values,
+            secret_fields_set: masked.secret_fields_set,
+            warning: None,
+        })
+    }
+
+    /// 保存插件配置：加密落盘 `x-secret` 至 `SecretVault`，保持留空/掩码密钥不变并热推送非敏感配置给活跃插件。
+    pub async fn svc_save_plugin_config(
+        &self,
+        input: SavePluginConfigInput,
+    ) -> Result<PluginConfigViewDto, String> {
+        let trimmed = input.plugin_name.trim();
+        if trimmed.is_empty() {
+            return Err("插件名称不能为空".into());
+        }
+        let storage_origin = self
+            .zpf_host
+            .resolve_plugin_storage_origin(trimmed)
+            .map_err(|e| e.to_string())?;
+        let cfg_store = self
+            .zpf_host
+            .plugin_config_store()
+            .ok_or_else(|| "插件配置存储未挂载".to_string())?;
+        let settings_schema = self
+            .zpf_host
+            .extension_hub()
+            .get_settings_schema(trimmed)
+            .map(|raw| {
+                serde_json::from_str::<serde_json::Value>(&raw)
+                    .map_err(|e| format!("解析插件 `{trimmed}` 配置 Schema 失败: {e}"))
+            })
+            .transpose()?;
+
+        // 若存在 settings_schema.required 约束：已存在的 x-secret 字段在留空或传 SECRET_MASK 时放行以保持原密钥不变
+        if let Some(schema) = settings_schema.as_ref() {
+            let secret_fields = zf_host::extract_secret_fields(schema);
+            let existing_secrets: BTreeSet<String> = if secret_fields.is_empty() {
+                BTreeSet::new()
+            } else {
+                cfg_store
+                    .get_masked_config(&storage_origin, trimmed, Some(schema))
+                    .map_err(|e| e.to_string())?
+                    .secret_fields_set
+                    .into_iter()
+                    .collect()
+            };
+            if let Some(req_arr) = schema.get("required").and_then(|v| v.as_array()) {
+                let props = schema.get("properties").and_then(|v| v.as_object());
+                for item in req_arr {
+                    let Some(key) = item.as_str() else {
+                        continue;
+                    };
+                    if secret_fields.contains(key) {
+                        let has_new_secret = input
+                            .values
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty() && s != zf_host::SECRET_MASK);
+                        if !has_new_secret && !existing_secrets.contains(key) {
+                            return Err(format!("插件 `{trimmed}` 缺少必填密钥配置项 `{key}`"));
+                        }
+                        continue;
+                    }
+                    let prop_type = props
+                        .and_then(|p| p.get(key))
+                        .and_then(|d| d.get("type"))
+                        .and_then(|t| t.as_str());
+                    let missing = match input.values.get(key) {
+                        None | Some(serde_json::Value::Null) => true,
+                        Some(serde_json::Value::String(s))
+                            if prop_type.is_none() || prop_type == Some("string") =>
+                        {
+                            s.trim().is_empty()
+                        }
+                        _ => false,
+                    };
+                    if missing {
+                        return Err(format!("插件 `{trimmed}` 缺少必填配置项 `{key}`"));
+                    }
+                }
+            }
+        }
+
+        let empty_schema = serde_json::json!({});
+        let schema_val = settings_schema.as_ref().unwrap_or(&empty_schema);
+        let saved = cfg_store
+            .save_config(&storage_origin, trimmed, Some(schema_val), &input.values)
+            .map_err(|e| e.to_string())?;
+        let warning = match self
+            .zpf_host
+            .notify_plugin_config_change(trimmed, &saved.config_for_plugin_json)
+            .await
+        {
+            Ok(()) => None,
+            Err(err) => Some(format!("配置已保存，但热推送至运行中插件失败：{err}")),
+        };
+        let _ = self.event_tx.send(crate::state::WorkbenchEvent {
+            event: "zeroflow://plugins-changed".into(),
+            payload: serde_json::json!({ "action": "config_saved", "plugin": trimmed }),
+        });
+        Ok(PluginConfigViewDto {
+            plugin_name: trimmed.to_string(),
+            settings_schema,
+            values: saved.masked.values,
+            secret_fields_set: saved.masked.secret_fields_set,
+            warning,
+        })
+    }
+
+    /// 列出全部活跃插件声明的斜杠命令。
+    pub fn svc_list_plugin_commands(&self) -> Vec<zf_host::IndexedCommand> {
+        self.zpf_host.extension_hub().list_commands()
+    }
+
+    /// 执行已注册的插件斜杠命令并返回规范化结果。
+    pub async fn svc_execute_plugin_command(
+        &self,
+        input: ExecutePluginCommandInput,
+    ) -> Result<ExecutePluginCommandResultDto, String> {
+        let raw_cmd = input.command.trim();
+        if raw_cmd.is_empty() {
+            return Err("插件斜杠命令不能为空".into());
+        }
+        let indexed = self
+            .zpf_host
+            .extension_hub()
+            .get_command(raw_cmd)
+            .ok_or_else(|| format!("未找到已注册的插件斜杠命令 `{raw_cmd}`"))?;
+        let ctx_json = serde_json::json!({
+            "flow_id": input.flow_id,
+            "workspace_id": input.workspace_id,
+            "source": "workbench",
+        })
+        .to_string();
+        let output = self
+            .zpf_host
+            .execute_plugin_command(&indexed.command, &input.args, &ctx_json)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ExecutePluginCommandResultDto {
+            command: indexed.command,
+            plugin_name: indexed.plugin_name,
+            output,
+        })
+    }
+
+    /// 列出全部活跃插件声明的自定义工作流节点。
+    pub fn svc_list_plugin_workflow_nodes(&self) -> Vec<zf_host::IndexedWorkflowNode> {
+        self.zpf_host.extension_hub().list_workflow_nodes()
+    }
+
     pub fn svc_list_runtime_configs(&self) -> Result<Vec<RuntimeViewDto>, String> {
         let configs = self.store.list_runtime_configs().map_err(|e| e.to_string())?;
         Ok(configs
@@ -9107,6 +9345,451 @@ nodes:
             !empty_spec_err.contains("RPC 参数解析失败"),
             "合法入参不应在参数解析层失败: {empty_spec_err}"
         );
+
+        backend.shutdown().await;
+    }
+
+    const TEST_WORKBENCH_EXT_MANIFEST: &str = r#"
+schema = 1
+
+[plugin]
+name = "zf.test.workbench.ext"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "工作台扩展与配置端到端测试静态插件"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.extension" = "^1.0"
+
+[[provides]]
+interface = "zeroflow.extension/extension@1.0.0"
+"#;
+
+    static LAST_WB_EXT_CONFIG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    struct TestWorkbenchExtImpl;
+
+    #[zpf_sdk::async_trait]
+    impl zf_contracts::zeroflow_extension::extension::Extension for TestWorkbenchExtImpl {
+        async fn manifest_ext(
+            &self,
+        ) -> zpf_sdk::Result<
+            zpf_codec::WitResult<
+                zf_contracts::zeroflow_extension::extension::ExtensionManifest,
+                String,
+            >,
+        > {
+            use zf_contracts::zeroflow_extension::extension::{
+                CommandDescriptor, ExtensionManifest, HookRegistration, ToolDescriptor,
+                WorkflowNodeDescriptor,
+            };
+            Ok(zpf_codec::WitResult::Ok(ExtensionManifest {
+                tools: vec![ToolDescriptor {
+                    name: "summarize".into(),
+                    description: "生成变更摘要".into(),
+                    input_schema_json: r#"{"type":"object","properties":{"text":{"type":"string"}}}"#
+                        .into(),
+                }],
+                commands: vec![CommandDescriptor {
+                    name: "Hello".into(),
+                    description: "测试插件斜杠命令".into(),
+                    argument_hint: Some("<name>".into()),
+                }],
+                hooks: vec![HookRegistration {
+                    point: "prompt:transform".into(),
+                    priority: 15,
+                }],
+                workflow_nodes: vec![WorkflowNodeDescriptor {
+                    node_type: "plugin:wb-step".into(),
+                    display_name: "工作台测试节点".into(),
+                    description: "验证插件自定义工作流节点列表".into(),
+                    input_schema_json: r#"{"type":"object"}"#.into(),
+                    output_schema_json: r#"{"type":"object"}"#.into(),
+                }],
+                settings_schema_json: Some(
+                    r#"{
+                        "type": "object",
+                        "required": ["endpoint", "api_key"],
+                        "properties": {
+                            "endpoint": { "type": "string", "title": "接口地址" },
+                            "api_key": { "type": "string", "title": "API 密钥", "x-secret": true },
+                            "retries": { "type": "integer", "title": "重试次数" }
+                        }
+                    }"#
+                    .into(),
+                ),
+            }))
+        }
+
+        async fn execute_tool(
+            &self,
+            tool_name: String,
+            args_json: String,
+            ctx_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            Ok(zpf_codec::WitResult::Ok(format!(
+                r#"{{"tool":"{tool_name}","args":{args_json},"ctx":{ctx_json}}}"#
+            )))
+        }
+
+        async fn execute_command(
+            &self,
+            command: String,
+            args: String,
+            ctx_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            let ctx: serde_json::Value =
+                serde_json::from_str(&ctx_json).unwrap_or_else(|_| serde_json::json!({}));
+            Ok(zpf_codec::WitResult::Ok(format!(
+                "hello:{command}:{args}:flow={}:ws={}:src={}",
+                ctx["flow_id"].as_str().unwrap_or("-"),
+                ctx["workspace_id"].as_str().unwrap_or("-"),
+                ctx["source"].as_str().unwrap_or("-")
+            )))
+        }
+
+        async fn run_hook(
+            &self,
+            _point: String,
+            payload_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            Ok(zpf_codec::WitResult::Ok(payload_json))
+        }
+
+        async fn execute_workflow_node(
+            &self,
+            node_type: String,
+            input_json: String,
+            _ctx_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            Ok(zpf_codec::WitResult::Ok(format!(
+                r#"{{"node":"{node_type}","input":{input_json}}}"#
+            )))
+        }
+
+        async fn on_config_change(
+            &self,
+            config_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<(), String>> {
+            *LAST_WB_EXT_CONFIG.lock().unwrap() = Some(config_json);
+            Ok(zpf_codec::WitResult::Ok(()))
+        }
+    }
+
+    struct TestWorkbenchExtPlugin {
+        ctx: zpf_sdk::HostContext,
+    }
+
+    #[zpf_sdk::async_trait]
+    impl zpf_sdk::Plugin for TestWorkbenchExtPlugin {
+        async fn init(ctx: &zpf_sdk::HostContext) -> zpf_sdk::Result<Self> {
+            use zf_contracts::zeroflow_extension::extension;
+            ctx.register(extension::INTERFACE, &extension::register_attributes())?;
+            Ok(Self { ctx: ctx.clone() })
+        }
+
+        async fn invoke(&self, call: zpf_sdk::Call) -> zpf_sdk::Result<zpf_sdk::Reply> {
+            let server = zf_contracts::zeroflow_extension::extension::serve_extension(
+                &self.ctx,
+                TestWorkbenchExtImpl,
+            );
+            server.dispatch(call).await
+        }
+    }
+
+    static TEST_WORKBENCH_EXT_STATIC: zf_host::StaticPlugin =
+        zpf_sdk::static_plugin::<TestWorkbenchExtPlugin>(TEST_WORKBENCH_EXT_MANIFEST);
+
+    #[test]
+    fn plugin_config_and_command_inputs_enforce_deny_unknown_fields() {
+        let bad_save = serde_json::json!({
+            "plugin_name": "zf.test.workbench.ext",
+            "values": { "endpoint": "https://api.example.test" },
+            "trust_store_path": "/tmp/evil.toml"
+        });
+        let save_err = serde_json::from_value::<SavePluginConfigInput>(bad_save)
+            .expect_err("SavePluginConfigInput 必须拒绝未知字段");
+        assert!(save_err.to_string().contains("unknown field"));
+
+        let bad_cmd = serde_json::json!({
+            "command": "/hello",
+            "args": "world",
+            "extra_flag": true
+        });
+        let cmd_err = serde_json::from_value::<ExecutePluginCommandInput>(bad_cmd)
+            .expect_err("ExecutePluginCommandInput 必须拒绝未知字段");
+        assert!(cmd_err.to_string().contains("unknown field"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_rpc_handles_all_six_plugin_extension_and_config_endpoints() {
+        *LAST_WB_EXT_CONFIG.lock().unwrap() = None;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let builtins_dir = tmp.path().join("builtins");
+        std::fs::create_dir_all(&builtins_dir).unwrap();
+
+        let extra: [(&str, &'static zf_host::StaticPlugin); 1] =
+            [("zf.test.workbench.ext", &TEST_WORKBENCH_EXT_STATIC)];
+        let backend = WorkbenchBackend::boot_with_extra_plugins(data_dir, builtins_dir, &extra)
+            .await
+            .expect("带静态测试扩展插件的工作台应能正常启动");
+
+        // 启动链路必须已自动挂载 Store + SecretVault
+        let cfg_store = backend
+            .zpf_host
+            .plugin_config_store()
+            .expect("WorkbenchBackend 启动后必须已挂载 PluginConfigStore");
+
+        let plugin_name = "zf.test.workbench.ext";
+        let storage_origin = "local:zf-test-workbench-ext-00000001";
+        backend.zpf_host.register_host_api_caller(
+            zf_host::AuthenticatedCaller {
+                origin: storage_origin.to_string(),
+                storage_origin: storage_origin.to_string(),
+                name: plugin_name.to_string(),
+                version: "0.1.0".to_string(),
+                tag: zf_host::compute_caller_tag(ZF_PUBLISHER),
+                permissions: toml::Table::new(),
+            },
+        );
+
+        // 1. list_plugin_extensions（全量与按插件名过滤）
+        let all_exts = crate::protocol::dispatch_rpc(
+            &backend,
+            "list_plugin_extensions",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("list_plugin_extensions RPC 应成功");
+        let all_arr = all_exts.as_array().expect("扩展快照列表应为 JSON 数组");
+        assert!(all_arr.iter().any(|item| item["plugin_name"] == plugin_name));
+
+        let filtered_exts = crate::protocol::dispatch_rpc(
+            &backend,
+            "list_plugin_extensions",
+            serde_json::json!({ "plugin_name": plugin_name }),
+        )
+        .await
+        .expect("按插件名过滤 list_plugin_extensions 应成功");
+        let filtered_arr = filtered_exts.as_array().unwrap();
+        assert_eq!(filtered_arr.len(), 1);
+        assert_eq!(filtered_arr[0]["tools"][0]["raw_name"], "summarize");
+        assert_eq!(filtered_arr[0]["commands"][0]["command"], "/hello");
+        assert_eq!(filtered_arr[0]["hooks"][0]["point"], "prompt:transform");
+        assert_eq!(
+            filtered_arr[0]["workflow_nodes"][0]["node_type"],
+            "plugin:wb-step"
+        );
+
+        // 2. list_plugin_commands
+        let cmds_val = crate::protocol::dispatch_rpc(
+            &backend,
+            "list_plugin_commands",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("list_plugin_commands RPC 应成功");
+        let cmds_arr = cmds_val.as_array().unwrap();
+        assert!(cmds_arr
+            .iter()
+            .any(|c| c["command"] == "/hello" && c["plugin_name"] == plugin_name));
+
+        // 3. execute_plugin_command
+        let exec_val = crate::protocol::dispatch_rpc(
+            &backend,
+            "execute_plugin_command",
+            serde_json::json!({
+                "input": {
+                    "command": "HELLO",
+                    "args": "zero-flow",
+                    "flow_id": "flow-123",
+                    "workspace_id": "ws-456"
+                }
+            }),
+        )
+        .await
+        .expect("execute_plugin_command RPC 应成功");
+        assert_eq!(exec_val["command"], "/hello");
+        assert_eq!(exec_val["plugin_name"], plugin_name);
+        assert_eq!(
+            exec_val["output"],
+            "hello:/hello:zero-flow:flow=flow-123:ws=ws-456:src=workbench"
+        );
+
+        // 4. list_plugin_workflow_nodes
+        let nodes_val = crate::protocol::dispatch_rpc(
+            &backend,
+            "list_plugin_workflow_nodes",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("list_plugin_workflow_nodes RPC 应成功");
+        let nodes_arr = nodes_val.as_array().unwrap();
+        assert!(nodes_arr
+            .iter()
+            .any(|n| n["node_type"] == "plugin:wb-step" && n["plugin_name"] == plugin_name));
+
+        // 5. save_plugin_config 与 get_plugin_config（密钥隔离、无明文泄露、留空/掩码保持不变）
+        let raw_secret = "sk-workbench-secret-998877";
+        let saved_val = crate::protocol::dispatch_rpc(
+            &backend,
+            "save_plugin_config",
+            serde_json::json!({
+                "input": {
+                    "plugin_name": plugin_name,
+                    "values": {
+                        "endpoint": "https://api.example.test",
+                        "api_key": raw_secret,
+                        "retries": 3
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("save_plugin_config RPC 应成功");
+        let saved_dto: PluginConfigViewDto = serde_json::from_value(saved_val).unwrap();
+        assert_eq!(saved_dto.plugin_name, plugin_name);
+        assert_eq!(saved_dto.values["endpoint"], "https://api.example.test");
+        assert_eq!(saved_dto.values["retries"], 3);
+        assert_eq!(saved_dto.values["api_key"], zf_host::SECRET_MASK);
+        assert_eq!(saved_dto.secret_fields_set, vec!["api_key".to_string()]);
+        assert!(saved_dto.warning.is_none());
+
+        // 校验 SQLite plugin_configs 中无明文，且 SecretVault 已加密落盘
+        let ns = zf_host::plugin_namespace(storage_origin, plugin_name);
+        let db_raw = backend
+            .store
+            .plugin_config_get(storage_origin, plugin_name)
+            .unwrap()
+            .expect("SQLite 应已写入插件配置");
+        assert!(!db_raw.contains(raw_secret), "SQLite 严禁存储密钥明文");
+        assert!(db_raw.contains(&format!("vault:plugin:{ns}:api_key")));
+        assert_eq!(
+            cfg_store
+                .secrets()
+                .get(&format!("plugin:{ns}:api_key"))
+                .unwrap()
+                .as_deref(),
+            Some(raw_secret)
+        );
+        // 校验热推送已触发且不含明文
+        let pushed_cfg = LAST_WB_EXT_CONFIG
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("保存后应触发插件 on_config_change 热推送");
+        assert!(!pushed_cfg.contains(raw_secret), "热推送给插件的 JSON 严禁含明文");
+
+        // get_plugin_config 仅返回 SECRET_MASK，绝不返回明文
+        let got_val = crate::protocol::dispatch_rpc(
+            &backend,
+            "get_plugin_config",
+            serde_json::json!({ "plugin_name": plugin_name }),
+        )
+        .await
+        .expect("get_plugin_config RPC 应成功");
+        let got_str = got_val.to_string();
+        assert!(!got_str.contains(raw_secret), "get_plugin_config 严禁泄露明文");
+        assert_eq!(got_val["values"]["api_key"], zf_host::SECRET_MASK);
+        assert_eq!(got_val["secret_fields_set"], serde_json::json!(["api_key"]));
+        assert!(got_val["settings_schema"]["properties"]["api_key"]["x-secret"]
+            .as_bool()
+            .unwrap_or(false));
+
+        // 再次保存传 SECRET_MASK 或空字符串 "" 时，原密钥必须保持不变
+        for keep_sentinel in [zf_host::SECRET_MASK, ""] {
+            let re_saved = crate::protocol::dispatch_rpc(
+                &backend,
+                "save_plugin_config",
+                serde_json::json!({
+                    "input": {
+                        "plugin_name": plugin_name,
+                        "values": {
+                            "endpoint": "https://api-v2.example.test",
+                            "api_key": keep_sentinel,
+                            "retries": 5
+                        }
+                    }
+                }),
+            )
+            .await
+            .expect("留空或传掩码再次保存插件配置应成功");
+            assert_eq!(re_saved["values"]["api_key"], zf_host::SECRET_MASK);
+            assert_eq!(re_saved["values"]["endpoint"], "https://api-v2.example.test");
+            assert_eq!(
+                cfg_store
+                    .secrets()
+                    .get(&format!("plugin:{ns}:api_key"))
+                    .unwrap()
+                    .as_deref(),
+                Some(raw_secret),
+                "传 `{keep_sentinel}` 再次保存时原密钥必须保持不变"
+            );
+        }
+
+        // 6. 全部 6 个新 RPC 端点必须严格 deny_unknown_fields
+        let bad_cases = [
+            (
+                "list_plugin_extensions",
+                serde_json::json!({ "plugin_name": plugin_name, "unknown_field": 1 }),
+            ),
+            (
+                "get_plugin_config",
+                serde_json::json!({ "plugin_name": plugin_name, "trust_store_path": "/tmp/x" }),
+            ),
+            (
+                "save_plugin_config",
+                serde_json::json!({
+                    "input": { "plugin_name": plugin_name, "values": {} },
+                    "unexpected": true
+                }),
+            ),
+            (
+                "save_plugin_config",
+                serde_json::json!({
+                    "input": {
+                        "plugin_name": plugin_name,
+                        "values": {},
+                        "trust_store_path": "/tmp/evil"
+                    }
+                }),
+            ),
+            (
+                "list_plugin_commands",
+                serde_json::json!({ "bogus": "nope" }),
+            ),
+            (
+                "execute_plugin_command",
+                serde_json::json!({
+                    "input": { "command": "/hello", "args": "" },
+                    "rogue": 42
+                }),
+            ),
+            (
+                "execute_plugin_command",
+                serde_json::json!({
+                    "input": { "command": "/hello", "args": "", "rogue": 42 }
+                }),
+            ),
+            (
+                "list_plugin_workflow_nodes",
+                serde_json::json!({ "rogue": true }),
+            ),
+        ];
+        for (method, bad_params) in bad_cases {
+            let err = crate::protocol::dispatch_rpc(&backend, method, bad_params)
+                .await
+                .expect_err(&format!("RPC `{method}` 必须拒绝未知字段"));
+            assert!(
+                err.contains("RPC 参数解析失败") && err.contains("unknown field"),
+                "RPC `{method}` 未知字段错误信息不符预期: {err}"
+            );
+        }
 
         backend.shutdown().await;
     }

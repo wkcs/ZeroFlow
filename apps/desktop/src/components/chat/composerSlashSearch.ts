@@ -1,6 +1,6 @@
-import type { SharedSkill, SlashCommandDescriptor } from "../../types";
+import type { IndexedCommand, SharedSkill, SlashCommandDescriptor } from "../../types";
 
-export type SlashMenuCategory = "builtin" | "provider" | "skill";
+export type SlashMenuCategory = "builtin" | "provider" | "plugin" | "skill";
 
 export interface SlashMenuItem {
   id: string;
@@ -195,6 +195,7 @@ export function buildSlashMenuItems(params: {
   runtimeId: string;
   runtimeDisplayName: string;
   providerCommands: SlashCommandDescriptor[];
+  pluginCommands?: IndexedCommand[];
   sharedSkills: SharedSkill[];
   supportsCompact: boolean;
   isAtPromptStart: boolean;
@@ -202,6 +203,7 @@ export function buildSlashMenuItems(params: {
   const {
     runtimeDisplayName,
     providerCommands,
+    pluginCommands = [],
     sharedSkills,
     supportsCompact,
     isAtPromptStart,
@@ -273,7 +275,32 @@ export function buildSlashMenuItems(params: {
     });
   }
 
-  const allItems = [...BUILTIN_ITEMS, ...providerItems, ...skillItemsMap.values()];
+  const builtinCommandSet = new Set(BUILTIN_ITEMS.map((item) => item.command.toLowerCase()));
+  const pluginItems: SlashMenuItem[] = [];
+  const seenPluginCmds = new Set<string>();
+  for (const cmd of pluginCommands) {
+    const bare = cmd.command.trim().replace(/^\/+/, "");
+    const lowerBare = bare.toLowerCase();
+    if (!lowerBare) continue;
+    const normalized = `/${lowerBare}`;
+    if (builtinCommandSet.has(normalized) || seenPluginCmds.has(normalized)) continue;
+    seenPluginCmds.add(normalized);
+    const hint = cmd.argument_hint?.trim() || undefined;
+    pluginItems.push({
+      id: `plugin:${lowerBare}`,
+      category: "plugin",
+      command: normalized,
+      name: lowerBare,
+      label: normalized,
+      description: cmd.description?.trim() || "执行插件扩展指令",
+      argumentHint: hint,
+      sourceLabel: cmd.plugin_name,
+      mustBeAtStart: true,
+      insertOnly: Boolean(hint),
+    });
+  }
+
+  const allItems = [...BUILTIN_ITEMS, ...providerItems, ...pluginItems, ...skillItemsMap.values()];
   return isAtPromptStart ? allItems : allItems.filter((item) => !item.mustBeAtStart);
 }
 
@@ -302,7 +329,8 @@ export function searchSlashMenuItems(
   const categoryWeight: Record<SlashMenuCategory, number> = {
     builtin: 0,
     provider: 1,
-    skill: 2,
+    plugin: 2,
+    skill: 3,
   };
 
   const scored: Array<{ item: SlashMenuItem; score: number }> = [];

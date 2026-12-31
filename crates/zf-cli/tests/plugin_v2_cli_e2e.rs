@@ -461,3 +461,217 @@ fn plugin_add_list_verify_lock_tamper_remove_and_strict_reject_e2e() {
         String::from_utf8_lossy(&uninstall_out.stderr)
     );
 }
+
+/// 构造一个声明 5 类动态扩展点（tool / command / hook / workflowNode / settingsSchema）的免构建 JS 插件。
+fn write_js_extension_plugin(dir: &Path, name: &str) {
+    fs::create_dir_all(dir).expect("创建 JS 扩展插件目录失败");
+    let package_json = format!(
+        r#"{{
+  "name": "{name}",
+  "version": "0.1.0",
+  "description": "CLI 扩展清单与斜杠命令端到端测试 JS 插件",
+  "main": "./index.mjs",
+  "zeroflow": {{
+    "displayName": "CLI 扩展演示插件",
+    "loader": "js",
+    "provides": ["zeroflow.extension/extension@1.0.0"],
+    "requires": ["zeroflow.host/host-api@^1.0"]
+  }}
+}}"#
+    );
+    fs::write(dir.join("package.json"), package_json).expect("写入 package.json 失败");
+
+    let entry_js = r#"
+import { defineZeroFlowPlugin } from "@zeroflow/plugin-sdk";
+
+export default defineZeroFlowPlugin(async (ctx) => {
+  ctx.tool(
+    "echo_tool",
+    {
+      description: "测试回显工具",
+      inputSchema: {
+        type: "object",
+        properties: { text: { type: "string" } },
+      },
+    },
+    async (args) => ({ echoed: args.text ?? "" }),
+  );
+
+  ctx.command(
+    "/hello",
+    {
+      description: "向指定目标问好",
+      argumentHint: "<target>",
+    },
+    async (args, cmdCtx) => {
+      await ctx.storage.set("last_hello", { args, source: cmdCtx.source ?? "unknown" });
+      const saved = await ctx.storage.get("last_hello");
+      return `hello:${saved.args}:src=${saved.source}`;
+    },
+  );
+
+  ctx.hook("prompt:transform", { priority: 25 }, async (payload) => payload);
+
+  ctx.workflowNode(
+    "plugin:cli-demo-step",
+    {
+      displayName: "CLI 演示步骤",
+      description: "测试工作流扩展节点",
+      inputSchema: { type: "object" },
+      outputSchema: { type: "object" },
+    },
+    async (input) => ({ ok: true, input }),
+  );
+
+  ctx.settingsSchema({
+    type: "object",
+    required: ["endpoint"],
+    properties: {
+      endpoint: { type: "string", title: "接口地址" },
+      api_key: { type: "string", title: "密钥", "x-secret": true },
+    },
+  });
+});
+"#;
+    fs::write(dir.join("index.mjs"), entry_js).expect("写入 index.mjs 失败");
+}
+
+#[test]
+fn plugin_ext_and_cmd_e2e() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let src_dir = tmp.path().join("demo-ext-js");
+    write_js_extension_plugin(&src_dir, "@demo/cli-ext-js");
+
+    let plugins_dir = tmp.path().join("plugins");
+    let empty_bundled = tmp.path().join("empty_bundled");
+    fs::create_dir_all(&plugins_dir).unwrap();
+    fs::create_dir_all(&empty_bundled).unwrap();
+
+    let spec = format!("dir:{}", src_dir.display());
+    let plugins_arg = plugins_dir.to_string_lossy().to_string();
+
+    // 1. 安装免构建 JS 扩展插件
+    let add_out = run_zf_isolated(
+        &[
+            "plugin",
+            "add",
+            &spec,
+            "--plugins-dir",
+            &plugins_arg,
+            "--output",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        add_out.status.success(),
+        "安装 JS 扩展插件失败: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&add_out.stdout),
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+
+    // 2. 运行 `zf plugin ext --format json` 断言命中 5 类扩展清单
+    let ext_json_out = run_zf_isolated(
+        &[
+            "plugin",
+            "ext",
+            "--plugins-dir",
+            &plugins_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        ext_json_out.status.success(),
+        "`zf plugin ext --format json` 应成功，stderr={}",
+        String::from_utf8_lossy(&ext_json_out.stderr)
+    );
+    let ext_list: Vec<serde_json::Value> =
+        serde_json::from_slice(&ext_json_out.stdout).expect("ext 输出应为 JSON 数组");
+    let snap = ext_list
+        .iter()
+        .find(|item| item["plugin_name"] == "@demo/cli-ext-js")
+        .expect("ext JSON 应包含 @demo/cli-ext-js 的扩展快照");
+    assert_eq!(snap["tools"][0]["raw_name"], "echo_tool");
+    assert_eq!(snap["commands"][0]["command"], "/hello");
+    assert_eq!(snap["hooks"][0]["point"], "prompt:transform");
+    assert_eq!(snap["workflow_nodes"][0]["node_type"], "plugin:cli-demo-step");
+    assert!(snap["settings_schema_json"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("x-secret"));
+
+    // 2b. 指定插件名与文本模式输出
+    let ext_text_out = run_zf_isolated(
+        &[
+            "plugin",
+            "ext",
+            "@demo/cli-ext-js",
+            "--plugins-dir",
+            &plugins_arg,
+            "--format",
+            "text",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(ext_text_out.status.success());
+    let ext_text = String::from_utf8_lossy(&ext_text_out.stdout);
+    assert!(
+        ext_text.contains("@demo/cli-ext-js")
+            && ext_text.contains("/hello")
+            && ext_text.contains("plugin:cli-demo-step"),
+        "ext 文本输出应包含插件名、命令与节点，实际:\n{ext_text}"
+    );
+
+    // 3. 运行 `zf plugin cmd /hello world --format json`（验证斜杠命令执行及宿主 ctx.storage 已就绪）
+    let cmd_json_out = run_zf_isolated(
+        &[
+            "plugin",
+            "cmd",
+            "/hello",
+            "world",
+            "--plugins-dir",
+            &plugins_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        cmd_json_out.status.success(),
+        "`zf plugin cmd /hello world --format json` 应成功，stdout={}\nstderr={}",
+        String::from_utf8_lossy(&cmd_json_out.stdout),
+        String::from_utf8_lossy(&cmd_json_out.stderr)
+    );
+    let cmd_val: serde_json::Value =
+        serde_json::from_slice(&cmd_json_out.stdout).expect("cmd 输出应为合法 JSON");
+    assert_eq!(cmd_val["command"], "/hello");
+    assert_eq!(cmd_val["plugin_name"], "@demo/cli-ext-js");
+    assert_eq!(cmd_val["output"], "hello:world:src=cli");
+
+    // 3b. 文本模式直接打印输出
+    let cmd_text_out = run_zf_isolated(
+        &[
+            "plugin",
+            "cmd",
+            "--plugins-dir",
+            &plugins_arg,
+            "/hello",
+            "rust",
+            "--format",
+            "text",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(cmd_text_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cmd_text_out.stdout).trim(),
+        "hello:rust:src=cli"
+    );
+}

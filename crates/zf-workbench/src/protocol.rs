@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 use zf_contracts::model::ApprovalVerdict;
 
 use crate::service::{
-    AgentProfileInput, ChatAttachmentInput, EffectiveNodeConfigInput, HostInfoDto,
-    InstallPluginSpecInput, MarketPublishParams, NodeOverrideInput, RuntimeConfigInput,
-    SaveSharedSkillInput, SharedMcpInput, WorkspaceConfigInput,
+    AgentProfileInput, ChatAttachmentInput, EffectiveNodeConfigInput, ExecutePluginCommandInput,
+    HostInfoDto, InstallPluginSpecInput, MarketPublishParams, NodeOverrideInput,
+    RuntimeConfigInput, SavePluginConfigInput, SaveSharedSkillInput, SharedMcpInput,
+    WorkspaceConfigInput,
 };
 use crate::state::WorkbenchBackend;
 
@@ -835,6 +836,57 @@ pub async fn dispatch_rpc(
         "verify_plugins_lock" => {
             backend.svc_verify_plugins_lock()?;
             Ok(serde_json::Value::Null)
+        }
+        "list_plugin_extensions" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                #[serde(default)]
+                plugin_name: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_list_plugin_extensions(p.plugin_name.as_deref()))
+        }
+        "get_plugin_config" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                plugin_name: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_get_plugin_config(&p.plugin_name)?)
+        }
+        "save_plugin_config" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                input: SavePluginConfigInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_save_plugin_config(p.input).await?)
+        }
+        "list_plugin_commands" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {}
+            let _: P = parse_params(params)?;
+            to_json(backend.svc_list_plugin_commands())
+        }
+        "execute_plugin_command" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                input: ExecutePluginCommandInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_execute_plugin_command(p.input).await?)
+        }
+        "list_plugin_workflow_nodes" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {}
+            let _: P = parse_params(params)?;
+            to_json(backend.svc_list_plugin_workflow_nodes())
         }
         "list_runtime_configs" => to_json(backend.svc_list_runtime_configs()?),
         "scan_runtime" => {

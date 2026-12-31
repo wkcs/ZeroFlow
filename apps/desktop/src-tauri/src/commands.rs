@@ -20,14 +20,15 @@ use zf_store::{
 pub use zf_workbench::service::{
     AgentProfileInput, ArtifactPreviewDto, ChatAttachmentInput, ChatAttachmentPreviewDto,
     ConfigProvenanceItemDto, EffectiveNodeConfigDto, EffectiveNodeConfigInput, ExecuteOutcomeDto,
-    FleetAuditBundleDto, FlowDetailDto, FlowOverviewDto, FlowStageOverviewDto, FsDirListingDto,
-    FsEntryDto, FsFileContentDto, FsSearchHitDto, HostInfoDto, InstallPluginServiceResult,
-    InstallPluginSpecInput, MarketPublishParams,
-    McpDiscoveredToolDto, McpTestResultDto, MergedConfigPreviewDto, ModelDescriptorDto,
-    NodeOverrideInput, NotificationChannelInput, PromptTemplateItemDto, RecoveryDto,
-    RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
-    RuntimeViewDto, SaveSharedSkillInput, SharedMcpInput, SlashCommandDescriptorDto,
-    TimeTravelForkOutcome, WorkflowValidationDto, WorkspaceConfigInput,
+    ExecutePluginCommandInput, ExecutePluginCommandResultDto, FleetAuditBundleDto, FlowDetailDto,
+    FlowOverviewDto, FlowStageOverviewDto, FsDirListingDto, FsEntryDto, FsFileContentDto,
+    FsSearchHitDto, HostInfoDto, InstallPluginServiceResult, InstallPluginSpecInput,
+    MarketPublishParams, McpDiscoveredToolDto, McpTestResultDto, MergedConfigPreviewDto,
+    ModelDescriptorDto, NodeOverrideInput, NotificationChannelInput, PluginConfigViewDto,
+    PromptTemplateItemDto, RecoveryDto, RuntimeCapabilityDto, RuntimeCommandsResultDto,
+    RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto, SavePluginConfigInput,
+    SaveSharedSkillInput, SharedMcpInput, SlashCommandDescriptorDto, TimeTravelForkOutcome,
+    WorkflowValidationDto, WorkspaceConfigInput,
 };
 pub use zf_workbench::terminal::{PtyOpenResultDto, PtyOutputEventDto};
 
@@ -1886,6 +1887,111 @@ pub async fn verify_plugins_lock(
         WindowBackend::Local => router.local.svc_verify_plugins_lock(),
         WindowBackend::Remote(sess) => {
             sess.call_typed("verify_plugins_lock", serde_json::json!({}))
+                .await
+        }
+    }
+}
+
+/// 列出全部或指定插件已注册的动态扩展点快照。
+#[tauri::command]
+pub async fn list_plugin_extensions(
+    window: Window,
+    router: State<'_, AppRouter>,
+    plugin_name: Option<String>,
+) -> Result<Vec<zf_host::PluginExtensionSnapshot>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => Ok(router
+            .local
+            .svc_list_plugin_extensions(plugin_name.as_deref())),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "list_plugin_extensions",
+                serde_json::json!({ "plugin_name": plugin_name }),
+            )
+            .await
+        }
+    }
+}
+
+/// 获取指定插件的声明式设置 Schema 与脱敏配置值（不含任何 `x-secret` 明文）。
+#[tauri::command]
+pub async fn get_plugin_config(
+    window: Window,
+    router: State<'_, AppRouter>,
+    plugin_name: String,
+) -> Result<PluginConfigViewDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_get_plugin_config(&plugin_name),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "get_plugin_config",
+                serde_json::json!({ "plugin_name": plugin_name }),
+            )
+            .await
+        }
+    }
+}
+
+/// 保存插件配置并尝试热推送给活跃插件（返回脱敏配置视图）。
+#[tauri::command]
+pub async fn save_plugin_config(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: SavePluginConfigInput,
+) -> Result<PluginConfigViewDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_save_plugin_config(input).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("save_plugin_config", serde_json::json!({ "input": input }))
+                .await
+        }
+    }
+}
+
+/// 列出全部活跃插件声明的斜杠命令。
+#[tauri::command]
+pub async fn list_plugin_commands(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<Vec<zf_host::IndexedCommand>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => Ok(router.local.svc_list_plugin_commands()),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("list_plugin_commands", serde_json::json!({}))
+                .await
+        }
+    }
+}
+
+/// 执行已注册的插件斜杠命令。
+#[tauri::command]
+pub async fn execute_plugin_command(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: ExecutePluginCommandInput,
+) -> Result<ExecutePluginCommandResultDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_execute_plugin_command(input).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "execute_plugin_command",
+                serde_json::json!({ "input": input }),
+            )
+            .await
+        }
+    }
+}
+
+/// 列出全部活跃插件声明的自定义工作流节点。
+#[tauri::command]
+pub async fn list_plugin_workflow_nodes(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<Vec<zf_host::IndexedWorkflowNode>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => Ok(router.local.svc_list_plugin_workflow_nodes()),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("list_plugin_workflow_nodes", serde_json::json!({}))
                 .await
         }
     }

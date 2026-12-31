@@ -1879,7 +1879,7 @@ impl ZeroFlowZpfHost {
     }
 
     /// 启动阶段自动加载 `plugins_dir` 中所有未被用户禁用的普通插件；单个插件加载失败不影响宿主启动。
-    async fn autoload_enabled_dynamic_plugins(&self) {
+    pub async fn autoload_enabled_dynamic_plugins(&self) {
         let st = self.load_state_file();
         let Ok(discovered) = discover_dynamic_plugins(&self.plugins_dir) else {
             return;

@@ -26,6 +26,8 @@ import type {
   EffectiveNodeConfigInput,
   EvalCaseRecord,
   EvalSuiteReport,
+  ExecutePluginCommandInput,
+  ExecutePluginCommandResult,
   ExportCustomAssetPluginInput,
   FleetAuditBundle,
   FlowDetail,
@@ -39,6 +41,8 @@ import type {
   GraphPatchOutcome,
   GraphPatchTx,
   HostInfo,
+  IndexedCommand,
+  IndexedWorkflowNode,
   InlineCommentThread,
   InstallPluginRequest,
   InstallPluginResponse,
@@ -55,7 +59,9 @@ import type {
   PackageFileEntry,
   PlaybookExportRequest,
   PlaybookExportResult,
+  PluginConfigView,
   PluginDescriptor,
+  PluginExtensionSnapshot,
   PromptTemplateItem,
   RemoteConnectionStatus,
   RemoteInventory,
@@ -69,6 +75,7 @@ import type {
   RuntimeCommandsResult,
   RuntimeInfo,
   RuntimeView,
+  SavePluginConfigInput,
   SaveSharedSkillInput,
   SecurityPolicyStatus,
   SharedMcpInput,
@@ -628,6 +635,9 @@ const state: {
   runtimes: RuntimeInfo[];
   runtimeConfigs: RuntimeView[];
   plugins: PluginDescriptor[];
+  pluginExtensions: Record<string, PluginExtensionSnapshot>;
+  pluginConfigs: Record<string, Record<string, unknown>>;
+  pluginSecrets: Record<string, Record<string, string>>;
   agents: AgentProfile[];
   sharedSkills: SharedSkill[];
   sharedMcps: SharedMcpServer[];
@@ -2219,6 +2229,101 @@ const state: {
       spec: "npm:@zeroflow-community/pr-summary@0.2.0",
     },
   ],
+  pluginExtensions: {
+    "zf.ext.pr-summary": {
+      plugin_name: "zf.ext.pr-summary",
+      tools: [
+        {
+          qualified_name: "zf_ext_pr_summary__generate_summary",
+          plugin_name: "zf.ext.pr-summary",
+          plugin_slug: "zf_ext_pr_summary",
+          raw_name: "generate_summary",
+          description: "根据工作区 Diff 与提交记录生成结构化 PR 摘要",
+          input_schema_json: JSON.stringify({
+            type: "object",
+            properties: { base_branch: { type: "string" } },
+          }),
+        },
+      ],
+      commands: [
+        {
+          command: "/pr-summary",
+          plugin_name: "zf.ext.pr-summary",
+          description: "按指定基线分支生成结构化 PR 变更摘要",
+          argument_hint: "<base-branch>",
+        },
+        {
+          command: "/pr-stats",
+          plugin_name: "zf.ext.pr-summary",
+          description: "快速统计当前会话关联 PR 的变更规模与风险提示",
+          argument_hint: null,
+        },
+      ],
+      hooks: [
+        {
+          point: "prompt:transform",
+          priority: 20,
+          plugin_name: "zf.ext.pr-summary",
+        },
+      ],
+      workflow_nodes: [
+        {
+          node_type: "plugin:pr-summary-gate",
+          plugin_name: "zf.ext.pr-summary",
+          display_name: "PR 摘要生成节点",
+          description: "在交付门禁前自动汇总变更说明与风险清单",
+          input_schema_json: JSON.stringify({ type: "object" }),
+          output_schema_json: JSON.stringify({ type: "object" }),
+        },
+      ],
+      settings_schema_json: JSON.stringify({
+        type: "object",
+        required: ["default_base_branch"],
+        properties: {
+          default_base_branch: {
+            type: "string",
+            title: "默认基线分支",
+            description: "生成 PR 摘要时默认对比的 Git 分支名称",
+          },
+          summary_style: {
+            type: "string",
+            title: "摘要风格",
+            description: "控制输出详略程度与结构模板",
+            enum: ["concise", "detailed", "release-notes"],
+          },
+          max_files: {
+            type: "integer",
+            title: "最大分析文件数",
+            description: "单次摘要扫描的变更文件上限",
+          },
+          include_risk_checklist: {
+            type: "boolean",
+            title: "附带风险核对清单",
+            description: "在摘要末尾追加自动化回归与回滚检查建议",
+          },
+          github_token: {
+            type: "string",
+            title: "GitHub 访问令牌",
+            description: "用于拉取远端 PR 上下文（加密存放于 SecretVault）",
+            "x-secret": true,
+          },
+        },
+      }),
+    },
+  },
+  pluginConfigs: {
+    "zf.ext.pr-summary": {
+      default_base_branch: "main",
+      summary_style: "detailed",
+      max_files: 50,
+      include_risk_checklist: true,
+    },
+  },
+  pluginSecrets: {
+    "zf.ext.pr-summary": {
+      github_token: "ghp_mock_encrypted_secret_token",
+    },
+  },
   agents: [
     {
       id: "orchestrator",
@@ -3923,6 +4028,13 @@ export const mockBackend = {
     target.loaded = true;
     target.state = "Active";
     target.error = null;
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: { event: "zeroflow://plugins-changed", payload: { action: "loaded", plugin: name } },
+        })
+      );
+    }
     return [...state.plugins];
   },
 
@@ -3934,6 +4046,13 @@ export const mockBackend = {
     }
     target.loaded = false;
     target.state = "Unloaded";
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: { event: "zeroflow://plugins-changed", payload: { action: "unloaded", plugin: name } },
+        })
+      );
+    }
     return [...state.plugins];
   },
 
@@ -3965,6 +4084,16 @@ export const mockBackend = {
       throw new Error(`核心必须插件 \`${name}\` 禁止卸载或移除`);
     }
     state.plugins = state.plugins.filter((p) => p.name !== name);
+    delete state.pluginExtensions[name];
+    delete state.pluginConfigs[name];
+    delete state.pluginSecrets[name];
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: { event: "zeroflow://plugins-changed", payload: { action: "uninstalled", plugin: name } },
+        })
+      );
+    }
     return [...state.plugins];
   },
 
@@ -4087,6 +4216,187 @@ export const mockBackend = {
 
   verifyPluginsLock: async (): Promise<void> => {
     // 浏览器预览模式下默认模拟校验通过
+  },
+
+  listPluginExtensions: async (pluginName?: string): Promise<PluginExtensionSnapshot[]> => {
+    const activeNames = new Set(
+      state.plugins.filter((p) => p.loaded && p.state === "Active").map((p) => p.name)
+    );
+    const trimmed = pluginName?.trim();
+    if (trimmed) {
+      if (!activeNames.has(trimmed)) return [];
+      const snap = state.pluginExtensions[trimmed];
+      return snap ? [structuredClone(snap)] : [];
+    }
+    return Object.values(state.pluginExtensions)
+      .filter((snap) => activeNames.has(snap.plugin_name))
+      .sort((a, b) => a.plugin_name.localeCompare(b.plugin_name))
+      .map((snap) => structuredClone(snap));
+  },
+
+  getPluginConfig: async (pluginName: string): Promise<PluginConfigView> => {
+    const trimmed = pluginName.trim();
+    if (!trimmed) throw new Error("插件名称不能为空");
+    const snap = state.pluginExtensions[trimmed];
+    let settingsSchema: Record<string, unknown> | null = null;
+    if (snap?.settings_schema_json) {
+      try {
+        settingsSchema = JSON.parse(snap.settings_schema_json) as Record<string, unknown>;
+      } catch {
+        settingsSchema = null;
+      }
+    }
+    const storedValues = { ...(state.pluginConfigs[trimmed] ?? {}) };
+    const secrets = state.pluginSecrets[trimmed] ?? {};
+    const secretFieldsSet = Object.keys(secrets).filter((k) => Boolean(secrets[k])).sort();
+    for (const key of secretFieldsSet) {
+      storedValues[key] = "********";
+    }
+    return {
+      plugin_name: trimmed,
+      settings_schema: settingsSchema,
+      values: storedValues,
+      secret_fields_set: secretFieldsSet,
+      warning: null,
+    };
+  },
+
+  savePluginConfig: async (input: SavePluginConfigInput): Promise<PluginConfigView> => {
+    const trimmed = input.plugin_name.trim();
+    if (!trimmed) throw new Error("插件名称不能为空");
+    const snap = state.pluginExtensions[trimmed];
+    let settingsSchema: Record<string, unknown> | null = null;
+    if (snap?.settings_schema_json) {
+      try {
+        settingsSchema = JSON.parse(snap.settings_schema_json) as Record<string, unknown>;
+      } catch {
+        settingsSchema = null;
+      }
+    }
+    const secretFieldNames = new Set<string>();
+    const props =
+      settingsSchema && typeof settingsSchema.properties === "object" && settingsSchema.properties !== null
+        ? (settingsSchema.properties as Record<string, Record<string, unknown>>)
+        : {};
+    for (const [k, def] of Object.entries(props)) {
+      if (def && def["x-secret"] === true) {
+        secretFieldNames.add(k);
+      }
+    }
+    const existingSecrets = { ...(state.pluginSecrets[trimmed] ?? {}) };
+    for (const k of Object.keys(existingSecrets)) {
+      secretFieldNames.add(k);
+    }
+
+    const nextPlain: Record<string, unknown> = {};
+    const nextMasked: Record<string, unknown> = {};
+    const secretFieldsSet: string[] = [];
+
+    for (const field of secretFieldNames) {
+      const incoming = input.values[field];
+      if (
+        incoming === undefined ||
+        incoming === null ||
+        incoming === "" ||
+        incoming === "********"
+      ) {
+        if (existingSecrets[field]) {
+          nextMasked[field] = "********";
+          secretFieldsSet.push(field);
+        }
+      } else if (typeof incoming === "string") {
+        existingSecrets[field] = incoming;
+        nextMasked[field] = "********";
+        secretFieldsSet.push(field);
+      } else {
+        throw new Error(`插件敏感字段 \`${field}\` 必须为字符串、null 或掩码`);
+      }
+    }
+    for (const [k, v] of Object.entries(input.values)) {
+      if (secretFieldNames.has(k)) continue;
+      nextPlain[k] = v;
+      nextMasked[k] = v;
+    }
+
+    state.pluginConfigs[trimmed] = nextPlain;
+    state.pluginSecrets[trimmed] = existingSecrets;
+    secretFieldsSet.sort();
+
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: {
+            event: "zeroflow://plugins-changed",
+            payload: { action: "config_saved", plugin: trimmed },
+          },
+        })
+      );
+    }
+
+    return {
+      plugin_name: trimmed,
+      settings_schema: settingsSchema,
+      values: nextMasked,
+      secret_fields_set: secretFieldsSet,
+      warning: null,
+    };
+  },
+
+  listPluginCommands: async (): Promise<IndexedCommand[]> => {
+    const activeNames = new Set(
+      state.plugins.filter((p) => p.loaded && p.state === "Active").map((p) => p.name)
+    );
+    const out: IndexedCommand[] = [];
+    for (const snap of Object.values(state.pluginExtensions)) {
+      if (!activeNames.has(snap.plugin_name)) continue;
+      out.push(...snap.commands.map((c) => ({ ...c })));
+    }
+    out.sort((a, b) => a.command.localeCompare(b.command));
+    return out;
+  },
+
+  executePluginCommand: async (
+    input: ExecutePluginCommandInput
+  ): Promise<ExecutePluginCommandResult> => {
+    const raw = input.command.trim();
+    if (!raw) throw new Error("插件斜杠命令不能为空");
+    const normalized = raw.startsWith("/") ? raw.toLowerCase() : `/${raw.toLowerCase()}`;
+    const cmds = await mockBackend.listPluginCommands();
+    const matched = cmds.find((c) => c.command.toLowerCase() === normalized);
+    if (!matched) {
+      throw new Error(`未找到已注册的插件斜杠命令 \`${raw}\``);
+    }
+    const cfg = state.pluginConfigs[matched.plugin_name] ?? {};
+    const baseBranch =
+      input.args.trim() || String(cfg.default_base_branch ?? "main");
+    const output =
+      matched.command === "/pr-summary"
+        ? [
+            `# PR 变更摘要（对比基线：${baseBranch}）`,
+            `- 插件来源：${matched.plugin_name}`,
+            `- 会话 / 工作空间：${input.flow_id ?? "-"} / ${input.workspace_id ?? "-"}`,
+            `- 摘要风格：${String(cfg.summary_style ?? "detailed")}`,
+            `- 风险核对：${cfg.include_risk_checklist === false ? "已关闭" : "已开启"}`,
+          ].join("\n")
+        : `统计完成：当前对比分支 ${baseBranch}，共扫描 12 个文件，无阻断风险。`;
+    return {
+      command: matched.command,
+      plugin_name: matched.plugin_name,
+      output,
+    };
+  },
+
+  listPluginWorkflowNodes: async (): Promise<IndexedWorkflowNode[]> => {
+    const activeNames = new Set(
+      state.plugins.filter((p) => p.loaded && p.state === "Active").map((p) => p.name)
+    );
+    const out: IndexedWorkflowNode[] = [];
+    for (const snap of Object.values(state.pluginExtensions)) {
+      if (!activeNames.has(snap.plugin_name)) continue;
+      out.push(...snap.workflow_nodes.map((n) => ({ ...n })));
+    }
+    out.sort((a, b) => a.node_type.localeCompare(b.node_type));
+    return out;
   },
 
   listRuntimeConfigs: async (): Promise<RuntimeView[]> => {

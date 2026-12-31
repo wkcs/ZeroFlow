@@ -19,11 +19,13 @@ pub use protocol::{dispatch_rpc, WireMessage, PROTOCOL_VERSION, RPC_FRAME_PREFIX
 pub use service::{
     AgentProfileInput, ArtifactPreviewDto, AssetAgentDto, AssetMarketCatalogDto,
     AssetPluginExportResultDto, AssetPluginSummaryDto, AssetTemplateDto, AssetWorkflowDto,
-    ChatAttachmentInput, ChatAttachmentPreviewDto, ExecuteOutcomeDto, ExportCustomAssetPluginInput,
-    FleetAuditBundleDto, FlowDetailDto, FsDirListingDto, FsEntryDto, FsFileContentDto, FsSearchHitDto,
+    ChatAttachmentInput, ChatAttachmentPreviewDto, ExecuteOutcomeDto, ExecutePluginCommandInput,
+    ExecutePluginCommandResultDto, ExportCustomAssetPluginInput, FleetAuditBundleDto,
+    FlowDetailDto, FsDirListingDto, FsEntryDto, FsFileContentDto, FsSearchHitDto,
     HookCapabilitiesDto, HostInfoDto, MarketPublishParams, MergedConfigPreviewDto,
-    ModelDescriptorDto, PromptTemplateItemDto, RecoveryDto, RuntimeCapabilityDto, RuntimeCommandsResultDto,
-    RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto, SharedMcpInput, SharedTemplateInput,
+    ModelDescriptorDto, PluginConfigViewDto, PromptTemplateItemDto, RecoveryDto,
+    RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
+    RuntimeViewDto, SavePluginConfigInput, SharedMcpInput, SharedTemplateInput,
     SlashCommandDescriptorDto, WorkflowValidationDto, WorkspaceConfigInput,
 };
 pub use state::{NotifyEventDto, WorkbenchBackend, WorkbenchEvent};

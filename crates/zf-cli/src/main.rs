@@ -542,6 +542,27 @@ enum PluginCmd {
         #[arg(long)]
         plugins_dir: Option<PathBuf>,
     },
+    /// 列出全部或指定插件声明的动态扩展清单（工具 / 斜杠命令 / 钩子 / 工作流节点 / 设置 Schema）
+    Ext {
+        /// 可选插件名称（省略时列出全部插件扩展快照）
+        name: Option<String>,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+    },
+    /// 执行已注册的插件斜杠命令（如 `zf plugin cmd /hello world`）
+    Cmd {
+        /// 斜杠命令名称（支持带或不带前导 `/`）
+        command: String,
+        /// 传递给斜杠命令的参数列表
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+        #[arg(long)]
+        flow_id: Option<String>,
+        #[arg(long)]
+        workspace_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1600,8 +1621,163 @@ fn probe_cli_version(candidates: &[&str]) -> Option<(String, String)> {
     None
 }
 
+/// 检测目录是否真实可写（创建并立即删除探针文件），用于安全决定 CLI 密钥库落盘位置。
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(
+        ".zf-write-probe-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 解析被 `trailing_var_arg` 吞并的尾部 `zf plugin cmd` 已知 CLI 标志（仅处理 `--` 之前的参数）。
+struct NormalizedPluginCmdInput {
+    args: Vec<String>,
+    plugins_dir: Option<PathBuf>,
+    flow_id: Option<String>,
+    workspace_id: Option<String>,
+    output_format: CliOutputFormat,
+}
+
+fn parse_cli_output_format_value(raw: &str) -> Result<CliOutputFormat> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "json" => Ok(CliOutputFormat::Json),
+        "text" => Ok(CliOutputFormat::Text),
+        other => bail!("未知的输出格式 `{other}`（仅支持 json 或 text）"),
+    }
+}
+
+fn normalize_plugin_cmd_args(
+    raw_args: &[String],
+    explicit_plugins_dir: &Option<PathBuf>,
+    explicit_flow_id: &Option<String>,
+    explicit_workspace_id: &Option<String>,
+    initial_format: CliOutputFormat,
+) -> Result<NormalizedPluginCmdInput> {
+    let argv: Vec<String> = std::env::args().collect();
+    let after_dd_len = argv
+        .iter()
+        .position(|a| a == "--")
+        .map(|idx| argv.len().saturating_sub(idx + 1))
+        .unwrap_or(0);
+    let scan_end = raw_args.len().saturating_sub(after_dd_len);
+
+    let mut clean_args = Vec::with_capacity(raw_args.len());
+    let mut plugins_dir = explicit_plugins_dir.clone();
+    let mut flow_id = explicit_flow_id.clone();
+    let mut workspace_id = explicit_workspace_id.clone();
+    let mut output_format = initial_format;
+
+    let mut i = 0;
+    while i < scan_end {
+        let token = &raw_args[i];
+        if let Some(val) = token.strip_prefix("--plugins-dir=") {
+            if plugins_dir.is_none() {
+                plugins_dir = Some(PathBuf::from(val));
+            }
+            i += 1;
+            continue;
+        }
+        if token == "--plugins-dir" && i + 1 < scan_end {
+            if plugins_dir.is_none() {
+                plugins_dir = Some(PathBuf::from(&raw_args[i + 1]));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = token.strip_prefix("--flow-id=") {
+            if flow_id.is_none() {
+                flow_id = Some(val.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if token == "--flow-id" && i + 1 < scan_end {
+            if flow_id.is_none() {
+                flow_id = Some(raw_args[i + 1].clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = token.strip_prefix("--workspace-id=") {
+            if workspace_id.is_none() {
+                workspace_id = Some(val.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if token == "--workspace-id" && i + 1 < scan_end {
+            if workspace_id.is_none() {
+                workspace_id = Some(raw_args[i + 1].clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = token
+            .strip_prefix("--format=")
+            .or_else(|| token.strip_prefix("--output="))
+        {
+            output_format = parse_cli_output_format_value(val)?;
+            i += 1;
+            continue;
+        }
+        if (token == "--format" || token == "--output") && i + 1 < scan_end {
+            output_format = parse_cli_output_format_value(&raw_args[i + 1])?;
+            i += 2;
+            continue;
+        }
+        clean_args.push(token.clone());
+        i += 1;
+    }
+    clean_args.extend_from_slice(&raw_args[scan_end..]);
+
+    Ok(NormalizedPluginCmdInput {
+        args: clean_args,
+        plugins_dir,
+        flow_id,
+        workspace_id,
+        output_format,
+    })
+}
+
 async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> Result<()> {
+    let normalized_cmd = match sub {
+        PluginCmd::Cmd {
+            args,
+            plugins_dir,
+            flow_id,
+            workspace_id,
+            ..
+        } => Some(normalize_plugin_cmd_args(
+            args,
+            plugins_dir,
+            flow_id,
+            workspace_id,
+            output_format,
+        )?),
+        _ => None,
+    };
+    let output_format = normalized_cmd
+        .as_ref()
+        .map(|n| n.output_format)
+        .unwrap_or(output_format);
+
     let plugins_dir = match sub {
+        PluginCmd::Cmd { .. } => normalized_cmd
+            .as_ref()
+            .and_then(|n| n.plugins_dir.clone())
+            .unwrap_or_else(zf_host::default_plugins_dir),
         PluginCmd::List { plugins_dir }
         | PluginCmd::Load { plugins_dir, .. }
         | PluginCmd::Unload { plugins_dir, .. }
@@ -1610,7 +1786,8 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
         | PluginCmd::Add { plugins_dir, .. }
         | PluginCmd::Remove { plugins_dir, .. }
         | PluginCmd::VerifyLock { plugins_dir }
-        | PluginCmd::Mode { plugins_dir } => plugins_dir
+        | PluginCmd::Mode { plugins_dir }
+        | PluginCmd::Ext { plugins_dir, .. } => plugins_dir
             .clone()
             .unwrap_or_else(zf_host::default_plugins_dir),
     };
@@ -1629,7 +1806,7 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
             market_dir: None,
             plugins_dir: Some(plugins_dir.clone()),
             bundled_plugins_dir: zf_host::detect_bundled_plugins_dir(),
-            autoload_dynamic_plugins: true,
+            autoload_dynamic_plugins: false,
         },
         &[],
     )
@@ -1642,6 +1819,35 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
             return Err(err);
         }
     };
+
+    // 在自动加载动态插件之前挂载 Store 与 SecretVault，保证 CLI 执行插件命令时 ctx.storage / ctx.secrets 可用
+    let parent_dir = plugins_dir.parent().filter(|p| !p.as_os_str().is_empty());
+    let db_path = parent_dir
+        .map(|p| p.join("desktop.db"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| rt_tmp.join("cli-plugin.db"));
+    let store = match zf_store::Store::open(&db_path) {
+        Ok(s) => std::sync::Arc::new(s),
+        Err(_) => match zf_store::Store::open(&rt_tmp.join("cli-plugin.db")) {
+            Ok(s) => std::sync::Arc::new(s),
+            Err(err) => {
+                host.shutdown().await;
+                let _ = std::fs::remove_dir_all(&rt_tmp);
+                return Err(err.into());
+            }
+        },
+    };
+    let secrets_dir = parent_dir
+        .filter(|p| p.is_dir())
+        .map(|p| p.join("secrets"))
+        .filter(|dir| std::fs::create_dir_all(dir).is_ok() && is_dir_writable(dir))
+        .unwrap_or_else(|| {
+            let fallback = rt_tmp.join("secrets");
+            let _ = std::fs::create_dir_all(&fallback);
+            fallback
+        });
+    host.attach_host_services(store, zf_vault::SecretVault::new(secrets_dir), None);
+    host.autoload_enabled_dynamic_plugins().await;
 
     let result: Result<()> = async {
         match sub {
@@ -1856,6 +2062,106 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
                             println!("  - {warning}");
                         }
                     }
+                }
+            }
+            PluginCmd::Ext { name, .. } => {
+                let snapshots: Vec<zf_host::PluginExtensionSnapshot> = match name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(target) => host
+                        .extension_hub()
+                        .snapshot_plugin(target)
+                        .into_iter()
+                        .collect(),
+                    None => host.extension_hub().list_snapshots(),
+                };
+                if matches!(output_format, CliOutputFormat::Json) {
+                    println!("{}", serde_json::to_string_pretty(&snapshots)?);
+                } else if snapshots.is_empty() {
+                    if let Some(target) = name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        println!("插件 `{target}` 未声明动态扩展能力（或尚未加载）");
+                    } else {
+                        println!("当前未发现声明动态扩展能力的已加载插件");
+                    }
+                } else {
+                    for (idx, snap) in snapshots.iter().enumerate() {
+                        if idx > 0 {
+                            println!();
+                        }
+                        println!("插件: {}", snap.plugin_name);
+                        if !snap.tools.is_empty() {
+                            println!("  工具 ({}):", snap.tools.len());
+                            for tool in &snap.tools {
+                                println!("    - {} — {}", tool.qualified_name, tool.description);
+                            }
+                        }
+                        if !snap.commands.is_empty() {
+                            println!("  斜杠命令 ({}):", snap.commands.len());
+                            for cmd in &snap.commands {
+                                let hint = cmd
+                                    .argument_hint
+                                    .as_deref()
+                                    .map(|h| format!(" {h}"))
+                                    .unwrap_or_default();
+                                println!("    - {}{} — {}", cmd.command, hint, cmd.description);
+                            }
+                        }
+                        if !snap.hooks.is_empty() {
+                            println!("  生命周期钩子 ({}):", snap.hooks.len());
+                            for hook in &snap.hooks {
+                                println!("    - {} (priority={})", hook.point, hook.priority);
+                            }
+                        }
+                        if !snap.workflow_nodes.is_empty() {
+                            println!("  工作流节点 ({}):", snap.workflow_nodes.len());
+                            for node in &snap.workflow_nodes {
+                                println!(
+                                    "    - {} ({}) — {}",
+                                    node.node_type, node.display_name, node.description
+                                );
+                            }
+                        }
+                        if snap.settings_schema_json.is_some() {
+                            println!("  设置 Schema: 已声明");
+                        }
+                    }
+                }
+            }
+            PluginCmd::Cmd { command, .. } => {
+                let norm = normalized_cmd
+                    .as_ref()
+                    .expect("PluginCmd::Cmd 参数规范化结果应存在");
+                let trimmed_cmd = command.trim();
+                if trimmed_cmd.is_empty() {
+                    bail!("插件斜杠命令不能为空");
+                }
+                let indexed = host
+                    .extension_hub()
+                    .get_command(trimmed_cmd)
+                    .with_context(|| format!("未找到已注册的插件斜杠命令 `{trimmed_cmd}`"))?;
+                let args_str = norm.args.join(" ");
+                let ctx_json = serde_json::json!({
+                    "flow_id": norm.flow_id,
+                    "workspace_id": norm.workspace_id,
+                    "source": "cli",
+                })
+                .to_string();
+                let output = host
+                    .execute_plugin_command(&indexed.command, &args_str, &ctx_json)
+                    .await?;
+                if matches!(output_format, CliOutputFormat::Json) {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "command": indexed.command,
+                            "plugin_name": indexed.plugin_name,
+                            "output": output,
+                        }))?
+                    );
+                } else {
+                    println!("{output}");
                 }
             }
         }

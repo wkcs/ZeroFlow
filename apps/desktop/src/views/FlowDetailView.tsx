@@ -14,6 +14,7 @@ import {
   ArrowLeft,
   BookMarked,
   Bot,
+  Copy,
   FolderTree,
   Maximize2,
   Moon,
@@ -104,10 +105,12 @@ import type {
   ArtifactVersionRecord,
   AutonomyProfile,
   ChatAttachmentUpload,
+  ExecutePluginCommandResult,
   FlowDetail,
   FlowRecord,
   GraphPatchTx,
   HandoffStrategy,
+  IndexedCommand,
   NodeOverrideInput,
   ResiliencePolicy,
   RuntimeView,
@@ -304,7 +307,35 @@ export function FlowDetailView({
   }, [flowId, willSwitchRuntime]);
   const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
   const [providerCommandsLoading, setProviderCommandsLoading] = useState<boolean>(false);
+  const [pluginCommands, setPluginCommands] = useState<IndexedCommand[]>([]);
+  const [pluginCmdResult, setPluginCmdResult] = useState<ExecutePluginCommandResult | null>(null);
   const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const refreshPluginCommands = () => {
+      void api
+        .listPluginCommands()
+        .then((cmds) => {
+          if (!cancelled) setPluginCommands(cmds);
+        })
+        .catch(() => {});
+    };
+    refreshPluginCommands();
+    let unlisten: (() => void) | null = null;
+    void subscribeTauriEvent("zeroflow://plugins-changed", () => {
+      if (!cancelled) refreshPluginCommands();
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
   const [browserOpen, setBrowserOpen] = useState(true);
   const [browserMaximized, setBrowserMaximized] = useState(false);
   const [browserTabs, setBrowserTabs] = useState<ContentBrowserTab[]>(() =>
@@ -1502,16 +1533,38 @@ export function FlowDetailView({
     }
   }, [workspaceId, flowId, loadAll]);
 
-  const handleExecuteSlash = async (cmd: SlashCommandDef): Promise<boolean> => {
+  const handleExecuteSlash = async (cmd: SlashCommandDef, args: string): Promise<boolean> => {
     if (!detail) return false;
-    switch (cmd.command) {
-      case "/diff": {
-        openCoreBrowserTab("artifacts");
-        return true;
-      }
-      default:
-        return false;
+    if (cmd.command === "/diff") {
+      openCoreBrowserTab("artifacts");
+      return true;
     }
+    const normalized = cmd.command.trim().toLowerCase();
+    const matched = pluginCommands.find(
+      (item) => item.command.trim().toLowerCase() === normalized
+    );
+    if (!matched) {
+      return false;
+    }
+    try {
+      const res = await api.executePluginCommand({
+        command: matched.command,
+        args,
+        flow_id: flowId,
+        workspace_id: workspaceId,
+      });
+      const out = res.output ?? "";
+      if (out.length > 80 || out.includes("\n")) {
+        setPluginCmdResult(res);
+      } else if (out.trim()) {
+        toast.ok(`${res.command}：${out.trim()}`);
+      } else {
+        toast.ok(`已执行插件命令 ${res.command}`);
+      }
+    } catch (e) {
+      toast.err(`执行插件命令失败：${String(e)}`);
+    }
+    return true;
   };
 
   const handleClearSession = async () => {
@@ -1909,6 +1962,7 @@ export function FlowDetailView({
             onRefreshProviderCommands={() => {
               if (runtimeChoice) void loadRuntimeCommands(runtimeChoice, true);
             }}
+            pluginCommands={pluginCommands}
             sharedSkills={sharedSkills}
             onSelectModel={selectModel}
             onSelectEffort={selectEffort}
@@ -2797,6 +2851,57 @@ export function FlowDetailView({
             label="同步发布到资产集市"
           />
         </div>
+      </Modal>
+
+      {/* 插件斜杠命令多行输出展示 Modal */}
+      <Modal
+        open={Boolean(pluginCmdResult)}
+        onClose={() => setPluginCmdResult(null)}
+        title={`插件命令结果 · ${pluginCmdResult?.command ?? ""}`}
+        subtitle={pluginCmdResult ? `来源插件：${pluginCmdResult.plugin_name}` : undefined}
+        size="md"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                if (!pluginCmdResult) return;
+                void navigator.clipboard
+                  .writeText(pluginCmdResult.output)
+                  .then(() => toast.ok("已复制命令输出"))
+                  .catch(() => toast.err("复制到剪贴板失败"));
+              }}
+            >
+              <Copy size={13} strokeWidth={1.5} />
+              复制输出
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => setPluginCmdResult(null)}>
+              关闭
+            </Button>
+          </>
+        }
+      >
+        <pre
+          className="zf-mono"
+          style={{
+            margin: 0,
+            padding: 12,
+            borderRadius: "var(--zf-radius-md)",
+            background: "var(--zf-bg-surface)",
+            border: "1px solid var(--zf-border-subtle)",
+            color: "var(--zf-text-primary)",
+            fontSize: "var(--zf-text-xs)",
+            lineHeight: 1.55,
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+            maxHeight: "60vh",
+            overflowY: "auto",
+            overscrollBehavior: "contain",
+          }}
+        >
+          {pluginCmdResult?.output ?? ""}
+        </pre>
       </Modal>
     </div>
   );

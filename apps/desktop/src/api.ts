@@ -67,7 +67,11 @@ import type {
   GraphPatchOutcome,
   GraphPatchTx,
   HandoffStrategy,
+  ExecutePluginCommandInput,
+  ExecutePluginCommandResult,
   HostInfo,
+  IndexedCommand,
+  IndexedWorkflowNode,
   InlineCommentThread,
   InstallPluginRequest,
   InstallPluginResponse,
@@ -84,7 +88,9 @@ import type {
   PackageFileEntry,
   PlaybookExportRequest,
   PlaybookExportResult,
+  PluginConfigView,
   PluginDescriptor,
+  PluginExtensionSnapshot,
   PromptTemplateItem,
   RemoteConnectionStatus,
   RemoteInventory,
@@ -98,6 +104,7 @@ import type {
   RuntimeCommandsResult,
   RuntimeInfo,
   RuntimeView,
+  SavePluginConfigInput,
   SaveSharedSkillInput,
   SecurityPolicyStatus,
   SharedMcpInput,
@@ -608,6 +615,32 @@ export const api = {
     isTauriEnv()
       ? call<void>("verify_plugins_lock")
       : mockBackend.verifyPluginsLock(),
+  listPluginExtensions: (pluginName?: string) =>
+    isTauriEnv()
+      ? call<PluginExtensionSnapshot[]>("list_plugin_extensions", {
+          pluginName: pluginName ?? null,
+        })
+      : mockBackend.listPluginExtensions(pluginName),
+  getPluginConfig: (pluginName: string) =>
+    isTauriEnv()
+      ? call<PluginConfigView>("get_plugin_config", { pluginName })
+      : mockBackend.getPluginConfig(pluginName),
+  savePluginConfig: (input: SavePluginConfigInput) =>
+    isTauriEnv()
+      ? call<PluginConfigView>("save_plugin_config", { input })
+      : mockBackend.savePluginConfig(input),
+  listPluginCommands: () =>
+    isTauriEnv()
+      ? call<IndexedCommand[]>("list_plugin_commands")
+      : mockBackend.listPluginCommands(),
+  executePluginCommand: (input: ExecutePluginCommandInput) =>
+    isTauriEnv()
+      ? call<ExecutePluginCommandResult>("execute_plugin_command", { input })
+      : mockBackend.executePluginCommand(input),
+  listPluginWorkflowNodes: () =>
+    isTauriEnv()
+      ? call<IndexedWorkflowNode[]>("list_plugin_workflow_nodes")
+      : mockBackend.listPluginWorkflowNodes(),
 
   listRuntimeConfigs: () =>
     isTauriEnv() ? call<RuntimeView[]>("list_runtime_configs") : mockBackend.listRuntimeConfigs(),

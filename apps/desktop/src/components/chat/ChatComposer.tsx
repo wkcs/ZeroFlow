@@ -32,6 +32,7 @@ import { formatModCombo, formatShortcut, matchesModKey, matchesShortcut } from "
 import { useImeCompositionGuard } from "../../utils/ime";
 import type {
   HandoffStrategy,
+  IndexedCommand,
   ModelDescriptor,
   RuntimeStatus,
   RuntimeView,
@@ -85,6 +86,7 @@ interface Props {
   providerCommands?: SlashCommandDescriptor[];
   providerCommandsLoading?: boolean;
   onRefreshProviderCommands?: () => void;
+  pluginCommands?: IndexedCommand[];
   sharedSkills?: SharedSkill[];
   onSelectModel?: (runtimeId: string, modelId: string, defaultEffort?: string) => void;
   onSelectEffort?: (effort: string) => void;
@@ -338,6 +340,7 @@ export function ChatComposer({
   providerCommands = [],
   providerCommandsLoading = false,
   onRefreshProviderCommands,
+  pluginCommands = [],
   sharedSkills = [],
   onSelectModel,
   onSelectEffort,
@@ -479,6 +482,7 @@ export function ChatComposer({
       runtimeId: selectedRuntimeId,
       runtimeDisplayName: activeRuntime?.display_name ?? (selectedRuntimeId || "Runtime"),
       providerCommands: effectiveProviderCommands,
+      pluginCommands,
       sharedSkills,
       supportsCompact,
       isAtPromptStart: !selectedCommand && slashTrigger.rangeStart === 0,
@@ -490,16 +494,18 @@ export function ChatComposer({
     selectedRuntimeId,
     activeRuntime?.display_name,
     effectiveProviderCommands,
+    pluginCommands,
     sharedSkills,
     supportsCompact,
     hideModelPicker,
   ]);
 
   const slashGroups = useMemo(() => {
-    const order: SlashMenuCategory[] = ["builtin", "provider", "skill"];
+    const order: SlashMenuCategory[] = ["builtin", "provider", "plugin", "skill"];
     const labels: Record<SlashMenuCategory, string> = {
       builtin: "ZeroFlow 控制指令",
       provider: `运行时原生指令 · ${activeRuntime?.display_name ?? (selectedRuntimeId || "Runtime")}`,
+      plugin: "插件扩展指令",
       skill: "技能 (Skills)",
     };
     const grouped: Array<{

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { MessageSquare, PanelRightOpen } from "lucide-react";
+import { Copy, MessageSquare, PanelRightOpen } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
 import { BrowserNewTabPane } from "../components/browser/BrowserNewTabPane";
 import {
@@ -42,15 +42,18 @@ import {
   Badge,
   Button,
   HorizontalScrollStrip,
+  Modal,
   StatusBadge,
   TitlebarPortal,
   toast,
 } from "../components/ui";
 import type {
   ChatAttachmentUpload,
+  ExecutePluginCommandResult,
   FlowDetail,
   FlowRecord,
   HandoffStrategy,
+  IndexedCommand,
   RuntimeView,
   SlashCommandDescriptor,
   TranscriptItemRecord,
@@ -158,6 +161,34 @@ export function PlainChatView({
   }, [flowId, willSwitchRuntime]);
   const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
   const [providerCommandsLoading, setProviderCommandsLoading] = useState(false);
+  const [pluginCommands, setPluginCommands] = useState<IndexedCommand[]>([]);
+  const [pluginCmdResult, setPluginCmdResult] = useState<ExecutePluginCommandResult | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const refreshPluginCommands = () => {
+      void api
+        .listPluginCommands()
+        .then((cmds) => {
+          if (!cancelled) setPluginCommands(cmds);
+        })
+        .catch(() => {});
+    };
+    refreshPluginCommands();
+    let unlisten: (() => void) | null = null;
+    void subscribeTauriEvent("zeroflow://plugins-changed", () => {
+      if (!cancelled) refreshPluginCommands();
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
@@ -587,8 +618,38 @@ export function PlainChatView({
     void handleSteerMessage({ text: item.text, attachments: item.attachments });
   };
 
-  // 普通对话不拦截任何斜杠指令：除 `/clear`（由输入框 onClearSession 本地处理）外全部原样透传给底层运行时
-  const handleExecuteSlash = useCallback((_cmd: SlashCommandDef): boolean => false, []);
+  // 优先拦截并执行已注册的插件扩展斜杠命令；其余非内置指令保持原样透传给底层运行时
+  const handleExecuteSlash = useCallback(
+    async (cmd: SlashCommandDef, args: string): Promise<boolean> => {
+      const normalized = cmd.command.trim().toLowerCase();
+      const matched = pluginCommands.find(
+        (item) => item.command.trim().toLowerCase() === normalized
+      );
+      if (!matched) {
+        return false;
+      }
+      try {
+        const res = await api.executePluginCommand({
+          command: matched.command,
+          args,
+          flow_id: flowId,
+          workspace_id: workspaceId,
+        });
+        const out = res.output ?? "";
+        if (out.length > 80 || out.includes("\n")) {
+          setPluginCmdResult(res);
+        } else if (out.trim()) {
+          toast.ok(`${res.command}：${out.trim()}`);
+        } else {
+          toast.ok(`已执行插件命令 ${res.command}`);
+        }
+      } catch (e) {
+        toast.err(`执行插件命令失败：${String(e)}`);
+      }
+      return true;
+    },
+    [flowId, pluginCommands, workspaceId]
+  );
 
   const handleClearSession = async () => {
     try {
@@ -796,6 +857,7 @@ export function PlainChatView({
               onRefreshProviderCommands={() => {
                 if (runtimeChoice) void loadRuntimeCommands(runtimeChoice, true);
               }}
+              pluginCommands={pluginCommands}
               onSelectModel={selectModel}
               onSelectEffort={selectEffort}
               onSend={handleSendChat}
@@ -868,6 +930,57 @@ export function PlainChatView({
           />
         </div>
       )}
+
+      {/* 插件斜杠命令多行输出展示 Modal */}
+      <Modal
+        open={Boolean(pluginCmdResult)}
+        onClose={() => setPluginCmdResult(null)}
+        title={`插件命令结果 · ${pluginCmdResult?.command ?? ""}`}
+        subtitle={pluginCmdResult ? `来源插件：${pluginCmdResult.plugin_name}` : undefined}
+        size="md"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                if (!pluginCmdResult) return;
+                void navigator.clipboard
+                  .writeText(pluginCmdResult.output)
+                  .then(() => toast.ok("已复制命令输出"))
+                  .catch(() => toast.err("复制到剪贴板失败"));
+              }}
+            >
+              <Copy size={13} strokeWidth={1.5} />
+              复制输出
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => setPluginCmdResult(null)}>
+              关闭
+            </Button>
+          </>
+        }
+      >
+        <pre
+          className="zf-mono"
+          style={{
+            margin: 0,
+            padding: 12,
+            borderRadius: "var(--zf-radius-md)",
+            background: "var(--zf-bg-surface)",
+            border: "1px solid var(--zf-border-subtle)",
+            color: "var(--zf-text-primary)",
+            fontSize: "var(--zf-text-xs)",
+            lineHeight: 1.55,
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+            maxHeight: "60vh",
+            overflowY: "auto",
+            overscrollBehavior: "contain",
+          }}
+        >
+          {pluginCmdResult?.output ?? ""}
+        </pre>
+      </Modal>
     </div>
   );
 }

@@ -517,6 +517,72 @@ export type InstallPluginResponse =
       reasons: string[];
     };
 
+export interface IndexedTool {
+  qualified_name: string;
+  plugin_name: string;
+  plugin_slug: string;
+  raw_name: string;
+  description: string;
+  input_schema_json: string;
+}
+
+export interface IndexedCommand {
+  command: string;
+  plugin_name: string;
+  description: string;
+  argument_hint?: string | null;
+}
+
+export interface IndexedHook {
+  point: string;
+  priority: number;
+  plugin_name: string;
+}
+
+export interface IndexedWorkflowNode {
+  node_type: string;
+  plugin_name: string;
+  display_name: string;
+  description: string;
+  input_schema_json: string;
+  output_schema_json: string;
+}
+
+export interface PluginExtensionSnapshot {
+  plugin_name: string;
+  tools: IndexedTool[];
+  commands: IndexedCommand[];
+  hooks: IndexedHook[];
+  workflow_nodes: IndexedWorkflowNode[];
+  settings_schema_json?: string | null;
+}
+
+export interface PluginConfigView {
+  plugin_name: string;
+  settings_schema?: Record<string, unknown> | null;
+  values: Record<string, unknown>;
+  secret_fields_set: string[];
+  warning?: string | null;
+}
+
+export interface SavePluginConfigInput {
+  plugin_name: string;
+  values: Record<string, unknown>;
+}
+
+export interface ExecutePluginCommandInput {
+  command: string;
+  args: string;
+  flow_id?: string | null;
+  workspace_id?: string | null;
+}
+
+export interface ExecutePluginCommandResult {
+  command: string;
+  plugin_name: string;
+  output: string;
+}
+
 export interface AgentHookConfig {
   id: string;
   kind: "builtin" | "command";
