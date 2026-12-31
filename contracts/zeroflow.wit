@@ -492,27 +492,58 @@ package zeroflow:host@1.0.0 {
     }
 
     /// 插件隔离 KV 存储（自动按 (origin, name) 命名空间隔离，落盘 zf-store）。
+    /// @idempotent
+    /// @timeout(10s)
     storage-get: func(key: string) -> result<option<string>, string>;
+
+    /// 写入或覆盖当前插件命名空间下的 KV 条目。
+    /// @timeout(10s)
     storage-set: func(key: string, value-json: string) -> result<_, string>;
+
+    /// 删除当前插件命名空间下的指定 KV 条目。
+    /// @timeout(10s)
     storage-delete: func(key: string) -> result<_, string>;
+
+    /// 列出当前插件命名空间下匹配精确前缀的 KV 条目。
+    /// @idempotent
+    /// @timeout(10s)
     storage-list: func(prefix: string) -> result<list<kv-entry>, string>;
 
-    /// 凭证读写（自动按插件命名空间映射到 zf-vault，硬性禁止跨插件读取）。
+    /// 凭证读取（自动按插件命名空间映射到 zf-vault，硬性禁止跨插件读取）。
+    /// @idempotent
+    /// @timeout(10s)
     secret-get: func(name: string) -> result<option<string>, string>;
+
+    /// 凭证写入（自动按插件命名空间映射到 zf-vault，硬性禁止跨插件写入）。
+    /// @timeout(10s)
     secret-set: func(name: string, value: string) -> result<_, string>;
 
     /// 工作区受限只读查询（受 fs.read grants 约束）。
+    /// @idempotent
+    /// @timeout(10s)
     workspace-read-file: func(workspace-id: string, rel-path: string) -> result<string, string>;
+
+    /// 工作区变更 Diff 只读查询（受 fs.read grants 约束）。
+    /// @idempotent
+    /// @timeout(15s)
     workspace-diff: func(workspace-id: string, flow-id: option<string>) -> result<string, string>;
 
     /// 工作流只读状态查询（受 host:flow:read 约束）。
+    /// @idempotent
+    /// @timeout(10s)
     flow-get: func(flow-id: string) -> result<string, string>;
+
+    /// 工作流列表只读查询（受 host:flow:read 约束）。
+    /// @idempotent
+    /// @timeout(10s)
     flow-list: func(workspace-id: option<string>) -> result<string, string>;
 
     /// 触发宿主通知（受 host:notify 约束）。
+    /// @timeout(10s)
     notify: func(req: notify-request) -> result<_, string>;
 
     /// 可选复用宿主已配置的模型能力（受 host:llm 约束，仅返回文本结果）。
+    /// @timeout(120s)
     llm-complete: func(req: llm-request) -> result<string, string>;
   }
 }
@@ -532,7 +563,9 @@ package zeroflow:extension@1.0.0 {
     }
 
     record hook-registration {
+      /// 钩子扩展点名称（例如 prompt:transform、node:before、flow:completed）。
       point: string,
+      /// 钩子执行优先级：按升序排列，数值越小越先执行。
       priority: s32,
     }
 
@@ -552,11 +585,31 @@ package zeroflow:extension@1.0.0 {
       settings-schema-json: option<string>,
     }
 
+    /// 返回插件声明的工具、斜杠命令、钩子、工作流节点与配置 Schema 清单。
+    /// @idempotent
+    /// @timeout(10s)
     manifest-ext: func() -> result<extension-manifest, string>;
+
+    /// 执行插件注册的自定义工具。
+    /// @timeout(120s)
     execute-tool: func(tool-name: string, args-json: string, ctx-json: string) -> result<string, string>;
+
+    /// 执行插件注册的斜杠命令。
+    /// @timeout(120s)
     execute-command: func(command: string, args: string, ctx-json: string) -> result<string, string>;
+
+    /// 执行插件注册的生命周期钩子。
+    /// 入参：`point` 为已注册的钩子点名称，`payload-json` 为当前阶段载荷 JSON 字符串。
+    /// 返回：成功时返回改写后的载荷 JSON（Waterfall）或决策/结果 JSON（Decision/Parallel）；失败返回 err(string)。
+    /// @timeout(30s)
     run-hook: func(point: string, payload-json: string) -> result<string, string>;
+
+    /// 执行插件注册的自定义工作流节点。
+    /// @timeout(120s)
     execute-workflow-node: func(node-type: string, input-json: string, ctx-json: string) -> result<string, string>;
+
+    /// 热推送插件最新非敏感配置（JSON 字符串）至运行中插件实例。
+    /// @timeout(15s)
     on-config-change: func(config-json: string) -> result<_, string>;
   }
 }

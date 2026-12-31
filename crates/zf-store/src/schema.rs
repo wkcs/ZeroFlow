@@ -768,6 +768,8 @@ CREATE INDEX IF NOT EXISTS idx_channel_contacts_last_seen ON channel_contacts(ac
 -- v9.0 插件隔离 KV 存储与声明式配置表
 -- ============================================================
 
+-- 注意：namespace 必须由调用方使用无碰撞编码（如长度前缀 BLAKE3 hex），严禁直接 format!("{origin}:{name}") 拼接；
+-- plugin_kv_list_prefix 的 SUBSTR 精确前缀匹配面向小规模插件 KV（避免 LIKE 通配符与 ASCII 大小写不敏感问题）。
 CREATE TABLE IF NOT EXISTS plugin_kv (
     namespace TEXT NOT NULL,
     key TEXT NOT NULL,

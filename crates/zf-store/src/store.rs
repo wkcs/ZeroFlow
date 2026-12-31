@@ -4599,6 +4599,8 @@ impl Store {
     // ------------------------------------------------------------
 
     /// 读取指定命名空间下某个插件 KV 键的 JSON 值。
+    ///
+    /// 安全约定：`namespace` 必须由调用方采用无碰撞编码（例如长度前缀 BLAKE3 hex），严禁直接 `format!("{origin}:{name}")` 拼接。
     pub fn plugin_kv_get(&self, namespace: &str, key: &str) -> Result<Option<String>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let val = conn
@@ -4612,6 +4614,8 @@ impl Store {
     }
 
     /// 写入或覆盖指定命名空间下某个插件 KV 键的 JSON 值。
+    ///
+    /// 安全约定：`namespace` 必须由调用方采用无碰撞编码（例如长度前缀 BLAKE3 hex），严禁直接 `format!("{origin}:{name}")` 拼接。
     pub fn plugin_kv_set(
         &self,
         namespace: &str,
@@ -4632,6 +4636,8 @@ impl Store {
     }
 
     /// 删除指定命名空间下的某个插件 KV 键；若实际删除了一行则返回 `true`。
+    ///
+    /// 安全约定：`namespace` 必须由调用方采用无碰撞编码（例如长度前缀 BLAKE3 hex），严禁直接 `format!("{origin}:{name}")` 拼接。
     pub fn plugin_kv_delete(&self, namespace: &str, key: &str) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let affected = conn.execute(
@@ -4643,8 +4649,9 @@ impl Store {
 
     /// 列出指定命名空间下满足精确前缀的 `(key, value_json)` 列表（按键字典序升序返回）。
     ///
-    /// 使用 `SUBSTR(key, 1, LENGTH(?2)) = ?2` 进行字符级精确前缀匹配，避免 `LIKE` 的 `%`/`_`/`\` 通配符
-    /// 解释与 ASCII 大小写不敏感问题，并完整兼容 UTF-8 多字节前缀。
+    /// 安全约定：`namespace` 必须由调用方采用无碰撞编码（例如长度前缀 BLAKE3 hex），严禁直接 `format!("{origin}:{name}")` 拼接。
+    /// 实现说明：使用 `SUBSTR(key, 1, LENGTH(?2)) = ?2` 进行字符级精确前缀匹配，避免 `LIKE` 的 `%`/`_`/`\` 通配符
+    /// 解释与 ASCII 大小写不敏感问题，并完整兼容 UTF-8 多字节前缀；该方案面向小规模插件 KV（单命名空间内线性过滤）。
     pub fn plugin_kv_list_prefix(
         &self,
         namespace: &str,
@@ -4667,6 +4674,8 @@ impl Store {
     }
 
     /// 清空指定命名空间下的全部插件 KV 记录，返回删除行数。
+    ///
+    /// 安全约定：`namespace` 必须由调用方采用无碰撞编码（例如长度前缀 BLAKE3 hex），严禁直接 `format!("{origin}:{name}")` 拼接。
     pub fn plugin_kv_delete_namespace(&self, namespace: &str) -> Result<usize, StoreError> {
         let conn = self.conn.lock().unwrap();
         let affected = conn.execute(
@@ -5837,6 +5846,20 @@ mod tests {
             vec![("case/1".to_string(), r#""lower""#.to_string())]
         );
         assert_eq!(store.plugin_kv_list_prefix("ns-p", "").unwrap().len(), 10);
+
+        // 同名同前缀跨命名空间查询隔离
+        store.plugin_kv_set("ns-b", "a%b/1", r#""other_ns""#).unwrap();
+        assert_eq!(
+            store.plugin_kv_list_prefix("ns-p", "a%b/").unwrap(),
+            vec![
+                ("a%b/1".to_string(), r#""p1""#.to_string()),
+                ("a%b/2".to_string(), r#""p2""#.to_string()),
+            ]
+        );
+        assert_eq!(
+            store.plugin_kv_list_prefix("ns-b", "a%b/").unwrap(),
+            vec![("a%b/1".to_string(), r#""other_ns""#.to_string())]
+        );
 
         // 单键删除返回值区分存在与否
         assert!(store.plugin_kv_delete("ns-a", "k1").unwrap());

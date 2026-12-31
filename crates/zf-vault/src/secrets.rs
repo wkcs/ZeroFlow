@@ -10,14 +10,18 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::Utc;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// 进程内按规范化目录键控的保险箱读写锁，避免多线程并发读-改-写丢失更新。
+static VAULT_LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 
 /// 保险箱密钥引用前缀（例如 `vault:channel:bot-helper-feishu:app_secret`）。
 pub const VAULT_SECRET_PREFIX: &str = "vault:";
@@ -71,18 +75,83 @@ impl SecretVault {
         self.dir.join(VAULT_DATA_FILE)
     }
 
+    fn dir_lock(&self) -> Arc<Mutex<()>> {
+        let key = fs::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone());
+        let map = VAULT_LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
     fn ensure_dir(&self) -> Result<(), String> {
-        fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("创建密钥保险箱目录 `{}` 失败: {e}", self.dir.display()))?;
+        // 仅检查末级目录本身，避免误拒 macOS /var -> /private/var 等父级系统符号链接
+        match fs::symlink_metadata(&self.dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "拒绝使用符号链接作为密钥保险箱目录 `{}`",
+                        self.dir.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "密钥保险箱路径 `{}` 不是目录",
+                        self.dir.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(&self.dir)
+                    .map_err(|e| format!("创建密钥保险箱目录 `{}` 失败: {e}", self.dir.display()))?;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "检查密钥保险箱目录 `{}` 失败: {e}",
+                    self.dir.display()
+                ));
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
+            fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("设置密钥保险箱目录 `{}` 权限 0700 失败: {e}", self.dir.display()))?;
         }
         Ok(())
     }
 
-    fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fn inspect_regular_file(path: &Path, label: &str) -> Result<Option<fs::Metadata>, String> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("拒绝访问符号链接{label} `{}`", path.display()));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(format!("拒绝访问非普通文件{label} `{}`", path.display()));
+                }
+                Ok(Some(meta))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("检查{label} `{}` 失败: {e}", path.display())),
+        }
+    }
+
+    fn sync_parent_dir(path: &Path) {
+        #[cfg(unix)]
+        {
+            if let Some(parent) = path.parent() {
+                if let Ok(dir) = fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
+    fn write_private_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -115,41 +184,79 @@ impl SecretVault {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
+        Ok(tmp)
+    }
 
+    fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let tmp = Self::write_private_temp(path, bytes)?;
         if let Err(e) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(format!("原子替换 `{}` 失败: {e}", path.display()));
         }
+        Self::sync_parent_dir(path);
         Ok(())
     }
 
-    fn load_or_create_master_key(&self) -> Result<[u8; MASTER_KEY_LEN], String> {
+    fn read_master_key_file(path: &Path) -> Result<[u8; MASTER_KEY_LEN], String> {
+        let meta = Self::inspect_regular_file(path, "主密钥")?
+            .ok_or_else(|| format!("主密钥 `{}` 不存在", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if (meta.permissions().mode() & 0o777) != 0o600 {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("收紧主密钥 `{}` 权限至 0600 失败: {e}", path.display()))?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+
+        let raw = fs::read(path)
+            .map_err(|e| format!("读取主密钥 `{}` 失败: {e}", path.display()))?;
+        if raw.len() != MASTER_KEY_LEN {
+            return Err(format!(
+                "主密钥长度异常（期望 {MASTER_KEY_LEN} 字节，实际 {} 字节）",
+                raw.len()
+            ));
+        }
+        let mut key = [0u8; MASTER_KEY_LEN];
+        key.copy_from_slice(&raw);
+        Ok(key)
+    }
+
+    fn load_or_create_master_key_locked(&self) -> Result<[u8; MASTER_KEY_LEN], String> {
         self.ensure_dir()?;
         let path = self.master_key_path();
-        if path.is_file() {
-            let raw = fs::read(&path)
-                .map_err(|e| format!("读取主密钥 `{}` 失败: {e}", path.display()))?;
-            if raw.len() != MASTER_KEY_LEN {
-                return Err(format!(
-                    "主密钥长度异常（期望 {MASTER_KEY_LEN} 字节，实际 {} 字节）",
-                    raw.len()
-                ));
-            }
-            let mut key = [0u8; MASTER_KEY_LEN];
-            key.copy_from_slice(&raw);
-            return Ok(key);
+        if Self::inspect_regular_file(&path, "主密钥")?.is_some() {
+            return Self::read_master_key_file(&path);
         }
+
         let rng = SystemRandom::new();
         let mut key = [0u8; MASTER_KEY_LEN];
         rng.fill(&mut key)
             .map_err(|_| "生成加密主密钥随机数失败".to_string())?;
-        Self::write_private_atomic(&path, &key)?;
-        Ok(key)
+        // 首次创建采用临时文件 + hard_link 独占落盘，即使跨进程并发初始化也绝不覆盖既有 master.key
+        let tmp = Self::write_private_temp(&path, &key)?;
+        match fs::hard_link(&tmp, &path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                Self::sync_parent_dir(&path);
+                Ok(key)
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp);
+                Self::read_master_key_file(&path)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(format!("独占创建主密钥 `{}` 失败: {e}", path.display()))
+            }
+        }
     }
 
-    fn load_vault_file(&self) -> Result<VaultFile, String> {
+    fn load_vault_file_locked(&self) -> Result<VaultFile, String> {
         let path = self.vault_file_path();
-        if !path.is_file() {
+        if Self::inspect_regular_file(&path, "密钥保险箱")?.is_none() {
             return Ok(VaultFile::default());
         }
         let text = fs::read_to_string(&path)
@@ -158,11 +265,14 @@ impl SecretVault {
             .map_err(|e| format!("解析密钥保险箱 `{}` 失败: {e}", path.display()))
     }
 
-    fn save_vault_file(&self, file: &VaultFile) -> Result<(), String> {
+    fn save_vault_file_locked(&self, file: &VaultFile) -> Result<(), String> {
         self.ensure_dir()?;
+        let path = self.vault_file_path();
+        // 写入前同样拒绝目标路径为符号链接或非普通文件
+        let _ = Self::inspect_regular_file(&path, "密钥保险箱")?;
         let text = serde_json::to_string_pretty(file)
             .map_err(|e| format!("序列化密钥保险箱失败: {e}"))?;
-        Self::write_private_atomic(&self.vault_file_path(), text.as_bytes())
+        Self::write_private_atomic(&path, text.as_bytes())
     }
 
     fn make_key(raw: &[u8; MASTER_KEY_LEN]) -> Result<LessSafeKey, String> {
@@ -181,7 +291,12 @@ impl SecretVault {
             return Err("密钥明文不能为空".into());
         }
 
-        let master = self.load_or_create_master_key()?;
+        // 先确保目录存在再规范化加锁，保证并发首次初始化时所有线程命中同一锁键
+        self.ensure_dir()?;
+        let lock = self.dir_lock();
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+        let master = self.load_or_create_master_key_locked()?;
         let cipher = Self::make_key(&master)?;
         let rng = SystemRandom::new();
         let mut nonce_bytes = [0u8; NONCE_LEN];
@@ -197,7 +312,7 @@ impl SecretVault {
             )
             .map_err(|_| "加密密钥失败".to_string())?;
 
-        let mut vault = self.load_vault_file()?;
+        let mut vault = self.load_vault_file_locked()?;
         vault.entries.insert(
             clean_key.to_string(),
             EncryptedEntry {
@@ -206,21 +321,24 @@ impl SecretVault {
                 updated_at: Utc::now().to_rfc3339(),
             },
         );
-        self.save_vault_file(&vault)?;
+        self.save_vault_file_locked(&vault)?;
         Ok(format!("{VAULT_SECRET_PREFIX}{clean_key}"))
     }
 
     /// 按键名解密读取一条密钥；不存在返回 `Ok(None)`。
     pub fn get(&self, key: &str) -> Result<Option<String>, String> {
         let clean_key = key.trim();
-        if clean_key.is_empty() {
+        if clean_key.is_empty() || !self.dir.exists() {
             return Ok(None);
         }
-        let vault = self.load_vault_file()?;
+        let lock = self.dir_lock();
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+        let vault = self.load_vault_file_locked()?;
         let Some(entry) = vault.entries.get(clean_key) else {
             return Ok(None);
         };
-        let master = self.load_or_create_master_key()?;
+        let master = self.load_or_create_master_key_locked()?;
         let cipher = Self::make_key(&master)?;
 
         let nonce_vec =
@@ -246,19 +364,28 @@ impl SecretVault {
     /// 删除指定密钥（不存在时幂等返回 `Ok(())`）。
     pub fn delete(&self, key: &str) -> Result<(), String> {
         let clean_key = key.trim();
-        if clean_key.is_empty() || !self.vault_file_path().is_file() {
+        if clean_key.is_empty() || !self.dir.exists() {
             return Ok(());
         }
-        let mut vault = self.load_vault_file()?;
+        let lock = self.dir_lock();
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+        let mut vault = self.load_vault_file_locked()?;
         if vault.entries.remove(clean_key).is_some() {
-            self.save_vault_file(&vault)?;
+            self.save_vault_file_locked(&vault)?;
         }
         Ok(())
     }
 
     /// 列出所有以指定前缀开头的密钥名（按字典序返回，供插件命名空间清理等场景使用）。
     pub fn list_keys_with_prefix(&self, prefix: &str) -> Result<Vec<String>, String> {
-        let vault = self.load_vault_file()?;
+        if !self.dir.exists() {
+            return Ok(Vec::new());
+        }
+        let lock = self.dir_lock();
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+        let vault = self.load_vault_file_locked()?;
         Ok(vault
             .entries
             .keys()
@@ -329,10 +456,10 @@ mod tests {
         vault.set("key-a", "secret-a").unwrap();
 
         // 把 key-a 的密文搬运到 key-b，AAD 必须拦截解密
-        let mut file = vault.load_vault_file().unwrap();
+        let mut file = vault.load_vault_file_locked().unwrap();
         let copied = file.entries.get("key-a").unwrap().clone();
         file.entries.insert("key-b".into(), copied);
-        vault.save_vault_file(&file).unwrap();
+        vault.save_vault_file_locked(&file).unwrap();
         assert!(vault.get("key-b").is_err());
 
         // 篡改密文末字节必须解密失败
@@ -340,7 +467,7 @@ mod tests {
         let mut bytes = hex::decode(&entry.ciphertext_hex).unwrap();
         *bytes.last_mut().unwrap() ^= 0xff;
         entry.ciphertext_hex = hex::encode(bytes);
-        vault.save_vault_file(&file).unwrap();
+        vault.save_vault_file_locked(&file).unwrap();
         assert!(vault.get("key-a").is_err());
     }
 
@@ -400,5 +527,98 @@ mod tests {
             assert_eq!(key_mode, 0o600);
             assert_eq!(data_mode, 0o600);
         }
+    }
+
+    #[test]
+    fn secret_vault_concurrent_init_and_set_preserves_all_keys() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_dir = dir.path().join("secrets");
+        let thread_count = 8usize;
+        let barrier = Arc::new(Barrier::new(thread_count));
+
+        let handles: Vec<_> = (0..thread_count)
+            .map(|i| {
+                let b = barrier.clone();
+                let d = secrets_dir.clone();
+                thread::spawn(move || {
+                    let vault = SecretVault::new(d);
+                    b.wait();
+                    let key = format!("plugin:concurrent:k{i}");
+                    let val = format!("secret-value-{i}");
+                    vault.set(&key, &val).unwrap();
+                    (key, val)
+                })
+            })
+            .collect();
+
+        let expected: Vec<(String, String)> = handles
+            .into_iter()
+            .map(|h| h.join().expect("并发写入线程不应 panic"))
+            .collect();
+
+        let vault = SecretVault::new(secrets_dir);
+        let keys = vault.list_keys_with_prefix("plugin:concurrent:").unwrap();
+        assert_eq!(keys.len(), thread_count, "存在并发覆盖丢失更新: {keys:?}");
+        for (k, v) in expected {
+            assert_eq!(vault.get(&k).unwrap().as_deref(), Some(v.as_str()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_vault_rejects_symlink_master_key_and_vault_file() {
+        use std::os::unix::fs::symlink;
+
+        // 1. master.key 为符号链接时必须拒绝读取与写入
+        let dir1 = tempfile::tempdir().unwrap();
+        let secrets_dir1 = dir1.path().join("secrets");
+        fs::create_dir_all(&secrets_dir1).unwrap();
+        let real_key = dir1.path().join("real.key");
+        fs::write(&real_key, [42u8; MASTER_KEY_LEN]).unwrap();
+        symlink(&real_key, secrets_dir1.join(MASTER_KEY_FILE)).unwrap();
+
+        let vault1 = SecretVault::new(secrets_dir1);
+        assert!(vault1.set("plugin:a:k", "v").is_err());
+
+        // 2. vault.json 为符号链接时必须拒绝读取、列举、写入与删除
+        let dir2 = tempfile::tempdir().unwrap();
+        let secrets_dir2 = dir2.path().join("secrets");
+        let vault2 = SecretVault::new(secrets_dir2.clone());
+        vault2.set("plugin:a:init", "v0").unwrap();
+        let moved_vault = dir2.path().join("external_vault.json");
+        fs::rename(secrets_dir2.join(VAULT_DATA_FILE), &moved_vault).unwrap();
+        symlink(&moved_vault, secrets_dir2.join(VAULT_DATA_FILE)).unwrap();
+
+        assert!(vault2.get("plugin:a:init").is_err());
+        assert!(vault2.list_keys_with_prefix("plugin:").is_err());
+        assert!(vault2.set("plugin:a:new", "v1").is_err());
+        assert!(vault2.delete("plugin:a:init").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_vault_tightens_loose_master_key_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_dir = dir.path().join("secrets");
+        let vault = SecretVault::new(secrets_dir);
+        vault.set("plugin:perm:k", "v").unwrap();
+
+        let key_path = vault.master_key_path();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        assert_eq!(vault.get("plugin:perm:k").unwrap().as_deref(), Some("v"));
+        assert_eq!(
+            fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }
