@@ -823,6 +823,19 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.svc_uninstall_plugin(&p.name).await?)
         }
+        "get_security_policy_status" => to_json(backend.svc_get_security_policy_status()),
+        "install_plugin_spec" => {
+            #[derive(Deserialize)]
+            struct P {
+                req: zf_host::InstallPluginRequest,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_install_plugin_spec(p.req).await?)
+        }
+        "verify_plugins_lock" => {
+            backend.svc_verify_plugins_lock()?;
+            to_json(serde_json::json!({ "ok": true }))
+        }
         "list_runtime_configs" => to_json(backend.svc_list_runtime_configs()?),
         "scan_runtime" => {
             #[derive(Deserialize)]

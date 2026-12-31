@@ -25,7 +25,7 @@ pub use zf_engine::TimeTravelForkOutcome;
 use zf_contracts::zeroflow_runtime::types::{
     EnvPair, ModelDescriptor, RuntimeCapability, RuntimeInfo, SlashCommandDescriptor,
 };
-use zf_host::{PluginDescriptor, ZF_PUBLISHER};
+use zf_host::{InstallPluginOutcome, PluginDescriptor, ZF_PUBLISHER};
 use zf_market::{pack_workflow_dir, CatalogEntry};
 pub use zf_orchestrator::ChatAttachmentInput;
 use zf_orchestrator::preview_merged_agent_config as compute_merged_agent_config;
@@ -72,6 +72,26 @@ pub struct PromptTemplateItemDto {
     pub builtin_content: String,
     pub has_user_override: bool,
     pub has_evolution_override: bool,
+}
+
+/// 统一插件安装服务结果 DTO（供远端 RPC 协议与 Tauri IPC 共用）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum InstallPluginServiceResult {
+    Installed {
+        plugin: PluginDescriptor,
+        locked_origin: String,
+        plugins: Vec<PluginDescriptor>,
+    },
+    PermissionApprovalRequired {
+        plugin_name: String,
+        origin: String,
+        permissions: serde_json::Value,
+    },
+    CargoBuildConfirmationRequired {
+        crate_name: String,
+        reasons: Vec<String>,
+    },
 }
 
 /// 资产插件摘要 DTO（用于资产集市与插件管理视图）。
@@ -5573,6 +5593,11 @@ impl WorkbenchBackend {
                     },
                     interfaces,
                     attributes,
+                    // 资产插件不是 ZPF 多语言插件，仅保留来源标记，其余 ZPF v2 字段置空
+                    origin: Some(summary.origin.clone()),
+                    loader: None,
+                    trust_level: None,
+                    spec: None,
                 });
             }
         }
@@ -5647,6 +5672,68 @@ impl WorkbenchBackend {
             payload: serde_json::json!({ "action": "uninstalled", "plugin": name }),
         });
         Ok(plugins)
+    }
+
+    /// 查询宿主当前生效的安全策略状态（含环境变量与系统策略文件锁定信息）。
+    pub fn svc_get_security_policy_status(&self) -> zf_host::SecurityPolicyStatus {
+        self.zpf_host.security_policy_status()
+    }
+
+    /// 通过 ZPF v2 统一安装管线安装插件 Spec（支持权限审批与 Cargo 编译确认暂停态）。
+    pub async fn svc_install_plugin_spec(
+        &self,
+        req: zf_host::InstallPluginRequest,
+    ) -> Result<InstallPluginServiceResult, String> {
+        match self
+            .zpf_host
+            .install_plugin_spec(&req)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            InstallPluginOutcome::Installed {
+                plugin,
+                locked_origin,
+            } => {
+                let _ = crate::state::sync_loaded_runtime_configs(&self.store, &self.zpf_host);
+                let plugins = self.svc_list_plugins();
+                let _ = self.event_tx.send(crate::state::WorkbenchEvent {
+                    event: "zeroflow://plugins-changed".into(),
+                    payload: serde_json::json!({
+                        "action": "installed",
+                        "plugin": plugin.name,
+                        "origin": locked_origin,
+                    }),
+                });
+                Ok(InstallPluginServiceResult::Installed {
+                    plugin,
+                    locked_origin,
+                    plugins,
+                })
+            }
+            InstallPluginOutcome::PermissionApprovalRequired {
+                plugin_name,
+                origin,
+                permissions,
+            } => Ok(InstallPluginServiceResult::PermissionApprovalRequired {
+                plugin_name,
+                origin,
+                permissions,
+            }),
+            InstallPluginOutcome::CargoBuildConfirmationRequired {
+                crate_name,
+                reasons,
+            } => Ok(InstallPluginServiceResult::CargoBuildConfirmationRequired {
+                crate_name,
+                reasons,
+            }),
+        }
+    }
+
+    /// 校验插件目录中 `plugins.lock.json` 记录的全部已锁定插件完整性。
+    pub fn svc_verify_plugins_lock(&self) -> Result<(), String> {
+        self.zpf_host
+            .verify_plugins_lock()
+            .map_err(|e| e.to_string())
     }
 
     pub fn svc_list_runtime_configs(&self) -> Result<Vec<RuntimeViewDto>, String> {
@@ -8815,5 +8902,56 @@ nodes:
             resolve_node_effective_status(&node, &empty_active, Some("completed")),
             "awaiting_advance"
         );
+    }
+
+    #[test]
+    fn install_plugin_service_result_serializes_with_status_tag() {
+        let plugin = PluginDescriptor {
+            name: "demo".into(),
+            version: "1.0.0".into(),
+            state: "Active".into(),
+            tier: "normal".into(),
+            removable: true,
+            loaded: true,
+            source_dir: Some("/tmp/demo".into()),
+            error: None,
+            category: "tool".into(),
+            description: "示例插件".into(),
+            interfaces: vec![],
+            attributes: BTreeMap::new(),
+            origin: Some("dir:/tmp/demo".into()),
+            loader: Some("wasm".into()),
+            trust_level: Some("local".into()),
+            spec: Some("dir:/tmp/demo".into()),
+        };
+
+        let installed = serde_json::to_value(InstallPluginServiceResult::Installed {
+            plugin: plugin.clone(),
+            locked_origin: "dir:/tmp/demo".into(),
+            plugins: vec![plugin],
+        })
+        .unwrap();
+        assert_eq!(installed["status"], "installed");
+        assert_eq!(installed["locked_origin"], "dir:/tmp/demo");
+        assert_eq!(installed["plugins"].as_array().unwrap().len(), 1);
+
+        let approval =
+            serde_json::to_value(InstallPluginServiceResult::PermissionApprovalRequired {
+                plugin_name: "demo".into(),
+                origin: "npm:demo@1.0.0".into(),
+                permissions: serde_json::json!({ "net": ["example.com"] }),
+            })
+            .unwrap();
+        assert_eq!(approval["status"], "permission_approval_required");
+        assert_eq!(approval["plugin_name"], "demo");
+
+        let cargo_confirm =
+            serde_json::to_value(InstallPluginServiceResult::CargoBuildConfirmationRequired {
+                crate_name: "demo-crate".into(),
+                reasons: vec!["build.rs".into()],
+            })
+            .unwrap();
+        assert_eq!(cargo_confirm["status"], "cargo_build_confirmation_required");
+        assert_eq!(cargo_confirm["crate_name"], "demo-crate");
     }
 }

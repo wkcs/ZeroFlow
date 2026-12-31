@@ -21,7 +21,8 @@ pub use zf_workbench::service::{
     AgentProfileInput, ArtifactPreviewDto, ChatAttachmentInput, ChatAttachmentPreviewDto,
     ConfigProvenanceItemDto, EffectiveNodeConfigDto, EffectiveNodeConfigInput, ExecuteOutcomeDto,
     FleetAuditBundleDto, FlowDetailDto, FlowOverviewDto, FlowStageOverviewDto, FsDirListingDto,
-    FsEntryDto, FsFileContentDto, FsSearchHitDto, HostInfoDto, MarketPublishParams,
+    FsEntryDto, FsFileContentDto, FsSearchHitDto, HostInfoDto, InstallPluginServiceResult,
+    MarketPublishParams,
     McpDiscoveredToolDto, McpTestResultDto, MergedConfigPreviewDto, ModelDescriptorDto,
     NodeOverrideInput, NotificationChannelInput, PromptTemplateItemDto, RecoveryDto,
     RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
@@ -1840,6 +1841,54 @@ pub async fn uninstall_plugin(
         WindowBackend::Remote(sess) => {
             sess.call_typed("uninstall_plugin", serde_json::json!({ "name": name }))
                 .await
+        }
+    }
+}
+
+/// 查询宿主当前生效的安全策略状态（本地或远端窗口均支持）。
+#[tauri::command]
+pub async fn get_security_policy_status(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<zf_host::SecurityPolicyStatus, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => Ok(router.local.svc_get_security_policy_status()),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("get_security_policy_status", serde_json::json!({}))
+                .await
+        }
+    }
+}
+
+/// 通过 ZPF v2 统一安装管线安装插件 Spec（参数名为 `req`，前端调用传 `{ req }`）。
+#[tauri::command]
+pub async fn install_plugin_spec(
+    window: Window,
+    router: State<'_, AppRouter>,
+    req: zf_host::InstallPluginRequest,
+) -> Result<InstallPluginServiceResult, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_install_plugin_spec(req).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("install_plugin_spec", serde_json::json!({ "req": req }))
+                .await
+        }
+    }
+}
+
+/// 校验插件目录中的 `plugins.lock.json` 完整性。
+#[tauri::command]
+pub async fn verify_plugins_lock(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_verify_plugins_lock(),
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed("verify_plugins_lock", serde_json::json!({}))
+                .await?;
+            Ok(())
         }
     }
 }
