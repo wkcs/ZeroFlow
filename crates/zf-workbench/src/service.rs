@@ -74,6 +74,17 @@ pub struct PromptTemplateItemDto {
     pub has_evolution_override: bool,
 }
 
+/// IPC / RPC 插件安装入参 DTO：显式拒绝未知字段（含 `trust_store_path`），防止外部调用方覆盖宿主机信任锚。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallPluginSpecInput {
+    pub spec: String,
+    #[serde(default)]
+    pub approve_permissions: bool,
+    #[serde(default)]
+    pub confirm_cargo_build: bool,
+}
+
 /// 统一插件安装服务结果 DTO（供远端 RPC 协议与 Tauri IPC 共用）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -5682,11 +5693,17 @@ impl WorkbenchBackend {
     /// 通过 ZPF v2 统一安装管线安装插件 Spec（支持权限审批与 Cargo 编译确认暂停态）。
     pub async fn svc_install_plugin_spec(
         &self,
-        req: zf_host::InstallPluginRequest,
+        req: InstallPluginSpecInput,
     ) -> Result<InstallPluginServiceResult, String> {
+        let host_req = zf_host::InstallPluginRequest {
+            spec: req.spec,
+            approve_permissions: req.approve_permissions,
+            confirm_cargo_build: req.confirm_cargo_build,
+            trust_store_path: None,
+        };
         match self
             .zpf_host
-            .install_plugin_spec(&req)
+            .install_plugin_spec(&host_req)
             .await
             .map_err(|e| e.to_string())?
         {
@@ -8921,7 +8938,7 @@ nodes:
             attributes: BTreeMap::new(),
             origin: Some("dir:/tmp/demo".into()),
             loader: Some("wasm".into()),
-            trust_level: Some("local".into()),
+            trust_level: Some("community".into()),
             spec: Some("dir:/tmp/demo".into()),
         };
 
@@ -8934,6 +8951,21 @@ nodes:
         assert_eq!(installed["status"], "installed");
         assert_eq!(installed["locked_origin"], "dir:/tmp/demo");
         assert_eq!(installed["plugins"].as_array().unwrap().len(), 1);
+        let installed_rt: InstallPluginServiceResult =
+            serde_json::from_value(installed).expect("Installed 变体应支持反序列化往返");
+        match installed_rt {
+            InstallPluginServiceResult::Installed {
+                plugin: rt_plugin,
+                locked_origin,
+                plugins,
+            } => {
+                assert_eq!(rt_plugin.name, "demo");
+                assert_eq!(rt_plugin.trust_level.as_deref(), Some("community"));
+                assert_eq!(locked_origin, "dir:/tmp/demo");
+                assert_eq!(plugins.len(), 1);
+            }
+            other => panic!("期望 Installed 变体，实际得到 {other:?}"),
+        }
 
         let approval =
             serde_json::to_value(InstallPluginServiceResult::PermissionApprovalRequired {
@@ -8944,6 +8976,20 @@ nodes:
             .unwrap();
         assert_eq!(approval["status"], "permission_approval_required");
         assert_eq!(approval["plugin_name"], "demo");
+        let approval_rt: InstallPluginServiceResult = serde_json::from_value(approval)
+            .expect("PermissionApprovalRequired 变体应支持反序列化往返");
+        match approval_rt {
+            InstallPluginServiceResult::PermissionApprovalRequired {
+                plugin_name,
+                origin,
+                permissions,
+            } => {
+                assert_eq!(plugin_name, "demo");
+                assert_eq!(origin, "npm:demo@1.0.0");
+                assert_eq!(permissions["net"][0], "example.com");
+            }
+            other => panic!("期望 PermissionApprovalRequired 变体，实际得到 {other:?}"),
+        }
 
         let cargo_confirm =
             serde_json::to_value(InstallPluginServiceResult::CargoBuildConfirmationRequired {
@@ -8953,5 +8999,115 @@ nodes:
             .unwrap();
         assert_eq!(cargo_confirm["status"], "cargo_build_confirmation_required");
         assert_eq!(cargo_confirm["crate_name"], "demo-crate");
+        let cargo_rt: InstallPluginServiceResult = serde_json::from_value(cargo_confirm)
+            .expect("CargoBuildConfirmationRequired 变体应支持反序列化往返");
+        match cargo_rt {
+            InstallPluginServiceResult::CargoBuildConfirmationRequired {
+                crate_name,
+                reasons,
+            } => {
+                assert_eq!(crate_name, "demo-crate");
+                assert_eq!(reasons, vec!["build.rs"]);
+            }
+            other => panic!("期望 CargoBuildConfirmationRequired 变体，实际得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn install_plugin_spec_input_rejects_trust_store_path() {
+        let malicious = serde_json::json!({
+            "spec": "dir:/tmp/demo",
+            "approve_permissions": false,
+            "confirm_cargo_build": false,
+            "trust_store_path": "/tmp/evil-trust.toml"
+        });
+        let err = serde_json::from_value::<InstallPluginSpecInput>(malicious)
+            .expect_err("IPC/RPC 入参含 trust_store_path 时必须因 deny_unknown_fields 被拒绝");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "期望未知字段拒绝错误，实际: {err}"
+        );
+
+        let valid = serde_json::json!({
+            "spec": "npm:@demo/plugin"
+        });
+        let parsed: InstallPluginSpecInput =
+            serde_json::from_value(valid).expect("仅提供 spec 时应可正常反序列化");
+        assert_eq!(parsed.spec, "npm:@demo/plugin");
+        assert!(!parsed.approve_permissions);
+        assert!(!parsed.confirm_cargo_build);
+    }
+
+    #[tokio::test]
+    async fn dispatch_rpc_handles_plugin_security_and_lock_methods() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let builtins_dir = tmp.path().join("builtins");
+        std::fs::create_dir_all(&builtins_dir).unwrap();
+        let backend = WorkbenchBackend::boot(data_dir, builtins_dir)
+            .await
+            .expect("测试工作台应能正常启动");
+
+        // 1. get_security_policy_status
+        let policy_json = crate::protocol::dispatch_rpc(
+            &backend,
+            "get_security_policy_status",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("get_security_policy_status RPC 应成功");
+        assert!(
+            policy_json.get("mode").and_then(|v| v.as_str()).is_some(),
+            "策略状态应包含 mode 字段: {policy_json}"
+        );
+
+        // 2. verify_plugins_lock 应返回 JSON null
+        let verify_json = crate::protocol::dispatch_rpc(
+            &backend,
+            "verify_plugins_lock",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("空锁文件时 verify_plugins_lock RPC 应通过");
+        assert_eq!(verify_json, serde_json::Value::Null);
+
+        // 3. install_plugin_spec 必须拒绝包含 trust_store_path 的 RPC 参数
+        let bad_rpc_err = crate::protocol::dispatch_rpc(
+            &backend,
+            "install_plugin_spec",
+            serde_json::json!({
+                "req": {
+                    "spec": "dir:/tmp/demo",
+                    "trust_store_path": "/tmp/evil.toml"
+                }
+            }),
+        )
+        .await
+        .expect_err("dispatch_rpc install_plugin_spec 必须拒绝 trust_store_path");
+        assert!(
+            bad_rpc_err.contains("RPC 参数解析失败") && bad_rpc_err.contains("trust_store_path"),
+            "意外错误信息: {bad_rpc_err}"
+        );
+
+        // 4. 合法结构但空 spec 应穿过反序列化层并由安装管线报错
+        let empty_spec_err = crate::protocol::dispatch_rpc(
+            &backend,
+            "install_plugin_spec",
+            serde_json::json!({
+                "req": {
+                    "spec": "   ",
+                    "approve_permissions": false,
+                    "confirm_cargo_build": false
+                }
+            }),
+        )
+        .await
+        .expect_err("空 spec 应由安装管线拒绝");
+        assert!(
+            !empty_spec_err.contains("RPC 参数解析失败"),
+            "合法入参不应在参数解析层失败: {empty_spec_err}"
+        );
+
+        backend.shutdown().await;
     }
 }

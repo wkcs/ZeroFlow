@@ -10,6 +10,7 @@ import {
   PowerOff,
   Puzzle,
   RefreshCw,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   Trash2,
@@ -76,7 +77,7 @@ function resolvePolicyMeta(mode?: string, loading = false) {
       label: "策略加载中…",
       tone: "neutral" as const,
       badge: "neutral" as BadgeVariant,
-      Icon: ShieldCheck,
+      Icon: Shield,
     };
   }
   if (!mode) {

@@ -22,7 +22,7 @@ pub use zf_workbench::service::{
     ConfigProvenanceItemDto, EffectiveNodeConfigDto, EffectiveNodeConfigInput, ExecuteOutcomeDto,
     FleetAuditBundleDto, FlowDetailDto, FlowOverviewDto, FlowStageOverviewDto, FsDirListingDto,
     FsEntryDto, FsFileContentDto, FsSearchHitDto, HostInfoDto, InstallPluginServiceResult,
-    MarketPublishParams,
+    InstallPluginSpecInput, MarketPublishParams,
     McpDiscoveredToolDto, McpTestResultDto, MergedConfigPreviewDto, ModelDescriptorDto,
     NodeOverrideInput, NotificationChannelInput, PromptTemplateItemDto, RecoveryDto,
     RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
@@ -1865,7 +1865,7 @@ pub async fn get_security_policy_status(
 pub async fn install_plugin_spec(
     window: Window,
     router: State<'_, AppRouter>,
-    req: zf_host::InstallPluginRequest,
+    req: InstallPluginSpecInput,
 ) -> Result<InstallPluginServiceResult, String> {
     match router.resolve_backend(window.label())? {
         WindowBackend::Local => router.local.svc_install_plugin_spec(req).await,
@@ -1885,10 +1885,8 @@ pub async fn verify_plugins_lock(
     match router.resolve_backend(window.label())? {
         WindowBackend::Local => router.local.svc_verify_plugins_lock(),
         WindowBackend::Remote(sess) => {
-            let _: serde_json::Value = sess
-                .call_typed("verify_plugins_lock", serde_json::json!({}))
-                .await?;
-            Ok(())
+            sess.call_typed("verify_plugins_lock", serde_json::json!({}))
+                .await
         }
     }
 }

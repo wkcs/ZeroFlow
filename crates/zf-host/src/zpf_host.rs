@@ -455,11 +455,12 @@ fn canonicalize_inside_root(plugin_dir: &Path, candidate: &Path) -> Result<PathB
     Ok(canon_file)
 }
 
-/// 判断目录是否包含任意受支持的三轨清单文件（`zpf.toml` / `package.json` / `Cargo.toml`）。
+/// 判断目录是否包含任意受支持的三轨清单文件（`zpf.toml` / `package.json` / `Cargo.toml`），拒绝符号链接。
 fn dir_has_supported_manifest(dir: &Path) -> bool {
-    dir.join("zpf.toml").is_file()
-        || dir.join("package.json").is_file()
-        || dir.join("Cargo.toml").is_file()
+    ["zpf.toml", "package.json", "Cargo.toml"].iter().any(|name| {
+        let p = dir.join(name);
+        fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    })
 }
 
 /// 判断插件清单是否属于官方预置候选（仍需与启动期内存只读预置哈希精确匹配才能授予 Verified）。
@@ -1185,6 +1186,7 @@ impl ZeroFlowZpfHost {
             &mut StagingDirGuard,
             bool,
         )>,
+        unloaded_locked_fallback: Option<(&str, &zpf_installer::LockedPluginEntry)>,
         old_was_unloaded: bool,
         new_is_protected: bool,
     ) -> String {
@@ -1260,13 +1262,17 @@ impl ZeroFlowZpfHost {
 
         // 全新安装失败：受保护插件碰撞总是移除新写入的伪造锁记录与目录；
         // 普通插件仅在旧插件未处于运行态（或新安装目录独立于运行态插件）时执行 remove。
-        let can_remove_new_entry = new_is_protected || !self.is_plugin_active_in_kernel(&new_entry.name);
+        // 若卸载了同名的另一已锁定旧插件（无同源备份场景），在同目录时不得删除旧目录，回滚锁快照后经校验自动重载。
+        let fallback_shares_dir = unloaded_locked_fallback
+            .is_some_and(|(_, old_entry)| old_entry.install_dir_rel == new_entry.install_dir_rel);
+        let can_remove_new_entry = new_is_protected
+            || (!self.is_plugin_active_in_kernel(&new_entry.name) && !fallback_shares_dir);
         if can_remove_new_entry {
             if let Err(err) = installer.remove(&new_entry.origin) {
                 rollback_errs.push(format!("移除锁记录 `{}` 失败: {err}", new_entry.origin));
             }
-        } else {
-            // 若同名旧版仍在运行态，绝不删除其目录，仅恢复锁文件快照
+        }
+        if unloaded_locked_fallback.is_some() || !can_remove_new_entry {
             if let Err(err) = restore_plugins_lock_snapshot(&self.plugins_dir, prev_lock_bytes) {
                 rollback_errs.push(format!("恢复旧锁文件失败: {err}"));
             }
@@ -1274,8 +1280,50 @@ impl ZeroFlowZpfHost {
         if let Err(err) = self.save_state_file(prev_state) {
             rollback_errs.push(format!("恢复 plugins-state.json 失败: {err}"));
         }
+        let mut reloaded_old: Option<(&str, &str)> = None;
+        if let Some((old_key, old_entry)) = unloaded_locked_fallback {
+            if old_was_unloaded
+                && !new_is_protected
+                && !self.is_plugin_active_in_kernel(&old_entry.name)
+            {
+                let old_dir = self.plugins_dir.join(&old_entry.install_dir_rel);
+                let reload_res: Result<()> = async {
+                    let lock = load_plugins_lock(&self.plugins_dir)?;
+                    lock.verify_plugin_dir(old_key, &self.plugins_dir)?;
+                    let discovered = parse_dynamic_plugin_dir(&old_dir)?;
+                    let clamped = validate_and_clamp_locked_entry(
+                        old_key,
+                        old_entry,
+                        &discovered,
+                        self.policy(),
+                        &self.bundled_official_hashes,
+                    )?;
+                    self.install_discovered_with_trust(
+                        &discovered,
+                        clamped.trust_level,
+                        Some(&clamped.origin),
+                    )
+                    .await?;
+                    Ok(())
+                }
+                .await;
+                match reload_res {
+                    Ok(()) => {
+                        reloaded_old = Some((old_entry.name.as_str(), old_entry.version.as_str()));
+                    }
+                    Err(err) => {
+                        rollback_errs.push(format!(
+                            "重新加载已卸载旧版锁插件 `{}` 失败: {err}",
+                            old_entry.name
+                        ));
+                    }
+                }
+            }
+        }
         if rollback_errs.is_empty() {
-            if can_remove_new_entry {
+            if let Some((name, version)) = reloaded_old {
+                format!("已回滚并重载旧版锁插件 `{name}` ({version})")
+            } else if can_remove_new_entry {
                 "已回滚锁记录与安装目录".to_string()
             } else {
                 "已保留运行中旧版并恢复锁文件快照".to_string()
@@ -1388,6 +1436,7 @@ impl ZeroFlowZpfHost {
                     prev_lock_bytes.as_deref(),
                     &prev_state,
                     upgrade_arg,
+                    None,
                     false,
                     true,
                 )
@@ -1397,6 +1446,21 @@ impl ZeroFlowZpfHost {
                 entry.name
             );
         }
+
+        // 无同源备份时，记录将被卸载的同名其他已锁定旧插件上下文，以便回滚时校验并自动重载
+        let unloaded_locked_fallback: Option<(String, zpf_installer::LockedPluginEntry)> =
+            if backup_guard_opt.is_none() {
+                prev_lock
+                    .plugins
+                    .iter()
+                    .find(|(_, e)| e.name == entry.name)
+                    .map(|(k, e)| (k.clone(), e.clone()))
+            } else {
+                None
+            };
+        let fallback_ref = unloaded_locked_fallback
+            .as_ref()
+            .map(|(k, e)| (k.as_str(), e));
 
         // 若同名旧版本当前正在内核中运行，先安全卸载再装载新版
         let mut old_was_unloaded = false;
@@ -1412,6 +1476,7 @@ impl ZeroFlowZpfHost {
                         prev_lock_bytes.as_deref(),
                         &prev_state,
                         upgrade_arg,
+                        fallback_ref,
                         false,
                         false,
                     )
@@ -1440,6 +1505,7 @@ impl ZeroFlowZpfHost {
                     prev_lock_bytes.as_deref(),
                     &prev_state,
                     upgrade_arg,
+                    fallback_ref,
                     old_was_unloaded,
                     false,
                 )
@@ -1476,6 +1542,7 @@ impl ZeroFlowZpfHost {
                     prev_lock_bytes.as_deref(),
                     &prev_state,
                     upgrade_arg,
+                    fallback_ref,
                     old_was_unloaded,
                     false,
                 )
@@ -1647,6 +1714,16 @@ impl ZeroFlowZpfHost {
             bail!("`{}` 为宿主受保护插件保留名称，不可作为普通插件安装覆盖", discovered.name);
         }
         let target_dir = safe_plugin_target_dir(&self.plugins_dir, &discovered.name)?;
+        // 禁止用非受控目录拷贝直接覆盖受 plugins.lock.json 管理的插件目录
+        let lock = load_plugins_lock(&self.plugins_dir)?;
+        if let Some((lock_key, _)) =
+            find_locked_entry_for_dir(&lock, &self.plugins_dir, &target_dir)
+        {
+            bail!(
+                "目标插件目录 `{}` 已受锁文件记录 `{lock_key}` 管理，拒绝通过 `install_plugin_from_dir` 直接覆盖；请改用 `install_plugin_spec` 执行受控升级",
+                target_dir.display()
+            );
+        }
         if discovered.artifact_path.is_none() {
             bail!(
                 "{}",
@@ -1747,6 +1824,9 @@ impl ZeroFlowZpfHost {
                         if !msg.contains("匹配到多个并存版本实例") && !msg.contains("找不到") {
                             bail!("卸载插件 `{selector}` 失败: {err}");
                         }
+                        eprintln!(
+                            "[警告] 插件 `{locked_key}` ({selector}) 存在同名并存实例，无法按 `名称@版本` 精确卸载内存实例（{msg}）；已继续移除锁记录与磁盘目录，请重启宿主以释放驻留内存实例"
+                        );
                     }
                 }
             }
@@ -2034,7 +2114,7 @@ impl ZeroFlowZpfHost {
                 .reason
                 .or_else(|| dyn_errors.get(&st.name).cloned())
                 .or(active_lock_err)
-                .or_else(|| lock_error.clone());
+                .or_else(|| (!core && !is_static_extra).then(|| lock_error.clone()).flatten());
             out.push(PluginDescriptor {
                 name: st.name.clone(),
                 version,

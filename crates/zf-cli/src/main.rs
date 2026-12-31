@@ -1611,7 +1611,11 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
             .clone()
             .unwrap_or_else(zf_host::default_plugins_dir),
     };
-    let rt_tmp = std::env::temp_dir().join(format!("zf-plugin-cli-{}", std::process::id()));
+    let rt_tmp = std::env::temp_dir().join(format!(
+        "zf-plugin-cli-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     let _ = std::fs::create_dir_all(&rt_tmp);
     let cwd = std::env::current_dir().unwrap_or_else(|_| rt_tmp.clone());
 
@@ -1779,9 +1783,7 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
                                 "请复核上述权限风险后，附加 `--approve-permissions` 重新执行安装。"
                             );
                         }
-                        bail!(
-                            "插件 `{plugin_name}` 需要权限审批，请附加 `--approve-permissions` 后重试"
-                        );
+                        bail!("插件 `{plugin_name}` 安装未完成：等待权限审批");
                     }
                     zf_host::InstallPluginOutcome::CargoBuildConfirmationRequired {
                         crate_name,
@@ -1804,9 +1806,7 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
                                 "请确认源码可信后，附加 `--confirm-cargo-build` 重新执行安装。"
                             );
                         }
-                        bail!(
-                            "Cargo crate `{crate_name}` 需要确认编译期风险，请附加 `--confirm-cargo-build` 后重试"
-                        );
+                        bail!("Cargo crate `{crate_name}` 安装未完成：等待编译期风险确认");
                     }
                 }
             }

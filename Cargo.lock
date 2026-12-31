@@ -6013,6 +6013,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
  "zf-bot",
  "zf-contracts",
  "zf-engine",

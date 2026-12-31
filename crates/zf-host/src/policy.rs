@@ -102,6 +102,7 @@ pub fn resolve_effective_security_policy(
                     .to_str()
                     .ok_or_else(|| anyhow::anyhow!("环境变量 `{SYSTEM_POLICY_FILE_ENV}` 不是合法 UTF-8"))?;
                 let trimmed = text.trim();
+                // 空串或纯空白视作未显式覆盖，回退默认系统策略路径并标记为非显式。
                 if trimmed.is_empty() {
                     (Some(default_system_policy_path()), false)
                 } else {

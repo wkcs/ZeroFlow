@@ -489,8 +489,18 @@ async fn verify_lock_detects_tampering_and_load_plugin_refuses_tampered_dir() {
         SecurityPolicy::permissive_default(),
     )
     .await;
-    let broken_desc = host3
-        .list_plugins()
+    let host3_plugins = host3.list_plugins();
+    let core_plugins: Vec<_> = host3_plugins.iter().filter(|p| p.tier == "core").collect();
+    assert_eq!(core_plugins.len(), 3, "宿主应包含 3 个核心静态插件");
+    for core_plugin in core_plugins {
+        assert!(
+            core_plugin.error.is_none(),
+            "锁文件损坏不应将错误挂到核心静态插件 `{}`，实际 error={:?}",
+            core_plugin.name,
+            core_plugin.error
+        );
+    }
+    let broken_desc = host3_plugins
         .into_iter()
         .find(|p| p.name == "@demo/tamper-js")
         .expect("锁文件损坏时插件仍应在诊断列表中");

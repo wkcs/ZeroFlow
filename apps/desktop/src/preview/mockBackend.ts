@@ -3989,17 +3989,24 @@ export const mockBackend = {
       throw new Error("插件安装 Spec 不能为空");
     }
 
-    const isCargo = spec.startsWith("cargo:");
+    const isCargo = spec.startsWith("cargo:") || spec.startsWith("cargo+");
+    const isZpkUrl = /^https?:\/\/.+\.zpk(?:[?#].*)?$/i.test(spec);
     const isRemoteJs =
       spec.startsWith("npm:") ||
+      spec.startsWith("npm+") ||
       spec.startsWith("github:") ||
-      spec.startsWith("zpk:");
+      spec.startsWith("zpk:") ||
+      isZpkUrl;
 
-    const rawName = spec
-      .replace(/^(npm:|cargo:|github:|zpk:|dir:)/, "")
-      .split(/[\\/@]/)
-      .filter(Boolean)
-      .pop() || "zf.custom.plugin";
+    const rawName =
+      spec
+        .replace(/^(npm:|npm\+|cargo:|cargo\+|github:|zpk:|dir:|https?:\/\/)/i, "")
+        .replace(/[?#].*$/, "")
+        .replace(/\.zpk$/i, "")
+        .split(/[\\/@]/)
+        .filter(Boolean)
+        .pop() || "zf.custom.plugin";
+    const isCargoDemoPerm = isCargo && rawName === "demo-perm";
 
     if (isCargo && !req.confirm_cargo_build) {
       return {
@@ -4012,15 +4019,18 @@ export const mockBackend = {
       };
     }
 
-    if (isRemoteJs && !req.approve_permissions) {
+    if ((isRemoteJs || isCargoDemoPerm) && !req.approve_permissions) {
       return {
         status: "permission_approval_required",
         plugin_name: rawName,
-        origin: spec.startsWith("zpk:")
-          ? spec
-          : spec.startsWith("github:")
-          ? `https://github.com/${spec.slice("github:".length)}`
-          : `${spec}@latest`,
+        origin:
+          spec.startsWith("zpk:") || isZpkUrl
+            ? spec
+            : spec.startsWith("github:")
+            ? `https://github.com/${spec.slice("github:".length)}`
+            : isCargoDemoPerm
+            ? `cargo:${rawName}`
+            : `${spec.replace(/^npm\+/, "npm:")}@latest`,
         permissions: {
           fs_read: ["workspace:/src"],
           network_hosts: ["api.github.com"],

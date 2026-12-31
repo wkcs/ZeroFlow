@@ -5,8 +5,8 @@ use zf_contracts::model::ApprovalVerdict;
 
 use crate::service::{
     AgentProfileInput, ChatAttachmentInput, EffectiveNodeConfigInput, HostInfoDto,
-    MarketPublishParams, NodeOverrideInput, RuntimeConfigInput, SaveSharedSkillInput,
-    SharedMcpInput, WorkspaceConfigInput,
+    InstallPluginSpecInput, MarketPublishParams, NodeOverrideInput, RuntimeConfigInput,
+    SaveSharedSkillInput, SharedMcpInput, WorkspaceConfigInput,
 };
 use crate::state::WorkbenchBackend;
 
@@ -827,14 +827,14 @@ pub async fn dispatch_rpc(
         "install_plugin_spec" => {
             #[derive(Deserialize)]
             struct P {
-                req: zf_host::InstallPluginRequest,
+                req: InstallPluginSpecInput,
             }
             let p: P = parse_params(params)?;
             to_json(backend.svc_install_plugin_spec(p.req).await?)
         }
         "verify_plugins_lock" => {
             backend.svc_verify_plugins_lock()?;
-            to_json(serde_json::json!({ "ok": true }))
+            Ok(serde_json::Value::Null)
         }
         "list_runtime_configs" => to_json(backend.svc_list_runtime_configs()?),
         "scan_runtime" => {
