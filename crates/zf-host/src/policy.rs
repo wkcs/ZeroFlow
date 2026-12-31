@@ -4,13 +4,16 @@
 //! 系统策略文件 > 环境变量上限（`ZEROFLOW_SECURITY_MODE` / `ZPF_SECURITY_MODE`）> 用户策略文件 > 默认基线（`permissive`）。
 
 use std::ffi::OsStr;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use zpf_kernel::security::{SecurityMode, SecurityPolicy};
+
+/// 策略文件大小上限（1 MiB），防止恶意或异常超大文件导致内存滥用。
+const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024;
 
 /// 系统策略文件路径覆盖环境变量。
 pub const SYSTEM_POLICY_FILE_ENV: &str = "ZEROFLOW_SYSTEM_POLICY_FILE";
@@ -158,8 +161,18 @@ pub fn resolve_policy_with_inputs(
     let ceiling = match (loaded_system.map(|(_, p)| p), env_mode) {
         (Some(sys), Some(em)) => {
             if em > sys.mode {
+                // 环境变量将系统 permissive/dev 提升为 strict 且未携带来源白名单时，
+                // 维持 fail-closed 清空 allowed_sources 并显式追加中文告警说明原因。
+                let sys_had_sources = !sys.allowed_sources.is_empty();
                 let (merged, mut w) = policy_for_mode(em).merge_ceiling(&sys);
                 warnings.append(&mut w);
+                if em == SecurityMode::Strict && sys.mode < SecurityMode::Strict && sys_had_sources {
+                    warnings.push(format!(
+                        "环境变量 `{}` 将系统策略从 {} 提升至 strict，但未携带来源白名单；为保安全已清空 allowed_sources",
+                        env_source.unwrap_or(SECURITY_MODE_ENV),
+                        sys.mode.as_str()
+                    ));
+                }
                 merged
             } else if em == sys.mode {
                 // 模式相同保留系统策略原样，避免空白名单默认策略覆盖系统已声明的白名单
@@ -175,12 +188,12 @@ pub fn resolve_policy_with_inputs(
         (None, None) => SecurityPolicy::permissive_default(),
     };
 
-    // 4. 探测并合并用户策略文件（不可放宽上层上限）
+    // 4. 探测并合并用户策略文件（显式指定时不存在即 fail-closed；默认路径不存在则忽略；不可放宽上层上限）
+    let user_required = user_policy_path.is_some();
     let effective_user_path = user_policy_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| runtime_dir.join("policy.toml"));
-    let user_policy = load_policy_file(&effective_user_path, "用户安全策略文件", false)?;
-    let user_mode = user_policy.as_ref().map(|p| p.mode);
+    let user_policy = load_policy_file(&effective_user_path, "用户安全策略文件", user_required)?;
     let policy = match user_policy {
         Some(user) => {
             let (merged, mut w) = ceiling.merge_ceiling(&user);
@@ -190,7 +203,7 @@ pub fn resolve_policy_with_inputs(
         None => ceiling,
     };
 
-    // 5. 计算锁定状态与中文说明
+    // 5. 计算锁定状态与中文说明（系统策略生效，或环境变量将上限锁定在 strict / permissive 时均视为已锁定）
     let (locked_by_policy, lock_reason) = if let Some(ref sys_path) = system_policy_out {
         let reason = match (env_mode, system_mode) {
             (Some(em), Some(sm)) if em > sm => format!(
@@ -202,27 +215,20 @@ pub fn resolve_policy_with_inputs(
             _ => format!("已由系统策略文件锁定（{}）", sys_path.display()),
         };
         (true, Some(reason))
-    } else if env_mode == Some(SecurityMode::Strict) {
-        (
-            true,
-            Some(format!(
-                "已由环境变量 `{}` 锁定为 strict 安全模式",
-                env_source.unwrap_or(SECURITY_MODE_ENV)
-            )),
-        )
-    } else if let (Some(em), Some(um)) = (env_mode, user_mode) {
-        if em > um {
-            (
+    } else if let Some(em) = env_mode {
+        let src = env_source.unwrap_or(SECURITY_MODE_ENV);
+        match em {
+            SecurityMode::Strict => (
+                true,
+                Some(format!("已由环境变量 `{src}` 锁定为 strict 安全模式")),
+            ),
+            SecurityMode::Permissive => (
                 true,
                 Some(format!(
-                    "已由环境变量 `{}` 收紧为 {} 安全模式（高于用户请求 {}）",
-                    env_source.unwrap_or(SECURITY_MODE_ENV),
-                    em.as_str(),
-                    um.as_str()
+                    "已由环境变量 `{src}` 限制安全上限为 permissive 模式，不可放宽至 dev"
                 )),
-            )
-        } else {
-            (false, None)
+            ),
+            SecurityMode::Dev => (false, None),
         }
     } else {
         (false, None)
@@ -308,9 +314,45 @@ fn load_policy_file(path: &Path, label: &str, required: bool) -> Result<Option<S
     if !meta.is_file() {
         bail!("{label} 不是普通文件: {}", path.display());
     }
+    if meta.len() > MAX_POLICY_FILE_BYTES {
+        bail!(
+            "{label} 超过大小上限（最大 {} 字节）: {}",
+            MAX_POLICY_FILE_BYTES,
+            path.display()
+        );
+    }
 
-    let raw = fs::read_to_string(path)
+    // 打开后复核文件元数据并在 Unix 下比对 (dev, ino)，防止 symlink_metadata 与 open 之间被替换（TOCTOU）
+    let file = File::open(path)
+        .map_err(|e| anyhow::anyhow!("打开 {label} 失败 ({}): {e}", path.display()))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| anyhow::anyhow!("读取 {label} 句柄元数据失败 ({}): {e}", path.display()))?;
+    if !opened_meta.is_file() {
+        bail!("{label} 不是普通文件: {}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened_meta.dev(), opened_meta.ino()) != (meta.dev(), meta.ino()) {
+            bail!("检测到 {label} 在打开期间被替换: {}", path.display());
+        }
+    }
+
+    // 限额读取 MAX_POLICY_FILE_BYTES + 1 字节，避免文件在校验后被追加膨胀
+    let mut buf = Vec::new();
+    file.take(MAX_POLICY_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
         .map_err(|e| anyhow::anyhow!("读取 {label} 失败 ({}): {e}", path.display()))?;
+    if buf.len() as u64 > MAX_POLICY_FILE_BYTES {
+        bail!(
+            "{label} 超过大小上限（最大 {} 字节）: {}",
+            MAX_POLICY_FILE_BYTES,
+            path.display()
+        );
+    }
+    let raw = String::from_utf8(buf)
+        .map_err(|e| anyhow::anyhow!("{label} 不是合法 UTF-8 ({}): {e}", path.display()))?;
     let policy = SecurityPolicy::parse_toml(&raw)
         .map_err(|e| anyhow::anyhow!("解析 {label} 失败 ({}): {e}", path.display()))?;
     Ok(Some(policy))
@@ -673,5 +715,172 @@ mod tests {
 
         assert_eq!(res.policy.mode, SecurityMode::Permissive);
         assert!(!res.locked_by_policy);
+    }
+
+    #[test]
+    fn explicit_missing_user_policy_fails_closed() {
+        let dir = tempdir().expect("创建临时目录失败");
+        let missing = dir.path().join("missing-user-policy.toml");
+        let err = resolve_policy_with_inputs(
+            None,
+            false,
+            None,
+            None,
+            dir.path(),
+            Some(&missing),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("不存在"));
+    }
+
+    #[test]
+    fn directory_as_policy_file_fails_closed() {
+        let dir = tempdir().expect("创建临时目录失败");
+        let sub = dir.path().join("policy-dir");
+        fs::create_dir(&sub).expect("创建目录失败");
+
+        let sys_err = resolve_policy_with_inputs(
+            Some(&sub),
+            true,
+            None,
+            None,
+            dir.path(),
+            None,
+        )
+        .unwrap_err();
+        assert!(sys_err.to_string().contains("不是普通文件"));
+
+        let user_err = resolve_policy_with_inputs(
+            None,
+            false,
+            None,
+            None,
+            dir.path(),
+            Some(&sub),
+        )
+        .unwrap_err();
+        assert!(user_err.to_string().contains("不是普通文件"));
+    }
+
+    #[test]
+    fn user_policy_symlink_fails_closed() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = tempdir().expect("创建临时目录失败");
+            let real = dir.path().join("real-user.toml");
+            fs::write(&real, r#"mode = "permissive""#).expect("写入真实用户策略失败");
+            let link = dir.path().join("policy.toml");
+            symlink(&real, &link).expect("创建符号链接失败");
+
+            let err = resolve_policy_with_inputs(None, false, None, None, dir.path(), None)
+                .unwrap_err();
+            assert!(err.to_string().contains("符号链接"));
+        }
+    }
+
+    #[test]
+    fn corrupted_or_unknown_field_system_policy_fails_closed() {
+        let dir = tempdir().expect("创建临时目录失败");
+        let sys_path = dir.path().join("bad-sys.toml");
+
+        fs::write(&sys_path, "mode = [invalid").expect("写入损坏 TOML 失败");
+        let err1 = resolve_policy_with_inputs(
+            Some(&sys_path),
+            true,
+            None,
+            None,
+            dir.path(),
+            None,
+        )
+        .unwrap_err();
+        assert!(err1.to_string().contains("解析"));
+
+        fs::write(
+            &sys_path,
+            r#"
+                mode = "strict"
+                unknown_option = true
+            "#,
+        )
+        .expect("写入含未知字段 TOML 失败");
+        let err2 = resolve_policy_with_inputs(
+            Some(&sys_path),
+            true,
+            None,
+            None,
+            dir.path(),
+            None,
+        )
+        .unwrap_err();
+        assert!(err2.to_string().contains("解析"));
+    }
+
+    #[test]
+    fn env_strict_elevating_system_permissive_clears_allowlist_with_warning() {
+        let dir = tempdir().expect("创建临时目录失败");
+        let sys_path = dir.path().join("sys-perm.toml");
+        fs::write(
+            &sys_path,
+            r#"
+                mode = "permissive"
+                allowed_sources = ["npm+corp:https://npm.corp.internal/"]
+            "#,
+        )
+        .expect("写入系统 permissive 策略失败");
+
+        let res = resolve_policy_with_inputs(
+            Some(&sys_path),
+            true,
+            Some(OsStr::new("strict")),
+            None,
+            dir.path(),
+            None,
+        )
+        .expect("环境变量 strict 提升系统 permissive 应成功");
+
+        assert_eq!(res.policy.mode, SecurityMode::Strict);
+        assert!(res.policy.allowed_sources.is_empty());
+        assert!(res.locked_by_policy);
+        assert!(res
+            .warnings
+            .iter()
+            .any(|w| w.contains("allowed_sources") && w.contains("清空")));
+    }
+
+    #[test]
+    fn env_permissive_without_system_policy_locks_upper_bound() {
+        let dir = tempdir().expect("创建临时目录失败");
+        let res = resolve_policy_with_inputs(
+            None,
+            false,
+            Some(OsStr::new("permissive")),
+            None,
+            dir.path(),
+            None,
+        )
+        .expect("ZEROFLOW_SECURITY_MODE=permissive 应成功");
+
+        assert_eq!(res.policy.mode, SecurityMode::Permissive);
+        assert!(res.locked_by_policy);
+        assert!(res
+            .lock_reason
+            .as_deref()
+            .is_some_and(|s| s.contains("ZEROFLOW_SECURITY_MODE") && s.contains("permissive")));
+    }
+
+    #[test]
+    fn oversized_policy_file_fails_closed() {
+        let dir = tempdir().expect("创建临时目录失败");
+        let oversized = dir.path().join("policy.toml");
+        let content = format!(
+            "mode = \"permissive\"\n# {}\n",
+            "a".repeat(MAX_POLICY_FILE_BYTES as usize + 64)
+        );
+        fs::write(&oversized, content).expect("写入超大策略文件失败");
+
+        let err = resolve_policy_with_inputs(None, false, None, None, dir.path(), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("上限") || err.to_string().contains("超过"));
     }
 }
