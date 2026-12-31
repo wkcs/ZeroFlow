@@ -1300,10 +1300,18 @@ impl ZeroFlowZpfHost {
         let prev_lock_bytes = read_plugins_lock_snapshot(&self.plugins_dir)?;
         let prev_lock = load_plugins_lock(&self.plugins_dir)?;
         let prev_state = self.load_state_file();
-        let prev_entry_opt = prev_lock
-            .plugins
-            .values()
-            .find(|e| e.spec == normalized_spec)
+        let derived_origin_opt = zpf_installer::InstallSpec::parse(&normalized_spec)
+            .ok()
+            .map(|s| s.derived_origin().to_string());
+        let prev_entry_opt = derived_origin_opt
+            .as_deref()
+            .and_then(|origin| prev_lock.plugins.get(origin))
+            .or_else(|| {
+                prev_lock
+                    .plugins
+                    .values()
+                    .find(|e| e.spec == normalized_spec)
+            })
             .cloned();
         let mut backup_guard_opt: Option<(
             zpf_installer::LockedPluginEntry,

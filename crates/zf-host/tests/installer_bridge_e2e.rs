@@ -925,7 +925,8 @@ async fn failed_hot_upgrade_rolls_back_to_previous_version_and_lock() {
 
     let err = host
         .install_plugin_spec(&InstallPluginRequest {
-            spec,
+            // 故意使用带尾随 `/` 的不同 spec（与安装时的 `dir:<src>` 派生同一 origin）
+            spec: format!("{spec}/"),
             ..Default::default()
         })
         .await
