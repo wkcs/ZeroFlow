@@ -1105,6 +1105,7 @@ where
                         }
                         let args_val = params
                             .get("arguments")
+                            .filter(|v| !v.is_null())
                             .cloned()
                             .unwrap_or_else(|| json!({}));
                         let arguments_json = match serde_json::to_string(&args_val) {
@@ -1140,7 +1141,9 @@ where
                                 payload,
                             });
                         });
-                        in_flight.insert(id_key, handle.abort_handle());
+                        if let Some(prev) = in_flight.insert(id_key, handle.abort_handle()) {
+                            prev.abort();
+                        }
                     }
                     other => {
                         let resp = JsonRpcResponse {
@@ -1159,6 +1162,7 @@ where
         }
     }
 
+    drop(out_tx);
     while !in_flight.is_empty() {
         let Some(msg) = out_rx.recv().await else {
             break;

@@ -97,6 +97,218 @@ impl OrchestratorIpcHandler {
             }
         }
     }
+
+    /// 统一核心双闸门（`self.inner` `HookPreTool` + `zf.hook.builtin` `before_tool`）严格 fail-closed 安全检查：
+    /// - 任一核心闸门不可用、返回 `Err`、拒绝或要求审批均立即短路拒绝；
+    /// - 若 `zf.hook.builtin` 返回 `Rewrite(payload)`：仅在 `allow_builtin_rewrite == true` 且为合法 JSON 时，
+    ///   将其二次送入 `self.inner` 复核，通过后返回改写载荷；否则按 fail-closed 拒绝。
+    async fn run_core_pre_tool_gates(
+        &self,
+        claims: &RunTokenClaims,
+        tool_name: &str,
+        arguments_json: &str,
+        call_id: Option<&str>,
+        runtime_id: &str,
+        allow_builtin_rewrite: bool,
+    ) -> CorePreToolGateOutcome {
+        // 1) 第一道核心闸门：核心引擎 security_floor + 内置规则
+        let floor_resp = self
+            .inner
+            .handle_with_notifier(
+                claims,
+                IpcCommand::HookPreTool {
+                    tool_name: tool_name.to_string(),
+                    arguments_json: arguments_json.to_string(),
+                    call_id: call_id.map(ToString::to_string),
+                },
+                None,
+            )
+            .await;
+        match floor_resp {
+            IpcResponse::Ok { ref data }
+                if data.get("decision").and_then(|v| v.as_str()) == Some("allow") => {}
+            IpcResponse::Ok { data } => {
+                let reason = data
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("工具调用被核心安全底线拒绝")
+                    .to_string();
+                return CorePreToolGateOutcome::Deny {
+                    code: "TOOL_BLOCKED_BY_SECURITY_FLOOR",
+                    reason,
+                };
+            }
+            IpcResponse::Err { message, .. } => {
+                return CorePreToolGateOutcome::Deny {
+                    code: "TOOL_BLOCKED_BY_SECURITY_FLOOR",
+                    reason: message,
+                };
+            }
+            other => {
+                return CorePreToolGateOutcome::Deny {
+                    code: "TOOL_BLOCKED_BY_SECURITY_FLOOR",
+                    reason: format!("安全底线检查返回意外响应: {other:?}"),
+                };
+            }
+        }
+
+        // 2) 第二道核心闸门：核心 `zf.hook.builtin` 插件（严格 fail-closed）
+        let node_key = claims
+            .node_key
+            .clone()
+            .unwrap_or_else(|| "_orchestrator".into());
+        let workspace_root = self
+            .orchestrator
+            .engine()
+            .workspace_root()
+            .display()
+            .to_string();
+        let hctx = zf_contracts::zeroflow_hook::types::HookContext {
+            flow_id: claims.flow_id.clone(),
+            node_id: node_key,
+            step_id: None,
+            agent_id: claims
+                .agent_run_id
+                .clone()
+                .unwrap_or_else(|| format!("{:?}", claims.role)),
+            runtime_id: runtime_id.to_string(),
+            workspace_root,
+        };
+        let hook = match self.orchestrator.zpf_host().hook_client() {
+            Ok(h) => h,
+            Err(err) => {
+                return CorePreToolGateOutcome::Deny {
+                    code: "TOOL_DENIED_BY_HOOK",
+                    reason: format!("核心安全 Hook 客户端不可用，已按 fail-closed 拒绝: {err}"),
+                };
+            }
+        };
+        let inv = zf_contracts::zeroflow_hook::types::ToolInvocation {
+            call_id: call_id.unwrap_or_default().to_string(),
+            tool_name: tool_name.to_string(),
+            arguments_json: arguments_json.to_string(),
+        };
+        match hook
+            .before_tool(hctx, inv, zpf_sdk::InvokeOpts::default())
+            .await
+        {
+            Ok(zf_contracts::zeroflow_hook::types::HookDecision::Allow) => {
+                CorePreToolGateOutcome::Allow {
+                    arguments_json: arguments_json.to_string(),
+                    rewritten: false,
+                }
+            }
+            Ok(zf_contracts::zeroflow_hook::types::HookDecision::Deny(reason)) => {
+                CorePreToolGateOutcome::Deny {
+                    code: "TOOL_DENIED_BY_HOOK",
+                    reason,
+                }
+            }
+            Ok(zf_contracts::zeroflow_hook::types::HookDecision::RequireApproval(reason)) => {
+                CorePreToolGateOutcome::RequireApproval { reason }
+            }
+            Ok(zf_contracts::zeroflow_hook::types::HookDecision::Rewrite(payload)) => {
+                if !allow_builtin_rewrite {
+                    return CorePreToolGateOutcome::Deny {
+                        code: "TOOL_DENIED_BY_HOOK",
+                        reason: "二次核心复检阶段禁止内置 Hook 再次改写参数，已按 fail-closed 拒绝"
+                            .into(),
+                    };
+                }
+                if let Err(err) = serde_json::from_str::<serde_json::Value>(&payload) {
+                    return CorePreToolGateOutcome::Deny {
+                        code: "TOOL_DENIED_BY_HOOK",
+                        reason: format!(
+                            "内置 Hook 返回的改写参数不是合法 JSON，已按 fail-closed 拒绝: {err}"
+                        ),
+                    };
+                }
+                // 校验内置 Hook 改写后的参数仍满足核心 security_floor
+                let recheck = self
+                    .inner
+                    .handle_with_notifier(
+                        claims,
+                        IpcCommand::HookPreTool {
+                            tool_name: tool_name.to_string(),
+                            arguments_json: payload.clone(),
+                            call_id: call_id.map(ToString::to_string),
+                        },
+                        None,
+                    )
+                    .await;
+                match recheck {
+                    IpcResponse::Ok { ref data }
+                        if data.get("decision").and_then(|v| v.as_str()) == Some("allow") =>
+                    {
+                        CorePreToolGateOutcome::Allow {
+                            arguments_json: payload,
+                            rewritten: true,
+                        }
+                    }
+                    IpcResponse::Ok { data } => CorePreToolGateOutcome::Deny {
+                        code: "TOOL_BLOCKED_BY_SECURITY_FLOOR",
+                        reason: data
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("内置 Hook 改写后的参数被核心安全底线拒绝")
+                            .to_string(),
+                    },
+                    IpcResponse::Err { message, .. } => CorePreToolGateOutcome::Deny {
+                        code: "TOOL_BLOCKED_BY_SECURITY_FLOOR",
+                        reason: message,
+                    },
+                    other => CorePreToolGateOutcome::Deny {
+                        code: "TOOL_BLOCKED_BY_SECURITY_FLOOR",
+                        reason: format!("内置 Hook 改写参数安全复核返回意外响应: {other:?}"),
+                    },
+                }
+            }
+            Err(err) => CorePreToolGateOutcome::Deny {
+                code: "TOOL_DENIED_BY_HOOK",
+                reason: format!("内置安全 Hook 执行失败，已按 fail-closed 拒绝: {err}"),
+            },
+        }
+    }
+
+    /// 触发 `tool:after` 并行扩展钩子并将非空告警落盘至工作流审计事件。
+    async fn run_tool_after_parallel_hook(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        payload: &serde_json::Value,
+    ) {
+        let warnings = self
+            .orchestrator
+            .zpf_host()
+            .run_parallel_hook("tool:after", &payload.to_string())
+            .await;
+        if !warnings.is_empty() {
+            let _ = self.orchestrator.engine().vault().append_event_only(
+                flow_id,
+                "extension_parallel_hook_warning",
+                "extension_hook",
+                Some(node_key),
+                &serde_json::json!({
+                    "point": "tool:after",
+                    "warnings": warnings,
+                }),
+            );
+        }
+    }
+}
+
+enum CorePreToolGateOutcome {
+    Allow {
+        arguments_json: String,
+        rewritten: bool,
+    },
+    Deny {
+        code: &'static str,
+        reason: String,
+    },
+    RequireApproval {
+        reason: String,
+    },
 }
 
 #[async_trait]
@@ -415,6 +627,10 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
 
                         // 三档编排推进决策：刹车信号 / error / wave_barrier / node_gate / autonomous 唤醒编排；
                         // deterministic 与顺风 supervised 自动派发下游，零编排 LLM 中转！
+                        let pre_flow_status = store
+                            .get_flow(&claims.flow_id)
+                            .ok()
+                            .map(|f| f.status);
                         let advance_outcome = self
                             .orchestrator
                             .advance_scope_after_node_report(
@@ -428,6 +644,19 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                 detail: format!("自动推进失败：{e}"),
                                 wave_handoffs: Vec::new(),
                             });
+                        if let Ok(post_flow) = store.get_flow(&claims.flow_id) {
+                            if pre_flow_status.as_deref() != Some(post_flow.status.as_str())
+                                && matches!(post_flow.status.as_str(), "completed" | "failed")
+                            {
+                                self.orchestrator
+                                    .trigger_flow_terminal_hook(
+                                        &claims.flow_id,
+                                        &post_flow.status,
+                                        Some(&rep_out.report.summary),
+                                    )
+                                    .await;
+                            }
+                        }
 
                         let (auto_advanced, dispatched_nodes, converged_scope_end, wake_reason, wake_detail, wave_handoffs) =
                             match advance_outcome {
@@ -782,123 +1011,38 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     .to_string();
                 let mcp_tool_name = format!("mcp__zeroflow-plugins__{}", tool.qualified_name);
 
-                // 3) 第一道安全闸门：核心引擎 security_floor + 内置规则
-                let floor_resp = self
-                    .inner
-                    .handle_with_notifier(
+                // 3 & 4) 第一、二道核心安全闸门（核心引擎 security_floor + 核心 zf.hook.builtin，严格 fail-closed）
+                match self
+                    .run_core_pre_tool_gates(
                         claims,
-                        IpcCommand::HookPreTool {
-                            tool_name: mcp_tool_name.clone(),
-                            arguments_json: effective_args.clone(),
-                            call_id: call_id.clone(),
-                        },
-                        None,
+                        &mcp_tool_name,
+                        &effective_args,
+                        call_id.as_deref(),
+                        "plugin-mcp",
+                        true,
                     )
-                    .await;
-                match floor_resp {
-                    IpcResponse::Ok { ref data }
-                        if data.get("decision").and_then(|v| v.as_str()) == Some("allow") => {}
-                    IpcResponse::Ok { data } => {
-                        let reason = data
-                            .get("reason")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("插件工具调用被核心安全底线拒绝")
-                            .to_string();
+                    .await
+                {
+                    CorePreToolGateOutcome::Allow { arguments_json, .. } => {
+                        effective_args = arguments_json;
+                    }
+                    CorePreToolGateOutcome::Deny { code, reason } => {
                         return IpcResponse::Err {
-                            code: "TOOL_BLOCKED_BY_SECURITY_FLOOR".into(),
+                            code: code.into(),
                             message: reason,
                         };
                     }
-                    IpcResponse::Err { message, .. } => {
+                    CorePreToolGateOutcome::RequireApproval { reason } => {
                         return IpcResponse::Err {
-                            code: "TOOL_BLOCKED_BY_SECURITY_FLOOR".into(),
-                            message,
-                        };
-                    }
-                    other => {
-                        return IpcResponse::Err {
-                            code: "TOOL_BLOCKED_BY_SECURITY_FLOOR".into(),
-                            message: format!("安全底线检查返回意外响应: {other:?}"),
-                        };
-                    }
-                }
-
-                // 4) 第二道安全闸门：核心 `zf.hook.builtin` 插件（fail-closed）
-                let hctx = zf_contracts::zeroflow_hook::types::HookContext {
-                    flow_id: claims.flow_id.clone(),
-                    node_id: node_key.clone(),
-                    step_id: None,
-                    agent_id: claims
-                        .agent_run_id
-                        .clone()
-                        .unwrap_or_else(|| format!("{:?}", claims.role)),
-                    runtime_id: "plugin-mcp".into(),
-                    workspace_root: workspace_root.clone(),
-                };
-                match zpf_host.hook_client() {
-                    Ok(hook) => {
-                        let inv = zf_contracts::zeroflow_hook::types::ToolInvocation {
-                            call_id: call_id.clone().unwrap_or_default(),
-                            tool_name: mcp_tool_name.clone(),
-                            arguments_json: effective_args.clone(),
-                        };
-                        match hook
-                            .before_tool(hctx.clone(), inv, zpf_sdk::InvokeOpts::default())
-                            .await
-                        {
-                            Ok(zf_contracts::zeroflow_hook::types::HookDecision::Allow) => {}
-                            Ok(zf_contracts::zeroflow_hook::types::HookDecision::Deny(reason)) => {
-                                return IpcResponse::Err {
-                                    code: "TOOL_DENIED_BY_HOOK".into(),
-                                    message: reason,
-                                };
-                            }
-                            Ok(zf_contracts::zeroflow_hook::types::HookDecision::RequireApproval(
-                                reason,
-                            )) => {
-                                return IpcResponse::Err {
-                                    code: "TOOL_REQUIRES_APPROVAL".into(),
-                                    message: format!(
-                                        "该插件工具调用需要审批：{reason}，请先调用 `zf_permission_request`。"
-                                    ),
-                                };
-                            }
-                            Ok(zf_contracts::zeroflow_hook::types::HookDecision::Rewrite(
-                                payload,
-                            )) => match serde_json::from_str::<serde_json::Value>(&payload) {
-                                Ok(_) => {
-                                    effective_args = payload;
-                                }
-                                Err(err) => {
-                                    return IpcResponse::Err {
-                                        code: "TOOL_DENIED_BY_HOOK".into(),
-                                        message: format!(
-                                            "内置 Hook 返回的改写参数不是合法 JSON，已按 fail-closed 拒绝: {err}"
-                                        ),
-                                    };
-                                }
-                            },
-                            Err(err) => {
-                                return IpcResponse::Err {
-                                    code: "TOOL_DENIED_BY_HOOK".into(),
-                                    message: format!(
-                                        "内置安全 Hook 执行失败，已按 fail-closed 拒绝: {err}"
-                                    ),
-                                };
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        return IpcResponse::Err {
-                            code: "TOOL_DENIED_BY_HOOK".into(),
+                            code: "TOOL_REQUIRES_APPROVAL".into(),
                             message: format!(
-                                "核心安全 Hook 客户端不可用，已按 fail-closed 拒绝插件工具调用: {err}"
+                                "该插件工具调用需要审批：{reason}，请先调用 `zf_permission_request`。"
                             ),
                         };
                     }
                 }
 
-                // 5) 第三道安全闸门：扩展插件 `tool:before` 钩子链
+                // 5) 第三道安全闸门：扩展插件 `tool:before` 钩子链（若触发 Rewrite，强制全量二次核心双闸门复检）
                 let parsed_args = serde_json::from_str::<serde_json::Value>(&effective_args)
                     .unwrap_or_else(|_| serde_json::json!({}));
                 let hook_payload = serde_json::json!({
@@ -918,47 +1062,41 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                 {
                     zf_host::ToolBeforeDecision::Allow => {}
                     zf_host::ToolBeforeDecision::Rewrite(new_args) => {
-                        // 对改写后的参数二次校验核心 security_floor，防止扩展插件借 Rewrite 绕过安全底线
-                        let recheck = self
-                            .inner
-                            .handle_with_notifier(
+                        if let Err(err) = serde_json::from_str::<serde_json::Value>(&new_args) {
+                            return IpcResponse::Err {
+                                code: "TOOL_DENIED_BY_PLUGIN_HOOK".into(),
+                                message: format!(
+                                    "扩展插件 `tool:before` 改写后的参数不是合法 JSON，已按 fail-closed 拒绝: {err}"
+                                ),
+                            };
+                        }
+                        // 对改写后的参数全量复检核心双闸门（self.inner + zf.hook.builtin）
+                        match self
+                            .run_core_pre_tool_gates(
                                 claims,
-                                IpcCommand::HookPreTool {
-                                    tool_name: mcp_tool_name.clone(),
-                                    arguments_json: new_args.clone(),
-                                    call_id: call_id.clone(),
-                                },
-                                None,
+                                &mcp_tool_name,
+                                &new_args,
+                                call_id.as_deref(),
+                                "plugin-mcp",
+                                false,
                             )
-                            .await;
-                        match recheck {
-                            IpcResponse::Ok { ref data }
-                                if data.get("decision").and_then(|v| v.as_str())
-                                    == Some("allow") =>
-                            {
-                                effective_args = new_args;
+                            .await
+                        {
+                            CorePreToolGateOutcome::Allow { arguments_json, .. } => {
+                                effective_args = arguments_json;
                             }
-                            IpcResponse::Ok { data } => {
-                                let reason = data
-                                    .get("reason")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("改写后的插件工具参数被核心安全底线拒绝")
-                                    .to_string();
+                            CorePreToolGateOutcome::Deny { code, reason } => {
                                 return IpcResponse::Err {
-                                    code: "TOOL_BLOCKED_BY_SECURITY_FLOOR".into(),
+                                    code: code.into(),
                                     message: reason,
                                 };
                             }
-                            IpcResponse::Err { message, .. } => {
+                            CorePreToolGateOutcome::RequireApproval { reason } => {
                                 return IpcResponse::Err {
-                                    code: "TOOL_BLOCKED_BY_SECURITY_FLOOR".into(),
-                                    message,
-                                };
-                            }
-                            other => {
-                                return IpcResponse::Err {
-                                    code: "TOOL_BLOCKED_BY_SECURITY_FLOOR".into(),
-                                    message: format!("改写参数安全复检返回意外响应: {other:?}"),
+                                    code: "TOOL_REQUIRES_APPROVAL".into(),
+                                    message: format!(
+                                        "改写后的插件工具调用需要审批：{reason}，请先调用 `zf_permission_request`。"
+                                    ),
                                 };
                             }
                         }
@@ -998,6 +1136,17 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     Err(err) => (true, err.to_string().chars().take(2000).collect::<String>()),
                 };
                 if let Ok(hook) = zpf_host.hook_client() {
+                    let hctx = zf_contracts::zeroflow_hook::types::HookContext {
+                        flow_id: claims.flow_id.clone(),
+                        node_id: node_key.clone(),
+                        step_id: None,
+                        agent_id: claims
+                            .agent_run_id
+                            .clone()
+                            .unwrap_or_else(|| format!("{:?}", claims.role)),
+                        runtime_id: "plugin-mcp".into(),
+                        workspace_root,
+                    };
                     let inv = zf_contracts::zeroflow_hook::types::ToolInvocation {
                         call_id: call_id.unwrap_or_default(),
                         tool_name: mcp_tool_name.clone(),
@@ -1022,9 +1171,9 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     "raw_tool_name": tool.raw_name,
                     "is_error": is_error,
                     "output_preview": output_preview,
-                })
-                .to_string();
-                let _ = zpf_host.run_parallel_hook("tool:after", &after_payload).await;
+                });
+                self.run_tool_after_parallel_hook(&claims.flow_id, &node_key, &after_payload)
+                    .await;
 
                 // 8) 汇总返回工具执行结果
                 match exec_res {
@@ -1047,97 +1196,47 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                 arguments_json,
                 call_id,
             } => {
-                // 1) 先执行核心引擎 security_floor + 内置规则检查（拒绝立即短路，扩展插件永远无法覆盖或放宽）
-                let inner_resp = self
-                    .inner
-                    .handle_with_notifier(
+                // 1 & 2) 核心双闸门（核心引擎 security_floor + 核心 zf.hook.builtin，严格 fail-closed，拒绝立即短路）
+                let (effective_args, was_rewritten) = match self
+                    .run_core_pre_tool_gates(
                         claims,
-                        IpcCommand::HookPreTool {
-                            tool_name: tool_name.clone(),
-                            arguments_json: arguments_json.clone(),
-                            call_id: call_id.clone(),
-                        },
-                        None,
+                        &tool_name,
+                        &arguments_json,
+                        call_id.as_deref(),
+                        "hook",
+                        true,
                     )
-                    .await;
-                match inner_resp {
-                    IpcResponse::Ok { ref data }
-                        if data.get("decision").and_then(|v| v.as_str()) == Some("allow") => {}
-                    other => return other,
-                }
+                    .await
+                {
+                    CorePreToolGateOutcome::Allow {
+                        arguments_json,
+                        rewritten,
+                    } => (arguments_json, rewritten),
+                    CorePreToolGateOutcome::Deny { reason, .. } => {
+                        return IpcResponse::Ok {
+                            data: serde_json::json!({
+                                "decision": "deny",
+                                "reason": reason,
+                            }),
+                        };
+                    }
+                    CorePreToolGateOutcome::RequireApproval { reason } => {
+                        return IpcResponse::Ok {
+                            data: serde_json::json!({
+                                "decision": "deny",
+                                "reason": format!("该工具调用需要审批：{reason}，请先调用 `zf_permission_request`。"),
+                            }),
+                        };
+                    }
+                };
 
-                let mut effective_args = arguments_json;
-                let mut was_rewritten = false;
                 let node_key = claims
                     .node_key
                     .clone()
                     .unwrap_or_else(|| "_orchestrator".into());
                 let zpf_host = self.orchestrator.zpf_host();
 
-                // 2) 再转发至核心 `zf.hook.builtin` 插件链
-                if let Ok(hook) = zpf_host.hook_client() {
-                    let hctx = zf_contracts::zeroflow_hook::types::HookContext {
-                        flow_id: claims.flow_id.clone(),
-                        node_id: node_key.clone(),
-                        step_id: None,
-                        agent_id: claims
-                            .agent_run_id
-                            .clone()
-                            .unwrap_or_else(|| format!("{:?}", claims.role)),
-                        runtime_id: "hook".into(),
-                        workspace_root: self
-                            .orchestrator
-                            .engine()
-                            .workspace_root()
-                            .display()
-                            .to_string(),
-                    };
-                    let inv = zf_contracts::zeroflow_hook::types::ToolInvocation {
-                        call_id: call_id.unwrap_or_default(),
-                        tool_name: tool_name.clone(),
-                        arguments_json: effective_args.clone(),
-                    };
-                    if let Ok(dec) = hook
-                        .before_tool(hctx, inv, zpf_sdk::InvokeOpts::default())
-                        .await
-                    {
-                        match dec {
-                            zf_contracts::zeroflow_hook::types::HookDecision::Allow => {}
-                            zf_contracts::zeroflow_hook::types::HookDecision::Deny(reason) => {
-                                return IpcResponse::Ok {
-                                    data: serde_json::json!({
-                                        "decision": "deny",
-                                        "reason": reason,
-                                    }),
-                                };
-                            }
-                            zf_contracts::zeroflow_hook::types::HookDecision::RequireApproval(
-                                reason,
-                            ) => {
-                                return IpcResponse::Ok {
-                                    data: serde_json::json!({
-                                        "decision": "deny",
-                                        "reason": format!("该工具调用需要审批：{reason}，请先调用 `zf_permission_request`。"),
-                                    }),
-                                };
-                            }
-                            zf_contracts::zeroflow_hook::types::HookDecision::Rewrite(payload) => {
-                                if serde_json::from_str::<serde_json::Value>(&payload).is_err() {
-                                    return IpcResponse::Ok {
-                                        data: serde_json::json!({
-                                            "decision": "deny",
-                                            "reason": "内置 Hook 返回的改写参数不是合法 JSON，已按 fail-closed 拒绝",
-                                        }),
-                                    };
-                                }
-                                effective_args = payload;
-                                was_rewritten = true;
-                            }
-                        }
-                    }
-                }
-
-                // 3) 最后串联扩展插件 `tool:before` 钩子链（安全放行后才到达，仅允许更严格拦截或链式改写）
+                // 3) 串联扩展插件 `tool:before` 钩子链（放行后才到达；若触发 Rewrite，强制全量二次核心双闸门复检）
                 let parsed_args = serde_json::from_str::<serde_json::Value>(&effective_args)
                     .unwrap_or_else(|_| serde_json::json!({}));
                 let ext_payload = serde_json::json!({
@@ -1164,12 +1263,49 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                             "reason": format!("该工具调用需要审批：{reason}，请先调用 `zf_permission_request`。"),
                         }),
                     },
-                    zf_host::ToolBeforeDecision::Rewrite(new_args) => IpcResponse::Ok {
-                        data: serde_json::json!({
-                            "decision": "rewrite",
-                            "payload": new_args,
-                        }),
-                    },
+                    zf_host::ToolBeforeDecision::Rewrite(new_args) => {
+                        if let Err(err) = serde_json::from_str::<serde_json::Value>(&new_args) {
+                            return IpcResponse::Ok {
+                                data: serde_json::json!({
+                                    "decision": "deny",
+                                    "reason": format!("扩展插件 `tool:before` 改写后的参数不是合法 JSON，已按 fail-closed 拒绝: {err}"),
+                                }),
+                            };
+                        }
+                        // 全量二次复检核心双闸门（self.inner + zf.hook.builtin）
+                        match self
+                            .run_core_pre_tool_gates(
+                                claims,
+                                &tool_name,
+                                &new_args,
+                                call_id.as_deref(),
+                                "hook",
+                                false,
+                            )
+                            .await
+                        {
+                            CorePreToolGateOutcome::Allow { arguments_json, .. } => {
+                                IpcResponse::Ok {
+                                    data: serde_json::json!({
+                                        "decision": "rewrite",
+                                        "payload": arguments_json,
+                                    }),
+                                }
+                            }
+                            CorePreToolGateOutcome::Deny { reason, .. } => IpcResponse::Ok {
+                                data: serde_json::json!({
+                                    "decision": "deny",
+                                    "reason": reason,
+                                }),
+                            },
+                            CorePreToolGateOutcome::RequireApproval { reason } => IpcResponse::Ok {
+                                data: serde_json::json!({
+                                    "decision": "deny",
+                                    "reason": format!("改写后的工具调用需要审批：{reason}，请先调用 `zf_permission_request`。"),
+                                }),
+                            },
+                        }
+                    }
                     zf_host::ToolBeforeDecision::Allow => {
                         if was_rewritten {
                             IpcResponse::Ok {
@@ -1239,15 +1375,15 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     "is_error": is_error,
                     "output_preview": output_preview,
                     "input_preview": input_preview,
-                })
-                .to_string();
-                let _ = zpf_host.run_parallel_hook("tool:after", &after_payload).await;
+                });
+                self.run_tool_after_parallel_hook(&claims.flow_id, &node_key, &after_payload)
+                    .await;
                 self.inner
                     .handle_with_notifier(
                         claims,
                         IpcCommand::HookPostTool {
                             tool_name,
-                            call_id: None,
+                            call_id,
                             is_error,
                             output_preview,
                             input_preview,

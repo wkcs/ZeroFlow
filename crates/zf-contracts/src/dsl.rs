@@ -1228,9 +1228,13 @@ fn validate_node(node: &NodeSpec) -> Result<(), DslError> {
             });
         }
         let trimmed = raw.trim();
-        let valid_suffix = trimmed.strip_prefix("plugin:").filter(|suffix| {
+        let valid_suffix = (raw == trimmed
+            && !raw.chars().any(char::is_whitespace)
+            && !raw.chars().any(char::is_control))
+        .then(|| raw.strip_prefix("plugin:"))
+        .flatten()
+        .filter(|suffix| {
             !suffix.is_empty()
-                && !raw.chars().any(char::is_control)
                 && suffix
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
@@ -1239,7 +1243,7 @@ fn validate_node(node: &NodeSpec) -> Result<(), DslError> {
             return Err(DslError::InvalidWorkflowStructure {
                 scope: format!("node.{}", node.id),
                 reason: format!(
-                    "节点 `{}` 的 `plugin_node_type` 值 `{raw}` 非法：必须以 `plugin:` 开头且后缀非空，仅允许 `[a-zA-Z0-9_.:-]`",
+                    "节点 `{}` 的 `plugin_node_type` 值 `{raw}` 非法：禁止空白与控制字符，必须以 `plugin:` 开头且后缀非空，仅允许 `[a-zA-Z0-9_.:-]`",
                     node.id
                 ),
             });
@@ -1593,7 +1597,7 @@ pub fn resolve_merged_execution_config(
     let push_mcp_filtered = |dest: &mut Vec<String>, items: &[String]| {
         for item in items {
             let clean = item.trim();
-            if clean == "zeroflow-core" || clean == CORE_PLUGINS_MCP_ID {
+            if crate::namespace::is_core_mcp_id(clean) {
                 continue;
             }
             if !dest.iter().any(|x| x == item) {
@@ -2582,8 +2586,15 @@ nodes:
             Err(DslError::InvalidWorkflowStructure { .. })
         ));
 
-        // 3. 空后缀与非法字符（空白/斜杠）必须被拒绝
-        for bad_type in ["plugin:", "plugin:jira sync", "plugin:jira/sync"] {
+        // 3. 空后缀、首尾空白与非法字符（空白/斜杠）必须被拒绝
+        for bad_type in [
+            "plugin:",
+            " plugin:jira-sync ",
+            "plugin:jira-sync ",
+            " plugin:jira-sync",
+            "plugin:jira sync",
+            "plugin:jira/sync",
+        ] {
             let yaml = format!(
                 r#"
 schema: zeroflow/v1

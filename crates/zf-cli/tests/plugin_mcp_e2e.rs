@@ -57,6 +57,11 @@ impl Extension for E2eMcpExtensionImpl {
                     description: "受钩子拦截保护的高危工具".into(),
                     input_schema_json: r#"{"type":"object","properties":{"action":{"type":"string"}}}"#.into(),
                 },
+                ToolDescriptor {
+                    name: "failing".into(),
+                    description: "模拟执行期报错的工具".into(),
+                    input_schema_json: r#"{"type":"object","properties":{"reason":{"type":"string"}}}"#.into(),
+                },
             ],
             commands: Vec::new(),
             hooks: vec![
@@ -82,6 +87,9 @@ impl Extension for E2eMcpExtensionImpl {
     ) -> zpf_sdk::Result<WitResult<String, String>> {
         TOOL_EXEC_COUNT.fetch_add(1, Ordering::SeqCst);
         *LAST_TOOL_ARGS.lock().unwrap() = Some(args_json.clone());
+        if tool_name == "failing" {
+            return Ok(WitResult::Err(format!("模拟插件工具执行失败: {args_json}")));
+        }
         Ok(WitResult::Ok(format!(
             "exec:{tool_name}|args={args_json}|has_flow={}",
             ctx_json.contains("flow-plugin-mcp-e2e")
@@ -352,6 +360,26 @@ edges:
                 "arguments": { "action": "approve" }
             }
         }),
+        // 显式 arguments: null 应规范化为 "{}" 正常执行
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "zf_test_mcp_demo__echo",
+                "arguments": null
+            }
+        }),
+        // 插件工具执行期返回 Err：返回 isError: true 且仍触发 tool:after (is_error: true)
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "zf_test_mcp_demo__failing",
+                "arguments": { "reason": "upstream_timeout" }
+            }
+        }),
         // 未知插件工具名返回 PLUGIN_TOOL_NOT_FOUND
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -389,8 +417,8 @@ edges:
 
     let out_str = String::from_utf8(plugin_out).unwrap();
     let lines: Vec<&str> = out_str.lines().collect();
-    // 9 个带 id 请求（notifications/initialized 无响应）
-    assert_eq!(lines.len(), 9, "输出行数不符，实际输出:\n{out_str}");
+    // 11 个带 id 请求（notifications/initialized 无响应）
+    assert_eq!(lines.len(), 11, "输出行数不符，实际输出:\n{out_str}");
 
     let responses: std::collections::HashMap<i64, serde_json::Value> = lines
         .iter()
@@ -414,7 +442,11 @@ edges:
     let plugin_tools = extract_tool_names(&list_line);
     assert_eq!(
         plugin_tools,
-        vec!["zf_test_mcp_demo__dangerous", "zf_test_mcp_demo__echo"]
+        vec![
+            "zf_test_mcp_demo__dangerous",
+            "zf_test_mcp_demo__echo",
+            "zf_test_mcp_demo__failing"
+        ]
     );
     for ui_tool in ["zf_ask", "zf_review_request", "zf_permission_request"] {
         assert!(
@@ -466,23 +498,69 @@ edges:
         "{call_missing}"
     );
 
-    // 关键安全断言：只有 id=4 与 id=5 真正执行了工具（2 次），id=6/id=7 被拦截未执行！
+    // id=10: arguments: null 规范化为 "{}" 正常执行
+    let call_null_args = &responses[&10]["result"];
+    assert_eq!(call_null_args["isError"], false, "{call_null_args}");
+    let null_text = call_null_args["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        null_text.contains("args={}"),
+        "显式 arguments: null 应规范化为 {{}} 传入插件，实际: {null_text}"
+    );
+
+    // id=11: 插件工具执行期返回 Err：返回 isError: true 且仍触发 tool:after (is_error: true)
+    let call_fail = &responses[&11]["result"];
+    assert_eq!(call_fail["isError"], true, "{call_fail}");
+    let fail_text = call_fail["content"][0]["text"].as_str().unwrap_or("");
+    assert!(fail_text.contains("PLUGIN_TOOL_EXEC_FAILED"), "{fail_text}");
+    assert!(fail_text.contains("upstream_timeout"), "{fail_text}");
+
+    // 关键安全断言：id=4、id=5、id=10、id=11 共 4 次真正执行了工具，id=6/id=7 被拦截未执行！
     assert_eq!(
         TOOL_EXEC_COUNT.load(Ordering::SeqCst),
-        2,
+        4,
         "被 Deny / RequireApproval 拦截的工具绝不可被执行"
     );
     let after_events = TOOL_AFTER_EVENTS.lock().unwrap().clone();
     assert_eq!(
         after_events.len(),
-        2,
-        "两次成功执行的插件工具调用均应触发 tool:after 审计钩子: {after_events:?}"
+        4,
+        "全部 4 次真实执行的插件工具调用（含报错）均应触发 tool:after 审计钩子: {after_events:?}"
     );
     assert!(
         after_events
             .iter()
             .any(|ev| ev.contains("zf_test_mcp_demo__echo") && ev.contains("raw:rewritten")),
         "tool:after 应记录改写执行后的输出预览: {after_events:?}"
+    );
+    assert!(
+        after_events.iter().any(|ev| ev.contains("zf_test_mcp_demo__failing")
+            && ev.contains("\"is_error\":true")
+            && ev.contains("upstream_timeout")),
+        "插件工具执行失败时也必须触发 tool:after 且标记 is_error=true: {after_events:?}"
+    );
+
+    // 1b. 直接通过 IPC 发送非法 arguments_json 必须返回 INVALID_ARGUMENTS 且不执行目标工具
+    let invalid_args_resp = zf_host::send_ipc_request(
+        &endpoint,
+        &zf_contracts::ipc::IpcEnvelope {
+            token: exec_token.clone(),
+            command: zf_contracts::ipc::IpcCommand::PluginToolCall {
+                tool_name: "zf_test_mcp_demo__echo".into(),
+                arguments_json: "{not-valid-json".into(),
+                call_id: Some("bad-json-1".into()),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(invalid_args_resp, zf_contracts::ipc::IpcResponse::Err { ref code, .. } if code == "INVALID_ARGUMENTS"),
+        "非法 arguments_json 应返回 INVALID_ARGUMENTS，实际: {invalid_args_resp:?}"
+    );
+    assert_eq!(
+        TOOL_EXEC_COUNT.load(Ordering::SeqCst),
+        4,
+        "非法 arguments_json 拦截后绝不可执行目标插件工具"
     );
 
     // 2. 反向隔离断言：zeroflow-ui（run_mcp_loop）仍严格仅暴露 3 个 UI 工具，零污染
