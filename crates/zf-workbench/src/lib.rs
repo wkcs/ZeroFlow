@@ -17,7 +17,8 @@ pub use assets::{
 };
 pub use protocol::{dispatch_rpc, WireMessage, PROTOCOL_VERSION, RPC_FRAME_PREFIX};
 pub use service::{
-    AgentProfileInput, ArtifactPreviewDto, AssetAgentDto, AssetMarketCatalogDto,
+    contains_host_abs_path, sanitize_plugin_ui_asset_error, AgentProfileInput, ArtifactPreviewDto,
+    AssetAgentDto, AssetMarketCatalogDto,
     AssetPluginExportResultDto, AssetPluginSummaryDto, AssetTemplateDto, AssetWorkflowDto,
     ChatAttachmentInput, ChatAttachmentPreviewDto, ExecuteOutcomeDto, ExecutePluginCommandInput,
     ExecutePluginCommandResultDto, ExportCustomAssetPluginInput, FleetAuditBundleDto,

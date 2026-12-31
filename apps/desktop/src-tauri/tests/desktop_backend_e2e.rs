@@ -1254,6 +1254,7 @@ nodes:
         role: zf_contracts::dsl::ReminderRole::Executor,
         session_reminders: &[],
         handoff: None,
+        inject_plugin_mcp: false,
     })
     .unwrap();
     assert!(prep

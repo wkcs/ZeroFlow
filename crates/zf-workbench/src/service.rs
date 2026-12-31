@@ -933,38 +933,120 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-/// 判定字符串是否包含宿主机绝对文件系统路径特征（Unix 根路径 / Windows 盘符 / UNC 路径）。
-fn contains_host_abs_path(msg: &str) -> bool {
-    const UNIX_ROOT_PREFIXES: &[&str] = &[
-        "/Users/",
-        "/home/",
-        "/var/",
-        "/tmp/",
-        "/private/",
-        "/opt/",
-        "/etc/",
-        "/root/",
-        "/Volumes/",
-        "/mnt/",
-        "/srv/",
-        "/usr/",
+/// 判断字符是否构成 Unix 绝对路径前的合法分隔边界（避免误伤 URL `://`、MIME `text/html` 与中文斜杠枚举）。
+fn is_unix_abs_path_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '\'' | '"'
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ':'
+                | '='
+                | ','
+                | ';'
+                | '：'
+                | '（'
+                | '【'
+                | '「'
+                | '『'
+                | '，'
+                | '、'
+                | '；'
+        )
+}
+
+/// 判断字符是否属于 Unix 路径段内的有效字符。
+fn is_unix_abs_path_seg_char(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !ch.is_control()
+        && !matches!(
+            ch,
+            '/' | '\\'
+                | '\''
+                | '"'
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | ';'
+                | '：'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '，'
+                | '、'
+                | '；'
+                | '。'
+        )
+}
+
+/// 判定字符串是否包含宿主机绝对文件系统路径特征（通用 Unix 绝对路径 / 已知系统根 / Windows 盘符 / UNC 路径）。
+///
+/// 供 `zf-workbench` 与桌面端 `zf-plugin://` 协议共享，杜绝两处复制与非标准顶层目录（如 `/data/...`、`/app/...`、
+/// `/Library/...`、`/nix/...`）泄露。
+pub fn contains_host_abs_path(msg: &str) -> bool {
+    const KNOWN_UNIX_TOP_DIRS: &[&str] = &[
+        "Users", "home", "var", "tmp", "private", "opt", "etc", "root", "Volumes", "mnt", "srv",
+        "usr", "Library", "nix", "proc", "sys", "dev", "bin", "sbin",
     ];
-    if UNIX_ROOT_PREFIXES.iter().any(|p| msg.contains(p)) {
-        return true;
-    }
-    // 拦截反引号内任意以 `/` 开头的绝对路径（排除单斜杠或普通相对路径）
-    let mut rest = msg;
-    while let Some((_, after_open)) = rest.split_once('`') {
-        if let Some((quoted, after_close)) = after_open.split_once('`') {
-            if quoted.starts_with('/') && quoted.len() > 1 {
-                return true;
+
+    // 1. 通用 Unix 绝对路径检测：行首或边界符后紧跟 `/<seg1>/<seg2>`、常见系统根目录或反引号内 `/...`
+    let mut prev_char: Option<char> = None;
+    for (idx, ch) in msg.char_indices() {
+        if ch == '/' && prev_char.map_or(true, is_unix_abs_path_boundary) {
+            let after_slash = &msg[idx + 1..];
+            let seg1_len = after_slash
+                .char_indices()
+                .find(|&(_, c)| !is_unix_abs_path_seg_char(c))
+                .map_or(after_slash.len(), |(pos, _)| pos);
+            if seg1_len > 0 {
+                let seg1 = &after_slash[..seg1_len];
+                let rest = &after_slash[seg1_len..];
+                // 反引号内任意 `/<seg>...` 一律视为绝对路径
+                if prev_char == Some('`') {
+                    return true;
+                }
+                // `/<seg1>/<seg2>` 双段及以上通用绝对路径（覆盖 /data/...、/app/...、/Library/...、/nix/... 等）
+                if let Some(after_second_slash) = rest.strip_prefix('/') {
+                    if after_second_slash
+                        .chars()
+                        .next()
+                        .is_some_and(is_unix_abs_path_seg_char)
+                    {
+                        return true;
+                    }
+                }
+                // 单段已知系统根（如 `/tmp`、`/Library` 后接结尾或分隔边界）
+                if KNOWN_UNIX_TOP_DIRS.contains(&seg1)
+                    && rest.chars().next().map_or(true, is_unix_abs_path_boundary)
+                {
+                    return true;
+                }
             }
-            rest = after_close;
-        } else {
-            break;
         }
+        prev_char = Some(ch);
     }
-    // 检测 Windows 盘符路径（如 `C:\`、`D:/`）或 UNC 路径（`\\server\...`）
+
+    // 2. 检测 UNC 路径（`\\server\...`）与 Windows 盘符路径（`C:\`、`D:/` 等）
     if msg.contains("\\\\") {
         return true;
     }
@@ -984,7 +1066,7 @@ fn contains_host_abs_path(msg: &str) -> bool {
 }
 
 /// 对插件 UI 静态资产解析错误做脱敏，确保绝不暴露宿主机绝对路径。
-fn sanitize_plugin_ui_asset_error(raw: &str) -> String {
+pub fn sanitize_plugin_ui_asset_error(raw: &str) -> String {
     // 优先剥离 `根目录 \`<abs-path>\` 不可访问` 中的绝对路径
     let cleaned = if let Some(idx) = raw.find("根目录 `") {
         if let Some(end_rel) = raw[idx + "根目录 `".len()..].find('`') {
@@ -10336,6 +10418,47 @@ interface = "zeroflow.ui/ui-provider@1.0.0"
         let action_err = serde_json::from_value::<InvokePluginUiActionInput>(bad_action)
             .expect_err("InvokePluginUiActionInput 必须拒绝未知字段");
         assert!(action_err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn contains_host_abs_path_and_sanitizer_block_non_standard_unix_and_windows_paths() {
+        for leaky in [
+            "读取 /data/zeroflow/plugins/foo/ui/a.js 失败",
+            "插件 `foo` 根目录 `/Library/ZeroFlow/plugins/bar` 不可访问",
+            "路径 /app/zeroflow/plugins/baz/ui/index.html 不存在",
+            "/nix/store/000abc-plugin/ui/index.html",
+            "错误:/custom_root/sub/file.js",
+            "无法打开 D:\\ZeroFlow\\plugins\\foo\\ui\\index.html",
+            "UNC 路径 \\\\fileserver\\share\\plugin\\ui\\a.js 不可访问",
+        ] {
+            assert!(
+                contains_host_abs_path(leaky),
+                "应识别出宿主机绝对路径: {leaky}"
+            );
+            let sanitized = sanitize_plugin_ui_asset_error(leaky);
+            assert!(
+                !contains_host_abs_path(&sanitized),
+                "脱敏后绝不能保留绝对路径，实际: {sanitized}"
+            );
+            assert!(!sanitized.contains("/data/"));
+            assert!(!sanitized.contains("/Library/"));
+            assert!(!sanitized.contains("/app/"));
+            assert!(!sanitized.contains("/nix/"));
+            assert!(!sanitized.contains("D:\\"));
+        }
+
+        // 合法安全文案（URL / MIME / 相对路径 / 中文斜杠枚举）绝不误杀
+        for safe in [
+            "插件 `foo` UI 静态资产 `ui/dist/index.html` 不存在或不可访问",
+            "Content-Type 为 text/html; charset=utf-8",
+            "请参考 https://example.com/docs/plugin-ui",
+            "本地/远端/离线状态均支持",
+        ] {
+            assert!(
+                !contains_host_abs_path(safe),
+                "合法文案不应被误判为宿主机绝对路径: {safe}"
+            );
+        }
     }
 
     #[tokio::test]

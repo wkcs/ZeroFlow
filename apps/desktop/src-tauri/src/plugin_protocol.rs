@@ -1,12 +1,13 @@
 //! 受控 `zf-plugin://` 自定义协议处理器：为 L2 隔离 `iframe` 插件微前端面板提供安全的 `ui/` 静态资源与严格 CSP 服务。
 
 use std::collections::BTreeSet;
+use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 use tauri::http::header::{self, HeaderValue};
 use tauri::http::{Method, Request, Response, StatusCode};
 use tauri::Manager;
-use zf_workbench::PluginUiAssetDto;
+use zf_workbench::{contains_host_abs_path, PluginUiAssetDto};
 
 use crate::state::{AppRouter, WindowBackend};
 
@@ -164,7 +165,7 @@ pub fn parse_zf_plugin_uri(uri: &str) -> Result<(String, String), String> {
                 .ok_or_else(|| "非法插件资源 URI：缺少插件资源路径".to_string())?
         }
         "zf-plugin" => {
-            if authority == "localhost" {
+            if authority.eq_ignore_ascii_case("localhost") {
                 raw_path
                     .split_once('/')
                     .ok_or_else(|| "非法插件资源 URI：缺少插件资源路径".to_string())?
@@ -238,22 +239,16 @@ fn sanitize_single_csp_host(raw: &str) -> Option<(Option<String>, String)> {
         return None;
     }
 
-    // 拆分可选端口（支持 `[ipv6]:port` 与 `host:port`）
+    // 拆分可选端口（支持标准 `[ipv6]:port` 与 `host:port`）
     let (host, port_opt) = if let Some(after_bracket) = host_port.strip_prefix('[') {
         let (ipv6, tail) = after_bracket.split_once(']')?;
-        if ipv6.is_empty()
-            || !ipv6
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
-        {
-            return None;
-        }
+        let parsed_ipv6: Ipv6Addr = ipv6.parse().ok()?;
         let port = if tail.is_empty() {
             None
         } else {
             Some(tail.strip_prefix(':')?)
         };
-        (format!("[{ipv6}]"), port)
+        (format!("[{parsed_ipv6}]"), port)
     } else if let Some((h, p)) = host_port.rsplit_once(':') {
         if h.contains(':') {
             return None;
@@ -276,7 +271,7 @@ fn sanitize_single_csp_host(raw: &str) -> Option<(Option<String>, String)> {
         }
     }
 
-    if !host.starts_with('[') {
+    let normalized_host = if !host.starts_with('[') {
         if host.is_empty() || host == "*" {
             return None;
         }
@@ -296,11 +291,14 @@ fn sanitize_single_csp_host(raw: &str) -> Option<(Option<String>, String)> {
                 return None;
             }
         }
-    }
+        host.to_ascii_lowercase()
+    } else {
+        host
+    };
 
     let normalized_hp = match port_opt {
-        Some(port) => format!("{host}:{port}"),
-        None => host,
+        Some(port) => format!("{normalized_host}:{port}"),
+        None => normalized_host,
     };
     Some((scheme_prefix, normalized_hp))
 }
@@ -431,67 +429,40 @@ pub fn decode_base64_strict_with_limit(
     Ok(out)
 }
 
-/// 检测字符串是否包含宿主机绝对文件系统路径痕迹（macOS / Linux / Windows / UNC）。
-fn contains_host_abs_path(msg: &str) -> bool {
-    const UNIX_ROOT_PREFIXES: &[&str] = &[
-        "/Users/",
-        "/home/",
-        "/var/",
-        "/tmp/",
-        "/private/",
-        "/opt/",
-        "/etc/",
-        "/root/",
-        "/Volumes/",
-        "/mnt/",
-        "/srv/",
-        "/usr/",
-    ];
-    if UNIX_ROOT_PREFIXES.iter().any(|p| msg.contains(p)) {
-        return true;
-    }
-    let mut rest = msg;
-    while let Some((_, after_open)) = rest.split_once('`') {
-        if let Some((quoted, after_close)) = after_open.split_once('`') {
-            if quoted.starts_with('/') && quoted.len() > 1 {
-                return true;
-            }
-            rest = after_close;
-        } else {
-            break;
-        }
-    }
-    if msg.contains("\\\\") {
-        return true;
-    }
-    let bytes = msg.as_bytes();
-    for i in 0..bytes.len().saturating_sub(2) {
-        if bytes[i].is_ascii_alphabetic()
-            && bytes[i + 1] == b':'
-            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
-        {
-            let prev_is_ident = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
-            if !prev_is_ident {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// 按状态码提供绝对不包含宿主机路径的安全兜底中文错误文案。
+/// 按状态码提供绝对不包含宿主机路径或内部细节的安全兜底中文错误文案。
 fn fallback_error_message(status: StatusCode) -> &'static str {
     match status {
         StatusCode::BAD_REQUEST => "非法的插件 UI 资源请求",
         StatusCode::FORBIDDEN => "无权访问该插件 UI 资源",
         StatusCode::NOT_FOUND => "请求的插件 UI 资源不存在",
         StatusCode::METHOD_NOT_ALLOWED => "不支持的请求方法",
+        StatusCode::BAD_GATEWAY => "远端插件 UI 资源响应异常",
         StatusCode::SERVICE_UNAVAILABLE => "插件 UI 资源服务暂不可用",
         _ => "读取插件 UI 资源失败",
     }
 }
 
-/// 清洗错误文案，确保 HTTP 响应体绝不泄露宿主机绝对文件系统路径。
+/// 将错误文案中的反引号动态片段（`` `...` ``）替换为占位符，防止请求文件名或插件名中的敏感词干扰状态码分类。
+fn strip_backtick_segments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some((before, after_open)) = rest.split_once('`') {
+        out.push_str(before);
+        if let Some((_, after_close)) = after_open.split_once('`') {
+            out.push_str("`<redacted>`");
+            rest = after_close;
+        } else {
+            out.push('`');
+            out.push_str(after_open);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 清洗错误文案，确保 HTTP 响应体绝不泄露宿主机绝对文件系统路径（复用 `zf_workbench::contains_host_abs_path`）。
 pub fn sanitize_error_body(message: &str, status: StatusCode) -> String {
     let trimmed = message.trim();
     if trimmed.is_empty() || contains_host_abs_path(trimmed) {
@@ -500,43 +471,48 @@ pub fn sanitize_error_body(message: &str, status: StatusCode) -> String {
     trimmed.to_string()
 }
 
-/// 将底层资产读取或远端 RPC 错误归类为对应 HTTP 状态码与脱敏后的中文说明。
+/// 将底层资产读取或远端 RPC 错误归类为对应 HTTP 状态码与固定安全中文说明（绝不回显底层/远端原始细节）。
 pub fn classify_asset_error(err: &str) -> (StatusCode, String) {
-    let status = if err.contains("未就绪")
-        || err.contains("已关闭")
-        || err.contains("已断开")
-        || err.contains("未连接")
-        || err.contains("连接失败")
-        || err.contains("超时")
+    let normalized = strip_backtick_segments(err);
+    let status = if normalized.contains("未就绪")
+        || normalized.contains("已关闭")
+        || normalized.contains("已断开")
+        || normalized.contains("未连接")
+        || normalized.contains("连接失败")
+        || normalized.contains("超时")
+        || normalized.contains("正在连接远端主机")
+        || normalized.contains("已中断")
     {
         StatusCode::SERVICE_UNAVAILABLE
-    } else if err.contains("非法")
-        || err.contains("路径穿越")
-        || err.contains("百分号编码")
-        || err.contains("不支持的插件资源")
+    } else if normalized.contains("解析远端") || normalized.contains("远端 RPC 执行失败") {
+        StatusCode::BAD_GATEWAY
+    } else if normalized.contains("非法")
+        || normalized.contains("路径穿越")
+        || normalized.contains("百分号编码")
+        || normalized.contains("不支持的插件资源")
     {
         StatusCode::BAD_REQUEST
-    } else if err.contains("未处于活跃状态")
-        || err.contains("拒绝读取")
-        || err.contains("越界")
-        || err.contains("逃逸")
-        || err.contains("未授权")
-        || err.contains("不是普通")
-        || err.contains("超过大小上限")
+    } else if normalized.contains("未处于活跃状态")
+        || normalized.contains("拒绝读取")
+        || normalized.contains("越界")
+        || normalized.contains("逃逸")
+        || normalized.contains("未授权")
+        || normalized.contains("不是普通")
+        || normalized.contains("超过大小上限")
     {
         StatusCode::FORBIDDEN
-    } else if err.contains("不存在")
-        || err.contains("未找到")
-        || err.contains("缺少合法")
-        || err.contains("根目录")
+    } else if normalized.contains("不存在")
+        || normalized.contains("未找到")
+        || normalized.contains("缺少合法")
+        || normalized.contains("根目录")
     {
         StatusCode::NOT_FOUND
     } else {
         StatusCode::FORBIDDEN
     };
 
-    let safe_msg = sanitize_error_body(err, status);
-    (status, safe_msg)
+    // 统一输出按状态码映射的固定安全中文文案，从根源上保证 0% 路径或内部细节泄露
+    (status, fallback_error_message(status).to_string())
 }
 
 /// 构造正常 `200 OK` 插件静态资产 HTTP 响应（附加严格安全头，支持 `HEAD` 返回空响应体）。
@@ -567,21 +543,40 @@ pub fn build_asset_response(
         })
 }
 
-/// 构造纯文本错误 HTTP 响应（统一设置 `nosniff` 且剥离宿主机绝对路径）。
-pub fn build_error_response(status: StatusCode, message: &str) -> Response<Vec<u8>> {
-    let safe_body = sanitize_error_body(message, status).into_bytes();
-    Response::builder()
+/// 构造纯文本错误 HTTP 响应（支持 `HEAD` 返回空响应体，`405` 自动附加 `Allow: GET, HEAD`）。
+pub fn build_error_response_for_method(
+    status: StatusCode,
+    message: &str,
+    is_head: bool,
+) -> Response<Vec<u8>> {
+    let safe_body = if is_head {
+        Vec::new()
+    } else {
+        sanitize_error_body(message, status).into_bytes()
+    };
+    let mut builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::REFERRER_POLICY, "no-referrer")
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(safe_body)
-        .unwrap_or_else(|_| {
-            let mut fallback = Response::new("插件 UI 资源请求失败".as_bytes().to_vec());
-            *fallback.status_mut() = status;
-            fallback
-        })
+        .header(header::CACHE_CONTROL, "no-store");
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        builder = builder.header(header::ALLOW, "GET, HEAD");
+    }
+    builder.body(safe_body).unwrap_or_else(|_| {
+        let mut fallback = Response::new(if is_head {
+            Vec::new()
+        } else {
+            "插件 UI 资源请求失败".as_bytes().to_vec()
+        });
+        *fallback.status_mut() = status;
+        fallback
+    })
+}
+
+/// 构造纯文本错误 HTTP 响应（默认非 `HEAD` 请求；统一设置 `nosniff` 且剥离宿主机绝对路径）。
+pub fn build_error_response(status: StatusCode, message: &str) -> Response<Vec<u8>> {
+    build_error_response_for_method(status, message, false)
 }
 
 /// Tauri v2 `zf-plugin://` 异步自定义协议入口。
@@ -597,9 +592,10 @@ pub fn handle_zf_plugin_protocol<R: tauri::Runtime>(
 ) {
     let method = request.method().clone();
     if method != Method::GET && method != Method::HEAD {
-        responder.respond(build_error_response(
+        responder.respond(build_error_response_for_method(
             StatusCode::METHOD_NOT_ALLOWED,
             "仅支持 GET 与 HEAD 请求访问插件 UI 资源",
+            false,
         ));
         return;
     }
@@ -609,16 +605,21 @@ pub fn handle_zf_plugin_protocol<R: tauri::Runtime>(
     let (slug, rel_path) = match parse_zf_plugin_uri(&uri_str) {
         Ok(parsed) => parsed,
         Err(err) => {
-            responder.respond(build_error_response(StatusCode::BAD_REQUEST, &err));
+            responder.respond(build_error_response_for_method(
+                StatusCode::BAD_REQUEST,
+                &err,
+                is_head,
+            ));
             return;
         }
     };
 
     let webview_label = ctx.webview_label().to_string();
     let Some(router) = ctx.app_handle().try_state::<AppRouter>() else {
-        responder.respond(build_error_response(
+        responder.respond(build_error_response_for_method(
             StatusCode::SERVICE_UNAVAILABLE,
             "工作台后端尚未就绪，请稍后重试",
+            is_head,
         ));
         return;
     };
@@ -626,9 +627,10 @@ pub fn handle_zf_plugin_protocol<R: tauri::Runtime>(
     let backend = match router.resolve_backend(&webview_label) {
         Ok(b) => b,
         Err(_) => {
-            responder.respond(build_error_response(
+            responder.respond(build_error_response_for_method(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "当前窗口后端会话未就绪或已关闭",
+                is_head,
             ));
             return;
         }
@@ -654,12 +656,17 @@ pub fn handle_zf_plugin_protocol<R: tauri::Runtime>(
                     }
                     Ok(Err(err)) => {
                         let (status, safe_msg) = classify_asset_error(&err);
-                        responder.respond(build_error_response(status, &safe_msg));
+                        #[cfg(debug_assertions)]
+                        eprintln!("[zf-plugin] 本地资产解析失败 ({status}): {err}");
+                        responder.respond(build_error_response_for_method(
+                            status, &safe_msg, is_head,
+                        ));
                     }
                     Err(_) => {
-                        responder.respond(build_error_response(
+                        responder.respond(build_error_response_for_method(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            "读取本地插件 UI 资源任务异常中断",
+                            fallback_error_message(StatusCode::SERVICE_UNAVAILABLE),
+                            is_head,
                         ));
                     }
                 }
@@ -696,13 +703,22 @@ pub fn handle_zf_plugin_protocol<R: tauri::Runtime>(
                             } else {
                                 StatusCode::BAD_GATEWAY
                             };
-                            let safe_msg = sanitize_error_body(&err, status);
-                            responder.respond(build_error_response(status, &safe_msg));
+                            #[cfg(debug_assertions)]
+                            eprintln!("[zf-plugin] 远端资产解码失败 ({status}): {err}");
+                            responder.respond(build_error_response_for_method(
+                                status,
+                                fallback_error_message(status),
+                                is_head,
+                            ));
                         }
                     },
                     Err(err) => {
                         let (status, safe_msg) = classify_asset_error(&err);
-                        responder.respond(build_error_response(status, &safe_msg));
+                        #[cfg(debug_assertions)]
+                        eprintln!("[zf-plugin] 远端资产 RPC 失败 ({status}): {err}");
+                        responder.respond(build_error_response_for_method(
+                            status, &safe_msg, is_head,
+                        ));
                     }
                 }
             });
@@ -741,6 +757,16 @@ mod tests {
         assert_eq!(
             parse_zf_plugin_uri("zf-plugin://my_plugin/ui/dist/style.css").unwrap(),
             ("my_plugin".to_string(), "ui/dist/style.css".to_string())
+        );
+
+        // localhost 与 zf-plugin.localhost 大小写不敏感（RFC 3986 host 规范）
+        assert_eq!(
+            parse_zf_plugin_uri("zf-plugin://LOCALHOST/my_plugin/ui/dist/index.html").unwrap(),
+            ("my_plugin".to_string(), "ui/dist/index.html".to_string())
+        );
+        assert_eq!(
+            parse_zf_plugin_uri("HTTP://ZF-PLUGIN.LOCALHOST/my_plugin/ui/dist/app.js").unwrap(),
+            ("my_plugin".to_string(), "ui/dist/app.js".to_string())
         );
 
         // 合法百分号编码文件名（如空格 %20、百分号 %25）应正常解码
@@ -834,12 +860,16 @@ mod tests {
             "禁止设置 frame-ancestors 'none' 以免拦截宿主 iframe 嵌入: {empty_csp}"
         );
 
-        // 2. 合法主机缺省协议映射为 https + wss；已带合法协议的原样保留；恶意注入彻底清洗
+        // 2. 合法主机缺省协议映射为 https + wss；已带合法协议的原样保留；大小写小写归一化去重；非法 IPv6 与恶意注入彻底清洗
         let mixed_hosts = vec![
-            "api.github.com:443".to_string(),
-            "https://status.example.com".to_string(),
+            "API.GitHub.COM:443".to_string(),
+            "https://Status.Example.COM".to_string(),
             "wss://stream.example.com:8443".to_string(),
-            "api.github.com:443".to_string(), // 去重
+            "api.github.com:443".to_string(), // 大小写去重
+            "[::1]:8080".to_string(),
+            "[0:0::1]:8080".to_string(), // 等价 IPv6 去重
+            "[::::]:8080".to_string(),   // 非法 IPv6
+            "[1.2.3.4]:8080".to_string(), // 非法 IPv6
             "evil.com; script-src *".to_string(),
             "evil.com' 'unsafe-eval'".to_string(),
             "evil.com\r\nX-Injected: 1".to_string(),
@@ -850,10 +880,13 @@ mod tests {
         let csp = build_plugin_csp_header(&mixed_hosts);
         assert!(
             csp.contains(
-                "connect-src https://api.github.com:443 wss://api.github.com:443 https://status.example.com wss://stream.example.com:8443;"
+                "connect-src https://api.github.com:443 wss://api.github.com:443 https://status.example.com wss://stream.example.com:8443 https://[::1]:8080 wss://[::1]:8080;"
             ),
             "合法主机 connect-src 不符预期: {csp}"
         );
+        assert!(!csp.contains("API.GitHub.COM"), "主机名应统一小写归一化: {csp}");
+        assert!(!csp.contains("[::::]"), "非法 IPv6 不得残留: {csp}");
+        assert!(!csp.contains("[1.2.3.4]"), "非法 IPv6 不得残留: {csp}");
         assert!(!csp.contains("evil.com"), "恶意主机不得残留: {csp}");
         assert!(!csp.contains("script-src *"), "绝不允许 CSP 注入: {csp}");
         assert!(!csp.contains("unsafe-eval"), "绝不允许注入 unsafe-eval: {csp}");
@@ -964,11 +997,15 @@ mod tests {
             "nosniff"
         );
 
-        // 错误响应统一安全头且绝不泄露 macOS/Linux/Windows 宿主机绝对路径
+        // 错误响应统一安全头且绝不泄露 macOS/Linux/Windows/非标准顶层目录宿主机绝对路径
         for leaky in [
             "插件 `foo` 根目录 `/Users/alice/Library/ZeroFlow/plugins/foo` 不可访问",
             "无法打开 C:\\Users\\alice\\AppData\\ZeroFlow\\plugins\\foo\\ui\\index.html",
+            "无法打开 D:\\ZeroFlow\\plugins\\foo\\ui\\index.html",
             "路径 /var/folders/xx/tmp/plugin/ui/a.js 不存在",
+            "路径 /data/zeroflow/plugins/foo/ui/a.js 不存在",
+            "路径 /Library/ZeroFlow/plugins/bar 不可访问",
+            "路径 /nix/store/abc-plugin/ui/a.js 不存在",
         ] {
             let err_resp = build_error_response(StatusCode::FORBIDDEN, leaky);
             assert_eq!(err_resp.status(), StatusCode::FORBIDDEN);
@@ -986,14 +1023,48 @@ mod tests {
             let body_str = String::from_utf8(err_resp.body().clone()).unwrap();
             assert!(!body_str.contains("/Users/"), "泄露了 Unix 路径: {body_str}");
             assert!(!body_str.contains("C:\\"), "泄露了 Windows 路径: {body_str}");
+            assert!(!body_str.contains("D:\\"), "泄露了 Windows D 盘路径: {body_str}");
             assert!(!body_str.contains("/var/"), "泄露了临时目录路径: {body_str}");
+            assert!(!body_str.contains("/data/"), "泄露了 /data 路径: {body_str}");
+            assert!(!body_str.contains("/Library/"), "泄露了 /Library 路径: {body_str}");
+            assert!(!body_str.contains("/nix/"), "泄露了 /nix 路径: {body_str}");
         }
 
-        // 错误状态码分类覆盖 400 / 403 / 404 / 503
-        assert_eq!(
-            classify_asset_error("非法插件 UI slug `Bad`").0,
-            StatusCode::BAD_REQUEST
+        // Minor 1: HEAD 错误响应也返回空 body（保留安全头）；405 响应附加 Allow: GET, HEAD
+        let head_err = build_error_response_for_method(
+            StatusCode::NOT_FOUND,
+            "请求的插件 UI 资源不存在",
+            true,
         );
+        assert_eq!(head_err.status(), StatusCode::NOT_FOUND);
+        assert!(head_err.body().is_empty(), "HEAD 错误响应必须返回空 body");
+        assert_eq!(
+            head_err
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            head_err.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/plain; charset=utf-8"
+        );
+
+        let method_err = build_error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "仅支持 GET 与 HEAD 请求访问插件 UI 资源",
+        );
+        assert_eq!(method_err.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            method_err.headers().get(header::ALLOW).unwrap(),
+            "GET, HEAD"
+        );
+
+        // 错误状态码分类覆盖 400 / 403 / 404 / 502 / 503，且屏蔽反引号动态文件名干扰并输出固定安全文案
+        let (st_400, msg_400) = classify_asset_error("非法插件 UI slug `Bad`");
+        assert_eq!(st_400, StatusCode::BAD_REQUEST);
+        assert!(!msg_400.contains("Bad"), "错误响应不得回显动态片段: {msg_400}");
+
         assert_eq!(
             classify_asset_error("插件 `foo` 未处于活跃状态，拒绝提供 UI 静态资产").0,
             StatusCode::FORBIDDEN
@@ -1006,9 +1077,39 @@ mod tests {
             classify_asset_error("插件 `foo` UI 静态资产 `ui/a.js` 不存在或不可访问").0,
             StatusCode::NOT_FOUND
         );
+        // 反引号文件名含敏感状态关键词（未就绪 / 非法 / 越界）不得误判状态码
+        let (st_404_kw1, msg_404_kw1) =
+            classify_asset_error("插件 `foo` UI 静态资产 `ui/dist/未就绪.js` 不存在或不可访问");
+        assert_eq!(st_404_kw1, StatusCode::NOT_FOUND);
+        assert!(!msg_404_kw1.contains("未就绪.js"));
+        assert_eq!(
+            classify_asset_error("插件 `foo` UI 静态资产 `ui/dist/非法越界.js` 不存在").0,
+            StatusCode::NOT_FOUND
+        );
+
+        // 远端建连态 / 中断 -> 503
+        let (st_503_conn, msg_503_conn) =
+            classify_asset_error("正在连接远端主机：dev-box.internal，请稍候重试");
+        assert_eq!(st_503_conn, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!msg_503_conn.contains("dev-box.internal"));
         assert_eq!(
             classify_asset_error("远端窗口 `remote-ssh-1` 会话未就绪或已关闭").0,
             StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            classify_asset_error("远端 SSH 传输通道已中断").0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // 远端响应反序列化失败 / 远端 RPC 执行异常 -> 502
+        let (st_502_parse, msg_502_parse) = classify_asset_error(
+            "解析远端 `resolve_plugin_ui_asset` 响应失败: missing field `body_base64`",
+        );
+        assert_eq!(st_502_parse, StatusCode::BAD_GATEWAY);
+        assert!(!msg_502_parse.contains("body_base64"));
+        assert_eq!(
+            classify_asset_error("远端 RPC 执行失败: internal error").0,
+            StatusCode::BAD_GATEWAY
         );
     }
 }
