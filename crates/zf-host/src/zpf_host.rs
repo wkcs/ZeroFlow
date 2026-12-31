@@ -1185,6 +1185,11 @@ impl ZeroFlowZpfHost {
         &self.plugins_dir
     }
 
+    /// 判断插件名是否属于内核受保护的静态插件（核心插件、宿主驱动或内置加载器）。
+    pub fn is_protected_plugin(&self, name: &str) -> bool {
+        self.embedded.is_protected_plugin(name)
+    }
+
     /// 返回宿主 5 大动态扩展点索引中心引用。
     pub fn extension_hub(&self) -> &ExtensionHub {
         &self.extension_hub

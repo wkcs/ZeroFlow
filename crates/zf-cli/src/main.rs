@@ -559,6 +559,69 @@ enum PluginCmd {
         #[arg(long)]
         workspace_id: Option<String>,
     },
+    /// 管理 `zf.bundle` 环境组合包（列出、导出、应用与 Profile 切换）
+    Bundle {
+        #[command(subcommand)]
+        sub: PluginBundleCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PluginBundleCmd {
+    /// 列出已保存的全部环境组合包
+    List {
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+        #[arg(long)]
+        bundles_dir: Option<PathBuf>,
+    },
+    /// 将当前宿主的普通插件与脱敏非敏感配置导出为 TOML 组合包配方
+    Export {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "0.1.0")]
+        version: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+    },
+    /// 解析并按安全门禁应用本地 TOML/JSON 组合包文件
+    Apply {
+        /// 组合包配方文件路径（TOML 或 JSON）
+        file: PathBuf,
+        #[arg(long)]
+        profile: Option<String>,
+        /// 确认授予组合包中插件清单声明的敏感权限
+        #[arg(long)]
+        approve_permissions: bool,
+        /// 确认允许从 Cargo 源码编译（可能执行 build.rs / proc-macro）
+        #[arg(long)]
+        confirm_cargo_build: bool,
+        /// 可选外部 Ed25519 信任库 JSON 文件路径
+        #[arg(long)]
+        trust_store: Option<PathBuf>,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+        #[arg(long)]
+        bundles_dir: Option<PathBuf>,
+    },
+    /// 在已保存组合包的不同 Profile 间热切换普通插件启停与非敏感配置覆盖
+    Switch {
+        /// 已保存组合包 ID
+        bundle_id: String,
+        /// 目标 Profile 名称（省略时恢复默认基础配置）
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+        #[arg(long)]
+        bundles_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1624,7 +1687,20 @@ fn is_readonly_plugin_subcmd(sub: &PluginCmd) -> bool {
             | PluginCmd::Ext { .. }
             | PluginCmd::Mode { .. }
             | PluginCmd::VerifyLock { .. }
+            | PluginCmd::Bundle {
+                sub: PluginBundleCmd::List { .. } | PluginBundleCmd::Export { .. },
+            }
     )
+}
+
+fn resolve_bundles_dir(plugins_dir: &Path, explicit: Option<&PathBuf>) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir.clone();
+    }
+    if let Some(parent) = plugins_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        return parent.join("bundles");
+    }
+    std::env::temp_dir().join("zeroflow").join("bundles")
 }
 
 async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> Result<()> {
@@ -1663,7 +1739,14 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
         | PluginCmd::Remove { plugins_dir, .. }
         | PluginCmd::VerifyLock { plugins_dir }
         | PluginCmd::Mode { plugins_dir }
-        | PluginCmd::Ext { plugins_dir, .. } => plugins_dir
+        | PluginCmd::Ext { plugins_dir, .. }
+        | PluginCmd::Bundle {
+            sub:
+                PluginBundleCmd::List { plugins_dir, .. }
+                | PluginBundleCmd::Export { plugins_dir, .. }
+                | PluginBundleCmd::Apply { plugins_dir, .. }
+                | PluginBundleCmd::Switch { plugins_dir, .. },
+        } => plugins_dir
             .clone()
             .unwrap_or_else(zf_host::default_plugins_dir),
     };
@@ -1714,7 +1797,7 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
         },
     };
     host.attach_host_services(
-        store,
+        store.clone(),
         zf_vault::SecretVault::new(storage_paths.secrets_dir),
         None,
     );
@@ -2035,6 +2118,261 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
                     println!("{output}");
                 }
             }
+            PluginCmd::Bundle { sub: bundle_sub } => match bundle_sub {
+                PluginBundleCmd::List { bundles_dir, .. } => {
+                    let bdir = resolve_bundles_dir(&plugins_dir, bundles_dir.as_ref());
+                    let bstore = zf_host::BundleStore::new(bdir.clone());
+                    let list = bstore.list()?;
+                    if matches!(output_format, CliOutputFormat::Json) {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else if list.is_empty() {
+                        println!("组合包目录 `{}` 中暂无已保存组合包", bdir.display());
+                    } else {
+                        println!(
+                            "{:<20} {:<24} {:<10} {:<16} {:<8} {:<8} UpdatedAt",
+                            "ID", "Name", "Version", "ActiveProfile", "Plugins", "Assets"
+                        );
+                        println!("{}", "-".repeat(112));
+                        for rec in list {
+                            println!(
+                                "{:<20} {:<24} {:<10} {:<16} {:<8} {:<8} {}",
+                                rec.manifest.id,
+                                rec.manifest.name,
+                                rec.manifest.version,
+                                rec.active_profile.as_deref().unwrap_or("(默认)"),
+                                rec.manifest.plugins.len(),
+                                rec.manifest.asset_packages.len(),
+                                rec.updated_at
+                            );
+                        }
+                    }
+                }
+                PluginBundleCmd::Export {
+                    id,
+                    name,
+                    version,
+                    description,
+                    out,
+                    ..
+                } => {
+                    let asset_packages: Vec<zf_host::BundleAssetRef> = store
+                        .list_asset_plugins()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|rec| zf_host::BundleAssetRef {
+                            id: rec.plugin_id,
+                            version: Some(rec.version),
+                            source: None,
+                            enabled: rec.enabled,
+                        })
+                        .collect();
+                    let (manifest, toml_content) = zf_host::export_current_bundle(
+                        &host,
+                        id,
+                        name,
+                        version,
+                        description,
+                        None,
+                        asset_packages,
+                    )?;
+                    if let Some(out_path) = out {
+                        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty())
+                        {
+                            std::fs::create_dir_all(parent).with_context(|| {
+                                format!("创建导出目标目录 `{}` 失败", parent.display())
+                            })?;
+                        }
+                        std::fs::write(out_path, &toml_content).with_context(|| {
+                            format!("写入导出组合包文件 `{}` 失败", out_path.display())
+                        })?;
+                        if matches!(output_format, CliOutputFormat::Json) {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "manifest": manifest,
+                                    "out": out_path.display().to_string(),
+                                    "toml_content": toml_content,
+                                }))?
+                            );
+                        } else {
+                            println!(
+                                "[OK] 已导出组合包 `{}` (v{}, 插件 {} 项) 至 {}（已自动剥离全部敏感密钥）",
+                                manifest.id,
+                                manifest.version,
+                                manifest.plugins.len(),
+                                out_path.display()
+                            );
+                        }
+                    } else if matches!(output_format, CliOutputFormat::Json) {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "manifest": manifest,
+                                "toml_content": toml_content,
+                            }))?
+                        );
+                    } else {
+                        print!("{toml_content}");
+                    }
+                }
+                PluginBundleCmd::Apply {
+                    file,
+                    profile,
+                    approve_permissions,
+                    confirm_cargo_build,
+                    trust_store,
+                    bundles_dir,
+                    ..
+                } => {
+                    let meta = std::fs::metadata(file).with_context(|| {
+                        format!("无法访问组合包文件 `{}`", file.display())
+                    })?;
+                    if !meta.is_file() {
+                        bail!("组合包路径 `{}` 不是普通文件", file.display());
+                    }
+                    if meta.len() as usize > zf_host::MAX_BUNDLE_CONTENT_BYTES {
+                        bail!(
+                            "组合包文件 `{}` 体积（{} 字节）超过上限（最大 {} 字节）",
+                            file.display(),
+                            meta.len(),
+                            zf_host::MAX_BUNDLE_CONTENT_BYTES
+                        );
+                    }
+                    let raw = std::fs::read_to_string(file).with_context(|| {
+                        format!("读取组合包文件 `{}` 失败", file.display())
+                    })?;
+                    let manifest = zf_host::parse_bundle_manifest(&raw)?;
+                    let installed_assets: std::collections::BTreeSet<String> = store
+                        .list_asset_plugins()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|rec| rec.plugin_id)
+                        .collect();
+                    let bdir = resolve_bundles_dir(&plugins_dir, bundles_dir.as_ref());
+                    let bstore = zf_host::BundleStore::new(bdir);
+                    let outcome = zf_host::apply_bundle(
+                        &host,
+                        &bstore,
+                        manifest,
+                        &zf_host::BundleApplyOptions {
+                            profile: profile.clone(),
+                            approve_permissions: *approve_permissions,
+                            confirm_cargo_build: *confirm_cargo_build,
+                            trust_store_path: trust_store.clone(),
+                        },
+                        &installed_assets,
+                    )
+                    .await?;
+
+                    if matches!(output_format, CliOutputFormat::Json) {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    } else {
+                        println!(
+                            "组合包 `{}` 应用完成（Profile: {}）",
+                            outcome.bundle_id,
+                            outcome.active_profile.as_deref().unwrap_or("(默认)")
+                        );
+                        for item in &outcome.plugin_results {
+                            match item {
+                                zf_host::BundlePluginApplyStatus::Applied {
+                                    plugin_name,
+                                    enabled,
+                                    config_applied,
+                                    warnings,
+                                    ..
+                                } => {
+                                    println!(
+                                        "  [OK] {plugin_name} (enabled={enabled}, config_applied={config_applied})"
+                                    );
+                                    for w in warnings {
+                                        println!("       [告警] {w}");
+                                    }
+                                }
+                                zf_host::BundlePluginApplyStatus::PermissionApprovalRequired {
+                                    plugin_name,
+                                    origin,
+                                    permissions,
+                                    ..
+                                } => {
+                                    println!(
+                                        "  [需要权限审批] {plugin_name} (origin={origin}): {permissions}"
+                                    );
+                                    println!("       请核查风险后附加 `--approve-permissions` 重试。");
+                                }
+                                zf_host::BundlePluginApplyStatus::CargoBuildConfirmationRequired {
+                                    crate_name,
+                                    reasons,
+                                    ..
+                                } => {
+                                    println!(
+                                        "  [需要编译确认] Cargo crate `{crate_name}`: {}",
+                                        reasons.join("；")
+                                    );
+                                    println!("       请确认源码可信后附加 `--confirm-cargo-build` 重试。");
+                                }
+                                zf_host::BundlePluginApplyStatus::Failed {
+                                    spec,
+                                    plugin_name,
+                                    error,
+                                } => {
+                                    let label = plugin_name.as_deref().unwrap_or(spec.as_str());
+                                    println!("  [失败] {label}: {error}");
+                                }
+                            }
+                        }
+                        for w in &outcome.asset_warnings {
+                            println!("  [资产告警] {w}");
+                        }
+                    }
+
+                    if outcome.requires_confirmation {
+                        bail!("组合包 `{}` 应用暂停：存在待审批权限或待确认的 Cargo 构建项", outcome.bundle_id);
+                    }
+                    if !outcome.all_succeeded {
+                        bail!("组合包 `{}` 应用未全部成功，请检查上方失败详情", outcome.bundle_id);
+                    }
+                }
+                PluginBundleCmd::Switch {
+                    bundle_id,
+                    profile,
+                    bundles_dir,
+                    ..
+                } => {
+                    let bdir = resolve_bundles_dir(&plugins_dir, bundles_dir.as_ref());
+                    let bstore = zf_host::BundleStore::new(bdir);
+                    let outcome = zf_host::switch_bundle_profile(
+                        &host,
+                        &bstore,
+                        bundle_id,
+                        profile.as_deref(),
+                    )
+                    .await?;
+                    if matches!(output_format, CliOutputFormat::Json) {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    } else {
+                        println!(
+                            "[OK] 组合包 `{}` 已切换至 Profile `{}`",
+                            outcome.bundle_id,
+                            outcome.active_profile.as_deref().unwrap_or("(默认)")
+                        );
+                        if !outcome.loaded_plugins.is_empty() {
+                            println!("  已热加载: {}", outcome.loaded_plugins.join(", "));
+                        }
+                        if !outcome.unloaded_plugins.is_empty() {
+                            println!("  已热卸载: {}", outcome.unloaded_plugins.join(", "));
+                        }
+                        if !outcome.skipped_core_plugins.is_empty() {
+                            println!(
+                                "  已保护跳过核心插件: {}",
+                                outcome.skipped_core_plugins.join(", ")
+                            );
+                        }
+                        for w in &outcome.warnings {
+                            println!("  [告警] {w}");
+                        }
+                    }
+                }
+            },
         }
         Ok(())
     }

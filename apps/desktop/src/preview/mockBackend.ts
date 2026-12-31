@@ -10,6 +10,7 @@ import type {
   AgentProfile,
   AgentProfileInput,
   AgentSessionRecord,
+  ApplyPluginBundleInput,
   ApprovalRecord,
   ApprovalVerdict,
   ArtifactPreview,
@@ -19,6 +20,9 @@ import type {
   AssetPluginSummary,
   AssetTemplate,
   AutonomyProfile,
+  BundleApplyOutcome,
+  BundlePluginApplyStatus,
+  BundleSwitchOutcome,
   ChatAttachmentPreview,
   ChatAttachmentUpload,
   EdgeRecord,
@@ -29,6 +33,8 @@ import type {
   ExecutePluginCommandInput,
   ExecutePluginCommandResult,
   ExportCustomAssetPluginInput,
+  ExportPluginBundleInput,
+  ExportPluginBundleResult,
   FleetAuditBundle,
   FlowDetail,
   FlowMetricsSummary,
@@ -49,6 +55,9 @@ import type {
   InstallPluginResponse,
   InvokePluginUiActionInput,
   InvokePluginUiActionResult,
+  SavedBundleRecord,
+  SwitchBundleProfileInput,
+  ZfBundleManifest,
   MarketEntry,
   McpTestResult,
   MergedConfigPreview,
@@ -644,6 +653,7 @@ const state: {
   pluginConfigs: Record<string, Record<string, unknown>>;
   pluginSecrets: Record<string, Record<string, string>>;
   pluginUiState: Record<string, { syncCount: number; lastSyncedAt: string; lastAction: string }>;
+  pluginBundles: SavedBundleRecord[];
   agents: AgentProfile[];
   sharedSkills: SharedSkill[];
   sharedMcps: SharedMcpServer[];
@@ -2372,6 +2382,59 @@ const state: {
       lastAction: "初始化检查完成",
     },
   },
+  pluginBundles: [
+    {
+      manifest: {
+        schema: 1,
+        id: "fullstack-review",
+        name: "全栈代码评审套件",
+        version: "1.0.0",
+        description: "内置 PR 摘要扩展与标准配置叠加层，支持在日常评审与极简模式间一键切换",
+        author: "ZeroFlow",
+        plugins: [
+          {
+            spec: "dir:./plugins/zf.ext.pr-summary",
+            name: "zf.ext.pr-summary",
+            enabled: true,
+            config_overlay: {
+              default_base_branch: "main",
+              summary_style: "detailed",
+              max_files: 50,
+            },
+          },
+        ],
+        asset_packages: [
+          {
+            id: "zeroflow-official-core",
+            version: "1.0.0",
+            enabled: true,
+          },
+        ],
+        profiles: {
+          "lightweight": {
+            description: "轻量模式：临时卸载 PR 摘要扩展释放资源",
+            enable_plugins: [],
+            disable_plugins: ["zf.ext.pr-summary"],
+            config_overrides: {},
+          },
+          "strict-review": {
+            description: "严格评审：开启详细风险核对并扫描更多变更文件",
+            enable_plugins: ["zf.ext.pr-summary"],
+            disable_plugins: [],
+            config_overrides: {
+              "zf.ext.pr-summary": {
+                summary_style: "detailed",
+                max_files: 120,
+                include_risk_checklist: true,
+              },
+            },
+          },
+        },
+      },
+      active_profile: null,
+      updated_at: "2026-12-31T08:00:00Z",
+    },
+  ],
   agents: [
     {
       id: "orchestrator",
@@ -4671,6 +4734,276 @@ export const mockBackend = {
         syncCount: nextCount,
         message: `同步完成（累计 ${nextCount} 次）`,
       },
+    };
+  },
+
+  listPluginBundles: async (): Promise<SavedBundleRecord[]> => {
+    return state.pluginBundles
+      .map((rec) => JSON.parse(JSON.stringify(rec)) as SavedBundleRecord)
+      .sort((a, b) => a.manifest.id.localeCompare(b.manifest.id));
+  },
+
+  exportPluginBundle: async (
+    input: ExportPluginBundleInput
+  ): Promise<ExportPluginBundleResult> => {
+    const cleanId = input.id.trim();
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(cleanId)) {
+      throw new Error(`组合包 ID「${cleanId}」非法（仅允许小写字母/数字开头，字符集 [a-z0-9_-]）`);
+    }
+    if (!input.name.trim() || !input.version.trim()) {
+      throw new Error("组合包名称与版本不能为空");
+    }
+
+    const normalPlugins = state.plugins
+      .filter((p) => p.tier !== "core" && p.removable && p.category !== "asset")
+      .map((p) => {
+        const cfg = state.pluginConfigs[p.name] ?? {};
+        const safeOverlay: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(cfg)) {
+          if (v === null || v === undefined) continue;
+          if (typeof v === "string" && (v === "********" || v.startsWith("vault:"))) continue;
+          safeOverlay[k] = v;
+        }
+        return {
+          spec: p.spec || `dir:${p.source_dir || `./plugins/${p.name}`}`,
+          name: p.name,
+          enabled: p.loaded,
+          config_overlay: safeOverlay,
+        };
+      });
+
+    const manifest: ZfBundleManifest = {
+      schema: 1,
+      id: cleanId,
+      name: input.name.trim(),
+      version: input.version.trim(),
+      description: input.description ?? "",
+      author: input.author?.trim() || null,
+      plugins: normalPlugins,
+      asset_packages: input.include_asset_packages
+        ? [
+            {
+              id: "zeroflow-official-core",
+              version: "1.0.0",
+              enabled: true,
+            },
+          ]
+        : [],
+      profiles: {},
+    };
+
+    const lines: string[] = [
+      `schema = ${manifest.schema}`,
+      `id = ${JSON.stringify(manifest.id)}`,
+      `name = ${JSON.stringify(manifest.name)}`,
+      `version = ${JSON.stringify(manifest.version)}`,
+      `description = ${JSON.stringify(manifest.description)}`,
+    ];
+    if (manifest.author) {
+      lines.push(`author = ${JSON.stringify(manifest.author)}`);
+    }
+    for (const p of manifest.plugins) {
+      lines.push(
+        "",
+        "[[plugins]]",
+        `spec = ${JSON.stringify(p.spec)}`,
+        `name = ${JSON.stringify(p.name)}`,
+        `enabled = ${p.enabled}`
+      );
+      const overlayEntries = Object.entries(p.config_overlay);
+      if (overlayEntries.length > 0) {
+        lines.push("", "[plugins.config_overlay]");
+        for (const [k, v] of overlayEntries) {
+          lines.push(`${k} = ${JSON.stringify(v)}`);
+        }
+      }
+    }
+    for (const a of manifest.asset_packages) {
+      lines.push(
+        "",
+        "[[asset_packages]]",
+        `id = ${JSON.stringify(a.id)}`,
+        ...(a.version ? [`version = ${JSON.stringify(a.version)}`] : []),
+        `enabled = ${a.enabled}`
+      );
+    }
+
+    return {
+      manifest,
+      toml_content: `${lines.join("\n")}\n`,
+    };
+  },
+
+  applyPluginBundle: async (input: ApplyPluginBundleInput): Promise<BundleApplyOutcome> => {
+    const raw = input.bundle_content.trim();
+    if (!raw) {
+      throw new Error("组合包内容不能为空");
+    }
+    let manifest: ZfBundleManifest;
+    if (raw.startsWith("{")) {
+      manifest = JSON.parse(raw) as ZfBundleManifest;
+    } else {
+      // 预览模式简易 TOML 标量解析，完整 TOML 由 Rust 后端解析
+      const readStr = (key: string) => {
+        const m = raw.match(new RegExp(`^${key}\\s*=\\s*"([^"]*)"`, "m"));
+        return m ? m[1] : "";
+      };
+      const id = readStr("id");
+      const name = readStr("name");
+      const version = readStr("version") || "0.1.0";
+      if (!id || !name) {
+        throw new Error("组合包 TOML 缺少必填字段 `id` 或 `name`");
+      }
+      manifest = {
+        schema: 1,
+        id,
+        name,
+        version,
+        description: readStr("description"),
+        plugins: [],
+        asset_packages: [],
+        profiles: {},
+      };
+    }
+
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(manifest.id)) {
+      throw new Error(`组合包 ID「${manifest.id}」非法`);
+    }
+
+    const pluginResults: BundlePluginApplyStatus[] = [];
+    let requiresConfirmation = false;
+    for (const entry of manifest.plugins ?? []) {
+      const targetName = entry.name || entry.spec;
+      if (
+        !input.approve_permissions &&
+        (entry.spec.includes("perm") || entry.spec.startsWith("npm:"))
+      ) {
+        requiresConfirmation = true;
+        pluginResults.push({
+          status: "permission_approval_required",
+          spec: entry.spec,
+          plugin_name: targetName,
+          origin: entry.spec,
+          permissions: { net: ["https://api.example.test"] },
+        });
+        continue;
+      }
+      if (!input.confirm_cargo_build && entry.spec.startsWith("cargo:")) {
+        requiresConfirmation = true;
+        pluginResults.push({
+          status: "cargo_build_confirmation_required",
+          spec: entry.spec,
+          crate_name: targetName,
+          reasons: ["该 Cargo 插件包含编译期脚本，需要显式确认"],
+        });
+        continue;
+      }
+      const existing = state.plugins.find((p) => p.name === targetName);
+      if (existing && existing.tier !== "core") {
+        existing.loaded = entry.enabled;
+        existing.state = entry.enabled ? "Active" : "Unloaded";
+      }
+      pluginResults.push({
+        status: "applied",
+        plugin_name: targetName,
+        spec: entry.spec,
+        enabled: entry.enabled,
+        config_applied: Object.keys(entry.config_overlay ?? {}).length > 0,
+        warnings: [],
+      });
+    }
+
+    const allSucceeded =
+      !requiresConfirmation && pluginResults.every((r) => r.status === "applied");
+    if (!requiresConfirmation) {
+      const nextRec: SavedBundleRecord = {
+        manifest,
+        active_profile: input.profile ?? null,
+        updated_at: new Date().toISOString(),
+      };
+      const idx = state.pluginBundles.findIndex((b) => b.manifest.id === manifest.id);
+      if (idx >= 0) {
+        state.pluginBundles[idx] = nextRec;
+      } else {
+        state.pluginBundles.push(nextRec);
+      }
+    }
+
+    return {
+      bundle_id: manifest.id,
+      active_profile: input.profile ?? null,
+      plugin_results: pluginResults,
+      asset_warnings: [],
+      all_succeeded: allSucceeded,
+      requires_confirmation: requiresConfirmation,
+    };
+  },
+
+  switchBundleProfile: async (
+    input: SwitchBundleProfileInput
+  ): Promise<BundleSwitchOutcome> => {
+    const rec = state.pluginBundles.find((b) => b.manifest.id === input.bundle_id);
+    if (!rec) {
+      throw new Error(`未找到已保存的组合包「${input.bundle_id}」`);
+    }
+    const targetProfKey = input.profile?.trim() ? input.profile.trim() : null;
+    const targetProf = targetProfKey ? rec.manifest.profiles[targetProfKey] : null;
+    if (targetProfKey && !targetProf) {
+      throw new Error(`组合包「${input.bundle_id}」中不存在 Profile「${targetProfKey}」`);
+    }
+
+    const loadedPlugins: string[] = [];
+    const unloadedPlugins: string[] = [];
+    const skippedCorePlugins: string[] = [];
+    const warnings: string[] = [];
+
+    const coreNames = new Set(["zf.hook.builtin", "zf.vcs.git", "zf.checker.builtin"]);
+    const names = new Set<string>();
+    for (const p of rec.manifest.plugins) {
+      if (p.name) names.add(p.name);
+    }
+    if (targetProf) {
+      for (const n of targetProf.enable_plugins) names.add(n);
+      for (const n of targetProf.disable_plugins) names.add(n);
+    }
+
+    for (const name of names) {
+      if (coreNames.has(name)) {
+        skippedCorePlugins.push(name);
+        warnings.push(`已跳过核心插件「${name}」（禁止卸载）`);
+        continue;
+      }
+      const baseEntry = rec.manifest.plugins.find((p) => p.name === name);
+      let targetEnabled = baseEntry ? baseEntry.enabled : true;
+      if (targetProf?.enable_plugins.includes(name)) targetEnabled = true;
+      if (targetProf?.disable_plugins.includes(name)) targetEnabled = false;
+
+      const plugin = state.plugins.find((p) => p.name === name);
+      if (!plugin) {
+        warnings.push(`插件「${name}」尚未安装，已跳过`);
+        continue;
+      }
+      if (targetEnabled && !plugin.loaded) {
+        plugin.loaded = true;
+        plugin.state = "Active";
+        loadedPlugins.push(name);
+      } else if (!targetEnabled && plugin.loaded) {
+        plugin.loaded = false;
+        plugin.state = "Unloaded";
+        unloadedPlugins.push(name);
+      }
+    }
+
+    rec.active_profile = targetProfKey;
+    rec.updated_at = new Date().toISOString();
+
+    return {
+      bundle_id: rec.manifest.id,
+      active_profile: targetProfKey,
+      loaded_plugins: loadedPlugins,
+      unloaded_plugins: unloadedPlugins,
+      skipped_core_plugins: skippedCorePlugins,
+      warnings,
     };
   },
 

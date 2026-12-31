@@ -9,6 +9,7 @@ import type {
   AgentSessionRecord,
   ApprovalRecord,
   ApprovalVerdict,
+  ApplyPluginBundleInput,
   ArtifactPreview,
   ArtifactVersionRecord,
   AssetMarketCatalog,
@@ -17,6 +18,8 @@ import type {
   AssetTemplate,
   ActionItemRecord,
   ActionItemStatus,
+  BundleApplyOutcome,
+  BundleSwitchOutcome,
   BotAuditLogRecord,
   BotConfig,
   BotDetailView,
@@ -55,6 +58,8 @@ import type {
   EvalCaseRecord,
   EvalSuiteReport,
   ExportCustomAssetPluginInput,
+  ExportPluginBundleInput,
+  ExportPluginBundleResult,
   FleetAuditBundle,
   FlowDetail,
   FlowMetricsSummary,
@@ -78,6 +83,8 @@ import type {
   InstallPluginResponse,
   InvokePluginUiActionInput,
   InvokePluginUiActionResult,
+  SavedBundleRecord,
+  SwitchBundleProfileInput,
   MarketEntry,
   McpTestResult,
   MergedConfigPreview,
@@ -658,6 +665,22 @@ export const api = {
     isTauriEnv()
       ? call<InvokePluginUiActionResult>("invoke_plugin_ui_action", { input })
       : mockBackend.invokePluginUiAction(input),
+  listPluginBundles: () =>
+    isTauriEnv()
+      ? call<SavedBundleRecord[]>("list_plugin_bundles")
+      : mockBackend.listPluginBundles(),
+  exportPluginBundle: (input: ExportPluginBundleInput) =>
+    isTauriEnv()
+      ? call<ExportPluginBundleResult>("export_plugin_bundle", { input })
+      : mockBackend.exportPluginBundle(input),
+  applyPluginBundle: (input: ApplyPluginBundleInput) =>
+    isTauriEnv()
+      ? call<BundleApplyOutcome>("apply_plugin_bundle", { input })
+      : mockBackend.applyPluginBundle(input),
+  switchBundleProfile: (input: SwitchBundleProfileInput) =>
+    isTauriEnv()
+      ? call<BundleSwitchOutcome>("switch_bundle_profile", { input })
+      : mockBackend.switchBundleProfile(input),
 
   listRuntimeConfigs: () =>
     isTauriEnv() ? call<RuntimeView[]>("list_runtime_configs") : mockBackend.listRuntimeConfigs(),

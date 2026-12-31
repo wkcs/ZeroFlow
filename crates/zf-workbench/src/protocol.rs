@@ -4,10 +4,11 @@ use serde::{Deserialize, Serialize};
 use zf_contracts::model::ApprovalVerdict;
 
 use crate::service::{
-    AgentProfileInput, ChatAttachmentInput, EffectiveNodeConfigInput, ExecutePluginCommandInput,
-    HostInfoDto, InstallPluginSpecInput, InvokePluginUiActionInput, MarketPublishParams,
-    NodeOverrideInput, RenderPluginUiInput, RuntimeConfigInput, SavePluginConfigInput,
-    SaveSharedSkillInput, SharedMcpInput, WorkspaceConfigInput,
+    AgentProfileInput, ApplyPluginBundleInput, ChatAttachmentInput, EffectiveNodeConfigInput,
+    ExecutePluginCommandInput, ExportPluginBundleInput, HostInfoDto, InstallPluginSpecInput,
+    InvokePluginUiActionInput, MarketPublishParams, NodeOverrideInput, RenderPluginUiInput,
+    RuntimeConfigInput, SavePluginConfigInput, SaveSharedSkillInput, SharedMcpInput,
+    SwitchBundleProfileInput, WorkspaceConfigInput,
 };
 use crate::state::WorkbenchBackend;
 
@@ -937,6 +938,40 @@ pub async fn dispatch_rpc(
             }
             let p: P = parse_params(params)?;
             to_json(backend.svc_resolve_plugin_ui_asset_dto(&p.plugin_slug, &p.rel_path)?)
+        }
+        "list_plugin_bundles" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {}
+            let _: P = parse_optional_params(params)?;
+            to_json(backend.svc_list_plugin_bundles()?)
+        }
+        "export_plugin_bundle" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                input: ExportPluginBundleInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_export_plugin_bundle(p.input)?)
+        }
+        "apply_plugin_bundle" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                input: ApplyPluginBundleInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_apply_plugin_bundle(p.input).await?)
+        }
+        "switch_bundle_profile" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                input: SwitchBundleProfileInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_switch_bundle_profile(p.input).await?)
         }
         "list_runtime_configs" => to_json(backend.svc_list_runtime_configs()?),
         "scan_runtime" => {

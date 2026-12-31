@@ -187,6 +187,59 @@ pub struct PluginUiAssetDto {
     pub allowed_net_hosts: Vec<String>,
 }
 
+fn default_bundle_export_version() -> String {
+    "0.1.0".to_string()
+}
+
+fn default_bundle_include_assets() -> bool {
+    true
+}
+
+/// 导出 `zf.bundle` 组合包入参 DTO（严格拒绝未知字段）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPluginBundleInput {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_bundle_export_version")]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default = "default_bundle_include_assets")]
+    pub include_asset_packages: bool,
+}
+
+/// 导出 `zf.bundle` 组合包返回结果 DTO。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportPluginBundleResultDto {
+    pub manifest: zf_host::ZfBundleManifest,
+    pub toml_content: String,
+}
+
+/// 应用 `zf.bundle` 组合包入参 DTO（严格拒绝未知字段，严禁暴露 `trust_store_path`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyPluginBundleInput {
+    pub bundle_content: String,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub approve_permissions: bool,
+    #[serde(default)]
+    pub confirm_cargo_build: bool,
+}
+
+/// 切换组合包 Profile 入参 DTO（严格拒绝未知字段）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchBundleProfileInput {
+    pub bundle_id: String,
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
 /// 资产插件摘要 DTO（用于资产集市与插件管理视图）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetPluginSummaryDto {
@@ -6325,6 +6378,125 @@ impl WorkbenchBackend {
         })
     }
 
+    /// 返回 `$ZEROFLOW_HOME/bundles` 组合包持久化存储实例。
+    fn bundle_store(&self) -> zf_host::BundleStore {
+        zf_host::BundleStore::new(self.data_dir.join("bundles"))
+    }
+
+    /// 按 ID 升序列出全部已保存的 `zf.bundle` 环境组合包。
+    pub fn svc_list_plugin_bundles(&self) -> Result<Vec<zf_host::SavedBundleRecord>, String> {
+        self.bundle_store().list().map_err(|e| e.to_string())
+    }
+
+    /// 将当前宿主的普通插件、脱敏非敏感配置（自动剥离全部 `x-secret` 与 `vault:`）及可选资产包导出为 TOML 配方。
+    pub fn svc_export_plugin_bundle(
+        &self,
+        input: ExportPluginBundleInput,
+    ) -> Result<ExportPluginBundleResultDto, String> {
+        let asset_packages = if input.include_asset_packages {
+            self.store
+                .list_asset_plugins()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|rec| zf_host::BundleAssetRef {
+                    id: rec.plugin_id,
+                    version: Some(rec.version),
+                    source: None,
+                    enabled: rec.enabled,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (manifest, toml_content) = zf_host::export_current_bundle(
+            &self.zpf_host,
+            &input.id,
+            &input.name,
+            &input.version,
+            &input.description,
+            input.author.as_deref(),
+            asset_packages,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(ExportPluginBundleResultDto {
+            manifest,
+            toml_content,
+        })
+    }
+
+    /// 解析并按安全门禁应用 `zf.bundle` 组合包（绝不绕过 `SecurityPolicy`，严禁接受外部 `trust_store_path`）。
+    pub async fn svc_apply_plugin_bundle(
+        &self,
+        input: ApplyPluginBundleInput,
+    ) -> Result<zf_host::BundleApplyOutcome, String> {
+        let manifest =
+            zf_host::parse_bundle_manifest(&input.bundle_content).map_err(|e| e.to_string())?;
+        let installed_asset_ids: BTreeSet<String> = self
+            .store
+            .list_asset_plugins()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|rec| rec.plugin_id)
+            .collect();
+        let opts = zf_host::BundleApplyOptions {
+            profile: input.profile,
+            approve_permissions: input.approve_permissions,
+            confirm_cargo_build: input.confirm_cargo_build,
+            trust_store_path: None,
+        };
+        let outcome = zf_host::apply_bundle(
+            &self.zpf_host,
+            &self.bundle_store(),
+            manifest,
+            &opts,
+            &installed_asset_ids,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let has_applied = outcome
+            .plugin_results
+            .iter()
+            .any(|r| matches!(r, zf_host::BundlePluginApplyStatus::Applied { .. }));
+        if has_applied || !outcome.requires_confirmation {
+            let _ = crate::state::sync_loaded_runtime_configs(&self.store, &self.zpf_host);
+            let _ = self.event_tx.send(crate::state::WorkbenchEvent {
+                event: "zeroflow://plugins-changed".into(),
+                payload: serde_json::json!({
+                    "action": "bundle_applied",
+                    "bundle_id": outcome.bundle_id,
+                    "profile": outcome.active_profile,
+                }),
+            });
+        }
+        Ok(outcome)
+    }
+
+    /// 在已保存组合包的 Profile 之间热切换普通插件启停与非敏感配置覆盖（硬保护核心静态插件）。
+    pub async fn svc_switch_bundle_profile(
+        &self,
+        input: SwitchBundleProfileInput,
+    ) -> Result<zf_host::BundleSwitchOutcome, String> {
+        let outcome = zf_host::switch_bundle_profile(
+            &self.zpf_host,
+            &self.bundle_store(),
+            &input.bundle_id,
+            input.profile.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = crate::state::sync_loaded_runtime_configs(&self.store, &self.zpf_host);
+        let _ = self.event_tx.send(crate::state::WorkbenchEvent {
+            event: "zeroflow://plugins-changed".into(),
+            payload: serde_json::json!({
+                "action": "bundle_profile_switched",
+                "bundle_id": outcome.bundle_id,
+                "profile": outcome.active_profile,
+            }),
+        });
+        Ok(outcome)
+    }
+
     pub fn svc_list_runtime_configs(&self) -> Result<Vec<RuntimeViewDto>, String> {
         let configs = self.store.list_runtime_configs().map_err(|e| e.to_string())?;
         Ok(configs
@@ -10788,6 +10960,283 @@ interface = "zeroflow.ui/ui-provider@1.0.0"
             ),
         ];
         for (method, bad_params) in bad_rpc_cases {
+            let err = crate::protocol::dispatch_rpc(&backend, method, bad_params)
+                .await
+                .expect_err(&format!("RPC `{method}` 必须拒绝未知字段"));
+            assert!(
+                err.contains("RPC 参数解析失败") && err.contains("unknown field"),
+                "RPC `{method}` 未知字段错误不符预期: {err}"
+            );
+        }
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_rpc_handles_all_four_plugin_bundle_endpoints_and_deny_unknown_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let builtins_dir = tmp.path().join("builtins");
+        std::fs::create_dir_all(&builtins_dir).unwrap();
+
+        let backend = WorkbenchBackend::boot(data_dir, builtins_dir)
+            .await
+            .expect("工作台应能正常启动");
+
+        // 构造免构建本地 JS 扩展插件
+        let plugin_src = tmp.path().join("wb-bundle-js");
+        std::fs::create_dir_all(&plugin_src).unwrap();
+        std::fs::write(
+            plugin_src.join("package.json"),
+            r#"{
+  "name": "@demo/wb-bundle-ext",
+  "version": "0.1.0",
+  "description": "Workbench Bundle RPC 测试插件",
+  "main": "./index.mjs",
+  "zeroflow": {
+    "permissions": { "net": ["https://api.wb.test"] },
+    "displayName": "WB Bundle Ext",
+    "loader": "js",
+    "provides": ["zeroflow.extension/extension@1.0.0"],
+    "requires": ["zeroflow.host/host-api@^1.0"]
+  }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_src.join("index.mjs"),
+            r#"
+import { defineZeroFlowPlugin } from "@zeroflow/plugin-sdk";
+export default defineZeroFlowPlugin(async (ctx) => {
+  ctx.settingsSchema({
+    type: "object",
+    properties: {
+      endpoint: { type: "string", title: "接口地址" },
+      api_key: { type: "string", title: "密钥", "x-secret": true }
+    }
+  });
+});
+"#,
+        )
+        .unwrap();
+
+        // 1. list_plugin_bundles：支持 Value::Null 与 {}
+        for empty_params in [serde_json::Value::Null, serde_json::json!({})] {
+            let list_val =
+                crate::protocol::dispatch_rpc(&backend, "list_plugin_bundles", empty_params)
+                    .await
+                    .expect("list_plugin_bundles 应成功");
+            assert_eq!(list_val.as_array().unwrap().len(), 0);
+        }
+
+        // 2. apply_plugin_bundle：先触发权限审批暂停，再审批通过成功应用
+        let spec_str = format!("dir:{}", plugin_src.display());
+        let bundle_toml = format!(
+            r#"
+schema = 1
+id = "wb-suite"
+name = "工作台测试套件"
+version = "1.0.0"
+description = "RPC 闭环验证"
+
+[[plugins]]
+spec = {spec:?}
+name = "@demo/wb-bundle-ext"
+enabled = true
+
+[plugins.config_overlay]
+endpoint = "https://wb.example.test"
+
+[profiles.quiet]
+description = "安静模式"
+disable_plugins = ["@demo/wb-bundle-ext", "zf.hook.builtin"]
+"#,
+            spec = spec_str
+        );
+
+        let pending_val = crate::protocol::dispatch_rpc(
+            &backend,
+            "apply_plugin_bundle",
+            serde_json::json!({
+                "input": {
+                    "bundle_content": bundle_toml,
+                    "approve_permissions": false,
+                    "confirm_cargo_build": false
+                }
+            }),
+        )
+        .await
+        .expect("apply_plugin_bundle 首次应返回待确认结构化结果");
+        assert_eq!(pending_val["requires_confirmation"], true);
+        assert_eq!(pending_val["all_succeeded"], false);
+
+        let applied_val = crate::protocol::dispatch_rpc(
+            &backend,
+            "apply_plugin_bundle",
+            serde_json::json!({
+                "input": {
+                    "bundle_content": bundle_toml,
+                    "approve_permissions": true,
+                    "confirm_cargo_build": false
+                }
+            }),
+        )
+        .await
+        .expect("批准权限后 apply_plugin_bundle 应成功");
+        assert_eq!(applied_val["all_succeeded"], true);
+        assert_eq!(applied_val["requires_confirmation"], false);
+
+        // 3. list_plugin_bundles 应包含已落盘的 wb-suite
+        let listed_after = crate::protocol::dispatch_rpc(
+            &backend,
+            "list_plugin_bundles",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("应用后 list_plugin_bundles 应成功");
+        let arr = listed_after.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["manifest"]["id"], "wb-suite");
+
+        // 4. export_plugin_bundle 返回规范 TOML
+        let exported_val = crate::protocol::dispatch_rpc(
+            &backend,
+            "export_plugin_bundle",
+            serde_json::json!({
+                "input": {
+                    "id": "wb-exported",
+                    "name": "导出配方",
+                    "version": "0.1.0",
+                    "description": "自动化导出",
+                    "include_asset_packages": true
+                }
+            }),
+        )
+        .await
+        .expect("export_plugin_bundle 应成功");
+        assert_eq!(exported_val["manifest"]["id"], "wb-exported");
+        let exported_toml = exported_val["toml_content"].as_str().unwrap();
+        assert!(exported_toml.contains("@demo/wb-bundle-ext"));
+        assert!(exported_toml.contains("https://wb.example.test"));
+
+        // 5. switch_bundle_profile 切换至 quiet 并保护核心插件
+        let switched_val = crate::protocol::dispatch_rpc(
+            &backend,
+            "switch_bundle_profile",
+            serde_json::json!({
+                "input": {
+                    "bundle_id": "wb-suite",
+                    "profile": "quiet"
+                }
+            }),
+        )
+        .await
+        .expect("switch_bundle_profile 应成功");
+        assert_eq!(switched_val["active_profile"], "quiet");
+        assert_eq!(
+            switched_val["unloaded_plugins"],
+            serde_json::json!(["@demo/wb-bundle-ext"])
+        );
+        assert_eq!(
+            switched_val["skipped_core_plugins"],
+            serde_json::json!(["zf.hook.builtin"])
+        );
+
+        // 切回默认基础配置（profile: null）重新加载
+        let restored_val = crate::protocol::dispatch_rpc(
+            &backend,
+            "switch_bundle_profile",
+            serde_json::json!({
+                "input": {
+                    "bundle_id": "wb-suite",
+                    "profile": null
+                }
+            }),
+        )
+        .await
+        .expect("切回基础 Profile 应成功");
+        assert!(restored_val["active_profile"].is_null());
+        assert_eq!(
+            restored_val["loaded_plugins"],
+            serde_json::json!(["@demo/wb-bundle-ext"])
+        );
+
+        // 6. 严格 deny_unknown_fields（重点验证 apply_plugin_bundle 绝不接受 trust_store_path）
+        let bad_cases = [
+            (
+                "list_plugin_bundles",
+                serde_json::json!({ "extra": true }),
+            ),
+            (
+                "export_plugin_bundle",
+                serde_json::json!({
+                    "input": {
+                        "id": "x",
+                        "name": "x",
+                        "version": "0.1.0",
+                        "description": "",
+                        "include_asset_packages": false
+                    },
+                    "extra": 1
+                }),
+            ),
+            (
+                "export_plugin_bundle",
+                serde_json::json!({
+                    "input": {
+                        "id": "x",
+                        "name": "x",
+                        "version": "0.1.0",
+                        "description": "",
+                        "include_asset_packages": false,
+                        "rogue": "bad"
+                    }
+                }),
+            ),
+            (
+                "apply_plugin_bundle",
+                serde_json::json!({
+                    "input": {
+                        "bundle_content": bundle_toml,
+                        "approve_permissions": false,
+                        "confirm_cargo_build": false,
+                        "trust_store_path": "/tmp/evil-trust.json"
+                    }
+                }),
+            ),
+            (
+                "apply_plugin_bundle",
+                serde_json::json!({
+                    "input": {
+                        "bundle_content": bundle_toml,
+                        "approve_permissions": false,
+                        "confirm_cargo_build": false
+                    },
+                    "trust_store_path": "/tmp/evil-trust.json"
+                }),
+            ),
+            (
+                "switch_bundle_profile",
+                serde_json::json!({
+                    "input": {
+                        "bundle_id": "wb-suite",
+                        "profile": "quiet",
+                        "rogue": true
+                    }
+                }),
+            ),
+            (
+                "switch_bundle_profile",
+                serde_json::json!({
+                    "input": {
+                        "bundle_id": "wb-suite",
+                        "profile": "quiet"
+                    },
+                    "extra": true
+                }),
+            ),
+        ];
+        for (method, bad_params) in bad_cases {
             let err = crate::protocol::dispatch_rpc(&backend, method, bad_params)
                 .await
                 .expect_err(&format!("RPC `{method}` 必须拒绝未知字段"));

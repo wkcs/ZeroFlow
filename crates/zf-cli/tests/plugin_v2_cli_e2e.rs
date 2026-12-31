@@ -721,3 +721,332 @@ fn plugin_ext_and_cmd_e2e() {
         "缺少选项值时 stderr 应包含明确中文提示，实际: {missing_stderr}"
     );
 }
+
+#[test]
+fn plugin_bundle_export_apply_list_switch_and_readonly_safety_e2e() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let empty_bundled = tmp.path().join("empty_bundled");
+    fs::create_dir_all(&empty_bundled).unwrap();
+
+    // 1. 只读子命令 `bundle list` 与 `bundle export` 绝不在上层目录创建空 secrets/ 或 bundles/ 目录
+    let ro_tmp = tempfile::tempdir().expect("创建只读目录失败");
+    let ro_plugins = ro_tmp.path().join("plugins");
+    fs::create_dir_all(&ro_plugins).unwrap();
+    let ro_plugins_arg = ro_plugins.to_string_lossy().to_string();
+
+    let ro_list_out = run_zf_isolated(
+        &[
+            "plugin",
+            "bundle",
+            "list",
+            "--plugins-dir",
+            &ro_plugins_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        ro_list_out.status.success(),
+        "`zf plugin bundle list` 应成功，stderr={}",
+        String::from_utf8_lossy(&ro_list_out.stderr)
+    );
+    let ro_list_json: serde_json::Value =
+        serde_json::from_slice(&ro_list_out.stdout).expect("bundle list 输出应为合法 JSON");
+    assert_eq!(ro_list_json.as_array().unwrap().len(), 0);
+    assert!(
+        !ro_tmp.path().join("secrets").exists(),
+        "`bundle list` 绝不能创建空的 secrets/ 目录"
+    );
+    assert!(
+        !ro_tmp.path().join("bundles").exists(),
+        "`bundle list` 绝不能创建空的 bundles/ 目录"
+    );
+
+    let ro_export_out = run_zf_isolated(
+        &[
+            "plugin",
+            "bundle",
+            "export",
+            "--id",
+            "ro-empty",
+            "--name",
+            "只读导出",
+            "--plugins-dir",
+            &ro_plugins_arg,
+            "--format",
+            "text",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        ro_export_out.status.success(),
+        "`zf plugin bundle export` 应成功，stderr={}",
+        String::from_utf8_lossy(&ro_export_out.stderr)
+    );
+    let ro_toml = String::from_utf8_lossy(&ro_export_out.stdout);
+    assert!(ro_toml.contains("id = \"ro-empty\""));
+    assert!(
+        !ro_tmp.path().join("secrets").exists(),
+        "`bundle export` 绝不能创建空的 secrets/ 目录"
+    );
+    assert!(
+        !ro_tmp.path().join("bundles").exists(),
+        "`bundle export` 绝不能创建空的 bundles/ 目录"
+    );
+
+    // 2. 构造带权限与 settings_schema 的本地 JS 扩展插件
+    let src_dir = tmp.path().join("cli-bundle-js");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        src_dir.join("package.json"),
+        r#"{
+  "name": "@demo/cli-bundle-js",
+  "version": "0.1.0",
+  "description": "CLI 组合包端到端测试插件",
+  "main": "./index.mjs",
+  "zeroflow": {
+    "permissions": { "net": ["https://api.cli-bundle.test"] },
+    "displayName": "CLI Bundle Demo",
+    "loader": "js",
+    "provides": ["zeroflow.extension/extension@1.0.0"],
+    "requires": ["zeroflow.host/host-api@^1.0"]
+  }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("index.mjs"),
+        r#"
+import { defineZeroFlowPlugin } from "@zeroflow/plugin-sdk";
+export default defineZeroFlowPlugin(async (ctx) => {
+  ctx.settingsSchema({
+    type: "object",
+    properties: {
+      endpoint: { type: "string", title: "服务地址" },
+      api_key: { type: "string", title: "密钥", "x-secret": true }
+    }
+  });
+});
+"#,
+    )
+    .unwrap();
+
+    let home_dir = tmp.path().join("home");
+    let plugins_dir = home_dir.join("plugins");
+    let bundles_dir = home_dir.join("bundles");
+    fs::create_dir_all(&plugins_dir).unwrap();
+    // 预先创建空 desktop.db 使 CLI 读写子命令稳定复用持久 Store 与 SecretVault
+    let _ = zf_store::Store::open(&home_dir.join("desktop.db")).expect("初始化测试 desktop.db 失败");
+
+    let bundle_file = tmp.path().join("cli-suite.bundle.toml");
+    let spec_str = format!("dir:{}", src_dir.display());
+    fs::write(
+        &bundle_file,
+        format!(
+            r#"
+schema = 1
+id = "cli-suite"
+name = "CLI 研发套件"
+version = "1.0.0"
+description = "CLI 端到端闭环验证"
+
+[[plugins]]
+spec = {spec:?}
+name = "@demo/cli-bundle-js"
+enabled = true
+
+[plugins.config_overlay]
+endpoint = "https://cli-bundle.example.test"
+
+[profiles.quiet]
+description = "静默模式"
+disable_plugins = ["@demo/cli-bundle-js", "zf.hook.builtin"]
+"#,
+            spec = spec_str
+        ),
+    )
+    .unwrap();
+
+    let plugins_arg = plugins_dir.to_string_lossy().to_string();
+    let bundles_arg = bundles_dir.to_string_lossy().to_string();
+    let bundle_file_arg = bundle_file.to_string_lossy().to_string();
+
+    // 3. 未传 --approve-permissions 时应返回非 0 并输出待审批 JSON
+    let pending_out = run_zf_isolated(
+        &[
+            "plugin",
+            "bundle",
+            "apply",
+            &bundle_file_arg,
+            "--plugins-dir",
+            &plugins_arg,
+            "--bundles-dir",
+            &bundles_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        !pending_out.status.success(),
+        "未审批权限时 `bundle apply` 必须返回非 0 退出码"
+    );
+    let pending_json: serde_json::Value =
+        serde_json::from_slice(&pending_out.stdout).expect("待审批 apply 输出应为合法 JSON");
+    assert_eq!(pending_json["requires_confirmation"], true);
+    assert!(!bundles_dir.join("cli-suite.json").exists());
+
+    // 4. 传入 --approve-permissions 后成功应用并落盘
+    let apply_out = run_zf_isolated(
+        &[
+            "plugin",
+            "bundle",
+            "apply",
+            &bundle_file_arg,
+            "--approve-permissions",
+            "--plugins-dir",
+            &plugins_arg,
+            "--bundles-dir",
+            &bundles_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        apply_out.status.success(),
+        "审批后 `bundle apply` 应成功，stdout={}\nstderr={}",
+        String::from_utf8_lossy(&apply_out.stdout),
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let apply_json: serde_json::Value =
+        serde_json::from_slice(&apply_out.stdout).expect("apply 输出应为合法 JSON");
+    assert_eq!(apply_json["all_succeeded"], true);
+    assert!(bundles_dir.join("cli-suite.json").is_file());
+
+    // 5. `bundle list` 列出已保存组合包
+    let list_out = run_zf_isolated(
+        &[
+            "plugin",
+            "bundle",
+            "list",
+            "--plugins-dir",
+            &plugins_arg,
+            "--bundles-dir",
+            &bundles_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(list_out.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json.as_array().unwrap().len(), 1);
+    assert_eq!(list_json[0]["manifest"]["id"], "cli-suite");
+
+    // 6. `bundle export --out <file>` 导出包含已安装插件与非敏感配置的 TOML
+    let exported_file = tmp.path().join("exported.bundle.toml");
+    let exported_arg = exported_file.to_string_lossy().to_string();
+    let export_out = run_zf_isolated(
+        &[
+            "plugin",
+            "bundle",
+            "export",
+            "--id",
+            "exported-cli",
+            "--name",
+            "CLI 导出配方",
+            "--version",
+            "0.2.0",
+            "--description",
+            "自动导出",
+            "--out",
+            &exported_arg,
+            "--plugins-dir",
+            &plugins_arg,
+            "--format",
+            "text",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        export_out.status.success(),
+        "`bundle export --out` 应成功，stderr={}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let exported_content = fs::read_to_string(&exported_file).expect("导出文件应已写入");
+    assert!(exported_content.contains("id = \"exported-cli\""));
+    assert!(exported_content.contains("@demo/cli-bundle-js"));
+    assert!(exported_content.contains("https://cli-bundle.example.test"));
+
+    // 7. `bundle switch` 切换到 quiet Profile：卸载普通插件并跳过核心静态插件
+    let switch_quiet = run_zf_isolated(
+        &[
+            "plugin",
+            "bundle",
+            "switch",
+            "cli-suite",
+            "--profile",
+            "quiet",
+            "--plugins-dir",
+            &plugins_arg,
+            "--bundles-dir",
+            &bundles_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        switch_quiet.status.success(),
+        "`bundle switch --profile quiet` 应成功，stderr={}",
+        String::from_utf8_lossy(&switch_quiet.stderr)
+    );
+    let quiet_json: serde_json::Value = serde_json::from_slice(&switch_quiet.stdout).unwrap();
+    assert_eq!(quiet_json["active_profile"], "quiet");
+    assert_eq!(
+        quiet_json["unloaded_plugins"],
+        serde_json::json!(["@demo/cli-bundle-js"])
+    );
+    assert_eq!(
+        quiet_json["skipped_core_plugins"],
+        serde_json::json!(["zf.hook.builtin"])
+    );
+
+    // 8. `bundle switch` 恢复默认基础配置（不传 --profile）：重新加载普通插件
+    let switch_base = run_zf_isolated(
+        &[
+            "plugin",
+            "bundle",
+            "switch",
+            "cli-suite",
+            "--plugins-dir",
+            &plugins_arg,
+            "--bundles-dir",
+            &bundles_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        switch_base.status.success(),
+        "`bundle switch` 恢复基础配置应成功，stderr={}",
+        String::from_utf8_lossy(&switch_base.stderr)
+    );
+    let base_json: serde_json::Value = serde_json::from_slice(&switch_base.stdout).unwrap();
+    assert!(base_json["active_profile"].is_null());
+    assert_eq!(
+        base_json["loaded_plugins"],
+        serde_json::json!(["@demo/cli-bundle-js"])
+    );
+}

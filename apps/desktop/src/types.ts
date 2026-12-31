@@ -633,6 +633,130 @@ export interface ExecutePluginCommandResult {
   output: string;
 }
 
+/** `zf.bundle` 组合包中的代码插件条目（配置叠加层严禁包含明文密钥）。 */
+export interface BundlePluginEntry {
+  spec: string;
+  name?: string | null;
+  enabled: boolean;
+  config_overlay: Record<string, unknown>;
+}
+
+/** `zf.bundle` 组合包引用的 `.zfw` 业务资产包条目。 */
+export interface BundleAssetRef {
+  id: string;
+  version?: string | null;
+  source?: string | null;
+  enabled: boolean;
+}
+
+/** `zf.bundle` 环境 Profile 覆盖定义。 */
+export interface BundleProfile {
+  description?: string | null;
+  enable_plugins: string[];
+  disable_plugins: string[];
+  config_overrides: Record<string, Record<string, unknown>>;
+}
+
+/** `zf.bundle` 组合包清单。 */
+export interface ZfBundleManifest {
+  schema: number;
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author?: string | null;
+  plugins: BundlePluginEntry[];
+  asset_packages: BundleAssetRef[];
+  profiles: Record<string, BundleProfile>;
+}
+
+/** 已保存落盘的 `zf.bundle` 组合包记录。 */
+export interface SavedBundleRecord {
+  manifest: ZfBundleManifest;
+  active_profile?: string | null;
+  updated_at: string;
+}
+
+/** 导出 `zf.bundle` 组合包入参。 */
+export interface ExportPluginBundleInput {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author?: string | null;
+  include_asset_packages: boolean;
+}
+
+/** 导出 `zf.bundle` 组合包结果。 */
+export interface ExportPluginBundleResult {
+  manifest: ZfBundleManifest;
+  toml_content: string;
+}
+
+/** 应用 `zf.bundle` 组合包入参（严禁暴露 `trust_store_path`）。 */
+export interface ApplyPluginBundleInput {
+  bundle_content: string;
+  profile?: string | null;
+  approve_permissions: boolean;
+  confirm_cargo_build: boolean;
+}
+
+/** 组合包中单个插件条目的应用状态。 */
+export type BundlePluginApplyStatus =
+  | {
+      status: "applied";
+      plugin_name: string;
+      spec: string;
+      enabled: boolean;
+      config_applied: boolean;
+      warnings: string[];
+    }
+  | {
+      status: "permission_approval_required";
+      spec: string;
+      plugin_name: string;
+      origin: string;
+      permissions: Record<string, unknown>;
+    }
+  | {
+      status: "cargo_build_confirmation_required";
+      spec: string;
+      crate_name: string;
+      reasons: string[];
+    }
+  | {
+      status: "failed";
+      spec: string;
+      plugin_name?: string | null;
+      error: string;
+    };
+
+/** 应用 `zf.bundle` 组合包的汇总结果。 */
+export interface BundleApplyOutcome {
+  bundle_id: string;
+  active_profile?: string | null;
+  plugin_results: BundlePluginApplyStatus[];
+  asset_warnings: string[];
+  all_succeeded: boolean;
+  requires_confirmation: boolean;
+}
+
+/** 切换组合包 Profile 入参。 */
+export interface SwitchBundleProfileInput {
+  bundle_id: string;
+  profile?: string | null;
+}
+
+/** 切换组合包 Profile 的执行结果。 */
+export interface BundleSwitchOutcome {
+  bundle_id: string;
+  active_profile?: string | null;
+  loaded_plugins: string[];
+  unloaded_plugins: string[];
+  skipped_core_plugins: string[];
+  warnings: string[];
+}
+
 export interface AgentHookConfig {
   id: string;
   kind: "builtin" | "command";

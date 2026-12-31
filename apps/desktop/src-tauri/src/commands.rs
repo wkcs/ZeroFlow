@@ -18,18 +18,20 @@ use zf_store::{
 };
 
 pub use zf_workbench::service::{
-    AgentProfileInput, ArtifactPreviewDto, ChatAttachmentInput, ChatAttachmentPreviewDto,
-    ConfigProvenanceItemDto, EffectiveNodeConfigDto, EffectiveNodeConfigInput, ExecuteOutcomeDto,
-    ExecutePluginCommandInput, ExecutePluginCommandResultDto, FleetAuditBundleDto, FlowDetailDto,
-    FlowOverviewDto, FlowStageOverviewDto, FsDirListingDto, FsEntryDto, FsFileContentDto,
-    FsSearchHitDto, HostInfoDto, InstallPluginServiceResult, InstallPluginSpecInput,
-    InvokePluginUiActionInput, InvokePluginUiActionResultDto, MarketPublishParams,
-    McpDiscoveredToolDto, McpTestResultDto, MergedConfigPreviewDto, ModelDescriptorDto,
-    NodeOverrideInput, NotificationChannelInput, PluginConfigViewDto, PluginUiAssetDto,
-    PromptTemplateItemDto, RecoveryDto, RenderPluginUiInput, RuntimeCapabilityDto,
-    RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto,
-    SavePluginConfigInput, SaveSharedSkillInput, SharedMcpInput, SlashCommandDescriptorDto,
-    TimeTravelForkOutcome, WorkflowValidationDto, WorkspaceConfigInput,
+    AgentProfileInput, ApplyPluginBundleInput, ArtifactPreviewDto, ChatAttachmentInput,
+    ChatAttachmentPreviewDto, ConfigProvenanceItemDto, EffectiveNodeConfigDto,
+    EffectiveNodeConfigInput, ExecuteOutcomeDto, ExecutePluginCommandInput,
+    ExecutePluginCommandResultDto, ExportPluginBundleInput, ExportPluginBundleResultDto,
+    FleetAuditBundleDto, FlowDetailDto, FlowOverviewDto, FlowStageOverviewDto, FsDirListingDto,
+    FsEntryDto, FsFileContentDto, FsSearchHitDto, HostInfoDto, InstallPluginServiceResult,
+    InstallPluginSpecInput, InvokePluginUiActionInput, InvokePluginUiActionResultDto,
+    MarketPublishParams, McpDiscoveredToolDto, McpTestResultDto, MergedConfigPreviewDto,
+    ModelDescriptorDto, NodeOverrideInput, NotificationChannelInput, PluginConfigViewDto,
+    PluginUiAssetDto, PromptTemplateItemDto, RecoveryDto, RenderPluginUiInput,
+    RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
+    RuntimeViewDto, SavePluginConfigInput, SaveSharedSkillInput, SharedMcpInput,
+    SlashCommandDescriptorDto, SwitchBundleProfileInput, TimeTravelForkOutcome,
+    WorkflowValidationDto, WorkspaceConfigInput,
 };
 pub use zf_workbench::terminal::{PtyOpenResultDto, PtyOutputEventDto};
 
@@ -2048,6 +2050,75 @@ pub async fn invoke_plugin_ui_action(
         WindowBackend::Remote(sess) => {
             sess.call_typed(
                 "invoke_plugin_ui_action",
+                serde_json::json!({ "input": input }),
+            )
+            .await
+        }
+    }
+}
+
+/// 列出已保存的全部 `zf.bundle` 环境组合包记录。
+#[tauri::command]
+pub async fn list_plugin_bundles(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<Vec<zf_host::SavedBundleRecord>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_list_plugin_bundles(),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("list_plugin_bundles", serde_json::json!({}))
+                .await
+        }
+    }
+}
+
+/// 将当前宿主普通插件与脱敏非敏感配置导出为 `zf.bundle` TOML 配方。
+#[tauri::command]
+pub async fn export_plugin_bundle(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: ExportPluginBundleInput,
+) -> Result<ExportPluginBundleResultDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_export_plugin_bundle(input),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "export_plugin_bundle",
+                serde_json::json!({ "input": input }),
+            )
+            .await
+        }
+    }
+}
+
+/// 按安全门禁应用 `zf.bundle` 组合包（支持权限审批与 Cargo 编译确认暂停态）。
+#[tauri::command]
+pub async fn apply_plugin_bundle(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: ApplyPluginBundleInput,
+) -> Result<zf_host::BundleApplyOutcome, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_apply_plugin_bundle(input).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("apply_plugin_bundle", serde_json::json!({ "input": input }))
+                .await
+        }
+    }
+}
+
+/// 在已保存组合包的不同 Profile 间热切换普通插件启停与非敏感配置覆盖。
+#[tauri::command]
+pub async fn switch_bundle_profile(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: SwitchBundleProfileInput,
+) -> Result<zf_host::BundleSwitchOutcome, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_switch_bundle_profile(input).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "switch_bundle_profile",
                 serde_json::json!({ "input": input }),
             )
             .await

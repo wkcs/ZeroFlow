@@ -1,5 +1,6 @@
 //! ZeroFlow 宿主装配、作用域令牌与零端口本地 IPC 网关。
 
+pub mod bundle;
 pub mod extension_hub;
 pub mod host_api;
 pub mod installer_bridge;
@@ -8,6 +9,15 @@ pub mod plugin_config;
 pub mod policy;
 pub mod token;
 pub mod zpf_host;
+
+pub use bundle::{
+    apply_bundle, export_current_bundle, is_valid_bundle_id, parse_bundle_manifest,
+    sanitize_config_for_bundle_export, switch_bundle_profile, validate_bundle_manifest,
+    BundleApplyOptions, BundleApplyOutcome, BundleAssetRef, BundlePluginApplyStatus,
+    BundlePluginEntry, BundleProfile, BundleStore, BundleSwitchOutcome, SavedBundleRecord,
+    ZfBundleManifest, BUNDLE_SCHEMA_VERSION, MAX_BUNDLE_ASSETS, MAX_BUNDLE_CONTENT_BYTES,
+    MAX_BUNDLE_PLUGINS, MAX_BUNDLE_PROFILES,
+};
 
 pub use extension_hub::{
     aggregate_approval_before_responses, aggregate_tool_before_responses, plugin_slug,

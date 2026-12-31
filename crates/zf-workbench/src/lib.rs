@@ -17,18 +17,19 @@ pub use assets::{
 };
 pub use protocol::{dispatch_rpc, WireMessage, PROTOCOL_VERSION, RPC_FRAME_PREFIX};
 pub use service::{
-    contains_host_abs_path, sanitize_plugin_ui_asset_error, AgentProfileInput, ArtifactPreviewDto,
-    AssetAgentDto, AssetMarketCatalogDto,
+    contains_host_abs_path, sanitize_plugin_ui_asset_error, AgentProfileInput,
+    ApplyPluginBundleInput, ArtifactPreviewDto, AssetAgentDto, AssetMarketCatalogDto,
     AssetPluginExportResultDto, AssetPluginSummaryDto, AssetTemplateDto, AssetWorkflowDto,
     ChatAttachmentInput, ChatAttachmentPreviewDto, ExecuteOutcomeDto, ExecutePluginCommandInput,
-    ExecutePluginCommandResultDto, ExportCustomAssetPluginInput, FleetAuditBundleDto,
-    FlowDetailDto, FsDirListingDto, FsEntryDto, FsFileContentDto, FsSearchHitDto,
-    HookCapabilitiesDto, HostInfoDto, InvokePluginUiActionInput, InvokePluginUiActionResultDto,
-    MarketPublishParams, MergedConfigPreviewDto, ModelDescriptorDto, PluginConfigViewDto,
-    PluginUiAssetDto, PromptTemplateItemDto, RecoveryDto, RenderPluginUiInput,
+    ExecutePluginCommandResultDto, ExportCustomAssetPluginInput, ExportPluginBundleInput,
+    ExportPluginBundleResultDto, FleetAuditBundleDto, FlowDetailDto, FsDirListingDto, FsEntryDto,
+    FsFileContentDto, FsSearchHitDto, HookCapabilitiesDto, HostInfoDto, InvokePluginUiActionInput,
+    InvokePluginUiActionResultDto, MarketPublishParams, MergedConfigPreviewDto, ModelDescriptorDto,
+    PluginConfigViewDto, PluginUiAssetDto, PromptTemplateItemDto, RecoveryDto, RenderPluginUiInput,
     RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
     RuntimeViewDto, SavePluginConfigInput, SharedMcpInput, SharedTemplateInput,
-    SlashCommandDescriptorDto, WorkflowValidationDto, WorkspaceConfigInput,
+    SlashCommandDescriptorDto, SwitchBundleProfileInput, WorkflowValidationDto,
+    WorkspaceConfigInput,
 };
 pub use state::{NotifyEventDto, WorkbenchBackend, WorkbenchEvent};
 pub use terminal::{PtyOpenResultDto, PtyOutputEventDto};
