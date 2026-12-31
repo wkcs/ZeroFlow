@@ -165,6 +165,93 @@ pub fn detect_bundled_plugins_dir_from_exe(exe: &Path) -> Option<PathBuf> {
     lib_candidates.into_iter().next()
 }
 
+/// 自动探测 `@zeroflow/plugin-sdk` 入口文件（`src/index.mjs`），供 `zpf.loader.js` 实例级受控注入。
+///
+/// 探测顺序：
+/// 1. 显式环境变量 `ZEROFLOW_PLUGIN_SDK_ENTRY`；
+/// 2. 可执行文件旁随包资源目录（`resources/zeroflow-plugin-sdk/src/index.mjs`、`../Resources/...`、`zeroflow-plugin-sdk/...`）；
+/// 3. 编译期工作区相对路径 `../../packages/zeroflow-plugin-sdk/src/index.mjs`；
+/// 4. 从 `current_dir` 向上最多 6 层兜底探测 `packages/zeroflow-plugin-sdk/src/index.mjs`。
+pub fn detect_zeroflow_plugin_sdk_entry() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("ZEROFLOW_PLUGIN_SDK_ENTRY") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let candidates = [
+                exe_dir
+                    .join("resources")
+                    .join("zeroflow-plugin-sdk")
+                    .join("src")
+                    .join("index.mjs"),
+                exe_dir
+                    .parent()
+                    .map(|p| {
+                        p.join("Resources")
+                            .join("zeroflow-plugin-sdk")
+                            .join("src")
+                            .join("index.mjs")
+                    })
+                    .unwrap_or_default(),
+                exe_dir
+                    .join("zeroflow-plugin-sdk")
+                    .join("src")
+                    .join("index.mjs"),
+            ];
+            for c in candidates {
+                if !c.as_os_str().is_empty() && c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+    }
+
+    let manifest_fallback = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/zeroflow-plugin-sdk/src/index.mjs");
+    if manifest_fallback.is_file() {
+        return Some(manifest_fallback);
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors().take(6) {
+            let dev_entry = anc
+                .join("packages")
+                .join("zeroflow-plugin-sdk")
+                .join("src")
+                .join("index.mjs");
+            if dev_entry.is_file() {
+                return Some(dev_entry);
+            }
+        }
+    }
+
+    None
+}
+
+/// 构造注入给 `zpf.loader.js` 的实例级 TOML 配置（使用 `toml::Table` 序列化，安全转义 Windows 路径反斜杠）。
+fn build_js_loader_config_toml() -> Option<String> {
+    let entry = detect_zeroflow_plugin_sdk_entry()?;
+    let canon = fs::canonicalize(&entry).unwrap_or(entry);
+    let mut extra_modules = toml::Table::new();
+    extra_modules.insert(
+        "@zeroflow/plugin-sdk".to_string(),
+        toml::Value::String(canon.to_string_lossy().into_owned()),
+    );
+    let mut root = toml::Table::new();
+    root.insert(
+        "extra_modules".to_string(),
+        toml::Value::Table(extra_modules),
+    );
+    toml::to_string(&root).ok()
+}
+
 const HOST_DRIVER_STATIC_MANIFEST: &str = r#"
 schema = 1
 
@@ -944,8 +1031,13 @@ impl ZeroFlowZpfHost {
                 "zeroflow.channel",
                 "zeroflow.host",
                 "zeroflow.extension",
-            ])
-            .with_loader_plugin(&zpf_loader_js::PLUGIN)
+            ]);
+        ek_builder = if let Some(js_cfg_toml) = build_js_loader_config_toml() {
+            ek_builder.with_loader_plugin_config(&zpf_loader_js::PLUGIN, js_cfg_toml)
+        } else {
+            ek_builder.with_loader_plugin(&zpf_loader_js::PLUGIN)
+        };
+        ek_builder = ek_builder
             .with_loader_plugin(&zpf_loader_exec::PLUGIN)
             .with_loader_plugin(&zpf_loader_proc::PLUGIN)
             .with_loader_plugin(&HOST_DRIVER_STATIC)
@@ -5010,5 +5102,19 @@ entry = "index.js"
             compute_plugin_storage_origin(TrustLevel::Dev, custom_ed, &official_manifest, dir),
             expected_local
         );
+    }
+
+    #[test]
+    fn detect_zeroflow_plugin_sdk_and_builds_valid_loader_toml() {
+        let entry = detect_zeroflow_plugin_sdk_entry()
+            .expect("工作区应能自动探测到 packages/zeroflow-plugin-sdk/src/index.mjs");
+        assert!(entry.is_file());
+        assert!(entry.ends_with("packages/zeroflow-plugin-sdk/src/index.mjs"));
+
+        let cfg_toml = build_js_loader_config_toml().expect("应构造合法的 zpf.loader.js TOML");
+        let parsed = zpf_loader_js::options::JsLoaderConfig::parse(cfg_toml.as_bytes())
+            .expect("生成的 TOML 必须能被 zpf-loader-js 正常解析");
+        let canon = fs::canonicalize(&entry).unwrap();
+        assert_eq!(parsed.extra_modules.get("@zeroflow/plugin-sdk"), Some(&canon));
     }
 }
