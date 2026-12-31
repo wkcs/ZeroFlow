@@ -999,3 +999,291 @@ test("ctx.storage.set 与插件返回值遇到不可 JSON 序列化值时返回�
     assert.match(decoded.val, /无法序列化为合法 JSON/);
   }
 });
+
+// ─────────────────────────── zeroflow:ui@1.0.0 UI 插槽测试 ───────────────────────────
+
+const UI_LAYER_DESC = { k: "enum", cases: ["declarative", "iframe"] };
+const UI_SLOT_KIND_DESC = {
+  k: "enum",
+  cases: [
+    "sidebar",
+    "drawer-tab",
+    "node-inspector",
+    "statusbar-item",
+    "message-card",
+    "node-summary",
+  ],
+};
+const UI_SLOT_DESC = {
+  k: "record",
+  fields: [
+    { wit: "slot-id", js: "slotId", ty: STR, optional: false },
+    { wit: "kind", js: "kind", ty: UI_SLOT_KIND_DESC, optional: false },
+    { wit: "layer", js: "layer", ty: UI_LAYER_DESC, optional: false },
+    { wit: "title", js: "title", ty: STR, optional: false },
+    { wit: "icon", js: "icon", ty: OPT_STR, optional: true },
+    { wit: "entry-rel-path", js: "entryRelPath", ty: OPT_STR, optional: true },
+    { wit: "order", js: "order", ty: { k: "s32" }, optional: false },
+  ],
+};
+const RES_UI_SLOTS = { k: "result", ok: { k: "list", elem: UI_SLOT_DESC }, err: STR };
+const RENDER_DECL_ARGS = {
+  k: "record",
+  fields: [
+    { wit: "slot-id", js: "slotId", ty: STR, optional: false },
+    { wit: "ctx-json", js: "ctxJson", ty: STR, optional: false },
+  ],
+};
+const INVOKE_UI_ACTION_ARGS = {
+  k: "record",
+  fields: [
+    { wit: "slot-id", js: "slotId", ty: STR, optional: false },
+    { wit: "action-id", js: "actionId", ty: STR, optional: false },
+    { wit: "payload-json", js: "payloadJson", ty: STR, optional: false },
+    { wit: "ctx-json", js: "ctxJson", ty: STR, optional: false },
+  ],
+};
+
+test("ctx.uiSlot 支持 list-ui-slots / render-declarative / invoke-action CBOR 编解码与按需注册反注册", async () => {
+  let cancelDrawer = null;
+  const plugin = defineZeroFlowPlugin((ctx) => {
+    ctx.tool("echo", { description: "回声" }, async (a) => a);
+
+    // 风格 1：分离 handlers 参数
+    ctx.uiSlot(
+      "Jira-Board",
+      {
+        kind: "sidebar",
+        layer: "declarative",
+        title: "Jira 看板",
+        icon: "kanban",
+        order: 10,
+      },
+      {
+        async render(uiCtx) {
+          return { title: "Jira 看板", workspace: uiCtx.workspace_id };
+        },
+        async onAction(actionId, payload, uiCtx) {
+          return { action: actionId, id: payload.id, flow: uiCtx.flow_id };
+        },
+      },
+    );
+
+    // 风格 2：spec 内联 handler + entry 别名
+    cancelDrawer = ctx.uiSlot("live-graph", {
+      kind: "drawer-tab",
+      layer: "iframe",
+      title: "实时图",
+      entry: "ui/dist/index.html",
+      order: 20,
+      async onAction(actionId, payload) {
+        return { iframeAction: actionId, target: payload.target };
+      },
+    });
+  });
+
+  const fake = createFakeHostContext();
+  const inst = await plugin.init(fake.ctx);
+
+  // 混合插件同时注册 zeroflow.extension 与 zeroflow.ui
+  assert.deepEqual(
+    fake.registered.map((r) => r.interface),
+    ["zeroflow.extension/extension@1.0.0", "zeroflow.ui/ui-provider@1.0.0"],
+  );
+
+  // 1. list-ui-slots
+  const listRep = await inst.invoke({
+    method: "list-ui-slots",
+    payload: encodeCborValue(EMPTY_REC, {}),
+    codec: Codec.CBOR,
+  });
+  const listRes = decodeCborValue(RES_UI_SLOTS, listRep.payload);
+  assert.equal(listRes.tag, "ok");
+  assert.deepEqual(listRes.val, [
+    {
+      slotId: "jira-board",
+      kind: "sidebar",
+      layer: "declarative",
+      title: "Jira 看板",
+      icon: "kanban",
+      entryRelPath: null,
+      order: 10,
+    },
+    {
+      slotId: "live-graph",
+      kind: "drawer-tab",
+      layer: "iframe",
+      title: "实时图",
+      icon: null,
+      entryRelPath: "ui/dist/index.html",
+      order: 20,
+    },
+  ]);
+
+  // 2. render-declarative（大小写不敏感匹配 slot-id）
+  const renderRep = await inst.invoke({
+    method: "render-declarative",
+    payload: encodeCborValue(RENDER_DECL_ARGS, {
+      slotId: "JIRA-BOARD",
+      ctxJson: JSON.stringify({ workspace_id: "ws-7" }),
+    }),
+    codec: Codec.CBOR,
+  });
+  const renderRes = decodeCborValue(RES_STR, renderRep.payload);
+  assert.equal(renderRes.tag, "ok");
+  assert.deepEqual(JSON.parse(renderRes.val), { title: "Jira 看板", workspace: "ws-7" });
+
+  // 对 iframe 插槽调用 render-declarative 返回 WitResult::Err
+  const badRenderRep = await inst.invoke({
+    method: "render-declarative",
+    payload: encodeCborValue(RENDER_DECL_ARGS, { slotId: "live-graph", ctxJson: "{}" }),
+    codec: Codec.CBOR,
+  });
+  const badRenderRes = decodeCborValue(RES_STR, badRenderRep.payload);
+  assert.equal(badRenderRes.tag, "err");
+  assert.match(badRenderRes.val, /不支持声明式渲染/);
+
+  // 3. invoke-action（L1 与 L2 均打通）
+  const act1Rep = await inst.invoke({
+    method: "invoke-action",
+    payload: encodeCborValue(INVOKE_UI_ACTION_ARGS, {
+      slotId: "jira-board",
+      actionId: "open",
+      payloadJson: JSON.stringify({ id: "ZF-1" }),
+      ctxJson: JSON.stringify({ flow_id: "f-2" }),
+    }),
+    codec: Codec.CBOR,
+  });
+  const act1Res = decodeCborValue(RES_STR, act1Rep.payload);
+  assert.equal(act1Res.tag, "ok");
+  assert.deepEqual(JSON.parse(act1Res.val), { action: "open", id: "ZF-1", flow: "f-2" });
+
+  const act2Rep = await inst.invoke({
+    method: "invoke-action",
+    payload: encodeCborValue(INVOKE_UI_ACTION_ARGS, {
+      slotId: "live-graph",
+      actionId: "zoom",
+      payloadJson: JSON.stringify({ target: "node-a" }),
+      ctxJson: "{}",
+    }),
+    codec: Codec.CBOR,
+  });
+  const act2Res = decodeCborValue(RES_STR, act2Rep.payload);
+  assert.equal(act2Res.tag, "ok");
+  assert.deepEqual(JSON.parse(act2Res.val), { iframeAction: "zoom", target: "node-a" });
+
+  // 4. 提前取消单个 UI 插槽幂等生效
+  cancelDrawer();
+  cancelDrawer();
+  const listAfterCancel = decodeCborValue(
+    RES_UI_SLOTS,
+    (
+      await inst.invoke({
+        method: "list-ui-slots",
+        payload: encodeCborValue(EMPTY_REC, {}),
+        codec: Codec.CBOR,
+      })
+    ).payload,
+  );
+  assert.equal(listAfterCancel.tag, "ok");
+  assert.equal(listAfterCancel.val.length, 1);
+
+  // 5. EffectScope 销毁时两个接口注册均主动反注册
+  await fake.ctx.disposeEffects();
+  assert.deepEqual(fake.unregistered, [2n, 1n]);
+});
+
+test("纯 UI 插件按需仅注册 zeroflow.ui/ui-provider@1.0.0 且异常统一封装为 WitResult::Err", async () => {
+  const plugin = defineZeroFlowPlugin((ctx) => {
+    ctx.uiSlot("broken", {
+      kind: "statusbar-item",
+      layer: "declarative",
+      title: "故障徽标",
+      render() {
+        throw new Error("渲染故意失败");
+      },
+      onAction() {
+        throw new Error("动作故意失败");
+      },
+    });
+    ctx.uiSlot("no-handlers", {
+      kind: "message-card",
+      title: "无处理器卡片",
+    });
+  });
+
+  const fake = createFakeHostContext();
+  const inst = await plugin.init(fake.ctx);
+
+  assert.deepEqual(
+    fake.registered.map((r) => r.interface),
+    ["zeroflow.ui/ui-provider@1.0.0"],
+  );
+
+  // 业务异常封装为 WitResult::Err
+  const rErr = decodeCborValue(
+    RES_STR,
+    (
+      await inst.invoke({
+        method: "render-declarative",
+        payload: encodeCborValue(RENDER_DECL_ARGS, { slotId: "broken", ctxJson: "{}" }),
+        codec: Codec.CBOR,
+      })
+    ).payload,
+  );
+  assert.equal(rErr.tag, "err");
+  assert.match(rErr.val, /渲染故意失败/);
+
+  const aErr = decodeCborValue(
+    RES_STR,
+    (
+      await inst.invoke({
+        method: "invoke-action",
+        payload: encodeCborValue(INVOKE_UI_ACTION_ARGS, {
+          slotId: "broken",
+          actionId: "click",
+          payloadJson: "{}",
+          ctxJson: "{}",
+        }),
+        codec: Codec.CBOR,
+      })
+    ).payload,
+  );
+  assert.equal(aErr.tag, "err");
+  assert.match(aErr.val, /动作故意失败/);
+
+  // 缺失 render / onAction 同样返回清晰 WitResult::Err
+  const noRender = decodeCborValue(
+    RES_STR,
+    (
+      await inst.invoke({
+        method: "render-declarative",
+        payload: encodeCborValue(RENDER_DECL_ARGS, { slotId: "no-handlers", ctxJson: "{}" }),
+        codec: Codec.CBOR,
+      })
+    ).payload,
+  );
+  assert.equal(noRender.tag, "err");
+  assert.match(noRender.val, /未注册 render/);
+
+  const noAction = decodeCborValue(
+    RES_STR,
+    (
+      await inst.invoke({
+        method: "invoke-action",
+        payload: encodeCborValue(INVOKE_UI_ACTION_ARGS, {
+          slotId: "no-handlers",
+          actionId: "click",
+          payloadJson: "{}",
+          ctxJson: "{}",
+        }),
+        codec: Codec.CBOR,
+      })
+    ).payload,
+  );
+  assert.equal(noAction.tag, "err");
+  assert.match(noAction.val, /未注册 onAction/);
+
+  await fake.ctx.disposeEffects();
+  assert.deepEqual(fake.unregistered, [1n]);
+});

@@ -1,16 +1,20 @@
 //! ZeroFlow 动态扩展点中心（`ExtensionHub`）：
-//! 统一管理实现 `zeroflow:extension@1.0.0`（`zeroflow.extension/extension@^1.0`）的活跃插件所声明的 5 大动态扩展点：
+//! 统一管理实现 `zeroflow:extension@1.0.0`（`zeroflow.extension/extension@^1.0`）与
+//! `zeroflow:ui@1.0.0`（`zeroflow.ui/ui-provider@^1.0`）的活跃插件所声明的 6 大动态扩展点：
 //! 1. **Tool**（命名空间化 `<plugin_slug>__<tool_name>`，防命名碰撞与保留名劫持）
 //! 2. **Slash Command**（规范化小写 `/cmd`）
 //! 3. **Hook**（仅限 8 个声明式扩展点，按 `(priority, plugin_name)` 升序调度）
 //! 4. **Workflow Node**（强制 `plugin:` 前缀防内置节点碰撞）
 //! 5. **Settings Schema**（JSON Schema 文本校验与索引，供配置表单渲染与 `x-secret` 提取）
+//! 6. **UI Slot**（L1 声明式组件 + L2 隔离 iframe 微前端面板，强约束插槽位、`ui/` 路径与 `plugin_slug` 独占）
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 use zf_contracts::zeroflow_extension::extension::ExtensionManifest;
+use zf_contracts::zeroflow_ui::ui_provider::{UiLayer, UiSlotDescriptor, UiSlotKind};
 
 /// 允许插件订阅的 8 个声明式生命周期钩子扩展点。
 pub const DECLARED_HOOK_POINTS: &[&str] = &[
@@ -47,6 +51,27 @@ pub const MAX_WORKFLOW_NODES_PER_PLUGIN: usize = 32;
 
 /// 单个插件配置 JSON Schema 允许的最大字节长度（128 KiB）。
 pub const MAX_SETTINGS_SCHEMA_BYTES: usize = 128 * 1024;
+
+/// 单个插件允许注册的最大桌面端 UI 插槽数量。
+pub const MAX_UI_SLOTS_PER_PLUGIN: usize = 16;
+
+/// L1 声明式 UI 渲染结果 JSON 允许的最大字节长度（256 KiB）。
+pub const MAX_UI_DECLARATIVE_JSON_BYTES: usize = 256 * 1024;
+
+/// L2 插件 UI 静态资产单文件最大字节长度（16 MiB）。
+pub const MAX_UI_ASSET_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 插件 L2 UI 静态资产允许访问的相对根目录前缀。
+pub const UI_ASSET_ROOT_PREFIX: &str = "ui/";
+
+/// 单个插件 UI 插槽 ID 最大字节长度。
+const MAX_UI_SLOT_ID_LEN: usize = 64;
+
+/// 单个插件 UI 插槽标题最大字符长度。
+const MAX_UI_TITLE_CHARS: usize = 128;
+
+/// 单个插件 UI 插槽图标名称最大字符长度。
+const MAX_UI_ICON_CHARS: usize = 64;
 
 /// 单次 `register_manifest` 最多保留的非致命告警条数（防恶意超大清单撑爆内存）。
 const MAX_WARNINGS_PER_MANIFEST: usize = 64;
@@ -96,7 +121,32 @@ pub struct IndexedWorkflowNode {
     pub output_schema_json: String,
 }
 
-/// 单个插件已索引的全部 5 类扩展贡献快照。
+/// 已索引的插件桌面端 UI 扩展插槽描述。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedUiSlot {
+    pub plugin_name: String,
+    pub plugin_slug: String,
+    pub slot_id: String,
+    pub kind: String,
+    pub layer: String,
+    pub title: String,
+    pub icon: Option<String>,
+    pub entry_rel_path: Option<String>,
+    pub order: i32,
+}
+
+/// 经宿主安全校验与 `canonicalize` 后解析出的插件 L2 UI 静态资产。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPluginUiAsset {
+    pub plugin_name: String,
+    pub plugin_slug: String,
+    pub canonical_path: PathBuf,
+    pub content_type: &'static str,
+    pub bytes: Vec<u8>,
+    pub allowed_net_hosts: Vec<String>,
+}
+
+/// 单个插件已索引的全部动态扩展贡献快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginExtensionSnapshot {
     pub plugin_name: String,
@@ -105,6 +155,8 @@ pub struct PluginExtensionSnapshot {
     pub hooks: Vec<IndexedHook>,
     pub workflow_nodes: Vec<IndexedWorkflowNode>,
     pub settings_schema_json: Option<String>,
+    #[serde(default)]
+    pub ui_slots: Vec<IndexedUiSlot>,
 }
 
 /// `tool:before` 多插件决策聚合结果（严格优先级：`Deny > RequireApproval > Rewrite > Allow`）。
@@ -250,6 +302,138 @@ pub fn is_declared_hook_point(point: &str) -> bool {
     DECLARED_HOOK_POINTS.contains(&point)
 }
 
+/// 校验并规范化插件 UI 插槽 ID：
+/// - 非空、首尾无空白、长度 <= 64；
+/// - 仅允许 ASCII `[a-zA-Z0-9_-]`；
+/// - 输出规范化小写。
+pub fn validate_ui_slot_id(raw: &str) -> std::result::Result<String, String> {
+    if raw.is_empty() || raw.trim() != raw {
+        return Err("UI 插槽 ID 不能为空或包含首尾空白".into());
+    }
+    if raw.len() > MAX_UI_SLOT_ID_LEN {
+        return Err(format!(
+            "UI 插槽 ID `{raw}` 长度超过上限（最多 {MAX_UI_SLOT_ID_LEN} 字节）"
+        ));
+    }
+    if !raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Err(format!(
+            "UI 插槽 ID `{raw}` 包含非法字符（仅允许 ASCII [a-zA-Z0-9_-]）"
+        ));
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+/// 校验插件 UI 静态资产相对路径（用于 `zf-plugin://` 资产解析与入口路径公共校验）：
+/// - `allow_leading_slash` 为 `true` 时允许剥离单层前导 `/`（适配 URI 路径 `/ui/...`）；
+/// - 禁止空串、首尾空白、控制字符、反斜杠 `\`、绝对路径、连续 `//`、尾部 `/`、`..` / `.` 组件；
+/// - 强制必须位于 `ui/` 子目录内且后缀非空。
+pub(crate) fn validate_ui_asset_rel_path(
+    raw: &str,
+    allow_leading_slash: bool,
+) -> std::result::Result<String, String> {
+    if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_control) {
+        return Err("UI 静态路径不能为空、包含首尾空白或控制字符".into());
+    }
+    if raw.contains('\\') {
+        return Err("UI 静态路径禁止包含反斜杠 `\\`".into());
+    }
+    if raw.contains("//") {
+        return Err("UI 静态路径禁止包含连续斜杠 `//`".into());
+    }
+    let normalized = if allow_leading_slash {
+        raw.strip_prefix('/').unwrap_or(raw)
+    } else {
+        raw
+    };
+    if normalized.is_empty() || normalized.starts_with('/') || normalized.ends_with('/') {
+        return Err(format!("UI 静态路径 `{raw}` 格式非法或为绝对路径"));
+    }
+    let path = Path::new(normalized);
+    if path.is_absolute() {
+        return Err(format!("UI 静态路径 `{raw}` 禁止使用绝对路径"));
+    }
+    let Some(suffix) = normalized.strip_prefix(UI_ASSET_ROOT_PREFIX) else {
+        return Err(format!(
+            "UI 静态路径 `{raw}` 必须位于 `{UI_ASSET_ROOT_PREFIX}` 子目录内"
+        ));
+    };
+    if suffix.is_empty() {
+        return Err(format!(
+            "UI 静态路径 `{raw}` 在 `{UI_ASSET_ROOT_PREFIX}` 后缺少具体文件路径"
+        ));
+    }
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!(
+                "UI 静态路径 `{raw}` 包含非法路径段（禁止空段、`.` 或 `..`）"
+            ));
+        }
+    }
+    let mut comp_count = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => comp_count += 1,
+            Component::ParentDir | Component::CurDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "UI 静态路径 `{raw}` 包含非法路径组件（禁止 `..`、`.`、根路径或盘符）"
+                ));
+            }
+        }
+    }
+    if comp_count < 2 {
+        return Err(format!(
+            "UI 静态路径 `{raw}` 必须指向 `{UI_ASSET_ROOT_PREFIX}` 内的具体文件"
+        ));
+    }
+    Ok(normalized.to_string())
+}
+
+/// 校验插件 L2 `iframe` 入口相对路径：
+/// - 必须位于 `ui/` 子目录内（禁止前导 `/`、绝对路径、反斜杠、控制字符、连续 `//`、`..`/`.`）；
+/// - 仅允许常规前端 HTML 入口扩展名（`.html` / `.htm`，大小写不敏感）。
+pub fn validate_ui_entry_rel_path(raw: &str) -> std::result::Result<String, String> {
+    let normalized = validate_ui_asset_rel_path(raw, false)?;
+    let ext = Path::new(&normalized)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("html" | "htm") => Ok(normalized),
+        _ => Err(format!(
+            "UI iframe 入口路径 `{raw}` 必须以 `.html` 或 `.htm` 结尾"
+        )),
+    }
+}
+
+fn ui_layer_to_str(layer: UiLayer) -> &'static str {
+    match layer {
+        UiLayer::Declarative => "declarative",
+        UiLayer::Iframe => "iframe",
+    }
+}
+
+fn ui_slot_kind_to_str(kind: UiSlotKind) -> &'static str {
+    match kind {
+        UiSlotKind::Sidebar => "sidebar",
+        UiSlotKind::DrawerTab => "drawer-tab",
+        UiSlotKind::NodeInspector => "node-inspector",
+        UiSlotKind::StatusbarItem => "statusbar-item",
+        UiSlotKind::MessageCard => "message-card",
+        UiSlotKind::NodeSummary => "node-summary",
+    }
+}
+
+/// L2 隔离 iframe 仅允许挂载在三大主面板插槽位（禁止污染状态栏/消息卡片/节点摘要）。
+fn is_iframe_allowed_slot_kind(kind: UiSlotKind) -> bool {
+    matches!(
+        kind,
+        UiSlotKind::Sidebar | UiSlotKind::DrawerTab | UiSlotKind::NodeInspector
+    )
+}
+
 /// 校验 JSON Schema 文本必须是非空合法 JSON 对象，并可选约束最大字节数。
 fn validate_json_object_schema(
     raw: &str,
@@ -277,7 +461,7 @@ fn validate_json_object_schema(
 
 #[derive(Default)]
 struct ExtensionIndex {
-    /// `plugin_slug -> owner plugin_name`（仅由成功注册至少 1 个工具的插件占用）
+    /// `plugin_slug -> owner plugin_name`（由成功注册至少 1 个工具或至少 1 个 L2 `iframe` UI 插槽的插件独占）
     slug_owners: BTreeMap<String, String>,
     /// `qualified_name -> IndexedTool`
     tools_by_name: BTreeMap<String, IndexedTool>,
@@ -289,11 +473,30 @@ struct ExtensionIndex {
     workflow_nodes_by_type: BTreeMap<String, IndexedWorkflowNode>,
     /// `plugin_name -> settings_schema_json`
     settings_schemas: BTreeMap<String, String>,
+    /// `(plugin_name, normalized_slot_id) -> IndexedUiSlot`
+    ui_slots_by_key: BTreeMap<(String, String), IndexedUiSlot>,
+    /// `plugin_name -> plugin_dir`（仅当该插件当前注册了至少 1 个 L2 `iframe` 插槽且具备物理目录时登记）
+    ui_plugin_dirs: BTreeMap<String, PathBuf>,
 }
 
 impl ExtensionIndex {
-    fn unregister_plugin(&mut self, plugin_name: &str) {
-        self.slug_owners.retain(|_, owner| owner != plugin_name);
+    /// 刷新指定插件对 `slug_owners` 的占用：仅当该插件既无工具又无 L2 `iframe` 插槽时释放。
+    fn refresh_slug_owner(&mut self, plugin_name: &str) {
+        let has_tools = self
+            .tools_by_name
+            .values()
+            .any(|tool| tool.plugin_name == plugin_name);
+        let has_iframe_slots = self
+            .ui_slots_by_key
+            .values()
+            .any(|slot| slot.plugin_name == plugin_name && slot.layer == "iframe");
+        if !has_tools && !has_iframe_slots {
+            self.slug_owners.retain(|_, owner| owner != plugin_name);
+        }
+    }
+
+    /// 仅清理指定插件的 5 类 `zeroflow:extension` 索引（保留同一插件的 UI 插槽与目录映射）。
+    fn clear_manifest_extensions(&mut self, plugin_name: &str) {
         self.tools_by_name
             .retain(|_, tool| tool.plugin_name != plugin_name);
         self.commands_by_name
@@ -305,6 +508,22 @@ impl ExtensionIndex {
         self.workflow_nodes_by_type
             .retain(|_, node| node.plugin_name != plugin_name);
         self.settings_schemas.remove(plugin_name);
+        self.refresh_slug_owner(plugin_name);
+    }
+
+    /// 仅清理指定插件的 UI 插槽索引与物理目录映射（保留同一插件的 5 类扩展索引）。
+    fn clear_ui_slots(&mut self, plugin_name: &str) {
+        self.ui_slots_by_key
+            .retain(|(owner, _), _| owner != plugin_name);
+        self.ui_plugin_dirs.remove(plugin_name);
+        self.refresh_slug_owner(plugin_name);
+    }
+
+    /// 彻底清理指定插件的全部扩展、UI 插槽、目录映射与 `slug_owners` 占用。
+    fn unregister_plugin(&mut self, plugin_name: &str) {
+        self.clear_manifest_extensions(plugin_name);
+        self.clear_ui_slots(plugin_name);
+        self.slug_owners.retain(|_, owner| owner != plugin_name);
     }
 
     fn snapshot_plugin(&self, plugin_name: &str) -> Option<PluginExtensionSnapshot> {
@@ -337,12 +556,24 @@ impl ExtensionIndex {
             .cloned()
             .collect();
         let settings_schema_json = self.settings_schemas.get(plugin_name).cloned();
+        let mut ui_slots: Vec<IndexedUiSlot> = self
+            .ui_slots_by_key
+            .values()
+            .filter(|s| s.plugin_name == plugin_name)
+            .cloned()
+            .collect();
+        ui_slots.sort_by(|a, b| {
+            a.order
+                .cmp(&b.order)
+                .then_with(|| a.slot_id.cmp(&b.slot_id))
+        });
 
         if tools.is_empty()
             && commands.is_empty()
             && hooks.is_empty()
             && workflow_nodes.is_empty()
             && settings_schema_json.is_none()
+            && ui_slots.is_empty()
         {
             return None;
         }
@@ -354,6 +585,7 @@ impl ExtensionIndex {
             hooks,
             workflow_nodes,
             settings_schema_json,
+            ui_slots,
         })
     }
 }
@@ -388,18 +620,21 @@ impl ExtensionHub {
         }
 
         let mut idx = self.index.write().unwrap_or_else(|p| p.into_inner());
-        idx.unregister_plugin(plugin_name);
+        idx.clear_manifest_extensions(plugin_name);
 
         // 1. 注册 Tools（带 plugin_slug 防碰撞、单插件配额与原始扫描防御上限）
         if !manifest.tools.is_empty() {
             let slug = plugin_slug(plugin_name);
-            if let Some(existing_owner) = idx.slug_owners.get(&slug) {
-                if existing_owner != plugin_name {
-                    push_warning(format!(
-                        "插件 `{plugin_name}` 的工具命名空间前缀 `{slug}` 已被插件 `{existing_owner}` 占用，已拒收其全部 {} 个工具",
-                        manifest.tools.len()
-                    ));
-                }
+            let conflict_owner = idx
+                .slug_owners
+                .get(&slug)
+                .filter(|owner| owner.as_str() != plugin_name)
+                .cloned();
+            if let Some(existing_owner) = conflict_owner {
+                push_warning(format!(
+                    "插件 `{plugin_name}` 的工具命名空间前缀 `{slug}` 已被插件 `{existing_owner}` 占用，已拒收其全部 {} 个工具",
+                    manifest.tools.len()
+                ));
             } else {
                 let raw_limit = MAX_TOOLS_PER_PLUGIN * MAX_RAW_MANIFEST_SCAN_MULTIPLIER;
                 let total_tools = manifest.tools.len();
@@ -643,7 +878,249 @@ impl ExtensionHub {
         warnings
     }
 
-    /// 清除指定插件的全部 5 类扩展索引与 `plugin_slug` 归属。
+    /// 仅清除指定插件的 5 类 `zeroflow:extension` 索引（保留同一插件的 UI 插槽）。
+    pub(crate) fn unregister_manifest_extensions(&self, plugin_name: &str) {
+        self.index
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_manifest_extensions(plugin_name);
+    }
+
+    /// 幂等注册单个插件的桌面端 UI 插槽清单（不覆盖同一插件既有的 tool/command/hook/node/settings）：
+    /// - 先清空该插件旧 `ui_slots` 与 `ui_plugin_dirs`，再逐条校验写入；
+    /// - L2 `iframe` 仅允许 `sidebar` / `drawer-tab` / `node-inspector`，且必须提供合法 `ui/*.html` 入口并独占 `plugin_slug`。
+    pub fn register_ui_slots(
+        &self,
+        plugin_name: &str,
+        slots: Vec<UiSlotDescriptor>,
+        plugin_dir: Option<PathBuf>,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let mut suppressed_warnings = 0usize;
+        let mut push_warning = |msg: String| {
+            if warnings.len() < MAX_WARNINGS_PER_MANIFEST {
+                warnings.push(msg);
+            } else {
+                suppressed_warnings += 1;
+            }
+        };
+
+        if plugin_name.trim().is_empty() {
+            push_warning("拒绝注册 UI 插槽清单：插件名不能为空".to_string());
+            return warnings;
+        }
+
+        let mut idx = self.index.write().unwrap_or_else(|p| p.into_inner());
+        idx.clear_ui_slots(plugin_name);
+
+        let slug = plugin_slug(plugin_name);
+        let slug_conflict_owner = idx
+            .slug_owners
+            .get(&slug)
+            .filter(|owner| owner.as_str() != plugin_name)
+            .cloned();
+
+        let raw_limit = MAX_UI_SLOTS_PER_PLUGIN * MAX_RAW_MANIFEST_SCAN_MULTIPLIER;
+        let total_slots = slots.len();
+        let mut accepted_slots = 0usize;
+        let mut accepted_iframe_slots = 0usize;
+        let mut seen_slot_ids = BTreeSet::new();
+
+        for (scanned, slot) in slots.into_iter().enumerate() {
+            if scanned >= raw_limit {
+                push_warning(format!(
+                    "插件 `{plugin_name}` 声明的原始 UI 插槽条目数（{total_slots}）超过安全扫描上限（{raw_limit}），其余已截断忽略"
+                ));
+                break;
+            }
+            if accepted_slots >= MAX_UI_SLOTS_PER_PLUGIN {
+                push_warning(format!(
+                    "插件 `{plugin_name}` 声明的 UI 插槽数量超过上限（最多 {MAX_UI_SLOTS_PER_PLUGIN} 个），其余已忽略"
+                ));
+                break;
+            }
+
+            let slot_id = match validate_ui_slot_id(&slot.slot_id) {
+                Ok(id) => id,
+                Err(reason) => {
+                    push_warning(format!("插件 `{plugin_name}` 拒收 UI 插槽: {reason}"));
+                    continue;
+                }
+            };
+            if !seen_slot_ids.insert(slot_id.clone()) {
+                push_warning(format!(
+                    "插件 `{plugin_name}` 重复声明同一 UI 插槽 `{slot_id}`，已忽略重复项"
+                ));
+                continue;
+            }
+
+            let title = slot.title.trim();
+            if title.is_empty()
+                || title.chars().any(char::is_control)
+                || title.chars().count() > MAX_UI_TITLE_CHARS
+            {
+                push_warning(format!(
+                    "插件 `{plugin_name}` UI 插槽 `{slot_id}` 标题为空、含控制字符或超过 {MAX_UI_TITLE_CHARS} 字符，已拒收"
+                ));
+                continue;
+            }
+
+            let icon = match slot.icon {
+                Some(raw_icon) => {
+                    let trimmed = raw_icon.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else if trimmed.chars().any(char::is_control)
+                        || trimmed.chars().count() > MAX_UI_ICON_CHARS
+                    {
+                        push_warning(format!(
+                            "插件 `{plugin_name}` UI 插槽 `{slot_id}` 图标名含控制字符或超长，已忽略图标字段"
+                        ));
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                None => None,
+            };
+
+            let kind_str = ui_slot_kind_to_str(slot.kind);
+            let layer_str = ui_layer_to_str(slot.layer);
+
+            let entry_rel_path = match slot.layer {
+                UiLayer::Declarative => {
+                    if let Some(raw_entry) = slot.entry_rel_path {
+                        if !raw_entry.trim().is_empty() {
+                            push_warning(format!(
+                                "插件 `{plugin_name}` 的 L1 声明式 UI 插槽 `{slot_id}` 不应提供 entry_rel_path（`{raw_entry}`），已忽略"
+                            ));
+                        }
+                    }
+                    None
+                }
+                UiLayer::Iframe => {
+                    if !is_iframe_allowed_slot_kind(slot.kind) {
+                        push_warning(format!(
+                            "插件 `{plugin_name}` 拒收 L2 iframe 插槽 `{slot_id}`：插槽位 `{kind_str}` 仅支持 L1 声明式组件（L2 仅限 sidebar / drawer-tab / node-inspector）"
+                        ));
+                        continue;
+                    }
+                    if let Some(ref existing_owner) = slug_conflict_owner {
+                        push_warning(format!(
+                            "插件 `{plugin_name}` 的 UI 命名空间 slug `{slug}` 已被插件 `{existing_owner}` 占用，已拒收 L2 iframe 插槽 `{slot_id}`"
+                        ));
+                        continue;
+                    }
+                    let Some(raw_entry) = slot.entry_rel_path else {
+                        push_warning(format!(
+                            "插件 `{plugin_name}` 拒收 L2 iframe 插槽 `{slot_id}`：缺少必填 entry_rel_path"
+                        ));
+                        continue;
+                    };
+                    match validate_ui_entry_rel_path(&raw_entry) {
+                        Ok(valid) => Some(valid),
+                        Err(reason) => {
+                            push_warning(format!(
+                                "插件 `{plugin_name}` 拒收 L2 iframe 插槽 `{slot_id}`: {reason}"
+                            ));
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            if slot.layer == UiLayer::Iframe {
+                accepted_iframe_slots += 1;
+            }
+            idx.ui_slots_by_key.insert(
+                (plugin_name.to_string(), slot_id.clone()),
+                IndexedUiSlot {
+                    plugin_name: plugin_name.to_string(),
+                    plugin_slug: slug.clone(),
+                    slot_id,
+                    kind: kind_str.to_string(),
+                    layer: layer_str.to_string(),
+                    title: title.to_string(),
+                    icon,
+                    entry_rel_path,
+                    order: slot.order,
+                },
+            );
+            accepted_slots += 1;
+        }
+
+        if accepted_iframe_slots > 0 {
+            idx.slug_owners.insert(slug, plugin_name.to_string());
+            if let Some(dir) = plugin_dir {
+                idx.ui_plugin_dirs.insert(plugin_name.to_string(), dir);
+            }
+        } else {
+            idx.refresh_slug_owner(plugin_name);
+        }
+
+        if suppressed_warnings > 0 {
+            warnings.push(format!(
+                "插件 `{plugin_name}` 其余 {suppressed_warnings} 条 UI 插槽告警已折叠省略"
+            ));
+        }
+
+        warnings
+    }
+
+    /// 清除指定插件的 UI 插槽索引与物理目录映射（不清除同一插件的 5 类扩展索引）。
+    pub fn unregister_ui_slots(&self, plugin_name: &str) {
+        self.index
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_ui_slots(plugin_name);
+    }
+
+    /// 按 `(order, plugin_name, slot_id)` 升序列出全部已索引 UI 插槽（可选按 `kind` 精确过滤）。
+    pub fn list_ui_slots(&self, kind: Option<&str>) -> Vec<IndexedUiSlot> {
+        let kind_filter = kind.map(str::trim).filter(|s| !s.is_empty());
+        let idx = self.index.read().unwrap_or_else(|p| p.into_inner());
+        let mut out: Vec<IndexedUiSlot> = idx
+            .ui_slots_by_key
+            .values()
+            .filter(|slot| kind_filter.map_or(true, |k| slot.kind == k))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.order
+                .cmp(&b.order)
+                .then_with(|| a.plugin_name.cmp(&b.plugin_name))
+                .then_with(|| a.slot_id.cmp(&b.slot_id))
+        });
+        out
+    }
+
+    /// 按 `(plugin_name, slot_id)` 查询单个已索引 UI 插槽（`slot_id` 大小写不敏感规范化匹配）。
+    pub fn get_ui_slot(&self, plugin_name: &str, slot_id: &str) -> Option<IndexedUiSlot> {
+        let norm_id = validate_ui_slot_id(slot_id.trim()).ok()?;
+        self.index
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .ui_slots_by_key
+            .get(&(plugin_name.to_string(), norm_id))
+            .cloned()
+    }
+
+    /// 按 `plugin_slug` 反查已注册至少 1 个 L2 `iframe` 插槽的插件名及其物理根目录。
+    pub fn resolve_ui_plugin_dir_by_slug(&self, plugin_slug: &str) -> Option<(String, PathBuf)> {
+        let idx = self.index.read().unwrap_or_else(|p| p.into_inner());
+        let owner = idx.slug_owners.get(plugin_slug)?;
+        let has_iframe = idx
+            .ui_slots_by_key
+            .values()
+            .any(|slot| slot.plugin_name == *owner && slot.layer == "iframe");
+        if !has_iframe {
+            return None;
+        }
+        let dir = idx.ui_plugin_dirs.get(owner)?;
+        Some((owner.clone(), dir.clone()))
+    }
+
+    /// 清除指定插件的全部动态扩展索引、UI 插槽索引、物理目录映射与 `plugin_slug` 归属。
     pub fn unregister_plugin(&self, plugin_name: &str) {
         self.index
             .write()
@@ -763,6 +1240,9 @@ impl ExtensionHub {
             names.insert(node.plugin_name.as_str());
         }
         for name in idx.settings_schemas.keys() {
+            names.insert(name.as_str());
+        }
+        for (name, _) in idx.ui_slots_by_key.keys() {
             names.insert(name.as_str());
         }
         names
@@ -1706,5 +2186,262 @@ mod tests {
             mw.iter().any(|s| s.contains("省略") || s.contains("上限")),
             "应包含防御性截断/折叠提示: {mw:?}"
         );
+    }
+
+    #[test]
+    fn validate_ui_slot_id_and_entry_rel_path_enforce_security_boundaries() {
+        // 合法 slot_id（规范化小写）
+        assert_eq!(validate_ui_slot_id("Jira-Board_1").unwrap(), "jira-board_1");
+        assert_eq!(validate_ui_slot_id(&"a".repeat(64)).unwrap().len(), 64);
+
+        // 非法 slot_id
+        for bad in [
+            "",
+            " ",
+            " lead",
+            "tail ",
+            "a/b",
+            "a.b",
+            "a b",
+            "中文",
+            "a\nb",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                validate_ui_slot_id(bad).is_err(),
+                "slot_id `{bad:?}` 应被拒绝"
+            );
+        }
+
+        // 合法 entry_rel_path
+        assert_eq!(
+            validate_ui_entry_rel_path("ui/dist/index.html").unwrap(),
+            "ui/dist/index.html"
+        );
+        assert_eq!(
+            validate_ui_entry_rel_path("ui/panel.HTM").unwrap(),
+            "ui/panel.HTM"
+        );
+
+        // 非法 entry_rel_path（穿越、绝对路径、越出 ui/、非 html 扩展名）
+        for bad in [
+            "",
+            " ui/index.html",
+            "ui/index.html ",
+            "../secret.html",
+            "/etc/passwd",
+            "/ui/dist/index.html",
+            "package.json",
+            "index.html",
+            "ui/../index.mjs",
+            "ui/../index.html",
+            "ui/./index.html",
+            "ui//dist/index.html",
+            "ui\\dist\\index.html",
+            "ui/app.js",
+            "ui/style.css",
+            "ui/",
+            "ui/.html",
+            "ui/dist/index.html\n",
+        ] {
+            assert!(
+                validate_ui_entry_rel_path(bad).is_err(),
+                "entry_rel_path `{bad:?}` 应被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn ui_slots_layer_constraints_ordering_slug_collision_snapshot_and_unregister() {
+        use std::path::PathBuf;
+        use zf_contracts::zeroflow_ui::ui_provider::{UiLayer, UiSlotDescriptor, UiSlotKind};
+
+        let hub = ExtensionHub::new();
+
+        let make_slot = |slot_id: &str,
+                         kind: UiSlotKind,
+                         layer: UiLayer,
+                         entry: Option<&str>,
+                         order: i32| UiSlotDescriptor {
+            slot_id: slot_id.to_string(),
+            kind,
+            layer,
+            title: format!("标题-{slot_id}"),
+            icon: Some("layout".into()),
+            entry_rel_path: entry.map(ToString::to_string),
+            order,
+        };
+
+        // 1. 插件 A（foo-bar -> slug foo_bar）：注册全部 6 种 L1 + 3 种合法 L2 + 3 种非法 L2 + 非法入口 + 重复 slot_id
+        let slots_a = vec![
+            make_slot("l1-sidebar", UiSlotKind::Sidebar, UiLayer::Declarative, Some("ui/ignored.html"), 30),
+            make_slot("l1-drawer", UiSlotKind::DrawerTab, UiLayer::Declarative, None, 10),
+            make_slot("l1-inspector", UiSlotKind::NodeInspector, UiLayer::Declarative, None, 20),
+            make_slot("l1-status", UiSlotKind::StatusbarItem, UiLayer::Declarative, None, 40),
+            make_slot("l1-msg", UiSlotKind::MessageCard, UiLayer::Declarative, None, 50),
+            make_slot("l1-summary", UiSlotKind::NodeSummary, UiLayer::Declarative, None, 60),
+            // 合法 3 种 L2 iframe
+            make_slot("L2-Sidebar", UiSlotKind::Sidebar, UiLayer::Iframe, Some("ui/dist/side.html"), 5),
+            make_slot("l2-drawer", UiSlotKind::DrawerTab, UiLayer::Iframe, Some("ui/dist/drawer.html"), 15),
+            make_slot("l2-inspector", UiSlotKind::NodeInspector, UiLayer::Iframe, Some("ui/dist/insp.htm"), 25),
+            // 非法 L2 插槽位（严禁在 statusbar / message-card / node-summary 塞入 iframe）
+            make_slot("bad-l2-status", UiSlotKind::StatusbarItem, UiLayer::Iframe, Some("ui/a.html"), 1),
+            make_slot("bad-l2-msg", UiSlotKind::MessageCard, UiLayer::Iframe, Some("ui/b.html"), 1),
+            make_slot("bad-l2-summary", UiSlotKind::NodeSummary, UiLayer::Iframe, Some("ui/c.html"), 1),
+            // 非法 L2 入口（缺失、穿越、非 html）
+            make_slot("bad-l2-missing", UiSlotKind::Sidebar, UiLayer::Iframe, None, 1),
+            make_slot("bad-l2-trav", UiSlotKind::Sidebar, UiLayer::Iframe, Some("ui/../evil.html"), 1),
+            make_slot("bad-l2-js", UiSlotKind::Sidebar, UiLayer::Iframe, Some("ui/app.js"), 1),
+            // 同插件重复 slot_id（大小写规范化冲突）
+            make_slot("l2-sidebar", UiSlotKind::Sidebar, UiLayer::Iframe, Some("ui/dist/dup.html"), 2),
+        ];
+
+        let dir_a = PathBuf::from("/tmp/zf-test-plugin-a");
+        let warnings_a = hub.register_ui_slots("foo-bar", slots_a, Some(dir_a.clone()));
+        assert!(
+            warnings_a.len() >= 8,
+            "应产出 L1 忽略 entry、3 种非法 L2 插槽位、3 种非法入口与重复 slot_id 告警，实际: {warnings_a:?}"
+        );
+
+        // L1 忽略 entry_rel_path
+        let l1_side = hub.get_ui_slot("foo-bar", "l1-sidebar").unwrap();
+        assert_eq!(l1_side.layer, "declarative");
+        assert_eq!(l1_side.entry_rel_path, None);
+
+        // L2 规范化 slot_id 与目录解析
+        let l2_side = hub.get_ui_slot("foo-bar", "L2-Sidebar").unwrap();
+        assert_eq!(l2_side.slot_id, "l2-sidebar");
+        assert_eq!(l2_side.layer, "iframe");
+        assert_eq!(l2_side.entry_rel_path.as_deref(), Some("ui/dist/side.html"));
+        assert_eq!(
+            hub.resolve_ui_plugin_dir_by_slug("foo_bar"),
+            Some(("foo-bar".to_string(), dir_a))
+        );
+
+        // 仅贡献 ui_slots 的插件也必须出现在 snapshot_plugin 与 list_snapshots 中
+        let snap_a = hub.snapshot_plugin("foo-bar").expect("应返回仅含 UI 插槽的快照");
+        assert_eq!(snap_a.ui_slots.len(), 9);
+        assert_eq!(hub.list_snapshots().len(), 1);
+
+        // 2. 同 plugin_slug 碰撞：插件 B（foo_bar -> slug foo_bar）争抢 L2 iframe 必须拒收，但允许 L1
+        let dir_b = PathBuf::from("/tmp/zf-test-plugin-b");
+        let warnings_b = hub.register_ui_slots(
+            "foo_bar",
+            vec![
+                make_slot("steal-iframe", UiSlotKind::Sidebar, UiLayer::Iframe, Some("ui/steal.html"), 1),
+                make_slot("safe-l1", UiSlotKind::Sidebar, UiLayer::Declarative, None, 5),
+            ],
+            Some(dir_b.clone()),
+        );
+        assert!(
+            warnings_b.iter().any(|w| w.contains("foo_bar")),
+            "slug 碰撞必须产生告警: {warnings_b:?}"
+        );
+        assert!(hub.get_ui_slot("foo_bar", "steal-iframe").is_none());
+        assert!(hub.get_ui_slot("foo_bar", "safe-l1").is_some());
+
+        // 3. 排序必须严格按 (order, plugin_name, slot_id) 升序
+        let sidebars = hub.list_ui_slots(Some("sidebar"));
+        let ordered_keys: Vec<(i32, String, String)> = sidebars
+            .iter()
+            .map(|s| (s.order, s.plugin_name.clone(), s.slot_id.clone()))
+            .collect();
+        assert_eq!(
+            ordered_keys,
+            vec![
+                (5, "foo-bar".to_string(), "l2-sidebar".to_string()),
+                (5, "foo_bar".to_string(), "safe-l1".to_string()),
+                (30, "foo-bar".to_string(), "l1-sidebar".to_string()),
+            ]
+        );
+
+        // 4. 同一插件同时注册 manifest（tool）与 ui_slots，彼此不覆盖
+        let mut m_a = empty_manifest();
+        m_a.tools.push(simple_tool("ping"));
+        assert!(hub.register_manifest("foo-bar", m_a).is_empty());
+        assert!(hub.get_tool("foo_bar__ping").is_some());
+        assert!(
+            hub.get_ui_slot("foo-bar", "l2-sidebar").is_some(),
+            "register_manifest 不应清除同一插件的 ui_slots"
+        );
+        assert!(hub
+            .register_ui_slots(
+                "foo-bar",
+                vec![make_slot(
+                    "only-l2",
+                    UiSlotKind::DrawerTab,
+                    UiLayer::Iframe,
+                    Some("ui/only.html"),
+                    1,
+                )],
+                Some(PathBuf::from("/tmp/zf-test-plugin-a-v2")),
+            )
+            .is_empty());
+        assert!(
+            hub.get_tool("foo_bar__ping").is_some(),
+            "register_ui_slots 不应清除同一插件的 tools"
+        );
+
+        // 5. 卸载插件 A 后彻底清空 ui_slots、ui_plugin_dirs 与 slug_owners，随后插件 B 可接管该 slug
+        hub.unregister_plugin("foo-bar");
+        assert!(hub.snapshot_plugin("foo-bar").is_none());
+        assert!(hub.get_ui_slot("foo-bar", "only-l2").is_none());
+        assert!(hub.resolve_ui_plugin_dir_by_slug("foo_bar").is_none());
+
+        let warnings_b2 = hub.register_ui_slots(
+            "foo_bar",
+            vec![make_slot(
+                "takeover",
+                UiSlotKind::Sidebar,
+                UiLayer::Iframe,
+                Some("ui/takeover.html"),
+                1,
+            )],
+            Some(dir_b.clone()),
+        );
+        assert!(warnings_b2.is_empty(), "释放后插件 B 应可合法接管 slug: {warnings_b2:?}");
+        assert_eq!(
+            hub.resolve_ui_plugin_dir_by_slug("foo_bar"),
+            Some(("foo_bar".to_string(), dir_b))
+        );
+    }
+
+    #[test]
+    fn ui_slots_enforces_per_plugin_quota_and_malicious_scan_limit() {
+        use zf_contracts::zeroflow_ui::ui_provider::{UiLayer, UiSlotDescriptor, UiSlotKind};
+
+        let hub = ExtensionHub::new();
+        let mut slots = Vec::new();
+        for i in 0..(MAX_UI_SLOTS_PER_PLUGIN + 4) {
+            slots.push(UiSlotDescriptor {
+                slot_id: format!("slot-{i}"),
+                kind: UiSlotKind::Sidebar,
+                layer: UiLayer::Declarative,
+                title: format!("Slot {i}"),
+                icon: None,
+                entry_rel_path: None,
+                order: i as i32,
+            });
+        }
+        let warnings = hub.register_ui_slots("quota-ui", slots, None);
+        assert_eq!(hub.list_ui_slots(None).len(), MAX_UI_SLOTS_PER_PLUGIN);
+        assert_eq!(warnings.len(), 1);
+
+        // 恶意超大清单（200 条非法插槽）受扫描上限与告警上限保护
+        let mut malicious = Vec::new();
+        for i in 0..200 {
+            malicious.push(UiSlotDescriptor {
+                slot_id: format!("bad/slot/{i}"),
+                kind: UiSlotKind::Sidebar,
+                layer: UiLayer::Declarative,
+                title: "Bad".into(),
+                icon: None,
+                entry_rel_path: None,
+                order: 0,
+            });
+        }
+        let mw = hub.register_ui_slots("malicious-ui", malicious, None);
+        assert!(mw.len() <= 66, "告警应受防御上限保护，实际: {}", mw.len());
+        assert!(mw.iter().any(|s| s.contains("上限") || s.contains("省略")));
     }
 }

@@ -11,9 +11,11 @@ pub mod zpf_host;
 
 pub use extension_hub::{
     aggregate_approval_before_responses, aggregate_tool_before_responses, plugin_slug,
-    ApprovalBeforeDecision, ExtensionHub, IndexedCommand, IndexedHook, IndexedTool,
-    IndexedWorkflowNode, PluginExtensionSnapshot, ToolBeforeDecision, DECLARED_HOOK_POINTS,
-    RESERVED_TOOL_NAMES, WORKFLOW_NODE_PREFIX,
+    validate_ui_entry_rel_path, validate_ui_slot_id, ApprovalBeforeDecision, ExtensionHub,
+    IndexedCommand, IndexedHook, IndexedTool, IndexedUiSlot, IndexedWorkflowNode,
+    PluginExtensionSnapshot, ResolvedPluginUiAsset, ToolBeforeDecision, DECLARED_HOOK_POINTS,
+    MAX_UI_ASSET_BYTES, MAX_UI_DECLARATIVE_JSON_BYTES, MAX_UI_SLOTS_PER_PLUGIN,
+    RESERVED_TOOL_NAMES, UI_ASSET_ROOT_PREFIX, WORKFLOW_NODE_PREFIX,
 };
 
 pub use host_api::{

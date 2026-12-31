@@ -6,7 +6,8 @@
 //!   `PluginFactoryBuilder` 受 `SecurityPolicy` 硬门禁动态发现、热加载、热卸载与持久化状态管理。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +24,7 @@ use zf_contracts::zeroflow_market::registry_source::{self, RegistrySourceClient}
 use zf_contracts::zeroflow_notifier::notifier::{self, Notification, NotifierClient};
 use zf_contracts::zeroflow_runtime::adapter::{self, AdapterClient};
 use zf_contracts::zeroflow_runtime::types::{EnvPair, RuntimeInfo, SlashCommandDescriptor};
+use zf_contracts::zeroflow_ui::ui_provider::{self, UiProviderClient};
 use zf_contracts::zeroflow_vcs::vcs::VcsClient;
 use zf_store::Store;
 use zf_vault::SecretVault;
@@ -41,8 +43,9 @@ use zpf_sdk::prelude::*;
 
 use crate::extension_hub::{
     aggregate_approval_before_responses, aggregate_tool_before_responses,
-    apply_rewritten_args_to_payload, extract_tool_before_rewrite_args, ApprovalBeforeDecision,
-    ExtensionHub, ToolBeforeDecision,
+    apply_rewritten_args_to_payload, extract_tool_before_rewrite_args, validate_ui_asset_rel_path,
+    ApprovalBeforeDecision, ExtensionHub, IndexedUiSlot, ResolvedPluginUiAsset, ToolBeforeDecision,
+    MAX_UI_ASSET_BYTES, MAX_UI_DECLARATIVE_JSON_BYTES, UI_ASSET_ROOT_PREFIX,
 };
 use crate::host_api::{
     self, compute_caller_tag, intersect_permissions, AuthenticatedCaller,
@@ -297,6 +300,7 @@ loader = "native"
 "zeroflow.notifier" = "^1.0"
 "zeroflow.channel" = "^1.0"
 "zeroflow.extension" = "^1.0"
+"zeroflow.ui" = "^1.0"
 
 [[requires]]
 interface = "zeroflow.hook/interceptor@^1.0"
@@ -331,6 +335,11 @@ when = "lazy"
 
 [[requires]]
 interface = "zeroflow.extension/extension@^1.0"
+cardinality = "many"
+when = "lazy"
+
+[[requires]]
+interface = "zeroflow.ui/ui-provider@^1.0"
 cardinality = "many"
 when = "lazy"
 "#;
@@ -1056,6 +1065,7 @@ impl ZeroFlowZpfHost {
                 "zeroflow.channel",
                 "zeroflow.host",
                 "zeroflow.extension",
+                "zeroflow.ui",
             ]);
         ek_builder = if let Some(js_cfg_toml) = build_js_loader_config_toml() {
             ek_builder.with_loader_plugin_config(&zpf_loader_js::PLUGIN, js_cfg_toml)
@@ -1144,6 +1154,21 @@ impl ZeroFlowZpfHost {
                 }
             }
         }
+        // 启动期自动同步静态/extra_plugins 中实现 zeroflow.ui/ui-provider 的插件
+        for ui_name in host.active_ui_provider_plugin_names() {
+            if host.extra_plugin_names.contains(&ui_name) || is_core_plugin(&ui_name) {
+                match host.sync_plugin_ui_slots(&ui_name, None).await {
+                    Ok(warnings) => {
+                        for w in warnings {
+                            eprintln!("[ZeroFlow] 静态插件 `{ui_name}` UI 插槽告警: {w}");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[ZeroFlow] 静态插件 `{ui_name}` 同步 UI 插槽失败: {err}");
+                    }
+                }
+            }
+        }
 
         Ok(host)
     }
@@ -1216,11 +1241,11 @@ impl ZeroFlowZpfHost {
         let client = match self.extension_client_for_plugin(plugin_name) {
             Ok(Some(c)) => c,
             Ok(None) => {
-                self.extension_hub.unregister_plugin(plugin_name);
+                self.extension_hub.unregister_manifest_extensions(plugin_name);
                 return Ok(Vec::new());
             }
             Err(err) => {
-                self.extension_hub.unregister_plugin(plugin_name);
+                self.extension_hub.unregister_manifest_extensions(plugin_name);
                 return Err(err);
             }
         };
@@ -1234,14 +1259,361 @@ impl ZeroFlowZpfHost {
                 Ok(self.extension_hub.register_manifest(plugin_name, manifest))
             }
             Ok(WitResult::Err(msg)) => {
-                self.extension_hub.unregister_plugin(plugin_name);
+                self.extension_hub.unregister_manifest_extensions(plugin_name);
                 bail!("插件 `{plugin_name}` manifest-ext 返回错误: {msg}")
             }
             Err(err) => {
-                self.extension_hub.unregister_plugin(plugin_name);
+                self.extension_hub.unregister_manifest_extensions(plugin_name);
                 bail!("调用插件 `{plugin_name}` manifest-ext 失败: {err}")
             }
         }
+    }
+
+    /// 列出内核注册表中当前提供 `zeroflow.ui/` 接口的全部活跃插件名（去重排序）。
+    fn active_ui_provider_plugin_names(&self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for entry in self.embedded.kernel().registry().list() {
+            if entry.interface.to_string().starts_with("zeroflow.ui/") {
+                names.insert(entry.plugin.name.clone());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// 按精确插件名 `zpf.provider=<plugin_name>` 查找该插件的 `UiProviderClient`（防选择器注入，多实例 fail-closed）。
+    fn ui_provider_client_for_plugin(&self, plugin_name: &str) -> Result<Option<UiProviderClient>> {
+        let trimmed = plugin_name.trim();
+        if trimmed.is_empty()
+            || trimmed != plugin_name
+            || trimmed.contains(',')
+            || trimmed.contains('=')
+            || trimmed.chars().any(char::is_control)
+        {
+            bail!("非法插件名称 `{plugin_name}`，拒绝构造 UI 客户端选择器");
+        }
+        let svcs = self
+            .ctx
+            .lookup_all(
+                ui_provider::REQUIREMENT,
+                &format!("zpf.provider={trimmed}"),
+            )
+            .map_err(|e| anyhow::anyhow!("查询插件 `{trimmed}` UI 扩展服务失败: {e}"))?;
+        match svcs.len() {
+            0 => Ok(None),
+            1 => Ok(Some(UiProviderClient::with_service(
+                &self.ctx,
+                svcs.into_iter().next().unwrap(),
+            ))),
+            n => bail!(
+                "插件 `{trimmed}` 存在 {n} 个并存活跃的 zeroflow.ui 实例，拒绝歧义调度"
+            ),
+        }
+    }
+
+    /// 探测并同步单个插件的桌面端 UI 插槽清单至 `ExtensionHub`（零持锁跨 `.await`，异步返回后复核活跃态防复活）。
+    pub async fn sync_plugin_ui_slots(
+        &self,
+        plugin_name: &str,
+        plugin_dir: Option<PathBuf>,
+    ) -> Result<Vec<String>> {
+        if !self.is_plugin_active_in_kernel(plugin_name) {
+            self.extension_hub.unregister_plugin(plugin_name);
+            return Ok(Vec::new());
+        }
+        let client = match self.ui_provider_client_for_plugin(plugin_name) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                self.extension_hub.unregister_ui_slots(plugin_name);
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                self.extension_hub.unregister_ui_slots(plugin_name);
+                return Err(err);
+            }
+        };
+        match client.list_ui_slots(InvokeOpts::default()).await {
+            Ok(WitResult::Ok(slots)) => {
+                // 防止异步 list-ui-slots RPC 期间插件已被卸载，导致幽灵 UI 插槽索引复活
+                if !self.is_plugin_active_in_kernel(plugin_name) {
+                    self.extension_hub.unregister_plugin(plugin_name);
+                    return Ok(Vec::new());
+                }
+                Ok(self
+                    .extension_hub
+                    .register_ui_slots(plugin_name, slots, plugin_dir))
+            }
+            Ok(WitResult::Err(msg)) => {
+                self.extension_hub.unregister_ui_slots(plugin_name);
+                bail!("插件 `{plugin_name}` list-ui-slots 返回错误: {msg}")
+            }
+            Err(err) => {
+                self.extension_hub.unregister_ui_slots(plugin_name);
+                bail!("调用插件 `{plugin_name}` list-ui-slots 失败: {err}")
+            }
+        }
+    }
+
+    /// 按 `(order, plugin_name, slot_id)` 升序列出全部已索引的插件 UI 插槽（可选按 `kind` 过滤）。
+    pub fn list_plugin_ui_slots(&self, kind: Option<&str>) -> Vec<IndexedUiSlot> {
+        self.extension_hub.list_ui_slots(kind)
+    }
+
+    /// 调用插件渲染指定 L1 声明式 UI 插槽的结构化 JSON（强校验插槽层级、响应体积与 JSON 对象格式）。
+    pub async fn render_plugin_declarative_ui(
+        &self,
+        plugin_name: &str,
+        slot_id: &str,
+        ctx_json: &str,
+    ) -> Result<String> {
+        serde_json::from_str::<serde_json::Value>(ctx_json)
+            .with_context(|| format!("ctx_json 不是合法 JSON，拒绝渲染 UI 插槽 `{slot_id}`"))?;
+        let slot = self
+            .extension_hub
+            .get_ui_slot(plugin_name, slot_id)
+            .with_context(|| {
+                format!("未找到插件 `{plugin_name}` 已注册的 UI 插槽 `{slot_id}`")
+            })?;
+        if slot.layer != "declarative" {
+            bail!(
+                "插件 `{}` 的 UI 插槽 `{}` 层级为 `{}`，不支持声明式渲染",
+                slot.plugin_name,
+                slot.slot_id,
+                slot.layer
+            );
+        }
+        if !self.is_plugin_active_in_kernel(&slot.plugin_name) {
+            bail!("插件 `{}` 未处于活跃状态，无法渲染 UI 插槽", slot.plugin_name);
+        }
+        let client = self
+            .ui_provider_client_for_plugin(&slot.plugin_name)?
+            .with_context(|| {
+                format!(
+                    "插件 `{}` 未处于活跃状态或未提供 zeroflow.ui 接口",
+                    slot.plugin_name
+                )
+            })?;
+        let rendered = match client
+            .render_declarative(
+                slot.slot_id.clone(),
+                ctx_json.to_string(),
+                InvokeOpts::default(),
+            )
+            .await
+        {
+            Ok(WitResult::Ok(json)) => json,
+            Ok(WitResult::Err(msg)) => bail!(
+                "插件 `{}` 渲染声明式 UI 插槽 `{}` 返回错误: {msg}",
+                slot.plugin_name,
+                slot.slot_id
+            ),
+            Err(err) => bail!(
+                "调用插件 `{}` render-declarative (`{}`) 失败: {err}",
+                slot.plugin_name,
+                slot.slot_id
+            ),
+        };
+        if rendered.len() > MAX_UI_DECLARATIVE_JSON_BYTES {
+            bail!(
+                "插件 `{}` 声明式 UI 插槽 `{}` 返回 JSON 体积（{} 字节）超过上限（最大 {MAX_UI_DECLARATIVE_JSON_BYTES} 字节）",
+                slot.plugin_name,
+                slot.slot_id,
+                rendered.len()
+            );
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).with_context(|| {
+            format!(
+                "插件 `{}` 声明式 UI 插槽 `{}` 返回内容不是合法 JSON",
+                slot.plugin_name, slot.slot_id
+            )
+        })?;
+        if !parsed.is_object() {
+            bail!(
+                "插件 `{}` 声明式 UI 插槽 `{}` 返回内容必须是 JSON 对象",
+                slot.plugin_name,
+                slot.slot_id
+            );
+        }
+        Ok(rendered)
+    }
+
+    /// 调度执行插件 UI 插槽动作（适用于 L1 声明式按钮与 L2 iframe 白名单 postMessage RPC）。
+    pub async fn invoke_plugin_ui_action(
+        &self,
+        plugin_name: &str,
+        slot_id: &str,
+        action_id: &str,
+        payload_json: &str,
+        ctx_json: &str,
+    ) -> Result<String> {
+        if action_id.is_empty()
+            || action_id.trim() != action_id
+            || action_id.len() > 128
+            || action_id.chars().any(char::is_control)
+        {
+            bail!("非法 UI 动作标识 `{action_id}`（不能为空、超长或包含首尾空白与控制字符）");
+        }
+        serde_json::from_str::<serde_json::Value>(payload_json)
+            .with_context(|| format!("UI 动作 `{action_id}` 的 payload_json 不是合法 JSON"))?;
+        serde_json::from_str::<serde_json::Value>(ctx_json)
+            .with_context(|| format!("UI 动作 `{action_id}` 的 ctx_json 不是合法 JSON"))?;
+        let slot = self
+            .extension_hub
+            .get_ui_slot(plugin_name, slot_id)
+            .with_context(|| {
+                format!("未找到插件 `{plugin_name}` 已注册的 UI 插槽 `{slot_id}`")
+            })?;
+        if !self.is_plugin_active_in_kernel(&slot.plugin_name) {
+            bail!("插件 `{}` 未处于活跃状态，无法调用 UI 动作", slot.plugin_name);
+        }
+        let client = self
+            .ui_provider_client_for_plugin(&slot.plugin_name)?
+            .with_context(|| {
+                format!(
+                    "插件 `{}` 未处于活跃状态或未提供 zeroflow.ui 接口",
+                    slot.plugin_name
+                )
+            })?;
+        match client
+            .invoke_action(
+                slot.slot_id.clone(),
+                action_id.to_string(),
+                payload_json.to_string(),
+                ctx_json.to_string(),
+                InvokeOpts::default(),
+            )
+            .await
+        {
+            Ok(WitResult::Ok(output)) => Ok(output),
+            Ok(WitResult::Err(msg)) => bail!(
+                "插件 `{}` UI 插槽 `{}` 执行动作 `{action_id}` 返回错误: {msg}",
+                slot.plugin_name,
+                slot.slot_id
+            ),
+            Err(err) => bail!(
+                "调用插件 `{}` UI 插槽 `{}` 动作 `{action_id}` 失败: {err}",
+                slot.plugin_name,
+                slot.slot_id
+            ),
+        }
+    }
+
+    /// 解析并安全读取已注册 L2 `iframe` 插件的 `ui/` 静态资产（供桌面端 `zf-plugin://` 协议处理器复用）：
+    /// - 强制 `rel_path` 位于 `ui/` 之下（支持剥离单层前导 `/`），彻底拒绝访问 `package.json`、`index.mjs`、`zpf.toml` 等外部文件；
+    /// - 对插件根目录、`<plugin_dir>/ui` 与目标文件执行 `canonicalize`，彻底拦截各级符号链接逃逸；
+    /// - 强制单文件 `<= MAX_UI_ASSET_BYTES`（16 MiB）并以 `File::take(MAX_UI_ASSET_BYTES + 1)` 防 TOCTOU；
+    /// - 提取并清洗该插件唯一活跃调用方的 `permissions.net` 作为 `allowed_net_hosts`（防 CSP 注入）。
+    pub fn resolve_plugin_ui_asset(
+        &self,
+        plugin_slug: &str,
+        rel_path: &str,
+    ) -> Result<ResolvedPluginUiAsset> {
+        if plugin_slug.is_empty()
+            || plugin_slug.len() > 128
+            || !plugin_slug
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+        {
+            bail!("非法插件 UI slug `{plugin_slug}`（仅允许非空小写 [a-z0-9_-]）");
+        }
+        let (plugin_name, plugin_dir) = self
+            .extension_hub
+            .resolve_ui_plugin_dir_by_slug(plugin_slug)
+            .with_context(|| format!("未找到已注册 L2 iframe 插槽的活跃插件 `{plugin_slug}`"))?;
+        if !self.is_plugin_active_in_kernel(&plugin_name) {
+            bail!("插件 `{plugin_name}` 未处于活跃状态，拒绝提供 UI 静态资产");
+        }
+
+        let normalized_rel = validate_ui_asset_rel_path(rel_path, true)
+            .map_err(|reason| anyhow::anyhow!("拒绝读取插件 `{plugin_name}` UI 资产: {reason}"))?;
+
+        let canon_plugin_dir = fs::canonicalize(&plugin_dir).with_context(|| {
+            format!("插件 `{plugin_name}` 根目录 `{}` 不可访问", plugin_dir.display())
+        })?;
+        let ui_root = canon_plugin_dir.join("ui");
+        let canon_ui_root = fs::canonicalize(&ui_root).with_context(|| {
+            format!("插件 `{plugin_name}` 缺少合法 `ui/` 静态资源目录")
+        })?;
+        if !canon_ui_root.starts_with(&canon_plugin_dir) || !canon_ui_root.is_dir() {
+            bail!("拒绝读取：插件 `{plugin_name}` 的 `ui/` 目录越界或不是普通目录");
+        }
+
+        let sub_rel = normalized_rel
+            .strip_prefix(UI_ASSET_ROOT_PREFIX)
+            .expect("validate_ui_asset_rel_path 已确保包含 ui/ 前缀");
+        let candidate = canon_ui_root.join(sub_rel);
+        let canon_target = fs::canonicalize(&candidate).with_context(|| {
+            format!("插件 `{plugin_name}` UI 静态资产 `{normalized_rel}` 不存在或不可访问")
+        })?;
+        if !canon_target.starts_with(&canon_ui_root) {
+            bail!(
+                "拒绝读取：插件 `{plugin_name}` UI 资产 `{rel_path}` 解析后逃逸出 `ui/` 目录"
+            );
+        }
+
+        let file = File::open(&canon_target).with_context(|| {
+            format!("打开插件 `{plugin_name}` UI 资产 `{normalized_rel}` 失败")
+        })?;
+        let meta = file.metadata().with_context(|| {
+            format!("读取插件 `{plugin_name}` UI 资产 `{normalized_rel}` 元数据失败")
+        })?;
+        if !meta.is_file() {
+            bail!("拒绝读取：`{normalized_rel}` 不是普通文件");
+        }
+        if meta.len() > MAX_UI_ASSET_BYTES {
+            bail!(
+                "插件 `{plugin_name}` UI 资产 `{normalized_rel}` 超过大小上限（最大 {MAX_UI_ASSET_BYTES} 字节）"
+            );
+        }
+
+        let mut bytes = Vec::new();
+        file.take(MAX_UI_ASSET_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| {
+                format!("读取插件 `{plugin_name}` UI 资产 `{normalized_rel}` 内容失败")
+            })?;
+        if bytes.len() as u64 > MAX_UI_ASSET_BYTES {
+            bail!(
+                "插件 `{plugin_name}` UI 资产 `{normalized_rel}` 超过大小上限（最大 {MAX_UI_ASSET_BYTES} 字节）"
+            );
+        }
+
+        let content_type = ui_asset_content_type(&canon_target);
+        let allowed_net_hosts = self.lookup_allowed_net_hosts_for_plugin(&plugin_name);
+
+        Ok(ResolvedPluginUiAsset {
+            plugin_name,
+            plugin_slug: plugin_slug.to_string(),
+            canonical_path: canon_target,
+            content_type,
+            bytes,
+            allowed_net_hosts,
+        })
+    }
+
+    /// 查询指定插件唯一活跃 caller 经 `declared ∩ granted` 授予并清洗后的网络白名单（歧义或未授权一律 fail-closed 返回空列表）。
+    fn lookup_allowed_net_hosts_for_plugin(&self, plugin_name: &str) -> Vec<String> {
+        let mut keys = BTreeSet::new();
+        for entry in self.embedded.kernel().registry().list() {
+            if entry.plugin.name == plugin_name {
+                let tag = compute_caller_tag(&entry.plugin.publisher);
+                keys.insert((
+                    entry.plugin.name.clone(),
+                    entry.plugin.version.to_string(),
+                    tag,
+                ));
+            }
+        }
+        if keys.len() != 1 {
+            return Vec::new();
+        }
+        let key = keys.into_iter().next().unwrap();
+        let Ok(caller) = self.host_api_state.lookup_caller(&key) else {
+            return Vec::new();
+        };
+        let Some(arr) = caller.permissions.get("net").and_then(toml::Value::as_array) else {
+            return Vec::new();
+        };
+        sanitize_csp_net_hosts(arr)
     }
 
     /// 调度执行已注册的插件自定义工具（`<plugin_slug>__<tool_name>`）。
@@ -2060,6 +2432,26 @@ impl ZeroFlowZpfHost {
                 }
             }
         }
+        // 自动探测并同步插件声明的桌面端 UI 插槽清单（普通非 UI 插件直接返回 Ok(vec![])，零副作用）
+        match self
+            .sync_plugin_ui_slots(&discovered.name, Some(discovered.dir.clone()))
+            .await
+        {
+            Ok(warnings) => {
+                for w in warnings {
+                    eprintln!("[ZeroFlow] 插件 `{}` UI 插槽告警: {w}", discovered.name);
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "[ZeroFlow] 插件 `{}` 同步 UI 插槽失败（已清空旧 UI 索引）: {err}",
+                    discovered.name
+                );
+                if let Ok(mut guard) = self.dynamic_errors.lock() {
+                    guard.insert(discovered.name.clone(), format!("同步 UI 插槽失败: {err}"));
+                }
+            }
+        }
         Ok(trust)
     }
 
@@ -2811,6 +3203,24 @@ impl ZeroFlowZpfHost {
                             "[ZeroFlow] 同名并存插件 `{entry_name}` 重新同步扩展清单失败: {err}"
                         );
                     }
+                    let remaining_dir = load_plugins_lock(&self.plugins_dir).ok().and_then(|lk| {
+                        let dirs: Vec<PathBuf> = lk
+                            .plugins
+                            .values()
+                            .filter(|e| e.name == entry_name && is_safe_rel_subpath(&e.install_dir_rel))
+                            .map(|e| self.plugins_dir.join(&e.install_dir_rel))
+                            .collect();
+                        if dirs.len() == 1 {
+                            dirs.into_iter().next()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Err(err) = self.sync_plugin_ui_slots(&entry_name, remaining_dir).await {
+                        eprintln!(
+                            "[ZeroFlow] 同名并存插件 `{entry_name}` 重新同步 UI 插槽失败: {err}"
+                        );
+                    }
                 }
             }
             if let Some(cfg_store) = self.plugin_config_store() {
@@ -3350,6 +3760,140 @@ impl ZeroFlowZpfHost {
     pub async fn shutdown(self) {
         let _ = self.embedded.shutdown().await;
     }
+}
+
+fn ui_asset_content_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("woff2") => "font/woff2",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 校验单个 CSP `connect-src` 网络主机规则（彻底拦截空白、分号、引号、控制字符、危险协议与全通配 `*`）。
+fn sanitize_single_csp_net_host(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 253 {
+        return None;
+    }
+    if raw.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, ';' | '\'' | '"' | ',' | '<' | '>' | '\\' | '#' | '?' | '@')
+    }) {
+        return None;
+    }
+
+    let (scheme_prefix, host_port) = if let Some((scheme, rest)) = raw.split_once("://") {
+        let lower_scheme = scheme.to_ascii_lowercase();
+        if !matches!(lower_scheme.as_str(), "https" | "http" | "wss" | "ws") {
+            return None;
+        }
+        (Some(lower_scheme), rest)
+    } else {
+        (None, raw)
+    };
+
+    if host_port.is_empty() || host_port.contains('/') {
+        return None;
+    }
+
+    // 拆分可选端口（支持 [ipv6]:port 与 host:port）
+    let (host, port_opt) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let (ipv6, tail) = after_bracket.split_once(']')?;
+        if ipv6.is_empty()
+            || !ipv6
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+        {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let p = tail.strip_prefix(':')?;
+            Some(p)
+        };
+        (format!("[{ipv6}]"), port)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        if h.contains(':') {
+            return None;
+        }
+        (h.to_string(), Some(p))
+    } else {
+        (host_port.to_string(), None)
+    };
+
+    if let Some(port_str) = port_opt {
+        if port_str.is_empty()
+            || port_str.len() > 5
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let parsed_port: u16 = port_str.parse().ok()?;
+        if parsed_port == 0 {
+            return None;
+        }
+    }
+
+    // 校验非 IPv6 主机名或子域通配规则（拒绝全通配 `*`）
+    if !host.starts_with('[') {
+        if host.is_empty() || host == "*" {
+            return None;
+        }
+        let domain_part = host.strip_prefix("*.").unwrap_or(&host);
+        if domain_part.is_empty() || domain_part.contains('*') {
+            return None;
+        }
+        for label in domain_part.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+        }
+    }
+
+    let cleaned = match (scheme_prefix, port_opt) {
+        (Some(scheme), Some(port)) => format!("{scheme}://{host}:{port}"),
+        (Some(scheme), None) => format!("{scheme}://{host}"),
+        (None, Some(port)) => format!("{host}:{port}"),
+        (None, None) => host,
+    };
+    Some(cleaned)
+}
+
+/// 从已授予的 `permissions.net` 数组提取并清洗安全 CSP 主机白名单（去重保序）。
+fn sanitize_csp_net_hosts(arr: &[toml::Value]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(raw) = item.as_str() {
+            if let Some(cleaned) = sanitize_single_csp_net_host(raw) {
+                if seen.insert(cleaned.clone()) {
+                    out.push(cleaned);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn load_state_file_from(path: &Path) -> DynamicPluginStateFile {
@@ -5156,5 +5700,237 @@ entry = "index.js"
             detect_zeroflow_plugin_sdk_entry_from_exe(&fake_exe),
             Some(linux_sdk)
         );
+    }
+
+    const TEST_UI_STATIC_MANIFEST: &str = r#"
+schema = 1
+
+[plugin]
+name = "zf.test.ui.static"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.ui" = "^1.0"
+
+[[provides]]
+interface = "zeroflow.ui/ui-provider@1.0.0"
+"#;
+
+    struct TestStaticUiImpl;
+
+    #[zpf_sdk::async_trait]
+    impl zf_contracts::zeroflow_ui::ui_provider::UiProvider for TestStaticUiImpl {
+        async fn list_ui_slots(
+            &self,
+        ) -> zpf_sdk::Result<
+            zpf_codec::WitResult<
+                Vec<zf_contracts::zeroflow_ui::ui_provider::UiSlotDescriptor>,
+                String,
+            >,
+        > {
+            use zf_contracts::zeroflow_ui::ui_provider::{UiLayer, UiSlotDescriptor, UiSlotKind};
+            Ok(zpf_codec::WitResult::Ok(vec![
+                UiSlotDescriptor {
+                    slot_id: "summary-card".into(),
+                    kind: UiSlotKind::NodeSummary,
+                    layer: UiLayer::Declarative,
+                    title: "节点摘要".into(),
+                    icon: None,
+                    entry_rel_path: None,
+                    order: 1,
+                },
+                UiSlotDescriptor {
+                    slot_id: "array-output".into(),
+                    kind: UiSlotKind::MessageCard,
+                    layer: UiLayer::Declarative,
+                    title: "返回数组测试".into(),
+                    icon: None,
+                    entry_rel_path: None,
+                    order: 2,
+                },
+                UiSlotDescriptor {
+                    slot_id: "huge-output".into(),
+                    kind: UiSlotKind::StatusbarItem,
+                    layer: UiLayer::Declarative,
+                    title: "超大输出测试".into(),
+                    icon: None,
+                    entry_rel_path: None,
+                    order: 3,
+                },
+            ]))
+        }
+
+        async fn render_declarative(
+            &self,
+            slot_id: String,
+            ctx_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            match slot_id.as_str() {
+                "summary-card" => Ok(zpf_codec::WitResult::Ok(format!(
+                    r#"{{"ok":true,"ctx":{ctx_json}}}"#
+                ))),
+                "array-output" => Ok(zpf_codec::WitResult::Ok("[1,2,3]".into())),
+                "huge-output" => Ok(zpf_codec::WitResult::Ok(format!(
+                    r#"{{"pad":"{}"}}"#,
+                    "x".repeat(MAX_UI_DECLARATIVE_JSON_BYTES + 16)
+                ))),
+                other => Ok(zpf_codec::WitResult::Err(format!("未知插槽 {other}"))),
+            }
+        }
+
+        async fn invoke_action(
+            &self,
+            slot_id: String,
+            action_id: String,
+            payload_json: String,
+            _ctx_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            Ok(zpf_codec::WitResult::Ok(format!(
+                r#"{{"slot":"{slot_id}","action":"{action_id}","payload":{payload_json}}}"#
+            )))
+        }
+    }
+
+    struct TestStaticUiPlugin {
+        ctx: HostContext,
+    }
+
+    #[zpf_sdk::async_trait]
+    impl Plugin for TestStaticUiPlugin {
+        async fn init(ctx: &HostContext) -> zpf_sdk::Result<Self> {
+            use zf_contracts::zeroflow_ui::ui_provider;
+            ctx.register(ui_provider::INTERFACE, &ui_provider::register_attributes())?;
+            Ok(Self { ctx: ctx.clone() })
+        }
+
+        async fn invoke(&self, call: Call) -> zpf_sdk::Result<Reply> {
+            let server =
+                zf_contracts::zeroflow_ui::ui_provider::serve_ui_provider(&self.ctx, TestStaticUiImpl);
+            server.dispatch(call).await
+        }
+    }
+
+    static TEST_STATIC_UI_PLUGIN: StaticPlugin =
+        static_plugin::<TestStaticUiPlugin>(TEST_UI_STATIC_MANIFEST);
+
+    #[tokio::test]
+    async fn static_ui_provider_plugin_boot_sync_and_declarative_json_limits() {
+        assert!(
+            HOST_DRIVER_STATIC_MANIFEST.contains(r#""zeroflow.ui" = "^1.0""#),
+            "HOST_DRIVER_STATIC_MANIFEST 必须声明 zeroflow.ui 契约"
+        );
+        assert!(
+            HOST_DRIVER_STATIC_MANIFEST
+                .contains(r#"interface = "zeroflow.ui/ui-provider@^1.0""#),
+            "HOST_DRIVER_STATIC_MANIFEST 必须声明 zeroflow.ui/ui-provider@^1.0 依赖"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let market_dir = tmp.path().join("market");
+        let extra: [(&str, &'static StaticPlugin); 1] =
+            [("zf.test.ui.static", &TEST_STATIC_UI_PLUGIN)];
+        let host = ZeroFlowZpfHost::boot_with_extra_plugins(
+            tmp.path(),
+            tmp.path(),
+            &market_dir,
+            &extra,
+        )
+        .await
+        .unwrap();
+
+        let slots = host.list_plugin_ui_slots(None);
+        assert_eq!(slots.len(), 3, "静态 UI 插件启动期应自动同步 3 个插槽: {slots:?}");
+
+        let ok_json = host
+            .render_plugin_declarative_ui("zf.test.ui.static", "summary-card", r#"{"n":1}"#)
+            .await
+            .unwrap();
+        assert!(ok_json.contains(r#""ok":true"#));
+
+        // 返回非 JSON 对象（数组）必须拒收
+        let arr_err = host
+            .render_plugin_declarative_ui("zf.test.ui.static", "array-output", "{}")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(arr_err.contains("JSON 对象"), "实际错误: {arr_err}");
+
+        // 返回超过 MAX_UI_DECLARATIVE_JSON_BYTES（256 KiB）必须拒收
+        let huge_err = host
+            .render_plugin_declarative_ui("zf.test.ui.static", "huge-output", "{}")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(huge_err.contains("超过上限"), "实际错误: {huge_err}");
+
+        // invoke_plugin_ui_action 正常往返
+        let act = host
+            .invoke_plugin_ui_action("zf.test.ui.static", "summary-card", "ping", r#"{"v":2}"#, "{}")
+            .await
+            .unwrap();
+        assert!(act.contains(r#""action":"ping""#));
+
+        host.shutdown().await;
+    }
+
+    #[test]
+    fn sanitize_csp_net_hosts_and_ui_asset_mime_mapping() {
+        let raw_list: Vec<toml::Value> = vec![
+            "api.atlassian.com",
+            "api.atlassian.com", // 重复去重
+            "*.atlassian.net",
+            "https://status.example.com:8443",
+            "wss://realtime.example.com",
+            "localhost:3000",
+            "[::1]:8080",
+            // 以下均为非法或 CSP 注入企图，必须剔除
+            "",
+            "*",
+            "https://*",
+            "'self'",
+            "api.foo.com; script-src 'unsafe-inline'",
+            "api.foo.com\r\nX-Evil: 1",
+            "javascript:alert(1)",
+            "data:text/html",
+            "https://user:pass@evil.com",
+            "https://evil.com/path",
+            "example.com:0",
+            "example.com:99999",
+            "-bad.example.com",
+        ]
+        .into_iter()
+        .map(|s| toml::Value::String(s.to_string()))
+        .collect();
+
+        assert_eq!(
+            sanitize_csp_net_hosts(&raw_list),
+            vec![
+                "api.atlassian.com",
+                "*.atlassian.net",
+                "https://status.example.com:8443",
+                "wss://realtime.example.com",
+                "localhost:3000",
+                "[::1]:8080",
+            ]
+        );
+
+        assert_eq!(ui_asset_content_type(Path::new("a.html")), "text/html; charset=utf-8");
+        assert_eq!(ui_asset_content_type(Path::new("a.htm")), "text/html; charset=utf-8");
+        assert_eq!(ui_asset_content_type(Path::new("a.js")), "text/javascript; charset=utf-8");
+        assert_eq!(ui_asset_content_type(Path::new("a.mjs")), "text/javascript; charset=utf-8");
+        assert_eq!(ui_asset_content_type(Path::new("a.css")), "text/css; charset=utf-8");
+        assert_eq!(ui_asset_content_type(Path::new("a.json")), "application/json; charset=utf-8");
+        assert_eq!(ui_asset_content_type(Path::new("a.svg")), "image/svg+xml");
+        assert_eq!(ui_asset_content_type(Path::new("a.png")), "image/png");
+        assert_eq!(ui_asset_content_type(Path::new("a.jpg")), "image/jpeg");
+        assert_eq!(ui_asset_content_type(Path::new("a.jpeg")), "image/jpeg");
+        assert_eq!(ui_asset_content_type(Path::new("a.webp")), "image/webp");
+        assert_eq!(ui_asset_content_type(Path::new("a.woff2")), "font/woff2");
+        assert_eq!(ui_asset_content_type(Path::new("a.wasm")), "application/wasm");
+        assert_eq!(ui_asset_content_type(Path::new("a.bin")), "application/octet-stream");
     }
 }

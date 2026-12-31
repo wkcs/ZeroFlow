@@ -1,5 +1,6 @@
 // @zeroflow/plugin-sdk：ZeroFlow Cordis 风格零依赖 JS/TS 插件 SDK。
-// 完整封装 `zeroflow:extension@1.0.0` 全部 6 个服务端方法与 `zeroflow:host@1.0.0` 全部 12 个宿主逆向能力方法。
+// 完整封装 `zeroflow:extension@1.0.0` 全部 6 个服务端方法、`zeroflow:ui@1.0.0` 全部 3 个 UI 扩展方法
+// 与 `zeroflow:host@1.0.0` 全部 12 个宿主逆向能力方法。
 
 import {
   Codec,
@@ -12,6 +13,7 @@ import {
 export { ZpfError };
 
 export const EXTENSION_INTERFACE = "zeroflow.extension/extension@1.0.0";
+export const UI_PROVIDER_INTERFACE = "zeroflow.ui/ui-provider@1.0.0";
 export const HOST_API_REQUIREMENT = "zeroflow.host/host-api@^1.0";
 
 // ─────────────────────────── WIT CBOR 描述符（严格对齐 contracts/zeroflow.wit） ───────────────────────────
@@ -121,6 +123,66 @@ const EXECUTE_WORKFLOW_NODE_ARGS_DESC = Object.freeze({
 const ON_CONFIG_CHANGE_ARGS_DESC = Object.freeze({
   k: "record",
   fields: [{ wit: "config-json", js: "configJson", ty: STR, optional: false }],
+});
+
+// zeroflow:ui@1.0.0/ui-provider 类型与参数描述符
+
+const UI_LAYER_CASES = Object.freeze(["declarative", "iframe"]);
+
+const UI_SLOT_KIND_CASES = Object.freeze([
+  "sidebar",
+  "drawer-tab",
+  "node-inspector",
+  "statusbar-item",
+  "message-card",
+  "node-summary",
+]);
+
+const UI_LAYER_DESC = Object.freeze({
+  k: "enum",
+  cases: UI_LAYER_CASES,
+});
+
+const UI_SLOT_KIND_DESC = Object.freeze({
+  k: "enum",
+  cases: UI_SLOT_KIND_CASES,
+});
+
+const UI_SLOT_DESCRIPTOR_DESC = Object.freeze({
+  k: "record",
+  fields: [
+    { wit: "slot-id", js: "slotId", ty: STR, optional: false },
+    { wit: "kind", js: "kind", ty: UI_SLOT_KIND_DESC, optional: false },
+    { wit: "layer", js: "layer", ty: UI_LAYER_DESC, optional: false },
+    { wit: "title", js: "title", ty: STR, optional: false },
+    { wit: "icon", js: "icon", ty: OPT_STR, optional: true },
+    { wit: "entry-rel-path", js: "entryRelPath", ty: OPT_STR, optional: true },
+    { wit: "order", js: "order", ty: { k: "s32" }, optional: false },
+  ],
+});
+
+const RESULT_UI_SLOT_LIST_DESC = Object.freeze({
+  k: "result",
+  ok: { k: "list", elem: UI_SLOT_DESCRIPTOR_DESC },
+  err: STR,
+});
+
+const RENDER_DECLARATIVE_ARGS_DESC = Object.freeze({
+  k: "record",
+  fields: [
+    { wit: "slot-id", js: "slotId", ty: STR, optional: false },
+    { wit: "ctx-json", js: "ctxJson", ty: STR, optional: false },
+  ],
+});
+
+const INVOKE_UI_ACTION_ARGS_DESC = Object.freeze({
+  k: "record",
+  fields: [
+    { wit: "slot-id", js: "slotId", ty: STR, optional: false },
+    { wit: "action-id", js: "actionId", ty: STR, optional: false },
+    { wit: "payload-json", js: "payloadJson", ty: STR, optional: false },
+    { wit: "ctx-json", js: "ctxJson", ty: STR, optional: false },
+  ],
 });
 
 // zeroflow:host@1.0.0/host-api 类型与参数描述符
@@ -404,6 +466,8 @@ export function defineZeroFlowPlugin(setupOrOptions) {
       const hooks = new Map();
       /** @type {Map<string, { nodeType: string, displayName: string, description: string, inputSchemaJson: string, outputSchemaJson: string, handler: Function }>} */
       const workflowNodes = new Map();
+      /** @type {Map<string, { slotId: string, kind: string, layer: string, title: string, icon: string | null, entryRelPath: string | null, order: number, render: Function | null, onAction: Function | null }>} */
+      const uiSlots = new Map();
       /** @type {{ json: string } | null} */
       let activeSettingsSchema = null;
       /** @type {Array<{ fn: Function }>} */
@@ -628,6 +692,95 @@ export function defineZeroFlowPlugin(setupOrOptions) {
           });
         },
 
+        uiSlot(slotId, spec, handlers = {}) {
+          if (typeof slotId !== "string" || slotId.trim().length === 0) {
+            throw new TypeError("ctx.uiSlot 需要非空字符串 slotId");
+          }
+          if (!isPlainObject(spec)) {
+            throw new TypeError("ctx.uiSlot 需要传入插槽配置对象 spec");
+          }
+          if (handlers !== undefined && handlers !== null && !isPlainObject(handlers)) {
+            throw new TypeError("ctx.uiSlot 的 handlers 必须是对象");
+          }
+
+          const normalizedSlotId = slotId.trim().toLowerCase();
+          const kind = typeof spec.kind === "string" ? spec.kind.trim().toLowerCase() : "";
+          if (!UI_SLOT_KIND_CASES.includes(kind)) {
+            throw new TypeError(
+              `ctx.uiSlot 的 kind 非法（收到 ${JSON.stringify(spec.kind)}，允许值: ${UI_SLOT_KIND_CASES.join(", ")}）`,
+            );
+          }
+
+          const rawLayer =
+            spec.layer === undefined || spec.layer === null ? "declarative" : spec.layer;
+          const layer = typeof rawLayer === "string" ? rawLayer.trim().toLowerCase() : "";
+          if (!UI_LAYER_CASES.includes(layer)) {
+            throw new TypeError(
+              `ctx.uiSlot 的 layer 非法（收到 ${JSON.stringify(spec.layer)}，允许值: ${UI_LAYER_CASES.join(", ")}）`,
+            );
+          }
+
+          const title = typeof spec.title === "string" ? spec.title.trim() : "";
+          if (title.length === 0) {
+            throw new TypeError("ctx.uiSlot 需要非空字符串 title");
+          }
+
+          const rawIcon = spec.icon;
+          const icon =
+            rawIcon === undefined || rawIcon === null || String(rawIcon).trim().length === 0
+              ? null
+              : String(rawIcon).trim();
+
+          const rawEntry = spec.entryRelPath !== undefined ? spec.entryRelPath : spec.entry;
+          const entryRelPath =
+            rawEntry === undefined || rawEntry === null || String(rawEntry).trim().length === 0
+              ? null
+              : String(rawEntry).trim();
+          if (layer === "iframe" && entryRelPath === null) {
+            throw new TypeError(
+              `ctx.uiSlot(${normalizedSlotId}): iframe 层级必须提供位于 ui/ 目录下的 entry（如 "ui/dist/index.html"）`,
+            );
+          }
+
+          const renderFn =
+            handlers?.render !== undefined
+              ? handlers.render
+              : spec.render !== undefined
+                ? spec.render
+                : null;
+          if (renderFn !== null && typeof renderFn !== "function") {
+            throw new TypeError("ctx.uiSlot 的 render 必须是函数");
+          }
+
+          const onActionFn =
+            handlers?.onAction !== undefined
+              ? handlers.onAction
+              : spec.onAction !== undefined
+                ? spec.onAction
+                : null;
+          if (onActionFn !== null && typeof onActionFn !== "function") {
+            throw new TypeError("ctx.uiSlot 的 onAction 必须是函数");
+          }
+
+          const entry = {
+            slotId: normalizedSlotId,
+            kind,
+            layer,
+            title,
+            icon,
+            entryRelPath,
+            order: clampS32Priority(spec.order),
+            render: renderFn,
+            onAction: onActionFn,
+          };
+          uiSlots.set(normalizedSlotId, entry);
+          return zpfCtx.effect(() => {
+            if (uiSlots.get(normalizedSlotId) === entry) {
+              uiSlots.delete(normalizedSlotId);
+            }
+          });
+        },
+
         storage: {
           async get(key) {
             const raw = await callHostApi(
@@ -799,13 +952,32 @@ export function defineZeroFlowPlugin(setupOrOptions) {
       };
 
       await setupFn(zfCtx);
-      const regId = await zpfCtx.register(EXTENSION_INTERFACE, {});
-      // 在 setup 之后登记主动反注册：LIFO 销毁时最先摘除对外扩展服务，再运行用户清理 effect，最后释放 hostApiRef
-      zpfCtx.effect(async () => {
-        if (typeof zpfCtx.unregister === "function") {
-          await zpfCtx.unregister(regId).catch(() => {});
-        }
-      });
+      const hasExtensions =
+        tools.size > 0 ||
+        commands.size > 0 ||
+        hooks.size > 0 ||
+        workflowNodes.size > 0 ||
+        activeSettingsSchema !== null ||
+        configListeners.length > 0;
+      const hasUiSlots = uiSlots.size > 0;
+
+      // 在 setup 之后登记主动反注册：LIFO 销毁时最先摘除对外扩展/UI 服务，再运行用户清理 effect，最后释放 hostApiRef
+      if (hasExtensions || !hasUiSlots) {
+        const regId = await zpfCtx.register(EXTENSION_INTERFACE, {});
+        zpfCtx.effect(async () => {
+          if (typeof zpfCtx.unregister === "function") {
+            await zpfCtx.unregister(regId).catch(() => {});
+          }
+        });
+      }
+      if (hasUiSlots) {
+        const uiRegId = await zpfCtx.register(UI_PROVIDER_INTERFACE, {});
+        zpfCtx.effect(async () => {
+          if (typeof zpfCtx.unregister === "function") {
+            await zpfCtx.unregister(uiRegId).catch(() => {});
+          }
+        });
+      }
 
       function buildManifest() {
         const hookRegistrations = [];
@@ -943,8 +1115,77 @@ export function defineZeroFlowPlugin(setupOrOptions) {
               }
             }
 
+            case "list-ui-slots": {
+              try {
+                decodeCborValue(EMPTY_RECORD_DESC, call.payload);
+                const list = [...uiSlots.values()].map((slot) => ({
+                  slotId: slot.slotId,
+                  kind: slot.kind,
+                  layer: slot.layer,
+                  title: slot.title,
+                  icon: slot.icon,
+                  entryRelPath: slot.entryRelPath,
+                  order: slot.order,
+                }));
+                return encodeOk(RESULT_UI_SLOT_LIST_DESC, list);
+              } catch (err) {
+                return encodeErr(RESULT_UI_SLOT_LIST_DESC, err);
+              }
+            }
+
+            case "render-declarative": {
+              try {
+                const args = decodeCborValue(RENDER_DECLARATIVE_ARGS_DESC, call.payload);
+                const key = String(args.slotId ?? "").trim().toLowerCase();
+                const slot = uiSlots.get(key);
+                if (!slot) {
+                  return encodeErr(RESULT_STRING_DESC, `未找到 UI 插槽: ${args.slotId}`);
+                }
+                if (slot.layer !== "declarative") {
+                  return encodeErr(
+                    RESULT_STRING_DESC,
+                    `UI 插槽 ${args.slotId} 层级为 ${slot.layer}，不支持声明式渲染`,
+                  );
+                }
+                if (typeof slot.render !== "function") {
+                  return encodeErr(
+                    RESULT_STRING_DESC,
+                    `UI 插槽 ${args.slotId} 未注册 render 处理函数`,
+                  );
+                }
+                const parsedCtx = parseJsonParam(args.ctxJson, "ctx-json", {});
+                const out = await slot.render(parsedCtx);
+                return encodeOk(RESULT_STRING_DESC, serializeOutput(out, "{}"));
+              } catch (err) {
+                return encodeErr(RESULT_STRING_DESC, err);
+              }
+            }
+
+            case "invoke-action": {
+              try {
+                const args = decodeCborValue(INVOKE_UI_ACTION_ARGS_DESC, call.payload);
+                const key = String(args.slotId ?? "").trim().toLowerCase();
+                const slot = uiSlots.get(key);
+                if (!slot) {
+                  return encodeErr(RESULT_STRING_DESC, `未找到 UI 插槽: ${args.slotId}`);
+                }
+                if (typeof slot.onAction !== "function") {
+                  return encodeErr(
+                    RESULT_STRING_DESC,
+                    `UI 插槽 ${args.slotId} 未注册 onAction 处理函数`,
+                  );
+                }
+                const parsedPayload = parseJsonParam(args.payloadJson, "payload-json", {});
+                const parsedCtx = parseJsonParam(args.ctxJson, "ctx-json", {});
+                const out = await slot.onAction(args.actionId, parsedPayload, parsedCtx);
+                return encodeOk(RESULT_STRING_DESC, serializeOutput(out, "{}"));
+              } catch (err) {
+                return encodeErr(RESULT_STRING_DESC, err);
+              }
+            }
+
             default:
-              throw ZpfError.notFound(`未知的 zeroflow:extension 方法: ${call.method}`);
+              throw ZpfError.notFound(`未知的 ZeroFlow 插件方法: ${call.method}`);
           }
         },
 

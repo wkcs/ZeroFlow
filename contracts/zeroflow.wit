@@ -613,3 +613,49 @@ package zeroflow:extension@1.0.0 {
     on-config-change: func(config-json: string) -> result<_, string>;
   }
 }
+
+package zeroflow:ui@1.0.0 {
+  interface ui-provider {
+    /// UI 扩展渲染层级：L1 声明式原生组件 vs L2 隔离 iframe 微前端。
+    enum ui-layer {
+      declarative,
+      iframe,
+    }
+
+    /// UI 扩展插槽位置。
+    enum ui-slot-kind {
+      sidebar,
+      drawer-tab,
+      node-inspector,
+      statusbar-item,
+      message-card,
+      node-summary,
+    }
+
+    record ui-slot-descriptor {
+      /// 插件内唯一插槽标识（例如 `jira-board`）。
+      slot-id: string,
+      kind: ui-slot-kind,
+      layer: ui-layer,
+      title: string,
+      icon: option<string>,
+      /// 仅 `iframe` 层级必填：相对插件根目录的静态 HTML 入口（必须位于 `ui/` 子目录内，例如 `ui/dist/index.html`）。
+      entry-rel-path: option<string>,
+      /// 同插槽位内的展示排序权重：按升序排列，数值越小越靠前。
+      order: s32,
+    }
+
+    /// 返回插件声明的全部桌面端 UI 扩展插槽清单。
+    /// @idempotent
+    /// @timeout(10s)
+    list-ui-slots: func() -> result<list<ui-slot-descriptor>, string>;
+
+    /// 为 L1 声明式 UI 插槽生成结构化描述 JSON（前端原生映射为 components/ui 组件，零 HTML 注入）。
+    /// @timeout(15s)
+    render-declarative: func(slot-id: string, ctx-json: string) -> result<string, string>;
+
+    /// 处理 L1 声明式动作按钮点击或 L2 iframe 白名单 postMessage RPC 调用。
+    /// @timeout(30s)
+    invoke-action: func(slot-id: string, action-id: string, payload-json: string, ctx-json: string) -> result<string, string>;
+  }
+}
