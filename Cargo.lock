@@ -6087,6 +6087,7 @@ dependencies = [
  "blake3",
  "bytes",
  "chrono",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",

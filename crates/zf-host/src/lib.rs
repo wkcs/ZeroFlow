@@ -9,9 +9,11 @@ pub mod token;
 pub mod zpf_host;
 
 pub use host_api::{
-    parse_caller_plugin_name, AuthenticatedCaller, DefaultStoreCapabilityBridge, HostApiContext,
+    compute_caller_tag, intersect_permissions, parse_caller_identity, parse_caller_plugin_name,
+    AuthenticatedCaller, CallerKey, DefaultStoreCapabilityBridge, HostApiContext,
     HostCapabilityBridge, HOST_API_PLUGIN_NAME, HOST_API_STATIC, MAX_KV_KEYS_PER_NAMESPACE,
-    MAX_KV_KEY_LEN, MAX_KV_VALUE_BYTES, MAX_WORKSPACE_READ_BYTES,
+    MAX_KV_KEY_LEN, MAX_KV_VALUE_BYTES, MAX_SECRETS_PER_NAMESPACE, MAX_SECRET_VALUE_BYTES,
+    MAX_WORKSPACE_READ_BYTES,
 };
 pub use installer_bridge::{
     normalize_install_spec, InstallPluginOutcome, InstallPluginRequest,

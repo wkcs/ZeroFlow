@@ -38,8 +38,9 @@ use zpf_kernel::security::{SecurityMode, SecurityPolicy, TrustLevel};
 use zpf_sdk::prelude::*;
 
 use crate::host_api::{
-    self, AuthenticatedCaller, DefaultStoreCapabilityBridge, HostApiContext, HostApiSharedState,
-    HostCapabilityBridge, PENDING_HOST_API_STATE,
+    self, compute_caller_tag, intersect_permissions, AuthenticatedCaller,
+    DefaultStoreCapabilityBridge, HostApiContext, HostApiSharedState, HostCapabilityBridge,
+    PENDING_HOST_API_STATE,
 };
 use crate::plugin_config::PluginConfigStore;
 
@@ -1027,9 +1028,21 @@ impl ZeroFlowZpfHost {
         self.host_api_state.register_caller(caller);
     }
 
-    /// 从 `zf.host.api` 调用方认证表中移除指定插件名。
-    pub fn unregister_host_api_caller(&self, name: &str) -> Option<AuthenticatedCaller> {
-        self.host_api_state.unregister_caller(name)
+    /// 从 `zf.host.api` 调用方认证表中移除指定插件名的全部登记条目。
+    pub fn unregister_host_api_caller(&self, name: &str) -> Vec<AuthenticatedCaller> {
+        self.host_api_state.unregister_caller_by_name(name)
+    }
+
+    /// 精确按 `(name, version, tag, origin)` 注销 `zf.host.api` 调用方记录（避免误删同版本多来源实例）。
+    pub fn unregister_host_api_caller_exact(
+        &self,
+        name: &str,
+        version: &str,
+        tag: &str,
+        origin: &str,
+    ) -> Option<AuthenticatedCaller> {
+        self.host_api_state
+            .unregister_caller_exact(name, version, tag, origin)
     }
 
     /// 订阅宿主实时通知总线（解耦具体通知插件 crate，支持热插拔任意通知插件）。
@@ -1241,22 +1254,40 @@ impl ZeroFlowZpfHost {
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| manifest.effective_publisher().to_string());
-        // 仅信任经过锁记录审批的权限表；未锁定本地目录插件默认零高危权限（fail-closed）
-        let caller_perms = granted_permissions.cloned().unwrap_or_default();
+        // 仅真正的 Verified 预置插件使用 ed25519 publisher 作为数据命名空间键源；
+        // Community/Dev 统一使用确定性 derive_local_origin(&discovered.dir)，消除重启锁钳制导致的命名空间漂移。
+        let storage_origin = if trust == TrustLevel::Verified {
+            caller_origin.clone()
+        } else {
+            derive_local_origin(&discovered.dir)
+        };
+        let caller_tag = compute_caller_tag(manifest.effective_publisher());
+        // 仅信任 declared ∩ granted_permissions 交集；未锁定本地目录插件默认零高危权限（fail-closed）
+        let caller_perms = granted_permissions
+            .map(|granted| intersect_permissions(&manifest.permissions, granted))
+            .unwrap_or_default();
         let mut spec = PluginSpec::new(manifest, factory);
         if !cfg_bytes.is_empty() {
             spec = spec.with_config(cfg_bytes);
         }
-        self.embedded
-            .kernel()
-            .install_spec(spec)
-            .await
-            .map_err(|e| anyhow::anyhow!("向 ZPF 内核安装插件 `{}` 失败: {e}", discovered.name))?;
-        self.host_api_state.register_caller(AuthenticatedCaller {
+        // 在 install_spec 之前预登记调用方，使插件 init()/start() 阶段即可调用 zf.host.api；
+        // 若装入失败，caller_guard 在 Drop 时精确回滚本次登记而不误删既有运行实例。
+        let caller_guard = self.host_api_state.register_caller_guarded(AuthenticatedCaller {
             origin: caller_origin,
+            storage_origin,
             name: discovered.name.clone(),
+            version: discovered.version.clone(),
+            tag: caller_tag,
             permissions: caller_perms,
         });
+        if let Err(e) = self.embedded.kernel().install_spec(spec).await {
+            drop(caller_guard);
+            return Err(anyhow::anyhow!(
+                "向 ZPF 内核安装插件 `{}` 失败: {e}",
+                discovered.name
+            ));
+        }
+        caller_guard.commit();
         if let Ok(mut guard) = self.dynamic_errors.lock() {
             guard.remove(&discovered.name);
         }
@@ -1781,7 +1812,7 @@ impl ZeroFlowZpfHost {
                 .await
                 .map_err(|e| anyhow::anyhow!("动态卸载插件 `{trimmed}` 失败: {e}"))?;
         }
-        self.host_api_state.unregister_caller(trimmed);
+        self.host_api_state.unregister_caller_by_name(trimmed);
 
         let mut st = self.load_state_file();
         st.disabled.insert(trimmed.to_string());
@@ -1934,24 +1965,47 @@ impl ZeroFlowZpfHost {
                     }
                 }
             }
+            let entry_version = entry.version.clone();
+            let entry_local_origin = is_safe_rel_subpath(&entry.install_dir_rel)
+                .then(|| derive_local_origin(&self.plugins_dir.join(&entry.install_dir_rel)));
             let installer = self.plugin_installer();
             installer
                 .remove(&locked_key)
                 .map_err(|e| anyhow::anyhow!("移除锁文件插件 `{locked_key}` 失败: {e}"))?;
 
+            let mut origins_to_purge = BTreeSet::new();
+            origins_to_purge.insert(locked_key.clone());
+            if let Some(ref local_orig) = entry_local_origin {
+                origins_to_purge.insert(local_orig.clone());
+            }
             if !has_other_same_name {
-                self.host_api_state.unregister_caller(&entry_name);
+                for removed in self.host_api_state.unregister_caller_by_name(&entry_name) {
+                    origins_to_purge.insert(removed.origin);
+                    origins_to_purge.insert(removed.storage_origin);
+                }
                 let mut st = self.load_state_file();
                 st.disabled.remove(&entry_name);
                 st.uninstalled.insert(entry_name.clone());
                 st.user_managed.remove(&entry_name);
                 self.save_state_file(&st)?;
             } else {
-                self.host_api_state
-                    .unregister_caller_if_origin(&entry_name, &locked_key);
+                let match_storage = entry_local_origin
+                    .as_deref()
+                    .unwrap_or(locked_key.as_str());
+                for removed in self.host_api_state.unregister_caller_matching_origin_or_storage(
+                    &entry_name,
+                    &entry_version,
+                    &locked_key,
+                    match_storage,
+                ) {
+                    origins_to_purge.insert(removed.origin);
+                    origins_to_purge.insert(removed.storage_origin);
+                }
             }
             if let Some(cfg_store) = self.plugin_config_store() {
-                cfg_store.delete_plugin_data(&locked_key, &entry_name)?;
+                for origin in origins_to_purge {
+                    cfg_store.delete_plugin_data(&origin, &entry_name)?;
+                }
             }
             if let Ok(mut guard) = self.dynamic_errors.lock() {
                 if !has_other_same_name {
@@ -1970,8 +2024,9 @@ impl ZeroFlowZpfHost {
                 .map_err(|e| anyhow::anyhow!("卸载插件 `{trimmed}` 失败: {e}"))?;
         }
         let mut origins_to_purge = BTreeSet::new();
-        if let Some(removed) = self.host_api_state.unregister_caller(trimmed) {
+        for removed in self.host_api_state.unregister_caller_by_name(trimmed) {
             origins_to_purge.insert(removed.origin);
+            origins_to_purge.insert(removed.storage_origin);
         }
 
         if let Ok(discovered) = discover_dynamic_plugins(&self.plugins_dir) {
@@ -2692,6 +2747,7 @@ pub fn sync_bundled_dynamic_plugins(bundled_dir: &Path, plugins_dir: &Path) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin_config::{plugin_namespace, secret_vault_prefix};
     use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision, ToolInvocation};
     use zf_contracts::zeroflow_notifier::notifier::NotifyKind;
 
@@ -2967,5 +3023,145 @@ loader = "native"
             fs::read(broken_dst.join("lib/zf_runtime_broken.bin")).unwrap(),
             b"existing-good"
         );
+    }
+
+    #[tokio::test]
+    async fn npm_locked_plugin_storage_origin_persists_across_restart_and_uninstall_cleans_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime_dir = tmp.path().join("rt");
+        let plugins_dir = tmp.path().join("plugins");
+        let plugin_name = "@acme/persist-demo";
+        let locked_origin = "npm:@acme/persist-demo";
+        let install_rel = "@acme/persist-demo";
+        let plugin_dir = plugins_dir.join(install_rel);
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(
+            plugin_dir.join("package.json"),
+            r#"{"name":"@acme/persist-demo","version":"1.0.0","main":"index.js","zpf":{"loader":"js","permissions":{"secrets":["tok"]}}}"#,
+        )
+        .unwrap();
+        fs::write(plugin_dir.join("index.js"), "export default {}").unwrap();
+
+        // 计算与 zpf-installer 一致的目录内容哈希，写入真实 plugins.lock.json（origin = npm:...）
+        let lock_file = zpf_installer::PluginsLockFile {
+            lock_version: zpf_installer::LOCK_VERSION,
+            plugins: BTreeMap::from([(
+                locked_origin.to_string(),
+                zpf_installer::LockedPluginEntry {
+                    origin: locked_origin.to_string(),
+                    name: plugin_name.to_string(),
+                    version: "1.0.0".to_string(),
+                    spec: locked_origin.to_string(),
+                    resolved: locked_origin.to_string(),
+                    integrity: None,
+                    content_hash: compute_plugin_dir_fingerprint(&plugin_dir).unwrap(),
+                    loader: "js".to_string(),
+                    trust_level: TrustLevel::Community,
+                    install_dir_rel: install_rel.to_string(),
+                    granted_permissions: toml::from_str(r#"secrets = ["tok"]"#).unwrap(),
+                },
+            )]),
+        };
+        lock_file
+            .save(&plugins_dir.join("plugins.lock.json"))
+            .unwrap();
+
+        let store = Arc::new(Store::open(&tmp.path().join("state.db")).unwrap());
+        let secrets = SecretVault::new(tmp.path().join("secrets"));
+        let opts = HostBootOptions {
+            market_dir: Some(tmp.path().join("market")),
+            plugins_dir: Some(plugins_dir.clone()),
+            bundled_plugins_dir: None,
+            autoload_dynamic_plugins: false,
+        };
+
+        // 1. 模拟 install_plugin_spec 当次安装（传入 npm: origin 与 Community 信任等级）
+        let host1 = ZeroFlowZpfHost::boot_with_options(&runtime_dir, tmp.path(), opts.clone(), &[])
+            .await
+            .unwrap();
+        host1.attach_host_services(store.clone(), secrets.clone(), None);
+        let discovered = parse_dynamic_plugin_dir(&plugin_dir).unwrap();
+        let storage_origin_1 = derive_local_origin(&discovered.dir);
+        let ns_1 = plugin_namespace(&storage_origin_1, plugin_name);
+        // 即使当次登记的逻辑 origin 为 npm:，非 Verified 的 storage_origin 仍固定为 derive_local_origin
+        let caller_origin_1 = locked_origin.to_string();
+        let caller_storage_1 = if TrustLevel::Community == TrustLevel::Verified {
+            caller_origin_1.clone()
+        } else {
+            derive_local_origin(&discovered.dir)
+        };
+        host1.host_api_state.register_caller(AuthenticatedCaller {
+            origin: caller_origin_1,
+            storage_origin: caller_storage_1.clone(),
+            name: plugin_name.into(),
+            version: "1.0.0".into(),
+            tag: compute_caller_tag(locked_origin),
+            permissions: toml::from_str(r#"secrets = ["tok"]"#).unwrap(),
+        });
+        // 写入 KV、config 与 secret（使用 storage_origin 推导的命名空间）
+        let cfg_store1 = host1.plugin_config_store().unwrap();
+        store.plugin_kv_set(&ns_1, "cursor", r#"{"page":1}"#).unwrap();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "tok": { "type": "string", "x-secret": true } }
+        });
+        let mut cfg_in = serde_json::Map::new();
+        cfg_in.insert("tok".into(), serde_json::json!("npm-secret-v1"));
+        cfg_store1
+            .save_config(&caller_storage_1, plugin_name, Some(&schema), &cfg_in)
+            .unwrap();
+        // 同时模拟历史/锁键名维度残留配置，验证卸载一并清理
+        let mut legacy_in = serde_json::Map::new();
+        legacy_in.insert("tok".into(), serde_json::json!("npm-legacy-secret"));
+        cfg_store1
+            .save_config(locked_origin, plugin_name, Some(&schema), &legacy_in)
+            .unwrap();
+        host1.shutdown().await;
+
+        // 2. 重启宿主，验证 validate_and_clamp_locked_entry 钳制后 storage_origin 保持不变，仍可读取原 KV/secret
+        let host2 = ZeroFlowZpfHost::boot_with_options(&runtime_dir, tmp.path(), opts, &[])
+            .await
+            .unwrap();
+        host2.attach_host_services(store.clone(), secrets.clone(), None);
+        let reloaded_lock = load_plugins_lock(&plugins_dir).unwrap();
+        let entry = &reloaded_lock.plugins[locked_origin];
+        let clamped = validate_and_clamp_locked_entry(
+            locked_origin,
+            entry,
+            &discovered,
+            host2.policy(),
+            &host2.bundled_official_hashes,
+        )
+        .unwrap();
+        let storage_origin_2 = if clamped.trust_level == TrustLevel::Verified {
+            clamped.origin.clone()
+        } else {
+            derive_local_origin(&discovered.dir)
+        };
+        assert_eq!(storage_origin_2, storage_origin_1, "重启重载后 storage_origin 绝不能漂移");
+        let ns_2 = plugin_namespace(&storage_origin_2, plugin_name);
+        assert_eq!(
+            store.plugin_kv_get(&ns_2, "cursor").unwrap().as_deref(),
+            Some(r#"{"page":1}"#)
+        );
+        // 再写入一条 KV 后执行 uninstall_plugin
+        store.plugin_kv_set(&ns_2, "cursor2", r#"{"page":2}"#).unwrap();
+        let legacy_ns = plugin_namespace(locked_origin, plugin_name);
+        host2.uninstall_plugin(plugin_name).await.unwrap();
+
+        // 3. 断言 SQLite（plugin_kv、plugin_configs）与 SecretVault 对 storage_origin 与 locked_origin 全部零残留
+        assert!(store.plugin_kv_list_prefix(&ns_2, "").unwrap().is_empty());
+        assert!(store.plugin_kv_list_prefix(&legacy_ns, "").unwrap().is_empty());
+        assert!(store.plugin_config_get(&storage_origin_2, plugin_name).unwrap().is_none());
+        assert!(store.plugin_config_get(locked_origin, plugin_name).unwrap().is_none());
+        assert!(secrets
+            .list_keys_with_prefix(&secret_vault_prefix(&ns_2))
+            .unwrap()
+            .is_empty());
+        assert!(secrets
+            .list_keys_with_prefix(&secret_vault_prefix(&legacy_ns))
+            .unwrap()
+            .is_empty());
+        host2.shutdown().await;
     }
 }

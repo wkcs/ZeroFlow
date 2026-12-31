@@ -4635,6 +4635,48 @@ impl Store {
         Ok(())
     }
 
+    /// 在单次 SQLite 连接锁与事务内原子校验命名空间键数上限并写入/覆盖插件 KV 记录。
+    ///
+    /// 返回 `Ok(true)` 表示写入成功，`Ok(false)` 表示该键不存在且命名空间已达到 `max_keys` 上限。
+    /// 校验仅执行 `SELECT EXISTS(...)` 与 `SELECT COUNT(*)`，不读取 `value_json` 载荷，消除 TOCTOU 与大值扫表。
+    pub fn plugin_kv_set_with_limit(
+        &self,
+        namespace: &str,
+        key: &str,
+        value_json: &str,
+        max_keys: usize,
+    ) -> Result<bool, StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let exists: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM plugin_kv WHERE namespace = ?1 AND key = ?2)",
+            params![namespace, key],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM plugin_kv WHERE namespace = ?1",
+                params![namespace],
+                |row| row.get(0),
+            )?;
+            if count as usize >= max_keys {
+                drop(tx);
+                return Ok(false);
+            }
+        }
+        tx.execute(
+            "INSERT INTO plugin_kv (namespace, key, value_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(namespace, key) DO UPDATE SET
+               value_json = excluded.value_json,
+               updated_at = excluded.updated_at",
+            params![namespace, key, value_json, now],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// 删除指定命名空间下的某个插件 KV 键；若实际删除了一行则返回 `true`。
     ///
     /// 安全约定：`namespace` 必须由调用方采用无碰撞编码（例如长度前缀 BLAKE3 hex），严禁直接 `format!("{origin}:{name}")` 拼接。
@@ -5918,5 +5960,66 @@ mod tests {
             store.plugin_config_get("github", "jira").unwrap().as_deref(),
             Some(r#"{"baseUrl":"https://b.example"}"#)
         );
+    }
+
+    #[test]
+    fn plugin_kv_set_with_limit_enforces_limit_atomically_and_allows_overwrite() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let max_keys = 16usize;
+        let thread_count = 12usize;
+        let barrier = Arc::new(Barrier::new(thread_count));
+
+        // 12 个线程并发各写入 8 个不同新键（共 96 个），原子上限必须保证严格 <= 16
+        let handles: Vec<_> = (0..thread_count)
+            .map(|t| {
+                let s = store.clone();
+                let b = barrier.clone();
+                thread::spawn(move || {
+                    b.wait();
+                    let mut ok_count = 0usize;
+                    for i in 0..8 {
+                        if s.plugin_kv_set_with_limit(
+                            "ns-limit",
+                            &format!("t{t}-k{i}"),
+                            r#"{"v":1}"#,
+                            max_keys,
+                        )
+                        .unwrap()
+                        {
+                            ok_count += 1;
+                        }
+                    }
+                    ok_count
+                })
+            })
+            .collect();
+        let total_ok: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total_ok, max_keys);
+        let stored = store.plugin_kv_list_prefix("ns-limit", "").unwrap();
+        assert_eq!(stored.len(), max_keys);
+
+        // 已满时覆盖既有键必须允许，插入新键必须返回 false
+        let existing_key = stored[0].0.clone();
+        assert!(store
+            .plugin_kv_set_with_limit("ns-limit", &existing_key, r#"{"v":2}"#, max_keys)
+            .unwrap());
+        assert_eq!(
+            store.plugin_kv_get("ns-limit", &existing_key).unwrap().as_deref(),
+            Some(r#"{"v":2}"#)
+        );
+        assert!(!store
+            .plugin_kv_set_with_limit("ns-limit", "overflow", r#"{"v":3}"#, max_keys)
+            .unwrap());
+        assert_eq!(store.plugin_kv_get("ns-limit", "overflow").unwrap(), None);
+
+        // 删除 1 个键后即可再次新增
+        assert!(store.plugin_kv_delete("ns-limit", &existing_key).unwrap());
+        assert!(store
+            .plugin_kv_set_with_limit("ns-limit", "refilled", r#"{"v":4}"#, max_keys)
+            .unwrap());
+        assert_eq!(store.plugin_kv_list_prefix("ns-limit", "").unwrap().len(), max_keys);
     }
 }
