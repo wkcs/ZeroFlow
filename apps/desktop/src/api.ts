@@ -27,6 +27,7 @@ import type {
   BotTurnResponse,
   BotWorkflowBindingConfig,
   ChannelAccountRecord,
+  ChannelContactRecord,
   ChannelPairingRecord,
   ChannelPluginInfo,
   CollaborationRoomRecord,
@@ -125,12 +126,30 @@ export function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+/** 浏览器预览模式下派发模拟事件，使 `subscribeTauriEvent` 与桌面端保持一致。 */
+export function emitMockTauriEvent(event: string, payload: unknown): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("zf:mock-event", { detail: { event, payload } }));
+}
+
 export async function subscribeTauriEvent<T>(
   event: string,
   handler: (payload: T) => void
 ): Promise<UnlistenFn> {
   if (!isTauriEnv()) {
-    return () => {};
+    if (typeof window === "undefined") {
+      return () => {};
+    }
+    const listener = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ event?: string; payload?: T }>).detail;
+      if (detail?.event === event) {
+        handler(detail.payload as T);
+      }
+    };
+    window.addEventListener("zf:mock-event", listener);
+    return () => {
+      window.removeEventListener("zf:mock-event", listener);
+    };
   }
   // 使用窗口级监听，严格隔离本地窗口与各个 SSH/WSL 远端窗口事件流
   return getCurrentWindow().listen<T>(event, (ev) => handler(ev.payload));
@@ -1218,6 +1237,14 @@ export const api = {
       ? call<ChannelPairingRecord>("channel_pairing_reject", { code })
       : mockBotBackend.rejectChannelPairing(code),
 
+  listChannelContacts: (accountId?: string | null, limit = 50) =>
+    isTauriEnv()
+      ? call<ChannelContactRecord[]>("channel_contacts_list", {
+          accountId: accountId ?? null,
+          limit,
+        })
+      : mockBotBackend.listChannelContacts(accountId ?? null, limit),
+
   // v8.0 M3：CollaborationRoom 多 Bot 群聊与飞书真实拉群
   listRooms: (includeArchived = false) =>
     isTauriEnv()
@@ -1250,7 +1277,12 @@ export const api = {
   sendRoomMessage: (
     roomId: string,
     text: string,
-    options?: { senderKind?: string; senderId?: string; triggerBots?: boolean }
+    options?: {
+      senderKind?: string;
+      senderId?: string;
+      triggerBots?: boolean;
+      asyncBots?: boolean;
+    }
   ) =>
     isTauriEnv()
       ? call<RoomSendResult>("room_send", {
@@ -1259,6 +1291,7 @@ export const api = {
           senderKind: options?.senderKind ?? "human",
           senderId: options?.senderId ?? "owner",
           triggerBots: options?.triggerBots ?? true,
+          asyncBots: options?.asyncBots ?? false,
         })
       : mockBotBackend.sendRoomMessage(roomId, text, options),
 

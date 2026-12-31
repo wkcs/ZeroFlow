@@ -207,7 +207,7 @@ impl WorkbenchBackend {
                         }
                     }
                 }
-                // v4.0 M3: 异步转发匹配事件至已启用的外部通知通道（Webhook / 飞书 / 钉钉 / Slack / 企微）
+                // v4.0 M3 -> v8.1: 异步直发匹配事件至已启用的 IM 告警通知规则（不经过 AI，支持复用 Bot 绑定的 IM 账号）
                 if let Ok(channels) = notify_store.list_notification_channels() {
                     let alert = crate::notifier::ExternalAlertPayload {
                         event_type: kind_str,
@@ -219,8 +219,9 @@ impl WorkbenchBackend {
                     for ch in channels {
                         if crate::notifier::channel_matches_event(&ch, &alert.event_type) {
                             let alert_clone = alert.clone();
+                            let gw = Arc::clone(&notify_channels);
                             tokio::spawn(async move {
-                                let _ = crate::notifier::send_channel_alert(&ch, &alert_clone).await;
+                                let _ = crate::notifier::send_im_channel_alert(&gw, &ch, &alert_clone).await;
                             });
                         }
                     }

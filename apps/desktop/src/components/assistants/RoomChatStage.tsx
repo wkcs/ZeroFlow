@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { Send } from "lucide-react";
+import { AlertCircle, Send } from "lucide-react";
 import type {
   BotSummaryRecord,
   RoomDetailView,
@@ -18,6 +18,7 @@ import { useImeCompositionGuard } from "../../utils/ime";
 import { MarkdownContent } from "../chat/MarkdownContent";
 import { Button } from "../ui";
 import { BotAvatar, HumanSelfAvatar } from "./BotAvatar";
+import type { RoomLiveStream } from "./botChatStore";
 import {
   buildDirectoryFromRoomDetail,
   filterMentionCandidates,
@@ -106,6 +107,7 @@ interface Props {
   bots: BotSummaryRecord[];
   draft: string;
   sending: boolean;
+  liveStreams?: RoomLiveStream[];
   onDraftChange: (next: string) => void;
   onSend: () => void;
 }
@@ -114,7 +116,8 @@ interface Props {
  * 现代聊天软件风格的多成员协作群聊舞台：
  * - 人与助手角色对等：Bot 与人类成员均可互相 `@` 提及并高亮显示名称；
  * - 输入 `@` 实时弹出可 `@` 成员列表（支持搜索、键盘上下选择、Enter/Tab 插入显示名称、Esc 关闭）；
- * - 所有消息（含 Markdown 回复与系统防循环提示）均把 `@ID` / `@主人` 渲染为 `@显示名称` 高亮胶囊；
+ * - 输入框采用零宽度偏移 Highlight Backdrop + 透明文字 `<textarea>`，实时高亮 `@成员`；
+ * - 支持消息级表情回复（`👀` 开始处理 / `✅` 已完成 / `⚠️` 异常）与助手实时流式气泡输出；
  * - 只显示最终消息，自动过滤所有工具调用与中间思考过程。
  */
 export function RoomChatStage({
@@ -122,11 +125,13 @@ export function RoomChatStage({
   bots,
   draft,
   sending,
+  liveStreams = [],
   onDraftChange,
   onSend,
 }: Props) {
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const backdropRef = useRef<HTMLDivElement | null>(null);
   const mentionListRef = useRef<HTMLDivElement | null>(null);
   const ime = useImeCompositionGuard();
 
@@ -146,11 +151,21 @@ export function RoomChatStage({
     [roomDetail, bots]
   );
 
-  // 顶部快捷点名栏展示除自己外的全部成员（同时包含助手与其他人类成员，显示名称）
-  const quickMentionOptions = useMemo(
-    () => memberDirectory.filter((m) => !m.isSelf),
-    [memberDirectory]
-  );
+  // 输入框镜像层分段高亮（保持原始字符 1:1 对齐，确保 0px 光标偏移）
+  const draftHighlightNodes = useMemo(() => {
+    if (!draft) return null;
+    const segments = tokenizeMentions(draft, memberDirectory);
+    return segments.map((seg, idx) => {
+      if (seg.type === "mention") {
+        return (
+          <mark key={`dm-${idx}`} className="zf-room-composer-mention">
+            {seg.raw}
+          </mark>
+        );
+      }
+      return <Fragment key={`dt-${idx}`}>{seg.text}</Fragment>;
+    });
+  }, [draft, memberDirectory]);
 
   // 输入 @ 弹窗内实时过滤后的候选成员列表
   const mentionCandidates = useMemo(() => {
@@ -192,9 +207,14 @@ export function RoomChatStage({
     return out;
   }, [roomDetail.recent_messages]);
 
+  const liveStreamLengthKey = useMemo(
+    () => liveStreams.map((s) => `${s.botId}:${s.content.length}:${s.phase}`).join("|"),
+    [liveStreams]
+  );
+
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [visibleMessages.length, roomDetail.room.id]);
+  }, [visibleMessages.length, liveStreamLengthKey, roomDetail.room.id]);
 
   const refreshMentionState = useCallback((value: string, cursorPos: number) => {
     const found = findActiveMentionQuery(value, cursorPos);
@@ -224,32 +244,6 @@ export function RoomChatStage({
       });
     },
     [draft, mentionQuery, onDraftChange]
-  );
-
-  // 点击快捷点名标签时也插入 `@显示名称 `（绝不插入原始 ID）
-  const handleAppendMention = useCallback(
-    (candidate: RoomMentionCandidate) => {
-      const token = `@${candidate.displayName} `;
-      const el = textareaRef.current;
-      const start = el?.selectionStart ?? draft.length;
-      const end = el?.selectionEnd ?? draft.length;
-      const before = draft.slice(0, start);
-      const after = draft.slice(end);
-      const needLeadingSpace = before.length > 0 && !/\s$/.test(before);
-      const inserted = `${needLeadingSpace ? " " : ""}${token}`;
-      const next = `${before}${inserted}${after}`;
-      const nextCursor = before.length + inserted.length;
-      onDraftChange(next);
-      setMentionQuery(null);
-      setMentionDismissed(false);
-      requestAnimationFrame(() => {
-        if (el) {
-          el.focus();
-          el.setSelectionRange(nextCursor, nextCursor);
-        }
-      });
-    },
-    [draft, onDraftChange]
   );
 
   const renderMentionAvatar = (candidate: RoomMentionCandidate, size = 22) => {
@@ -288,6 +282,26 @@ export function RoomChatStage({
           ) : (
             visibleMessages.map(({ msg, text }, idx) => {
               if (msg.sender_kind === "system") {
+                const isErrorNote =
+                  msg.sender_id === "error" ||
+                  Boolean(msg.card_state_json?.includes('"kind":"error"')) ||
+                  /调用失败[:：]|推理超时/i.test(text);
+                if (isErrorNote) {
+                  return (
+                    <div key={msg.id} className="zf-room-error-banner" role="alert">
+                      <AlertCircle size={14} strokeWidth={1.5} className="zf-room-error-icon" />
+                      <div className="zf-room-error-text">
+                        {renderMentionsInSegment(
+                          text,
+                          memberDirectory,
+                          msg.mentions,
+                          `err-${msg.id}`,
+                          true
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
                 return (
                   <div key={msg.id} className="zf-room-system-note">
                     {renderMentionsInSegment(
@@ -309,6 +323,7 @@ export function RoomChatStage({
                 prev.sender_kind !== "system" &&
                 prev.sender_kind === msg.sender_kind &&
                 prev.sender_id === msg.sender_id &&
+                (prev.reply_to_id ?? "") === (msg.reply_to_id ?? "") &&
                 isWithinFiveMinutes(prev.created_at, msg.created_at);
 
               const botInfo = isBot ? botMap.get(msg.sender_id) ?? null : null;
@@ -388,39 +403,99 @@ export function RoomChatStage({
                         />
                       )}
                     </div>
+                    {msg.reactions && msg.reactions.length > 0 && (
+                      <div className="zf-room-reactions" aria-label="成员处理反馈">
+                        {msg.reactions.map((rx) => {
+                          const statusTitle =
+                            rx.status === "working"
+                              ? `${rx.actor_name} 已看到并开始处理`
+                              : rx.status === "error"
+                                ? `${rx.actor_name} 处理失败`
+                                : `${rx.actor_name} 已处理完成`;
+                          return (
+                            <span
+                              key={`${rx.actor_kind}:${rx.actor_id}`}
+                              className={`zf-room-reaction-pill is-${rx.status}`}
+                              title={statusTitle}
+                            >
+                              <span className="zf-room-reaction-emoji" aria-hidden="true">
+                                {rx.emoji}
+                              </span>
+                              <span className="zf-room-reaction-actor">{rx.actor_name}</span>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 </div>
               );
             })
           )}
+          {liveStreams.map((stream) => {
+            const botInfo = botMap.get(stream.botId) ?? null;
+            const displayName = resolveRoomMemberDisplayName(
+              memberDirectory,
+              "bot",
+              stream.botId,
+              bots
+            );
+            const cleaned = sanitizeFinalRoomContent(stream.content);
+            return (
+              <div key={`stream-${stream.botId}`} className="zf-room-row is-streaming">
+                <div className="zf-room-avatar-slot">
+                  <BotAvatar
+                    botId={stream.botId}
+                    avatar={botInfo?.avatar}
+                    size={34}
+                    title={displayName}
+                  />
+                </div>
+                <div className="zf-room-content-col">
+                  <div className="zf-room-sender-line">
+                    <span className="zf-room-sender-name">{displayName}</span>
+                    <span className="zf-room-sender-role">助手</span>
+                    <span className="zf-room-streaming-badge">
+                      {cleaned ? "正在输出…" : stream.statusText || "正在思考…"}
+                    </span>
+                  </div>
+                  <div className="zf-room-bubble is-streaming">
+                    {cleaned ? (
+                      <MarkdownContent
+                        content={cleaned}
+                        compact
+                        transformText={(seg, keyPrefix) =>
+                          renderMentionsInSegment(
+                            seg,
+                            memberDirectory,
+                            undefined,
+                            `stream-${stream.botId}-${keyPrefix}`,
+                            true
+                          )
+                        }
+                      />
+                    ) : (
+                      <div className="zf-room-streaming-status">
+                        <span>{stream.statusText || "正在思考…"}</span>
+                        <span className="zf-room-streaming-dots" aria-hidden="true">
+                          <i />
+                          <i />
+                          <i />
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
           <div ref={feedEndRef} />
         </div>
       </div>
 
-      {/* 底部一体化悬浮输入壳（对齐 ChatComposer 视觉语言，内含 @ 成员弹出列表） */}
+      {/* 底部一体化悬浮输入壳（对齐 ChatComposer 视觉语言，内含 @ 成员弹出列表与输入框高亮层） */}
       <div className="zf-room-composer-outer">
         <div className="zf-room-composer-wrap">
-          {quickMentionOptions.length > 0 && (
-            <div className="zf-room-mentions-bar">
-              <span className="zf-room-mentions-label">提及</span>
-              {quickMentionOptions.map((opt) => (
-                <button
-                  key={`${opt.kind}:${opt.id}`}
-                  type="button"
-                  className="zf-room-mention-chip"
-                  title={
-                    opt.displayName !== opt.id
-                      ? `插入 @${opt.displayName} (${opt.id})`
-                      : `插入 @${opt.displayName}`
-                  }
-                  onClick={() => handleAppendMention(opt)}
-                >
-                  @{opt.displayName}
-                </button>
-              ))}
-            </div>
-          )}
-
           <div className="zf-room-composer-anchor">
             {mentionOpen && (
               <div
@@ -469,87 +544,103 @@ export function RoomChatStage({
             )}
 
             <div className="zf-room-composer-box">
-              <textarea
-                ref={textareaRef}
-                className="zf-room-composer-input"
-                rows={2}
-                value={draft}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  const cursor = e.target.selectionStart ?? val.length;
-                  onDraftChange(val);
-                  refreshMentionState(val, cursor);
-                }}
-                onClick={(e) => {
-                  const target = e.currentTarget;
-                  refreshMentionState(target.value, target.selectionStart ?? target.value.length);
-                }}
-                onKeyUp={(e) => {
-                  // 避免方向键 / 回车 / Escape 刚操作完菜单后立刻重新覆盖
-                  if (
-                    e.key === "ArrowDown" ||
-                    e.key === "ArrowUp" ||
-                    e.key === "Enter" ||
-                    e.key === "Escape" ||
-                    e.key === "Tab"
-                  ) {
-                    return;
-                  }
-                  const target = e.currentTarget;
-                  refreshMentionState(target.value, target.selectionStart ?? target.value.length);
-                }}
-                onBlur={() => {
-                  setMentionQuery(null);
-                  setMentionDismissed(false);
-                }}
-                placeholder="发送群消息，输入 @ 可提及成员或助手…"
-                onCompositionStart={ime.onCompositionStart}
-                onCompositionEnd={(e) => {
-                  ime.onCompositionEnd();
-                  const target = e.currentTarget;
-                  refreshMentionState(target.value, target.selectionStart ?? target.value.length);
-                }}
-                onKeyDown={(e) => {
-                  if (ime.isImeEvent(e)) return;
+              <div className="zf-room-composer-editor">
+                <div
+                  ref={backdropRef}
+                  className="zf-room-composer-backdrop"
+                  aria-hidden="true"
+                >
+                  {draftHighlightNodes}
+                  {draft.endsWith("\n") ? "\n\u200b" : "\u200b"}
+                </div>
+                <textarea
+                  ref={textareaRef}
+                  className="zf-room-composer-input"
+                  rows={2}
+                  value={draft}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const cursor = e.target.selectionStart ?? val.length;
+                    onDraftChange(val);
+                    refreshMentionState(val, cursor);
+                  }}
+                  onScroll={(e) => {
+                    if (backdropRef.current) {
+                      backdropRef.current.scrollTop = e.currentTarget.scrollTop;
+                      backdropRef.current.scrollLeft = e.currentTarget.scrollLeft;
+                    }
+                  }}
+                  onClick={(e) => {
+                    const target = e.currentTarget;
+                    refreshMentionState(target.value, target.selectionStart ?? target.value.length);
+                  }}
+                  onKeyUp={(e) => {
+                    // 避免方向键 / 回车 / Escape 刚操作完菜单后立刻重新覆盖
+                    if (
+                      e.key === "ArrowDown" ||
+                      e.key === "ArrowUp" ||
+                      e.key === "Enter" ||
+                      e.key === "Escape" ||
+                      e.key === "Tab"
+                    ) {
+                      return;
+                    }
+                    const target = e.currentTarget;
+                    refreshMentionState(target.value, target.selectionStart ?? target.value.length);
+                  }}
+                  onBlur={() => {
+                    setMentionQuery(null);
+                    setMentionDismissed(false);
+                  }}
+                  placeholder="发送群消息，输入 @ 可提及成员或助手…"
+                  onCompositionStart={ime.onCompositionStart}
+                  onCompositionEnd={(e) => {
+                    ime.onCompositionEnd();
+                    const target = e.currentTarget;
+                    refreshMentionState(target.value, target.selectionStart ?? target.value.length);
+                  }}
+                  onKeyDown={(e) => {
+                    if (ime.isImeEvent(e)) return;
 
-                  if (mentionOpen) {
-                    if (e.key === "ArrowDown") {
-                      if (mentionCandidates.length > 0) {
-                        e.preventDefault();
-                        setMentionIndex((prev) => (prev + 1) % mentionCandidates.length);
+                    if (mentionOpen) {
+                      if (e.key === "ArrowDown") {
+                        if (mentionCandidates.length > 0) {
+                          e.preventDefault();
+                          setMentionIndex((prev) => (prev + 1) % mentionCandidates.length);
+                        }
+                        return;
                       }
-                      return;
-                    }
-                    if (e.key === "ArrowUp") {
-                      if (mentionCandidates.length > 0) {
-                        e.preventDefault();
-                        setMentionIndex(
-                          (prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length
-                        );
+                      if (e.key === "ArrowUp") {
+                        if (mentionCandidates.length > 0) {
+                          e.preventDefault();
+                          setMentionIndex(
+                            (prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length
+                          );
+                        }
+                        return;
                       }
-                      return;
-                    }
-                    if (e.key === "Enter" || e.key === "Tab") {
-                      if (mentionCandidates.length > 0) {
+                      if (e.key === "Enter" || e.key === "Tab") {
+                        if (mentionCandidates.length > 0) {
+                          e.preventDefault();
+                          const chosen = mentionCandidates[mentionIndex] ?? mentionCandidates[0];
+                          if (chosen) handleSelectMention(chosen);
+                          return;
+                        }
+                      }
+                      if (e.key === "Escape") {
                         e.preventDefault();
-                        const chosen = mentionCandidates[mentionIndex] ?? mentionCandidates[0];
-                        if (chosen) handleSelectMention(chosen);
+                        setMentionDismissed(true);
                         return;
                       }
                     }
-                    if (e.key === "Escape") {
-                      e.preventDefault();
-                      setMentionDismissed(true);
-                      return;
-                    }
-                  }
 
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    if (draft.trim() && !sending) onSend();
-                  }
-                }}
-              />
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      if (draft.trim() && !sending) onSend();
+                    }
+                  }}
+                />
+              </div>
               <div className="zf-room-composer-foot">
                 <span className="zf-room-composer-hint">
                   输入 @ 提及成员或助手 · Enter 发送

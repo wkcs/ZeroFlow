@@ -33,6 +33,10 @@ pub struct BotTurnRequest {
     /// 可选执行 Profile 名称（如 `interactive` / `heartbeat` / `group_triage` / `background`）。
     #[serde(default)]
     pub profile: Option<String>,
+    /// 可选落库展示文本：当发给模型的是带群聊上下文的完整提示词时，用更简洁的自然消息写入 `bot_messages`，
+    /// 避免在成员会话线程中直接暴露大段系统模板。
+    #[serde(default)]
+    pub display_message: Option<String>,
 }
 
 fn default_session_scope() -> String {
@@ -154,6 +158,37 @@ fn save_session_id(bot_dir: &Path, scope: &str, session_id: &str) {
     if let Ok(text) = serde_json::to_string_pretty(&map) {
         let _ = fs::write(&path, text);
     }
+}
+
+/// 判断指定 Bot 在给定 `session_scope` 下是否已存在可复用的持久 Runtime 会话。
+pub fn has_saved_session(bot_dir: &Path, scope: &str) -> bool {
+    load_session_map(bot_dir)
+        .get(scope)
+        .is_some_and(|sid| !sid.trim().is_empty())
+}
+
+/// 提取对外最终答复：优先取最后一次工具调用之后的最终正文段，避免把工具调用前的过渡旁白黏成一条回复；
+/// 若工具后未再输出新文本，则回退最后一段非空文本或完整缓冲。
+pub fn extract_final_reply(final_segment: &str, last_nonempty: &str, full_buf: &str) -> String {
+    let seg = final_segment.trim();
+    if !seg.is_empty() {
+        return seg.to_string();
+    }
+    let last = last_nonempty.trim();
+    if !last.is_empty() {
+        return last.to_string();
+    }
+    full_buf.trim().to_string()
+}
+
+/// 解析 Bot 单轮推理超时（默认 600s，可通过 `ZEROFLOW_BOT_TIMEOUT_SECS` 覆写，下限 60s）。
+pub fn resolve_bot_turn_timeout() -> Duration {
+    let secs = std::env::var("ZEROFLOW_BOT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.max(60))
+        .unwrap_or(600);
+    Duration::from_secs(secs)
 }
 
 /// Bot 1v1 流式增量回调（载荷与桌面端 `zeroflow://agent-delta` 协议完全一致）。
@@ -332,7 +367,13 @@ pub async fn run_bot_turn_with_delta(
             role: "human".to_string(),
             runtime_id: None,
             model_id: None,
-            content: req.message.clone(),
+            content: req
+                .display_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| req.message.clone()),
             metadata_json: "{}".to_string(),
         });
     }
@@ -355,7 +396,7 @@ pub async fn run_bot_turn_with_delta(
                     runtime_id: None,
                     model_id: None,
                     content: format!("调用失败：{err}"),
-                    metadata_json: "{}".to_string(),
+                    metadata_json: r#"{"is_error":true}"#.to_string(),
                 });
             }
             return Err(err);
@@ -374,7 +415,7 @@ pub async fn run_bot_turn_with_delta(
                     runtime_id: Some(runtime_cfg.runtime_id.clone()),
                     model_id: Some(model.clone()),
                     content: format!("调用失败：{err}"),
-                    metadata_json: "{}".to_string(),
+                    metadata_json: r#"{"is_error":true}"#.to_string(),
                 });
             }
             return Err(err);
@@ -425,13 +466,13 @@ pub async fn run_bot_turn_with_delta(
                 runtime_id: Some(runtime_cfg.runtime_id.clone()),
                 model_id: Some(model.clone()),
                 content: format!("调用失败：{msg}"),
-                metadata_json: "{}".to_string(),
+                metadata_json: r#"{"is_error":true}"#.to_string(),
             });
         }
     };
 
     let session = match tokio::time::timeout(
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         adapter.execute(exec_req, InvokeOpts::default()),
     )
     .await
@@ -448,7 +489,7 @@ pub async fn run_bot_turn_with_delta(
             return Err(msg);
         }
         Err(_) => {
-            let msg = "启动 Runtime 适配器超时（20s）";
+            let msg = "启动 Runtime 适配器超时（60s）";
             record_err(msg);
             return Err(msg.into());
         }
@@ -502,8 +543,11 @@ pub async fn run_bot_turn_with_delta(
     let mut recorded_tools: Vec<serde_json::Value> = Vec::new();
     let mut recorded_work: Vec<serde_json::Value> = Vec::new();
 
-    let outcome = tokio::time::timeout(Duration::from_secs(120), async {
+    let turn_timeout = resolve_bot_turn_timeout();
+    let outcome = tokio::time::timeout(turn_timeout, async {
         let mut buf = String::new();
+        let mut final_segment_buf = String::new();
+        let mut last_nonempty_segment = String::new();
         while let Some(item) = stream.recv().await {
             match item {
                 Ok(AgentEvent::SessionBound(sid)) => {
@@ -538,6 +582,11 @@ pub async fn run_bot_turn_with_delta(
                     emit_delta("thinking", None, None, None, None, t);
                 }
                 Ok(AgentEvent::ToolStarted((cid, spec))) => {
+                    // 进入新一轮工具调用时，归档上一段文本并清空最终段缓冲，防止工具前旁白混入对外回复
+                    if !final_segment_buf.trim().is_empty() {
+                        last_nonempty_segment = final_segment_buf.trim().to_string();
+                        final_segment_buf.clear();
+                    }
                     if let Some(last) = recorded_work.last_mut() {
                         if last.get("entry_kind").and_then(|v| v.as_str()) == Some("thinking")
                             && last.get("duration_s").is_none()
@@ -631,6 +680,7 @@ pub async fn run_bot_turn_with_delta(
                         }
                     }
                     buf.push_str(&t);
+                    final_segment_buf.push_str(&t);
                     if let Some(last) = recorded_work.last_mut() {
                         if last.get("entry_kind").and_then(|v| v.as_str()) == Some("text") {
                             if let Some(c) = last.get("content").and_then(|v| v.as_str()).map(ToString::to_string) {
@@ -654,9 +704,12 @@ pub async fn run_bot_turn_with_delta(
                 }
                 Ok(AgentEvent::Completed(opt)) => {
                     if let Some(final_text) = opt {
-                        if buf.trim().is_empty() {
-                            buf.push_str(&final_text);
-                            emit_delta("assistant", None, None, None, None, final_text);
+                        if final_segment_buf.trim().is_empty() && !final_text.trim().is_empty() {
+                            final_segment_buf.push_str(&final_text);
+                            if buf.trim().is_empty() {
+                                buf.push_str(&final_text);
+                                emit_delta("assistant", None, None, None, None, final_text);
+                            }
                         }
                     }
                     break;
@@ -666,7 +719,7 @@ pub async fn run_bot_turn_with_delta(
                 Err(err) => return Err(format!("Runtime 事件流异常: {err}")),
             }
         }
-        Ok(buf)
+        Ok(extract_final_reply(&final_segment_buf, &last_nonempty_segment, &buf))
     })
     .await;
 
@@ -678,10 +731,10 @@ pub async fn run_bot_turn_with_delta(
             return Err(err);
         }
         Err(_) => {
-            let msg = "Bot 推理超时（120s）";
+            let msg = format!("Bot 推理超时（{}s）", turn_timeout.as_secs());
             emit_delta("turn_end", None, None, None, Some(true), String::new());
-            record_err(msg);
-            return Err(msg.into());
+            record_err(&msg);
+            return Err(msg);
         }
     };
 
@@ -798,6 +851,7 @@ pub async fn run_heartbeat(
             message: prompt,
             session_scope: "heartbeat".to_string(),
             profile: Some("heartbeat".to_string()),
+            display_message: None,
         },
     )
     .await?;
@@ -914,5 +968,25 @@ mod tests {
         let env2 = build_bot_exec_env(&empty_env, "helper", Path::new("/tmp/zfdata/bots/helper"));
         assert!(env2.iter().any(|p| p.key == "ZF_BOT_ID" && p.value == "helper"));
         assert!(env2.iter().any(|p| p.key == "ZEROFLOW_HOME" && !p.value.is_empty()));
+    }
+
+    #[test]
+    fn extract_final_reply_strips_pre_tool_chatter_with_safe_fallback() {
+        // 工具调用前有过渡旁白、工具完成后有最终答复 -> 仅返回最终答复
+        assert_eq!(
+            extract_final_reply(
+                "已完成核查，结论如下。",
+                "我先去查一下日志。",
+                "我先去查一下日志。已完成核查，结论如下。"
+            ),
+            "已完成核查，结论如下。"
+        );
+        // 最后一步只调了工具、没有再输出新文本 -> 回退最后一段非空文本
+        assert_eq!(
+            extract_final_reply("   ", "已通过命令完成同步。", "已通过命令完成同步。"),
+            "已通过命令完成同步。"
+        );
+        // 两者均为空时回退完整缓冲
+        assert_eq!(extract_final_reply("", "", "  兜底回复  "), "兜底回复");
     }
 }

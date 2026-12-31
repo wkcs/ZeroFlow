@@ -730,6 +730,12 @@ pub struct BotRoomContextVm {
     pub from_bot_name: Option<String>,
     pub hop_depth: u32,
     pub trigger_text: String,
+    /// 当前 Bot 在该群是否已建立可复用的持久会话（`true` 时仅发送增量消息）。
+    #[serde(default)]
+    pub is_followup: bool,
+    /// 触发本条消息的发送者友好名称（如「主人」「Alice」）。
+    #[serde(default)]
+    pub trigger_sender_label: Option<String>,
 }
 
 /// Bot 自检行动项摘要条目。
@@ -1062,6 +1068,8 @@ mod tests {
                         from_bot_name: Some("质量复盘助手".into()),
                         hop_depth: 1,
                         trigger_text: "@发布协调助手 请同步".into(),
+                        is_followup: false,
+                        trigger_sender_label: Some("质量复盘助手".into()),
                     },
                 ),
             ),
@@ -1135,6 +1143,35 @@ mod tests {
         assert!(samples[13].1.text.contains("\n- [p2][waiting_human] 审阅草案"));
         assert!(samples[14].1.text.contains("请评估该事件并判断是否有需要跟进或提醒用户的事项。"));
         assert!(samples[14].1.text.contains("- event: `flow-updated`"));
+
+        // 校验群聊同会话续聊（is_followup = true）走精简增量分支，不重复灌入成员全表与协作规范
+        let followup = render_prompt_with_home(
+            None,
+            PromptTemplate::BotRoomContext,
+            &BotRoomContextVm {
+                room_name: "发布群".into(),
+                goal: Some("确认发布".into()),
+                linked_flow_ids: vec!["flow-1".into()],
+                members: vec![BotRoomMemberVm {
+                    kind_label: "人".into(),
+                    display_name: "主人".into(),
+                }],
+                recent_messages: vec![BotRoomMessageVm {
+                    sender_label: "Alice".into(),
+                    content: "补充一条新信息".into(),
+                }],
+                trigger_mode: "message".into(),
+                from_bot_name: None,
+                hop_depth: 0,
+                trigger_text: "@发布协调助手 继续确认".into(),
+                is_followup: true,
+                trigger_sender_label: Some("主人".into()),
+            },
+        );
+        assert!(followup.text.contains("补充一条新信息"));
+        assert!(followup.text.contains("[主人] @发布协调助手 继续确认"));
+        assert!(!followup.text.contains("群聊协作规范"));
+        assert!(!followup.text.contains("群目标"));
     }
 
     #[test]

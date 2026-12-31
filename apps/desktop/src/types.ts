@@ -1065,6 +1065,7 @@ export interface ResiliencePolicy {
 }
 
 export type NotificationChannelKind =
+  | "im_channel"
   | "webhook"
   | "feishu"
   | "dingtalk"
@@ -1075,7 +1076,13 @@ export interface NotificationChannel {
   id: string;
   name: string;
   kind: NotificationChannelKind;
-  webhook_url: string;
+  /** 绑定的全局 IM 通道账号 ID（允许复用已被 Bot 绑定的 IM 账号，直发不经 AI）。 */
+  channel_account_id: string;
+  /** 推送目标 ID（如群聊 `oc_...` 或用户 `ou_...`）。 */
+  target_id: string;
+  /** 可选目标展示名称。 */
+  target_label?: string | null;
+  webhook_url?: string;
   secret?: string | null;
   enabled: boolean;
   events: string[];
@@ -1086,8 +1093,11 @@ export interface NotificationChannel {
 export interface NotificationChannelInput {
   id?: string | null;
   name: string;
-  kind: NotificationChannelKind;
-  webhook_url: string;
+  kind?: NotificationChannelKind;
+  channel_account_id: string;
+  target_id: string;
+  target_label?: string | null;
+  webhook_url?: string;
   secret?: string | null;
   enabled: boolean;
   events: string[];
@@ -1853,7 +1863,7 @@ export interface BotMessageRecord {
 
 export interface BotSessionScopeSummary {
   session_scope: string;
-  scope_kind: "desktop" | "dm" | "group" | "thread" | "routine" | "other";
+  scope_kind: "desktop" | "dm" | "group" | "thread" | "room" | "routine" | "other";
   channel_kind?: string | null;
   external_target_id?: string | null;
   message_count: number;
@@ -1936,6 +1946,19 @@ export interface ChannelAccountRecord {
   status: string;
   last_error?: string | null;
   updated_at: string;
+  /** 当前独占绑定该全局 IM 账号的助手 ID（只读展示字段）。 */
+  bound_bot_id?: string | null;
+  /** 当前独占绑定该全局 IM 账号的助手名称（只读展示字段）。 */
+  bound_bot_name?: string | null;
+}
+
+export interface ChannelContactRecord {
+  account_id: string;
+  external_user_id: string;
+  external_chat_id: string;
+  chat_kind: string;
+  display_name: string;
+  last_seen_at: string;
 }
 
 export interface UpsertChannelAccountInput {
@@ -1993,6 +2016,27 @@ export interface RoomMentionRef {
   display_name: string;
 }
 
+export interface RoomMessageReaction {
+  emoji: string;
+  actor_kind: "bot" | "human" | string;
+  actor_id: string;
+  actor_name: string;
+  status: "working" | "done" | "error" | string;
+  created_at: string;
+}
+
+export interface RoomStreamDeltaPayload {
+  room_id: string;
+  bot_id: string;
+  bot_name?: string;
+  reply_to_id?: string | null;
+  phase: "started" | "thinking" | "tool" | "delta" | "done" | "error";
+  delta?: string;
+  status_text?: string;
+  /** 进入新一轮工具调用时为 true，通知群聊流式气泡清空工具前过渡文本。 */
+  reset_content?: boolean;
+}
+
 export interface RoomMemberRecord {
   room_id: string;
   member_kind: string;
@@ -2013,6 +2057,7 @@ export interface RoomMessageRecord {
   hop_depth: number;
   content: string;
   mentions?: RoomMentionRef[];
+  reactions?: RoomMessageReaction[];
   card_state_json?: string | null;
   created_at: string;
 }

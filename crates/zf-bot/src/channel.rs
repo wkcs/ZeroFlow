@@ -389,6 +389,8 @@ impl ChannelGateway {
                 .unwrap_or_else(|| "disconnected".into()),
             last_error: None,
             updated_at: Utc::now().to_rfc3339(),
+            bound_bot_id: existing.as_ref().and_then(|e| e.bound_bot_id.clone()),
+            bound_bot_name: existing.as_ref().and_then(|e| e.bound_bot_name.clone()),
         };
         self.store
             .upsert_channel_account(&rec)
@@ -841,6 +843,7 @@ impl ChannelGateway {
                 message: ev.text.clone(),
                 session_scope: session_scope.clone(),
                 profile: Some("interactive".into()),
+                display_message: None,
             },
             delta_cb,
         )

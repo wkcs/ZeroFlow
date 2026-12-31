@@ -496,6 +496,7 @@ impl Store {
         ensure_workspace_columns(&conn)?;
         ensure_node_columns(&conn)?;
         ensure_node_metric_columns(&conn)?;
+        ensure_notification_channel_columns(&conn)?;
         ensure_flow_columns(&conn)?;
         ensure_artifact_version_columns(&conn)?;
         ensure_bot_columns(&conn)?;
@@ -512,6 +513,7 @@ impl Store {
         ensure_workspace_columns(&conn)?;
         ensure_node_columns(&conn)?;
         ensure_node_metric_columns(&conn)?;
+        ensure_notification_channel_columns(&conn)?;
         ensure_flow_columns(&conn)?;
         ensure_artifact_version_columns(&conn)?;
         ensure_bot_columns(&conn)?;
@@ -4495,11 +4497,14 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO notification_channels (
-                id, name, kind, webhook_url, secret, enabled, events_json, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                id, name, kind, channel_account_id, target_id, target_label, webhook_url, secret, enabled, events_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                kind = excluded.kind,
+               channel_account_id = excluded.channel_account_id,
+               target_id = excluded.target_id,
+               target_label = excluded.target_label,
                webhook_url = excluded.webhook_url,
                secret = excluded.secret,
                enabled = excluded.enabled,
@@ -4509,6 +4514,9 @@ impl Store {
                 ch.id,
                 ch.name,
                 kind_json,
+                ch.channel_account_id,
+                ch.target_id,
+                ch.target_label,
                 ch.webhook_url,
                 ch.secret,
                 if ch.enabled { 1i64 } else { 0i64 },
@@ -4523,7 +4531,7 @@ impl Store {
     pub fn list_notification_channels(&self) -> Result<Vec<NotificationChannelRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, kind, webhook_url, secret, enabled, events_json, created_at, updated_at
+            "SELECT id, name, kind, channel_account_id, target_id, target_label, webhook_url, secret, enabled, events_json, created_at, updated_at
              FROM notification_channels
              ORDER BY created_at DESC",
         )?;
@@ -4533,23 +4541,42 @@ impl Store {
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, i64>(5)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
                 row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
             ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (id, name, kind_raw, webhook_url, secret, enabled, events_raw, created_at, updated_at) = r?;
+            let (
+                id,
+                name,
+                kind_raw,
+                channel_account_id,
+                target_id,
+                target_label,
+                webhook_url,
+                secret,
+                enabled,
+                events_raw,
+                created_at,
+                updated_at,
+            ) = r?;
             let kind: NotificationChannelKind =
-                serde_json::from_str(&kind_raw).unwrap_or(NotificationChannelKind::Webhook);
+                serde_json::from_str(&kind_raw).unwrap_or(NotificationChannelKind::ImChannel);
             let events: Vec<String> = serde_json::from_str(&events_raw).unwrap_or_default();
             out.push(NotificationChannelRecord {
                 id,
                 name,
                 kind,
+                channel_account_id,
+                target_id,
+                target_label,
                 webhook_url,
                 secret,
                 enabled: enabled != 0,
@@ -4646,6 +4673,34 @@ fn ensure_node_metric_columns(conn: &Connection) -> Result<(), StoreError> {
         "tokens_estimated",
         "ALTER TABLE node_metrics ADD COLUMN tokens_estimated INTEGER NOT NULL DEFAULT 0",
     )];
+    for (col_name, sql) in migrations {
+        if !cols.iter().any(|c| c == col_name) {
+            conn.execute(sql, [])?;
+        }
+    }
+    Ok(())
+}
+
+/// 幂等迁移 `notification_channels` 表 IM 渠道绑定列（直发不经过 AI）。
+fn ensure_notification_channel_columns(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(notification_channels)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let migrations = [
+        (
+            "channel_account_id",
+            "ALTER TABLE notification_channels ADD COLUMN channel_account_id TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "target_id",
+            "ALTER TABLE notification_channels ADD COLUMN target_id TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "target_label",
+            "ALTER TABLE notification_channels ADD COLUMN target_label TEXT",
+        ),
+    ];
     for (col_name, sql) in migrations {
         if !cols.iter().any(|c| c == col_name) {
             conn.execute(sql, [])?;
@@ -5186,9 +5241,12 @@ mod tests {
             .upsert_notification_channel(&NotificationChannelRecord {
                 id: "ch-feishu-1".into(),
                 name: "值守飞书".into(),
-                kind: NotificationChannelKind::Feishu,
-                webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/test".into(),
-                secret: Some("sec-123".into()),
+                kind: NotificationChannelKind::ImChannel,
+                channel_account_id: "feishu-main".into(),
+                target_id: "oc_duty_group".into(),
+                target_label: Some("值守告警群".into()),
+                webhook_url: String::new(),
+                secret: None,
                 enabled: true,
                 events: vec!["approval".into(), "failed".into()],
                 created_at: now.clone(),
@@ -5197,7 +5255,10 @@ mod tests {
             .unwrap();
         let chs = store.list_notification_channels().unwrap();
         assert_eq!(chs.len(), 1);
-        assert_eq!(chs[0].kind, NotificationChannelKind::Feishu);
+        assert_eq!(chs[0].kind, NotificationChannelKind::ImChannel);
+        assert_eq!(chs[0].channel_account_id, "feishu-main");
+        assert_eq!(chs[0].target_id, "oc_duty_group");
+        assert_eq!(chs[0].target_label.as_deref(), Some("值守告警群"));
         store.delete_notification_channel("ch-feishu-1").unwrap();
         assert!(store.list_notification_channels().unwrap().is_empty());
     }

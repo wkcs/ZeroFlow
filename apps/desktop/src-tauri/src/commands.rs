@@ -4163,6 +4163,29 @@ pub async fn room_create(
 }
 
 #[tauri::command]
+pub async fn channel_contacts_list(
+    window: Window,
+    router: State<'_, AppRouter>,
+    account_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<zf_store::ChannelContactRecord>, String> {
+    let lim = limit.unwrap_or(50);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router
+            .local
+            .channels
+            .list_contacts(account_id.as_deref(), lim),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "channel_contacts_list",
+                serde_json::json!({ "account_id": account_id, "limit": lim }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn room_invite(
     window: Window,
     router: State<'_, AppRouter>,
@@ -4252,16 +4275,18 @@ pub async fn room_send(
     sender_kind: Option<String>,
     sender_id: Option<String>,
     trigger_bots: Option<bool>,
+    async_bots: Option<bool>,
 ) -> Result<zf_bot::RoomSendResult, String> {
     let sk = sender_kind.unwrap_or_else(|| "human".into());
     let sid = sender_id.unwrap_or_else(|| "owner".into());
     let trig = trigger_bots.unwrap_or(true);
+    let async_flag = async_bots.unwrap_or(false);
     match router.resolve_backend(window.label())? {
         WindowBackend::Local => {
             router
                 .local
                 .rooms
-                .send_message(&room_id, &sk, &sid, &text, 0, None, trig)
+                .send_message_async(&room_id, &sk, &sid, &text, 0, None, trig, async_flag)
                 .await
         }
         WindowBackend::Remote(sess) => {
@@ -4273,6 +4298,7 @@ pub async fn room_send(
                     "sender_id": sid,
                     "text": text,
                     "trigger_bots": trig,
+                    "async_bots": async_flag,
                 }),
             )
             .await

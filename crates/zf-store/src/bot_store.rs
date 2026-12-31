@@ -7,7 +7,7 @@ use zf_contracts::bot::{
     ActionItemRecord, ActionItemStatus, ActionPriority, BotAuditLogRecord, BotChannelBindingConfig,
     BotRoutineStateRecord, BotWorkflowBindingConfig, BotWorkflowBindingMode,
     CollaborationRoomRecord, DmPolicy, GroupAccessPolicy, RiskLevel, RoomBlackboard,
-    RoomMemberRecord, RoomMessageRecord,
+    RoomMemberRecord, RoomMessageReaction, RoomMessageRecord,
 };
 
 use crate::store::{Store, StoreError};
@@ -84,6 +84,12 @@ pub struct ChannelAccountRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub updated_at: String,
+    /// 当前独占绑定该全局 IM 账号的助手 ID（只读展示字段，由联表查询填充）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_bot_id: Option<String>,
+    /// 当前独占绑定该全局 IM 账号的助手名称（只读展示字段，由联表查询填充）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_bot_name: Option<String>,
 }
 
 /// 外部 IM 通道联系人 / 最近会话记录（供 Bot 主动联系用户时检索 `open_id` / `chat_id`）。
@@ -101,7 +107,7 @@ pub struct ChannelContactRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotSessionScopeSummary {
     pub session_scope: String,
-    /// `"desktop" | "dm" | "group" | "thread" | "routine" | "other"`
+    /// `"desktop" | "dm" | "group" | "thread" | "room" | "routine" | "other"`
     pub scope_kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_kind: Option<String>,
@@ -154,6 +160,10 @@ pub fn parse_bot_session_scope(scope: &str) -> (String, Option<String>, Option<S
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         return ("thread".to_string(), ch, tid);
+    }
+    if let Some(rest) = trimmed.strip_prefix("room:") {
+        let tid = Some(rest).filter(|s| !s.is_empty()).map(ToString::to_string);
+        return ("room".to_string(), None, tid);
     }
     if let Some(rest) = trimmed.strip_prefix("routine:") {
         let tid = Some(rest).filter(|s| !s.is_empty()).map(ToString::to_string);
@@ -549,6 +559,30 @@ impl Store {
         Ok(())
     }
 
+    /// 查询指定全局 IM 账号是否已被其他 Bot 独占绑定；若已占用则返回 `Some((bot_id, bot_name))`。
+    pub fn find_bot_bound_to_channel_account(
+        &self,
+        account_id: &str,
+        exclude_bot_id: Option<&str>,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                r#"
+                SELECT bcb.bot_id, COALESCE(NULLIF(TRIM(b.name), ''), bcb.bot_id)
+                FROM bot_channel_bindings bcb
+                LEFT JOIN bots b ON b.id = bcb.bot_id
+                WHERE bcb.account_id = ?1 AND (?2 IS NULL OR bcb.bot_id <> ?2)
+                ORDER BY bcb.bot_id ASC
+                LIMIT 1
+                "#,
+                params![account_id, exclude_bot_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     pub fn list_bot_channel_bindings(
         &self,
         bot_id: &str,
@@ -834,8 +868,15 @@ impl Store {
         let row = conn
             .query_row(
                 r#"
-                SELECT id, kind, display_name, region, transport, app_id, secret_ref, bot_external_id, enabled, status, last_error, updated_at
-                FROM channel_accounts WHERE id = ?1
+                SELECT ca.id, ca.kind, ca.display_name, ca.region, ca.transport, ca.app_id,
+                       ca.secret_ref, ca.bot_external_id, ca.enabled, ca.status, ca.last_error, ca.updated_at,
+                       (SELECT bcb.bot_id FROM bot_channel_bindings bcb
+                        WHERE bcb.account_id = ca.id ORDER BY bcb.bot_id ASC LIMIT 1) AS bound_bot_id,
+                       (SELECT COALESCE(NULLIF(TRIM(b.name), ''), bcb.bot_id) FROM bot_channel_bindings bcb
+                        LEFT JOIN bots b ON b.id = bcb.bot_id
+                        WHERE bcb.account_id = ca.id ORDER BY bcb.bot_id ASC LIMIT 1) AS bound_bot_name
+                FROM channel_accounts ca
+                WHERE ca.id = ?1
                 "#,
                 params![id],
                 row_to_channel_account,
@@ -848,8 +889,15 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             r#"
-            SELECT id, kind, display_name, region, transport, app_id, secret_ref, bot_external_id, enabled, status, last_error, updated_at
-            FROM channel_accounts ORDER BY id ASC
+            SELECT ca.id, ca.kind, ca.display_name, ca.region, ca.transport, ca.app_id,
+                   ca.secret_ref, ca.bot_external_id, ca.enabled, ca.status, ca.last_error, ca.updated_at,
+                   (SELECT bcb.bot_id FROM bot_channel_bindings bcb
+                    WHERE bcb.account_id = ca.id ORDER BY bcb.bot_id ASC LIMIT 1) AS bound_bot_id,
+                   (SELECT COALESCE(NULLIF(TRIM(b.name), ''), bcb.bot_id) FROM bot_channel_bindings bcb
+                    LEFT JOIN bots b ON b.id = bcb.bot_id
+                    WHERE bcb.account_id = ca.id ORDER BY bcb.bot_id ASC LIMIT 1) AS bound_bot_name
+            FROM channel_accounts ca
+            ORDER BY ca.id ASC
             "#,
         )?;
         let rows = stmt.query_map([], row_to_channel_account)?;
@@ -1227,11 +1275,19 @@ impl Store {
 
     pub fn insert_room_message(&self, msg: &RoomMessageRecord) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
-        let content_json = if msg.mentions.is_empty() {
-            serde_json::json!({ "text": msg.content }).to_string()
-        } else {
-            serde_json::json!({ "text": msg.content, "mentions": msg.mentions }).to_string()
-        };
+        let mut content_obj = serde_json::Map::new();
+        content_obj.insert("text".to_string(), serde_json::Value::String(msg.content.clone()));
+        if !msg.mentions.is_empty() {
+            if let Ok(v) = serde_json::to_value(&msg.mentions) {
+                content_obj.insert("mentions".to_string(), v);
+            }
+        }
+        if !msg.reactions.is_empty() {
+            if let Ok(v) = serde_json::to_value(&msg.reactions) {
+                content_obj.insert("reactions".to_string(), v);
+            }
+        }
+        let content_json = serde_json::Value::Object(content_obj).to_string();
         conn.execute(
             r#"
             INSERT INTO room_messages (
@@ -1253,6 +1309,118 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// 按 `(actor_kind, actor_id)` 幂等写入或更新某条群消息上的表情状态回复（零 Schema 迁移，复用 `content_json.reactions`）。
+    pub fn upsert_room_message_reaction(
+        &self,
+        room_id: &str,
+        message_id: &str,
+        reaction: &RoomMessageReaction,
+    ) -> Result<Option<RoomMessageRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<(
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            String,
+            Option<String>,
+            String,
+        )> = conn
+            .query_row(
+                r#"
+                SELECT room_id, sender_kind, sender_id, external_message_id,
+                       reply_to_id, hop_depth, content_json, card_state_json, created_at
+                FROM room_messages
+                WHERE room_id = ?1 AND id = ?2
+                "#,
+                params![room_id, message_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            row_room_id,
+            sender_kind,
+            sender_id,
+            external_message_id,
+            reply_to_id,
+            hop_depth,
+            raw_content_json,
+            card_state_json,
+            created_at,
+        )) = existing
+        else {
+            return Ok(None);
+        };
+
+        let mut obj = match serde_json::from_str::<serde_json::Value>(&raw_content_json) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => {
+                let mut map = serde_json::Map::new();
+                map.insert("text".to_string(), serde_json::Value::String(raw_content_json.clone()));
+                map
+            }
+        };
+
+        let mut reactions: Vec<RoomMessageReaction> = obj
+            .get("reactions")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if let Some(slot) = reactions
+            .iter_mut()
+            .find(|r| r.actor_kind == reaction.actor_kind && r.actor_id == reaction.actor_id)
+        {
+            *slot = reaction.clone();
+        } else {
+            reactions.push(reaction.clone());
+        }
+        obj.insert(
+            "reactions".to_string(),
+            serde_json::to_value(&reactions).unwrap_or_else(|_| serde_json::json!([])),
+        );
+        let next_json = serde_json::Value::Object(obj.clone()).to_string();
+        conn.execute(
+            "UPDATE room_messages SET content_json = ?1 WHERE room_id = ?2 AND id = ?3",
+            params![next_json, room_id, message_id],
+        )?;
+
+        let content = obj
+            .get("text")
+            .and_then(|v| v.as_str().map(ToString::to_string))
+            .unwrap_or(raw_content_json);
+        let mentions = obj
+            .get("mentions")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        Ok(Some(RoomMessageRecord {
+            id: message_id.to_string(),
+            room_id: row_room_id,
+            sender_kind,
+            sender_id,
+            external_message_id,
+            reply_to_id,
+            hop_depth: hop_depth.max(0) as u32,
+            content,
+            mentions,
+            reactions,
+            card_state_json,
+            created_at,
+        }))
     }
 
     pub fn list_room_messages(
@@ -1285,6 +1453,11 @@ impl Store {
                 .and_then(|v| v.get("mentions"))
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
+            let reactions = parsed_json
+                .as_ref()
+                .and_then(|v| v.get("reactions"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
             Ok(RoomMessageRecord {
                 id: r.get(0)?,
                 room_id: r.get(1)?,
@@ -1295,6 +1468,7 @@ impl Store {
                 hop_depth: r.get::<_, i64>(6)?.max(0) as u32,
                 content,
                 mentions,
+                reactions,
                 card_state_json: r.get(8)?,
                 created_at: r.get(9)?,
             })
@@ -1433,6 +1607,8 @@ fn row_to_channel_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelAcco
         status: r.get(9)?,
         last_error: r.get(10)?,
         updated_at: r.get(11)?,
+        bound_bot_id: r.get(12)?,
+        bound_bot_name: r.get(13)?,
     })
 }
 
@@ -1577,9 +1753,39 @@ mod tests {
                 status: "disconnected".into(),
                 last_error: None,
                 updated_at: now,
+                bound_bot_id: None,
+                bound_bot_name: None,
             })
             .unwrap();
         assert_eq!(store.list_channel_accounts().unwrap().len(), 1);
+        store
+            .replace_bot_channel_bindings(
+                "alpha",
+                &[BotChannelBindingConfig {
+                    account_id: "feishu-1".into(),
+                    dm_policy: DmPolicy::Pairing,
+                    group_policy: GroupAccessPolicy::Allowlist,
+                    require_mention_in_group: true,
+                    ignore_mention_all: true,
+                    allowed_chats: vec![],
+                    allowed_users: vec![],
+                    is_primary: true,
+                }],
+            )
+            .unwrap();
+        let bound_accs = store.list_channel_accounts().unwrap();
+        assert_eq!(bound_accs[0].bound_bot_id.as_deref(), Some("alpha"));
+        assert_eq!(bound_accs[0].bound_bot_name.as_deref(), Some("Alpha 助手"));
+        assert_eq!(
+            store
+                .find_bot_bound_to_channel_account("feishu-1", Some("beta"))
+                .unwrap(),
+            Some(("alpha".into(), "Alpha 助手".into()))
+        );
+        assert!(store
+            .find_bot_bound_to_channel_account("feishu-1", Some("alpha"))
+            .unwrap()
+            .is_none());
         store.delete_channel_account("feishu-1").unwrap();
         assert!(store.list_channel_accounts().unwrap().is_empty());
 
@@ -1610,6 +1816,8 @@ mod tests {
                 status: "disconnected".into(),
                 last_error: None,
                 updated_at: now.clone(),
+                bound_bot_id: None,
+                bound_bot_name: None,
             })
             .unwrap();
 
@@ -1700,6 +1908,7 @@ mod tests {
                     id: "bot-a".into(),
                     display_name: "助手 A".into(),
                 }],
+                reactions: Vec::new(),
                 card_state_json: None,
                 created_at: now.clone(),
             })
@@ -1709,6 +1918,56 @@ mod tests {
         assert_eq!(msgs[0].content, "开始推进");
         assert_eq!(msgs[0].mentions.len(), 1);
         assert_eq!(msgs[0].mentions[0].display_name, "助手 A");
+        assert!(msgs[0].reactions.is_empty());
+
+        // 校验 Reaction 幂等写入/更新与多成员共存
+        let rx_working = RoomMessageReaction {
+            emoji: "👀".into(),
+            actor_kind: "bot".into(),
+            actor_id: "bot-a".into(),
+            actor_name: "助手 A".into(),
+            status: "working".into(),
+            created_at: now.clone(),
+        };
+        let after_work = store
+            .upsert_room_message_reaction("room-1", "msg-1", &rx_working)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_work.reactions.len(), 1);
+        assert_eq!(after_work.reactions[0].emoji, "👀");
+        assert_eq!(after_work.reactions[0].status, "working");
+
+        let rx_done = RoomMessageReaction {
+            emoji: "✅".into(),
+            actor_kind: "bot".into(),
+            actor_id: "bot-a".into(),
+            actor_name: "助手 A".into(),
+            status: "done".into(),
+            created_at: now.clone(),
+        };
+        store
+            .upsert_room_message_reaction("room-1", "msg-1", &rx_done)
+            .unwrap();
+        let rx_other = RoomMessageReaction {
+            emoji: "👀".into(),
+            actor_kind: "bot".into(),
+            actor_id: "bot-b".into(),
+            actor_name: "助手 B".into(),
+            status: "working".into(),
+            created_at: now.clone(),
+        };
+        store
+            .upsert_room_message_reaction("room-1", "msg-1", &rx_other)
+            .unwrap();
+        let msgs_after_rx = store.list_room_messages("room-1", 20).unwrap();
+        assert_eq!(msgs_after_rx[0].reactions.len(), 2);
+        let ra = msgs_after_rx[0]
+            .reactions
+            .iter()
+            .find(|r| r.actor_id == "bot-a")
+            .unwrap();
+        assert_eq!(ra.emoji, "✅");
+        assert_eq!(ra.status, "done");
 
         store.set_room_archived("room-1", true).unwrap();
         assert!(store.list_rooms(false).unwrap().is_empty());
@@ -1850,7 +2109,27 @@ mod tests {
         assert!(ech.is_none());
         assert_eq!(etid.as_deref(), Some("evt-1"));
 
-        // 校验 room:% 与 heartbeat 会被 list_bot_session_scopes 排除
+        let (rmk, rmch, rmtid) = parse_bot_session_scope("room:r1");
+        assert_eq!(rmk, "room");
+        assert!(rmch.is_none());
+        assert_eq!(rmtid.as_deref(), Some("r1"));
+
+        // 校验 room:% 会话线程会保留并解析群聊名称，而 heartbeat 仍会被排除
+        store
+            .upsert_room(&CollaborationRoomRecord {
+                id: "r1".into(),
+                name: "发布协同群".into(),
+                topic: String::new(),
+                blackboard: RoomBlackboard::default(),
+                primary_bot_id: Some("helper-a".into()),
+                external_channel_kind: None,
+                external_account_id: None,
+                external_chat_id: None,
+                max_bot_hops: 3,
+                archived: false,
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
         store
             .append_bot_message(&NewBotMessage {
                 bot_id: "helper-a".into(),
@@ -1874,10 +2153,17 @@ mod tests {
             })
             .unwrap();
         let filtered_scopes = store.list_bot_session_scopes("helper-a").unwrap();
-        assert_eq!(filtered_scopes.len(), 2);
+        assert_eq!(filtered_scopes.len(), 3);
+        let room_scope = filtered_scopes
+            .iter()
+            .find(|s| s.session_scope == "room:r1")
+            .unwrap();
+        assert_eq!(room_scope.scope_kind, "room");
+        assert_eq!(room_scope.external_target_id.as_deref(), Some("r1"));
+        assert_eq!(room_scope.display_name.as_deref(), Some("发布协同群"));
         assert!(!filtered_scopes
             .iter()
-            .any(|s| s.session_scope == "room:r1" || s.session_scope == "heartbeat"));
+            .any(|s| s.session_scope == "heartbeat"));
     }
 }
 
@@ -1962,8 +2248,8 @@ impl Store {
         Ok(rows)
     }
 
-    /// 列出指定 Bot 下已有消息的全部独立会话线程（排除内部 `heartbeat` 与协作群 `room:%`），
-    /// 按 `chat_kind` 精确匹配联系人备注名/群名，避免私聊用户名与群名串台。
+    /// 列出指定 Bot 下已有消息的全部独立会话线程（保留协作群 `room:%`，仅排除内部 `heartbeat`），
+    /// 优先联表 `collaboration_rooms` 解析群聊名称，再按 `chat_kind` 匹配外部联系人备注名/群名。
     pub fn list_bot_session_scopes(
         &self,
         bot_id: &str,
@@ -1971,15 +2257,20 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT m.session_scope, COUNT(*) AS cnt, MAX(m.created_at) AS last_at,
-                    (SELECT c.display_name FROM channel_contacts c
-                     LEFT JOIN channel_accounts a ON a.id = c.account_id
-                     WHERE c.display_name <> ''
-                       AND ((m.session_scope = 'dm:' || COALESCE(a.kind, '') || ':' || c.external_user_id AND c.chat_kind = 'direct')
-                            OR (m.session_scope = 'group:' || COALESCE(a.kind, '') || ':' || c.external_chat_id AND c.chat_kind IN ('group', 'thread'))
-                            OR (m.session_scope LIKE 'thread:' || COALESCE(a.kind, '') || ':' || c.external_chat_id || ':%' AND c.chat_kind IN ('group', 'thread')))
-                     ORDER BY c.last_seen_at DESC LIMIT 1) AS disp
+                    COALESCE(
+                      (SELECT r.name FROM collaboration_rooms r
+                       WHERE m.session_scope = 'room:' || r.id
+                       LIMIT 1),
+                      (SELECT c.display_name FROM channel_contacts c
+                       LEFT JOIN channel_accounts a ON a.id = c.account_id
+                       WHERE c.display_name <> ''
+                         AND ((m.session_scope = 'dm:' || COALESCE(a.kind, '') || ':' || c.external_user_id AND c.chat_kind = 'direct')
+                              OR (m.session_scope = 'group:' || COALESCE(a.kind, '') || ':' || c.external_chat_id AND c.chat_kind IN ('group', 'thread'))
+                              OR (m.session_scope LIKE 'thread:' || COALESCE(a.kind, '') || ':' || c.external_chat_id || ':%' AND c.chat_kind IN ('group', 'thread')))
+                       ORDER BY c.last_seen_at DESC LIMIT 1)
+                    ) AS disp
              FROM bot_messages m
-             WHERE m.bot_id = ?1 AND m.session_scope <> 'heartbeat' AND m.session_scope NOT LIKE 'room:%'
+             WHERE m.bot_id = ?1 AND m.session_scope <> 'heartbeat'
              GROUP BY m.session_scope
              ORDER BY last_at DESC",
         )?;

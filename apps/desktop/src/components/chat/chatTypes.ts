@@ -639,11 +639,16 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
     }
   } else if (item.role === "system") {
     if (body.trim() || meta.prompt_trace) {
+      const trimmedBody = body.trim();
       workEntries.push({
         kind: "system",
         id: `sys-${item.id}`,
-        content: body.trim(),
-        isError: Boolean(meta.is_error),
+        content: trimmedBody,
+        isError:
+          Boolean(meta.is_error) ||
+          /^(调用失败|执行失败|推理失败|编排助手调用失败|Bot 推理超时|Error:|Failed:)/i.test(
+            trimmedBody
+          ),
         isDispatchBrief: Boolean(meta.is_dispatch_brief),
         dispatchHeader: meta.dispatch_header,
         promptTrace: meta.prompt_trace,

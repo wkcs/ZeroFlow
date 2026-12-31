@@ -86,8 +86,10 @@ interface Props {
   providerCommandsLoading?: boolean;
   onRefreshProviderCommands?: () => void;
   sharedSkills?: SharedSkill[];
-  onSelectModel: (runtimeId: string, modelId: string, defaultEffort?: string) => void;
-  onSelectEffort: (effort: string) => void;
+  onSelectModel?: (runtimeId: string, modelId: string, defaultEffort?: string) => void;
+  onSelectEffort?: (effort: string) => void;
+  /** 是否隐藏底部模型选择器与 `/model` 命令（例如 Bot 对话统一在设置窗口配置模型） */
+  hideModelPicker?: boolean;
   onSend: (payload: {
     text: string;
     attachments: ChatAttachment[];
@@ -339,6 +341,7 @@ export function ChatComposer({
   sharedSkills = [],
   onSelectModel,
   onSelectEffort,
+  hideModelPicker = false,
   onSend,
   onExecuteSlash,
   onClearSession,
@@ -479,7 +482,7 @@ export function ChatComposer({
       sharedSkills,
       supportsCompact,
       isAtPromptStart: !selectedCommand && slashTrigger.rangeStart === 0,
-    });
+    }).filter((item) => !hideModelPicker || item.command.trim().toLowerCase() !== "/model");
     return searchSlashMenuItems(available, slashTrigger.query);
   }, [
     slashTrigger,
@@ -489,6 +492,7 @@ export function ChatComposer({
     effectiveProviderCommands,
     sharedSkills,
     supportsCompact,
+    hideModelPicker,
   ]);
 
   const slashGroups = useMemo(() => {
@@ -611,6 +615,7 @@ export function ChatComposer({
   };
 
   const openModelPicker = () => {
+    if (hideModelPicker) return;
     const hasSelectedRt = enabledRuntimes.some((r) => r.runtime_id === selectedRuntimeId);
     setRailRuntimeId(hasSelectedRt ? selectedRuntimeId : "all");
     setModelSearch("");
@@ -664,7 +669,7 @@ export function ChatComposer({
               : entry.model.default_reasoning_effort ??
                 entry.runtime.default_reasoning_effort ??
                 "";
-            onSelectModel(entry.runtime.runtime_id, entry.model.id, nextEffort);
+            onSelectModel?.(entry.runtime.runtime_id, entry.model.id, nextEffort);
           }
         }
       }
@@ -827,7 +832,7 @@ export function ChatComposer({
       const lowerToken = firstToken.toLowerCase();
       const args = activeCommand ? trimmedText : combinedText.slice(firstToken.length).trim();
 
-      if (lowerToken === "/model" && !args) {
+      if (!hideModelPicker && lowerToken === "/model" && !args) {
         setSelectedCommand(null);
         setText("");
         setCursorPos(0);
@@ -1048,9 +1053,9 @@ export function ChatComposer({
   const handlePickReasoning = (effortValue: string) => {
     if (!inspectedEntry) return;
     if (isInspectedSelected) {
-      onSelectEffort(effortValue);
+      onSelectEffort?.(effortValue);
     } else {
-      onSelectModel(inspectedEntry.runtime.runtime_id, inspectedEntry.model.id, effortValue);
+      onSelectModel?.(inspectedEntry.runtime.runtime_id, inspectedEntry.model.id, effortValue);
     }
   };
 
@@ -1459,6 +1464,8 @@ export function ChatComposer({
             </button>
 
             {/* Unified 3-Column Portal Model & Reasoning Picker */}
+            {!hideModelPicker && (
+              <>
             <button
               ref={modelTriggerRef}
               type="button"
@@ -1600,7 +1607,7 @@ export function ChatComposer({
                                     : entry.model.default_reasoning_effort ??
                                       entry.runtime.default_reasoning_effort ??
                                       "";
-                                  onSelectModel(
+                                  onSelectModel?.(
                                     entry.runtime.runtime_id,
                                     entry.model.id,
                                     nextEffort
@@ -1734,6 +1741,8 @@ export function ChatComposer({
                     )}
                   </div>
             </Popover>
+              </>
+            )}
 
             {showHandoffPicker && onSelectHandoffMode && (
               <>

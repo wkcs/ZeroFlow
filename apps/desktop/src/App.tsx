@@ -44,6 +44,7 @@ import {
   hydrateBotMessages,
   hydrateBotScopes,
   ingestBotDeltaBatch,
+  ingestRoomStreamDelta,
   ingestRoomUpdatedEvent,
   setAssistantsViewVisible,
   useBotChatStore,
@@ -57,6 +58,7 @@ import {
   useStudioCopilot,
 } from "./components/studio/studioCopilotStore";
 import type { AgentStreamDeltaPayload } from "./components/chat/chatTypes";
+import type { RoomStreamDeltaPayload } from "./types";
 import { AboutModal } from "./components/AboutModal";
 import { CommandPalette } from "./components/CommandPalette";
 import {
@@ -991,6 +993,20 @@ export function App() {
       (payload) => {
         if (!active) return;
         ingestRoomUpdatedEvent(payload ?? {});
+      }
+    ).then((fn) => {
+      if (!active) {
+        fn();
+        return;
+      }
+      cleanups.push(fn);
+    });
+
+    void subscribeTauriEvent<RoomStreamDeltaPayload>(
+      "zeroflow://room-stream-delta",
+      (payload) => {
+        if (!active || !payload?.room_id || !payload?.bot_id) return;
+        ingestRoomStreamDelta(payload);
       }
     ).then((fn) => {
       if (!active) {
@@ -2168,7 +2184,13 @@ export function App() {
           }`.trim()}
         >
           {tab === "assistants" && (
-            <AssistantsView runtimeConfigs={runtimeConfigs} />
+            <AssistantsView
+              runtimeConfigs={runtimeConfigs}
+              onOpenChannelSettings={() => {
+                setSettingsInitialSection("channels");
+                setTab("settings");
+              }}
+            />
           )}
 
           {tab === "tower" && (

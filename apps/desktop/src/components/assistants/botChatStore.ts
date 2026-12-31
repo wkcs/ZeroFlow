@@ -17,6 +17,7 @@ import type {
   CollaborationRoomRecord,
   RoomMentionRef,
   RoomMessageRecord,
+  RoomStreamDeltaPayload,
   TranscriptItemRecord,
 } from "../../types";
 import {
@@ -50,6 +51,19 @@ export interface RoomUpdatedEventPayload {
   mentions?: RoomMentionRef[];
   content_preview?: string;
   created_at?: string;
+  /** 仅表情反应状态变更时为 true，不计为新未读消息。 */
+  reaction_only?: boolean;
+}
+
+export interface RoomLiveStream {
+  roomId: string;
+  botId: string;
+  botName: string;
+  replyToId?: string | null;
+  phase: "started" | "thinking" | "tool" | "delta" | "error";
+  content: string;
+  statusText: string;
+  startedAt: string;
 }
 
 export interface BotChatStoreSnapshot {
@@ -58,6 +72,8 @@ export interface BotChatStoreSnapshot {
   activeScopeByBot: Record<string, string>;
   scopesByBot: Record<string, BotSessionScopeSummary[]>;
   liveTurnByScope: Record<string, LiveStreamingTurn | undefined>;
+  /** 按 `roomId -> botId` 存储正在群聊舞台流式输出的助手消息。 */
+  roomStreamsByRoom: Record<string, Record<string, RoomLiveStream>>;
   sendingByTarget: Record<string, boolean>;
   lastSelection: BotChatSelection;
   /** 助手页面当前是否处于可见前台（离开时新消息保留红泡且累计到左侧主导航）。 */
@@ -125,6 +141,7 @@ let state: BotChatStoreSnapshot = {
   activeScopeByBot: {},
   scopesByBot: {},
   liveTurnByScope: {},
+  roomStreamsByRoom: {},
   sendingByTarget: {},
   lastSelection: {
     kind: "bot",
@@ -190,8 +207,12 @@ function isRoomMessageActionable(
   if (msg.sender_kind === "tool") return false;
   if (msg.sender_kind === "human" && msg.sender_id === OWNER_MEMBER_ID) return false;
   if (msg.sender_kind === "system") {
-    // 普通建群通知不产生未读红点；防循环交回人类或明确 @ 人的系统消息需要人看
-    return msg.sender_id === "moderator" || isRoomMessageMentioningOwner(msg, directory);
+    // 普通建群通知不产生未读红点；错误提醒、防循环交回人类或明确 @ 人的系统消息需要人看
+    return (
+      msg.sender_id === "error" ||
+      msg.sender_id === "moderator" ||
+      isRoomMessageMentioningOwner(msg, directory)
+    );
   }
   return Boolean(cleanPreviewText(msg.content));
 }
@@ -493,6 +514,9 @@ export function formatBotScopeLabel(
     if (displayName) return `${displayName} · 话题`;
     return shortTail ? `话题 ${shortTail}` : `${channelLabel}话题`;
   }
+  if (summary.scope_kind === "room") {
+    return displayName || "协作群聊";
+  }
   if (summary.scope_kind === "routine") {
     return displayName || rawTail || "定时例程";
   }
@@ -506,6 +530,9 @@ export function formatBotScopeSubtitle(
 ): string {
   if (summary.scope_kind === "desktop" || summary.session_scope === DESKTOP_SCOPE) {
     return "本地主会话";
+  }
+  if (summary.scope_kind === "room") {
+    return "协作群聊";
   }
   const channelLabel = resolveChannelShortLabel(summary.channel_kind, channelPlugins);
   const sep = /[A-Za-z0-9]$/.test(channelLabel) ? " " : "";
@@ -647,11 +674,96 @@ export async function hydrateRoomSummary(roomId: string): Promise<void> {
   }
 }
 
-/** 响应全局 `zeroflow://room-messages-updated` 事件：刷新目标群聊未读红泡与预览。 */
+/** 响应全局 `zeroflow://room-stream-delta` 事件：维护群聊内各助手的实时流式气泡。 */
+export function ingestRoomStreamDelta(payload: RoomStreamDeltaPayload): void {
+  const roomId = payload?.room_id?.trim();
+  const botId = payload?.bot_id?.trim();
+  if (!roomId || !botId) return;
+
+  const existingRoom = state.roomStreamsByRoom[roomId] ?? {};
+  if (payload.phase === "done" || payload.phase === "error") {
+    if (!(botId in existingRoom)) return;
+    const nextRoom = { ...existingRoom };
+    delete nextRoom[botId];
+    const nextAll = { ...state.roomStreamsByRoom };
+    if (Object.keys(nextRoom).length === 0) {
+      delete nextAll[roomId];
+    } else {
+      nextAll[roomId] = nextRoom;
+    }
+    state = { ...state, roomStreamsByRoom: nextAll };
+    emit();
+    return;
+  }
+
+  const prev = existingRoom[botId];
+  const shouldReset = Boolean(payload.reset_content);
+  const nextContent = shouldReset
+    ? ""
+    : payload.phase === "delta" && payload.delta
+      ? `${prev?.content ?? ""}${payload.delta}`
+      : prev?.content ?? "";
+  const nextPhase: RoomLiveStream["phase"] = shouldReset
+    ? payload.phase
+    : payload.phase === "delta" || nextContent.length > 0
+      ? "delta"
+      : payload.phase;
+  const nextStatusText =
+    payload.status_text && payload.status_text.trim().length > 0
+      ? payload.status_text
+      : prev?.statusText || "正在思考…";
+
+  const nextStream: RoomLiveStream = {
+    roomId,
+    botId,
+    botName: payload.bot_name?.trim() || prev?.botName || botId,
+    replyToId: payload.reply_to_id ?? prev?.replyToId ?? null,
+    phase: nextPhase,
+    content: nextContent,
+    statusText: nextStatusText,
+    startedAt: prev?.startedAt || new Date().toISOString(),
+  };
+
+  state = {
+    ...state,
+    roomStreamsByRoom: {
+      ...state.roomStreamsByRoom,
+      [roomId]: {
+        ...existingRoom,
+        [botId]: nextStream,
+      },
+    },
+  };
+  emit();
+}
+
+/** 响应全局 `zeroflow://room-messages-updated` 事件：刷新目标群聊未读红泡、预览与清理已落库流式气泡。 */
 export function ingestRoomUpdatedEvent(payload: RoomUpdatedEventPayload): void {
   const roomId = payload?.room_id?.trim();
   if (!roomId) {
     void hydrateAssistantSummaries();
+    return;
+  }
+
+  // 当助手正式消息落库后，同步移除同 (roomId, botId) 的流式占位气泡，避免短暂重叠
+  if (payload.sender_kind === "bot" && payload.sender_id) {
+    const existingRoom = state.roomStreamsByRoom[roomId];
+    if (existingRoom && payload.sender_id in existingRoom) {
+      const nextRoom = { ...existingRoom };
+      delete nextRoom[payload.sender_id];
+      const nextAll = { ...state.roomStreamsByRoom };
+      if (Object.keys(nextRoom).length === 0) {
+        delete nextAll[roomId];
+      } else {
+        nextAll[roomId] = nextRoom;
+      }
+      state = { ...state, roomStreamsByRoom: nextAll };
+      emit();
+    }
+  }
+
+  // 仅表情状态更新不重新计未读，仅触发静默数据刷新
+  if (payload.reaction_only) {
     return;
   }
   void hydrateRoomSummary(roomId);
@@ -868,7 +980,7 @@ export async function sendBotMessageInStore(params: {
       runtime_id: null,
       model_id: null,
       content: `调用失败：${String(e)}`,
-      metadata_json: "{}",
+      metadata_json: JSON.stringify({ is_error: true }),
       created_at: new Date().toISOString(),
     });
   } finally {

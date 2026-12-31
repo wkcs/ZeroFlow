@@ -12,6 +12,7 @@ import type {
   BotTurnResponse,
   BotWorkflowBindingConfig,
   ChannelAccountRecord,
+  ChannelContactRecord,
   ChannelPairingRecord,
   ChannelPluginInfo,
   CollaborationRoomRecord,
@@ -27,12 +28,18 @@ import type {
   RoomDelegateResult,
   RoomDetailView,
   RoomMemberRecord,
+  RoomMessageReaction,
   RoomMessageRecord,
   RoomSendResult,
   UpdateBotModeInput,
   UpsertChannelAccountInput,
   WorkflowOptimizationReportDto,
 } from "../types";
+
+const emitPreviewEvent = (event: string, payload: unknown) => {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("zf:mock-event", { detail: { event, payload } }));
+};
 
 const nowIso = () => new Date().toISOString();
 
@@ -313,6 +320,47 @@ const mockChannels: ChannelAccountRecord[] = [
     last_error: null,
     updated_at: nowIso(),
   },
+  {
+    id: "feishu-duty-app",
+    kind: "feishu",
+    display_name: "值守与审查备用账号",
+    region: "feishu",
+    transport: "websocket",
+    app_id: "cli_demo_feishu_duty",
+    secret_ref: "vault:channel:feishu-duty-app:app_secret",
+    bot_external_id: "ou_bot_duty_demo",
+    enabled: true,
+    status: "connected",
+    last_error: null,
+    updated_at: nowIso(),
+  },
+];
+
+const mockChannelContacts: ChannelContactRecord[] = [
+  {
+    account_id: "feishu-ops-app",
+    external_user_id: "",
+    external_chat_id: "oc_demo_ops_alert",
+    chat_kind: "group",
+    display_name: "研发值守飞书群",
+    last_seen_at: nowIso(),
+  },
+  {
+    account_id: "feishu-ops-app",
+    external_user_id: "ou_demo_alice",
+    external_chat_id: "oc_demo_dm_alice",
+    chat_kind: "direct",
+    display_name: "Alice",
+    last_seen_at: nowIso(),
+  },
+  {
+    account_id: "feishu-duty-app",
+    external_user_id: "",
+    external_chat_id: "oc_demo_review_group",
+    chat_kind: "group",
+    display_name: "代码审查通知群",
+    last_seen_at: nowIso(),
+  },
 ];
 
 const mockPairings: ChannelPairingRecord[] = [
@@ -377,6 +425,16 @@ const mockRoomMessages = new Map<string, RoomMessageRecord[]>([
         hop_depth: 0,
         content: "@helper-ops 请同步一下当前待办进度。",
         mentions: [{ kind: "bot", id: "helper-ops", display_name: "发布协调助手" }],
+        reactions: [
+          {
+            emoji: "✅",
+            actor_kind: "bot",
+            actor_id: "helper-ops",
+            actor_name: "发布协调助手",
+            status: "done",
+            created_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+          },
+        ],
         card_state_json: null,
         created_at: new Date(Date.now() - 8 * 60_000).toISOString(),
       },
@@ -390,6 +448,16 @@ const mockRoomMessages = new Map<string, RoomMessageRecord[]>([
         hop_depth: 0,
         content: "当前共有 2 项未闭环行动项：飞书测试机器人回调域名放行（P1）、demo-workflow 优化草案审阅（P2）。@质量复盘助手 请补充最新校验结论。",
         mentions: [{ kind: "bot", id: "helper-review", display_name: "质量复盘助手" }],
+        reactions: [
+          {
+            emoji: "✅",
+            actor_kind: "bot",
+            actor_id: "helper-review",
+            actor_name: "质量复盘助手",
+            status: "done",
+            created_at: new Date(Date.now() - 2 * 60_000).toISOString(),
+          },
+        ],
         card_state_json: null,
         created_at: new Date(Date.now() - 5 * 60_000).toISOString(),
       },
@@ -609,6 +677,42 @@ appendMockBotMessage({
   content: "每日进度例程汇总：当前 2 项未闭环行动项，全部飞书长连接账号状态正常。",
   metadata_json: "{}",
 });
+appendMockBotMessage({
+  bot_id: "helper-ops",
+  session_scope: "room:room-demo-01",
+  role: "human",
+  runtime_id: null,
+  model_id: null,
+  content: "[群聊 · 发布协同群] @发布协调助手 请同步一下当前待办进度。",
+  metadata_json: "{}",
+});
+appendMockBotMessage({
+  bot_id: "helper-ops",
+  session_scope: "room:room-demo-01",
+  role: "assistant",
+  runtime_id: "claude-code",
+  model_id: "sonnet",
+  content: "当前共有 2 项未闭环行动项：飞书测试机器人回调域名放行（P1）、demo-workflow 优化草案审阅（P2）。",
+  metadata_json: "{}",
+});
+appendMockBotMessage({
+  bot_id: "helper-review",
+  session_scope: "room:room-demo-01",
+  role: "human",
+  runtime_id: null,
+  model_id: null,
+  content: "[群聊 · 发布协同群 · 来自 发布协调助手] 请补充最新校验结论。",
+  metadata_json: "{}",
+});
+appendMockBotMessage({
+  bot_id: "helper-review",
+  session_scope: "room:room-demo-01",
+  role: "assistant",
+  runtime_id: "claude-code",
+  model_id: "sonnet",
+  content: "优化草案已通过 DAG 静态校验，首次通过率预计可从 86% 提升至 93%。",
+  metadata_json: "{}",
+});
 
 export const mockBotBackend = {
   daemonStatus: async (): Promise<DaemonStatusDto> => ({
@@ -755,20 +859,33 @@ export const mockBotBackend = {
     accountId: string,
     dmPolicy: DmPolicy = "pairing",
     groupPolicy: GroupAccessPolicy = "allowlist",
-    isPrimary = false
+    _isPrimary = true
   ): Promise<BotDetailView> => {
     const cfg = requireBot(botId);
-    cfg.channel_bindings = cfg.channel_bindings.filter((c) => c.account_id !== accountId);
-    cfg.channel_bindings.push({
-      account_id: accountId,
-      dm_policy: dmPolicy,
-      group_policy: groupPolicy,
-      require_mention_in_group: true,
-      ignore_mention_all: true,
-      allowed_chats: [],
-      allowed_users: [],
-      is_primary: isPrimary,
-    });
+    const trimmed = accountId.trim();
+    if (!mockChannels.some((c) => c.id === trimmed)) {
+      throw new Error(`未找到全局 IM 账号 \`${trimmed}\`，请先在「设置 → IM 通道」中创建`);
+    }
+    for (const [otherId, otherCfg] of mockBots.entries()) {
+      if (otherId === botId) continue;
+      if (otherCfg.channel_bindings.some((c) => c.account_id === trimmed)) {
+        throw new Error(
+          `IM 账号 \`${trimmed}\` 已被助手「${otherCfg.name}」（${otherId}）绑定，同一个全局 IM 账号不能同时绑定给多个助手`
+        );
+      }
+    }
+    cfg.channel_bindings = [
+      {
+        account_id: trimmed,
+        dm_policy: dmPolicy,
+        group_policy: groupPolicy,
+        require_mention_in_group: true,
+        ignore_mention_all: true,
+        allowed_chats: [],
+        allowed_users: [],
+        is_primary: true,
+      },
+    ];
     return toDetail(cfg);
   },
 
@@ -892,7 +1009,7 @@ export const mockBotBackend = {
 
   listBotSessionScopes: async (botId: string): Promise<BotSessionScopeSummary[]> => {
     const list = (mockBotMessages.get(botId) ?? []).filter(
-      (m) => m.session_scope !== "heartbeat" && !m.session_scope.startsWith("room:")
+      (m) => m.session_scope !== "heartbeat"
     );
     const grouped = new Map<string, BotSessionScopeSummary>();
     for (const m of list) {
@@ -928,6 +1045,11 @@ export const mockBotBackend = {
           channel_kind = idx >= 0 ? rest.slice(0, idx) || null : rest || null;
           external_target_id = idx >= 0 ? rest.slice(idx + 1) || null : null;
           display_name = "发布协作群";
+        } else if (m.session_scope.startsWith("room:")) {
+          scope_kind = "room";
+          const roomId = m.session_scope.slice(5).trim();
+          external_target_id = roomId || null;
+          display_name = mockRooms.get(roomId)?.name ?? "协作群聊";
         } else if (m.session_scope.startsWith("routine:") || m.session_scope.startsWith("event:")) {
           scope_kind = "routine";
           const sep = m.session_scope.indexOf(":");
@@ -1044,7 +1166,18 @@ export const mockBotBackend = {
   ],
 
   listChannelAccounts: async (): Promise<ChannelAccountRecord[]> =>
-    mockChannels.map((c) => ({ ...c })),
+    mockChannels.map((c) => {
+      let bound_bot_id: string | null = null;
+      let bound_bot_name: string | null = null;
+      for (const [bid, cfg] of mockBots.entries()) {
+        if (cfg.channel_bindings.some((b) => b.account_id === c.id)) {
+          bound_bot_id = bid;
+          bound_bot_name = cfg.name;
+          break;
+        }
+      }
+      return { ...c, bound_bot_id, bound_bot_name };
+    }),
 
   upsertChannelAccount: async (input: UpsertChannelAccountInput): Promise<ChannelAccountRecord> => {
     const existing = mockChannels.find((c) => c.id === input.id);
@@ -1123,6 +1256,16 @@ export const mockBotBackend = {
     if (!p) throw new Error(`未找到配对码：${code}`);
     p.status = "rejected";
     return { ...p };
+  },
+
+  listChannelContacts: async (
+    accountId?: string | null,
+    limit = 50
+  ): Promise<ChannelContactRecord[]> => {
+    const filtered = accountId
+      ? mockChannelContacts.filter((c) => c.account_id === accountId)
+      : mockChannelContacts;
+    return filtered.slice(0, Math.max(1, limit)).map((c) => ({ ...c }));
   },
 
   listRooms: async (includeArchived = false): Promise<CollaborationRoomRecord[]> =>
@@ -1216,9 +1359,42 @@ export const mockBotBackend = {
   sendRoomMessage: async (
     roomId: string,
     text: string,
-    options?: { senderKind?: string; senderId?: string; triggerBots?: boolean }
+    options?: {
+      senderKind?: string;
+      senderId?: string;
+      triggerBots?: boolean;
+      asyncBots?: boolean;
+    }
   ): Promise<RoomSendResult> => {
     const msgs = mockRoomMessages.get(roomId) ?? [];
+    const members = mockRoomMembers.get(roomId) ?? [];
+    const botMembers = members.filter((m) => m.member_kind === "bot");
+    const matched = botMembers.find((m) => {
+      const cfg = mockBots.get(m.member_id);
+      return (
+        text.includes(`@${m.member_id}`) ||
+        (cfg?.name && text.includes(`@${cfg.name}`)) ||
+        (m.display_name && text.includes(`@${m.display_name}`))
+      );
+    });
+    const targetBot = options?.triggerBots === false ? undefined : matched ?? botMembers[0];
+    const targetBotName = targetBot
+      ? mockBots.get(targetBot.member_id)?.name ?? targetBot.display_name ?? targetBot.member_id
+      : "";
+
+    const initialReactions: RoomMessageReaction[] = targetBot
+      ? [
+          {
+            emoji: "👀",
+            actor_kind: "bot",
+            actor_id: targetBot.member_id,
+            actor_name: targetBotName,
+            status: "working",
+            created_at: nowIso(),
+          },
+        ]
+      : [];
+
     const posted: RoomMessageRecord = {
       id: `msg-${Date.now().toString(36).slice(-5)}`,
       room_id: roomId,
@@ -1228,43 +1404,229 @@ export const mockBotBackend = {
       reply_to_id: null,
       hop_depth: 0,
       content: text,
+      reactions: initialReactions,
       card_state_json: null,
       created_at: nowIso(),
     };
     msgs.push(posted);
-    const botReplies: RoomMessageRecord[] = [];
-    if (options?.triggerBots !== false) {
-      const members = mockRoomMembers.get(roomId) ?? [];
-      const botMembers = members.filter((m) => m.member_kind === "bot");
-      const matched = botMembers.find((m) => {
-        const cfg = mockBots.get(m.member_id);
-        return (
-          text.includes(`@${m.member_id}`) ||
-          (cfg?.name && text.includes(`@${cfg.name}`)) ||
-          (m.display_name && text.includes(`@${m.display_name}`))
-        );
+    mockRoomMessages.set(roomId, msgs);
+    emitPreviewEvent("zeroflow://room-messages-updated", {
+      room_id: roomId,
+      message_id: posted.id,
+      sender_kind: posted.sender_kind,
+      sender_id: posted.sender_id,
+      content_preview: text.slice(0, 80),
+      created_at: posted.created_at,
+    });
+
+    if (!targetBot) {
+      return { posted, bot_replies: [] };
+    }
+
+    const roomName = mockRooms.get(roomId)?.name ?? "协作群聊";
+    const fullReplyText = `@主人 已收到你的消息：「${text}」。我正在核对相关状态与待办事项，如有需要你确认的细节会第一时间同步。`;
+    const chunks = [
+      `@主人 已收到你的消息：「${text}」。`,
+      "我正在核对相关状态与待办事项，",
+      "如有需要你确认的细节会第一时间同步。",
+    ];
+    const finalizeBotReply = (): RoomMessageRecord => {
+      const currentMsgs = mockRoomMessages.get(roomId) ?? [];
+      const targetPosted = currentMsgs.find((m) => m.id === posted.id);
+      if (targetPosted) {
+        targetPosted.reactions = [
+          {
+            emoji: "✅",
+            actor_kind: "bot",
+            actor_id: targetBot.member_id,
+            actor_name: targetBotName,
+            status: "done",
+            created_at: nowIso(),
+          },
+        ];
+      }
+      const reply: RoomMessageRecord = {
+        id: `msg-${Date.now().toString(36).slice(-5)}-r`,
+        room_id: roomId,
+        sender_kind: "bot",
+        sender_id: targetBot.member_id,
+        external_message_id: null,
+        reply_to_id: posted.id,
+        hop_depth: 0,
+        content: fullReplyText,
+        mentions: [{ kind: "human", id: "owner", display_name: "我" }],
+        card_state_json: null,
+        created_at: nowIso(),
+      };
+      currentMsgs.push(reply);
+      mockRoomMessages.set(roomId, currentMsgs);
+      appendMockBotMessage({
+        bot_id: targetBot.member_id,
+        session_scope: `room:${roomId}`,
+        role: "assistant",
+        runtime_id: "claude-code",
+        model_id: "sonnet",
+        content: fullReplyText,
+        metadata_json: "{}",
       });
-      const targetBot = matched ?? botMembers[0];
-      if (targetBot) {
-        const reply: RoomMessageRecord = {
-          id: `msg-${Date.now().toString(36).slice(-5)}-r`,
+      return reply;
+    };
+
+    if (options?.asyncBots) {
+      // 模拟群聊异步流式输出与成员会话线程实时同步（👀 -> 思考 -> 分段流式输出 -> ✅）
+      appendMockBotMessage({
+        bot_id: targetBot.member_id,
+        session_scope: `room:${roomId}`,
+        role: "human",
+        runtime_id: null,
+        model_id: null,
+        content: `[群聊 · ${roomName}] ${text}`,
+        metadata_json: "{}",
+      });
+      // 支持通过 __test_error__ 在浏览器预览模式下验证超时出错同步与红色警告框
+      if (text.includes("__test_error__")) {
+        window.setTimeout(() => {
+          emitPreviewEvent("zeroflow://room-stream-delta", {
+            room_id: roomId,
+            bot_id: targetBot.member_id,
+            bot_name: targetBotName,
+            reply_to_id: posted.id,
+            phase: "error",
+            delta: "",
+            status_text: "Bot 推理超时（600s）",
+          });
+          const currentMsgs = mockRoomMessages.get(roomId) ?? [];
+          const targetPosted = currentMsgs.find((m) => m.id === posted.id);
+          if (targetPosted) {
+            targetPosted.reactions = [
+              {
+                emoji: "⚠️",
+                actor_kind: "bot",
+                actor_id: targetBot.member_id,
+                actor_name: targetBotName,
+                status: "error",
+                created_at: nowIso(),
+              },
+            ];
+          }
+          const errMsg: RoomMessageRecord = {
+            id: `msg-${Date.now().toString(36).slice(-5)}-err`,
+            room_id: roomId,
+            sender_kind: "system",
+            sender_id: "error",
+            external_message_id: null,
+            reply_to_id: posted.id,
+            hop_depth: 0,
+            content: `「${targetBotName}」调用失败：Bot 推理超时（600s）`,
+            mentions: [],
+            reactions: [],
+            card_state_json: JSON.stringify({
+              kind: "error",
+              bot_id: targetBot.member_id,
+              bot_name: targetBotName,
+            }),
+            created_at: nowIso(),
+          };
+          currentMsgs.push(errMsg);
+          mockRoomMessages.set(roomId, currentMsgs);
+          appendMockBotMessage({
+            bot_id: targetBot.member_id,
+            session_scope: `room:${roomId}`,
+            role: "system",
+            runtime_id: "claude-code",
+            model_id: "sonnet",
+            content: "调用失败：Bot 推理超时（600s）",
+            metadata_json: JSON.stringify({ is_error: true }),
+          });
+          emitPreviewEvent("zeroflow://room-messages-updated", {
+            room_id: roomId,
+            message_id: errMsg.id,
+            sender_kind: "system",
+            sender_id: "error",
+            content_preview: errMsg.content.slice(0, 80),
+            created_at: errMsg.created_at,
+          });
+          emitPreviewEvent("zeroflow://bot-messages-updated", {
+            bot_id: targetBot.member_id,
+            session_scope: `room:${roomId}`,
+          });
+        }, 260);
+        return { posted, bot_replies: [] };
+      }
+      window.setTimeout(() => {
+        emitPreviewEvent("zeroflow://bot-messages-updated", {
+          bot_id: targetBot.member_id,
+          session_scope: `room:${roomId}`,
+        });
+        emitPreviewEvent("zeroflow://room-stream-delta", {
           room_id: roomId,
+          bot_id: targetBot.member_id,
+          bot_name: targetBotName,
+          reply_to_id: posted.id,
+          phase: "thinking",
+          delta: "",
+          status_text: "正在分析群聊上下文…",
+        });
+      }, 120);
+      chunks.forEach((chunk, idx) => {
+        window.setTimeout(() => {
+          emitPreviewEvent("zeroflow://room-stream-delta", {
+            room_id: roomId,
+            bot_id: targetBot.member_id,
+            bot_name: targetBotName,
+            reply_to_id: posted.id,
+            phase: "delta",
+            delta: chunk,
+            status_text: "",
+          });
+        }, 420 + idx * 240);
+      });
+      window.setTimeout(() => {
+        const reply = finalizeBotReply();
+        emitPreviewEvent("zeroflow://room-stream-delta", {
+          room_id: roomId,
+          bot_id: targetBot.member_id,
+          bot_name: targetBotName,
+          reply_to_id: posted.id,
+          phase: "done",
+          delta: "",
+          status_text: "",
+        });
+        emitPreviewEvent("zeroflow://room-messages-updated", {
+          room_id: roomId,
+          message_id: reply.id,
           sender_kind: "bot",
           sender_id: targetBot.member_id,
-          external_message_id: null,
-          reply_to_id: posted.id,
-          hop_depth: 0,
-          content: `@主人 已收到你的消息：「${text}」。如有需要我确认的细节请直接告诉我。`,
-          mentions: [{ kind: "human", id: "owner", display_name: "我" }],
-          card_state_json: null,
-          created_at: nowIso(),
-        };
-        msgs.push(reply);
-        botReplies.push(reply);
-      }
+          mentions_owner: true,
+          mentions: reply.mentions,
+          content_preview: reply.content.slice(0, 80),
+          created_at: reply.created_at,
+        });
+        emitPreviewEvent("zeroflow://room-messages-updated", {
+          room_id: roomId,
+          message_id: posted.id,
+          reaction_only: true,
+        });
+        emitPreviewEvent("zeroflow://bot-messages-updated", {
+          bot_id: targetBot.member_id,
+          session_scope: `room:${roomId}`,
+        });
+      }, 1220);
+
+      return { posted, bot_replies: [] };
     }
-    mockRoomMessages.set(roomId, msgs);
-    return { posted, bot_replies: botReplies };
+
+    appendMockBotMessage({
+      bot_id: targetBot.member_id,
+      session_scope: `room:${roomId}`,
+      role: "human",
+      runtime_id: null,
+      model_id: null,
+      content: `[群聊 · ${roomName}] ${text}`,
+      metadata_json: "{}",
+    });
+    const reply = finalizeBotReply();
+    return { posted, bot_replies: [reply] };
   },
 
   delegateRoomBot: async (

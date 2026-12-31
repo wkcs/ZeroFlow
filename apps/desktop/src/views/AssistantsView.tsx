@@ -6,7 +6,8 @@ import {
   MessageCircle,
   MessageSquareText,
   Monitor,
-  PanelLeft,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Settings2,
   Users,
@@ -70,6 +71,7 @@ import {
 
 interface Props {
   runtimeConfigs: RuntimeView[];
+  onOpenChannelSettings?: () => void;
 }
 
 type SelectionKind = "bot" | "room";
@@ -105,7 +107,7 @@ function formatUnreadCount(count: number): string {
  * - 协作群聊：采用 RoomChatStage（仅显示最终消息，省略工具轨迹）；
  * - 所有低频配置收进按需展开的右侧设置抽屉（AssistantSettingsDrawer / RoomInfoDrawer）。
  */
-export function AssistantsView({ runtimeConfigs }: Props) {
+export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props) {
   const botChat = useBotChatStore();
   const [bots, setBots] = useState<BotSummaryRecord[]>([]);
   const [rooms, setRooms] = useState<CollaborationRoomRecord[]>([]);
@@ -445,6 +447,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
       case "dm":
         return <MessageCircle size={14} strokeWidth={1.5} />;
       case "group":
+      case "room":
         return <Users size={14} strokeWidth={1.5} />;
       case "thread":
         return <MessageSquareText size={14} strokeWidth={1.5} />;
@@ -452,46 +455,6 @@ export function AssistantsView({ runtimeConfigs }: Props) {
         return <Clock size={14} strokeWidth={1.5} />;
       default:
         return <MessageCircle size={14} strokeWidth={1.5} />;
-    }
-  };
-
-  // 通过 ChatComposer 实时切换运行时 / 模型 / 推理强度
-  const handleComposerSelectModel = async (
-    runtimeId: string,
-    modelId: string,
-    defaultEffort?: string
-  ) => {
-    if (!detail) return;
-    try {
-      const updated = await api.updateBotConfig({
-        ...detail.config,
-        execution: {
-          ...detail.config.execution,
-          runtime_id: runtimeId || null,
-          model: modelId || null,
-          reasoning_effort: defaultEffort || null,
-        },
-      });
-      setDetail(updated);
-      await loadList();
-    } catch (e) {
-      toast.err(`切换模型失败：${String(e)}`);
-    }
-  };
-
-  const handleComposerSelectEffort = async (effort: string) => {
-    if (!detail) return;
-    try {
-      const updated = await api.updateBotConfig({
-        ...detail.config,
-        execution: {
-          ...detail.config.execution,
-          reasoning_effort: effort || null,
-        },
-      });
-      setDetail(updated);
-    } catch (e) {
-      toast.err(`切换推理强度失败：${String(e)}`);
     }
   };
 
@@ -528,10 +491,12 @@ export function AssistantsView({ runtimeConfigs }: Props) {
     setRoomDraft("");
     setTargetSending(targetKey, true);
     try {
+      // 开启 asyncBots：用户消息与 👀 表情反应立刻返回上屏，Bot 回复通过流式事件实时渲染
       await api.sendRoomMessage(roomId, text, {
         senderKind: "human",
         senderId: "owner",
         triggerBots: true,
+        asyncBots: true,
       });
       await loadRoomDetail(roomId);
     } catch (e) {
@@ -971,6 +936,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                 bots={bots}
                 draft={roomDraft}
                 sending={activeRoomSending}
+                liveStreams={Object.values(botChat.roomStreamsByRoom[roomDetail.room.id] ?? {})}
                 onDraftChange={setRoomDraft}
                 onSend={() => void handleSendRoom()}
               />
@@ -1013,17 +979,6 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                 </div>
               </div>
               <div className="zf-asst-stage-actions">
-                {hasExtraScopes && (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    title={scopeRailOpen ? "收起会话线程栏" : "展开会话线程栏"}
-                    aria-label={scopeRailOpen ? "收起会话线程栏" : "展开会话线程栏"}
-                    onClick={() => setScopeRailOpen((v) => !v)}
-                  >
-                    <PanelLeft size={15} strokeWidth={1.5} />
-                  </Button>
-                )}
                 <Button
                   variant="ghost"
                   size="icon"
@@ -1047,57 +1002,124 @@ export function AssistantsView({ runtimeConfigs }: Props) {
             </header>
 
             <div className="zf-asst-stage-body">
-              {/* 舞台内嵌可折叠独立会话线程栏：仅在有外部 IM 或例程会话时按需出现 */}
-              {hasExtraScopes && scopeRailOpen && (
-                <nav className="zf-asst-scope-rail" aria-label="独立会话线程">
+              {/* 舞台内嵌可折叠独立会话线程栏：展开/收起按钮直接位于线程栏自身头部 */}
+              {hasExtraScopes && (
+                <nav
+                  className={`zf-asst-scope-rail ${scopeRailOpen ? "" : "is-collapsed"}`.trim()}
+                  aria-label="独立会话线程"
+                >
                   <div className="zf-asst-scope-rail-head">
-                    <span>会话线程</span>
-                    <span className="zf-tabular">{extraBotScopes.length + 1}</span>
+                    {scopeRailOpen && (
+                      <span className="zf-asst-scope-rail-title">
+                        <span>会话线程</span>
+                        <span className="zf-tabular zf-asst-scope-rail-count">
+                          {extraBotScopes.length + 1}
+                        </span>
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="zf-asst-scope-toggle-btn"
+                      title={scopeRailOpen ? "收起会话线程" : "展开会话线程"}
+                      aria-label={scopeRailOpen ? "收起会话线程" : "展开会话线程"}
+                      aria-expanded={scopeRailOpen}
+                      onClick={() => setScopeRailOpen((v) => !v)}
+                    >
+                      {scopeRailOpen ? (
+                        <PanelLeftClose size={14} strokeWidth={1.5} />
+                      ) : (
+                        <PanelLeftOpen size={14} strokeWidth={1.5} />
+                      )}
+                    </button>
                   </div>
-                  <div className="zf-asst-scope-list">
-                    {[desktopScopeSummary, ...extraBotScopes].map((s) => {
-                      const isActive = activeBotScope === s.session_scope;
-                      const isWorking = isBotScopeWorking(botChat, detail.config.id, s.session_scope);
-                      const scopeUnread =
-                        botChat.botUnreadByScope[makeBotScopeKey(detail.config.id, s.session_scope)] ?? 0;
-                      const label = formatBotScopeLabel(s, channelPlugins);
-                      const subLabel = formatBotScopeSubtitle(s, channelPlugins);
-                      const subText =
-                        s.message_count > 0 ? `${subLabel} · ${s.message_count} 条` : subLabel;
-                      return (
-                        <button
-                          key={s.session_scope}
-                          type="button"
-                          className={`zf-asst-scope-item ${isActive ? "is-active" : ""}`.trim()}
-                          aria-current={isActive ? "true" : undefined}
-                          title={`${label} — ${subText}`}
-                          onClick={() => setBotActiveScope(detail.config.id, s.session_scope)}
-                        >
-                          <span className="zf-asst-scope-icon">{renderScopeIcon(s.scope_kind)}</span>
-                          <div className="zf-asst-scope-main">
-                            <div className="zf-asst-scope-title-row">
-                              <span className="zf-asst-scope-title">{label}</span>
-                              {scopeUnread > 0 ? (
-                                <span
-                                  className="zf-unread-badge is-inline is-sm zf-tabular"
-                                  aria-label={`${scopeUnread} 条未读`}
-                                >
-                                  {formatUnreadCount(scopeUnread)}
-                                </span>
-                              ) : isWorking ? (
-                                <span
-                                  className="zf-asst-scope-working-dot"
-                                  aria-label="思考中"
-                                  title="思考中…"
-                                />
-                              ) : null}
+
+                  {scopeRailOpen ? (
+                    <div className="zf-asst-scope-list">
+                      {[desktopScopeSummary, ...extraBotScopes].map((s) => {
+                        const isActive = activeBotScope === s.session_scope;
+                        const isWorking = isBotScopeWorking(botChat, detail.config.id, s.session_scope);
+                        const scopeUnread =
+                          botChat.botUnreadByScope[makeBotScopeKey(detail.config.id, s.session_scope)] ?? 0;
+                        const label = formatBotScopeLabel(s, channelPlugins);
+                        const subLabel = formatBotScopeSubtitle(s, channelPlugins);
+                        const subText =
+                          s.message_count > 0 ? `${subLabel} · ${s.message_count} 条` : subLabel;
+                        return (
+                          <button
+                            key={s.session_scope}
+                            type="button"
+                            className={`zf-asst-scope-item ${isActive ? "is-active" : ""}`.trim()}
+                            aria-current={isActive ? "true" : undefined}
+                            title={`${label} — ${subText}`}
+                            onClick={() => setBotActiveScope(detail.config.id, s.session_scope)}
+                          >
+                            <span className="zf-asst-scope-icon">{renderScopeIcon(s.scope_kind)}</span>
+                            <div className="zf-asst-scope-main">
+                              <div className="zf-asst-scope-title-row">
+                                <span className="zf-asst-scope-title">{label}</span>
+                                {scopeUnread > 0 ? (
+                                  <span
+                                    className="zf-unread-badge is-inline is-sm zf-tabular"
+                                    aria-label={`${scopeUnread} 条未读`}
+                                  >
+                                    {formatUnreadCount(scopeUnread)}
+                                  </span>
+                                ) : isWorking ? (
+                                  <span
+                                    className="zf-asst-scope-working-dot"
+                                    aria-label="思考中"
+                                    title="思考中…"
+                                  />
+                                ) : null}
+                              </div>
+                              <span className="zf-asst-scope-sub zf-tabular">{subText}</span>
                             </div>
-                            <span className="zf-asst-scope-sub zf-tabular">{subText}</span>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="zf-asst-scope-collapsed-list">
+                      {[desktopScopeSummary, ...extraBotScopes].map((s) => {
+                        const isActive = activeBotScope === s.session_scope;
+                        const isWorking = isBotScopeWorking(botChat, detail.config.id, s.session_scope);
+                        const scopeUnread =
+                          botChat.botUnreadByScope[makeBotScopeKey(detail.config.id, s.session_scope)] ?? 0;
+                        const label = formatBotScopeLabel(s, channelPlugins);
+                        const subLabel = formatBotScopeSubtitle(s, channelPlugins);
+                        const tip =
+                          scopeUnread > 0
+                            ? `${label}（${subLabel} · ${scopeUnread} 条未读）`
+                            : `${label}（${subLabel}）`;
+                        return (
+                          <button
+                            key={s.session_scope}
+                            type="button"
+                            className={`zf-asst-scope-icon-btn ${isActive ? "is-active" : ""}`.trim()}
+                            aria-current={isActive ? "true" : undefined}
+                            aria-label={tip}
+                            title={tip}
+                            onClick={() => setBotActiveScope(detail.config.id, s.session_scope)}
+                          >
+                            {renderScopeIcon(s.scope_kind)}
+                            {scopeUnread > 0 ? (
+                              <span
+                                className="zf-unread-badge is-scope-collapsed zf-tabular"
+                                aria-hidden="true"
+                              >
+                                {formatUnreadCount(scopeUnread)}
+                              </span>
+                            ) : isWorking ? (
+                              <span
+                                className="zf-asst-scope-working-dot is-collapsed"
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </nav>
               )}
 
@@ -1146,12 +1168,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
                       selectedRuntimeId={effectiveRuntimeId}
                       selectedModelId={effectiveModelId}
                       selectedEffort={effectiveEffort}
-                      onSelectModel={(rt, model, eff) => {
-                        void handleComposerSelectModel(rt, model, eff);
-                      }}
-                      onSelectEffort={(eff) => {
-                        void handleComposerSelectEffort(eff);
-                      }}
+                      hideModelPicker
                       onSend={handleSendBotChat}
                       isBusy={activeBotSending}
                       draftKey={`bot:${detail.config.id}`}
@@ -1188,6 +1205,7 @@ export function AssistantsView({ runtimeConfigs }: Props) {
           channelAccounts={channelAccounts}
           actions={actions}
           auditLogs={auditLogs}
+          onOpenChannelSettings={onOpenChannelSettings}
           onDetailChange={setDetail}
           onRefreshList={loadList}
           onRefreshActions={refreshActions}

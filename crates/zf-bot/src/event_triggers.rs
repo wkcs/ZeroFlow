@@ -176,6 +176,7 @@ impl EventTriggerDispatcher {
                             message,
                             session_scope: format!("event:{trigger_id}"),
                             profile: Some("background".to_string()),
+                            display_message: None,
                         },
                     )
                     .await;

@@ -1,3 +1,25 @@
+{% if is_followup %}
+{% if recent_messages %}
+## 自你上次发言后的新增消息
+{% for msg in recent_messages %}
+[{{ msg.sender_label }}] {{ msg.content }}
+
+{% endfor %}
+{% endif %}
+## 本次需回应的消息（群聊「{{ room_name }}」）
+- 直接输出面向群成员的最终回复即可，系统会自动投递到当前群，**禁止**对当前群调用 `zf room send` 重复发言；不要把工具前的过渡自语混进最终回复。
+{% if trigger_mode == "delegate" %}
+来自群内助手「{{ from_bot_name }}」的委托（hop={{ hop_depth }}）：
+{{ trigger_text }}
+{% elif trigger_mode == "mention_relay" %}
+群内助手「{{ from_bot_name }}」刚才 @ 了你（hop={{ hop_depth }}）：
+{{ trigger_text }}
+{% elif trigger_sender_label %}
+[{{ trigger_sender_label }}] {{ trigger_text }}
+{% else %}
+{{ trigger_text }}
+{% endif %}
+{% else %}
 你正在协作群聊「{{ room_name }}」中参与讨论。
 {% if goal %}
 - 群目标：{{ goal }}
@@ -14,7 +36,8 @@
 
 ## 群聊协作规范
 - 群聊中人与助手角色对等：需要某位人类确认、拍板、审核或查看时，请直接用 `@显示名称`（例如 `@主人`）提及对方，系统会向对方发出未读提醒；
-- 需要其他助手协助接力时，请直接用 `@助手显示名称`（受防循环跳数上限保护）；
+- 需要其他助手协助接力时，请直接用纯文本 `@助手显示名称`（不要放进反引号代码块内），系统会自动唤醒对方（受防循环跳数上限保护）；
+- 在当前群聊回合内直接输出你的最终回复即可，系统会自动投递到本群，**严禁**对当前群调用 `zf room send` 重复发送消息（`zf room send` 仅用于向其他群主动发消息）；
 - 回复中始终使用成员的显示名称，不要裸露内部 ID（如 `bot-xxx` / `ou_xxx`）。
 {% if recent_messages %}
 
@@ -32,6 +55,9 @@
 {% elif trigger_mode == "mention_relay" %}
 群内助手「{{ from_bot_name }}」刚才 @ 了你（hop={{ hop_depth }}）：
 {{ trigger_text }}
+{% elif trigger_sender_label %}
+[{{ trigger_sender_label }}] {{ trigger_text }}
 {% else %}
 {{ trigger_text }}
+{% endif %}
 {% endif %}

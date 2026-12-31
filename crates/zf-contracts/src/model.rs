@@ -694,6 +694,7 @@ pub struct NodeLayout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationChannelKind {
+    ImChannel,
     Webhook,
     Feishu,
     Dingtalk,
@@ -706,6 +707,17 @@ pub struct NotificationChannelRecord {
     pub id: String,
     pub name: String,
     pub kind: NotificationChannelKind,
+    /// 绑定的全局 IM 通道账号 ID（允许复用已被 Bot 绑定的 IM 账号，直发不经过 AI）。
+    #[serde(default)]
+    pub channel_account_id: String,
+    /// 推送目标 ID（如飞书群聊 `oc_...` 或私聊用户 `ou_...`）。
+    #[serde(default)]
+    pub target_id: String,
+    /// 可选目标展示名称（如群名称/联系人名称）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_label: Option<String>,
+    /// 兼容旧版 Webhook 字段（新规则留空）。
+    #[serde(default)]
     pub webhook_url: String,
     #[serde(default)]
     pub secret: Option<String>,

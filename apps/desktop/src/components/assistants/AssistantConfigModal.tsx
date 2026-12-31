@@ -10,7 +10,6 @@ import {
   HeartPulse,
   Link2,
   MessageSquare,
-  Pencil,
   Plug,
   Plus,
   Power,
@@ -75,7 +74,7 @@ const NAV_ITEMS: Array<{
   { id: "memory", label: "人设与记忆", desc: "SOUL.md、长期记忆与自检清单", icon: FileText },
   { id: "work_mode", label: "工作模式", desc: "被动响应、Heartbeat、定时例程与事件触发", icon: SlidersHorizontal },
   { id: "workflows", label: "工作流与优化", desc: "绑定工作流并运行体检优化闭环", icon: GitBranch },
-  { id: "channels", label: "IM 通道", desc: "通过通道插件为本助手接入一个外部 IM 账号", icon: MessageSquare },
+  { id: "channels", label: "IM 通道", desc: "从全局 IM 账号中选择绑定一个专属账号（单账号仅限一个助手独占）", icon: MessageSquare },
   { id: "security", label: "安全与审计", desc: "自主权策略、行动项、审计日志与配置源码", icon: ShieldCheck },
 ];
 
@@ -122,13 +121,14 @@ interface Props {
   onCloneBot: () => void;
   onDeleteBot: () => void;
   onOpenTomlEditor: () => void;
+  onOpenChannelSettings?: () => void;
 }
 
 /**
  * Antigravity 风格 Bot 宽幅配置大弹窗：
  * - 左侧纵向导航分 7 个清晰标签页，右侧宽敞工作区；
  * - 支持 Grok Bot 风格内置几何 SVG 头像与本地图片上传；
- * - IM 通道完全由已发现的 `zeroflow:channel` 插件动态驱动，不与飞书硬绑定。
+ * - IM 通道仅允许选择绑定全局 IM 账号，且单个全局账号最多绑定给一个助手。
  */
 export function AssistantConfigModal({
   open,
@@ -148,6 +148,7 @@ export function AssistantConfigModal({
   onCloneBot,
   onDeleteBot,
   onOpenTomlEditor,
+  onOpenChannelSettings,
 }: Props) {
   // 所有 Hooks 置顶
   const [activeTab, setActiveTab] = useState<ConfigTabId>(initialTab);
@@ -181,12 +182,7 @@ export function AssistantConfigModal({
   const [optBusy, setOptBusy] = useState(false);
   const [optReport, setOptReport] = useState<WorkflowOptimizationReportDto | null>(null);
 
-  // 插件化 IM 通道表单（支持新增或编辑当前助手名下任意通道实例）
-  const [editingChAccountId, setEditingChAccountId] = useState<string | null>(null);
-  const [chKind, setChKind] = useState("feishu");
-  const [chRegion, setChRegion] = useState("");
-  const [chAppId, setChAppId] = useState("");
-  const [chAppSecret, setChAppSecret] = useState("");
+  // 全局 IM 账号绑定状态（不再允许在助手设置内新建/编辑自定义 IM 账号）
   const [chDmPolicy, setChDmPolicy] = useState<DmPolicy>("pairing");
   const [chGroupPolicy, setChGroupPolicy] = useState<GroupAccessPolicy>("allowlist");
   const [chBusy, setChBusy] = useState(false);
@@ -232,39 +228,17 @@ export function AssistantConfigModal({
     };
   }, [open, activeTab, detail?.config.id, selectedMemFile]);
 
-  // 初始化 IM 插件选择默认项
+  // 同步当前已绑定账号的私聊/群聊访问策略
   useEffect(() => {
-    if (channelPlugins.length === 0) return;
-    if (!channelPlugins.some((p) => p.kind === chKind)) {
-      setChKind(channelPlugins[0].kind);
-      setChRegion(channelPlugins[0].regions[0]?.value ?? "default");
-    } else if (!chRegion) {
-      const cur = channelPlugins.find((p) => p.kind === chKind);
-      setChRegion(cur?.regions[0]?.value ?? "default");
+    const active = detail?.config.channel_bindings[0];
+    if (active) {
+      setChDmPolicy(active.dm_policy);
+      setChGroupPolicy(active.group_policy);
+    } else {
+      setChDmPolicy("pairing");
+      setChGroupPolicy("allowlist");
     }
-  }, [channelPlugins, chKind, chRegion]);
-
-  const activePlugin = useMemo(
-    () => channelPlugins.find((p) => p.kind === chKind) ?? channelPlugins[0] ?? null,
-    [channelPlugins, chKind]
-  );
-
-  const pluginOptions = useMemo(() => {
-    if (channelPlugins.length > 0) {
-      return channelPlugins.map((p) => ({
-        value: p.kind,
-        label: p.loaded ? p.display_name : `${p.display_name}（未加载）`,
-      }));
-    }
-    return [{ value: "feishu", label: "飞书 / Lark（待加载插件）" }];
-  }, [channelPlugins]);
-
-  const regionOptions = useMemo(() => {
-    if (activePlugin && activePlugin.regions.length > 0) {
-      return activePlugin.regions;
-    }
-    return [{ value: "default", label: "默认区域" }];
-  }, [activePlugin]);
+  }, [detail?.config.id, detail?.config.channel_bindings[0]?.account_id, detail?.config.channel_bindings[0]?.dm_policy, detail?.config.channel_bindings[0]?.group_policy]);
 
   const runtimeOptions = useMemo(
     () => [
@@ -306,11 +280,35 @@ export function AssistantConfigModal({
     ];
   }, [activeRt, detail?.config.execution.model]);
 
-  const unlinkedAccounts = useMemo(() => {
+  const availableGlobalAccounts = useMemo(() => {
     if (!detail) return [];
-    const boundIds = new Set(detail.config.channel_bindings.map((cb) => cb.account_id));
-    return channelAccounts.filter((a) => !boundIds.has(a.id));
+    return channelAccounts.filter(
+      (a) => !a.bound_bot_id || a.bound_bot_id === detail.config.id
+    );
   }, [detail, channelAccounts]);
+
+  const globalAccountSelectOptions = useMemo(() => {
+    if (!detail) return [];
+    return [
+      { value: "", label: "选择全局 IM 账号" },
+      ...channelAccounts.map((a) => {
+        const pluginLabel =
+          channelPlugins.find((p) => p.kind === a.kind)?.display_name ?? a.kind;
+        const occupiedByOther = Boolean(
+          a.bound_bot_id && a.bound_bot_id !== detail.config.id
+        );
+        const ownerLabel = a.bound_bot_name || a.bound_bot_id || "";
+        return {
+          value: a.id,
+          disabled: occupiedByOther,
+          label: occupiedByOther
+            ? `${a.display_name}（${pluginLabel}）· 已绑定：${ownerLabel}`
+            : `${a.display_name}（${pluginLabel}）`,
+          textLabel: `${a.display_name} ${pluginLabel} ${ownerLabel}`,
+        };
+      }),
+    ];
+  }, [detail, channelAccounts, channelPlugins]);
 
   if (!open || !detail) return null;
 
@@ -355,75 +353,47 @@ export function AssistantConfigModal({
     }
   };
 
-  const handleStartEditChannel = (accountId: string) => {
-    const binding = detail.config.channel_bindings.find((c) => c.account_id === accountId);
-    const acc = channelAccounts.find((a) => a.id === accountId);
-    if (!acc) return;
-    setEditingChAccountId(acc.id);
-    setChKind(acc.kind);
-    setChRegion(acc.region);
-    setChAppId(acc.app_id);
-    setChAppSecret("");
-    setChDmPolicy(binding?.dm_policy ?? "pairing");
-    setChGroupPolicy(binding?.group_policy ?? "allowlist");
-  };
-
-  const resetChannelForm = () => {
-    setEditingChAccountId(null);
-    setChAppId("");
-    setChAppSecret("");
-    setChDmPolicy("pairing");
-    setChGroupPolicy("allowlist");
-  };
-
-  const handleSaveChannelBinding = async () => {
-    const appId = chAppId.trim();
-    const secret = chAppSecret.trim();
-    if (!appId) {
-      toast.err(`请填写 ${activePlugin?.app_id_label ?? "App ID"}`);
-      return;
-    }
-    if (!editingChAccountId && !secret) {
-      toast.err(`请填写 ${activePlugin?.secret_label ?? "通道密钥"}（ZeroFlow 自动加密托管）`);
-      return;
-    }
-    const accountId = editingChAccountId ?? `bot-${detail.config.id}-${chKind}`;
-    const displayLabel = activePlugin?.display_name ?? chKind;
+  const handleBindGlobalAccount = async () => {
+    if (!bindExistingAccId) return;
     setChBusy(true);
     try {
-      await api.upsertChannelAccount({
-        id: accountId,
-        kind: chKind,
-        display_name:
-          channelAccounts.find((a) => a.id === accountId)?.display_name ||
-          `${detail.config.name} · ${displayLabel}`,
-        region: chRegion || regionOptions[0]?.value || "default",
-        transport: "websocket",
-        app_id: appId,
-        app_secret: secret || null,
-        secret_ref: "",
-        enabled: true,
-      });
+      const updated = await api.bindBotChannel(
+        detail.config.id,
+        bindExistingAccId,
+        chDmPolicy,
+        chGroupPolicy,
+        true
+      );
+      onDetailChange(updated);
+      setBindExistingAccId("");
+      await onRefreshList();
+      toast.ok("已绑定全局 IM 账号");
+    } catch (e) {
+      toast.err(`绑定失败：${String(e)}`);
+    } finally {
+      setChBusy(false);
+    }
+  };
+
+  const handleUpdateBindingPolicy = async (
+    accountId: string,
+    nextDm: DmPolicy,
+    nextGroup: GroupAccessPolicy
+  ) => {
+    setChBusy(true);
+    try {
       const updated = await api.bindBotChannel(
         detail.config.id,
         accountId,
-        chDmPolicy,
-        chGroupPolicy,
-        detail.config.channel_bindings.length === 0
+        nextDm,
+        nextGroup,
+        true
       );
       onDetailChange(updated);
-      resetChannelForm();
-      try {
-        await api.connectChannelAccount(accountId);
-        toast.ok("已保存并自动连接 IM 通道");
-      } catch (connectErr) {
-        toast.err(
-          `已保存通道，但自动连接失败：${String(connectErr)}（请检查凭据或在飞书后台开启长连接）`
-        );
-      }
       await onRefreshList();
+      toast.ok("已更新通道访问策略");
     } catch (e) {
-      toast.err(`保存 IM 通道失败：${String(e)}`);
+      toast.err(`更新策略失败：${String(e)}`);
     } finally {
       setChBusy(false);
     }
@@ -1135,68 +1105,76 @@ export function AssistantConfigModal({
 
             {activeTab === "channels" && (() => {
               const activeBinding = detail.config.channel_bindings[0] ?? null;
-              const showForm = !activeBinding || editingChAccountId !== null;
               return (
               <>
                 <div className="zf-bot-modal-card">
                   <div className="zf-asst-section-title">
-                    <span>已绑定 IM 通道（{activeBinding ? "1 / 1" : "0 / 1"}）</span>
+                    <span>已绑定全局 IM 账号（{activeBinding ? "1 / 1" : "0 / 1"}）</span>
+                    {onOpenChannelSettings && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          onClose();
+                          onOpenChannelSettings();
+                        }}
+                      >
+                        管理全局 IM 账号
+                      </Button>
+                    )}
                   </div>
                   {!activeBinding ? (
                     <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                      每个助手最多接入一个外部 IM 通道，请在下方选择已加载的通道插件完成绑定。
+                      当前助手尚未绑定 IM 账号。IM 账号统一在「设置 → IM 通道与配对」中创建与维护，每个全局账号仅可被一个助手独占绑定。
                     </div>
                   ) : (
                     (() => {
                       const cb = activeBinding;
                       const acc = channelAccounts.find((a) => a.id === cb.account_id);
                       return (
-                        <div key={cb.account_id} className="zf-asst-list-row">
-                          <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 2 }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <span style={{ fontWeight: 500, color: "var(--zf-text-primary)" }}>
-                                {acc?.display_name ?? cb.account_id}
-                              </span>
-                              {acc && <Badge variant="info">{resolvePluginLabel(acc.kind)}</Badge>}
-                              <Badge
-                                variant={
-                                  acc?.status === "connected"
-                                    ? "ok"
-                                    : acc?.status === "error"
-                                      ? "err"
-                                      : "neutral"
-                                }
-                              >
-                                {acc?.status === "connected"
-                                  ? "已连接"
-                                  : acc?.status === "ready"
-                                    ? "就绪"
-                                    : acc?.status === "error"
-                                      ? "异常"
-                                      : "未连接"}
-                              </Badge>
-                              {acc && (
-                                <Badge variant={acc.secret_ref.startsWith("vault:") ? "ok" : "neutral"}>
-                                  {acc.secret_ref.startsWith("vault:") ? "加密托管" : "环境变量"}
-                                </Badge>
-                              )}
-                            </div>
-                            <span style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
-                              {cb.account_id} · 私聊 {cb.dm_policy} · 群聊 {cb.group_policy}
-                            </span>
-                          </div>
-                          <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
-                            {acc && (
-                              <>
-                                <Button
-                                  variant="ghost"
-                                  size="icon"
-                                  title="编辑此通道"
-                                  aria-label="编辑此通道"
-                                  onClick={() => handleStartEditChannel(acc.id)}
+                        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                          <div key={cb.account_id} className="zf-asst-list-row">
+                            <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 2 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <span style={{ fontWeight: 500, color: "var(--zf-text-primary)" }}>
+                                  {acc?.display_name ?? cb.account_id}
+                                </span>
+                                {acc && <Badge variant="info">{resolvePluginLabel(acc.kind)}</Badge>}
+                                <Badge
+                                  variant={
+                                    acc?.status === "connected"
+                                      ? "ok"
+                                      : acc?.status === "error"
+                                        ? "err"
+                                        : "neutral"
+                                  }
                                 >
-                                  <Pencil size={13} strokeWidth={1.5} />
-                                </Button>
+                                  {acc?.status === "connected"
+                                    ? "已连接"
+                                    : acc?.status === "ready"
+                                      ? "就绪"
+                                      : acc?.status === "error"
+                                        ? "异常"
+                                        : "未连接"}
+                                </Badge>
+                                {acc && (
+                                  <Badge variant={acc.secret_ref.startsWith("vault:") ? "ok" : "neutral"}>
+                                    {acc.secret_ref.startsWith("vault:") ? "加密托管" : "环境变量"}
+                                  </Badge>
+                                )}
+                              </div>
+                              <span
+                                style={{
+                                  fontSize: "var(--zf-text-2xs)",
+                                  color: "var(--zf-text-muted)",
+                                  fontFamily: "var(--zf-font-mono)",
+                                }}
+                              >
+                                {cb.account_id}
+                              </span>
+                            </div>
+                            <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
+                              {acc && (
                                 <Button
                                   variant="secondary"
                                   size="sm"
@@ -1226,23 +1204,65 @@ export function AssistantConfigModal({
                                     </>
                                   )}
                                 </Button>
-                              </>
-                            )}
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              title="解绑此通道"
-                              aria-label="解绑此通道"
-                              onClick={() => {
-                                resetChannelForm();
-                                void api
-                                  .unbindBotChannel(detail.config.id, cb.account_id)
-                                  .then(onDetailChange)
-                                  .then(onRefreshList);
-                              }}
-                            >
-                              <Trash2 size={13} strokeWidth={1.5} />
-                            </Button>
+                              )}
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                title="解绑此账号"
+                                aria-label="解绑此账号"
+                                disabled={chBusy}
+                                onClick={() => {
+                                  void api
+                                    .unbindBotChannel(detail.config.id, cb.account_id)
+                                    .then(onDetailChange)
+                                    .then(onRefreshList)
+                                    .then(() => toast.ok("已解绑全局 IM 账号"))
+                                    .catch((e) => toast.err(`解绑失败：${String(e)}`));
+                                }}
+                              >
+                                <Trash2 size={13} strokeWidth={1.5} />
+                              </Button>
+                            </div>
+                          </div>
+
+                          <div className="zf-asst-field-grid-2">
+                            <Field label="私聊访问策略">
+                              <Select
+                                value={cb.dm_policy}
+                                disabled={chBusy}
+                                onValueChange={(v) =>
+                                  void handleUpdateBindingPolicy(
+                                    cb.account_id,
+                                    v as DmPolicy,
+                                    cb.group_policy
+                                  )
+                                }
+                                options={[
+                                  { value: "pairing", label: "配对码审批" },
+                                  { value: "allowlist", label: "白名单" },
+                                  { value: "open", label: "全部开放" },
+                                  { value: "disabled", label: "关闭私聊" },
+                                ]}
+                              />
+                            </Field>
+                            <Field label="群聊访问策略">
+                              <Select
+                                value={cb.group_policy}
+                                disabled={chBusy}
+                                onValueChange={(v) =>
+                                  void handleUpdateBindingPolicy(
+                                    cb.account_id,
+                                    cb.dm_policy,
+                                    v as GroupAccessPolicy
+                                  )
+                                }
+                                options={[
+                                  { value: "allowlist", label: "白名单" },
+                                  { value: "open", label: "全部开放" },
+                                  { value: "disabled", label: "关闭群聊" },
+                                ]}
+                              />
+                            </Field>
                           </div>
                         </div>
                       );
@@ -1250,138 +1270,92 @@ export function AssistantConfigModal({
                   )}
                 </div>
 
-                {/* 单 IM 规则：仅未绑定或编辑当前绑定时展示插件化配置表单 */}
-                {showForm && (
-                <div className="zf-bot-modal-card">
-                  <div className="zf-asst-section-title">
-                    <span>
-                      {editingChAccountId
-                        ? `编辑通道：${editingChAccountId}`
-                        : "新增 IM 通道接入（插件驱动）"}
-                    </span>
-                    {editingChAccountId && (
-                      <Button variant="ghost" size="sm" onClick={resetChannelForm}>
-                        取消编辑
-                      </Button>
-                    )}
-                  </div>
-                  <div className="zf-asst-field-grid-2">
-                    <Field label="IM 通道插件">
-                      <Select
-                        value={chKind}
-                        disabled={editingChAccountId !== null}
-                        onValueChange={(nextKind) => {
-                          setChKind(nextKind);
-                          const plug = channelPlugins.find((p) => p.kind === nextKind);
-                          setChRegion(plug?.regions[0]?.value ?? "default");
-                        }}
-                        options={pluginOptions}
-                      />
-                    </Field>
-                    {regionOptions.length > 1 && (
-                      <Field label="服务区域">
-                        <Select value={chRegion} onValueChange={setChRegion} options={regionOptions} />
-                      </Field>
-                    )}
-                  </div>
-                  <div className="zf-asst-field-grid-2">
-                    <Field label={activePlugin?.app_id_label ?? "App ID / Bot ID"}>
-                      <Input
-                        value={chAppId}
-                        onChange={(e) => setChAppId(e.target.value)}
-                        placeholder={activePlugin?.app_id_placeholder ?? "输入应用或机器人 ID"}
-                      />
-                    </Field>
-                    <Field
-                      label={activePlugin?.secret_label ?? "App Secret / Token"}
-                      hint={editingChAccountId ? "留空保持已加密密钥不变" : "AES-256-GCM 加密托管"}
-                    >
-                      <Input
-                        type="password"
-                        value={chAppSecret}
-                        onChange={(e) => setChAppSecret(e.target.value)}
-                        placeholder={
-                          editingChAccountId
-                            ? "已加密保存（留空保持不变）"
-                            : activePlugin?.secret_placeholder ?? "粘贴通道密钥"
-                        }
-                      />
-                    </Field>
-                  </div>
-                  <div className="zf-asst-field-grid-2">
-                    <Field label="私聊策略">
-                      <Select
-                        value={chDmPolicy}
-                        onValueChange={(v) => setChDmPolicy(v as DmPolicy)}
-                        options={[
-                          { value: "pairing", label: "配对码审批" },
-                          { value: "allowlist", label: "白名单" },
-                          { value: "open", label: "全部开放" },
-                          { value: "disabled", label: "关闭私聊" },
-                        ]}
-                      />
-                    </Field>
-                    <Field label="群聊策略">
-                      <Select
-                        value={chGroupPolicy}
-                        onValueChange={(v) => setChGroupPolicy(v as GroupAccessPolicy)}
-                        options={[
-                          { value: "allowlist", label: "白名单" },
-                          { value: "open", label: "全部开放" },
-                          { value: "disabled", label: "关闭群聊" },
-                        ]}
-                      />
-                    </Field>
-                  </div>
-                  <div>
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={chBusy}
-                      onClick={() => void handleSaveChannelBinding()}
-                    >
-                      <ShieldCheck size={13} strokeWidth={1.5} />{" "}
-                      {chBusy ? "保存中…" : editingChAccountId ? "更新绑定" : "保存并绑定"}
-                    </Button>
-                  </div>
-                </div>
-                )}
-
-                {!activeBinding && unlinkedAccounts.length > 0 && (
+                {!activeBinding && (
                   <div className="zf-bot-modal-card">
                     <div className="zf-asst-section-title">
-                      <span>或绑定已有全局通道账号</span>
+                      <span>绑定全局 IM 账号</span>
                     </div>
-                    <div style={{ display: "flex", gap: 8 }}>
-                      <Select
-                        value={bindExistingAccId}
-                        onValueChange={setBindExistingAccId}
-                        options={[
-                          { value: "", label: "选择全局账号" },
-                          ...unlinkedAccounts.map((a) => ({
-                            value: a.id,
-                            label: `${a.display_name}（${resolvePluginLabel(a.kind)}）`,
-                          })),
-                        ]}
-                      />
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={!bindExistingAccId}
-                        onClick={() => {
-                          void api
-                            .bindBotChannel(detail.config.id, bindExistingAccId, "pairing", "allowlist", true)
-                            .then(onDetailChange)
-                            .then(onRefreshList)
-                            .then(() => {
-                              setBindExistingAccId("");
-                              toast.ok("已绑定已有通道账号");
-                            });
-                        }}
-                      >
-                        绑定
-                      </Button>
-                    </div>
+                    {channelAccounts.length === 0 || availableGlobalAccounts.length === 0 ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                        <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+                          {channelAccounts.length === 0
+                            ? "当前尚未配置任何全局 IM 账号。请前往「设置 → IM 通道与配对」添加账号后再返回绑定。"
+                            : "所有全局 IM 账号均已被其他助手独占绑定。如需为本助手接入 IM，请先在「设置 → IM 通道与配对」新建全局账号，或在其他助手处解绑。"}
+                        </div>
+                        {channelAccounts.length > 0 && (
+                          <div style={{ maxWidth: 460 }}>
+                            <Select
+                              value=""
+                              onValueChange={() => {}}
+                              options={globalAccountSelectOptions}
+                            />
+                          </div>
+                        )}
+                        {onOpenChannelSettings && (
+                          <div>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => {
+                                onClose();
+                                onOpenChannelSettings();
+                              }}
+                            >
+                              <Link2 size={13} strokeWidth={1.5} /> 前往设置管理全局 IM 账号
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                        <Field
+                          label="选择全局 IM 账号"
+                          hint="已被其他助手绑定的账号将显示占用状态且不可重复选择"
+                        >
+                          <Select
+                            value={bindExistingAccId}
+                            onValueChange={setBindExistingAccId}
+                            options={globalAccountSelectOptions}
+                          />
+                        </Field>
+                        <div className="zf-asst-field-grid-2">
+                          <Field label="私聊访问策略">
+                            <Select
+                              value={chDmPolicy}
+                              onValueChange={(v) => setChDmPolicy(v as DmPolicy)}
+                              options={[
+                                { value: "pairing", label: "配对码审批" },
+                                { value: "allowlist", label: "白名单" },
+                                { value: "open", label: "全部开放" },
+                                { value: "disabled", label: "关闭私聊" },
+                              ]}
+                            />
+                          </Field>
+                          <Field label="群聊访问策略">
+                            <Select
+                              value={chGroupPolicy}
+                              onValueChange={(v) => setChGroupPolicy(v as GroupAccessPolicy)}
+                              options={[
+                                { value: "allowlist", label: "白名单" },
+                                { value: "open", label: "全部开放" },
+                                { value: "disabled", label: "关闭群聊" },
+                              ]}
+                            />
+                          </Field>
+                        </div>
+                        <div>
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={chBusy || !bindExistingAccId}
+                            onClick={() => void handleBindGlobalAccount()}
+                          >
+                            <ShieldCheck size={13} strokeWidth={1.5} />{" "}
+                            {chBusy ? "绑定中…" : "绑定全局账号"}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </>

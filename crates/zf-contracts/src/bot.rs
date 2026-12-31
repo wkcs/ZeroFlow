@@ -729,6 +729,24 @@ pub struct RoomMentionRef {
     pub display_name: String,
 }
 
+fn default_reaction_status() -> String {
+    "done".to_string()
+}
+
+/// 群聊消息上的表情状态回复（收到 `@` 后立即贴上 `👀` 表示已开始处理，完成后更新为 `✅`，异常更新为 `⚠️`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomMessageReaction {
+    pub emoji: String,
+    /// `bot` | `human`
+    pub actor_kind: String,
+    pub actor_id: String,
+    pub actor_name: String,
+    /// `working` | `done` | `error`
+    #[serde(default = "default_reaction_status")]
+    pub status: String,
+    pub created_at: String,
+}
+
 /// 协作群聊成员记录（支持人类成员与任意自定义 Bot 混编，角色对等）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomMemberRecord {
@@ -762,6 +780,8 @@ pub struct RoomMessageRecord {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<RoomMentionRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<RoomMessageReaction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_state_json: Option<String>,
     pub created_at: String,

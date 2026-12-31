@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Eye, FileCode2, RefreshCw, RotateCcw, Save } from "lucide-react";
+import { Bot, Eye, FileCode2, RefreshCw, RotateCcw, Save, Search, Workflow } from "lucide-react";
 import { api } from "../../api";
 import { useI18n, type MessageKey } from "../../i18n";
 import {
   Badge,
   Button,
   EmptyState,
+  Input,
   ListItem,
   NoticeBanner,
   Panel,
   PanelBody,
   PanelFooter,
   PanelHeader,
+  SegmentedControl,
   Textarea,
   toast,
 } from "../ui";
@@ -49,9 +51,13 @@ const SOURCE_LABEL_KEYS: Record<string, MessageKey> = {
   evolution_overlay: "prompts.sourceEvolutionOverlay",
 };
 
+type PromptCategoryTab = "workflow" | "bot";
+
 export function PromptOverridesPane() {
   const { t } = useI18n();
   const [items, setItems] = useState<PromptTemplateItem[]>([]);
+  const [activeTab, setActiveTab] = useState<PromptCategoryTab>("workflow");
+  const [query, setQuery] = useState("");
   const [selectedRel, setSelectedRel] = useState<string>("");
   const [draft, setDraft] = useState<string>("");
   const [showBuiltin, setShowBuiltin] = useState(false);
@@ -102,6 +108,28 @@ export function PromptOverridesPane() {
     void loadTemplates();
   }, [loadTemplates]);
 
+  const workflowItems = useMemo(
+    () => items.filter((item) => !item.rel_path.startsWith("bot/")),
+    [items]
+  );
+
+  const botItems = useMemo(
+    () => items.filter((item) => item.rel_path.startsWith("bot/")),
+    [items]
+  );
+
+  const visibleItems = useMemo(() => {
+    const bucket = activeTab === "bot" ? botItems : workflowItems;
+    const q = query.trim().toLowerCase();
+    if (!q) return bucket;
+    return bucket.filter(
+      (item) =>
+        resolveTemplateTitle(item.key).toLowerCase().includes(q) ||
+        item.key.toLowerCase().includes(q) ||
+        item.rel_path.toLowerCase().includes(q)
+    );
+  }, [activeTab, botItems, workflowItems, query, resolveTemplateTitle]);
+
   const selected = useMemo(
     () => items.find((item) => item.rel_path === selectedRel) ?? null,
     [items, selectedRel]
@@ -115,6 +143,26 @@ export function PromptOverridesPane() {
     setShowBuiltin(false);
     setValidationError(null);
   }, []);
+
+  const handleTabChange = useCallback(
+    (nextTab: PromptCategoryTab) => {
+      setActiveTab(nextTab);
+      const nextBucket = nextTab === "bot" ? botItems : workflowItems;
+      if (!nextBucket.some((item) => item.rel_path === selectedRel)) {
+        const first = nextBucket[0];
+        if (first) {
+          setSelectedRel(first.rel_path);
+          setDraft(first.active_content);
+        } else {
+          setSelectedRel("");
+          setDraft("");
+        }
+        setShowBuiltin(false);
+        setValidationError(null);
+      }
+    },
+    [botItems, workflowItems, selectedRel]
+  );
 
   const handleSave = useCallback(async () => {
     if (!selected) return;
@@ -172,15 +220,60 @@ export function PromptOverridesPane() {
             </Button>
           }
         />
-        <PanelBody style={{ gap: 6, flex: 1, overflowY: "auto", overscrollBehavior: "contain" }}>
-          {items.length === 0 ? (
+        <PanelBody style={{ gap: 8, flex: 1, minHeight: 0, overflowY: "auto", overscrollBehavior: "contain" }}>
+          <SegmentedControl<PromptCategoryTab>
+            size="sm"
+            value={activeTab}
+            onChange={handleTabChange}
+            options={[
+              {
+                value: "workflow",
+                label: t("prompts.tabWorkflow"),
+                icon: <Workflow size={13} strokeWidth={1.5} />,
+                count: workflowItems.length,
+              },
+              {
+                value: "bot",
+                label: t("prompts.tabBot"),
+                icon: <Bot size={13} strokeWidth={1.5} />,
+                count: botItems.length,
+              },
+            ]}
+          />
+          <div style={{ position: "relative" }}>
+            <Search
+              size={13}
+              strokeWidth={1.5}
+              style={{
+                position: "absolute",
+                left: 10,
+                top: "50%",
+                transform: "translateY(-50%)",
+                color: "var(--zf-text-faint)",
+                pointerEvents: "none",
+              }}
+            />
+            <Input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t("prompts.searchPlaceholder")}
+              style={{ paddingLeft: 30 }}
+            />
+          </div>
+          {visibleItems.length === 0 ? (
             <EmptyState
               icon={<FileCode2 size={20} strokeWidth={1.5} />}
-              title={loading ? t("prompts.loading") : t("prompts.emptyTitle")}
-              description={t("prompts.emptyDesc")}
+              title={
+                loading
+                  ? t("prompts.loading")
+                  : items.length === 0
+                    ? t("prompts.emptyTitle")
+                    : t("prompts.tabEmptyTitle")
+              }
+              description={items.length === 0 ? t("prompts.emptyDesc") : undefined}
             />
           ) : (
-            items.map((item) => {
+            visibleItems.map((item) => {
               const meta = resolveSourceMeta(item.source);
               return (
                 <ListItem

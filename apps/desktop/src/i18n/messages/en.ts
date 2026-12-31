@@ -491,6 +491,10 @@ export const en = {
 
   // System prompt template management & localized names
   "prompts.paneTitle": "System Prompt Templates",
+  "prompts.tabWorkflow": "Workflow",
+  "prompts.tabBot": "Bot",
+  "prompts.searchPlaceholder": "Search prompt templates…",
+  "prompts.tabEmptyTitle": "No templates in this tab",
   "prompts.splitAria": "System prompt template split pane",
   "prompts.refresh": "Refresh template list",
   "prompts.loading": "Loading…",

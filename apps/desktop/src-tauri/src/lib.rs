@@ -437,6 +437,7 @@ pub fn run() {
             commands::channel_pairing_list,
             commands::channel_pairing_approve,
             commands::channel_pairing_reject,
+            commands::channel_contacts_list,
             commands::room_list,
             commands::room_show,
             commands::room_create,

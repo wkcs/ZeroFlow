@@ -5353,6 +5353,10 @@
 }
 
 .zf-tl-system-entry.is-error {
+  padding: 8px 12px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-err-border);
+  background: var(--zf-err-soft);
   color: var(--zf-err-fg);
 }
 

@@ -2059,6 +2059,8 @@ pub async fn dispatch_rpc(
                 text: String,
                 #[serde(default = "default_true_flag")]
                 trigger_bots: bool,
+                #[serde(default)]
+                async_bots: bool,
             }
             fn default_sender_kind() -> String {
                 "human".into()
@@ -2073,7 +2075,7 @@ pub async fn dispatch_rpc(
             to_json(
                 backend
                     .rooms
-                    .send_message(
+                    .send_message_async(
                         &p.room_id,
                         &p.sender_kind,
                         &p.sender_id,
@@ -2081,6 +2083,7 @@ pub async fn dispatch_rpc(
                         0,
                         None,
                         p.trigger_bots,
+                        p.async_bots,
                     )
                     .await?,
             )

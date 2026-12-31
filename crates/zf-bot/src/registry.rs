@@ -202,8 +202,29 @@ impl BotManager {
         Ok(())
     }
 
+    /// 校验单 Bot 最多绑定一个全局 IM 账号，且同一全局 IM 账号不能被多个 Bot 同时绑定。
+    fn validate_channel_bindings_policy(&self, cfg: &BotConfig) -> Result<(), String> {
+        if cfg.channel_bindings.len() > 1 {
+            return Err("每个助手仅允许绑定一个外部 IM 通道".into());
+        }
+        for cb in &cfg.channel_bindings {
+            if let Some((other_id, other_name)) = self
+                .store
+                .find_bot_bound_to_channel_account(&cb.account_id, Some(&cfg.id))
+                .map_err(|e| format!("检查 IM 账号绑定状态失败: {e}"))?
+            {
+                return Err(format!(
+                    "IM 账号 `{}` 已被助手「{}」（{}）绑定，同一个全局 IM 账号不能同时绑定给多个助手，请先在对应助手解绑",
+                    cb.account_id, other_name, other_id
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn persist_config(&self, cfg: &BotConfig) -> Result<PathBuf, String> {
         validate_bot_config(cfg)?;
+        self.validate_channel_bindings_policy(cfg)?;
         let dir = self.bot_dir(&cfg.id);
         fs::create_dir_all(&dir).map_err(|e| format!("创建 Bot 目录失败: {e}"))?;
         let raw = serialize_bot_toml(cfg)?;
@@ -503,9 +524,24 @@ impl BotManager {
         _is_primary: bool,
     ) -> Result<BotDetailView, String> {
         let mut cfg = self.get_bot_config(bot_id)?;
-        // 每个助手仅允许绑定一个外部 IM 通道：绑定新账号时直接替换原有绑定并设为主通道
+        let trimmed_acc_id = account_id.trim();
+        if trimmed_acc_id.is_empty() {
+            return Err("全局 IM 账号 ID 不能为空".into());
+        }
+        if self
+            .store
+            .get_channel_account(trimmed_acc_id)
+            .map_err(|e| format!("查询全局 IM 账号失败: {e}"))?
+            .is_none()
+        {
+            return Err(format!(
+                "未找到全局 IM 账号 `{trimmed_acc_id}`，请先在「设置 → IM 通道」中创建全局账号"
+            ));
+        }
+        // 每个助手仅允许绑定一个外部 IM 通道：绑定新账号时直接替换原有绑定并设为主通道；
+        // persist_config 会统一校验该账号未被其他助手独占绑定。
         cfg.channel_bindings = vec![BotChannelBindingConfig {
-            account_id: account_id.to_string(),
+            account_id: trimmed_acc_id.to_string(),
             dm_policy,
             group_policy,
             require_mention_in_group: true,
@@ -709,6 +745,39 @@ mod tests {
             .unwrap();
         assert_eq!(bound.config.workflow_bindings.len(), 1);
 
+        // 绑定全局 IM 账号前必须先在全局通道表存在
+        assert!(mgr
+            .bind_channel(
+                "my-helper",
+                "missing-account",
+                DmPolicy::Pairing,
+                GroupAccessPolicy::Allowlist,
+                true,
+            )
+            .is_err());
+
+        let now = chrono::Utc::now().to_rfc3339();
+        for acc_id in ["feishu-main", "im-second"] {
+            store
+                .upsert_channel_account(&zf_store::ChannelAccountRecord {
+                    id: acc_id.into(),
+                    kind: "feishu".into(),
+                    display_name: acc_id.into(),
+                    region: "feishu".into(),
+                    transport: "websocket".into(),
+                    app_id: format!("cli_{acc_id}"),
+                    secret_ref: format!("vault:channel:{acc_id}:app_secret"),
+                    bot_external_id: None,
+                    enabled: true,
+                    status: "connected".into(),
+                    last_error: None,
+                    updated_at: now.clone(),
+                    bound_bot_id: None,
+                    bound_bot_name: None,
+                })
+                .unwrap();
+        }
+
         let bound_ch = mgr
             .bind_channel(
                 "my-helper",
@@ -758,6 +827,45 @@ mod tests {
         assert_eq!(cloned.config.name, "助手二号");
         // 克隆体不会误共用通道绑定
         assert!(cloned.config.channel_bindings.is_empty());
+
+        // 单账号独占绑定：my-helper-2 不能绑定已被 my-helper 占用的 im-second
+        let conflict_err = mgr
+            .bind_channel(
+                "my-helper-2",
+                "im-second",
+                DmPolicy::Pairing,
+                GroupAccessPolicy::Allowlist,
+                true,
+            )
+            .unwrap_err();
+        assert!(conflict_err.contains("已被助手"));
+
+        // 通过 update_bot_config 直接写入已占用账号也必须被拒绝
+        let mut conflict_cfg = cloned.config.clone();
+        conflict_cfg.channel_bindings = vec![BotChannelBindingConfig {
+            account_id: "im-second".into(),
+            dm_policy: DmPolicy::Pairing,
+            group_policy: GroupAccessPolicy::Allowlist,
+            require_mention_in_group: true,
+            ignore_mention_all: true,
+            allowed_chats: Vec::new(),
+            allowed_users: Vec::new(),
+            is_primary: true,
+        }];
+        assert!(mgr.update_bot_config(conflict_cfg).is_err());
+
+        // 解绑后，其他助手可以重新绑定该全局账号
+        mgr.unbind_channel("my-helper", "im-second").unwrap();
+        let rebound_other = mgr
+            .bind_channel(
+                "my-helper-2",
+                "im-second",
+                DmPolicy::Pairing,
+                GroupAccessPolicy::Allowlist,
+                true,
+            )
+            .unwrap();
+        assert_eq!(rebound_other.config.channel_bindings[0].account_id, "im-second");
         assert_eq!(
             mgr.read_memory_file("my-helper-2", "MEMORY.md").unwrap(),
             "偏好简洁总结"

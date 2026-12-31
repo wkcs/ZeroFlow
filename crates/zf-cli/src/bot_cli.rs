@@ -1396,6 +1396,7 @@ pub async fn run_bot_command(sub: &BotCmd, as_json: bool) -> Result<()> {
                 message: message.clone(),
                 session_scope: session.clone(),
                 profile: profile.clone(),
+                display_message: None,
             };
             let val = if let Some(res) =
                 try_daemon_call(&dir, "bot_chat", serde_json::to_value(&req)?).await
@@ -1547,6 +1548,8 @@ pub async fn run_bot_command(sub: &BotCmd, as_json: bool) -> Result<()> {
                     status: "disconnected".into(),
                     last_error: None,
                     updated_at: chrono::Utc::now().to_rfc3339(),
+                    bound_bot_id: None,
+                    bound_bot_name: None,
                 };
                 store.upsert_channel_account(&rec)?;
                 let mgr = open_local_bot_manager(&dir)?;
@@ -1792,6 +1795,8 @@ pub async fn run_channel_command(sub: &ChannelCmd, as_json: bool) -> Result<()> 
                         status: "disconnected".into(),
                         last_error: None,
                         updated_at: chrono::Utc::now().to_rfc3339(),
+                        bound_bot_id: None,
+                        bound_bot_name: None,
                     };
                     store.upsert_channel_account(&rec)?;
                     serde_json::to_value(rec)?

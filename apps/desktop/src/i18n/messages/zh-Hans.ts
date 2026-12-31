@@ -492,6 +492,10 @@ export const zhHans = {
 
   // 系统提示词模板管理与名称本地化
   "prompts.paneTitle": "系统提示词模板",
+  "prompts.tabWorkflow": "工作流",
+  "prompts.tabBot": "助手 (Bot)",
+  "prompts.searchPlaceholder": "搜索提示词模板…",
+  "prompts.tabEmptyTitle": "当前分类暂无模板",
   "prompts.splitAria": "系统提示词模板列表分栏",
   "prompts.refresh": "刷新模板清单",
   "prompts.loading": "加载中…",

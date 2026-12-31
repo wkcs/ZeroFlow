@@ -539,11 +539,27 @@ pub struct SharedMcpInput {
     pub tags: Vec<String>,
 }
 
+fn default_notif_kind() -> zf_contracts::model::NotificationChannelKind {
+    zf_contracts::model::NotificationChannelKind::ImChannel
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationChannelInput {
     pub id: Option<String>,
     pub name: String,
+    #[serde(default = "default_notif_kind")]
     pub kind: zf_contracts::model::NotificationChannelKind,
+    /// 绑定的全局 IM 通道账号 ID（允许复用已被 Bot 绑定的 IM 账号，发送告警不经 AI）。
+    #[serde(default)]
+    pub channel_account_id: String,
+    /// 推送目标 ID（如飞书群聊 `oc_...` 或私聊用户 `ou_...`）。
+    #[serde(default)]
+    pub target_id: String,
+    /// 可选目标展示名称。
+    #[serde(default)]
+    pub target_label: Option<String>,
+    /// 兼容旧版调用字段（不再使用）。
+    #[serde(default)]
     pub webhook_url: String,
     #[serde(default)]
     pub secret: Option<String>,
@@ -2502,11 +2518,26 @@ impl WorkbenchBackend {
     ) -> Result<zf_contracts::model::NotificationChannelRecord, String> {
         let name = input.name.trim().to_string();
         if name.is_empty() {
-            return Err("通知通道名称不能为空".into());
+            return Err("IM 告警规则名称不能为空".into());
         }
-        let url = input.webhook_url.trim().to_string();
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err("Webhook URL 必须以 http:// 或 https:// 开头".into());
+        let account_id = input.channel_account_id.trim().to_string();
+        if account_id.is_empty() {
+            return Err("请选择要绑定的全局 IM 账号".into());
+        }
+        let target_id = input.target_id.trim().to_string();
+        if target_id.is_empty() {
+            return Err("请填写推送目标会话 ID（如群聊 oc_... 或用户 ou_...）".into());
+        }
+        // 允许直接复用已被 Bot 绑定的全局 IM 账号，只要账号存在于全局配置即可
+        if self
+            .store
+            .get_channel_account(&account_id)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!(
+                "未找到全局 IM 账号 `{account_id}`，请先在「设置 → IM 通道」中创建"
+            ));
         }
         let now = Utc::now().to_rfc3339();
         let existing = self.store.list_notification_channels().unwrap_or_default();
@@ -2526,14 +2557,17 @@ impl WorkbenchBackend {
         let rec = zf_contracts::model::NotificationChannelRecord {
             id,
             name,
-            kind: input.kind,
-            webhook_url: url,
-            secret: input
-                .secret
+            kind: zf_contracts::model::NotificationChannelKind::ImChannel,
+            channel_account_id: account_id,
+            target_id,
+            target_label: input
+                .target_label
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string),
+            webhook_url: String::new(),
+            secret: None,
             enabled: input.enabled,
             events: dedup_vec(input.events),
             created_at,
@@ -2561,15 +2595,15 @@ impl WorkbenchBackend {
             .map_err(|e| e.to_string())?
             .into_iter()
             .find(|c| c.id == id)
-            .ok_or_else(|| format!("未找到通知通道 `{id}`"))?;
+            .ok_or_else(|| format!("未找到 IM 告警通知规则 `{id}`"))?;
         let alert = crate::notifier::ExternalAlertPayload {
             event_type: "test_ping".into(),
             flow_id: "zeroflow-self-check".into(),
             workspace_name: "ZeroFlow Control Tower".into(),
-            title: "ZeroFlow 外部异步告警连通性测试".into(),
-            summary: format!("通道「{}」已连接成功，长时工作流阻塞/失败告警将实时推送至此。", ch.name),
+            title: "ZeroFlow IM 告警通道连通性测试".into(),
+            summary: format!("规则「{}」已连通，长时工作流阻塞/失败告警将直接推送至此（不经过 AI）。", ch.name),
         };
-        Ok(crate::notifier::send_channel_alert(&ch, &alert).await)
+        Ok(crate::notifier::send_im_channel_alert(&self.channels, &ch, &alert).await)
     }
 
     pub async fn svc_list_all_flows_overview(&self) -> Result<Vec<FlowOverviewDto>, String> {

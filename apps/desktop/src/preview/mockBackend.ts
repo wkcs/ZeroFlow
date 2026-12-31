@@ -2812,6 +2812,23 @@ const mockProjectHarnessChecks: Record<string, Record<string, string>> = {
   },
 };
 
+const mockNotificationChannels: NotificationChannel[] = [
+  {
+    id: "ch-im-ops-demo",
+    name: "研发值守飞书告警群",
+    kind: "im_channel",
+    channel_account_id: "feishu-ops-app",
+    target_id: "oc_demo_ops_alert",
+    target_label: "研发值守飞书群",
+    webhook_url: "",
+    secret: null,
+    enabled: true,
+    events: ["failed", "conflict", "watchdog"],
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  },
+];
+
 export const mockBackend = {
   listWorkspaces: async (): Promise<WorkspaceRecord[]> => [...state.workspaces],
 
@@ -4966,33 +4983,49 @@ export const mockBackend = {
     _force = false
   ): Promise<void> => {},
 
-  listNotificationChannels: async (): Promise<NotificationChannel[]> => [],
+  listNotificationChannels: async (): Promise<NotificationChannel[]> =>
+    mockNotificationChannels.map((c) => ({ ...c })),
 
   saveNotificationChannel: async (
     input: NotificationChannelInput
   ): Promise<NotificationChannel> => {
     const now = new Date().toISOString();
-    return {
-      id: input.id || `ch-${Date.now().toString(36).slice(-6)}`,
+    const id = input.id || `ch-${Date.now().toString(36).slice(-6)}`;
+    const existingIdx = mockNotificationChannels.findIndex((c) => c.id === id);
+    const rec: NotificationChannel = {
+      id,
       name: input.name,
-      kind: input.kind,
-      webhook_url: input.webhook_url,
-      secret: input.secret ?? null,
+      kind: "im_channel",
+      channel_account_id: input.channel_account_id,
+      target_id: input.target_id,
+      target_label: input.target_label ?? null,
+      webhook_url: "",
+      secret: null,
       enabled: input.enabled,
       events: input.events,
-      created_at: now,
+      created_at: existingIdx >= 0 ? mockNotificationChannels[existingIdx].created_at : now,
       updated_at: now,
     };
+    if (existingIdx >= 0) mockNotificationChannels[existingIdx] = rec;
+    else mockNotificationChannels.unshift(rec);
+    return { ...rec };
   },
 
-  deleteNotificationChannel: async (_id: string): Promise<void> => {},
+  deleteNotificationChannel: async (id: string): Promise<void> => {
+    const idx = mockNotificationChannels.findIndex((c) => c.id === id);
+    if (idx >= 0) mockNotificationChannels.splice(idx, 1);
+  },
 
-  testNotificationChannel: async (_id: string): Promise<NotificationTestResult> => ({
-    ok: true,
-    latency_ms: 88,
-    status_code: 200,
-    message: "预览模式：外部通知推送模拟成功（HTTP 200 · 88ms）",
-  }),
+  testNotificationChannel: async (id: string): Promise<NotificationTestResult> => {
+    const hit = mockNotificationChannels.find((c) => c.id === id);
+    const target = hit?.target_label || hit?.target_id || id;
+    return {
+      ok: true,
+      latency_ms: 42,
+      status_code: null,
+      message: `预览模式：已通过 IM 账号直发告警测试消息至「${target}」（不经过 AI · 42ms）`,
+    };
+  },
 
   forkFlowFromNode: async (
     workspaceId: string,

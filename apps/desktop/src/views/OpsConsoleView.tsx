@@ -43,10 +43,13 @@ import {
   toast,
 } from "../components/ui";
 import type {
+  ChannelAccountRecord,
+  ChannelContactRecord,
+  ChannelPluginInfo,
+  CollaborationRoomRecord,
   FlowMetricsSummary,
   FlowOverview,
   NotificationChannel,
-  NotificationChannelKind,
   RuntimeView,
   WatchdogHealthItem,
   WorkspaceRecord,
@@ -64,38 +67,6 @@ interface Props {
   onJumpToFlowNode: (workspaceId: string, flowId: string, nodeKey?: string) => void;
   onOpenChannelSettings?: () => void;
 }
-
-const CHANNEL_KIND_OPTIONS: Array<{
-  value: NotificationChannelKind;
-  label: string;
-  placeholder: string;
-}> = [
-  {
-    value: "feishu",
-    label: "飞书",
-    placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
-  },
-  {
-    value: "dingtalk",
-    label: "钉钉",
-    placeholder: "https://oapi.dingtalk.com/robot/send?access_token=...",
-  },
-  {
-    value: "wecom",
-    label: "企业微信",
-    placeholder: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
-  },
-  {
-    value: "slack",
-    label: "Slack",
-    placeholder: "https://hooks.slack.com/services/...",
-  },
-  {
-    value: "webhook",
-    label: "自定义 Webhook",
-    placeholder: "https://hooks.example.com/zeroflow",
-  },
-];
 
 const NOTIF_EVENT_OPTIONS: Array<{ id: string; label: string }> = [
   { id: "approval", label: "待审批" },
@@ -160,13 +131,17 @@ export function OpsConsoleView({
   const [metrics, setMetrics] = useState<FlowMetricsSummary | null>(null);
   const [loadingMetrics, setLoadingMetrics] = useState(false);
 
-  // 4. External Notification Channels state
+  // 4. IM 告警通知状态（直发，不经 AI，允许复用已被 Bot 绑定的全局 IM 账号）
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
+  const [imAccounts, setImAccounts] = useState<ChannelAccountRecord[]>([]);
+  const [imPlugins, setImPlugins] = useState<ChannelPluginInfo[]>([]);
+  const [imRooms, setImRooms] = useState<CollaborationRoomRecord[]>([]);
+  const [imContacts, setImContacts] = useState<ChannelContactRecord[]>([]);
   const [selectedChId, setSelectedChId] = useState<string | null>(null);
   const [chName, setChName] = useState("");
-  const [chKind, setChKind] = useState<NotificationChannelKind>("feishu");
-  const [chUrl, setChUrl] = useState("");
-  const [chSecret, setChSecret] = useState("");
+  const [chAccountId, setChAccountId] = useState("");
+  const [chTargetId, setChTargetId] = useState("");
+  const [chTargetLabel, setChTargetLabel] = useState("");
   const [chEnabled, setChEnabled] = useState(true);
   const [chEvents, setChEvents] = useState<string[]>(["approval", "failed", "completed"]);
   const [savingCh, setSavingCh] = useState(false);
@@ -229,12 +204,40 @@ export function OpsConsoleView({
 
   const loadChannels = useCallback(async () => {
     try {
-      const list = await api.listNotificationChannels();
+      const [list, accounts, plugins, rooms] = await Promise.all([
+        api.listNotificationChannels(),
+        api.listChannelAccounts(),
+        api.listChannelPlugins(),
+        api.listRooms(false).catch(() => []),
+      ]);
       setChannels(list);
+      setImAccounts(accounts);
+      setImPlugins(plugins);
+      setImRooms(rooms);
     } catch (e) {
-      toast.err(`加载出站 Webhook 失败：${String(e)}`);
+      toast.err(`加载 IM 告警通知失败：${String(e)}`);
     }
   }, []);
+
+  // 选中某个全局 IM 账号时拉取已知群聊与联系人供快捷选择目标
+  useEffect(() => {
+    if (section !== "notifications" || !chAccountId) {
+      setImContacts([]);
+      return;
+    }
+    let alive = true;
+    void api
+      .listChannelContacts(chAccountId, 50)
+      .then((list) => {
+        if (alive) setImContacts(list);
+      })
+      .catch(() => {
+        if (alive) setImContacts([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [section, chAccountId]);
 
   useEffect(() => {
     if (section === "health") {
@@ -262,29 +265,86 @@ export function OpsConsoleView({
     }
   }, [section, wtWsId, metricsFlowId, loadHealth, loadWorktrees, loadMetrics, loadChannels]);
 
+  const resolveImPluginLabel = useCallback(
+    (kind: string) => imPlugins.find((p) => p.kind === kind)?.display_name ?? kind,
+    [imPlugins]
+  );
+
+  // 允许复用全部全局 IM 账号（包含已被助手绑定的账号），均正常可选
+  const imAccountOptions = useMemo(
+    () => [
+      { value: "", label: "选择全局 IM 账号" },
+      ...imAccounts.map((acc) => {
+        const pluginLabel = resolveImPluginLabel(acc.kind);
+        const ownerSuffix = acc.bound_bot_id
+          ? ` · 已绑定助手：${acc.bound_bot_name || acc.bound_bot_id}（告警可共用）`
+          : " · 未绑定助手";
+        return {
+          value: acc.id,
+          label: `${acc.display_name}（${pluginLabel}）${ownerSuffix}`,
+          textLabel: `${acc.display_name} ${pluginLabel} ${acc.bound_bot_name || ""}`,
+        };
+      }),
+    ],
+    [imAccounts, resolveImPluginLabel]
+  );
+
+  // 合并联系人与绑定该账号的外部协作群，生成已知目标快捷选项
+  const knownTargetOptions = useMemo(() => {
+    if (!chAccountId) return [];
+    const seen = new Set<string>();
+    const opts: Array<{ value: string; label: string; rawLabel: string }> = [];
+    for (const r of imRooms) {
+      if (r.external_account_id === chAccountId && r.external_chat_id) {
+        const tid = r.external_chat_id.trim();
+        if (tid && !seen.has(tid)) {
+          seen.add(tid);
+          opts.push({
+            value: tid,
+            label: `协作群：${r.name}（${tid}）`,
+            rawLabel: r.name,
+          });
+        }
+      }
+    }
+    for (const c of imContacts) {
+      const tid = (c.chat_kind === "direct" ? c.external_user_id : c.external_chat_id).trim();
+      if (!tid || seen.has(tid)) continue;
+      seen.add(tid);
+      const kindLabel = c.chat_kind === "direct" ? "私聊" : "群聊";
+      const disp = c.display_name?.trim() || tid;
+      opts.push({
+        value: tid,
+        label: `${kindLabel}：${disp}（${tid}）`,
+        rawLabel: disp,
+      });
+    }
+    return opts;
+  }, [chAccountId, imRooms, imContacts]);
+
   const selectChannelForEdit = (ch: NotificationChannel | null) => {
     if (!ch) {
       setSelectedChId(null);
       setChName("");
-      setChKind("feishu");
-      setChUrl("");
-      setChSecret("");
+      setChAccountId(imAccounts[0]?.id ?? "");
+      setChTargetId("");
+      setChTargetLabel("");
       setChEnabled(true);
       setChEvents(["approval", "failed", "completed"]);
       return;
     }
     setSelectedChId(ch.id);
     setChName(ch.name);
-    setChKind(ch.kind);
-    setChUrl(ch.webhook_url);
-    setChSecret(ch.secret ?? "");
+    setChAccountId(ch.channel_account_id || "");
+    setChTargetId(ch.target_id || "");
+    setChTargetLabel(ch.target_label || "");
     setChEnabled(ch.enabled);
     setChEvents(ch.events.length > 0 ? ch.events : ["approval", "failed"]);
   };
 
   const handleSaveChannel = async () => {
-    if (!chName.trim() || !chUrl.trim()) {
-      toast.warn("请填写通道名称和 Webhook URL");
+    if (!chName.trim() || !chAccountId.trim() || !chTargetId.trim()) {
+      toast.warn("请填写规则名称、选择全局 IM 账号并填写目标会话 ID");
       return;
     }
     setSavingCh(true);
@@ -292,17 +352,18 @@ export function OpsConsoleView({
       const saved = await api.saveNotificationChannel({
         id: selectedChId,
         name: chName.trim(),
-        kind: chKind,
-        webhook_url: chUrl.trim(),
-        secret: chSecret.trim() || null,
+        kind: "im_channel",
+        channel_account_id: chAccountId.trim(),
+        target_id: chTargetId.trim(),
+        target_label: chTargetLabel.trim() || null,
         enabled: chEnabled,
         events: chEvents,
       });
       await loadChannels();
       setSelectedChId(saved.id);
-      toast.ok(`已保存通知通道「${saved.name}」`);
+      toast.ok(`已保存 IM 告警规则「${saved.name}」`);
     } catch (e) {
-      toast.err(`保存通道失败：${String(e)}`);
+      toast.err(`保存告警规则失败：${String(e)}`);
     } finally {
       setSavingCh(false);
     }
@@ -424,7 +485,7 @@ export function OpsConsoleView({
                   { value: "audit", label: "审计与演化", icon: <ShieldAlert size={13} strokeWidth={1.5} /> },
                   {
                     value: "notifications",
-                    label: "出站 Webhook",
+                    label: "IM 告警通知",
                     icon: <Bell size={13} strokeWidth={1.5} />,
                     count: enabledChannelsCount > 0 ? enabledChannelsCount : undefined,
                   },
@@ -505,7 +566,7 @@ export function OpsConsoleView({
 
                 {section === "notifications" && selectedChId !== null && (
                   <Button variant="secondary" size="sm" onClick={() => selectChannelForEdit(null)}>
-                    <Plus size={13} strokeWidth={1.5} /> 新建通道
+                    <Plus size={13} strokeWidth={1.5} /> 新建告警规则
                   </Button>
                 )}
               </>
@@ -840,7 +901,7 @@ export function OpsConsoleView({
         />
       )}
 
-      {/* Tab 5: 出站 Webhook（纯单向事件推送与第三方系统集成） */}
+      {/* Tab 5: IM 告警通知（复用全局 IM 账号直发，不经 AI，允许选用已被助手绑定的账号） */}
       {section === "notifications" && (
         <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)" }}>
           <div
@@ -858,165 +919,227 @@ export function OpsConsoleView({
             }}
           >
             <span>
-              纯单向事件推送与第三方系统集成（零 Token、无需企业自建应用，适合群 Webhook 与 HMAC 回调）；如需飞书双向对话、交互审批卡片与拉群，请前往「设置 → IM 通道与配对」。
+              通过已配置的全局 IM 渠道账号直发工作流告警与运行通知（不经过 AI 推理，零 Token 消耗）；支持直接复用已被助手绑定的 IM 账号。
             </span>
             {onOpenChannelSettings && (
               <Button variant="secondary" size="sm" onClick={onOpenChannelSettings}>
-                前往 IM 通道与配对
+                管理全局 IM 账号
               </Button>
             )}
           </div>
-        <div className="zf-config-split">
-          <Panel>
-            <PanelHeader title="已配置 Webhook" icon={<Bell size={14} strokeWidth={1.5} />} />
-            <PanelBody className="zf-market-list-body">
-              {channels.length === 0 ? (
-                <EmptyState
-                  icon={<Bell size={18} strokeWidth={1.5} />}
-                  title="暂未配置出站 Webhook"
-                  description="用于单向事件推送与第三方系统集成（飞书/钉钉/企微群 Webhook、Slack、通用 HMAC Webhook），无需企业自建应用。"
-                />
-              ) : (
-                channels.map((ch) => (
-                  <ListItem
-                    key={ch.id}
-                    bordered
-                    selected={selectedChId === ch.id}
-                    onClick={() => selectChannelForEdit(ch)}
-                    title={ch.name}
-                    subtitle={
-                      <span className="zf-text-2xs zf-text-muted">
-                        {ch.events.length > 0 ? `${ch.events.length} 类订阅事件` : "全部事件"}
-                      </span>
-                    }
-                    trailing={
-                      <Badge variant={ch.enabled ? "ok" : "neutral"} dot>
-                        {ch.enabled ? "已启用" : "已停用"}
-                      </Badge>
-                    }
-                    tags={
-                      <Badge variant="accent" mono>
-                        {ch.kind}
-                      </Badge>
-                    }
+          <div className="zf-config-split">
+            <Panel>
+              <PanelHeader title="已配置 IM 告警" icon={<Bell size={14} strokeWidth={1.5} />} />
+              <PanelBody className="zf-market-list-body">
+                {channels.length === 0 ? (
+                  <EmptyState
+                    icon={<Bell size={18} strokeWidth={1.5} />}
+                    title="暂未配置 IM 告警规则"
+                    description="选择全局 IM 账号与目标群聊/用户后，工作流待审批、失败、完成等事件将直接推送到对应会话，不经 AI。"
                   />
-                ))
-              )}
-            </PanelBody>
-          </Panel>
+                ) : (
+                  channels.map((ch) => {
+                    const acc = imAccounts.find((a) => a.id === ch.channel_account_id);
+                    const accLabel = acc ? acc.display_name : ch.channel_account_id || "未绑定账号";
+                    const pluginLabel = acc ? resolveImPluginLabel(acc.kind) : ch.kind;
+                    const targetDisplay = ch.target_label || ch.target_id || "未设置目标";
+                    return (
+                      <ListItem
+                        key={ch.id}
+                        bordered
+                        selected={selectedChId === ch.id}
+                        onClick={() => selectChannelForEdit(ch)}
+                        title={ch.name}
+                        subtitle={
+                          <span className="zf-text-2xs zf-text-muted">
+                            {accLabel} → {targetDisplay} ·{" "}
+                            {ch.events.length > 0 ? `${ch.events.length} 类事件` : "全部事件"}
+                          </span>
+                        }
+                        trailing={
+                          <Badge variant={ch.enabled ? "ok" : "neutral"} dot>
+                            {ch.enabled ? "已启用" : "已停用"}
+                          </Badge>
+                        }
+                        tags={
+                          <>
+                            <Badge variant="info">{pluginLabel}</Badge>
+                            {acc?.bound_bot_id && (
+                              <Badge variant="accent">
+                                共用：{acc.bound_bot_name || acc.bound_bot_id}
+                              </Badge>
+                            )}
+                          </>
+                        }
+                      />
+                    );
+                  })
+                )}
+              </PanelBody>
+            </Panel>
 
-          <Panel>
-            <PanelHeader
-              title={selectedChId ? "编辑出站 Webhook" : "新建出站 Webhook"}
-              icon={<Send size={14} strokeWidth={1.5} />}
-              actions={
-                selectedChId ? (
-                  <div style={{ display: "inline-flex", gap: 6 }}>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={testingChId === selectedChId}
-                      onClick={() => void handleTestChannel(selectedChId)}
-                    >
-                      <Send size={12} strokeWidth={1.5} /> {testingChId === selectedChId ? "发送中…" : "测试推送"}
-                    </Button>
-                    <Button
-                      variant="danger"
-                      size="sm"
-                      onClick={async () => {
-                        await api.deleteNotificationChannel(selectedChId);
-                        await loadChannels();
-                        selectChannelForEdit(null);
-                        toast.info("已删除出站 Webhook");
-                      }}
-                    >
-                      <Trash2 size={12} strokeWidth={1.5} /> 删除
-                    </Button>
-                  </div>
-                ) : undefined
-              }
-            />
-            <PanelBody style={{ gap: 12 }}>
-              <div className="zf-form-grid-2">
-                <Field label="名称">
+            <Panel>
+              <PanelHeader
+                title={selectedChId ? "编辑 IM 告警通知" : "新建 IM 告警通知"}
+                icon={<Send size={14} strokeWidth={1.5} />}
+                actions={
+                  selectedChId ? (
+                    <div style={{ display: "inline-flex", gap: 6 }}>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={testingChId === selectedChId}
+                        onClick={() => void handleTestChannel(selectedChId)}
+                      >
+                        <Send size={12} strokeWidth={1.5} />{" "}
+                        {testingChId === selectedChId ? "发送中…" : "测试推送"}
+                      </Button>
+                      <Button
+                        variant="danger"
+                        size="sm"
+                        onClick={async () => {
+                          await api.deleteNotificationChannel(selectedChId);
+                          await loadChannels();
+                          selectChannelForEdit(null);
+                          toast.info("已删除 IM 告警规则");
+                        }}
+                      >
+                        <Trash2 size={12} strokeWidth={1.5} /> 删除
+                      </Button>
+                    </div>
+                  ) : undefined
+                }
+              />
+              <PanelBody style={{ gap: 12 }}>
+                <Field label="规则名称">
                   <Input
                     value={chName}
                     onChange={(e) => setChName(e.target.value)}
-                    placeholder="研发值守飞书群"
+                    placeholder="研发值守飞书告警群"
                   />
                 </Field>
-                <Field label="平台">
-                  <Select
-                    value={chKind}
-                    onChange={(e) => setChKind(e.target.value as NotificationChannelKind)}
-                  >
-                    {CHANNEL_KIND_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </Select>
+
+                <Field
+                  label="全局 IM 账号"
+                  hint="支持直接复用已被助手绑定的全局 IM 账号；发送告警消息不经 AI 处理"
+                >
+                  {imAccounts.length === 0 ? (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        padding: "8px 12px",
+                        borderRadius: "var(--zf-radius-md)",
+                        border: "1px solid var(--zf-border-subtle)",
+                        background: "var(--zf-bg-canvas)",
+                        fontSize: "var(--zf-text-xs)",
+                        color: "var(--zf-text-muted)",
+                      }}
+                    >
+                      <span>尚未配置任何全局 IM 账号</span>
+                      {onOpenChannelSettings && (
+                        <Button variant="secondary" size="sm" onClick={onOpenChannelSettings}>
+                          前往设置添加
+                        </Button>
+                      )}
+                    </div>
+                  ) : (
+                    <Select
+                      value={chAccountId}
+                      onValueChange={(nextAccId) => {
+                        setChAccountId(nextAccId);
+                      }}
+                      options={imAccountOptions}
+                    />
+                  )}
                 </Field>
-              </div>
 
-              <Field label="Webhook URL">
-                <Input
-                  value={chUrl}
-                  onChange={(e) => setChUrl(e.target.value)}
-                  placeholder={
-                    CHANNEL_KIND_OPTIONS.find((o) => o.value === chKind)?.placeholder ??
-                    "https://..."
-                  }
-                />
-              </Field>
-
-              <Field label="签名密钥" hint="可选">
-                <Input
-                  type="password"
-                  value={chSecret}
-                  onChange={(e) => setChSecret(e.target.value)}
-                  placeholder="留空不启用 HMAC 签名"
-                />
-              </Field>
-
-              <Field
-                label="订阅事件"
-                hint="若同一飞书群已接入助手交互卡片，建议取消勾选“待审批”避免重复推送"
-              >
-                <div className="zf-studio-toggle-chips">
-                  {NOTIF_EVENT_OPTIONS.map((ev) => {
-                    const active = chEvents.includes(ev.id);
-                    return (
-                      <Chip
-                        key={ev.id}
-                        active={active}
-                        onClick={() =>
-                          setChEvents((prev) =>
-                            active ? prev.filter((x) => x !== ev.id) : [...prev, ev.id]
-                          )
+                {knownTargetOptions.length > 0 && (
+                  <Field label="选择已知会话（快捷填充）">
+                    <Select
+                      value={
+                        knownTargetOptions.some((o) => o.value === chTargetId) ? chTargetId : ""
+                      }
+                      onValueChange={(val) => {
+                        const hit = knownTargetOptions.find((o) => o.value === val);
+                        if (hit) {
+                          setChTargetId(hit.value);
+                          setChTargetLabel(hit.rawLabel);
                         }
-                      >
-                        {ev.label}
-                      </Chip>
-                    );
-                  })}
-                </div>
-              </Field>
+                      }}
+                      options={[
+                        { value: "", label: "从已知群聊或联系人中快捷选择…" },
+                        ...knownTargetOptions.map((o) => ({
+                          value: o.value,
+                          label: o.label,
+                        })),
+                      ]}
+                    />
+                  </Field>
+                )}
 
-              <Checkbox
-                checked={chEnabled}
-                onChange={setChEnabled}
-                label="启用此 Webhook"
-              />
-            </PanelBody>
-            <PanelFooter>
-              <div />
-              <Button variant="primary" size="md" disabled={savingCh} onClick={() => void handleSaveChannel()}>
-                <Save size={14} strokeWidth={1.5} /> {savingCh ? "保存中…" : "保存"}
-              </Button>
-            </PanelFooter>
-          </Panel>
-        </div>
+                <div className="zf-form-grid-2">
+                  <Field label="目标会话 / 用户 ID" hint="oc_... / ou_...">
+                    <Input
+                      value={chTargetId}
+                      onChange={(e) => setChTargetId(e.target.value)}
+                      placeholder="oc_xxxxxxxxxx"
+                    />
+                  </Field>
+                  <Field label="目标备注名" hint="可选">
+                    <Input
+                      value={chTargetLabel}
+                      onChange={(e) => setChTargetLabel(e.target.value)}
+                      placeholder="研发值守飞书群"
+                    />
+                  </Field>
+                </div>
+
+                <Field
+                  label="订阅事件"
+                  hint="若同一飞书群已由助手推送交互审批卡片，可取消勾选“待审批”避免重复提醒"
+                >
+                  <div className="zf-studio-toggle-chips">
+                    {NOTIF_EVENT_OPTIONS.map((ev) => {
+                      const active = chEvents.includes(ev.id);
+                      return (
+                        <Chip
+                          key={ev.id}
+                          active={active}
+                          onClick={() =>
+                            setChEvents((prev) =>
+                              active ? prev.filter((x) => x !== ev.id) : [...prev, ev.id]
+                            )
+                          }
+                        >
+                          {ev.label}
+                        </Chip>
+                      );
+                    })}
+                  </div>
+                </Field>
+
+                <Checkbox
+                  checked={chEnabled}
+                  onChange={setChEnabled}
+                  label="启用此 IM 告警通知"
+                />
+              </PanelBody>
+              <PanelFooter>
+                <div />
+                <Button
+                  variant="primary"
+                  size="md"
+                  disabled={savingCh || imAccounts.length === 0}
+                  onClick={() => void handleSaveChannel()}
+                >
+                  <Save size={14} strokeWidth={1.5} /> {savingCh ? "保存中…" : "保存"}
+                </Button>
+              </PanelFooter>
+            </Panel>
+          </div>
         </div>
       )}
     </div>

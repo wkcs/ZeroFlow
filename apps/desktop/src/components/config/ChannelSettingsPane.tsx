@@ -354,7 +354,7 @@ export function ChannelSettingsPane() {
         />
         <PanelBody style={{ gap: 8 }}>
           <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-            也可直接在「助手 → 设置 → IM 通道」中为每个助手独立配置专属账号（密钥由 ZeroFlow 内置保险箱加密托管）；仅单向事件推送请前往「运维台 → 出站 Webhook」。
+            在此统一管理全局 IM 通道账号（密钥由 ZeroFlow 内置保险箱加密托管）；每个全局账号最多绑定一个助手用于双向对话，同时可被「运维与度量 → IM 告警通知」直接复用发送通知。
           </div>
           {accounts.length === 0 ? (
             <EmptyState
@@ -399,6 +399,13 @@ export function ChannelSettingsPane() {
                     <Badge variant={acc.secret_ref.startsWith("vault:") ? "ok" : "neutral"}>
                       {acc.secret_ref.startsWith("vault:") ? "ZeroFlow 加密托管" : "环境变量引用"}
                     </Badge>
+                    {acc.bound_bot_id ? (
+                      <Badge variant="accent">
+                        已绑定助手：{acc.bound_bot_name || acc.bound_bot_id}
+                      </Badge>
+                    ) : (
+                      <Badge variant="neutral">未绑定助手</Badge>
+                    )}
                   </div>
                   <div
                     className="zf-tabular"
