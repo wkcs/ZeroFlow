@@ -1,0 +1,463 @@
+//! `zf plugin` v2 命令族端到端测试（`mode` / `add` / `list` / `verify-lock` / `remove`）。
+//! 直接通过真实 `zf` 二进制子进程覆盖安全模式门禁、权限审批、锁文件校验、篡改拦截与向后兼容输出。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn zf_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_zf"))
+}
+
+/// 构造一个带可选 `permissions` 的免构建 JS 检查器插件（供 CLI 安装测试使用）。
+fn write_js_plugin(dir: &Path, name: &str, permissions_json: Option<&str>) {
+    fs::create_dir_all(dir).expect("创建 JS 插件目录失败");
+    let permissions_field = permissions_json
+        .map(|p| format!(r#""permissions": {p},"#))
+        .unwrap_or_default();
+    let package_json = format!(
+        r#"{{
+  "name": "{name}",
+  "version": "0.1.0",
+  "description": "CLI v2 端到端测试 JS 插件",
+  "main": "./index.mjs",
+  "zpf": {{
+    {permissions_field}
+    "loader": "js",
+    "provides": [
+      {{
+        "interface": "zeroflow.checker/checker@1.0.0",
+        "attributes": {{
+          "checker": "cli-v2-demo",
+          "display_name": "CLI v2 Demo"
+        }}
+      }}
+    ]
+  }}
+}}"#
+    );
+    fs::write(dir.join("package.json"), package_json).expect("写入 package.json 失败");
+
+    let entry_js = r#"
+import { definePlugin, ZpfError } from "@zpf/plugin-sdk";
+
+export default definePlugin({
+  async init(ctx) {
+    await ctx.register("zeroflow.checker/checker@1.0.0", {
+      checker: "cli-v2-demo",
+      display_name: "CLI v2 Demo",
+    });
+    return {
+      async invoke(call) {
+        throw ZpfError.notFound(`未知方法: ${call.method}`);
+      },
+    };
+  },
+});
+"#;
+    fs::write(dir.join("index.mjs"), entry_js).expect("写入 index.mjs 失败");
+}
+
+/// 执行隔离环境的 `zf` 子进程（清理宿主安全策略与目录环境变量，防止受外部环境污染）。
+fn run_zf_isolated(args: &[&str], empty_bundled: &Path, extra_envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(zf_bin());
+    cmd.args(args)
+        .env_remove("ZEROFLOW_SECURITY_MODE")
+        .env_remove("ZPF_SECURITY_MODE")
+        .env_remove("ZEROFLOW_SYSTEM_POLICY_FILE")
+        .env_remove("ZEROFLOW_PLUGINS_DIR")
+        .env_remove("ZEROFLOW_HOME")
+        .env_remove("ZF_RUN_TOKEN")
+        .env("ZEROFLOW_BUNDLED_PLUGINS_DIR", empty_bundled);
+    for (k, v) in extra_envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("执行 zf 二进制失败")
+}
+
+#[test]
+fn plugin_mode_reports_default_strict_and_rejects_bogus_mode() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let plugins_dir = tmp.path().join("plugins");
+    let empty_bundled = tmp.path().join("empty_bundled");
+    fs::create_dir_all(&plugins_dir).unwrap();
+    fs::create_dir_all(&empty_bundled).unwrap();
+    let plugins_arg = plugins_dir.to_string_lossy().to_string();
+
+    // 1. 默认安全模式应为 permissive 且未锁定
+    let default_out = run_zf_isolated(
+        &["plugin", "mode", "--plugins-dir", &plugins_arg, "--output", "json"],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        default_out.status.success(),
+        "默认 `zf plugin mode --output json` 应成功，stderr={}",
+        String::from_utf8_lossy(&default_out.stderr)
+    );
+    let default_json: serde_json::Value =
+        serde_json::from_slice(&default_out.stdout).expect("mode 输出应为合法 JSON");
+    assert_eq!(default_json["mode"], "permissive");
+    assert_eq!(default_json["locked_by_policy"], false);
+
+    // 2. 设置 ZEROFLOW_SECURITY_MODE=strict 后应锁定为 strict
+    let strict_out = run_zf_isolated(
+        &["plugin", "mode", "--plugins-dir", &plugins_arg, "--output", "json"],
+        &empty_bundled,
+        &[("ZEROFLOW_SECURITY_MODE", "strict")],
+    );
+    assert!(
+        strict_out.status.success(),
+        "strict 模式 `zf plugin mode --output json` 应成功，stderr={}",
+        String::from_utf8_lossy(&strict_out.stderr)
+    );
+    let strict_json: serde_json::Value =
+        serde_json::from_slice(&strict_out.stdout).expect("strict mode 输出应为合法 JSON");
+    assert_eq!(strict_json["mode"], "strict");
+    assert_eq!(strict_json["locked_by_policy"], true);
+
+    // 3. 文本模式应完整打印关键策略字段
+    let text_out = run_zf_isolated(
+        &["plugin", "mode", "--plugins-dir", &plugins_arg, "--output", "text"],
+        &empty_bundled,
+        &[("ZEROFLOW_SECURITY_MODE", "strict")],
+    );
+    assert!(text_out.status.success());
+    let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+    for expected in [
+        "mode:",
+        "locked_by_policy:",
+        "lock_reason:",
+        "allowed_sources:",
+        "require_locked:",
+        "require_auditor:",
+        "allow_unsigned_native:",
+        "allow_cargo_source_build:",
+        "npm_ignore_scripts:",
+        "warnings:",
+    ] {
+        assert!(
+            text_stdout.contains(expected),
+            "mode 文本输出缺少字段 `{expected}`:\n{text_stdout}"
+        );
+    }
+
+    // 4. 未知安全模式取值必须 fail-closed 返回非 0 退出码
+    let bogus_out = run_zf_isolated(
+        &["plugin", "mode", "--plugins-dir", &plugins_arg, "--output", "json"],
+        &empty_bundled,
+        &[("ZEROFLOW_SECURITY_MODE", "bogus_mode")],
+    );
+    assert!(
+        !bogus_out.status.success(),
+        "未知 ZEROFLOW_SECURITY_MODE=bogus_mode 必须 fail-closed 返回非 0"
+    );
+}
+
+#[test]
+fn plugin_add_list_verify_lock_tamper_remove_and_strict_reject_e2e() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let src_dir = tmp.path().join("demo-perm-js");
+    write_js_plugin(
+        &src_dir,
+        "@demo/cli-perm-js",
+        Some(r#"{"net":["https://api.example.test"]}"#),
+    );
+
+    let plugins_dir = tmp.path().join("plugins");
+    let empty_bundled = tmp.path().join("empty_bundled");
+    fs::create_dir_all(&plugins_dir).unwrap();
+    fs::create_dir_all(&empty_bundled).unwrap();
+
+    let spec = format!("dir:{}", src_dir.display());
+    let plugins_arg = plugins_dir.to_string_lossy().to_string();
+
+    // 1. 未传 `--approve-permissions` 时应返回非 0，且提示权限审批（文本与 JSON 均验证）
+    let unapproved_text = run_zf_isolated(
+        &[
+            "plugin",
+            "add",
+            &spec,
+            "--plugins-dir",
+            &plugins_arg,
+            "--output",
+            "text",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        !unapproved_text.status.success(),
+        "未审批权限时 `zf plugin add` 必须返回非 0 退出码"
+    );
+    let combined_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&unapproved_text.stdout),
+        String::from_utf8_lossy(&unapproved_text.stderr)
+    );
+    assert!(
+        combined_text.contains("--approve-permissions"),
+        "文本模式未审批权限时应提示 `--approve-permissions`，实际输出:\n{combined_text}"
+    );
+
+    let unapproved_json = run_zf_isolated(
+        &[
+            "plugin",
+            "add",
+            &spec,
+            "--plugins-dir",
+            &plugins_arg,
+            "--output",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        !unapproved_json.status.success(),
+        "JSON 模式下未审批权限时仍必须返回非 0 退出码"
+    );
+    let pending_val: serde_json::Value =
+        serde_json::from_slice(&unapproved_json.stdout).expect("未审批时 stdout 应输出结构化 JSON");
+    assert_eq!(pending_val["status"], "permission_approval_required");
+    assert_eq!(pending_val["plugin_name"], "@demo/cli-perm-js");
+
+    // 2. 携带 `--approve-permissions` 后应成功安装并返回 Installed JSON
+    let approved_out = run_zf_isolated(
+        &[
+            "plugin",
+            "add",
+            &spec,
+            "--plugins-dir",
+            &plugins_arg,
+            "--approve-permissions",
+            "--output",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        approved_out.status.success(),
+        "带 `--approve-permissions` 安装失败: {}",
+        String::from_utf8_lossy(&approved_out.stderr)
+    );
+    let installed_val: serde_json::Value =
+        serde_json::from_slice(&approved_out.stdout).expect("安装结果应为合法 JSON");
+    assert_eq!(installed_val["status"], "installed");
+    assert_eq!(installed_val["plugin"]["name"], "@demo/cli-perm-js");
+    assert_eq!(installed_val["plugin"]["loader"], "js");
+    assert_eq!(installed_val["plugin"]["trust_level"], "community");
+    let locked_origin = installed_val["locked_origin"]
+        .as_str()
+        .expect("应包含 locked_origin")
+        .to_string();
+    assert!(locked_origin.starts_with("local:"));
+
+    // 3. `zf plugin list`（JSON 与文本表格）均包含插件名及 js / community
+    let list_json_out = run_zf_isolated(
+        &["plugin", "list", "--plugins-dir", &plugins_arg, "--output", "json"],
+        &empty_bundled,
+        &[],
+    );
+    assert!(list_json_out.status.success());
+    let list_json: Vec<serde_json::Value> =
+        serde_json::from_slice(&list_json_out.stdout).expect("list 输出应为 JSON 数组");
+    let demo_item = list_json
+        .iter()
+        .find(|p| p["name"] == "@demo/cli-perm-js")
+        .expect("list JSON 应包含 @demo/cli-perm-js");
+    assert_eq!(demo_item["loader"], "js");
+    assert_eq!(demo_item["trust_level"], "community");
+
+    let list_text_out = run_zf_isolated(
+        &["plugin", "list", "--plugins-dir", &plugins_arg, "--output", "text"],
+        &empty_bundled,
+        &[],
+    );
+    assert!(list_text_out.status.success());
+    let list_text = String::from_utf8_lossy(&list_text_out.stdout);
+    assert!(list_text.contains("Loader") && list_text.contains("Trust") && list_text.contains("Origin"));
+    assert!(list_text.contains("@demo/cli-perm-js"));
+    assert!(list_text.contains("js"));
+    assert!(list_text.contains("community"));
+
+    // 4. `zf plugin verify-lock` 正常通过
+    let verify_ok = run_zf_isolated(
+        &[
+            "plugin",
+            "verify-lock",
+            "--plugins-dir",
+            &plugins_arg,
+            "--output",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        verify_ok.status.success(),
+        "verify-lock 应通过，stderr={}",
+        String::from_utf8_lossy(&verify_ok.stderr)
+    );
+    let verify_json: serde_json::Value =
+        serde_json::from_slice(&verify_ok.stdout).expect("verify-lock 输出应为合法 JSON");
+    assert_eq!(verify_json["ok"], true);
+
+    let verify_ok_text = run_zf_isolated(
+        &[
+            "plugin",
+            "verify-lock",
+            "--plugins-dir",
+            &plugins_arg,
+            "--output",
+            "text",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(verify_ok_text.status.success());
+    assert!(
+        String::from_utf8_lossy(&verify_ok_text.stdout).contains("[OK] plugins.lock.json 校验通过"),
+        "verify-lock 文本模式输出不符: {}",
+        String::from_utf8_lossy(&verify_ok_text.stdout)
+    );
+
+    // 5. 篡改插件入口文件后 `verify-lock` 必须返回非 0
+    let installed_dir = PathBuf::from(
+        installed_val["plugin"]["source_dir"]
+            .as_str()
+            .expect("Installed 结果应包含 plugin.source_dir"),
+    );
+    let installed_entry = installed_dir.join("index.mjs");
+    assert!(installed_entry.is_file(), "已安装插件入口文件应存在");
+    fs::write(&installed_entry, "// tampered by attacker\n").expect("篡改入口文件失败");
+
+    let verify_tampered = run_zf_isolated(
+        &["plugin", "verify-lock", "--plugins-dir", &plugins_arg],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        !verify_tampered.status.success(),
+        "篡改插件入口文件后 verify-lock 必须返回非 0"
+    );
+
+    // 6. `zf plugin remove <name>` 清理完成，后续 `list` 不再含该插件
+    let remove_out = run_zf_isolated(
+        &[
+            "plugin",
+            "remove",
+            "@demo/cli-perm-js",
+            "--plugins-dir",
+            &plugins_arg,
+            "--output",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        remove_out.status.success(),
+        "remove 插件失败: {}",
+        String::from_utf8_lossy(&remove_out.stderr)
+    );
+
+    let list_after_remove = run_zf_isolated(
+        &["plugin", "list", "--plugins-dir", &plugins_arg, "--output", "json"],
+        &empty_bundled,
+        &[],
+    );
+    assert!(list_after_remove.status.success());
+    let after_json: Vec<serde_json::Value> =
+        serde_json::from_slice(&list_after_remove.stdout).unwrap();
+    assert!(
+        !after_json.iter().any(|p| p["name"] == "@demo/cli-perm-js"),
+        "remove 后 list 不应再含 @demo/cli-perm-js"
+    );
+
+    // 7. strict 安全模式下，安装未签名本地插件必须返回非 0 被硬拒
+    let strict_plugins_dir = tmp.path().join("strict_plugins");
+    fs::create_dir_all(&strict_plugins_dir).unwrap();
+    let strict_plugins_arg = strict_plugins_dir.to_string_lossy().to_string();
+    let strict_add = run_zf_isolated(
+        &[
+            "plugin",
+            "add",
+            &spec,
+            "--plugins-dir",
+            &strict_plugins_arg,
+            "--approve-permissions",
+        ],
+        &empty_bundled,
+        &[("ZEROFLOW_SECURITY_MODE", "strict")],
+    );
+    assert!(
+        !strict_add.status.success(),
+        "ZEROFLOW_SECURITY_MODE=strict 下安装未签名插件必须被硬拒（非 0）"
+    );
+
+    // 8. 验证向后兼容命令 `install` / `unload` / `load` / `uninstall` 与 `add --output text`
+    let compat_src = tmp.path().join("demo-compat-js");
+    write_js_plugin(&compat_src, "@demo/cli-compat-js", None);
+    let compat_spec = format!("dir:{}", compat_src.display());
+    let add_text_out = run_zf_isolated(
+        &[
+            "plugin",
+            "add",
+            &compat_spec,
+            "--plugins-dir",
+            &plugins_arg,
+            "--output",
+            "text",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        add_text_out.status.success(),
+        "无权限 JS 插件文本模式 add 应成功: {}",
+        String::from_utf8_lossy(&add_text_out.stderr)
+    );
+    let add_text = String::from_utf8_lossy(&add_text_out.stdout);
+    assert!(
+        add_text.contains("@demo/cli-compat-js")
+            && add_text.contains("loader=js")
+            && add_text.contains("trust_level=community")
+            && add_text.contains("origin=local:"),
+        "add 文本模式应打印名称/loader/trust_level/origin，实际:\n{add_text}"
+    );
+
+    let unload_out = run_zf_isolated(
+        &["plugin", "unload", "@demo/cli-compat-js", "--plugins-dir", &plugins_arg],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        unload_out.status.success(),
+        "向后兼容 unload 失败: {}",
+        String::from_utf8_lossy(&unload_out.stderr)
+    );
+
+    let load_out = run_zf_isolated(
+        &["plugin", "load", "@demo/cli-compat-js", "--plugins-dir", &plugins_arg],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        load_out.status.success(),
+        "向后兼容 load 失败: {}",
+        String::from_utf8_lossy(&load_out.stderr)
+    );
+
+    let uninstall_out = run_zf_isolated(
+        &["plugin", "uninstall", "@demo/cli-compat-js", "--plugins-dir", &plugins_arg],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        uninstall_out.status.success(),
+        "向后兼容 uninstall 失败: {}",
+        String::from_utf8_lossy(&uninstall_out.stderr)
+    );
+}

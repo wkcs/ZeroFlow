@@ -407,6 +407,9 @@ enum TopCmd {
     },
     /// 管理 ZeroFlow 系统核心插件与可动态加载/卸载的普通插件（含运行时插件）
     Plugin {
+        /// 输出格式别名（兼容 `zf plugin <subcmd> --output json|text`）
+        #[arg(long = "output", value_enum, global = true)]
+        output: Option<CliOutputFormat>,
         #[command(subcommand)]
         sub: PluginCmd,
     },
@@ -500,6 +503,39 @@ enum PluginCmd {
     Uninstall {
         /// 插件名称
         name: String,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+    },
+    /// 通过统一 Spec（npm: / cargo: / github: / zpk: / dir: / 本地路径）安装并热加载普通插件
+    Add {
+        /// 安装来源 Spec
+        spec: String,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+        /// 确认授予插件清单声明的敏感权限
+        #[arg(long)]
+        approve_permissions: bool,
+        /// 确认允许从 Cargo 源码编译（可能执行 build.rs / proc-macro）
+        #[arg(long)]
+        confirm_cargo_build: bool,
+        /// 可选外部 Ed25519 信任库 JSON 文件路径
+        #[arg(long)]
+        trust_store: Option<PathBuf>,
+    },
+    /// 彻底移除普通插件（与 `uninstall` 共享实现逻辑）
+    Remove {
+        /// 插件名称或已锁定来源 origin
+        name: String,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+    },
+    /// 校验 `<plugins_dir>/plugins.lock.json` 中全部已锁定插件的磁盘完整性
+    VerifyLock {
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+    },
+    /// 查看当前生效的插件安全模式与策略锁定状态
+    Mode {
         #[arg(long)]
         plugins_dir: Option<PathBuf>,
     },
@@ -1567,7 +1603,11 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
         | PluginCmd::Load { plugins_dir, .. }
         | PluginCmd::Unload { plugins_dir, .. }
         | PluginCmd::Install { plugins_dir, .. }
-        | PluginCmd::Uninstall { plugins_dir, .. } => plugins_dir
+        | PluginCmd::Uninstall { plugins_dir, .. }
+        | PluginCmd::Add { plugins_dir, .. }
+        | PluginCmd::Remove { plugins_dir, .. }
+        | PluginCmd::VerifyLock { plugins_dir }
+        | PluginCmd::Mode { plugins_dir } => plugins_dir
             .clone()
             .unwrap_or_else(zf_host::default_plugins_dir),
     };
@@ -1575,7 +1615,7 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
     let _ = std::fs::create_dir_all(&rt_tmp);
     let cwd = std::env::current_dir().unwrap_or_else(|_| rt_tmp.clone());
 
-    let host = zf_host::ZeroFlowZpfHost::boot_with_options(
+    let host = match zf_host::ZeroFlowZpfHost::boot_with_options(
         &rt_tmp,
         &cwd,
         zf_host::HostBootOptions {
@@ -1586,7 +1626,15 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
         },
         &[],
     )
-    .await?;
+    .await
+    {
+        Ok(host) => host,
+        Err(err) => {
+            // 启动阶段报错（如未知安全模式 fail-closed）也必须清理临时运行目录
+            let _ = std::fs::remove_dir_all(&rt_tmp);
+            return Err(err);
+        }
+    };
 
     let result: Result<()> = async {
         match sub {
@@ -1601,14 +1649,29 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
                         zf_host::host_target_triple()
                     );
                     println!(
-                        "{:<24} {:<8} {:<16} {:<10} {:<8} Description",
-                        "Name", "Tier", "Category", "State", "Version"
+                        "{:<24} {:<8} {:<16} {:<10} {:<8} {:<8} {:<10} {:<28} Description",
+                        "Name",
+                        "Tier",
+                        "Category",
+                        "State",
+                        "Version",
+                        "Loader",
+                        "Trust",
+                        "Origin"
                     );
-                    println!("{}", "-".repeat(100));
+                    println!("{}", "-".repeat(136));
                     for p in list {
                         println!(
-                            "{:<24} {:<8} {:<16} {:<10} {:<8} {}",
-                            p.name, p.tier, p.category, p.state, p.version, p.description
+                            "{:<24} {:<8} {:<16} {:<10} {:<8} {:<8} {:<10} {:<28} {}",
+                            p.name,
+                            p.tier,
+                            p.category,
+                            p.state,
+                            p.version,
+                            p.loader.as_deref().unwrap_or("-"),
+                            p.trust_level.as_deref().unwrap_or("-"),
+                            p.origin.as_deref().unwrap_or("-"),
+                            p.description
                         );
                     }
                 }
@@ -1618,7 +1681,10 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
                 if matches!(output_format, CliOutputFormat::Json) {
                     println!("{}", serde_json::to_string_pretty(&desc)?);
                 } else {
-                    println!("[OK] 已动态加载普通插件 `{}` (v{}, {})", desc.name, desc.version, desc.state);
+                    println!(
+                        "[OK] 已动态加载普通插件 `{}` (v{}, {})",
+                        desc.name, desc.version, desc.state
+                    );
                 }
             }
             PluginCmd::Unload { name, .. } => {
@@ -1642,12 +1708,151 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
                     );
                 }
             }
-            PluginCmd::Uninstall { name, .. } => {
+            PluginCmd::Uninstall { name, .. } | PluginCmd::Remove { name, .. } => {
                 host.uninstall_plugin(name).await?;
                 if matches!(output_format, CliOutputFormat::Json) {
                     println!("{}", serde_json::json!({ "ok": true, "uninstalled": name }));
                 } else {
                     println!("[OK] 已彻底移除普通插件 `{name}`");
+                }
+            }
+            PluginCmd::Add {
+                spec,
+                approve_permissions,
+                confirm_cargo_build,
+                trust_store,
+                ..
+            } => {
+                let outcome = host
+                    .install_plugin_spec(&zf_host::InstallPluginRequest {
+                        spec: spec.clone(),
+                        approve_permissions: *approve_permissions,
+                        confirm_cargo_build: *confirm_cargo_build,
+                        trust_store_path: trust_store.clone(),
+                    })
+                    .await?;
+                match &outcome {
+                    zf_host::InstallPluginOutcome::Installed {
+                        plugin,
+                        locked_origin,
+                    } => {
+                        if matches!(output_format, CliOutputFormat::Json) {
+                            println!("{}", serde_json::to_string_pretty(&outcome)?);
+                        } else {
+                            let loader = plugin.loader.as_deref().unwrap_or("-");
+                            let trust_level = plugin.trust_level.as_deref().unwrap_or("-");
+                            let origin = plugin.origin.as_deref().unwrap_or(locked_origin.as_str());
+                            println!(
+                                "[OK] 已安装并热加载插件 `{}` (v{}, loader={}, trust_level={}, origin={}) 至 {}",
+                                plugin.name,
+                                plugin.version,
+                                loader,
+                                trust_level,
+                                origin,
+                                plugins_dir.display()
+                            );
+                        }
+                    }
+                    zf_host::InstallPluginOutcome::PermissionApprovalRequired {
+                        plugin_name,
+                        origin,
+                        permissions,
+                    } => {
+                        if matches!(output_format, CliOutputFormat::Json) {
+                            println!("{}", serde_json::to_string_pretty(&outcome)?);
+                        } else {
+                            println!(
+                                "[需要权限审批] 插件 `{plugin_name}` (origin={origin}) 请求授予以下权限："
+                            );
+                            if let Some(obj) = permissions.as_object() {
+                                if obj.is_empty() {
+                                    println!("  - (空权限表)");
+                                } else {
+                                    for (key, val) in obj {
+                                        println!("  - {key}: {val}");
+                                    }
+                                }
+                            } else {
+                                println!("  - {permissions}");
+                            }
+                            println!(
+                                "请复核上述权限风险后，附加 `--approve-permissions` 重新执行安装。"
+                            );
+                        }
+                        bail!(
+                            "插件 `{plugin_name}` 需要权限审批，请附加 `--approve-permissions` 后重试"
+                        );
+                    }
+                    zf_host::InstallPluginOutcome::CargoBuildConfirmationRequired {
+                        crate_name,
+                        reasons,
+                    } => {
+                        if matches!(output_format, CliOutputFormat::Json) {
+                            println!("{}", serde_json::to_string_pretty(&outcome)?);
+                        } else {
+                            println!(
+                                "[需要编译期风险确认] Cargo crate `{crate_name}` 存在编译期执行风险："
+                            );
+                            if reasons.is_empty() {
+                                println!("  - 触发 Cargo 源码构建安全确认策略");
+                            } else {
+                                for reason in reasons {
+                                    println!("  - {reason}");
+                                }
+                            }
+                            println!(
+                                "请确认源码可信后，附加 `--confirm-cargo-build` 重新执行安装。"
+                            );
+                        }
+                        bail!(
+                            "Cargo crate `{crate_name}` 需要确认编译期风险，请附加 `--confirm-cargo-build` 后重试"
+                        );
+                    }
+                }
+            }
+            PluginCmd::VerifyLock { .. } => {
+                host.verify_plugins_lock()?;
+                if matches!(output_format, CliOutputFormat::Json) {
+                    println!("{}", serde_json::json!({ "ok": true }));
+                } else {
+                    println!("[OK] plugins.lock.json 校验通过");
+                }
+            }
+            PluginCmd::Mode { .. } => {
+                let status = host.security_policy_status();
+                if matches!(output_format, CliOutputFormat::Json) {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    println!("mode: {}", status.mode);
+                    println!("locked_by_policy: {}", status.locked_by_policy);
+                    println!(
+                        "lock_reason: {}",
+                        status.lock_reason.as_deref().unwrap_or("-")
+                    );
+                    println!(
+                        "allowed_sources: {}",
+                        if status.allowed_sources.is_empty() {
+                            "-".to_string()
+                        } else {
+                            status.allowed_sources.join(", ")
+                        }
+                    );
+                    println!("require_locked: {}", status.require_locked);
+                    println!("require_auditor: {}", status.require_auditor);
+                    println!("allow_unsigned_native: {}", status.allow_unsigned_native);
+                    println!(
+                        "allow_cargo_source_build: {}",
+                        status.allow_cargo_source_build
+                    );
+                    println!("npm_ignore_scripts: {}", status.npm_ignore_scripts);
+                    if status.warnings.is_empty() {
+                        println!("warnings: -");
+                    } else {
+                        println!("warnings:");
+                        for warning in &status.warnings {
+                            println!("  - {warning}");
+                        }
+                    }
                 }
             }
         }
@@ -2232,8 +2437,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    if let TopCmd::Plugin { sub } = &cli.cmd {
-        return run_plugin_command(sub, output_format).await;
+    if let TopCmd::Plugin { output, sub } = &cli.cmd {
+        let plugin_format = resolve_output_format(output.or(cli.format));
+        return run_plugin_command(sub, plugin_format).await;
     }
 
     if let TopCmd::Daemon { sub } = &cli.cmd {
