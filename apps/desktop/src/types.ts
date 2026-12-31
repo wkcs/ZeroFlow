@@ -505,7 +505,7 @@ export type InstallPluginResponse =
       locked_origin: string;
       plugins: PluginDescriptor[];
     }
-    | {
+  | {
       status: "permission_approval_required";
       plugin_name: string;
       origin: string;

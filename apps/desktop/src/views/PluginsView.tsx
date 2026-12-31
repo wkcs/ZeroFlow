@@ -70,15 +70,42 @@ const SYSTEM_CATEGORY_LABELS: Record<string, string> = {
   extension: "扩展",
 };
 
-function resolvePolicyMeta(mode?: string) {
+function resolvePolicyMeta(mode?: string, loading = false) {
+  if (loading && !mode) {
+    return {
+      label: "策略加载中…",
+      tone: "neutral" as const,
+      badge: "neutral" as BadgeVariant,
+      Icon: ShieldCheck,
+    };
+  }
+  if (!mode) {
+    return {
+      label: "策略状态未知",
+      tone: "neutral" as const,
+      badge: "neutral" as BadgeVariant,
+      Icon: ShieldAlert,
+    };
+  }
   switch (mode) {
     case "strict":
       return { label: "严格模式", tone: "ok" as const, badge: "ok" as BadgeVariant, Icon: ShieldCheck };
+    case "permissive":
+      return { label: "宽松模式", tone: "info" as const, badge: "info" as BadgeVariant, Icon: ShieldCheck };
     case "dev":
       return { label: "开发模式", tone: "warn" as const, badge: "warn" as BadgeVariant, Icon: ShieldAlert };
     default:
-      return { label: "宽松模式", tone: "info" as const, badge: "info" as BadgeVariant, Icon: ShieldCheck };
+      return {
+        label: `未知模式 (${mode})`,
+        tone: "neutral" as const,
+        badge: "neutral" as BadgeVariant,
+        Icon: ShieldAlert,
+      };
   }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function resolveTrustBadge(
@@ -115,7 +142,11 @@ function formatPermissionValue(value: unknown): string {
     return "无";
   }
   if (typeof value === "object") {
-    return JSON.stringify(value);
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
   }
   return String(value);
 }
@@ -138,6 +169,7 @@ export function PluginsView({
   const [loading, setLoading] = useState(false);
   const [busyPlugin, setBusyPlugin] = useState<string | null>(null);
   const [policyStatus, setPolicyStatus] = useState<SecurityPolicyStatus | null>(null);
+  const [policyLoading, setPolicyLoading] = useState(true);
   const [verifyingLock, setVerifyingLock] = useState(false);
 
   const [installModalOpen, setInstallModalOpen] = useState(false);
@@ -159,10 +191,16 @@ export function PluginsView({
     api
       .getSecurityPolicyStatus()
       .then((status) => {
-        if (!cancelled) setPolicyStatus(status);
+        if (!cancelled) {
+          setPolicyStatus(status);
+          setPolicyLoading(false);
+        }
       })
       .catch(() => {
-        // 旧后端或暂不可用时静默降级展示默认状态
+        if (!cancelled) {
+          setPolicyStatus(null);
+          setPolicyLoading(false);
+        }
       });
     return () => {
       cancelled = true;
@@ -280,7 +318,7 @@ export function PluginsView({
         spec,
         plugin_name: res.plugin_name,
         origin: res.origin,
-        permissions: res.permissions ?? {},
+        permissions: isPlainObject(res.permissions) ? res.permissions : {},
       });
       return;
     }
@@ -394,11 +432,13 @@ export function PluginsView({
   const normalLoadedCount = systemPlugins.filter((p) => p.tier !== "core" && p.loaded).length;
   const normalTotalCount = systemPlugins.filter((p) => p.tier !== "core").length;
 
-  const policyMeta = resolvePolicyMeta(policyStatus?.mode);
+  const policyMeta = resolvePolicyMeta(policyStatus?.mode, policyLoading);
   const PolicyIcon = policyMeta.Icon;
   const allowedSources = policyStatus?.allowed_sources ?? [];
   const policyWarnings = policyStatus?.warnings ?? [];
-  const permissionEntries = Object.entries(pendingPermission?.permissions ?? {});
+  const permissionEntries = isPlainObject(pendingPermission?.permissions)
+    ? Object.entries(pendingPermission.permissions)
+    : [];
 
   return (
     <div
@@ -412,7 +452,7 @@ export function PluginsView({
       }}
     >
       <NoticeBanner
-        tone={policyStatus ? policyMeta.tone : "neutral"}
+        tone={policyMeta.tone}
         icon={<PolicyIcon size={14} strokeWidth={1.5} />}
         action={
           <div style={{ display: "flex", alignItems: "center", gap: "var(--zf-gap)" }}>
@@ -441,7 +481,7 @@ export function PluginsView({
             gap: 8,
           }}
         >
-          <Badge variant={policyStatus ? policyMeta.badge : "neutral"}>
+          <Badge variant={policyMeta.badge}>
             {policyMeta.label}
           </Badge>
           {policyStatus?.locked_by_policy && (
@@ -583,7 +623,7 @@ export function PluginsView({
                     style={{
                       display: "flex",
                       alignItems: "center",
-                      gap: 6,
+                      gap: 4,
                       minWidth: 0,
                       fontSize: "var(--zf-text-xs)",
                       color: "var(--zf-text-muted)",
@@ -628,7 +668,7 @@ export function PluginsView({
                       style={{
                         display: "inline-flex",
                         alignItems: "center",
-                        gap: 6,
+                        gap: 4,
                         fontSize: "var(--zf-text-xs)",
                         color: "var(--zf-text-muted)",
                       }}
@@ -799,7 +839,7 @@ export function PluginsView({
             <code
               className="zf-mono"
               style={{
-                padding: "6px 8px",
+                padding: 8,
                 borderRadius: "var(--zf-radius-sm)",
                 background: "var(--zf-bg-surface)",
                 border: "1px solid var(--zf-border-subtle)",
@@ -815,7 +855,7 @@ export function PluginsView({
             style={{
               display: "flex",
               flexDirection: "column",
-              gap: 6,
+              gap: 8,
             }}
           >
             <span
@@ -841,8 +881,8 @@ export function PluginsView({
                 style={{
                   display: "flex",
                   flexDirection: "column",
-                  gap: 6,
-                  padding: "8px 10px",
+                  gap: 8,
+                  padding: "8px 12px",
                   borderRadius: "var(--zf-radius-md)",
                   background: "var(--zf-bg-surface)",
                   border: "1px solid var(--zf-border-subtle)",
@@ -920,10 +960,10 @@ export function PluginsView({
           <ul
             style={{
               margin: 0,
-              paddingLeft: 18,
+              paddingLeft: 20,
               display: "flex",
               flexDirection: "column",
-              gap: 6,
+              gap: 8,
               fontSize: "var(--zf-text-sm)",
               color: "var(--zf-text-secondary)",
             }}
@@ -961,10 +1001,10 @@ export function PluginsView({
       >
         <p style={{ margin: 0, fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
           将先热卸载并从插件目录中彻底删除「
-          <strong style={{ color: "var(--zf-text-primary)" }}>
+          <strong style={{ color: "var(--zf-text-primary)", fontWeight: 600 }}>
             {confirmRemove?.attributes?.display_name || confirmRemove?.name}
           </strong>
-          」。移除后如需再次使用，可随时重新从目录安装。
+          」。移除后如需再次使用，可随时通过「安装插件」重新安装。
         </p>
       </Modal>
     </div>
