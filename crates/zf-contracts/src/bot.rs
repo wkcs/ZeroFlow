@@ -573,7 +573,7 @@ pub struct BotConfig {
     pub name: String,
     #[serde(default)]
     pub description: String,
-    /// 可选自定义头像（支持 `preset:<id>`、`data:image/...` 或图片 URL）。
+    /// 可选自定义头像（支持 `preset:<id>`、`gen:<8位十六进制种子>`、`data:image/...` 或图片 URL）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
     #[serde(default = "default_true")]

@@ -14,7 +14,8 @@ import {
 } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
 import { AssistantConfigModal } from "../components/assistants/AssistantConfigModal";
-import { BOT_AVATAR_PRESETS, BotAvatar } from "../components/assistants/BotAvatar";
+import { BotAvatar } from "../components/assistants/BotAvatar";
+import { BotAvatarEditor } from "../components/assistants/BotAvatarEditor";
 import {
   DESKTOP_SCOPE,
   formatBotScopeLabel,
@@ -1247,6 +1248,7 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
         onClose={() => setCreateOpen(false)}
         title="新建助手"
         subtitle="自由创建并组合运行时、模型、推理强度、飞书接入与记忆。"
+        size="lg"
         footer={
           <>
             <Button variant="ghost" size="sm" onClick={() => setCreateOpen(false)}>
@@ -1259,6 +1261,12 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
         }
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <BotAvatarEditor
+            botId={newId || "new-bot"}
+            title={newName.trim() || "当前头像"}
+            avatar={newAvatar || null}
+            onChange={(avatar) => setNewAvatar(avatar ?? "")}
+          />
           <div className="zf-asst-field-grid-2">
             <Field label="助手 ID" hint="字母、数字、连字符">
               <Input value={newId} onChange={(e) => setNewId(e.target.value)} placeholder="my-helper" />
@@ -1267,24 +1275,6 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
               <Input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="项目协调助手" />
             </Field>
           </div>
-          <Field label="默认头像">
-            <div className="zf-bot-avatar-grid">
-              {BOT_AVATAR_PRESETS.map((preset) => {
-                const val = `preset:${preset.id}`;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    className={`zf-bot-avatar-option ${newAvatar === val ? "is-selected" : ""}`.trim()}
-                    title={preset.label}
-                    onClick={() => setNewAvatar(val)}
-                  >
-                    <BotAvatar botId={newId || preset.id} avatar={val} size={30} />
-                  </button>
-                );
-              })}
-            </div>
-          </Field>
           <Field label="简介">
             <Input value={newDesc} onChange={(e) => setNewDesc(e.target.value)} placeholder="一句话说明职责" />
           </Field>

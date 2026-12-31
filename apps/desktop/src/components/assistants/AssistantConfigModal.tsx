@@ -18,7 +18,6 @@ import {
   Sparkles,
   Trash2,
   Unplug,
-  Upload,
   X,
 } from "lucide-react";
 import { api } from "../../api";
@@ -42,12 +41,8 @@ import {
   resolveRuntimeDisplayName,
 } from "../../utils/runtimeDisplay";
 import { Badge, Button, Field, Input, Select, Textarea, toast } from "../ui";
-import {
-  BOT_AVATAR_PRESETS,
-  BotAvatar,
-  compressImageFileToDataUrl,
-  isImageAvatar,
-} from "./BotAvatar";
+import { BotAvatar } from "./BotAvatar";
+import { BotAvatarEditor } from "./BotAvatarEditor";
 
 type ConfigTabId =
   | "general"
@@ -158,8 +153,6 @@ export function AssistantConfigModal({
   const [nameDraft, setNameDraft] = useState("");
   const [descDraft, setDescDraft] = useState("");
   const [tagsDraft, setTagsDraft] = useState("");
-  const [avatarUrlDraft, setAvatarUrlDraft] = useState("");
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // 记忆
   const [selectedMemFile, setSelectedMemFile] = useState("SOUL.md");
@@ -190,6 +183,13 @@ export function AssistantConfigModal({
 
   // 行动项
   const [newActionTitle, setNewActionTitle] = useState("");
+  // 头像保存序号。换头像不走整页 saving，避免按钮禁用和文案切换把设置页闪一下。
+  const avatarSaveSeq = useRef(0);
+  const confirmedDetailRef = useRef(detail);
+
+  useEffect(() => {
+    if (avatarSaveSeq.current === 0) confirmedDetailRef.current = detail;
+  }, [detail]);
 
   useEffect(() => {
     if (open) setActiveTab(initialTab);
@@ -209,8 +209,7 @@ export function AssistantConfigModal({
     setNameDraft(detail.config.name);
     setDescDraft(detail.config.description);
     setTagsDraft(detail.config.tags.join(", "));
-    setAvatarUrlDraft(isImageAvatar(detail.config.avatar) ? detail.config.avatar ?? "" : "");
-  }, [detail?.config.id, detail?.config.name, detail?.config.description, detail?.config.avatar]);
+  }, [detail?.config.id, detail?.config.name, detail?.config.description, detail?.config.tags]);
 
   useEffect(() => {
     if (!open || !detail || activeTab !== "memory") return;
@@ -314,18 +313,39 @@ export function AssistantConfigModal({
 
   const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0];
 
-  const persistConfig = async (next: BotConfig, okMsg: string) => {
+  const persistConfig = async (next: BotConfig, okMsg?: string) => {
     setSaving(true);
     try {
       const updated = await api.updateBotConfig(next);
       onDetailChange(updated);
       await onRefreshList();
-      toast.ok(okMsg);
+      if (okMsg) toast.ok(okMsg);
     } catch (e) {
       toast.err(`保存配置失败：${String(e)}`);
     } finally {
       setSaving(false);
     }
+  };
+
+  const persistAvatar = (avatar: string | null) => {
+    const seq = ++avatarSaveSeq.current;
+    const nextConfig = { ...detail.config, avatar };
+    onDetailChange({ ...detail, config: nextConfig });
+    void api
+      .updateBotConfig(nextConfig)
+      .then((updated) => {
+        if (seq !== avatarSaveSeq.current) return;
+        avatarSaveSeq.current = 0;
+        confirmedDetailRef.current = updated;
+        onDetailChange(updated);
+        void onRefreshList();
+      })
+      .catch((e) => {
+        if (seq !== avatarSaveSeq.current) return;
+        avatarSaveSeq.current = 0;
+        if (confirmedDetailRef.current) onDetailChange(confirmedDetailRef.current);
+        toast.err(`保存头像失败：${String(e)}`);
+      });
   };
 
   const handleSaveGeneral = () => {
@@ -341,16 +361,6 @@ export function AssistantConfigModal({
       },
       "已保存常规信息"
     );
-  };
-
-  const handleUploadAvatarFile = async (file: File | undefined) => {
-    if (!file) return;
-    try {
-      const dataUrl = await compressImageFileToDataUrl(file);
-      await persistConfig({ ...detail.config, avatar: dataUrl }, "已更新自定义头像");
-    } catch (e) {
-      toast.err(`上传头像失败：${String(e)}`);
-    }
   };
 
   const handleBindGlobalAccount = async () => {
@@ -537,96 +547,13 @@ export function AssistantConfigModal({
           <div className="zf-bot-modal-body">
             {activeTab === "general" && (
               <>
-                <div className="zf-bot-modal-card">
-                  <div className="zf-asst-section-title">
-                    <span>助手头像</span>
-                    <div style={{ display: "inline-flex", gap: 6 }}>
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        accept="image/*"
-                        hidden
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          void handleUploadAvatarFile(file);
-                          e.target.value = "";
-                        }}
-                      />
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={saving}
-                        onClick={() => fileInputRef.current?.click()}
-                      >
-                        <Upload size={13} strokeWidth={1.5} /> 上传图片
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={saving}
-                        onClick={() =>
-                          void persistConfig({ ...detail.config, avatar: null }, "已恢复默认头像")
-                        }
-                      >
-                        恢复默认
-                      </Button>
-                    </div>
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
-                    <BotAvatar
-                      botId={detail.config.id}
-                      avatar={detail.config.avatar}
-                      size={56}
-                      title={detail.config.name}
-                    />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <Field label="自定义图片 URL（可选）" hint="支持 https:// 图片链接或直接上传本地图片">
-                        <div style={{ display: "flex", gap: 8 }}>
-                          <Input
-                            value={avatarUrlDraft}
-                            onChange={(e) => setAvatarUrlDraft(e.target.value)}
-                            placeholder="https://example.com/avatar.png"
-                          />
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            disabled={saving || !avatarUrlDraft.trim()}
-                            onClick={() =>
-                              void persistConfig(
-                                { ...detail.config, avatar: avatarUrlDraft.trim() },
-                                "已应用自定义头像"
-                              )
-                            }
-                          >
-                            应用
-                          </Button>
-                        </div>
-                      </Field>
-                    </div>
-                  </div>
-                  <div className="zf-bot-avatar-grid">
-                    {BOT_AVATAR_PRESETS.map((preset) => {
-                      const val = `preset:${preset.id}`;
-                      const selected = detail.config.avatar === val;
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          className={`zf-bot-avatar-option ${selected ? "is-selected" : ""}`.trim()}
-                          onClick={() =>
-                            void persistConfig(
-                              { ...detail.config, avatar: val },
-                              `已切换为「${preset.label}」头像`
-                            )
-                          }
-                        >
-                          <BotAvatar botId={detail.config.id} avatar={val} size={36} />
-                          <span className="zf-bot-avatar-option-label">{preset.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+                <BotAvatarEditor
+                  botId={detail.config.id}
+                  title={detail.config.name}
+                  avatar={detail.config.avatar}
+                  disabled={saving}
+                  onChange={persistAvatar}
+                />
 
                 <div className="zf-bot-modal-card">
                   <div className="zf-asst-field-grid-2">

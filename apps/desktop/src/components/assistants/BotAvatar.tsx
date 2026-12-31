@@ -1,4 +1,5 @@
 import { useState, type CSSProperties, type ReactNode } from "react";
+import { GeneratedBotGlyph, describeGeneratedAvatar, parseGeneratedAvatarSeed } from "./generatedBotAvatar";
 
 export interface BotAvatarPreset {
   id: string;
@@ -8,9 +9,10 @@ export interface BotAvatarPreset {
 }
 
 /**
- * 8 款参考 Grokbot 的扁平温暖迷你角色插画头像（纯矢量 SVG）：
- * - 柔和实色圆角方底，无冷冰冰的半透明蓝绿框线；
- * - 微倾 Q 版人物轮廓 + 圆润小耳朵 + 标志性垂直胶囊豆豆眼 + 柔和粉腮红。
+ * 8 款手绘的扁平温暖迷你角色（纯矢量 SVG）：
+ * - 柔和实色圆角方底；
+ * - 微倾轮廓、圆润小耳朵、垂直胶囊豆豆眼、柔和粉腮红。
+ * 更多造型由 `generatedBotAvatar` 按种子拼出，存储为 `gen:<hex>`。
  */
 export const BOT_AVATAR_PRESETS: readonly BotAvatarPreset[] = [
   {
@@ -332,6 +334,8 @@ export function BotAvatar({
   title,
 }: Props) {
   const [imgFailed, setImgFailed] = useState(false);
+  const generatedSeed = parseGeneratedAvatarSeed(avatar);
+  const generated = generatedSeed == null ? null : describeGeneratedAvatar(generatedSeed);
   const preset = resolveBotAvatarPreset(botId, avatar);
   const showImage = isImageAvatar(avatar) && !imgFailed;
 
@@ -339,7 +343,7 @@ export function BotAvatar({
     width: size,
     height: size,
     borderRadius: size >= 44 ? 14 : 10,
-    background: showImage ? "var(--zf-bg-elevated)" : preset.bg,
+    background: showImage ? "var(--zf-bg-elevated)" : (generated?.bg ?? preset.bg),
     opacity: disabled ? 0.55 : 1,
     overflow: "visible",
   };
@@ -354,6 +358,8 @@ export function BotAvatar({
             className="zf-bot-avatar-img"
             onError={() => setImgFailed(true)}
           />
+        ) : generated ? (
+          <GeneratedBotGlyph seed={generated.seed} />
         ) : (
           preset.renderGlyph()
         )}
