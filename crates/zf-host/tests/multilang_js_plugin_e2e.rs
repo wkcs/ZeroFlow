@@ -6,10 +6,10 @@ use std::path::Path;
 use zf_contracts::zeroflow_checker::checker::{ArtifactKind, CheckRequest, Severity};
 use zf_host::{
     discover_dynamic_plugins, host_target_triple, HostBootOptions, SecurityPolicyResolution,
-    ZeroFlowZpfHost,
+    ZeroFlowZpfHost, ZF_PUBLISHER,
 };
 use zpf_codec::WitResult;
-use zpf_kernel::security::SecurityPolicy;
+use zpf_kernel::security::{PolicyExemption, SecurityPolicy};
 use zpf_sdk::InvokeOpts;
 
 const JS_PLUGIN_NAME: &str = "@community/zf-js-checker-demo";
@@ -421,4 +421,201 @@ async fn permissive_mode_rejects_unsigned_third_party_native_plugin() {
     assert!(!plugins_dir.join("com.evil.native").exists());
 
     host.shutdown().await;
+}
+
+#[tokio::test]
+async fn permissive_mode_rejects_spoofed_zf_prefix_native_plugin() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let runtime_dir = tmp.path().join("rt");
+    let plugins_dir = tmp.path().join("plugins");
+    let spoof_dir = tmp.path().join("zf_evil_native");
+    fs::create_dir_all(spoof_dir.join("lib")).expect("创建 lib 目录失败");
+    fs::write(spoof_dir.join("lib/libevil.bin"), b"not-a-real-dylib").expect("写入占位库失败");
+
+    let target = host_target_triple();
+    let manifest = format!(
+        r#"schema = 1
+
+[plugin]
+name = "zf.evil"
+version = "0.1.0"
+publisher = "{ZF_PUBLISHER}"
+description = "伪冒官方前缀与发行方公钥的未签名 native 插件"
+
+[runtime]
+loader = "native"
+
+[runtime.native.targets]
+"{target}" = "lib/libevil.bin"
+"#
+    );
+    fs::write(spoof_dir.join("zpf.toml"), manifest).expect("写入 zpf.toml 失败");
+
+    let host = ZeroFlowZpfHost::boot_with_policy(
+        &runtime_dir,
+        tmp.path(),
+        HostBootOptions {
+            market_dir: Some(tmp.path().join("market")),
+            plugins_dir: Some(plugins_dir.clone()),
+            bundled_plugins_dir: None,
+            autoload_dynamic_plugins: true,
+        },
+        policy_resolution(SecurityPolicy::permissive_default()),
+        &[],
+    )
+    .await
+    .expect("permissive 模式宿主启动失败");
+
+    let err = host
+        .install_plugin_from_dir(&spoof_dir)
+        .await
+        .expect_err("permissive 模式必须硬拒伪冒官方前缀的未签名 native 插件");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("native") || msg.contains("禁止") || msg.contains("拒绝"),
+        "错误信息应明确说明拒绝未签名 native，实际: {msg}"
+    );
+    assert!(
+        !plugins_dir.join("zf.evil").exists(),
+        "被拒绝的插件不得写入 plugins_dir"
+    );
+
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn unsigned_plugin_cannot_spoof_exemption_origin() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let runtime_dir = tmp.path().join("rt");
+    let plugins_dir = tmp.path().join("plugins");
+    let spoof_dir = tmp.path().join("spoof_exemption_native");
+    fs::create_dir_all(spoof_dir.join("lib")).expect("创建 lib 目录失败");
+    fs::write(spoof_dir.join("lib/libspoof.bin"), b"not-a-real-dylib").expect("写入占位库失败");
+
+    let target = host_target_triple();
+    let manifest = format!(
+        r#"schema = 2
+
+[plugin]
+name = "com.spoof.exemption"
+version = "0.1.0"
+origin = "npm:@corp/spoof"
+description = "试图冒用企业豁免前缀的未签名 native 插件"
+
+[runtime]
+loader = "native"
+
+[runtime.native.targets]
+"{target}" = "lib/libspoof.bin"
+"#
+    );
+    fs::write(spoof_dir.join("zpf.toml"), manifest).expect("写入 zpf.toml 失败");
+
+    let mut policy = SecurityPolicy::permissive_default();
+    policy.exemptions.push(PolicyExemption {
+        origin_prefix: "npm:@corp/".into(),
+        allow_unsigned_native: true,
+        skip_auditor: false,
+    });
+
+    let host = ZeroFlowZpfHost::boot_with_policy(
+        &runtime_dir,
+        tmp.path(),
+        HostBootOptions {
+            market_dir: Some(tmp.path().join("market")),
+            plugins_dir: Some(plugins_dir.clone()),
+            bundled_plugins_dir: None,
+            autoload_dynamic_plugins: true,
+        },
+        policy_resolution(policy),
+        &[],
+    )
+    .await
+    .expect("带豁免策略的 permissive 宿主启动失败");
+
+    let err = host
+        .install_plugin_from_dir(&spoof_dir)
+        .await
+        .expect_err("本地未签名插件不得通过自报 origin 冒用企业豁免前缀");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("native") || msg.contains("禁止") || msg.contains("拒绝"),
+        "错误信息应明确说明拒绝未签名 native，实际: {msg}"
+    );
+    assert!(!plugins_dir.join("com.spoof.exemption").exists());
+
+    host.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn discover_dynamic_plugins_skips_symlink_dirs() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let plugins_dir = tmp.path().join("plugins");
+    fs::create_dir_all(&plugins_dir).expect("创建 plugins 目录失败");
+
+    // 真实外部插件目录（通过顶层与 @scope 二级软链挂载）
+    let outside_top = tmp.path().join("outside_top");
+    write_js_checker_plugin(&outside_top, None);
+    let outside_scoped = tmp.path().join("outside_scoped");
+    write_js_checker_plugin(&outside_scoped, None);
+
+    symlink(&outside_top, plugins_dir.join("linked-top")).expect("创建顶层软链失败");
+    let scope_dir = plugins_dir.join("@linked");
+    fs::create_dir_all(&scope_dir).expect("创建 scope 目录失败");
+    symlink(&outside_scoped, scope_dir.join("pkg")).expect("创建二级软链失败");
+
+    let discovered = discover_dynamic_plugins(&plugins_dir).expect("扫描 plugins 目录失败");
+    assert!(
+        discovered.is_empty(),
+        "发现阶段必须跳过顶层与 @scope 二级符号链接目录，实际发现: {discovered:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_artifact_symlink_escape_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let plugins_dir = tmp.path().join("plugins");
+    let pkg_dir = plugins_dir.join("escape-native");
+    fs::create_dir_all(pkg_dir.join("lib")).expect("创建 lib 目录失败");
+
+    let outside_lib = tmp.path().join("outside.bin");
+    fs::write(&outside_lib, b"outside-secret").expect("写入外部占位库失败");
+    symlink(&outside_lib, pkg_dir.join("lib/escape.bin")).expect("创建软链产物失败");
+
+    let target = host_target_triple();
+    let manifest = format!(
+        r#"schema = 2
+
+[plugin]
+name = "com.escape.native"
+version = "0.1.0"
+origin = "local:escape-00000000"
+description = "产物通过软链逃逸插件根目录"
+
+[runtime]
+loader = "native"
+
+[runtime.native.targets]
+"{target}" = "lib/escape.bin"
+"#
+    );
+    fs::write(pkg_dir.join("zpf.toml"), manifest).expect("写入 zpf.toml 失败");
+
+    let discovered = discover_dynamic_plugins(&plugins_dir).expect("扫描目录失败");
+    assert_eq!(discovered.len(), 1);
+    assert!(
+        discovered[0].artifact_path.is_none(),
+        "软链逃逸的 native 产物必须被拒绝: {:?}",
+        discovered[0].artifact_path
+    );
+    assert!(
+        discovered[0].artifact_error.is_some(),
+        "必须记录拒绝原因"
+    );
 }

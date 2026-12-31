@@ -28,7 +28,7 @@ use zpf_kernel::boot::factory::PluginFactoryBuilder;
 use zpf_kernel::boot::{artifact_path, HOST_TARGET};
 use zpf_kernel::embedded::EmbeddedKernel;
 use zpf_kernel::ext::HookMode;
-use zpf_kernel::kernel::{PluginSpec, UnloadPolicy};
+use zpf_kernel::kernel::PluginSpec;
 use zpf_kernel::manifest::{LoaderKind, Manifest};
 use zpf_kernel::manifest_loader::{load_manifest_from_dir, ManifestLoadOptions};
 use zpf_kernel::security::{SecurityMode, SecurityPolicy, TrustLevel};
@@ -272,7 +272,7 @@ pub struct DiscoveredDynamicPlugin {
     pub artifact_error: Option<String>,
 }
 
-/// 持久化在 `<plugins_dir>/plugins-state.json` 中的普通插件生命周期状态。
+/// 持久化在 `<plugins_dir>/plugins-state.json` 中的普通插件生命周期状态（不含任何信任指纹）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct DynamicPluginStateFile {
     /// 用户主动卸载但保留磁盘文件的普通插件名称集合（重启后保持未加载态，可一键重新加载）。
@@ -284,9 +284,6 @@ struct DynamicPluginStateFile {
     /// 用户通过 `install_plugin_from_dir` 手工安装覆盖的外部插件名称集合（阻止启动时被预置目录回退覆盖）。
     #[serde(default)]
     user_managed: BTreeSet<String>,
-    /// 官方预置 `zf.*` 插件同步/本地安装时记录的目录内容 BLAKE3 指纹，用于判定 Verified 信任等级。
-    #[serde(default)]
-    bundled_fingerprints: BTreeMap<String, String>,
 }
 
 /// 启动 `ZeroFlowZpfHost` 的可选配置。
@@ -342,14 +339,22 @@ pub fn infer_category_from_interfaces(interfaces: &[String]) -> &'static str {
 }
 
 /// 与 M2 `zpf-installer/src/spec.rs` 规则一致，为未签名本地目录插件生成不可伪造的 `local:<slug>-<blake3_prefix8>` 来源身份。
+/// 同时规范化 POSIX 尾部 `/` 与 Windows 尾部 `\`（保留 `/` 与如 `C:\` 的盘符根）。
 fn derive_local_origin(plugin_dir: &Path) -> String {
     let raw = plugin_dir.to_string_lossy();
-    let trimmed = raw.trim_end_matches('/');
-    let norm_path = if trimmed.is_empty() && raw.starts_with('/') {
-        Path::new("/")
+    let trimmed = raw.trim_end_matches(|c| c == '/' || c == '\\');
+    let norm_owned = if trimmed.is_empty() && raw.starts_with('/') {
+        "/".to_string()
+    } else if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && raw.len() > 2
+    {
+        format!("{trimmed}\\")
     } else {
-        Path::new(trimmed)
+        trimmed.to_string()
     };
+    let norm_path = Path::new(&norm_owned);
     let raw_name = norm_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -369,8 +374,78 @@ fn derive_local_origin(plugin_dir: &Path) -> String {
     } else {
         cleaned
     };
-    let hash = blake3::hash(norm_path.to_string_lossy().as_bytes()).to_hex();
+    let hash = blake3::hash(norm_owned.as_bytes()).to_hex();
     format!("local:{cleaned}-{}", &hash[..8])
+}
+
+/// 校验插件名片段（拒绝空串、`.` 开头、路径分隔符与非法字符）。
+fn is_valid_plugin_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('.')
+        && seg != ".."
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// 校验并将插件逻辑名安全解析为 `plugins_dir` 内的目标目录（仅允许 `<name>` 或单层 `@scope/<pkg>`，拒绝路径穿越与符号链接）。
+fn safe_plugin_target_dir(plugins_dir: &Path, name: &str) -> Result<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed != name || trimmed.contains('\0') || trimmed.contains('\\') {
+        bail!("非法插件名称 `{name}`");
+    }
+    if Path::new(trimmed).is_absolute() {
+        bail!("插件名称 `{name}` 不允许是绝对路径");
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    let target = match parts.as_slice() {
+        [pkg] if is_valid_plugin_segment(pkg) => plugins_dir.join(pkg),
+        [scope, pkg]
+            if scope.starts_with('@')
+                && scope.len() > 1
+                && is_valid_plugin_segment(&scope[1..])
+                && is_valid_plugin_segment(pkg) =>
+        {
+            let scope_dir = plugins_dir.join(scope);
+            if let Ok(meta) = fs::symlink_metadata(&scope_dir) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    bail!("插件作用域目录 `{}` 非法或为符号链接", scope_dir.display());
+                }
+            }
+            scope_dir.join(pkg)
+        }
+        _ => bail!("非法插件名称 `{name}`（仅支持合法包名或单层 @scope/pkg）"),
+    };
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            bail!("拒绝操作符号链接目标目录 `{}`", target.display());
+        }
+    }
+    Ok(target)
+}
+
+/// 校验产物路径真实存在、为普通文件，且 `canonicalize` 后仍严格位于插件根目录内（杜绝软链逃逸）。
+fn canonicalize_inside_root(plugin_dir: &Path, candidate: &Path) -> Result<PathBuf> {
+    let sym_meta = fs::symlink_metadata(candidate)
+        .with_context(|| format!("访问插件产物 `{}` 失败", candidate.display()))?;
+    if sym_meta.file_type().is_symlink() {
+        bail!("拒绝加载符号链接形式的插件产物: {}", candidate.display());
+    }
+    let canon_root = fs::canonicalize(plugin_dir)
+        .with_context(|| format!("规范化插件根目录 `{}` 失败", plugin_dir.display()))?;
+    let canon_file = fs::canonicalize(candidate)
+        .with_context(|| format!("规范化插件产物 `{}` 失败", candidate.display()))?;
+    if !canon_file.starts_with(&canon_root) {
+        bail!(
+            "插件产物 `{}` 解析路径逃逸出插件根目录 `{}`",
+            candidate.display(),
+            plugin_dir.display()
+        );
+    }
+    if !canon_file.is_file() {
+        bail!("插件产物 `{}` 不是普通文件", canon_file.display());
+    }
+    Ok(canon_file)
 }
 
 /// 判断目录是否包含任意受支持的三轨清单文件（`zpf.toml` / `package.json` / `Cargo.toml`）。
@@ -380,31 +455,23 @@ fn dir_has_supported_manifest(dir: &Path) -> bool {
         || dir.join("Cargo.toml").is_file()
 }
 
-/// 判断插件清单是否属于官方预置候选（仍需结合目录指纹或本地安装白名单确认信任等级）。
+/// 判断插件清单是否属于官方预置候选（仍需与启动期内存只读预置哈希精确匹配才能授予 Verified）。
 fn is_official_publisher_manifest(manifest: &Manifest) -> bool {
     manifest.plugin.name.starts_with("zf.") && manifest.plugin.publisher == ZF_PUBLISHER
 }
 
-/// 确保非 Verified 社区插件不会伪造 `ed25519:...` 或空白来源身份。
+/// 对未验签本地目录插件无条件覆写 `origin` 为不可伪造的 `local:<slug>-<blake3_prefix8>`，
+/// 彻底封死自报 `ed25519:...` 或冒用企业 `PolicyExemption` / `allowed_sources` 前缀。
 fn sanitize_unverified_origin(plugin_dir: &Path, manifest: &mut Manifest) {
-    let origin_ref = manifest.plugin.origin.as_deref().map(str::trim);
-    let spoofed_or_missing = match origin_ref {
-        None | Some("") => true,
-        Some(o) => o.starts_with("ed25519:") || o == ZF_PUBLISHER,
-    };
-    if spoofed_or_missing {
-        manifest.plugin.origin = Some(derive_local_origin(plugin_dir));
-    }
+    manifest.plugin.origin = Some(derive_local_origin(plugin_dir));
 }
 
 fn parse_dynamic_plugin_dir(plugin_dir: &Path) -> Result<DiscoveredDynamicPlugin> {
     let loaded = load_manifest_from_dir(plugin_dir, &ManifestLoadOptions::default())
         .map_err(|e| anyhow::anyhow!("解析插件目录 `{}` 清单失败: {e}", plugin_dir.display()))?;
     let mut manifest = loaded.manifest;
-    // 未经核验的目录插件统一防伪覆写 origin（禁止自报 ed25519:...）
-    if !is_official_publisher_manifest(&manifest) {
-        sanitize_unverified_origin(plugin_dir, &mut manifest);
-    }
+    // 所有本地目录插件一律无条件覆写 origin，防止冒用签名发布者或企业豁免前缀
+    sanitize_unverified_origin(plugin_dir, &mut manifest);
 
     let mut interfaces = Vec::new();
     let mut attributes = BTreeMap::new();
@@ -428,14 +495,10 @@ fn parse_dynamic_plugin_dir(plugin_dir: &Path) -> Result<DiscoveredDynamicPlugin
     let (artifact_path_opt, artifact_error) = match manifest.runtime.loader {
         LoaderKind::Native => match manifest.native_artifact(HOST_TARGET) {
             Ok(rel) => match artifact_path(plugin_dir, rel) {
-                Ok(abs) if abs.is_file() => (Some(abs), None),
-                Ok(abs) => (
-                    None,
-                    Some(format!(
-                        "当前平台 `{HOST_TARGET}` 动态库文件不存在: {}",
-                        abs.display()
-                    )),
-                ),
+                Ok(abs) => match canonicalize_inside_root(plugin_dir, &abs) {
+                    Ok(canon) => (Some(canon), None),
+                    Err(e) => (None, Some(e.to_string())),
+                },
                 Err(e) => (None, Some(e.to_string())),
             },
             Err(e) => (None, Some(e.to_string())),
@@ -449,16 +512,10 @@ fn parse_dynamic_plugin_dir(plugin_dir: &Path) -> Result<DiscoveredDynamicPlugin
                 .filter(|s| !s.is_empty())
             {
                 Some(entry) => match artifact_path(plugin_dir, entry) {
-                    Ok(abs) if abs.is_file() => (Some(abs), None),
-                    Ok(abs) => (
-                        None,
-                        Some(format!(
-                            "插件 `{}` (loader={}) 入口文件不存在: {}",
-                            manifest.plugin.name,
-                            manifest.runtime.loader.as_str(),
-                            abs.display()
-                        )),
-                    ),
+                    Ok(abs) => match canonicalize_inside_root(plugin_dir, &abs) {
+                        Ok(canon) => (Some(canon), None),
+                        Err(e) => (None, Some(e.to_string())),
+                    },
                     Err(e) => (None, Some(e.to_string())),
                 },
                 None => (
@@ -491,17 +548,33 @@ fn parse_dynamic_plugin_dir(plugin_dir: &Path) -> Result<DiscoveredDynamicPlugin
     })
 }
 
+/// 判断目录项是否为真实目录（非符号链接）且非隐藏临时目录（跳过 `.staging-*` / `.backup-*`）。
+fn is_real_non_hidden_dir(entry: &fs::DirEntry) -> bool {
+    let Ok(ft) = entry.file_type() else {
+        return false;
+    };
+    if ft.is_symlink() || !ft.is_dir() {
+        return false;
+    }
+    let name = entry.file_name();
+    let name_str = name.to_string_lossy();
+    !name_str.starts_with('.')
+}
+
 /// 扫描指定插件目录，列出所有包含合法三轨清单（`zpf.toml` / `package.json` / `Cargo.toml`）的动态普通插件。
-/// 支持 scoped npm 目录（如 `@scope/plugin-name`）的二级目录发现。
+/// 支持 scoped npm 目录（如 `@scope/plugin-name`）的二级目录发现，严格跳过所有符号链接目录与隐藏目录。
 pub fn discover_dynamic_plugins(plugins_dir: &Path) -> Result<Vec<DiscoveredDynamicPlugin>> {
-    if !plugins_dir.is_dir() {
+    let Ok(root_meta) = fs::symlink_metadata(plugins_dir) else {
+        return Ok(Vec::new());
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return Ok(Vec::new());
     }
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
     let mut top_entries: Vec<PathBuf> = fs::read_dir(plugins_dir)?
         .flatten()
+        .filter(is_real_non_hidden_dir)
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
         .collect();
     top_entries.sort();
 
@@ -510,7 +583,7 @@ pub fn discover_dynamic_plugins(plugins_dir: &Path) -> Result<Vec<DiscoveredDyna
             candidate_dirs.push(dir);
             continue;
         }
-        // 支持 `@scope/<pkg>` 二级目录布局
+        // 支持 `@scope/<pkg>` 二级目录布局（同样跳过符号链接与隐藏目录）
         let is_scope_dir = dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -519,8 +592,9 @@ pub fn discover_dynamic_plugins(plugins_dir: &Path) -> Result<Vec<DiscoveredDyna
             if let Ok(sub_rd) = fs::read_dir(&dir) {
                 let mut sub_entries: Vec<PathBuf> = sub_rd
                     .flatten()
+                    .filter(is_real_non_hidden_dir)
                     .map(|e| e.path())
-                    .filter(|p| p.is_dir() && dir_has_supported_manifest(p))
+                    .filter(|p| dir_has_supported_manifest(p))
                     .collect();
                 sub_entries.sort();
                 candidate_dirs.extend(sub_entries);
@@ -539,11 +613,15 @@ pub fn discover_dynamic_plugins(plugins_dir: &Path) -> Result<Vec<DiscoveredDyna
     Ok(out)
 }
 
+/// 递归拷贝目录内容，严格跳过所有符号链接。
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            continue;
+        }
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
         if ty.is_dir() {
@@ -553,6 +631,57 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// 启动期扫描随应用分发的预置目录，为合法官方 `zf.*` `native` 插件计算不可变内存 BLAKE3 哈希表。
+/// 严格跳过符号链接；若 `bundled_dir` 本身是符号链接则返回空表。
+fn collect_bundled_official_hashes(bundled_dir: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(meta) = fs::symlink_metadata(bundled_dir) else {
+        return out;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return out;
+    }
+    let Ok(items) = discover_dynamic_plugins(bundled_dir) else {
+        return out;
+    };
+    for item in items {
+        if !is_core_plugin(&item.name)
+            && is_official_publisher_manifest(&item.manifest)
+            && item.manifest.runtime.loader == LoaderKind::Native
+            && item.artifact_path.is_some()
+        {
+            if let Ok(fp) = compute_plugin_dir_fingerprint(&item.dir) {
+                out.insert(item.name, fp);
+            }
+        }
+    }
+    out
+}
+
+/// 临时 staging 目录守卫：异常/提前返回时自动清理未提交的 staging 目录。
+struct StagingDirGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if self.armed && self.path.exists() {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 }
 
 /// 从静态插件清单提取元信息，避免在宿主中硬编码核心插件描述。
@@ -587,6 +716,8 @@ pub struct ZeroFlowZpfHost {
     runtime_dir: PathBuf,
     market_dir: PathBuf,
     plugins_dir: PathBuf,
+    /// 启动期从 `bundled_plugins_dir` 采集的官方预置 `zf.*` 插件不可变 BLAKE3 哈希表（`strict` 模式下恒为空）。
+    bundled_official_hashes: BTreeMap<String, String>,
     /// 静态插件清单元信息索引（核心 3 插件 + 测试注入的 extra_plugins）
     static_meta: BTreeMap<String, (String, String, BTreeMap<String, String>)>,
     /// 通过 `extra_plugins` 注入的静态插件名集合（在 `list_plugins` 中保持可见）
@@ -668,6 +799,16 @@ impl ZeroFlowZpfHost {
             .unwrap_or_else(|| runtime_dir.join("dynamic_plugins"));
         fs::create_dir_all(runtime_dir)?;
         fs::create_dir_all(&plugins_dir)?;
+
+        // 启动期仅在非 strict 模式下从只读预置源目录构建内存不可变官方哈希表
+        let bundled_official_hashes = if policy_resolution.policy.mode != SecurityMode::Strict {
+            opts.bundled_plugins_dir
+                .as_deref()
+                .map(collect_bundled_official_hashes)
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
 
         // 同步预置动态普通插件目录（仅安装缺失且未被用户显式卸载移除的插件）
         if let Some(bundled_dir) = opts.bundled_plugins_dir.as_deref() {
@@ -773,6 +914,7 @@ impl ZeroFlowZpfHost {
             runtime_dir: runtime_dir.to_path_buf(),
             market_dir,
             plugins_dir,
+            bundled_official_hashes,
             static_meta,
             extra_plugin_names,
             dynamic_errors: Mutex::new(BTreeMap::new()),
@@ -822,53 +964,47 @@ impl ZeroFlowZpfHost {
     }
 
     fn save_state_file(&self, st: &DynamicPluginStateFile) -> Result<()> {
-        fs::create_dir_all(&self.plugins_dir)?;
-        let raw = serde_json::to_string_pretty(st)?;
-        fs::write(self.state_file_path(), raw)?;
-        Ok(())
+        save_state_file_atomic(&self.state_file_path(), st)
     }
 
-    /// 根据当前安全策略、清单发行方及预置指纹判定动态插件的信任等级：
-    /// - `strict` 模式下所有本地发现/安装插件一律为 `Community`（由内核硬拒）；
-    /// - 非 `strict` 模式下，仅官方 `zf.*`（`publisher == ZF_PUBLISHER`）且 `loader == native`
-    ///   同时满足目录指纹匹配 `bundled_fingerprints`（或显式启用旧式官方本地安装兼容）时授予 `Verified`；
-    /// - 其余插件一律为 `Community`（`permissive` 下硬拒 `native`）。
+    /// 根据当前安全策略、清单发行方及启动期内存不可变预置哈希判定动态插件信任等级：
+    /// - `strict` 模式下所有本地插件一律为 `Community`（由内核硬拒）；
+    /// - 非 `strict` 且非手工安装（预置目录同步/加载）时，仅官方 `zf.*`（`publisher == ZF_PUBLISHER`）
+    ///   且 `loader == native` 同时与 `self.bundled_official_hashes` 精确匹配时才授 `Verified`；
+    /// - `install_plugin_from_dir` 永远不授 `Verified`：在 `permissive` 下恒为 `Community`（硬拒一切未签名 `native`），
+    ///   仅在显式 `dev` 模式下授 `TrustLevel::Dev`。
     fn classify_trust_level(
         &self,
         discovered: &DiscoveredDynamicPlugin,
-        state: &DynamicPluginStateFile,
-        allow_local_official_verified: bool,
+        is_manual_install: bool,
     ) -> TrustLevel {
-        if self.policy().mode == SecurityMode::Strict {
+        let mode = self.policy().mode;
+        if mode == SecurityMode::Strict {
             return TrustLevel::Community;
         }
-        if discovered.manifest.runtime.loader != LoaderKind::Native
-            || !is_official_publisher_manifest(&discovered.manifest)
+        if !is_manual_install
+            && discovered.manifest.runtime.loader == LoaderKind::Native
+            && is_official_publisher_manifest(&discovered.manifest)
         {
-            return TrustLevel::Community;
-        }
-        if allow_local_official_verified {
-            return TrustLevel::Verified;
-        }
-        if let Some(expected_fp) = state.bundled_fingerprints.get(&discovered.name) {
-            if let Ok(actual_fp) = compute_plugin_dir_fingerprint(&discovered.dir) {
-                if &actual_fp == expected_fp {
-                    return TrustLevel::Verified;
+            if let Some(expected_fp) = self.bundled_official_hashes.get(&discovered.name) {
+                if let Ok(actual_fp) = compute_plugin_dir_fingerprint(&discovered.dir) {
+                    if &actual_fp == expected_fp {
+                        return TrustLevel::Verified;
+                    }
                 }
             }
         }
-        TrustLevel::Community
+        if mode == SecurityMode::Dev {
+            TrustLevel::Dev
+        } else {
+            TrustLevel::Community
+        }
     }
 
-    /// 构造受信任等级保护的清单副本（非 `Verified` 插件强制防伪覆写 `origin`）。
-    fn manifest_for_trust(
-        discovered: &DiscoveredDynamicPlugin,
-        trust: TrustLevel,
-    ) -> Manifest {
+    /// 构造无条件覆写来源身份的清单副本（禁止任何本地未验签插件伪造 `origin`）。
+    fn sanitized_manifest(discovered: &DiscoveredDynamicPlugin) -> Manifest {
         let mut manifest = discovered.manifest.clone();
-        if trust != TrustLevel::Verified {
-            sanitize_unverified_origin(&discovered.dir, &mut manifest);
-        }
+        sanitize_unverified_origin(&discovered.dir, &mut manifest);
         manifest
     }
 
@@ -891,7 +1027,7 @@ impl ZeroFlowZpfHost {
             if st.disabled.contains(&item.name) {
                 continue;
             }
-            if let Err(err) = self.install_discovered_into_kernel(&item, false).await {
+            if let Err(err) = self.install_discovered_into_kernel(&item).await {
                 if let Ok(mut guard) = self.dynamic_errors.lock() {
                     guard.insert(item.name.clone(), err.to_string());
                 }
@@ -921,18 +1057,19 @@ impl ZeroFlowZpfHost {
     async fn install_discovered_into_kernel(
         &self,
         discovered: &DiscoveredDynamicPlugin,
-        allow_local_official_verified: bool,
     ) -> Result<TrustLevel> {
-        if discovered.artifact_path.is_none() {
+        let Some(artifact) = discovered.artifact_path.as_ref() else {
             let reason = discovered
                 .artifact_error
                 .clone()
                 .unwrap_or_else(|| format!("插件 `{}` 缺少可执行入口或当前平台 `{HOST_TARGET}` 动态库产物", discovered.name));
             bail!("{reason}");
-        }
-        let st = self.load_state_file();
-        let trust = self.classify_trust_level(discovered, &st, allow_local_official_verified);
-        let manifest = Self::manifest_for_trust(discovered, trust);
+        };
+        // 安装前再次复核产物真实路径严格位于插件根目录内，防止发现到装入之间被软链替换
+        canonicalize_inside_root(&discovered.dir, artifact)?;
+
+        let trust = self.classify_trust_level(discovered, false);
+        let manifest = Self::sanitized_manifest(discovered);
         let cfg_bytes: Bytes = self.default_config_for_plugin(discovered).into();
         let factory = PluginFactoryBuilder::from_manifest(
             &discovered.dir,
@@ -964,8 +1101,8 @@ impl ZeroFlowZpfHost {
         if trimmed.is_empty() {
             bail!("插件名称不能为空");
         }
-        if is_core_plugin(trimmed) {
-            bail!("核心必须插件 `{trimmed}` 已随宿主静态加载，无需手动动态加载");
+        if is_core_plugin(trimmed) || self.embedded.is_protected_plugin(trimmed) {
+            bail!("受保护插件 `{trimmed}` 已随宿主静态加载，禁止动态加载或覆盖");
         }
         if self.is_plugin_active_in_kernel(trimmed) {
             return self
@@ -985,7 +1122,7 @@ impl ZeroFlowZpfHost {
                 )
             })?;
 
-        self.install_discovered_into_kernel(&discovered, false).await?;
+        self.install_discovered_into_kernel(&discovered).await?;
 
         let mut st = self.load_state_file();
         st.disabled.remove(trimmed);
@@ -998,14 +1135,14 @@ impl ZeroFlowZpfHost {
             .with_context(|| format!("插件 `{trimmed}` 加载完成但未出现在插件列表中"))
     }
 
-    /// 运行期动态卸载普通插件（核心必须插件硬性拒绝卸载；卸载后保留磁盘文件，可随时重新加载）。
+    /// 运行期动态卸载普通插件（核心必须插件与受保护加载器硬性拒绝卸载；卸载后保留磁盘文件，可随时重新加载）。
     pub async fn unload_plugin(&self, name: &str) -> Result<()> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             bail!("插件名称不能为空");
         }
-        if is_core_plugin(trimmed) {
-            bail!("核心必须插件 `{trimmed}` 为系统安全与运行底线组件，禁止卸载");
+        if is_core_plugin(trimmed) || self.embedded.is_protected_plugin(trimmed) {
+            bail!("受保护插件 `{trimmed}` 为系统安全与运行底线组件，禁止卸载");
         }
 
         if self.is_plugin_active_in_kernel(trimmed) {
@@ -1024,15 +1161,32 @@ impl ZeroFlowZpfHost {
         Ok(())
     }
 
-    /// 从外部插件目录安装普通插件到 `plugins_dir` 并立即热加载。
+    /// 从外部插件目录安装普通插件到 `plugins_dir` 并立即热加载：
+    /// 先将源目录拷贝至临时 staging 目录（跳过符号链接），仅对 staged 副本执行清单解析、
+    /// 策略预检与产物校验，全部通过后再原子替换目标目录，彻底消除预检到拷贝间的 TOCTOU。
     pub async fn install_plugin_from_dir(&self, source_dir: &Path) -> Result<PluginDescriptor> {
-        let discovered = parse_dynamic_plugin_dir(source_dir)?;
-        if is_core_plugin(&discovered.name) {
-            bail!("`{}` 为核心必须插件保留名称，不可作为普通插件安装覆盖", discovered.name);
+        let src_meta = fs::symlink_metadata(source_dir)
+            .with_context(|| format!("读取源插件目录 `{}` 失败", source_dir.display()))?;
+        if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+            bail!(
+                "源插件路径 `{}` 不是普通目录（拒绝符号链接）",
+                source_dir.display()
+            );
         }
-        if self.embedded.is_protected_plugin(&discovered.name) {
+
+        fs::create_dir_all(&self.plugins_dir)?;
+        let staging_dir = self
+            .plugins_dir
+            .join(format!(".staging-{}", uuid::Uuid::new_v4()));
+        let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
+        copy_dir_recursive(source_dir, &staging_dir)?;
+
+        // 仅对 staged 副本执行清单解析、origin 无条件覆写与产物边界校验
+        let discovered = parse_dynamic_plugin_dir(&staging_dir)?;
+        if is_core_plugin(&discovered.name) || self.embedded.is_protected_plugin(&discovered.name) {
             bail!("`{}` 为宿主受保护插件保留名称，不可作为普通插件安装覆盖", discovered.name);
         }
+        let target_dir = safe_plugin_target_dir(&self.plugins_dir, &discovered.name)?;
         if discovered.artifact_path.is_none() {
             bail!(
                 "{}",
@@ -1042,10 +1196,9 @@ impl ZeroFlowZpfHost {
             );
         }
 
-        // 在拷贝目录之前先按当前安全策略执行来源与加载器预检，拒绝后不污染 plugins_dir
-        let cur_state = self.load_state_file();
-        let trust = self.classify_trust_level(&discovered, &cur_state, true);
-        let checked_manifest = Self::manifest_for_trust(&discovered, trust);
+        // 手工目录安装永远不授 Verified（permissive/strict 下恒为 Community，dev 下为 Dev）
+        let trust = self.classify_trust_level(&discovered, true);
+        let checked_manifest = Self::sanitized_manifest(&discovered);
         let origin_label = checked_manifest
             .plugin
             .origin
@@ -1059,33 +1212,41 @@ impl ZeroFlowZpfHost {
             .check_loader_allowed(trust, checked_manifest.runtime.loader, origin_label)
             .map_err(|e| anyhow::anyhow!("安全策略拒绝安装插件 `{}`: {e}", discovered.name))?;
 
-        // 若旧版本当前正在运行，先安全卸载再覆盖目录
+        // 若旧版本当前正在运行，先安全卸载再原子替换目录
         if self.is_plugin_active_in_kernel(&discovered.name) {
             self.embedded
-                .kernel()
-                .unload(&discovered.name, UnloadPolicy::Block)
+                .unload_plugin(&discovered.name)
                 .await
                 .map_err(|e| anyhow::anyhow!("卸载旧版插件 `{}` 失败: {e}", discovered.name))?;
         }
 
-        let target_dir = self.plugins_dir.join(&discovered.name);
-        if target_dir.exists() {
-            fs::remove_dir_all(&target_dir)?;
+        if let Some(parent) = target_dir.parent() {
+            fs::create_dir_all(parent)?;
         }
-        copy_dir_recursive(source_dir, &target_dir)?;
+        let backup_dir = if target_dir.exists() {
+            let bak = self
+                .plugins_dir
+                .join(format!(".backup-{}", uuid::Uuid::new_v4()));
+            fs::rename(&target_dir, &bak)?;
+            Some(bak)
+        } else {
+            None
+        };
+        if let Err(err) = fs::rename(&staging_dir, &target_dir) {
+            if let Some(bak) = backup_dir {
+                let _ = fs::rename(&bak, &target_dir);
+            }
+            return Err(err.into());
+        }
+        staging_guard.disarm();
+        if let Some(bak) = backup_dir {
+            let _ = fs::remove_dir_all(&bak);
+        }
 
         let mut st = self.load_state_file();
         st.disabled.remove(&discovered.name);
         st.uninstalled.remove(&discovered.name);
         st.user_managed.insert(discovered.name.clone());
-        // 仅在非 strict 模式下为旧式官方 zf.* + ZF_PUBLISHER 本地 native 构建记录指纹以兼容重启重载
-        if trust == TrustLevel::Verified {
-            if let Ok(fp) = compute_plugin_dir_fingerprint(&target_dir) {
-                st.bundled_fingerprints.insert(discovered.name.clone(), fp);
-            }
-        } else {
-            st.bundled_fingerprints.remove(&discovered.name);
-        }
         self.save_state_file(&st)?;
 
         self.load_plugin(&discovered.name).await
@@ -1097,9 +1258,10 @@ impl ZeroFlowZpfHost {
         if trimmed.is_empty() {
             bail!("插件名称不能为空");
         }
-        if is_core_plugin(trimmed) {
-            bail!("核心必须插件 `{trimmed}` 禁止卸载或移除");
+        if is_core_plugin(trimmed) || self.embedded.is_protected_plugin(trimmed) {
+            bail!("受保护插件 `{trimmed}` 禁止卸载或移除");
         }
+        let direct_dir = safe_plugin_target_dir(&self.plugins_dir, trimmed)?;
 
         if self.is_plugin_active_in_kernel(trimmed) {
             self.embedded
@@ -1115,7 +1277,6 @@ impl ZeroFlowZpfHost {
                 }
             }
         }
-        let direct_dir = self.plugins_dir.join(trimmed);
         if direct_dir.exists() {
             let _ = fs::remove_dir_all(&direct_dir);
         }
@@ -1124,7 +1285,6 @@ impl ZeroFlowZpfHost {
         st.disabled.remove(trimmed);
         st.uninstalled.insert(trimmed.to_string());
         st.user_managed.remove(trimmed);
-        st.bundled_fingerprints.remove(trimmed);
         self.save_state_file(&st)?;
         if let Ok(mut guard) = self.dynamic_errors.lock() {
             guard.remove(trimmed);
@@ -1225,7 +1385,6 @@ impl ZeroFlowZpfHost {
     pub fn list_plugins(&self) -> Vec<PluginDescriptor> {
         let entries = self.embedded.kernel().registry().list();
         let statuses = self.embedded.kernel().status();
-        let state = self.load_state_file();
         let discovered_map: BTreeMap<String, DiscoveredDynamicPlugin> =
             discover_dynamic_plugins(&self.plugins_dir)
                 .unwrap_or_default()
@@ -1305,8 +1464,8 @@ impl ZeroFlowZpfHost {
             let is_static_extra = self.extra_plugin_names.contains(&st.name);
             let is_loaded = state_str == "Active";
             let (origin, loader, trust_level, spec) = if let Some(d) = disc {
-                let trust = self.classify_trust_level(d, &state, false);
-                let sanitized = Self::manifest_for_trust(d, trust);
+                let trust = self.classify_trust_level(d, false);
+                let sanitized = Self::sanitized_manifest(d);
                 (
                     sanitized.plugin.origin,
                     Some(d.manifest.runtime.loader.as_str().to_string()),
@@ -1357,8 +1516,8 @@ impl ZeroFlowZpfHost {
             } else {
                 "Unloaded".to_string()
             };
-            let trust = self.classify_trust_level(&disc, &state, false);
-            let sanitized = Self::manifest_for_trust(&disc, trust);
+            let trust = self.classify_trust_level(&disc, false);
+            let sanitized = Self::sanitized_manifest(&disc);
             out.push(PluginDescriptor {
                 name,
                 version: disc.version,
@@ -1531,6 +1690,29 @@ fn load_state_file_from(path: &Path) -> DynamicPluginStateFile {
         .unwrap_or_default()
 }
 
+/// 原子写入状态文件：同目录创建唯一临时文件写入后 `rename` 覆盖，防止并发/断电损坏。
+fn save_state_file_atomic(path: &Path, st: &DynamicPluginStateFile) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp_path = parent.join(format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plugins-state.json"),
+        uuid::Uuid::new_v4()
+    ));
+    let raw = serde_json::to_string_pretty(st)?;
+    fs::write(&tmp_path, raw)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 /// 判断文件名是否为原地替换过程中遗留的临时旧文件（`<name>.old.<pid>`）。
 fn is_stale_old_artifact_name(file_name: &str) -> bool {
     if let Some((_, suffix)) = file_name.rsplit_once(".old.") {
@@ -1566,6 +1748,9 @@ fn collect_plugin_files_sorted(root: &Path, dir: &Path, out: &mut Vec<(String, P
         let entry = entry?;
         let path = entry.path();
         let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            continue;
+        }
         if ty.is_dir() {
             collect_plugin_files_sorted(root, &path, out)?;
         } else if ty.is_file() {
@@ -1609,6 +1794,9 @@ fn copy_dir_replace_in_place(src: &Path, dst: &Path) -> Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            continue;
+        }
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
         if ty.is_dir() {
@@ -1648,13 +1836,14 @@ fn replace_plugin_dir(src: &Path, dst: &Path) -> Result<()> {
 
 /// 将预置目录中存在且尚未被用户移除或手工接管的普通动态插件按内容指纹增量同步到用户插件目录。
 pub fn sync_bundled_dynamic_plugins(bundled_dir: &Path, plugins_dir: &Path) -> Result<usize> {
-    if !bundled_dir.is_dir() {
+    let Ok(bundled_meta) = fs::symlink_metadata(bundled_dir) else {
+        return Ok(0);
+    };
+    if bundled_meta.file_type().is_symlink() || !bundled_meta.is_dir() {
         return Ok(0);
     }
     fs::create_dir_all(plugins_dir)?;
-    let state_path = plugins_dir.join("plugins-state.json");
-    let mut state = load_state_file_from(&state_path);
-    let mut state_dirty = false;
+    let state = load_state_file_from(&plugins_dir.join("plugins-state.json"));
     let mut synced = 0usize;
     for item in discover_dynamic_plugins(bundled_dir)? {
         if is_core_plugin(&item.name)
@@ -1667,7 +1856,9 @@ pub fn sync_bundled_dynamic_plugins(bundled_dir: &Path, plugins_dir: &Path) -> R
         if item.artifact_path.is_none() {
             continue;
         }
-        let target = plugins_dir.join(&item.name);
+        let Ok(target) = safe_plugin_target_dir(plugins_dir, &item.name) else {
+            continue;
+        };
         if target.is_dir() {
             cleanup_stale_old_files(&target);
         }
@@ -1685,17 +1876,7 @@ pub fn sync_bundled_dynamic_plugins(bundled_dir: &Path, plugins_dir: &Path) -> R
         };
         if needs_sync {
             match replace_plugin_dir(&item.dir, &target) {
-                Ok(()) => {
-                    synced += 1;
-                    if is_official_publisher_manifest(&item.manifest) {
-                        if let Ok(dst_fp) = compute_plugin_dir_fingerprint(&target) {
-                            if state.bundled_fingerprints.get(&item.name) != Some(&dst_fp) {
-                                state.bundled_fingerprints.insert(item.name.clone(), dst_fp);
-                                state_dirty = true;
-                            }
-                        }
-                    }
-                }
+                Ok(()) => synced += 1,
                 Err(err) => {
                     eprintln!(
                         "[ZeroFlow] 同步预置动态插件 `{}` 至 `{}` 失败: {err}",
@@ -1704,16 +1885,7 @@ pub fn sync_bundled_dynamic_plugins(bundled_dir: &Path, plugins_dir: &Path) -> R
                     );
                 }
             }
-        } else if is_official_publisher_manifest(&item.manifest)
-            && state.bundled_fingerprints.get(&item.name) != Some(&src_fp)
-        {
-            state.bundled_fingerprints.insert(item.name.clone(), src_fp);
-            state_dirty = true;
         }
-    }
-    if state_dirty {
-        let raw = serde_json::to_string_pretty(&state)?;
-        fs::write(&state_path, raw)?;
     }
     Ok(synced)
 }
@@ -1978,7 +2150,6 @@ loader = "native"
             disabled: BTreeSet::new(),
             uninstalled: BTreeSet::from([removed.to_string()]),
             user_managed: BTreeSet::from([managed.to_string()]),
-            bundled_fingerprints: BTreeMap::new(),
         };
         fs::write(
             user_plugins.join("plugins-state.json"),
