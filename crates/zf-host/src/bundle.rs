@@ -884,14 +884,18 @@ async fn apply_safe_config_overlay(
     Ok(true)
 }
 
-/// 落盘前强清洗组合包清单（fail-closed）：
-/// - 仅对位于 `verified_secret_fields`（已通过活跃宿主核验过 schema）的插件执行精准 `x-secret` 剥离并保留非敏感字段；
-/// - 凡未经 schema 核验（未加载、未安装或安装失败）的插件条目或 `profiles.*.config_overrides` 目标，
-///   一律直接清空其 `config_overlay` / `config_overrides`，从根源杜绝任何潜在明文密钥落盘至 `bundles/<id>.json`。
+/// 落盘前强清洗组合包清单：
+/// - 对位于 `verified_secret_fields`（已通过活跃宿主核验过 schema）的插件执行精准 `x-secret` 剥离并保留非敏感字段；
+/// - 当 `clear_unverified == true`（外部不可信配方导入 `apply_bundle`）时，直接清空所有未经 schema 核验插件的
+///   `config_overlay` / `config_overrides`，从根源杜绝潜在明文密钥落盘；
+/// - 当 `clear_unverified == false`（已清洗入库记录的 `switch_bundle_profile`）时，对当前未加载插件保留已保存的
+///   合法非敏感配置，仅过滤 `SECRET_MASK`、`vault:` 引用与 `null` 值。
 fn sanitize_manifest_for_persistence(
     manifest: &mut ZfBundleManifest,
     verified_secret_fields: &BTreeMap<String, BTreeSet<String>>,
+    clear_unverified: bool,
 ) {
+    let empty_secrets = BTreeSet::new();
     for entry in &mut manifest.plugins {
         if let Some(secret_fields) = entry
             .name
@@ -900,16 +904,21 @@ fn sanitize_manifest_for_persistence(
         {
             entry.config_overlay =
                 sanitize_config_for_bundle_export(&entry.config_overlay, secret_fields);
-        } else {
+        } else if clear_unverified {
             entry.config_overlay.clear();
+        } else {
+            entry.config_overlay =
+                sanitize_config_for_bundle_export(&entry.config_overlay, &empty_secrets);
         }
     }
     for prof in manifest.profiles.values_mut() {
         for (target_name, overrides) in &mut prof.config_overrides {
             if let Some(secret_fields) = verified_secret_fields.get(target_name) {
                 *overrides = sanitize_config_for_bundle_export(overrides, secret_fields);
-            } else {
+            } else if clear_unverified {
                 overrides.clear();
+            } else {
+                *overrides = sanitize_config_for_bundle_export(overrides, &empty_secrets);
             }
         }
         prof.config_overrides.retain(|_, map| !map.is_empty());
@@ -1162,10 +1171,12 @@ pub async fn apply_bundle(
             }
         }
 
-        // 强修正待落盘条目中的 spec 与真实 resolved_name（绝不允许伪造别名落盘）
+        // 强修正待落盘条目中的 spec 与真实 resolved_name（绝不允许伪造别名落盘），
+        // 同时移除同批先前声明了同名但安装失败的占位条目，避免落盘校验报重复声明
         let mut normalized_entry = entry.clone();
         normalized_entry.spec = normalized_spec.clone();
         normalized_entry.name = Some(resolved_name.clone());
+        kept_plugins.retain(|p| p.name.as_deref() != Some(resolved_name.as_str()));
         kept_plugin_names.insert(resolved_name.clone());
         kept_plugins.push(normalized_entry);
 
@@ -1201,7 +1212,7 @@ pub async fn apply_bundle(
     // 落盘前使用卸载前预采集的 verified_secret_fields 彻底清洗并清空所有未经 schema 核验的配置叠加层
     if !requires_confirmation && (all_succeeded || any_applied || manifest.plugins.is_empty()) {
         saved_manifest.plugins = kept_plugins;
-        sanitize_manifest_for_persistence(&mut saved_manifest, &verified_secret_fields);
+        sanitize_manifest_for_persistence(&mut saved_manifest, &verified_secret_fields, true);
         let record = SavedBundleRecord {
             manifest: saved_manifest,
             active_profile: active_profile.clone(),
@@ -1378,7 +1389,7 @@ pub async fn switch_bundle_profile(
     let next_profile = target_profile.map(|(k, _)| k);
     record.active_profile = next_profile.clone();
     record.updated_at = Utc::now().to_rfc3339();
-    sanitize_manifest_for_persistence(&mut record.manifest, &verified_secret_fields);
+    sanitize_manifest_for_persistence(&mut record.manifest, &verified_secret_fields, false);
     bundle_store.save(&record)?;
 
     Ok(BundleSwitchOutcome {
@@ -2545,5 +2556,211 @@ disable_plugins = ["@demo/plugin"]
             store.list().unwrap().is_empty(),
             "Minor #8: list 必须跳过超限文件"
         );
+    }
+
+    #[tokio::test]
+    async fn switch_bundle_profile_preserves_saved_non_secret_configs_across_repeated_unloaded_switches()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("preserve-cfg-js");
+        write_test_js_ext_plugin(&src_dir, "@demo/preserve-cfg", None);
+
+        let rt_dir = tmp.path().join("rt");
+        let plugins_dir = tmp.path().join("plugins");
+        let bundles_dir = tmp.path().join("bundles");
+        let host = boot_host_with_mode(&rt_dir, &plugins_dir, SecurityMode::Permissive).await;
+        let bundle_store = BundleStore::new(bundles_dir);
+
+        let manifest = ZfBundleManifest {
+            schema: 1,
+            id: "preserve-suite".into(),
+            name: "保留非敏感配置测试".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            author: None,
+            plugins: vec![BundlePluginEntry {
+                spec: format!("dir:{}", src_dir.display()),
+                name: Some("@demo/preserve-cfg".into()),
+                enabled: true,
+                config_overlay: Map::from_iter([
+                    ("endpoint".into(), json!("https://base.preserve.test")),
+                    ("retries".into(), json!(2)),
+                ]),
+            }],
+            asset_packages: Vec::new(),
+            profiles: BTreeMap::from([
+                (
+                    "quiet".into(),
+                    BundleProfile {
+                        description: Some("禁用插件模式".into()),
+                        enable_plugins: Vec::new(),
+                        disable_plugins: vec!["@demo/preserve-cfg".into()],
+                        config_overrides: BTreeMap::new(),
+                    },
+                ),
+                (
+                    "boost".into(),
+                    BundleProfile {
+                        description: Some("高配启用模式".into()),
+                        enable_plugins: vec!["@demo/preserve-cfg".into()],
+                        disable_plugins: Vec::new(),
+                        config_overrides: BTreeMap::from([(
+                            "@demo/preserve-cfg".into(),
+                            Map::from_iter([
+                                ("endpoint".into(), json!("https://boost.preserve.test")),
+                                ("retries".into(), json!(9)),
+                            ]),
+                        )]),
+                    },
+                ),
+            ]),
+        };
+
+        let applied = apply_bundle(
+            &host,
+            &bundle_store,
+            manifest,
+            &BundleApplyOptions {
+                approve_permissions: true,
+                ..Default::default()
+            },
+            &BTreeSet::new(),
+        )
+        .await
+        .expect("首次 apply_bundle 应成功");
+        assert!(applied.all_succeeded);
+
+        // 连续两次切换到禁用该插件的 quiet Profile（第二次切换时插件处于 Unloaded 状态）
+        let sw1 = switch_bundle_profile(&host, &bundle_store, "preserve-suite", Some("quiet"))
+            .await
+            .expect("第 1 次切 quiet 应成功");
+        assert_eq!(sw1.unloaded_plugins, vec!["@demo/preserve-cfg".to_string()]);
+
+        let _sw2 = switch_bundle_profile(&host, &bundle_store, "preserve-suite", Some("quiet"))
+            .await
+            .expect("第 2 次切 quiet 应成功");
+
+        // 断言已保存的合法非敏感 config_overlay 与 boost Profile config_overrides 均完整保留
+        let rec_after_quiet = bundle_store.get("preserve-suite").unwrap().unwrap();
+        assert_eq!(
+            rec_after_quiet.manifest.plugins[0]
+                .config_overlay
+                .get("endpoint"),
+            Some(&json!("https://base.preserve.test")),
+            "连续切到禁用 Profile 后不得擦除已保存的基础非敏感 config_overlay"
+        );
+        assert_eq!(
+            rec_after_quiet.manifest.profiles["boost"].config_overrides["@demo/preserve-cfg"]
+                .get("endpoint"),
+            Some(&json!("https://boost.preserve.test")),
+            "连续切到禁用 Profile 后不得擦除其他 Profile 的合法非敏感 config_overrides"
+        );
+
+        // 切到 boost Profile：应热加载并生效 boost 的非敏感配置
+        let sw_boost =
+            switch_bundle_profile(&host, &bundle_store, "preserve-suite", Some("boost"))
+                .await
+                .expect("切回 boost 应成功");
+        assert_eq!(
+            sw_boost.loaded_plugins,
+            vec!["@demo/preserve-cfg".to_string()]
+        );
+        let cfg_store = host.plugin_config_store().unwrap();
+        let origin = host
+            .resolve_plugin_storage_origin("@demo/preserve-cfg")
+            .unwrap();
+        let masked_boost = cfg_store
+            .get_masked_config(&origin, "@demo/preserve-cfg", None)
+            .unwrap();
+        assert_eq!(
+            masked_boost.values.get("endpoint"),
+            Some(&json!("https://boost.preserve.test"))
+        );
+        assert_eq!(masked_boost.values.get("retries"), Some(&json!(9)));
+
+        // 再切回默认基础配置（None）：基础 config_overlay 应重新生效
+        switch_bundle_profile(&host, &bundle_store, "preserve-suite", None)
+            .await
+            .expect("切回默认配置应成功");
+        let masked_base = cfg_store
+            .get_masked_config(&origin, "@demo/preserve-cfg", None)
+            .unwrap();
+        assert_eq!(
+            masked_base.values.get("endpoint"),
+            Some(&json!("https://base.preserve.test"))
+        );
+        assert_eq!(masked_base.values.get("retries"), Some(&json!(2)));
+
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn apply_bundle_failed_entry_same_declared_name_as_later_resolved_plugin_does_not_fail_save()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_dir = tmp.path().join("missing-first");
+        let real_dir = tmp.path().join("real-second");
+        write_test_js_ext_plugin(&real_dir, "@demo/later-ok", None);
+
+        let rt_dir = tmp.path().join("rt");
+        let plugins_dir = tmp.path().join("plugins");
+        let bundles_dir = tmp.path().join("bundles");
+        let host = boot_host_with_mode(&rt_dir, &plugins_dir, SecurityMode::Permissive).await;
+        let bundle_store = BundleStore::new(bundles_dir);
+
+        let manifest = ZfBundleManifest {
+            schema: 1,
+            id: "failed-then-ok".into(),
+            name: "先败后成重名去重测试".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            author: None,
+            plugins: vec![
+                BundlePluginEntry {
+                    spec: format!("dir:{}", missing_dir.display()),
+                    name: Some("@demo/later-ok".into()),
+                    enabled: true,
+                    config_overlay: Map::new(),
+                },
+                BundlePluginEntry {
+                    spec: format!("dir:{}", real_dir.display()),
+                    name: None,
+                    enabled: true,
+                    config_overlay: Map::from_iter([("endpoint".into(), json!("https://later.test"))]),
+                },
+            ],
+            asset_packages: Vec::new(),
+            profiles: BTreeMap::new(),
+        };
+
+        let outcome = apply_bundle(
+            &host,
+            &bundle_store,
+            manifest,
+            &BundleApplyOptions {
+                approve_permissions: true,
+                ..Default::default()
+            },
+            &BTreeSet::new(),
+        )
+        .await
+        .expect("前面失败条目与后面成功条目同 resolved_name 时落盘绝不能因重名报错");
+
+        assert!(!outcome.all_succeeded);
+        let saved = bundle_store
+            .get("failed-then-ok")
+            .unwrap()
+            .expect("应成功原子落盘且仅保留成功解析条目");
+        assert_eq!(saved.manifest.plugins.len(), 1);
+        assert_eq!(
+            saved.manifest.plugins[0].name.as_deref(),
+            Some("@demo/later-ok")
+        );
+        assert_eq!(
+            saved.manifest.plugins[0].spec,
+            format!("dir:{}", real_dir.display())
+        );
+
+        host.shutdown().await;
     }
 }
