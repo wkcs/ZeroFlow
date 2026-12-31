@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -584,7 +585,48 @@ impl BundleStore {
         }
     }
 
-    /// 按 `manifest.id` 升序列出全部已保存组合包（只读，不创建目录；忽略非 `.json` 或非法文件）。
+    /// 安全读取普通组合包记录文件：防软链、预检大小 `<= MAX_BUNDLE_CONTENT_BYTES` 并用 `take` 防 TOCTOU。
+    fn read_bounded_record_file(path: &Path) -> Result<Option<String>> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("读取组合包记录元数据 `{}` 失败", path.display()))
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!(
+                "组合包记录路径 `{}` 不是普通文件（拒绝符号链接或目录）",
+                path.display()
+            );
+        }
+        if meta.len() > MAX_BUNDLE_CONTENT_BYTES as u64 {
+            bail!(
+                "组合包文件 `{}` 体积（{} 字节）超过上限（最大 {MAX_BUNDLE_CONTENT_BYTES} 字节）",
+                path.display(),
+                meta.len()
+            );
+        }
+        let file = fs::File::open(path)
+            .with_context(|| format!("打开组合包文件 `{}` 失败", path.display()))?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_BUNDLE_CONTENT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("读取组合包文件 `{}` 失败", path.display()))?;
+        if bytes.len() > MAX_BUNDLE_CONTENT_BYTES {
+            bail!(
+                "组合包文件 `{}` 体积（{} 字节）超过上限（最大 {MAX_BUNDLE_CONTENT_BYTES} 字节）",
+                path.display(),
+                bytes.len()
+            );
+        }
+        let raw = String::from_utf8(bytes)
+            .with_context(|| format!("组合包文件 `{}` 不是合法 UTF-8 文本", path.display()))?;
+        Ok(Some(raw))
+    }
+
+    /// 按 `manifest.id` 升序列出全部已保存组合包（只读，不创建目录；忽略非 `.json`、超限或非法文件）。
     pub fn list(&self) -> Result<Vec<SavedBundleRecord>> {
         if !self.check_dir_safe_if_exists()? {
             return Ok(Vec::new());
@@ -613,7 +655,7 @@ impl BundleStore {
             if !is_valid_bundle_id(stem) {
                 continue;
             }
-            let Ok(raw) = fs::read_to_string(entry.path()) else {
+            let Ok(Some(raw)) = Self::read_bounded_record_file(&entry.path()) else {
                 continue;
             };
             let Ok(rec) = serde_json::from_str::<SavedBundleRecord>(&raw) else {
@@ -628,17 +670,15 @@ impl BundleStore {
         Ok(records)
     }
 
-    /// 按组合包 ID 读取单条记录（只读，不创建目录，严格拒绝符号链接）。
+    /// 按组合包 ID 读取单条记录（只读，不创建目录，严格拒绝符号链接与超大文件）。
     pub fn get(&self, bundle_id: &str) -> Result<Option<SavedBundleRecord>> {
         let path = self.record_path(bundle_id)?;
         if !self.check_dir_safe_if_exists()? {
             return Ok(None);
         }
-        if !Self::check_file_not_symlink(&path)? {
+        let Some(raw) = Self::read_bounded_record_file(&path)? else {
             return Ok(None);
-        }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("读取组合包文件 `{}` 失败", path.display()))?;
+        };
         let rec: SavedBundleRecord = serde_json::from_str(&raw)
             .with_context(|| format!("解析组合包记录 `{}` 失败", path.display()))?;
         validate_bundle_manifest(&rec.manifest)?;
@@ -705,15 +745,30 @@ impl BundleStore {
     }
 }
 
-/// 读取插件当前 `settings_schema` 以及已知敏感字段集合（Schema `x-secret` + 既有已加密键）。
-fn collect_plugin_secret_fields(
+/// 仅当插件当前处于内核活跃态且扩展清单同步健康时，核验并采集其 `settings_schema` 与全部敏感字段集合；
+/// 插件未加载、扩展清单同步失败或 Schema JSON 损坏时一律 fail-closed 返回 `None`。
+fn collect_verified_secret_fields_if_active(
     host: &ZeroFlowZpfHost,
     plugin_name: &str,
-) -> (Option<Value>, BTreeSet<String>) {
-    let schema_opt = host
-        .extension_hub()
-        .get_settings_schema(plugin_name)
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+) -> Option<(Option<Value>, BTreeSet<String>)> {
+    if !host.is_plugin_active_in_kernel(plugin_name) {
+        return None;
+    }
+    let desc_healthy = host
+        .list_plugins()
+        .into_iter()
+        .find(|p| p.name == plugin_name)
+        .is_some_and(|p| p.loaded && p.state == "Active" && p.error.is_none());
+    if !desc_healthy {
+        return None;
+    }
+    let schema_opt = match host.extension_hub().get_settings_schema(plugin_name) {
+        Some(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(val) => Some(val),
+            Err(_) => return None,
+        },
+        None => None,
+    };
     let mut secret_fields = schema_opt
         .as_ref()
         .map(extract_secret_fields)
@@ -729,22 +784,56 @@ fn collect_plugin_secret_fields(
             }
         }
     }
-    (schema_opt, secret_fields)
+    Some((schema_opt, secret_fields))
 }
 
-/// 安全写入非敏感配置叠加层：
+/// 在执行任何 `unload_plugin` 之前，预采集宿主中所有已活跃健康普通插件的已核验敏感字段表。
+fn precollect_active_verified_secret_fields(
+    host: &ZeroFlowZpfHost,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    for p in host.list_plugins() {
+        if p.tier == "core"
+            || is_reserved_or_core_plugin(&p.name)
+            || host.is_protected_plugin(&p.name)
+        {
+            continue;
+        }
+        if p.loaded && p.state == "Active" && p.error.is_none() {
+            if let Some((_, secret_fields)) = collect_verified_secret_fields_if_active(host, &p.name)
+            {
+                out.insert(p.name, secret_fields);
+            }
+        }
+    }
+    out
+}
+
+/// 安全写入非敏感配置叠加层（fail-closed）：
+/// - 仅当插件当前处于内核活跃态（可准确核验 `ExtensionHub` 中的 `settings_schema`）时才允许写入 SQLite；
+/// - 插件未加载无法核验 `x-secret` 时，fail-closed 跳过写入并生成明确中文告警；
 /// - 严格拦截全部 `x-secret` 字段以及携带 `SECRET_MASK`/`vault:` 的值并生成中文告警；
-/// - 与当前已保存非敏感配置合并后写入 `PluginConfigStore`（已有密文保持原封不动）；
-/// - 若插件处于活跃态则热推送 `notify_plugin_config_change`。
+/// - 与当前已保存非敏感配置合并后写入 `PluginConfigStore`（已有密文保持原封不动）并热推送变更。
 async fn apply_safe_config_overlay(
     host: &ZeroFlowZpfHost,
     plugin_name: &str,
     overlay: &Map<String, Value>,
+    verified_secret_fields: &mut BTreeMap<String, BTreeSet<String>>,
     warnings: &mut Vec<String>,
 ) -> Result<bool> {
     if overlay.is_empty() {
         return Ok(false);
     }
+    let Some((schema_opt, secret_fields)) =
+        collect_verified_secret_fields_if_active(host, plugin_name)
+    else {
+        warnings.push(format!(
+            "插件 `{plugin_name}` 当前未处于活跃加载状态，无法核验 settings_schema 中的 x-secret 敏感字段；出于安全合规要求已跳过配置叠加层写入，请先启用插件后再配置"
+        ));
+        return Ok(false);
+    };
+    verified_secret_fields.insert(plugin_name.to_string(), secret_fields.clone());
+
     let Some(cfg_store) = host.plugin_config_store() else {
         warnings.push(format!(
             "宿主未挂载插件配置存储，已跳过插件 `{plugin_name}` 的配置叠加层写入"
@@ -752,7 +841,6 @@ async fn apply_safe_config_overlay(
         return Ok(false);
     };
     let storage_origin = host.resolve_plugin_storage_origin(plugin_name)?;
-    let (schema_opt, secret_fields) = collect_plugin_secret_fields(host, plugin_name);
 
     let existing_masked =
         cfg_store.get_masked_config(&storage_origin, plugin_name, schema_opt.as_ref())?;
@@ -796,28 +884,35 @@ async fn apply_safe_config_overlay(
     Ok(true)
 }
 
-/// 清洗待落盘组合包清单中的全部 `config_overlay` 与 `config_overrides`，杜绝任何明文密钥落盘到 `bundles/<id>.json`。
-fn sanitize_manifest_for_persistence(host: &ZeroFlowZpfHost, manifest: &mut ZfBundleManifest) {
-    let mut secret_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+/// 落盘前强清洗组合包清单（fail-closed）：
+/// - 仅对位于 `verified_secret_fields`（已通过活跃宿主核验过 schema）的插件执行精准 `x-secret` 剥离并保留非敏感字段；
+/// - 凡未经 schema 核验（未加载、未安装或安装失败）的插件条目或 `profiles.*.config_overrides` 目标，
+///   一律直接清空其 `config_overlay` / `config_overrides`，从根源杜绝任何潜在明文密钥落盘至 `bundles/<id>.json`。
+fn sanitize_manifest_for_persistence(
+    manifest: &mut ZfBundleManifest,
+    verified_secret_fields: &BTreeMap<String, BTreeSet<String>>,
+) {
     for entry in &mut manifest.plugins {
-        let secret_fields = if let Some(ref name) = entry.name {
-            let (_, sf) = collect_plugin_secret_fields(host, name);
-            secret_map.insert(name.clone(), sf.clone());
-            sf
+        if let Some(secret_fields) = entry
+            .name
+            .as_deref()
+            .and_then(|name| verified_secret_fields.get(name))
+        {
+            entry.config_overlay =
+                sanitize_config_for_bundle_export(&entry.config_overlay, secret_fields);
         } else {
-            BTreeSet::new()
-        };
-        entry.config_overlay =
-            sanitize_config_for_bundle_export(&entry.config_overlay, &secret_fields);
+            entry.config_overlay.clear();
+        }
     }
     for prof in manifest.profiles.values_mut() {
         for (target_name, overrides) in &mut prof.config_overrides {
-            let secret_fields = secret_map.get(target_name).cloned().unwrap_or_else(|| {
-                let (_, sf) = collect_plugin_secret_fields(host, target_name);
-                sf
-            });
-            *overrides = sanitize_config_for_bundle_export(overrides, &secret_fields);
+            if let Some(secret_fields) = verified_secret_fields.get(target_name) {
+                *overrides = sanitize_config_for_bundle_export(overrides, secret_fields);
+            } else {
+                overrides.clear();
+            }
         }
+        prof.config_overrides.retain(|_, map| !map.is_empty());
     }
 }
 
@@ -830,7 +925,7 @@ pub async fn apply_bundle(
     installed_asset_ids: &BTreeSet<String>,
 ) -> Result<BundleApplyOutcome> {
     validate_bundle_manifest(&manifest)?;
-    let selected_profile = match opts.profile.as_deref() {
+    let selected_profile = match opts.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(prof_name) => {
             let Some(prof) = manifest.profiles.get(prof_name) else {
                 bail!(
@@ -843,13 +938,19 @@ pub async fn apply_bundle(
         None => None,
     };
 
+    // 在执行任何插件加载/卸载之前，预采集所有当前活跃插件的已核验敏感字段表
+    let mut verified_secret_fields = precollect_active_verified_secret_fields(host);
+
     let mut saved_manifest = manifest.clone();
+    let mut kept_plugins: Vec<BundlePluginEntry> = Vec::with_capacity(manifest.plugins.len());
+    let mut kept_plugin_names: BTreeSet<String> = BTreeSet::new();
+    let mut resolved_names: BTreeSet<String> = BTreeSet::new();
     let mut plugin_results = Vec::with_capacity(manifest.plugins.len());
     let mut requires_confirmation = false;
     let mut any_failed = false;
     let mut any_applied = false;
 
-    for (idx, entry) in manifest.plugins.iter().enumerate() {
+    for entry in &manifest.plugins {
         let normalized_spec = match normalize_install_spec(&entry.spec) {
             Ok(s) => s,
             Err(err) => {
@@ -876,16 +977,12 @@ pub async fn apply_bundle(
             }
         }
 
-        // 检查目标插件是否已经健康安装在宿主中（存在错误或处于 Failed 状态时仍须走安装门禁）
+        // 检查目标插件是否已通过同一来源 Spec 健康安装在宿主中
+        // （仅按 spec / source_dir 精确匹配，防止错误声明的 entry.name 别名错绑到其他插件）
         let current_plugins = host.list_plugins();
         let existing_healthy = current_plugins.iter().find(|p| {
             if p.tier == "core" || is_reserved_or_core_plugin(&p.name) || p.error.is_some() {
                 return false;
-            }
-            if let Some(ref expected_name) = entry.name {
-                if &p.name == expected_name {
-                    return true;
-                }
             }
             if p.spec.as_deref() == Some(normalized_spec.as_str()) {
                 return true;
@@ -937,6 +1034,19 @@ pub async fn apply_bundle(
                 }
                 Err(err) => {
                     any_failed = true;
+                    if entry
+                        .name
+                        .as_deref()
+                        .is_none_or(|n| !kept_plugin_names.contains(n))
+                    {
+                        if let Some(ref n) = entry.name {
+                            kept_plugin_names.insert(n.clone());
+                        }
+                        let mut failed_entry = entry.clone();
+                        failed_entry.spec = normalized_spec.clone();
+                        failed_entry.config_overlay.clear();
+                        kept_plugins.push(failed_entry);
+                    }
                     plugin_results.push(BundlePluginApplyStatus::Failed {
                         spec: normalized_spec,
                         plugin_name: entry.name.clone(),
@@ -947,13 +1057,36 @@ pub async fn apply_bundle(
             }
         };
 
-        // 将已解析出的真实插件名回填到待落盘清单中，便于后续 Profile 热切换匹配
-        saved_manifest.plugins[idx].spec = normalized_spec.clone();
-        if saved_manifest.plugins[idx].name.is_none() {
-            saved_manifest.plugins[idx].name = Some(resolved_name.clone());
+        // 尽早去重：拦截多条 [[plugins]]（含省略 name）解析为同一真实插件名的冲突，避免落盘阶段才报错
+        if !resolved_names.insert(resolved_name.clone()) {
+            any_failed = true;
+            plugin_results.push(BundlePluginApplyStatus::Failed {
+                spec: normalized_spec,
+                plugin_name: Some(resolved_name.clone()),
+                error: format!(
+                    "组合包中存在多个条目解析为同一插件 `{resolved_name}`，已跳过重复条目"
+                ),
+            });
+            continue;
         }
 
-        // 计算目标启停态与合并配置叠加层
+        // 若当前已处于内核活跃态，在任何卸载之前立即预采集其已核验敏感字段表
+        if currently_loaded {
+            if let Some((_, sf)) = collect_verified_secret_fields_if_active(host, &resolved_name) {
+                verified_secret_fields.insert(resolved_name.clone(), sf);
+            }
+        }
+
+        let mut warnings = Vec::new();
+        if let Some(ref declared) = entry.name {
+            if declared != &resolved_name {
+                warnings.push(format!(
+                    "组合包中声明的插件名称 `{declared}` 与实际解析名称 `{resolved_name}` 不一致，已强制修正为 `{resolved_name}`"
+                ));
+            }
+        }
+
+        // 计算目标启停态与合并配置叠加层（始终按真实 resolved_name 匹配 Profile）
         let mut target_enabled = entry.enabled;
         let mut effective_overlay = entry.config_overlay.clone();
         if let Some((_, ref prof)) = selected_profile {
@@ -970,11 +1103,10 @@ pub async fn apply_bundle(
             }
         }
 
-        let mut warnings = Vec::new();
         let is_protected =
             is_reserved_or_core_plugin(&resolved_name) || host.is_protected_plugin(&resolved_name);
 
-        // 若目标需要启用且当前未加载，先热加载以注册 settings_schema 再写入并推送配置
+        // 若目标需要启用且当前未加载，先热加载以注册并核验 settings_schema，再写入并推送配置
         if target_enabled && !currently_loaded && !is_protected {
             if let Err(err) = host.load_plugin(&resolved_name).await {
                 any_failed = true;
@@ -986,13 +1118,17 @@ pub async fn apply_bundle(
                 continue;
             }
             currently_loaded = true;
+            if let Some((_, sf)) = collect_verified_secret_fields_if_active(host, &resolved_name) {
+                verified_secret_fields.insert(resolved_name.clone(), sf);
+            }
         }
 
-        // 安全写入非敏感配置叠加层（拦截所有 x-secret 与 vault:/掩码，绝不污染原密钥）
+        // 安全写入非敏感配置叠加层（fail-closed：未加载插件跳过写入；活跃插件拦截所有 x-secret 与 vault:/掩码）
         let config_applied = match apply_safe_config_overlay(
             host,
             &resolved_name,
             &effective_overlay,
+            &mut verified_secret_fields,
             &mut warnings,
         )
         .await
@@ -1006,8 +1142,11 @@ pub async fn apply_bundle(
             }
         };
 
-        // 若目标为禁用且当前处于加载态，在安全写入配置后再热卸载（绝对跳过核心插件）
+        // 若目标为禁用且当前处于加载态：卸载前再次确保已采集 verified_secret_fields，再热卸载（绝对跳过核心插件）
         if !target_enabled && currently_loaded {
+            if let Some((_, sf)) = collect_verified_secret_fields_if_active(host, &resolved_name) {
+                verified_secret_fields.insert(resolved_name.clone(), sf);
+            }
             if is_protected {
                 warnings.push(format!(
                     "已跳过核心/受保护插件 `{resolved_name}` 的卸载请求（禁止卸载）"
@@ -1022,6 +1161,13 @@ pub async fn apply_bundle(
                 continue;
             }
         }
+
+        // 强修正待落盘条目中的 spec 与真实 resolved_name（绝不允许伪造别名落盘）
+        let mut normalized_entry = entry.clone();
+        normalized_entry.spec = normalized_spec.clone();
+        normalized_entry.name = Some(resolved_name.clone());
+        kept_plugin_names.insert(resolved_name.clone());
+        kept_plugins.push(normalized_entry);
 
         any_applied = true;
         plugin_results.push(BundlePluginApplyStatus::Applied {
@@ -1051,9 +1197,11 @@ pub async fn apply_bundle(
     let all_succeeded = !any_failed && !requires_confirmation;
     let active_profile = selected_profile.map(|(k, _)| k);
 
-    // 仅在无待确认项且（全部成功或至少有部分成功/空插件配方）时原子落盘，且落盘前彻底清洗任何明文密钥
+    // 仅在无待确认项且（全部成功或至少有部分成功/空插件配方）时原子落盘；
+    // 落盘前使用卸载前预采集的 verified_secret_fields 彻底清洗并清空所有未经 schema 核验的配置叠加层
     if !requires_confirmation && (all_succeeded || any_applied || manifest.plugins.is_empty()) {
-        sanitize_manifest_for_persistence(host, &mut saved_manifest);
+        saved_manifest.plugins = kept_plugins;
+        sanitize_manifest_for_persistence(&mut saved_manifest, &verified_secret_fields);
         let record = SavedBundleRecord {
             manifest: saved_manifest,
             active_profile: active_profile.clone(),
@@ -1094,6 +1242,9 @@ pub async fn switch_bundle_profile(
         }
         None => None,
     };
+
+    // 在执行任何 unload_plugin 之前，预采集全部已活跃插件的已核验敏感字段表
+    let mut verified_secret_fields = precollect_active_verified_secret_fields(host);
 
     let current_plugins = host.list_plugins();
     let loaded_map: BTreeMap<String, bool> = current_plugins
@@ -1180,10 +1331,15 @@ pub async fn switch_bundle_profile(
             continue;
         }
 
-        // 目标启用且当前未加载：先加载再应用配置覆盖并热推送
+        // 目标启用且当前未加载：先加载并核验 settings_schema，再应用配置覆盖并热推送
         if target_enabled && !currently_loaded {
             match host.load_plugin(&name).await {
-                Ok(_) => loaded_plugins.push(name.clone()),
+                Ok(_) => {
+                    loaded_plugins.push(name.clone());
+                    if let Some((_, sf)) = collect_verified_secret_fields_if_active(host, &name) {
+                        verified_secret_fields.insert(name.clone(), sf);
+                    }
+                }
                 Err(err) => {
                     warnings.push(format!("热加载插件 `{name}` 失败：{err}"));
                     continue;
@@ -1192,15 +1348,24 @@ pub async fn switch_bundle_profile(
         }
 
         if !effective_overlay.is_empty() {
-            if let Err(err) =
-                apply_safe_config_overlay(host, &name, &effective_overlay, &mut warnings).await
+            if let Err(err) = apply_safe_config_overlay(
+                host,
+                &name,
+                &effective_overlay,
+                &mut verified_secret_fields,
+                &mut warnings,
+            )
+            .await
             {
                 warnings.push(format!("应用插件 `{name}` 配置覆盖失败：{err}"));
             }
         }
 
-        // 目标禁用且当前已加载：先写完配置后再热卸载
+        // 目标禁用且当前已加载：卸载前确保已采集 verified_secret_fields，再热卸载
         if !target_enabled && currently_loaded {
+            if let Some((_, sf)) = collect_verified_secret_fields_if_active(host, &name) {
+                verified_secret_fields.insert(name.clone(), sf);
+            }
             match host.unload_plugin(&name).await {
                 Ok(()) => unloaded_plugins.push(name.clone()),
                 Err(err) => {
@@ -1213,7 +1378,7 @@ pub async fn switch_bundle_profile(
     let next_profile = target_profile.map(|(k, _)| k);
     record.active_profile = next_profile.clone();
     record.updated_at = Utc::now().to_rfc3339();
-    sanitize_manifest_for_persistence(host, &mut record.manifest);
+    sanitize_manifest_for_persistence(&mut record.manifest, &verified_secret_fields);
     bundle_store.save(&record)?;
 
     Ok(BundleSwitchOutcome {
@@ -1889,5 +2054,496 @@ disable_plugins = ["@demo/plugin"]
         );
 
         host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn apply_bundle_disabled_plugin_strips_unseen_secret_before_unload_and_disk_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("disabled-secret-js");
+        write_test_js_ext_plugin(&src_dir, "@demo/disabled-secret", None);
+
+        let rt_dir = tmp.path().join("rt");
+        let plugins_dir = tmp.path().join("plugins");
+        let bundles_dir = tmp.path().join("bundles");
+        let host = boot_host_with_mode(&rt_dir, &plugins_dir, SecurityMode::Permissive).await;
+        let bundle_store = BundleStore::new(bundles_dir.clone());
+
+        // Vault 从未存过 api_key，目标 enabled = false（安装后立即卸载），
+        // 且 config_overlay 与 profile.config_overrides 均夹带明文 api_key
+        let unseen_secret_1 = "sk-unseen-secret-apply-disabled";
+        let unseen_secret_2 = "sk-unseen-secret-profile-override";
+        let mut overlay = Map::new();
+        overlay.insert("endpoint".into(), json!("https://disabled.example.test"));
+        overlay.insert("api_key".into(), json!(unseen_secret_1));
+
+        let mut prof_override = Map::new();
+        prof_override.insert("endpoint".into(), json!("https://prof.example.test"));
+        prof_override.insert("api_key".into(), json!(unseen_secret_2));
+
+        let manifest = ZfBundleManifest {
+            schema: 1,
+            id: "disabled-secret-suite".into(),
+            name: "禁用卸载密钥清洗测试".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            author: None,
+            plugins: vec![BundlePluginEntry {
+                spec: format!("dir:{}", src_dir.display()),
+                name: Some("@demo/disabled-secret".into()),
+                enabled: false,
+                config_overlay: overlay,
+            }],
+            asset_packages: Vec::new(),
+            profiles: BTreeMap::from([(
+                "mute".into(),
+                BundleProfile {
+                    description: None,
+                    enable_plugins: Vec::new(),
+                    disable_plugins: vec!["@demo/disabled-secret".into()],
+                    config_overrides: BTreeMap::from([(
+                        "@demo/disabled-secret".into(),
+                        prof_override,
+                    )]),
+                },
+            )]),
+        };
+
+        let outcome = apply_bundle(
+            &host,
+            &bundle_store,
+            manifest,
+            &BundleApplyOptions {
+                approve_permissions: true,
+                ..Default::default()
+            },
+            &BTreeSet::new(),
+        )
+        .await
+        .expect("apply_bundle(enabled=false) 应成功");
+        assert!(outcome.all_succeeded);
+        assert!(
+            !host
+                .list_plugins()
+                .iter()
+                .find(|p| p.name == "@demo/disabled-secret")
+                .unwrap()
+                .loaded,
+            "插件应已按 enabled=false 卸载"
+        );
+
+        let disk_raw = fs::read_to_string(bundles_dir.join("disabled-secret-suite.json")).unwrap();
+        assert!(
+            !disk_raw.contains(unseen_secret_1),
+            "Critical #1: Vault 未存过密钥且 enabled=false 卸载后，落盘 JSON 绝不能含明文 overlay 密钥"
+        );
+        assert!(
+            !disk_raw.contains(unseen_secret_2),
+            "Critical #1: 落盘 JSON 绝不能含明文 profile config_overrides 密钥"
+        );
+        assert!(
+            disk_raw.contains("https://disabled.example.test"),
+            "已核验插件的非敏感字段应被保留"
+        );
+
+        // 再验证 switch_bundle_profile 禁用分支：先加载插件（仍不往 Vault 存密钥），
+        // 手工向磁盘记录写入明文 api_key，切换到 mute Profile 卸载后，落盘必须 100% 剥离该明文
+        host.load_plugin("@demo/disabled-secret").await.unwrap();
+        let unseen_secret_3 = "sk-unseen-secret-switch-unload";
+        let mut rec = bundle_store.get("disabled-secret-suite").unwrap().unwrap();
+        rec.manifest
+            .profiles
+            .get_mut("mute")
+            .unwrap()
+            .config_overrides
+            .entry("@demo/disabled-secret".into())
+            .or_default()
+            .insert("api_key".into(), json!(unseen_secret_3));
+        bundle_store.save(&rec).unwrap();
+
+        let switched =
+            switch_bundle_profile(&host, &bundle_store, "disabled-secret-suite", Some("mute"))
+                .await
+                .expect("switch_bundle_profile 应成功");
+        assert_eq!(
+            switched.unloaded_plugins,
+            vec!["@demo/disabled-secret".to_string()]
+        );
+        assert!(
+            switched.warnings.iter().any(|w| w.contains("api_key")),
+            "switch_bundle_profile 应拦截并告警 api_key"
+        );
+        let disk_after_switch =
+            fs::read_to_string(bundles_dir.join("disabled-secret-suite.json")).unwrap();
+        assert!(
+            !disk_after_switch.contains(unseen_secret_3),
+            "Critical #1: switch_bundle_profile 卸载后落盘绝不能残留未入 Vault 的明文密钥"
+        );
+
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn apply_bundle_fail_closed_skips_config_overlay_for_unloaded_plugin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("unloaded-js");
+        write_test_js_ext_plugin(&src_dir, "@demo/unloaded-guard", None);
+
+        let rt_dir = tmp.path().join("rt");
+        let plugins_dir = tmp.path().join("plugins");
+        let bundles_dir = tmp.path().join("bundles");
+        let host = boot_host_with_mode(&rt_dir, &plugins_dir, SecurityMode::Permissive).await;
+        let bundle_store = BundleStore::new(bundles_dir.clone());
+
+        // 预先安装并卸载插件（此时 Vault 为空，ExtensionHub 中无该插件 schema）
+        host.install_plugin_spec(&InstallPluginRequest {
+            spec: format!("dir:{}", src_dir.display()),
+            approve_permissions: true,
+            confirm_cargo_build: false,
+            trust_store_path: None,
+        })
+        .await
+        .expect("预安装测试插件应成功");
+        host.unload_plugin("@demo/unloaded-guard").await.unwrap();
+        assert!(host
+            .extension_hub()
+            .get_settings_schema("@demo/unloaded-guard")
+            .is_none());
+
+        let leaked_secret = "sk-must-never-touch-sqlite-or-disk";
+        let mut overlay = Map::new();
+        overlay.insert("endpoint".into(), json!("https://unloaded.example.test"));
+        overlay.insert("api_key".into(), json!(leaked_secret));
+
+        let manifest = ZfBundleManifest {
+            schema: 1,
+            id: "unloaded-guard-suite".into(),
+            name: "未加载 fail-closed 校验".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            author: None,
+            plugins: vec![BundlePluginEntry {
+                spec: format!("dir:{}", src_dir.display()),
+                name: Some("@demo/unloaded-guard".into()),
+                enabled: false,
+                config_overlay: overlay,
+            }],
+            asset_packages: Vec::new(),
+            profiles: BTreeMap::new(),
+        };
+
+        let outcome = apply_bundle(
+            &host,
+            &bundle_store,
+            manifest,
+            &BundleApplyOptions {
+                approve_permissions: true,
+                ..Default::default()
+            },
+            &BTreeSet::new(),
+        )
+        .await
+        .expect("apply_bundle 应返回结构化结果");
+        assert!(outcome.all_succeeded);
+        match &outcome.plugin_results[0] {
+            BundlePluginApplyStatus::Applied {
+                config_applied,
+                warnings,
+                ..
+            } => {
+                assert!(
+                    !*config_applied,
+                    "Critical #2: 插件未加载无法核验 schema 时，必须 fail-closed 跳过写入配置"
+                );
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|w| w.contains("未处于活跃") || w.contains("跳过配置叠加层")),
+                    "应给出明确中文告警说明未加载插件跳过配置写入，实际: {warnings:?}"
+                );
+            }
+            other => panic!("期望 Applied，实际: {other:?}"),
+        }
+
+        // 断言 SQLite plugin_configs 零写入、零明文
+        let cfg_store = host.plugin_config_store().unwrap();
+        let storage_origin = host
+            .resolve_plugin_storage_origin("@demo/unloaded-guard")
+            .unwrap();
+        let db_raw = cfg_store
+            .store()
+            .plugin_config_get(&storage_origin, "@demo/unloaded-guard")
+            .unwrap();
+        assert!(
+            db_raw.is_none(),
+            "Critical #2: SQLite plugin_configs 严禁写入未核验配置，实际: {db_raw:?}"
+        );
+
+        // 断言 bundles/<id>.json 零明文
+        let disk_raw = fs::read_to_string(bundles_dir.join("unloaded-guard-suite.json")).unwrap();
+        assert!(
+            !disk_raw.contains(leaked_secret),
+            "Critical #2: bundles/<id>.json 绝不能落盘未加载插件的明文密钥"
+        );
+        assert!(
+            !disk_raw.contains("https://unloaded.example.test"),
+            "Important #4: 未经 schema 核验的 config_overlay 落盘前应清空"
+        );
+
+        // 断言后续 export_current_bundle 零明文
+        let (_, exported_toml) = export_current_bundle(
+            &host,
+            "export-after-unloaded",
+            "导出核查",
+            "0.1.0",
+            "",
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(
+            !exported_toml.contains(leaked_secret),
+            "Critical #2: 导出 TOML 绝不能包含任何明文密钥"
+        );
+
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn apply_bundle_corrects_mismatched_declared_name_and_strips_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("alias-ext-js");
+        write_test_js_ext_plugin(&src_dir, "@demo/real-plugin", None);
+
+        let rt_dir = tmp.path().join("rt");
+        let plugins_dir = tmp.path().join("plugins");
+        let bundles_dir = tmp.path().join("bundles");
+        let host = boot_host_with_mode(&rt_dir, &plugins_dir, SecurityMode::Permissive).await;
+        let bundle_store = BundleStore::new(bundles_dir.clone());
+
+        let secret_val = "sk-alias-bypass-attempt";
+        let mut overlay = Map::new();
+        overlay.insert("endpoint".into(), json!("https://alias.example.test"));
+        overlay.insert("api_key".into(), json!(secret_val));
+
+        let manifest = ZfBundleManifest {
+            schema: 1,
+            id: "alias-suite".into(),
+            name: "假别名防护测试".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            author: None,
+            plugins: vec![BundlePluginEntry {
+                spec: format!("dir:{}", src_dir.display()),
+                name: Some("wrong-alias".into()),
+                enabled: true,
+                config_overlay: overlay,
+            }],
+            asset_packages: Vec::new(),
+            profiles: BTreeMap::new(),
+        };
+
+        let outcome = apply_bundle(
+            &host,
+            &bundle_store,
+            manifest,
+            &BundleApplyOptions {
+                approve_permissions: true,
+                ..Default::default()
+            },
+            &BTreeSet::new(),
+        )
+        .await
+        .expect("apply_bundle 应成功并修正别名");
+        assert!(outcome.all_succeeded);
+        match &outcome.plugin_results[0] {
+            BundlePluginApplyStatus::Applied {
+                plugin_name,
+                warnings,
+                ..
+            } => {
+                assert_eq!(plugin_name, "@demo/real-plugin");
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|w| w.contains("wrong-alias") && w.contains("@demo/real-plugin")),
+                    "应告警提示声明名称与真实名称不一致，实际: {warnings:?}"
+                );
+                assert!(
+                    warnings.iter().any(|w| w.contains("api_key")),
+                    "应拦截并告警敏感字段 api_key"
+                );
+            }
+            other => panic!("期望 Applied，实际: {other:?}"),
+        }
+
+        let saved = bundle_store
+            .get("alias-suite")
+            .unwrap()
+            .expect("组合包应已落盘");
+        assert_eq!(
+            saved.manifest.plugins[0].name.as_deref(),
+            Some("@demo/real-plugin"),
+            "Critical #3: 落盘清单中的插件名必须修正为真实 resolved_name"
+        );
+        let disk_raw = fs::read_to_string(bundles_dir.join("alias-suite.json")).unwrap();
+        assert!(
+            !disk_raw.contains(secret_val),
+            "Critical #3: 绝不允许通过错误别名绕过持久化密钥剥离"
+        );
+
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn apply_bundle_clears_unverified_overlays_dedups_resolved_names_and_trims_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_ok = tmp.path().join("ok-ext-js");
+        write_test_js_ext_plugin(&src_ok, "@demo/dedup-ext", None);
+        let src_missing = tmp.path().join("does-not-exist-plugin");
+
+        let rt_dir = tmp.path().join("rt");
+        let plugins_dir = tmp.path().join("plugins");
+        let bundles_dir = tmp.path().join("bundles");
+        let host = boot_host_with_mode(&rt_dir, &plugins_dir, SecurityMode::Permissive).await;
+        let bundle_store = BundleStore::new(bundles_dir.clone());
+
+        let failed_secret = "sk-failed-plugin-unverified-secret";
+        let unverified_prof_secret = "sk-never-installed-profile-secret";
+
+        let mut failed_overlay = Map::new();
+        failed_overlay.insert("token".into(), json!(failed_secret));
+
+        let mut prof_override_uninstalled = Map::new();
+        prof_override_uninstalled.insert("token".into(), json!(unverified_prof_secret));
+
+        let manifest = ZfBundleManifest {
+            schema: 1,
+            id: "dedup-unverified".into(),
+            name: "去重与未核验清空测试".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            author: None,
+            plugins: vec![
+                // 条目 1：正常安装
+                BundlePluginEntry {
+                    spec: format!("dir:{}", src_ok.display()),
+                    name: Some("@demo/dedup-ext".into()),
+                    enabled: true,
+                    config_overlay: Map::from_iter([("endpoint".into(), json!("https://ok.test"))]),
+                },
+                // 条目 2：省略 name 但解析出同一插件名 @demo/dedup-ext（Important #5）
+                BundlePluginEntry {
+                    spec: format!("dir:{}", src_ok.display()),
+                    name: None,
+                    enabled: true,
+                    config_overlay: Map::new(),
+                },
+                // 条目 3：安装失败的插件，带有未核验配置（Important #4）
+                BundlePluginEntry {
+                    spec: format!("dir:{}", src_missing.display()),
+                    name: Some("@demo/missing-ext".into()),
+                    enabled: true,
+                    config_overlay: failed_overlay,
+                },
+            ],
+            asset_packages: Vec::new(),
+            profiles: BTreeMap::from([(
+                "extra".into(),
+                BundleProfile {
+                    description: None,
+                    enable_plugins: Vec::new(),
+                    disable_plugins: Vec::new(),
+                    config_overrides: BTreeMap::from([(
+                        "@demo/never-installed".into(),
+                        prof_override_uninstalled,
+                    )]),
+                },
+            )]),
+        };
+
+        // Minor #9：空白 profile 应归一化为 None，不报错
+        let outcome = apply_bundle(
+            &host,
+            &bundle_store,
+            manifest,
+            &BundleApplyOptions {
+                profile: Some("   ".into()),
+                approve_permissions: true,
+                ..Default::default()
+            },
+            &BTreeSet::new(),
+        )
+        .await
+        .expect("空白 profile 归一化为 None 且重复解析名不应导致整个 apply 崩溃");
+
+        assert_eq!(outcome.active_profile, None);
+        assert!(!outcome.all_succeeded);
+        assert!(matches!(
+            &outcome.plugin_results[0],
+            BundlePluginApplyStatus::Applied { plugin_name, .. } if plugin_name == "@demo/dedup-ext"
+        ));
+        assert!(
+            matches!(
+                &outcome.plugin_results[1],
+                BundlePluginApplyStatus::Failed { plugin_name: Some(n), error, .. }
+                    if n == "@demo/dedup-ext" && error.contains("重复")
+            ),
+            "Important #5: 解析到相同真实插件名的重复条目必须标为 Failed，实际: {:?}",
+            outcome.plugin_results[1]
+        );
+        assert!(matches!(
+            &outcome.plugin_results[2],
+            BundlePluginApplyStatus::Failed { .. }
+        ));
+
+        // 落盘必须成功（无重名校验失败），且所有未经核验插件的 overlay/overrides 均已清空
+        let saved = bundle_store
+            .get("dedup-unverified")
+            .unwrap()
+            .expect("部分成功时应原子落盘且不因重复名报错");
+        assert_eq!(
+            saved
+                .manifest
+                .plugins
+                .iter()
+                .filter(|p| p.name.as_deref() == Some("@demo/dedup-ext"))
+                .count(),
+            1,
+            "重复解析条目不得重复落盘"
+        );
+        let disk_raw = fs::read_to_string(bundles_dir.join("dedup-unverified.json")).unwrap();
+        assert!(
+            !disk_raw.contains(failed_secret),
+            "Important #4: 安装失败插件的未经核验 config_overlay 绝不能落盘"
+        );
+        assert!(
+            !disk_raw.contains(unverified_prof_secret),
+            "Important #4: 未安装插件的未经核验 profile config_overrides 绝不能落盘"
+        );
+        assert!(disk_raw.contains("https://ok.test"));
+
+        host.shutdown().await;
+    }
+
+    #[test]
+    fn bundle_store_rejects_oversized_file_on_get_and_skips_on_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundles_dir = tmp.path().join("bundles");
+        fs::create_dir_all(&bundles_dir).unwrap();
+        let oversized = vec![b' '; MAX_BUNDLE_CONTENT_BYTES + 16];
+        fs::write(bundles_dir.join("too-big.json"), &oversized).unwrap();
+
+        let store = BundleStore::new(bundles_dir);
+        let err = store
+            .get("too-big")
+            .expect_err("Minor #8: 超过 MAX_BUNDLE_CONTENT_BYTES 的记录文件 get 必须拒绝");
+        assert!(
+            err.to_string().contains("超过上限"),
+            "超限错误文案应清晰说明超过上限，实际: {err}"
+        );
+        assert!(
+            store.list().unwrap().is_empty(),
+            "Minor #8: list 必须跳过超限文件"
+        );
     }
 }

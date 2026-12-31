@@ -2230,7 +2230,7 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
                     if !meta.is_file() {
                         bail!("组合包路径 `{}` 不是普通文件", file.display());
                     }
-                    if meta.len() as usize > zf_host::MAX_BUNDLE_CONTENT_BYTES {
+                    if meta.len() > zf_host::MAX_BUNDLE_CONTENT_BYTES as u64 {
                         bail!(
                             "组合包文件 `{}` 体积（{} 字节）超过上限（最大 {} 字节）",
                             file.display(),

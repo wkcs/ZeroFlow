@@ -3290,7 +3290,7 @@ impl ZeroFlowZpfHost {
         Ok(())
     }
 
-    fn is_plugin_active_in_kernel(&self, name: &str) -> bool {
+    pub(crate) fn is_plugin_active_in_kernel(&self, name: &str) -> bool {
         self.embedded
             .kernel()
             .status()

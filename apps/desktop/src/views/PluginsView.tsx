@@ -270,6 +270,9 @@ export function PluginsView({
   const [bundlesLoading, setBundlesLoading] = useState(false);
   const [profileSelections, setProfileSelections] = useState<Record<string, string>>({});
   const [switchingBundleId, setSwitchingBundleId] = useState<string | null>(null);
+  const [switchWarningsByBundle, setSwitchWarningsByBundle] = useState<Record<string, string[]>>(
+    {}
+  );
 
   const [applyContent, setApplyContent] = useState("");
   const [applyProfile, setApplyProfile] = useState("");
@@ -288,6 +291,16 @@ export function PluginsView({
   const [exportingBundle, setExportingBundle] = useState(false);
   const [exportedBundle, setExportedBundle] = useState<ExportPluginBundleResult | null>(null);
   const [copiedBundleToml, setCopiedBundleToml] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const loadExtensions = useCallback(async () => {
     try {
@@ -547,11 +560,15 @@ export function PluginsView({
       await syncRuntimesAfterChange();
       await loadSavedBundles();
       const profileLabel = outcome.active_profile ?? "默认基础配置";
+      setSwitchWarningsByBundle((prev) => ({
+        ...prev,
+        [record.manifest.id]: outcome.warnings,
+      }));
       toast.ok(
         `已切换组合包「${record.manifest.name}」至 ${profileLabel}（加载 ${outcome.loaded_plugins.length} 项、卸载 ${outcome.unloaded_plugins.length} 项）`
       );
       if (outcome.warnings.length > 0) {
-        toast.warn(outcome.warnings[0]);
+        toast.warn(outcome.warnings.join("；"));
       }
     } catch (e) {
       toast.err(String(e));
@@ -629,9 +646,15 @@ export function PluginsView({
     if (!exportedBundle?.toml_content) return;
     try {
       await navigator.clipboard.writeText(exportedBundle.toml_content);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
       setCopiedBundleToml(true);
       toast.ok("已复制组合包 TOML 配方到剪贴板");
-      window.setTimeout(() => setCopiedBundleToml(false), 1800);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedBundleToml(false);
+        copyTimerRef.current = null;
+      }, 1800);
     } catch {
       toast.err("写入剪贴板失败，请手动全选复制");
     }
@@ -890,6 +913,19 @@ export function PluginsView({
           BundleApplyOutcome["plugin_results"][number],
           { status: "cargo_build_confirmation_required" }
         > => item.status === "cargo_build_confirmation_required"
+      ),
+    [applyOutcome]
+  );
+
+  const pendingBundleFailed = useMemo(
+    () =>
+      (applyOutcome?.plugin_results ?? []).filter(
+        (
+          item
+        ): item is Extract<
+          BundleApplyOutcome["plugin_results"][number],
+          { status: "failed" }
+        > => item.status === "failed"
       ),
     [applyOutcome]
   );
@@ -2246,6 +2282,19 @@ export function PluginsView({
                           </Button>
                         </div>
                       )}
+
+                      {(switchWarningsByBundle[rec.manifest.id]?.length ?? 0) > 0 && (
+                        <NoticeBanner
+                          tone="warn"
+                          icon={<AlertTriangle size={14} strokeWidth={1.5} />}
+                        >
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                            {switchWarningsByBundle[rec.manifest.id].map((warning, wi) => (
+                              <div key={wi}>{warning}</div>
+                            ))}
+                          </div>
+                        </NoticeBanner>
+                      )}
                     </div>
                   );
                 })
@@ -2394,6 +2443,37 @@ export function PluginsView({
                       ))}
                     </div>
                   ))}
+
+                  {pendingBundleFailed.map((item, idx) => (
+                    <div
+                      key={`confirm-failed:${item.spec}:${idx}`}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                        padding: 8,
+                        borderRadius: "var(--zf-radius-sm)",
+                        background: "var(--zf-bg-elevated)",
+                        border: "1px solid var(--zf-border-subtle)",
+                        fontSize: "var(--zf-text-xs)",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <Badge variant="err">失败</Badge>
+                        <code className="zf-mono">{item.plugin_name || item.spec}</code>
+                      </div>
+                      <div style={{ color: "var(--zf-err)" }}>{item.error}</div>
+                    </div>
+                  ))}
+
+                  {applyOutcome.asset_warnings.length > 0 && (
+                    <NoticeBanner
+                      tone="warn"
+                      icon={<AlertTriangle size={14} strokeWidth={1.5} />}
+                    >
+                      {applyOutcome.asset_warnings.join("；")}
+                    </NoticeBanner>
+                  )}
 
                   <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                     <Button
