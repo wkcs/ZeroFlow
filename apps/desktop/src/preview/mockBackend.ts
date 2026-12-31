@@ -42,10 +42,13 @@ import type {
   GraphPatchTx,
   HostInfo,
   IndexedCommand,
+  IndexedUiSlot,
   IndexedWorkflowNode,
   InlineCommentThread,
   InstallPluginRequest,
   InstallPluginResponse,
+  InvokePluginUiActionInput,
+  InvokePluginUiActionResult,
   MarketEntry,
   McpTestResult,
   MergedConfigPreview,
@@ -69,6 +72,7 @@ import type {
   RemoteProfile,
   RemoteProfileInput,
   RemoteTarget,
+  RenderPluginUiInput,
   ResiliencePolicy,
   RsiProposalRecord,
   RuntimeConfigInput,
@@ -95,6 +99,7 @@ import type {
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
+  UiSlotKind,
   WatchdogHealthItem,
   WindowContext,
   WorkflowValidationResult,
@@ -638,6 +643,7 @@ const state: {
   pluginExtensions: Record<string, PluginExtensionSnapshot>;
   pluginConfigs: Record<string, Record<string, unknown>>;
   pluginSecrets: Record<string, Record<string, string>>;
+  pluginUiState: Record<string, { syncCount: number; lastSyncedAt: string; lastAction: string }>;
   agents: AgentProfile[];
   sharedSkills: SharedSkill[];
   sharedMcps: SharedMcpServer[];
@@ -2276,6 +2282,41 @@ const state: {
           output_schema_json: JSON.stringify({ type: "object" }),
         },
       ],
+      ui_slots: [
+        {
+          plugin_name: "zf.ext.pr-summary",
+          plugin_slug: "zf_ext_pr_summary",
+          slot_id: "pr-overview",
+          kind: "sidebar",
+          layer: "declarative",
+          title: "PR 洞察",
+          icon: "git-pull-request",
+          entry_rel_path: null,
+          order: 10,
+        },
+        {
+          plugin_name: "zf.ext.pr-summary",
+          plugin_slug: "zf_ext_pr_summary",
+          slot_id: "pr-status",
+          kind: "statusbar-item",
+          layer: "declarative",
+          title: "PR 检查",
+          icon: "activity",
+          entry_rel_path: null,
+          order: 10,
+        },
+        {
+          plugin_name: "zf.ext.pr-summary",
+          plugin_slug: "zf_ext_pr_summary",
+          slot_id: "pr-drawer",
+          kind: "drawer-tab",
+          layer: "declarative",
+          title: "PR 审查清单",
+          icon: "list-checks",
+          entry_rel_path: null,
+          order: 20,
+        },
+      ],
       settings_schema_json: JSON.stringify({
         type: "object",
         required: ["default_base_branch"],
@@ -2322,6 +2363,13 @@ const state: {
   pluginSecrets: {
     "zf.ext.pr-summary": {
       github_token: "ghp_mock_encrypted_secret_token",
+    },
+  },
+  pluginUiState: {
+    "zf.ext.pr-summary": {
+      syncCount: 1,
+      lastSyncedAt: "刚刚",
+      lastAction: "初始化检查完成",
     },
   },
   agents: [
@@ -4094,6 +4142,7 @@ export const mockBackend = {
     delete state.pluginExtensions[name];
     delete state.pluginConfigs[name];
     delete state.pluginSecrets[name];
+    delete state.pluginUiState[name];
     if (typeof window !== "undefined") {
       window.dispatchEvent(
         new CustomEvent("zf:mock-event", {
@@ -4415,6 +4464,214 @@ export const mockBackend = {
     }
     out.sort((a, b) => a.node_type.localeCompare(b.node_type));
     return out;
+  },
+
+  listPluginUiSlots: async (kind?: UiSlotKind): Promise<IndexedUiSlot[]> => {
+    const activeNames = new Set(
+      state.plugins.filter((p) => p.loaded && p.state === "Active").map((p) => p.name)
+    );
+    const out: IndexedUiSlot[] = [];
+    for (const snap of Object.values(state.pluginExtensions)) {
+      if (!activeNames.has(snap.plugin_name)) continue;
+      for (const slot of snap.ui_slots ?? []) {
+        if (kind && slot.kind !== kind) continue;
+        out.push({ ...slot });
+      }
+    }
+    out.sort(
+      (a, b) =>
+        a.order - b.order ||
+        a.plugin_name.localeCompare(b.plugin_name) ||
+        a.slot_id.localeCompare(b.slot_id)
+    );
+    return out;
+  },
+
+  renderPluginDeclarativeUi: async (
+    input: RenderPluginUiInput
+  ): Promise<Record<string, unknown>> => {
+    const activeSlots = await mockBackend.listPluginUiSlots();
+    const matched = activeSlots.find(
+      (s) => s.plugin_name === input.plugin_name && s.slot_id === input.slot_id
+    );
+    if (!matched) {
+      throw new Error(`未找到已加载插件「${input.plugin_name}」的 UI 插槽「${input.slot_id}」`);
+    }
+    if (matched.layer !== "declarative") {
+      throw new Error(`UI 插槽「${input.slot_id}」不是 L1 声明式渲染插槽`);
+    }
+    const cfg = state.pluginConfigs[matched.plugin_name] ?? {};
+    const uiState = state.pluginUiState[matched.plugin_name] ?? {
+      syncCount: 1,
+      lastSyncedAt: "刚刚",
+      lastAction: "初始化检查完成",
+    };
+    const baseBranch = String(cfg.default_base_branch ?? "main");
+    const summaryStyle = String(cfg.summary_style ?? "detailed");
+    const maxFiles = Number(cfg.max_files ?? 50);
+    const riskEnabled = cfg.include_risk_checklist !== false;
+    const ctx = input.context ?? {};
+
+    if (matched.kind === "statusbar-item") {
+      return {
+        label: "PR 检查",
+        value: `已同步 ${uiState.syncCount} 次`,
+        tone: riskEnabled ? "ok" : "warn",
+        tooltip: `基线分支 ${baseBranch} · 点击触发一次快速同步（最近动作：${uiState.lastAction}）`,
+        action_id: "sync",
+      };
+    }
+
+    if (matched.kind === "drawer-tab") {
+      return {
+        title: "PR 审查清单",
+        subtitle: `基线分支 ${baseBranch} · 同步次数 ${uiState.syncCount}`,
+        badge: { text: riskEnabled ? "风险核对开启" : "仅基础摘要", tone: riskEnabled ? "ok" : "neutral" },
+        summary: `当前会话 ${String(ctx.flowId ?? "-")} 的声明式审查摘要，点击动作按钮可直接验证宿主状态联动。`,
+        blocks: [
+          {
+            type: "metrics",
+            items: [
+              { label: "同步次数", value: uiState.syncCount, hint: uiState.lastSyncedAt, tone: "info" },
+              { label: "扫描文件上限", value: maxFiles, hint: `风格 ${summaryStyle}`, tone: "neutral" },
+            ],
+          },
+          {
+            type: "list",
+            title: "自动化核对项",
+            items: [
+              {
+                id: "chk-diff",
+                title: "基线分支 Diff 扫描",
+                subtitle: `对比目标：${baseBranch}`,
+                badge: "通过",
+                badge_tone: "ok",
+                action_id: "sync",
+                action_label: "重新扫描",
+                payload: { scope: "diff" },
+              },
+              {
+                id: "chk-risk",
+                title: "高风险变更与回滚说明",
+                subtitle: riskEnabled ? "已附带风险核对清单" : "当前配置已关闭风险核对",
+                badge: riskEnabled ? "已启用" : "已关闭",
+                badge_tone: riskEnabled ? "ok" : "warn",
+                action_id: "toggle-risk",
+                action_label: riskEnabled ? "暂停核对" : "开启核对",
+              },
+            ],
+          },
+        ],
+      };
+    }
+
+    return {
+      title: "PR 洞察",
+      subtitle: `插件 ${matched.plugin_name} · L1 原生声明式视图`,
+      badge: { text: `同步 ${uiState.syncCount} 次`, tone: "ok" },
+      summary: `当前聚焦工作区：${String(ctx.workspaceId ?? "全部项目")}。所有界面控件由 ZeroFlow 公共设计令牌直接渲染。`,
+      blocks: [
+        {
+          type: "metrics",
+          items: [
+            { label: "累计同步", value: uiState.syncCount, hint: uiState.lastSyncedAt, tone: "ok" },
+            { label: "对比基线", value: baseBranch, hint: "默认 Git 分支", tone: "info" },
+            { label: "文件扫描上限", value: maxFiles, hint: `摘要风格：${summaryStyle}`, tone: "neutral" },
+          ],
+        },
+        {
+          type: "kv",
+          title: "当前插件生效配置",
+          items: [
+            { label: "最近动作", value: uiState.lastAction },
+            { label: "风险核对清单", value: riskEnabled ? "已开启" : "已关闭" },
+            { label: "摘要模板", value: summaryStyle, mono: true },
+          ],
+        },
+        {
+          type: "notice",
+          tone: "info",
+          content: "在设置 → 插件页卸载「PR 摘要扩展」后，本侧栏入口与底部状态指标将实时移除。",
+        },
+        {
+          type: "actions",
+          items: [
+            { action_id: "sync", label: "立即同步", variant: "primary", payload: { manual: true } },
+            { action_id: "reset", label: "重置计数", variant: "secondary" },
+          ],
+        },
+      ],
+    };
+  },
+
+  invokePluginUiAction: async (
+    input: InvokePluginUiActionInput
+  ): Promise<InvokePluginUiActionResult> => {
+    const activeSlots = await mockBackend.listPluginUiSlots();
+    const matched = activeSlots.find(
+      (s) => s.plugin_name === input.plugin_name && s.slot_id === input.slot_id
+    );
+    if (!matched) {
+      throw new Error(`未找到已加载插件「${input.plugin_name}」的 UI 插槽「${input.slot_id}」`);
+    }
+    const prev = state.pluginUiState[matched.plugin_name] ?? {
+      syncCount: 0,
+      lastSyncedAt: "刚刚",
+      lastAction: "初始化",
+    };
+    const nowText = new Date().toLocaleTimeString("zh-CN", {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+
+    if (input.action_id === "reset") {
+      state.pluginUiState[matched.plugin_name] = {
+        syncCount: 0,
+        lastSyncedAt: nowText,
+        lastAction: "已重置同步计数",
+      };
+      return {
+        plugin_name: matched.plugin_name,
+        slot_id: matched.slot_id,
+        action_id: input.action_id,
+        result: { syncCount: 0, message: "已重置同步计数" },
+      };
+    }
+
+    if (input.action_id === "toggle-risk") {
+      const cfg = { ...(state.pluginConfigs[matched.plugin_name] ?? {}) };
+      const nextRisk = cfg.include_risk_checklist === false;
+      cfg.include_risk_checklist = nextRisk;
+      state.pluginConfigs[matched.plugin_name] = cfg;
+      state.pluginUiState[matched.plugin_name] = {
+        syncCount: prev.syncCount + 1,
+        lastSyncedAt: nowText,
+        lastAction: nextRisk ? "已开启风险核对清单" : "已暂停风险核对清单",
+      };
+      return {
+        plugin_name: matched.plugin_name,
+        slot_id: matched.slot_id,
+        action_id: input.action_id,
+        result: { include_risk_checklist: nextRisk, message: state.pluginUiState[matched.plugin_name].lastAction },
+      };
+    }
+
+    const nextCount = prev.syncCount + 1;
+    state.pluginUiState[matched.plugin_name] = {
+      syncCount: nextCount,
+      lastSyncedAt: nowText,
+      lastAction: `动作 ${input.action_id} 执行成功（第 ${nextCount} 次）`,
+    };
+    return {
+      plugin_name: matched.plugin_name,
+      slot_id: matched.slot_id,
+      action_id: input.action_id,
+      result: {
+        syncCount: nextCount,
+        message: `同步完成（累计 ${nextCount} 次）`,
+      },
+    };
   },
 
   listRuntimeConfigs: async (): Promise<RuntimeView[]> => {

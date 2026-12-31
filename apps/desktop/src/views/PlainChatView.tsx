@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Copy, MessageSquare, PanelRightOpen } from "lucide-react";
+import { Copy, MessageSquare, PanelRightOpen, Puzzle } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
 import { BrowserNewTabPane } from "../components/browser/BrowserNewTabPane";
 import {
@@ -10,6 +10,7 @@ import { useContentBrowserTabs, useSplitPaneWidth } from "../components/browser/
 import { WorkspaceFileTreePane } from "../components/browser/WorkspaceFileTreePane";
 import { WorkspaceFileViewerPane } from "../components/browser/WorkspaceFileViewerPane";
 import { WorkspaceTerminalPane } from "../components/browser/WorkspaceTerminalPane";
+import { PluginSlotHost } from "../components/plugins";
 import { ChatComposer } from "../components/chat/ChatComposer";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
 import {
@@ -41,6 +42,7 @@ import { isBuiltinSlashCommand, isSkillReloadCommand } from "../components/chat/
 import {
   Badge,
   Button,
+  EmptyState,
   HorizontalScrollStrip,
   Modal,
   StatusBadge,
@@ -54,6 +56,7 @@ import type {
   FlowRecord,
   HandoffStrategy,
   IndexedCommand,
+  IndexedUiSlot,
   RuntimeView,
   SlashCommandDescriptor,
   TranscriptItemRecord,
@@ -162,22 +165,29 @@ export function PlainChatView({
   const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
   const [providerCommandsLoading, setProviderCommandsLoading] = useState(false);
   const [pluginCommands, setPluginCommands] = useState<IndexedCommand[]>([]);
+  const [pluginDrawerSlots, setPluginDrawerSlots] = useState<IndexedUiSlot[]>([]);
   const [pluginCmdResult, setPluginCmdResult] = useState<ExecutePluginCommandResult | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    const refreshPluginCommands = () => {
+    const refreshPluginExtensions = () => {
       void api
         .listPluginCommands()
         .then((cmds) => {
           if (!cancelled) setPluginCommands(cmds);
         })
         .catch(() => {});
+      void api
+        .listPluginUiSlots("drawer-tab")
+        .then((slots) => {
+          if (!cancelled) setPluginDrawerSlots(slots);
+        })
+        .catch(() => {});
     };
-    refreshPluginCommands();
+    refreshPluginExtensions();
     let unlisten: (() => void) | null = null;
     void subscribeTauriEvent("zeroflow://plugins-changed", () => {
-      if (!cancelled) refreshPluginCommands();
+      if (!cancelled) refreshPluginExtensions();
     })
       .then((fn) => {
         if (cancelled) fn();
@@ -719,16 +729,52 @@ export function PlainChatView({
             onNewTerminal={browser.addTerminalTab}
           />
         );
+      case "plugin": {
+        const matchedSlot = pluginDrawerSlots.find(
+          (s) =>
+            s.plugin_name === tabItem.pluginName && s.slot_id === tabItem.pluginSlotId
+        );
+        if (!matchedSlot) {
+          return (
+            <div className="zf-browser-empty-wrap">
+              <EmptyState
+                icon={<Puzzle size={16} strokeWidth={1.5} />}
+                title="该插件扩展面板已不可用"
+                description="对应插件可能已被卸载或停用，可关闭此标签页。"
+              />
+            </div>
+          );
+        }
+        return (
+          <PluginSlotHost
+            slot={matchedSlot}
+            context={{
+              workspaceId,
+              flowId,
+              nodeKey: null,
+            }}
+          />
+        );
+      }
       case "newtab":
         return (
           <BrowserNewTabPane
             rootPath={activeWorkspace?.root_path ?? ""}
             artifactCount={0}
             coreTabKinds={["files", "terminal"]}
+            pluginDrawerSlots={pluginDrawerSlots}
             onOpenCoreTab={(kind) => browser.replaceNewTabOrOpen(tabItem.id, { mode: "core", kind })}
             onOpenTraceNode={() => {}}
             onOpenFile={(filePath, relPath) =>
               browser.replaceNewTabOrOpen(tabItem.id, { mode: "file", filePath, relPath })
+            }
+            onOpenPluginSlot={(slot) =>
+              browser.replaceNewTabOrOpen(tabItem.id, {
+                mode: "plugin",
+                pluginName: slot.plugin_name,
+                slotId: slot.slot_id,
+                title: slot.title,
+              })
             }
           />
         );

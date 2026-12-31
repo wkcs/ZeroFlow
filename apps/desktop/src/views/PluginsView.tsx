@@ -688,7 +688,8 @@ export function PluginsView({
       (detailExtSnap.tools.length > 0 ||
         detailExtSnap.commands.length > 0 ||
         detailExtSnap.hooks.length > 0 ||
-        detailExtSnap.workflow_nodes.length > 0)
+        detailExtSnap.workflow_nodes.length > 0 ||
+        (detailExtSnap.ui_slots?.length ?? 0) > 0)
   );
 
   return (
@@ -922,6 +923,11 @@ export function PluginsView({
                   {extSnap && extSnap.workflow_nodes.length > 0 && (
                     <Badge variant="neutral">
                       节点 <span className="zf-tabular">{extSnap.workflow_nodes.length}</span>
+                    </Badge>
+                  )}
+                  {extSnap && (extSnap.ui_slots?.length ?? 0) > 0 && (
+                    <Badge variant="neutral">
+                      UI <span className="zf-tabular">{extSnap.ui_slots?.length ?? 0}</span>
                     </Badge>
                   )}
                 </div>
@@ -1553,6 +1559,76 @@ export function PluginsView({
                           <span style={{ color: "var(--zf-text-secondary)" }}>
                             {node.description}
                           </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(detailExtSnap.ui_slots?.length ?? 0) > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: "var(--zf-text-xs)",
+                      fontWeight: 500,
+                      color: "var(--zf-text-muted)",
+                    }}
+                  >
+                    <span>UI 插槽 (UI Slots)</span>
+                    <Badge variant="neutral">
+                      <span className="zf-tabular">{detailExtSnap.ui_slots?.length ?? 0}</span>
+                    </Badge>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: 12,
+                      borderRadius: "var(--zf-radius-md)",
+                      background: "var(--zf-bg-surface)",
+                      border: "1px solid var(--zf-border-subtle)",
+                    }}
+                  >
+                    {(detailExtSnap.ui_slots ?? []).map((slot) => (
+                      <div
+                        key={`${slot.kind}:${slot.slot_id}`}
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                          fontSize: "var(--zf-text-xs)",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            gap: 8,
+                          }}
+                        >
+                          <span style={{ color: "var(--zf-text-primary)", fontWeight: 500 }}>
+                            {slot.title}
+                          </span>
+                          <code className="zf-mono" style={{ color: "var(--zf-text-muted)" }}>
+                            {slot.slot_id}
+                          </code>
+                          <Badge variant="neutral" mono>
+                            {slot.kind}
+                          </Badge>
+                          <Badge variant={slot.layer === "iframe" ? "info" : "neutral"}>
+                            {slot.layer === "iframe" ? "L2 沙箱" : "L1 声明式"}
+                          </Badge>
+                        </div>
+                        {slot.entry_rel_path && (
+                          <code className="zf-mono" style={{ color: "var(--zf-text-secondary)" }}>
+                            {slot.entry_rel_path}
+                          </code>
                         )}
                       </div>
                     ))}

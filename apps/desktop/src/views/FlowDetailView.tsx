@@ -19,6 +19,7 @@ import {
   Maximize2,
   Moon,
   PanelRightOpen,
+  Puzzle,
   RotateCcw,
   Save,
   Shield,
@@ -43,6 +44,7 @@ import {
   createDefaultBrowserTabs,
   type ContentBrowserTab,
 } from "../components/browser/browserTypes";
+import { PluginSlotHost } from "../components/plugins";
 import { InlineAgentDrawer } from "../components/config/InlineAgentDrawer";
 import { useRegisterQuoteToChatHandler } from "../components/context-menu";
 import { ChatComposer, type QuotedInsertionPayload } from "../components/chat/ChatComposer";
@@ -111,6 +113,7 @@ import type {
   GraphPatchTx,
   HandoffStrategy,
   IndexedCommand,
+  IndexedUiSlot,
   NodeOverrideInput,
   ResiliencePolicy,
   RuntimeView,
@@ -308,23 +311,30 @@ export function FlowDetailView({
   const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
   const [providerCommandsLoading, setProviderCommandsLoading] = useState<boolean>(false);
   const [pluginCommands, setPluginCommands] = useState<IndexedCommand[]>([]);
+  const [pluginDrawerSlots, setPluginDrawerSlots] = useState<IndexedUiSlot[]>([]);
   const [pluginCmdResult, setPluginCmdResult] = useState<ExecutePluginCommandResult | null>(null);
   const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
 
   useEffect(() => {
     let cancelled = false;
-    const refreshPluginCommands = () => {
+    const refreshPluginExtensions = () => {
       void api
         .listPluginCommands()
         .then((cmds) => {
           if (!cancelled) setPluginCommands(cmds);
         })
         .catch(() => {});
+      void api
+        .listPluginUiSlots("drawer-tab")
+        .then((slots) => {
+          if (!cancelled) setPluginDrawerSlots(slots);
+        })
+        .catch(() => {});
     };
-    refreshPluginCommands();
+    refreshPluginExtensions();
     let unlisten: (() => void) | null = null;
     void subscribeTauriEvent("zeroflow://plugins-changed", () => {
-      if (!cancelled) refreshPluginCommands();
+      if (!cancelled) refreshPluginExtensions();
     })
       .then((fn) => {
         if (cancelled) fn();
@@ -597,7 +607,7 @@ export function FlowDetailView({
     setActiveBrowserTabId(id);
   }, [flowId]);
 
-  // 将“新标签页”原地替换为选中的面板、节点轨迹或文件
+  // 将“新标签页”原地替换为选中的面板、节点轨迹、插件扩展面板或文件
   const replaceNewTabOrOpen = useCallback(
     (
       newTabId: string,
@@ -605,6 +615,7 @@ export function FlowDetailView({
         | { mode: "core"; kind: "canvas" | "artifacts" | "files" | "terminal" }
         | { mode: "trace"; nodeKey: string }
         | { mode: "file"; filePath: string; relPath: string }
+        | { mode: "plugin"; pluginName: string; slotId: string; title: string }
     ) => {
       if (target.mode === "core") {
         const existingId = `core:${target.kind}`;
@@ -660,6 +671,31 @@ export function FlowDetailView({
           )
         );
         setActiveBrowserTabId(traceTabId);
+        return;
+      }
+
+      if (target.mode === "plugin") {
+        const pluginTabId = `plugin:${target.pluginName}:${target.slotId}`;
+        const hasPlugin = browserTabs.some((t) => t.id === pluginTabId);
+        if (hasPlugin) {
+          setBrowserTabs((prev) => prev.filter((t) => t.id !== newTabId));
+          setActiveBrowserTabId(pluginTabId);
+          return;
+        }
+        setBrowserTabs((prev) =>
+          prev.map((t) =>
+            t.id === newTabId
+              ? {
+                  id: pluginTabId,
+                  kind: "plugin",
+                  title: target.title,
+                  pluginName: target.pluginName,
+                  pluginSlotId: target.slotId,
+                }
+              : t
+          )
+        );
+        setActiveBrowserTabId(pluginTabId);
         return;
       }
 
@@ -2377,6 +2413,34 @@ export function FlowDetailView({
           />
         );
 
+      case "plugin": {
+        const matchedSlot = pluginDrawerSlots.find(
+          (s) =>
+            s.plugin_name === tabItem.pluginName && s.slot_id === tabItem.pluginSlotId
+        );
+        if (!matchedSlot) {
+          return (
+            <div className="zf-browser-empty-wrap">
+              <EmptyState
+                icon={<Puzzle size={16} strokeWidth={1.5} />}
+                title="该插件扩展面板已不可用"
+                description="对应插件可能已被卸载或停用，可关闭此标签页。"
+              />
+            </div>
+          );
+        }
+        return (
+          <PluginSlotHost
+            slot={matchedSlot}
+            context={{
+              workspaceId,
+              flowId,
+              nodeKey: selectedNode,
+            }}
+          />
+        );
+      }
+
       case "newtab": {
         const traceNodes = [...workflowNodes, ...taskNodes].map((n) => ({
           nodeKey: n.node_key,
@@ -2394,6 +2458,7 @@ export function FlowDetailView({
             rootPath={activeWorkspace?.root_path ?? ""}
             artifactCount={groupedArtifacts.length}
             traceNodes={traceNodes}
+            pluginDrawerSlots={pluginDrawerSlots}
             onOpenCoreTab={(kind) =>
               replaceNewTabOrOpen(tabItem.id, { mode: "core", kind })
             }
@@ -2402,6 +2467,14 @@ export function FlowDetailView({
             }
             onOpenFile={(filePath, relPath) =>
               replaceNewTabOrOpen(tabItem.id, { mode: "file", filePath, relPath })
+            }
+            onOpenPluginSlot={(slot) =>
+              replaceNewTabOrOpen(tabItem.id, {
+                mode: "plugin",
+                pluginName: slot.plugin_name,
+                slotId: slot.slot_id,
+                title: slot.title,
+              })
             }
           />
         );

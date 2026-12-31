@@ -60,7 +60,7 @@ import {
   Undo2,
   Upload,
 } from "lucide-react";
-import { api } from "../api";
+import { api, subscribeTauriEvent } from "../api";
 import { useI18n } from "../i18n";
 import { formatShortcut, matchesShortcut } from "../platform";
 import { attachContextMenu, copyTextWithFeedback } from "../components/context-menu";
@@ -184,6 +184,7 @@ import { exportFlowCanvasImage } from "../utils/canvasImageExport";
 import type {
   AgentProfile,
   AssetPluginSummary,
+  IndexedUiSlot,
   MarketEntry,
   RuntimeView,
   SharedMcpServer,
@@ -332,6 +333,33 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const isVisibleRef = useRef(isVisible);
     isVisibleRef.current = isVisible;
     const [exportingImage, setExportingImage] = useState(false);
+    const [pluginInspectorSlots, setPluginInspectorSlots] = useState<IndexedUiSlot[]>([]);
+
+    useEffect(() => {
+      let cancelled = false;
+      const refreshInspectorSlots = () => {
+        void api
+          .listPluginUiSlots("node-inspector")
+          .then((slots) => {
+            if (!cancelled) setPluginInspectorSlots(slots);
+          })
+          .catch(() => {});
+      };
+      refreshInspectorSlots();
+      let unlisten: (() => void) | null = null;
+      void subscribeTauriEvent("zeroflow://plugins-changed", () => {
+        if (!cancelled) refreshInspectorSlots();
+      })
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+        unlisten?.();
+      };
+    }, []);
 
     useEffect(() => {
       try {
@@ -3907,6 +3935,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     runtimeConfigs={runtimeConfigs}
                     sharedSkills={sharedSkills}
                     activeWorkspaceId={activeWorkspaceId}
+                    pluginInspectorSlots={pluginInspectorSlots}
                     readOnly={isCurrentBuiltin}
                     onMutateNode={mutateSelectedNode}
                     onRenameNode={renameNode}

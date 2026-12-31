@@ -11,9 +11,16 @@ import {
   RotateCcw,
   Trash2,
 } from "lucide-react";
-import type { AgentProfile, OutputKind, RuntimeView, SharedSkill } from "../../types";
+import type {
+  AgentProfile,
+  IndexedUiSlot,
+  OutputKind,
+  RuntimeView,
+  SharedSkill,
+} from "../../types";
 import { AssetPickerList, type AssetPickerItem } from "../config/AssetPickerList";
 import { EffectiveConfigWaterfall } from "../config/EffectiveConfigWaterfall";
+import { PluginSlotHost } from "../plugins";
 import {
   Badge,
   Button,
@@ -65,6 +72,7 @@ interface Props {
   runtimeConfigs: RuntimeView[];
   sharedSkills?: SharedSkill[];
   activeWorkspaceId?: string | null;
+  pluginInspectorSlots?: IndexedUiSlot[];
   readOnly?: boolean;
   onMutateNode: (
     fn: (node: StudioNodeData, edges: StudioEdgeData[]) => StudioEdgeData[] | void
@@ -82,7 +90,7 @@ const DYNAMIC_TEMPLATE_VARS = [
   { token: "{{task.inputs.acceptance}}", label: "验收标准" },
 ];
 
-type NodeTab = "basic" | "policy";
+type NodeTab = "basic" | "policy" | "plugin";
 
 export function NodeInspectorPanel({
   node,
@@ -94,6 +102,7 @@ export function NodeInspectorPanel({
   runtimeConfigs,
   sharedSkills = [],
   activeWorkspaceId = null,
+  pluginInspectorSlots = [],
   readOnly = false,
   onMutateNode,
   onRenameNode,
@@ -132,6 +141,13 @@ export function NodeInspectorPanel({
       )
     );
   }, [node.id]);
+
+  // 当已选中的插件扩展插槽全部卸载归零时，自动切回基础页签（严格位于 if (isControl) 提前返回之前）
+  useEffect(() => {
+    if (activeTab === "plugin" && pluginInspectorSlots.length === 0) {
+      setActiveTab("basic");
+    }
+  }, [activeTab, pluginInspectorSlots.length]);
 
   const skillPickerItems = useMemo<AssetPickerItem[]>(() => {
     return sharedSkills
@@ -414,7 +430,7 @@ export function NodeInspectorPanel({
         </div>
       </div>
 
-      {/* 双子页签：基础 | 策略（始终可切换，不受只读态锁死） */}
+      {/* 子页签：基础 | 策略 | 扩展（按需展示，始终可切换，不受只读态锁死） */}
       <Tabs<NodeTab>
         value={activeTab}
         onChange={setActiveTab}
@@ -426,6 +442,15 @@ export function NodeInspectorPanel({
             label: "策略",
             count: strategyCount > 0 ? strategyCount : undefined,
           },
+          ...(pluginInspectorSlots.length > 0
+            ? [
+                {
+                  value: "plugin" as const,
+                  label: "扩展",
+                  count: pluginInspectorSlots.length,
+                },
+              ]
+            : []),
         ]}
       />
 
@@ -1185,6 +1210,28 @@ export function NodeInspectorPanel({
             )}
           </StudioSection>
         </>
+      ) : activeTab === "plugin" ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {pluginInspectorSlots.map((slot) => (
+            <StudioSection
+              key={`${slot.plugin_name}:${slot.slot_id}`}
+              title={slot.title}
+              collapsible={false}
+            >
+              <PluginSlotHost
+                slot={slot}
+                compact
+                context={{
+                  workspaceId: activeWorkspaceId,
+                  nodeId: node.id,
+                  nodeName: node.name,
+                  nodeKind: kind,
+                  pluginNodeType: node.plugin_node_type ?? null,
+                }}
+              />
+            </StudioSection>
+          ))}
+        </div>
       ) : (
         <>
           {/* 策略页签 1：动态裂化 */}

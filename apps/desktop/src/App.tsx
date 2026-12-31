@@ -23,6 +23,8 @@ import {
   Play,
   Plug,
   Plus,
+  Puzzle,
+  RefreshCw,
   Search,
   Server,
   Settings,
@@ -82,6 +84,7 @@ import { RemoteConnectModal } from "./components/remote/RemoteConnectModal";
 import { RemoteConnectionOverlay } from "./components/remote/RemoteConnectionOverlay";
 import { RemotePathPickerModal } from "./components/remote/RemotePathPickerModal";
 import {
+  Badge,
   BrandMark,
   Button,
   Card,
@@ -92,14 +95,19 @@ import {
   Kbd,
   Modal,
   NoticeBanner,
+  PageHeader,
+  Panel,
+  PanelBody,
   SegmentedControl,
   Select,
+  TitlebarPortal,
   TitlebarSlotProvider,
   ToastHost,
   resolveFlowDisplayStatus,
   toast,
   useEllipsisScroll,
 } from "./components/ui";
+import { PluginSlotHost, PluginStatusBarItem } from "./components/plugins";
 import { useI18n } from "./i18n";
 import {
   SHORTCUTS,
@@ -117,6 +125,7 @@ import type {
   AssetMarketCatalog,
   FlowOverview,
   FlowRecord,
+  IndexedUiSlot,
   MarketEntry,
   PluginDescriptor,
   RemoteConnectionStatus,
@@ -139,7 +148,16 @@ import {
   type WorkflowStudioHandle,
 } from "./views/WorkflowStudioView";
 
-type Tab = "tower" | "assistants" | "flow" | "approvals" | "ops" | "studio" | "market" | "settings";
+type Tab =
+  | "tower"
+  | "assistants"
+  | "flow"
+  | "approvals"
+  | "ops"
+  | "studio"
+  | "market"
+  | "plugin"
+  | "settings";
 const ONBOARDING_DISMISSED_KEY = "zeroflow.onboarding.dismissed.v4";
 
 const DEFAULT_VISIBLE_SESSIONS = 6;
@@ -356,6 +374,10 @@ export function App() {
   });
   const [runtimeConfigs, setRuntimeConfigs] = useState<RuntimeView[]>([]);
   const [plugins, setPlugins] = useState<PluginDescriptor[]>([]);
+  const [pluginUiSlots, setPluginUiSlots] = useState<IndexedUiSlot[]>([]);
+  const [activePluginSlotKey, setActivePluginSlotKey] = useState<string | null>(null);
+  const [pluginSlotsVersion, setPluginSlotsVersion] = useState(0);
+  const [pluginViewRefreshToken, setPluginViewRefreshToken] = useState(0);
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
   const [sharedMcps, setSharedMcps] = useState<SharedMcpServer[]>([]);
@@ -673,15 +695,26 @@ export function App() {
     return sorted;
   }, []);
 
+  const refreshPluginUiSlots = useCallback(async () => {
+    try {
+      const slots = await api.listPluginUiSlots();
+      setPluginUiSlots(slots);
+      setPluginSlotsVersion((prev) => prev + 1);
+    } catch {
+      // 忽略次要的插件 UI 插槽查询失败，避免阻塞主工作台
+    }
+  }, []);
+
   const refreshAllAssetsAndPlugins = useCallback(async () => {
     try {
-      const [cat, mkts, plgs, ags, sks, mcps] = await Promise.all([
+      const [cat, mkts, plgs, ags, sks, mcps, uiSlots] = await Promise.all([
         api.assetMarketCatalog(""),
         api.marketSearch(""),
         api.listPlugins(),
         api.listAgents(),
         api.listSharedSkills(),
         api.listSharedMcps(),
+        api.listPluginUiSlots().catch(() => [] as IndexedUiSlot[]),
       ]);
       setAssetCatalog(cat);
       setMarketEntries(mkts);
@@ -689,6 +722,8 @@ export function App() {
       setAgents(ags);
       setSharedSkills(sks);
       setSharedMcps(mcps);
+      setPluginUiSlots(uiSlots);
+      setPluginSlotsVersion((prev) => prev + 1);
     } catch (e) {
       toast.err(String(e));
     }
@@ -696,7 +731,7 @@ export function App() {
 
   const loadBootstrap = useCallback(async () => {
     try {
-      const [wsList, aprs, cat, mkts, rtConfigs, plgs, ags, sks, mcps] = await Promise.all([
+      const [wsList, aprs, cat, mkts, rtConfigs, plgs, ags, sks, mcps, uiSlots] = await Promise.all([
         api.listWorkspaces(),
         api.listApprovals(),
         api.assetMarketCatalog(""),
@@ -706,6 +741,7 @@ export function App() {
         api.listAgents(),
         api.listSharedSkills(),
         api.listSharedMcps(),
+        api.listPluginUiSlots().catch(() => [] as IndexedUiSlot[]),
       ]);
       setWorkspaces(wsList);
       setApprovals(aprs);
@@ -716,6 +752,8 @@ export function App() {
       setAgents(ags);
       setSharedSkills(sks);
       setSharedMcps(mcps);
+      setPluginUiSlots(uiSlots);
+      setPluginSlotsVersion((prev) => prev + 1);
 
       const flowsMap = await refreshAllProjectFlows(wsList);
       void refreshFlowOverviews();
@@ -1044,6 +1082,18 @@ export function App() {
       });
     void hydrateStudioCopilotFromBackend();
 
+    // 订阅插件变更事件：实时同步侧边栏与底部状态栏插件 UI 插槽
+    void subscribeTauriEvent("zeroflow://plugins-changed", () => {
+      if (!active) return;
+      void refreshPluginUiSlots();
+    }).then((fn) => {
+      if (!active) {
+        fn();
+        return;
+      }
+      cleanups.push(fn);
+    });
+
     // 其他窗口删除项目后同步刷新项目/会话列表与当前选中项
     void subscribeTauriEvent<string>("zeroflow://workspace-updated", () => {
       if (!active) return;
@@ -1079,7 +1129,13 @@ export function App() {
       active = false;
       for (const fn of cleanups) fn();
     };
-  }, [isBackendReady, loadBootstrap, refreshAllProjectFlows, refreshFlowOverviews]);
+  }, [
+    isBackendReady,
+    loadBootstrap,
+    refreshAllProjectFlows,
+    refreshFlowOverviews,
+    refreshPluginUiSlots,
+  ]);
 
   const handleBindProject = async () => {
     if (!newWsName.trim() || !newWsPath.trim()) return;
@@ -1325,6 +1381,34 @@ export function App() {
   }, [activeWsId, activeFlowId, flowsByWorkspace]);
   const effectiveFlowWsId = activeFlow?.workspace_id ?? activeWsId;
 
+  const sidebarPluginSlots = useMemo(
+    () => pluginUiSlots.filter((s) => s.kind === "sidebar"),
+    [pluginUiSlots]
+  );
+  const statusbarPluginSlots = useMemo(
+    () =>
+      pluginUiSlots.filter(
+        (s) => s.kind === "statusbar-item" && s.layer === "declarative"
+      ),
+    [pluginUiSlots]
+  );
+  const activeSidebarPluginSlot = useMemo(() => {
+    if (!activePluginSlotKey) return null;
+    return (
+      sidebarPluginSlots.find(
+        (s) => `${s.plugin_name}:${s.slot_id}` === activePluginSlotKey
+      ) ?? null
+    );
+  }, [sidebarPluginSlots, activePluginSlotKey]);
+
+  // 当前选中的插件侧边栏扩展被卸载时平滑回退到运行态势，避免白屏或悬空视图
+  useEffect(() => {
+    if (tab === "plugin" && !activeSidebarPluginSlot) {
+      setActivePluginSlotKey(null);
+      setTab("tower");
+    }
+  }, [tab, activeSidebarPluginSlot]);
+
   const titlebarContext = (() => {
     switch (tab) {
       case "tower":
@@ -1347,6 +1431,11 @@ export function App() {
         };
       case "market":
         return { sub: null, title: t("nav.market") };
+      case "plugin":
+        return {
+          sub: activeSidebarPluginSlot?.plugin_name ?? null,
+          title: activeSidebarPluginSlot?.title ?? "扩展",
+        };
       case "settings":
         return { sub: null, title: t("nav.settings") };
     }
@@ -1771,6 +1860,43 @@ export function App() {
             </button>
           </div>
 
+          {/* 插件侧边栏扩展视图分组 */}
+          {sidebarPluginSlots.length > 0 && (
+            <div className="zf-nav-group">
+              {!sidebarCollapsed && (
+                <div className="zf-nav-group-header">
+                  <span>扩展</span>
+                </div>
+              )}
+              {sidebarPluginSlots.map((slot) => {
+                const slotKey = `${slot.plugin_name}:${slot.slot_id}`;
+                const isSelected = tab === "plugin" && activePluginSlotKey === slotKey;
+                return (
+                  <button
+                    key={slotKey}
+                    type="button"
+                    title={`${slot.title} (${slot.plugin_name})`}
+                    aria-label={slot.title}
+                    className={`zf-nav-item ${isSelected ? "is-active" : ""}`.trim()}
+                    onClick={() =>
+                      runWithStudioGuard(() => {
+                        setActivePluginSlotKey(slotKey);
+                        setTab("plugin");
+                      })
+                    }
+                  >
+                    <span className="zf-nav-item-main">
+                      <Puzzle size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
+                      {!sidebarCollapsed && (
+                        <span className="zf-nav-label">{slot.title}</span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {/* 项目与所属会话列表 */}
           <div className="zf-nav-group zf-projects-group">
             {!sidebarCollapsed ? (
@@ -2127,6 +2253,29 @@ export function App() {
           </div>
         </div>
 
+        {/* 侧栏底部紧凑 L1 声明式插件状态栏插槽 */}
+        {!sidebarCollapsed && statusbarPluginSlots.length > 0 && (
+          <div
+            style={{
+              paddingTop: 8,
+              paddingBottom: 8,
+              borderTop: "1px solid var(--zf-border-subtle)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+            }}
+          >
+            {statusbarPluginSlots.map((slot) => (
+              <PluginStatusBarItem
+                key={`${slot.plugin_name}:${slot.slot_id}`}
+                slot={slot}
+                context={{ workspaceId: activeWsId }}
+                refreshKey={pluginSlotsVersion}
+              />
+            ))}
+          </div>
+        )}
+
         {/* 左下角：VS Code 风格远程连接入口 + 设置 */}
         <div className="zf-sidebar-footer">
           <button
@@ -2470,6 +2619,102 @@ export function App() {
               onSharedSkillsUpdated={setSharedSkills}
               onSharedMcpsUpdated={setSharedMcps}
             />
+            </div>
+          )}
+
+          {tab === "plugin" && activeSidebarPluginSlot && (
+            <div
+              key={`plugin:${activeSidebarPluginSlot.plugin_name}:${activeSidebarPluginSlot.slot_id}`}
+              className="zf-view-enter"
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                flex: 1,
+                minHeight: 0,
+              }}
+            >
+              <TitlebarPortal>
+                <div className="zf-titlebar-page-bar" data-tauri-drag-region>
+                  <PageHeader
+                    left={
+                      <div
+                        data-tauri-drag-region
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 8,
+                          minWidth: 0,
+                        }}
+                      >
+                        <Puzzle
+                          size={15}
+                          strokeWidth={1.5}
+                          style={{ color: "var(--zf-text-secondary)", flexShrink: 0 }}
+                        />
+                        <span
+                          className="zf-truncate"
+                          style={{
+                            fontSize: "var(--zf-text-sm)",
+                            fontWeight: 600,
+                            color: "var(--zf-text-primary)",
+                          }}
+                        >
+                          {activeSidebarPluginSlot.title}
+                        </span>
+                        <Badge variant="neutral" mono>
+                          {activeSidebarPluginSlot.plugin_name}
+                        </Badge>
+                        <Badge
+                          variant={
+                            activeSidebarPluginSlot.layer === "iframe" ? "info" : "neutral"
+                          }
+                        >
+                          {activeSidebarPluginSlot.layer === "iframe"
+                            ? "L2 沙箱"
+                            : "L1 声明式"}
+                        </Badge>
+                      </div>
+                    }
+                    right={
+                      <Button
+                        variant="ghost"
+                        size="icon-md"
+                        title="刷新扩展视图"
+                        aria-label="刷新扩展视图"
+                        onClick={() => setPluginViewRefreshToken((prev) => prev + 1)}
+                      >
+                        <RefreshCw size={14} strokeWidth={1.5} />
+                      </Button>
+                    }
+                  />
+                </div>
+              </TitlebarPortal>
+              <Panel
+                style={{
+                  flex: 1,
+                  minHeight: 0,
+                  display: "flex",
+                  flexDirection: "column",
+                }}
+              >
+                <PanelBody
+                  style={{
+                    flex: 1,
+                    minHeight: 0,
+                    display: "flex",
+                    flexDirection: "column",
+                    padding: 0,
+                    overflow: "hidden",
+                  }}
+                >
+                  <PluginSlotHost
+                    slot={activeSidebarPluginSlot}
+                    context={{ workspaceId: activeWsId }}
+                    showHeader={false}
+                    externalRefreshToken={pluginViewRefreshToken}
+                  />
+                </PanelBody>
+              </Panel>
             </div>
           )}
 

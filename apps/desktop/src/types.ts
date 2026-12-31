@@ -548,6 +548,55 @@ export interface IndexedWorkflowNode {
   output_schema_json: string;
 }
 
+/** 插件 UI 扩展渲染层级：L1 声明式原生组件 vs L2 隔离 iframe 微前端。 */
+export type UiLayer = "declarative" | "iframe";
+
+/** 插件 UI 扩展插槽位置。 */
+export type UiSlotKind =
+  | "sidebar"
+  | "drawer-tab"
+  | "node-inspector"
+  | "statusbar-item"
+  | "message-card"
+  | "node-summary";
+
+/** 已索引的插件桌面端 UI 扩展插槽描述。 */
+export interface IndexedUiSlot {
+  plugin_name: string;
+  plugin_slug: string;
+  slot_id: string;
+  kind: UiSlotKind;
+  layer: UiLayer;
+  title: string;
+  icon?: string | null;
+  entry_rel_path?: string | null;
+  order: number;
+}
+
+/** 渲染插件 L1 声明式 UI 插槽入参。 */
+export interface RenderPluginUiInput {
+  plugin_name: string;
+  slot_id: string;
+  context?: Record<string, unknown>;
+}
+
+/** 调用插件 UI 插槽动作入参。 */
+export interface InvokePluginUiActionInput {
+  plugin_name: string;
+  slot_id: string;
+  action_id: string;
+  payload?: unknown;
+  context?: Record<string, unknown>;
+}
+
+/** 调用插件 UI 插槽动作返回结果。 */
+export interface InvokePluginUiActionResult {
+  plugin_name: string;
+  slot_id: string;
+  action_id: string;
+  result: unknown;
+}
+
 export interface PluginExtensionSnapshot {
   plugin_name: string;
   tools: IndexedTool[];
@@ -555,6 +604,7 @@ export interface PluginExtensionSnapshot {
   hooks: IndexedHook[];
   workflow_nodes: IndexedWorkflowNode[];
   settings_schema_json?: string | null;
+  ui_slots?: IndexedUiSlot[];
 }
 
 export interface PluginConfigView {

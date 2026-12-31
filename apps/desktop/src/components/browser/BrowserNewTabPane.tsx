@@ -6,11 +6,12 @@ import {
   FileText,
   FolderTree,
   Layers,
+  Puzzle,
   Search,
   Terminal,
 } from "lucide-react";
 import { api } from "../../api";
-import type { FsSearchHit } from "../../types";
+import type { FsSearchHit, IndexedUiSlot } from "../../types";
 import { Badge, Card, StatusBadge } from "../ui";
 
 export interface BrowserNewTabTraceNode {
@@ -27,9 +28,12 @@ interface Props {
   traceNodes?: BrowserNewTabTraceNode[];
   /** 允许打开的核心面板（默认全部；普通对话仅开放 files / terminal） */
   coreTabKinds?: ReadonlyArray<"canvas" | "artifacts" | "files" | "terminal">;
+  /** 已加载插件注册的抽屉扩展插槽列表（drawer-tab） */
+  pluginDrawerSlots?: IndexedUiSlot[];
   onOpenCoreTab: (kind: "canvas" | "artifacts" | "files" | "terminal") => void;
   onOpenTraceNode: (nodeKey: string) => void;
   onOpenFile: (filePath: string, relPath: string) => void;
+  onOpenPluginSlot?: (slot: IndexedUiSlot) => void;
 }
 
 const ALL_CORE_TAB_KINDS: NonNullable<Props["coreTabKinds"]> = ["canvas", "artifacts", "files", "terminal"];
@@ -40,9 +44,11 @@ export function BrowserNewTabPane({
   artifactCount,
   traceNodes = [],
   coreTabKinds = ALL_CORE_TAB_KINDS,
+  pluginDrawerSlots = [],
   onOpenCoreTab,
   onOpenTraceNode,
   onOpenFile,
+  onOpenPluginSlot,
 }: Props) {
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<FsSearchHit[]>([]);
@@ -152,6 +158,34 @@ export function BrowserNewTabPane({
                 )}
               </div>
             </div>
+
+            {pluginDrawerSlots.length > 0 && onOpenPluginSlot && (
+              <div className="zf-nt-section">
+                <div className="zf-nt-section-title">扩展面板</div>
+                <div className="zf-nt-grid">
+                  {pluginDrawerSlots.map((slot) => (
+                    <Card
+                      key={`${slot.plugin_name}:${slot.slot_id}`}
+                      as="button"
+                      variant="subtle"
+                      padding="sm"
+                      interactive
+                      className="zf-nt-card"
+                      title={`${slot.title} (${slot.plugin_name})`}
+                      onClick={() => onOpenPluginSlot(slot)}
+                    >
+                      <div className="zf-nt-card-top">
+                        <Puzzle size={16} strokeWidth={1.5} />
+                        <Badge variant={slot.layer === "iframe" ? "info" : "neutral"}>
+                          {slot.layer === "iframe" ? "L2" : "L1"}
+                        </Badge>
+                      </div>
+                      <span className="zf-truncate">{slot.title}</span>
+                    </Card>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {traceNodes.length > 0 && (
               <div className="zf-nt-section">

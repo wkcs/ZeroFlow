@@ -204,6 +204,10 @@ export interface StudioNodeData {
   cli?: string[];
   env?: Record<string, string>;
   prompt_brief?: string;
+  /** 插件扩展工作流节点类型标识（如 `plugin:pr-summary-gate`），序列化时无损保留 */
+  plugin_node_type?: string;
+  /** 插件扩展工作流节点的自定义输入配置载荷，序列化时无损保留 */
+  plugin_node_input?: unknown;
 }
 
 export interface StudioWorkflowDoc {
@@ -697,6 +701,15 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
     }
     if (node.prompt_brief && node.prompt_brief.trim()) {
       clean.prompt_brief = node.prompt_brief;
+    }
+    if (typeof node.plugin_node_type === "string" && node.plugin_node_type.trim()) {
+      clean.plugin_node_type = node.plugin_node_type.trim();
+    }
+    if (node.plugin_node_input !== undefined) {
+      clean.plugin_node_input =
+        typeof structuredClone === "function"
+          ? structuredClone(node.plugin_node_input)
+          : JSON.parse(JSON.stringify(node.plugin_node_input));
     }
     if (node.worktree && node.worktree !== "inherit") {
       clean.worktree = node.worktree;
