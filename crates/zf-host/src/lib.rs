@@ -1,5 +1,6 @@
 //! ZeroFlow 宿主装配、作用域令牌与零端口本地 IPC 网关。
 
+pub mod extension_hub;
 pub mod host_api;
 pub mod installer_bridge;
 pub mod ipc;
@@ -7,6 +8,13 @@ pub mod plugin_config;
 pub mod policy;
 pub mod token;
 pub mod zpf_host;
+
+pub use extension_hub::{
+    aggregate_approval_before_responses, aggregate_tool_before_responses, plugin_slug,
+    ApprovalBeforeDecision, ExtensionHub, IndexedCommand, IndexedHook, IndexedTool,
+    IndexedWorkflowNode, PluginExtensionSnapshot, ToolBeforeDecision, DECLARED_HOOK_POINTS,
+    RESERVED_TOOL_NAMES, WORKFLOW_NODE_PREFIX,
+};
 
 pub use host_api::{
     compute_caller_tag, intersect_permissions, parse_caller_identity, parse_caller_plugin_name,

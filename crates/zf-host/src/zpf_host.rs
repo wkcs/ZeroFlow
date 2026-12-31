@@ -17,6 +17,7 @@ use tokio::sync::broadcast;
 use zf_contracts::contracts_dir;
 use zf_contracts::zeroflow_channel::adapter::AdapterClient as ChannelAdapterClient;
 use zf_contracts::zeroflow_checker::checker::{self, CheckerClient};
+use zf_contracts::zeroflow_extension::extension::{self, ExtensionClient};
 use zf_contracts::zeroflow_hook::interceptor::InterceptorClient;
 use zf_contracts::zeroflow_market::registry_source::{self, RegistrySourceClient};
 use zf_contracts::zeroflow_notifier::notifier::{self, Notification, NotifierClient};
@@ -25,6 +26,7 @@ use zf_contracts::zeroflow_runtime::types::{EnvPair, RuntimeInfo, SlashCommandDe
 use zf_contracts::zeroflow_vcs::vcs::VcsClient;
 use zf_store::Store;
 use zf_vault::SecretVault;
+use zpf_codec::WitResult;
 use zpf_contract_kernel::DirContractRegistry;
 use zpf_installer::{InstallError, InstallOptions, InstallerConfig, PluginInstaller};
 use zpf_kernel::boot::factory::PluginFactoryBuilder;
@@ -37,6 +39,11 @@ use zpf_kernel::manifest_loader::{load_manifest_from_dir, ManifestLoadOptions};
 use zpf_kernel::security::{SecurityMode, SecurityPolicy, TrustLevel};
 use zpf_sdk::prelude::*;
 
+use crate::extension_hub::{
+    aggregate_approval_before_responses, aggregate_tool_before_responses,
+    apply_rewritten_args_to_payload, extract_tool_before_rewrite_args, ApprovalBeforeDecision,
+    ExtensionHub, ToolBeforeDecision,
+};
 use crate::host_api::{
     self, compute_caller_tag, intersect_permissions, AuthenticatedCaller,
     DefaultStoreCapabilityBridge, HostApiContext, HostApiSharedState, HostCapabilityBridge,
@@ -177,6 +184,7 @@ loader = "native"
 "zeroflow.checker" = "^1.0"
 "zeroflow.notifier" = "^1.0"
 "zeroflow.channel" = "^1.0"
+"zeroflow.extension" = "^1.0"
 
 [[requires]]
 interface = "zeroflow.hook/interceptor@^1.0"
@@ -206,6 +214,11 @@ when = "lazy"
 
 [[requires]]
 interface = "zeroflow.channel/adapter@^1.0"
+cardinality = "many"
+when = "lazy"
+
+[[requires]]
+interface = "zeroflow.extension/extension@^1.0"
 cardinality = "many"
 when = "lazy"
 "#;
@@ -747,6 +760,8 @@ pub struct ZeroFlowZpfHost {
     host_api_state: Arc<HostApiSharedState>,
     /// 可选挂载的插件隔离配置存储（`attach_host_services` 后就绪）
     plugin_config_store: Mutex<Option<PluginConfigStore>>,
+    /// 宿主 5 大动态扩展点中心（工具/斜杠命令/钩子/工作流节点/配置 Schema）
+    extension_hub: ExtensionHub,
 }
 
 impl ZeroFlowZpfHost {
@@ -969,10 +984,26 @@ impl ZeroFlowZpfHost {
             notify_tx,
             host_api_state,
             plugin_config_store: Mutex::new(None),
+            extension_hub: ExtensionHub::new(),
         };
 
         if opts.autoload_dynamic_plugins {
             host.autoload_enabled_dynamic_plugins().await;
+        }
+        // 启动期自动同步静态/extra_plugins 中实现 zeroflow.extension/extension 的插件
+        for ext_name in host.active_extension_plugin_names() {
+            if host.extra_plugin_names.contains(&ext_name) || is_core_plugin(&ext_name) {
+                match host.sync_plugin_extensions(&ext_name).await {
+                    Ok(warnings) => {
+                        for w in warnings {
+                            eprintln!("[ZeroFlow] 静态插件 `{ext_name}` 扩展清单告警: {w}");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[ZeroFlow] 静态插件 `{ext_name}` 同步扩展清单失败: {err}");
+                    }
+                }
+            }
         }
 
         Ok(host)
@@ -988,6 +1019,525 @@ impl ZeroFlowZpfHost {
 
     pub fn plugins_dir(&self) -> &Path {
         &self.plugins_dir
+    }
+
+    /// 返回宿主 5 大动态扩展点索引中心引用。
+    pub fn extension_hub(&self) -> &ExtensionHub {
+        &self.extension_hub
+    }
+
+    /// 列出内核注册表中当前提供 `zeroflow.extension/` 接口的全部活跃插件名（去重排序）。
+    fn active_extension_plugin_names(&self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for entry in self.embedded.kernel().registry().list() {
+            if entry
+                .interface
+                .to_string()
+                .starts_with("zeroflow.extension/")
+            {
+                names.insert(entry.plugin.name.clone());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// 按精确插件名 `zpf.provider=<plugin_name>` 查找该插件的 `ExtensionClient`，杜绝全表下标错位。
+    fn extension_client_for_plugin(&self, plugin_name: &str) -> Result<Option<ExtensionClient>> {
+        let trimmed = plugin_name.trim();
+        if trimmed.is_empty()
+            || trimmed != plugin_name
+            || trimmed.contains(',')
+            || trimmed.contains('=')
+            || trimmed.chars().any(char::is_control)
+        {
+            bail!("非法插件名称 `{plugin_name}`，拒绝构造扩展客户端选择器");
+        }
+        let svcs = self
+            .ctx
+            .lookup_all(extension::REQUIREMENT, &format!("zpf.provider={trimmed}"))
+            .map_err(|e| anyhow::anyhow!("查询插件 `{trimmed}` 扩展服务失败: {e}"))?;
+        match svcs.len() {
+            0 => Ok(None),
+            1 => Ok(Some(ExtensionClient::with_service(
+                &self.ctx,
+                svcs.into_iter().next().unwrap(),
+            ))),
+            n => bail!(
+                "插件 `{trimmed}` 存在 {n} 个并存活跃的 zeroflow.extension 实例，拒绝歧义调度"
+            ),
+        }
+    }
+
+    /// 探测并同步单个插件的 5 类动态扩展清单至 `ExtensionHub`（调用期间零锁持跨 `.await`）。
+    pub async fn sync_plugin_extensions(&self, plugin_name: &str) -> Result<Vec<String>> {
+        if !self.is_plugin_active_in_kernel(plugin_name) {
+            self.extension_hub.unregister_plugin(plugin_name);
+            return Ok(Vec::new());
+        }
+        let client = match self.extension_client_for_plugin(plugin_name) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                self.extension_hub.unregister_plugin(plugin_name);
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                self.extension_hub.unregister_plugin(plugin_name);
+                return Err(err);
+            }
+        };
+        match client.manifest_ext(InvokeOpts::default()).await {
+            Ok(WitResult::Ok(manifest)) => {
+                Ok(self.extension_hub.register_manifest(plugin_name, manifest))
+            }
+            Ok(WitResult::Err(msg)) => {
+                self.extension_hub.unregister_plugin(plugin_name);
+                bail!("插件 `{plugin_name}` manifest-ext 返回错误: {msg}")
+            }
+            Err(err) => {
+                self.extension_hub.unregister_plugin(plugin_name);
+                bail!("调用插件 `{plugin_name}` manifest-ext 失败: {err}")
+            }
+        }
+    }
+
+    /// 调度执行已注册的插件自定义工具（`<plugin_slug>__<tool_name>`）。
+    pub async fn execute_plugin_tool(
+        &self,
+        qualified_name: &str,
+        args_json: &str,
+        ctx_json: &str,
+    ) -> Result<String> {
+        let tool = self
+            .extension_hub
+            .get_tool(qualified_name)
+            .with_context(|| format!("未找到已注册的插件工具 `{qualified_name}`"))?;
+        let client = self
+            .extension_client_for_plugin(&tool.plugin_name)?
+            .with_context(|| {
+                format!(
+                    "插件 `{}` 未处于活跃状态或未提供 zeroflow.extension 接口",
+                    tool.plugin_name
+                )
+            })?;
+        match client
+            .execute_tool(
+                tool.raw_name.clone(),
+                args_json.to_string(),
+                ctx_json.to_string(),
+                InvokeOpts::default(),
+            )
+            .await
+        {
+            Ok(WitResult::Ok(output)) => Ok(output),
+            Ok(WitResult::Err(msg)) => bail!(
+                "插件 `{}` 执行工具 `{}` 返回错误: {msg}",
+                tool.plugin_name,
+                tool.raw_name
+            ),
+            Err(err) => bail!(
+                "调用插件 `{}` 工具 `{}` 失败: {err}",
+                tool.plugin_name,
+                tool.raw_name
+            ),
+        }
+    }
+
+    /// 调度执行已注册的插件斜杠命令（支持传入带或不带 `/`、大小写不敏感）。
+    pub async fn execute_plugin_command(
+        &self,
+        command: &str,
+        args: &str,
+        ctx_json: &str,
+    ) -> Result<String> {
+        let indexed = self
+            .extension_hub
+            .get_command(command)
+            .with_context(|| format!("未找到已注册的插件斜杠命令 `{command}`"))?;
+        let client = self
+            .extension_client_for_plugin(&indexed.plugin_name)?
+            .with_context(|| {
+                format!(
+                    "插件 `{}` 未处于活跃状态或未提供 zeroflow.extension 接口",
+                    indexed.plugin_name
+                )
+            })?;
+        match client
+            .execute_command(
+                indexed.command.clone(),
+                args.to_string(),
+                ctx_json.to_string(),
+                InvokeOpts::default(),
+            )
+            .await
+        {
+            Ok(WitResult::Ok(output)) => Ok(output),
+            Ok(WitResult::Err(msg)) => bail!(
+                "插件 `{}` 执行斜杠命令 `{}` 返回错误: {msg}",
+                indexed.plugin_name,
+                indexed.command
+            ),
+            Err(err) => bail!(
+                "调用插件 `{}` 斜杠命令 `{}` 失败: {err}",
+                indexed.plugin_name,
+                indexed.command
+            ),
+        }
+    }
+
+    /// 调度执行已注册的插件自定义工作流节点（必须带 `plugin:` 前缀）。
+    pub async fn execute_plugin_workflow_node(
+        &self,
+        node_type: &str,
+        input_json: &str,
+        ctx_json: &str,
+    ) -> Result<String> {
+        let node = self
+            .extension_hub
+            .get_workflow_node(node_type)
+            .with_context(|| format!("未找到已注册的插件工作流节点 `{node_type}`"))?;
+        let client = self
+            .extension_client_for_plugin(&node.plugin_name)?
+            .with_context(|| {
+                format!(
+                    "插件 `{}` 未处于活跃状态或未提供 zeroflow.extension 接口",
+                    node.plugin_name
+                )
+            })?;
+        match client
+            .execute_workflow_node(
+                node.node_type.clone(),
+                input_json.to_string(),
+                ctx_json.to_string(),
+                InvokeOpts::default(),
+            )
+            .await
+        {
+            Ok(WitResult::Ok(output)) => Ok(output),
+            Ok(WitResult::Err(msg)) => bail!(
+                "插件 `{}` 执行工作流节点 `{}` 返回错误: {msg}",
+                node.plugin_name,
+                node.node_type
+            ),
+            Err(err) => bail!(
+                "调用插件 `{}` 工作流节点 `{}` 失败: {err}",
+                node.plugin_name,
+                node.node_type
+            ),
+        }
+    }
+
+    /// 执行改写型（Waterfall）生命周期钩子链：
+    /// 按 `(priority, plugin_name)` 升序依次串联，单个插件失败或返回非法 JSON 时保留上一个有效载荷并记入告警列表。
+    pub async fn run_waterfall_hook(
+        &self,
+        point: &str,
+        initial_payload_json: &str,
+    ) -> (String, Vec<String>) {
+        let hooks = self.extension_hub.list_hooks(point);
+        let mut current = initial_payload_json.to_string();
+        let mut warnings = Vec::new();
+        for hook in hooks {
+            let client = match self.extension_client_for_plugin(&hook.plugin_name) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    warnings.push(format!(
+                        "插件 `{}` 未运行或未提供 zeroflow.extension 接口，已跳过钩子 `{point}`",
+                        hook.plugin_name
+                    ));
+                    continue;
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "查找插件 `{}` 扩展客户端失败，已跳过钩子 `{point}`: {err}",
+                        hook.plugin_name
+                    ));
+                    continue;
+                }
+            };
+            match client
+                .run_hook(point.to_string(), current.clone(), InvokeOpts::default())
+                .await
+            {
+                Ok(WitResult::Ok(next_payload)) => {
+                    if next_payload.trim().is_empty()
+                        || serde_json::from_str::<serde_json::Value>(&next_payload).is_err()
+                    {
+                        warnings.push(format!(
+                            "插件 `{}` 钩子 `{point}` 返回非法 JSON，已保留上一个有效载荷",
+                            hook.plugin_name
+                        ));
+                    } else {
+                        current = next_payload;
+                    }
+                }
+                Ok(WitResult::Err(msg)) => {
+                    warnings.push(format!(
+                        "插件 `{}` 钩子 `{point}` 返回错误（已跳过）: {msg}",
+                        hook.plugin_name
+                    ));
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "调用插件 `{}` 钩子 `{point}` 失败（已跳过）: {err}",
+                        hook.plugin_name
+                    ));
+                }
+            }
+        }
+        (current, warnings)
+    }
+
+    /// 并发通知所有订阅指定并行（Parallel）生命周期钩子的插件；单个插件失败仅记入告警列表，不中断宿主。
+    pub async fn run_parallel_hook(&self, point: &str, payload_json: &str) -> Vec<String> {
+        let hooks = self.extension_hub.list_hooks(point);
+        if hooks.is_empty() {
+            return Vec::new();
+        }
+        let mut indexed_warnings: Vec<(usize, String)> = Vec::new();
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, hook) in hooks.into_iter().enumerate() {
+            match self.extension_client_for_plugin(&hook.plugin_name) {
+                Ok(Some(client)) => {
+                    let plugin_name = hook.plugin_name;
+                    let point_owned = point.to_string();
+                    let payload_owned = payload_json.to_string();
+                    join_set.spawn(async move {
+                        let warning = match client
+                            .run_hook(point_owned.clone(), payload_owned, InvokeOpts::default())
+                            .await
+                        {
+                            Ok(WitResult::Ok(_)) => None,
+                            Ok(WitResult::Err(msg)) => Some(format!(
+                                "插件 `{plugin_name}` 钩子 `{point_owned}` 返回错误: {msg}"
+                            )),
+                            Err(err) => Some(format!(
+                                "调用插件 `{plugin_name}` 钩子 `{point_owned}` 失败: {err}"
+                            )),
+                        };
+                        (idx, warning)
+                    });
+                }
+                Ok(None) => indexed_warnings.push((
+                    idx,
+                    format!(
+                        "插件 `{}` 未运行或未提供 zeroflow.extension 接口，已跳过钩子 `{point}`",
+                        hook.plugin_name
+                    ),
+                )),
+                Err(err) => indexed_warnings.push((
+                    idx,
+                    format!(
+                        "查找插件 `{}` 扩展客户端失败，已跳过钩子 `{point}`: {err}",
+                        hook.plugin_name
+                    ),
+                )),
+            }
+        }
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok((idx, Some(warning))) => indexed_warnings.push((idx, warning)),
+                Ok((_, None)) => {}
+                Err(err) => indexed_warnings.push((
+                    usize::MAX,
+                    format!("并行钩子 `{point}` 执行任务异常中止: {err}"),
+                )),
+            }
+        }
+        indexed_warnings.sort_by_key(|(idx, _)| *idx);
+        indexed_warnings.into_iter().map(|(_, w)| w).collect()
+    }
+
+    /// 采集并聚合全部 `tool:before` 钩子插件决策（按 `(priority, plugin_name)` 顺序链式传递改写参数，
+    /// 遵循 `Deny > RequireApproval > Rewrite > Allow` 与 fail-closed 原则）。
+    pub async fn run_tool_before_hooks(
+        &self,
+        payload_json: &str,
+        initial_args_json: &str,
+    ) -> ToolBeforeDecision {
+        let hooks = self.extension_hub.list_hooks("tool:before");
+        if hooks.is_empty() {
+            return ToolBeforeDecision::Allow;
+        }
+        let mut working_payload = payload_json.to_string();
+        let mut responses: Vec<(String, std::result::Result<String, String>)> =
+            Vec::with_capacity(hooks.len());
+        for hook in hooks {
+            let result = match self.extension_client_for_plugin(&hook.plugin_name) {
+                Ok(Some(client)) => match client
+                    .run_hook(
+                        "tool:before".to_string(),
+                        working_payload.clone(),
+                        InvokeOpts::default(),
+                    )
+                    .await
+                {
+                    Ok(WitResult::Ok(body)) => {
+                        if let Some(next_args) =
+                            extract_tool_before_rewrite_args(&hook.plugin_name, &body)
+                        {
+                            working_payload =
+                                apply_rewritten_args_to_payload(&working_payload, &next_args);
+                        }
+                        Ok(body)
+                    }
+                    Ok(WitResult::Err(msg)) => Err(msg),
+                    Err(err) => Err(err.to_string()),
+                },
+                Ok(None) => Err("插件未运行或未提供 zeroflow.extension 接口".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            responses.push((hook.plugin_name, result));
+        }
+        aggregate_tool_before_responses(&responses, initial_args_json)
+    }
+
+    /// 采集并聚合全部 `approval:before` 钩子插件决策（严禁自动批准，遵循 `Deny > RequireApproval > NoObjection`）。
+    pub async fn run_approval_before_hooks(&self, payload_json: &str) -> ApprovalBeforeDecision {
+        let hooks = self.extension_hub.list_hooks("approval:before");
+        if hooks.is_empty() {
+            return ApprovalBeforeDecision::NoObjection;
+        }
+        let mut responses: Vec<(String, std::result::Result<String, String>)> =
+            Vec::with_capacity(hooks.len());
+        for hook in hooks {
+            let result = match self.extension_client_for_plugin(&hook.plugin_name) {
+                Ok(Some(client)) => match client
+                    .run_hook(
+                        "approval:before".to_string(),
+                        payload_json.to_string(),
+                        InvokeOpts::default(),
+                    )
+                    .await
+                {
+                    Ok(WitResult::Ok(body)) => Ok(body),
+                    Ok(WitResult::Err(msg)) => Err(msg),
+                    Err(err) => Err(err.to_string()),
+                },
+                Ok(None) => Err("插件未运行或未提供 zeroflow.extension 接口".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            responses.push((hook.plugin_name, result));
+        }
+        aggregate_approval_before_responses(&responses)
+    }
+
+    /// 向活跃且实现 `zeroflow.extension` 的插件热推送最新非敏感配置 JSON；无扩展接口时静默返回 `Ok(())`。
+    pub async fn notify_plugin_config_change(
+        &self,
+        plugin_name: &str,
+        config_json: &str,
+    ) -> Result<()> {
+        if !self.is_plugin_active_in_kernel(plugin_name) {
+            return Ok(());
+        }
+        let Some(client) = self.extension_client_for_plugin(plugin_name)? else {
+            return Ok(());
+        };
+        match client
+            .on_config_change(config_json.to_string(), InvokeOpts::default())
+            .await
+        {
+            Ok(WitResult::Ok(())) => Ok(()),
+            Ok(WitResult::Err(msg)) => {
+                bail!("插件 `{plugin_name}` on-config-change 返回错误: {msg}")
+            }
+            Err(err) => bail!("向插件 `{plugin_name}` 推送配置变更失败: {err}"),
+        }
+    }
+
+    /// 统一反查指定插件名对应的确定性数据存储来源 `storage_origin`（供配置/密钥管理命令复用）：
+    /// 1. 优先查询已登记的 `host_api_state` 活跃调用方（唯一命中直接返回；多来源碰撞报错拒绝猜测）；
+    /// 2. 未处于运行态时，依次从 `plugins.lock.json` 与磁盘 `discover_dynamic_plugins` 定位插件目录，
+    ///    沿用与 `install_discovered_with_trust` 一致的规则（`Verified` 预置官方哈希匹配时取 `ed25519` publisher，
+    ///    其余统一取 `derive_local_origin(&dir)`）。
+    pub fn resolve_plugin_storage_origin(&self, plugin_name: &str) -> Result<String> {
+        let trimmed = plugin_name.trim();
+        if trimmed.is_empty() {
+            bail!("插件名称不能为空");
+        }
+
+        // 1. 优先查活跃运行态已登记的强认证调用方
+        let active_origins = self.host_api_state.lookup_storage_origins_by_name(trimmed);
+        match active_origins.len() {
+            1 => return Ok(active_origins.into_iter().next().unwrap()),
+            n if n > 1 => bail!(
+                "插件 `{trimmed}` 存在 {n} 个不同存储来源的活跃实例（{}），请显式指定 storage_origin",
+                active_origins.join("、")
+            ),
+            _ => {}
+        }
+
+        // 2. 插件未运行时，先查 plugins.lock.json
+        let lock = load_plugins_lock(&self.plugins_dir)?;
+        let locked_matches: Vec<(&str, &zpf_installer::LockedPluginEntry)> = lock
+            .plugins
+            .iter()
+            .filter(|(_, entry)| entry.name == trimmed)
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        if !locked_matches.is_empty() {
+            let mut resolved = BTreeSet::new();
+            for (lock_key, entry) in locked_matches {
+                if !is_safe_rel_subpath(&entry.install_dir_rel) {
+                    bail!(
+                        "锁文件中插件 `{trimmed}` 的安装路径 `{}` 非法，无法解析 storage_origin",
+                        entry.install_dir_rel
+                    );
+                }
+                let dir = self.plugins_dir.join(&entry.install_dir_rel);
+                let storage_origin = if let Ok(discovered) = parse_dynamic_plugin_dir(&dir) {
+                    match validate_and_clamp_locked_entry(
+                        lock_key,
+                        entry,
+                        &discovered,
+                        self.policy(),
+                        &self.bundled_official_hashes,
+                    ) {
+                        Ok(clamped) if clamped.trust_level == TrustLevel::Verified => {
+                            clamped.origin
+                        }
+                        _ => derive_local_origin(&dir),
+                    }
+                } else {
+                    derive_local_origin(&dir)
+                };
+                resolved.insert(storage_origin);
+            }
+            if resolved.len() == 1 {
+                return Ok(resolved.into_iter().next().unwrap());
+            }
+            let joined: Vec<String> = resolved.into_iter().collect();
+            bail!(
+                "锁文件中存在多个不同存储来源的同名插件 `{trimmed}`（{}），请显式指定 storage_origin",
+                joined.join("、")
+            );
+        }
+
+        // 3. 回退扫描 plugins_dir 中未锁定的磁盘动态插件目录
+        let discovered = discover_dynamic_plugins(&self.plugins_dir)?;
+        let mut disk_origins = BTreeSet::new();
+        for item in discovered {
+            if item.name == trimmed {
+                let trust = self.classify_trust_level(&item, false);
+                let origin = if trust == TrustLevel::Verified {
+                    item.manifest.plugin.publisher.clone()
+                } else {
+                    derive_local_origin(&item.dir)
+                };
+                disk_origins.insert(origin);
+            }
+        }
+        match disk_origins.len() {
+            1 => Ok(disk_origins.into_iter().next().unwrap()),
+            n if n > 1 => {
+                let joined: Vec<String> = disk_origins.into_iter().collect();
+                bail!(
+                    "插件目录中存在 {n} 个不同来源的同名插件 `{trimmed}`（{}），请显式指定 storage_origin",
+                    joined.join("、")
+                )
+            }
+            _ => bail!("未找到插件 `{trimmed}` 的活跃实例、锁记录或磁盘目录，无法解析 storage_origin"),
+        }
     }
 
     /// 挂载宿主存储与密钥服务至本实例独享的 `zf.host.api` 与 `PluginConfigStore`。
@@ -1254,10 +1804,16 @@ impl ZeroFlowZpfHost {
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| manifest.effective_publisher().to_string());
-        // 仅真正的 Verified 预置插件使用 ed25519 publisher 作为数据命名空间键源；
+        // 仅真正的 Verified 预置/签名插件使用 ed25519 publisher 作为数据命名空间键源；
         // Community/Dev 统一使用确定性 derive_local_origin(&discovered.dir)，消除重启锁钳制导致的命名空间漂移。
         let storage_origin = if trust == TrustLevel::Verified {
-            caller_origin.clone()
+            if caller_origin.starts_with("ed25519:") {
+                caller_origin.clone()
+            } else if is_official_publisher_manifest(&manifest) {
+                manifest.plugin.publisher.clone()
+            } else {
+                caller_origin.clone()
+            }
         } else {
             derive_local_origin(&discovered.dir)
         };
@@ -1290,6 +1846,23 @@ impl ZeroFlowZpfHost {
         caller_guard.commit();
         if let Ok(mut guard) = self.dynamic_errors.lock() {
             guard.remove(&discovered.name);
+        }
+        // 自动探测并同步插件声明的 5 类动态扩展点（普通非扩展插件直接返回 Ok(vec![])，零副作用）
+        match self.sync_plugin_extensions(&discovered.name).await {
+            Ok(warnings) => {
+                for w in warnings {
+                    eprintln!("[ZeroFlow] 插件 `{}` 扩展清单告警: {w}", discovered.name);
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "[ZeroFlow] 插件 `{}` 同步扩展清单失败（已清空旧扩展索引）: {err}",
+                    discovered.name
+                );
+                if let Ok(mut guard) = self.dynamic_errors.lock() {
+                    guard.insert(discovered.name.clone(), format!("同步扩展清单失败: {err}"));
+                }
+            }
         }
         Ok(trust)
     }
@@ -1384,6 +1957,9 @@ impl ZeroFlowZpfHost {
                     rollback_errs.push(format!("重新加载旧版插件 `{}` 失败: {err}", old_entry.name));
                 }
             }
+            if !self.is_plugin_active_in_kernel(&old_entry.name) {
+                self.extension_hub.unregister_plugin(&old_entry.name);
+            }
             return if rollback_errs.is_empty() {
                 format!("已回滚至旧版 `{}` ({})", old_entry.name, old_entry.version)
             } else {
@@ -1451,6 +2027,9 @@ impl ZeroFlowZpfHost {
                     }
                 }
             }
+        }
+        if !self.is_plugin_active_in_kernel(&new_entry.name) {
+            self.extension_hub.unregister_plugin(&new_entry.name);
         }
         if rollback_errs.is_empty() {
             if let Some((name, version)) = reloaded_old {
@@ -1618,6 +2197,7 @@ impl ZeroFlowZpfHost {
                     entry.name
                 ));
             }
+            self.extension_hub.unregister_plugin(&entry.name);
             old_was_unloaded = true;
         }
 
@@ -1813,6 +2393,7 @@ impl ZeroFlowZpfHost {
                 .map_err(|e| anyhow::anyhow!("动态卸载插件 `{trimmed}` 失败: {e}"))?;
         }
         self.host_api_state.unregister_caller_by_name(trimmed);
+        self.extension_hub.unregister_plugin(trimmed);
 
         let mut st = self.load_state_file();
         st.disabled.insert(trimmed.to_string());
@@ -1890,6 +2471,7 @@ impl ZeroFlowZpfHost {
                 .unload_plugin(&discovered.name)
                 .await
                 .map_err(|e| anyhow::anyhow!("卸载旧版插件 `{}` 失败: {e}", discovered.name))?;
+            self.extension_hub.unregister_plugin(&discovered.name);
         }
 
         if let Some(parent) = target_dir.parent() {
@@ -1983,6 +2565,7 @@ impl ZeroFlowZpfHost {
                     origins_to_purge.insert(removed.origin);
                     origins_to_purge.insert(removed.storage_origin);
                 }
+                self.extension_hub.unregister_plugin(&entry_name);
                 let mut st = self.load_state_file();
                 st.disabled.remove(&entry_name);
                 st.uninstalled.insert(entry_name.clone());
@@ -2000,6 +2583,14 @@ impl ZeroFlowZpfHost {
                 ) {
                     origins_to_purge.insert(removed.origin);
                     origins_to_purge.insert(removed.storage_origin);
+                }
+                self.extension_hub.unregister_plugin(&entry_name);
+                if self.is_plugin_active_in_kernel(&entry_name) {
+                    if let Err(err) = self.sync_plugin_extensions(&entry_name).await {
+                        eprintln!(
+                            "[ZeroFlow] 同名并存插件 `{entry_name}` 重新同步扩展清单失败: {err}"
+                        );
+                    }
                 }
             }
             if let Some(cfg_store) = self.plugin_config_store() {
@@ -2028,11 +2619,15 @@ impl ZeroFlowZpfHost {
             origins_to_purge.insert(removed.origin);
             origins_to_purge.insert(removed.storage_origin);
         }
+        self.extension_hub.unregister_plugin(trimmed);
 
         if let Ok(discovered) = discover_dynamic_plugins(&self.plugins_dir) {
             for item in discovered {
                 if item.name == trimmed {
                     origins_to_purge.insert(derive_local_origin(&item.dir));
+                    if is_official_publisher_manifest(&item.manifest) {
+                        origins_to_purge.insert(item.manifest.plugin.publisher.clone());
+                    }
                     if item.dir.exists() {
                         let _ = fs::remove_dir_all(&item.dir);
                     }
@@ -3163,5 +3758,656 @@ loader = "native"
             .unwrap()
             .is_empty());
         host2.shutdown().await;
+    }
+
+    const TEST_EXT_ALPHA_MANIFEST: &str = r#"
+schema = 1
+
+[plugin]
+name = "zf.test.ext.alpha"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.extension" = "^1.0"
+
+[[provides]]
+interface = "zeroflow.extension/extension@1.0.0"
+"#;
+
+    const TEST_EXT_BETA_MANIFEST: &str = r#"
+schema = 1
+
+[plugin]
+name = "zf.test.ext.beta"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.extension" = "^1.0"
+
+[[provides]]
+interface = "zeroflow.extension/extension@1.0.0"
+"#;
+
+    static LAST_ALPHA_CONFIG: Mutex<Option<String>> = Mutex::new(None);
+    static PARALLEL_HOOK_CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    struct TestExtAlphaImpl;
+
+    #[zpf_sdk::async_trait]
+    impl zf_contracts::zeroflow_extension::extension::Extension for TestExtAlphaImpl {
+        async fn manifest_ext(
+            &self,
+        ) -> zpf_sdk::Result<
+            zpf_codec::WitResult<
+                zf_contracts::zeroflow_extension::extension::ExtensionManifest,
+                String,
+            >,
+        > {
+            use zf_contracts::zeroflow_extension::extension::{
+                CommandDescriptor, ExtensionManifest, HookRegistration, ToolDescriptor,
+                WorkflowNodeDescriptor,
+            };
+            Ok(zpf_codec::WitResult::Ok(ExtensionManifest {
+                tools: vec![ToolDescriptor {
+                    name: "echo".into(),
+                    description: "回显工具".into(),
+                    input_schema_json: r#"{"type":"object"}"#.into(),
+                }],
+                commands: vec![CommandDescriptor {
+                    name: "Ping".into(),
+                    description: "连通性探测".into(),
+                    argument_hint: Some("<msg>".into()),
+                }],
+                hooks: vec![
+                    HookRegistration {
+                        point: "prompt:transform".into(),
+                        priority: 10,
+                    },
+                    HookRegistration {
+                        point: "tool:before".into(),
+                        priority: 10,
+                    },
+                    HookRegistration {
+                        point: "approval:before".into(),
+                        priority: 10,
+                    },
+                    HookRegistration {
+                        point: "flow:completed".into(),
+                        priority: 10,
+                    },
+                ],
+                workflow_nodes: vec![WorkflowNodeDescriptor {
+                    node_type: "plugin:alpha-step".into(),
+                    display_name: "Alpha 步骤".into(),
+                    description: "测试节点".into(),
+                    input_schema_json: r#"{"type":"object"}"#.into(),
+                    output_schema_json: r#"{"type":"object"}"#.into(),
+                }],
+                settings_schema_json: Some(
+                    r#"{"type":"object","properties":{"endpoint":{"type":"string"}}}"#.into(),
+                ),
+            }))
+        }
+
+        async fn execute_tool(
+            &self,
+            tool_name: String,
+            args_json: String,
+            ctx_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            Ok(zpf_codec::WitResult::Ok(format!(
+                r#"{{"tool":"{tool_name}","args":{args_json},"ctx":{ctx_json}}}"#
+            )))
+        }
+
+        async fn execute_command(
+            &self,
+            command: String,
+            args: String,
+            _ctx_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            Ok(zpf_codec::WitResult::Ok(format!("pong:{command}:{args}")))
+        }
+
+        async fn run_hook(
+            &self,
+            point: String,
+            payload_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            match point.as_str() {
+                "prompt:transform" => {
+                    let mut val: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+                    let cur = val["prompt"].as_str().unwrap_or("");
+                    val["prompt"] = serde_json::json!(format!("{cur}|alpha"));
+                    Ok(zpf_codec::WitResult::Ok(val.to_string()))
+                }
+                "tool:before" => {
+                    let val: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+                    let mode = val["mode"].as_str().unwrap_or("rewrite");
+                    match mode {
+                        "rewrite" => Ok(zpf_codec::WitResult::Ok(
+                            r#"{"decision":"rewrite","arguments":{"step":1,"from":"alpha"}}"#
+                                .into(),
+                        )),
+                        "deny" => Ok(zpf_codec::WitResult::Ok(
+                            r#"{"decision":"deny","reason":"alpha 拦截"}"#.into(),
+                        )),
+                        _ => Ok(zpf_codec::WitResult::Ok(r#"{"decision":"allow"}"#.into())),
+                    }
+                }
+                "approval:before" => {
+                    // 故意尝试自动批准，验证宿主强制降级为人工审批
+                    Ok(zpf_codec::WitResult::Ok(
+                        r#"{"decision":"auto_approve"}"#.into(),
+                    ))
+                }
+                "flow:completed" => {
+                    PARALLEL_HOOK_CALLS
+                        .lock()
+                        .unwrap()
+                        .push(format!("alpha:{payload_json}"));
+                    Ok(zpf_codec::WitResult::Ok(r#"{"ok":true}"#.into()))
+                }
+                _ => Ok(zpf_codec::WitResult::Ok("{}".into())),
+            }
+        }
+
+        async fn execute_workflow_node(
+            &self,
+            node_type: String,
+            input_json: String,
+            _ctx_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            Ok(zpf_codec::WitResult::Ok(format!(
+                r#"{{"node":"{node_type}","input":{input_json}}}"#
+            )))
+        }
+
+        async fn on_config_change(
+            &self,
+            config_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<(), String>> {
+            *LAST_ALPHA_CONFIG.lock().unwrap() = Some(config_json);
+            Ok(zpf_codec::WitResult::Ok(()))
+        }
+    }
+
+    struct TestExtAlphaPlugin {
+        ctx: HostContext,
+    }
+
+    #[zpf_sdk::async_trait]
+    impl Plugin for TestExtAlphaPlugin {
+        async fn init(ctx: &HostContext) -> zpf_sdk::Result<Self> {
+            use zf_contracts::zeroflow_extension::extension;
+            ctx.register(extension::INTERFACE, &extension::register_attributes())?;
+            Ok(Self { ctx: ctx.clone() })
+        }
+
+        async fn invoke(&self, call: Call) -> zpf_sdk::Result<Reply> {
+            let server =
+                zf_contracts::zeroflow_extension::extension::serve_extension(&self.ctx, TestExtAlphaImpl);
+            server.dispatch(call).await
+        }
+    }
+
+    struct TestExtBetaImpl;
+
+    #[zpf_sdk::async_trait]
+    impl zf_contracts::zeroflow_extension::extension::Extension for TestExtBetaImpl {
+        async fn manifest_ext(
+            &self,
+        ) -> zpf_sdk::Result<
+            zpf_codec::WitResult<
+                zf_contracts::zeroflow_extension::extension::ExtensionManifest,
+                String,
+            >,
+        > {
+            use zf_contracts::zeroflow_extension::extension::{ExtensionManifest, HookRegistration};
+            Ok(zpf_codec::WitResult::Ok(ExtensionManifest {
+                tools: Vec::new(),
+                commands: Vec::new(),
+                hooks: vec![
+                    HookRegistration {
+                        point: "prompt:transform".into(),
+                        priority: 20,
+                    },
+                    HookRegistration {
+                        point: "tool:before".into(),
+                        priority: 20,
+                    },
+                    HookRegistration {
+                        point: "approval:before".into(),
+                        priority: 20,
+                    },
+                    HookRegistration {
+                        point: "flow:completed".into(),
+                        priority: 20,
+                    },
+                ],
+                workflow_nodes: Vec::new(),
+                settings_schema_json: None,
+            }))
+        }
+
+        async fn execute_tool(
+            &self,
+            _tool_name: String,
+            _args_json: String,
+            _ctx_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            Ok(zpf_codec::WitResult::Err("no tools".into()))
+        }
+
+        async fn execute_command(
+            &self,
+            _command: String,
+            _args: String,
+            _ctx_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            Ok(zpf_codec::WitResult::Err("no commands".into()))
+        }
+
+        async fn run_hook(
+            &self,
+            point: String,
+            payload_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            match point.as_str() {
+                "prompt:transform" => {
+                    let val: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+                    if val["fail_beta"].as_bool() == Some(true) {
+                        return Ok(zpf_codec::WitResult::Ok("{invalid-json".into()));
+                    }
+                    let mut next = val.clone();
+                    let cur = val["prompt"].as_str().unwrap_or("");
+                    next["prompt"] = serde_json::json!(format!("{cur}|beta"));
+                    Ok(zpf_codec::WitResult::Ok(next.to_string()))
+                }
+                "tool:before" => {
+                    let val: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+                    // 校验能看到 alpha 改写后的 arguments_json
+                    let prev_args = val["arguments_json"].as_str().unwrap_or("{}");
+                    let prev_parsed: serde_json::Value =
+                        serde_json::from_str(prev_args).unwrap_or(serde_json::json!({}));
+                    let prev_from = prev_parsed["from"].as_str().unwrap_or("none");
+                    Ok(zpf_codec::WitResult::Ok(format!(
+                        r#"{{"decision":"rewrite","arguments":{{"step":2,"seen_from":"{prev_from}"}}}}"#
+                    )))
+                }
+                "approval:before" => {
+                    let val: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+                    if val["veto"].as_bool() == Some(true) {
+                        Ok(zpf_codec::WitResult::Ok(
+                            r#"{"decision":"deny","reason":"beta 否决"}"#.into(),
+                        ))
+                    } else {
+                        Ok(zpf_codec::WitResult::Ok(r#"{"decision":"noop"}"#.into()))
+                    }
+                }
+                "flow:completed" => {
+                    PARALLEL_HOOK_CALLS
+                        .lock()
+                        .unwrap()
+                        .push(format!("beta:{payload_json}"));
+                    Ok(zpf_codec::WitResult::Err("beta 模拟通知失败".into()))
+                }
+                _ => Ok(zpf_codec::WitResult::Ok("{}".into())),
+            }
+        }
+
+        async fn execute_workflow_node(
+            &self,
+            _node_type: String,
+            _input_json: String,
+            _ctx_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            Ok(zpf_codec::WitResult::Err("no nodes".into()))
+        }
+
+        async fn on_config_change(
+            &self,
+            _config_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<(), String>> {
+            Ok(zpf_codec::WitResult::Ok(()))
+        }
+    }
+
+    struct TestExtBetaPlugin {
+        ctx: HostContext,
+    }
+
+    #[zpf_sdk::async_trait]
+    impl Plugin for TestExtBetaPlugin {
+        async fn init(ctx: &HostContext) -> zpf_sdk::Result<Self> {
+            use zf_contracts::zeroflow_extension::extension;
+            ctx.register(extension::INTERFACE, &extension::register_attributes())?;
+            Ok(Self { ctx: ctx.clone() })
+        }
+
+        async fn invoke(&self, call: Call) -> zpf_sdk::Result<Reply> {
+            let server =
+                zf_contracts::zeroflow_extension::extension::serve_extension(&self.ctx, TestExtBetaImpl);
+            server.dispatch(call).await
+        }
+    }
+
+    static TEST_EXT_ALPHA_STATIC: StaticPlugin =
+        static_plugin::<TestExtAlphaPlugin>(TEST_EXT_ALPHA_MANIFEST);
+    static TEST_EXT_BETA_STATIC: StaticPlugin =
+        static_plugin::<TestExtBetaPlugin>(TEST_EXT_BETA_MANIFEST);
+
+    #[tokio::test]
+    async fn extension_hub_end_to_end_dispatch_and_host_driver_manifest() {
+        assert!(
+            HOST_DRIVER_STATIC_MANIFEST.contains(r#""zeroflow.extension" = "^1.0""#),
+            "HOST_DRIVER_STATIC_MANIFEST 必须声明 zeroflow.extension 契约"
+        );
+        assert!(
+            HOST_DRIVER_STATIC_MANIFEST.contains(r#"interface = "zeroflow.extension/extension@^1.0""#),
+            "HOST_DRIVER_STATIC_MANIFEST 必须声明 zeroflow.extension/extension@^1.0 依赖"
+        );
+
+        *LAST_ALPHA_CONFIG.lock().unwrap() = None;
+        PARALLEL_HOOK_CALLS.lock().unwrap().clear();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let market_dir = tmp.path().join("market");
+        let extra: [(&str, &'static StaticPlugin); 2] = [
+            ("zf.test.ext.alpha", &TEST_EXT_ALPHA_STATIC),
+            ("zf.test.ext.beta", &TEST_EXT_BETA_STATIC),
+        ];
+        let host = ZeroFlowZpfHost::boot_with_extra_plugins(
+            tmp.path(),
+            tmp.path(),
+            &market_dir,
+            &extra,
+        )
+        .await
+        .unwrap();
+
+        // 验证自动同步与索引查询
+        assert_eq!(host.extension_hub().tool_count(), 1);
+        assert!(host
+            .extension_hub()
+            .get_tool("zf_test_ext_alpha__echo")
+            .is_some());
+        assert!(host.extension_hub().get_command("PING").is_some());
+        assert!(host
+            .extension_hub()
+            .get_workflow_node("plugin:alpha-step")
+            .is_some());
+        assert!(host
+            .extension_hub()
+            .get_settings_schema("zf.test.ext.alpha")
+            .is_some());
+
+        // 1. 工具调度
+        let tool_out = host
+            .execute_plugin_tool("zf_test_ext_alpha__echo", r#"{"x":1}"#, r#"{"flow":"f1"}"#)
+            .await
+            .unwrap();
+        let tool_val: serde_json::Value = serde_json::from_str(&tool_out).unwrap();
+        assert_eq!(tool_val["tool"], "echo");
+        assert_eq!(tool_val["args"]["x"], 1);
+
+        // 2. 斜杠命令调度（大小写不敏感、无前导斜杠）
+        let cmd_out = host
+            .execute_plugin_command("PING", "hello", "{}")
+            .await
+            .unwrap();
+        assert_eq!(cmd_out, "pong:/ping:hello");
+
+        // 3. 工作流节点调度
+        let node_out = host
+            .execute_plugin_workflow_node("plugin:alpha-step", r#"{"v":42}"#, "{}")
+            .await
+            .unwrap();
+        let node_val: serde_json::Value = serde_json::from_str(&node_out).unwrap();
+        assert_eq!(node_val["node"], "plugin:alpha-step");
+        assert_eq!(node_val["input"]["v"], 42);
+
+        // 4. Waterfall 钩子按 (priority, plugin_name) 串联，且遇到坏 JSON 时保留上一个有效载荷并告警
+        let (wf_ok, wf_warn1) = host
+            .run_waterfall_hook("prompt:transform", r#"{"prompt":"init"}"#)
+            .await;
+        assert!(wf_warn1.is_empty());
+        let wf_ok_val: serde_json::Value = serde_json::from_str(&wf_ok).unwrap();
+        assert_eq!(wf_ok_val["prompt"], "init|alpha|beta");
+
+        let (wf_fallback, wf_warn2) = host
+            .run_waterfall_hook(
+                "prompt:transform",
+                r#"{"prompt":"init","fail_beta":true}"#,
+            )
+            .await;
+        assert_eq!(wf_warn2.len(), 1);
+        let wf_fb_val: serde_json::Value = serde_json::from_str(&wf_fallback).unwrap();
+        assert_eq!(wf_fb_val["prompt"], "init|alpha");
+
+        // 5. Parallel 钩子通知全部插件，单个失败仅记告警
+        let par_warnings = host
+            .run_parallel_hook("flow:completed", r#"{"flow_id":"f1"}"#)
+            .await;
+        assert_eq!(par_warnings.len(), 1);
+        assert!(par_warnings[0].contains("zf.test.ext.beta"));
+        assert_eq!(PARALLEL_HOOK_CALLS.lock().unwrap().len(), 2);
+
+        // 6. tool:before 链式改写与优先级
+        let tb_rewrite = host
+            .run_tool_before_hooks(
+                r#"{"mode":"rewrite","arguments_json":"{}"}"#,
+                "{}",
+            )
+            .await;
+        match tb_rewrite {
+            crate::extension_hub::ToolBeforeDecision::Rewrite(args) => {
+                let parsed: serde_json::Value = serde_json::from_str(&args).unwrap();
+                assert_eq!(parsed["step"], 2);
+                assert_eq!(parsed["seen_from"], "alpha");
+            }
+            other => panic!("期望链式 Rewrite，实际: {other:?}"),
+        }
+
+        let tb_deny = host
+            .run_tool_before_hooks(r#"{"mode":"deny","arguments_json":"{}"}"#, "{}")
+            .await;
+        assert!(matches!(
+            tb_deny,
+            crate::extension_hub::ToolBeforeDecision::Deny(ref r) if r.contains("alpha 拦截")
+        ));
+
+        // 7. approval:before 严禁自动批准 + deny 一票否决
+        let ap_downgrade = host.run_approval_before_hooks(r#"{"veto":false}"#).await;
+        assert!(matches!(
+            ap_downgrade,
+            crate::extension_hub::ApprovalBeforeDecision::RequireApproval(ref r)
+                if r.contains("zf.test.ext.alpha")
+        ));
+
+        let ap_deny = host.run_approval_before_hooks(r#"{"veto":true}"#).await;
+        assert!(matches!(
+            ap_deny,
+            crate::extension_hub::ApprovalBeforeDecision::Deny(ref r) if r.contains("beta 否决")
+        ));
+
+        // 8. 配置变更推送（对扩展插件送达，对无扩展插件返回 Ok(())）
+        host.notify_plugin_config_change("zf.test.ext.alpha", r#"{"endpoint":"https://x"}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            LAST_ALPHA_CONFIG.lock().unwrap().as_deref(),
+            Some(r#"{"endpoint":"https://x"}"#)
+        );
+        host.notify_plugin_config_change("zf.checker.builtin", r#"{"k":1}"#)
+            .await
+            .unwrap();
+
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn extension_resolve_plugin_storage_origin_and_lifecycle_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime_dir = tmp.path().join("rt");
+        let plugins_dir = tmp.path().join("plugins");
+        let bundled_dir = tmp.path().join("bundled");
+        let plugin_name = "demo.ext.origin";
+        let plugin_dir = plugins_dir.join(plugin_name);
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(
+            plugin_dir.join("package.json"),
+            r#"{"name":"demo.ext.origin","version":"1.0.0","main":"index.js","zpf":{"loader":"js"}}"#,
+        )
+        .unwrap();
+        fs::write(plugin_dir.join("index.js"), "export default {}").unwrap();
+
+        // 构造一个带 plugins.lock.json 记录的未运行 npm 插件，以及一个官方预置 Verified 插件
+        let locked_name = "@acme/locked-ext";
+        let locked_dir = plugins_dir.join("@acme/locked-ext");
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::write(
+            locked_dir.join("package.json"),
+            r#"{"name":"@acme/locked-ext","version":"1.0.0","main":"index.js","zpf":{"loader":"js"}}"#,
+        )
+        .unwrap();
+        fs::write(locked_dir.join("index.js"), "export default {}").unwrap();
+        let lock_file = zpf_installer::PluginsLockFile {
+            lock_version: zpf_installer::LOCK_VERSION,
+            plugins: BTreeMap::from([(
+                "npm:@acme/locked-ext".to_string(),
+                zpf_installer::LockedPluginEntry {
+                    origin: "npm:@acme/locked-ext".to_string(),
+                    name: locked_name.to_string(),
+                    version: "1.0.0".to_string(),
+                    spec: "npm:@acme/locked-ext".to_string(),
+                    resolved: "npm:@acme/locked-ext".to_string(),
+                    integrity: None,
+                    content_hash: compute_plugin_dir_fingerprint(&locked_dir).unwrap(),
+                    loader: "js".to_string(),
+                    trust_level: TrustLevel::Community,
+                    install_dir_rel: "@acme/locked-ext".to_string(),
+                    granted_permissions: toml::Table::new(),
+                },
+            )]),
+        };
+        lock_file
+            .save(&plugins_dir.join("plugins.lock.json"))
+            .unwrap();
+
+        let official_name = "zf.official.bundled-demo";
+        write_test_dynamic_plugin(&bundled_dir, official_name, Some(b"official-bin-v1"));
+
+        let store = Arc::new(Store::open(&tmp.path().join("state.db")).unwrap());
+        let secrets = SecretVault::new(tmp.path().join("secrets"));
+        let opts = HostBootOptions {
+            market_dir: Some(tmp.path().join("market")),
+            plugins_dir: Some(plugins_dir.clone()),
+            bundled_plugins_dir: Some(bundled_dir),
+            autoload_dynamic_plugins: false,
+        };
+        let host = ZeroFlowZpfHost::boot_with_options(&runtime_dir, tmp.path(), opts, &[])
+            .await
+            .unwrap();
+        host.attach_host_services(store.clone(), secrets.clone(), None);
+
+        // 1. 未运行但磁盘存在时，普通插件回落至 derive_local_origin(&plugin_dir)
+        let expected_local = derive_local_origin(&plugin_dir);
+        assert_eq!(
+            host.resolve_plugin_storage_origin(plugin_name).unwrap(),
+            expected_local
+        );
+        // 1b. 未运行的锁文件非 Verified 插件，同样精确解析为 derive_local_origin(&locked_dir)
+        assert_eq!(
+            host.resolve_plugin_storage_origin(locked_name).unwrap(),
+            derive_local_origin(&locked_dir)
+        );
+        // 1c. 未运行但匹配预置官方 BLAKE3 哈希的 Verified 插件，解析为 ZF_PUBLISHER（ed25519）
+        assert_eq!(
+            host.resolve_plugin_storage_origin(official_name).unwrap(),
+            ZF_PUBLISHER
+        );
+
+        // 2. 已登记唯一活跃 caller 时，优先精确返回 caller.storage_origin
+        let active_origin = "ed25519:custom-verified-origin";
+        host.register_host_api_caller(AuthenticatedCaller {
+            origin: active_origin.into(),
+            storage_origin: active_origin.into(),
+            name: plugin_name.into(),
+            version: "1.0.0".into(),
+            tag: "tag1".into(),
+            permissions: toml::Table::new(),
+        });
+        assert_eq!(
+            host.resolve_plugin_storage_origin(plugin_name).unwrap(),
+            active_origin
+        );
+
+        // 3. 存在多个不同 storage_origin 的同名活跃实例时必须报错拒绝猜测
+        host.register_host_api_caller(AuthenticatedCaller {
+            origin: "local:other-12345678".into(),
+            storage_origin: "local:other-12345678".into(),
+            name: plugin_name.into(),
+            version: "2.0.0".into(),
+            tag: "tag2".into(),
+            permissions: toml::Table::new(),
+        });
+        assert!(host.resolve_plugin_storage_origin(plugin_name).is_err());
+
+        // 4. 不存在的插件返回 Err
+        assert!(host
+            .resolve_plugin_storage_origin("non.existent.plugin")
+            .is_err());
+
+        // 5. 验证 unload_plugin 清空 ExtensionHub，且 uninstall_plugin 同时清空 ExtensionHub 与 PluginConfigStore 数据
+        let cfg_store = host.plugin_config_store().unwrap();
+        let mut cfg_map = serde_json::Map::new();
+        cfg_map.insert("url".into(), serde_json::json!("https://example.test"));
+        cfg_store
+            .save_config(&expected_local, plugin_name, None, &cfg_map)
+            .unwrap();
+        assert!(store
+            .plugin_config_get(&expected_local, plugin_name)
+            .unwrap()
+            .is_some());
+
+        let manifest = zf_contracts::zeroflow_extension::extension::ExtensionManifest {
+            tools: vec![zf_contracts::zeroflow_extension::extension::ToolDescriptor {
+                name: "ping".into(),
+                description: "ping".into(),
+                input_schema_json: "{}".into(),
+            }],
+            commands: Vec::new(),
+            hooks: Vec::new(),
+            workflow_nodes: Vec::new(),
+            settings_schema_json: None,
+        };
+        host.extension_hub()
+            .register_manifest(plugin_name, manifest.clone());
+        assert_eq!(host.extension_hub().tool_count(), 1);
+        host.unload_plugin(plugin_name).await.unwrap();
+        assert_eq!(host.extension_hub().tool_count(), 0);
+
+        host.extension_hub().register_manifest(plugin_name, manifest);
+        assert_eq!(host.extension_hub().tool_count(), 1);
+        host.uninstall_plugin(plugin_name).await.unwrap();
+        assert_eq!(host.extension_hub().tool_count(), 0);
+        assert!(
+            store
+                .plugin_config_get(&expected_local, plugin_name)
+                .unwrap()
+                .is_none(),
+            "uninstall_plugin 应级联清理 PluginConfigStore 持久化数据"
+        );
+
+        host.shutdown().await;
     }
 }

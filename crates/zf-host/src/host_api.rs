@@ -432,6 +432,19 @@ impl CallerRegistry {
             )),
         }
     }
+
+    /// 只读反查指定插件名当前所有活跃调用方登记的 `storage_origin`（去重排序）。
+    fn lookup_storage_origins_by_name(&self, name: &str) -> Vec<String> {
+        let mut origins = BTreeSet::new();
+        for ((n, _, _), list) in &self.active {
+            if n == name {
+                for caller in list {
+                    origins.insert(caller.storage_origin.clone());
+                }
+            }
+        }
+        origins.into_iter().collect()
+    }
 }
 
 /// 装入期调用方预登记守卫：在 `install_spec` 之前生效以支持 `init()`/`start()` 调用 `zf.host.api`；
@@ -552,6 +565,14 @@ impl HostApiSharedState {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .lookup(key)
+    }
+
+    /// 只读反查指定插件名下所有已登记活跃调用方的 `storage_origin`（去重排序，不暴露内部可变锁）。
+    pub(crate) fn lookup_storage_origins_by_name(&self, name: &str) -> Vec<String> {
+        self.callers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .lookup_storage_origins_by_name(name)
     }
 }
 
