@@ -145,6 +145,48 @@ pub struct ExecutePluginCommandResultDto {
     pub output: String,
 }
 
+/// 渲染插件 L1 声明式 UI 插槽入参 DTO（严格拒绝未知字段）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenderPluginUiInput {
+    pub plugin_name: String,
+    pub slot_id: String,
+    #[serde(default)]
+    pub context: serde_json::Value,
+}
+
+/// 调用插件 UI 插槽动作入参 DTO（严格拒绝未知字段）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvokePluginUiActionInput {
+    pub plugin_name: String,
+    pub slot_id: String,
+    pub action_id: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub context: serde_json::Value,
+}
+
+/// 插件 UI 插槽动作执行结果 DTO。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvokePluginUiActionResultDto {
+    pub plugin_name: String,
+    pub slot_id: String,
+    pub action_id: String,
+    pub result: serde_json::Value,
+}
+
+/// 插件 L2 `iframe` UI 静态资产传输 DTO（供 Remote RPC 透传给远端窗口 `zf-plugin://` 协议）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginUiAssetDto {
+    pub plugin_name: String,
+    pub plugin_slug: String,
+    pub content_type: String,
+    pub body_base64: String,
+    pub allowed_net_hosts: Vec<String>,
+}
+
 /// 资产插件摘要 DTO（用于资产集市与插件管理视图）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetPluginSummaryDto {
@@ -889,6 +931,93 @@ fn encode_base64(bytes: &[u8]) -> String {
         i += 3;
     }
     out
+}
+
+/// 判定字符串是否包含宿主机绝对文件系统路径特征（Unix 根路径 / Windows 盘符 / UNC 路径）。
+fn contains_host_abs_path(msg: &str) -> bool {
+    const UNIX_ROOT_PREFIXES: &[&str] = &[
+        "/Users/",
+        "/home/",
+        "/var/",
+        "/tmp/",
+        "/private/",
+        "/opt/",
+        "/etc/",
+        "/root/",
+        "/Volumes/",
+        "/mnt/",
+        "/srv/",
+        "/usr/",
+    ];
+    if UNIX_ROOT_PREFIXES.iter().any(|p| msg.contains(p)) {
+        return true;
+    }
+    // 拦截反引号内任意以 `/` 开头的绝对路径（排除单斜杠或普通相对路径）
+    let mut rest = msg;
+    while let Some((_, after_open)) = rest.split_once('`') {
+        if let Some((quoted, after_close)) = after_open.split_once('`') {
+            if quoted.starts_with('/') && quoted.len() > 1 {
+                return true;
+            }
+            rest = after_close;
+        } else {
+            break;
+        }
+    }
+    // 检测 Windows 盘符路径（如 `C:\`、`D:/`）或 UNC 路径（`\\server\...`）
+    if msg.contains("\\\\") {
+        return true;
+    }
+    let bytes = msg.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+        {
+            let prev_is_ident = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+            if !prev_is_ident {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 对插件 UI 静态资产解析错误做脱敏，确保绝不暴露宿主机绝对路径。
+fn sanitize_plugin_ui_asset_error(raw: &str) -> String {
+    // 优先剥离 `根目录 \`<abs-path>\` 不可访问` 中的绝对路径
+    let cleaned = if let Some(idx) = raw.find("根目录 `") {
+        if let Some(end_rel) = raw[idx + "根目录 `".len()..].find('`') {
+            let prefix = &raw[..idx];
+            let suffix = &raw[idx + "根目录 `".len() + end_rel + 1..];
+            format!("{prefix}根目录{suffix}")
+        } else {
+            raw.to_string()
+        }
+    } else {
+        raw.to_string()
+    };
+
+    if !contains_host_abs_path(&cleaned) {
+        return cleaned;
+    }
+
+    if cleaned.contains("未处于活跃状态") {
+        "插件未处于活跃状态，拒绝提供 UI 静态资产".to_string()
+    } else if cleaned.contains("不存在") || cleaned.contains("未找到") || cleaned.contains("缺少合法") {
+        "插件 UI 静态资产不存在或不可访问".to_string()
+    } else if cleaned.contains("非法") {
+        "非法的插件 UI 静态资产请求".to_string()
+    } else if cleaned.contains("拒绝读取")
+        || cleaned.contains("逃逸")
+        || cleaned.contains("越界")
+        || cleaned.contains("不是普通")
+        || cleaned.contains("超过大小上限")
+    {
+        "拒绝读取插件 UI 静态资产".to_string()
+    } else {
+        "无法读取插件 UI 静态资产".to_string()
+    }
 }
 
 fn infer_mime_from_path(rel_path: &str, stored_mime: &str) -> String {
@@ -5995,6 +6124,125 @@ impl WorkbenchBackend {
         self.zpf_host.extension_hub().list_workflow_nodes()
     }
 
+    /// 按 `(order, plugin_name, slot_id)` 升序列出全部已索引的插件 UI 插槽（可选按 `kind` 过滤）。
+    pub fn svc_list_plugin_ui_slots(&self, kind: Option<&str>) -> Vec<zf_host::IndexedUiSlot> {
+        self.zpf_host.list_plugin_ui_slots(kind)
+    }
+
+    /// 渲染指定插件的 L1 声明式 UI 插槽并返回校验后的 JSON 对象。
+    pub async fn svc_render_plugin_declarative_ui(
+        &self,
+        input: RenderPluginUiInput,
+    ) -> Result<serde_json::Value, String> {
+        let plugin_name = input.plugin_name.trim();
+        if plugin_name.is_empty() {
+            return Err("插件名称不能为空".into());
+        }
+        let slot_id = input.slot_id.trim();
+        if slot_id.is_empty() {
+            return Err("UI 插槽 ID 不能为空".into());
+        }
+        let ctx_val = if input.context.is_null() {
+            serde_json::json!({})
+        } else {
+            input.context
+        };
+        let ctx_json = serde_json::to_string(&ctx_val)
+            .map_err(|e| format!("序列化 UI 渲染上下文失败: {e}"))?;
+        let rendered = self
+            .zpf_host
+            .render_plugin_declarative_ui(plugin_name, slot_id, &ctx_json)
+            .await
+            .map_err(|e| e.to_string())?;
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).map_err(|e| {
+            format!("插件 `{plugin_name}` 声明式 UI 插槽 `{slot_id}` 返回内容不是合法 JSON: {e}")
+        })?;
+        if !parsed.is_object() {
+            return Err(format!(
+                "插件 `{plugin_name}` 声明式 UI 插槽 `{slot_id}` 返回内容必须是 JSON 对象"
+            ));
+        }
+        Ok(parsed)
+    }
+
+    /// 调用指定插件 UI 插槽动作并返回结构化结果（非 JSON 纯文本自动包装为 `Value::String`）。
+    pub async fn svc_invoke_plugin_ui_action(
+        &self,
+        input: InvokePluginUiActionInput,
+    ) -> Result<InvokePluginUiActionResultDto, String> {
+        let plugin_name = input.plugin_name.trim();
+        if plugin_name.is_empty() {
+            return Err("插件名称不能为空".into());
+        }
+        let slot_id = input.slot_id.trim();
+        if slot_id.is_empty() {
+            return Err("UI 插槽 ID 不能为空".into());
+        }
+        if input.action_id.trim().is_empty() {
+            return Err("UI 动作标识不能为空".into());
+        }
+        let payload_val = if input.payload.is_null() {
+            serde_json::json!({})
+        } else {
+            input.payload
+        };
+        let ctx_val = if input.context.is_null() {
+            serde_json::json!({})
+        } else {
+            input.context
+        };
+        let payload_json = serde_json::to_string(&payload_val)
+            .map_err(|e| format!("序列化 UI 动作载荷失败: {e}"))?;
+        let ctx_json = serde_json::to_string(&ctx_val)
+            .map_err(|e| format!("序列化 UI 动作上下文失败: {e}"))?;
+        let raw = self
+            .zpf_host
+            .invoke_plugin_ui_action(
+                plugin_name,
+                slot_id,
+                &input.action_id,
+                &payload_json,
+                &ctx_json,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let result = serde_json::from_str::<serde_json::Value>(&raw)
+            .unwrap_or(serde_json::Value::String(raw));
+        Ok(InvokePluginUiActionResultDto {
+            plugin_name: plugin_name.to_string(),
+            slot_id: slot_id.to_string(),
+            action_id: input.action_id,
+            result,
+        })
+    }
+
+    /// 解析并安全读取已注册 L2 `iframe` 插件的 `ui/` 静态资产（错误消息严格脱敏，不泄露宿主机绝对路径）。
+    pub fn svc_resolve_plugin_ui_asset(
+        &self,
+        plugin_slug: &str,
+        rel_path: &str,
+    ) -> Result<zf_host::ResolvedPluginUiAsset, String> {
+        self.zpf_host
+            .resolve_plugin_ui_asset(plugin_slug, rel_path)
+            .map_err(|e| sanitize_plugin_ui_asset_error(&e.to_string()))
+    }
+
+    /// 解析并编码 L2 `iframe` 插件的 `ui/` 静态资产为 Base64 DTO（供 Remote RPC 透传）。
+    pub fn svc_resolve_plugin_ui_asset_dto(
+        &self,
+        plugin_slug: &str,
+        rel_path: &str,
+    ) -> Result<PluginUiAssetDto, String> {
+        let asset = self.svc_resolve_plugin_ui_asset(plugin_slug, rel_path)?;
+        Ok(PluginUiAssetDto {
+            plugin_name: asset.plugin_name,
+            plugin_slug: asset.plugin_slug,
+            content_type: asset.content_type.to_string(),
+            body_base64: encode_base64(&asset.bytes),
+            allowed_net_hosts: asset.allowed_net_hosts,
+        })
+    }
+
     pub fn svc_list_runtime_configs(&self) -> Result<Vec<RuntimeViewDto>, String> {
         let configs = self.store.list_runtime_configs().map_err(|e| e.to_string())?;
         Ok(configs
@@ -9925,6 +10173,506 @@ interface = "zeroflow.extension/extension@1.0.0"
             "https://hotpush-warn.example.test"
         );
         assert_eq!(reloaded.secret_fields_set, vec!["api_key".to_string()]);
+
+        backend.shutdown().await;
+    }
+
+    const TEST_WORKBENCH_UI_MANIFEST: &str = r#"
+schema = 1
+
+[plugin]
+name = "zf.test.workbench.ui"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.ui" = "^1.0"
+
+[[provides]]
+interface = "zeroflow.ui/ui-provider@1.0.0"
+"#;
+
+    struct TestWorkbenchUiImpl;
+
+    #[zpf_sdk::async_trait]
+    impl zf_contracts::zeroflow_ui::ui_provider::UiProvider for TestWorkbenchUiImpl {
+        async fn list_ui_slots(
+            &self,
+        ) -> zpf_sdk::Result<
+            zpf_codec::WitResult<
+                Vec<zf_contracts::zeroflow_ui::ui_provider::UiSlotDescriptor>,
+                String,
+            >,
+        > {
+            use zf_contracts::zeroflow_ui::ui_provider::{UiLayer, UiSlotDescriptor, UiSlotKind};
+            Ok(zpf_codec::WitResult::Ok(vec![
+                UiSlotDescriptor {
+                    slot_id: "sidebar-status".into(),
+                    kind: UiSlotKind::Sidebar,
+                    layer: UiLayer::Declarative,
+                    title: "状态侧栏".into(),
+                    icon: Some("activity".into()),
+                    entry_rel_path: None,
+                    order: 10,
+                },
+                UiSlotDescriptor {
+                    slot_id: "panel-iframe".into(),
+                    kind: UiSlotKind::DrawerTab,
+                    layer: UiLayer::Iframe,
+                    title: "隔离面板".into(),
+                    icon: Some("layout".into()),
+                    entry_rel_path: Some("ui/dist/index.html".into()),
+                    order: 20,
+                },
+            ]))
+        }
+
+        async fn render_declarative(
+            &self,
+            slot_id: String,
+            ctx_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            match slot_id.as_str() {
+                "sidebar-status" => Ok(zpf_codec::WitResult::Ok(format!(
+                    r#"{{"type":"card","title":"实时状态","ctx":{ctx_json}}}"#
+                ))),
+                other => Ok(zpf_codec::WitResult::Err(format!("未知插槽 `{other}`"))),
+            }
+        }
+
+        async fn invoke_action(
+            &self,
+            slot_id: String,
+            action_id: String,
+            payload_json: String,
+            ctx_json: String,
+        ) -> zpf_sdk::Result<zpf_codec::WitResult<String, String>> {
+            match action_id.as_str() {
+                "refresh" => Ok(zpf_codec::WitResult::Ok(format!(
+                    r#"{{"ok":true,"slot":"{slot_id}","payload":{payload_json},"ctx":{ctx_json}}}"#
+                ))),
+                "plain-text" => Ok(zpf_codec::WitResult::Ok("已完成纯文本动作".into())),
+                other => Ok(zpf_codec::WitResult::Err(format!("未知动作 `{other}`"))),
+            }
+        }
+    }
+
+    struct TestWorkbenchUiPlugin {
+        ctx: zpf_sdk::HostContext,
+    }
+
+    #[zpf_sdk::async_trait]
+    impl zpf_sdk::Plugin for TestWorkbenchUiPlugin {
+        async fn init(ctx: &zpf_sdk::HostContext) -> zpf_sdk::Result<Self> {
+            use zf_contracts::zeroflow_ui::ui_provider;
+            ctx.register(ui_provider::INTERFACE, &ui_provider::register_attributes())?;
+            Ok(Self { ctx: ctx.clone() })
+        }
+
+        async fn invoke(&self, call: zpf_sdk::Call) -> zpf_sdk::Result<zpf_sdk::Reply> {
+            let server = zf_contracts::zeroflow_ui::ui_provider::serve_ui_provider(
+                &self.ctx,
+                TestWorkbenchUiImpl,
+            );
+            server.dispatch(call).await
+        }
+    }
+
+    static TEST_WORKBENCH_UI_STATIC: zf_host::StaticPlugin =
+        zpf_sdk::static_plugin::<TestWorkbenchUiPlugin>(TEST_WORKBENCH_UI_MANIFEST);
+
+    /// 测试辅助：严格 base64 解码，用于核验 `resolve_plugin_ui_asset` 返回字节完整往返。
+    fn decode_base64_for_test(input: &str) -> Vec<u8> {
+        let bytes = input.as_bytes();
+        assert_eq!(bytes.len() % 4, 0, "base64 长度必须为 4 的倍数");
+        let val = |b: u8| -> u8 {
+            match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => panic!("非法 base64 字节: {b}"),
+            }
+        };
+        let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+        for chunk in bytes.chunks_exact(4) {
+            let a = val(chunk[0]);
+            let b = val(chunk[1]);
+            out.push((a << 2) | (b >> 4));
+            if chunk[2] != b'=' {
+                let c = val(chunk[2]);
+                out.push((b << 4) | (c >> 2));
+                if chunk[3] != b'=' {
+                    let d = val(chunk[3]);
+                    out.push((c << 6) | d);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn plugin_ui_inputs_enforce_deny_unknown_fields() {
+        let bad_render = serde_json::json!({
+            "plugin_name": "zf.test.workbench.ui",
+            "slot_id": "sidebar-status",
+            "context": {},
+            "unexpected": true
+        });
+        let render_err = serde_json::from_value::<RenderPluginUiInput>(bad_render)
+            .expect_err("RenderPluginUiInput 必须拒绝未知字段");
+        assert!(render_err.to_string().contains("unknown field"));
+
+        let bad_action = serde_json::json!({
+            "plugin_name": "zf.test.workbench.ui",
+            "slot_id": "sidebar-status",
+            "action_id": "refresh",
+            "rogue_field": 1
+        });
+        let action_err = serde_json::from_value::<InvokePluginUiActionInput>(bad_action)
+            .expect_err("InvokePluginUiActionInput 必须拒绝未知字段");
+        assert!(action_err.to_string().contains("unknown field"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_rpc_handles_all_four_plugin_ui_endpoints_and_security_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let builtins_dir = tmp.path().join("builtins");
+        std::fs::create_dir_all(&builtins_dir).unwrap();
+
+        let extra: [(&str, &'static zf_host::StaticPlugin); 1] =
+            [("zf.test.workbench.ui", &TEST_WORKBENCH_UI_STATIC)];
+        let backend = WorkbenchBackend::boot_with_extra_plugins(data_dir, builtins_dir, &extra)
+            .await
+            .expect("带静态测试 UI 插件的工作台应能正常启动");
+
+        let plugin_name = "zf.test.workbench.ui";
+        let expected_slug = zf_host::plugin_slug(plugin_name);
+
+        // 构造真实插件物理目录，包含合法 ui/ 静态文件与 ui/ 外部敏感文件
+        let plugin_dir = tmp.path().join("ui_plugin_root");
+        let dist_dir = plugin_dir.join("ui").join("dist");
+        std::fs::create_dir_all(&dist_dir).unwrap();
+        let index_html = b"<!doctype html><html><body><h1>ZeroFlow UI</h1></body></html>";
+        std::fs::write(dist_dir.join("index.html"), index_html).unwrap();
+        std::fs::write(plugin_dir.join("package.json"), r#"{"secret":"nope"}"#).unwrap();
+
+        // 将测试插件的 L1 + L2 插槽与物理根目录绑定到 ExtensionHub
+        use zf_contracts::zeroflow_ui::ui_provider::{UiLayer, UiSlotDescriptor, UiSlotKind};
+        let warnings = backend.zpf_host.extension_hub().register_ui_slots(
+            plugin_name,
+            vec![
+                UiSlotDescriptor {
+                    slot_id: "sidebar-status".into(),
+                    kind: UiSlotKind::Sidebar,
+                    layer: UiLayer::Declarative,
+                    title: "状态侧栏".into(),
+                    icon: Some("activity".into()),
+                    entry_rel_path: None,
+                    order: 10,
+                },
+                UiSlotDescriptor {
+                    slot_id: "panel-iframe".into(),
+                    kind: UiSlotKind::DrawerTab,
+                    layer: UiLayer::Iframe,
+                    title: "隔离面板".into(),
+                    icon: Some("layout".into()),
+                    entry_rel_path: Some("ui/dist/index.html".into()),
+                    order: 20,
+                },
+            ],
+            Some(plugin_dir.clone()),
+        );
+        assert!(warnings.is_empty(), "注册 UI 插槽不应产生告警: {warnings:?}");
+
+        // 注册携带网络白名单与恶意注入项的 caller，验证 allowed_net_hosts 清洗透传
+        let mut perms = toml::Table::new();
+        perms.insert(
+            "net".to_string(),
+            toml::Value::Array(vec![
+                toml::Value::String("api.github.com:443".into()),
+                toml::Value::String("evil.test; script-src *".into()),
+            ]),
+        );
+        backend
+            .zpf_host
+            .register_host_api_caller(zf_host::AuthenticatedCaller {
+                origin: "local:zf-test-workbench-ui-00000001".into(),
+                storage_origin: "local:zf-test-workbench-ui-00000001".into(),
+                name: plugin_name.into(),
+                version: "0.1.0".into(),
+                tag: zf_host::compute_caller_tag(ZF_PUBLISHER),
+                permissions: perms,
+            });
+
+        // 1. list_plugin_ui_slots：支持 Value::Null、{} 与 {"kind": "sidebar"}
+        for empty_params in [serde_json::Value::Null, serde_json::json!({})] {
+            let all_slots =
+                crate::protocol::dispatch_rpc(&backend, "list_plugin_ui_slots", empty_params)
+                    .await
+                    .expect("list_plugin_ui_slots 无过滤应成功");
+            let arr = all_slots.as_array().expect("返回应为 JSON 数组");
+            assert_eq!(arr.len(), 2);
+            assert_eq!(arr[0]["slot_id"], "sidebar-status");
+            assert_eq!(arr[1]["slot_id"], "panel-iframe");
+        }
+        let sidebar_only = crate::protocol::dispatch_rpc(
+            &backend,
+            "list_plugin_ui_slots",
+            serde_json::json!({ "kind": "sidebar" }),
+        )
+        .await
+        .expect("按 kind=sidebar 过滤 list_plugin_ui_slots 应成功");
+        let sidebar_arr = sidebar_only.as_array().unwrap();
+        assert_eq!(sidebar_arr.len(), 1);
+        assert_eq!(sidebar_arr[0]["slot_id"], "sidebar-status");
+        assert_eq!(sidebar_arr[0]["kind"], "sidebar");
+
+        // 2. render_plugin_declarative_ui：context 省略自动归一化 {} 且返回 JSON 对象
+        let rendered_default = crate::protocol::dispatch_rpc(
+            &backend,
+            "render_plugin_declarative_ui",
+            serde_json::json!({
+                "input": {
+                    "plugin_name": plugin_name,
+                    "slot_id": "sidebar-status"
+                }
+            }),
+        )
+        .await
+        .expect("省略 context 渲染 L1 声明式 UI 应成功");
+        assert_eq!(rendered_default["type"], "card");
+        assert_eq!(rendered_default["ctx"], serde_json::json!({}));
+
+        let rendered_with_ctx = crate::protocol::dispatch_rpc(
+            &backend,
+            "render_plugin_declarative_ui",
+            serde_json::json!({
+                "input": {
+                    "plugin_name": plugin_name,
+                    "slot_id": "sidebar-status",
+                    "context": { "flow_id": "f-42" }
+                }
+            }),
+        )
+        .await
+        .expect("携带 context 渲染 L1 声明式 UI 应成功");
+        assert_eq!(rendered_with_ctx["ctx"]["flow_id"], "f-42");
+
+        // 空字段与对 L2 iframe 插槽调用声明式渲染均应拒绝
+        let empty_render_err = crate::protocol::dispatch_rpc(
+            &backend,
+            "render_plugin_declarative_ui",
+            serde_json::json!({
+                "input": { "plugin_name": "  ", "slot_id": "sidebar-status" }
+            }),
+        )
+        .await
+        .expect_err("空 plugin_name 必须拒绝");
+        assert!(empty_render_err.contains("插件名称不能为空"));
+
+        let iframe_render_err = crate::protocol::dispatch_rpc(
+            &backend,
+            "render_plugin_declarative_ui",
+            serde_json::json!({
+                "input": { "plugin_name": plugin_name, "slot_id": "panel-iframe" }
+            }),
+        )
+        .await
+        .expect_err("L2 iframe 插槽不支持声明式渲染");
+        assert!(iframe_render_err.contains("不支持声明式渲染"));
+
+        // 3. invoke_plugin_ui_action：JSON 响应解析为 Value，非 JSON 纯文本包装为 Value::String
+        let empty_action_err = crate::protocol::dispatch_rpc(
+            &backend,
+            "invoke_plugin_ui_action",
+            serde_json::json!({
+                "input": {
+                    "plugin_name": plugin_name,
+                    "slot_id": "sidebar-status",
+                    "action_id": "   "
+                }
+            }),
+        )
+        .await
+        .expect_err("空 action_id 必须拒绝");
+        assert!(empty_action_err.contains("UI 动作标识不能为空"));
+        let action_json_val = crate::protocol::dispatch_rpc(
+            &backend,
+            "invoke_plugin_ui_action",
+            serde_json::json!({
+                "input": {
+                    "plugin_name": plugin_name,
+                    "slot_id": "sidebar-status",
+                    "action_id": "refresh",
+                    "payload": { "force": true }
+                }
+            }),
+        )
+        .await
+        .expect("invoke_plugin_ui_action JSON 响应应成功");
+        let action_dto: InvokePluginUiActionResultDto =
+            serde_json::from_value(action_json_val).unwrap();
+        assert_eq!(action_dto.plugin_name, plugin_name);
+        assert_eq!(action_dto.slot_id, "sidebar-status");
+        assert_eq!(action_dto.action_id, "refresh");
+        assert_eq!(action_dto.result["ok"], true);
+        assert_eq!(action_dto.result["payload"]["force"], true);
+        assert_eq!(action_dto.result["ctx"], serde_json::json!({}));
+
+        let action_plain_val = crate::protocol::dispatch_rpc(
+            &backend,
+            "invoke_plugin_ui_action",
+            serde_json::json!({
+                "input": {
+                    "plugin_name": plugin_name,
+                    "slot_id": "sidebar-status",
+                    "action_id": "plain-text"
+                }
+            }),
+        )
+        .await
+        .expect("invoke_plugin_ui_action 纯文本响应应成功");
+        assert_eq!(action_plain_val["result"], "已完成纯文本动作");
+
+        // 4. resolve_plugin_ui_asset：正常读取与 base64 还原验证
+        let asset_val = crate::protocol::dispatch_rpc(
+            &backend,
+            "resolve_plugin_ui_asset",
+            serde_json::json!({
+                "plugin_slug": expected_slug,
+                "rel_path": "ui/dist/index.html"
+            }),
+        )
+        .await
+        .expect("resolve_plugin_ui_asset 应成功读取 ui/dist/index.html");
+        let asset_dto: PluginUiAssetDto = serde_json::from_value(asset_val).unwrap();
+        assert_eq!(asset_dto.plugin_name, plugin_name);
+        assert_eq!(asset_dto.plugin_slug, expected_slug);
+        assert_eq!(asset_dto.content_type, "text/html; charset=utf-8");
+        assert_eq!(
+            decode_base64_for_test(&asset_dto.body_base64),
+            index_html,
+            "base64 解码后的字节必须与磁盘原文件完全一致"
+        );
+        assert_eq!(asset_dto.allowed_net_hosts, vec!["api.github.com:443".to_string()]);
+
+        // 5. 越界路径与非活跃/不存在插件必须拒绝且绝不泄露宿主机绝对路径
+        let tmp_abs_str = tmp.path().to_string_lossy().to_string();
+        for bad_rel in ["package.json", "../package.json", "ui/../package.json"] {
+            let err = crate::protocol::dispatch_rpc(
+                &backend,
+                "resolve_plugin_ui_asset",
+                serde_json::json!({
+                    "plugin_slug": expected_slug,
+                    "rel_path": bad_rel
+                }),
+            )
+            .await
+            .expect_err(&format!("越界路径 `{bad_rel}` 必须被拒绝"));
+            assert!(
+                !err.contains(&tmp_abs_str),
+                "越界错误严禁泄露宿主机绝对路径 `{tmp_abs_str}`，实际: {err}"
+            );
+        }
+
+        let missing_plugin_err = crate::protocol::dispatch_rpc(
+            &backend,
+            "resolve_plugin_ui_asset",
+            serde_json::json!({
+                "plugin_slug": "nonexistent_plugin",
+                "rel_path": "ui/dist/index.html"
+            }),
+        )
+        .await
+        .expect_err("未注册/非活跃插件必须拒绝读取资产");
+        assert!(!missing_plugin_err.contains(&tmp_abs_str));
+
+        // 6. 物理根目录不可访问时，错误文案也绝不能泄露宿主机绝对路径
+        std::fs::remove_dir_all(&plugin_dir).unwrap();
+        let gone_dir_err = crate::protocol::dispatch_rpc(
+            &backend,
+            "resolve_plugin_ui_asset",
+            serde_json::json!({
+                "plugin_slug": expected_slug,
+                "rel_path": "ui/dist/index.html"
+            }),
+        )
+        .await
+        .expect_err("物理根目录删除后必须报错");
+        assert!(
+            !gone_dir_err.contains(&tmp_abs_str),
+            "物理根目录错误严禁泄露宿主机绝对路径 `{tmp_abs_str}`，实际: {gone_dir_err}"
+        );
+
+        // 7. 全部 4 个 RPC 端点外层与内层均严格 deny_unknown_fields
+        let bad_rpc_cases = [
+            (
+                "list_plugin_ui_slots",
+                serde_json::json!({ "kind": "sidebar", "rogue": 1 }),
+            ),
+            (
+                "render_plugin_declarative_ui",
+                serde_json::json!({
+                    "input": { "plugin_name": plugin_name, "slot_id": "sidebar-status" },
+                    "extra": true
+                }),
+            ),
+            (
+                "render_plugin_declarative_ui",
+                serde_json::json!({
+                    "input": {
+                        "plugin_name": plugin_name,
+                        "slot_id": "sidebar-status",
+                        "extra": true
+                    }
+                }),
+            ),
+            (
+                "invoke_plugin_ui_action",
+                serde_json::json!({
+                    "input": {
+                        "plugin_name": plugin_name,
+                        "slot_id": "sidebar-status",
+                        "action_id": "refresh"
+                    },
+                    "extra": true
+                }),
+            ),
+            (
+                "invoke_plugin_ui_action",
+                serde_json::json!({
+                    "input": {
+                        "plugin_name": plugin_name,
+                        "slot_id": "sidebar-status",
+                        "action_id": "refresh",
+                        "extra": true
+                    }
+                }),
+            ),
+            (
+                "resolve_plugin_ui_asset",
+                serde_json::json!({
+                    "plugin_slug": expected_slug,
+                    "rel_path": "ui/dist/index.html",
+                    "extra": "nope"
+                }),
+            ),
+        ];
+        for (method, bad_params) in bad_rpc_cases {
+            let err = crate::protocol::dispatch_rpc(&backend, method, bad_params)
+                .await
+                .expect_err(&format!("RPC `{method}` 必须拒绝未知字段"));
+            assert!(
+                err.contains("RPC 参数解析失败") && err.contains("unknown field"),
+                "RPC `{method}` 未知字段错误不符预期: {err}"
+            );
+        }
 
         backend.shutdown().await;
     }

@@ -4,6 +4,7 @@ pub mod commands;
 mod menu;
 #[cfg(target_os = "macos")]
 mod platform_macos;
+pub mod plugin_protocol;
 pub mod remote;
 pub mod single_instance;
 pub mod state;
@@ -129,6 +130,10 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol(
+            "zf-plugin",
+            plugin_protocol::handle_zf_plugin_protocol,
+        )
         .on_menu_event(|app, event| {
             menu::handle_menu_event(app, event.id().as_ref());
         })
@@ -334,6 +339,9 @@ pub fn run() {
             commands::list_plugin_commands,
             commands::execute_plugin_command,
             commands::list_plugin_workflow_nodes,
+            commands::list_plugin_ui_slots,
+            commands::render_plugin_declarative_ui,
+            commands::invoke_plugin_ui_action,
             commands::list_runtime_configs,
             commands::scan_runtime,
             commands::scan_local_runtimes,

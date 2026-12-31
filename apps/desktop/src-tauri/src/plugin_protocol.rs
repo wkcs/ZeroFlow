@@ -1,0 +1,1014 @@
+//! 受控 `zf-plugin://` 自定义协议处理器：为 L2 隔离 `iframe` 插件微前端面板提供安全的 `ui/` 静态资源与严格 CSP 服务。
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use tauri::http::header::{self, HeaderValue};
+use tauri::http::{Method, Request, Response, StatusCode};
+use tauri::Manager;
+use zf_workbench::PluginUiAssetDto;
+
+use crate::state::{AppRouter, WindowBackend};
+
+/// `plugin_slug` 允许的最大字节长度。
+const MAX_PLUGIN_SLUG_LEN: usize = 256;
+
+/// `zf-plugin://` 协议规范允许的静态资产根目录前缀。
+const UI_PREFIX: &str = "ui/";
+
+/// 解码单个十六进制 ASCII 字符。
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 严格百分号解码：拒绝非法 `%XX`、百分号编码斜杠 `%2f`、NUL 字节、控制字符、反斜杠与非法 UTF-8。
+fn strict_percent_decode(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let (decoded_byte, was_encoded) = if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("非法插件资源 URI：百分号编码不完整".into());
+            }
+            let hi = hex_val(bytes[i + 1])
+                .ok_or_else(|| "非法插件资源 URI：包含无效百分号编码".to_string())?;
+            let lo = hex_val(bytes[i + 2])
+                .ok_or_else(|| "非法插件资源 URI：包含无效百分号编码".to_string())?;
+            i += 3;
+            ((hi << 4) | lo, true)
+        } else {
+            i += 1;
+            (b, false)
+        };
+
+        if decoded_byte == 0 || decoded_byte < 0x20 || decoded_byte == 0x7f {
+            return Err("非法插件资源 URI：路径包含 NUL 或控制字符".into());
+        }
+        if decoded_byte == b'\\' {
+            return Err("非法插件资源 URI：路径禁止包含反斜杠".into());
+        }
+        if was_encoded && decoded_byte == b'/' {
+            return Err("非法插件资源 URI：禁止使用百分号编码的路径分隔符".into());
+        }
+        out.push(decoded_byte);
+    }
+
+    let decoded =
+        String::from_utf8(out).map_err(|_| "非法插件资源 URI：路径不是合法 UTF-8".to_string())?;
+    if decoded.chars().any(char::is_control) {
+        return Err("非法插件资源 URI：路径包含控制字符".into());
+    }
+    Ok(decoded)
+}
+
+/// 审计一次解码后的路径中是否存在疑似双重编码的路径穿越、隐藏分隔符、反斜杠或控制字符。
+///
+/// 对合法普通字面百分号（如 `100%-ok.png`）保持放行，但凡展开合法 `%XX` 后出现
+/// `..` / `.` / 空段 / `\` / `\0` / 控制字符 / 新增 `/` 一律拒绝。
+fn audit_double_encoded_traversal(decoded_rel: &str) -> Result<(), String> {
+    if !decoded_rel.contains('%') {
+        return Ok(());
+    }
+    let bytes = decoded_rel.as_bytes();
+    let mut expanded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                let b = (hi << 4) | lo;
+                if b == 0 || b < 0x20 || b == 0x7f || b == b'\\' || b == b'/' {
+                    return Err("非法插件资源 URI：检测到疑似双重编码路径穿越或危险字符".into());
+                }
+                expanded.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        expanded.push(bytes[i]);
+        i += 1;
+    }
+
+    let audit_str = String::from_utf8_lossy(&expanded);
+    if audit_str.chars().any(char::is_control) {
+        return Err("非法插件资源 URI：检测到双重编码控制字符".into());
+    }
+    for seg in audit_str.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("非法插件资源 URI：检测到双重编码路径穿越".into());
+        }
+    }
+    Ok(())
+}
+
+/// 校验插件 slug：仅允许非空小写 `[a-z0-9_-]` 且不超过 256 字节。
+fn validate_plugin_slug(slug: &str) -> Result<(), String> {
+    if slug.is_empty()
+        || slug.len() > MAX_PLUGIN_SLUG_LEN
+        || !slug
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+    {
+        return Err("非法插件 UI slug（仅允许非空小写 [a-z0-9_-] 且不超过 256 字节）".into());
+    }
+    Ok(())
+}
+
+/// 解析并校验跨平台 `zf-plugin://` URI，返回 `(plugin_slug, normalized_rel_path)`。
+///
+/// 兼容全部三端形态：
+/// - `zf-plugin://localhost/<plugin-slug>/<rel-path>`（跨平台规范主格式）
+/// - `http://zf-plugin.localhost/<plugin-slug>/<rel-path>` 与 `https://zf-plugin.localhost/<plugin-slug>/<rel-path>`（Windows WebView2）
+/// - `zf-plugin://<plugin-slug>/<rel-path>`（直接 host 兼容形态）
+pub fn parse_zf_plugin_uri(uri: &str) -> Result<(String, String), String> {
+    if uri.is_empty() || uri.chars().any(char::is_control) {
+        return Err("非法插件资源 URI：不能为空或包含控制字符".into());
+    }
+
+    // 先剥离 `#fragment`，再剥离 `?query`（防止 fragment 中含 `?` 干扰）
+    let without_frag = uri.split_once('#').map_or(uri, |(before, _)| before);
+    let clean = without_frag
+        .split_once('?')
+        .map_or(without_frag, |(before, _)| before);
+
+    let (scheme_raw, after_scheme) = clean
+        .split_once("://")
+        .ok_or_else(|| "非法插件资源 URI：缺少协议头".to_string())?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+
+    let (authority, raw_path) = after_scheme
+        .split_once('/')
+        .ok_or_else(|| "非法插件资源 URI：缺少资源路径".to_string())?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains(':')
+        || authority.contains('\\')
+        || authority.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("非法插件资源 URI：主机段包含非法字符或端口/用户信息".into());
+    }
+
+    let (raw_slug, raw_rel_path) = match scheme.as_str() {
+        "http" | "https" => {
+            if !authority.eq_ignore_ascii_case("zf-plugin.localhost") {
+                return Err("非法插件资源 URI：不支持的协议主机".into());
+            }
+            raw_path
+                .split_once('/')
+                .ok_or_else(|| "非法插件资源 URI：缺少插件资源路径".to_string())?
+        }
+        "zf-plugin" => {
+            if authority == "localhost" {
+                raw_path
+                    .split_once('/')
+                    .ok_or_else(|| "非法插件资源 URI：缺少插件资源路径".to_string())?
+            } else {
+                (authority, raw_path)
+            }
+        }
+        _ => return Err("不支持的插件资源协议".into()),
+    };
+
+    validate_plugin_slug(raw_slug)?;
+
+    if raw_rel_path.is_empty()
+        || raw_rel_path.contains('\\')
+        || raw_rel_path.contains('\0')
+        || raw_rel_path.chars().any(char::is_control)
+    {
+        return Err("非法插件资源 URI：资源路径非法".into());
+    }
+
+    let decoded = strict_percent_decode(raw_rel_path)?;
+    if decoded.starts_with('/') {
+        return Err("非法插件资源 URI：路径包含空段（多余前导斜杠）".into());
+    }
+    let rel = decoded.as_str();
+    if !rel.starts_with(UI_PREFIX) || rel.len() <= UI_PREFIX.len() {
+        return Err("非法插件资源 URI：仅允许访问 `ui/` 目录下的静态文件".into());
+    }
+
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("非法插件资源 URI：路径包含空段或路径穿越片段".into());
+        }
+        if seg.contains('\\') || seg.contains('\0') || seg.chars().any(char::is_control) {
+            return Err("非法插件资源 URI：路径包含禁止字符".into());
+        }
+    }
+
+    audit_double_encoded_traversal(rel)?;
+
+    Ok((raw_slug.to_string(), rel.to_string()))
+}
+
+/// 二次防御性校验单个 CSP `connect-src` 主机规则，防止任何 CSP 注入或 CRLF 响应头拆分。
+fn sanitize_single_csp_host(raw: &str) -> Option<(Option<String>, String)> {
+    if raw.is_empty() || raw.len() > 253 {
+        return None;
+    }
+    if raw.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                ';' | '\'' | '"' | ',' | '<' | '>' | '\\' | '#' | '?' | '@'
+            )
+    }) {
+        return None;
+    }
+
+    let (scheme_prefix, host_port) = if let Some((scheme, rest)) = raw.split_once("://") {
+        let lower_scheme = scheme.to_ascii_lowercase();
+        if !matches!(lower_scheme.as_str(), "https" | "http" | "wss" | "ws") {
+            return None;
+        }
+        (Some(lower_scheme), rest)
+    } else {
+        (None, raw)
+    };
+
+    if host_port.is_empty() || host_port.contains('/') {
+        return None;
+    }
+
+    // 拆分可选端口（支持 `[ipv6]:port` 与 `host:port`）
+    let (host, port_opt) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let (ipv6, tail) = after_bracket.split_once(']')?;
+        if ipv6.is_empty()
+            || !ipv6
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+        {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?)
+        };
+        (format!("[{ipv6}]"), port)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        if h.contains(':') {
+            return None;
+        }
+        (h.to_string(), Some(p))
+    } else {
+        (host_port.to_string(), None)
+    };
+
+    if let Some(port_str) = port_opt {
+        if port_str.is_empty()
+            || port_str.len() > 5
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let parsed_port: u16 = port_str.parse().ok()?;
+        if parsed_port == 0 {
+            return None;
+        }
+    }
+
+    if !host.starts_with('[') {
+        if host.is_empty() || host == "*" {
+            return None;
+        }
+        let domain_part = host.strip_prefix("*.").unwrap_or(&host);
+        if domain_part.is_empty() || domain_part.contains('*') {
+            return None;
+        }
+        for label in domain_part.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+        }
+    }
+
+    let normalized_hp = match port_opt {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
+    Some((scheme_prefix, normalized_hp))
+}
+
+/// 构造严格防注入的插件 `Content-Security-Policy` 响应头。
+///
+/// 注意：不设置 `frame-ancestors 'none'`，以便宿主桌面端 `iframe` 正常嵌入，同时封禁
+/// `object-src`、`base-uri`、`form-action`，并对 `allowed_net_hosts` 做二次白名单清洗。
+pub fn build_plugin_csp_header(allowed_net_hosts: &[String]) -> String {
+    let mut seen = BTreeSet::new();
+    let mut sources = Vec::new();
+    for raw in allowed_net_hosts {
+        let Some((scheme_opt, host_port)) = sanitize_single_csp_host(raw) else {
+            continue;
+        };
+        match scheme_opt {
+            Some(scheme) => {
+                let entry = format!("{scheme}://{host_port}");
+                if seen.insert(entry.clone()) {
+                    sources.push(entry);
+                }
+            }
+            None => {
+                for scheme in ["https", "wss"] {
+                    let entry = format!("{scheme}://{host_port}");
+                    if seen.insert(entry.clone()) {
+                        sources.push(entry);
+                    }
+                }
+            }
+        }
+    }
+
+    let connect_src = if sources.is_empty() {
+        "'none'".to_string()
+    } else {
+        sources.join(" ")
+    };
+
+    format!(
+        "default-src 'none'; \
+         script-src 'self' 'unsafe-inline' zf-plugin: http://zf-plugin.localhost https://zf-plugin.localhost; \
+         style-src 'self' 'unsafe-inline' zf-plugin: http://zf-plugin.localhost https://zf-plugin.localhost; \
+         img-src 'self' data: blob: zf-plugin: http://zf-plugin.localhost https://zf-plugin.localhost; \
+         font-src 'self' data: zf-plugin: http://zf-plugin.localhost https://zf-plugin.localhost; \
+         connect-src {connect_src}; \
+         base-uri 'none'; \
+         form-action 'none'; \
+         object-src 'none'"
+    )
+}
+
+/// 严格解码 Base64 字节流，并强制校验解码大小不超过 `max_bytes`（防止异常载荷导致 OOM）。
+pub fn decode_base64_strict_with_limit(
+    input: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw = input.as_bytes();
+    if raw.len() % 4 != 0 {
+        return Err("非法插件 UI 资产 Base64 编码：长度必须为 4 的倍数".into());
+    }
+
+    let pad = if raw.ends_with(b"==") {
+        2
+    } else if raw.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let expected_len = (raw.len() / 4) * 3 - pad;
+    if expected_len as u64 > max_bytes {
+        return Err(format!(
+            "拒绝读取：插件 UI 静态资产超过大小上限（最大 {max_bytes} 字节）"
+        ));
+    }
+
+    let val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("非法插件 UI 资产 Base64 编码：包含无效字符".into()),
+        }
+    };
+
+    let mut out = Vec::with_capacity(expected_len);
+    let total_chunks = raw.len() / 4;
+    for (idx, chunk) in raw.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("非法插件 UI 资产 Base64 编码：填充位置错误".into());
+            }
+            if (b & 0x0f) != 0 {
+                return Err("非法插件 UI 资产 Base64 编码：非规范填充位".into());
+            }
+        } else {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] == b'=' {
+                if !is_last {
+                    return Err("非法插件 UI 资产 Base64 编码：填充位置错误".into());
+                }
+                if (c & 0x03) != 0 {
+                    return Err("非法插件 UI 资产 Base64 编码：非规范填充位".into());
+                }
+            } else {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+
+    if out.len() as u64 > max_bytes {
+        return Err(format!(
+            "拒绝读取：插件 UI 静态资产超过大小上限（最大 {max_bytes} 字节）"
+        ));
+    }
+    Ok(out)
+}
+
+/// 检测字符串是否包含宿主机绝对文件系统路径痕迹（macOS / Linux / Windows / UNC）。
+fn contains_host_abs_path(msg: &str) -> bool {
+    const UNIX_ROOT_PREFIXES: &[&str] = &[
+        "/Users/",
+        "/home/",
+        "/var/",
+        "/tmp/",
+        "/private/",
+        "/opt/",
+        "/etc/",
+        "/root/",
+        "/Volumes/",
+        "/mnt/",
+        "/srv/",
+        "/usr/",
+    ];
+    if UNIX_ROOT_PREFIXES.iter().any(|p| msg.contains(p)) {
+        return true;
+    }
+    let mut rest = msg;
+    while let Some((_, after_open)) = rest.split_once('`') {
+        if let Some((quoted, after_close)) = after_open.split_once('`') {
+            if quoted.starts_with('/') && quoted.len() > 1 {
+                return true;
+            }
+            rest = after_close;
+        } else {
+            break;
+        }
+    }
+    if msg.contains("\\\\") {
+        return true;
+    }
+    let bytes = msg.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+        {
+            let prev_is_ident = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+            if !prev_is_ident {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 按状态码提供绝对不包含宿主机路径的安全兜底中文错误文案。
+fn fallback_error_message(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "非法的插件 UI 资源请求",
+        StatusCode::FORBIDDEN => "无权访问该插件 UI 资源",
+        StatusCode::NOT_FOUND => "请求的插件 UI 资源不存在",
+        StatusCode::METHOD_NOT_ALLOWED => "不支持的请求方法",
+        StatusCode::SERVICE_UNAVAILABLE => "插件 UI 资源服务暂不可用",
+        _ => "读取插件 UI 资源失败",
+    }
+}
+
+/// 清洗错误文案，确保 HTTP 响应体绝不泄露宿主机绝对文件系统路径。
+pub fn sanitize_error_body(message: &str, status: StatusCode) -> String {
+    let trimmed = message.trim();
+    if trimmed.is_empty() || contains_host_abs_path(trimmed) {
+        return fallback_error_message(status).to_string();
+    }
+    trimmed.to_string()
+}
+
+/// 将底层资产读取或远端 RPC 错误归类为对应 HTTP 状态码与脱敏后的中文说明。
+pub fn classify_asset_error(err: &str) -> (StatusCode, String) {
+    let status = if err.contains("未就绪")
+        || err.contains("已关闭")
+        || err.contains("已断开")
+        || err.contains("未连接")
+        || err.contains("连接失败")
+        || err.contains("超时")
+    {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if err.contains("非法")
+        || err.contains("路径穿越")
+        || err.contains("百分号编码")
+        || err.contains("不支持的插件资源")
+    {
+        StatusCode::BAD_REQUEST
+    } else if err.contains("未处于活跃状态")
+        || err.contains("拒绝读取")
+        || err.contains("越界")
+        || err.contains("逃逸")
+        || err.contains("未授权")
+        || err.contains("不是普通")
+        || err.contains("超过大小上限")
+    {
+        StatusCode::FORBIDDEN
+    } else if err.contains("不存在")
+        || err.contains("未找到")
+        || err.contains("缺少合法")
+        || err.contains("根目录")
+    {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::FORBIDDEN
+    };
+
+    let safe_msg = sanitize_error_body(err, status);
+    (status, safe_msg)
+}
+
+/// 构造正常 `200 OK` 插件静态资产 HTTP 响应（附加严格安全头，支持 `HEAD` 返回空响应体）。
+pub fn build_asset_response(
+    content_type: &str,
+    csp: &str,
+    body: Vec<u8>,
+    is_head: bool,
+) -> Response<Vec<u8>> {
+    let ct_val = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let csp_val = HeaderValue::from_str(csp)
+        .unwrap_or_else(|_| HeaderValue::from_static("default-src 'none'"));
+    let resp_body = if is_head { Vec::new() } else { body };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct_val)
+        .header(header::CONTENT_SECURITY_POLICY, csp_val)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(resp_body)
+        .unwrap_or_else(|_| {
+            let mut fallback = Response::new("读取插件 UI 资源失败".as_bytes().to_vec());
+            *fallback.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            fallback
+        })
+}
+
+/// 构造纯文本错误 HTTP 响应（统一设置 `nosniff` 且剥离宿主机绝对路径）。
+pub fn build_error_response(status: StatusCode, message: &str) -> Response<Vec<u8>> {
+    let safe_body = sanitize_error_body(message, status).into_bytes();
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(safe_body)
+        .unwrap_or_else(|_| {
+            let mut fallback = Response::new("插件 UI 资源请求失败".as_bytes().to_vec());
+            *fallback.status_mut() = status;
+            fallback
+        })
+}
+
+/// Tauri v2 `zf-plugin://` 异步自定义协议入口。
+///
+/// - 本地窗口直接读取本地 `WorkbenchBackend`；
+/// - 远端 SSH/WSL 窗口严格通过对应 `RemoteSession` 异步调用远端 `resolve_plugin_ui_asset`，
+///   **绝不回退读取本地插件资产**；
+/// - 窗口未注册或后端未就绪时返回 `503 Service Unavailable`，绝不 panic。
+pub fn handle_zf_plugin_protocol<R: tauri::Runtime>(
+    ctx: tauri::UriSchemeContext<'_, R>,
+    request: Request<Vec<u8>>,
+    responder: tauri::UriSchemeResponder,
+) {
+    let method = request.method().clone();
+    if method != Method::GET && method != Method::HEAD {
+        responder.respond(build_error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "仅支持 GET 与 HEAD 请求访问插件 UI 资源",
+        ));
+        return;
+    }
+    let is_head = method == Method::HEAD;
+
+    let uri_str = request.uri().to_string();
+    let (slug, rel_path) = match parse_zf_plugin_uri(&uri_str) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            responder.respond(build_error_response(StatusCode::BAD_REQUEST, &err));
+            return;
+        }
+    };
+
+    let webview_label = ctx.webview_label().to_string();
+    let Some(router) = ctx.app_handle().try_state::<AppRouter>() else {
+        responder.respond(build_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "工作台后端尚未就绪，请稍后重试",
+        ));
+        return;
+    };
+
+    let backend = match router.resolve_backend(&webview_label) {
+        Ok(b) => b,
+        Err(_) => {
+            responder.respond(build_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "当前窗口后端会话未就绪或已关闭",
+            ));
+            return;
+        }
+    };
+
+    match backend {
+        WindowBackend::Local => {
+            let local = Arc::clone(&router.local);
+            tauri::async_runtime::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    local.svc_resolve_plugin_ui_asset(&slug, &rel_path)
+                })
+                .await;
+                match res {
+                    Ok(Ok(asset)) => {
+                        let csp = build_plugin_csp_header(&asset.allowed_net_hosts);
+                        responder.respond(build_asset_response(
+                            asset.content_type,
+                            &csp,
+                            asset.bytes,
+                            is_head,
+                        ));
+                    }
+                    Ok(Err(err)) => {
+                        let (status, safe_msg) = classify_asset_error(&err);
+                        responder.respond(build_error_response(status, &safe_msg));
+                    }
+                    Err(_) => {
+                        responder.respond(build_error_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "读取本地插件 UI 资源任务异常中断",
+                        ));
+                    }
+                }
+            });
+        }
+        WindowBackend::Remote(sess) => {
+            tauri::async_runtime::spawn(async move {
+                let res = sess
+                    .call_typed::<PluginUiAssetDto>(
+                        "resolve_plugin_ui_asset",
+                        serde_json::json!({
+                            "plugin_slug": slug,
+                            "rel_path": rel_path,
+                        }),
+                    )
+                    .await;
+                match res {
+                    Ok(dto) => match decode_base64_strict_with_limit(
+                        &dto.body_base64,
+                        zf_host::MAX_UI_ASSET_BYTES,
+                    ) {
+                        Ok(bytes) => {
+                            let csp = build_plugin_csp_header(&dto.allowed_net_hosts);
+                            responder.respond(build_asset_response(
+                                &dto.content_type,
+                                &csp,
+                                bytes,
+                                is_head,
+                            ));
+                        }
+                        Err(err) => {
+                            let status = if err.contains("超过大小上限") {
+                                StatusCode::FORBIDDEN
+                            } else {
+                                StatusCode::BAD_GATEWAY
+                            };
+                            let safe_msg = sanitize_error_body(&err, status);
+                            responder.respond(build_error_response(status, &safe_msg));
+                        }
+                    },
+                    Err(err) => {
+                        let (status, safe_msg) = classify_asset_error(&err);
+                        responder.respond(build_error_response(status, &safe_msg));
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauri::http::header;
+
+    #[test]
+    fn parse_zf_plugin_uri_accepts_all_three_platform_forms() {
+        assert_eq!(
+            parse_zf_plugin_uri(
+                "zf-plugin://localhost/my_plugin/ui/dist/index.html?v=1#top"
+            )
+            .unwrap(),
+            ("my_plugin".to_string(), "ui/dist/index.html".to_string())
+        );
+
+        assert_eq!(
+            parse_zf_plugin_uri("http://zf-plugin.localhost/my_plugin/ui/dist/app.js").unwrap(),
+            ("my_plugin".to_string(), "ui/dist/app.js".to_string())
+        );
+
+        assert_eq!(
+            parse_zf_plugin_uri(
+                "https://zf-plugin.localhost/my-plugin-2/ui/assets/logo.svg?hash=abc#frag?x=1"
+            )
+            .unwrap(),
+            ("my-plugin-2".to_string(), "ui/assets/logo.svg".to_string())
+        );
+
+        assert_eq!(
+            parse_zf_plugin_uri("zf-plugin://my_plugin/ui/dist/style.css").unwrap(),
+            ("my_plugin".to_string(), "ui/dist/style.css".to_string())
+        );
+
+        // 合法百分号编码文件名（如空格 %20、百分号 %25）应正常解码
+        assert_eq!(
+            parse_zf_plugin_uri(
+                "zf-plugin://localhost/my_plugin/ui/dist/hello%20world.css"
+            )
+            .unwrap(),
+            ("my_plugin".to_string(), "ui/dist/hello world.css".to_string())
+        );
+        assert_eq!(
+            parse_zf_plugin_uri(
+                "zf-plugin://localhost/my_plugin/ui/dist/100%25-ok.png"
+            )
+            .unwrap(),
+            ("my_plugin".to_string(), "ui/dist/100%-ok.png".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_zf_plugin_uri_rejects_traversal_bad_encoding_and_invalid_slugs() {
+        let too_long_slug = format!("zf-plugin://localhost/{}/ui/index.html", "a".repeat(257));
+        let invalid_cases = [
+            // 路径穿越与目录逃逸
+            "zf-plugin://localhost/my_plugin/../package.json",
+            "zf-plugin://localhost/my_plugin/%2e%2e/package.json",
+            "zf-plugin://localhost/my_plugin/ui/%2e%2e/index.mjs",
+            "zf-plugin://localhost/my_plugin/ui/%2E%2E/index.mjs",
+            "zf-plugin://localhost/my_plugin/ui/%252e%252e/index.mjs",
+            "zf-plugin://localhost/my_plugin/ui/%252e%252e%252fpackage.json",
+            "zf-plugin://localhost/my_plugin/ui/./dist/index.html",
+            "zf-plugin://localhost/my_plugin/ui/%2e/dist/index.html",
+            // NUL 与控制字符
+            "zf-plugin://localhost/my_plugin/ui/%00index.html",
+            "zf-plugin://localhost/my_plugin/ui/%0d%0aindex.html",
+            "zf-plugin://localhost/my_plugin/ui/%1findex.html",
+            // 反斜杠
+            "zf-plugin://localhost/my_plugin/ui\\dist\\index.html",
+            "zf-plugin://localhost/my_plugin/ui%5cdist%5cindex.html",
+            "zf-plugin://localhost/my_plugin/ui%255cdist%255cindex.html",
+            // 不在 ui/ 之下或空路径段
+            "zf-plugin://localhost/my_plugin/package.json",
+            "zf-plugin://localhost/my_plugin//ui/dist/index.html",
+            "zf-plugin://localhost/my_plugin/%2fui/dist/index.html",
+            "zf-plugin://localhost/my_plugin/ui/dist/a%2fb.js",
+            "zf-plugin://localhost/my_plugin/ui/",
+            "zf-plugin://localhost/my_plugin/ui//dist/index.html",
+            "zf-plugin://localhost/my_plugin/ui/dist/",
+            "zf-plugin://localhost/my_plugin/ui-extra/index.html",
+            // 非法百分号编码
+            "zf-plugin://localhost/my_plugin/ui/%ZZ.js",
+            "zf-plugin://localhost/my_plugin/ui/%2",
+            "zf-plugin://localhost/my_plugin/ui/%",
+            "zf-plugin://localhost/my_plugin/ui/%FF%FE.html",
+            // 非法 slug（大写 / 点 / 空格 / 空 / 超长）
+            "zf-plugin://localhost/My_Plugin/ui/index.html",
+            "zf-plugin://localhost/my.plugin/ui/index.html",
+            "zf-plugin://localhost/my plugin/ui/index.html",
+            "zf-plugin://localhost/my%20plugin/ui/index.html",
+            "zf-plugin://localhost//ui/index.html",
+            "zf-plugin://My_Plugin/ui/index.html",
+            "http://zf-plugin.localhost/my.plugin/ui/index.html",
+            too_long_slug.as_str(),
+            // 非法协议 / 非法主机 / userinfo 伪装
+            "file:///etc/passwd",
+            "http://evil.localhost/my_plugin/ui/index.html",
+            "https://evil@zf-plugin.localhost/my_plugin/ui/index.html",
+            "zf-plugin://localhost:8080/my_plugin/ui/index.html",
+            "zf-plugin://localhost",
+        ];
+
+        for uri in invalid_cases {
+            assert!(
+                parse_zf_plugin_uri(uri).is_err(),
+                "非法插件 URI `{uri}` 必须被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn build_plugin_csp_header_enforces_strict_directives_and_blocks_injection() {
+        // 1. 空列表 -> connect-src 'none'，且绝不设置 frame-ancestors 'none'
+        let empty_csp = build_plugin_csp_header(&[]);
+        assert!(empty_csp.contains("default-src 'none';"));
+        assert!(empty_csp.contains("connect-src 'none';"));
+        assert!(empty_csp.contains("base-uri 'none';"));
+        assert!(empty_csp.contains("form-action 'none';"));
+        assert!(empty_csp.contains("object-src 'none'"));
+        assert!(
+            !empty_csp.contains("frame-ancestors 'none'"),
+            "禁止设置 frame-ancestors 'none' 以免拦截宿主 iframe 嵌入: {empty_csp}"
+        );
+
+        // 2. 合法主机缺省协议映射为 https + wss；已带合法协议的原样保留；恶意注入彻底清洗
+        let mixed_hosts = vec![
+            "api.github.com:443".to_string(),
+            "https://status.example.com".to_string(),
+            "wss://stream.example.com:8443".to_string(),
+            "api.github.com:443".to_string(), // 去重
+            "evil.com; script-src *".to_string(),
+            "evil.com' 'unsafe-eval'".to_string(),
+            "evil.com\r\nX-Injected: 1".to_string(),
+            "javascript:alert(1)".to_string(),
+            "*".to_string(),
+            "https://*".to_string(),
+        ];
+        let csp = build_plugin_csp_header(&mixed_hosts);
+        assert!(
+            csp.contains(
+                "connect-src https://api.github.com:443 wss://api.github.com:443 https://status.example.com wss://stream.example.com:8443;"
+            ),
+            "合法主机 connect-src 不符预期: {csp}"
+        );
+        assert!(!csp.contains("evil.com"), "恶意主机不得残留: {csp}");
+        assert!(!csp.contains("script-src *"), "绝不允许 CSP 注入: {csp}");
+        assert!(!csp.contains("unsafe-eval"), "绝不允许注入 unsafe-eval: {csp}");
+        assert!(!csp.contains("X-Injected"), "绝不允许 CRLF 注入: {csp}");
+        assert!(!csp.contains("javascript:"), "绝不允许危险协议: {csp}");
+
+        // 3. 全部都是恶意主机时回退为 connect-src 'none'
+        let all_evil = vec![
+            "bad.test; script-src *".to_string(),
+            "   ".to_string(),
+            "\n".to_string(),
+        ];
+        assert!(build_plugin_csp_header(&all_evil).contains("connect-src 'none';"));
+    }
+
+    #[test]
+    fn decode_base64_strict_roundtrip_and_rejects_malformed_or_oversized() {
+        // 标准往返（空串、1/2/3 字节 padding 与完整二进制）
+        let cases: &[(&[u8], &str)] = &[
+            (b"", ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"ZeroFlow UI\x00\xff", "WmVyb0Zsb3cgVUkA/w=="),
+        ];
+        for (raw, encoded) in cases {
+            let decoded =
+                decode_base64_strict_with_limit(encoded, zf_host::MAX_UI_ASSET_BYTES).unwrap();
+            assert_eq!(decoded.as_slice(), *raw);
+        }
+
+        // 非法 base64 全部拒收
+        for bad in [
+            "abc",        // 非 4 的倍数
+            "Zg=",        // 长度不足
+            "Zg==Zg==",   // 中间出现 padding
+            "Z=g=",       // 非法 padding 位置
+            "====",       // 全 padding
+            "Zg=a",       // padding 后出现非 '='
+            "Zm9!",       // 非法字符
+            "Zm9v\n",     // 含换行空白
+            "Zh==",       // 非规范 padding 位（低 4 位非 0）
+            "Zm9=",       // 非规范 padding 位（低 2 位非 0）
+        ] {
+            assert!(
+                decode_base64_strict_with_limit(bad, zf_host::MAX_UI_ASSET_BYTES).is_err(),
+                "非法 base64 `{bad}` 必须被拒绝"
+            );
+        }
+
+        // 超大小上限拒收
+        let oversize_err = decode_base64_strict_with_limit("Zm9v", 2)
+            .expect_err("超过上限的 base64 载荷必须被拒绝");
+        assert!(oversize_err.contains("上限"));
+    }
+
+    #[test]
+    fn response_builders_and_error_sanitizer_enforce_security_headers_and_hide_host_paths() {
+        let csp = build_plugin_csp_header(&[]);
+        let ok_resp = build_asset_response(
+            "text/html; charset=utf-8",
+            &csp,
+            b"<html></html>".to_vec(),
+            false,
+        );
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap(),
+            csp.as_str()
+        );
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            ok_resp.headers().get(header::REFERRER_POLICY).unwrap(),
+            "no-referrer"
+        );
+        assert_eq!(
+            ok_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert_eq!(ok_resp.body(), b"<html></html>");
+
+        let head_resp = build_asset_response(
+            "text/html; charset=utf-8",
+            &csp,
+            b"<html></html>".to_vec(),
+            true,
+        );
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert!(head_resp.body().is_empty(), "HEAD 响应必须返回空 body");
+        assert_eq!(
+            head_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+
+        // 错误响应统一安全头且绝不泄露 macOS/Linux/Windows 宿主机绝对路径
+        for leaky in [
+            "插件 `foo` 根目录 `/Users/alice/Library/ZeroFlow/plugins/foo` 不可访问",
+            "无法打开 C:\\Users\\alice\\AppData\\ZeroFlow\\plugins\\foo\\ui\\index.html",
+            "路径 /var/folders/xx/tmp/plugin/ui/a.js 不存在",
+        ] {
+            let err_resp = build_error_response(StatusCode::FORBIDDEN, leaky);
+            assert_eq!(err_resp.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                err_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "text/plain; charset=utf-8"
+            );
+            assert_eq!(
+                err_resp
+                    .headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .unwrap(),
+                "nosniff"
+            );
+            let body_str = String::from_utf8(err_resp.body().clone()).unwrap();
+            assert!(!body_str.contains("/Users/"), "泄露了 Unix 路径: {body_str}");
+            assert!(!body_str.contains("C:\\"), "泄露了 Windows 路径: {body_str}");
+            assert!(!body_str.contains("/var/"), "泄露了临时目录路径: {body_str}");
+        }
+
+        // 错误状态码分类覆盖 400 / 403 / 404 / 503
+        assert_eq!(
+            classify_asset_error("非法插件 UI slug `Bad`").0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            classify_asset_error("插件 `foo` 未处于活跃状态，拒绝提供 UI 静态资产").0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            classify_asset_error("拒绝读取：插件 `foo` UI 资产解析后逃逸出 `ui/` 目录").0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            classify_asset_error("插件 `foo` UI 静态资产 `ui/a.js` 不存在或不可访问").0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            classify_asset_error("远端窗口 `remote-ssh-1` 会话未就绪或已关闭").0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+}

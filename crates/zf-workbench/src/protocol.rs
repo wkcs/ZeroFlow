@@ -5,9 +5,9 @@ use zf_contracts::model::ApprovalVerdict;
 
 use crate::service::{
     AgentProfileInput, ChatAttachmentInput, EffectiveNodeConfigInput, ExecutePluginCommandInput,
-    HostInfoDto, InstallPluginSpecInput, MarketPublishParams, NodeOverrideInput,
-    RuntimeConfigInput, SavePluginConfigInput, SaveSharedSkillInput, SharedMcpInput,
-    WorkspaceConfigInput,
+    HostInfoDto, InstallPluginSpecInput, InvokePluginUiActionInput, MarketPublishParams,
+    NodeOverrideInput, RenderPluginUiInput, RuntimeConfigInput, SavePluginConfigInput,
+    SaveSharedSkillInput, SharedMcpInput, WorkspaceConfigInput,
 };
 use crate::state::WorkbenchBackend;
 
@@ -899,6 +899,44 @@ pub async fn dispatch_rpc(
             struct P {}
             let _: P = parse_optional_params(params)?;
             to_json(backend.svc_list_plugin_workflow_nodes())
+        }
+        "list_plugin_ui_slots" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                #[serde(default)]
+                kind: Option<String>,
+            }
+            let p: P = parse_optional_params(params)?;
+            to_json(backend.svc_list_plugin_ui_slots(p.kind.as_deref()))
+        }
+        "render_plugin_declarative_ui" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                input: RenderPluginUiInput,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_render_plugin_declarative_ui(p.input).await
+        }
+        "invoke_plugin_ui_action" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                input: InvokePluginUiActionInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_invoke_plugin_ui_action(p.input).await?)
+        }
+        "resolve_plugin_ui_asset" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                plugin_slug: String,
+                rel_path: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_resolve_plugin_ui_asset_dto(&p.plugin_slug, &p.rel_path)?)
         }
         "list_runtime_configs" => to_json(backend.svc_list_runtime_configs()?),
         "scan_runtime" => {

@@ -23,12 +23,13 @@ pub use zf_workbench::service::{
     ExecutePluginCommandInput, ExecutePluginCommandResultDto, FleetAuditBundleDto, FlowDetailDto,
     FlowOverviewDto, FlowStageOverviewDto, FsDirListingDto, FsEntryDto, FsFileContentDto,
     FsSearchHitDto, HostInfoDto, InstallPluginServiceResult, InstallPluginSpecInput,
-    MarketPublishParams, McpDiscoveredToolDto, McpTestResultDto, MergedConfigPreviewDto,
-    ModelDescriptorDto, NodeOverrideInput, NotificationChannelInput, PluginConfigViewDto,
-    PromptTemplateItemDto, RecoveryDto, RuntimeCapabilityDto, RuntimeCommandsResultDto,
-    RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto, SavePluginConfigInput,
-    SaveSharedSkillInput, SharedMcpInput, SlashCommandDescriptorDto, TimeTravelForkOutcome,
-    WorkflowValidationDto, WorkspaceConfigInput,
+    InvokePluginUiActionInput, InvokePluginUiActionResultDto, MarketPublishParams,
+    McpDiscoveredToolDto, McpTestResultDto, MergedConfigPreviewDto, ModelDescriptorDto,
+    NodeOverrideInput, NotificationChannelInput, PluginConfigViewDto, PluginUiAssetDto,
+    PromptTemplateItemDto, RecoveryDto, RenderPluginUiInput, RuntimeCapabilityDto,
+    RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto,
+    SavePluginConfigInput, SaveSharedSkillInput, SharedMcpInput, SlashCommandDescriptorDto,
+    TimeTravelForkOutcome, WorkflowValidationDto, WorkspaceConfigInput,
 };
 pub use zf_workbench::terminal::{PtyOpenResultDto, PtyOutputEventDto};
 
@@ -1993,6 +1994,63 @@ pub async fn list_plugin_workflow_nodes(
         WindowBackend::Remote(sess) => {
             sess.call_typed("list_plugin_workflow_nodes", serde_json::json!({}))
                 .await
+        }
+    }
+}
+
+/// 按 `(order, plugin_name, slot_id)` 升序列出全部已索引的插件 UI 插槽（可选按 `kind` 过滤）。
+#[tauri::command]
+pub async fn list_plugin_ui_slots(
+    window: Window,
+    router: State<'_, AppRouter>,
+    kind: Option<String>,
+) -> Result<Vec<zf_host::IndexedUiSlot>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => Ok(router.local.svc_list_plugin_ui_slots(kind.as_deref())),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "list_plugin_ui_slots",
+                serde_json::json!({ "kind": kind }),
+            )
+            .await
+        }
+    }
+}
+
+/// 渲染指定插件的 L1 声明式 UI 插槽并返回校验后的 JSON 对象。
+#[tauri::command]
+pub async fn render_plugin_declarative_ui(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: RenderPluginUiInput,
+) -> Result<serde_json::Value, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_render_plugin_declarative_ui(input).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "render_plugin_declarative_ui",
+                serde_json::json!({ "input": input }),
+            )
+            .await
+        }
+    }
+}
+
+/// 调用指定插件 UI 插槽动作并返回结构化执行结果。
+#[tauri::command]
+pub async fn invoke_plugin_ui_action(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: InvokePluginUiActionInput,
+) -> Result<InvokePluginUiActionResultDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_invoke_plugin_ui_action(input).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "invoke_plugin_ui_action",
+                serde_json::json!({ "input": input }),
+            )
+            .await
         }
     }
 }
