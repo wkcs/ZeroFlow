@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use zf_cli::mcp::{parse_inline_option_str, parse_permission_payload, parse_question_payload};
+use zf_cli::{
+    normalize_plugin_cmd_args, resolve_plugin_cli_storage_paths, CliOutputFormat,
+};
 use zf_cli::wf::{
     wf_assets, wf_dry_run, wf_edge_add, wf_edge_remove, wf_init, wf_inspect, wf_lint, wf_node_add,
     wf_node_remove, wf_node_update, AssetEntry, InitPattern, InspectFormat, WfDryRunReport,
@@ -22,13 +25,6 @@ use zf_market::{
     LocalMarketCatalog, SigningKeyPair, TrustPolicy,
 };
 
-/// 全局输出格式（默认 json 便于机器与 AI 解析，text 便于人类阅读）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum CliOutputFormat {
-    Json,
-    Text,
-}
-
 #[derive(Debug, Parser)]
 #[command(
     name = "zf",
@@ -44,7 +40,7 @@ struct Cli {
     token: Option<String>,
 
     /// 输出格式：未显式指定时，若存在 ZF_RUN_TOKEN 或非 TTY 管道则默认 json，人类交互终端默认 text
-    #[arg(long, value_enum, global = true)]
+    #[arg(short = 'f', long, value_enum, global = true)]
     format: Option<CliOutputFormat>,
 
     #[command(subcommand)]
@@ -1621,134 +1617,14 @@ fn probe_cli_version(candidates: &[&str]) -> Option<(String, String)> {
     None
 }
 
-/// 检测目录是否真实可写（创建并立即删除探针文件），用于安全决定 CLI 密钥库落盘位置。
-fn is_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(
-        ".zf-write-probe-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-/// 解析被 `trailing_var_arg` 吞并的尾部 `zf plugin cmd` 已知 CLI 标志（仅处理 `--` 之前的参数）。
-struct NormalizedPluginCmdInput {
-    args: Vec<String>,
-    plugins_dir: Option<PathBuf>,
-    flow_id: Option<String>,
-    workspace_id: Option<String>,
-    output_format: CliOutputFormat,
-}
-
-fn parse_cli_output_format_value(raw: &str) -> Result<CliOutputFormat> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "json" => Ok(CliOutputFormat::Json),
-        "text" => Ok(CliOutputFormat::Text),
-        other => bail!("未知的输出格式 `{other}`（仅支持 json 或 text）"),
-    }
-}
-
-fn normalize_plugin_cmd_args(
-    raw_args: &[String],
-    explicit_plugins_dir: &Option<PathBuf>,
-    explicit_flow_id: &Option<String>,
-    explicit_workspace_id: &Option<String>,
-    initial_format: CliOutputFormat,
-) -> Result<NormalizedPluginCmdInput> {
-    let argv: Vec<String> = std::env::args().collect();
-    let after_dd_len = argv
-        .iter()
-        .position(|a| a == "--")
-        .map(|idx| argv.len().saturating_sub(idx + 1))
-        .unwrap_or(0);
-    let scan_end = raw_args.len().saturating_sub(after_dd_len);
-
-    let mut clean_args = Vec::with_capacity(raw_args.len());
-    let mut plugins_dir = explicit_plugins_dir.clone();
-    let mut flow_id = explicit_flow_id.clone();
-    let mut workspace_id = explicit_workspace_id.clone();
-    let mut output_format = initial_format;
-
-    let mut i = 0;
-    while i < scan_end {
-        let token = &raw_args[i];
-        if let Some(val) = token.strip_prefix("--plugins-dir=") {
-            if plugins_dir.is_none() {
-                plugins_dir = Some(PathBuf::from(val));
-            }
-            i += 1;
-            continue;
-        }
-        if token == "--plugins-dir" && i + 1 < scan_end {
-            if plugins_dir.is_none() {
-                plugins_dir = Some(PathBuf::from(&raw_args[i + 1]));
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(val) = token.strip_prefix("--flow-id=") {
-            if flow_id.is_none() {
-                flow_id = Some(val.to_string());
-            }
-            i += 1;
-            continue;
-        }
-        if token == "--flow-id" && i + 1 < scan_end {
-            if flow_id.is_none() {
-                flow_id = Some(raw_args[i + 1].clone());
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(val) = token.strip_prefix("--workspace-id=") {
-            if workspace_id.is_none() {
-                workspace_id = Some(val.to_string());
-            }
-            i += 1;
-            continue;
-        }
-        if token == "--workspace-id" && i + 1 < scan_end {
-            if workspace_id.is_none() {
-                workspace_id = Some(raw_args[i + 1].clone());
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(val) = token
-            .strip_prefix("--format=")
-            .or_else(|| token.strip_prefix("--output="))
-        {
-            output_format = parse_cli_output_format_value(val)?;
-            i += 1;
-            continue;
-        }
-        if (token == "--format" || token == "--output") && i + 1 < scan_end {
-            output_format = parse_cli_output_format_value(&raw_args[i + 1])?;
-            i += 2;
-            continue;
-        }
-        clean_args.push(token.clone());
-        i += 1;
-    }
-    clean_args.extend_from_slice(&raw_args[scan_end..]);
-
-    Ok(NormalizedPluginCmdInput {
-        args: clean_args,
-        plugins_dir,
-        flow_id,
-        workspace_id,
-        output_format,
-    })
+fn is_readonly_plugin_subcmd(sub: &PluginCmd) -> bool {
+    matches!(
+        sub,
+        PluginCmd::List { .. }
+            | PluginCmd::Ext { .. }
+            | PluginCmd::Mode { .. }
+            | PluginCmd::VerifyLock { .. }
+    )
 }
 
 async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> Result<()> {
@@ -1820,13 +1696,13 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
         }
     };
 
-    // 在自动加载动态插件之前挂载 Store 与 SecretVault，保证 CLI 执行插件命令时 ctx.storage / ctx.secrets 可用
-    let parent_dir = plugins_dir.parent().filter(|p| !p.as_os_str().is_empty());
-    let db_path = parent_dir
-        .map(|p| p.join("desktop.db"))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| rt_tmp.join("cli-plugin.db"));
-    let store = match zf_store::Store::open(&db_path) {
+    // 在自动加载动态插件之前挂载 Store 与 SecretVault（只读子命令绝不在上层目录创建 secrets/ 副作用）
+    let storage_paths = resolve_plugin_cli_storage_paths(
+        &plugins_dir,
+        &rt_tmp,
+        is_readonly_plugin_subcmd(sub),
+    );
+    let store = match zf_store::Store::open(&storage_paths.db_path) {
         Ok(s) => std::sync::Arc::new(s),
         Err(_) => match zf_store::Store::open(&rt_tmp.join("cli-plugin.db")) {
             Ok(s) => std::sync::Arc::new(s),
@@ -1837,16 +1713,11 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
             }
         },
     };
-    let secrets_dir = parent_dir
-        .filter(|p| p.is_dir())
-        .map(|p| p.join("secrets"))
-        .filter(|dir| std::fs::create_dir_all(dir).is_ok() && is_dir_writable(dir))
-        .unwrap_or_else(|| {
-            let fallback = rt_tmp.join("secrets");
-            let _ = std::fs::create_dir_all(&fallback);
-            fallback
-        });
-    host.attach_host_services(store, zf_vault::SecretVault::new(secrets_dir), None);
+    host.attach_host_services(
+        store,
+        zf_vault::SecretVault::new(storage_paths.secrets_dir),
+        None,
+    );
     host.autoload_enabled_dynamic_plugins().await;
 
     let result: Result<()> = async {

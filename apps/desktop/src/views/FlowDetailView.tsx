@@ -59,7 +59,7 @@ import {
   type QueuedFollowupItem,
   type SlashCommandDef,
 } from "../components/chat/chatTypes";
-import { isSkillReloadCommand } from "../components/chat/composerSlashSearch";
+import { isBuiltinSlashCommand, isSkillReloadCommand } from "../components/chat/composerSlashSearch";
 import {
   clearAllLiveTurns,
   clearOptimisticHuman,
@@ -1540,6 +1540,10 @@ export function FlowDetailView({
       return true;
     }
     const normalized = cmd.command.trim().toLowerCase();
+    // 禁止同名插件命令劫持 ZeroFlow 内置保留指令
+    if (isBuiltinSlashCommand(normalized)) {
+      return false;
+    }
     const matched = pluginCommands.find(
       (item) => item.command.trim().toLowerCase() === normalized
     );

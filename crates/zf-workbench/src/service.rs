@@ -5897,7 +5897,11 @@ impl WorkbenchBackend {
                             .values
                             .get(key)
                             .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.is_empty() && s != zf_host::SECRET_MASK);
+                            .is_some_and(|s| {
+                                !s.is_empty()
+                                    && s != zf_host::SECRET_MASK
+                                    && !s.starts_with(zf_vault::VAULT_SECRET_PREFIX)
+                            });
                         if !has_new_secret && !existing_secrets.contains(key) {
                             return Err(format!("插件 `{trimmed}` 缺少必填密钥配置项 `{key}`"));
                         }
@@ -9474,6 +9478,13 @@ interface = "zeroflow.extension/extension@1.0.0"
             &self,
             config_json: String,
         ) -> zpf_sdk::Result<zpf_codec::WitResult<(), String>> {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&config_json) {
+                if parsed.get("endpoint").and_then(|v| v.as_str())
+                    == Some("https://hotpush-warn.example.test")
+                {
+                    return Ok(zpf_codec::WitResult::Err("模拟热推送回调失败".into()));
+                }
+            }
             *LAST_WB_EXT_CONFIG.lock().unwrap() = Some(config_json);
             Ok(zpf_codec::WitResult::Ok(()))
         }
@@ -9790,6 +9801,130 @@ interface = "zeroflow.extension/extension@1.0.0"
                 "RPC `{method}` 未知字段错误信息不符预期: {err}"
             );
         }
+
+        // 7. 无必填参数 RPC 兼容省略 params（Value::Null）
+        for method in [
+            "list_plugin_extensions",
+            "list_plugin_commands",
+            "list_plugin_workflow_nodes",
+        ] {
+            let null_res =
+                crate::protocol::dispatch_rpc(&backend, method, serde_json::Value::Null)
+                    .await
+                    .expect(&format!("RPC `{method}` 传入 null params 应被归一化为 {{}}"));
+            assert!(
+                null_res.is_array(),
+                "RPC `{method}` 返回值应为数组，实际: {null_res}"
+            );
+        }
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn save_plugin_config_rejects_vault_prefix_missing_required_and_warns_on_hotpush_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let builtins_dir = tmp.path().join("builtins");
+        std::fs::create_dir_all(&builtins_dir).unwrap();
+
+        let extra: [(&str, &'static zf_host::StaticPlugin); 1] =
+            [("zf.test.workbench.ext", &TEST_WORKBENCH_EXT_STATIC)];
+        let backend = WorkbenchBackend::boot_with_extra_plugins(data_dir, builtins_dir, &extra)
+            .await
+            .expect("带静态测试扩展插件的工作台应能正常启动");
+
+        let plugin_name = "zf.test.workbench.ext";
+        let storage_origin = "local:zf-test-workbench-ext-00000002";
+        backend
+            .zpf_host
+            .register_host_api_caller(zf_host::AuthenticatedCaller {
+                origin: storage_origin.to_string(),
+                storage_origin: storage_origin.to_string(),
+                name: plugin_name.to_string(),
+                version: "0.1.0".to_string(),
+                tag: zf_host::compute_caller_tag(ZF_PUBLISHER),
+                permissions: toml::Table::new(),
+            });
+
+        // 1. 首次未设置必填 x-secret 时，传入 vault: 前缀 / 空串 / 掩码均必须被拒绝
+        let ns = zf_host::plugin_namespace(storage_origin, plugin_name);
+        let fake_vault_ref = format!("vault:plugin:{ns}:api_key");
+        for sentinel in [fake_vault_ref.as_str(), "", zf_host::SECRET_MASK, "vault:any:ref"] {
+            let err = backend
+                .svc_save_plugin_config(SavePluginConfigInput {
+                    plugin_name: plugin_name.to_string(),
+                    values: serde_json::json!({
+                        "endpoint": "https://api.example.test",
+                        "api_key": sentinel,
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                })
+                .await
+                .expect_err(&format!(
+                    "首次未设置必填 x-secret 时传入 `{sentinel}` 必须被拒绝"
+                ));
+            assert!(
+                err.contains("缺少必填密钥配置项"),
+                "期望缺少必填密钥提示，实际: {err}"
+            );
+        }
+
+        // 2. 缺少必填非密钥项 endpoint（缺失或空白字符串）必须返回清晰中文错误
+        for bad_values in [
+            serde_json::json!({ "api_key": "sk-real-secret-999" }),
+            serde_json::json!({ "endpoint": "   ", "api_key": "sk-real-secret-999" }),
+        ] {
+            let err = backend
+                .svc_save_plugin_config(SavePluginConfigInput {
+                    plugin_name: plugin_name.to_string(),
+                    values: bad_values.as_object().unwrap().clone(),
+                })
+                .await
+                .expect_err("缺少必填非密钥项 endpoint 时必须被拒绝");
+            assert!(
+                err.contains("缺少必填配置项") && err.contains("endpoint"),
+                "期望缺少必填配置项提示，实际: {err}"
+            );
+        }
+
+        // 3. 热推送 on_config_change 失败时仍应返回 Ok（配置已落盘且 warning 非空）
+        let saved = backend
+            .svc_save_plugin_config(SavePluginConfigInput {
+                plugin_name: plugin_name.to_string(),
+                values: serde_json::json!({
+                    "endpoint": "https://hotpush-warn.example.test",
+                    "api_key": "sk-hotpush-secret-001",
+                    "retries": 2
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            })
+            .await
+            .expect("热推送失败不应导致保存接口报错，应落盘并返回 warning");
+
+        assert_eq!(saved.values["endpoint"], "https://hotpush-warn.example.test");
+        assert_eq!(saved.values["api_key"], zf_host::SECRET_MASK);
+        let warn = saved
+            .warning
+            .as_deref()
+            .expect("热推送失败时 warning 必须非空");
+        assert!(
+            warn.contains("热推送至运行中插件失败") && warn.contains("模拟热推送回调失败"),
+            "warning 文案不符预期: {warn}"
+        );
+        // 确认配置确实已持久化
+        let reloaded = backend
+            .svc_get_plugin_config(plugin_name)
+            .expect("持久化后的配置应可正常读取");
+        assert_eq!(
+            reloaded.values["endpoint"],
+            "https://hotpush-warn.example.test"
+        );
+        assert_eq!(reloaded.secret_fields_set, vec!["api_key".to_string()]);
 
         backend.shutdown().await;
     }

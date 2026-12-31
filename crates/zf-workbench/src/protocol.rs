@@ -70,6 +70,18 @@ fn parse_params<T: for<'de> Deserialize<'de>>(params: serde_json::Value) -> Resu
     serde_json::from_value(params).map_err(|e| format!("RPC 参数解析失败: {e}"))
 }
 
+/// 兼容省略 `params`（`Value::Null`）的无必填参数 RPC，归一化为 `{}` 后继续走严格 `deny_unknown_fields` 反序列化。
+fn parse_optional_params<T: for<'de> Deserialize<'de>>(
+    params: serde_json::Value,
+) -> Result<T, String> {
+    let normalized = if params.is_null() {
+        serde_json::json!({})
+    } else {
+        params
+    };
+    parse_params(normalized)
+}
+
 fn to_json<T: Serialize>(val: T) -> Result<serde_json::Value, String> {
     serde_json::to_value(val).map_err(|e| format!("RPC 结果序列化失败: {e}"))
 }
@@ -844,7 +856,7 @@ pub async fn dispatch_rpc(
                 #[serde(default)]
                 plugin_name: Option<String>,
             }
-            let p: P = parse_params(params)?;
+            let p: P = parse_optional_params(params)?;
             to_json(backend.svc_list_plugin_extensions(p.plugin_name.as_deref()))
         }
         "get_plugin_config" => {
@@ -869,7 +881,7 @@ pub async fn dispatch_rpc(
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct P {}
-            let _: P = parse_params(params)?;
+            let _: P = parse_optional_params(params)?;
             to_json(backend.svc_list_plugin_commands())
         }
         "execute_plugin_command" => {
@@ -885,7 +897,7 @@ pub async fn dispatch_rpc(
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct P {}
-            let _: P = parse_params(params)?;
+            let _: P = parse_optional_params(params)?;
             to_json(backend.svc_list_plugin_workflow_nodes())
         }
         "list_runtime_configs" => to_json(backend.svc_list_runtime_configs()?),

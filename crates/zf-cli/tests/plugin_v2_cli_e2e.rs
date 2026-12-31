@@ -674,4 +674,50 @@ fn plugin_ext_and_cmd_e2e() {
         String::from_utf8_lossy(&cmd_text_out.stdout).trim(),
         "hello:rust:src=cli"
     );
+
+    // 4. 验证只读命令（list / ext / mode / verify-lock）绝不在上层目录遗留空的 secrets/ 目录
+    let ro_tmp = tempfile::tempdir().expect("创建只读测试临时目录失败");
+    let ro_plugins = ro_tmp.path().join("plugins");
+    fs::create_dir_all(&ro_plugins).unwrap();
+    let ro_plugins_arg = ro_plugins.to_string_lossy().to_string();
+    for ro_sub in ["list", "ext", "mode", "verify-lock"] {
+        let out = run_zf_isolated(
+            &["plugin", ro_sub, "--plugins-dir", &ro_plugins_arg, "--format", "json"],
+            &empty_bundled,
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "只读子命令 `zf plugin {ro_sub}` 应成功，stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !ro_tmp.path().join("secrets").exists(),
+            "只读子命令 `zf plugin {ro_sub}` 绝不能在上层目录创建空的 secrets/ 目录"
+        );
+    }
+
+    // 5. 验证 `zf plugin cmd` 在 `--` 之前末尾缺少选项值时必须明确报错，不得静默透传
+    let missing_val_out = run_zf_isolated(
+        &[
+            "plugin",
+            "cmd",
+            "/hello",
+            "world",
+            "--plugins-dir",
+            &plugins_arg,
+            "--format",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        !missing_val_out.status.success(),
+        "`--format` 位于末尾缺少参数值时必须返回非 0 退出码"
+    );
+    let missing_stderr = String::from_utf8_lossy(&missing_val_out.stderr);
+    assert!(
+        missing_stderr.contains("缺少参数值"),
+        "缺少选项值时 stderr 应包含明确中文提示，实际: {missing_stderr}"
+    );
 }

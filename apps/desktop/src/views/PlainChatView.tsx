@@ -37,7 +37,7 @@ import {
   useFlowRuntimeSelection,
   useFlowSession,
 } from "../components/chat/flowSessionStore";
-import { isSkillReloadCommand } from "../components/chat/composerSlashSearch";
+import { isBuiltinSlashCommand, isSkillReloadCommand } from "../components/chat/composerSlashSearch";
 import {
   Badge,
   Button,
@@ -618,10 +618,13 @@ export function PlainChatView({
     void handleSteerMessage({ text: item.text, attachments: item.attachments });
   };
 
-  // 优先拦截并执行已注册的插件扩展斜杠命令；其余非内置指令保持原样透传给底层运行时
+  // 优先拦截并执行已注册的插件扩展斜杠命令（内置保留指令严禁被同名插件劫持）；其余指令保持原样透传给底层运行时
   const handleExecuteSlash = useCallback(
     async (cmd: SlashCommandDef, args: string): Promise<boolean> => {
       const normalized = cmd.command.trim().toLowerCase();
+      if (isBuiltinSlashCommand(normalized)) {
+        return false;
+      }
       const matched = pluginCommands.find(
         (item) => item.command.trim().toLowerCase() === normalized
       );

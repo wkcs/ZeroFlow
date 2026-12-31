@@ -4075,6 +4075,13 @@ export const mockBackend = {
         attributes: {},
       });
     }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: { event: "zeroflow://plugins-changed", payload: { action: "installed", plugin: seg } },
+        })
+      );
+    }
     return [...state.plugins];
   },
 
@@ -4204,6 +4211,17 @@ export const mockBackend = {
       existing.loader = loader;
       existing.trust_level = trustLevel;
       existing.error = null;
+    }
+
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: {
+            event: "zeroflow://plugins-changed",
+            payload: { action: "installed", plugin: plugin.name, origin },
+          },
+        })
+      );
     }
 
     return {

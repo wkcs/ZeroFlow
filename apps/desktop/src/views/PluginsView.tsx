@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
@@ -110,8 +110,6 @@ function buildInitialFormValues(view: PluginConfigView): Record<string, unknown>
       next[key] = prop.default;
     } else if (prop.type === "boolean") {
       next[key] = false;
-    } else if (Array.isArray(prop.enum) && prop.enum.length > 0) {
-      next[key] = prop.enum[0];
     } else {
       next[key] = "";
     }
@@ -246,6 +244,7 @@ export function PluginsView({
   const [extensionsMap, setExtensionsMap] = useState<Record<string, PluginExtensionSnapshot>>({});
 
   // 「详情与配置」弹窗状态（声明式 JSON Schema 动态表单）
+  const detailReqSeqRef = useRef(0);
   const [detailPlugin, setDetailPlugin] = useState<PluginDescriptor | null>(null);
   const [configView, setConfigView] = useState<PluginConfigView | null>(null);
   const [configLoading, setConfigLoading] = useState(false);
@@ -514,6 +513,7 @@ export function PluginsView({
   };
 
   const handleOpenPluginDetail = async (plugin: PluginDescriptor) => {
+    const seq = ++detailReqSeqRef.current;
     setDetailPlugin(plugin);
     setConfigView(null);
     setConfigError(null);
@@ -522,22 +522,28 @@ export function PluginsView({
     setConfigLoading(true);
     try {
       const view = await api.getPluginConfig(plugin.name);
+      if (seq !== detailReqSeqRef.current) return;
       setConfigView(view);
       setFormValues(buildInitialFormValues(view));
     } catch (e) {
+      if (seq !== detailReqSeqRef.current) return;
       setConfigError(String(e));
     } finally {
-      setConfigLoading(false);
+      if (seq === detailReqSeqRef.current) {
+        setConfigLoading(false);
+      }
     }
   };
 
   const handleClosePluginDetail = () => {
     if (savingConfig) return;
+    detailReqSeqRef.current += 1;
     setDetailPlugin(null);
     setConfigView(null);
     setConfigError(null);
     setFormValues({});
     setSecretInputs({});
+    setConfigLoading(false);
   };
 
   const handleSavePluginConfig = async () => {

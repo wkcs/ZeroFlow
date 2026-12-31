@@ -164,6 +164,15 @@ const BUILTIN_ITEMS: SlashMenuItem[] = [
   },
 ];
 
+const BUILTIN_COMMAND_SET = new Set(BUILTIN_ITEMS.map((item) => item.command.toLowerCase()));
+
+/** 判断斜杠命令是否属于 ZeroFlow 内置保留命令（单一真相源，防止同名插件命令劫持内置指令）。 */
+export function isBuiltinSlashCommand(command: string): boolean {
+  const bare = command.trim().replace(/^\/+/, "").toLowerCase();
+  if (!bare) return false;
+  return BUILTIN_COMMAND_SET.has(`/${bare}`);
+}
+
 function commandRequiresInsert(cmd: SlashCommandDescriptor): boolean {
   const hint = cmd.argument_hint?.trim() ?? "";
   if (!hint) return false;
@@ -275,7 +284,6 @@ export function buildSlashMenuItems(params: {
     });
   }
 
-  const builtinCommandSet = new Set(BUILTIN_ITEMS.map((item) => item.command.toLowerCase()));
   const pluginItems: SlashMenuItem[] = [];
   const seenPluginCmds = new Set<string>();
   for (const cmd of pluginCommands) {
@@ -283,7 +291,7 @@ export function buildSlashMenuItems(params: {
     const lowerBare = bare.toLowerCase();
     if (!lowerBare) continue;
     const normalized = `/${lowerBare}`;
-    if (builtinCommandSet.has(normalized) || seenPluginCmds.has(normalized)) continue;
+    if (BUILTIN_COMMAND_SET.has(normalized) || seenPluginCmds.has(normalized)) continue;
     seenPluginCmds.add(normalized);
     const hint = cmd.argument_hint?.trim() || undefined;
     pluginItems.push({
