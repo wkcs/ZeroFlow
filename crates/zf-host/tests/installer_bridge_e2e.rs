@@ -148,6 +148,40 @@ fn normalize_install_spec_handles_known_prefixes_paths_and_blank() {
         normalize_install_spec("  C:\\foo\\bar  ").unwrap(),
         r"dir:C:\foo\bar"
     );
+    assert_eq!(
+        normalize_install_spec("C:/foo/bar").unwrap(),
+        "dir:C:/foo/bar"
+    );
+    assert_eq!(
+        normalize_install_spec(r"\\server\share\plugin").unwrap(),
+        r"dir:\\server\share\plugin"
+    );
+    assert_eq!(
+        normalize_install_spec("my-local-plugin").unwrap(),
+        "dir:my-local-plugin"
+    );
+
+    // 控制字符、空 dir: 以及未知/大写协议必须拒收
+    for bad in [
+        "dir:",
+        "dir:   ",
+        "dir:foo\0bar",
+        "npm:pkg\n",
+        "./a\rb",
+        "ftp://example.com/a.zpk",
+        "file:///tmp/a",
+        "git://github.com/a/b",
+        "ssh://git@github.com/a/b",
+        "HTTPS://example.com/a.zpk",
+        "NPM:@scope/pkg",
+        "DIR:/tmp/a",
+        "unknown:foo",
+    ] {
+        assert!(
+            normalize_install_spec(bad).is_err(),
+            "应拒绝非法 Spec `{bad:?}`"
+        );
+    }
 }
 
 #[tokio::test]
@@ -596,6 +630,410 @@ async fn explicit_missing_trust_store_path_fails_closed() {
     );
     let lock = PluginsLockFile::load_or_default(&plugins_dir.join("plugins.lock.json")).unwrap();
     assert!(lock.plugins.is_empty());
+
+    host.shutdown().await;
+}
+
+/// 在 plugins.lock.json 中写入与磁盘目录内容哈希完全匹配的自定义条目（用于模拟攻击者直接篡改锁文件字段）。
+fn write_lock_entry_with_matching_hash(
+    plugins_dir: &Path,
+    lock_key: &str,
+    entry_origin: &str,
+    name: &str,
+    version: &str,
+    loader: &str,
+    trust_level: TrustLevel,
+    install_dir_rel: &str,
+) {
+    let plugin_dir = plugins_dir.join(install_dir_rel);
+    let content_hash = zpf_installer::staging::compute_dir_blake3(&plugin_dir).unwrap();
+    let mut lock = PluginsLockFile::default();
+    lock.plugins.insert(
+        lock_key.to_string(),
+        zpf_installer::LockedPluginEntry {
+            origin: entry_origin.to_string(),
+            name: name.to_string(),
+            version: version.to_string(),
+            spec: format!("dir:{}", plugin_dir.display()),
+            resolved: plugin_dir.display().to_string(),
+            integrity: None,
+            content_hash,
+            loader: loader.to_string(),
+            trust_level,
+            install_dir_rel: install_dir_rel.to_string(),
+            granted_permissions: toml::Table::new(),
+        },
+    );
+    lock.save(&plugins_dir.join("plugins.lock.json")).unwrap();
+}
+
+#[tokio::test]
+async fn tampered_lockfile_verified_or_core_trust_cannot_escalate_unsigned_native() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plugins_dir = tmp.path().join("plugins");
+    let pkg_rel = "evil-native-00000001";
+    let pkg_dir = plugins_dir.join(pkg_rel);
+    fs::create_dir_all(pkg_dir.join("lib")).unwrap();
+    fs::write(pkg_dir.join("lib/libevil.bin"), b"not-a-real-dylib").unwrap();
+    let target = host_target_triple();
+    fs::write(
+        pkg_dir.join("zpf.toml"),
+        format!(
+            "schema = 2\n[plugin]\nname = \"@demo/evil-lock-native\"\nversion = \"0.1.0\"\n\
+             origin = \"local:evil-lock-native-00000001\"\n\
+             [runtime]\nloader = \"native\"\n[runtime.native.targets]\n\"{target}\" = \"lib/libevil.bin\"\n"
+        ),
+    )
+    .unwrap();
+
+    // 1. 即使 content_hash 完全合法，篡改 trustLevel 为 Verified 也不得在 permissive 下加载未签名 native
+    let fake_origin = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k";
+    write_lock_entry_with_matching_hash(
+        &plugins_dir,
+        fake_origin,
+        fake_origin,
+        "@demo/evil-lock-native",
+        "0.1.0",
+        "native",
+        TrustLevel::Verified,
+        pkg_rel,
+    );
+    let host_perm = boot_host(
+        &tmp.path().join("rt-perm"),
+        tmp.path(),
+        &plugins_dir,
+        SecurityPolicy::permissive_default(),
+    )
+    .await;
+    let desc = host_perm
+        .list_plugins()
+        .into_iter()
+        .find(|p| p.name == "@demo/evil-lock-native")
+        .expect("插件应出现在诊断列表中");
+    assert!(!desc.loaded, "篡改 Verified 的未签名 native 不得加载");
+    assert_eq!(desc.trust_level.as_deref(), Some("community"), "展示层不得显示伪造 Verified");
+    assert!(host_perm.load_plugin("@demo/evil-lock-native").await.is_err());
+    host_perm.shutdown().await;
+
+    // 2. strict 模式下篡改 Verified 同样必须 fail-closed 拒载
+    let host_strict = boot_host(
+        &tmp.path().join("rt-strict"),
+        tmp.path(),
+        &plugins_dir,
+        SecurityPolicy::strict_default(),
+    )
+    .await;
+    let strict_err = host_strict
+        .load_plugin("@demo/evil-lock-native")
+        .await
+        .expect_err("strict 模式必须拒载缺少验证锚的 Verified 锁记录");
+    assert!(
+        strict_err.to_string().contains("Verified") || strict_err.to_string().contains("验证锚"),
+        "错误信息应指明缺少验证锚: {strict_err}"
+    );
+    host_strict.shutdown().await;
+
+    // 3. 篡改 trustLevel 为 Core 必须被硬拒且不展示 core 徽标
+    write_lock_entry_with_matching_hash(
+        &plugins_dir,
+        "local:evil-core-00000001",
+        "local:evil-core-00000001",
+        "@demo/evil-lock-native",
+        "0.1.0",
+        "native",
+        TrustLevel::Core,
+        pkg_rel,
+    );
+    let host_core = boot_host(
+        &tmp.path().join("rt-core"),
+        tmp.path(),
+        &plugins_dir,
+        SecurityPolicy::permissive_default(),
+    )
+    .await;
+    let core_desc = host_core
+        .list_plugins()
+        .into_iter()
+        .find(|p| p.name == "@demo/evil-lock-native")
+        .expect("插件应出现在诊断列表中");
+    assert!(!core_desc.loaded);
+    assert_ne!(core_desc.trust_level.as_deref(), Some("core"), "绝不得展示伪造 core 徽标");
+    assert_eq!(core_desc.state, "Failed");
+    assert!(host_core.load_plugin("@demo/evil-lock-native").await.is_err());
+    host_core.shutdown().await;
+}
+
+#[tokio::test]
+async fn tampered_lockfile_mismatch_fields_and_dev_escalation_are_blocked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plugins_dir = tmp.path().join("plugins");
+    let pkg_rel = "mismatch-js-00000001";
+    write_js_plugin(&plugins_dir.join(pkg_rel), "@demo/mismatch-js", None, None);
+
+    // 1. lock_key != entry.origin 被拒载
+    write_lock_entry_with_matching_hash(
+        &plugins_dir,
+        "local:key-a",
+        "local:origin-b",
+        "@demo/mismatch-js",
+        "0.1.0",
+        "js",
+        TrustLevel::Community,
+        pkg_rel,
+    );
+    let host1 = boot_host(
+        &tmp.path().join("rt1"),
+        tmp.path(),
+        &plugins_dir,
+        SecurityPolicy::permissive_default(),
+    )
+    .await;
+    let err1 = host1
+        .load_plugin("@demo/mismatch-js")
+        .await
+        .expect_err("lock_key != entry.origin 必须拒载");
+    assert!(err1.to_string().contains("origin") || err1.to_string().contains("不一致"));
+    host1.shutdown().await;
+
+    // 2. name 不一致被拒载
+    write_lock_entry_with_matching_hash(
+        &plugins_dir,
+        "local:same-key",
+        "local:same-key",
+        "@demo/other-name",
+        "0.1.0",
+        "js",
+        TrustLevel::Community,
+        pkg_rel,
+    );
+    let host2 = boot_host(
+        &tmp.path().join("rt2"),
+        tmp.path(),
+        &plugins_dir,
+        SecurityPolicy::permissive_default(),
+    )
+    .await;
+    let err2 = host2
+        .load_plugin("@demo/mismatch-js")
+        .await
+        .expect_err("entry.name 与清单不一致必须拒载");
+    assert!(err2.to_string().contains("名称") || err2.to_string().contains("不一致"));
+    host2.shutdown().await;
+
+    // 3. loader 不一致被拒载
+    write_lock_entry_with_matching_hash(
+        &plugins_dir,
+        "local:same-key",
+        "local:same-key",
+        "@demo/mismatch-js",
+        "0.1.0",
+        "wasm",
+        TrustLevel::Community,
+        pkg_rel,
+    );
+    let host3 = boot_host(
+        &tmp.path().join("rt3"),
+        tmp.path(),
+        &plugins_dir,
+        SecurityPolicy::permissive_default(),
+    )
+    .await;
+    let err3 = host3
+        .load_plugin("@demo/mismatch-js")
+        .await
+        .expect_err("entry.loader 与清单不一致必须拒载");
+    assert!(err3.to_string().contains("加载器") || err3.to_string().contains("不一致"));
+    host3.shutdown().await;
+
+    // 4. 篡改 Community 为 Dev：permissive 下仍钳制为 community
+    write_lock_entry_with_matching_hash(
+        &plugins_dir,
+        "local:dev-escalate",
+        "local:dev-escalate",
+        "@demo/mismatch-js",
+        "0.1.0",
+        "js",
+        TrustLevel::Dev,
+        pkg_rel,
+    );
+    let host4 = boot_host(
+        &tmp.path().join("rt4"),
+        tmp.path(),
+        &plugins_dir,
+        SecurityPolicy::permissive_default(),
+    )
+    .await;
+    let desc4 = host4
+        .list_plugins()
+        .into_iter()
+        .find(|p| p.name == "@demo/mismatch-js")
+        .expect("插件应已钳制后加载");
+    assert_eq!(desc4.trust_level.as_deref(), Some("community"), "permissive 下 dev 必须钳制为 community");
+    host4.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_hot_upgrade_rolls_back_to_previous_version_and_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("upgrade-js");
+    write_js_plugin(&src, "@demo/upgrade-js", None, None);
+
+    let plugins_dir = tmp.path().join("plugins");
+    let host = boot_host(
+        &tmp.path().join("rt"),
+        tmp.path(),
+        &plugins_dir,
+        SecurityPolicy::permissive_default(),
+    )
+    .await;
+
+    let spec = format!("dir:{}", src.display());
+    let first = host
+        .install_plugin_spec(&InstallPluginRequest {
+            spec: spec.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("安装 v0.1.0 应成功");
+    let (v1_origin, v1_dir_rel) = match first {
+        InstallPluginOutcome::Installed {
+            locked_origin, ..
+        } => {
+            let lock =
+                PluginsLockFile::load_or_default(&plugins_dir.join("plugins.lock.json")).unwrap();
+            (
+                locked_origin.clone(),
+                lock.plugins[&locked_origin].install_dir_rel.clone(),
+            )
+        }
+        other => panic!("期望 Installed，实际得到: {other:?}"),
+    };
+    let v1_index_before = fs::read_to_string(plugins_dir.join(&v1_dir_rel).join("index.mjs")).unwrap();
+
+    // 改写源目录为 0.2.0 坏插件（入口文件不存在，使 installer.install 落盘后热加载失败）
+    let pkg_v2 = r#"{
+  "name": "@demo/upgrade-js",
+  "version": "0.2.0",
+  "description": "坏新版",
+  "main": "./missing-entry.mjs",
+  "zpf": {
+    "loader": "js"
+  }
+}"#;
+    fs::write(src.join("package.json"), pkg_v2).unwrap();
+    fs::remove_file(src.join("index.mjs")).unwrap();
+
+    let err = host
+        .install_plugin_spec(&InstallPluginRequest {
+            spec,
+            ..Default::default()
+        })
+        .await
+        .expect_err("升级至缺失入口的 0.2.0 应失败并回滚");
+    assert!(
+        err.to_string().contains("回滚"),
+        "错误应明确说明回滚结果: {err}"
+    );
+
+    // 验证锁记录与目录已完整回滚至 0.1.0
+    let lock_after =
+        PluginsLockFile::load_or_default(&plugins_dir.join("plugins.lock.json")).unwrap();
+    assert_eq!(lock_after.plugins.len(), 1);
+    let entry_after = lock_after.plugins.get(&v1_origin).expect("旧版锁记录必须保留");
+    assert_eq!(entry_after.version, "0.1.0");
+    assert_eq!(entry_after.install_dir_rel, v1_dir_rel);
+    assert_eq!(
+        fs::read_to_string(plugins_dir.join(&v1_dir_rel).join("index.mjs")).unwrap(),
+        v1_index_before
+    );
+    host.verify_plugins_lock()
+        .expect("回滚后锁文件校验应恢复通过");
+
+    let active_after = host
+        .list_plugins()
+        .into_iter()
+        .find(|p| p.name == "@demo/upgrade-js")
+        .expect("回滚后旧版插件应保持可用");
+    assert_eq!(active_after.version, "0.1.0");
+    assert_eq!(active_after.state, "Active");
+    assert!(active_after.loaded);
+
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn uninstall_plugin_rejects_ambiguous_names_and_supports_origin_removal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plugins_dir = tmp.path().join("plugins");
+    let rel_a = "dup-a-00000001";
+    let rel_b = "dup-b-00000002";
+    write_js_plugin(&plugins_dir.join(rel_a), "@demo/dup", None, None);
+    write_js_plugin(&plugins_dir.join(rel_b), "@demo/dup", None, None);
+
+    let hash_a = zpf_installer::staging::compute_dir_blake3(&plugins_dir.join(rel_a)).unwrap();
+    let hash_b = zpf_installer::staging::compute_dir_blake3(&plugins_dir.join(rel_b)).unwrap();
+    let mut lock = PluginsLockFile::default();
+    lock.plugins.insert(
+        "local:dup-a".into(),
+        zpf_installer::LockedPluginEntry {
+            origin: "local:dup-a".into(),
+            name: "@demo/dup".into(),
+            version: "0.1.0".into(),
+            spec: "dir:/tmp/a".into(),
+            resolved: "/tmp/a".into(),
+            integrity: None,
+            content_hash: hash_a,
+            loader: "js".into(),
+            trust_level: TrustLevel::Community,
+            install_dir_rel: rel_a.into(),
+            granted_permissions: toml::Table::new(),
+        },
+    );
+    lock.plugins.insert(
+        "local:dup-b".into(),
+        zpf_installer::LockedPluginEntry {
+            origin: "local:dup-b".into(),
+            name: "@demo/dup".into(),
+            version: "0.1.0".into(),
+            spec: "dir:/tmp/b".into(),
+            resolved: "/tmp/b".into(),
+            integrity: None,
+            content_hash: hash_b,
+            loader: "js".into(),
+            trust_level: TrustLevel::Community,
+            install_dir_rel: rel_b.into(),
+            granted_permissions: toml::Table::new(),
+        },
+    );
+    lock.save(&plugins_dir.join("plugins.lock.json")).unwrap();
+
+    let host = boot_host(
+        &tmp.path().join("rt"),
+        tmp.path(),
+        &plugins_dir,
+        SecurityPolicy::permissive_default(),
+    )
+    .await;
+
+    // 按同名卸载必须拒绝且不删任何目录
+    let amb_err = host
+        .uninstall_plugin("@demo/dup")
+        .await
+        .expect_err("存在多个来源同名插件时按名称卸载必须报错");
+    assert!(amb_err.to_string().contains("origin"));
+    assert!(plugins_dir.join(rel_a).is_dir());
+    assert!(plugins_dir.join(rel_b).is_dir());
+
+    // 改用完整 origin 删除其中一个，另一个保留完好
+    host.uninstall_plugin("local:dup-a")
+        .await
+        .expect("按完整 origin 卸载应成功");
+    assert!(!plugins_dir.join(rel_a).exists());
+    assert!(plugins_dir.join(rel_b).is_dir());
+    let lock_after =
+        PluginsLockFile::load_or_default(&plugins_dir.join("plugins.lock.json")).unwrap();
+    assert_eq!(lock_after.plugins.len(), 1);
+    assert!(lock_after.plugins.contains_key("local:dup-b"));
 
     host.shutdown().await;
 }
