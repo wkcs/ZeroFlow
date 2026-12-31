@@ -1,11 +1,18 @@
 //! ZeroFlow 宿主装配、作用域令牌与零端口本地 IPC 网关。
 
+pub mod host_api;
 pub mod installer_bridge;
 pub mod ipc;
+pub mod plugin_config;
 pub mod policy;
 pub mod token;
 pub mod zpf_host;
 
+pub use host_api::{
+    parse_caller_plugin_name, AuthenticatedCaller, DefaultStoreCapabilityBridge, HostApiContext,
+    HostCapabilityBridge, HOST_API_PLUGIN_NAME, HOST_API_STATIC, MAX_KV_KEYS_PER_NAMESPACE,
+    MAX_KV_KEY_LEN, MAX_KV_VALUE_BYTES, MAX_WORKSPACE_READ_BYTES,
+};
 pub use installer_bridge::{
     normalize_install_spec, InstallPluginOutcome, InstallPluginRequest,
 };
@@ -15,6 +22,10 @@ pub use ipc::create_secured_pipe;
 pub use ipc::{
     daemon_socket_endpoint, default_socket_endpoint, send_ipc_request, start_ipc_server,
     IpcCommandHandler, IpcServerHandle, VaultIpcHandler,
+};
+pub use plugin_config::{
+    extract_secret_fields, plugin_namespace, MaskedPluginConfig, PluginConfigStore,
+    SavedPluginConfig, SECRET_MASK,
 };
 pub use policy::{
     default_system_policy_path, resolve_effective_security_policy, resolve_policy_with_inputs,

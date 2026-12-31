@@ -23,6 +23,8 @@ use zf_contracts::zeroflow_notifier::notifier::{self, Notification, NotifierClie
 use zf_contracts::zeroflow_runtime::adapter::{self, AdapterClient};
 use zf_contracts::zeroflow_runtime::types::{EnvPair, RuntimeInfo, SlashCommandDescriptor};
 use zf_contracts::zeroflow_vcs::vcs::VcsClient;
+use zf_store::Store;
+use zf_vault::SecretVault;
 use zpf_contract_kernel::DirContractRegistry;
 use zpf_installer::{InstallError, InstallOptions, InstallerConfig, PluginInstaller};
 use zpf_kernel::boot::factory::PluginFactoryBuilder;
@@ -34,6 +36,12 @@ use zpf_kernel::manifest::{LoaderKind, Manifest};
 use zpf_kernel::manifest_loader::{load_manifest_from_dir, ManifestLoadOptions};
 use zpf_kernel::security::{SecurityMode, SecurityPolicy, TrustLevel};
 use zpf_sdk::prelude::*;
+
+use crate::host_api::{
+    self, AuthenticatedCaller, DefaultStoreCapabilityBridge, HostApiContext, HostApiSharedState,
+    HostCapabilityBridge, PENDING_HOST_API_STATE,
+};
+use crate::plugin_config::PluginConfigStore;
 
 use crate::installer_bridge::{
     find_locked_entry_for_dir, find_locked_key_for_uninstall, is_safe_rel_subpath,
@@ -734,6 +742,10 @@ pub struct ZeroFlowZpfHost {
     dynamic_errors: Mutex<BTreeMap<String, String>>,
     /// 宿主内置通知事件广播总线（与任何具体通知插件解耦）
     notify_tx: broadcast::Sender<Notification>,
+    /// 本宿主实例独享的 `zf.host.api` 共享运行态（并发多宿主零串扰）
+    host_api_state: Arc<HostApiSharedState>,
+    /// 可选挂载的插件隔离配置存储（`attach_host_services` 后就绪）
+    plugin_config_store: Mutex<Option<PluginConfigStore>>,
 }
 
 impl ZeroFlowZpfHost {
@@ -797,7 +809,22 @@ impl ZeroFlowZpfHost {
         extra_plugins: &[(&str, &'static StaticPlugin)],
     ) -> Result<Self> {
         let _guard = BOOT_LOCK.lock().await;
-        *CAPTURED_CTX.lock().unwrap() = None;
+        // RAII 清理启动期临时槽位，防止任意早期返回或构建失败污染下一次宿主启动
+        struct PendingBootSlotsGuard;
+        impl Drop for PendingBootSlotsGuard {
+            fn drop(&mut self) {
+                *CAPTURED_CTX.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                *PENDING_HOST_API_STATE
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = None;
+            }
+        }
+        *CAPTURED_CTX.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let host_api_state = Arc::new(HostApiSharedState::new());
+        *PENDING_HOST_API_STATE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(host_api_state.clone());
+        let _slots_guard = PendingBootSlotsGuard;
 
         let market_dir = opts
             .market_dir
@@ -877,11 +904,14 @@ impl ZeroFlowZpfHost {
                 "zeroflow.checker",
                 "zeroflow.notifier",
                 "zeroflow.channel",
+                "zeroflow.host",
+                "zeroflow.extension",
             ])
             .with_loader_plugin(&zpf_loader_js::PLUGIN)
             .with_loader_plugin(&zpf_loader_exec::PLUGIN)
             .with_loader_plugin(&zpf_loader_proc::PLUGIN)
             .with_loader_plugin(&HOST_DRIVER_STATIC)
+            .with_loader_plugin(&host_api::HOST_API_STATIC)
             .static_core_plugin(&zf_hook_builtin::PLUGIN)
             .static_core_plugin(&zf_vcs_git::PLUGIN)
             .static_core_plugin(&zf_checker_builtin::PLUGIN)
@@ -907,11 +937,20 @@ impl ZeroFlowZpfHost {
             .await
             .context("构建并启动 ZeroFlow EmbeddedKernel 失败")?;
 
+        if PENDING_HOST_API_STATE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .is_some()
+        {
+            bail!("宿主逆向能力插件 zf.host.api 未能成功完成初始化绑定");
+        }
         let ctx = CAPTURED_CTX
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .take()
             .context("宿主驱动插件未能成功捕获 HostContext")?;
+        drop(_slots_guard);
         drop(_guard);
 
         let (notify_tx, _) = broadcast::channel(256);
@@ -927,6 +966,8 @@ impl ZeroFlowZpfHost {
             extra_plugin_names,
             dynamic_errors: Mutex::new(BTreeMap::new()),
             notify_tx,
+            host_api_state,
+            plugin_config_store: Mutex::new(None),
         };
 
         if opts.autoload_dynamic_plugins {
@@ -946,6 +987,49 @@ impl ZeroFlowZpfHost {
 
     pub fn plugins_dir(&self) -> &Path {
         &self.plugins_dir
+    }
+
+    /// 挂载宿主存储与密钥服务至本实例独享的 `zf.host.api` 与 `PluginConfigStore`。
+    pub fn attach_host_services(
+        &self,
+        store: Arc<Store>,
+        secrets: SecretVault,
+        bridge: Option<Arc<dyn HostCapabilityBridge>>,
+    ) {
+        let resolved_bridge = bridge.unwrap_or_else(|| {
+            Arc::new(DefaultStoreCapabilityBridge::new(
+                store.clone(),
+                self.notify_tx.clone(),
+            ))
+        });
+        let api_ctx = Arc::new(HostApiContext::new(
+            store.clone(),
+            secrets.clone(),
+            resolved_bridge,
+        ));
+        self.host_api_state.set_context(api_ctx);
+        *self
+            .plugin_config_store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(PluginConfigStore::new(store, secrets));
+    }
+
+    /// 获取已挂载的插件隔离配置存储（若尚未调用 [`Self::attach_host_services`] 则返回 `None`）。
+    pub fn plugin_config_store(&self) -> Option<PluginConfigStore> {
+        self.plugin_config_store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// 显式登记已通过内核校验的 `zf.host.api` 调用方身份与授权表（动态插件装入时亦会自动登记）。
+    pub fn register_host_api_caller(&self, caller: AuthenticatedCaller) {
+        self.host_api_state.register_caller(caller);
+    }
+
+    /// 从 `zf.host.api` 调用方认证表中移除指定插件名。
+    pub fn unregister_host_api_caller(&self, name: &str) -> Option<AuthenticatedCaller> {
+        self.host_api_state.unregister_caller(name)
     }
 
     /// 订阅宿主实时通知总线（解耦具体通知插件 crate，支持热插拔任意通知插件）。
@@ -1066,6 +1150,7 @@ impl ZeroFlowZpfHost {
                                 &item,
                                 clamped.trust_level,
                                 Some(&clamped.origin),
+                                Some(&lock_entry.granted_permissions),
                             )
                             .await
                         }
@@ -1114,7 +1199,7 @@ impl ZeroFlowZpfHost {
         discovered: &DiscoveredDynamicPlugin,
     ) -> Result<TrustLevel> {
         let trust = self.classify_trust_level(discovered, false);
-        self.install_discovered_with_trust(discovered, trust, None)
+        self.install_discovered_with_trust(discovered, trust, None, None)
             .await
     }
 
@@ -1123,6 +1208,7 @@ impl ZeroFlowZpfHost {
         discovered: &DiscoveredDynamicPlugin,
         trust: TrustLevel,
         locked_origin: Option<&str>,
+        granted_permissions: Option<&toml::Table>,
     ) -> Result<TrustLevel> {
         let Some(artifact) = discovered.artifact_path.as_ref() else {
             let reason = discovered
@@ -1149,6 +1235,14 @@ impl ZeroFlowZpfHost {
             cfg_bytes.clone(),
         )
         .map_err(|e| anyhow::anyhow!("构建插件 `{}` 工厂被拒绝或失败: {e}", discovered.name))?;
+        let caller_origin = manifest
+            .plugin
+            .origin
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| manifest.effective_publisher().to_string());
+        // 仅信任经过锁记录审批的权限表；未锁定本地目录插件默认零高危权限（fail-closed）
+        let caller_perms = granted_permissions.cloned().unwrap_or_default();
         let mut spec = PluginSpec::new(manifest, factory);
         if !cfg_bytes.is_empty() {
             spec = spec.with_config(cfg_bytes);
@@ -1158,6 +1252,11 @@ impl ZeroFlowZpfHost {
             .install_spec(spec)
             .await
             .map_err(|e| anyhow::anyhow!("向 ZPF 内核安装插件 `{}` 失败: {e}", discovered.name))?;
+        self.host_api_state.register_caller(AuthenticatedCaller {
+            origin: caller_origin,
+            name: discovered.name.clone(),
+            permissions: caller_perms,
+        });
         if let Ok(mut guard) = self.dynamic_errors.lock() {
             guard.remove(&discovered.name);
         }
@@ -1244,6 +1343,7 @@ impl ZeroFlowZpfHost {
                         &discovered,
                         clamped.trust_level,
                         Some(&clamped.origin),
+                        Some(&old_entry.granted_permissions),
                     )
                     .await?;
                     Ok(())
@@ -1302,6 +1402,7 @@ impl ZeroFlowZpfHost {
                         &discovered,
                         clamped.trust_level,
                         Some(&clamped.origin),
+                        Some(&old_entry.granted_permissions),
                     )
                     .await?;
                     Ok(())
@@ -1525,6 +1626,7 @@ impl ZeroFlowZpfHost {
                 &discovered,
                 entry.trust_level,
                 Some(&entry.origin),
+                Some(&entry.granted_permissions),
             )
             .await?;
             Ok(())
@@ -1645,6 +1747,7 @@ impl ZeroFlowZpfHost {
                 discovered,
                 clamped.trust_level,
                 Some(&clamped.origin),
+                Some(&lock_entry.granted_permissions),
             )
             .await?;
         } else {
@@ -1678,6 +1781,7 @@ impl ZeroFlowZpfHost {
                 .await
                 .map_err(|e| anyhow::anyhow!("动态卸载插件 `{trimmed}` 失败: {e}"))?;
         }
+        self.host_api_state.unregister_caller(trimmed);
 
         let mut st = self.load_state_file();
         st.disabled.insert(trimmed.to_string());
@@ -1836,11 +1940,18 @@ impl ZeroFlowZpfHost {
                 .map_err(|e| anyhow::anyhow!("移除锁文件插件 `{locked_key}` 失败: {e}"))?;
 
             if !has_other_same_name {
+                self.host_api_state.unregister_caller(&entry_name);
                 let mut st = self.load_state_file();
                 st.disabled.remove(&entry_name);
                 st.uninstalled.insert(entry_name.clone());
                 st.user_managed.remove(&entry_name);
                 self.save_state_file(&st)?;
+            } else {
+                self.host_api_state
+                    .unregister_caller_if_origin(&entry_name, &locked_key);
+            }
+            if let Some(cfg_store) = self.plugin_config_store() {
+                cfg_store.delete_plugin_data(&locked_key, &entry_name)?;
             }
             if let Ok(mut guard) = self.dynamic_errors.lock() {
                 if !has_other_same_name {
@@ -1852,23 +1963,35 @@ impl ZeroFlowZpfHost {
         }
 
         let direct_dir = safe_plugin_target_dir(&self.plugins_dir, trimmed)?;
-
         if self.is_plugin_active_in_kernel(trimmed) {
             self.embedded
                 .unload_plugin(trimmed)
                 .await
                 .map_err(|e| anyhow::anyhow!("卸载插件 `{trimmed}` 失败: {e}"))?;
         }
+        let mut origins_to_purge = BTreeSet::new();
+        if let Some(removed) = self.host_api_state.unregister_caller(trimmed) {
+            origins_to_purge.insert(removed.origin);
+        }
 
         if let Ok(discovered) = discover_dynamic_plugins(&self.plugins_dir) {
             for item in discovered {
-                if item.name == trimmed && item.dir.exists() {
-                    let _ = fs::remove_dir_all(&item.dir);
+                if item.name == trimmed {
+                    origins_to_purge.insert(derive_local_origin(&item.dir));
+                    if item.dir.exists() {
+                        let _ = fs::remove_dir_all(&item.dir);
+                    }
                 }
             }
         }
+        origins_to_purge.insert(derive_local_origin(&direct_dir));
         if direct_dir.exists() {
             let _ = fs::remove_dir_all(&direct_dir);
+        }
+        if let Some(cfg_store) = self.plugin_config_store() {
+            for origin in origins_to_purge {
+                cfg_store.delete_plugin_data(&origin, trimmed)?;
+            }
         }
 
         let mut st = self.load_state_file();

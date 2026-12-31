@@ -27,6 +27,7 @@ zf-hook-builtin.workspace = true
 zf-vcs-git.workspace = true
 zf-store.workspace = true
 zf-vault.workspace = true
+zpf-codec.workspace = true
 zpf-contract-kernel.workspace = true
 zpf-installer.workspace = true
 zpf-kernel.workspace = true
@@ -38,4 +39,3 @@ zpf-sdk.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-zpf-codec.workspace = true
