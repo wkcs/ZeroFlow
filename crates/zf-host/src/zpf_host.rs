@@ -24,6 +24,7 @@ use zf_contracts::zeroflow_runtime::adapter::{self, AdapterClient};
 use zf_contracts::zeroflow_runtime::types::{EnvPair, RuntimeInfo, SlashCommandDescriptor};
 use zf_contracts::zeroflow_vcs::vcs::VcsClient;
 use zpf_contract_kernel::DirContractRegistry;
+use zpf_installer::{InstallError, InstallOptions, InstallerConfig, PluginInstaller};
 use zpf_kernel::boot::factory::PluginFactoryBuilder;
 use zpf_kernel::boot::{artifact_path, HOST_TARGET};
 use zpf_kernel::embedded::EmbeddedKernel;
@@ -34,6 +35,11 @@ use zpf_kernel::manifest_loader::{load_manifest_from_dir, ManifestLoadOptions};
 use zpf_kernel::security::{SecurityMode, SecurityPolicy, TrustLevel};
 use zpf_sdk::prelude::*;
 
+use crate::installer_bridge::{
+    find_locked_entry_for_dir, find_locked_key_for_uninstall, load_optional_trust_store,
+    load_plugins_lock, normalize_install_spec, toml_table_to_json, InstallPluginOutcome,
+    InstallPluginRequest,
+};
 use crate::policy::{
     resolve_effective_security_policy, SecurityPolicyResolution, SecurityPolicyStatus,
 };
@@ -1023,11 +1029,46 @@ impl ZeroFlowZpfHost {
         let Ok(discovered) = discover_dynamic_plugins(&self.plugins_dir) else {
             return;
         };
+        let lock = match load_plugins_lock(&self.plugins_dir) {
+            Ok(lock) => lock,
+            Err(err) => {
+                // 锁文件存在但损坏/非法时 fail-closed，记录诊断错误且不盲目加载磁盘插件
+                let msg = format!("锁文件校验失败，已拒绝自动加载: {err}");
+                if let Ok(mut guard) = self.dynamic_errors.lock() {
+                    for item in &discovered {
+                        if !st.disabled.contains(&item.name) {
+                            guard.insert(item.name.clone(), msg.clone());
+                        }
+                    }
+                }
+                return;
+            }
+        };
         for item in discovered {
             if st.disabled.contains(&item.name) {
                 continue;
             }
-            if let Err(err) = self.install_discovered_into_kernel(&item).await {
+            let res = if let Some((lock_key, lock_entry)) =
+                find_locked_entry_for_dir(&lock, &self.plugins_dir, &item.dir)
+            {
+                match lock.verify_plugin_dir(lock_key, &self.plugins_dir) {
+                    Ok(()) => {
+                        self.install_discovered_with_trust(
+                            &item,
+                            lock_entry.trust_level,
+                            Some(&lock_entry.origin),
+                        )
+                        .await
+                    }
+                    Err(err) => Err(anyhow::anyhow!(
+                        "插件 `{}` 锁文件完整性校验失败（已拒绝加载）: {err}",
+                        item.name
+                    )),
+                }
+            } else {
+                self.install_discovered_into_kernel(&item).await
+            };
+            if let Err(err) = res {
                 if let Ok(mut guard) = self.dynamic_errors.lock() {
                     guard.insert(item.name.clone(), err.to_string());
                 }
@@ -1058,6 +1099,17 @@ impl ZeroFlowZpfHost {
         &self,
         discovered: &DiscoveredDynamicPlugin,
     ) -> Result<TrustLevel> {
+        let trust = self.classify_trust_level(discovered, false);
+        self.install_discovered_with_trust(discovered, trust, None)
+            .await
+    }
+
+    async fn install_discovered_with_trust(
+        &self,
+        discovered: &DiscoveredDynamicPlugin,
+        trust: TrustLevel,
+        locked_origin: Option<&str>,
+    ) -> Result<TrustLevel> {
         let Some(artifact) = discovered.artifact_path.as_ref() else {
             let reason = discovered
                 .artifact_error
@@ -1068,8 +1120,11 @@ impl ZeroFlowZpfHost {
         // 安装前再次复核产物真实路径严格位于插件根目录内，防止发现到装入之间被软链替换
         canonicalize_inside_root(&discovered.dir, artifact)?;
 
-        let trust = self.classify_trust_level(discovered, false);
-        let manifest = Self::sanitized_manifest(discovered);
+        let mut manifest = Self::sanitized_manifest(discovered);
+        // 锁定条目必须采用锁文件记录的真实 origin，绝不信任磁盘清单自报值
+        if let Some(origin) = locked_origin {
+            manifest.plugin.origin = Some(origin.to_string());
+        }
         let cfg_bytes: Bytes = self.default_config_for_plugin(discovered).into();
         let factory = PluginFactoryBuilder::from_manifest(
             &discovered.dir,
@@ -1095,6 +1150,136 @@ impl ZeroFlowZpfHost {
         Ok(trust)
     }
 
+    /// 构造默认配置的 `zpf-installer::PluginInstaller`。
+    fn plugin_installer(&self) -> PluginInstaller {
+        PluginInstaller::new(
+            &self.plugins_dir,
+            self.policy().clone(),
+            InstallerConfig::default(),
+        )
+    }
+
+    /// 通过 `zpf-installer` 统一安装来源 Spec（支持 `npm:` / `cargo:` / `github:` / `zpk:` / `dir:` 及本地路径）。
+    /// 自动映射权限审批与 Cargo 编译期风险确认，落盘后强制校验核心插件保护、更新状态文件并热加载至内核；
+    /// 任一后置校验或热加载失败均自动回滚 `plugins.lock.json` 与落盘目录。
+    pub async fn install_plugin_spec(
+        &self,
+        req: &InstallPluginRequest,
+    ) -> Result<InstallPluginOutcome> {
+        let normalized_spec = normalize_install_spec(&req.spec)?;
+        let trust_store = load_optional_trust_store(req.trust_store_path.as_deref())?;
+        let installer = self.plugin_installer();
+        let opts = InstallOptions {
+            approve_permissions: req.approve_permissions,
+            confirm_cargo_build: req.confirm_cargo_build,
+            trust_store,
+        };
+
+        let entry = match installer.install(&normalized_spec, &opts).await {
+            Ok(entry) => entry,
+            Err(InstallError::PermissionApprovalRequired {
+                plugin_name,
+                origin,
+                permissions,
+            }) => {
+                return Ok(InstallPluginOutcome::PermissionApprovalRequired {
+                    plugin_name,
+                    origin,
+                    permissions: toml_table_to_json(&permissions),
+                });
+            }
+            Err(InstallError::CargoBuildConfirmationRequired {
+                crate_name,
+                reasons,
+            }) => {
+                return Ok(InstallPluginOutcome::CargoBuildConfirmationRequired {
+                    crate_name,
+                    reasons,
+                });
+            }
+            Err(err) => {
+                return Err(anyhow::anyhow!("安装插件失败: {err}"));
+            }
+        };
+
+        // 严禁安装覆盖系统核心必须插件或宿主受保护加载器
+        if is_core_plugin(&entry.name) || self.embedded.is_protected_plugin(&entry.name) {
+            let _ = installer.remove(&entry.origin);
+            bail!(
+                "`{}` 为宿主受保护插件保留名称，已拒绝安装并回滚",
+                entry.name
+            );
+        }
+
+        // 若同名旧版本当前正在内核中运行，先安全卸载再装载新版
+        if self.is_plugin_active_in_kernel(&entry.name) {
+            if let Err(err) = self.embedded.unload_plugin(&entry.name).await {
+                let _ = installer.remove(&entry.origin);
+                return Err(anyhow::anyhow!(
+                    "卸载旧版插件 `{}` 失败（已回滚新版安装）: {err}",
+                    entry.name
+                ));
+            }
+        }
+
+        // 原子更新 plugins-state.json（保存快照，热加载失败时同步回滚）
+        let prev_state = self.load_state_file();
+        let mut next_state = prev_state.clone();
+        next_state.disabled.remove(&entry.name);
+        next_state.uninstalled.remove(&entry.name);
+        next_state.user_managed.insert(entry.name.clone());
+        if let Err(err) = self.save_state_file(&next_state) {
+            let _ = installer.remove(&entry.origin);
+            return Err(err.context("写入 plugins-state.json 失败，已回滚插件安装"));
+        }
+
+        // 从锁文件记录的真实路径复核完整性并以真实 origin/trust_level 热加载
+        let load_res: Result<()> = async {
+            let lock = load_plugins_lock(&self.plugins_dir)?;
+            lock.verify_plugin_dir(&entry.origin, &self.plugins_dir)
+                .map_err(|e| anyhow::anyhow!("校验刚安装插件 `{}` 锁记录失败: {e}", entry.name))?;
+            let install_dir = self.plugins_dir.join(&entry.install_dir_rel);
+            let discovered = parse_dynamic_plugin_dir(&install_dir)?;
+            self.install_discovered_with_trust(
+                &discovered,
+                entry.trust_level,
+                Some(&entry.origin),
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = load_res {
+            let _ = self.save_state_file(&prev_state);
+            let _ = installer.remove(&entry.origin);
+            return Err(anyhow::anyhow!(
+                "插件 `{}` 热加载失败（已回滚锁记录与安装目录）: {err}",
+                entry.name
+            ));
+        }
+
+        let plugins = self.list_plugins();
+        let plugin = plugins
+            .iter()
+            .find(|p| p.origin.as_deref() == Some(entry.origin.as_str()))
+            .or_else(|| plugins.iter().find(|p| p.name == entry.name))
+            .cloned()
+            .with_context(|| format!("插件 `{}` 安装并热加载完成，但未出现在插件列表中", entry.name))?;
+
+        Ok(InstallPluginOutcome::Installed {
+            plugin,
+            locked_origin: entry.origin,
+        })
+    }
+
+    /// 校验 `<plugins_dir>/plugins.lock.json` 中全部已锁定插件的磁盘完整性。
+    pub fn verify_plugins_lock(&self) -> Result<()> {
+        self.plugin_installer()
+            .verify_lock()
+            .map_err(|e| anyhow::anyhow!("插件锁文件校验失败: {e}"))
+    }
+
     /// 运行期动态加载已安装在 `plugins_dir` 中的普通插件（支持对已卸载插件重新热加载）。
     pub async fn load_plugin(&self, name: &str) -> Result<PluginDescriptor> {
         let trimmed = name.trim();
@@ -1112,9 +1297,15 @@ impl ZeroFlowZpfHost {
                 .with_context(|| format!("插件 `{trimmed}` 已处于运行状态"));
         }
 
-        let discovered = discover_dynamic_plugins(&self.plugins_dir)?
-            .into_iter()
-            .find(|p| p.name == trimmed)
+        let lock = load_plugins_lock(&self.plugins_dir)?;
+        let discovered_all = discover_dynamic_plugins(&self.plugins_dir)?;
+        let discovered = discovered_all
+            .iter()
+            .find(|p| {
+                p.name == trimmed
+                    && find_locked_entry_for_dir(&lock, &self.plugins_dir, &p.dir).is_some()
+            })
+            .or_else(|| discovered_all.iter().find(|p| p.name == trimmed))
             .with_context(|| {
                 format!(
                     "在插件目录 `{}` 中未找到普通插件 `{trimmed}`",
@@ -1122,7 +1313,25 @@ impl ZeroFlowZpfHost {
                 )
             })?;
 
-        self.install_discovered_into_kernel(&discovered).await?;
+        if let Some((lock_key, lock_entry)) =
+            find_locked_entry_for_dir(&lock, &self.plugins_dir, &discovered.dir)
+        {
+            if let Err(err) = lock.verify_plugin_dir(lock_key, &self.plugins_dir) {
+                let msg = format!("插件 `{trimmed}` 锁文件完整性校验失败（已拒绝加载）: {err}");
+                if let Ok(mut guard) = self.dynamic_errors.lock() {
+                    guard.insert(trimmed.to_string(), msg.clone());
+                }
+                bail!("{msg}");
+            }
+            self.install_discovered_with_trust(
+                discovered,
+                lock_entry.trust_level,
+                Some(&lock_entry.origin),
+            )
+            .await?;
+        } else {
+            self.install_discovered_into_kernel(discovered).await?;
+        }
 
         let mut st = self.load_state_file();
         st.disabled.remove(trimmed);
@@ -1252,7 +1461,7 @@ impl ZeroFlowZpfHost {
         self.load_plugin(&discovered.name).await
     }
 
-    /// 彻底移除普通插件（先热卸载，再删除插件目录并记录 `uninstalled` 避免自动重新同步）。
+    /// 彻底移除普通插件（先热卸载，再同步清理锁文件与插件目录并记录 `uninstalled` 避免自动重新同步）。
     pub async fn uninstall_plugin(&self, name: &str) -> Result<()> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -1261,6 +1470,36 @@ impl ZeroFlowZpfHost {
         if is_core_plugin(trimmed) || self.embedded.is_protected_plugin(trimmed) {
             bail!("受保护插件 `{trimmed}` 禁止卸载或移除");
         }
+
+        let lock = load_plugins_lock(&self.plugins_dir)?;
+        if let Some(locked_key) = find_locked_key_for_uninstall(&lock, trimmed)? {
+            let entry_name = lock.plugins[&locked_key].name.clone();
+            if is_core_plugin(&entry_name) || self.embedded.is_protected_plugin(&entry_name) {
+                bail!("受保护插件 `{entry_name}` 禁止卸载或移除");
+            }
+            if self.is_plugin_active_in_kernel(&entry_name) {
+                self.embedded
+                    .unload_plugin(&entry_name)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("卸载插件 `{entry_name}` 失败: {e}"))?;
+            }
+            let installer = self.plugin_installer();
+            installer
+                .remove(&locked_key)
+                .map_err(|e| anyhow::anyhow!("移除锁文件插件 `{locked_key}` 失败: {e}"))?;
+
+            let mut st = self.load_state_file();
+            st.disabled.remove(&entry_name);
+            st.uninstalled.insert(entry_name.clone());
+            st.user_managed.remove(&entry_name);
+            self.save_state_file(&st)?;
+            if let Ok(mut guard) = self.dynamic_errors.lock() {
+                guard.remove(&entry_name);
+                guard.remove(trimmed);
+            }
+            return Ok(());
+        }
+
         let direct_dir = safe_plugin_target_dir(&self.plugins_dir, trimmed)?;
 
         if self.is_plugin_active_in_kernel(trimmed) {
@@ -1385,12 +1624,21 @@ impl ZeroFlowZpfHost {
     pub fn list_plugins(&self) -> Vec<PluginDescriptor> {
         let entries = self.embedded.kernel().registry().list();
         let statuses = self.embedded.kernel().status();
-        let discovered_map: BTreeMap<String, DiscoveredDynamicPlugin> =
-            discover_dynamic_plugins(&self.plugins_dir)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|d| (d.name.clone(), d))
-                .collect();
+        let lock_res = load_plugins_lock(&self.plugins_dir);
+        let lock_error = lock_res
+            .as_ref()
+            .err()
+            .map(|e| format!("锁文件校验失败: {e}"));
+        let lock_ref = lock_res.as_ref().ok();
+        let mut discovered_map: BTreeMap<String, DiscoveredDynamicPlugin> = BTreeMap::new();
+        for d in discover_dynamic_plugins(&self.plugins_dir).unwrap_or_default() {
+            let is_locked = lock_ref
+                .and_then(|l| find_locked_entry_for_dir(l, &self.plugins_dir, &d.dir))
+                .is_some();
+            if is_locked || !discovered_map.contains_key(&d.name) {
+                discovered_map.insert(d.name.clone(), d);
+            }
+        }
         let dyn_errors = self
             .dynamic_errors
             .lock()
@@ -1464,14 +1712,25 @@ impl ZeroFlowZpfHost {
             let is_static_extra = self.extra_plugin_names.contains(&st.name);
             let is_loaded = state_str == "Active";
             let (origin, loader, trust_level, spec) = if let Some(d) = disc {
-                let trust = self.classify_trust_level(d, false);
-                let sanitized = Self::sanitized_manifest(d);
-                (
-                    sanitized.plugin.origin,
-                    Some(d.manifest.runtime.loader.as_str().to_string()),
-                    Some(Self::trust_level_str(trust).to_string()),
-                    Some(format!("dir:{}", d.dir.display())),
-                )
+                if let Some((_, lock_entry)) =
+                    lock_ref.and_then(|l| find_locked_entry_for_dir(l, &self.plugins_dir, &d.dir))
+                {
+                    (
+                        Some(lock_entry.origin.clone()),
+                        Some(lock_entry.loader.clone()),
+                        Some(Self::trust_level_str(lock_entry.trust_level).to_string()),
+                        Some(lock_entry.spec.clone()),
+                    )
+                } else {
+                    let trust = self.classify_trust_level(d, false);
+                    let sanitized = Self::sanitized_manifest(d);
+                    (
+                        sanitized.plugin.origin,
+                        Some(d.manifest.runtime.loader.as_str().to_string()),
+                        Some(Self::trust_level_str(trust).to_string()),
+                        Some(format!("dir:{}", d.dir.display())),
+                    )
+                }
             } else if core || is_static_extra {
                 (
                     Some("builtin".into()),
@@ -1507,17 +1766,41 @@ impl ZeroFlowZpfHost {
             if seen_names.contains(&name) {
                 continue;
             }
+            let locked_match =
+                lock_ref.and_then(|l| find_locked_entry_for_dir(l, &self.plugins_dir, &disc.dir));
+            let lock_drift_err = locked_match.and_then(|(key, _)| {
+                lock_ref
+                    .and_then(|l| l.verify_plugin_dir(key, &self.plugins_dir).err())
+                    .map(|e| format!("锁文件完整性校验失败: {e}"))
+            });
             let err_msg = dyn_errors
                 .get(&name)
                 .cloned()
+                .or(lock_drift_err)
+                .or_else(|| lock_error.clone())
                 .or_else(|| disc.artifact_error.clone());
             let state_label = if err_msg.is_some() {
                 "Failed".to_string()
             } else {
                 "Unloaded".to_string()
             };
-            let trust = self.classify_trust_level(&disc, false);
-            let sanitized = Self::sanitized_manifest(&disc);
+            let (origin, loader, trust_level, spec) = if let Some((_, lock_entry)) = locked_match {
+                (
+                    Some(lock_entry.origin.clone()),
+                    Some(lock_entry.loader.clone()),
+                    Some(Self::trust_level_str(lock_entry.trust_level).to_string()),
+                    Some(lock_entry.spec.clone()),
+                )
+            } else {
+                let trust = self.classify_trust_level(&disc, false);
+                let sanitized = Self::sanitized_manifest(&disc);
+                (
+                    sanitized.plugin.origin,
+                    Some(disc.manifest.runtime.loader.as_str().to_string()),
+                    Some(Self::trust_level_str(trust).to_string()),
+                    Some(format!("dir:{}", disc.dir.display())),
+                )
+            };
             out.push(PluginDescriptor {
                 name,
                 version: disc.version,
@@ -1531,10 +1814,10 @@ impl ZeroFlowZpfHost {
                 description: disc.description,
                 interfaces: disc.interfaces,
                 attributes: disc.attributes,
-                origin: sanitized.plugin.origin,
-                loader: Some(disc.manifest.runtime.loader.as_str().to_string()),
-                trust_level: Some(Self::trust_level_str(trust).to_string()),
-                spec: Some(format!("dir:{}", disc.dir.display())),
+                origin,
+                loader,
+                trust_level,
+                spec,
             });
         }
 

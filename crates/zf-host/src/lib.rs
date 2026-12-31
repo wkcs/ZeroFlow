@@ -1,9 +1,14 @@
 //! ZeroFlow 宿主装配、作用域令牌与零端口本地 IPC 网关。
 
+pub mod installer_bridge;
 pub mod ipc;
 pub mod policy;
 pub mod token;
 pub mod zpf_host;
+
+pub use installer_bridge::{
+    normalize_install_spec, InstallPluginOutcome, InstallPluginRequest,
+};
 
 #[cfg(windows)]
 pub use ipc::create_secured_pipe;
