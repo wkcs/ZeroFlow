@@ -763,4 +763,24 @@ CREATE TABLE IF NOT EXISTS channel_contacts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_channel_contacts_last_seen ON channel_contacts(account_id, last_seen_at DESC);
+
+-- ============================================================
+-- v9.0 插件隔离 KV 存储与声明式配置表
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS plugin_kv (
+    namespace TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (namespace, key)
+);
+
+CREATE TABLE IF NOT EXISTS plugin_configs (
+    plugin_origin TEXT NOT NULL,
+    plugin_name TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (plugin_origin, plugin_name)
+);
 "#;

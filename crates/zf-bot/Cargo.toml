@@ -20,6 +20,7 @@ zf-contracts.workspace = true
 zf-host.workspace = true
 zf-orchestrator.workspace = true
 zf-store.workspace = true
+zf-vault.workspace = true
 zpf-codec.workspace = true
 zpf-sdk.workspace = true
 

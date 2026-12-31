@@ -5970,6 +5970,7 @@ dependencies = [
  "zf-host",
  "zf-orchestrator",
  "zf-store",
+ "zf-vault",
  "zpf-codec",
  "zpf-sdk",
 ]
@@ -6350,6 +6351,8 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chrono",
+ "hex",
+ "ring",
  "serde",
  "serde_json",
  "similar",
@@ -6357,6 +6360,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.23",
+ "uuid",
  "zf-contracts",
  "zf-store",
  "zstd",

@@ -4,6 +4,7 @@ pub mod git_checkpoint;
 pub mod handoff_snapshots;
 pub mod history_read;
 pub mod proc;
+pub mod secrets;
 pub mod template;
 pub mod vault;
 
@@ -16,6 +17,7 @@ pub use history_read::{
     query_transcript_history, HistoryReadItem, HistoryReadPage, HistoryReadQuery,
     HistoryReadToolSummary,
 };
+pub use secrets::{SecretVault, VAULT_SECRET_PREFIX};
 
 pub use vault::{
     ArtifactLineageInput, ArtifactVault, ChildNodeCheckItem, DeliverableAcceptanceItem,

@@ -469,3 +469,94 @@ package zeroflow:channel@1.0.0 {
     lookup-users: func(account-id: string, query: string) -> result<list<user-summary>, string>;
   }
 }
+
+package zeroflow:host@1.0.0 {
+  interface host-api {
+    record kv-entry {
+      key: string,
+      value-json: string,
+    }
+
+    record notify-request {
+      title: string,
+      summary: string,
+      flow-id: option<string>,
+      level: string,
+    }
+
+    record llm-request {
+      runtime-id: option<string>,
+      model: option<string>,
+      system-prompt: option<string>,
+      prompt: string,
+    }
+
+    /// 插件隔离 KV 存储（自动按 (origin, name) 命名空间隔离，落盘 zf-store）。
+    storage-get: func(key: string) -> result<option<string>, string>;
+    storage-set: func(key: string, value-json: string) -> result<_, string>;
+    storage-delete: func(key: string) -> result<_, string>;
+    storage-list: func(prefix: string) -> result<list<kv-entry>, string>;
+
+    /// 凭证读写（自动按插件命名空间映射到 zf-vault，硬性禁止跨插件读取）。
+    secret-get: func(name: string) -> result<option<string>, string>;
+    secret-set: func(name: string, value: string) -> result<_, string>;
+
+    /// 工作区受限只读查询（受 fs.read grants 约束）。
+    workspace-read-file: func(workspace-id: string, rel-path: string) -> result<string, string>;
+    workspace-diff: func(workspace-id: string, flow-id: option<string>) -> result<string, string>;
+
+    /// 工作流只读状态查询（受 host:flow:read 约束）。
+    flow-get: func(flow-id: string) -> result<string, string>;
+    flow-list: func(workspace-id: option<string>) -> result<string, string>;
+
+    /// 触发宿主通知（受 host:notify 约束）。
+    notify: func(req: notify-request) -> result<_, string>;
+
+    /// 可选复用宿主已配置的模型能力（受 host:llm 约束，仅返回文本结果）。
+    llm-complete: func(req: llm-request) -> result<string, string>;
+  }
+}
+
+package zeroflow:extension@1.0.0 {
+  interface extension {
+    record tool-descriptor {
+      name: string,
+      description: string,
+      input-schema-json: string,
+    }
+
+    record command-descriptor {
+      name: string,
+      description: string,
+      argument-hint: option<string>,
+    }
+
+    record hook-registration {
+      point: string,
+      priority: s32,
+    }
+
+    record workflow-node-descriptor {
+      node-type: string,
+      display-name: string,
+      description: string,
+      input-schema-json: string,
+      output-schema-json: string,
+    }
+
+    record extension-manifest {
+      tools: list<tool-descriptor>,
+      commands: list<command-descriptor>,
+      hooks: list<hook-registration>,
+      workflow-nodes: list<workflow-node-descriptor>,
+      settings-schema-json: option<string>,
+    }
+
+    manifest-ext: func() -> result<extension-manifest, string>;
+    execute-tool: func(tool-name: string, args-json: string, ctx-json: string) -> result<string, string>;
+    execute-command: func(command: string, args: string, ctx-json: string) -> result<string, string>;
+    run-hook: func(point: string, payload-json: string) -> result<string, string>;
+    execute-workflow-node: func(node-type: string, input-json: string, ctx-json: string) -> result<string, string>;
+    on-config-change: func(config-json: string) -> result<_, string>;
+  }
+}
