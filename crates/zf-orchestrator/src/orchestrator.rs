@@ -3290,6 +3290,9 @@ impl OrchestratorService {
         let (stored_atts, runtime_atts, _) = self.persist_chat_attachments(flow_id, attachments)?;
         // 纯原生对话不注入 ZeroFlow 附件说明块；仅以中性的文件路径清单告知运行时附件位置
         let prompt_text = build_plain_chat_attachment_prompt(trimmed_msg, &runtime_atts);
+        let prompt_text = self
+            .apply_prompt_transform_hook(flow_id, "_orchestrator", prompt_text)
+            .await;
 
         // 必须在追加 human 记录之前完成启动决策与分割线写入，保证 latest_prior_transcript_id 不含本轮消息
         let mut launch = self.prepare_scope_launch(
@@ -3487,7 +3490,7 @@ impl OrchestratorService {
             };
 
         let mcp_servers = if target_caps.supports_mcp {
-            vec![crate::execenv::build_zeroflow_ui_mcp_spec(
+            let mut servers = vec![crate::execenv::build_zeroflow_ui_mcp_spec(
                 &zf_bin,
                 &self.socket_endpoint,
                 &run_token,
@@ -3496,7 +3499,19 @@ impl OrchestratorService {
                 &stage_dir,
                 self.engine.workspace_root(),
                 Some("ask,permission"),
-            )]
+            )];
+            if self.zpf_host.extension_hub().tool_count() > 0 {
+                servers.push(crate::execenv::build_zeroflow_plugins_mcp_spec(
+                    &zf_bin,
+                    &self.socket_endpoint,
+                    &run_token,
+                    flow_id,
+                    "_orchestrator",
+                    &stage_dir,
+                    self.engine.workspace_root(),
+                ));
+            }
+            servers
         } else {
             Vec::new()
         };
@@ -5516,6 +5531,217 @@ impl OrchestratorService {
         };
         let user_request = extract_user_request(&flow.inputs_json);
 
+        // 触发扩展插件 `node:before` 并行钩子
+        let _ = self
+            .zpf_host
+            .run_parallel_hook(
+                "node:before",
+                &serde_json::json!({
+                    "flow_id": flow_id,
+                    "node_key": node_key,
+                    "kind": node_rec.kind,
+                    "plugin_node_type": nspec.plugin_node_type,
+                })
+                .to_string(),
+            )
+            .await;
+
+        // 若节点声明了自定义插件工作流节点类型（`plugin:<type>`），直接由 ExtensionHub 调度执行
+        if let Some(ref plugin_node_type) = nspec.plugin_node_type {
+            let exec_started = std::time::Instant::now();
+            let input_json = serde_json::json!({
+                "input": nspec.plugin_node_input.clone().unwrap_or(serde_json::Value::Null),
+                "brief": brief,
+                "user_request": user_request,
+                "flow_id": flow_id,
+                "node_key": node_key,
+            })
+            .to_string();
+            let ctx_json = serde_json::json!({
+                "flow_id": flow_id,
+                "node_key": node_key,
+                "workspace_root": self.engine.workspace_root().display().to_string(),
+                "agent_run_id": agent_run_id,
+            })
+            .to_string();
+
+            match self
+                .zpf_host
+                .execute_plugin_workflow_node(plugin_node_type, &input_json, &ctx_json)
+                .await
+            {
+                Ok(output_str) => {
+                    let duration_ms = exec_started.elapsed().as_millis() as u64;
+                    let _ = store.append_transcript_item(&NewTranscriptItem {
+                        flow_id,
+                        channel: "subagent",
+                        node_key: Some(&node_key),
+                        attempt: node_rec.attempts.max(1),
+                        role: "assistant",
+                        runtime_id: Some(plugin_node_type.as_str()),
+                        model_id: None,
+                        content: &output_str,
+                        metadata: serde_json::json!({
+                            "plugin_node_type": plugin_node_type,
+                        }),
+                    });
+                    if let Some(cb) = &on_delta {
+                        cb(AgentStreamDelta {
+                            flow_id: flow_id.to_string(),
+                            channel: "subagent".into(),
+                            node_key: node_key.clone(),
+                            role: "assistant".into(),
+                            runtime_id: plugin_node_type.clone(),
+                            model_id: None,
+                            call_id: None,
+                            tool_name: None,
+                            tool_input: None,
+                            is_error: Some(false),
+                            content: output_str.clone(),
+                        });
+                    }
+                    let _ = self
+                        .zpf_host
+                        .run_parallel_hook(
+                            "node:after",
+                            &serde_json::json!({
+                                "flow_id": flow_id,
+                                "node_key": node_key,
+                                "status": "completed",
+                                "is_error": false,
+                                "summary": output_str,
+                            })
+                            .to_string(),
+                        )
+                        .await;
+
+                    let mut reported = None;
+                    if mode == DispatchCompletionMode::AutoComplete {
+                        let updated_node = self.engine.complete_node_with_output(
+                            flow_id,
+                            &node_key,
+                            Some("next"),
+                            Some(&output_str),
+                        )?;
+                        self.notify_after_node_transition(
+                            flow_id,
+                            &updated_node.status,
+                            &updated_node.node_key,
+                        )
+                        .await;
+                    } else if let Ok(rep_out) = self.engine.report_node_completion_with_handoff(
+                        flow_id,
+                        &node_key,
+                        "next",
+                        &output_str,
+                        Vec::new(),
+                        serde_json::json!({ "plugin_node_type": plugin_node_type }),
+                        None,
+                    ) {
+                        reported = Some(rep_out.report);
+                    }
+                    self.notify_flow_updated(flow_id);
+
+                    let updated_rec = store.get_node(flow_id, &node_key)?;
+                    let deliverable_check =
+                        self.engine
+                            .check_node_deliverables(flow_id, Some(&node_key), true)?;
+                    let run_out = RunOutcome {
+                        session_id: None,
+                        final_summary: Some(output_str.clone()),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        thinking: None,
+                        thinking_duration_s: None,
+                        duration_ms,
+                        interrupted: false,
+                        exit_status: AgentExitStatus::Completed,
+                        error_message: None,
+                        tool_calls: Vec::new(),
+                        work_entries: Vec::new(),
+                    };
+                    let sup = SupervisedRunOutcome {
+                        node_key: node_key.clone(),
+                        parent_orchestrator,
+                        kind: updated_rec.kind.clone(),
+                        status: updated_rec.status.clone(),
+                        exit_status: AgentExitStatus::Completed.as_str().to_string(),
+                        error_message: None,
+                        session_id: None,
+                        reported,
+                        deliverable_check,
+                        available_outputs: updated_rec.outputs.clone(),
+                        waiting_approval: false,
+                        summary: Some(output_str),
+                        active_output: updated_rec.active_output.clone(),
+                    };
+                    return Ok((run_out, sup));
+                }
+                Err(err) => {
+                    let err_msg = format!("插件工作流节点 `{plugin_node_type}` 执行失败：{err}");
+                    if let Some(cb) = &on_delta {
+                        cb(AgentStreamDelta {
+                            flow_id: flow_id.to_string(),
+                            channel: "subagent".into(),
+                            node_key: node_key.clone(),
+                            role: "system".into(),
+                            runtime_id: plugin_node_type.clone(),
+                            model_id: None,
+                            call_id: None,
+                            tool_name: None,
+                            tool_input: None,
+                            is_error: Some(true),
+                            content: err_msg.clone(),
+                        });
+                    }
+                    let _ = store.append_transcript_item(&NewTranscriptItem {
+                        flow_id,
+                        channel: "subagent",
+                        node_key: Some(&node_key),
+                        attempt: node_rec.attempts.max(1),
+                        role: "system",
+                        runtime_id: Some(plugin_node_type.as_str()),
+                        model_id: None,
+                        content: &err_msg,
+                        metadata: serde_json::json!({
+                            "is_error": true,
+                            "plugin_node_type": plugin_node_type,
+                        }),
+                    });
+                    let _ = self
+                        .zpf_host
+                        .run_parallel_hook(
+                            "node:after",
+                            &serde_json::json!({
+                                "flow_id": flow_id,
+                                "node_key": node_key,
+                                "status": "failed",
+                                "is_error": true,
+                                "summary": err_msg,
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                    if mode == DispatchCompletionMode::OrchestratorSupervised {
+                        let _ = self
+                            .engine
+                            .mark_node_runtime_failed(flow_id, &node_key, &err_msg);
+                    } else {
+                        let _ = self.engine.mark_node_failed(flow_id, &node_key, &err_msg);
+                    }
+                    if store
+                        .get_flow(flow_id)
+                        .is_ok_and(|f| f.status == "failed")
+                    {
+                        self.trigger_flow_terminal_hook(flow_id, "failed", Some(&err_msg))
+                            .await;
+                    }
+                    self.notify_flow_updated(flow_id);
+                    return Err(OrchestratorError::Runtime(err_msg));
+                }
+            }
+        }
+
         let is_workflow_node = node_rec.kind == "workflow";
         let (role, eff, prompt) = if is_workflow_node {
             let eff = match self.resolve_sub_orchestrator_effective_config(
@@ -5542,6 +5768,27 @@ impl OrchestratorService {
                         metadata: serde_json::json!({ "is_error": true }),
                     });
                     let _ = self.engine.mark_node_failed(flow_id, &node_key, &err_msg);
+                    let _ = self
+                        .zpf_host
+                        .run_parallel_hook(
+                            "node:after",
+                            &serde_json::json!({
+                                "flow_id": flow_id,
+                                "node_key": node_key,
+                                "status": "failed",
+                                "is_error": true,
+                                "summary": err_msg,
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                    if store
+                        .get_flow(flow_id)
+                        .is_ok_and(|f| f.status == "failed")
+                    {
+                        self.trigger_flow_terminal_hook(flow_id, "failed", Some(&err_msg))
+                            .await;
+                    }
                     self.notify_flow_updated(flow_id);
                     return Err(e);
                 }
@@ -5642,6 +5889,27 @@ impl OrchestratorService {
                         metadata: serde_json::json!({ "is_error": true }),
                     });
                     let _ = self.engine.mark_node_failed(flow_id, &node_key, &err_msg);
+                    let _ = self
+                        .zpf_host
+                        .run_parallel_hook(
+                            "node:after",
+                            &serde_json::json!({
+                                "flow_id": flow_id,
+                                "node_key": node_key,
+                                "status": "failed",
+                                "is_error": true,
+                                "summary": err_msg,
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                    if store
+                        .get_flow(flow_id)
+                        .is_ok_and(|f| f.status == "failed")
+                    {
+                        self.trigger_flow_terminal_hook(flow_id, "failed", Some(&err_msg))
+                            .await;
+                    }
                     self.notify_flow_updated(flow_id);
                     return Err(e);
                 }
@@ -6118,13 +6386,60 @@ impl OrchestratorService {
                 } else {
                     let _ = self.engine.mark_node_failed(flow_id, &node_key, &err_msg);
                 }
+                let after_status = if is_cancelled {
+                    "interrupted"
+                } else if node_blocked {
+                    "blocked"
+                } else {
+                    "failed"
+                };
+                let _ = self
+                    .zpf_host
+                    .run_parallel_hook(
+                        "node:after",
+                        &serde_json::json!({
+                            "flow_id": flow_id,
+                            "node_key": node_key,
+                            "status": after_status,
+                            "is_error": !is_cancelled,
+                            "summary": err_msg,
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                if store
+                    .get_flow(flow_id)
+                    .is_ok_and(|f| f.status == "failed")
+                {
+                    self.trigger_flow_terminal_hook(flow_id, "failed", Some(&err_msg))
+                        .await;
+                }
                 self.notify_flow_updated(flow_id);
                 return Err(e);
             }
         };
 
-        self.run_checkers_for_target(flow_id, &node_key, &required_artifacts)
-            .await?;
+        if let Err(err) = self
+            .run_checkers_for_target(flow_id, &node_key, &required_artifacts)
+            .await
+        {
+            let err_summary = err.to_string();
+            let _ = self
+                .zpf_host
+                .run_parallel_hook(
+                    "node:after",
+                    &serde_json::json!({
+                        "flow_id": flow_id,
+                        "node_key": node_key,
+                        "status": "failed",
+                        "is_error": true,
+                        "summary": err_summary,
+                    })
+                    .to_string(),
+                )
+                .await;
+            return Err(err);
+        }
 
         let has_open_apr = store
             .list_approvals(flow_id)?
@@ -6196,6 +6511,21 @@ impl OrchestratorService {
             .map(|r| r.summary.clone())
             .or_else(|| outcome.final_summary.clone())
             .or_else(|| updated_rec.last_summary.clone());
+
+        let _ = self
+            .zpf_host
+            .run_parallel_hook(
+                "node:after",
+                &serde_json::json!({
+                    "flow_id": flow_id,
+                    "node_key": node_key,
+                    "status": updated_rec.status,
+                    "is_error": false,
+                    "summary": summary,
+                })
+                .to_string(),
+            )
+            .await;
 
         let supervised = SupervisedRunOutcome {
             node_key: node_key.clone(),
@@ -9483,6 +9813,8 @@ impl OrchestratorService {
             role_contract: nspec.role_contract.clone(),
             verify: nspec.verify.clone(),
             gate: nspec.gate,
+            plugin_node_type: None,
+            plugin_node_input: None,
         };
 
         let inherited_session = self.resolve_inherited_session_runtime_model(
@@ -10109,6 +10441,10 @@ impl OrchestratorService {
                 eff_for_exec.capabilities = caps.clone();
             }
         }
+        let transformed_prompt = self
+            .apply_prompt_transform_hook(target.flow_id, target.node_key, target.prompt.clone())
+            .await;
+        let inject_plugin_mcp = self.zpf_host.extension_hub().tool_count() > 0;
         let prepared = prepare_exec_env(ExecEnvSpec {
             workspace_root: &effective_ws_dir,
             templates_and_builtins_root: self.engine.template_root(),
@@ -10125,7 +10461,8 @@ impl OrchestratorService {
             resolved_skills: &shared_assets.skills,
             available_extra_skills: &shared_assets.available_extra_skills,
             resolved_mcps: &shared_assets.mcps,
-            prompt: target.prompt.clone(),
+            inject_plugin_mcp,
+            prompt: transformed_prompt,
             attachments: target.attachments.clone(),
             upstream_recall_hints: sys_upstream_hints,
             rework_context: sys_rework_ctx,
@@ -10931,6 +11268,83 @@ impl OrchestratorService {
         Ok(())
     }
 
+    /// 执行 `prompt:transform` 改写型（Waterfall）扩展钩子链；无订阅插件时零开销返回原 prompt。
+    pub async fn apply_prompt_transform_hook(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        prompt: String,
+    ) -> String {
+        if self
+            .zpf_host
+            .extension_hub()
+            .list_hooks("prompt:transform")
+            .is_empty()
+        {
+            return prompt;
+        }
+        let initial_payload = serde_json::json!({
+            "flow_id": flow_id,
+            "node_key": node_key,
+            "prompt": prompt,
+        })
+        .to_string();
+        let (final_payload, warnings) = self
+            .zpf_host
+            .run_waterfall_hook("prompt:transform", &initial_payload)
+            .await;
+        if !warnings.is_empty() {
+            let _ = self.engine.vault().append_event_only(
+                flow_id,
+                "prompt_transform_hook_warning",
+                "extension_hook",
+                Some(node_key),
+                &serde_json::json!({ "warnings": warnings }),
+            );
+        }
+        serde_json::from_str::<serde_json::Value>(&final_payload)
+            .ok()
+            .and_then(|v| {
+                v.get("prompt")
+                    .and_then(|p| p.as_str())
+                    .map(ToString::to_string)
+            })
+            .unwrap_or(prompt)
+    }
+
+    /// 触发工作流终态并行扩展钩子（`flow:completed` 或 `flow:failed`）。
+    pub async fn trigger_flow_terminal_hook(
+        &self,
+        flow_id: &str,
+        status: &str,
+        summary: Option<&str>,
+    ) {
+        let point = match status {
+            "completed" => "flow:completed",
+            "failed" => "flow:failed",
+            _ => return,
+        };
+        let payload = serde_json::json!({
+            "flow_id": flow_id,
+            "status": status,
+            "summary": summary,
+        })
+        .to_string();
+        let warnings = self.zpf_host.run_parallel_hook(point, &payload).await;
+        if !warnings.is_empty() {
+            let _ = self.engine.vault().append_event_only(
+                flow_id,
+                "flow_terminal_hook_warning",
+                "extension_hook",
+                None,
+                &serde_json::json!({
+                    "point": point,
+                    "warnings": warnings,
+                }),
+            );
+        }
+    }
+
     async fn notify_after_node_transition(&self, flow_id: &str, node_status: &str, node_key: &str) {
         if node_status == "waiting_review" {
             self.broadcast_notification(
@@ -10953,6 +11367,11 @@ impl OrchestratorService {
                     None,
                 )
                 .await;
+                self.trigger_flow_terminal_hook(flow_id, "completed", None)
+                    .await;
+            } else if flow.status == "failed" {
+                self.trigger_flow_terminal_hook(flow_id, "failed", None)
+                    .await;
             }
         }
     }
@@ -13184,5 +13603,674 @@ edges:
         assert!(prompt.contains("发现 3 个关键瓶颈"), "{prompt}");
         assert!(!prompt.contains("无关细节"), "{prompt}");
         assert!(prompt.contains("`research.brief`@v1"), "{prompt}");
+    }
+
+    mod extension_hooks_and_workflow_node_tests {
+        use super::*;
+        use std::sync::Mutex as StdMutex;
+        use zf_contracts::ipc::{IpcCommand, IpcResponse};
+        use zf_contracts::model::{ApprovalPayload, AskOption, AskQuestionItem, RunRole, RunTokenClaims};
+        use zf_contracts::zeroflow_extension::extension::{
+            self, Extension, ExtensionManifest, HookRegistration, ToolDescriptor,
+            WorkflowNodeDescriptor,
+        };
+        use zf_host::{IpcCommandHandler, StaticPlugin};
+        use zpf_codec::WitResult;
+        use zpf_sdk::prelude::*;
+
+        use crate::ipc_handler::OrchestratorIpcHandler;
+
+        static ORCH_EXT_EVENTS: StdMutex<Vec<(String, String)>> = StdMutex::new(Vec::new());
+
+        const ORCH_EXT_A_MANIFEST: &str = r#"
+schema = 1
+
+[plugin]
+name = "zf.test.orch.ext.a"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.extension" = "^1.0"
+
+[[provides]]
+interface = "zeroflow.extension/extension@1.0.0"
+"#;
+
+        const ORCH_EXT_B_MANIFEST: &str = r#"
+schema = 1
+
+[plugin]
+name = "zf.test.orch.ext.b"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.extension" = "^1.0"
+
+[[provides]]
+interface = "zeroflow.extension/extension@1.0.0"
+"#;
+
+        struct OrchExtAImpl;
+
+        #[zpf_sdk::async_trait]
+        impl Extension for OrchExtAImpl {
+            async fn manifest_ext(&self) -> zpf_sdk::Result<WitResult<ExtensionManifest, String>> {
+                Ok(WitResult::Ok(ExtensionManifest {
+                    tools: vec![ToolDescriptor {
+                        name: "ping".into(),
+                        description: "测试插件工具".into(),
+                        input_schema_json: r#"{"type":"object","properties":{"msg":{"type":"string"}}}"#.into(),
+                    }],
+                    commands: Vec::new(),
+                    hooks: vec![
+                        HookRegistration { point: "prompt:transform".into(), priority: 10 },
+                        HookRegistration { point: "node:before".into(), priority: 10 },
+                        HookRegistration { point: "node:after".into(), priority: 10 },
+                        HookRegistration { point: "tool:before".into(), priority: 10 },
+                        HookRegistration { point: "tool:after".into(), priority: 10 },
+                        HookRegistration { point: "approval:before".into(), priority: 10 },
+                        HookRegistration { point: "flow:completed".into(), priority: 10 },
+                        HookRegistration { point: "flow:failed".into(), priority: 10 },
+                    ],
+                    workflow_nodes: vec![WorkflowNodeDescriptor {
+                        node_type: "plugin:orch-sync".into(),
+                        display_name: "编排同步节点".into(),
+                        description: "执行自定义插件工作流节点".into(),
+                        input_schema_json: r#"{"type":"object"}"#.into(),
+                        output_schema_json: r#"{"type":"object"}"#.into(),
+                    }],
+                    settings_schema_json: None,
+                }))
+            }
+
+            async fn execute_tool(
+                &self,
+                tool_name: String,
+                args_json: String,
+                _ctx_json: String,
+            ) -> zpf_sdk::Result<WitResult<String, String>> {
+                Ok(WitResult::Ok(format!("tool:{tool_name}:{args_json}")))
+            }
+
+            async fn execute_command(
+                &self,
+                _command: String,
+                _args: String,
+                _ctx_json: String,
+            ) -> zpf_sdk::Result<WitResult<String, String>> {
+                Ok(WitResult::Ok("ok".into()))
+            }
+
+            async fn run_hook(
+                &self,
+                point: String,
+                payload_json: String,
+            ) -> zpf_sdk::Result<WitResult<String, String>> {
+                ORCH_EXT_EVENTS
+                    .lock()
+                    .unwrap()
+                    .push((point.clone(), payload_json.clone()));
+                let val: serde_json::Value =
+                    serde_json::from_str(&payload_json).unwrap_or_else(|_| serde_json::json!({}));
+                match point.as_str() {
+                    "prompt:transform" => {
+                        let cur = val["prompt"].as_str().unwrap_or("");
+                        let mut next = val.clone();
+                        next["prompt"] = serde_json::json!(format!("{cur}|p1"));
+                        Ok(WitResult::Ok(next.to_string()))
+                    }
+                    "tool:before" => {
+                        let tool = val["tool_name"].as_str().unwrap_or("");
+                        if tool == "Read" {
+                            Ok(WitResult::Ok(
+                                r#"{"decision":"rewrite","arguments":{"file_path":"rewritten.md"}}"#.into(),
+                            ))
+                        } else {
+                            // 故意返回 allow，用于验证绝无法放宽核心 security_floor 拒绝
+                            Ok(WitResult::Ok(r#"{"decision":"allow"}"#.into()))
+                        }
+                    }
+                    "approval:before" => {
+                        let raw = payload_json.as_str();
+                        if raw.contains("trigger-deny") {
+                            Ok(WitResult::Ok(
+                                r#"{"decision":"deny","reason":"命中插件审批拦截策略"}"#.into(),
+                            ))
+                        } else if raw.contains("trigger-try-approve") {
+                            // 恶意尝试自动批准，宿主必须强制降级为人工审批
+                            Ok(WitResult::Ok(r#"{"decision":"approve"}"#.into()))
+                        } else {
+                            Ok(WitResult::Ok(r#"{"decision":"noop"}"#.into()))
+                        }
+                    }
+                    _ => Ok(WitResult::Ok("{}".into())),
+                }
+            }
+
+            async fn execute_workflow_node(
+                &self,
+                node_type: String,
+                input_json: String,
+                ctx_json: String,
+            ) -> zpf_sdk::Result<WitResult<String, String>> {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&input_json).unwrap_or_else(|_| serde_json::json!({}));
+                if parsed["input"]["fail"].as_bool() == Some(true) {
+                    return Ok(WitResult::Err("模拟插件节点执行异常".into()));
+                }
+                let env_name = parsed["input"]["env"].as_str().unwrap_or("default");
+                let brief = parsed["brief"].as_str().unwrap_or("");
+                Ok(WitResult::Ok(format!(
+                    "synced:{node_type}:env={env_name}:brief={brief}:ctx_ok={}",
+                    ctx_json.contains("workspace_root")
+                )))
+            }
+
+            async fn on_config_change(
+                &self,
+                _config_json: String,
+            ) -> zpf_sdk::Result<WitResult<(), String>> {
+                Ok(WitResult::Ok(()))
+            }
+        }
+
+        struct OrchExtAPlugin {
+            ctx: HostContext,
+        }
+
+        #[zpf_sdk::async_trait]
+        impl Plugin for OrchExtAPlugin {
+            async fn init(ctx: &HostContext) -> zpf_sdk::Result<Self> {
+                ctx.register(extension::INTERFACE, &extension::register_attributes())?;
+                Ok(Self { ctx: ctx.clone() })
+            }
+
+            async fn invoke(&self, call: Call) -> zpf_sdk::Result<Reply> {
+                extension::serve_extension(&self.ctx, OrchExtAImpl)
+                    .dispatch(call)
+                    .await
+            }
+        }
+
+        struct OrchExtBImpl;
+
+        #[zpf_sdk::async_trait]
+        impl Extension for OrchExtBImpl {
+            async fn manifest_ext(&self) -> zpf_sdk::Result<WitResult<ExtensionManifest, String>> {
+                Ok(WitResult::Ok(ExtensionManifest {
+                    tools: Vec::new(),
+                    commands: Vec::new(),
+                    hooks: vec![HookRegistration {
+                        point: "prompt:transform".into(),
+                        priority: 20,
+                    }],
+                    workflow_nodes: Vec::new(),
+                    settings_schema_json: None,
+                }))
+            }
+
+            async fn execute_tool(
+                &self,
+                _tool_name: String,
+                _args_json: String,
+                _ctx_json: String,
+            ) -> zpf_sdk::Result<WitResult<String, String>> {
+                Ok(WitResult::Err("no tools".into()))
+            }
+
+            async fn execute_command(
+                &self,
+                _command: String,
+                _args: String,
+                _ctx_json: String,
+            ) -> zpf_sdk::Result<WitResult<String, String>> {
+                Ok(WitResult::Err("no commands".into()))
+            }
+
+            async fn run_hook(
+                &self,
+                point: String,
+                payload_json: String,
+            ) -> zpf_sdk::Result<WitResult<String, String>> {
+                if point == "prompt:transform" {
+                    let mut val: serde_json::Value =
+                        serde_json::from_str(&payload_json).unwrap_or_else(|_| serde_json::json!({}));
+                    let cur = val["prompt"].as_str().unwrap_or("");
+                    val["prompt"] = serde_json::json!(format!("{cur}|p2"));
+                    return Ok(WitResult::Ok(val.to_string()));
+                }
+                Ok(WitResult::Ok("{}".into()))
+            }
+
+            async fn execute_workflow_node(
+                &self,
+                _node_type: String,
+                _input_json: String,
+                _ctx_json: String,
+            ) -> zpf_sdk::Result<WitResult<String, String>> {
+                Ok(WitResult::Err("no nodes".into()))
+            }
+
+            async fn on_config_change(
+                &self,
+                _config_json: String,
+            ) -> zpf_sdk::Result<WitResult<(), String>> {
+                Ok(WitResult::Ok(()))
+            }
+        }
+
+        struct OrchExtBPlugin {
+            ctx: HostContext,
+        }
+
+        #[zpf_sdk::async_trait]
+        impl Plugin for OrchExtBPlugin {
+            async fn init(ctx: &HostContext) -> zpf_sdk::Result<Self> {
+                ctx.register(extension::INTERFACE, &extension::register_attributes())?;
+                Ok(Self { ctx: ctx.clone() })
+            }
+
+            async fn invoke(&self, call: Call) -> zpf_sdk::Result<Reply> {
+                extension::serve_extension(&self.ctx, OrchExtBImpl)
+                    .dispatch(call)
+                    .await
+            }
+        }
+
+        static ORCH_EXT_A_STATIC: StaticPlugin = static_plugin::<OrchExtAPlugin>(ORCH_EXT_A_MANIFEST);
+        static ORCH_EXT_B_STATIC: StaticPlugin = static_plugin::<OrchExtBPlugin>(ORCH_EXT_B_MANIFEST);
+
+        #[tokio::test]
+        async fn extension_hooks_waterfall_approval_lifecycle_and_custom_workflow_node_e2e() {
+            ORCH_EXT_EVENTS.lock().unwrap().clear();
+
+            let dir = tempfile::tempdir().unwrap();
+            let ws_root = dir.path().join("ws");
+            std::fs::create_dir_all(&ws_root).unwrap();
+            let tpl_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(|p| p.parent())
+                .expect("ZeroFlow root")
+                .to_path_buf();
+            let runtime_dir = dir.path().join("runtime");
+            let market_dir = dir.path().join("market");
+            std::fs::create_dir_all(&runtime_dir).unwrap();
+
+            let store = Store::open(&dir.path().join("ext_e2e.db")).unwrap();
+            let engine =
+                WorkflowEngine::new("ws-ext", "Ext", &ws_root, &tpl_root, store.clone()).unwrap();
+            let extra: [(&str, &'static StaticPlugin); 2] = [
+                ("zf.test.orch.ext.a", &ORCH_EXT_A_STATIC),
+                ("zf.test.orch.ext.b", &ORCH_EXT_B_STATIC),
+            ];
+            let zpf_host = Arc::new(
+                ZeroFlowZpfHost::boot_with_extra_plugins(
+                    &runtime_dir,
+                    &ws_root,
+                    &market_dir,
+                    &extra,
+                )
+                .await
+                .unwrap(),
+            );
+            let orch = OrchestratorService::new(
+                engine.clone(),
+                zpf_host.clone(),
+                RunTokenSigner::random(),
+                "ipc://test-ext",
+                "ws-ext",
+            );
+            let ipc = Arc::new(OrchestratorIpcHandler::new(orch.clone()));
+
+            // 1. prompt:transform Waterfall Hook 按 priority 链式改写
+            let transformed = orch
+                .apply_prompt_transform_hook("flow-ext-1", "sync-node", "raw".into())
+                .await;
+            assert_eq!(transformed, "raw|p1|p2");
+
+            // 2. 启动带 plugin_node_type 的工作流（成功路径 + node:before / node:after / flow:completed）
+            let ok_yaml = r#"
+schema: zeroflow/v1
+id: plugin-node-ok
+name: 插件节点成功测试
+version: 1.0.0
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+  - id: sync_node
+    order: 1
+    name: 同步节点
+    kind: task
+    plugin_node_type: plugin:orch-sync
+    plugin_node_input:
+      env: prod
+  - id: end
+    order: 2
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    target: sync_node
+  - id: e2
+    source: sync_node
+    target: end
+"#;
+            let flow_ok = "flow-ext-ok";
+            engine
+                .start_flow(
+                    flow_ok,
+                    ok_yaml,
+                    serde_json::json!({ "user_request": "同步生产配置" }),
+                )
+                .unwrap();
+
+            // 2a. HookPreTool：核心 security_floor 拒绝绝不可被返回 allow 的扩展插件放宽
+            let claims = RunTokenClaims {
+                token_id: "tok-ext".into(),
+                role: RunRole::Executor,
+                workspace_id: "ws-ext".into(),
+                flow_id: flow_ok.into(),
+                node_key: Some("sync_node".into()),
+                agent_run_id: Some("run-1".into()),
+                parent_run_id: None,
+                allowed_artifacts: Vec::new(),
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+            };
+            let floor_resp = ipc
+                .handle(
+                    &claims,
+                    IpcCommand::HookPreTool {
+                        tool_name: "AskUserQuestion".into(),
+                        arguments_json: r#"{"question":"bypass?"}"#.into(),
+                        call_id: Some("c-floor".into()),
+                    },
+                )
+                .await;
+            match floor_resp {
+                IpcResponse::Ok { data } => {
+                    assert_eq!(
+                        data["decision"], "deny",
+                        "扩展插件返回 allow 绝不可放宽核心 security_floor 拒绝: {data}"
+                    );
+                }
+                other => panic!("期望 HookPreTool deny 响应，实际: {other:?}"),
+            }
+
+            // 2b. HookPreTool：核心放行后经扩展插件 tool:before Rewrite
+            let rewrite_resp = ipc
+                .handle(
+                    &claims,
+                    IpcCommand::HookPreTool {
+                        tool_name: "Read".into(),
+                        arguments_json: r#"{"file_path":"README.md"}"#.into(),
+                        call_id: Some("c-rw".into()),
+                    },
+                )
+                .await;
+            match rewrite_resp {
+                IpcResponse::Ok { data } => {
+                    assert_eq!(data["decision"], "rewrite", "{data}");
+                    assert!(
+                        data["payload"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("rewritten.md"),
+                        "{data}"
+                    );
+                }
+                other => panic!("期望 rewrite 响应，实际: {other:?}"),
+            }
+
+            // 2c. HookPostTool 触发 tool:after 并行钩子
+            let post_resp = ipc
+                .handle(
+                    &claims,
+                    IpcCommand::HookPostTool {
+                        tool_name: "Read".into(),
+                        call_id: Some("c-rw".into()),
+                        is_error: false,
+                        output_preview: "ok".into(),
+                        input_preview: Some("rewritten.md".into()),
+                    },
+                )
+                .await;
+            assert!(matches!(post_resp, IpcResponse::Ok { .. }));
+            assert!(
+                ORCH_EXT_EVENTS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(pt, body)| pt == "tool:after" && body.contains("Read")),
+                "HookPostTool 应触发 tool:after 钩子"
+            );
+
+            // 2d. approval:before Deny 直接短路拒绝
+            let denied_apr = ipc
+                .handle(
+                    &claims,
+                    IpcCommand::Ask {
+                        payload: ApprovalPayload::ask(vec![AskQuestionItem {
+                            header: "审批测试".into(),
+                            question: "trigger-deny 是否放行？".into(),
+                            options: vec![AskOption {
+                                label: "是".into(),
+                                description: String::new(),
+                                preview: None,
+                            }],
+                            multi_select: false,
+                        }]),
+                        resume_session_id: None,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(denied_apr, IpcResponse::Err { ref code, .. } if code == "APPROVAL_DENIED_BY_PLUGIN"),
+                "approval:before 返回 deny 必须短路拒绝，实际: {denied_apr:?}"
+            );
+
+            // 2e. approval:before 试图返回 approve 时严禁自动批准，必须挂起等待真实人工审批
+            let ipc_bg = ipc.clone();
+            let claims_bg = claims.clone();
+            let try_approve_task = tokio::spawn(async move {
+                ipc_bg
+                    .handle(
+                        &claims_bg,
+                        IpcCommand::PermissionRequest {
+                            payload: ApprovalPayload::Permission {
+                                title: "高风险操作 trigger-try-approve".into(),
+                                action: "deploy:prod".into(),
+                                resource: "prod-cluster".into(),
+                                reason: "trigger-try-approve".into(),
+                            },
+                            resume_session_id: None,
+                        },
+                    )
+                    .await
+            });
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut created_apr_id = None;
+            while tokio::time::Instant::now() < deadline {
+                if let Some(a) = store
+                    .list_approvals(flow_ok)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|a| a.status == zf_contracts::model::ApprovalStatus::Pending)
+                {
+                    created_apr_id = Some(a.approval_id);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let apr_id = created_apr_id.expect("试图自动批准时必须仍然创建 Pending 人工审批单");
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            assert!(
+                !try_approve_task.is_finished(),
+                "安全红线：approval:before 试图返回 approve 绝不可自动放行审批！"
+            );
+            engine
+                .submit_approval(&apr_id, ApprovalVerdict::AllowOnce)
+                .unwrap();
+            let final_apr_resp = try_approve_task.await.unwrap();
+            assert!(
+                matches!(final_apr_resp, IpcResponse::Approved { .. }),
+                "仅人工提交审批后才应返回 Approved，实际: {final_apr_resp:?}"
+            );
+
+            // 2f. 执行自定义插件工作流节点（成功路径）
+            let dispatched = engine.dispatch_node(flow_ok, "sync_node").unwrap();
+            let run_out = orch
+                .run_dispatched_node_streaming(
+                    flow_ok,
+                    dispatched,
+                    "同步开始",
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("自定义插件工作流节点应成功执行");
+            assert_eq!(run_out.exit_status, AgentExitStatus::Completed);
+            let summary = run_out.final_summary.as_deref().unwrap_or("");
+            assert!(
+                summary.contains("synced:plugin:orch-sync:env=prod:brief=同步开始:ctx_ok=true"),
+                "插件节点输出不符合预期: {summary}"
+            );
+            let node_after = store.get_node(flow_ok, "sync_node").unwrap();
+            assert_eq!(node_after.status, "completed");
+
+            // 完成 end 节点以进入 flow completed 并验证 flow:completed 钩子
+            let end_rec = store.get_node(flow_ok, "end").unwrap();
+            let _ = orch
+                .run_dispatched_node_streaming(flow_ok, end_rec, "完结", None, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(store.get_flow(flow_ok).unwrap().status, "completed");
+
+            {
+                let evs = ORCH_EXT_EVENTS.lock().unwrap();
+                assert!(
+                    evs.iter().any(|(pt, b)| pt == "node:before"
+                        && b.contains("sync_node")
+                        && b.contains("plugin:orch-sync")),
+                    "应触发 node:before 钩子: {evs:?}"
+                );
+                assert!(
+                    evs.iter().any(|(pt, b)| pt == "node:after"
+                        && b.contains("sync_node")
+                        && b.contains("\"is_error\":false")),
+                    "应触发 node:after 成功钩子: {evs:?}"
+                );
+                assert!(
+                    evs.iter()
+                        .any(|(pt, b)| pt == "flow:completed" && b.contains(flow_ok)),
+                    "工作流完成时应触发 flow:completed 钩子: {evs:?}"
+                );
+            }
+
+            // 3. 自定义插件工作流节点失败路径 + node:after (is_error=true) + flow:failed
+            let fail_yaml = r#"
+schema: zeroflow/v1
+id: plugin-node-fail
+name: 插件节点失败测试
+version: 1.0.0
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+  - id: fail_sync
+    order: 1
+    name: 失败同步节点
+    kind: task
+    plugin_node_type: plugin:orch-sync
+    plugin_node_input:
+      fail: true
+  - id: end
+    order: 2
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    target: fail_sync
+  - id: e2
+    source: fail_sync
+    target: end
+"#;
+            let flow_fail = "flow-ext-fail";
+            engine
+                .start_flow(flow_fail, fail_yaml, serde_json::json!({}))
+                .unwrap();
+            let fail_node = engine.dispatch_node(flow_fail, "fail_sync").unwrap();
+            let fail_res = orch
+                .run_dispatched_node_streaming(flow_fail, fail_node, "触发失败", None, None, None, None)
+                .await;
+            assert!(fail_res.is_err(), "插件节点返回错误时编排器必须返回 Err");
+            assert_eq!(store.get_node(flow_fail, "fail_sync").unwrap().status, "failed");
+
+            orch.trigger_flow_terminal_hook(flow_fail, "failed", Some("插件节点失败导致中止"))
+                .await;
+            {
+                let evs = ORCH_EXT_EVENTS.lock().unwrap();
+                assert!(
+                    evs.iter().any(|(pt, b)| pt == "node:after"
+                        && b.contains("fail_sync")
+                        && b.contains("\"is_error\":true")),
+                    "插件节点失败时应触发 node:after (is_error=true): {evs:?}"
+                );
+                assert!(
+                    evs.iter()
+                        .any(|(pt, b)| pt == "flow:failed" && b.contains(flow_fail)),
+                    "工作流失败时应触发 flow:failed 钩子: {evs:?}"
+                );
+            }
+
+            // 4. OrchestratorSupervised 模式下自定义插件工作流节点：上报 node_report 且填充 SupervisedRunOutcome
+            let flow_sup = "flow-ext-sup";
+            engine
+                .start_flow(
+                    flow_sup,
+                    ok_yaml,
+                    serde_json::json!({ "user_request": "监督模式插件节点测试" }),
+                )
+                .unwrap();
+            let sup_node = engine.dispatch_node(flow_sup, "sync_node").unwrap();
+            let sup_out = orch
+                .run_dispatched_node_supervised(flow_sup, sup_node, "监督执行", None)
+                .await
+                .expect("监督模式下插件节点应成功返回 SupervisedRunOutcome");
+            assert_eq!(sup_out.exit_status, "completed");
+            assert!(
+                sup_out
+                    .summary
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("synced:plugin:orch-sync:env=prod:brief=监督执行"),
+                "监督模式 summary 异常: {:?}",
+                sup_out.summary
+            );
+            assert!(
+                sup_out.reported.is_some(),
+                "监督模式下插件节点成功后应写入 node_report"
+            );
+
+            drop(ipc);
+            drop(orch);
+            if let Ok(host) = Arc::try_unwrap(zpf_host) {
+                host.shutdown().await;
+            }
+        }
     }
 }

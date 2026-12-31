@@ -59,6 +59,8 @@ pub const DEFAULT_CORE_STUDIO_COPILOT_AGENT: &str = "zf.core/studio-copilot";
 
 /// ZeroFlow Core 唯一内置的极简 UI 交互 MCP ID。
 pub const CORE_UI_MCP_ID: &str = crate::namespace::CORE_UI_MCP_ID;
+/// ZeroFlow Core 内置的动态插件受控工具聚合 MCP ID。
+pub const CORE_PLUGINS_MCP_ID: &str = crate::namespace::CORE_PLUGINS_MCP_ID;
 
 /// ZeroFlow Core 全员默认自动启用的核心 Skill（不可移除）。
 pub const MANDATORY_CORE_SKILLS: &[&str] = &["zf-core"];
@@ -608,6 +610,12 @@ pub struct NodeSpec {
     /// 节点完成闸门策略（`auto` 自动推进 / `orchestrator` 唤醒编排过目）。
     #[serde(default)]
     pub gate: NodeGate,
+    /// 可选插件自定义工作流节点类型（必须以 `plugin:` 开头，例如 `plugin:jira-sync`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_node_type: Option<String>,
+    /// 可选插件自定义工作流节点静态入参（JSON 值，运行时与上下文合并传入插件）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_node_input: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -813,6 +821,8 @@ pub fn make_control_node(kind: NodeKind, order: u32) -> NodeSpec {
         role_contract: None,
         verify: Vec::new(),
         gate: NodeGate::Auto,
+        plugin_node_type: None,
+        plugin_node_input: None,
     }
 }
 
@@ -1207,6 +1217,34 @@ fn validate_node(node: &NodeSpec) -> Result<(), DslError> {
         }
     }
     validate_custom_hooks(&format!("node.{}", node.id), &node.custom_hooks)?;
+    if let Some(raw) = node.plugin_node_type.as_deref() {
+        if node.kind != NodeKind::Task {
+            return Err(DslError::InvalidWorkflowStructure {
+                scope: format!("node.{}", node.id),
+                reason: format!(
+                    "仅 `task` 类型节点允许声明 `plugin_node_type`（当前节点 `{}` 类型为 {:?}）",
+                    node.id, node.kind
+                ),
+            });
+        }
+        let trimmed = raw.trim();
+        let valid_suffix = trimmed.strip_prefix("plugin:").filter(|suffix| {
+            !suffix.is_empty()
+                && !raw.chars().any(char::is_control)
+                && suffix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+        });
+        if valid_suffix.is_none() {
+            return Err(DslError::InvalidWorkflowStructure {
+                scope: format!("node.{}", node.id),
+                reason: format!(
+                    "节点 `{}` 的 `plugin_node_type` 值 `{raw}` 非法：必须以 `plugin:` 开头且后缀非空，仅允许 `[a-zA-Z0-9_.:-]`",
+                    node.id
+                ),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1554,7 +1592,8 @@ pub fn resolve_merged_execution_config(
     let mut mcp = vec![CORE_UI_MCP_ID.to_string()];
     let push_mcp_filtered = |dest: &mut Vec<String>, items: &[String]| {
         for item in items {
-            if item.trim() == "zeroflow-core" {
+            let clean = item.trim();
+            if clean == "zeroflow-core" || clean == CORE_PLUGINS_MCP_ID {
                 continue;
             }
             if !dest.iter().any(|x| x == item) {
@@ -2493,6 +2532,127 @@ nodes:
 "#;
         assert!(matches!(
             parse_workflow_yaml(bad_hook_empty_id),
+            Err(DslError::InvalidWorkflowStructure { .. })
+        ));
+    }
+
+    #[test]
+    fn plugin_node_type_parsing_and_validation() {
+        assert_eq!(CORE_PLUGINS_MCP_ID, "zeroflow-plugins");
+
+        // 1. 合法 task 插件节点与静态入参解析成功
+        let ok_yaml = r#"
+schema: zeroflow/v1
+id: plugin-node-demo
+name: 插件工作流节点测试
+version: 1.0.0
+nodes:
+  - id: sync-jira
+    order: 1
+    name: 同步 Jira
+    kind: task
+    plugin_node_type: plugin:jira-sync
+    plugin_node_input:
+      project: ZF
+      priority: 1
+"#;
+        let wf = parse_workflow_yaml(ok_yaml).expect("合法 plugin: 前缀节点应通过解析校验");
+        let node = find_node_spec(&wf, "sync-jira").expect("应找到 sync-jira 节点");
+        assert_eq!(node.plugin_node_type.as_deref(), Some("plugin:jira-sync"));
+        assert_eq!(
+            node.plugin_node_input,
+            Some(serde_json::json!({ "project": "ZF", "priority": 1 }))
+        );
+
+        // 2. 非法前缀（非 plugin:）必须被拒绝
+        let bad_prefix = r#"
+schema: zeroflow/v1
+id: bad-plugin-prefix
+name: Bad
+version: 1.0.0
+nodes:
+  - id: n1
+    order: 1
+    name: N1
+    kind: task
+    plugin_node_type: shell
+"#;
+        assert!(matches!(
+            parse_workflow_yaml(bad_prefix),
+            Err(DslError::InvalidWorkflowStructure { .. })
+        ));
+
+        // 3. 空后缀与非法字符（空白/斜杠）必须被拒绝
+        for bad_type in ["plugin:", "plugin:jira sync", "plugin:jira/sync"] {
+            let yaml = format!(
+                r#"
+schema: zeroflow/v1
+id: bad-plugin-chars
+name: Bad
+version: 1.0.0
+nodes:
+  - id: n1
+    order: 1
+    name: N1
+    kind: task
+    plugin_node_type: "{bad_type}"
+"#
+            );
+            assert!(
+                matches!(
+                    parse_workflow_yaml(&yaml),
+                    Err(DslError::InvalidWorkflowStructure { .. })
+                ),
+                "非法 plugin_node_type `{bad_type}` 应被拒绝"
+            );
+        }
+
+        // 4. 非 task 节点（start / end / workflow）声明 plugin_node_type 必须被拒绝
+        let bad_start = r#"
+schema: zeroflow/v1
+id: bad-start-plugin
+name: Bad
+version: 1.0.0
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+    plugin_node_type: plugin:jira-sync
+  - id: end
+    order: 1
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    target: end
+"#;
+        assert!(matches!(
+            parse_workflow_yaml(bad_start),
+            Err(DslError::InvalidWorkflowStructure { .. })
+        ));
+
+        let bad_workflow = r#"
+schema: zeroflow/v1
+id: bad-wf-plugin
+name: Bad
+version: 1.0.0
+nodes:
+  - id: sub
+    order: 1
+    name: 子流
+    kind: workflow
+    plugin_node_type: plugin:jira-sync
+    workflow:
+      nodes:
+        - id: inner
+          order: 1
+          name: 内部节点
+          kind: task
+"#;
+        assert!(matches!(
+            parse_workflow_yaml(bad_workflow),
             Err(DslError::InvalidWorkflowStructure { .. })
         ));
     }

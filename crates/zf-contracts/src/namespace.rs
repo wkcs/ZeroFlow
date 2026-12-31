@@ -43,6 +43,9 @@ pub fn qualify_id(plugin_id: &str, local_id: &str) -> String {
 /// ZeroFlow Core 唯一内置的极简 UI 交互 MCP ID。
 pub const CORE_UI_MCP_ID: &str = "zeroflow-ui";
 
+/// ZeroFlow Core 内置的动态插件受控工具聚合 MCP ID。
+pub const CORE_PLUGINS_MCP_ID: &str = "zeroflow-plugins";
+
 /// 判断 Agent 引用是否指向 ZeroFlow Core 内置基础角色。
 pub fn is_core_agent_ref(raw: &str) -> bool {
     let trimmed = raw.trim().replace('\\', "/");
@@ -69,9 +72,12 @@ pub fn is_core_skill_id(id: &str) -> bool {
     )
 }
 
-/// 判断 MCP ID 是否为 ZeroFlow Core 内置协议服务（识别新版 `zeroflow-ui` 并兼容历史 `zeroflow-core`）。
+/// 判断 MCP ID 是否为 ZeroFlow Core 内置协议服务（识别 `zeroflow-ui`、`zeroflow-plugins` 并兼容历史 `zeroflow-core`）。
 pub fn is_core_mcp_id(id: &str) -> bool {
-    matches!(id.trim(), CORE_UI_MCP_ID | "zeroflow-core")
+    matches!(
+        id.trim(),
+        CORE_UI_MCP_ID | CORE_PLUGINS_MCP_ID | "zeroflow-core"
+    )
 }
 
 /// 将插件内引用的 Agent 标识规范化为命名空间引用：
@@ -159,5 +165,20 @@ mod tests {
             "feature-delivery__docs-mcp"
         );
         assert_eq!(sanitize_mcp_runtime_key("zeroflow-ui"), "zeroflow-ui");
+    }
+
+    #[test]
+    fn core_plugins_mcp_id_recognized_and_not_whitelisted_as_ui_mcp() {
+        assert_eq!(CORE_PLUGINS_MCP_ID, "zeroflow-plugins");
+        assert!(is_core_mcp_id("zeroflow-plugins"));
+        assert!(is_core_mcp_id(CORE_PLUGINS_MCP_ID));
+        assert!(
+            !crate::hook_rules::is_zeroflow_ui_mcp_tool("mcp__zeroflow-plugins__foo__bar"),
+            "安全红线：zeroflow-plugins 工具绝不可被列入 zeroflow-ui 白名单"
+        );
+        assert!(
+            !crate::hook_rules::is_zeroflow_ui_mcp_tool("mcp__zeroflow_plugins__foo__bar"),
+            "安全红线：zeroflow_plugins 工具绝不可被列入 zeroflow-ui 白名单"
+        );
     }
 }

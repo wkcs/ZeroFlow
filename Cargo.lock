@@ -6020,9 +6020,12 @@ dependencies = [
  "zf-engine",
  "zf-host",
  "zf-market",
+ "zf-orchestrator",
  "zf-store",
  "zf-vault",
  "zf-workbench",
+ "zpf-codec",
+ "zpf-sdk",
 ]
 
 [[package]]

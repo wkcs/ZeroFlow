@@ -1496,6 +1496,12 @@ impl EngineIpcHandler {
                     },
                 }
             }
+            IpcCommand::PluginToolsList { .. } | IpcCommand::PluginToolCall { .. } => {
+                IpcResponse::Err {
+                    code: "PLUGIN_HOST_UNAVAILABLE".into(),
+                    message: "当前引擎实例未挂载插件宿主，无法查询或调用插件工具".into(),
+                }
+            }
             other => IpcResponse::Err {
                 code: "UNSUPPORTED".into(),
                 message: format!("暂未实现的引擎命令: {other:?}"),

@@ -28,3 +28,6 @@ zf-workbench.workspace = true
 chrono.workspace = true
 tempfile.workspace = true
 zf-engine.workspace = true
+zf-orchestrator.workspace = true
+zpf-codec.workspace = true
+zpf-sdk.workspace = true

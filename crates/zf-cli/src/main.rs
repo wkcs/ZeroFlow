@@ -344,6 +344,9 @@ enum TopCmd {
         #[arg(long)]
         tools: Option<String>,
     },
+    /// 以 stdio 模式运行 ZeroFlow 动态插件受控工具聚合 MCP Server（zeroflow-plugins）
+    #[command(name = "plugin-mcp", hide = true)]
+    PluginMcp,
     /// ZeroFlow 原生实时钩子执行器（供 Runtime PreToolUse / SessionStart / PostToolUse 调用）
     #[command(hide = true)]
     Hook {
@@ -2618,6 +2621,10 @@ async fn main() -> Result<()> {
         return zf_cli::mcp::run_stdio_mcp_with_tools(socket, token, tools.as_deref()).await;
     }
 
+    if let TopCmd::PluginMcp = cli.cmd {
+        return zf_cli::mcp::run_stdio_plugin_mcp(socket, token).await;
+    }
+
     let command = match cli.cmd {
         TopCmd::Status {
             target,
@@ -3484,6 +3491,7 @@ async fn main() -> Result<()> {
         | TopCmd::Ctl { .. }
         | TopCmd::Market { .. }
         | TopCmd::UiMcp { .. }
+        | TopCmd::PluginMcp
         | TopCmd::Hook { .. }
         | TopCmd::Plugin { .. } => unreachable!(),
     };

@@ -971,6 +971,325 @@ pub async fn run_stdio_mcp_with_tools(
     run_mcp_loop_with_filter(stdin, stdout, socket_endpoint, run_token, filter).await
 }
 
+/// 以 stdio 模式运行受控动态插件工具聚合 MCP Server（`zeroflow-plugins`）。
+/// 严格与 `zeroflow-ui`（3 UI 工具）隔离，所有工具列表查询与执行均经本地 IPC 与宿主安全闸门路由。
+pub async fn run_stdio_plugin_mcp(socket: String, token: String) -> Result<()> {
+    let stdin = BufReader::new(tokio::io::stdin());
+    let stdout = tokio::io::stdout();
+    run_plugin_mcp_loop(stdin, stdout, socket, token).await
+}
+
+/// 受控插件工具聚合 MCP JSON-RPC 2.0 主循环（`zeroflow-plugins`）。
+pub async fn run_plugin_mcp_loop<R, W>(
+    reader: R,
+    mut writer: W,
+    socket: String,
+    token: String,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut lines = reader.lines();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<OutboundMessage>();
+    let mut in_flight: HashMap<String, AbortHandle> = HashMap::new();
+
+    loop {
+        tokio::select! {
+            Some(msg) = out_rx.recv(), if !in_flight.is_empty() => {
+                match msg {
+                    OutboundMessage::Response { id_key, payload } => {
+                        if in_flight.remove(&id_key).is_some() {
+                            write_json_line(&mut writer, &payload).await?;
+                        }
+                    }
+                    OutboundMessage::Notification { id_key, payload } => {
+                        if in_flight.contains_key(&id_key) {
+                            write_json_line(&mut writer, &payload).await?;
+                        }
+                    }
+                }
+            }
+            line_res = lines.next_line() => {
+                let Some(line) = line_res? else {
+                    break;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let err_resp = JsonRpcResponse {
+                            jsonrpc: "2.0",
+                            id: Value::Null,
+                            result: None,
+                            error: Some(JsonRpcError {
+                                code: -32700,
+                                message: format!("JSON 解析失败: {e}"),
+                            }),
+                        };
+                        write_json_line(&mut writer, &err_resp).await?;
+                        continue;
+                    }
+                };
+
+                // 通知类消息（无 id，不返回 JSON-RPC 响应）
+                let Some(id) = req.id.clone() else {
+                    if req.method == "notifications/cancelled" {
+                        if let Some(req_id) = req
+                            .params
+                            .as_ref()
+                            .and_then(|p| p.get("requestId"))
+                        {
+                            let key = canonical_id_key(req_id);
+                            if let Some(handle) = in_flight.remove(&key) {
+                                handle.abort();
+                            }
+                        }
+                    }
+                    continue;
+                };
+
+                match req.method.as_str() {
+                    "initialize" => {
+                        let params = req.params.unwrap_or(Value::Null);
+                        let negotiated = negotiate_protocol_version(
+                            params.get("protocolVersion").and_then(|v| v.as_str()),
+                        );
+                        let resp = JsonRpcResponse {
+                            jsonrpc: "2.0",
+                            id,
+                            result: Some(json!({
+                                "protocolVersion": negotiated,
+                                "capabilities": {
+                                    "tools": {
+                                        "listChanged": false
+                                    }
+                                },
+                                "serverInfo": {
+                                    "name": "zeroflow-plugins",
+                                    "version": env!("CARGO_PKG_VERSION")
+                                }
+                            })),
+                            error: None,
+                        };
+                        write_json_line(&mut writer, &resp).await?;
+                    }
+                    "ping" => {
+                        let resp = JsonRpcResponse {
+                            jsonrpc: "2.0",
+                            id,
+                            result: Some(json!({})),
+                            error: None,
+                        };
+                        write_json_line(&mut writer, &resp).await?;
+                    }
+                    "tools/list" => {
+                        let resp = fetch_plugin_tools_list(id, &socket, &token).await;
+                        write_json_line(&mut writer, &resp).await?;
+                    }
+                    "tools/call" => {
+                        let params = req.params.unwrap_or(Value::Null);
+                        let tool_name = params
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .to_string();
+                        if tool_name.is_empty() {
+                            let resp = tool_error_response(id, "缺少非空工具名称 `name`".into());
+                            write_json_line(&mut writer, &resp).await?;
+                            continue;
+                        }
+                        let args_val = params
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        let arguments_json = match serde_json::to_string(&args_val) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let resp = tool_error_response(
+                                    id,
+                                    format!("序列化插件工具参数失败: {e}"),
+                                );
+                                write_json_line(&mut writer, &resp).await?;
+                                continue;
+                            }
+                        };
+
+                        let id_key = canonical_id_key(&id);
+                        let tx = out_tx.clone();
+                        let ep = socket.clone();
+                        let tok = token.clone();
+                        let id_key_task = id_key.clone();
+                        let handle = tokio::spawn(async move {
+                            let resp = execute_plugin_mcp_tool_call(
+                                id,
+                                &id_key_task,
+                                tool_name,
+                                arguments_json,
+                                &ep,
+                                &tok,
+                            )
+                            .await;
+                            let payload = serde_json::to_value(resp).unwrap_or(Value::Null);
+                            let _ = tx.send(OutboundMessage::Response {
+                                id_key: id_key_task,
+                                payload,
+                            });
+                        });
+                        in_flight.insert(id_key, handle.abort_handle());
+                    }
+                    other => {
+                        let resp = JsonRpcResponse {
+                            jsonrpc: "2.0",
+                            id,
+                            result: None,
+                            error: Some(JsonRpcError {
+                                code: -32601,
+                                message: format!("未知 MCP 方法 `{other}`"),
+                            }),
+                        };
+                        write_json_line(&mut writer, &resp).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    while !in_flight.is_empty() {
+        let Some(msg) = out_rx.recv().await else {
+            break;
+        };
+        match msg {
+            OutboundMessage::Response { id_key, payload } => {
+                if in_flight.remove(&id_key).is_some() {
+                    write_json_line(&mut writer, &payload).await?;
+                }
+            }
+            OutboundMessage::Notification { id_key, payload } => {
+                if in_flight.contains_key(&id_key) {
+                    write_json_line(&mut writer, &payload).await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_plugin_tools_list(id: Value, socket: &str, token: &str) -> JsonRpcResponse {
+    let env = IpcEnvelope {
+        token: token.to_string(),
+        command: IpcCommand::PluginToolsList {},
+    };
+    match send_ipc_request(socket, &env).await {
+        Ok(IpcResponse::Ok { data }) => {
+            let normalized: Vec<Value> = data
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let name = item.get("name").and_then(|v| v.as_str())?;
+                            let description = item
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let input_schema = item
+                                .get("input_schema")
+                                .or_else(|| item.get("inputSchema"))
+                                .filter(|v| v.is_object())
+                                .cloned()
+                                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                            Some(json!({
+                                "name": name,
+                                "description": description,
+                                "inputSchema": input_schema,
+                            }))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: Some(json!({ "tools": normalized })),
+                error: None,
+            }
+        }
+        Ok(IpcResponse::Err { code, message }) => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32603,
+                message: format!("[{code}] {message}"),
+            }),
+        },
+        Ok(other) => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32603,
+                message: format!("查询插件工具清单返回意外响应: {other:?}"),
+            }),
+        },
+        Err(e) => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32603,
+                message: format!("查询插件工具清单通信失败: {e}"),
+            }),
+        },
+    }
+}
+
+async fn execute_plugin_mcp_tool_call(
+    id: Value,
+    id_key: &str,
+    tool_name: String,
+    arguments_json: String,
+    socket: &str,
+    token: &str,
+) -> JsonRpcResponse {
+    let env = IpcEnvelope {
+        token: token.to_string(),
+        command: IpcCommand::PluginToolCall {
+            tool_name,
+            arguments_json,
+            call_id: Some(id_key.to_string()),
+        },
+    };
+    match send_ipc_request(socket, &env).await {
+        Ok(IpcResponse::Ok { data }) => {
+            let output = match data.get("output") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+                None => String::new(),
+            };
+            JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: Some(json!({
+                    "content": [{ "type": "text", "text": output }],
+                    "isError": false
+                })),
+                error: None,
+            }
+        }
+        Ok(IpcResponse::Err { code, message }) => {
+            tool_error_response(id, format!("[{code}] {message}"))
+        }
+        Ok(other) => tool_error_response(id, format!("插件工具调用返回意外响应: {other:?}")),
+        Err(e) => tool_error_response(id, format!("插件工具调用通信失败: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -19,6 +19,10 @@ fn default_read_mode() -> String {
     "list".to_string()
 }
 
+fn default_empty_json_object() -> String {
+    "{}".to_string()
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DynamicSplitItem {
     pub id: String,
@@ -549,6 +553,16 @@ pub enum IpcCommand {
         #[serde(default)]
         category: Option<String>,
     },
+    /// 查询当前宿主活跃插件注册的全部自定义工具清单（供 `zf plugin-mcp` `tools/list` 调用）。
+    PluginToolsList {},
+    /// 经宿主安全网关执行插件自定义工具（供 `zf plugin-mcp` `tools/call` 调用）。
+    PluginToolCall {
+        tool_name: String,
+        #[serde(default = "default_empty_json_object")]
+        arguments_json: String,
+        #[serde(default)]
+        call_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -930,6 +944,8 @@ pub fn cmd_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::EvalRun { .. } => "eval.run",
         IpcCommand::EvalList { .. } => "eval.list",
         IpcCommand::FleetAudit { .. } => "fleet.audit",
+        IpcCommand::PluginToolsList { .. } => "plugin.tools_list",
+        IpcCommand::PluginToolCall { .. } => "plugin.tool_call",
     }
 }
 
@@ -1083,5 +1099,46 @@ mod tests {
         assert!(check_rbac(&exec, &mk_cmd(Some("_orchestrator"))).is_err());
 
         assert!(check_rbac(&human, &mk_cmd(Some("any-scope"))).is_ok());
+    }
+
+    #[test]
+    fn plugin_tool_ipc_commands_rbac_and_serde_defaults() {
+        let root = make_claims(RunRole::Orchestrator, Some("_orchestrator"));
+        let sub = make_claims(RunRole::Orchestrator, Some("sdd-execute"));
+        let exec = make_claims(RunRole::Executor, Some("sdd-execute/task-1"));
+        let human = make_claims(RunRole::Human, None);
+
+        let list_cmd = IpcCommand::PluginToolsList {};
+        let call_cmd = IpcCommand::PluginToolCall {
+            tool_name: "demo__ping".into(),
+            arguments_json: r#"{"k":"v"}"#.into(),
+            call_id: Some("c1".into()),
+        };
+
+        assert_eq!(cmd_name(&list_cmd), "plugin.tools_list");
+        assert_eq!(cmd_name(&call_cmd), "plugin.tool_call");
+
+        for claims in [&root, &sub, &exec, &human] {
+            assert!(check_rbac(claims, &list_cmd).is_ok());
+            assert!(check_rbac(claims, &call_cmd).is_ok());
+        }
+
+        // 省略 arguments_json 时默认反序列化为 "{}"
+        let parsed: IpcCommand = serde_json::from_str(
+            r#"{"method":"plugin_tool_call","params":{"tool_name":"demo__ping"}}"#,
+        )
+        .expect("反序列化 PluginToolCall 应成功");
+        match parsed {
+            IpcCommand::PluginToolCall {
+                tool_name,
+                arguments_json,
+                call_id,
+            } => {
+                assert_eq!(tool_name, "demo__ping");
+                assert_eq!(arguments_json, "{}");
+                assert_eq!(call_id, None);
+            }
+            other => panic!("期望 PluginToolCall，实际: {other:?}"),
+        }
     }
 }
