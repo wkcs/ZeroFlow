@@ -12,6 +12,10 @@
   2. 新增或修改的代码注释统一使用**中文**。
 - **React Hooks 铁律**：严禁在任何提前 `return` 语句之后调用 `useState`、`useMemo`、`useCallback`、`useEffect` 等 Hook，避免条件渲染导致白屏崩溃。
 - **Git 约定**：未经用户明确要求，不要主动执行 `git push`。提交前先确认 `git status`，避免把无关草稿或临时文件混入同一笔提交。
+- **版本管理与自动发版红线**：
+  1. **单一真相源与统一入口**：ZeroFlow 全仓主版本号以根 `Cargo.toml` 的 `[workspace.package].version` 为唯一真相源，受控锁步范围包含 `Cargo.toml`、`Cargo.lock`（本地 workspace 成员包）、`apps/desktop/src-tauri/tauri.conf.json`、`apps/desktop/package.json`、`packages/zeroflow-plugin-sdk/package.json` 及动态扫描的 `plugins/*/zpf.toml`；所有版本同步、校验、`CHANGELOG.md` 写入与打 Tag 必须统一通过 `node scripts/version.mjs` 执行，**严禁手工逐个编辑版本号文件或绕过脚本直接 `git tag`**。`official-plugins/*/zfw.toml` 独立版本化，不得跟随主版本号覆盖。
+  2. **面向用户交付自动触发**：每当完成一项面向用户的新功能、Bug 修复、性能优化或可见 UI/行为改动并准备收尾提交时，**必须加载并遵循 [`.agents/skills/version-release/SKILL.md`](.agents/skills/version-release/SKILL.md)**，按「先验证并提交独立业务 commit → `node scripts/version.mjs release` 升版、写入中文 `CHANGELOG.md`、提交 `chore(release): vX.Y.Z` 并打本地 Annotated Tag `vX.Y.Z` → `node scripts/version.mjs check --tag vX.Y.Z --strict-changelog` 复核」完成闭环；纯文档（`docs:`）、纯测试（`test:`）、无用户感知内部重构及开发中 WIP 提交跳过发版。
+  3. **安全护栏**：`0.x` 开发阶段未经用户明确指令严禁升级至 `1.0.0`（破坏性变更升 `minor` 并在变更日志标明「破坏性变更」）；严禁自动执行 `git push`，仅在汇报中给出手动推送命令。
 - **Windows 子进程拉起红线（杜绝黑色命令行弹窗）**：release 版桌面端是无控制台的 GUI 进程，在 Windows 上用 `Command` 拉起 `git` / `cmd` / 运行时 CLI 等控制台程序时，若不带 `CREATE_NO_WINDOW`，系统会为每个子进程弹出黑色命令行窗口（长驻子进程期间一直停留）；该标志**不会向孙进程传递**，所以每个拉起点都必须单独设置。
   1. 同步拉起（`std::process::Command`）统一通过 `zf_vault::proc::hidden_command(program)` 构造，禁止直接 `Command::new`；
   2. 异步拉起（`tokio::process::Command`）统一在构造后调用 `zf_runtime_kit::proc::configure_isolated_command`，或在 `#[cfg(windows)]` 块内设置 `cmd.creation_flags(zf_vault::proc::CREATE_NO_WINDOW)`；

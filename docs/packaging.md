@@ -136,14 +136,21 @@ macOS Universal 包（`--target universal-apple-darwin`）会分别编译 arm64 
 
 ### 触发方式
 
-1. **按版本 Tag 自动发布草稿 Release**：
+1. **标准发版与按版本 Tag 自动发布草稿 Release（推荐）**：
+   先通过项目级发版 Skill（[`.agents/skills/version-release/SKILL.md`](../.agents/skills/version-release/SKILL.md)）或统一版本脚本完成全仓清单同步、`CHANGELOG.md` 更新、`chore(release): vX.Y.Z` 提交与本地 Annotated Tag 创建，再手工推送分支与 Tag：
    ```bash
-   git tag v0.1.0
-   git push origin v0.1.0
+   # 1. 统一升版、写入中文 CHANGELOG.md、提交并打本地 Annotated Tag（不自动 push）
+   node scripts/version.mjs release --bump patch --notes-stdin <<'EOF'
+   ### 修复
+   - **桌面端**：示例修复说明。
+   EOF
+
+   # 2. 人工确认无误后推送分支与 Tag 触发三平台打包
+   git push origin <branch> && git push origin v0.1.1
    ```
-   流水线自动完成三平台构建（含各平台普通动态插件）、合并全局 `SHA256SUMS.txt` 并创建草稿 GitHub Release。
+   推送 `v*` Tag 后，流水线会先执行前置 **`verify-version` 门禁**（运行 `node scripts/version.mjs check --tag "$GITHUB_REF_NAME" --strict-changelog`），确认 Tag、根 `Cargo.toml`、`Cargo.lock`、`tauri.conf.json`、`package.json`、`plugin-sdk`、全部 `plugins/*/zpf.toml` 以及 `CHANGELOG.md` 完全一致后才启动四平台构建；最终归集产物、合并全局 `SHA256SUMS.txt`，并自动提取 `CHANGELOG.md` 对应版本的中文变更说明填充草稿 GitHub Release 正文。
 2. **手动试构建（`workflow_dispatch`）**：
-   在 GitHub Actions 页面手动触发 `Build & Release Desktop Installers`，默认仅上传可下载的 Workflow Artifacts；如需同步创建 Release，填写 `version` 并勾选 `create_release`。
+   在 GitHub Actions 页面手动触发 `Build & Release Desktop Installers`，默认仅校验仓库清单一致性并上传可下载的 Workflow Artifacts；如需同步创建 Release，填写 `version` 并勾选 `create_release`（若该版本尚未写入 `CHANGELOG.md`，发布步骤会自动回退使用 GitHub 自动生成的 Release Notes）。
 
 ### 可选代码签名与公证（GitHub Secrets）
 
