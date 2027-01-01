@@ -710,7 +710,12 @@ export const zhHans = {
   "subagent.status.stopped": "已停止",
 
   // 多运行时 v3 Phase 2：认证三态、模型折叠变体与 5 组斜杠策略
+  "runtime.authReady": "就绪",
+  "runtime.authNeedLogin": "需登录",
+  "runtime.authOffline": "离线",
+  "runtime.authDisabled": "禁用",
   "runtime.authUnknown": "认证待验证",
+  "runtime.optionConflictCleared": "已解除冲突：{labels}",
   "runtime.contextTierLabel": "上下文",
   "runtime.contextStandard": "标准",
   "runtime.speedTierLabel": "速度",

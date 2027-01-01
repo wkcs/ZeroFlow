@@ -49,7 +49,8 @@ import {
   useFlowRuntimeSelection,
   useFlowSession,
 } from "../components/chat/flowSessionStore";
-import { isBuiltinSlashCommand, isSkillReloadCommand } from "../components/chat/composerSlashSearch";
+import { isSkillReloadCommand } from "../components/chat/composerSlashSearch";
+import { useFlowModelAndSlash } from "../components/chat/useFlowModelAndSlash";
 import {
   Badge,
   Button,
@@ -213,6 +214,26 @@ export function PlainChatView({
   const [pluginDrawerSlots, setPluginDrawerSlots] = useState<IndexedUiSlot[]>([]);
   const pluginExtReqSeqRef = useRef(0);
   const [pluginCmdResult, setPluginCmdResult] = useState<ExecutePluginCommandResult | null>(null);
+  const isTurnBusyForHook = Boolean(liveTurn) || Boolean(detail?.orchestrator_busy) || isSending;
+  const {
+    modelOptionPreferences,
+    mergedProviderCommands,
+    handleCommitRuntimeOptions,
+    executeSlashWithPriority,
+    guardPromoteQueuedToSteer,
+  } = useFlowModelAndSlash({
+    hostId,
+    hostApi,
+    workspaceId,
+    flowId,
+    sessionKey,
+    runtimeChoice,
+    flowScope: "plain",
+    probedCommands: providerCommands,
+    pluginCommands,
+    isBusy: isTurnBusyForHook,
+    onPluginCommandResult: setPluginCmdResult,
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -287,6 +308,7 @@ export function PlainChatView({
       setFlowRuntimeOptionsState(reqKey, {
         permissionMode: d.flow.permission_mode ?? null,
         interactionMode: d.flow.interaction_mode === "plan" ? "plan" : "default",
+        extraOptions: d.flow.extra_options ?? {},
       });
       setFlowBusy(reqKey, Boolean(d.orchestrator_busy));
       if (!d.orchestrator_busy && !getFlowSessionSnapshot(reqKey).sending) {
@@ -705,44 +727,16 @@ export function PlainChatView({
   };
 
   const handlePromoteQueuedToSteer = (item: QueuedFollowupItem) => {
+    if (!guardPromoteQueuedToSteer(item)) return;
     storeSetQueuedMessages(sessionKey, (prev) => prev.filter((q) => q.id !== item.id));
     void handleSteerMessage({ text: item.text, attachments: item.attachments });
   };
 
-  // 优先拦截并执行已注册的插件扩展斜杠命令（内置保留指令严禁被同名插件劫持）；其余指令保持原样透传给底层运行时
+  // 执行优先级：plain 作用域 builtin → provider / mcp_prompt / skill（直透后端）→ pluginCommands
   const handleExecuteSlash = useCallback(
-    async (cmd: SlashCommandDef, args: string): Promise<boolean> => {
-      const normalized = cmd.command.trim().toLowerCase();
-      if (isBuiltinSlashCommand(normalized)) {
-        return false;
-      }
-      const matched = pluginCommands.find(
-        (item) => item.command.trim().toLowerCase() === normalized
-      );
-      if (!matched) {
-        return false;
-      }
-      try {
-        const res = await hostApi.executePluginCommand({
-          command: matched.command,
-          args,
-          flow_id: flowId,
-          workspace_id: workspaceId,
-        });
-        const out = res.output ?? "";
-        if (out.length > 80 || out.includes("\n")) {
-          setPluginCmdResult(res);
-        } else if (out.trim()) {
-          toast.ok(`${res.command}：${out.trim()}`);
-        } else {
-          toast.ok(`已执行插件命令 ${res.command}`);
-        }
-      } catch (e) {
-        toast.err(`执行插件命令失败：${String(e)}`);
-      }
-      return true;
-    },
-    [hostApi, flowId, pluginCommands, workspaceId]
+    (cmd: SlashCommandDef, args: string): Promise<boolean> =>
+      executeSlashWithPriority(cmd, args),
+    [executeSlashWithPriority]
   );
 
   const handleClearSession = async () => {
@@ -1031,12 +1025,15 @@ export function PlainChatView({
               selectedRuntimeId={runtimeChoice}
               selectedModelId={modelChoice}
               selectedEffort={effortChoice}
-              providerCommands={providerCommands}
+              providerCommands={mergedProviderCommands}
               providerCommandsLoading={providerCommandsLoading}
               onRefreshProviderCommands={() => {
                 if (runtimeChoice) void loadRuntimeCommands(runtimeChoice, true);
               }}
               pluginCommands={pluginCommands}
+              flowScope="plain"
+              modelOptionPreferences={modelOptionPreferences}
+              onCommitRuntimeOptions={handleCommitRuntimeOptions}
               onSelectModel={selectModel}
               onSelectEffort={selectEffort}
               onSend={handleSendChat}

@@ -34,6 +34,9 @@ import {
   Switch,
   toast,
 } from "../components/ui";
+import { useI18n } from "../i18n";
+import { formatContextWindowLabel } from "../utils/modelCatalogFold";
+import { resolveRuntimeAuthView } from "../utils/runtimeAuthView";
 import { formatReasoningEffortLabel } from "../utils/runtimeDisplay";
 import {
   LOCAL_HOST_ID,
@@ -47,7 +50,6 @@ import type {
   HostId,
   RuntimeCapability,
   RuntimeConfigInput,
-  RuntimeStatus,
   RuntimeView,
 } from "../types";
 
@@ -61,16 +63,6 @@ interface Props {
   /** 可选：受控作用域主机变更回调。 */
   onHostChange?: (hostId: HostId) => void;
 }
-
-const STATUS_META: Record<
-  RuntimeStatus,
-  { label: string; variant: "ok" | "warn" | "err" | "neutral" }
-> = {
-  ready: { label: "就绪", variant: "ok" },
-  need_login: { label: "需登录", variant: "warn" },
-  offline: { label: "离线", variant: "err" },
-  disabled: { label: "已禁用", variant: "neutral" },
-};
 
 /** 传输协议展示文案映射 */
 const TRANSPORT_LABELS: Record<RuntimeCapability["transport"], string> = {
@@ -105,7 +97,15 @@ export function RuntimesView({
   hostId: controlledHostId,
   onHostChange,
 }: Props) {
+  const { t } = useI18n();
   const { hosts, statuses, runtimeConfigsByHost } = useHostStore();
+  const authLabels = {
+    ready: t("runtime.authReady"),
+    needLogin: t("runtime.authNeedLogin"),
+    offline: t("runtime.authOffline"),
+    disabled: t("runtime.authDisabled"),
+    authUnknown: t("runtime.authUnknown"),
+  };
   const [innerHostId, setInnerHostId] = useState<HostId>(LOCAL_HOST_ID);
   const activeHostId = controlledHostId ?? innerHostId;
   const isLocalScope = activeHostId === LOCAL_HOST_ID;
@@ -455,7 +455,11 @@ export function RuntimesView({
               />
             ) : (
               activeRuntimeConfigs.map((rt) => {
-                const meta = STATUS_META[rt.status] ?? STATUS_META.offline;
+                const authView = resolveRuntimeAuthView(rt, authLabels);
+                const meta =
+                  authView.authState === "unknown" && rt.enabled && rt.status === "ready"
+                    ? { label: authView.label, variant: "neutral" as const }
+                    : { label: authView.label, variant: authView.badgeVariant };
                 const isSelected = selected?.runtime_id === rt.runtime_id;
                 const modelCount = rt.scan?.models.length ?? 0;
                 const isToggling = togglingId === rt.runtime_id;
@@ -481,7 +485,11 @@ export function RuntimesView({
                     }
                     trailing={
                       <>
-                        <Badge variant={meta.variant} dot>
+                        <Badge
+                          variant={meta.variant}
+                          dot
+                          title={authView.tooltip}
+                        >
                           {meta.label}
                         </Badge>
                         <Button
@@ -557,20 +565,50 @@ export function RuntimesView({
               <PanelHeader
                 icon={<RuntimeBrandIcon runtimeId={selected.runtime_id} size={15} />}
                 title={selected.display_name}
-                actions={
-                  <Badge variant={STATUS_META[selected.status].variant} dot>
-                    {STATUS_META[selected.status].label}
-                  </Badge>
-                }
+                actions={(() => {
+                  const selAuth = resolveRuntimeAuthView(selected, authLabels);
+                  return (
+                    <Badge variant={selAuth.badgeVariant} dot title={selAuth.tooltip}>
+                      {selAuth.label}
+                    </Badge>
+                  );
+                })()}
               />
 
               <PanelBody style={{ gap: 14 }}>
-                {(selected.scan?.cli_version || selected.scan?.account_label) && (
-                  <div className="zf-mono" style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                    {selected.scan?.cli_version ?? "-"}
-                    {selected.scan?.account_label ? ` · ${selected.scan.account_label}` : ""}
-                  </div>
-                )}
+                {(() => {
+                  const selAuth = resolveRuntimeAuthView(selected, authLabels);
+                  if (
+                    !selected.scan?.cli_version &&
+                    !selAuth.accountLabel &&
+                    !(selAuth.loginHint && selAuth.authState !== "authenticated")
+                  ) {
+                    return null;
+                  }
+                  return (
+                    <div
+                      className="zf-mono"
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 6,
+                        fontSize: "var(--zf-text-xs)",
+                        color: "var(--zf-text-muted)",
+                      }}
+                    >
+                      <span>
+                        {selected.scan?.cli_version ?? "-"}
+                        {selAuth.accountLabel ? ` · ${selAuth.accountLabel}` : ""}
+                      </span>
+                      {selAuth.loginHint && selAuth.authState !== "authenticated" && (
+                        <span style={{ color: "var(--zf-text-faint)" }}>
+                          · {selAuth.loginHint}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* 运行时精细能力只读徽标行：展示传输协议、Skill 挂载方式、MCP、工具策略与 5 项原生 Hook 能力 */}
                 {capabilities && (
@@ -876,7 +914,10 @@ export function RuntimesView({
                                 </strong>
                                 <span className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
                                   {m.id}
-                                  {m.context_window > 0 ? ` · ${Math.round(m.context_window / 1000)}K` : ""}
+                                  {(() => {
+                                    const ctx = formatContextWindowLabel(m.context_window);
+                                    return ctx ? ` · ${ctx}` : "";
+                                  })()}
                                   {m.supported_reasoning_efforts.length > 0
                                     ? ` · ${m.supported_reasoning_efforts
                                         .map((lv) => formatReasoningEffortLabel(lv))

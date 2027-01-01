@@ -12,28 +12,24 @@ import {
   ArrowRight,
   Check,
   ChevronDown,
-  ChevronRight,
   ChevronUp,
   Image as ImageIcon,
   Laptop,
   Pencil,
   Plus,
   RefreshCw,
-  Search,
   Server,
-  Settings2,
   ShieldCheck,
   Square,
   SquareCode,
   SquareTerminal,
-  Star,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
 import { api } from "../../api";
 import { useI18n } from "../../i18n";
-import { formatModCombo, formatShortcut, matchesModKey, matchesShortcut } from "../../platform";
+import { formatShortcut, matchesShortcut } from "../../platform";
 import { useImeCompositionGuard } from "../../utils/ime";
 import {
   LOCAL_HOST_ID,
@@ -42,11 +38,11 @@ import {
   type HostKind,
   type IndexedCommand,
   type InteractionMode,
-  type ModelDescriptor,
-  type RuntimeStatus,
+  type ModelOptionPreferenceRecord,
   type RuntimeView,
   type SharedSkill,
   type SlashCommandDescriptor,
+  type UpdateFlowRuntimeOptionsInput,
 } from "../../types";
 import { Card, ModelBrandIcon, Popover, RuntimeBrandIcon } from "../ui";
 import {
@@ -54,8 +50,11 @@ import {
   isSameBrandAsRuntime,
   resolveModelBrand,
 } from "../../utils/runtimeDisplay";
+import { formatContextWindowLabel } from "../../utils/modelCatalogFold";
+import { findFirstCommandPlaceholderRange } from "../../utils/runtimeAuthView";
 import { AttachmentFileIcon, classifyAttachment } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
+import { ModelOptionPopover } from "./ModelOptionPopover";
 import { PermissionModePicker } from "./PermissionModePicker";
 import {
   buildSlashMenuItems,
@@ -63,6 +62,7 @@ import {
   isSlashCommandText,
   replaceTextRange,
   searchSlashMenuItems,
+  type SlashFlowScope,
   type SlashMenuCategory,
   type SlashMenuItem,
 } from "./composerSlashSearch";
@@ -165,6 +165,14 @@ interface Props {
   permissionMode?: string | null;
   /** 可选初始交互模式兜底值（优先读取 `flowSessionStore` 最新同步值） */
   interactionMode?: InteractionMode;
+  /** 斜杠命令作用域隔离（普通对话 `"plain"` vs 工作流 `"workflow"`） */
+  flowScope?: SlashFlowScope;
+  /** 当前主机缓存的模型选项偏好记忆列表 */
+  modelOptionPreferences?: ModelOptionPreferenceRecord[];
+  /** 模型/思考等级/动态选项即时落盘与热切回调 */
+  onCommitRuntimeOptions?: (
+    patch: Partial<UpdateFlowRuntimeOptionsInput>
+  ) => Promise<void> | void;
   disabled?: boolean;
 }
 
@@ -200,20 +208,6 @@ const HANDOFF_MODE_OPTIONS: ReadonlyArray<{
 const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
 const MAX_LOCAL_TEXT_PREVIEW_BYTES = 256 * 1024;
 const MAX_ATTACHMENTS_COUNT = 16;
-
-const STATUS_DOT_COLOR: Record<RuntimeStatus, string> = {
-  ready: "var(--zf-ok)",
-  need_login: "var(--zf-warn)",
-  offline: "var(--zf-err)",
-  disabled: "var(--zf-text-faint)",
-};
-
-const STATUS_TEXT: Record<RuntimeStatus, string> = {
-  ready: "就绪",
-  need_login: "需登录",
-  offline: "离线",
-  disabled: "禁用",
-};
 
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -346,12 +340,6 @@ async function fileToAttachment(file: File, fromClipboard = false): Promise<Chat
   };
 }
 
-interface FlatModelEntry {
-  key: string;
-  runtime: RuntimeView;
-  model: ModelDescriptor;
-}
-
 export function ChatComposer({
   runtimeConfigs,
   selectedRuntimeId,
@@ -393,6 +381,9 @@ export function ChatComposer({
   flowId,
   permissionMode: permissionModeProp = null,
   interactionMode: interactionModeProp = "default",
+  flowScope = "workflow",
+  modelOptionPreferences = [],
+  onCommitRuntimeOptions,
   disabled = false,
 }: Props) {
   const { t } = useI18n();
@@ -410,9 +401,6 @@ export function ChatComposer({
   const [dragging, setDragging] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [handoffOpen, setHandoffOpen] = useState(false);
-  const [railRuntimeId, setRailRuntimeId] = useState<string>("all");
-  const [modelSearch, setModelSearch] = useState("");
-  const [hoveredModelKey, setHoveredModelKey] = useState<string | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
   const [hostMentionIndex, setHostMentionIndex] = useState(0);
   const [dismissedHostMentionKey, setDismissedHostMentionKey] = useState<string | null>(null);
@@ -437,7 +425,6 @@ export function ChatComposer({
   const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
   const handoffTriggerRef = useRef<HTMLButtonElement | null>(null);
   const hostPickerTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const modelSearchRef = useRef<HTMLInputElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
   const lastRestoredIdRef = useRef<number>(0);
@@ -571,53 +558,6 @@ export function ChatComposer({
     cyclePermissionMode();
   };
 
-  const allModelEntries = useMemo<FlatModelEntry[]>(() => {
-    const out: FlatModelEntry[] = [];
-    for (const rt of enabledRuntimes) {
-      for (const m of rt.scan?.models ?? []) {
-        out.push({
-          key: `${rt.runtime_id}/${m.id}`,
-          runtime: rt,
-          model: m,
-        });
-      }
-    }
-    return out;
-  }, [enabledRuntimes]);
-
-  const visibleModelEntries = useMemo<FlatModelEntry[]>(() => {
-    const q = modelSearch.trim().toLowerCase();
-    return allModelEntries.filter((entry) => {
-      if (railRuntimeId !== "all" && entry.runtime.runtime_id !== railRuntimeId) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        entry.model.display_name.toLowerCase().includes(q) ||
-        entry.model.id.toLowerCase().includes(q) ||
-        entry.runtime.display_name.toLowerCase().includes(q) ||
-        entry.runtime.runtime_id.toLowerCase().includes(q)
-      );
-    });
-  }, [allModelEntries, railRuntimeId, modelSearch]);
-
-  const inspectedEntry = useMemo<FlatModelEntry | null>(() => {
-    if (hoveredModelKey) {
-      const hit = visibleModelEntries.find((e) => e.key === hoveredModelKey);
-      if (hit) return hit;
-    }
-    const selectedHit = visibleModelEntries.find(
-      (e) => e.runtime.runtime_id === selectedRuntimeId && e.model.id === selectedModelId
-    );
-    if (selectedHit) return selectedHit;
-    if (visibleModelEntries.length > 0) return visibleModelEntries[0];
-    return (
-      allModelEntries.find(
-        (e) => e.runtime.runtime_id === selectedRuntimeId && e.model.id === selectedModelId
-      ) ?? null
-    );
-  }, [hoveredModelKey, visibleModelEntries, allModelEntries, selectedRuntimeId, selectedModelId]);
-
   const slashTrigger = useMemo(
     () => detectSlashTrigger(text, cursorPos),
     [text, cursorPos]
@@ -644,6 +584,7 @@ export function ChatComposer({
     const available = buildSlashMenuItems({
       runtimeId: selectedRuntimeId,
       runtimeDisplayName: activeRuntime?.display_name ?? (selectedRuntimeId || "Runtime"),
+      flowScope,
       providerCommands: effectiveProviderCommands,
       pluginCommands,
       sharedSkills,
@@ -656,6 +597,7 @@ export function ChatComposer({
     selectedCommand,
     selectedRuntimeId,
     activeRuntime?.display_name,
+    flowScope,
     effectiveProviderCommands,
     pluginCommands,
     sharedSkills,
@@ -666,11 +608,11 @@ export function ChatComposer({
   const slashGroups = useMemo(() => {
     const order: SlashMenuCategory[] = ["builtin", "provider", "mcp_prompt", "skill", "plugin"];
     const labels: Record<SlashMenuCategory, string> = {
-      builtin: "ZeroFlow 控制指令",
-      provider: `运行时原生指令 · ${activeRuntime?.display_name ?? (selectedRuntimeId || "Runtime")}`,
-      mcp_prompt: "MCP 提示",
-      plugin: "插件扩展指令",
-      skill: "技能",
+      builtin: t("slash.group.builtin"),
+      provider: `${t("slash.group.provider")} · ${activeRuntime?.display_name ?? (selectedRuntimeId || "Runtime")}`,
+      mcp_prompt: t("slash.group.mcpPrompt"),
+      plugin: t("slash.group.plugin"),
+      skill: t("slash.group.skill"),
     };
     const grouped: Array<{
       category: SlashMenuCategory;
@@ -690,7 +632,7 @@ export function ChatComposer({
       }
     }
     return grouped;
-  }, [filteredCommands, activeRuntime?.display_name, selectedRuntimeId]);
+  }, [filteredCommands, activeRuntime?.display_name, selectedRuntimeId, t]);
 
   const slashOpen =
     slashTrigger !== null &&
@@ -854,36 +796,24 @@ export function ChatComposer({
 
   const closeModelPicker = () => {
     setModelOpen(false);
-    setHoveredModelKey(null);
-    setModelSearch("");
   };
 
   const openModelPicker = () => {
     if (hideModelPicker) return;
-    const hasSelectedRt = enabledRuntimes.some((r) => r.runtime_id === selectedRuntimeId);
-    setRailRuntimeId(hasSelectedRt ? selectedRuntimeId : "all");
-    setModelSearch("");
-    setHoveredModelKey(
-      selectedRuntimeId && selectedModelId ? `${selectedRuntimeId}/${selectedModelId}` : null
-    );
     setModelOpen(true);
     if (currentSlashKey) {
       setDismissedSlashKey(currentSlashKey);
     }
-    window.requestAnimationFrame(() => {
-      modelSearchRef.current?.focus();
-    });
   };
 
-  // 处理 slash 菜单外部点击/Esc，以及模型选择器的 Ctrl/Cmd+1..9 快捷切换（模型浮层的点击外部/Esc 由 Popover 统一接管）
+  // 处理 slash 菜单外部点击与 Esc（模型浮层点击外部 / Esc / Mod+1..9 均由 ModelOptionPopover 接管）
   useEffect(() => {
-    if (!modelOpen && !slashOpen) return;
+    if (!slashOpen) return;
 
     const onPointerDown = (e: PointerEvent | MouseEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
       if (
-        slashOpen &&
         currentSlashKey &&
         !slashMenuRef.current?.contains(target) &&
         !textareaRef.current?.contains(target)
@@ -893,29 +823,8 @@ export function ChatComposer({
     };
 
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape" && !modelOpen) {
-        if (currentSlashKey) {
-          setDismissedSlashKey(currentSlashKey);
-        }
-        return;
-      }
-      if (modelOpen && matchesModKey(e) && !e.altKey && !e.shiftKey) {
-        const digit = Number(e.key);
-        if (digit >= 1 && digit <= 9) {
-          const entry = visibleModelEntries[digit - 1];
-          if (entry) {
-            e.preventDefault();
-            const isSame =
-              entry.runtime.runtime_id === selectedRuntimeId &&
-              entry.model.id === selectedModelId;
-            const nextEffort = isSame
-              ? selectedEffort
-              : entry.model.default_reasoning_effort ??
-                entry.runtime.default_reasoning_effort ??
-                "";
-            onSelectModel?.(entry.runtime.runtime_id, entry.model.id, nextEffort);
-          }
-        }
+      if (e.key === "Escape" && !modelOpen && currentSlashKey) {
+        setDismissedSlashKey(currentSlashKey);
       }
     };
 
@@ -925,16 +834,7 @@ export function ChatComposer({
       document.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [
-    modelOpen,
-    slashOpen,
-    currentSlashKey,
-    visibleModelEntries,
-    selectedRuntimeId,
-    selectedModelId,
-    selectedEffort,
-    onSelectModel,
-  ]);
+  }, [modelOpen, slashOpen, currentSlashKey]);
 
   const addFiles = async (files: FileList | File[], fromClipboard = false) => {
     const arr = Array.from(files);
@@ -985,6 +885,34 @@ export function ChatComposer({
   const selectSlashMenuItem = (item: SlashMenuItem) => {
     setDismissedSlashKey(null);
     const trigger = slashTrigger;
+    const hintHasPlaceholder = Boolean(
+      item.argumentHint && findFirstCommandPlaceholderRange(item.argumentHint) !== null
+    );
+
+    // 仅插入命令或包含 `{{slot}}`/`$ARGUMENTS` 模板占位符时，写入输入框并自动反选首个槽位
+    if (item.insertOnly || hintHasPlaceholder) {
+      const insertion = item.argumentHint
+        ? `${item.command} ${item.argumentHint}`
+        : `${item.command} `;
+      const next = trigger
+        ? replaceTextRange(text, trigger.rangeStart, trigger.rangeEnd, insertion)
+        : { text: insertion, cursor: insertion.length };
+      const slot = findFirstCommandPlaceholderRange(next.text);
+      setSelectedCommand(null);
+      setText(next.text);
+      setCursorPos(slot ? slot.end : next.cursor);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        if (slot) {
+          el.setSelectionRange(slot.start, slot.end);
+        } else {
+          el.setSelectionRange(next.cursor, next.cursor);
+        }
+      });
+      return;
+    }
 
     if (!selectedCommand && (!trigger || trigger.rangeStart === 0)) {
       let cleanedText = text;
@@ -1291,20 +1219,14 @@ export function ChatComposer({
     }
   };
 
-  const readyRuntimeCount = useMemo(
-    () => enabledRuntimes.filter((r) => r.status === "ready").length,
-    [enabledRuntimes]
-  );
-  const railRuntime =
-    railRuntimeId === "all"
-      ? null
-      : enabledRuntimes.find((r) => r.runtime_id === railRuntimeId) ?? null;
-
   const hasDraft = Boolean(selectedCommand || text.trim() || attachments.length > 0);
   const activeEffortDisplay =
     activeSupportedEfforts.length > 0
       ? formatReasoningEffortLabel(selectedEffort, "Default")
       : "";
+  const activeContextLabel = activeModelObj
+    ? formatContextWindowLabel(activeModelObj.context_window)
+    : null;
   const modelButtonLabel =
     activeModelObj?.display_name ||
     selectedModelId ||
@@ -1318,24 +1240,7 @@ export function ChatComposer({
   );
   const runtimeTooltip = `${activeRuntime?.display_name ?? (selectedRuntimeId || "Runtime")}${
     activeModelObj ? ` · ${activeModelObj.display_name}` : selectedModelId ? ` · ${selectedModelId}` : ""
-  }${activeEffortDisplay ? ` · ${activeEffortDisplay}` : ""}`;
-
-  const inspectedEfforts = inspectedEntry?.model.supported_reasoning_efforts ?? [];
-  const isInspectedSelected = Boolean(
-    inspectedEntry &&
-      inspectedEntry.runtime.runtime_id === selectedRuntimeId &&
-      inspectedEntry.model.id === selectedModelId
-  );
-
-  // 选择思考等级后浮层保持打开，由用户通过触发按钮 / Esc / 点击外部主动关闭
-  const handlePickReasoning = (effortValue: string) => {
-    if (!inspectedEntry) return;
-    if (isInspectedSelected) {
-      onSelectEffort?.(effortValue);
-    } else {
-      onSelectModel?.(inspectedEntry.runtime.runtime_id, inspectedEntry.model.id, effortValue);
-    }
-  };
+  }${activeContextLabel ? ` · ${activeContextLabel}` : ""}${activeEffortDisplay ? ` · ${activeEffortDisplay}` : ""}`;
 
   const normalizedActiveNodes = useMemo<ActiveRunningNodeItem[]>(
     () =>
@@ -1445,17 +1350,27 @@ export function ChatComposer({
                     </div>
 
                     <div className="zf-tl-queue-actions">
-                      {isBusy && onPromoteQueuedToSteer && (
-                        <button
-                          type="button"
-                          className="zf-tl-queue-icon-btn"
-                          title="立即插入当前运行中的编排会话"
-                          aria-label="立即插入"
-                          onClick={() => onPromoteQueuedToSteer(q)}
-                        >
-                          <ArrowRight size={13} />
-                        </button>
-                      )}
+                      {isBusy && onPromoteQueuedToSteer && (() => {
+                        const steerBlocked = isSlashCommandText(q.text, q.attachments.length);
+                        return (
+                          <button
+                            type="button"
+                            className="zf-tl-queue-icon-btn"
+                            disabled={steerBlocked}
+                            title={
+                              steerBlocked
+                                ? t("slash.queuedInsertBlocked")
+                                : "立即插入当前运行中的编排会话"
+                            }
+                            aria-label="立即插入"
+                            onClick={() => {
+                              if (!steerBlocked) onPromoteQueuedToSteer(q);
+                            }}
+                          >
+                            <ArrowRight size={13} strokeWidth={1.5} />
+                          </button>
+                        );
+                      })()}
                       <button
                         type="button"
                         className="zf-tl-queue-icon-btn"
@@ -1824,272 +1739,23 @@ export function ChatComposer({
               <ChevronDown size={12} className="zf-composer-model-caret" />
             </button>
 
-            <Popover
+            <ModelOptionPopover
               open={modelOpen}
-              onOpenChange={(next) => {
-                if (!next) closeModelPicker();
-              }}
+              onClose={closeModelPicker}
               triggerRef={modelTriggerRef}
-              placement="top"
-              align="start"
-              sideOffset={8}
-              maxWidth={560}
-              maxHeight={360}
-              role="dialog"
-              ariaLabel="模型与思考等级选择"
-              className="zf-mp3-card"
-            >
-              <div className="zf-mp3-body">
-                    {/* Left Column: Runtime Icon Rail */}
-                    <div className="zf-mp3-rail" role="tablist" aria-label="运行时筛选">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={railRuntimeId === "all"}
-                        className={`zf-mp3-rail-btn ${railRuntimeId === "all" ? "is-active" : ""}`.trim()}
-                        title="全部已启用运行时"
-                        aria-label="全部已启用运行时"
-                        onClick={() => {
-                          setRailRuntimeId("all");
-                          setHoveredModelKey(null);
-                        }}
-                      >
-                        <Star size={16} fill="currentColor" />
-                      </button>
-
-                      {enabledRuntimes.map((rt) => {
-                        const active = railRuntimeId === rt.runtime_id;
-                        return (
-                          <button
-                            key={rt.runtime_id}
-                            type="button"
-                            role="tab"
-                            aria-selected={active}
-                            className={`zf-mp3-rail-btn ${active ? "is-active" : ""}`.trim()}
-                            title={`${rt.display_name} · ${STATUS_TEXT[rt.status]}`}
-                            aria-label={`${rt.display_name} (${STATUS_TEXT[rt.status]})`}
-                            onClick={() => {
-                              setRailRuntimeId(rt.runtime_id);
-                              setHoveredModelKey(null);
-                            }}
-                          >
-                            <RuntimeBrandIcon runtimeId={rt.runtime_id} size={18} />
-                            <span
-                              className="zf-mp3-rail-status"
-                              style={{ background: STATUS_DOT_COLOR[rt.status] }}
-                              aria-hidden="true"
-                            />
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {/* Middle Column: Search + Model List */}
-                    <div className="zf-mp3-models">
-                      <div className="zf-mp3-search-row">
-                        <Search size={14} className="zf-mp3-search-icon" />
-                        <input
-                          ref={modelSearchRef}
-                          type="text"
-                          className="zf-mp3-search-input"
-                          placeholder={t("composer.searchModels")}
-                          value={modelSearch}
-                          onChange={(e) => setModelSearch(e.target.value)}
-                        />
-                        {modelSearch && (
-                          <button
-                            type="button"
-                            className="zf-mp3-search-clear"
-                            aria-label="清空搜索"
-                            onClick={() => setModelSearch("")}
-                          >
-                            <X size={12} />
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="zf-mp3-model-list" role="listbox" aria-label="模型列表">
-                        {enabledRuntimes.length === 0 ? (
-                          <div className="zf-mp3-empty">
-                            暂无已启用的运行时，请在设置中扫描或启用
-                          </div>
-                        ) : visibleModelEntries.length === 0 ? (
-                          <div className="zf-mp3-empty">
-                            {modelSearch.trim()
-                              ? `未找到匹配「${modelSearch.trim()}」的模型`
-                              : "当前运行时未发现可用模型，请在设置中扫描"}
-                          </div>
-                        ) : (
-                          visibleModelEntries.map((entry, idx) => {
-                            const isSelected =
-                              entry.runtime.runtime_id === selectedRuntimeId &&
-                              entry.model.id === selectedModelId;
-                            const isInspected = inspectedEntry?.key === entry.key;
-                            return (
-                              <button
-                                key={entry.key}
-                                type="button"
-                                role="option"
-                                aria-selected={isSelected}
-                                className={`zf-mp3-model-row ${isSelected ? "is-selected" : ""} ${
-                                  isInspected ? "is-inspected" : ""
-                                }`.trim()}
-                                onMouseEnter={() => setHoveredModelKey(entry.key)}
-                                onFocus={() => setHoveredModelKey(entry.key)}
-                                onClick={() => {
-                                  const nextEffort = isSelected
-                                    ? selectedEffort
-                                    : entry.model.default_reasoning_effort ??
-                                      entry.runtime.default_reasoning_effort ??
-                                      "";
-                                  onSelectModel?.(
-                                    entry.runtime.runtime_id,
-                                    entry.model.id,
-                                    nextEffort
-                                  );
-                                  // 选择模型后浮层保持打开，便于继续调整思考等级或对比其他模型，由用户主动关闭
-                                }}
-                              >
-                                <span className="zf-mp3-model-left">
-                                  {resolveModelBrand(entry.model.id, entry.model.display_name) && (
-                                    <span className="zf-mp3-model-icon">
-                                      <ModelBrandIcon
-                                        modelId={entry.model.id}
-                                        modelName={entry.model.display_name}
-                                        size={15}
-                                      />
-                                    </span>
-                                  )}
-                                  <span
-                                    className="zf-mp3-model-name"
-                                    title={`${entry.model.display_name} (${entry.model.id})`}
-                                  >
-                                    {entry.model.display_name}
-                                  </span>
-                                  {isSelected && (
-                                    <Check size={13} className="zf-mp3-model-check" />
-                                  )}
-                                </span>
-                                {railRuntimeId === "all" && (
-                                  <span
-                                    className="zf-mp3-model-rt-badge"
-                                    title={entry.runtime.display_name}
-                                  >
-                                    <RuntimeBrandIcon
-                                      runtimeId={entry.runtime.runtime_id}
-                                      size={12}
-                                    />
-                                  </span>
-                                )}
-                                {idx < 9 && (
-                                  <kbd className="zf-mp3-kbd">{formatModCombo(String(idx + 1))}</kbd>
-                                )}
-                              </button>
-                            );
-                          })
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Right Column: Reasoning / Thinking Effort List */}
-                    <div className="zf-mp3-reasoning">
-                      <div className="zf-mp3-reasoning-head">
-                        <span className="zf-mp3-reasoning-label">{t("composer.reasoning")}</span>
-                        {inspectedEntry && (
-                          <span
-                            className="zf-mp3-reasoning-model"
-                            title={inspectedEntry.model.display_name}
-                          >
-                            {inspectedEntry.model.display_name}
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="zf-mp3-reasoning-list" role="listbox" aria-label="思考等级列表">
-                        {!inspectedEntry ? (
-                          <div className="zf-mp3-empty">请选择模型</div>
-                        ) : inspectedEfforts.length === 0 ? (
-                          <div className="zf-mp3-empty">当前模型不支持调节思考等级</div>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={isInspectedSelected && !selectedEffort}
-                              className={`zf-mp3-effort-row ${
-                                isInspectedSelected && !selectedEffort ? "is-selected" : ""
-                              }`.trim()}
-                              onClick={() => handlePickReasoning("")}
-                            >
-                              <span>{t("effort.default")}</span>
-                              {isInspectedSelected && !selectedEffort && (
-                                <Check size={14} className="zf-mp3-effort-check" />
-                              )}
-                            </button>
-
-                            {inspectedEfforts.map((eff) => {
-                              const effSelected =
-                                isInspectedSelected && selectedEffort === eff;
-                              return (
-                                <button
-                                  key={eff}
-                                  type="button"
-                                  role="option"
-                                  aria-selected={effSelected}
-                                  className={`zf-mp3-effort-row ${
-                                    effSelected ? "is-selected" : ""
-                                  }`.trim()}
-                                  onClick={() => handlePickReasoning(eff)}
-                                >
-                                  <span>{formatReasoningEffortLabel(eff)}</span>
-                                  {effSelected && (
-                                    <Check size={14} className="zf-mp3-effort-check" />
-                                  )}
-                                </button>
-                              );
-                            })}
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Bottom Footer Bar */}
-                  <div className="zf-mp3-footer">
-                    <span className="zf-mp3-footer-status">
-                      {railRuntime ? (
-                        <>
-                          <span
-                            className="zf-dot"
-                            style={{ background: STATUS_DOT_COLOR[railRuntime.status] }}
-                          />
-                          <span>
-                            {railRuntime.display_name} · {STATUS_TEXT[railRuntime.status]}
-                          </span>
-                        </>
-                      ) : (
-                        <span>
-                          已就绪 {readyRuntimeCount}/{enabledRuntimes.length} 运行时
-                        </span>
-                      )}
-                    </span>
-
-                    {onOpenRuntimeSettings && (
-                      <button
-                        type="button"
-                        className="zf-mp3-footer-btn"
-                        onClick={() => {
-                          closeModelPicker();
-                          onOpenRuntimeSettings();
-                        }}
-                      >
-                        <Settings2 size={13} />
-                        <span>{t("composer.manageRuntimes")}</span>
-                        <ChevronRight size={13} />
-                      </button>
-                    )}
-                  </div>
-            </Popover>
+              enabledRuntimes={enabledRuntimes}
+              selectedRuntimeId={selectedRuntimeId}
+              selectedModelId={selectedModelId}
+              selectedEffort={selectedEffort}
+              sessionExtraOptions={sessionSnap.extraOptions}
+              sessionDynamicOptions={sessionSnap.dynamicOptions}
+              modelOptionPreferences={modelOptionPreferences}
+              isBusy={isBusy}
+              onSelectModel={onSelectModel}
+              onSelectEffort={onSelectEffort}
+              onCommitRuntimeOptions={onCommitRuntimeOptions}
+              onOpenRuntimeSettings={onOpenRuntimeSettings}
+            />
               </>
             )}
 

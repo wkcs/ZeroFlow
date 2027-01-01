@@ -12,7 +12,11 @@ import {
   createV3DemoApprovals,
   createV3DemoOrchestratorTranscripts,
   createV3DemoPlainFlow,
+  deriveMockRuntimeStatus,
+  emitMockCommandsUpdatedAfterSend,
+  enrichMockPluginsV3,
   enrichMockRuntimesV3,
+  guardMockPlainChatSlash,
 } from "./mockRuntimeV3Fixtures";
 import {
   buildMockUsageExport,
@@ -2262,7 +2266,7 @@ const state: {
     },
   ]),
   runtimeConfigs: [],
-  plugins: [
+  plugins: enrichMockPluginsV3([
     {
       name: "zf.hook.builtin",
       version: "0.1.0",
@@ -2357,7 +2361,7 @@ const state: {
       origin: "npm:@zeroflow-community/pr-summary@0.2.0",
       spec: "npm:@zeroflow-community/pr-summary@0.2.0",
     },
-  ],
+  ]),
   pluginExtensions: {
     "zf.ext.pr-summary": {
       plugin_name: "zf.ext.pr-summary",
@@ -4616,6 +4620,7 @@ export const mockBackend = {
       modelId = modelMatch[1];
       cleanMsg = cleanMsg.replace(modelMatch[0], "");
     }
+    guardMockPlainChatSlash(flowRec, cleanMsg);
     if (cleanMsg.trim().startsWith("/")) {
       slashCommand = cleanMsg.trim().split(/\s+/)[0];
     }
@@ -4670,6 +4675,7 @@ export const mockBackend = {
       created_at: now,
     };
     state.transcripts.push(humanMsg, replyMsg);
+    emitMockCommandsUpdatedAfterSend(state.runtimes, flowRec, replyMsg.runtime_id || "claude-code", emitMockBackendEvent);
     return replyMsg;
   },
 
@@ -5816,7 +5822,7 @@ export const mockBackend = {
           display_name: rt.display_name,
           adapter_id: rt.id,
           enabled: true,
-          status: !rt.online ? "offline" : !rt.authenticated ? "need_login" : "ready",
+          status: deriveMockRuntimeStatus(rt, true),
           binary_path: rt.binary_path,
           default_model: rt.models.find((m) => m.is_default)?.id ?? rt.models[0]?.id ?? null,
           default_reasoning_effort:
@@ -5824,6 +5830,9 @@ export const mockBackend = {
           env: {},
           extra_args: [],
           last_scanned_at: new Date().toISOString(),
+          auth_state: rt.auth_state,
+          auth_method: rt.auth_method,
+          login_hint: rt.login_hint,
           scan: rt,
         }));
     }
@@ -5860,13 +5869,7 @@ export const mockBackend = {
         default_reasoning_effort: input.default_reasoning_effort ?? null,
         env: input.env,
         extra_args: input.extra_args,
-        status: !input.enabled
-          ? "disabled"
-          : !list[idx].scan?.online
-            ? "offline"
-            : !list[idx].scan?.authenticated
-              ? "need_login"
-              : "ready",
+        status: deriveMockRuntimeStatus(list[idx].scan, input.enabled),
       };
       state.runtimeConfigs[idx] = updated;
       return updated;

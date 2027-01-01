@@ -709,7 +709,12 @@ export const en = {
   "subagent.status.stopped": "Stopped",
 
   // 多运行时 v3 Phase 2：认证三态、模型折叠变体与 5 组斜杠策略
+  "runtime.authReady": "Ready",
+  "runtime.authNeedLogin": "Login required",
+  "runtime.authOffline": "Offline",
+  "runtime.authDisabled": "Disabled",
   "runtime.authUnknown": "Auth unverified",
+  "runtime.optionConflictCleared": "Cleared conflict: {labels}",
   "runtime.contextTierLabel": "Context",
   "runtime.contextStandard": "Standard",
   "runtime.speedTierLabel": "Speed",
