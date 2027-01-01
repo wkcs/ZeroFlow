@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
 use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, InteractionMode, OptionPatch, OptionUpdateOutcome, PermissionReply,
-    SessionHealth, SessionOpenSpec, TextChunkEvent, TokenUsage, ToolPolicySpec, TurnRequest,
+    PermissionReplyDecision, SessionHealth, SessionOpenSpec, TextChunkEvent, TokenUsage, ToolPolicySpec, TurnRequest,
     TurnTerminalEvent, UserInputRequestEvent,
 };
 use zf_runtime_kit::acp_v3::{pump_event_receiver_to_typed_sender, EventHub};
@@ -29,8 +29,8 @@ use zpf_sdk::contract::TypedSender;
 use crate::permissions::{
     build_codebuddy_permission_control_response, build_deny_control_response,
     build_error_control_response, build_permission_request_event,
-    build_user_input_control_response, check_tool_policy_hard_deny, CODEBUDDY_MODE_DEFAULT,
-    CODEBUDDY_MODE_PLAN,
+    build_user_input_control_response, check_tool_policy_hard_deny, validate_updated_input_json,
+    CODEBUDDY_MODE_DEFAULT, CODEBUDDY_MODE_PLAN,
 };
 use crate::subagent::CodeBuddySubagentTracker;
 use crate::{
@@ -721,8 +721,20 @@ async fn handle_stdout_json_line(core: &Arc<CodeBuddyWarmCore>, v: &Value, raw_t
                         core.hub.emit(ev);
                     }
                 }
+                "task_progress" => {
+                    let evs = {
+                        let mut tracker = core
+                            .subagent_tracker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        tracker.handle_task_progress(v, &turn_id)
+                    };
+                    for ev in evs {
+                        core.hub.emit(ev);
+                    }
+                }
                 "task_notification" | "task_completed" | "task_finished" | "task_stopped"
-                | "task_failed" | "task_progress" => {
+                | "task_failed" => {
                     let evs = {
                         let mut tracker = core
                             .subagent_tracker
@@ -1331,13 +1343,14 @@ impl AgentSessionResource for CodeBuddyWarmSession {
         if !self.core.alive.load(Ordering::SeqCst) || self.core.closing.load(Ordering::SeqCst) {
             return Ok(WitResult::Err("CodeBuddy 会话已关闭".into()));
         }
-        {
-            let active = self
+        // 先在持锁期间预注册 pending_results，避免写入 stdin 后、重获锁前 result 先到引发提前收口
+        let target_turn_id = {
+            let mut active = self
                 .core
                 .active_turn
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let Some(cur) = active.as_ref() else {
+            let Some(cur) = active.as_mut() else {
                 return Ok(WitResult::Err("当前无进行中的 CodeBuddy 轮次可注入 steer".into()));
             };
             if !turn_id.is_empty() && cur.turn_id != turn_id {
@@ -1346,21 +1359,23 @@ impl AgentSessionResource for CodeBuddyWarmSession {
                     cur.turn_id
                 )));
             }
-        }
+            cur.pending_results += 1;
+            cur.turn_id.clone()
+        };
         let bytes = build_codebuddy_user_line(&message, &attachments);
         if let Err(err) = self.core.write_stdin_bytes(&bytes).await {
-            return Ok(WitResult::Err(err));
-        }
-        if let Some(cur) = self
-            .core
-            .active_turn
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-        {
-            if turn_id.is_empty() || cur.turn_id == turn_id {
-                cur.pending_results += 1;
+            if let Some(cur) = self
+                .core
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                if cur.turn_id == target_turn_id {
+                    cur.pending_results = cur.pending_results.saturating_sub(1);
+                }
             }
+            return Ok(WitResult::Err(err));
         }
         Ok(WitResult::Ok(()))
     }
@@ -1415,6 +1430,14 @@ impl AgentSessionResource for CodeBuddyWarmSession {
         request_id: String,
         reply: PermissionReply,
     ) -> zpf_sdk::Result<WitResult<(), String>> {
+        if matches!(
+            reply.decision,
+            PermissionReplyDecision::AllowOnce | PermissionReplyDecision::AllowSession
+        ) {
+            if let Err(err) = validate_updated_input_json(reply.updated_input_json.as_deref()) {
+                return Ok(WitResult::Err(err));
+            }
+        }
         let entry = {
             let mut map = self.core.pending_permissions.lock().await;
             let taken = map.remove(&request_id);
@@ -1589,5 +1612,162 @@ impl AgentSessionResource for CodeBuddyWarmSession {
 
     async fn on_release(&self) {
         self.core.shutdown_all(Some("released".into()), true).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_session_for_test(turn_id: &str) -> CodeBuddyWarmSession {
+        let (hub, event_rx) = EventHub::new();
+        let core = Arc::new(CodeBuddyWarmCore {
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            stdin: Arc::new(Mutex::new(None)),
+            child: Mutex::new(None),
+            pending_control: Arc::new(Mutex::new(PendingControlRpc::new())),
+            next_ctrl_seq: AtomicU64::new(1),
+            next_turn_seq: AtomicU64::new(1),
+            next_perm_seq: AtomicU64::new(1),
+            next_input_seq: AtomicU64::new(1),
+            hub,
+            alive: AtomicBool::new(true),
+            busy: AtomicBool::new(true),
+            closing: AtomicBool::new(false),
+            bound_session_id: std::sync::Mutex::new(None),
+            active_turn: std::sync::Mutex::new(Some(ActiveTurnState::new(turn_id.to_string()))),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_user_inputs: Mutex::new(HashMap::new()),
+            pending_permission_count: AtomicU32::new(0),
+            subagent_tracker: std::sync::Mutex::new(CodeBuddySubagentTracker::new()),
+            current_mode: Mutex::new(CODEBUDDY_MODE_DEFAULT.to_string()),
+            last_non_plan_mode: Mutex::new(CODEBUDDY_MODE_DEFAULT.to_string()),
+            current_model: Mutex::new(None),
+            current_effort: Mutex::new(None),
+            close_gate: Mutex::new(()),
+            resource_guard: std::sync::Mutex::new(None),
+        });
+        CodeBuddyWarmSession {
+            core,
+            event_rx: Mutex::new(Some(event_rx)),
+        }
+    }
+
+    #[tokio::test]
+    async fn codebuddy_steer_turn_preregisters_before_write_and_rolls_back_on_error() {
+        let session = Arc::new(new_session_for_test("cb-turn-1"));
+        let stdin_guard = session.core.stdin.lock().await;
+
+        let s_clone = Arc::clone(&session);
+        let task = tokio::spawn(async move {
+            s_clone
+                .steer_turn("cb-turn-1".into(), "followup".into(), vec![])
+                .await
+                .unwrap()
+        });
+
+        let mut observed = false;
+        for _ in 0..200 {
+            let pending = session
+                .core
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .unwrap()
+                .pending_results;
+            if pending == 2 {
+                observed = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(observed, "steer_turn 必须在调用 write_stdin_bytes 前预注册 pending_results");
+
+        // 释放 stdin 锁，由于 stdin 为 None，写入必然失败并回滚计数
+        drop(stdin_guard);
+        let res = task.await.unwrap();
+        assert!(matches!(res, WitResult::Err(_)));
+        let pending_after = session
+            .core
+            .active_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .unwrap()
+            .pending_results;
+        assert_eq!(pending_after, 1, "写入失败后必须精确回滚 pending_results");
+    }
+
+    #[tokio::test]
+    async fn codebuddy_respond_permission_rejects_invalid_updated_input_and_keeps_pending() {
+        let session = new_session_for_test("cb-turn-1");
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let mut map = session.core.pending_permissions.lock().await;
+            map.insert(
+                "cb-perm-1".into(),
+                PendingPermissionEntry {
+                    turn_id: "cb-turn-1".into(),
+                    tx,
+                },
+            );
+            session
+                .core
+                .pending_permission_count
+                .fetch_add(1, Ordering::SeqCst);
+        }
+
+        let bad_syntax = session
+            .respond_permission(
+                "cb-perm-1".into(),
+                PermissionReply {
+                    decision: PermissionReplyDecision::AllowOnce,
+                    feedback: None,
+                    updated_input_json: Some("{bad".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(bad_syntax, WitResult::Err(msg) if msg.contains("updated_input_json 不是合法 JSON")));
+        assert!(session.core.pending_permissions.lock().await.contains_key("cb-perm-1"));
+        assert_eq!(session.core.pending_permission_count.load(Ordering::SeqCst), 1);
+        assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+
+        let non_object = session
+            .respond_permission(
+                "cb-perm-1".into(),
+                PermissionReply {
+                    decision: PermissionReplyDecision::AllowSession,
+                    feedback: None,
+                    updated_input_json: Some("[1,2]".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(non_object, WitResult::Err(msg) if msg.contains("updated_input_json 不是合法 JSON")));
+        assert!(session.core.pending_permissions.lock().await.contains_key("cb-perm-1"));
+
+        let ok = session
+            .respond_permission(
+                "cb-perm-1".into(),
+                PermissionReply {
+                    decision: PermissionReplyDecision::AllowOnce,
+                    feedback: None,
+                    updated_input_json: Some(r#"{"command":"echo ok"}"#.into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(ok, WitResult::Ok(())));
+        assert!(!session.core.pending_permissions.lock().await.contains_key("cb-perm-1"));
+        assert_eq!(session.core.pending_permission_count.load(Ordering::SeqCst), 0);
+        assert!(rx.try_recv().is_ok());
     }
 }

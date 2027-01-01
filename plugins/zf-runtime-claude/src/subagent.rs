@@ -477,8 +477,12 @@ impl ClaudeSubagentTracker {
         let Some(task_id) = pick_str(v, &["task_id", "agent_id", "subagent_id", "id"])
             .map(ToString::to_string)
             .or_else(|| {
-                pick_str(v, &["tool_use_id"])
-                    .and_then(|t| self.canonical_by_tool_use.get(t).cloned())
+                pick_str(v, &["tool_use_id"]).and_then(|t| {
+                    self.canonical_by_tool_use
+                        .get(t)
+                        .or_else(|| self.provisional_by_tool_use.get(t))
+                        .cloned()
+                })
             })
         else {
             return Vec::new();

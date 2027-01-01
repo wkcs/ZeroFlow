@@ -1,10 +1,12 @@
 //! Claude Code v3 适配器契约测试与专项单元测试（零外网、零真实 `$ZF_HOME`、事件驱动零 `sleep`）。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use zf_contracts::zeroflow_runtime::adapter::{Adapter, AgentSession};
+use tokio::sync::oneshot;
+use zf_contracts::zeroflow_runtime::adapter::{Adapter, AgentSession, AgentSessionResource};
 use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, EnvPair, HookEventKind, HookSpec, InteractionMode, McpServerSpec,
     McpTransport, OptionPatch, OptionUpdateOutcome, PermissionReply, PermissionReplyDecision,
@@ -16,10 +18,11 @@ use zpf_codec::WitResult;
 use zpf_sdk::{InvokeOpts, Result};
 
 use crate::permissions::{
-    build_claude_permission_control_response, check_tool_policy_hard_deny,
-    resolve_claude_permission_modes, CLAUDE_MODE_ACCEPT_EDITS, CLAUDE_MODE_AUTO,
-    CLAUDE_MODE_BYPASS, CLAUDE_MODE_DEFAULT, CLAUDE_MODE_PLAN,
+    build_claude_permission_control_response, check_tool_policy_hard_deny, is_disable_setting,
+    resolve_claude_permission_modes, validate_updated_input_json, CLAUDE_MODE_ACCEPT_EDITS,
+    CLAUDE_MODE_AUTO, CLAUDE_MODE_BYPASS, CLAUDE_MODE_DEFAULT, CLAUDE_MODE_PLAN,
 };
+use crate::session_v3::ClaudeWarmSession;
 use crate::subagent::{ClaudeSubagentTracker, MAX_SUBAGENT_NESTING_DEPTH};
 use crate::{
     build_claude_stream_json_user_line, claude_capabilities, encode_base64,
@@ -258,10 +261,199 @@ fn claude_zero_pollution_control_response_rewrites_destination_to_session_and_fo
     );
     assert_eq!(deny["response"]["response"]["behavior"], "deny");
     assert_eq!(deny["response"]["response"]["interrupt"], false);
-    assert!(deny["response"]["response"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("请改用 --no-run 仅做编译检查"));
+    assert_eq!(
+        deny["response"]["response"]["message"].as_str(),
+        Some("用户拒绝执行 `Bash`：请改用 --no-run 仅做编译检查")
+    );
+
+    // 非法或非对象 updated_input_json 必须 fail-closed 拒绝，绝不回退放行原始输入
+    let bad_allow = build_claude_permission_control_response(
+        "req-4",
+        "Bash",
+        &orig_input,
+        &suggestions,
+        &PermissionReply {
+            decision: PermissionReplyDecision::AllowOnce,
+            feedback: None,
+            updated_input_json: Some("{bad json".into()),
+        },
+    );
+    assert_eq!(bad_allow["response"]["response"]["behavior"], "deny");
+    let non_obj_allow = build_claude_permission_control_response(
+        "req-5",
+        "Bash",
+        &orig_input,
+        &suggestions,
+        &PermissionReply {
+            decision: PermissionReplyDecision::AllowSession,
+            feedback: None,
+            updated_input_json: Some("[1,2,3]".into()),
+        },
+    );
+    assert_eq!(non_obj_allow["response"]["response"]["behavior"], "deny");
+    assert!(validate_updated_input_json(Some(r#"{"command":"ls"}"#)).is_ok());
+    assert!(validate_updated_input_json(Some("   ")).unwrap().is_none());
+}
+
+#[test]
+fn claude_is_disable_setting_handles_truthy_and_falsy_strings() {
+    for raw in [json!(true), json!("disable"), json!("disabled"), json!("true"), json!("on"), json!("1"), json!(" TRUE ")] {
+        assert!(is_disable_setting(Some(&raw)), "应判定为禁用: {raw}");
+    }
+    for raw in [json!(false), json!("false"), json!("off"), json!("0"), json!(" FALSE "), json!(""), json!(0), json!(1)] {
+        assert!(!is_disable_setting(Some(&raw)), "不应判定为禁用: {raw}");
+    }
+    assert!(!is_disable_setting(None));
+
+    // disableBypassPermissionsMode="false" 与 disableAutoMode="0" 不可误过滤对应模式
+    let (modes, _default_mode) = resolve_claude_permission_modes(
+        Some(&json!({
+            "availablePermissionModes": ["default", "acceptEdits", "plan", "auto", "bypassPermissions"],
+            "disableBypassPermissionsMode": "false",
+            "disableAutoMode": "0"
+        })),
+        Some(&json!({
+            "disableBypassPermissionsMode": "off",
+            "disableAutoMode": "false"
+        })),
+        &[],
+        false,
+    );
+    let ids: Vec<&str> = modes.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["default", "acceptEdits", "plan", "auto", "bypassPermissions"]
+    );
+}
+
+#[test]
+fn claude_task_progress_resolves_provisional_tool_use_id() {
+    let mut tracker = ClaudeSubagentTracker::new();
+    let (prov_sid, _) = tracker.resolve_parent_tool_use_id(Some("toolu_prog_1"), "t1");
+    assert_eq!(prov_sid.as_deref(), Some("prov-toolu_prog_1"));
+
+    let progress_evs = tracker.handle_task_progress(
+        &json!({
+            "type": "system",
+            "subtype": "task_progress",
+            "tool_use_id": "toolu_prog_1",
+            "last_tool_name": "Read"
+        }),
+        "t1",
+    );
+    assert!(progress_evs.iter().any(|ev| matches!(
+        ev,
+        AgentEvent::SubagentUpdated(u)
+            if u.subagent_id == "prov-toolu_prog_1"
+                && u.status == SubagentStatus::Running
+                && u.current_action.as_deref() == Some("Read")
+    )));
+}
+
+#[tokio::test]
+async fn claude_steer_turn_preregisters_before_write_and_rolls_back_on_error() {
+    let session = Arc::new(ClaudeWarmSession::new_for_unit_test("t-steer", "orig-uuid", None));
+    let stdin_arc = session.stdin_lock();
+    let stdin_guard = stdin_arc.lock().await;
+
+    let s_clone = Arc::clone(&session);
+    let task = tokio::spawn(async move {
+        s_clone
+            .steer_turn("t-steer".into(), "followup".into(), vec![])
+            .await
+            .unwrap()
+    });
+
+    let mut observed = false;
+    for _ in 0..200 {
+        if let Some((pending, prompts)) = session.active_turn_accounting() {
+            if pending == 2 && prompts.len() == 2 && prompts.contains("orig-uuid") {
+                observed = true;
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(observed, "steer_turn 必须在写入 stdin 前预注册 pending_results 与 followup_uuid");
+
+    drop(stdin_guard);
+    let res = task.await.unwrap();
+    assert!(matches!(res, WitResult::Err(_)));
+
+    let (pending_after, prompts_after) = session.active_turn_accounting().unwrap();
+    assert_eq!(pending_after, 1, "写入失败后必须回滚 pending_results");
+    assert_eq!(prompts_after.len(), 1, "写入失败后必须精确移除 followup_uuid");
+    assert!(prompts_after.contains("orig-uuid"));
+}
+
+#[tokio::test]
+async fn claude_compact_returns_err_when_interrupted() {
+    // 场景 A：TurnOutcome 携带 interrupted=true
+    let (tx1, rx1) = oneshot::channel();
+    let s1 = ClaudeWarmSession::new_for_unit_test("t-cmp-1", "u1", Some(tx1));
+    s1.finish_active_turn_interrupted_for_test(None).await;
+    let res1 = rx1.await.unwrap();
+    assert!(matches!(res1, Err(msg) if msg.contains("会话压缩已中断")));
+
+    // 场景 B：轮次自身已被标记 turn.interrupted=true，收到 Completed(interrupted=false)
+    let (tx2, rx2) = oneshot::channel();
+    let s2 = ClaudeWarmSession::new_for_unit_test("t-cmp-2", "u2", Some(tx2));
+    s2.mark_active_turn_interrupted_for_test();
+    s2.finish_active_turn_completed_for_test(Some("ok".into())).await;
+    let res2 = rx2.await.unwrap();
+    assert!(matches!(res2, Err(msg) if msg.contains("会话压缩已中断")));
+}
+
+#[tokio::test]
+async fn claude_respond_permission_rejects_invalid_updated_input_and_keeps_pending() {
+    let session = ClaudeWarmSession::new_for_unit_test("t-perm", "u-perm", None);
+    let mut rx = session
+        .insert_pending_permission_for_test("perm-1", "t-perm")
+        .await;
+
+    let bad = session
+        .respond_permission(
+            "perm-1".into(),
+            PermissionReply {
+                decision: PermissionReplyDecision::AllowOnce,
+                feedback: None,
+                updated_input_json: Some("{broken".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(bad, WitResult::Err(msg) if msg.contains("updated_input_json 不是合法 JSON")));
+    assert_eq!(session.has_pending_permission_for_test("perm-1").await, (true, 1));
+    assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+
+    let non_obj = session
+        .respond_permission(
+            "perm-1".into(),
+            PermissionReply {
+                decision: PermissionReplyDecision::AllowSession,
+                feedback: None,
+                updated_input_json: Some("42".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(non_obj, WitResult::Err(msg) if msg.contains("updated_input_json 不是合法 JSON")));
+    assert_eq!(session.has_pending_permission_for_test("perm-1").await, (true, 1));
+
+    let ok = session
+        .respond_permission(
+            "perm-1".into(),
+            PermissionReply {
+                decision: PermissionReplyDecision::AllowOnce,
+                feedback: None,
+                updated_input_json: Some(r#"{"command":"echo ok"}"#.into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ok, WitResult::Ok(())));
+    assert_eq!(session.has_pending_permission_for_test("perm-1").await, (false, 0));
+    assert!(rx.try_recv().is_ok());
 }
 
 #[test]

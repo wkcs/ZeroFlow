@@ -1074,6 +1074,135 @@ for raw in sys.stdin:
         }
         let _ = fb_session.close(InvokeOpts::default()).await.unwrap();
         let ctrl_final = std::fs::read_to_string(&ctrl_log).unwrap();
-        assert!(ctrl_final.contains("请先只读检查代码"));
+        assert!(ctrl_final.contains("用户拒绝执行 `Bash`：请先只读检查代码"));
+    }
+
+    #[test]
+    fn codebuddy_task_progress_stays_running_and_terminal_subtypes_derive_default_status() {
+        use crate::subagent::CodeBuddySubagentTracker;
+        use zf_contracts::zeroflow_runtime::types::SubagentStatus;
+
+        let mut tracker = CodeBuddySubagentTracker::new();
+        let _ = tracker.handle_task_started(
+            &json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "task-prog",
+                "description": "Runner"
+            }),
+            "t1",
+        );
+
+        let prog_evs = tracker.handle_task_progress(
+            &json!({
+                "type": "system",
+                "subtype": "task_progress",
+                "task_id": "task-prog",
+                "last_tool_name": "Read"
+            }),
+            "t1",
+        );
+        assert!(
+            prog_evs.iter().any(|ev| matches!(
+                ev,
+                AgentEvent::SubagentUpdated(u)
+                    if u.subagent_id == "task-prog"
+                        && u.status == SubagentStatus::Running
+                        && u.current_action.as_deref() == Some("Read")
+            )),
+            "task_progress 缺少 status 时必须保持 Running"
+        );
+        assert!(
+            !prog_evs.iter().any(|ev| matches!(ev, AgentEvent::SubagentFinished(_))),
+            "task_progress 严禁提前收口为终态"
+        );
+
+        let failed_evs = tracker.handle_task_notification(
+            &json!({ "type": "system", "subtype": "task_failed", "task_id": "task-fail" }),
+            "t1",
+        );
+        assert!(failed_evs.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::SubagentFinished(f)
+                if f.subagent_id == "task-fail" && f.status == SubagentStatus::Failed
+        )));
+
+        let stopped_evs = tracker.handle_task_notification(
+            &json!({ "type": "system", "subtype": "task_stopped", "task_id": "task-stop" }),
+            "t1",
+        );
+        assert!(stopped_evs.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::SubagentFinished(f)
+                if f.subagent_id == "task-stop" && f.status == SubagentStatus::Stopped
+        )));
+
+        let notif_evs = tracker.handle_task_notification(
+            &json!({ "type": "system", "subtype": "task_notification", "task_id": "task-done" }),
+            "t1",
+        );
+        assert!(notif_evs.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::SubagentFinished(f)
+                if f.subagent_id == "task-done" && f.status == SubagentStatus::Completed
+        )));
+
+        let completed_evs = tracker.handle_task_notification(
+            &json!({ "type": "system", "subtype": "task_completed", "task_id": "task-comp" }),
+            "t1",
+        );
+        assert!(completed_evs.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::SubagentFinished(f)
+                if f.subagent_id == "task-comp" && f.status == SubagentStatus::Completed
+        )));
+    }
+
+    #[test]
+    fn codebuddy_permission_control_response_fails_closed_and_formats_deny_feedback() {
+        use crate::permissions::build_codebuddy_permission_control_response;
+
+        let orig = json!({ "command": "cargo test" });
+        let bad_allow = build_codebuddy_permission_control_response(
+            "cb-1",
+            "Bash",
+            &orig,
+            &[],
+            &PermissionReply {
+                decision: PermissionReplyDecision::AllowOnce,
+                feedback: None,
+                updated_input_json: Some("{bad".into()),
+            },
+        );
+        assert_eq!(bad_allow["response"]["response"]["behavior"], "deny");
+
+        let non_obj_allow = build_codebuddy_permission_control_response(
+            "cb-2",
+            "Bash",
+            &orig,
+            &[],
+            &PermissionReply {
+                decision: PermissionReplyDecision::AllowSession,
+                feedback: None,
+                updated_input_json: Some("[]".into()),
+            },
+        );
+        assert_eq!(non_obj_allow["response"]["response"]["behavior"], "deny");
+
+        let deny = build_codebuddy_permission_control_response(
+            "cb-3",
+            "Bash",
+            &orig,
+            &[],
+            &PermissionReply {
+                decision: PermissionReplyDecision::Deny,
+                feedback: Some("先看测试".into()),
+                updated_input_json: None,
+            },
+        );
+        assert_eq!(
+            deny["response"]["response"]["message"].as_str(),
+            Some("用户拒绝执行 `Bash`：先看测试")
+        );
     }
 }

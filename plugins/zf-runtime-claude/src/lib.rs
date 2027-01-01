@@ -815,12 +815,12 @@ async fn probe_control_init(
     ])
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-    .env("DISABLE_AUTOUPDATER", "1");
+    .stderr(Stdio::null());
     for kv in env {
         cmd.env(&kv.key, &kv.value);
     }
+    cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_AUTOUPDATER", "1");
 
     let mut child = cmd.spawn().ok()?;
     let mut stdin = child.stdin.take()?;

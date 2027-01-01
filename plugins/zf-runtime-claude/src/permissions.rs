@@ -132,11 +132,12 @@ pub fn read_claude_settings_value(env: &[EnvPair]) -> Option<Value> {
     serde_json::from_str::<Value>(&raw).ok()
 }
 
-fn is_disable_setting(val: Option<&Value>) -> bool {
+pub(crate) fn is_disable_setting(val: Option<&Value>) -> bool {
     match val {
-        Some(Value::String(s)) => {
-            matches!(s.trim().to_ascii_lowercase().as_str(), "disable" | "disabled" | "false" | "off" | "0")
-        }
+        Some(Value::String(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "disable" | "disabled" | "true" | "on" | "1"
+        ),
         Some(Value::Bool(b)) => *b,
         _ => false,
     }
@@ -599,7 +600,22 @@ pub fn rewrite_permissions_to_session_only(suggestions: &[Value], tool_name: &st
         .collect()
 }
 
-/// 构造回传给 Claude CLI 的 `control_response` 帧（严格执行零污染与拒绝反馈透传）。
+/// 校验审批回包中的 `updated_input_json`；空串或 `None` 返回 `Ok(None)`，非法 JSON 或非对象返回错误（fail-closed）。
+pub fn validate_updated_input_json(
+    updated_input_json: Option<&str>,
+) -> Result<Option<Value>, String> {
+    let Some(raw) = updated_input_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let parsed = serde_json::from_str::<Value>(raw)
+        .map_err(|_| "updated_input_json 不是合法 JSON".to_string())?;
+    if !parsed.is_object() {
+        return Err("updated_input_json 不是合法 JSON（需为对象）".to_string());
+    }
+    Ok(Some(parsed))
+}
+
+/// 构造回传给 Claude CLI 的 `control_response` 帧（严格执行零污染、fail-closed 校验与拒绝反馈透传）。
 pub fn build_claude_permission_control_response(
     claude_request_id: &str,
     tool_name: &str,
@@ -607,20 +623,24 @@ pub fn build_claude_permission_control_response(
     suggestions: &[Value],
     reply: &PermissionReply,
 ) -> Value {
-    let resolved_input = reply
-        .updated_input_json
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .unwrap_or_else(|| original_input.clone());
-
     let inner = match reply.decision {
-        PermissionReplyDecision::AllowOnce => json!({
-            "behavior": "allow",
-            "updatedInput": resolved_input,
-        }),
+        PermissionReplyDecision::AllowOnce => {
+            let resolved_input = match validate_updated_input_json(reply.updated_input_json.as_deref()) {
+                Ok(Some(v)) => v,
+                Ok(None) => original_input.clone(),
+                Err(err) => return build_deny_control_response(claude_request_id, &err, false),
+            };
+            json!({
+                "behavior": "allow",
+                "updatedInput": resolved_input,
+            })
+        }
         PermissionReplyDecision::AllowSession => {
+            let resolved_input = match validate_updated_input_json(reply.updated_input_json.as_deref()) {
+                Ok(Some(v)) => v,
+                Ok(None) => original_input.clone(),
+                Err(err) => return build_deny_control_response(claude_request_id, &err, false),
+            };
             let updated_perms = rewrite_permissions_to_session_only(suggestions, tool_name);
             let mut obj = json!({
                 "behavior": "allow",
@@ -632,13 +652,15 @@ pub fn build_claude_permission_control_response(
             obj
         }
         PermissionReplyDecision::Deny => {
-            let msg = reply
+            let msg = match reply
                 .feedback
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("用户拒绝执行 `{tool_name}`"));
+            {
+                Some(fb) => format!("用户拒绝执行 `{tool_name}`：{fb}"),
+                None => format!("用户拒绝执行 `{tool_name}`"),
+            };
             json!({
                 "behavior": "deny",
                 "message": msg,

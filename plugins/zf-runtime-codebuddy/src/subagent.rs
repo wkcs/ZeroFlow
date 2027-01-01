@@ -376,6 +376,51 @@ impl CodeBuddySubagentTracker {
         events
     }
 
+    /// 处理 `system` `subtype == "task_progress"` 进度帧：默认保持 `Running`，绝不提前收口为终态。
+    pub fn handle_task_progress(&mut self, v: &Value, turn_id: &str) -> Vec<AgentEvent> {
+        let Some(task_id) = pick_str(v, &["task_id", "agent_id", "subagent_id", "id"])
+            .map(ToString::to_string)
+            .or_else(|| {
+                pick_str(v, &["tool_use_id"]).and_then(|t| {
+                    self.canonical_by_tool_use
+                        .get(t)
+                        .or_else(|| self.provisional_by_tool_use.get(t))
+                        .cloned()
+                })
+            })
+        else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        if !self.entries.contains_key(&task_id) {
+            events.extend(self.handle_task_started(v, turn_id));
+        }
+        let status = parse_status(pick_str(v, &["status", "state"]));
+        if let Some(entry) = self.entries.get_mut(&task_id) {
+            if is_terminal(entry.status) {
+                return events;
+            }
+            entry.status = status;
+            if !turn_id.is_empty() {
+                entry.turn_id = turn_id.to_string();
+            }
+        }
+        events.push(AgentEvent::SubagentUpdated(SubagentUpdatedEvent {
+            subagent_id: task_id,
+            turn_id: turn_id.to_string(),
+            status,
+            title: pick_str(v, &["description", "title"]).map(ToString::to_string),
+            current_action: pick_str(v, &["last_tool_name", "current_action"])
+                .map(ToString::to_string),
+            model_id: None,
+            reasoning_effort: None,
+            input_tokens: None,
+            output_tokens: None,
+            tool_calls_count: None,
+        }));
+        events
+    }
+
     pub fn handle_task_notification(&mut self, v: &Value, turn_id: &str) -> Vec<AgentEvent> {
         let Some(task_id) = pick_str(v, &["task_id", "agent_id", "subagent_id", "id"])
             .map(ToString::to_string)
@@ -394,7 +439,15 @@ impl CodeBuddySubagentTracker {
         if !self.entries.contains_key(&task_id) {
             events.extend(self.handle_task_started(v, turn_id));
         }
-        let status = parse_status(pick_str(v, &["status", "state"]).or(Some("completed")));
+        let default_status = match pick_str(v, &["subtype"])
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("task_failed") => "failed",
+            Some("task_stopped") => "stopped",
+            _ => "completed",
+        };
+        let status = parse_status(pick_str(v, &["status", "state"]).or(Some(default_status)));
         if let Some(entry) = self.entries.get_mut(&task_id) {
             if is_terminal(entry.status) {
                 return events;

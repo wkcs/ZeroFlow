@@ -15,7 +15,8 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
 use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, ContextUsageSnapshot, InteractionMode, OptionPatch,
-    OptionUpdateOutcome, PermissionModeDescriptor, PermissionReply, SessionHealth, SessionOpenSpec,
+    OptionUpdateOutcome, PermissionModeDescriptor, PermissionReply, PermissionReplyDecision,
+    SessionHealth, SessionOpenSpec,
     TextChunkEvent, TokenUsage, ToolPolicySpec, TurnRequest, TurnTerminalEvent,
     UserInputRequestEvent,
 };
@@ -31,7 +32,7 @@ use crate::permissions::{
     build_error_control_response, build_permission_request_event, build_permission_mode_ladder,
     build_user_input_control_response, check_tool_policy_hard_deny, current_process_is_root_uid,
     has_is_sandbox_enabled, read_claude_settings_value, resolve_claude_permission_modes,
-    CLAUDE_MODE_BYPASS, CLAUDE_MODE_DEFAULT, CLAUDE_MODE_PLAN,
+    validate_updated_input_json, CLAUDE_MODE_BYPASS, CLAUDE_MODE_DEFAULT, CLAUDE_MODE_PLAN,
 };
 use crate::subagent::ClaudeSubagentTracker;
 use crate::{
@@ -369,6 +370,7 @@ impl ClaudeWarmCore {
         if let Some(done_tx) = turn.compact_done_tx.take() {
             let _ = match &error_msg {
                 Some(e) => done_tx.send(Err(e.clone())),
+                None if interrupted => done_tx.send(Err("会话压缩已中断".into())),
                 None => done_tx.send(Ok(())),
             };
         }
@@ -1836,13 +1838,14 @@ impl AgentSessionResource for ClaudeWarmSession {
             return Ok(WitResult::Err("Claude Code 会话已关闭".into()));
         }
         let followup_uuid = uuid::Uuid::new_v4().to_string();
-        {
-            let active = self
+        // 先在持锁期间预注册计数与 prompt UUID，防止写完 stdin 后、重获锁前 result 先到引发提前收口
+        let target_turn_id = {
+            let mut active = self
                 .core
                 .active_turn
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let Some(cur) = active.as_ref() else {
+            let Some(cur) = active.as_mut() else {
                 return Ok(WitResult::Err("当前无进行中的 Claude 轮次可注入 steer".into()));
             };
             if !turn_id.is_empty() && cur.turn_id != turn_id {
@@ -1851,7 +1854,10 @@ impl AgentSessionResource for ClaudeWarmSession {
                     cur.turn_id
                 )));
             }
-        }
+            cur.pending_results += 1;
+            cur.outstanding_prompts.insert(followup_uuid.clone());
+            cur.turn_id.clone()
+        };
 
         let payload = build_claude_stream_json_user_line(
             &message,
@@ -1860,19 +1866,19 @@ impl AgentSessionResource for ClaudeWarmSession {
             Some("next"),
         );
         if let Err(err) = self.core.write_stdin_bytes(&payload).await {
-            return Ok(WitResult::Err(err));
-        }
-
-        let mut active = self
-            .core
-            .active_turn
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(cur) = active.as_mut() {
-            if turn_id.is_empty() || cur.turn_id == turn_id {
-                cur.pending_results += 1;
-                cur.outstanding_prompts.insert(followup_uuid);
+            let mut active = self
+                .core
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = active.as_mut() {
+                if cur.turn_id == target_turn_id
+                    && cur.outstanding_prompts.remove(&followup_uuid)
+                {
+                    cur.pending_results = cur.pending_results.saturating_sub(1);
+                }
             }
+            return Ok(WitResult::Err(err));
         }
         Ok(WitResult::Ok(()))
     }
@@ -1955,6 +1961,14 @@ impl AgentSessionResource for ClaudeWarmSession {
         request_id: String,
         reply: PermissionReply,
     ) -> zpf_sdk::Result<WitResult<(), String>> {
+        if matches!(
+            reply.decision,
+            PermissionReplyDecision::AllowOnce | PermissionReplyDecision::AllowSession
+        ) {
+            if let Err(err) = validate_updated_input_json(reply.updated_input_json.as_deref()) {
+                return Ok(WitResult::Err(err));
+            }
+        }
         let entry = {
             let mut map = self.core.pending_permissions.lock().await;
             let taken = map.remove(&request_id);
@@ -2256,4 +2270,133 @@ pub(crate) fn prepare_passive_probe_stage(
         br#"{"disableAllHooks":true,"hooks":{}}"#,
     )?;
     Ok((guard, empty_mcp, passive_settings))
+}
+
+#[cfg(test)]
+impl ClaudeWarmSession {
+    pub(crate) fn new_for_unit_test(
+        turn_id: &str,
+        prompt_uuid: &str,
+        compact_done_tx: Option<oneshot::Sender<std::result::Result<(), String>>>,
+    ) -> Self {
+        let (hub, event_rx) = EventHub::new();
+        let core = Arc::new(ClaudeWarmCore {
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            root_blocks_bypass: false,
+            stdin: Arc::new(Mutex::new(None)),
+            child: Mutex::new(None),
+            pending_control: Arc::new(Mutex::new(PendingControlRpc::new())),
+            next_ctrl_seq: AtomicU64::new(1),
+            next_turn_seq: AtomicU64::new(1),
+            next_perm_seq: AtomicU64::new(1),
+            next_input_seq: AtomicU64::new(1),
+            hub,
+            alive: AtomicBool::new(true),
+            busy: AtomicBool::new(true),
+            closing: AtomicBool::new(false),
+            bound_session_id: std::sync::Mutex::new(None),
+            cli_version: std::sync::Mutex::new(None),
+            active_turn: std::sync::Mutex::new(Some(ActiveTurnState::new(
+                turn_id.to_string(),
+                prompt_uuid.to_string(),
+                compact_done_tx,
+            ))),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_user_inputs: Mutex::new(HashMap::new()),
+            pending_permission_count: AtomicU32::new(0),
+            subagent_tracker: std::sync::Mutex::new(ClaudeSubagentTracker::new()),
+            permission_modes: Mutex::new(Vec::new()),
+            current_mode: Mutex::new(CLAUDE_MODE_DEFAULT.to_string()),
+            last_non_plan_mode: Mutex::new(CLAUDE_MODE_DEFAULT.to_string()),
+            current_model: Mutex::new(None),
+            current_effort: Mutex::new(None),
+            close_gate: Mutex::new(()),
+            resource_guard: std::sync::Mutex::new(None),
+        });
+        Self {
+            core,
+            event_rx: Mutex::new(Some(event_rx)),
+        }
+    }
+
+    pub(crate) fn stdin_lock(&self) -> Arc<Mutex<Option<ChildStdin>>> {
+        Arc::clone(&self.core.stdin)
+    }
+
+    pub(crate) fn active_turn_accounting(&self) -> Option<(usize, HashSet<String>)> {
+        self.core
+            .active_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|t| (t.pending_results, t.outstanding_prompts.clone()))
+    }
+
+    pub(crate) async fn insert_pending_permission_for_test(
+        &self,
+        req_id: &str,
+        turn_id: &str,
+    ) -> oneshot::Receiver<PermissionReply> {
+        let (tx, rx) = oneshot::channel();
+        let mut map = self.core.pending_permissions.lock().await;
+        map.insert(
+            req_id.to_string(),
+            PendingPermissionEntry {
+                turn_id: turn_id.to_string(),
+                tx,
+            },
+        );
+        self.core
+            .pending_permission_count
+            .fetch_add(1, Ordering::SeqCst);
+        rx
+    }
+
+    pub(crate) async fn has_pending_permission_for_test(&self, req_id: &str) -> (bool, u32) {
+        let exists = self.core.pending_permissions.lock().await.contains_key(req_id);
+        let count = self.core.pending_permission_count.load(Ordering::SeqCst);
+        (exists, count)
+    }
+
+    pub(crate) async fn finish_active_turn_interrupted_for_test(&self, summary: Option<String>) {
+        self.core
+            .finish_active_turn(
+                None,
+                TurnOutcome::Completed {
+                    summary,
+                    interrupted: true,
+                },
+            )
+            .await;
+    }
+
+    pub(crate) fn mark_active_turn_interrupted_for_test(&self) {
+        if let Some(cur) = self
+            .core
+            .active_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            cur.interrupted = true;
+        }
+    }
+
+    pub(crate) async fn finish_active_turn_completed_for_test(&self, summary: Option<String>) {
+        self.core
+            .finish_active_turn(
+                None,
+                TurnOutcome::Completed {
+                    summary,
+                    interrupted: false,
+                },
+            )
+            .await;
+    }
 }
