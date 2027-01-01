@@ -178,7 +178,7 @@ pub async fn dispatch_rpc(
         }
         "pty_list" => to_json(backend.svc_pty_list().await),
         "ports_list" => {
-            // Task 3 接入 remote_listener 后将自动排除当前活跃监听端口
+            // 未显式传 exclude_port 时，自动排除当前活跃的 ZeroFlow 远程 WSS 监听端口
             #[derive(Deserialize, Default)]
             #[serde(deny_unknown_fields)]
             struct P {
@@ -186,7 +186,55 @@ pub async fn dispatch_rpc(
                 exclude_port: Option<u16>,
             }
             let p: P = parse_optional_params(params)?;
-            to_json(backend.svc_ports_list_async(p.exclude_port).await?)
+            let exclude = p
+                .exclude_port
+                .or_else(|| backend.remote_listener.active_port());
+            to_json(backend.svc_ports_list_async(exclude).await?)
+        }
+        "remote_access_status" => {
+            #[derive(Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct P {}
+            let _: P = parse_optional_params(params)?;
+            to_json(backend.remote_listener.status().await)
+        }
+        "remote_access_configure" => {
+            let input: crate::remote_listener::RemoteAccessConfigureInput =
+                parse_optional_params(params)?;
+            to_json(backend.remote_listener.configure(input).await?)
+        }
+        "remote_access_create_pairing" => {
+            #[derive(Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                #[serde(default)]
+                ttl_secs: Option<u64>,
+            }
+            let p: P = parse_optional_params(params)?;
+            to_json(backend.remote_listener.create_pairing(p.ttl_secs).await?)
+        }
+        "remote_access_list_devices" => {
+            #[derive(Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct P {}
+            let _: P = parse_optional_params(params)?;
+            to_json(backend.remote_listener.list_devices().await)
+        }
+        "remote_access_revoke_device" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                device_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.remote_listener.revoke_device(&p.device_id).await?)
+        }
+        "remote_access_reset_identity" => {
+            #[derive(Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct P {}
+            let _: P = parse_optional_params(params)?;
+            to_json(backend.remote_listener.reset_identity().await?)
         }
         "list_workspaces" => to_json(backend.svc_list_workspaces()?),
         "register_workspace" => {

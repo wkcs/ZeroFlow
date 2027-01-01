@@ -64,6 +64,8 @@ pub struct DaemonStatusDto {
     pub binary_path: Option<String>,
     #[serde(default)]
     pub has_prev_backup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_listener: Option<crate::remote_listener::RemoteAccessStatusDto>,
 }
 
 /// 供 `daemon_logs` RPC 返回的日志尾部快照。
@@ -641,6 +643,9 @@ pub async fn run_daemon(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     backend.start_bot_services(true, shutdown_rx.clone()).await;
+    if let Err(e) = backend.start_remote_listener_if_enabled().await {
+        eprintln!("[zf-daemon] 启动远程 WSS 监听器失败: {e}");
+    }
 
     let connected_clients = Arc::new(AtomicUsize::new(0));
 

@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod notifier;
 pub mod ports;
 pub mod protocol;
+pub mod remote_listener;
 pub mod server;
 pub mod service;
 pub mod state;

@@ -64,6 +64,8 @@ pub struct WorkbenchBackend {
     pub(crate) title_schedule_lock: std::sync::Mutex<()>,
     notify_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     daemon_runtime: Mutex<Option<crate::daemon::DaemonRuntimeState>>,
+    /// 被控端远程配对与 WSS 监听器控制器（默认关闭，零开放端口）
+    pub remote_listener: Arc<crate::remote_listener::RemoteListenerController>,
 }
 
 pub(crate) struct CachedRuntimeCommands {
@@ -238,6 +240,10 @@ impl WorkbenchBackend {
             }
         });
 
+        let remote_listener = Arc::new(crate::remote_listener::RemoteListenerController::new(
+            data_dir.clone(),
+        ));
+
         Ok(Self {
             data_dir,
             builtins_root,
@@ -259,7 +265,18 @@ impl WorkbenchBackend {
             title_schedule_lock: std::sync::Mutex::new(()),
             notify_task: Mutex::new(Some(notify_task)),
             daemon_runtime: Mutex::new(None),
+            remote_listener,
         })
+    }
+
+    /// 将当前 `Arc<WorkbenchBackend>` 弱引用注入远程监听器控制器，使运行时可通过 RPC 热启停 WSS 监听。
+    pub fn bind_remote_listener_backend(self: &Arc<Self>) {
+        self.remote_listener.attach_backend(self);
+    }
+
+    /// 绑定后端弱引用并在配置 `enabled == true` 时启动被控端 WSS 监听器（默认关闭时不开放任何端口）。
+    pub async fn start_remote_listener_if_enabled(self: &Arc<Self>) -> Result<(), String> {
+        self.remote_listener.start_if_enabled(Arc::clone(self)).await
     }
 
     /// 绑定 `zf daemon` 运行态句柄（仅由 `daemon::run_daemon` 调用）。
@@ -313,6 +330,7 @@ impl WorkbenchBackend {
             .filter(|p| p.alive)
             .count();
         let (binary_path, has_prev_backup) = crate::daemon::current_binary_backup_info();
+        let remote_listener = Some(self.remote_listener.status().await);
 
         if let Some((info, connected_clients)) = runtime_snapshot {
             let uptime_secs = chrono::DateTime::parse_from_rfc3339(&info.started_at)
@@ -337,6 +355,7 @@ impl WorkbenchBackend {
                 active_ptys,
                 binary_path,
                 has_prev_backup,
+                remote_listener,
             }
         } else {
             crate::daemon::DaemonStatusDto {
@@ -357,6 +376,7 @@ impl WorkbenchBackend {
                 active_ptys,
                 binary_path,
                 has_prev_backup,
+                remote_listener,
             }
         }
     }
@@ -653,6 +673,7 @@ impl WorkbenchBackend {
     }
 
     pub async fn shutdown(self) {
+        self.remote_listener.stop().await;
         if let Some(handle) = self.notify_task.lock().await.take() {
             handle.abort();
         }
@@ -669,6 +690,7 @@ impl WorkbenchBackend {
     }
 
     pub async fn shutdown_shared(&self) {
+        self.remote_listener.stop().await;
         if let Some(handle) = self.notify_task.lock().await.take() {
             handle.abort();
         }
