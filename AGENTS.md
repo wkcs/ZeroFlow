@@ -6,14 +6,21 @@
 
 ---
 
-## 一、核心架构理念与工程品味
+## 一、ZeroFlow 核心设计理念（最高优先级）
 
-- **技术栈与底座**：Rust Workspace（`zf-contracts`、`zf-runtime-kit`、`zf-store`、`zf-vault`、`zf-host`、`zf-cli`、`zf-engine`、`zf-market`、`zf-orchestrator`、`zf-bot`、`zf-usage`、`zf-workbench`）+ ZeroPluginFW v2（ZPF）+ Tauri v2 + React 19 + TypeScript + Vite（桌面端位于 `apps/desktop/`）。
-- **核心支柱（见 `docs/adr/README.md` ADR-001~012）**：
-  1. **确定性引擎与语义编排双核分离**：状态机流转、DAG 调度、环检测、Worktree 隔离、快照与客观校验 100% 由 Rust 引擎确定性执行；编排 Agent 专注对话与语义决策。
-  2. **CLI 优先 + 极简 3 工具 UI MCP**：编排与运行主干走 `zf` CLI，仅人机阻塞交互保留 `zeroflow-ui`（`zf_ask` / `zf_review_request` / `zf_permission_request`）。
-  3. **宿主真相金库 + 工作区只读镜像**：唯一真相存于 `$ZF_HOME/vaults/`，工作区 `.zeroflow/` 仅作单向镜像。
-  4. **零端口面与分层插件**：不监听任何 TCP/UDP 端口（本地用户级 IPC）；仅静态链接 3 个核心必须插件（`zf-hook-builtin`、`zf-vcs-git`、`zf-checker-builtin`），其余 `plugins/*` 动态热加载，`official-plugins/*.zfw` 独立版本化。
+> **以动态工作流为核心：确定性归引擎，语义归模型，边界靠物理锁，能力皆可插拔。**
+> 设计理念永远排在第一位；凡违背本节任一条的局部捷径，一律禁止。
+
+1. **Core 领域无关，给原语不写死角色**：内核不含研发专属假设，Bot 只给正交能力原语，不预定义角色枚举。
+2. **确定性归引擎，语义归模型**：流转、调度、隔离、快照与客观校验归 Rust 引擎，LLM 只做语义决策与人机沟通。
+3. **边界靠物理锁，不靠 Prompt 祈祷**：权限、只读隔离与原生交互收口靠 Harness 与 Hook 硬拦，不靠长提示词口头约束。
+4. **交付件贯通全链路，宿主金库为唯一真相**：真相存于 `$ZF_HOME/vaults/`，`.zeroflow/` 仅作只读镜像；先黑匣子与可评测，再谈可回滚的 RSI 进化。
+5. **CLI 优先、零端口面、无头常驻**：主干走 `zf` CLI（强 UI 阻塞交互限 3 工具 MCP）；`zf daemon` 单例常驻且零 TCP/UDP 监听；Bot 位于工作流之上并 100% 复用 BYOS Runtime。
+6. **开放插拔，沉静克制**：仅静联 3 个核心插件，其余经 ZPF v2 与 `.zfw` 动态扩展；界面外壳彻底安静，把注意力还给工作流与决策本身。
+
+### 技术栈与工程品味
+
+- **技术底座**：Rust Workspace（`zf-contracts`、`zf-runtime-kit`、`zf-store`、`zf-vault`、`zf-host`、`zf-cli`、`zf-engine`、`zf-market`、`zf-orchestrator`、`zf-bot`、`zf-usage`、`zf-workbench`）+ ZeroPluginFW v2（ZPF）+ Tauri v2 + React 19 + TypeScript + Vite（桌面端位于 `apps/desktop/`）；历史决策详见 [`docs/adr/README.md`](docs/adr/README.md)（ADR-001~012）。
 - **工程品味准则**：
   - **先修根因再加 UI**：优先更好默认值、自动检测或消除混乱状态，不为罕见边界劣化日常视图或堆砌开关与警告。
   - **边界一次校验**：在 Tauri IPC、远端 RPC、CLI、文件反序列化入口做严格校验，内部传递强类型，避免内层层层重复防御。

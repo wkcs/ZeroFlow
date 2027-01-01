@@ -7,7 +7,7 @@ description: Use before committing changes, finishing a feature or bugfix branch
 
 ## 核心原则
 
-**不遗漏任一受影响切面、不跳过新鲜机械验证、不混杂无关改动、不隐瞒未测路径或代价，并严格衔接发版与 Git 红线。**
+**设计理念永远排在第一位；不违背核心第一性原理、不遗漏任一受影响切面、不跳过新鲜机械验证、不混杂无关改动、不隐瞒未测路径或代价，并严格衔接发版与 Git 红线。**
 
 ---
 
@@ -19,10 +19,11 @@ description: Use before committing changes, finishing a feature or bugfix branch
 - 确认未误触 `builtins/`、`official-plugins/`（除非任务明确要求）及用户生产 `$ZF_HOME`；
 - 确认未引入个人本机路径、真实凭据、Token 或私密主机名。
 
-### 第 2 步：核对 ZeroFlow 多面一致性矩阵（按改动按需逐项勾选）
+### 第 2 步：核对设计理念与多面一致性矩阵（按改动按需逐项勾选）
 
 | 改动触发条件 | 必须同步核对项 |
 | --- | --- |
+| **所有架构 / 功能 / UI 改动（最高优先级）** | 核对根 `AGENTS.md` 第一章六条设计理念：未向 Core 倒灌领域硬编码或写死 Bot 角色、未用 Prompt 替代物理 Harness 锁、未新增 TCP/UDP 监听端口、未自建 LLM 客户端、未把 `.zeroflow/` 当可写真相源、界面外壳安静无 AI 味废话 |
 | 新增/修改后端能力或协议字段 | Rust Service（`zf-workbench`）↔ Tauri `commands.rs` ↔ 远端 SSH/WSL RPC（`src-tauri/src/remote/`）↔ 前端 `api.ts` & `types.ts` ↔ 浏览器预览 `mockBackend.ts`（或 `mockBotBackend.ts`） |
 | 修改 SQLite 表结构（`zf-store` / `zf-usage` / `zf-bot`） | 同步补齐既有 `ALTER TABLE ... ADD COLUMN` 幂等迁移 + 旧库升级单元测试（绝不只改 `CREATE TABLE`） |
 | 新增/修改用户可见 UI 文案 | 同步更新 `apps/desktop/src/i18n/messages/zh-Hans.ts` 与 `en.ts`，且符合反话痨文案预算 |
@@ -79,6 +80,7 @@ node scripts/version.mjs check
 
 | 常见借口 | 事实与硬性要求 |
 | --- | --- |
+| “先在 Core 写死一个研发角色 / Bot 枚举 / 本地 HTTP 端口凑合上线” | **设计理念永远是第一位**：违背 Core 领域无关、提供能力不定义角色、零端口面或物理 Harness 锁的捷径会腐化整个底座，一律禁止。 |
 | “远端 SSH RPC 和 `mockBackend` 下次再补，先提本地版本” | 遗留断层极易让远端窗口和浏览器预览直接崩溃；必须在同一次改动中对齐或给出明确受控错误处理。 |
 | “把业务代码、版本号修改和 `git tag` 打包一次提交更快” | 违反 `version-release` 硬隔离规则，且手改版本号会漏掉 21+ 处锁步清单导致 CI `verify-version` 门禁失败。 |
 | “只在 `CREATE TABLE` 加了新列，本地删库重跑没报错” | 老用户升级不会删库，打开即报 `no such column` 崩溃；必须补幂等 `ALTER TABLE` 迁移并用旧表测试验证。 |
