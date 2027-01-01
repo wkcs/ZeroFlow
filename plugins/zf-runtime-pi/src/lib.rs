@@ -1,31 +1,39 @@
-//! Pi Coding Agent CLI Runtime 适配器（`pi --mode rpc` JSONL 长连接协议）。
+//! Pi Coding Agent CLI Runtime v3 适配器（`zeroflow:runtime@3.0.0`，`pi --mode rpc` 长驻热会话）。
+//! 支持跨轮复用 `pi --mode rpc` 进程、`set_model`/`set_thinking_level` 热更新、
+//! 诚实的 HookEnforced 托管权限模式（`default` / `accept-edits` / `full-access`）、
+//! 符号链接逃逸与 `.git` 写物理锁守护及 `pi-subagents` 结构化子代理事件解析。
+
+pub mod materialize;
+pub mod session_v3;
+pub mod subagent;
+
+#[cfg(test)]
+mod tests_v3;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
-use tokio::sync::{Mutex, Notify};
-use zf_contracts::zeroflow_runtime::adapter::{
-    self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
-};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, ModelDescriptor,
-    RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TokenUsage,
-    TransportMode,
+    AttachmentItem, EnvPair, HookCapabilities, ModelDescriptor, RuntimeCapability, RuntimeInfo,
+    SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode, TransportMode,
 };
-mod materialize;
-
-use crate::materialize::{merge_pi_mcp_json, render_pi_hook_extension_mjs};
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
     configure_isolated_command, find_binary_with_extra_dirs, kill_process_tree,
     read_cli_version_raw, run_isolated_probe_command,
 };
+use zpf_codec::WitResult;
+use zpf_sdk::prelude::*;
+
+use crate::materialize::{merge_pi_mcp_json, render_pi_hook_extension_mjs};
+use crate::session_v3::{normalize_pi_permission_mode, pi_permission_modes, PiWarmSession};
+
+const PI_BIN_CANDIDATES: &[&str] = &["pi"];
 
 fn pi_extra_bin_dirs() -> Vec<PathBuf> {
     std::env::var_os("HOME")
@@ -33,22 +41,27 @@ fn pi_extra_bin_dirs() -> Vec<PathBuf> {
         .map(|h| vec![PathBuf::from(h).join(".pi/agent/bin")])
         .unwrap_or_default()
 }
-use zpf_codec::WitResult;
-use zpf_sdk::contract::TypedSender;
-use zpf_sdk::prelude::*;
 
-const PI_BIN_CANDIDATES: &[&str] = &["pi"];
-
-/// 生成诚实的 Pi CLI 运行时能力声明（按本机实测决定是否开启内置 MCP，避免旧版/社区版 Pi 误报）。
+/// 生成诚实的 Pi CLI v3 运行时能力声明（按本机实测决定是否开启内置 MCP，绝不虚标正交 Plan 或单子代理停止）。
 pub fn pi_capabilities(supports_mcp: bool, supports_reasoning_effort: bool) -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::AppServer,
         supports_resume: true,
+        supports_fork: false,
         supports_followup: true,
+        steering: SteeringMode::InjectLive,
         supports_mcp,
         supports_tool_policy: true,
         supports_reasoning_effort,
         supports_compact: true,
+        supports_compact_instructions: true,
+        supports_context_usage: true,
+        supports_orthogonal_plan: false,
+        supports_native_subagents: true,
+        supports_stop_subagent: false,
+        supports_live_option_update: true,
+        supports_live_permission_callback: true,
+        supports_user_input_callback: true,
         skill_delivery: SkillDeliveryMode::NativeRoots,
         instructions_each_start: true,
         hooks: HookCapabilities {
@@ -60,7 +73,7 @@ pub fn pi_capabilities(supports_mcp: bool, supports_reasoning_effort: bool) -> R
     }
 }
 
-/// 根据 `pi --help` 文本判断当前 CLI 是否内置官方 MCP 支持（如 `@earendil-works/pi-coding-agent` 提供的 `pi mcp` / `--no-mcp`）。
+/// 根据 `pi --help` 文本判断当前 CLI 是否内置官方 MCP 支持（如 `--no-mcp` / `pi mcp`）。
 pub fn help_indicates_builtin_mcp(help_text: &str) -> bool {
     let lower = help_text.to_ascii_lowercase();
     lower.contains("--no-mcp") || lower.contains("pi mcp ") || lower.contains("\n  pi mcp\t")
@@ -103,14 +116,16 @@ fn resolve_user_pi_agent_dir(req_env: &[EnvPair]) -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".pi").join("agent"))
 }
 
-struct PreparedPiLaunch {
+pub(crate) struct PreparedPiLaunch {
+    /// 声明在 `_fallback_stage` 之前，确保先无跟随清理 Overlay 再删兜底临时目录
     _overlay: Option<OverlayGuard>,
-    args: Vec<String>,
-    env: Vec<(String, String)>,
+    pub(crate) args: Vec<String>,
+    pub(crate) env: Vec<(String, String)>,
+    pub(crate) mode_file_path: PathBuf,
     _fallback_stage: FallbackStageGuard,
 }
 
-struct FallbackStageGuard(Option<PathBuf>);
+pub(crate) struct FallbackStageGuard(pub(crate) Option<PathBuf>);
 
 impl Drop for FallbackStageGuard {
     fn drop(&mut self) {
@@ -134,7 +149,7 @@ fn dedup_env_pairs(pairs: &[EnvPair]) -> Vec<(String, String)> {
 }
 
 /// 轻量无外部依赖 Base64 编码器，用于向 Pi RPC `images` 载荷传递图片附件。
-fn encode_base64(input: &[u8]) -> String {
+pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -159,7 +174,10 @@ fn encode_base64(input: &[u8]) -> String {
 }
 
 /// 从附件中提取图片作为 Pi RPC `ImageContent` 数组，非图片附件以路径提示拼入正文。
-fn prepare_pi_message_and_images(prompt: &str, attachments: &[AttachmentItem]) -> (String, Vec<Value>) {
+pub(crate) fn prepare_pi_message_and_images(
+    prompt: &str,
+    attachments: &[AttachmentItem],
+) -> (String, Vec<Value>) {
     let mut msg = prompt.to_string();
     let mut images = Vec::new();
     let mut non_images = Vec::new();
@@ -190,6 +208,33 @@ fn prepare_pi_message_and_images(prompt: &str, attachments: &[AttachmentItem]) -
         }
     }
     (msg, images)
+}
+
+pub(crate) fn extract_pi_tool_result_text(result: &Value) -> String {
+    if let Some(arr) = result.get("content").and_then(Value::as_array) {
+        let parts: Vec<String> = arr
+            .iter()
+            .filter_map(|item| {
+                if item.get("type").and_then(Value::as_str) == Some("text") {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !parts.is_empty() {
+            return parts.join("\n");
+        }
+    }
+    if result.is_null() {
+        String::new()
+    } else if let Some(s) = result.as_str() {
+        s.to_string()
+    } else {
+        result.to_string()
+    }
 }
 
 /// 解析 Pi RPC `get_available_models` 响应数据。
@@ -251,6 +296,7 @@ pub fn parse_pi_rpc_models(data: &Value) -> Vec<ModelDescriptor> {
             is_default: false,
             default_reasoning_effort: None,
             supported_reasoning_efforts: efforts,
+            options: Vec::new(),
         });
     }
     out
@@ -359,9 +405,11 @@ async fn probe_pi_rpc_catalog(
     result
 }
 
-/// 构造 `pi --mode rpc` 启动参数、受管 `PI_CODING_AGENT_DIR` MCP Overlay 与 Hook 扩展文件。
-fn prepare_pi_launch(req: &ExecRequest) -> std::result::Result<PreparedPiLaunch, String> {
-    let raw_stage = req.stage_dir.trim();
+/// 构造 `pi --mode rpc` 启动参数、受管 `PI_CODING_AGENT_DIR` MCP Overlay 与始终启用的物理锁 Hook 扩展。
+pub(crate) fn prepare_pi_launch(
+    spec: &SessionOpenSpec,
+) -> std::result::Result<PreparedPiLaunch, String> {
+    let raw_stage = spec.stage_dir.trim();
     let (stage_dir, fallback_guard) = if !raw_stage.is_empty() {
         let dir = PathBuf::from(raw_stage);
         std::fs::create_dir_all(&dir)
@@ -380,8 +428,7 @@ fn prepare_pi_launch(req: &ExecRequest) -> std::result::Result<PreparedPiLaunch,
 
     let mut args = vec!["--mode".to_string(), "rpc".to_string()];
 
-    // 若指定恢复会话路径则使用 `--session <path>`；否则由 Pi 持久化到默认会话目录并通过 get_state 回传 sessionFile
-    if let Some(rsid) = req
+    if let Some(rsid) = spec
         .resume_session_id
         .as_deref()
         .map(str::trim)
@@ -391,11 +438,11 @@ fn prepare_pi_launch(req: &ExecRequest) -> std::result::Result<PreparedPiLaunch,
         args.push(rsid.to_string());
     }
 
-    if !req.model.trim().is_empty() && req.model != "default" {
+    if !spec.model.trim().is_empty() && spec.model != "default" {
         args.push("--model".to_string());
-        args.push(req.model.trim().to_string());
+        args.push(spec.model.trim().to_string());
     }
-    if let Some(eff) = req
+    if let Some(eff) = spec
         .reasoning_effort
         .as_deref()
         .map(str::trim)
@@ -405,15 +452,15 @@ fn prepare_pi_launch(req: &ExecRequest) -> std::result::Result<PreparedPiLaunch,
         args.push(eff.to_string());
     }
 
-    if !req.system_prompt.trim().is_empty() {
+    if !spec.system_prompt.trim().is_empty() {
         let sp_path = stage_dir.join("pi-system-prompt.md");
-        std::fs::write(&sp_path, req.system_prompt.as_bytes())
+        std::fs::write(&sp_path, spec.system_prompt.as_bytes())
             .map_err(|e| format!("写入 Pi 系统提示词文件失败: {e}"))?;
         args.push("--append-system-prompt".to_string());
         args.push(sp_path.display().to_string());
     }
 
-    for sr in &req.skill_roots {
+    for sr in &spec.skill_roots {
         let dir = sr.root_dir.trim();
         if !dir.is_empty() {
             args.push("--skill".to_string());
@@ -421,40 +468,47 @@ fn prepare_pi_launch(req: &ExecRequest) -> std::result::Result<PreparedPiLaunch,
         }
     }
 
-    // 注入受管 Pi Hook 桥接扩展（落盘于 stage_dir，通过 `--extension` 临时加载，绝不污染 `~/.pi`）
-    if !req.hooks.is_empty() {
-        let ext_path = stage_dir.join("zf-hook-ext.mjs");
-        let ext_src = render_pi_hook_extension_mjs(&req.hooks);
-        std::fs::write(&ext_path, ext_src.as_bytes())
-            .map_err(|e| format!("写入 Pi Hook 扩展文件失败: {e}"))?;
-        args.push("--extension".to_string());
-        args.push(ext_path.display().to_string());
-    }
+    // 始终注入受管 Pi 物理锁 + Hook 桥接扩展（落盘于 stage_dir，绝不污染 `~/.pi`）
+    let ext_path = stage_dir.join("zf-hook-ext.mjs");
+    let ext_src = render_pi_hook_extension_mjs(&spec.hooks);
+    std::fs::write(&ext_path, ext_src.as_bytes())
+        .map_err(|e| format!("写入 Pi Hook 扩展文件失败: {e}"))?;
+    args.push("--extension".to_string());
+    args.push(ext_path.display().to_string());
+
+    // 写入动态权限模式状态文件，供 update_options 热切换同步至扩展
+    let effective_mode = normalize_pi_permission_mode(spec.permission_mode.as_deref());
+    let mode_file_path = stage_dir.join("zf-pi-mode.json");
+    std::fs::write(
+        &mode_file_path,
+        json!({ "mode": effective_mode }).to_string(),
+    )
+    .map_err(|e| format!("写入 Pi 权限模式文件失败: {e}"))?;
 
     // 根据 tool_policy 约束 Pi 内置工具集合
     let mut tools = vec!["read", "grep", "find", "ls"];
-    if req.tool_policy.allow_file_write {
+    if spec.tool_policy.allow_file_write {
         tools.push("edit");
         tools.push("write");
     }
-    if req.tool_policy.allow_shell {
+    if spec.tool_policy.allow_shell {
         tools.push("bash");
     }
     args.push("--tools".to_string());
     args.push(tools.join(","));
 
-    for arg in &req.extra_args {
+    for arg in &spec.extra_args {
         let trimmed = arg.trim();
         if !trimmed.is_empty() {
             args.push(trimmed.to_string());
         }
     }
 
-    let mut env = dedup_env_pairs(&req.env);
+    let mut env = dedup_env_pairs(&spec.env);
 
-    // 若需要注入受管 MCP Server，构造 PI_CODING_AGENT_DIR Overlay，只读继承 ~/.pi/agent/* 并合并写入 mcp.json（0600），绝不污染原目录
-    let overlay_opt = if !req.mcp_servers.is_empty() {
-        let source_dir = resolve_user_pi_agent_dir(&req.env);
+    // 若需要注入受管 MCP Server，构造 PI_CODING_AGENT_DIR Overlay，只读继承 ~/.pi/agent/* 并合并写入 mcp.json（0600）
+    let overlay_opt = if !spec.mcp_servers.is_empty() {
+        let source_dir = resolve_user_pi_agent_dir(&spec.env);
         let overlay_dir = stage_dir.join("overlay-pi-agent");
         let overlay = OverlayGuard::prepare(&OverlayOptions {
             source_dir: source_dir.clone(),
@@ -472,7 +526,7 @@ fn prepare_pi_launch(req: &ExecRequest) -> std::result::Result<PreparedPiLaunch,
         let user_mcp_raw = source_dir
             .as_ref()
             .and_then(|src| std::fs::read_to_string(src.join("mcp.json")).ok());
-        let merged_mcp = merge_pi_mcp_json(user_mcp_raw.as_deref(), &req.mcp_servers);
+        let merged_mcp = merge_pi_mcp_json(user_mcp_raw.as_deref(), &spec.mcp_servers);
         let bytes = serde_json::to_vec_pretty(&merged_mcp)
             .map_err(|e| format!("序列化 Pi Overlay mcp.json 失败: {e}"))?;
         overlay
@@ -491,7 +545,27 @@ fn prepare_pi_launch(req: &ExecRequest) -> std::result::Result<PreparedPiLaunch,
 
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "pi".into());
     upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "flat".into());
-    let zf_bin = req.tool_policy.zf_bin_path.trim();
+    upsert_env_case_insensitive(&mut env, "ZF_WORKSPACE_ROOT".into(), spec.cwd.clone());
+    upsert_env_case_insensitive(
+        &mut env,
+        "ZF_PI_PERMISSION_MODE".into(),
+        effective_mode.to_string(),
+    );
+    upsert_env_case_insensitive(
+        &mut env,
+        "ZF_PI_MODE_FILE".into(),
+        mode_file_path.display().to_string(),
+    );
+    upsert_env_case_insensitive(
+        &mut env,
+        "ZF_ALLOW_FILE_WRITE".into(),
+        if spec.tool_policy.allow_file_write {
+            "1".into()
+        } else {
+            "0".into()
+        },
+    );
+    let zf_bin = spec.tool_policy.zf_bin_path.trim();
     if !zf_bin.is_empty()
         && !env
             .iter()
@@ -499,7 +573,7 @@ fn prepare_pi_launch(req: &ExecRequest) -> std::result::Result<PreparedPiLaunch,
     {
         upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
     }
-    if !req.tool_policy.allow_shell {
+    if !spec.tool_policy.allow_shell {
         upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
     } else if !env
         .iter()
@@ -507,469 +581,17 @@ fn prepare_pi_launch(req: &ExecRequest) -> std::result::Result<PreparedPiLaunch,
     {
         upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
     }
+
     Ok(PreparedPiLaunch {
         _overlay: overlay_opt,
         args,
         env,
+        mode_file_path,
         _fallback_stage: fallback_guard,
     })
 }
 
-struct PiRpcState {
-    stdin: Option<ChildStdin>,
-    is_streaming: bool,
-    closed: bool,
-}
-
-struct PiSession {
-    req: ExecRequest,
-    binary: PathBuf,
-    next_id: AtomicU64,
-    child: Arc<Mutex<Option<tokio::process::Child>>>,
-    rpc_state: Arc<Mutex<PiRpcState>>,
-    cancelled: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
-}
-
-impl PiSession {
-    fn new(req: ExecRequest, binary: PathBuf) -> Self {
-        Self {
-            req,
-            binary,
-            next_id: AtomicU64::new(1),
-            child: Arc::new(Mutex::new(None)),
-            rpc_state: Arc::new(Mutex::new(PiRpcState {
-                stdin: None,
-                is_streaming: false,
-                closed: false,
-            })),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            cancel_notify: Arc::new(Notify::new()),
-        }
-    }
-
-    fn alloc_id(&self) -> String {
-        format!("req-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
-    }
-
-    async fn send_rpc_line(&self, payload: &Value) -> std::result::Result<(), String> {
-        let mut st = self.rpc_state.lock().await;
-        if st.closed {
-            return Err("Pi RPC 会话已关闭".into());
-        }
-        let Some(stdin) = st.stdin.as_mut() else {
-            return Err("Pi RPC stdin 不可用".into());
-        };
-        let mut bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-        bytes.push(b'\n');
-        stdin.write_all(&bytes).await.map_err(|e| e.to_string())?;
-        stdin.flush().await.map_err(|e| e.to_string())
-    }
-
-    async fn close_and_kill(&self) {
-        let _ = self.send_rpc_line(&json!({ "type": "abort" })).await;
-        {
-            let mut st = self.rpc_state.lock().await;
-            st.closed = true;
-            st.stdin = None;
-        }
-        if let Some(mut c) = self.child.lock().await.take() {
-            kill_process_tree(&mut c).await;
-        }
-    }
-}
-
-fn extract_pi_tool_result_text(result: &Value) -> String {
-    if let Some(arr) = result.get("content").and_then(Value::as_array) {
-        let parts: Vec<String> = arr
-            .iter()
-            .filter_map(|item| {
-                if item.get("type").and_then(Value::as_str) == Some("text") {
-                    item.get("text").and_then(Value::as_str).map(ToString::to_string)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !parts.is_empty() {
-            return parts.join("\n");
-        }
-    }
-    if result.is_null() {
-        String::new()
-    } else if let Some(s) = result.as_str() {
-        s.to_string()
-    } else {
-        result.to_string()
-    }
-}
-
-#[zpf_sdk::async_trait]
-impl AgentSessionResource for PiSession {
-    async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
-        if self.cancelled.load(Ordering::SeqCst) {
-            let _ = out.end();
-            return Ok(());
-        }
-
-        let launch = match prepare_pi_launch(&self.req) {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = out.send(&AgentEvent::Failed(err)).await;
-                let _ = out.end();
-                return Ok(());
-            }
-        };
-
-        let mut cmd = Command::new(&self.binary);
-        cmd.current_dir(&self.req.cwd)
-            .args(&launch.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_isolated_command(&mut cmd);
-        for (k, v) in &launch.env {
-            cmd.env(k, v);
-        }
-
-        let mut spawned = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = out
-                    .send(&AgentEvent::Failed(format!("启动 `pi --mode rpc` 失败: {e}")))
-                    .await;
-                let _ = out.end();
-                return Ok(());
-            }
-        };
-
-        let (Some(stdin), Some(stdout)) = (spawned.stdin.take(), spawned.stdout.take()) else {
-            kill_process_tree(&mut spawned).await;
-            let _ = out
-                .send(&AgentEvent::Failed("pi stdio 管道不可用".into()))
-                .await;
-            let _ = out.end();
-            return Ok(());
-        };
-        let stderr_handle = spawned.stderr.take().map(|mut err| {
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                while let Ok(n) = err.read(&mut chunk).await {
-                    if n == 0 {
-                        break;
-                    }
-                    if buf.len() < 16_384 {
-                        let remain = 16_384 - buf.len();
-                        buf.extend_from_slice(&chunk[..n.min(remain)]);
-                    }
-                }
-                String::from_utf8_lossy(&buf).trim().to_string()
-            })
-        });
-        {
-            let mut st = self.rpc_state.lock().await;
-            st.stdin = Some(stdin);
-            st.is_streaming = true;
-            st.closed = false;
-        }
-        *self.child.lock().await = Some(spawned);
-
-        // 1. 查询当前 sessionFile 用于持久化恢复绑定
-        let state_id = self.alloc_id();
-        let _ = self
-            .send_rpc_line(&json!({ "id": state_id, "type": "get_state" }))
-            .await;
-
-        // 2. 处理原生 /compact 或普通 prompt
-        let trimmed_prompt = self.req.prompt.trim();
-        let is_compact = trimmed_prompt.eq_ignore_ascii_case("/compact")
-            || trimmed_prompt
-                .to_ascii_lowercase()
-                .starts_with("/compact ");
-        let primary_req_id = self.alloc_id();
-        let send_res = if is_compact {
-            let instructions = trimmed_prompt
-                .strip_prefix("/compact")
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let mut cmd_obj = json!({ "id": primary_req_id, "type": "compact" });
-            if let Some(inst) = instructions {
-                cmd_obj["customInstructions"] = json!(inst);
-            }
-            self.send_rpc_line(&cmd_obj).await
-        } else {
-            let (msg, images) = prepare_pi_message_and_images(&self.req.prompt, &self.req.attachments);
-            let mut cmd_obj = json!({
-                "id": primary_req_id,
-                "type": "prompt",
-                "message": msg,
-            });
-            if !images.is_empty() {
-                cmd_obj["images"] = Value::Array(images);
-            }
-            self.send_rpc_line(&cmd_obj).await
-        };
-        if let Err(err) = send_res {
-            self.close_and_kill().await;
-            let _ = out.send(&AgentEvent::Failed(err)).await;
-            let _ = out.end();
-            return Ok(());
-        }
-
-        let mut lines = BufReader::new(stdout).lines();
-        let mut terminal_sent = false;
-        let mut last_error: Option<String> = None;
-
-        loop {
-            let cancel_notified = self.cancel_notify.notified();
-            tokio::pin!(cancel_notified);
-            cancel_notified.as_mut().enable();
-            if self.cancelled.load(Ordering::SeqCst) {
-                break;
-            }
-            let line = tokio::select! {
-                biased;
-                _ = &mut cancel_notified => break,
-                res = lines.next_line() => match res {
-                    Ok(Some(l)) => l,
-                    Ok(None) | Err(_) => break,
-                },
-            };
-
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
-            match ev_type {
-                "response" => {
-                    let rid = v.get("id").and_then(Value::as_str).unwrap_or("");
-                    let success = v.get("success").and_then(Value::as_bool).unwrap_or(false);
-                    if rid == state_id && success {
-                        if let Some(sf) = v
-                            .pointer("/data/sessionFile")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            let _ = out.send(&AgentEvent::SessionBound(sf.to_string())).await;
-                        }
-                    } else if rid == primary_req_id {
-                        if !success {
-                            let err_msg = v
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("Pi RPC 请求被拒绝")
-                                .to_string();
-                            last_error = Some(err_msg.clone());
-                            let _ = out.send(&AgentEvent::Failed(err_msg)).await;
-                            terminal_sent = true;
-                            break;
-                        } else if is_compact {
-                            let _ = out
-                                .send(&AgentEvent::TextDelta("已完成 Pi 会话上下文压缩。\n".into()))
-                                .await;
-                            let _ = out.send(&AgentEvent::Completed(None)).await;
-                            terminal_sent = true;
-                            break;
-                        }
-                    }
-                }
-                "agent_start" => {
-                    self.rpc_state.lock().await.is_streaming = true;
-                }
-                "message_update" => {
-                    if let Some(ame) = v.get("assistantMessageEvent") {
-                        match ame.get("type").and_then(Value::as_str) {
-                            Some("text_delta") => {
-                                if let Some(delta) = ame.get("delta").and_then(Value::as_str) {
-                                    if !delta.is_empty() {
-                                        let _ = out
-                                            .send(&AgentEvent::TextDelta(delta.to_string()))
-                                            .await;
-                                    }
-                                }
-                            }
-                            Some("thinking_delta") => {
-                                if let Some(delta) = ame.get("delta").and_then(Value::as_str) {
-                                    if !delta.is_empty() {
-                                        let _ = out
-                                            .send(&AgentEvent::ThinkingDelta(delta.to_string()))
-                                            .await;
-                                    }
-                                }
-                            }
-                            Some("error") => {
-                                if let Some(reason) = ame
-                                    .pointer("/error/errorMessage")
-                                    .or_else(|| ame.get("reason"))
-                                    .and_then(Value::as_str)
-                                {
-                                    last_error = Some(reason.to_string());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                "tool_execution_start" => {
-                    let cid = v
-                        .get("toolCallId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .to_string();
-                    let name = v.get("toolName").and_then(Value::as_str).unwrap_or("tool");
-                    let args_str = v
-                        .get("args")
-                        .map(|a| a.to_string())
-                        .unwrap_or_else(|| "{}".into());
-                    let _ = out
-                        .send(&AgentEvent::ToolStarted((cid, format!("{name}:{args_str}"))))
-                        .await;
-                }
-                "tool_execution_end" => {
-                    let cid = v
-                        .get("toolCallId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .to_string();
-                    let is_err = v.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                    let output_txt = v
-                        .get("result")
-                        .map(extract_pi_tool_result_text)
-                        .unwrap_or_default();
-                    let _ = out
-                        .send(&AgentEvent::ToolFinished((cid, is_err, output_txt)))
-                        .await;
-                }
-                "turn_end" => {
-                    if let Some(u) = v.pointer("/message/usage") {
-                        let input_tokens = u.get("input").and_then(Value::as_u64).unwrap_or(0);
-                        let output_tokens = u.get("output").and_then(Value::as_u64).unwrap_or(0);
-                        let cache_read_tokens =
-                            u.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
-                        if input_tokens > 0 || output_tokens > 0 || cache_read_tokens > 0 {
-                            let _ = out
-                                .send(&AgentEvent::Usage(TokenUsage {
-                                    input_tokens,
-                                    output_tokens,
-                                    cache_read_tokens,
-                                }))
-                                .await;
-                        }
-                    }
-                    if v.pointer("/message/stopReason").and_then(Value::as_str) == Some("error") {
-                        if let Some(err) = v
-                            .pointer("/message/errorMessage")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            last_error = Some(err.to_string());
-                        }
-                    }
-                }
-                "auto_retry_start" => {
-                    last_error = None;
-                }
-                "auto_retry_end" => {
-                    if v.get("success").and_then(Value::as_bool) == Some(false) {
-                        if let Some(err) = v.get("finalError").and_then(Value::as_str) {
-                            last_error = Some(err.to_string());
-                        }
-                    }
-                }
-                "agent_settled" => {
-                    self.rpc_state.lock().await.is_streaming = false;
-                    if let Some(err) = last_error.take() {
-                        let _ = out.send(&AgentEvent::Failed(err)).await;
-                    } else {
-                        let _ = out.send(&AgentEvent::Completed(None)).await;
-                    }
-                    terminal_sent = true;
-                    break;
-                }
-                "agent_end" => {
-                    let will_retry = v.get("willRetry").and_then(Value::as_bool).unwrap_or(false);
-                    if !will_retry {
-                        // 兼容无 `agent_settled` 的旧版 Pi：在 `agent_end` 且无重试时若未出现报错则视作完成
-                        self.rpc_state.lock().await.is_streaming = false;
-                        if let Some(err) = last_error.take() {
-                            let _ = out.send(&AgentEvent::Failed(err)).await;
-                        } else {
-                            let _ = out.send(&AgentEvent::Completed(None)).await;
-                        }
-                        terminal_sent = true;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        self.close_and_kill().await;
-        let stderr_text = match stderr_handle {
-            Some(h) => tokio::time::timeout(Duration::from_secs(1), h)
-                .await
-                .ok()
-                .and_then(std::result::Result::ok)
-                .unwrap_or_default(),
-            None => String::new(),
-        };
-
-        if !terminal_sent && !self.cancelled.load(Ordering::SeqCst) {
-            let msg = last_error.unwrap_or_else(|| {
-                if !stderr_text.is_empty() {
-                    format!("Pi 执行失败: {stderr_text}")
-                } else {
-                    "Pi RPC 会话意外中断".into()
-                }
-            });
-            let _ = out.send(&AgentEvent::Failed(msg)).await;
-        }
-        let _ = out.end();
-        Ok(())
-    }
-
-    async fn send_followup(
-        &self,
-        message: String,
-        attachments: Vec<AttachmentItem>,
-    ) -> Result<WitResult<(), String>> {
-        let is_streaming = self.rpc_state.lock().await.is_streaming;
-        let (msg, images) = prepare_pi_message_and_images(&message, &attachments);
-        let cmd_type = if is_streaming { "steer" } else { "prompt" };
-        let mut payload = json!({
-            "id": self.alloc_id(),
-            "type": cmd_type,
-            "message": msg,
-        });
-        if !images.is_empty() {
-            payload["images"] = Value::Array(images);
-        }
-        match self.send_rpc_line(&payload).await {
-            Ok(()) => Ok(WitResult::Ok(())),
-            Err(e) => Ok(WitResult::Err(e)),
-        }
-    }
-
-    async fn interrupt(&self) -> Result<WitResult<(), String>> {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        self.close_and_kill().await;
-        Ok(WitResult::Ok(()))
-    }
-
-    async fn on_release(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        self.close_and_kill().await;
-    }
-}
-
-struct PiRuntimeImpl;
+pub struct PiRuntimeImpl;
 
 #[zpf_sdk::async_trait]
 impl Adapter for PiRuntimeImpl {
@@ -1010,6 +632,7 @@ impl Adapter for PiRuntimeImpl {
         let supports_effort = models
             .iter()
             .any(|m| !m.supported_reasoning_efforts.is_empty());
+        let (permission_modes, default_permission_mode) = pi_permission_modes();
 
         Ok(RuntimeInfo {
             id: "pi".into(),
@@ -1020,7 +643,11 @@ impl Adapter for PiRuntimeImpl {
             authenticated: online,
             account_label: None,
             status_message: Some(if online {
-                let mcp_note = if supports_mcp { "含内置 MCP" } else { "无内置 MCP" };
+                let mcp_note = if supports_mcp {
+                    "含内置 MCP"
+                } else {
+                    "无内置 MCP"
+                };
                 format!(
                     "在线就绪（RPC · {mcp_note}）· 已发现 {} 个模型",
                     models.len()
@@ -1029,6 +656,8 @@ impl Adapter for PiRuntimeImpl {
                 "未检测到 pi CLI".into()
             }),
             capabilities: pi_capabilities(supports_mcp, supports_effort),
+            permission_modes,
+            default_permission_mode,
             models,
             slash_commands,
         })
@@ -1054,20 +683,20 @@ impl Adapter for PiRuntimeImpl {
         Ok(cmds)
     }
 
-    async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        let env_pairs = dedup_env_pairs(&req.env);
+    async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
+        let env_pairs = dedup_env_pairs(&spec.env);
         let Some(binary) = find_binary_with_extra_dirs(
-            req.binary_path.as_deref(),
+            spec.binary_path.as_deref(),
             PI_BIN_CANDIDATES,
             &env_pairs,
             &pi_extra_bin_dirs(),
-        )
-        else {
+        ) else {
             return Ok(WitResult::Err("未在本机 PATH 中找到 `pi` CLI".into()));
         };
-        Ok(WitResult::Ok(AgentSession::local(PiSession::new(
-            req, binary,
-        ))))
+        match PiWarmSession::open(spec, binary).await {
+            Ok(session) => Ok(WitResult::Ok(AgentSession::local(session))),
+            Err(err) => Ok(WitResult::Err(err)),
+        }
     }
 }
 
@@ -1097,37 +726,8 @@ impl Plugin for PiRuntimePlugin {
 }
 
 #[cfg(test)]
-mod tests {
+mod base_tests {
     use super::*;
-
-    #[test]
-    fn parses_pi_rpc_models_with_provider_prefix_and_thinking_map() {
-        let data = json!({
-            "models": [{
-                "id": "auto/gemini-4-neon",
-                "name": "Gemini 4 Neon · routing group",
-                "provider": "magpie",
-                "contextWindow": 1048576,
-                "reasoning": true,
-                "thinkingLevelMap": {
-                    "low": "low",
-                    "medium": "medium",
-                    "high": "high",
-                    "xhigh": "xhigh",
-                    "max": null
-                }
-            }]
-        });
-        let models = parse_pi_rpc_models(&data);
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "magpie/auto/gemini-4-neon");
-        assert_eq!(models[0].display_name, "Gemini 4 Neon · routing group");
-        assert_eq!(models[0].context_window, 1_048_576);
-        assert_eq!(
-            models[0].supported_reasoning_efforts,
-            vec!["low", "medium", "high", "xhigh"]
-        );
-    }
 
     #[test]
     fn base64_encoder_matches_standard_vectors() {
@@ -1136,14 +736,5 @@ mod tests {
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
-    }
-
-    #[test]
-    fn detects_builtin_mcp_support_from_pi_help_output() {
-        let modern_help = "Commands:\n  pi mcp <command>  Manage MCP servers\nOptions:\n  --no-mcp  Disable built-in MCP support\n";
-        assert!(help_indicates_builtin_mcp(modern_help));
-
-        let legacy_help = "Usage: pi [options] [messages...]\nOptions:\n  --mode <mode>  text, json, or rpc\n  --extension <path>  Load an extension\n";
-        assert!(!help_indicates_builtin_mcp(legacy_help));
     }
 }

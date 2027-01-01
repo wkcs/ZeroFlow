@@ -1,0 +1,710 @@
+//! Pi Coding Agent Runtime v3 契约测试与专项单元测试（零外网、零真实 `$ZF_HOME`、事件驱动零 `sleep`）。
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::json;
+use zf_contracts::zeroflow_runtime::adapter::{Adapter, AgentSession};
+use zf_contracts::zeroflow_runtime::types::{
+    AgentEvent, EnvPair, HookEventKind, HookSpec, InteractionMode, McpServerSpec, McpTransport,
+    OptionPatch, OptionUpdateOutcome, PermissionEnforcement, PermissionReplyDecision, RuntimeInfo,
+    SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor, SubagentStatus, ToolPolicySpec,
+    TransportMode, TurnRequest,
+};
+use zf_runtime_kit::contract_test::{run_adapter_contract_suite, ContractFixture};
+use zf_runtime_kit::proc::configure_isolated_command;
+use zpf_codec::WitResult;
+use zpf_sdk::{InvokeOpts, Result};
+
+use crate::materialize::render_pi_hook_extension_mjs;
+use crate::session_v3::{
+    pi_permission_modes, validate_pi_tool_call, PiWarmSession, PI_MODE_ACCEPT_EDITS,
+    PI_MODE_DEFAULT, PI_MODE_FULL_ACCESS,
+};
+use crate::subagent::{PiSubagentTracker, PI_SUBAGENT_ASYNC_MARKER};
+use crate::{
+    help_indicates_builtin_mcp, parse_pi_rpc_models, pi_capabilities, PiRuntimeImpl,
+};
+
+fn base_open_spec(cwd: &Path, stage_dir: &Path) -> SessionOpenSpec {
+    SessionOpenSpec {
+        cwd: cwd.display().to_string(),
+        stage_dir: stage_dir.display().to_string(),
+        model: "magpie/gpt-5".into(),
+        reasoning_effort: Some("medium".into()),
+        permission_mode: None,
+        interaction_mode: InteractionMode::Default,
+        extra_options: vec![],
+        binary_path: None,
+        extra_args: vec![],
+        system_prompt: "你是代码助手".into(),
+        env: vec![],
+        mcp_servers: vec![],
+        hooks: vec![],
+        skill_roots: vec![],
+        tool_policy: ToolPolicySpec {
+            allow_shell: true,
+            allow_file_write: true,
+            allowed_tools: vec![],
+            disallowed_tools: vec![],
+            zf_bin_path: "/bin/zf".into(),
+        },
+        resume_session_id: None,
+    }
+}
+
+fn plain_turn(prompt: &str) -> TurnRequest {
+    TurnRequest {
+        prompt: prompt.into(),
+        attachments: vec![],
+        model_override: None,
+        reasoning_effort_override: None,
+        permission_mode_override: None,
+        interaction_mode_override: None,
+        system_note: None,
+    }
+}
+
+#[test]
+fn pi_declares_honest_hook_enforced_permission_modes_without_auto_or_plan() {
+    let caps = pi_capabilities(true, true);
+    assert_eq!(caps.transport, TransportMode::AppServer);
+    assert!(!caps.supports_orthogonal_plan, "Pi 不得虚标正交 Plan 开关");
+    assert!(caps.supports_native_subagents);
+    assert!(!caps.supports_stop_subagent, "Pi 不支持单独停止子代理，不得虚标");
+    assert!(caps.supports_live_option_update);
+    assert!(caps.supports_compact);
+    assert!(caps.supports_compact_instructions);
+    assert_eq!(caps.skill_delivery, SkillDeliveryMode::NativeRoots);
+
+    let (modes, def) = pi_permission_modes();
+    let ids: Vec<&str> = modes.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec![PI_MODE_DEFAULT, PI_MODE_ACCEPT_EDITS, PI_MODE_FULL_ACCESS]);
+    assert_eq!(def.as_deref(), Some(PI_MODE_DEFAULT));
+    assert!(!modes.iter().any(|m| m.id == "auto" || m.id == "plan" || m.is_plan));
+    assert!(modes
+        .iter()
+        .all(|m| m.enforcement == PermissionEnforcement::HookEnforced && !m.requires_restart));
+    assert_eq!(modes[0].rank, 1);
+    assert_eq!(modes[1].rank, 2);
+    assert_eq!(modes[2].rank, 4);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_rust_safety_validator_and_hook_extension_block_symlink_escape_and_dot_git() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
+    std::os::unix::fs::symlink(outside.join("missing_sub"), ws.join("dangling_link")).unwrap();
+    std::os::unix::fs::symlink(ws.join(".git"), ws.join("git_alias")).unwrap();
+
+    let policy = ToolPolicySpec {
+        allow_shell: true,
+        allow_file_write: true,
+        allowed_tools: vec![],
+        disallowed_tools: vec![],
+        zf_bin_path: "/bin/zf".into(),
+    };
+
+    // 1. Rust 侧借助 zf_contracts::command_safety 拦截符号链接越界与 .git 写入
+    assert!(validate_pi_tool_call(
+        &ws,
+        "write",
+        &json!({ "path": "src/ok.rs" }),
+        &policy
+    )
+    .is_none());
+    assert!(validate_pi_tool_call(
+        &ws,
+        "write",
+        &json!({ "path": "escape_link/pwned.txt" }),
+        &policy
+    )
+    .is_some());
+    assert!(validate_pi_tool_call(
+        &ws,
+        "edit",
+        &json!({ "file_path": "dangling_link/pwned.txt" }),
+        &policy
+    )
+    .is_some());
+    assert!(validate_pi_tool_call(
+        &ws,
+        "write",
+        &json!({ "path": ".git/hooks/pre-commit" }),
+        &policy
+    )
+    .is_some());
+    assert!(validate_pi_tool_call(
+        &ws,
+        "write",
+        &json!({ "path": "new_dir/../git_alias/config" }),
+        &policy
+    )
+    .is_some());
+
+    // 2. 真实渲染出的 zf-hook-ext.mjs 在 Node 中实测同样拦截越界符号链接与 .git 写入
+    let hooks = vec![HookSpec {
+        event: HookEventKind::PreToolUse,
+        matcher: Some("*".into()),
+        command: "/bin/zf".into(),
+        args: vec!["hook".into(), "pre-tool".into()],
+        timeout_secs: 10,
+    }];
+    let ext_src = render_pi_hook_extension_mjs(&hooks);
+    let ext_path = tmp.path().join("zf-hook-ext.mjs");
+    std::fs::write(&ext_path, &ext_src).unwrap();
+
+    let runner = tmp.path().join("verify-ext.mjs");
+    std::fs::write(
+        &runner,
+        r#"
+import ext from './zf-hook-ext.mjs';
+const handlers = {};
+const pi = { on(name, fn) { handlers[name] = fn; } };
+ext(pi);
+const toolCall = handlers['tool_call'];
+if (!toolCall) throw new Error('missing tool_call handler');
+
+const ok = await toolCall({ toolName: 'write', input: { path: 'src/ok.rs' } });
+if (ok?.block) throw new Error('expected src/ok.rs allowed, got: ' + JSON.stringify(ok));
+
+const esc = await toolCall({ toolName: 'write', input: { path: 'escape_link/pwn.txt' } });
+if (!esc?.block) throw new Error('expected escape_link blocked');
+
+const dangling = await toolCall({ toolName: 'edit', input: { file_path: 'dangling_link/pwn.txt' } });
+if (!dangling?.block) throw new Error('expected dangling_link blocked');
+
+const dotGit = await toolCall({ toolName: 'write', input: { path: '.git/config' } });
+if (!dotGit?.block) throw new Error('expected .git/config blocked');
+
+const gitAlias = await toolCall({ toolName: 'write', input: { path: 'new_dir/../git_alias/HEAD' } });
+if (!gitAlias?.block) throw new Error('expected symlink to .git blocked');
+
+console.log('ALL_PI_HOOK_GUARDS_OK');
+"#,
+    )
+    .unwrap();
+
+    let mut node_cmd = tokio::process::Command::new("node");
+    configure_isolated_command(&mut node_cmd);
+    let output = node_cmd
+        .arg(&runner)
+        .current_dir(&ws)
+        .env("ZF_WORKSPACE_ROOT", &ws)
+        .env("ZF_BIN", "")
+        .output()
+        .await
+        .expect("运行 node 校验 zf-hook-ext.mjs 失败");
+    assert!(
+        output.status.success(),
+        "zf-hook-ext.mjs 校验失败: stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("ALL_PI_HOOK_GUARDS_OK"));
+}
+
+#[test]
+fn pi_subagent_tracker_parses_async_json_nesting_provisional_merge_and_orphans() {
+    let mut tracker = PiSubagentTracker::new();
+
+    // 1. tool_execution_start (subagent) 生成 provisional ID
+    let evs1 = tracker.handle_tool_start(
+        "call_sub_1",
+        "subagent",
+        &json!({ "agent": "reviewer", "task": "审查 diff" }),
+        "turn-1",
+    );
+    assert_eq!(evs1.len(), 1);
+    let prov_id = match &evs1[0] {
+        AgentEvent::SubagentStarted(s) => s.subagent_id.clone(),
+        other => panic!("预期 SubagentStarted，实际: {other:?}"),
+    };
+
+    // 2. PI_SUBAGENT_ASYNC_JSON 到达规范 runId 并原地合并 provisional
+    let line = format!(
+        "{PI_SUBAGENT_ASYNC_MARKER}{}",
+        json!({
+            "event": "started",
+            "runId": "pi-sub-001",
+            "toolCallId": "call_sub_1",
+            "agent": "reviewer",
+            "title": "Code Reviewer",
+            "model": "gpt-5",
+            "status": "running"
+        })
+    );
+    let evs2 = tracker.handle_structured_text_or_widget(&line, "turn-1");
+    assert!(evs2.iter().any(|e| matches!(
+        e,
+        AgentEvent::SubagentStarted(s)
+            if s.subagent_id == "pi-sub-001"
+                && s.replaces_provisional_id.as_deref() == Some(prov_id.as_str())
+    )));
+
+    // 3. 嵌套子代理
+    let nested_line = format!(
+        "{PI_SUBAGENT_ASYNC_MARKER}{}",
+        json!({
+            "event": "started",
+            "runId": "pi-sub-002",
+            "parentId": "pi-sub-001",
+            "title": "Security Sub-check",
+            "status": "running"
+        })
+    );
+    let evs3 = tracker.handle_structured_text_or_widget(&nested_line, "turn-1");
+    assert!(evs3.iter().any(|e| matches!(
+        e,
+        AgentEvent::SubagentStarted(s)
+            if s.subagent_id == "pi-sub-002"
+                && s.parent_subagent_id.as_deref() == Some("pi-sub-001")
+    )));
+
+    // 4. 孤儿收口
+    let orphans = tracker.finalize_turn_orphans("turn-1", false, false);
+    assert_eq!(orphans.len(), 2);
+    assert!(orphans.iter().all(|e| matches!(
+        e,
+        AgentEvent::SubagentFinished(f) if f.status == SubagentStatus::Stopped
+    )));
+}
+
+#[cfg(unix)]
+fn write_mock_pi_rpc(dir: &Path, name: &str, spawn_log: &Path, rpc_log: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script_path = dir.join(name);
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "pi 0.9.0"
+  exit 0
+fi
+if [ "$1" = "--help" ]; then
+  echo "Usage: pi [options]"
+  echo "  --no-mcp  Disable built-in MCP"
+  exit 0
+fi
+printf "%s\n" "$$" >> "{spawn_log}"
+while IFS= read -r line; do
+  printf "%s\n" "$line" >> "{rpc_log}"
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_available_models"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"models":[{{"id":"gpt-5","name":"GPT-5","provider":"magpie","contextWindow":200000,"reasoning":true}}]}}}}\n' "$id"
+      ;;
+    *'"type":"get_commands"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"commands":[]}}}}\n' "$id"
+      ;;
+    *'"type":"get_state"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"sessionFile":"/tmp/pi-warm-session.jsonl"}}}}\n' "$id"
+      ;;
+    *'"type":"set_model"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+      ;;
+    *'"type":"set_thinking_level"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+      ;;
+    *'"type":"compact"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+      ;;
+    *'"type":"steer"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+      ;;
+    *'"type":"abort"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+      printf '{{"type":"agent_end","willRetry":false}}\n'
+      ;;
+    *'"type":"prompt"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+      printf '{{"type":"agent_start"}}\n'
+      case "$line" in
+        *'"message":"PERM_FLOW"'*)
+          printf '{{"type":"extension_ui_request","id":"ui-perm-1","method":"confirm","title":"Bash: echo ok","message":"Run command","toolName":"bash","input":{{"command":"echo ok"}}}}\n'
+          while IFS= read -r rline; do
+            printf "%s\n" "$rline" >> "{rpc_log}"
+            case "$rline" in
+              *'"id":"ui-perm-1"'*)
+                printf '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"perm-ok"}}}}\n'
+                printf '{{"type":"agent_end","willRetry":false}}\n'
+                break
+                ;;
+            esac
+          done
+          ;;
+        *'"message":"SUBAGENT_FLOW"'*)
+          printf '{{"type":"tool_execution_start","toolCallId":"call_pi_sub_1","toolName":"subagent","args":{{"agent":"reviewer","task":"check code"}}}}\n'
+          printf '{{"type":"extension_ui_request","id":"w-1","method":"setWidget","widget":"PI_SUBAGENT_ASYNC_JSON:{{\\"event\\":\\"started\\",\\"runId\\":\\"pi-sub-1\\",\\"toolCallId\\":\\"call_pi_sub_1\\",\\"title\\":\\"Reviewer\\",\\"status\\":\\"running\\"}}"}}\n'
+          printf '{{"type":"extension_ui_request","id":"w-2","method":"setWidget","widget":"PI_SUBAGENT_ASYNC_JSON:{{\\"event\\":\\"started\\",\\"runId\\":\\"pi-sub-2\\",\\"parentId\\":\\"pi-sub-1\\",\\"title\\":\\"Nested\\",\\"status\\":\\"running\\"}}"}}\n'
+          printf '{{"type":"extension_ui_request","id":"w-3","method":"setWidget","widget":"PI_SUBAGENT_ASYNC_JSON:{{\\"event\\":\\"completed\\",\\"runId\\":\\"pi-sub-2\\",\\"status\\":\\"completed\\",\\"summary\\":\\"ok\\"}}"}}\n'
+          printf '{{"type":"extension_ui_request","id":"w-4","method":"setWidget","widget":"PI_SUBAGENT_ASYNC_JSON:{{\\"event\\":\\"completed\\",\\"runId\\":\\"pi-sub-1\\",\\"status\\":\\"completed\\",\\"summary\\":\\"done\\"}}"}}\n'
+          printf '{{"type":"tool_execution_end","toolCallId":"call_pi_sub_1","toolName":"subagent","isError":false,"result":{{"content":[{{"type":"text","text":"done"}}]}}}}\n'
+          printf '{{"type":"agent_end","willRetry":false}}\n'
+          ;;
+        *'"message":"INTERRUPT_FLOW"'*)
+          printf '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"working"}}}}\n'
+          ;;
+        *)
+          printf '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"pi-reply"}}}}\n'
+          printf '{{"type":"turn_end","message":{{"usage":{{"input":12,"output":8,"cacheRead":2}}}}}}\n'
+          printf '{{"type":"agent_end","willRetry":false}}\n'
+          ;;
+      esac
+      ;;
+  esac
+done
+"#,
+        spawn_log = spawn_log.display(),
+        rpc_log = rpc_log.display(),
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script_path
+}
+
+#[cfg(unix)]
+struct MockPiContractAdapter {
+    binary: PathBuf,
+}
+
+#[cfg(unix)]
+#[zpf_sdk::async_trait]
+impl Adapter for MockPiContractAdapter {
+    async fn probe(&self) -> Result<RuntimeInfo> {
+        PiRuntimeImpl
+            .probe_with_config(Some(self.binary.display().to_string()), vec![])
+            .await
+    }
+
+    async fn probe_with_config(
+        &self,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
+    ) -> Result<RuntimeInfo> {
+        PiRuntimeImpl
+            .probe_with_config(
+                binary_path.or_else(|| Some(self.binary.display().to_string())),
+                env,
+            )
+            .await
+    }
+
+    async fn probe_commands(
+        &self,
+        cwd: Option<String>,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
+    ) -> Result<Vec<SlashCommandDescriptor>> {
+        PiRuntimeImpl
+            .probe_commands(
+                cwd,
+                binary_path.or_else(|| Some(self.binary.display().to_string())),
+                env,
+            )
+            .await
+    }
+
+    async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
+        match PiWarmSession::open(spec, self.binary.clone()).await {
+            Ok(s) => Ok(WitResult::Ok(AgentSession::local(s))),
+            Err(e) => Ok(WitResult::Err(e)),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_passes_full_v3_adapter_contract_suite_and_reuses_single_rpc_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stage_dir = tmp.path().join("stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    let spawn_log = tmp.path().join("spawns.log");
+    let rpc_log = tmp.path().join("rpc.log");
+    let mock_bin = write_mock_pi_rpc(tmp.path(), "mock-pi-contract", &spawn_log, &rpc_log);
+
+    let adapter = MockPiContractAdapter {
+        binary: mock_bin.clone(),
+    };
+    let mut open_spec = base_open_spec(tmp.path(), &stage_dir);
+    open_spec.binary_path = Some(mock_bin.display().to_string());
+
+    let mut fixture = ContractFixture::new(
+        open_spec,
+        plain_turn("turn one"),
+        plain_turn("turn two"),
+        OptionPatch {
+            model: Some("magpie/gpt-5".into()),
+            reasoning_effort: Some("high".into()),
+            permission_mode: Some(PI_MODE_ACCEPT_EDITS.into()),
+            interaction_mode: None,
+            extra_options: vec![],
+        },
+    );
+    fixture.expected_permission_mode_ids = vec![
+        PI_MODE_DEFAULT.into(),
+        PI_MODE_ACCEPT_EDITS.into(),
+        PI_MODE_FULL_ACCESS.into(),
+    ];
+    fixture.expected_option_outcome = Some(OptionUpdateOutcome::AppliedLive);
+    fixture.permission_turn = Some(plain_turn("PERM_FLOW"));
+    fixture.permission_reply_decision = PermissionReplyDecision::AllowOnce;
+    fixture.subagent_turn = Some(plain_turn("SUBAGENT_FLOW"));
+    fixture.require_nested_subagent = true;
+    fixture.require_provisional_merge = true;
+    fixture.check_stop_subagent = false;
+    fixture.interrupt_turn = Some(plain_turn("INTERRUPT_FLOW"));
+    fixture.event_timeout = Duration::from_secs(5);
+
+    run_adapter_contract_suite(&adapter, fixture)
+        .await
+        .expect("Pi 必须完整通过全部 5 项 v3 契约测试");
+
+    // 校验 update_options 真实下发了 set_model 与 set_thinking_level
+    let rpc_text = std::fs::read_to_string(&rpc_log).unwrap();
+    assert!(rpc_text.contains(r#""type":"set_model""#));
+    assert!(rpc_text.contains(r#""provider":"magpie""#));
+    assert!(rpc_text.contains(r#""modelId":"gpt-5""#));
+    assert!(rpc_text.contains(r#""type":"set_thinking_level""#));
+    assert!(rpc_text.contains(r#""level":"high""#));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_warm_session_spawns_once_across_two_turns_and_ignores_stale_interrupt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stage_dir = tmp.path().join("stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    let spawn_log = tmp.path().join("spawns.log");
+    let rpc_log = tmp.path().join("rpc.log");
+    let mock_bin = write_mock_pi_rpc(tmp.path(), "mock-pi-warm", &spawn_log, &rpc_log);
+
+    let mut open_spec = base_open_spec(tmp.path(), &stage_dir);
+    open_spec.binary_path = Some(mock_bin.display().to_string());
+
+    let session = AgentSession::local(PiWarmSession::open(open_spec, mock_bin).await.unwrap());
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    // 轮次 1
+    let t1 = match session
+        .start_turn(plain_turn("turn-1"), InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("turn 1 失败: {e}"),
+    };
+    while let Some(Ok(ev)) = rx.recv().await {
+        if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == t1) {
+            break;
+        }
+    }
+
+    // 轮次 2（同一进程）
+    let t2 = match session
+        .start_turn(plain_turn("INTERRUPT_FLOW"), InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("turn 2 失败: {e}"),
+    };
+    // 先收到 working 确保轮次 2 在跑
+    while let Some(Ok(ev)) = rx.recv().await {
+        if matches!(ev, AgentEvent::TextDelta(c) if c.delta == "working") {
+            break;
+        }
+    }
+    // 用陈旧 t1 调 interrupt_turn 不得打断 t2！
+    let _ = session
+        .interrupt_turn(t1.clone(), true, InvokeOpts::default())
+        .await
+        .unwrap();
+    let h = session.health_check(InvokeOpts::default()).await.unwrap();
+    assert!(h.alive && h.busy, "陈旧 turn_id 的 interrupt_turn 不得打断新轮次");
+
+    // 用正确 t2 优雅中断
+    let _ = session
+        .interrupt_turn(t2.clone(), false, InvokeOpts::default())
+        .await
+        .unwrap();
+    while let Some(Ok(ev)) = rx.recv().await {
+        if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == t2 && done.interrupted) {
+            break;
+        }
+    }
+
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+    let spawns: Vec<String> = std::fs::read_to_string(&spawn_log)
+        .unwrap()
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(spawns.len(), 1, "连续两轮必须仅 spawn 一次 pi --mode rpc 进程");
+}
+
+#[test]
+fn pi_preserves_existing_model_and_help_parsers() {
+    let data = json!({
+        "models": [{
+            "id": "auto/gemini-4-neon",
+            "name": "Gemini 4 Neon",
+            "provider": "magpie",
+            "contextWindow": 1048576,
+            "reasoning": true,
+            "thinkingLevelMap": {
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": null
+            }
+        }]
+    });
+    let models = parse_pi_rpc_models(&data);
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "magpie/auto/gemini-4-neon");
+    assert_eq!(
+        models[0].supported_reasoning_efforts,
+        vec!["low", "medium", "high", "xhigh"]
+    );
+    assert!(help_indicates_builtin_mcp("Options:\n  --no-mcp\n"));
+    assert!(!help_indicates_builtin_mcp("Options:\n  --mode rpc\n"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_steer_compact_and_hard_blocks_dot_git_ui_request_and_cleans_overlay() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let stage = tmp.path().join("stage");
+    let fake_pi_dir = tmp.path().join("user-pi-agent");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::create_dir_all(&fake_pi_dir).unwrap();
+    std::fs::write(fake_pi_dir.join("mcp.json"), r#"{"mcpServers":{"user-keep":{"command":"echo"}}}"#).unwrap();
+
+    let rpc_log = tmp.path().join("rpc.log");
+    let mock_bin = tmp.path().join("mock-pi-guard");
+    let script = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  printf "%s\n" "$line" >> "{rpc_log}"
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"sessionFile":"/tmp/pi-guard.jsonl"}}}}\n' "$id"
+      ;;
+    *'"type":"compact"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+      printf '{{"type":"agent_start"}}\n'
+      # 发送写入 .git/config 的确认请求 -> 必须被 Rust 物理锁直接拒绝且不发 PermissionRequested
+      printf '{{"type":"extension_ui_request","id":"ui-git-1","method":"confirm","toolName":"write","input":{{"path":".git/config"}}}}\n'
+      while IFS= read -r rline; do
+        printf "%s\n" "$rline" >> "{rpc_log}"
+        case "$rline" in
+          *'"id":"ui-git-1"'*)
+            printf '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"ready-for-steer"}}}}\n'
+            break
+            ;;
+        esac
+      done
+      ;;
+    *'"type":"steer"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+      printf '{{"type":"agent_end","willRetry":false}}\n'
+      ;;
+  esac
+done
+"#,
+        rpc_log = rpc_log.display()
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut spec = base_open_spec(&ws, &stage);
+    spec.binary_path = Some(mock_bin.display().to_string());
+    spec.env.push(EnvPair {
+        key: "PI_CODING_AGENT_DIR".into(),
+        value: fake_pi_dir.display().to_string(),
+    });
+    spec.mcp_servers.push(McpServerSpec {
+        id: "zeroflow-ui".into(),
+        transport: McpTransport::Stdio,
+        command: Some("/bin/zf".into()),
+        args: vec!["ui-mcp".into()],
+        url: None,
+        headers: vec![],
+        env: vec![],
+        priority: true,
+    });
+
+    let session = AgentSession::local(PiWarmSession::open(spec, mock_bin).await.unwrap());
+    assert!(stage.join("overlay-pi-agent").is_dir());
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    let tid = match session
+        .start_turn(plain_turn("run"), InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("start_turn 失败: {e}"),
+    };
+
+    let mut saw_perm_event = false;
+    while let Some(Ok(ev)) = rx.recv().await {
+        match ev {
+            AgentEvent::PermissionRequested(_) => saw_perm_event = true,
+            AgentEvent::TextDelta(c) if c.delta == "ready-for-steer" => break,
+            _ => {}
+        }
+    }
+    assert!(!saw_perm_event, ".git/config 写入必须由物理锁直接拦截，不得弹出审批卡");
+
+    // 活跃轮次 steer 成功
+    let st = session
+        .steer_turn(tid.clone(), "keep going".into(), vec![], InvokeOpts::default())
+        .await
+        .unwrap();
+    assert!(matches!(st, WitResult::Ok(())));
+
+    while let Some(Ok(ev)) = rx.recv().await {
+        if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == tid) {
+            break;
+        }
+    }
+
+    // 空闲态 compact 带 customInstructions
+    let cmp = session
+        .compact(Some("保留架构决策".into()), InvokeOpts::default())
+        .await
+        .unwrap();
+    assert!(matches!(cmp, WitResult::Ok(())));
+
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+    assert!(
+        !stage.join("overlay-pi-agent").exists(),
+        "close 后必须在子进程退出后彻底清理 overlay-pi-agent"
+    );
+    // 用户原 mcp.json 零污染
+    assert_eq!(
+        std::fs::read_to_string(fake_pi_dir.join("mcp.json")).unwrap(),
+        r#"{"mcpServers":{"user-keep":{"command":"echo"}}}"#
+    );
+
+    let rpc_text = std::fs::read_to_string(&rpc_log).unwrap();
+    assert!(rpc_text.contains(r#""id":"ui-git-1""#) && rpc_text.contains(r#""confirmed":false"#));
+    assert!(rpc_text.contains(r#""type":"compact""#) && rpc_text.contains("保留架构决策"));
+}
