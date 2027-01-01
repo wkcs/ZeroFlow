@@ -145,42 +145,83 @@ fn find_shell_command_payload(cur: &str) -> Option<String> {
         break (tok_end, is_powershell_binary(trimmed_tok));
     };
 
+    if is_powershell {
+        return find_powershell_command_payload(cur, bin_end);
+    }
+    find_posix_command_payload(cur, bin_end)
+}
+
+/// 解析 PowerShell 选项，仅在 `-c` / `-command`（大小写不敏感）处提取脚本载荷。
+fn find_powershell_command_payload(cur: &str, opt_start: usize) -> Option<String> {
     let bytes = cur.as_bytes();
-    let mut opt_pos = bin_end;
+    let mut opt_pos = opt_start;
     while let Some((tok_start, tok_end)) = next_shell_token_span(cur, opt_pos) {
         if bytes[tok_start] != b'-' {
-            // 已进入非选项参数，不再向后扫描，防止误匹配内层命令的 `-c`
             return None;
         }
         let raw_tok = &cur[tok_start..tok_end];
         if raw_tok == "--" {
             return None;
         }
-        // 在首个引号处切分选项与紧贴脚本载荷（如 `-c'rm -rf ./dist'`、`-lc"..."`、`-Command"..."`）
+        // 在首个引号处切分选项与紧贴脚本载荷（如 `-Command"..."`）
         let flag_len = raw_tok.find(['\'', '"']).unwrap_or(raw_tok.len());
         let flag = &raw_tok[..flag_len];
         let payload_start = tok_start + flag_len;
 
-        if is_powershell {
-            // PowerShell 仅 `-c` / `-command`（大小写不敏感）引入脚本载荷，避免将 `-NonInteractive` 等多字母选项误判为含 `c` 短标志
-            if flag.eq_ignore_ascii_case("-c") || flag.eq_ignore_ascii_case("-command") {
-                let payload = extract_shell_payload(&cur[payload_start..]);
-                return (!payload.is_empty()).then_some(payload);
-            }
-            let flag_name = flag.split([':', '=']).next().unwrap_or(flag);
-            let rest_name = &flag_name[1..];
-            if rest_name.is_empty()
-                || !rest_name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+        // PowerShell 仅 `-c` / `-command` 引入脚本载荷，避免将 `-NonInteractive` 等多字母选项误判为含 `c` 短标志
+        if flag.eq_ignore_ascii_case("-c") || flag.eq_ignore_ascii_case("-command") {
+            let payload = extract_shell_payload(&cur[payload_start..]);
+            return (!payload.is_empty()).then_some(payload);
+        }
+        let flag_name = flag.split([':', '=']).next().unwrap_or(flag);
+        let rest_name = &flag_name[1..];
+        if rest_name.is_empty()
+            || !rest_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+        if is_powershell_value_flag(flag_name) && flag == flag_name && payload_start == tok_end {
+            let (_, val_end) = next_shell_token_span(cur, tok_end)?;
+            opt_pos = val_end;
+        } else {
+            opt_pos = tok_end;
+        }
+    }
+    None
+}
+
+/// 解析 POSIX Shell 选项：支持 `-c`/`-lc`/`-ec` 布尔标志延后到 `--` 或首个位置参数取值，
+/// 以及 `-o`/`+o`/`--rcfile`/`--init-file` 消费后续参数值与 `+e` 等 `+` 开关。
+fn find_posix_command_payload(cur: &str, opt_start: usize) -> Option<String> {
+    let bytes = cur.as_bytes();
+    let mut opt_pos = opt_start;
+    let mut saw_c = false;
+
+    while let Some((tok_start, tok_end)) = next_shell_token_span(cur, opt_pos) {
+        let raw_tok = &cur[tok_start..tok_end];
+        if raw_tok == "--" {
+            if !saw_c {
                 return None;
             }
-            if is_powershell_value_flag(flag_name) && flag == flag_name && payload_start == tok_end
-            {
-                let Some((_, val_end)) = next_shell_token_span(cur, tok_end) else {
-                    return None;
-                };
+            let (arg_start, arg_end) = next_shell_token_span(cur, tok_end)?;
+            let payload = extract_shell_payload(&cur[arg_start..arg_end]);
+            return (!payload.is_empty()).then_some(payload);
+        }
+
+        let first_byte = bytes[tok_start];
+        if (first_byte != b'-' && first_byte != b'+') || raw_tok.len() == 1 {
+            if !saw_c {
+                return None;
+            }
+            let payload = extract_shell_payload(raw_tok);
+            return (!payload.is_empty()).then_some(payload);
+        }
+
+        if raw_tok.starts_with("--") {
+            if matches!(raw_tok, "--rcfile" | "--init-file") {
+                let (_, val_end) = next_shell_token_span(cur, tok_end)?;
                 opt_pos = val_end;
             } else {
                 opt_pos = tok_end;
@@ -188,20 +229,47 @@ fn find_shell_command_payload(cur: &str) -> Option<String> {
             continue;
         }
 
-        if raw_tok.starts_with("--") {
-            opt_pos = tok_end;
+        if first_byte == b'+' {
+            let plus_chars = &raw_tok[1..];
+            if !plus_chars.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return None;
+            }
+            if plus_chars.bytes().any(|b| b == b'o') {
+                let (_, val_end) = next_shell_token_span(cur, tok_end)?;
+                opt_pos = val_end;
+            } else {
+                opt_pos = tok_end;
+            }
             continue;
         }
+
+        // 在首个引号处切分短选项与紧贴脚本载荷（如 `-c'rm -rf ./dist'`、`-lc"..."`）
+        let flag_len = raw_tok.find(['\'', '"']).unwrap_or(raw_tok.len());
+        let flag = &raw_tok[..flag_len];
+        let payload_start = tok_start + flag_len;
         let short_chars = &flag[1..];
         if short_chars.is_empty() || !short_chars.bytes().all(|b| b.is_ascii_alphabetic()) {
             return None;
         }
         // 仅识别小写 `-c`（`-C` 在 POSIX Shell 中为 noclobber 选项）
-        if short_chars.bytes().any(|b| b == b'c') {
-            let payload = extract_shell_payload(&cur[payload_start..]);
+        let has_c = short_chars.bytes().any(|b| b == b'c');
+        if flag_len < raw_tok.len() {
+            if !has_c {
+                return None;
+            }
+            let payload = extract_shell_payload(&cur[payload_start..tok_end]);
             return (!payload.is_empty()).then_some(payload);
         }
-        opt_pos = tok_end;
+
+        if has_c {
+            saw_c = true;
+        }
+        if short_chars.bytes().any(|b| b == b'o') {
+            let (_, val_end) = next_shell_token_span(cur, tok_end)?;
+            opt_pos = val_end;
+        } else {
+            opt_pos = tok_end;
+        }
     }
     None
 }
@@ -523,6 +591,16 @@ mod tests {
                 .is_none()
         );
         assert!(is_destructive_command("pwsh -NonInteractive -NoProfile").is_none());
+        // 回归：POSIX `-c` 延后位置参数、`--` 分隔符与前置 `-o`/`+o`/`+e`/`--rcfile`/`--init-file`
+        assert!(is_destructive_command("bash -c -- 'rm -rf ./dist'").is_some());
+        assert!(is_destructive_command("bash -lc -- 'rm -rf ./dist'").is_some());
+        assert!(is_destructive_command("bash -c -l 'rm -rf ./dist'").is_some());
+        assert!(is_destructive_command("bash -o pipefail -c 'rm -rf ./dist'").is_some());
+        assert!(is_destructive_command("bash +e -c 'rm -rf ./dist'").is_some());
+        assert!(is_destructive_command("bash +o errexit -c 'rm -rf ./dist'").is_some());
+        assert!(is_destructive_command("bash --rcfile /tmp/rc -c 'rm -rf ./dist'").is_some());
+        assert!(is_destructive_command("bash --init-file /tmp/init -c 'rm -rf ./dist'").is_some());
+        assert!(is_destructive_command("bash -- 'rm -rf ./dist'").is_none());
     }
 
     #[test]
