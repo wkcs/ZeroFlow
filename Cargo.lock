@@ -7386,12 +7386,12 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zpf-abi"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 
 [[package]]
 name = "zpf-bindgen"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "semver",
  "zpf-contract",
@@ -7400,7 +7400,7 @@ dependencies = [
 [[package]]
 name = "zpf-codec"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "ciborium",
  "serde",
@@ -7412,7 +7412,7 @@ dependencies = [
 [[package]]
 name = "zpf-contract"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "blake3",
  "semver",
@@ -7424,7 +7424,7 @@ dependencies = [
 [[package]]
 name = "zpf-contract-kernel"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "semver",
  "tracing",
@@ -7435,7 +7435,7 @@ dependencies = [
 [[package]]
 name = "zpf-installer"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7459,7 +7459,7 @@ dependencies = [
 [[package]]
 name = "zpf-kernel"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -7483,7 +7483,7 @@ dependencies = [
 [[package]]
 name = "zpf-loader-exec"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "humantime-serde",
  "serde",
@@ -7497,7 +7497,7 @@ dependencies = [
 [[package]]
 name = "zpf-loader-js"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "humantime-serde",
  "libc",
@@ -7516,7 +7516,7 @@ dependencies = [
 [[package]]
 name = "zpf-loader-proc"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "bytes",
  "humantime-serde",
@@ -7534,7 +7534,7 @@ dependencies = [
 [[package]]
 name = "zpf-loader-wasm"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "blake3",
  "humantime-serde",
@@ -7551,7 +7551,7 @@ dependencies = [
 [[package]]
 name = "zpf-pack"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -7574,7 +7574,7 @@ dependencies = [
 [[package]]
 name = "zpf-sdk"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7588,7 +7588,7 @@ dependencies = [
 [[package]]
 name = "zpf-sdk-macros"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7598,7 +7598,7 @@ dependencies = [
 [[package]]
 name = "zpf-zpp"
 version = "0.1.0"
-source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#ea70356dda0ccc635a064f6931fdf8c6e218c2f0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#7b8d3090c621a96005cbed819fb22e7e552931f0"
 dependencies = [
  "base64 0.22.1",
  "bytes",

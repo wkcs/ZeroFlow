@@ -735,6 +735,7 @@ fn user_home_fallback() -> PathBuf {
 /// 安装用户级开机自启系统服务（支持 `dry_run = true` 仅预览配置内容与目标路径）。
 pub fn install_daemon_service(data_dir: &Path, dry_run: bool) -> Result<DaemonServiceInstallDto> {
     let zf_bin = resolve_daemon_binary()?;
+    #[cfg(not(target_os = "windows"))]
     let home = user_home_fallback();
 
     #[cfg(target_os = "macos")]
