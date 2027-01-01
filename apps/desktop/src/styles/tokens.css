@@ -1,6 +1,6 @@
 /* ==========================================================================
-   ZeroFlow Design System — 3-Layer Tokens (Primitive / Semantic / Density)
-   沉静精密的工程调度台：低饱和中性表面 + 发丝线层级 + 严格 4px 栅格
+   ZeroFlow Design System v2 — 3-Layer Tokens (Primitive / Semantic / Density)
+   建筑级 Desk & Sheet 空间哲学：低饱和中性底座 + 6% 极细发丝线 + 四级表面材质
    ========================================================================== */
 
 :root {
@@ -10,7 +10,7 @@
   --zf-font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo,
     Consolas, monospace;
 
-  /* 整洁字号阶梯 */
+  /* 整洁字号阶梯（严格不低于 11px） */
   --zf-text-2xs: 11px;
   --zf-text-xs: 12px;
   --zf-text-sm: 13px;
@@ -18,19 +18,20 @@
   --zf-text-md: 15px;
   --zf-text-lg: 18px;
   --zf-text-xl: 24px;
+  --zf-text-figure: 26px;
 
   /* 嵌套圆角阶梯（inner = outer - padding，最小不低于 6px） */
   --zf-radius-xs: 6px;
   --zf-radius-sm: 8px;
   --zf-radius-md: 10px;
   --zf-radius-lg: 14px;
-  --zf-radius-sheet: 16px;
+  --zf-radius-sheet: 14px;
   --zf-radius-xl: 16px;
   --zf-radius-modal: 18px;
   --zf-radius-2xl: 18px;
   --zf-radius-pill: 999px;
 
-  /* 4px 间距与舒适密度默认令牌 */
+  /* 4px 间距、居中阅读容器与舒适密度默认令牌 */
   --zf-space-1: 4px;
   --zf-space-2: 8px;
   --zf-space-3: 12px;
@@ -40,19 +41,23 @@
   --zf-titlebar-h: 44px;
   --zf-sheet-header-h: 44px;
   --zf-sheet-gap: 8px;
-  /* 统一窗口顶栏装饰高度（已移除 Windows 独立菜单行，全平台齐平） */
   --zf-titlebar-chrome-h: var(--zf-sheet-header-h);
-  --zf-topbar-h: 48px;
-  --zf-sidebar-w: 256px;
-  --zf-sidebar-collapsed-w: 60px;
+  --zf-topbar-h: 44px;
+  --zf-sidebar-w: 248px;
+  /* 侧栏收起时完全隐藏，左侧仅保留底座留白 */
+  --zf-sidebar-collapsed-w: var(--zf-sheet-gap);
+  /* 页面居中容器规范 */
+  --zf-page-max-w: 1120px;
+  --zf-list-max-w: 980px;
+  --zf-page-gutter: clamp(24px, 4vw, 44px);
   /* Windows / Linux 极简右上角窗口控制区宽度预留 */
   --zf-win-btn-w: 36px;
   --zf-win-controls-w: calc(var(--zf-win-btn-w) * 3);
   --zf-card-pad: 16px;
   --zf-panel-pad-x: 16px;
   --zf-panel-pad-y: 12px;
-  --zf-content-pad: 8px;
-  --zf-gap: 8px;
+  --zf-content-pad: 12px;
+  --zf-gap: 12px;
 
   /* 统一动效曲线 */
   --zf-ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -70,12 +75,13 @@
   --zf-titlebar-h: 40px;
   --zf-sheet-header-h: 40px;
   --zf-sheet-gap: 6px;
-  --zf-topbar-h: 44px;
+  --zf-topbar-h: 40px;
   --zf-card-pad: 12px;
   --zf-panel-pad-x: 12px;
   --zf-panel-pad-y: 8px;
-  --zf-content-pad: 6px;
-  --zf-gap: 6px;
+  --zf-content-pad: 8px;
+  --zf-gap: 8px;
+  --zf-page-gutter: clamp(16px, 3vw, 32px);
 }
 
 [data-os="macos"][data-density="compact"] {
@@ -84,25 +90,26 @@
 }
 
 /* ==========================================================================
-   卡片控件语义令牌层
-   所有卡片控件（Card / Panel / 各业务卡片）只引用本层令牌；由于令牌值通过
-   var() 延迟解析，切换 data-theme 主题与 data-mode 亮暗模式时会自动联动换色
+   四级表面与卡片控件语义令牌层
+   Well（静谧槽） / Tile（发丝砖） / Card（轻浮白卡） / Row（无框行）
    ========================================================================== */
 :root {
   --zf-card-bg: var(--zf-bg-card);
+  --zf-card-bg-well: var(--zf-bg-well);
   --zf-card-bg-subtle: var(--zf-bg-subtle);
   --zf-card-bg-elevated: var(--zf-bg-elevated);
   --zf-card-bg-inset: var(--zf-bg-inset);
   --zf-card-bg-hover: var(--zf-bg-elevated);
   --zf-card-border: var(--zf-border-subtle);
   --zf-card-border-strong: var(--zf-border-default);
-  --zf-card-border-hover: var(--zf-border-strong);
+  --zf-card-border-hover: var(--zf-border-default);
   --zf-card-border-accent: var(--zf-accent-border);
   --zf-card-fg: var(--zf-text-primary);
   --zf-card-fg-secondary: var(--zf-text-secondary);
   --zf-card-fg-muted: var(--zf-text-muted);
   --zf-card-radius: var(--zf-radius-lg);
-  --zf-card-shadow: var(--zf-shadow-sm);
+  --zf-card-shadow: var(--zf-shadow-card);
+  --zf-card-shadow-hover: var(--zf-shadow-card-hover);
   --zf-card-shadow-float: var(--zf-shadow-md);
   --zf-card-ring: var(--zf-focus-ring);
   --zf-card-pad-xs: 8px;
@@ -114,29 +121,29 @@
    共享语义状态与 Diff 令牌（克制低饱和）
    ========================================================================== */
 [data-mode="dark"] {
-  --zf-ok: #4cc38a;
-  --zf-ok-soft: rgba(76, 195, 138, 0.12);
-  --zf-ok-border: rgba(76, 195, 138, 0.3);
-  --zf-ok-fg: #72d6a6;
+  --zf-ok: #5cc08e;
+  --zf-ok-soft: rgba(92, 192, 142, 0.12);
+  --zf-ok-border: rgba(92, 192, 142, 0.26);
+  --zf-ok-fg: #76d4a4;
 
   --zf-warn: #e5a93c;
-  --zf-warn-soft: rgba(229, 169, 60, 0.12);
-  --zf-warn-border: rgba(229, 169, 60, 0.3);
+  --zf-warn-soft: rgba(229, 169, 60, 0.13);
+  --zf-warn-border: rgba(229, 169, 60, 0.28);
   --zf-warn-fg: #f0c26b;
 
-  --zf-err: #e5484d;
-  --zf-err-soft: rgba(229, 72, 77, 0.12);
-  --zf-err-border: rgba(229, 72, 77, 0.32);
-  --zf-err-fg: #f08084;
+  --zf-err: #e55d58;
+  --zf-err-soft: rgba(229, 93, 88, 0.13);
+  --zf-err-border: rgba(229, 93, 88, 0.3);
+  --zf-err-fg: #f08a86;
 
-  --zf-info: #5b9cf6;
-  --zf-info-soft: rgba(91, 156, 246, 0.12);
-  --zf-info-border: rgba(91, 156, 246, 0.3);
-  --zf-info-fg: #8bb8f9;
+  --zf-info: #5b9aff;
+  --zf-info-soft: rgba(91, 154, 255, 0.13);
+  --zf-info-border: rgba(91, 154, 255, 0.28);
+  --zf-info-fg: #99c0ff;
 
   --zf-dynamic: #9d7fe8;
   --zf-dynamic-soft: rgba(157, 127, 232, 0.12);
-  --zf-dynamic-border: rgba(157, 127, 232, 0.3);
+  --zf-dynamic-border: rgba(157, 127, 232, 0.28);
   --zf-dynamic-fg: #c1aef2;
 
   --zf-diff-add-bg: rgba(76, 195, 138, 0.12);
@@ -161,225 +168,269 @@
   --zf-hl-addition: #72d6a6;
   --zf-hl-deletion: #f08084;
 
-  /* 暗色靠表面色阶与发丝线区分层次，仅浮层/弹窗保留中性阴影 */
+  /* 暗色靠表面明度阶梯与发丝线区分层次，仅浮层/弹窗保留中性阴影 */
   --zf-shadow-sm: none;
+  --zf-shadow-card: none;
+  --zf-shadow-card-hover: none;
   --zf-shadow-sheet: none;
-  --zf-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.4);
-  --zf-shadow-lg: 0 24px 56px -12px rgba(0, 0, 0, 0.56);
-  --zf-backdrop: rgba(8, 8, 10, 0.68);
+  --zf-shadow-md: 0 12px 28px -8px rgba(0, 0, 0, 0.48), 0 1px 2px rgba(0, 0, 0, 0.36);
+  --zf-shadow-lg: 0 24px 56px -12px rgba(0, 0, 0, 0.62);
+  --zf-backdrop: rgba(8, 8, 10, 0.64);
 
-  /* 群聊实色温润气泡令牌（暗色：暖炭与深灰层级，柔和克制无蓝色） */
-  --zf-chat-stage-bg: var(--zf-bg-canvas);
-  --zf-chat-bubble-self-bg: #2b2927;
+  /* 群聊实色温润气泡令牌（暗色） */
+  --zf-chat-stage-bg: var(--zf-bg-surface);
+  --zf-chat-bubble-self-bg: #272524;
   --zf-chat-bubble-self-fg: #f2efe9;
-  --zf-chat-bubble-self-border: #3d3935;
-  --zf-chat-bubble-peer-bg: #1e1f22;
-  --zf-chat-bubble-peer-border: #2e3036;
+  --zf-chat-bubble-self-border: #383532;
+  --zf-chat-bubble-peer-bg: #1c1d20;
+  --zf-chat-bubble-peer-border: #2c2e34;
   --zf-chat-mention-bg: rgba(232, 174, 134, 0.16);
   --zf-chat-mention-fg: #f2be98;
   --zf-chat-mention-self-bg: rgba(242, 190, 152, 0.22);
   --zf-chat-mention-self-fg: #f6c9a7;
   --zf-chat-mention-me-bg: rgba(229, 72, 77, 0.2);
   --zf-chat-mention-me-fg: #ff9a9e;
-  --zf-unread-bg: #d93025;
+  --zf-unread-bg: #d94136;
   --zf-unread-fg: #ffffff;
 }
 
 [data-mode="light"] {
-  --zf-ok: #16a34a;
-  --zf-ok-soft: rgba(22, 163, 74, 0.09);
-  --zf-ok-border: rgba(22, 163, 74, 0.26);
-  --zf-ok-fg: #15803d;
+  --zf-ok: #248a59;
+  --zf-ok-soft: rgba(36, 138, 89, 0.08);
+  --zf-ok-border: rgba(36, 138, 89, 0.2);
+  --zf-ok-fg: #1f764b;
 
-  --zf-warn: #c47f17;
-  --zf-warn-soft: rgba(196, 127, 23, 0.1);
-  --zf-warn-border: rgba(196, 127, 23, 0.28);
-  --zf-warn-fg: #925b0a;
+  --zf-warn: #c26a0c;
+  --zf-warn-soft: rgba(194, 106, 12, 0.09);
+  --zf-warn-border: rgba(194, 106, 12, 0.24);
+  --zf-warn-fg: #9a4f06;
 
-  --zf-err: #dc2626;
-  --zf-err-soft: rgba(220, 38, 38, 0.09);
-  --zf-err-border: rgba(220, 38, 38, 0.26);
-  --zf-err-fg: #b91c1c;
+  --zf-err: #c93b32;
+  --zf-err-soft: rgba(201, 59, 50, 0.08);
+  --zf-err-border: rgba(201, 59, 50, 0.24);
+  --zf-err-fg: #a82c24;
 
-  --zf-info: #2563eb;
-  --zf-info-soft: rgba(37, 99, 235, 0.08);
-  --zf-info-border: rgba(37, 99, 235, 0.24);
-  --zf-info-fg: #1d4ed8;
+  --zf-info: #0060e2;
+  --zf-info-soft: rgba(0, 96, 226, 0.08);
+  --zf-info-border: rgba(0, 96, 226, 0.22);
+  --zf-info-fg: #0a59cc;
 
   --zf-dynamic: #6d4cd6;
   --zf-dynamic-soft: rgba(109, 76, 214, 0.08);
-  --zf-dynamic-border: rgba(109, 76, 214, 0.26);
+  --zf-dynamic-border: rgba(109, 76, 214, 0.22);
   --zf-dynamic-fg: #5637b8;
 
-  --zf-diff-add-bg: rgba(22, 163, 74, 0.1);
+  --zf-diff-add-bg: rgba(26, 127, 75, 0.09);
   --zf-diff-add-fg: #166534;
-  --zf-diff-add-gutter: rgba(22, 163, 74, 0.18);
-  --zf-diff-del-bg: rgba(220, 38, 38, 0.09);
+  --zf-diff-add-gutter: rgba(26, 127, 75, 0.16);
+  --zf-diff-del-bg: rgba(207, 34, 46, 0.08);
   --zf-diff-del-fg: #991b1b;
-  --zf-diff-del-gutter: rgba(220, 38, 38, 0.16);
-  --zf-diff-hunk-bg: rgba(37, 99, 235, 0.07);
-  --zf-diff-hunk-fg: #1d4ed8;
+  --zf-diff-del-gutter: rgba(207, 34, 46, 0.15);
+  --zf-diff-hunk-bg: rgba(0, 96, 226, 0.07);
+  --zf-diff-hunk-fg: #0a59cc;
 
   /* 语法高亮令牌（亮色：高对比度专业代码配色，对比度 >= 4.5:1） */
   --zf-hl-keyword: #7c3aed;
-  --zf-hl-string: #15803d;
-  --zf-hl-number: #b45309;
-  --zf-hl-comment: #6b7280;
-  --zf-hl-function: #1d4ed8;
-  --zf-hl-type: #9a3412;
+  --zf-hl-string: #1a7f4b;
+  --zf-hl-number: #b05800;
+  --zf-hl-comment: #76808c;
+  --zf-hl-function: #2463c7;
+  --zf-hl-type: #8a6100;
   --zf-hl-attr: #0e7490;
   --zf-hl-meta: #4b5563;
   --zf-hl-variable: #b91c1c;
-  --zf-hl-addition: #15803d;
-  --zf-hl-deletion: #b91c1c;
+  --zf-hl-addition: #1a7f4b;
+  --zf-hl-deletion: #cf222e;
 
-  --zf-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
-  --zf-shadow-sheet: 0 1px 2px rgba(0, 0, 0, 0.04), 0 1px 1px -1px rgba(0, 0, 0, 0.06);
-  --zf-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.08);
-  --zf-shadow-lg: 0 24px 56px -16px rgba(0, 0, 0, 0.18);
-  --zf-backdrop: rgba(15, 16, 18, 0.34);
+  /* 亮色采用轻柔弥散纸影，避免死板边框堆叠 */
+  --zf-shadow-sm: 0 1px 1px -1px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --zf-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px -12px rgba(16, 22, 30, 0.08);
+  --zf-shadow-card-hover: 0 1px 3px rgba(0, 0, 0, 0.05), 0 12px 28px -12px rgba(16, 22, 30, 0.12);
+  --zf-shadow-sheet: 0 1px 2px rgba(0, 0, 0, 0.025);
+  --zf-shadow-md: 0 12px 28px -10px rgba(0, 0, 0, 0.14), 0 1px 2px rgba(0, 0, 0, 0.05);
+  --zf-shadow-lg: 0 24px 56px -16px rgba(0, 0, 0, 0.2), 0 2px 6px rgba(0, 0, 0, 0.05);
+  --zf-backdrop: rgba(16, 22, 30, 0.28);
 
-  /* 群聊实色温润气泡令牌（亮色：暖砂米与纯白纸面，告别浅天蓝与死黑块） */
-  --zf-chat-stage-bg: var(--zf-bg-canvas);
-  --zf-chat-bubble-self-bg: #f2ede6;
-  --zf-chat-bubble-self-fg: #1f1c18;
-  --zf-chat-bubble-self-border: #e4dcd0;
+  /* 群聊实色温润气泡令牌（亮色） */
+  --zf-chat-stage-bg: var(--zf-bg-surface);
+  --zf-chat-bubble-self-bg: #f3efe9;
+  --zf-chat-bubble-self-fg: #24201c;
+  --zf-chat-bubble-self-border: #e7dfd5;
   --zf-chat-bubble-peer-bg: #ffffff;
-  --zf-chat-bubble-peer-border: #e7e5e0;
+  --zf-chat-bubble-peer-border: #ebebed;
   --zf-chat-mention-bg: rgba(154, 79, 37, 0.11);
   --zf-chat-mention-fg: #8c451e;
   --zf-chat-mention-self-bg: rgba(140, 69, 30, 0.14);
   --zf-chat-mention-self-fg: #7c3b17;
-  --zf-chat-mention-me-bg: rgba(220, 38, 38, 0.11);
-  --zf-chat-mention-me-fg: #b91c1c;
-  --zf-unread-bg: #dc2626;
+  --zf-chat-mention-me-bg: rgba(201, 59, 50, 0.1);
+  --zf-chat-mention-me-fg: #a82c24;
+  --zf-unread-bg: #dc3f3a;
   --zf-unread-fg: #ffffff;
 }
 
 /* ==========================================================================
    Theme 1: 石墨 (Graphite) — 默认
+   亮色柔和信号蓝柔底主按钮 + 纯白圆角纸页 + 6% 极细发丝线
    ========================================================================== */
 [data-theme="graphite"][data-mode="dark"] {
   --zf-bg-app: #0e0e10;
   --zf-bg-canvas: #121214;
-  --zf-bg-surface: #151517;
-  --zf-bg-card: #1b1b1e;
-  --zf-bg-elevated: #242428;
-  --zf-bg-subtle: #18181b;
-  --zf-bg-inset: #101012;
+  --zf-bg-surface: #141416;
+  --zf-bg-well: #1a1a1d;
+  --zf-bg-card: #1a1a1e;
+  --zf-bg-elevated: #232327;
+  --zf-bg-subtle: #1e1e22;
+  --zf-bg-inset: #111113;
   --zf-bg-hover: rgba(255, 255, 255, 0.05);
-  --zf-bg-active: rgba(255, 255, 255, 0.09);
+  --zf-bg-active: rgba(255, 255, 255, 0.08);
 
-  --zf-border-subtle: rgba(237, 237, 237, 0.07);
-  --zf-border-default: rgba(237, 237, 237, 0.11);
-  --zf-border-strong: rgba(237, 237, 237, 0.19);
+  --zf-border-subtle: rgba(255, 255, 255, 0.07);
+  --zf-border-default: rgba(255, 255, 255, 0.11);
+  --zf-border-strong: rgba(255, 255, 255, 0.18);
+  --zf-sheet-border: rgba(255, 255, 255, 0.09);
 
-  --zf-text-primary: #ededed;
-  --zf-text-secondary: #b4b4ba;
-  --zf-text-muted: #8a8a91;
-  --zf-text-faint: #73737b;
+  --zf-text-strong: #f4f4f6;
+  --zf-text-primary: #e0e0e4;
+  --zf-text-secondary: #a8a8b0;
+  --zf-text-muted: #86868f;
+  --zf-text-faint: #6f6f78;
 
-  --zf-accent: #ededed;
-  --zf-accent-hover: #dcdce0;
-  --zf-accent-fg: #111112;
-  --zf-accent-soft: rgba(255, 255, 255, 0.09);
-  --zf-accent-border: rgba(255, 255, 255, 0.22);
-  --zf-focus-ring: rgba(237, 237, 237, 0.36);
-  --zf-user-bubble-bg: #232326;
-  --zf-user-bubble-border: rgba(255, 255, 255, 0.1);
+  --zf-accent: #5b9aff;
+  --zf-accent-hover: #74aaff;
+  --zf-accent-fg: #0b1322;
+  --zf-accent-soft: rgba(91, 154, 255, 0.14);
+  --zf-accent-border: rgba(91, 154, 255, 0.34);
+  --zf-focus-ring: rgba(91, 154, 255, 0.44);
+
+  /* 主操作按钮：柔和信号蓝柔底 + 浅蓝清晰文字 */
+  --zf-primary-bg: rgba(91, 154, 255, 0.16);
+  --zf-primary-bg-hover: rgba(91, 154, 255, 0.24);
+  --zf-primary-fg: #a3c6ff;
+  --zf-primary-border: transparent;
+
+  --zf-user-bubble-bg: #222226;
+  --zf-user-bubble-border: rgba(255, 255, 255, 0.08);
 }
 
 [data-theme="graphite"][data-mode="light"] {
-  --zf-bg-app: #f3f3f5;
-  --zf-bg-canvas: #f8f8fa;
+  --zf-bg-app: #f7f7f8;
+  --zf-bg-canvas: #fafafb;
   --zf-bg-surface: #ffffff;
-  --zf-bg-card: #fafafa;
+  --zf-bg-well: #f6f6f8;
+  --zf-bg-card: #ffffff;
   --zf-bg-elevated: #ffffff;
-  --zf-bg-subtle: #f6f6f8;
-  --zf-bg-inset: #f0f0f3;
-  --zf-bg-hover: rgba(17, 19, 24, 0.04);
-  --zf-bg-active: rgba(17, 19, 24, 0.075);
+  --zf-bg-subtle: #f3f3f5;
+  --zf-bg-inset: #f2f2f4;
+  --zf-bg-hover: rgba(0, 0, 0, 0.036);
+  --zf-bg-active: rgba(0, 0, 0, 0.058);
 
-  --zf-border-subtle: rgba(23, 23, 23, 0.07);
-  --zf-border-default: rgba(23, 23, 23, 0.11);
-  --zf-border-strong: rgba(23, 23, 23, 0.2);
+  --zf-border-subtle: rgba(0, 0, 0, 0.06);
+  --zf-border-default: rgba(0, 0, 0, 0.1);
+  --zf-border-strong: rgba(0, 0, 0, 0.16);
+  --zf-sheet-border: rgba(0, 0, 0, 0.08);
 
-  --zf-text-primary: #171717;
-  --zf-text-secondary: #4a4a4f;
-  --zf-text-muted: #66666d;
-  --zf-text-faint: #76767e;
+  --zf-text-strong: #171719;
+  --zf-text-primary: #2a2a2d;
+  --zf-text-secondary: #57575d;
+  --zf-text-muted: #6e6e75;
+  --zf-text-faint: #888890;
 
-  --zf-accent: #171717;
-  --zf-accent-hover: #2c2c30;
-  --zf-accent-fg: #fafafa;
-  --zf-accent-soft: rgba(23, 23, 23, 0.07);
-  --zf-accent-border: rgba(23, 23, 23, 0.2);
-  --zf-focus-ring: rgba(23, 23, 23, 0.26);
-  --zf-user-bubble-bg: #f1f1f3;
-  --zf-user-bubble-border: rgba(23, 23, 23, 0.08);
+  --zf-accent: #0060e2;
+  --zf-accent-hover: #0051c2;
+  --zf-accent-fg: #ffffff;
+  --zf-accent-soft: rgba(0, 96, 226, 0.08);
+  --zf-accent-border: rgba(0, 96, 226, 0.26);
+  --zf-focus-ring: rgba(0, 96, 226, 0.36);
+
+  /* 主操作按钮：淡蓝柔底 + 深信号蓝文字（零压迫感，对比度 > 5.8:1） */
+  --zf-primary-bg: rgba(0, 96, 226, 0.09);
+  --zf-primary-bg-hover: rgba(0, 96, 226, 0.15);
+  --zf-primary-fg: #0a59cc;
+  --zf-primary-border: transparent;
+
+  --zf-user-bubble-bg: #f3f3f5;
+  --zf-user-bubble-border: rgba(0, 0, 0, 0.05);
 }
 
 /* ==========================================================================
-   Theme 2: 靛紫 (Indigo) — 表面保持低饱和中性，仅强调色带靛紫
+   Theme 2: 靛紫 (Indigo) — 表面保持低饱和中性，强调与主按钮带靛紫柔底
    ========================================================================== */
 [data-theme="indigo"][data-mode="dark"] {
   --zf-bg-app: #0e0e11;
   --zf-bg-canvas: #121216;
-  --zf-bg-surface: #15151a;
-  --zf-bg-card: #1c1c22;
-  --zf-bg-elevated: #25252d;
-  --zf-bg-subtle: #18181e;
+  --zf-bg-surface: #141418;
+  --zf-bg-well: #1a1a20;
+  --zf-bg-card: #1b1b21;
+  --zf-bg-elevated: #24242c;
+  --zf-bg-subtle: #1e1e25;
   --zf-bg-inset: #101014;
   --zf-bg-hover: rgba(255, 255, 255, 0.05);
-  --zf-bg-active: rgba(255, 255, 255, 0.09);
+  --zf-bg-active: rgba(255, 255, 255, 0.08);
 
   --zf-border-subtle: rgba(238, 238, 242, 0.07);
   --zf-border-default: rgba(238, 238, 242, 0.11);
-  --zf-border-strong: rgba(238, 238, 242, 0.19);
+  --zf-border-strong: rgba(238, 238, 242, 0.18);
+  --zf-sheet-border: rgba(238, 238, 242, 0.09);
 
-  --zf-text-primary: #eeeef2;
-  --zf-text-secondary: #b5b5bf;
-  --zf-text-muted: #8b8b96;
-  --zf-text-faint: #737380;
+  --zf-text-strong: #f4f4f8;
+  --zf-text-primary: #e2e2ea;
+  --zf-text-secondary: #aaaab6;
+  --zf-text-muted: #878794;
+  --zf-text-faint: #70707e;
 
-  --zf-accent: #7c67d6;
-  --zf-accent-hover: #8d7ae0;
+  --zf-accent: #8b76e6;
+  --zf-accent-hover: #9d8bf0;
   --zf-accent-fg: #ffffff;
-  --zf-accent-soft: rgba(124, 103, 214, 0.14);
-  --zf-accent-border: rgba(124, 103, 214, 0.38);
-  --zf-focus-ring: rgba(124, 103, 214, 0.42);
-  --zf-user-bubble-bg: #23232b;
-  --zf-user-bubble-border: rgba(238, 238, 242, 0.1);
+  --zf-accent-soft: rgba(139, 118, 230, 0.14);
+  --zf-accent-border: rgba(139, 118, 230, 0.34);
+  --zf-focus-ring: rgba(139, 118, 230, 0.44);
+
+  --zf-primary-bg: rgba(139, 118, 230, 0.18);
+  --zf-primary-bg-hover: rgba(139, 118, 230, 0.26);
+  --zf-primary-fg: #c9bdfb;
+  --zf-primary-border: transparent;
+
+  --zf-user-bubble-bg: #22222a;
+  --zf-user-bubble-border: rgba(238, 238, 242, 0.08);
 }
 
 [data-theme="indigo"][data-mode="light"] {
-  --zf-bg-app: #f2f2f6;
-  --zf-bg-canvas: #f8f8fc;
+  --zf-bg-app: #f6f6f9;
+  --zf-bg-canvas: #fafafd;
   --zf-bg-surface: #ffffff;
-  --zf-bg-card: #fafafe;
+  --zf-bg-well: #f5f5fa;
+  --zf-bg-card: #ffffff;
   --zf-bg-elevated: #ffffff;
-  --zf-bg-subtle: #f5f5fa;
-  --zf-bg-inset: #eeeef4;
-  --zf-bg-hover: rgba(17, 19, 24, 0.04);
-  --zf-bg-active: rgba(17, 19, 24, 0.075);
+  --zf-bg-subtle: #f2f2f8;
+  --zf-bg-inset: #f0f0f6;
+  --zf-bg-hover: rgba(23, 22, 30, 0.036);
+  --zf-bg-active: rgba(23, 22, 30, 0.058);
 
-  --zf-border-subtle: rgba(23, 22, 30, 0.07);
-  --zf-border-default: rgba(23, 22, 30, 0.11);
-  --zf-border-strong: rgba(23, 22, 30, 0.2);
+  --zf-border-subtle: rgba(23, 22, 30, 0.06);
+  --zf-border-default: rgba(23, 22, 30, 0.1);
+  --zf-border-strong: rgba(23, 22, 30, 0.16);
+  --zf-sheet-border: rgba(23, 22, 30, 0.08);
 
-  --zf-text-primary: #17161e;
-  --zf-text-secondary: #4a4854;
-  --zf-text-muted: #666472;
-  --zf-text-faint: #767483;
+  --zf-text-strong: #17161e;
+  --zf-text-primary: #292832;
+  --zf-text-secondary: #565463;
+  --zf-text-muted: #6e6c7b;
+  --zf-text-faint: #868494;
 
   --zf-accent: #5e44be;
   --zf-accent-hover: #4e36a6;
   --zf-accent-fg: #ffffff;
   --zf-accent-soft: rgba(94, 68, 190, 0.09);
-  --zf-accent-border: rgba(94, 68, 190, 0.28);
-  --zf-focus-ring: rgba(94, 68, 190, 0.3);
-  --zf-user-bubble-bg: #f1f0f6;
-  --zf-user-bubble-border: rgba(23, 22, 30, 0.08);
+  --zf-accent-border: rgba(94, 68, 190, 0.26);
+  --zf-focus-ring: rgba(94, 68, 190, 0.34);
+
+  --zf-primary-bg: rgba(94, 68, 190, 0.1);
+  --zf-primary-bg-hover: rgba(94, 68, 190, 0.16);
+  --zf-primary-fg: #4f37a8;
+  --zf-primary-border: transparent;
+
+  --zf-user-bubble-bg: #f2f1f7;
+  --zf-user-bubble-border: rgba(23, 22, 30, 0.05);
 }
 
 /* ==========================================================================
@@ -388,124 +439,160 @@
 [data-theme="zero-emerald"][data-mode="dark"] {
   --zf-bg-app: #0d0f0e;
   --zf-bg-canvas: #111413;
-  --zf-bg-surface: #141716;
+  --zf-bg-surface: #131615;
+  --zf-bg-well: #191d1b;
   --zf-bg-card: #1a1e1d;
   --zf-bg-elevated: #232826;
-  --zf-bg-subtle: #171a19;
-  --zf-bg-inset: #0f1110;
+  --zf-bg-subtle: #1d2120;
+  --zf-bg-inset: #0f1211;
   --zf-bg-hover: rgba(255, 255, 255, 0.05);
-  --zf-bg-active: rgba(255, 255, 255, 0.09);
+  --zf-bg-active: rgba(255, 255, 255, 0.08);
 
   --zf-border-subtle: rgba(236, 241, 239, 0.07);
   --zf-border-default: rgba(236, 241, 239, 0.11);
-  --zf-border-strong: rgba(236, 241, 239, 0.19);
+  --zf-border-strong: rgba(236, 241, 239, 0.18);
+  --zf-sheet-border: rgba(236, 241, 239, 0.09);
 
-  --zf-text-primary: #ecf1ef;
-  --zf-text-secondary: #b1bbb7;
-  --zf-text-muted: #84908b;
-  --zf-text-faint: #6f7b76;
+  --zf-text-strong: #f0f5f3;
+  --zf-text-primary: #dde5e2;
+  --zf-text-secondary: #a5b0ac;
+  --zf-text-muted: #808d88;
+  --zf-text-faint: #6b7772;
 
-  --zf-accent: #18a576;
-  --zf-accent-hover: #24ba88;
+  --zf-accent: #22b281;
+  --zf-accent-hover: #2ec592;
   --zf-accent-fg: #031d14;
-  --zf-accent-soft: rgba(24, 165, 118, 0.14);
-  --zf-accent-border: rgba(24, 165, 118, 0.36);
-  --zf-focus-ring: rgba(24, 165, 118, 0.4);
+  --zf-accent-soft: rgba(34, 178, 129, 0.14);
+  --zf-accent-border: rgba(34, 178, 129, 0.34);
+  --zf-focus-ring: rgba(34, 178, 129, 0.42);
+
+  --zf-primary-bg: rgba(34, 178, 129, 0.16);
+  --zf-primary-bg-hover: rgba(34, 178, 129, 0.24);
+  --zf-primary-fg: #6ee0b8;
+  --zf-primary-border: transparent;
+
   --zf-user-bubble-bg: #202624;
-  --zf-user-bubble-border: rgba(236, 241, 239, 0.1);
+  --zf-user-bubble-border: rgba(236, 241, 239, 0.08);
 }
 
 [data-theme="zero-emerald"][data-mode="light"] {
-  --zf-bg-app: #f0f3f2;
-  --zf-bg-canvas: #f7faf9;
+  --zf-bg-app: #f4f7f6;
+  --zf-bg-canvas: #f9fbfa;
   --zf-bg-surface: #ffffff;
-  --zf-bg-card: #f9fbfa;
+  --zf-bg-well: #f4f7f6;
+  --zf-bg-card: #ffffff;
   --zf-bg-elevated: #ffffff;
-  --zf-bg-subtle: #f4f7f6;
-  --zf-bg-inset: #ecf0ee;
-  --zf-bg-hover: rgba(17, 19, 24, 0.04);
-  --zf-bg-active: rgba(17, 19, 24, 0.075);
+  --zf-bg-subtle: #eff4f2;
+  --zf-bg-inset: #edf2f0;
+  --zf-bg-hover: rgba(18, 25, 22, 0.036);
+  --zf-bg-active: rgba(18, 25, 22, 0.058);
 
-  --zf-border-subtle: rgba(18, 25, 22, 0.07);
-  --zf-border-default: rgba(18, 25, 22, 0.11);
-  --zf-border-strong: rgba(18, 25, 22, 0.2);
+  --zf-border-subtle: rgba(18, 25, 22, 0.06);
+  --zf-border-default: rgba(18, 25, 22, 0.1);
+  --zf-border-strong: rgba(18, 25, 22, 0.16);
+  --zf-sheet-border: rgba(18, 25, 22, 0.08);
 
-  --zf-text-primary: #121916;
-  --zf-text-secondary: #43504a;
-  --zf-text-muted: #5e6d66;
-  --zf-text-faint: #707f78;
+  --zf-text-strong: #121916;
+  --zf-text-primary: #222c28;
+  --zf-text-secondary: #4c5a54;
+  --zf-text-muted: #65746e;
+  --zf-text-faint: #7c8b85;
 
   --zf-accent: #0f7f5a;
   --zf-accent-hover: #0b694a;
   --zf-accent-fg: #ffffff;
   --zf-accent-soft: rgba(15, 127, 90, 0.09);
-  --zf-accent-border: rgba(15, 127, 90, 0.28);
-  --zf-focus-ring: rgba(15, 127, 90, 0.3);
-  --zf-user-bubble-bg: #eef2f0;
-  --zf-user-bubble-border: rgba(18, 25, 22, 0.08);
+  --zf-accent-border: rgba(15, 127, 90, 0.26);
+  --zf-focus-ring: rgba(15, 127, 90, 0.34);
+
+  --zf-primary-bg: rgba(15, 127, 90, 0.1);
+  --zf-primary-bg-hover: rgba(15, 127, 90, 0.16);
+  --zf-primary-fg: #0c6e4e;
+  --zf-primary-border: transparent;
+
+  --zf-user-bubble-bg: #eef3f1;
+  --zf-user-bubble-border: rgba(18, 25, 22, 0.05);
 }
 
 /* ==========================================================================
    Theme 4: 暖砂工坊 (Warm Atelier)
    ========================================================================== */
 [data-theme="amber-studio"][data-mode="dark"] {
-  --zf-bg-app: #11100e;
+  --zf-bg-app: #100f0d;
   --zf-bg-canvas: #141311;
-  --zf-bg-surface: #181714;
-  --zf-bg-card: #1f1d1a;
-  --zf-bg-elevated: #282622;
-  --zf-bg-subtle: #1b1a17;
-  --zf-bg-inset: #100f0d;
+  --zf-bg-surface: #161513;
+  --zf-bg-well: #1d1b18;
+  --zf-bg-card: #1e1c19;
+  --zf-bg-elevated: #272521;
+  --zf-bg-subtle: #211f1b;
+  --zf-bg-inset: #11100e;
   --zf-bg-hover: rgba(255, 250, 240, 0.05);
-  --zf-bg-active: rgba(255, 250, 240, 0.09);
+  --zf-bg-active: rgba(255, 250, 240, 0.08);
 
   --zf-border-subtle: rgba(239, 233, 222, 0.07);
   --zf-border-default: rgba(239, 233, 222, 0.11);
-  --zf-border-strong: rgba(239, 233, 222, 0.19);
+  --zf-border-strong: rgba(239, 233, 222, 0.18);
+  --zf-sheet-border: rgba(239, 233, 222, 0.09);
 
-  --zf-text-primary: #efe9de;
-  --zf-text-secondary: #bbb4a8;
-  --zf-text-muted: #8f897e;
-  --zf-text-faint: #787268;
+  --zf-text-strong: #f4efe6;
+  --zf-text-primary: #e4ded3;
+  --zf-text-secondary: #b0a99d;
+  --zf-text-muted: #8b857a;
+  --zf-text-faint: #746e64;
 
   --zf-accent: #e09a2b;
   --zf-accent-hover: #eba93f;
   --zf-accent-fg: #1b1203;
   --zf-accent-soft: rgba(224, 154, 43, 0.14);
-  --zf-accent-border: rgba(224, 154, 43, 0.36);
-  --zf-focus-ring: rgba(224, 154, 43, 0.4);
-  --zf-user-bubble-bg: #26231f;
-  --zf-user-bubble-border: rgba(239, 233, 222, 0.1);
+  --zf-accent-border: rgba(224, 154, 43, 0.34);
+  --zf-focus-ring: rgba(224, 154, 43, 0.42);
+
+  --zf-primary-bg: rgba(224, 154, 43, 0.17);
+  --zf-primary-bg-hover: rgba(224, 154, 43, 0.25);
+  --zf-primary-fg: #f4c16a;
+  --zf-primary-border: transparent;
+
+  --zf-user-bubble-bg: #25221e;
+  --zf-user-bubble-border: rgba(239, 233, 222, 0.08);
 }
 
 [data-theme="amber-studio"][data-mode="light"] {
-  --zf-bg-app: #f2efe9;
-  --zf-bg-canvas: #f7f5f0;
-  --zf-bg-surface: #fdfbf7;
-  --zf-bg-card: #f9f6f0;
-  --zf-bg-elevated: #fdfbf7;
-  --zf-bg-subtle: #f5f2eb;
-  --zf-bg-inset: #ede9e0;
-  --zf-bg-hover: rgba(31, 27, 22, 0.04);
-  --zf-bg-active: rgba(31, 27, 22, 0.075);
+  --zf-bg-app: #f5f2ec;
+  --zf-bg-canvas: #faf8f4;
+  --zf-bg-surface: #fdfbf8;
+  --zf-bg-well: #f5f2eb;
+  --zf-bg-card: #fdfbf8;
+  --zf-bg-elevated: #ffffff;
+  --zf-bg-subtle: #f1ede5;
+  --zf-bg-inset: #eeeae1;
+  --zf-bg-hover: rgba(31, 27, 22, 0.036);
+  --zf-bg-active: rgba(31, 27, 22, 0.058);
 
-  --zf-border-subtle: rgba(31, 27, 22, 0.07);
-  --zf-border-default: rgba(31, 27, 22, 0.11);
-  --zf-border-strong: rgba(31, 27, 22, 0.2);
+  --zf-border-subtle: rgba(31, 27, 22, 0.06);
+  --zf-border-default: rgba(31, 27, 22, 0.1);
+  --zf-border-strong: rgba(31, 27, 22, 0.16);
+  --zf-sheet-border: rgba(31, 27, 22, 0.08);
 
-  --zf-text-primary: #1f1b16;
-  --zf-text-secondary: #534c42;
-  --zf-text-muted: #6f675b;
-  --zf-text-faint: #7f7669;
+  --zf-text-strong: #1f1b16;
+  --zf-text-primary: #302b24;
+  --zf-text-secondary: #5c5449;
+  --zf-text-muted: #756d61;
+  --zf-text-faint: #8c8376;
 
   --zf-accent: #b45309;
   --zf-accent-hover: #92400e;
   --zf-accent-fg: #ffffff;
   --zf-accent-soft: rgba(180, 83, 9, 0.09);
-  --zf-accent-border: rgba(180, 83, 9, 0.28);
-  --zf-focus-ring: rgba(180, 83, 9, 0.3);
-  --zf-user-bubble-bg: #f1ede4;
-  --zf-user-bubble-border: rgba(31, 27, 22, 0.08);
+  --zf-accent-border: rgba(180, 83, 9, 0.26);
+  --zf-focus-ring: rgba(180, 83, 9, 0.34);
+
+  --zf-primary-bg: rgba(180, 83, 9, 0.1);
+  --zf-primary-bg-hover: rgba(180, 83, 9, 0.16);
+  --zf-primary-fg: #9a4408;
+  --zf-primary-border: transparent;
+
+  --zf-user-bubble-bg: #f1ede5;
+  --zf-user-bubble-border: rgba(31, 27, 22, 0.05);
 }
 
 /* ==========================================================================
@@ -514,59 +601,77 @@
 [data-theme="ocean-nord"][data-mode="dark"] {
   --zf-bg-app: #0c0f13;
   --zf-bg-canvas: #10141a;
-  --zf-bg-surface: #14181f;
+  --zf-bg-surface: #13171e;
+  --zf-bg-well: #191f28;
   --zf-bg-card: #1a2029;
   --zf-bg-elevated: #232a35;
-  --zf-bg-subtle: #171c24;
-  --zf-bg-inset: #0e1116;
+  --zf-bg-subtle: #1d232d;
+  --zf-bg-inset: #0e1217;
   --zf-bg-hover: rgba(255, 255, 255, 0.05);
-  --zf-bg-active: rgba(255, 255, 255, 0.09);
+  --zf-bg-active: rgba(255, 255, 255, 0.08);
 
   --zf-border-subtle: rgba(235, 240, 245, 0.07);
   --zf-border-default: rgba(235, 240, 245, 0.11);
-  --zf-border-strong: rgba(235, 240, 245, 0.19);
+  --zf-border-strong: rgba(235, 240, 245, 0.18);
+  --zf-sheet-border: rgba(235, 240, 245, 0.09);
 
-  --zf-text-primary: #ebf0f5;
-  --zf-text-secondary: #aeb8c4;
-  --zf-text-muted: #828e9c;
-  --zf-text-faint: #6e7a88;
+  --zf-text-strong: #f0f4f8;
+  --zf-text-primary: #dde4ec;
+  --zf-text-secondary: #a4b0be;
+  --zf-text-muted: #7f8c9a;
+  --zf-text-faint: #6b7786;
 
   --zf-accent: #38a3dc;
   --zf-accent-hover: #52b4e8;
   --zf-accent-fg: #041926;
   --zf-accent-soft: rgba(56, 163, 220, 0.14);
-  --zf-accent-border: rgba(56, 163, 220, 0.36);
-  --zf-focus-ring: rgba(56, 163, 220, 0.4);
+  --zf-accent-border: rgba(56, 163, 220, 0.34);
+  --zf-focus-ring: rgba(56, 163, 220, 0.42);
+
+  --zf-primary-bg: rgba(56, 163, 220, 0.16);
+  --zf-primary-bg-hover: rgba(56, 163, 220, 0.24);
+  --zf-primary-fg: #84ccf2;
+  --zf-primary-border: transparent;
+
   --zf-user-bubble-bg: #1f262f;
-  --zf-user-bubble-border: rgba(235, 240, 245, 0.1);
+  --zf-user-bubble-border: rgba(235, 240, 245, 0.08);
 }
 
 [data-theme="ocean-nord"][data-mode="light"] {
-  --zf-bg-app: #eef1f5;
-  --zf-bg-canvas: #f6f8fb;
+  --zf-bg-app: #f3f6f9;
+  --zf-bg-canvas: #f8fafc;
   --zf-bg-surface: #ffffff;
-  --zf-bg-card: #f8fafc;
+  --zf-bg-well: #f3f6fa;
+  --zf-bg-card: #ffffff;
   --zf-bg-elevated: #ffffff;
-  --zf-bg-subtle: #f3f6f9;
-  --zf-bg-inset: #eaeff4;
-  --zf-bg-hover: rgba(17, 24, 39, 0.04);
-  --zf-bg-active: rgba(17, 24, 39, 0.075);
+  --zf-bg-subtle: #eef2f7;
+  --zf-bg-inset: #ebf0f5;
+  --zf-bg-hover: rgba(17, 24, 39, 0.036);
+  --zf-bg-active: rgba(17, 24, 39, 0.058);
 
-  --zf-border-subtle: rgba(17, 24, 39, 0.07);
-  --zf-border-default: rgba(17, 24, 39, 0.11);
-  --zf-border-strong: rgba(17, 24, 39, 0.2);
+  --zf-border-subtle: rgba(17, 24, 39, 0.06);
+  --zf-border-default: rgba(17, 24, 39, 0.1);
+  --zf-border-strong: rgba(17, 24, 39, 0.16);
+  --zf-sheet-border: rgba(17, 24, 39, 0.08);
 
-  --zf-text-primary: #111827;
-  --zf-text-secondary: #435061;
-  --zf-text-muted: #5f6c7f;
-  --zf-text-faint: #707d90;
+  --zf-text-strong: #111827;
+  --zf-text-primary: #212b3a;
+  --zf-text-secondary: #4c5a6c;
+  --zf-text-muted: #657386;
+  --zf-text-faint: #7c899c;
 
   --zf-accent: #0369a1;
   --zf-accent-hover: #075985;
   --zf-accent-fg: #ffffff;
   --zf-accent-soft: rgba(3, 105, 161, 0.09);
-  --zf-accent-border: rgba(3, 105, 161, 0.28);
-  --zf-focus-ring: rgba(3, 105, 161, 0.3);
-  --zf-user-bubble-bg: #edf1f5;
-  --zf-user-bubble-border: rgba(17, 24, 39, 0.08);
+  --zf-accent-border: rgba(3, 105, 161, 0.26);
+  --zf-focus-ring: rgba(3, 105, 161, 0.34);
+
+  --zf-primary-bg: rgba(3, 105, 161, 0.1);
+  --zf-primary-bg-hover: rgba(3, 105, 161, 0.16);
+  --zf-primary-fg: #055d8f;
+  --zf-primary-border: transparent;
+
+  --zf-user-bubble-bg: #eef2f6;
+  --zf-user-bubble-border: rgba(17, 24, 39, 0.05);
 }

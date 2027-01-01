@@ -22,31 +22,32 @@
 
 ## 二、Modern UI 设计方向（Direction）
 
-ZeroFlow 是一款面向工程师的**沉静精密的工程工作流调度台**，参考 Codex 与 T3 Code 的桌面产品质感，而非花哨的营销页。
+ZeroFlow 是一款面向工程师的**沉静、精密、有呼吸感的工程工作流调度台**，完整规范见 [design-system.md](file:///Users/nick/.gemini/antigravity/worktrees/ZeroFlow/redesign_zeroflow_layout_style/docs/design/design-system.md)。
 
-- **产品定位**：本地/远端多智能体工作流编排、审批与执行工作台。
-- **气质关键词**：沉静、精密、克制、信息密度清晰、长期注视不疲劳。
-- **世界与材质**：精密仪器与现代开发者工具——低饱和中性石墨色阶、发丝线层级、局部高对比度内容（工作流拓扑图、Diff、对话流、终端）。
-- **唯一视觉焦点原则**：界面外壳（侧栏、顶栏、表单、按钮、边框）保持安静；色彩与视觉丰富度只留给**真实内容与语义状态**（节点状态、Diff 增删、运行中提示、图表主序列）。
+- **产品定位**：本地与远端多智能体工作流编排、审批与执行工作台。
+- **气质关键词**：沉静、精密、克制、有呼吸感（calm, exact, breathable, unhurried）。
+- **世界与材质**：建筑制图桌与精密纸面仪器——柔和浅灰/深炭桌面底座托起纯净无杂线的圆角纸页，依靠 `6%` 极细发丝线、无边框浅灰凹槽与温润石墨墨色建立层次，拒绝粗灰硬框与十字分割线。
+- **唯一视觉焦点原则**：界面外壳（侧栏、桌面标题行、工具条、卡片壳）保持绝对安静；色彩与视觉丰富度只留给**真实内容与需要人介入的语义状态**（待审批/异常提醒、运行中节点脉络、工作流拓扑图、工程度量图表、Diff）。
 
-### 严禁出现的 AI Slop 反模式
+### 严禁出现的 AI Slop 与粗糙布局反模式
 
 - 禁止紫蓝/彩虹渐变背景、渐变文字、发光阴影（colored glow）、霓虹描边、毛玻璃光球（glossy blobs）。
 - 禁止在标签、标题、按钮前堆砌装饰性 Emoji（统一使用 `lucide-react` 线性图标）。
 - 禁止感叹号文案、迎宾口号（如「欢迎回来！」「立即解锁」）、无意义的 `PRO` / `New` / `Beta` 闪烁徽章。
 - 禁止在所有卡片内随意塞入毫无意义的小火花图或装饰性图标。
+- **禁止十字分割线与贴边挤压**：禁止在圆角纸页内部顶上画贯穿横线，禁止在纸页内切出带竖线+横线的二次侧轨，禁止内容容器 `padding: 0` 让卡片紧贴边缘或全宽拉扁，禁止把一切列表都硬塞进带粗灰边框的盒子里。
 
 ---
 
 ## 三、三层 Design Tokens 与主题规范
 
-**唯一真相源**：[tokens.css](file:///Volumes/nick-disk/projects/Zero-win/ZeroFlow/apps/desktop/src/styles/tokens.css)（含 Primitive / Semantic / Density 三层令牌，以及 `codex` / `t3-violet` 等多套主题与亮/暗双模式）。
+**唯一真相源**：[tokens.css](file:///Users/nick/.gemini/antigravity/worktrees/ZeroFlow/redesign_zeroflow_layout_style/apps/desktop/src/styles/tokens.css)（含 Primitive / Semantic / Density 三层令牌，以及石墨、靛紫、信号绿、暖砂工坊、北欧石板五套主题与亮/暗双模式）。
 
-- **严禁硬编码**：业务 CSS（`layout.css`、`primitives.css`、`xyflow.css`）及 TSX 内联样式中**禁止硬编码**色值（`#hex` / 语义 `rgba(...)`）与阴影（`rgba(15, 23, 42, ...)`），统一引用 CSS 变量（`--zf-bg-*`、`--zf-border-*`、`--zf-text-*`、`--zf-accent*`、`--zf-ok/warn/err/info/dynamic*`、`--zf-shadow-*`）。
-- **文本三级层级**：仅使用 `--zf-text-primary`（主标题/正文）、`--zf-text-secondary`（次要信息）、`--zf-text-muted` / `--zf-text-faint`（辅助说明/时间/占位），不要发明散落的中间灰。
-- **暗色主题层级法则**：暗色模式下**依靠表面色阶（`app` < `canvas` < `surface` < `elevated`）与发丝线（`--zf-border-subtle` / `--zf-border-default`）建立景深**，`--zf-shadow-sm` 保持 `none`；仅悬浮对话框、弹出菜单、抽屉与 Modal 使用 `--zf-shadow-md` / `--zf-shadow-lg`。
-- **对比度底线**：所有强调按钮必须同时配对 `background: var(--zf-accent)` 与 `color: var(--zf-accent-fg)`（切勿写死 `color: #ffffff`，否则暗色石墨主题下白底白字不可见）。正文与交互文字对比度 ≥ `4.5:1`。
-- **语义色克制**：绿色（`ok`）、琥珀（`warn`）、红色（`err`）、蓝色（`info`）、紫色（`dynamic`）仅用于表达真实状态含义，不使用在无意义的装饰元素上。
+- **严禁硬编码**：业务 CSS（`layout.css`、`primitives.css`、`xyflow.css`、`assistants.css`）及 TSX 内联样式中**禁止硬编码**色值（`#hex` / 语义 `rgba(...)`）与阴影（`rgba(15, 23, 42, ...)`），统一引用 CSS 变量（`--zf-bg-*`、`--zf-border-*`、`--zf-text-*`、`--zf-accent*`、`--zf-primary-*`、`--zf-ok/warn/err/info/dynamic*`、`--zf-shadow-*`）。
+- **文本三级层级**：仅使用 `--zf-text-primary`（温润深石墨，主标题/正文）、`--zf-text-secondary`（次要信息）、`--zf-text-muted` / `--zf-text-faint`（辅助说明/时间/占位），不要发明散落的中间灰。
+- **发丝线降噪与暗色景深**：亮色发丝线控制在 `6%`（`subtle`）/ `10%`（`default`）；暗色模式下依靠表面色阶（`app` < `surface` < `well` / `card` < `elevated`）与发丝线建立景深，普通卡片不加厚重阴影，仅悬浮对话框、弹出菜单、抽屉与 Modal 使用 `--zf-shadow-md` / `--zf-shadow-lg`。
+- **柔和主操作按钮与对比度底线**：默认石墨主题主操作按钮使用柔和信号蓝柔底（`--zf-primary-bg` / `--zf-primary-fg`），兼顾克制不喧宾夺主与高辨识度；所有强调与主按钮对比度必须 ≥ `4.5:1`，严禁写死 `color: #ffffff`。
+- **语义色极端克制**：琥珀（`warn`）与朱红（`err`）优先留给**待审批与异常中断**，信号蓝（`info`）用于运行中状态；已完成与常规元信息保持低饱和中性灰，避免满屏绿色边框药丸喧宾夺主。
 
 ---
 
@@ -57,7 +58,7 @@ ZeroFlow 是一款面向工程师的**沉静精密的工程工作流调度台**�
   - 使用令牌 `--zf-text-2xs`（`11px`）、`--zf-text-xs`（`12px`）、`--zf-text-sm`（`13px`）、`--zf-text-base`（`14px`）、`--zf-text-md`（`15px`）、`--zf-text-lg`（`18px`）、`--zf-text-xl`（`24px`）。
   - **严格底线**：全站禁止低于 `11px` 的字号（禁止 `10px`、`10.5px`），确保中文笔画密集字符清晰可读。
 - **字重与样式**：
-  - 仅使用 `400`（正文）、`500`（标签/列表项/按钮）、`600`（标题/强强调）；禁止 `700`–`900` 粗黑标题。
+  - 仅使用 `400`（正文）、`500`（标签/列表项/按钮）、`600`（标题/大数字/强强调）；禁止 `700`–`900` 粗黑标题。
   - **禁止斜体**（`font-style: italic`）与大字距全大写标签（`text-transform: uppercase`）。
 - **排版细节**：
   - `html` 显式声明 `lang="zh-Hans"` / `en`，全局启用 `line-break: strict;`，标题启用 `text-wrap: balance;`。
@@ -69,20 +70,27 @@ ZeroFlow 是一款面向工程师的**沉静精密的工程工作流调度台**�
 ## 五、间距、圆角与桌面端布局规范
 
 - **严格 `4px` 栅格**：所有 `margin`、`padding`、`gap`、固定行高优先取 `4px` 的倍数（控件内部微调允许 `2px`）。
-- **紧凑桌面密度令牌**：
-  - 舒适模式（默认）：`--zf-content-pad: 8px`，`--zf-gap: 8px`，`--zf-card-pad: 16px`，`--zf-titlebar-h: 44px`，`--zf-sidebar-w: 256px`。
-  - 紧凑模式（`[data-density="compact"]`）：`--zf-content-pad: 6px`，`--zf-gap: 6px`，`--zf-card-pad: 12px`，`--zf-titlebar-h: 40px`。
-- **嵌套圆角法则**：内圆角 = 外圆角 - 间距（最小 `6px`）。居中弹窗 `--zf-radius-modal`（`18px`）> 主工作区圆角 Sheet `--zf-radius-sheet` / `--zf-radius-xl`（`16px`）> 业务卡片与拓扑节点 `--zf-radius-lg`（`14px`）> 按钮与输入框 `--zf-radius-md`（`10px`）> 侧栏行与纵向标签项 `--zf-radius-sm`（`8px`）> 徽标与键帽 `--zf-radius-xs`（`6px`）。不要把所有控件做成胶囊（pill）。
-- **Kettu 式「底座 + 独立圆角 Sheet」布局规范（核心架构原则）**：
-  - 全站取消顶部菜单栏与全局横贯顶栏（无 `TitlebarMenuBar`、`WindowTitleBar` 与 `<TitlebarPortal>`）。
-  - 窗口外壳与侧边栏坐落在统一底座色 `--zf-bg-app` 上，侧栏不绘制生硬右竖线，依靠 `8px` 柔和间距与表面明度差与右侧主工作区自然分隔。
-  - **单 Sheet 页面**：运行态势、决策收件箱、资产中心、运维与度量、扩展视图均包裹在统一 `<Sheet>`（`16px` 圆角、`8px` 底座留白）内，自带 `44px` `<SheetHeader>`；资产中心与运维与度量在 Sheet 内左侧配置 `184px` 纵向分类导航轨（`<Tabs orientation="vertical">`）。
-  - **双 Sheet 并排工作台**：项目会话页（`flow`）、编排工坊（`studio`）与助手页（`assistants`）均由两张并排的独立 `16px` 圆角 `<Sheet>` 构成，中间留 `8px` 底座缝隙，拖拽分隔使用 `<SheetSplitResizer>`（仅悬停/拖拽时居中浮现柔和圆角握把）。
-  - **独立设置弹窗**：设置不再占据主视图路由，通过独立居中圆角弹窗 `SettingsModal`（`18px` 圆角、左侧 `224px` 纵向分类导航 + 搜索过滤、右侧独立滚动区）唤起，不打断背景会话或编排工坊草稿。
+- **桌面密度令牌与居中留白**：
+  - 舒适模式（默认）：`--zf-sheet-gap: 8px`，`--zf-sheet-header-h: 44px`，`--zf-card-pad: 16px`，`--zf-sidebar-w: 248px`，`--zf-page-max-w: 1120px`。
+  - 紧凑模式（`[data-density="compact"]`）：`--zf-sheet-gap: 6px`，`--zf-sheet-header-h: 40px`，`--zf-card-pad: 12px`。
+  - **居中阅读容器**：仪表盘、运行态势、运维与度量、资产中心等信息类页面在圆角纸页内居中限宽（`960px–1120px`）并保持充裕水平呼吸边距（`clamp(24px, 4vw, 44px)`）与纵向区块间距（`16–24px`），严禁 `padding: 0` 贴边拉扁。
+- **嵌套圆角法则**：内圆角 = 外圆角 - 间距（最小 `6px`）。居中弹窗 `--zf-radius-modal`（`18px`）> 主工作区圆角纸页 `--zf-radius-sheet`（`14px`）& 业务卡片 `--zf-radius-lg`（`14px`）> 按钮与输入框 `--zf-radius-md`（`10px`）> 侧栏行与轻量选项 `--zf-radius-sm`（`8px`）> 徽标与键帽 `--zf-radius-xs`（`6px`）。
+- **Desk + Title Row + Below-Titlebar Sheet 架构（核心原则）**：
+  - 全站取消顶部菜单栏与全局横贯顶栏，**左上角不放置应用 Logo 图标与品牌文字**（品牌标识仅出现在「关于」与引导弹窗），红绿灯右侧留 `14px` 呼吸间距后排列无框极简控制图标（折叠侧栏、搜索命令等）。
+  - 窗口底座 `--zf-bg-app` 同时承载左侧栏与**顶部 `44px` 标题行**；`<SheetHeader>` 位于底座上、透明无底边线；真正的圆角白纸 `.zf-sheet-paper` 从标题行**正下方**浮起，彻底消除顶部横切线与十字交叉线。
+  - **侧边栏收起即全隐藏**：收起态不留 60px 带 Logo 窄轨，左侧仅保留 `8px` 底座留白；左上角控制图标驻留原地，右侧首张 `<SheetHeader>` 左侧自动缩进避让。侧栏导航与会话选中态采用无框柔和柔灰底（`--zf-bg-active`），不画白底边框与阴影。
+  - **单 Sheet 页面与反十字线二级导航**：运行态势、决策收件箱、资产中心、运维与度量、扩展视图均包裹在单 `<Sheet>` 内；资产中心与运维与度量取消纸内竖向侧轨，改为纸页顶部的轻量无框分段导航栏。
+  - **双 Sheet 并排工作台**：项目会话页（`flow`）、编排工坊（`studio`）与助手页（`assistants`）由两张齐平的独立圆角 `<Sheet>` 构成，各自拥有底座内 `44px` 标题行，中间 `8px` 缝隙由 `<SheetSplitResizer>` 负责拖拽。
+  - **独立设置弹窗**：设置通过独立居中圆角弹窗 `SettingsModal`（`18px` 圆角、左侧 `224px` 纵向分类导航 + 搜索过滤、右侧独立滚动区）唤起，不打断背景会话或编排工坊草稿。
+- **四级表面材质规范**：
+  - **Well（静谧槽 `variant="well"`）**：极淡柔灰底 `--zf-bg-well`，**零外边框**，用于图表与只读统计块；
+  - **Tile（发丝砖）**：默认极细 `6%` 内发丝线，三段垂直数字排版（标签 / `24–26px` 主数 / 对比说明），选中态切柔灰实底并去边框，用于 KPI 与指标摘要；
+  - **Lifted Card（轻浮白卡）**：纯白底 + `6%` 极细柔边 + 轻柔双层微影（暗色靠表面明度阶梯），用于资产卡、模板卡与快捷表单；
+  - **Borderless Row（无框列表行）**：按项目分组、无边框、悬停柔和灰底，用于运行态势流程清单与密集列表。
 - **跨平台窗口控制与原生拖拽双保险**：
-  - macOS：原生 Overlay 红绿灯集成在侧栏顶部行 `.zf-sidebar-topbar` 左侧安全区；侧栏收起态时展开侧栏按钮通过 `leadingSlot` 停靠在首张 `<SheetHeader>` 左侧，避免与红绿灯重叠。
-  - Windows / Linux：移除独立菜单条，极简三键 `<WindowControls />` 悬置于右上角，最右侧 `<SheetHeader reserveWindowControls>` 自动预留右侧安全宽度。
-  - 侧栏顶栏与所有 `<SheetHeader>` 统一挂载 `data-tauri-drag-region` 与 `useWindowDragHandlers()` 非交互区单击拖窗 / 双击最大化兜底。
+  - macOS：原生 Overlay 红绿灯集成在窗口左上角 `44px` 底座行，控制图标与其保持 `14px` 间距；侧栏收起时控制图标原地不动，首张 `<SheetHeader>` 左侧安全缩进避让。
+  - Windows / Linux：极简三键 `<WindowControls />` 悬置于右上角 `44px` 底座行，最右侧 `<SheetHeader reserveWindowControls>` 自动预留右侧安全宽度。
+  - 侧栏顶行与所有 `<SheetHeader>` 统一挂载 `data-tauri-drag-region` 与 `useWindowDragHandlers()` 非交互区单击拖窗 / 双击最大化兜底。
 
 ---
 
@@ -124,9 +132,10 @@ ZeroFlow 是一款面向工程师的**沉静精密的工程工作流调度台**�
 1. **类型检查与构建**：`cd apps/desktop && npx tsc --noEmit && npm run build`（0 errors）。
 2. **Rust 侧同步校验**（若涉及命令/协议/后端）：`cargo check -p zf-workbench -p zeroflow-desktop`（0 errors, 0 warnings）；若新增了任何子进程拉起点，核查其已按「Windows 子进程拉起红线」设置 `CREATE_NO_WINDOW`。
 3. **浏览器实景核查（`http://localhost:1420`）**：
-   - 核查暗色与亮色双模式下的对比度（尤其强调按钮、悬浮气泡、选中态与边框）。
-   - 核查无顶部菜单栏、无全局横贯顶栏，所有单/双栏页面均呈现圆角 Sheet（`16px`）与 `8px` 柔和留白。
-   - 核查独立设置弹窗（左侧纵向分类栏、搜索过滤、二级弹窗层级与 `Esc` 逐层关闭）以及资产中心/运维与度量的左侧纵向导航。
+   - 核查暗色与亮色双模式下的对比度（尤其柔和信号蓝主按钮、悬浮气泡、选中态与 `6%` 发丝线）。
+   - 核查左上角无应用 Logo 图标与文字，无顶部菜单栏，顶部 `44px` 标题行坐落于底座之上，圆角纸页从标题行下方浮起，全站无十字分割线。
+   - 核查运行态势、运维与度量、资产中心均具备居中呼吸容器与充裕留白，无卡片贴边挤压、无纸内竖轨十字交叉、无满屏绿色药丸轰炸。
+   - 核查独立设置弹窗（左侧纵向分类栏、搜索过滤、二级弹窗层级与 `Esc` 逐层关闭）与侧栏无框柔和选中态。
    - 核查工作流画布连线为平滑曲线与圆角微弧端头，且侧栏选中会话状态点与文字零重叠。
    - 核查控制台无未捕获 JS / React 错误。
    - 核查未引入低于 `11px` 的字号、硬编码色值或 `transition: all`。

@@ -47,6 +47,8 @@ export interface SelectProps {
   placeholder?: string;
   disabled?: boolean;
   size?: "sm" | "md";
+  /** 视觉变体：default 带常规边界，quiet 为工具栏无框静默选择器 */
+  variant?: "default" | "quiet";
   searchable?: boolean;
   searchPlaceholder?: string;
   emptyText?: string;
@@ -152,6 +154,7 @@ export function Select({
   placeholder = "请选择",
   disabled = false,
   size = "md",
+  variant = "default",
   searchable = false,
   searchPlaceholder = "搜索...",
   emptyText = "无匹配项",
@@ -419,9 +422,9 @@ export function Select({
         aria-label={ariaLabel}
         title={title ?? displayText}
         style={style}
-        className={`zf-select-trigger zf-select-trigger-${size} ${open ? "is-open" : ""} ${
-          !selectedOption ? "is-placeholder" : ""
-        } ${className}`.trim()}
+        className={`zf-select-trigger zf-select-trigger-${size} ${
+          variant === "quiet" ? "zf-select-trigger-quiet" : ""
+        } ${open ? "is-open" : ""} ${!selectedOption ? "is-placeholder" : ""} ${className}`.trim()}
         onClick={() => {
           if (!disabled) setOpen((prev) => !prev);
         }}

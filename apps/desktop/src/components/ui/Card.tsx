@@ -8,6 +8,8 @@ import {
 
 export type CardVariant =
   | "default"
+  | "well"
+  | "tile"
   | "subtle"
   | "elevated"
   | "inset"

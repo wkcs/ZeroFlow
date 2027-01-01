@@ -14,7 +14,7 @@ export interface TabsProps<T extends string> {
   value: T;
   items: Array<TabItem<T>>;
   onChange: (next: T) => void;
-  variant?: "underline" | "pill";
+  variant?: "underline" | "pill" | "quiet";
   /** 标签排列方向：horizontal（横向，默认）或 vertical（纵向导航轨） */
   orientation?: "horizontal" | "vertical";
   ariaLabel?: string;
