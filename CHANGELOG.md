@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [0.5.7] - 2027-01-01
+
+### 修复
+- **远程连接与升级**：连接或一键升级 SSH / WSL 远端主机时，自动检测并安装/更新全套自带动态插件（运行时适配器、市场源、通知器与飞书通道）；支持本机缓存与同平台目录秒传、自定义与官方发行版下载源拉取及远端/WSL 无头源码编译回传缓存，空闲守护进程自动平滑重启生效且不中断活跃工作流与终端。
+- **远端内置官方资产刷新**：修复远端守护进程升级重启后继续沿用旧版自动释放目录导致内置官方工作流插件未刷新及已下线插件残留的问题。
+- **打包发布**：构建脚本同步产出各平台独立预编译插件归档包（`zf-plugins-<version>-<target>.tar.gz`）并纳入 `SHA256SUMS.txt`，方便跨平台远程自动免编译拉取。
+
 ## [0.5.6] - 2027-01-01
 
 ### 修复
@@ -111,7 +118,8 @@
 - **桌面端 Modern UI 与三平台打包体系**：提供沉静纸页架构、多主题与亮/暗双模式支持，以及 Windows / macOS / Linux 三平台一键打包与 GitHub Actions 自动发布流水线。
 - **统一版本号管理与发版闭环**：建立以根 `Cargo.toml` 为单一真相源的全仓版本同步/校验脚本 `scripts/version.mjs`、`CHANGELOG.md`、CI 版本一致性前置门禁与项目级发版 Skill（`version-release`）。
 
-[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.5.6...HEAD
+[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.5.7...HEAD
+[0.5.7]: https://github.com/wkcs/ZeroFlow/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/wkcs/ZeroFlow/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/wkcs/ZeroFlow/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/wkcs/ZeroFlow/compare/v0.5.3...v0.5.4
