@@ -131,8 +131,9 @@ export function PermissionModePicker({
     return unregister;
   }, [open, computeCoords]);
 
+  const hasCoords = Boolean(coords);
   useLayoutEffect(() => {
-    if (!open || !coords) return;
+    if (!open || !hasCoords) return;
     const next = computeCoords();
     if (next) {
       setCoords((prev) =>
@@ -145,7 +146,7 @@ export function PermissionModePicker({
           : next
       );
     }
-  }, [open, Boolean(coords), permissionModes.length, computeCoords]);
+  }, [open, hasCoords, permissionModes.length, computeCoords]);
 
   useEffect(() => {
     if (!open) return;

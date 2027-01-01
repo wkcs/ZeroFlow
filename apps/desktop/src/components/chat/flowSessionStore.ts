@@ -720,10 +720,13 @@ export function setFlowRuntimeOptionsState(
       state.permissionMode !== undefined ? state.permissionMode : cur.permissionMode;
     const nextInteraction =
       state.interactionMode !== undefined ? state.interactionMode : cur.interactionMode;
-    const nextNotice =
+    const rawNotice =
       state.pendingRestartNotice !== undefined
         ? state.pendingRestartNotice
         : cur.pendingRestartNotice;
+    // 仅在会话忙碌态保留待重启生效提示，空闲态一律归一化为 null，防止陈旧提示串入下一轮
+    const nextNotice =
+      rawNotice === "requires_restart" && !cur.busy ? null : rawNotice;
     if (
       nextPermission === cur.permissionMode &&
       nextInteraction === cur.interactionMode &&
@@ -910,9 +913,9 @@ export function setFlowSending(flowId: string, sending: boolean): void {
 export function setFlowBusy(flowId: string, busy: boolean): void {
   updateSnapshot(flowId, (cur) => {
     if (cur.busy === busy) return cur;
-    // 回合从忙碌收敛为空闲时，待重启生效的提示随本轮结束自动清除
+    // 忙碌态切换（结束本轮或开启下一轮）时，一律清除遗留的待重启生效提示
     const nextNotice =
-      !busy && cur.pendingRestartNotice === "requires_restart" ? null : cur.pendingRestartNotice;
+      cur.pendingRestartNotice === "requires_restart" ? null : cur.pendingRestartNotice;
     return {
       ...cur,
       busy,

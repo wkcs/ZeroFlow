@@ -259,6 +259,12 @@ export type ApprovalPayload =
       action: string;
       resource: string;
       reason: string;
+      is_destructive?: boolean;
+      allow_session_grant?: boolean;
+      subagent_id?: string | null;
+      subagent_title?: string | null;
+      plan_markdown?: string | null;
+      source?: string | null;
     }
   | {
       kind: "plan_gate";

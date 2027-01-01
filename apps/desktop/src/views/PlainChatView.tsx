@@ -993,7 +993,7 @@ export function PlainChatView({
               restoredDraft={restoredDraft}
               isBusy={isBusy}
               queuedMessages={queuedMessages}
-              onInterrupt={(force) => void handleInterrupt(force)}
+              onInterrupt={(force) => handleInterrupt(force)}
               onQueueMessage={handleQueueMessage}
               onSteerMessage={handleSteerMessage}
               onRemoveQueued={(id) =>

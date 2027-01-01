@@ -131,7 +131,7 @@ interface Props {
   activeNodes?: Array<string | ActiveRunningNodeItem>;
   onClickActiveNode?: (nodeKey: string) => void;
   queuedMessages?: QueuedFollowupItem[];
-  onInterrupt?: (force?: boolean) => void;
+  onInterrupt?: (force?: boolean) => Promise<void> | void;
   onQueueMessage?: (payload: { text: string; attachments: ChatAttachment[] }) => void;
   onSteerMessage?: (payload: { text: string; attachments: ChatAttachment[] }) => Promise<void> | void;
   onRemoveQueued?: (id: string) => void;
@@ -447,9 +447,11 @@ export function ChatComposer({
   const [previewAtt, setPreviewAtt] = useState<ChatAttachment | null>(null);
   const [stoppingSince, setStoppingSince] = useState<number | null>(null);
   const [forceStopReady, setForceStopReady] = useState(false);
+  const [forceStopPending, setForceStopPending] = useState(false);
   const [updatingRuntimeOpt, setUpdatingRuntimeOpt] = useState(false);
   const ime = useImeCompositionGuard();
 
+  const mountedRef = useRef(true);
   const forceStopTimerRef = useRef<number | null>(null);
   const runtimeOptSeqRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -499,16 +501,32 @@ export function ChatComposer({
       clearForceStopTimer();
       setStoppingSince(null);
       setForceStopReady(false);
+      setForceStopPending(false);
     }
   }, [isBusy]);
 
-  useEffect(() => clearForceStopTimer, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearForceStopTimer();
+    };
+  }, []);
 
   const handleStopClick = () => {
     if (!onInterrupt) return;
     if (forceStopReady) {
+      if (forceStopPending) return;
       clearForceStopTimer();
-      onInterrupt(true);
+      setForceStopPending(true);
+      const res = onInterrupt(true);
+      if (res && typeof (res as Promise<unknown>).finally === "function") {
+        void (res as Promise<unknown>).finally(() => {
+          if (mountedRef.current) {
+            setForceStopPending(false);
+          }
+        });
+      }
       return;
     }
     if (stoppingSince === null) {
@@ -2246,6 +2264,7 @@ export function ChatComposer({
                 <button
                   type="button"
                   className="zf-tl-stop-force"
+                  disabled={forceStopPending}
                   aria-label={t("permission.forceStop")}
                   onClick={handleStopClick}
                 >

@@ -1407,6 +1407,11 @@ impl PermissionGateway {
             .or_else(|| (!target_paths.is_empty()).then(|| target_paths.join(", ")))
             .unwrap_or_else(|| effective_args.clone());
 
+        let source = match req.source {
+            PermissionRequestSource::NativeCallback => "runtime_native",
+            PermissionRequestSource::HookPreTool => "hook_pre_tool",
+            PermissionRequestSource::McpPermissionRequest => "mcp",
+        };
         let payload = ApprovalPayload::Permission {
             title: title.clone(),
             action: if action.is_empty() {
@@ -1416,6 +1421,12 @@ impl PermissionGateway {
             },
             resource,
             reason: display_reason.clone(),
+            is_destructive: Some(is_destructive),
+            allow_session_grant: Some(allow_session_grant),
+            subagent_id: req.subagent_id.clone(),
+            subagent_title: req.subagent_title.clone(),
+            plan_markdown: req.plan_markdown.clone(),
+            source: Some(source.to_string()),
         };
         let node_key = normalize_node_key(&req.node_key);
         let apr = self.approval_hub.create_approval(

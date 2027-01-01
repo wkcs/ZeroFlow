@@ -1086,6 +1086,12 @@ interface = "zeroflow.extension/extension@1.0.0"
                     action: "deploy:prod".into(),
                     resource: "cluster-a".into(),
                     reason: "需要人工确认".into(),
+                    is_destructive: None,
+                    allow_session_grant: None,
+                    subagent_id: None,
+                    subagent_title: None,
+                    plan_markdown: None,
+                    source: None,
                 },
                 resume_session_id: None,
             },
@@ -1497,6 +1503,106 @@ async fn withdraw_for_session_skips_already_cas_resolved_approval() {
         })
         .collect();
     assert_eq!(withdrawn_events, vec![id_cancel]);
+}
+
+#[tokio::test]
+async fn permission_payload_persists_runtime_metadata_and_deserializes_legacy_v2_json() {
+    let gw = PermissionGateway::for_test();
+    let ws = gw.test_ws_root();
+
+    let mut req = GatewayReq::plain_bash("f1", "rm -rf ./dist", 1);
+    req.workspace_root = ws;
+    req.source = PermissionRequestSource::NativeCallback;
+    req.subagent_id = Some("sub-audit-1".into());
+    req.subagent_title = Some("发布前审计".into());
+    req.plan_markdown = Some("# 清理计划\n\n确认删除构建目录。".into());
+    req.reason = Some("高危删除".into());
+
+    let (_, _, cmd, paths, args) = normalized_effective_inputs(&req);
+    let GatewayPreDecision::NeedsHuman {
+        is_destructive,
+        destructive_reason,
+        allow_session_grant,
+        grant_key,
+        candidate_grant_keys,
+    } = gw.evaluate_immediate(&req)
+    else {
+        panic!("高危删除命令必须触发 NeedsHuman");
+    };
+    assert!(is_destructive);
+    assert!(!allow_session_grant);
+
+    let (summary, _rx) = gw
+        .register_pending_approval(
+            &req,
+            cmd,
+            paths,
+            args,
+            build_display_reason(&req, destructive_reason.as_deref()),
+            is_destructive,
+            destructive_reason,
+            allow_session_grant,
+            grant_key,
+            candidate_grant_keys,
+        )
+        .unwrap();
+
+    let stored = gw.store.get_approval(&summary.approval_id).unwrap();
+    match stored.payload {
+        ApprovalPayload::Permission {
+            is_destructive,
+            allow_session_grant,
+            subagent_id,
+            subagent_title,
+            plan_markdown,
+            source,
+            ..
+        } => {
+            assert_eq!(is_destructive, Some(true));
+            assert_eq!(allow_session_grant, Some(false));
+            assert_eq!(subagent_id.as_deref(), Some("sub-audit-1"));
+            assert_eq!(subagent_title.as_deref(), Some("发布前审计"));
+            assert_eq!(plan_markdown.as_deref(), Some("# 清理计划\n\n确认删除构建目录。"));
+            assert_eq!(source.as_deref(), Some("runtime_native"));
+        }
+        other => panic!("预期 ApprovalPayload::Permission，实际: {other:?}"),
+    }
+
+    // 确认旧版 v2 SQLite payload_json 缺少新增 6 个可选字段时依然可以无损反序列化
+    let legacy_json = r#"{
+        "kind": "permission",
+        "title": "旧版权限审批",
+        "action": "shell.exec",
+        "resource": "cargo test",
+        "reason": "运行测试"
+    }"#;
+    let legacy: ApprovalPayload = serde_json::from_str(legacy_json).unwrap();
+    match legacy {
+        ApprovalPayload::Permission {
+            title,
+            action,
+            resource,
+            reason,
+            is_destructive,
+            allow_session_grant,
+            subagent_id,
+            subagent_title,
+            plan_markdown,
+            source,
+        } => {
+            assert_eq!(title, "旧版权限审批");
+            assert_eq!(action, "shell.exec");
+            assert_eq!(resource, "cargo test");
+            assert_eq!(reason, "运行测试");
+            assert_eq!(is_destructive, None);
+            assert_eq!(allow_session_grant, None);
+            assert_eq!(subagent_id, None);
+            assert_eq!(subagent_title, None);
+            assert_eq!(plan_markdown, None);
+            assert_eq!(source, None);
+        }
+        other => panic!("预期反序列化为 Permission，实际: {other:?}"),
+    }
 }
 
 #[cfg(unix)]

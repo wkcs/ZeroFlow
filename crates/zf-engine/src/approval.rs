@@ -1281,6 +1281,12 @@ mod tests {
                     action: "Bash".into(),
                     resource: "yarn test".into(),
                     reason: "R".into(),
+                    is_destructive: None,
+                    allow_session_grant: None,
+                    subagent_id: None,
+                    subagent_title: None,
+                    plan_markdown: None,
+                    source: None,
                 },
                 None,
             )

@@ -2029,7 +2029,7 @@ export function FlowDetailView({
             activeNodes={runningChildNodeItems}
             onClickActiveNode={openNodeTraceTab}
             queuedMessages={queuedMessages}
-            onInterrupt={(force) => void handleInterrupt(force)}
+            onInterrupt={(force) => handleInterrupt(force)}
             onQueueMessage={handleQueueMessage}
             onSteerMessage={handleSteerMessage}
             onRemoveQueued={(id) =>

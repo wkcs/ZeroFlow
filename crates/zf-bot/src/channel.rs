@@ -1276,6 +1276,7 @@ fn approval_title_and_summary(approval: &ApprovalRecord) -> (String, String) {
             action,
             resource,
             reason,
+            ..
         } => (
             if title.trim().is_empty() {
                 "高风险操作权限申请".into()
@@ -1504,6 +1505,12 @@ mod tests {
                 action: "git:push".into(),
                 resource: "origin/main".into(),
                 reason: "发布版本".into(),
+                is_destructive: None,
+                allow_session_grant: None,
+                subagent_id: None,
+                subagent_title: None,
+                plan_markdown: None,
+                source: None,
             },
             verdict: None,
             resume_session_id: None,

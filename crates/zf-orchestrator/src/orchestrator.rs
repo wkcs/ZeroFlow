@@ -11916,6 +11916,7 @@ fn build_approval_tool_message(
             action,
             resource,
             reason,
+            ..
         } => (
             title.as_str(),
             serde_json::json!({
@@ -14405,6 +14406,12 @@ edges:
                                 action: "deploy:prod".into(),
                                 resource: "prod-cluster".into(),
                                 reason: "trigger-try-approve".into(),
+                                is_destructive: None,
+                                allow_session_grant: None,
+                                subagent_id: None,
+                                subagent_title: None,
+                                plan_markdown: None,
+                                source: None,
                             },
                             resume_session_id: None,
                         },

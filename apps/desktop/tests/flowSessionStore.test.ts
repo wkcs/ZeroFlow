@@ -1061,6 +1061,33 @@ describe("flowSessionStore v3 原生子代理分片与运行时选项", () => {
     expect(getFlowSessionSnapshot(localKey).permissionMode).toBe("acceptEdits");
   });
 
+  test("空闲态收到 requires_restart 不写入 pendingRestartNotice，进入下一轮亦不会冒出陈旧提示", () => {
+    const idleKey = makeFlowSessionKey("local", "flow-idle-restart");
+    expect(getFlowSessionSnapshot(idleKey).busy).toBe(false);
+
+    handleRuntimeOptionsUpdatedEvent(
+      {
+        flow_id: "flow-idle-restart",
+        permission_mode: "bypassPermissions",
+        interaction_mode: "default",
+        reasoning_effort: null,
+        outcome: "requires_restart",
+      },
+      "local"
+    );
+    expect(getFlowSessionSnapshot(idleKey).permissionMode).toBe("bypassPermissions");
+    expect(getFlowSessionSnapshot(idleKey).pendingRestartNotice).toBeNull();
+
+    setFlowRuntimeOptionsState(idleKey, {
+      pendingRestartNotice: "requires_restart",
+    });
+    expect(getFlowSessionSnapshot(idleKey).pendingRestartNotice).toBeNull();
+
+    // 即使进入下一轮忙碌态，也不会浮现此前空闲期的陈旧提示
+    setFlowBusy(idleKey, true);
+    expect(getFlowSessionSnapshot(idleKey).pendingRestartNotice).toBeNull();
+  });
+
   test("handleRuntimePermissionEvent 维护高危与子代理元数据并在 resolved/withdrawn/手动移除后清理", () => {
     const localKey = makeFlowSessionKey("local", "flow-perm");
     const remoteKey = makeFlowSessionKey("ssh-dev", "flow-perm");

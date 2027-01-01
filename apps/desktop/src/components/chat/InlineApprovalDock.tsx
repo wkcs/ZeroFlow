@@ -251,19 +251,41 @@ export function InlineApprovalDock({
     }
   };
 
-  const isDestructivePerm = active.kind === "permission" && Boolean(runtimePerm?.is_destructive);
-  const allowSessionGrant = runtimePerm
-    ? runtimePerm.allow_session_grant && !isDestructivePerm
-    : !isDestructivePerm;
-  const permSubagentId = runtimePerm?.subagent_id?.trim() || null;
-  const permSubagentTitle = runtimePerm?.subagent_title?.trim() || permSubagentId;
-  const permPlanMarkdown = runtimePerm?.plan_markdown?.trim() || null;
+  const permPayload = active.payload.kind === "permission" ? active.payload : null;
+  const effectiveSource = permPayload?.source ?? null;
+  const hasDestructiveReasonPrefix = Boolean(
+    permPayload?.reason?.startsWith("[高危红线]")
+  );
+  const isDestructivePerm =
+    active.kind === "permission" &&
+    Boolean(
+      runtimePerm?.is_destructive ||
+        permPayload?.is_destructive ||
+        hasDestructiveReasonPrefix
+    );
+  const allowSessionGrant = isDestructivePerm
+    ? false
+    : runtimePerm
+      ? runtimePerm.allow_session_grant
+      : permPayload?.allow_session_grant !== false;
+  const permSubagentId =
+    runtimePerm?.subagent_id?.trim() || permPayload?.subagent_id?.trim() || null;
+  const permSubagentTitle =
+    runtimePerm?.subagent_title?.trim() ||
+    permPayload?.subagent_title?.trim() ||
+    permSubagentId;
+  const permPlanMarkdown =
+    runtimePerm?.plan_markdown?.trim() || permPayload?.plan_markdown?.trim() || null;
+  const useRuntimePermissionRpc =
+    Boolean(runtimePerm) ||
+    effectiveSource === "runtime_native" ||
+    effectiveSource === "hook_pre_tool";
   const trimmedPermFeedback = permFeedback.trim();
   const hasPermFeedback = trimmedPermFeedback.length > 0;
   const dockToneClass = isDestructivePerm ? "is-tone-err" : `is-tone-${meta.tone}`;
 
   const submitPermDeny = () => {
-    if (runtimePerm) {
+    if (useRuntimePermissionRpc) {
       void submitRuntimePermission("deny", hasPermFeedback ? trimmedPermFeedback : undefined);
       return;
     }
@@ -467,7 +489,7 @@ export function InlineApprovalDock({
                 className="zf-inline-act-btn is-success"
                 disabled={submitting}
                 onClick={() => {
-                  if (runtimePerm) {
+                  if (useRuntimePermissionRpc) {
                     void submitRuntimePermission("allow_once");
                   } else {
                     void submit({ verdict: "allow_once" });
@@ -478,7 +500,7 @@ export function InlineApprovalDock({
                 {t("permission.allowOnce")}
               </button>
               {allowSessionGrant &&
-                (runtimePerm ? (
+                (useRuntimePermissionRpc ? (
                   <button
                     type="button"
                     className="zf-inline-act-btn is-secondary"
