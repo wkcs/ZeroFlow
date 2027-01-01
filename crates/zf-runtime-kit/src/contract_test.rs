@@ -39,6 +39,10 @@ pub struct ContractFixture {
     pub permission_deny_feedback: Option<String>,
     /// 触发嵌套 Subagent（及可选乱序 provisional ID 合并）的轮次请求；缺省复用 `turn_one`。
     pub subagent_turn: Option<TurnRequest>,
+    /// 是否强制要求至少观测到一条带 `parent_subagent_id` 的嵌套 Subagent 事件。
+    pub require_nested_subagent: bool,
+    /// 是否强制要求至少观测到一条带 `replaces_provisional_id` 的临时 ID 合并事件。
+    pub require_provisional_merge: bool,
     /// 是否在检测到运行中子代理后额外校验 `stop_subagent` 能将其收口为 `Stopped`。
     pub check_stop_subagent: bool,
     /// 触发双段式中断的轮次请求（应保持运行直至收到中断指令）；缺省复用 `turn_one`。
@@ -66,6 +70,8 @@ impl ContractFixture {
             permission_reply_decision: PermissionReplyDecision::AllowOnce,
             permission_deny_feedback: None,
             subagent_turn: None,
+            require_nested_subagent: false,
+            require_provisional_merge: false,
             check_stop_subagent: false,
             interrupt_turn: None,
             event_timeout: Duration::from_secs(5),
@@ -80,15 +86,18 @@ fn unwrap_wit<T>(res: zpf_sdk::Result<WitResult<T, String>>, ctx: &str) -> Resul
     }
 }
 
-async fn next_event(rx: &mut TypedReceiver<AgentEvent>, timeout: Duration, ctx: &str) -> Result<AgentEvent> {
-    let item = tokio::time::timeout(timeout, rx.recv())
-        .await
-        .with_context(|| format!("{ctx} 等待事件超时（{timeout:?}）"))?;
-    match item {
+async fn recv_event(rx: &mut TypedReceiver<AgentEvent>, ctx: &str) -> Result<AgentEvent> {
+    match rx.recv().await {
         Some(Ok(ev)) => Ok(ev),
         Some(Err(err)) => bail!("{ctx} 事件流出错: {err}"),
         None => bail!("{ctx} 事件流在预期终态前提前关闭"),
     }
+}
+
+async fn next_event(rx: &mut TypedReceiver<AgentEvent>, timeout: Duration, ctx: &str) -> Result<AgentEvent> {
+    tokio::time::timeout(timeout, recv_event(rx, ctx))
+        .await
+        .with_context(|| format!("{ctx} 等待事件超时（{timeout:?}）"))?
 }
 
 fn is_terminal_subagent_status(status: SubagentStatus) -> bool {
@@ -139,6 +148,9 @@ pub async fn assert_warm_session_reuses_process<A: Adapter>(
             _ => {}
         }
     }
+    if bound_id.is_none() {
+        bail!("第 1 轮结束前适配器必须发出 AgentEvent::SessionBound");
+    }
 
     let health_mid = session
         .health_check(InvokeOpts::default())
@@ -185,6 +197,13 @@ pub async fn assert_warm_session_reuses_process<A: Adapter>(
         session.close(InvokeOpts::default()).await,
         "warm_session.close",
     )?;
+    let health_after = session
+        .health_check(InvokeOpts::default())
+        .await
+        .context("warm_session.health_check(after_close) 失败")?;
+    if health_after.alive {
+        bail!("warm_session close() 返回后 health_check.alive 仍为 true，存在进程/句柄残留");
+    }
     Ok(())
 }
 
@@ -198,10 +217,20 @@ pub async fn assert_permission_mode_and_option_update<A: Adapter>(
         .await
         .context("permission_and_options.probe 失败")?;
 
+    if info.capabilities.supports_stop_subagent && !info.capabilities.supports_native_subagents {
+        bail!("能力虚标: supports_stop_subagent=true 但 supports_native_subagents=false");
+    }
+    if info.capabilities.supports_compact_instructions && !info.capabilities.supports_compact {
+        bail!("能力虚标: supports_compact_instructions=true 但 supports_compact=false");
+    }
+
     let mut seen_ids = BTreeSet::new();
     for mode in &info.permission_modes {
         if mode.id.trim().is_empty() {
             bail!("probe() 返回了空 permission_modes ID");
+        }
+        if mode.id != mode.id.trim() {
+            bail!("probe() 返回了含首尾空白的 permission_modes ID: {:?}", mode.id);
         }
         if !seen_ids.insert(mode.id.clone()) {
             bail!("probe() 返回了重复 permission_modes ID: {}", mode.id);
@@ -214,14 +243,12 @@ pub async fn assert_permission_mode_and_option_update<A: Adapter>(
             );
         }
     }
-    if let Some(def) = info
-        .default_permission_mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if !seen_ids.contains(def) {
-            bail!("default_permission_mode `{def}` 未在 permission_modes 中声明");
+    if let Some(raw_def) = info.default_permission_mode.as_deref() {
+        if raw_def != raw_def.trim() {
+            bail!("default_permission_mode `{raw_def}` 不得包含首尾空白");
+        }
+        if !raw_def.is_empty() && !seen_ids.contains(raw_def) {
+            bail!("default_permission_mode `{raw_def}` 未在 permission_modes 中声明");
         }
     }
     for expected_id in &fixture.expected_permission_mode_ids {
@@ -243,6 +270,18 @@ pub async fn assert_permission_mode_and_option_update<A: Adapter>(
     if let Some(expected) = fixture.expected_option_outcome {
         if outcome != expected {
             bail!("update_options 返回 {outcome:?}，预期 {expected:?}");
+        }
+    }
+    if matches!(
+        outcome,
+        OptionUpdateOutcome::AppliedLive | OptionUpdateOutcome::ApplyOnNextTurn
+    ) {
+        let health = session
+            .health_check(InvokeOpts::default())
+            .await
+            .context("permission_and_options.health_check(after_update) 失败")?;
+        if !health.alive {
+            bail!("update_options 返回 {outcome:?} 后热会话 health_check.alive 必须仍为 true");
         }
     }
     let _ = unwrap_wit(
@@ -364,6 +403,7 @@ pub async fn assert_nested_subagent_lifecycle_and_provisional_merge<A: Adapter>(
 
     let mut statuses: BTreeMap<String, SubagentStatus> = BTreeMap::new();
     let mut seen_any_subagent = false;
+    let mut seen_nested_subagent = false;
     let mut merged_provisional: BTreeSet<String> = BTreeSet::new();
     let mut stop_sent_for: Option<String> = None;
 
@@ -394,6 +434,7 @@ pub async fn assert_nested_subagent_lifecycle_and_provisional_merge<A: Adapter>(
                             ev.subagent_id
                         );
                     }
+                    seen_nested_subagent = true;
                 }
                 statuses.insert(ev.subagent_id.clone(), SubagentStatus::Running);
                 seen_any_subagent = true;
@@ -408,6 +449,13 @@ pub async fn assert_nested_subagent_lifecycle_and_provisional_merge<A: Adapter>(
                 }
             }
             AgentEvent::SubagentUpdated(ev) => {
+                if ev.turn_id != turn_id {
+                    bail!(
+                        "SubagentUpdated.turn_id 不匹配: 收到 {}, 预期 {}",
+                        ev.turn_id,
+                        turn_id
+                    );
+                }
                 let target_id = if statuses.contains_key(&ev.subagent_id) {
                     ev.subagent_id
                 } else {
@@ -416,6 +464,13 @@ pub async fn assert_nested_subagent_lifecycle_and_provisional_merge<A: Adapter>(
                 statuses.insert(target_id, ev.status);
             }
             AgentEvent::SubagentFinished(ev) => {
+                if ev.turn_id != turn_id {
+                    bail!(
+                        "SubagentFinished.turn_id 不匹配: 收到 {}, 预期 {}",
+                        ev.turn_id,
+                        turn_id
+                    );
+                }
                 if !is_terminal_subagent_status(ev.status) {
                     bail!(
                         "SubagentFinished `{}` 使用了非终态 status: {:?}",
@@ -441,6 +496,12 @@ pub async fn assert_nested_subagent_lifecycle_and_provisional_merge<A: Adapter>(
 
     if !seen_any_subagent {
         bail!("未收到任何 SubagentStarted 事件");
+    }
+    if fixture.require_nested_subagent && !seen_nested_subagent {
+        bail!("要求验证嵌套 Subagent，但未收到带 parent_subagent_id 的 SubagentStarted 事件");
+    }
+    if fixture.require_provisional_merge && merged_provisional.is_empty() {
+        bail!("要求验证临时 ID 原地合并，但未收到带 replaces_provisional_id 的 SubagentStarted 事件");
     }
     for prov_id in &merged_provisional {
         if statuses.contains_key(prov_id) {
@@ -497,7 +558,7 @@ pub async fn assert_two_stage_interrupt_and_clean_close<A: Adapter>(
     let mut saw_interrupted_flag = false;
     let graceful_wait = async {
         loop {
-            match next_event(&mut rx, fixture.event_timeout, "interrupt.graceful").await? {
+            match recv_event(&mut rx, "interrupt.graceful").await? {
                 AgentEvent::TurnCompleted(ev) if ev.turn_id == turn_id => {
                     return Ok::<bool, anyhow::Error>(ev.interrupted);
                 }
@@ -512,9 +573,13 @@ pub async fn assert_two_stage_interrupt_and_clean_close<A: Adapter>(
         }
     };
 
-    if let Ok(Ok(flag)) = tokio::time::timeout(fixture.event_timeout, graceful_wait).await {
-        terminated = true;
-        saw_interrupted_flag = flag;
+    match tokio::time::timeout(fixture.event_timeout, graceful_wait).await {
+        Ok(Ok(flag)) => {
+            terminated = true;
+            saw_interrupted_flag = flag;
+        }
+        Ok(Err(err)) => return Err(err),
+        Err(_elapsed) => {}
     }
 
     if !terminated {
@@ -607,11 +672,15 @@ mod tests {
     #[derive(Clone, Default)]
     struct FaultConfig {
         cold_restart_on_turn_two: bool,
+        omit_session_bound: bool,
         invalid_permission_rank: bool,
         ignore_permission_reply: bool,
         leave_subagent_dangling: bool,
+        wrong_subagent_finish_turn_id: bool,
         stay_alive_after_close: bool,
         ignore_graceful_interrupt: bool,
+        end_session_on_graceful_interrupt: bool,
+        turn_completed_not_interrupted: bool,
         emit_bad_provisional_id: bool,
         support_stop_subagent: bool,
     }
@@ -621,7 +690,7 @@ mod tests {
         session_id_seq: Arc<AtomicUsize>,
         turn_seq: AtomicUsize,
         alive: AtomicBool,
-        busy: AtomicBool,
+        busy: Arc<AtomicBool>,
         pending_perms: AtomicU32,
         event_tx: Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>,
         perm_waiters: Mutex<BTreeMap<String, oneshot::Sender<PermissionReply>>>,
@@ -636,7 +705,7 @@ mod tests {
                 session_id_seq,
                 turn_seq: AtomicUsize::new(1),
                 alive: AtomicBool::new(true),
-                busy: AtomicBool::new(false),
+                busy: Arc::new(AtomicBool::new(false)),
                 pending_perms: AtomicU32::new(0),
                 event_tx: Mutex::new(None),
                 perm_waiters: Mutex::new(BTreeMap::new()),
@@ -713,9 +782,11 @@ mod tests {
                         native_options_json: "[]".into(),
                     }));
                     let ignore = self.faults.ignore_permission_reply;
+                    let busy = Arc::clone(&self.busy);
                     tokio::spawn(async move {
                         if ignore {
                             let _ = prx.await;
+                            busy.store(false, Ordering::SeqCst);
                             let _ = tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent {
                                 turn_id: tid,
                                 summary: Some("skipped".into()),
@@ -730,6 +801,7 @@ mod tests {
                                 subagent_id: None,
                                 delta: format!("decision={:?}", reply.decision),
                             }));
+                            busy.store(false, Ordering::SeqCst);
                             let _ = tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent {
                                 turn_id: tid,
                                 summary: Some("ok".into()),
@@ -738,7 +810,6 @@ mod tests {
                             }));
                         }
                     });
-                    self.busy.store(false, Ordering::SeqCst);
                 }
                 "subagent" => {
                     let tid = turn_id.clone();
@@ -797,9 +868,14 @@ mod tests {
                         tool_calls_count: Some(1),
                     }));
                     if !self.faults.leave_subagent_dangling {
+                        let finish_tid = if self.faults.wrong_subagent_finish_turn_id {
+                            "turn-mismatch".into()
+                        } else {
+                            tid.clone()
+                        };
                         let _ = tx.send(AgentEvent::SubagentFinished(SubagentFinishedEvent {
                             subagent_id: "sub-child".into(),
-                            turn_id: tid.clone(),
+                            turn_id: finish_tid,
                             status: SubagentStatus::Completed,
                             summary: Some("child done".into()),
                             error: None,
@@ -818,13 +894,13 @@ mod tests {
                             tool_calls_count: Some(2),
                         }));
                     }
+                    self.busy.store(false, Ordering::SeqCst);
                     let _ = tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent {
                         turn_id: tid,
                         summary: Some("done".into()),
                         error: None,
                         interrupted: false,
                     }));
-                    self.busy.store(false, Ordering::SeqCst);
                 }
                 "subagent-stop" => {
                     let (stx, srx) = oneshot::channel();
@@ -847,6 +923,7 @@ mod tests {
                         reasoning_effort: None,
                         replaces_provisional_id: None,
                     }));
+                    let busy = Arc::clone(&self.busy);
                     tokio::spawn(async move {
                         let _ = srx.await;
                         let _ = tx.send(AgentEvent::SubagentFinished(SubagentFinishedEvent {
@@ -859,6 +936,7 @@ mod tests {
                             output_tokens: None,
                             tool_calls_count: None,
                         }));
+                        busy.store(false, Ordering::SeqCst);
                         let _ = tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent {
                             turn_id: tid,
                             summary: Some("done".into()),
@@ -866,7 +944,6 @@ mod tests {
                             interrupted: false,
                         }));
                     });
-                    self.busy.store(false, Ordering::SeqCst);
                 }
                 "interrupt" => {
                     let (itx, irx) = oneshot::channel();
@@ -877,32 +954,42 @@ mod tests {
                     let tid = turn_id.clone();
                     let _ = tx.send(AgentEvent::SessionBound(sid));
                     let _ = tx.send(AgentEvent::TurnStarted(tid.clone()));
+                    let busy = Arc::clone(&self.busy);
+                    let end_on_graceful = self.faults.end_session_on_graceful_interrupt;
+                    let not_interrupted = self.faults.turn_completed_not_interrupted;
                     tokio::spawn(async move {
-                        if irx.await.is_ok() {
+                        if let Ok(force) = irx.await {
+                            busy.store(false, Ordering::SeqCst);
+                            if !force && end_on_graceful {
+                                let _ = tx.send(AgentEvent::SessionEnded(Some("crashed".into())));
+                                return;
+                            }
                             let _ = tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent {
                                 turn_id: tid,
                                 summary: None,
                                 error: None,
-                                interrupted: true,
+                                interrupted: !not_interrupted,
                             }));
                         }
                     });
                 }
                 _ => {
-                    let _ = tx.send(AgentEvent::SessionBound(sid));
+                    if !self.faults.omit_session_bound {
+                        let _ = tx.send(AgentEvent::SessionBound(sid));
+                    }
                     let _ = tx.send(AgentEvent::TurnStarted(turn_id.clone()));
                     let _ = tx.send(AgentEvent::TextDelta(TextChunkEvent {
                         turn_id: turn_id.clone(),
                         subagent_id: None,
                         delta: format!("reply:{}", turn.prompt),
                     }));
+                    self.busy.store(false, Ordering::SeqCst);
                     let _ = tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent {
                         turn_id: turn_id.clone(),
                         summary: Some("ok".into()),
                         error: None,
                         interrupted: false,
                     }));
-                    self.busy.store(false, Ordering::SeqCst);
                 }
             }
 
@@ -1173,7 +1260,10 @@ mod tests {
     #[tokio::test]
     async fn compliant_fake_adapter_passes_full_contract_suite() {
         let adapter = FakeAdapter::new(FaultConfig::default());
-        run_adapter_contract_suite(&adapter, sample_fixture())
+        let mut fixture = sample_fixture();
+        fixture.require_nested_subagent = true;
+        fixture.require_provisional_merge = true;
+        run_adapter_contract_suite(&adapter, fixture)
             .await
             .expect("合规 Fake Adapter 必须通过全部 5 项契约校验");
         assert_eq!(adapter.open_count.load(Ordering::SeqCst), 5);
@@ -1251,5 +1341,58 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("残留"));
+
+        let no_bound = FakeAdapter::new(FaultConfig {
+            omit_session_bound: true,
+            ..Default::default()
+        });
+        let err = assert_warm_session_reuses_process(&no_bound, &fixture)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("SessionBound"));
+
+        let bad_subagent_turn = FakeAdapter::new(FaultConfig {
+            wrong_subagent_finish_turn_id: true,
+            ..Default::default()
+        });
+        let err =
+            assert_nested_subagent_lifecycle_and_provisional_merge(&bad_subagent_turn, &fixture)
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("SubagentFinished.turn_id"));
+
+        let not_interrupted = FakeAdapter::new(FaultConfig {
+            turn_completed_not_interrupted: true,
+            ..Default::default()
+        });
+        let err = assert_two_stage_interrupt_and_clean_close(&not_interrupted, &fixture)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("interrupted=true"));
+
+        let ended_during_graceful = FakeAdapter::new(FaultConfig {
+            end_session_on_graceful_interrupt: true,
+            ..Default::default()
+        });
+        let err = assert_two_stage_interrupt_and_clean_close(&ended_during_graceful, &fixture)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("优雅中断期间会话意外结束"));
+
+        let missing_nested_adapter = FakeAdapter::new(FaultConfig {
+            support_stop_subagent: true,
+            ..Default::default()
+        });
+        let mut require_nested = sample_fixture();
+        require_nested.subagent_turn = Some(turn("subagent-stop"));
+        require_nested.check_stop_subagent = true;
+        require_nested.require_nested_subagent = true;
+        let err = assert_nested_subagent_lifecycle_and_provisional_merge(
+            &missing_nested_adapter,
+            &require_nested,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("parent_subagent_id"));
     }
 }

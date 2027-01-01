@@ -12,6 +12,11 @@ pub fn validate_runtime_info(info: &RuntimeInfo) -> Result<(), Vec<String>> {
     for mode in &info.permission_modes {
         if mode.id.trim().is_empty() {
             errs.push("permission_modes 存在空模式 ID".to_string());
+        } else if mode.id != mode.id.trim() {
+            errs.push(format!(
+                "permission_modes 存在含首尾空白的模式 ID: {:?}",
+                mode.id
+            ));
         } else if !seen_ids.insert(mode.id.as_str()) {
             errs.push(format!("permission_modes 存在重复模式 ID: {}", mode.id));
         }
@@ -23,15 +28,14 @@ pub fn validate_runtime_info(info: &RuntimeInfo) -> Result<(), Vec<String>> {
         }
     }
 
-    if let Some(default_id) = info
-        .default_permission_mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if !seen_ids.contains(default_id) {
+    if let Some(raw_default) = info.default_permission_mode.as_deref() {
+        if raw_default != raw_default.trim() {
             errs.push(format!(
-                "default_permission_mode `{default_id}` 未在 permission_modes 中声明"
+                "default_permission_mode `{raw_default}` 不得包含首尾空白"
+            ));
+        } else if !raw_default.is_empty() && !seen_ids.contains(raw_default) {
+            errs.push(format!(
+                "default_permission_mode `{raw_default}` 未在 permission_modes 中声明"
             ));
         }
     }
@@ -247,6 +251,18 @@ mod tests {
         info.permission_modes.push(mode("   ", 1, false));
         let errs = validate_runtime_info(&info).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("空")));
+    }
+
+    #[test]
+    fn rejects_whitespace_padded_mode_id_and_default_mode() {
+        let mut info = sample_runtime_info();
+        info.permission_modes.push(mode(" custom ", 2, false));
+        info.default_permission_mode = Some(" default ".into());
+        let errs = validate_runtime_info(&info).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("首尾空白") && e.contains("custom")));
+        assert!(errs
+            .iter()
+            .any(|e| e.contains("default_permission_mode") && e.contains("首尾空白")));
     }
 
     #[test]
