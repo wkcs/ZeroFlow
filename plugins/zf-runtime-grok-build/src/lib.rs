@@ -1,18 +1,21 @@
 //! xAI Grok Build CLI Runtime 适配器（`grok --no-auto-update agent stdio` v3 长驻热会话 + 受管 `$GROK_HOME` Overlay）。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AuthState, AuthStatus,
-    EnvPair, HookCapabilities, ModelDescriptor, PermissionEnforcement, PermissionModeDescriptor,
-    RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor,
-    SteeringMode, TransportMode,
+    AuthState, AuthStatus, EnvPair, HookCapabilities, ModelDescriptor, PermissionEnforcement,
+    PermissionModeDescriptor, RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode,
+    SlashCommandDescriptor, SteeringMode, TransportMode,
 };
-use zf_runtime_kit::acp::probe_acp_catalog;
+use zf_runtime_kit::acp::{probe_acp_catalog_with_cwd, probe_acp_commands};
 use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
 use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
+use zf_runtime_kit::command_scan::{
+    classify_slash_command_kind, scan_markdown_commands, CommandScanRoot,
+};
 use zf_runtime_kit::materialize::render_command_hooks_json;
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
@@ -237,6 +240,183 @@ fn dedup_env_pairs(pairs: &[EnvPair]) -> Vec<(String, String)> {
     out
 }
 
+/// 大小写无关读取环境变量（优先尊重显式空串覆写，未传时才回退宿主环境）。
+fn lookup_env_override(env: &[(String, String)], key: &str) -> Option<String> {
+    match env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+        Some((_, v)) => Some(v.trim().to_string()),
+        None => std::env::var(key).ok().map(|v| v.trim().to_string()),
+    }
+}
+
+/// 大小写无关解析主目录：显式传空 `HOME` 时仅允许同样显式传入的非空 `USERPROFILE` 覆盖。
+fn resolve_env_home(env: &[(String, String)]) -> Option<PathBuf> {
+    if let Some(h) = lookup_env_override(env, "HOME") {
+        if !h.is_empty() {
+            return Some(PathBuf::from(h));
+        }
+        return env
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("USERPROFILE"))
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+    }
+    lookup_env_override(env, "USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_grok_home_from_pairs(env: &[(String, String)]) -> Option<PathBuf> {
+    if let Some(v) = lookup_env_override(env, "GROK_HOME") {
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    resolve_env_home(env).map(|h| h.join(".grok"))
+}
+
+fn json_value_has_non_empty_credential(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Object(map) => map.values().any(json_value_has_non_empty_credential),
+        serde_json::Value::Array(arr) => arr.iter().any(json_value_has_non_empty_credential),
+        _ => false,
+    }
+}
+
+/// 只读探测 Grok Build 认证状态（检查 `XAI_API_KEY` / `GROK_API_KEY` 与 `~/.grok` 凭据文件），不可判定时诚实报 `Unknown`。
+fn resolve_grok_auth_status(online: bool, env: &[(String, String)]) -> AuthStatus {
+    const LOGIN_HINT: &str = "grok login";
+    if !online {
+        return AuthStatus {
+            state: AuthState::Unauthenticated,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some(LOGIN_HINT.into()),
+        };
+    }
+    for (env_key, label) in [
+        ("XAI_API_KEY", "xai"),
+        ("GROK_API_KEY", "grok"),
+    ] {
+        if lookup_env_override(env, env_key).is_some_and(|v| !v.is_empty()) {
+            return AuthStatus {
+                state: AuthState::Authenticated,
+                account_label: Some(label.into()),
+                auth_method: Some("env_api_key".into()),
+                login_hint: None,
+            };
+        }
+    }
+    let mut saw_empty_json = false;
+    if let Some(grok_home) = resolve_grok_home_from_pairs(env) {
+        for file_name in ["auth.json", "credentials.json"] {
+            let Ok(raw) = std::fs::read_to_string(grok_home.join(file_name)) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                saw_empty_json = true;
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            if json_value_has_non_empty_credential(&val) {
+                return AuthStatus {
+                    state: AuthState::Authenticated,
+                    account_label: None,
+                    auth_method: Some("auth_file".into()),
+                    login_hint: None,
+                };
+            }
+            saw_empty_json = true;
+        }
+    }
+    if saw_empty_json {
+        AuthStatus {
+            state: AuthState::Unauthenticated,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some(LOGIN_HINT.into()),
+        }
+    } else {
+        AuthStatus {
+            state: AuthState::Unknown,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some(LOGIN_HINT.into()),
+        }
+    }
+}
+
+/// 合并 ACP 主命令与本地 `.grok/commands` 次命令，规范化 `kind` 且不从次命令翻转主命令 `insert_only`。
+fn merge_slash_commands(
+    primary: Vec<SlashCommandDescriptor>,
+    secondary: Vec<SlashCommandDescriptor>,
+) -> Vec<SlashCommandDescriptor> {
+    let mut merged: BTreeMap<String, SlashCommandDescriptor> = BTreeMap::new();
+    for mut cmd in primary {
+        let name = cmd.name.trim().trim_start_matches('/');
+        if name.is_empty() {
+            continue;
+        }
+        cmd.name = name.to_string();
+        cmd.kind = classify_slash_command_kind(&cmd.name, cmd.source.as_deref(), Some(&cmd.kind));
+        merged.entry(cmd.name.to_ascii_lowercase()).or_insert(cmd);
+    }
+    for mut cmd in secondary {
+        let name = cmd.name.trim().trim_start_matches('/');
+        if name.is_empty() {
+            continue;
+        }
+        cmd.name = name.to_string();
+        cmd.kind = classify_slash_command_kind(&cmd.name, cmd.source.as_deref(), Some(&cmd.kind));
+        let key = cmd.name.to_ascii_lowercase();
+        if let Some(existing) = merged.get_mut(&key) {
+            if existing.description.is_none() && cmd.description.is_some() {
+                existing.description = cmd.description;
+            }
+            if existing.argument_hint.is_none() && cmd.argument_hint.is_some() {
+                existing.argument_hint = cmd.argument_hint;
+            }
+            if existing.source.is_none() && cmd.source.is_some() {
+                existing.source = cmd.source;
+            }
+            for alias in cmd.aliases {
+                if !alias.eq_ignore_ascii_case(&existing.name)
+                    && !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias))
+                {
+                    existing.aliases.push(alias);
+                }
+            }
+        } else {
+            merged.insert(key, cmd);
+        }
+    }
+    let mut out: Vec<SlashCommandDescriptor> = merged.into_values().collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn scan_grok_local_commands(
+    cwd: Option<&str>,
+    env: &[(String, String)],
+) -> Vec<SlashCommandDescriptor> {
+    let mut roots = Vec::new();
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        roots.push(CommandScanRoot::project(
+            Path::new(dir).join(".grok").join("commands"),
+            "project",
+        ));
+    }
+    if let Some(grok_home) = resolve_grok_home_from_pairs(env) {
+        roots.push(CommandScanRoot::user(grok_home.join("commands"), "user"));
+    }
+    scan_markdown_commands(&roots)
+}
+
 /// 构造 Grok Build ACP 启动参数：彻底删除默认 `--always-approve`，仅当用户显式选中 `always-approve` 模式时才附加。
 /// `grok --no-auto-update agent [--always-approve] [--effort <level>] [extra_args...] stdio`
 pub fn build_grok_acp_args(
@@ -340,9 +520,11 @@ impl Adapter for GrokBuildRuntimeImpl {
             &env_pairs,
             &grok_extra_bin_dirs(),
         );
+        let probe_started = Instant::now();
+        let total_budget = Duration::from_secs(6);
         let cli_version = match bin.as_deref() {
             Some(b) => {
-                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
+                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(2)).await
             }
             None => None,
         };
@@ -352,15 +534,26 @@ impl Adapter for GrokBuildRuntimeImpl {
         let (models, supports_effort, native_modes, native_default, supports_steering, slash_commands) =
             if online {
                 let b = bin.as_deref().unwrap();
-                // 被动探测严禁附加 `--always-approve`
-                let acp_cat = probe_acp_catalog(
-                    b,
-                    &["--no-auto-update", "agent", "stdio"],
-                    &env_pairs,
-                    Duration::from_secs(10),
-                )
-                .await;
-                let (acp_models, acp_effort, modes, def_mode, steering, cmds) = match acp_cat {
+                let remain = total_budget
+                    .saturating_sub(probe_started.elapsed())
+                    .min(Duration::from_secs(4));
+                // 并发执行 ACP 目录与 `grok models` 被动探测，共享 6s 预算且严禁附加 `--always-approve`。
+                let (acp_cat, cli_models_res) = if remain >= Duration::from_millis(200) {
+                    tokio::join!(
+                        probe_acp_catalog_with_cwd(
+                            b,
+                            &["--no-auto-update", "agent", "stdio"],
+                            &env_pairs,
+                            remain,
+                            None,
+                            true,
+                        ),
+                        run_isolated_probe_command(b, &["models"], &env_pairs, remain),
+                    )
+                } else {
+                    (None, None)
+                };
+                let (acp_models, acp_effort, modes, def_mode, steering, acp_cmds) = match acp_cat {
                     Some(cat) => (
                         cat.models,
                         cat.supports_reasoning_effort,
@@ -369,14 +562,11 @@ impl Adapter for GrokBuildRuntimeImpl {
                         cat.supports_steering,
                         cat.slash_commands,
                     ),
-                    None => (Vec::new(), true, Vec::new(), None, false, Vec::new()),
+                    None => (Vec::new(), false, Vec::new(), None, false, Vec::new()),
                 };
                 let final_models = if !acp_models.is_empty() {
                     acp_models
-                } else if let Some((st, stdout, _)) =
-                    run_isolated_probe_command(b, &["models"], &env_pairs, Duration::from_secs(5))
-                        .await
-                {
+                } else if let Some((st, stdout, _)) = cli_models_res {
                     if st.success() {
                         parse_grok_models_text(&stdout)
                     } else {
@@ -385,13 +575,22 @@ impl Adapter for GrokBuildRuntimeImpl {
                 } else {
                     Vec::new()
                 };
-                (final_models, acp_effort, modes, def_mode, steering, cmds)
+                let local_cmds = scan_grok_local_commands(None, &env_pairs);
+                (
+                    final_models,
+                    acp_effort,
+                    modes,
+                    def_mode,
+                    steering,
+                    merge_slash_commands(acp_cmds, local_cmds),
+                )
             } else {
-                (Vec::new(), true, Vec::new(), None, false, Vec::new())
+                (Vec::new(), false, Vec::new(), None, false, Vec::new())
             };
 
         let (permission_modes, default_permission_mode) =
             resolve_acp_permission_modes_with_fallback(native_modes, native_default, &launch_only);
+        let auth = resolve_grok_auth_status(online, &env_pairs);
 
         Ok(RuntimeInfo {
             id: "grok-build".into(),
@@ -399,12 +598,7 @@ impl Adapter for GrokBuildRuntimeImpl {
             cli_version,
             binary_path: bin.map(|p| p.display().to_string()),
             online,
-            auth: AuthStatus {
-                state: if online { AuthState::Authenticated } else { AuthState::Unauthenticated },
-                account_label: None,
-                auth_method: None,
-                login_hint: None,
-            },
+            auth,
             status_message: Some(if online {
                 format!("在线就绪（ACP）· 已发现 {} 个模型", models.len())
             } else {
@@ -420,11 +614,37 @@ impl Adapter for GrokBuildRuntimeImpl {
 
     async fn probe_commands(
         &self,
-        _cwd: Option<String>,
-        _binary_path: Option<String>,
-        _env: Vec<EnvPair>,
+        cwd: Option<String>,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
     ) -> Result<Vec<SlashCommandDescriptor>> {
-        Ok(Vec::new())
+        let env_pairs = dedup_env_pairs(&env);
+        let local_cmds = scan_grok_local_commands(cwd.as_deref(), &env_pairs);
+        let bin = find_binary_with_extra_dirs(
+            binary_path.as_deref(),
+            GROK_BIN_CANDIDATES,
+            &env_pairs,
+            &grok_extra_bin_dirs(),
+        );
+        let acp_cmds = match bin.as_deref() {
+            Some(b) => {
+                let cwd_path = cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(Path::new);
+                probe_acp_commands(
+                    b,
+                    &["--no-auto-update", "agent", "stdio"],
+                    cwd_path,
+                    &env_pairs,
+                    Duration::from_secs(6),
+                )
+                .await
+            }
+            None => Vec::new(),
+        };
+        Ok(merge_slash_commands(acp_cmds, local_cmds))
     }
 
     async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
@@ -840,5 +1060,120 @@ for line in sys.stdin:
         ));
 
         let _ = sess.close(zpf_sdk::InvokeOpts::default()).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_probe_commands_uses_acp_and_local_markdown() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("proj");
+        let grok_home = tmp.path().join("grok-home");
+        std::fs::create_dir_all(cwd.join(".grok/commands")).unwrap();
+        std::fs::create_dir_all(&grok_home).unwrap();
+        std::fs::write(
+            cwd.join(".grok/commands/local-g.md"),
+            "---\ndescription: Local grok cmd\n---\nRun g\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cwd.join(".grok/commands/audit.md"),
+            "---\ndescription: Local audit template\n---\nAudit $1\n",
+        )
+        .unwrap();
+
+        let fake_grok = tmp.path().join("grok-cmds");
+        std::fs::write(
+            &fake_grok,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "method":"session/update",
+            "params":{
+                "sessionId":"g-cmd-1",
+                "update":{
+                    "sessionUpdate":"available_commands_update",
+                    "availableCommands":[
+                        {"name":"audit","description":"Native audit"},
+                        {"name":"mcp__xai__search","description":"xAI search prompt"}
+                    ]
+                }
+            }
+        }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"g-cmd-1"}}), flush=True)
+    elif method in ("session/close", "session/delete"):
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cmds = GrokBuildRuntimeImpl
+            .probe_commands(
+                Some(cwd.display().to_string()),
+                Some(fake_grok.display().to_string()),
+                vec![EnvPair { key: "GROK_HOME".into(), value: grok_home.display().to_string() }],
+            )
+            .await
+            .unwrap();
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"audit"), "应包含 ACP audit 命令: {names:?}");
+        assert!(names.contains(&"local-g"), "应包含本地 .grok/commands 命令: {names:?}");
+        assert!(!cmds.iter().find(|c| c.name == "audit").unwrap().insert_only);
+        assert_eq!(cmds.iter().find(|c| c.name == "mcp__xai__search").unwrap().kind, "mcp_prompt");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_auth_status_reports_xai_api_key_and_unknown_without_creds() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let grok_home = tmp.path().join("grok-home");
+        std::fs::create_dir_all(&grok_home).unwrap();
+        let fake_grok = tmp.path().join("grok-auth");
+        std::fs::write(
+            &fake_grok,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'grok 0.8.0'; exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let base_env = |xai_key: &str| {
+            vec![
+                EnvPair { key: "GROK_HOME".into(), value: grok_home.display().to_string() },
+                EnvPair { key: "XAI_API_KEY".into(), value: xai_key.into() },
+                EnvPair { key: "GROK_API_KEY".into(), value: String::new() },
+            ]
+        };
+
+        let unknown = GrokBuildRuntimeImpl
+            .probe_with_config(Some(fake_grok.display().to_string()), base_env(""))
+            .await
+            .unwrap();
+        assert_eq!(unknown.auth.state, AuthState::Unknown);
+
+        let authed = GrokBuildRuntimeImpl
+            .probe_with_config(Some(fake_grok.display().to_string()), base_env("xai-test-key"))
+            .await
+            .unwrap();
+        assert_eq!(authed.auth.state, AuthState::Authenticated);
+
+        std::fs::write(grok_home.join("auth.json"), "{}").unwrap();
+        let unauth = GrokBuildRuntimeImpl
+            .probe_with_config(Some(fake_grok.display().to_string()), base_env(""))
+            .await
+            .unwrap();
+        assert_eq!(unauth.auth.state, AuthState::Unauthenticated);
     }
 }

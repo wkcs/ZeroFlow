@@ -1,7 +1,8 @@
 //! Google Antigravity (`agy`) CLI Runtime 适配器（`agy acp` v3 长驻热会话 + `--gemini-dir` 受管 Overlay Hooks + 原生 MCP / Skill 目录）。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
@@ -11,9 +12,12 @@ use zf_contracts::zeroflow_runtime::types::{
     PermissionModeDescriptor, RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode,
     SlashCommandDescriptor, SteeringMode, TransportMode,
 };
-use zf_runtime_kit::acp::probe_acp_catalog;
+use zf_runtime_kit::acp::{probe_acp_catalog_with_cwd, probe_acp_commands};
 use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
 use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
+use zf_runtime_kit::command_scan::{
+    classify_slash_command_kind, scan_markdown_commands, CommandScanRoot,
+};
 use zf_runtime_kit::materialize::shell_join_command;
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
@@ -182,6 +186,176 @@ fn resolve_user_gemini_dir() -> Option<PathBuf> {
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
         .map(|h| PathBuf::from(h).join(".gemini"))
+}
+
+/// 大小写无关读取环境变量（优先尊重显式空串覆写，未传时才回退宿主环境）。
+fn lookup_env_override(env: &[(String, String)], key: &str) -> Option<String> {
+    match env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+        Some((_, v)) => Some(v.trim().to_string()),
+        None => std::env::var(key).ok().map(|v| v.trim().to_string()),
+    }
+}
+
+/// 大小写无关解析主目录：显式传空 `HOME` 时仅允许同样显式传入的非空 `USERPROFILE` 覆盖。
+fn resolve_env_home(env: &[(String, String)]) -> Option<PathBuf> {
+    if let Some(h) = lookup_env_override(env, "HOME") {
+        if !h.is_empty() {
+            return Some(PathBuf::from(h));
+        }
+        return env
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("USERPROFILE"))
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+    }
+    lookup_env_override(env, "USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn json_value_has_non_empty_credential(val: &Value) -> bool {
+    match val {
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Object(map) => map.values().any(json_value_has_non_empty_credential),
+        Value::Array(arr) => arr.iter().any(json_value_has_non_empty_credential),
+        _ => false,
+    }
+}
+
+/// 只读探测 Antigravity 认证状态：仅凭真实环境变量或本地凭据文件判定，不可离线确认时诚实返回 `Unknown`。
+fn resolve_agy_auth_status(online: bool, env: &[(String, String)]) -> AuthStatus {
+    const LOGIN_HINT: &str = "agy auth login";
+    if !online {
+        return AuthStatus {
+            state: AuthState::Unauthenticated,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some(LOGIN_HINT.into()),
+        };
+    }
+    for (env_key, label) in [
+        ("GEMINI_API_KEY", "gemini"),
+        ("GOOGLE_API_KEY", "google"),
+    ] {
+        if lookup_env_override(env, env_key).is_some_and(|v| !v.is_empty()) {
+            return AuthStatus {
+                state: AuthState::Authenticated,
+                account_label: Some(label.into()),
+                auth_method: Some("env_api_key".into()),
+                login_hint: None,
+            };
+        }
+    }
+    let mut saw_empty_json = false;
+    if let Some(home) = resolve_env_home(env) {
+        let candidates = [
+            home.join(".gemini/oauth_creds.json"),
+            home.join(".gemini/google_accounts.json"),
+            home.join(".agy/auth.json"),
+        ];
+        for path in candidates {
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                saw_empty_json = true;
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if json_value_has_non_empty_credential(&val) {
+                return AuthStatus {
+                    state: AuthState::Authenticated,
+                    account_label: None,
+                    auth_method: Some("oauth_file".into()),
+                    login_hint: None,
+                };
+            }
+            saw_empty_json = true;
+        }
+    }
+    if saw_empty_json {
+        AuthStatus {
+            state: AuthState::Unauthenticated,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some(LOGIN_HINT.into()),
+        }
+    } else {
+        AuthStatus {
+            state: AuthState::Unknown,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some(LOGIN_HINT.into()),
+        }
+    }
+}
+
+/// 合并 ACP 主命令与本地 `.agy/commands` 次命令，规范化 `kind` 且不从次命令翻转主命令 `insert_only`。
+fn merge_slash_commands(
+    primary: Vec<SlashCommandDescriptor>,
+    secondary: Vec<SlashCommandDescriptor>,
+) -> Vec<SlashCommandDescriptor> {
+    let mut merged: BTreeMap<String, SlashCommandDescriptor> = BTreeMap::new();
+    for mut cmd in primary {
+        let name = cmd.name.trim().trim_start_matches('/');
+        if name.is_empty() {
+            continue;
+        }
+        cmd.name = name.to_string();
+        cmd.kind = classify_slash_command_kind(&cmd.name, cmd.source.as_deref(), Some(&cmd.kind));
+        merged.entry(cmd.name.to_ascii_lowercase()).or_insert(cmd);
+    }
+    for mut cmd in secondary {
+        let name = cmd.name.trim().trim_start_matches('/');
+        if name.is_empty() {
+            continue;
+        }
+        cmd.name = name.to_string();
+        cmd.kind = classify_slash_command_kind(&cmd.name, cmd.source.as_deref(), Some(&cmd.kind));
+        let key = cmd.name.to_ascii_lowercase();
+        if let Some(existing) = merged.get_mut(&key) {
+            if existing.description.is_none() && cmd.description.is_some() {
+                existing.description = cmd.description;
+            }
+            if existing.argument_hint.is_none() && cmd.argument_hint.is_some() {
+                existing.argument_hint = cmd.argument_hint;
+            }
+            if existing.source.is_none() && cmd.source.is_some() {
+                existing.source = cmd.source;
+            }
+            for alias in cmd.aliases {
+                if !alias.eq_ignore_ascii_case(&existing.name)
+                    && !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias))
+                {
+                    existing.aliases.push(alias);
+                }
+            }
+        } else {
+            merged.insert(key, cmd);
+        }
+    }
+    let mut out: Vec<SlashCommandDescriptor> = merged.into_values().collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn scan_agy_local_commands(cwd: Option<&str>, env: &[(String, String)]) -> Vec<SlashCommandDescriptor> {
+    let mut roots = Vec::new();
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        roots.push(CommandScanRoot::project(
+            Path::new(dir).join(".agy").join("commands"),
+            "project",
+        ));
+    }
+    if let Some(home) = resolve_env_home(env) {
+        roots.push(CommandScanRoot::user(home.join(".agy/commands"), "user"));
+    }
+    scan_markdown_commands(&roots)
 }
 
 /// 在隔离的 `overlay/config/` 目录中只读符号链接继承用户 `~/.gemini/config/*`（跳过 `hooks.json`），绝不触碰用户原目录。
@@ -406,13 +580,8 @@ pub fn parse_agy_models_output(output: &str) -> Vec<ModelDescriptor> {
             description: None,
             is_default: false,
             default_reasoning_effort: None,
-            supported_reasoning_efforts: vec![
-                "low".into(),
-                "medium".into(),
-                "high".into(),
-                "xhigh".into(),
-                "max".into(),
-            ],
+            // 留空交由第 1 节折叠引擎从真实变体后缀推导，严禁硬编码 5 档思考等级。
+            supported_reasoning_efforts: Vec::new(),
             options: Vec::new(),
         });
     }
@@ -439,7 +608,8 @@ impl Adapter for AgyRuntimeImpl {
             &env_pairs,
             &agy_extra_bin_dirs(),
         );
-        let probe_started = std::time::Instant::now();
+        let probe_started = Instant::now();
+        let total_budget = Duration::from_secs(6);
         let cli_version = match bin.as_deref() {
             Some(b) => {
                 read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(2)).await
@@ -449,46 +619,70 @@ impl Adapter for AgyRuntimeImpl {
         let online = bin.is_some() && cli_version.is_some();
         let launch_only = agy_launch_only_permission_modes();
 
-        let (models, native_modes, native_default, supports_steering, slash_commands) = if online {
+        let (
+            models,
+            acp_supports_effort,
+            native_modes,
+            native_default,
+            supports_steering,
+            slash_commands,
+        ) = if online {
             let b = bin.as_deref().unwrap();
-            let acp_timeout = Duration::from_secs(6)
+            let acp_timeout = total_budget
                 .saturating_sub(probe_started.elapsed())
-                .max(Duration::from_secs(1))
                 .min(Duration::from_secs(4));
-            // 并行执行模型列表与 ACP 目录被动探测并严控单次超时，避免叠加超出 WIT probe `@timeout(10s)`；
-            // 被动探测严禁附加 `--dangerously-skip-permissions`
-            let (cli_models_res, acp_cat) = tokio::join!(
-                run_isolated_probe_command(b, &["models"], &env_pairs, acp_timeout),
-                probe_acp_catalog(b, &["acp"], &env_pairs, acp_timeout),
-            );
+            let (cli_models_res, acp_cat) = if acp_timeout >= Duration::from_millis(200) {
+                // 并行执行模型列表与 ACP 目录被动探测并共享 6s 预算；被动探测严禁附加 `--dangerously-skip-permissions`。
+                tokio::join!(
+                    run_isolated_probe_command(b, &["models"], &env_pairs, acp_timeout),
+                    probe_acp_catalog_with_cwd(b, &["acp"], &env_pairs, acp_timeout, None, true),
+                )
+            } else {
+                (None, None)
+            };
             let cli_models = match cli_models_res {
                 Some((st, stdout, _)) if st.success() || !stdout.trim().is_empty() => {
                     parse_agy_models_output(&stdout)
                 }
                 _ => Vec::new(),
             };
-            let (acp_models, modes, def_mode, steering, cmds) = match acp_cat {
+            let (acp_models, acp_effort, modes, def_mode, steering, cmds) = match acp_cat {
                 Some(c) => (
                     c.models,
+                    c.supports_reasoning_effort,
                     c.permission_modes,
                     c.default_permission_mode,
                     c.supports_steering,
                     c.slash_commands,
                 ),
-                None => (Vec::new(), Vec::new(), None, false, Vec::new()),
+                None => (Vec::new(), false, Vec::new(), None, false, Vec::new()),
             };
             let final_models = if !cli_models.is_empty() {
                 cli_models
             } else {
                 acp_models
             };
-            (final_models, modes, def_mode, steering, cmds)
+            let local_cmds = scan_agy_local_commands(None, &env_pairs);
+            let merged_cmds = merge_slash_commands(cmds, local_cmds);
+            (
+                final_models,
+                acp_effort,
+                modes,
+                def_mode,
+                steering,
+                merged_cmds,
+            )
         } else {
-            (Vec::new(), Vec::new(), None, false, Vec::new())
+            (Vec::new(), false, Vec::new(), None, false, Vec::new())
         };
 
+        let supports_effort = acp_supports_effort
+            || models
+                .iter()
+                .any(|m| !m.supported_reasoning_efforts.is_empty());
         let (permission_modes, default_permission_mode) =
             resolve_acp_permission_modes_with_fallback(native_modes, native_default, &launch_only);
+        let auth = resolve_agy_auth_status(online, &env_pairs);
 
         Ok(RuntimeInfo {
             id: "agy".into(),
@@ -496,18 +690,13 @@ impl Adapter for AgyRuntimeImpl {
             cli_version,
             binary_path: bin.map(|p| p.display().to_string()),
             online,
-            auth: AuthStatus {
-                state: if online { AuthState::Authenticated } else { AuthState::Unauthenticated },
-                account_label: None,
-                auth_method: None,
-                login_hint: None,
-            },
+            auth,
             status_message: Some(if online {
                 format!("在线就绪（ACP）· 已发现 {} 个模型", models.len())
             } else {
                 "未检测到 agy CLI".into()
             }),
-            capabilities: agy_capabilities(true, supports_steering),
+            capabilities: agy_capabilities(supports_effort, supports_steering),
             permission_modes,
             default_permission_mode,
             models,
@@ -517,11 +706,30 @@ impl Adapter for AgyRuntimeImpl {
 
     async fn probe_commands(
         &self,
-        _cwd: Option<String>,
-        _binary_path: Option<String>,
-        _env: Vec<EnvPair>,
+        cwd: Option<String>,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
     ) -> Result<Vec<SlashCommandDescriptor>> {
-        Ok(Vec::new())
+        let env_pairs = dedup_env_pairs(&env);
+        let local_cmds = scan_agy_local_commands(cwd.as_deref(), &env_pairs);
+        let bin = find_binary_with_extra_dirs(
+            binary_path.as_deref(),
+            AGY_BIN_CANDIDATES,
+            &env_pairs,
+            &agy_extra_bin_dirs(),
+        );
+        let acp_cmds = match bin.as_deref() {
+            Some(b) => {
+                let cwd_path = cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(Path::new);
+                probe_acp_commands(b, &["acp"], cwd_path, &env_pairs, Duration::from_secs(6)).await
+            }
+            None => Vec::new(),
+        };
+        Ok(merge_slash_commands(acp_cmds, local_cmds))
     }
 
     async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
@@ -855,5 +1063,155 @@ for line in sys.stdin:
             !logged.contains("--dangerously-skip-permissions"),
             "探测与默认会话绝不得传递 --dangerously-skip-permissions: {logged}"
         );
+    }
+
+    #[test]
+    fn agy_cli_fallback_does_not_hardcode_five_efforts() {
+        let sample = "auto/gemini-4-neon:high\tGemini 4 Neon\ncodex/gpt-6.2-sol:low\tGPT-6.2 Sol\n";
+        let models = parse_agy_models_output(sample);
+        assert_eq!(models.len(), 2);
+        for m in models {
+            assert!(
+                m.supported_reasoning_efforts.is_empty(),
+                "agy models 文本回退严禁硬编码 5 档思考等级，应交由折叠引擎推导，实际: {:?}",
+                m.supported_reasoning_efforts
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_probe_commands_uses_acp_instead_of_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("proj");
+        std::fs::create_dir_all(cwd.join(".agy/commands")).unwrap();
+        std::fs::write(
+            cwd.join(".agy/commands/local-check.md"),
+            "---\ndescription: Local agy check\n---\nCheck repo\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cwd.join(".agy/commands/review.md"),
+            "---\ndescription: Local review template\n---\nReview {{target}}\n",
+        )
+        .unwrap();
+
+        let fake_agy = tmp.path().join("fake-agy-cmds");
+        std::fs::write(
+            &fake_agy,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "method":"session/update",
+            "params":{
+                "sessionId":"agy-cmd-1",
+                "update":{
+                    "sessionUpdate":"available_commands_update",
+                    "availableCommands":[
+                        {"name":"review","description":"Native review"},
+                        {"name":"mcp__docs__search","description":"Search docs"}
+                    ]
+                }
+            }
+        }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"agy-cmd-1"}}), flush=True)
+    elif method in ("session/close", "session/delete"):
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cmds = AgyRuntimeImpl
+            .probe_commands(
+                Some(cwd.display().to_string()),
+                Some(fake_agy.display().to_string()),
+                vec![EnvPair { key: "HOME".into(), value: tmp.path().display().to_string() }],
+            )
+            .await
+            .unwrap();
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"review"), "应包含 ACP review 命令: {names:?}");
+        assert!(names.contains(&"local-check"), "应包含本地 .agy/commands 命令: {names:?}");
+        let review = cmds.iter().find(|c| c.name == "review").unwrap();
+        assert!(!review.insert_only, "次命令本地模板不得翻转 ACP 主命令 insert_only");
+        let mcp_cmd = cmds.iter().find(|c| c.name == "mcp__docs__search").unwrap();
+        assert_eq!(mcp_cmd.kind, "mcp_prompt");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_auth_status_reports_unknown_when_unverifiable() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_home = tmp.path().join("home");
+        std::fs::create_dir_all(&empty_home).unwrap();
+        let fake_agy = tmp.path().join("fake-agy-auth");
+        std::fs::write(
+            &fake_agy,
+            r#"#!/usr/bin/env python3
+import sys
+if sys.argv[1:] == ["--version"]:
+    print("agy 1.2.0")
+    sys.exit(0)
+sys.exit(1)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let info_unknown = AgyRuntimeImpl
+            .probe_with_config(
+                Some(fake_agy.display().to_string()),
+                vec![
+                    EnvPair { key: "HOME".into(), value: empty_home.display().to_string() },
+                    EnvPair { key: "GEMINI_API_KEY".into(), value: String::new() },
+                    EnvPair { key: "GOOGLE_API_KEY".into(), value: String::new() },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(info_unknown.auth.state, AuthState::Unknown);
+        assert!(info_unknown.auth.login_hint.is_some());
+
+        let info_key = AgyRuntimeImpl
+            .probe_with_config(
+                Some(fake_agy.display().to_string()),
+                vec![
+                    EnvPair { key: "HOME".into(), value: empty_home.display().to_string() },
+                    EnvPair { key: "GEMINI_API_KEY".into(), value: "gm-test".into() },
+                    EnvPair { key: "GOOGLE_API_KEY".into(), value: String::new() },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(info_key.auth.state, AuthState::Authenticated);
+
+        std::fs::create_dir_all(empty_home.join(".gemini")).unwrap();
+        std::fs::write(empty_home.join(".gemini/oauth_creds.json"), "{}").unwrap();
+        let info_empty_creds = AgyRuntimeImpl
+            .probe_with_config(
+                Some(fake_agy.display().to_string()),
+                vec![
+                    EnvPair { key: "HOME".into(), value: empty_home.display().to_string() },
+                    EnvPair { key: "GEMINI_API_KEY".into(), value: String::new() },
+                    EnvPair { key: "GOOGLE_API_KEY".into(), value: String::new() },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(info_empty_creds.auth.state, AuthState::Unauthenticated);
     }
 }

@@ -1,24 +1,25 @@
 //! OpenCode v3 二进制指纹探测缓存、ACP 长驻热会话与旧版 `OneShotCli` 透明多轮包装器。
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex, Notify};
+use zf_contracts::model_catalog::SYNTHETIC_OPTION_PREFIX;
 use zf_contracts::zeroflow_runtime::adapter::{AgentSession, AgentSessionResource};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, OptionPatch, OptionUpdateOutcome, PermissionReply, SessionHealth,
-    SessionOpenSpec, TextChunkEvent, TokenUsage, TurnRequest, TurnTerminalEvent,
+    AgentEvent, AttachmentItem, OptionPatch, OptionUpdateOutcome, OptionValue, PermissionReply,
+    SessionHealth, SessionOpenSpec, TextChunkEvent, TokenUsage, TurnRequest, TurnTerminalEvent,
 };
 use zf_runtime_kit::acp_v3::{
     compose_turn_prompt, pump_event_receiver_to_typed_sender, AcpWarmConfig, AcpWarmSession,
     EventHub,
 };
+use zf_runtime_kit::probe_cache::{fingerprint_binary, ProbeCacheStore};
 use zf_runtime_kit::proc::{configure_isolated_command, kill_process_tree, SemVer};
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -29,14 +30,7 @@ use crate::{
     read_opencode_version, PreparedOpenCodeEnv,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BinaryFingerprint {
-    path: PathBuf,
-    file_len: u64,
-    modified_nanos: u128,
-}
-
-/// 缓存在内存中的 OpenCode CLI 二进制探测结果（按路径 + 文件大小 + mtime 失效）。
+/// 缓存在磁盘指纹缓存中的 OpenCode CLI 二进制探测结果（按路径 + 文件大小 + mtime 失效）。
 #[derive(Debug, Clone)]
 pub struct CachedBinaryProbe {
     pub cli_version_raw: Option<String>,
@@ -44,51 +38,112 @@ pub struct CachedBinaryProbe {
     pub supports_acp: bool,
 }
 
-static BINARY_PROBE_CACHE: OnceLock<std::sync::Mutex<HashMap<BinaryFingerprint, CachedBinaryProbe>>> =
-    OnceLock::new();
+const BINARY_PROBE_SCHEMA_VER: &str = "opencode-binary-probe-v1";
 
-fn compute_binary_fingerprint(bin: &Path) -> Option<BinaryFingerprint> {
-    let meta = std::fs::metadata(bin).ok()?;
-    let modified_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let canonical = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
-    Some(BinaryFingerprint {
-        path: canonical,
-        file_len: meta.len(),
-        modified_nanos,
+fn encode_cached_binary_probe(probe: &CachedBinaryProbe) -> serde_json::Value {
+    serde_json::json!({
+        "cli_version_raw": probe.cli_version_raw,
+        "semver": probe.semver.map(|v| serde_json::json!([v.major, v.minor, v.patch])),
+        "supports_acp": probe.supports_acp,
     })
 }
 
-/// 按二进制路径 + 大小 + mtime 指纹缓存 `--version` 与 `acp --help` 探测结果，
-/// 彻底消除每次 `open_session` 热路径重复冷启探针子进程的开销。
+fn decode_cached_binary_probe(val: &serde_json::Value) -> Option<CachedBinaryProbe> {
+    let cli_version_raw = val
+        .get("cli_version_raw")
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string)?;
+    let semver = val
+        .get("semver")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| {
+            let major = arr.first()?.as_u64()?;
+            let minor = arr.get(1)?.as_u64()?;
+            let patch = arr.get(2)?.as_u64()?;
+            Some(SemVer {
+                major,
+                minor,
+                patch,
+            })
+        });
+    let supports_acp = val
+        .get("supports_acp")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Some(CachedBinaryProbe {
+        cli_version_raw: Some(cli_version_raw),
+        semver,
+        supports_acp,
+    })
+}
+
+/// 剥离空白键与 ZeroFlow 合成 `__zf_*` UI 键，保留真实插件扩展选项并按大小写无关键去重。
+fn sanitize_extra_options(items: &[OptionValue]) -> Vec<OptionValue> {
+    let mut out: Vec<OptionValue> = Vec::with_capacity(items.len());
+    for item in items {
+        let id = item.id.trim();
+        if id.is_empty() || id.starts_with(SYNTHETIC_OPTION_PREFIX) {
+            continue;
+        }
+        let val = item.value.trim();
+        out.retain(|existing| !existing.id.eq_ignore_ascii_case(id));
+        if !val.is_empty() {
+            out.push(OptionValue {
+                id: id.to_string(),
+                value: val.to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// 合并会话级扩展选项与单轮覆写项（先 `trim()` 剥离 `__zf_*` 合成键，后者覆写前者）。
+fn merge_extra_options(base: &[OptionValue], overrides: &[OptionValue]) -> Vec<OptionValue> {
+    let mut merged = sanitize_extra_options(base);
+    for item in overrides {
+        let id = item.id.trim();
+        if id.is_empty() || id.starts_with(SYNTHETIC_OPTION_PREFIX) {
+            continue;
+        }
+        let val = item.value.trim();
+        merged.retain(|existing| !existing.id.eq_ignore_ascii_case(id));
+        if !val.is_empty() {
+            merged.push(OptionValue {
+                id: id.to_string(),
+                value: val.to_string(),
+            });
+        }
+    }
+    merged
+}
+
+/// 复用共享 `zf_runtime_kit::probe_cache` 磁盘指纹缓存 `--version` 与 `acp --help` 探测结果，
+/// 彻底消除每次 `open_session` 热路径重复冷启探针子进程的开销，并严禁负缓存失败结果。
 pub async fn get_or_probe_opencode_binary(
     bin: &Path,
     env: &[(String, String)],
 ) -> CachedBinaryProbe {
-    let fp = compute_binary_fingerprint(bin);
+    let store = ProbeCacheStore::default_store();
+    let fp = fingerprint_binary(bin);
+    // `--version` 与 `acp --help` 属二进制自身静态能力，不随会话级 OPENCODE_CONFIG_DIR 等 env 失效；
+    // 命令探测 `probe_acp_commands` 仍独立按 env 摘要与 cwd 分桶。
+    const SCOPE_KEY: &str = "binary-caps-v1";
     if let Some(ref key) = fp {
-        let cache = BINARY_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-        if let Some(hit) = cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned()
+        if let Some(hit) = store
+            .get_json(key, BINARY_PROBE_SCHEMA_VER, SCOPE_KEY)
+            .and_then(|v| decode_cached_binary_probe(&v))
         {
             return hit;
         }
     }
 
-    let ver_info = read_opencode_version(bin, env, Duration::from_secs(3), None).await;
+    let ver_info = read_opencode_version(bin, env, Duration::from_secs(2), None).await;
     let (cli_version_raw, semver) = match ver_info {
         Some((raw, sv)) => (Some(raw), sv),
         None => (None, None),
     };
     let supports_acp = if cli_version_raw.is_some() {
-        probe_acp_support(bin, env, Duration::from_secs(3)).await
+        probe_acp_support(bin, env, Duration::from_secs(2)).await
     } else {
         false
     };
@@ -100,13 +155,9 @@ pub async fn get_or_probe_opencode_binary(
     };
 
     if result.cli_version_raw.is_some() {
-        if let Some(key) = fp {
-            let cache = BINARY_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() >= 32 {
-                guard.clear();
-            }
-            guard.insert(key, result.clone());
+        if let Some(ref key) = fp {
+            let encoded = encode_cached_binary_probe(&result);
+            let _ = store.put_json(key, BINARY_PROBE_SCHEMA_VER, SCOPE_KEY, &encoded);
         }
     }
 
@@ -122,6 +173,7 @@ struct OpenCodeCliWarmSession {
     child_env: Vec<(String, String)>,
     model: Mutex<String>,
     reasoning_effort: Mutex<Option<String>>,
+    extra_options: Mutex<Vec<OptionValue>>,
     bound_session_id: Mutex<Option<String>>,
     hub: Arc<EventHub>,
     event_rx: Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
@@ -161,6 +213,7 @@ impl OpenCodeCliWarmSession {
                     .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
                     .map(ToString::to_string),
             ),
+            extra_options: Mutex::new(sanitize_extra_options(&spec.extra_options)),
             bound_session_id: Mutex::new(resume_sid),
             hub,
             event_rx: Mutex::new(Some(event_rx)),
@@ -381,6 +434,10 @@ impl AgentSessionResource for OpenCodeV3Session {
                         Some(e) => Some(e.to_string()),
                         None => sess.reasoning_effort.lock().await.clone(),
                     };
+                    let effective_extra_options = {
+                        let base_opts = sess.extra_options.lock().await.clone();
+                        merge_extra_options(&base_opts, &turn.extra_options_override)
+                    };
                     let resume_sid = sess.bound_session_id.lock().await.clone();
 
                     let mut cmd = Command::new(&sess.binary);
@@ -395,6 +452,15 @@ impl AgentSessionResource for OpenCodeV3Session {
                             _ => trimmed_model.to_string(),
                         };
                         cmd.args(["--model", &model_arg]);
+                    }
+                    // 仅透传 OpenCode run CLI 已知的扩展参数（variant），严禁透传 __zf_* 合成键。
+                    if let Some(variant) = effective_extra_options
+                        .iter()
+                        .find(|o| o.id.eq_ignore_ascii_case("variant"))
+                        .map(|o| o.value.trim())
+                        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+                    {
+                        cmd.args(["--variant", variant]);
                     }
                     for att in &turn.attachments {
                         if Path::new(&att.path).is_file() {
@@ -703,6 +769,12 @@ impl AgentSessionResource for OpenCodeV3Session {
                 {
                     *s.reasoning_effort.lock().await =
                         (!e.eq_ignore_ascii_case("default")).then(|| e.to_string());
+                } else if patch.clear_reasoning_effort {
+                    *s.reasoning_effort.lock().await = None;
+                }
+                if !patch.extra_options.is_empty() {
+                    let mut opts = s.extra_options.lock().await;
+                    *opts = merge_extra_options(&opts, &patch.extra_options);
                 }
                 Ok(WitResult::Ok(OptionUpdateOutcome::ApplyOnNextTurn))
             }
@@ -886,6 +958,10 @@ if args and args[0] == "run":
             saw_interrupted,
             "OneShotCli interrupt_turn(force=true) 绝不得吞没 TurnCompleted(interrupted=true)"
         );
+        assert!(
+            saw_ended,
+            "OneShotCli interrupt_turn(force=true) 必须发出 SessionEnded"
+        );
     }
 
     #[cfg(unix)]
@@ -1046,5 +1122,166 @@ if args and args[0] == "run":
             "update_options 传入 default 后不得拼接 #default 或残留旧 effort: {:?}",
             lines[1]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_oneshot_handles_clear_reasoning_effort() {
+        use std::os::unix::fs::PermissionsExt;
+        use zf_contracts::zeroflow_runtime::types::OptionValue;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let args_log = tmp.path().join("oc-clear-args.log");
+        let fake_oc = tmp.path().join("opencode-clear");
+        std::fs::write(
+            &fake_oc,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("opencode 0.1.0")
+    sys.exit(0)
+if args == ["acp", "--help"]:
+    sys.exit(1)
+if args and args[0] == "run":
+    with open({log:?}, "a") as f:
+        f.write(json.dumps(args) + "\n")
+    print(json.dumps({{"sessionID": "oc-cli-clear-1", "type": "ready"}}), flush=True)
+"#,
+                log = args_log.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_oc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let spec = SessionOpenSpec {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: tmp.path().join("stage").display().to_string(),
+            model: "test-model".into(),
+            reasoning_effort: Some("high".into()),
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![
+                OptionValue { id: " __zf_speed ".into(), value: "fast".into() },
+                OptionValue { id: "variant".into(), value: "deep".into() },
+            ],
+            binary_path: Some(fake_oc.display().to_string()),
+            extra_args: vec![],
+            system_prompt: String::new(),
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+        };
+        let sess = open_opencode_session(spec, fake_oc).await.unwrap();
+        let mut rx = sess.events(InvokeOpts::default()).await.unwrap();
+
+        let tid1 = match sess
+            .start_turn(
+                TurnRequest {
+                    prompt: "first".into(),
+                    attachments: vec![],
+                    model_override: None,
+                    reasoning_effort_override: None,
+                    permission_mode_override: None,
+                    interaction_mode_override: None,
+                    extra_options_override: Vec::new(),
+                    system_note: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == tid1) {
+                break;
+            }
+        }
+
+        let _ = sess
+            .update_options(
+                OptionPatch {
+                    model: None,
+                    reasoning_effort: None,
+                    clear_reasoning_effort: true,
+                    permission_mode: None,
+                    interaction_mode: None,
+                    extra_options: vec![],
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        let tid2 = match sess
+            .start_turn(
+                TurnRequest {
+                    prompt: "second".into(),
+                    attachments: vec![],
+                    model_override: None,
+                    reasoning_effort_override: None,
+                    permission_mode_override: None,
+                    interaction_mode_override: None,
+                    extra_options_override: vec![
+                        OptionValue { id: "__zf_context_tier".into(), value: "1m".into() },
+                        OptionValue { id: "variant".into(), value: "concise".into() },
+                    ],
+                    system_note: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == tid2) {
+                break;
+            }
+        }
+        let _ = sess.close(InvokeOpts::default()).await.unwrap();
+
+        let lines: Vec<Vec<String>> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains(&"test-model#high".to_string()));
+        assert!(lines[0].windows(2).any(|w| w == ["--variant", "deep"]), "首轮应透传 variant=deep: {:?}", lines[0]);
+        assert!(!lines[0].iter().any(|a| a.contains("__zf_")), "合成选项绝不得透传: {:?}", lines[0]);
+        assert!(
+            lines[1].contains(&"test-model".to_string())
+                && !lines[1].iter().any(|a| a.contains('#')),
+            "clear_reasoning_effort=true 后不得残留旧 effort: {:?}",
+            lines[1]
+        );
+        assert!(
+            lines[1].windows(2).any(|w| w == ["--variant", "concise"]),
+            "extra_options_override 应覆写 variant=concise: {:?}",
+            lines[1]
+        );
+        assert!(!lines[1].iter().any(|a| a.contains("__zf_")), "合成选项绝不得透传: {:?}", lines[1]);
     }
 }
