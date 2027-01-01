@@ -56,7 +56,7 @@ pub struct SubagentRunRecord {
     pub error: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    pub tool_calls_count: u64,
+    pub tool_calls_count: u32,
     pub started_at: String,
     pub updated_at: String,
     pub finished_at: Option<String>,
@@ -140,7 +140,7 @@ fn row_to_subagent_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRunR
         error: row.get(14)?,
         input_tokens: row.get::<_, i64>(15)?.max(0) as u64,
         output_tokens: row.get::<_, i64>(16)?.max(0) as u64,
-        tool_calls_count: row.get::<_, i64>(17)?.max(0) as u64,
+        tool_calls_count: u32::try_from(row.get::<_, i64>(17)?.max(0)).unwrap_or(u32::MAX),
         started_at: row.get(18)?,
         updated_at: row.get(19)?,
         finished_at: row.get(20)?,
@@ -203,7 +203,7 @@ fn upsert_subagent_run_conn(conn: &Connection, rec: &SubagentRunRecord) -> Resul
             input_tokens = excluded.input_tokens,
             output_tokens = excluded.output_tokens,
             tool_calls_count = excluded.tool_calls_count,
-            started_at = CASE WHEN subagent_runs.started_at = '' THEN excluded.started_at ELSE subagent_runs.started_at END,
+            started_at = CASE WHEN excluded.started_at <> '' AND (subagent_runs.started_at = '' OR excluded.started_at < subagent_runs.started_at) THEN excluded.started_at ELSE subagent_runs.started_at END,
             updated_at = excluded.updated_at,
             finished_at = excluded.finished_at",
         params![
@@ -222,8 +222,8 @@ fn upsert_subagent_run_conn(conn: &Connection, rec: &SubagentRunRecord) -> Resul
             rec.current_action,
             rec.summary,
             rec.error,
-            rec.input_tokens as i64,
-            rec.output_tokens as i64,
+            i64::try_from(rec.input_tokens).unwrap_or(i64::MAX),
+            i64::try_from(rec.output_tokens).unwrap_or(i64::MAX),
             rec.tool_calls_count as i64,
             rec.started_at,
             rec.updated_at,
@@ -233,15 +233,63 @@ fn upsert_subagent_run_conn(conn: &Connection, rec: &SubagentRunRecord) -> Resul
     Ok(())
 }
 
+fn earliest_timestamp(a: &str, b: &str) -> String {
+    let a_trimmed = a.trim();
+    let b_trimmed = b.trim();
+    if a_trimmed.is_empty() {
+        return b.to_string();
+    }
+    if b_trimmed.is_empty() {
+        return a.to_string();
+    }
+    match (
+        chrono::DateTime::parse_from_rfc3339(a_trimmed),
+        chrono::DateTime::parse_from_rfc3339(b_trimmed),
+    ) {
+        (Ok(da), Ok(db)) => {
+            if db < da {
+                b.to_string()
+            } else {
+                a.to_string()
+            }
+        }
+        _ => {
+            if b_trimmed < a_trimmed {
+                b.to_string()
+            } else {
+                a.to_string()
+            }
+        }
+    }
+}
+
+fn is_terminal_subagent_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "stopped")
+}
+
+fn is_active_subagent_status(status: &str) -> bool {
+    matches!(status, "running" | "waiting")
+}
+
 fn merge_subagent_fields(
     canonical: &SubagentRunRecord,
     fallback: &SubagentRunRecord,
 ) -> SubagentRunRecord {
-    let started_at = if !fallback.started_at.trim().is_empty() {
-        fallback.started_at.clone()
+    let started_at = earliest_timestamp(&canonical.started_at, &fallback.started_at);
+    let status = if is_terminal_subagent_status(&fallback.status)
+        && is_active_subagent_status(&canonical.status)
+    {
+        fallback.status.clone()
     } else {
-        canonical.started_at.clone()
+        canonical.status.clone()
     };
+    let mut parent_subagent_id = canonical
+        .parent_subagent_id
+        .clone()
+        .or_else(|| fallback.parent_subagent_id.clone());
+    if parent_subagent_id.as_deref() == Some(canonical.subagent_id.as_str()) {
+        parent_subagent_id = None;
+    }
     SubagentRunRecord {
         subagent_id: canonical.subagent_id.clone(),
         flow_id: canonical.flow_id.clone(),
@@ -250,10 +298,7 @@ fn merge_subagent_fields(
         } else {
             canonical.parent_turn_id.clone()
         },
-        parent_subagent_id: canonical
-            .parent_subagent_id
-            .clone()
-            .or_else(|| fallback.parent_subagent_id.clone()),
+        parent_subagent_id,
         parent_call_id: canonical
             .parent_call_id
             .clone()
@@ -284,7 +329,7 @@ fn merge_subagent_fields(
             .role_label
             .clone()
             .or_else(|| fallback.role_label.clone()),
-        status: canonical.status.clone(),
+        status,
         current_action: canonical
             .current_action
             .clone()
@@ -393,6 +438,11 @@ impl Store {
         if let Some(ref p) = prov {
             merged = merge_subagent_fields(&merged, p);
         }
+        if merged.parent_subagent_id.as_deref() == Some(canonical.subagent_id.as_str())
+            || merged.parent_subagent_id.as_deref() == Some(provisional_id)
+        {
+            merged.parent_subagent_id = None;
+        }
         let now = Utc::now().to_rfc3339();
         if merged.updated_at.trim().is_empty() {
             merged.updated_at = now.clone();
@@ -400,11 +450,11 @@ impl Store {
 
         upsert_subagent_run_conn(&tx, &merged)?;
 
-        // 将挂在临时 ID 下的嵌套子代理原子改挂到规范 ID
+        // 将挂在临时 ID 下的嵌套子代理原子改挂到规范 ID（跳过自环）
         tx.execute(
             "UPDATE subagent_runs
              SET parent_subagent_id = ?3, updated_at = ?4
-             WHERE flow_id = ?1 AND parent_subagent_id = ?2",
+             WHERE flow_id = ?1 AND parent_subagent_id = ?2 AND subagent_id <> ?3",
             params![flow_id, provisional_id, canonical.subagent_id, now],
         )?;
 
@@ -518,6 +568,11 @@ impl Store {
     }
 
     /// CAS 原子裁决审批记录；兼容纯文本 `'pending'` 与 `upsert_approval` 写入的 JSON 引号 `'"pending"'`，仅首次更新返回 `true`。
+    ///
+    /// 注意：与 `Store::get_approval` / `Store::list_approvals` / `Store::list_all_approvals` 共享 `approvals` 表的调用方，
+    /// 必须传入 JSON 编码的 `ApprovalStatus`（如 `r#""resolved""#` 或 `serde_json::to_string(&ApprovalStatus::Resolved)`）
+    /// 与合法带标签的 `ApprovalVerdict` JSON（如 `serde_json::to_string(&ApprovalVerdict::AllowOnce)`），
+    /// 否则后续经 `get_approval` / `list_approvals` 反序列化将失败。
     pub fn try_resolve_approval_cas(
         &self,
         approval_id: &str,
@@ -576,7 +631,7 @@ mod tests {
 
     use super::*;
     use crate::store::{NewTranscriptItem, Store, StoreError};
-    use zf_contracts::model::{ApprovalKind, ApprovalPayload, ApprovalStatus};
+    use zf_contracts::model::{ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict};
 
     #[test]
     fn migrates_legacy_flows_table_and_enforces_cas_approval() {
@@ -716,12 +771,22 @@ mod tests {
                 resolved_at: None,
             })
             .unwrap();
+        let resolved_status = serde_json::to_string(&ApprovalStatus::Resolved).unwrap();
+        let allow_once_verdict = serde_json::to_string(&ApprovalVerdict::AllowOnce).unwrap();
+        let cancelled_status = serde_json::to_string(&ApprovalStatus::Cancelled).unwrap();
+        let deny_verdict = serde_json::to_string(&ApprovalVerdict::Deny {
+            reason: "nope".into(),
+        })
+        .unwrap();
         assert!(store
-            .try_resolve_approval_cas("ap-json", r#""resolved""#, r#"{"decision":"allow_once"}"#)
+            .try_resolve_approval_cas("ap-json", &resolved_status, &allow_once_verdict)
             .unwrap());
         assert!(!store
-            .try_resolve_approval_cas("ap-json", r#""cancelled""#, r#"{"decision":"deny"}"#)
+            .try_resolve_approval_cas("ap-json", &cancelled_status, &deny_verdict)
             .unwrap());
+        let loaded = store.get_approval("ap-json").unwrap();
+        assert_eq!(loaded.status, ApprovalStatus::Resolved);
+        assert!(matches!(loaded.verdict, Some(ApprovalVerdict::AllowOnce)));
 
         // 多线程并发 CAS：仅一个线程胜出
         store
@@ -905,5 +970,49 @@ mod tests {
                 .status,
             "parked"
         );
+    }
+
+    #[test]
+    fn merge_provisional_keeps_earliest_started_at_terminal_status_and_prevents_self_parent() {
+        let store = Store::open_in_memory().unwrap();
+        store.seed_flow_for_test("ws1", "f1");
+
+        // 规范子代理已先落库且处于终态，started_at 晚于临时记录
+        let mut existing_canon =
+            SubagentRunRecord::new_running("sub-real-1", "f1", "turn-1", "claude-code", "规范任务");
+        existing_canon.started_at = "2027-01-01T00:00:10Z".into();
+        existing_canon.status = "completed".into();
+        existing_canon.summary = Some("已完成".into());
+        existing_canon.finished_at = Some("2027-01-01T00:00:20Z".into());
+        store.upsert_subagent_run(&existing_canon).unwrap();
+
+        // 临时子代理 started_at 更早，且错误自指到规范 ID
+        let mut prov =
+            SubagentRunRecord::new_running("prov-1", "f1", "turn-1", "claude-code", "临时任务");
+        prov.started_at = "2027-01-01T00:00:02Z".into();
+        prov.parent_subagent_id = Some("sub-real-1".into());
+        prov.tool_calls_count = 7;
+        store.upsert_subagent_run(&prov).unwrap();
+
+        // 合并时 canonical 携带较晚时间戳、running 状态及自环 parent_subagent_id
+        let mut canonical =
+            SubagentRunRecord::new_running("sub-real-1", "f1", "turn-1", "claude-code", "规范任务");
+        canonical.started_at = "2027-01-01T00:00:12Z".into();
+        canonical.status = "running".into();
+        canonical.parent_subagent_id = Some("sub-real-1".into());
+
+        store
+            .merge_provisional_subagent("f1", "prov-1", &canonical)
+            .unwrap();
+
+        let runs = store.list_subagent_runs("f1").unwrap();
+        assert_eq!(runs.len(), 1);
+        let merged = &runs[0];
+        assert_eq!(merged.subagent_id, "sub-real-1");
+        assert_eq!(merged.started_at, prov.started_at);
+        assert_eq!(merged.status, "completed");
+        assert_eq!(merged.finished_at.as_deref(), Some("2027-01-01T00:00:20Z"));
+        assert_eq!(merged.parent_subagent_id, None);
+        assert_eq!(merged.tool_calls_count, 7);
     }
 }
