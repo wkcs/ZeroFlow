@@ -123,7 +123,7 @@ export function WorktreeSettingsPane({ isRemote = false }: WorktreeSettingsPaneP
     try {
       await navigator.clipboard.writeText(target);
       setCopiedEffective(true);
-      toast.ok("已复制路径", 1800);
+      toast.ok("已复制路径");
       window.setTimeout(() => setCopiedEffective(false), 1600);
     } catch {
       toast.err("复制失败", 2200);

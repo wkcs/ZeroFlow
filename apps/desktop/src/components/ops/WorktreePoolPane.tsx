@@ -304,7 +304,7 @@ export function WorktreePoolPane({
     try {
       await navigator.clipboard.writeText(path);
       setCopiedPath(path);
-      toast.ok("已复制工作树路径", 1800);
+      toast.ok("已复制工作树路径");
       window.setTimeout(() => {
         setCopiedPath((cur) => (cur === path ? null : cur));
       }, 1500);

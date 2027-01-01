@@ -1589,7 +1589,7 @@ a.zf-card:focus-visible {
   color: var(--zf-err-fg);
 }
 
-/* Global Top Floating Notification Popups (Non-blocking, 1s Auto-Dismiss) */
+/* 全局顶部悬浮通知弹窗（非阻塞，默认 2s 自动消失，悬停不消失） */
 @keyframes zf-toast-drop {
   from {
     opacity: 0;
