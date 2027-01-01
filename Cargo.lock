@@ -7295,6 +7295,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "zf-usage"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
 name = "zf-vault"
 version = "0.1.0"
 dependencies = [
