@@ -1373,6 +1373,11 @@ impl HostManager {
                 .await
             }
             "restart" => {
+                if !self.connected_host_ids().iter().any(|id| id == host_id) {
+                    return Err(format!(
+                        "{ERR_HOST_OFFLINE}: 远端主机 `{host_id}` 未连接，无法重启守护进程"
+                    ));
+                }
                 if !force {
                     let st = self.query_daemon_status_best_effort(host_id).await;
                     verify_daemon_active_flows(host_id, st.as_ref(), force, "重启守护进程")?;
@@ -1384,6 +1389,11 @@ impl HostManager {
                 self.call(host_id, "daemon_restart", params).await
             }
             "stop" => {
+                if !self.connected_host_ids().iter().any(|id| id == host_id) {
+                    return Err(format!(
+                        "{ERR_HOST_OFFLINE}: 远端主机 `{host_id}` 未连接，无法停止守护进程"
+                    ));
+                }
                 if !force {
                     let st = self.query_daemon_status_best_effort(host_id).await;
                     verify_daemon_active_flows(host_id, st.as_ref(), force, "停止守护进程")?;
@@ -3894,7 +3904,7 @@ mod tests {
         idle_dto.active_flows = 0;
         assert!(verify_daemon_active_flows("ssh:dev", Some(&idle_dto), false, "重启守护进程").is_ok());
 
-        // 3. 端到端调用 daemon_action_with_binary：远端无状态且 force=false 时绝不绕过活跃工作流保护
+        // 3. 端到端调用 daemon_action_with_binary：未连接主机直接返回 HOST_OFFLINE（不再误报活跃工作流确认）
         let res_err = mgr
             .daemon_action_with_binary(
                 "ssh:offline-box",
@@ -3906,11 +3916,20 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            res_err.contains(ERR_CONFIRM_ACTIVE_FLOWS),
-            "传 binary_path 且 force=false 无法确认活跃工作流时必须返回 CONFIRM_ACTIVE_FLOWS，实际: {res_err}"
+            res_err.contains(ERR_HOST_OFFLINE),
+            "未连接主机调用 restart 必须先返回 HOST_OFFLINE，实际: {res_err}"
         );
 
-        // force=true 时才会穿透至远程调用并因离线返回 HOST_OFFLINE
+        let stop_err = mgr
+            .daemon_action_with_binary("ssh:offline-box", "stop", None, false, None)
+            .await
+            .unwrap_err();
+        assert!(
+            stop_err.contains(ERR_HOST_OFFLINE),
+            "未连接主机调用 stop 必须先返回 HOST_OFFLINE，实际: {stop_err}"
+        );
+
+        // force=true 时同样返回 HOST_OFFLINE
         let forced_err = mgr
             .daemon_action_with_binary(
                 "ssh:offline-box",
@@ -3923,7 +3942,7 @@ mod tests {
             .unwrap_err();
         assert!(
             forced_err.contains(ERR_HOST_OFFLINE),
-            "force=true 时应继续调用远端并因离线报 HOST_OFFLINE，实际: {forced_err}"
+            "force=true 时应返回 HOST_OFFLINE，实际: {forced_err}"
         );
     }
 }

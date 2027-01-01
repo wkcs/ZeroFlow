@@ -571,7 +571,89 @@ fn contains_userinfo_password(raw: &str) -> bool {
     false
 }
 
-/// 判断字符串值是否包含 `vault:` 引用、密钥掩码、PEM 私钥、JWT、含口令连接串或常见明文凭据前缀。
+/// 边界安全检查小写文本中任意位置的 `bearer <token>`（防止首处短词绕过）。
+fn has_bearer_secret(lower: &str) -> bool {
+    lower.match_indices("bearer ").any(|(pos, _)| {
+        let prev_ok = pos == 0
+            || !lower[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !prev_ok {
+            return false;
+        }
+        let tail = lower[pos + "bearer ".len()..].trim_start();
+        tail.chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '`' | ',' | ';'))
+            .count()
+            >= 6
+    })
+}
+
+/// 边界安全检查小写文本中任意位置的常见令牌前缀（使用 `match_indices` 防止 `ask-` 等短前缀首命中绕过）。
+fn has_token_prefix(lower: &str) -> bool {
+    const TOKEN_PATTERNS: &[&str] = &[
+        "sk-",
+        "pk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "hf_",
+        "npm_",
+        "pypi-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "akia",
+        "aiza",
+    ];
+    TOKEN_PATTERNS.iter().any(|pat| {
+        lower.match_indices(pat).any(|(pos, _)| {
+            let prev_ok = pos == 0
+                || !lower[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if !prev_ok {
+                return false;
+            }
+            let tail = &lower[pos + pat.len()..];
+            tail.chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .count()
+                >= 6
+        })
+    })
+}
+
+/// 边界安全检查小写文本中是否嵌入了敏感 HTTP 头（如 `authorization:`、`x-api-key:`、`cookie:`）。
+fn has_embedded_secret_header(lower: &str) -> bool {
+    const HEADER_MARKS: &[&str] = &[
+        "authorization:",
+        "proxy-authorization:",
+        "x-api-key:",
+        "api-key:",
+        "cookie:",
+        "set-cookie:",
+        "x-auth-token:",
+        "x-access-token:",
+        "private-token:",
+    ];
+    HEADER_MARKS.iter().any(|mark| {
+        lower.match_indices(mark).any(|(pos, _)| {
+            pos == 0
+                || !lower[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+        })
+    })
+}
+
+/// 判断字符串值是否包含 `vault:` 引用、密钥掩码、PEM 私钥、嵌入 JWT、含口令连接串、敏感头或常见明文凭据前缀。
 fn is_secret_string(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -582,12 +664,20 @@ fn is_secret_string(raw: &str) -> bool {
         || trimmed == SECRET_MASK
         || trimmed.contains("-----BEGIN ")
         || contains_userinfo_password(trimmed)
-        || is_jwt_token(trimmed)
+        || has_embedded_secret_header(&lower)
+        || has_bearer_secret(&lower)
+        || has_token_prefix(&lower)
+        || trimmed
+            .split(|c: char| {
+                c.is_whitespace() || matches!(c, '=' | ':' | '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']')
+            })
+            .any(is_jwt_token)
     {
         return true;
     }
     const PREFIXES: &[&str] = &[
         "sk-",
+        "pk_",
         "ghp_",
         "gho_",
         "ghu_",
@@ -694,7 +784,7 @@ fn is_secret_env_arg(val: &str) -> bool {
     }
 }
 
-/// 清洗 MCP 启动参数（剥离 `--header`/`-H`、`--env`/`-e`、`-k`/`-p` 敏感选项及含 `vault:`/令牌/连接串特征的参数）。
+/// 清洗 MCP 启动参数（剥离 `--header`/`--headers`/`--add-header`/`-H`、`--env`/`--set-env`/`-e`、`-k`/`-p` 敏感选项及含 `vault:`/令牌/连接串特征的参数）。
 fn sanitize_mcp_args(args: Vec<String>, prefix: &str, skipped: &mut Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut i = 0;
@@ -702,8 +792,8 @@ fn sanitize_mcp_args(args: Vec<String>, prefix: &str, skipped: &mut Vec<String>)
         let arg = &args[i];
         let next = args.get(i + 1);
 
-        // 1. --header <val> / -H <val>
-        if arg == "--header" || arg == "-H" {
+        // 1. --header / --headers / --add-header / -H
+        if matches!(arg.as_str(), "--header" | "--headers" | "--add-header" | "-H") {
             if let Some(val) = next {
                 if is_secret_header_arg(val) {
                     skipped.push(format!("{prefix}:header[{i}]"));
@@ -719,7 +809,11 @@ fn sanitize_mcp_args(args: Vec<String>, prefix: &str, skipped: &mut Vec<String>)
             i += 1;
             continue;
         }
-        if let Some(val) = arg.strip_prefix("--header=") {
+        if let Some(val) = arg
+            .strip_prefix("--header=")
+            .or_else(|| arg.strip_prefix("--headers="))
+            .or_else(|| arg.strip_prefix("--add-header="))
+        {
             if is_secret_header_arg(val) {
                 skipped.push(format!("{prefix}:header[{i}]"));
             } else {
@@ -739,8 +833,8 @@ fn sanitize_mcp_args(args: Vec<String>, prefix: &str, skipped: &mut Vec<String>)
             continue;
         }
 
-        // 2. --env <KEY=VAL> / -e <KEY=VAL>
-        if arg == "--env" || arg == "-e" {
+        // 2. --env / --set-env / -e（含无 `=` 的 -e<NAME> 形态）
+        if matches!(arg.as_str(), "--env" | "--set-env" | "-e") {
             if let Some(val) = next {
                 if is_secret_env_arg(val) {
                     skipped.push(format!("{prefix}:env[{i}]"));
@@ -756,7 +850,10 @@ fn sanitize_mcp_args(args: Vec<String>, prefix: &str, skipped: &mut Vec<String>)
             i += 1;
             continue;
         }
-        if let Some(val) = arg.strip_prefix("--env=") {
+        if let Some(val) = arg
+            .strip_prefix("--env=")
+            .or_else(|| arg.strip_prefix("--set-env="))
+        {
             if is_secret_env_arg(val) {
                 skipped.push(format!("{prefix}:env[{i}]"));
             } else {
@@ -765,13 +862,14 @@ fn sanitize_mcp_args(args: Vec<String>, prefix: &str, skipped: &mut Vec<String>)
             i += 1;
             continue;
         }
-        if arg.len() > 2 && arg.starts_with("-e") && arg.contains('=') {
+        if arg.len() > 2 && arg.starts_with("-e") {
             let val = &arg[2..];
             if is_secret_env_arg(val) {
                 skipped.push(format!("{prefix}:env[{i}]"));
             } else {
                 out.push(arg.clone());
             }
+            // 无 `=` 的 `-e<NAME>` 与带 `=` 的 `-e<KEY=VAL>` 均仅占当前 1 个参数，绝不吞掉后续旗标
             i += 1;
             continue;
         }
@@ -811,7 +909,7 @@ fn sanitize_mcp_args(args: Vec<String>, prefix: &str, skipped: &mut Vec<String>)
             let flag_key = arg.trim_start_matches('-');
             if is_secret_key(flag_key) {
                 skipped.push(format!("{prefix}:{arg}"));
-                if next.is_some() {
+                if next.is_some_and(|v| !v.starts_with('-')) {
                     i += 2;
                 } else {
                     i += 1;
@@ -918,52 +1016,36 @@ fn strip_shell_assign_prefix(raw: &str) -> &str {
     trimmed
 }
 
-/// 扫描并剔除 Markdown 文本中含 `vault:`、PEM 私钥、JWT、含口令 URL、无键名 `Bearer`、
-/// 常见令牌前缀或密钥赋值（含 `export ` / `set ` 前缀）的行。
+/// 扫描并剔除 Markdown 文本中含 `vault:`、完整单行/多行 PEM 私钥块、JWT、含口令 URL、
+/// 无键名 `Bearer`（全位置 `match_indices` 扫描）、常见令牌前缀或密钥赋值（含 `export ` / `set ` 前缀）的行。
 fn sanitize_markdown_secrets(content: &str, prefix: &str, skipped: &mut Vec<String>) -> String {
     let mut kept = Vec::new();
+    let mut in_pem_block = false;
     for (idx, line) in content.lines().enumerate() {
+        if in_pem_block {
+            skipped.push(format!("{prefix}:line:{}", idx + 1));
+            if line.contains("-----END ") {
+                in_pem_block = false;
+            }
+            continue;
+        }
+        if line.contains("-----BEGIN ") {
+            skipped.push(format!("{prefix}:line:{}", idx + 1));
+            if !line.contains("-----END ") {
+                in_pem_block = true;
+            }
+            continue;
+        }
+
         let lower = line.to_ascii_lowercase();
         let has_vault = lower.contains(&VAULT_SECRET_PREFIX.to_ascii_lowercase());
-        let has_pem = line.contains("-----BEGIN ");
         let has_userinfo_url = contains_userinfo_password(line);
-        let has_bearer = lower.find("bearer ").is_some_and(|pos| {
-            let tail = lower[pos + "bearer ".len()..].trim_start();
-            tail.chars()
-                .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '`' | ',' | ';'))
-                .count()
-                >= 6
-        });
+        let has_header = has_embedded_secret_header(&lower);
+        let has_bearer = has_bearer_secret(&lower);
         let has_jwt = line
             .split(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | '"' | '\'' | '`' | ',' | ';'))
             .any(is_jwt_token);
-        let has_token = [
-            "sk-",
-            "ghp_",
-            "gho_",
-            "ghu_",
-            "ghs_",
-            "github_pat_",
-            "glpat-",
-            "hf_",
-            "npm_",
-            "pypi-",
-            "xoxb-",
-            "xoxp-",
-            "xoxa-",
-            "akia",
-            "aiza",
-        ]
-        .iter()
-        .any(|pat| {
-            lower.find(pat).is_some_and(|pos| {
-                let tail = &lower[pos + pat.len()..];
-                tail.chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                    .count()
-                    >= 6
-            })
-        });
+        let has_token = has_token_prefix(&lower);
         let normalized_assign = strip_shell_assign_prefix(line);
         let has_secret_assign = normalized_assign
             .split_once('=')
@@ -986,8 +1068,8 @@ fn sanitize_markdown_secrets(content: &str, prefix: &str, skipped: &mut Vec<Stri
             });
 
         if has_vault
-            || has_pem
             || has_userinfo_url
+            || has_header
             || has_bearer
             || has_jwt
             || has_token
@@ -1005,9 +1087,10 @@ fn sanitize_markdown_secrets(content: &str, prefix: &str, skipped: &mut Vec<Stri
     joined
 }
 
-/// 判断 MCP 记录是否属于只读内置或插件来源（禁止跨机覆盖写入）。
+/// 判断 MCP 记录是否属于只读核心、内置或插件来源（禁止跨机覆盖写入）。
 fn is_readonly_mcp(item: &SharedMcpRecord) -> bool {
-    item.source == "builtin"
+    zf_contracts::is_core_mcp_id(&item.id)
+        || item.source == "builtin"
         || item.source == "plugin"
         || item.plugin_id.is_some()
         || item.id.contains(':')
@@ -3886,11 +3969,15 @@ mod tests {
             "https://user:pass@api.example.com/mcp",
             "-----BEGIN OPENSSH PRIVATE KEY-----",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456",
+            "prefix Authorization: Bearer nestedsecret123",
+            "note: raw jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456 tail",
+            "ask-about sk-1234567890abcdef",
         ] {
             assert!(is_secret_string(s), "应识别敏感字符串: {s}");
         }
         assert!(!is_secret_string("https://api.example.com/v1"));
         assert!(!is_secret_string("https://example.com/user@domain"));
+        assert!(!is_secret_string("task-12345678 discussion"));
 
         // 3. env / headers 清洗
         let mut skipped = Vec::new();
@@ -3918,10 +4005,21 @@ mod tests {
                 "--header=Cookie: sid=secret".into(),
                 "--header".into(),
                 "Content-Type: application/json".into(),
+                "--headers".into(),
+                "Authorization: Bearer topsecret123".into(),
+                "--add-header".into(),
+                "Cookie: sid=123".into(),
+                "--add-header=X-Auth-Token: tok123".into(),
                 "--env".into(),
                 "OPENAI_API_KEY=sk-1234567890".into(),
+                "--set-env".into(),
+                "SERVICE_TOKEN=abc123".into(),
+                "--set-env=SAFE_SET=ok".into(),
                 "-e".into(),
                 "SAFE_MODE=true".into(),
+                "-eAPI_KEY".into(),
+                "--port".into(),
+                "8080".into(),
                 "--env=DATABASE_DSN=redis://:pwd@127.0.0.1:6379".into(),
                 "-eDB_PASS=secret".into(),
                 "-k".into(),
@@ -3944,8 +4042,11 @@ mod tests {
                 "8080".to_string(),
                 "--header".to_string(),
                 "Content-Type: application/json".to_string(),
+                "--set-env=SAFE_SET=ok".to_string(),
                 "-e".to_string(),
                 "SAFE_MODE=true".to_string(),
+                "--port".to_string(),
+                "8080".to_string(),
             ]
         );
 
@@ -3962,7 +4063,7 @@ mod tests {
         )
         .is_none());
 
-        // 5. Markdown 全面清洗（export / set 前缀、无键名 Bearer、连接串、PEM、JWT、新令牌前缀）
+        // 5. Markdown 全面清洗（export / set 前缀、多行与单行 PEM 私钥块、match_indices 首命中短前缀绕过、连接串、JWT、新令牌前缀）
         let md = [
             "正常说明",
             "export API_KEY=my-plain-key",
@@ -3970,8 +4071,15 @@ mod tests {
             "API_KEY=sk-1234567890abcdef",
             "ref: vault:skill:x",
             "curl -H 'Bearer secretvalue123'",
+            "bearer info Bearer secretvalue123",
+            "ask-about sk-1234567890abcdef",
             "connect redis://:pass@redis.internal:6379/0",
             "-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEowIBAAKCAQEAtestbase64line1",
+            "MIIEowIBAAKCAQEAtestbase64line2",
+            "-----END RSA PRIVATE KEY-----",
+            "PEM后保留行",
+            "-----BEGIN PRIVATE KEY-----INLINEKEY-----END PRIVATE KEY-----",
             "raw jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456 here",
             "glpat-abcdef1234",
             "hf_abcdef1234",
@@ -3982,7 +4090,7 @@ mod tests {
         .join("\n")
             + "\n";
         let clean_md = sanitize_markdown_secrets(&md, "skills:demo", &mut skipped);
-        assert_eq!(clean_md, "正常说明\n保留行\n");
+        assert_eq!(clean_md, "正常说明\nPEM后保留行\n保留行\n");
 
         // 6. JSON 递归清洗
         let explicit: HashSet<String> = ["custom_cred".to_string()].into_iter().collect();
@@ -4041,6 +4149,9 @@ mod tests {
         let mut colon_mcp = mcp_rec.clone();
         colon_mcp.id = "ns:tool".into();
         assert!(is_readonly_mcp(&colon_mcp));
+        let mut core_mcp = mcp_rec.clone();
+        core_mcp.id = zf_contracts::CORE_UI_MCP_ID.into();
+        assert!(is_readonly_mcp(&core_mcp));
 
         let sanitized_input = sanitize_mcp_for_copy(mcp_rec, &mut skipped);
         assert_eq!(sanitized_input.args, vec!["--ok".to_string()]);
