@@ -530,20 +530,22 @@ pub fn extract_acp_options_from_config(result: &Value) -> Vec<OptionDescriptor> 
     out
 }
 
-/// 从 ACP 模型条目提取上下文窗口大小（兼容驼峰、下划线及 `_meta` 多种字段路径）。
+/// 从 ACP 模型条目提取上下文窗口大小（兼容驼峰、下划线及 `_meta` 多种字段路径，忽略显式 `null`）。
 pub fn extract_context_window(item: &Value) -> u32 {
-    item.get("contextWindow")
-        .or_else(|| item.get("context_window"))
-        .or_else(|| item.get("maxContextTokens"))
-        .or_else(|| item.get("max_context_tokens"))
-        .or_else(|| item.pointer("/_meta/totalContextTokens"))
-        .or_else(|| item.pointer("/_meta/contextWindow"))
-        .or_else(|| item.pointer("/_meta/context_window"))
-        .or_else(|| item.pointer("/_meta/maxContextTokens"))
-        .or_else(|| item.pointer("/_meta/max_context_tokens"))
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(0)
+    [
+        item.get("contextWindow"),
+        item.get("context_window"),
+        item.get("maxContextTokens"),
+        item.get("max_context_tokens"),
+        item.pointer("/_meta/totalContextTokens"),
+        item.pointer("/_meta/contextWindow"),
+        item.pointer("/_meta/context_window"),
+        item.pointer("/_meta/maxContextTokens"),
+        item.pointer("/_meta/max_context_tokens"),
+    ]
+    .into_iter()
+    .find_map(|v| v.and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()))
+    .unwrap_or(0)
 }
 
 /// 从 ACP `configOptions` 提取可挂载至 `ModelDescriptor.options` 的扩展选项

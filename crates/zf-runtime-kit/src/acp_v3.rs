@@ -631,13 +631,19 @@ impl AcpWarmCore {
         raw_options: &[OptionValue],
         strict: bool,
     ) -> std::result::Result<(), String> {
-        let filtered = zf_contracts::model_catalog::strip_synthetic_extra_options(raw_options);
+        let normalized: Vec<OptionValue> = raw_options
+            .iter()
+            .map(|extra| OptionValue {
+                id: extra.id.trim().to_string(),
+                value: extra.value.trim().to_string(),
+            })
+            .filter(|extra| !extra.id.is_empty() && !extra.value.is_empty())
+            .collect();
+        // 必须先 trim 再按 `__zf_` 前缀过滤，避免带前导空白的合成选项穿透下发。
+        let filtered = zf_contracts::model_catalog::strip_synthetic_extra_options(&normalized);
         for extra in filtered {
-            let cid = extra.id.trim();
-            let val = extra.value.trim();
-            if cid.is_empty() || val.is_empty() {
-                continue;
-            }
+            let cid = extra.id.as_str();
+            let val = extra.value.as_str();
             match self
                 .rpc_call(
                     "session/set_config_option",

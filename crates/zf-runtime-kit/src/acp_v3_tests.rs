@@ -1909,7 +1909,11 @@ for line in sys.stdin:
     method = msg.get("method")
     params = msg.get("params", {{}})
     if method == "initialize":
-        record({{"event": "init", "disable_hooks": os.environ.get("ZEROFLOW_DISABLE_USER_HOOKS")}})
+        record({{
+            "event": "init",
+            "disable_hooks": os.environ.get("ZEROFLOW_DISABLE_USER_HOOKS"),
+            "claude_disable_hooks": os.environ.get("CLAUDE_CODE_DISABLE_HOOKS"),
+        }})
         send({{
             "jsonrpc": "2.0",
             "id": mid,
@@ -2001,16 +2005,22 @@ for line in sys.stdin:
             ),
         );
 
+        // 故意传入试图关闭钩子保护的环境变量，断言被动探测仍强制锁定为 "1"。
+        let override_env = vec![
+            ("ZEROFLOW_DISABLE_USER_HOOKS".to_string(), "0".to_string()),
+            ("CLAUDE_CODE_DISABLE_HOOKS".to_string(), "0".to_string()),
+        ];
         let cat = probe_acp_catalog_with_cwd(
             &fake_acp,
             &[],
-            &[],
+            &override_env,
             Duration::from_secs(5),
             Some(&ws),
             true,
         )
         .await
         .expect("probe_acp_catalog_with_cwd 应成功");
+        assert!(cat.commands_probed_ok);
 
         assert_eq!(cat.models.len(), 2);
         assert_eq!(cat.models[0].context_window, 256_000);
@@ -2055,9 +2065,9 @@ for line in sys.stdin:
         assert_eq!(new_log["params"]["cwd"], ws.display().to_string());
         assert_eq!(new_log["params"]["mcpServers"], json!([]));
         assert!(logs.iter().any(|e| e["event"] == "session/delete"));
-        assert!(logs
-            .iter()
-            .any(|e| e["event"] == "init" && e["disable_hooks"] == "1"));
+        assert!(logs.iter().any(|e| e["event"] == "init"
+            && e["disable_hooks"] == "1"
+            && e["claude_disable_hooks"] == "1"));
 
         // 二次 probe_acp_commands 应命中磁盘指纹缓存，不重复冷启 session/new。
         let cmds_1 = probe_acp_commands(
@@ -2103,6 +2113,81 @@ for line in sys.stdin:
             extract_context_window(&json!({"_meta": {"contextWindow": 600}})),
             600
         );
+        // 显式 null 不得短路回退到 _meta.contextWindow。
+        assert_eq!(
+            extract_context_window(&json!({"contextWindow": null, "_meta": {"contextWindow": 200000}})),
+            200_000
+        );
+    }
+}
+
+#[tokio::test]
+async fn acp_v3_probe_commands_does_not_negative_cache_failed_session_new() {
+    #[cfg(unix)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ready_flag = tmp.path().join("session-new-ready");
+        let fake_acp = tmp.path().join("fake-acp-flaky-new");
+
+        write_executable(
+            &fake_acp,
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+
+ready_flag = {ready_flag:?}
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"version": "1.0.0"}}
+            }}
+        }})
+    elif method == "session/new":
+        if not os.path.exists(ready_flag):
+            send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32000, "message": "temporary failure"}}}})
+            continue
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "ok-1",
+                "update": {{
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{{"name": "recovered", "description": "After retry"}}]
+                }}
+            }}
+        }})
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "ok-1"}}}})
+    elif method == "session/close":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+"#,
+                ready_flag = ready_flag.display().to_string()
+            ),
+        );
+
+        let first = probe_acp_commands(&fake_acp, &[], Some(&ws), &[], Duration::from_secs(5)).await;
+        assert!(first.is_empty(), "session/new 失败时应返回空列表");
+
+        std::fs::write(&ready_flag, "1").unwrap();
+        let second = probe_acp_commands(&fake_acp, &[], Some(&ws), &[], Duration::from_secs(5)).await;
+        assert_eq!(second.len(), 1, "失败结果绝不能负缓存阻断后续成功探测");
+        assert_eq!(second[0].name, "recovered");
     }
 }
 
@@ -2224,7 +2309,7 @@ for line in sys.stdin:
                     permission_mode: None,
                     interaction_mode: None,
                     extra_options: vec![OptionValue {
-                        id: "__zf_speed".into(),
+                        id: " __zf_speed".into(),
                         value: "true".into(),
                     }],
                 },
@@ -2289,9 +2374,9 @@ for line in sys.stdin:
                 e["method"] == "session/set_config_option"
                     && e["params"]["configId"]
                         .as_str()
-                        .is_some_and(|id| id.starts_with("__zf_"))
+                        .is_some_and(|id| id.trim().starts_with("__zf_"))
             }),
-            "合成选项 __zf_* 严禁下发给 ACP 服务端"
+            "合成选项 __zf_*（含前导空白）严禁下发给 ACP 服务端"
         );
         assert!(logs.iter().any(|e| {
             e["method"] == "session/set_config_option"

@@ -122,13 +122,14 @@ impl ProbeCacheStore {
         scope_key: &str,
     ) -> Option<Value> {
         let key = Self::cache_key(fp, schema_ver, scope_key);
+        let scope_hash = hash_128_hex(&[scope_key.as_bytes()]);
         let path = self.dir.join(format!("{key}.json"));
         let bytes = std::fs::read(&path).ok()?;
         let entry: Value = serde_json::from_slice(&bytes).ok()?;
         if entry.get("schema_ver").and_then(Value::as_str) != Some(schema_ver) {
             return None;
         }
-        if entry.get("scope_key").and_then(Value::as_str) != Some(scope_key) {
+        if entry.get("scope_hash").and_then(Value::as_str) != Some(scope_hash.as_str()) {
             return None;
         }
         if entry.get("path").and_then(Value::as_str) != Some(fp.path.to_string_lossy().as_ref()) {
@@ -163,6 +164,7 @@ impl ProbeCacheStore {
     ) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let key = Self::cache_key(fp, schema_ver, scope_key);
+        let scope_hash = hash_128_hex(&[scope_key.as_bytes()]);
         let target = self.dir.join(format!("{key}.json"));
         let tmp = self.dir.join(format!(
             ".{key}.{}.{}.tmp",
@@ -174,7 +176,7 @@ impl ProbeCacheStore {
             "path": fp.path.to_string_lossy(),
             "file_size": fp.file_size,
             "mtime_nanos": fp.mtime_nanos.to_string(),
-            "scope_key": scope_key,
+            "scope_hash": scope_hash,
             "stored_at_ms": now_unix_ms(),
             "payload": payload,
         });
@@ -301,22 +303,40 @@ mod tests {
         assert!(store.get_json(&fp1, "v1", "scope-a").is_none());
 
         store
-            .put_json(&fp1, "v1", "scope-a", &json!({ "commands": ["review"] }))
+            .put_json(
+                &fp1,
+                "v1",
+                "args=--secret-arg|cwd=/private/my-ws",
+                &json!({ "commands": ["review"] }),
+            )
             .expect("原子写入必须成功");
+
+        // 验证落盘 JSON 不包含 args / cwd 明文，只保存哈希后的 scope_hash。
+        let key = ProbeCacheStore::cache_key(&fp1, "v1", "args=--secret-arg|cwd=/private/my-ws");
+        let raw_json =
+            std::fs::read_to_string(tmp.path().join("cache").join(format!("{key}.json"))).unwrap();
+        assert!(!raw_json.contains("--secret-arg"));
+        assert!(!raw_json.contains("/private/my-ws"));
+        assert!(!raw_json.contains("\"scope_key\""));
+        assert!(raw_json.contains("\"scope_hash\""));
 
         let fp1_again = fingerprint_binary(&bin).unwrap();
         assert_eq!(
-            store.get_json(&fp1_again, "v1", "scope-a"),
+            store.get_json(&fp1_again, "v1", "args=--secret-arg|cwd=/private/my-ws"),
             Some(json!({ "commands": ["review"] }))
         );
         assert!(store.get_json(&fp1_again, "v1", "scope-b").is_none());
-        assert!(store.get_json(&fp1_again, "v2", "scope-a").is_none());
+        assert!(store
+            .get_json(&fp1_again, "v2", "args=--secret-arg|cwd=/private/my-ws")
+            .is_none());
 
         // 修改文件字节后指纹变更，缓存自动失效。
         std::fs::write(&bin, b"#!/bin/sh\necho v2-longer-binary\n").unwrap();
         let fp2 = fingerprint_binary(&bin).unwrap();
         assert_ne!(fp1, fp2);
-        assert!(store.get_json(&fp2, "v1", "scope-a").is_none());
+        assert!(store
+            .get_json(&fp2, "v1", "args=--secret-arg|cwd=/private/my-ws")
+            .is_none());
     }
 
     #[test]

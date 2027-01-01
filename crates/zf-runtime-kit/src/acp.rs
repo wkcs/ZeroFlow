@@ -1716,6 +1716,8 @@ pub struct AcpCatalogProbeResult {
     pub default_permission_mode: Option<String>,
     pub supports_steering: bool,
     pub slash_commands: Vec<SlashCommandDescriptor>,
+    /// 本次探测是否已成功完成 `session/new` 命令采集（用于区分“真实空命令集”与“会话创建失败”）。
+    pub commands_probed_ok: bool,
 }
 
 async fn acp_probe_rpc(
@@ -1802,10 +1804,11 @@ pub async fn probe_acp_catalog_with_cwd(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     configure_isolated_command(&mut cmd);
-    for (k, v) in PROBE_DISABLE_HOOK_ENV {
+    for (k, v) in env {
         cmd.env(k, v);
     }
-    for (k, v) in env {
+    // 禁用用户 Hooks 的隔离环境变量必须在调用方 env 之后注入，防止外部覆写破坏零副作用探测边界。
+    for (k, v) in PROBE_DISABLE_HOOK_ENV {
         cmd.env(k, v);
     }
 
@@ -1866,6 +1869,7 @@ pub async fn probe_acp_catalog_with_cwd(
                 zf_contracts::zeroflow_runtime::types::PermissionEnforcement::Hybrid,
             );
 
+        let mut commands_probed_ok = false;
         if models.is_empty() || permission_modes.is_empty() || collect_commands {
             if let Some(auth_id) = select_acp_auto_auth_method(&init_res, env) {
                 let _ = acp_probe_rpc(
@@ -1891,6 +1895,7 @@ pub async fn probe_acp_catalog_with_cwd(
             )
             .await
             {
+                commands_probed_ok = true;
                 let (cfg_models, cfg_has_effort) =
                     crate::acp_modes::parse_acp_config_options_catalog(&new_res);
                 supports_reasoning_effort = supports_reasoning_effort || cfg_has_effort;
@@ -1968,6 +1973,7 @@ pub async fn probe_acp_catalog_with_cwd(
             default_permission_mode,
             supports_steering,
             slash_commands,
+            commands_probed_ok,
         })
     };
 
@@ -2015,9 +2021,12 @@ pub async fn probe_acp_commands(
     let Some(res) = probe_acp_catalog_with_cwd(bin, args, env, timeout, cwd, true).await else {
         return Vec::new();
     };
-    if let Some(ref key) = fp {
-        let encoded = crate::probe_cache::encode_slash_commands(&res.slash_commands);
-        let _ = store.put_json(key, SCHEMA_VER, &scope_key, &encoded);
+    // 仅当 session/new 成功完成或已采到真实命令时写盘，严禁将瞬时失败负缓存为空命令列表。
+    if res.commands_probed_ok || !res.slash_commands.is_empty() {
+        if let Some(ref key) = fp {
+            let encoded = crate::probe_cache::encode_slash_commands(&res.slash_commands);
+            let _ = store.put_json(key, SCHEMA_VER, &scope_key, &encoded);
+        }
     }
     res.slash_commands
 }

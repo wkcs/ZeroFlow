@@ -79,7 +79,15 @@ pub fn classify_slash_command_kind(
         .trim()
         .trim_start_matches('/')
         .to_ascii_lowercase();
-    let source_is_mcp = source.is_some_and(|s| s.to_ascii_lowercase().contains("mcp"));
+    let source_is_mcp = source.is_some_and(|raw| {
+        let s = raw.trim().to_ascii_lowercase();
+        s == "mcp"
+            || s.starts_with("mcp:")
+            || s.starts_with("mcp_")
+            || s.starts_with("mcp-")
+            || s.starts_with("mcp/")
+            || s.ends_with(":mcp")
+    });
     if source_is_mcp || is_mcp_prompt_name(&norm_name) {
         return "mcp_prompt".to_string();
     }
@@ -524,6 +532,18 @@ mod tests {
         assert_eq!(
             classify_slash_command_kind("review", Some("mcp"), Some("command")),
             "mcp_prompt"
+        );
+        assert_eq!(
+            classify_slash_command_kind("pr", Some("mcp:github"), Some("command")),
+            "mcp_prompt"
+        );
+        assert_eq!(
+            classify_slash_command_kind("pr", Some("claude:mcp"), Some("command")),
+            "mcp_prompt"
+        );
+        assert_eq!(
+            classify_slash_command_kind("notes", Some("project-mcp-notes"), Some("command")),
+            "command"
         );
         assert_eq!(
             classify_slash_command_kind("plan", Some("acp"), Some("command")),
