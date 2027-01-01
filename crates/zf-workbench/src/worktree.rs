@@ -3715,17 +3715,13 @@ mod tests {
             status: "running".into(),
             workflow_yaml: String::new(),
             inputs_json: "{}".into(),
-            session_title: None,
-            orchestrator_session_id: None,
-            active_node_key: None,
-            total_reworks: 0,
-            total_human_turns: 0,
             worktree_path: Some(wt_dir.display().to_string()),
             worktree_branch: Some("zf/s1".into()),
             worktree_base: Some("main".into()),
             worktree_state: Some("ready".into()),
             created_at: now.clone(),
             updated_at: now,
+            ..FlowRecord::default()
         };
         assert_eq!(resolve_flow_effective_workdir(&main_dir, &flow), wt_dir);
         flow.worktree_state = Some("removed".into());

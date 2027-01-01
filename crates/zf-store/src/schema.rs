@@ -127,6 +127,9 @@ CREATE TABLE IF NOT EXISTS flows (
     worktree_branch TEXT,
     worktree_base TEXT,
     worktree_state TEXT,
+    permission_mode TEXT,
+    interaction_mode TEXT NOT NULL DEFAULT 'default',
+    reasoning_effort TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
@@ -801,5 +804,47 @@ CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+-- ============================================================
+-- 多运行时适配 v3：原生子代理追踪与会话级权限授权表
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS subagent_runs (
+    subagent_id TEXT PRIMARY KEY,
+    flow_id TEXT NOT NULL,
+    parent_turn_id TEXT NOT NULL,
+    parent_subagent_id TEXT,
+    parent_call_id TEXT,
+    runtime_id TEXT NOT NULL,
+    model_id TEXT,
+    reasoning_effort TEXT,
+    title TEXT NOT NULL,
+    description TEXT,
+    role_label TEXT,
+    status TEXT NOT NULL,
+    current_action TEXT,
+    summary TEXT,
+    error TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    tool_calls_count INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT,
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_subagent_runs_flow ON subagent_runs(flow_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_subagent_runs_turn ON subagent_runs(flow_id, parent_turn_id);
+
+CREATE TABLE IF NOT EXISTS session_permission_grants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    flow_id TEXT NOT NULL,
+    grant_key TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(flow_id, grant_key),
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
 );
 "#;

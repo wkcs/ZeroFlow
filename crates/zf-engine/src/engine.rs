@@ -456,17 +456,9 @@ impl WorkflowEngine {
             status: flow_status_str(FlowStatus::Pending).to_string(),
             workflow_yaml: workflow_yaml.to_string(),
             inputs_json: serde_json::to_string(&inputs).unwrap_or_else(|_| "{}".into()),
-            session_title: None,
-            orchestrator_session_id: None,
-            active_node_key: None,
-            total_reworks: 0,
-            total_human_turns: 0,
-            worktree_path: None,
-            worktree_branch: None,
-            worktree_base: None,
-            worktree_state: None,
             created_at: now.clone(),
             updated_at: now,
+            ..FlowRecord::default()
         };
         self.store.insert_flow(&flow)?;
 

@@ -1773,17 +1773,9 @@ impl WorkbenchBackend {
             status: "running".into(),
             workflow_yaml: PLAIN_CHAT_WORKFLOW_YAML.to_string(),
             inputs_json: serde_json::Value::Object(inputs).to_string(),
-            session_title: None,
-            orchestrator_session_id: None,
-            active_node_key: None,
-            total_reworks: 0,
-            total_human_turns: 0,
-            worktree_path: None,
-            worktree_branch: None,
-            worktree_base: None,
-            worktree_state: None,
             created_at: now.clone(),
             updated_at: now,
+            ..FlowRecord::default()
         };
         engine.store().insert_flow(&flow).map_err(|e| e.to_string())?;
         let mut created = engine

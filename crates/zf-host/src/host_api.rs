@@ -1311,6 +1311,9 @@ mod tests {
                 worktree_branch: None,
                 worktree_base: None,
                 worktree_state: None,
+                permission_mode: None,
+                interaction_mode: "default".into(),
+                reasoning_effort: None,
                 created_at: "2026-12-31T00:00:00Z".into(),
                 updated_at: "2026-12-31T00:00:00Z".into(),
             })

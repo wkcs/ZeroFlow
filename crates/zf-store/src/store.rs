@@ -205,8 +205,21 @@ pub struct FlowRecord {
     /// 工作树状态：`ready | preparing | setup_failed | missing | removed`
     #[serde(default)]
     pub worktree_state: Option<String>,
+    /// 当前会话选中的运行时原生权限模式 ID（空值表示运行时默认安全模式）
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    /// 当前会话交互模式（`default` | `plan`）
+    #[serde(default = "default_interaction_mode")]
+    pub interaction_mode: String,
+    /// 当前会话选中的思考等级覆写
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn default_interaction_mode() -> String {
+    "default".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1697,8 +1710,8 @@ impl Store {
     pub fn insert_flow(&self, flow: &FlowRecord) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            "INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, permission_mode, interaction_mode, reasoning_effort, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 flow.flow_id,
                 flow.workspace_id,
@@ -1717,6 +1730,9 @@ impl Store {
                 flow.worktree_branch,
                 flow.worktree_base,
                 flow.worktree_state,
+                flow.permission_mode,
+                flow.interaction_mode,
+                flow.reasoning_effort,
                 flow.created_at,
                 flow.updated_at,
             ],
@@ -1727,7 +1743,7 @@ impl Store {
     pub fn get_flow(&self, flow_id: &str) -> Result<FlowRecord, StoreError> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, created_at, updated_at FROM flows WHERE flow_id = ?1",
+            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, permission_mode, interaction_mode, reasoning_effort, created_at, updated_at FROM flows WHERE flow_id = ?1",
             params![flow_id],
             row_to_flow_record,
         )
@@ -1738,7 +1754,7 @@ impl Store {
     pub fn list_flows_by_workspace(&self, workspace_id: &str) -> Result<Vec<FlowRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, created_at, updated_at FROM flows WHERE workspace_id = ?1 ORDER BY created_at DESC",
+            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, permission_mode, interaction_mode, reasoning_effort, created_at, updated_at FROM flows WHERE workspace_id = ?1 ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map(params![workspace_id], row_to_flow_record)?;
         let mut out = Vec::new();
@@ -1791,7 +1807,7 @@ impl Store {
         let target_raw = worktree_path.trim();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, created_at, updated_at FROM flows WHERE worktree_path IS NOT NULL ORDER BY created_at DESC",
+            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, permission_mode, interaction_mode, reasoning_effort, created_at, updated_at FROM flows WHERE worktree_path IS NOT NULL ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], row_to_flow_record)?;
         let mut out = Vec::new();
@@ -5020,8 +5036,11 @@ fn row_to_flow_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<FlowRecord> {
         worktree_branch: row.get(14)?,
         worktree_base: row.get(15)?,
         worktree_state: row.get(16)?,
-        created_at: row.get(17)?,
-        updated_at: row.get(18)?,
+        permission_mode: row.get(17)?,
+        interaction_mode: row.get(18)?,
+        reasoning_effort: row.get(19)?,
+        created_at: row.get(20)?,
+        updated_at: row.get(21)?,
     })
 }
 
@@ -5103,6 +5122,18 @@ fn ensure_flow_columns(conn: &Connection) -> Result<(), StoreError> {
         (
             "worktree_state",
             "ALTER TABLE flows ADD COLUMN worktree_state TEXT",
+        ),
+        (
+            "permission_mode",
+            "ALTER TABLE flows ADD COLUMN permission_mode TEXT",
+        ),
+        (
+            "interaction_mode",
+            "ALTER TABLE flows ADD COLUMN interaction_mode TEXT NOT NULL DEFAULT 'default'",
+        ),
+        (
+            "reasoning_effort",
+            "ALTER TABLE flows ADD COLUMN reasoning_effort TEXT",
         ),
     ];
     for (col_name, sql) in migrations {

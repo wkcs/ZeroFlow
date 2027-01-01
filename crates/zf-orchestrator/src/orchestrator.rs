@@ -14801,17 +14801,9 @@ interface = "zeroflow.extension/extension@1.0.0"
                     status: "running".into(),
                     workflow_yaml: zf_contracts::dsl::PLAIN_CHAT_WORKFLOW_YAML.into(),
                     inputs_json: "{}".into(),
-                    session_title: None,
-                    orchestrator_session_id: None,
-                    active_node_key: None,
-                    total_reworks: 0,
-                    total_human_turns: 0,
-                    worktree_path: None,
-                    worktree_branch: None,
-                    worktree_base: None,
-                    worktree_state: None,
                     created_at: Utc::now().to_rfc3339(),
                     updated_at: Utc::now().to_rfc3339(),
+                    ..zf_store::FlowRecord::default()
                 })
                 .unwrap();
             let plain_claims = RunTokenClaims {

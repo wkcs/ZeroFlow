@@ -2,6 +2,7 @@
 
 pub mod bot_store;
 pub mod render;
+pub mod runtime_v3_store;
 pub mod schema;
 pub mod store;
 
@@ -9,6 +10,8 @@ pub use bot_store::{
     ActionItemFilter, BotMessageRecord, BotSessionScopeSummary, BotSummaryRecord,
     ChannelAccountRecord, ChannelContactRecord, ChannelPairingRecord, NewBotMessage,
 };
+
+pub use runtime_v3_store::{SessionPermissionGrantRecord, SubagentRunRecord};
 
 pub use store::{
     AgentMessageRecord, AgentProfileRecord, AgentSessionRecord, ApprovalRecord,

@@ -2940,17 +2940,10 @@ nodes:
                 status: "running".into(),
                 workflow_yaml: wf_yaml.into(),
                 inputs_json: "{}".into(),
-                session_title: None,
-                orchestrator_session_id: None,
                 active_node_key: Some("clarify".into()),
-                total_reworks: 0,
-                total_human_turns: 0,
-                worktree_path: None,
-                worktree_branch: None,
-                worktree_base: None,
-                worktree_state: None,
                 created_at: Utc::now().to_rfc3339(),
                 updated_at: Utc::now().to_rfc3339(),
+                ..FlowRecord::default()
             })
             .unwrap();
         store
@@ -3207,17 +3200,10 @@ nodes:
                 status: "running".into(),
                 workflow_yaml: wf_yaml.into(),
                 inputs_json: "{}".into(),
-                session_title: None,
-                orchestrator_session_id: None,
                 active_node_key: Some("clarify".into()),
-                total_reworks: 0,
-                total_human_turns: 0,
-                worktree_path: None,
-                worktree_branch: None,
-                worktree_base: None,
-                worktree_state: None,
                 created_at: Utc::now().to_rfc3339(),
                 updated_at: Utc::now().to_rfc3339(),
+                ..FlowRecord::default()
             })
             .unwrap();
         store
@@ -3379,18 +3365,11 @@ edges:
                 workflow_version: wf.version.clone(),
                 workflow_yaml: wf_yaml.into(),
                 inputs_json: "{}".into(),
-                session_title: None,
                 status: "running".into(),
                 active_node_key: Some("extract".into()),
-                orchestrator_session_id: None,
-                total_reworks: 0,
-                total_human_turns: 0,
-                worktree_path: None,
-                worktree_branch: None,
-                worktree_base: None,
-                worktree_state: None,
                 created_at: Utc::now().to_rfc3339(),
                 updated_at: Utc::now().to_rfc3339(),
+                ..FlowRecord::default()
             })
             .unwrap();
         store
@@ -3637,17 +3616,9 @@ edges:
                 status: "running".into(),
                 workflow_yaml: "schema: zeroflow/v1\nid: wf\nname: WF\nversion: 1.0.0\nnodes: []\n".into(),
                 inputs_json: "{}".into(),
-                session_title: None,
-                orchestrator_session_id: None,
-                active_node_key: None,
-                total_reworks: 0,
-                total_human_turns: 0,
-                worktree_path: None,
-                worktree_branch: None,
-                worktree_base: None,
-                worktree_state: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
+                ..zf_store::FlowRecord::default()
             })
             .unwrap();
         let vault = std::sync::Arc::new(ArtifactVault::with_truth_root(&ws_dir, &truth_dir, store.clone()));

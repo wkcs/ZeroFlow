@@ -84,6 +84,9 @@ nodes:
             worktree_branch: None,
             worktree_base: None,
             worktree_state: None,
+            permission_mode: None,
+            interaction_mode: "default".into(),
+            reasoning_effort: None,
             created_at: Utc::now().to_rfc3339(),
             updated_at: Utc::now().to_rfc3339(),
         })
