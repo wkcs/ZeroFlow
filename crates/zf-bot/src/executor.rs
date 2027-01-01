@@ -541,6 +541,24 @@ pub fn resolve_bot_turn_timeout() -> Duration {
 /// Bot 1v1 流式增量回调（载荷与桌面端 `zeroflow://agent-delta` 协议完全一致）。
 pub type BotDeltaCallback = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
+/// Bot 单轮推理完成后上报给上层用量统计引擎的轻量事件。
+#[derive(Debug, Clone)]
+pub struct BotUsageEvent {
+    pub bot_id: String,
+    pub session_scope: String,
+    pub runtime_id: String,
+    pub model_id: Option<String>,
+    pub session_id: Option<String>,
+    pub project_path: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub usage_unknown: bool,
+}
+
+/// Bot 单轮用量回调（注册于 `BotManager` 上，覆盖桌面对话、IM 通道、群聊、自检与定时例程）。
+pub type BotUsageCallback = Arc<dyn Fn(BotUsageEvent) + Send + Sync>;
+
 /// 解析供 Bot 子进程直接调用的 `zf` CLI 路径（避免误用 `zeroflow-desktop` GUI 二进制）。
 pub fn resolve_zf_cli_binary() -> Option<PathBuf> {
     let bin_name = if cfg!(windows) { "zf.exe" } else { "zf" };
@@ -880,6 +898,9 @@ pub async fn run_bot_turn_with_delta(
         thinking_ended_at,
         recorded_tools,
         recorded_work,
+        turn_input_tokens,
+        turn_output_tokens,
+        turn_cache_read_tokens,
     ) = loop {
         // 每轮尝试使用独立 stage_dir 并通过 RAII 守卫清理，防止并发回合互删 overlay
         let stage_dir = stage_root.join(format!("turn-{}", Uuid::new_v4().simple()));
@@ -1011,6 +1032,9 @@ pub async fn run_bot_turn_with_delta(
         let mut tool_start_times: BTreeMap<String, Instant> = BTreeMap::new();
         let mut attempt_tools: Vec<serde_json::Value> = Vec::new();
         let mut attempt_work: Vec<serde_json::Value> = Vec::new();
+        let mut attempt_input_tokens: u64 = 0;
+        let mut attempt_output_tokens: u64 = 0;
+        let mut attempt_cache_read_tokens: u64 = 0;
 
         let outcome = tokio::time::timeout(turn_timeout, async {
             let mut buf = String::new();
@@ -1198,6 +1222,13 @@ pub async fn run_bot_turn_with_delta(
                         }
                         emit_delta("assistant", None, None, None, None, t);
                     }
+                    Ok(AgentEvent::Usage(u)) => {
+                        attempt_input_tokens = attempt_input_tokens.saturating_add(u.input_tokens);
+                        attempt_output_tokens =
+                            attempt_output_tokens.saturating_add(u.output_tokens);
+                        attempt_cache_read_tokens =
+                            attempt_cache_read_tokens.saturating_add(u.cache_read_tokens);
+                    }
                     Ok(AgentEvent::Completed(opt)) => {
                         if let Some(final_text) = opt {
                             if final_segment_buf.trim().is_empty() && !final_text.trim().is_empty()
@@ -1232,6 +1263,9 @@ pub async fn run_bot_turn_with_delta(
                     attempt_thinking_ended_at,
                     attempt_tools,
                     attempt_work,
+                    attempt_input_tokens,
+                    attempt_output_tokens,
+                    attempt_cache_read_tokens,
                 );
             }
             Ok(Err(err)) => {
@@ -1306,7 +1340,29 @@ pub async fn run_bot_turn_with_delta(
     }
     emit_delta("turn_end", None, None, None, Some(false), String::new());
 
-    if let Some(sid) = bound_sid.clone().or(used_resume_sid) {
+    let effective_sid = bound_sid.clone().or(used_resume_sid);
+    // Bot 单轮推理结束：上报至用量引擎（kind = "assistant"），仅在显式绑定工作空间/自定义目录时归属项目路径
+    let usage_project_path = (cwd != bot_dir).then(|| cwd_str.clone());
+    let has_real_usage = turn_input_tokens > 0
+        || turn_output_tokens > 0
+        || turn_cache_read_tokens > 0;
+    let usage_model = (!model.trim().is_empty() && model != "default").then(|| model.clone());
+    bots.emit_usage(BotUsageEvent {
+        bot_id: cfg.id.clone(),
+        session_scope: req.session_scope.clone(),
+        runtime_id: runtime_cfg.runtime_id.clone(),
+        model_id: usage_model,
+        session_id: effective_sid
+            .clone()
+            .or_else(|| Some(format!("bot:{}:{}", cfg.id, req.session_scope))),
+        project_path: usage_project_path,
+        input_tokens: turn_input_tokens,
+        output_tokens: turn_output_tokens,
+        cache_read_tokens: turn_cache_read_tokens,
+        usage_unknown: !has_real_usage,
+    });
+
+    if let Some(sid) = effective_sid {
         upsert_runtime_session_handle(
             &bot_dir,
             &req.session_scope,

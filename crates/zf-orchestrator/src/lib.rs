@@ -20,7 +20,8 @@ pub use orchestrator::{
     AgentDeltaCallback, AgentExitStatus, AgentMessageSendOutcome, AgentStreamDelta,
     AsyncDispatchReceipt, ChatAttachmentInput, DispatchCompletionMode, NodeMessageOutcome,
     OrchestratorError, OrchestratorService, RecordedToolCall, RecordedWorkEntry, RunOutcome,
-    ScopeAdvanceOutcome, StoredChatAttachment, SupervisedRunOutcome,
+    ScopeAdvanceOutcome, StoredChatAttachment, SupervisedRunOutcome, UsageRecordedCallback,
+    UsageRecordedEvent,
 };
 pub use session_binding::HandoffStrategy;
 pub use watchdog::{drain_events_with_watchdog, WatchdogError};

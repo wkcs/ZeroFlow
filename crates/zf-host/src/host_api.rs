@@ -1288,6 +1288,7 @@ mod tests {
             hooks: vec![],
             cli_tools: vec![],
             env: BTreeMap::new(),
+            worktree_config: Default::default(),
             created_at: "2026-12-31T00:00:00Z".into(),
         };
         store.upsert_workspace(&ws).unwrap();
@@ -1306,6 +1307,10 @@ mod tests {
                 active_node_key: None,
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: "2026-12-31T00:00:00Z".into(),
                 updated_at: "2026-12-31T00:00:00Z".into(),
             })

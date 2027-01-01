@@ -1334,6 +1334,10 @@ async fn new_plain_chat_test_env(
             active_node_key: None,
             total_reworks: 0,
             total_human_turns: 0,
+            worktree_path: None,
+            worktree_branch: None,
+            worktree_base: None,
+            worktree_state: None,
             created_at: now.clone(),
             updated_at: now,
         })

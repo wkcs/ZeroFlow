@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Utc;
@@ -19,6 +20,7 @@ use zf_host::{
 use zf_market::{pack_workflow_dir, LocalMarketCatalog};
 use zf_orchestrator::{
     default_mandatory_agent_hooks, AgentDeltaCallback, OrchestratorIpcHandler, OrchestratorService,
+    UsageRecordedEvent,
 };
 use zf_store::{
     AgentProfileRecord, AssetPluginRecord, RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord,
@@ -41,10 +43,89 @@ pub struct NotifyEventDto {
     pub action_id: Option<String>,
 }
 
+static USAGE_DEBOUNCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 轻量可克隆的用量记账与 1.5s 防抖日志同步派发器，用于在工作台回调与各子服务之间共享。
+#[derive(Clone)]
+pub(crate) struct UsageSyncDispatcher {
+    usage: Arc<zf_usage::UsageManager>,
+    debounce_tasks: Arc<std::sync::Mutex<HashMap<String, (u64, tokio::task::JoinHandle<()>)>>>,
+    event_tx: broadcast::Sender<WorkbenchEvent>,
+}
+
+impl UsageSyncDispatcher {
+    fn new(usage: Arc<zf_usage::UsageManager>, event_tx: broadcast::Sender<WorkbenchEvent>) -> Self {
+        Self {
+            usage,
+            debounce_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            event_tx,
+        }
+    }
+
+    /// 同步写入 ZeroFlow 自身用量，广播更新事件，并按运行时发起 1.5s 防抖增量扫描。
+    pub(crate) fn record_and_sync(&self, input: zf_usage::ZeroFlowUsageInput) {
+        let runtime_id = zf_usage::normalize_runtime_id(&input.runtime_id);
+        if self.usage.record_zeroflow_usage(input).is_ok() {
+            let _ = self.event_tx.send(WorkbenchEvent {
+                event: "zeroflow://usage-updated".into(),
+                payload: serde_json::json!({}),
+            });
+        }
+        if !runtime_id.is_empty() {
+            self.schedule_debounced_scan(runtime_id);
+        }
+    }
+
+    /// 为指定运行时安排 1.5 秒防抖增量日志扫描；同一运行时短时间内重复触发仅保留最后一次。
+    pub(crate) fn schedule_debounced_scan(&self, runtime_id: String) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let seq = USAGE_DEBOUNCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let usage = Arc::clone(&self.usage);
+        let event_tx = self.event_tx.clone();
+        let tasks = Arc::clone(&self.debounce_tasks);
+        let rt_for_scan = runtime_id.clone();
+        let rt_key = runtime_id.clone();
+        let new_task = handle.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            if let Ok((_, committed)) = usage.scan_now_async(Some(rt_for_scan), false).await {
+                if committed > 0 {
+                    let _ = event_tx.send(WorkbenchEvent {
+                        event: "zeroflow://usage-updated".into(),
+                        payload: serde_json::json!({}),
+                    });
+                }
+            }
+            if let Ok(mut map) = tasks.lock() {
+                if map.get(&rt_key).is_some_and(|(cur_seq, _)| *cur_seq == seq) {
+                    map.remove(&rt_key);
+                }
+            }
+        });
+        if let Ok(mut map) = self.debounce_tasks.lock() {
+            if let Some((_, prev)) = map.insert(runtime_id, (seq, new_task)) {
+                prev.abort();
+            }
+        }
+    }
+
+    /// 关停工作台时取消全部待执行的防抖增量扫描任务。
+    pub(crate) fn abort_all_debounced(&self) {
+        if let Ok(mut map) = self.debounce_tasks.lock() {
+            for (_, (_, handle)) in map.drain() {
+                handle.abort();
+            }
+        }
+    }
+}
+
 pub struct WorkbenchBackend {
     pub data_dir: PathBuf,
     pub builtins_root: PathBuf,
     pub store: Store,
+    pub usage: Arc<zf_usage::UsageManager>,
+    pub(crate) usage_sync: UsageSyncDispatcher,
     pub bots: Arc<zf_bot::BotManager>,
     pub rooms: Arc<zf_bot::RoomManager>,
     pub channels: Arc<zf_bot::ChannelGateway>,
@@ -54,6 +135,7 @@ pub struct WorkbenchBackend {
     engines: Mutex<HashMap<String, CachedWorkspace>>,
     pub(crate) runtime_commands_cache: Mutex<HashMap<(String, String), CachedRuntimeCommands>>,
     pub(crate) terminals: Mutex<HashMap<String, Arc<Mutex<crate::terminal::TerminalSession>>>>,
+    pub worktree_setup: Arc<crate::worktree::WorktreeSetupHub>,
     pub(crate) studio_copilot_sessions:
         Mutex<HashMap<String, crate::copilot::StudioCopilotSessionState>>,
     pub(crate) studio_approval_hub: crate::copilot::StudioApprovalHub,
@@ -63,6 +145,7 @@ pub struct WorkbenchBackend {
     /// 串行化会话标题总结的首次触发判定，避免并发首条消息重复调度
     pub(crate) title_schedule_lock: std::sync::Mutex<()>,
     notify_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    usage_scan_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     daemon_runtime: Mutex<Option<crate::daemon::DaemonRuntimeState>>,
 }
 
@@ -114,6 +197,8 @@ impl WorkbenchBackend {
 
         let store = Store::open(&data_dir.join("desktop.db"))?;
         let _ = store.reconcile_orphaned_running_state();
+        let usage = zf_usage::UsageManager::open(data_dir.join("usage.db"))
+            .map_err(|e| anyhow::anyhow!("初始化独立用量数据库失败: {e}"))?;
         let bots = Arc::new(
             zf_bot::BotManager::new(data_dir.join("bots"), store.clone())
                 .map_err(|e| anyhow::anyhow!(e))?,
@@ -158,6 +243,59 @@ impl WorkbenchBackend {
         sync_loaded_runtime_configs(&store, &zpf_host)?;
         let signer = RunTokenSigner::random();
         let (event_tx, _) = broadcast::channel::<WorkbenchEvent>(4096);
+        let usage_sync = UsageSyncDispatcher::new(Arc::clone(&usage), event_tx.clone());
+        // 统一挂接助手（Bot）单轮推理用量上报回调，覆盖 1v1、群聊、IM 通道、Heartbeat 与定时例程
+        {
+            let bot_usage_sync = usage_sync.clone();
+            bots.set_usage_callback(Arc::new(move |ev: zf_bot::BotUsageEvent| {
+                bot_usage_sync.record_and_sync(zf_usage::ZeroFlowUsageInput {
+                    key: None,
+                    runtime_id: ev.runtime_id,
+                    kind: zf_usage::UsageKind::Assistant,
+                    session_id: ev.session_id,
+                    project_path: ev.project_path,
+                    model: ev.model_id.unwrap_or_default(),
+                    at_ms: None,
+                    input_tokens: ev.input_tokens,
+                    output_tokens: ev.output_tokens,
+                    reasoning_tokens: 0,
+                    cache_read: ev.cache_read_tokens,
+                    cache_write: 0,
+                    cache_write_1h: 0,
+                    turns: 1,
+                    reported_cost: None,
+                    usage_unknown: ev.usage_unknown,
+                });
+            }));
+        }
+        // 启动后台本机 CLI 日志增量扫描调度：冷启动延迟 5 秒后首次扫描，之后每 5 分钟增量同步
+        let bg_usage = Arc::clone(&usage);
+        let bg_usage_tx = event_tx.clone();
+        let usage_scan_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if let Ok((_, committed)) = bg_usage.scan_now_async(None, false).await {
+                if committed > 0 {
+                    let _ = bg_usage_tx.send(WorkbenchEvent {
+                        event: "zeroflow://usage-updated".into(),
+                        payload: serde_json::json!({}),
+                    });
+                }
+            }
+            let mut interval = tokio::time::interval(Duration::from_secs(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                if let Ok((_, committed)) = bg_usage.scan_now_async(None, false).await {
+                    if committed > 0 {
+                        let _ = bg_usage_tx.send(WorkbenchEvent {
+                            event: "zeroflow://usage-updated".into(),
+                            payload: serde_json::json!({}),
+                        });
+                    }
+                }
+            }
+        });
         let studio_approval_hub = crate::copilot::StudioApprovalHub::new(event_tx.clone());
         let studio_ipc_endpoint = default_socket_endpoint(&format!(
             "studio-{}",
@@ -242,6 +380,8 @@ impl WorkbenchBackend {
             data_dir,
             builtins_root,
             store,
+            usage,
+            usage_sync,
             bots,
             rooms,
             channels,
@@ -251,6 +391,7 @@ impl WorkbenchBackend {
             engines: Mutex::new(HashMap::new()),
             runtime_commands_cache: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
+            worktree_setup: Arc::new(crate::worktree::WorktreeSetupHub::new()),
             studio_copilot_sessions: Mutex::new(HashMap::new()),
             studio_approval_hub,
             studio_ipc_endpoint,
@@ -258,6 +399,7 @@ impl WorkbenchBackend {
             event_tx,
             title_schedule_lock: std::sync::Mutex::new(()),
             notify_task: Mutex::new(Some(notify_task)),
+            usage_scan_task: Mutex::new(Some(usage_scan_task)),
             daemon_runtime: Mutex::new(None),
         })
     }
@@ -360,6 +502,19 @@ impl WorkbenchBackend {
         }
     }
 
+    /// 统一写入 ZeroFlow 自身用量至独立 `usage.db`，广播 `zeroflow://usage-updated` 并发起 1.5s 防抖增量扫描。
+    pub fn record_zeroflow_usage_and_sync(&self, input: zf_usage::ZeroFlowUsageInput) {
+        self.usage_sync.record_and_sync(input);
+    }
+
+    /// 构造供 Studio Copilot 调用的自身用量上报回调。
+    pub(crate) fn make_copilot_usage_callback(&self) -> crate::copilot::CopilotUsageCallback {
+        let sync = self.usage_sync.clone();
+        Arc::new(move |input| {
+            sync.record_and_sync(input);
+        })
+    }
+
     pub fn make_delta_callback(&self) -> AgentDeltaCallback {
         let tx = self.event_tx.clone();
         Arc::new(move |delta| {
@@ -414,6 +569,7 @@ impl WorkbenchBackend {
             hooks: Vec::new(),
             cli_tools: vec!["zf".into()],
             env: BTreeMap::new(),
+            worktree_config: Default::default(),
             created_at: Utc::now().to_rfc3339(),
         };
         self.store.upsert_workspace(&ws)?;
@@ -537,6 +693,7 @@ impl WorkbenchBackend {
         }
         let endpoint = default_socket_endpoint(&ws.id);
         let flow_tx = self.event_tx.clone();
+        let orch_usage_sync = self.usage_sync.clone();
         let orchestrator = OrchestratorService::new(
             engine.clone(),
             Arc::clone(&self.zpf_host),
@@ -548,6 +705,30 @@ impl WorkbenchBackend {
             let _ = flow_tx.send(WorkbenchEvent {
                 event: "zeroflow://flow-updated".into(),
                 payload: serde_json::Value::String(fid),
+            });
+        }))
+        .with_usage_recorded_callback(Arc::new(move |ev: UsageRecordedEvent| {
+            let kind = match ev.kind {
+                "chat" => zf_usage::UsageKind::Chat,
+                _ => zf_usage::UsageKind::Workflow,
+            };
+            orch_usage_sync.record_and_sync(zf_usage::ZeroFlowUsageInput {
+                key: None,
+                runtime_id: ev.runtime_id,
+                kind,
+                session_id: ev.session_id,
+                project_path: ev.project_path,
+                model: ev.model_id.unwrap_or_default(),
+                at_ms: None,
+                input_tokens: ev.input_tokens,
+                output_tokens: ev.output_tokens,
+                reasoning_tokens: 0,
+                cache_read: ev.cache_read_tokens,
+                cache_write: 0,
+                cache_write_1h: 0,
+                turns: 1,
+                reported_cost: None,
+                usage_unknown: ev.usage_unknown,
             });
         }));
         let delta_tx = self.event_tx.clone();
@@ -596,6 +777,13 @@ impl WorkbenchBackend {
         if let Some(handle) = self.notify_task.lock().await.take() {
             handle.abort();
         }
+        if let Some(handle) = self.usage_scan_task.lock().await.take() {
+            handle.abort();
+        }
+        self.usage_sync.abort_all_debounced();
+        for wt_path in self.worktree_setup.snapshot_worktree_states().into_keys() {
+            self.worktree_setup.cancel(Path::new(&wt_path));
+        }
         let mut guard = self.engines.lock().await;
         for (_, item) in guard.drain() {
             item._ipc_guard.lock().await.shutdown();
@@ -611,6 +799,13 @@ impl WorkbenchBackend {
     pub async fn shutdown_shared(&self) {
         if let Some(handle) = self.notify_task.lock().await.take() {
             handle.abort();
+        }
+        if let Some(handle) = self.usage_scan_task.lock().await.take() {
+            handle.abort();
+        }
+        self.usage_sync.abort_all_debounced();
+        for wt_path in self.worktree_setup.snapshot_worktree_states().into_keys() {
+            self.worktree_setup.cancel(Path::new(&wt_path));
         }
         let mut guard = self.engines.lock().await;
         for (_, item) in guard.drain() {

@@ -11,6 +11,7 @@ members = [
     "crates/zf-market",
     "crates/zf-orchestrator",
     "crates/zf-bot",
+    "crates/zf-usage",
     "crates/zf-workbench",
     "apps/desktop/src-tauri",
     "plugins/zf-hook-builtin",
@@ -84,6 +85,7 @@ zf-engine = { path = "crates/zf-engine" }
 zf-market = { path = "crates/zf-market" }
 zf-orchestrator = { path = "crates/zf-orchestrator" }
 zf-bot = { path = "crates/zf-bot" }
+zf-usage = { path = "crates/zf-usage" }
 zf-workbench = { path = "crates/zf-workbench" }
 zf-hook-builtin = { path = "plugins/zf-hook-builtin" }
 zf-vcs-git = { path = "plugins/zf-vcs-git" }

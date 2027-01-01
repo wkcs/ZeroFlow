@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
+  BarChart3,
+  Bell,
   Cpu,
   FileCode2,
+  GitBranch,
   Info,
   Link2,
   Palette,
@@ -11,8 +14,12 @@ import {
   SlidersHorizontal,
   X,
 } from "lucide-react";
+import { api } from "../api";
 import { ChannelSettingsPane } from "./config/ChannelSettingsPane";
+import { NotificationSettingsPane } from "./config/NotificationSettingsPane";
 import { PromptOverridesPane } from "./config/PromptOverridesPane";
+import { UsageSettingsPane } from "./config/UsageSettingsPane";
+import { WorktreeSettingsPane } from "./config/WorktreeSettingsPane";
 import {
   Button,
   Input,
@@ -77,6 +84,7 @@ export function SettingsModal({
   const { t } = useI18n();
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [searchQuery, setSearchQuery] = useState("");
+  const [enabledNotifCount, setEnabledNotifCount] = useState(0);
   const modalIdRef = useRef<symbol | null>(null);
   if (modalIdRef.current === null) {
     modalIdRef.current = Symbol("zf-settings-modal");
@@ -88,6 +96,21 @@ export function SettingsModal({
     setSection(initialSection);
     setSearchQuery("");
   }, [open, initialSection]);
+
+  // 弹窗打开时静默加载已启用告警规则数量，保证侧栏徽标初始准确
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    void api
+      .listNotificationChannels()
+      .then((list) => {
+        if (active) setEnabledNotifCount(list.filter((c) => c.enabled).length);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   // 接入全局弹窗栈：仅当设置弹窗位于最顶层时才响应 Escape，避免误关上层子弹窗
   useEffect(() => {
@@ -122,6 +145,22 @@ export function SettingsModal({
         icon: <Palette size={15} strokeWidth={1.5} />,
       },
       {
+        id: "usage",
+        label: t("settings.tabUsage"),
+        group: "常规",
+        description: "配置本机 CLI 日志增量扫描、各运行时日志源开关与自定义目录",
+        keywords: "usage token cost log scan cache 用量 统计 日志 扫描 缓存 价格",
+        icon: <BarChart3 size={15} strokeWidth={1.5} />,
+      },
+      {
+        id: "worktree",
+        label: t("settings.tabWorktree"),
+        group: "常规",
+        description: "配置全局 Worktree 存放根目录与外部工作树显示偏好",
+        keywords: "worktree git branch root external 工作树 分支 根目录 外部",
+        icon: <GitBranch size={15} strokeWidth={1.5} />,
+      },
+      {
         id: "runtimes",
         label: t("settings.tabRuntimes"),
         group: "引擎",
@@ -150,6 +189,15 @@ export function SettingsModal({
         icon: <Link2 size={15} strokeWidth={1.5} />,
       },
       {
+        id: "notifications",
+        label: t("settings.tabNotifications"),
+        group: "集成",
+        description: "通过已配置的全局 IM 账号直发工作流待审批、失败与完成等告警通知",
+        keywords: "alert notification webhook im push 告警 通知 推送 飞书 钉钉",
+        icon: <Bell size={15} strokeWidth={1.5} />,
+        badge: enabledNotifCount > 0 ? String(enabledNotifCount) : undefined,
+      },
+      {
         id: "extensions",
         label: t("settings.tabExtensions"),
         group: "集成",
@@ -164,6 +212,7 @@ export function SettingsModal({
       runtimeConfigs.length,
       readyRuntimesCount,
       enabledRuntimesCount,
+      enabledNotifCount,
       systemExtensionsCount,
     ]
   );
@@ -291,6 +340,14 @@ export function SettingsModal({
               />
             )}
 
+            {section === "usage" && (
+              <UsageSettingsPane runtimeConfigs={runtimeConfigs} />
+            )}
+
+            {section === "worktree" && (
+              <WorktreeSettingsPane isRemote={isRemote} />
+            )}
+
             {section === "runtimes" && (
               <RuntimesView
                 runtimeConfigs={runtimeConfigs}
@@ -303,6 +360,13 @@ export function SettingsModal({
             {section === "prompts" && <PromptOverridesPane />}
 
             {section === "channels" && <ChannelSettingsPane />}
+
+            {section === "notifications" && (
+              <NotificationSettingsPane
+                onJumpToChannels={() => setSection("channels")}
+                onEnabledCountChange={setEnabledNotifCount}
+              />
+            )}
 
             {section === "extensions" && (
               <PluginsView

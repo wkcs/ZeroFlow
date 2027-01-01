@@ -33,6 +33,7 @@ import type {
   ExecutePluginCommandInput,
   ExecutePluginCommandResult,
   ExportCustomAssetPluginInput,
+  ExportFormat,
   ExportPluginBundleInput,
   ExportPluginBundleResult,
   FleetAuditBundle,
@@ -109,13 +110,42 @@ import type {
   TimeTravelForkRequest,
   TranscriptItemRecord,
   UiSlotKind,
+  UsageActivityDay,
+  UsageBreakdownItem,
+  UsageHeroDayPoint,
+  UsageHourBucket,
+  UsageKind,
+  UsageLogSourceStatus,
+  UsageRangePreset,
+  UsageSeriesPoint,
+  UsageSettings,
+  UsageSource,
+  UsageStatusPayload,
+  UsageSummaryPayload,
+  UsageSummaryQuery,
+  BatchWorktreeRemoveItem,
+  BatchWorktreeRemoveResult,
+  SessionWorktreeLaunchOption,
   WatchdogHealthItem,
   WindowContext,
   WorkflowValidationResult,
+  WorkspaceBranchSnapshot,
   WorkspaceConfigInput,
+  WorktreeBoundSession,
+  WorktreeBranchAction,
+  WorktreeBranchInfo,
+  WorktreeCreateResult,
+  WorktreeCreateSpec,
+  WorktreeGlobalSettings,
   WorktreeInfo,
+  WorktreeInspection,
   WorktreeMergeOutcome,
+  WorktreeRecreateMode,
+  WorktreeRemoveResult,
+  WorktreeSetupState,
+  WorktreeState,
   WorkspaceRecord,
+  WorkspaceWorktreeConfig,
 } from "../types";
 
 let mockPromptTemplatesState: PromptTemplateItem[] | null = null;
@@ -672,6 +702,14 @@ const state: {
       hooks: [],
       cli_tools: ["zf", "cargo"],
       env: {},
+      worktree_config: {
+        default_base_branch: "main",
+        branch_template: "zf/{slug}",
+        shared_directories: ["apps/desktop/node_modules", ".cache"],
+        copy_paths: [".env.local"],
+        setup_command: "pnpm --dir apps/desktop install --frozen-lockfile",
+        setup_timeout_secs: 300,
+      },
       created_at: "2026-12-04T09:12:00Z",
     },
     {
@@ -687,6 +725,14 @@ const state: {
       hooks: [],
       cli_tools: ["zf"],
       env: {},
+      worktree_config: {
+        default_base_branch: "main",
+        branch_template: "zf/{type}/{slug}",
+        shared_directories: ["target-cache"],
+        copy_paths: [".env"],
+        setup_command: null,
+        setup_timeout_secs: 300,
+      },
       created_at: "2026-12-03T16:40:00Z",
     },
   ],
@@ -705,6 +751,10 @@ const state: {
       active_node_key: "dev-tasks/auth-token",
       total_reworks: 1,
       total_human_turns: 2,
+      worktree_path: `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow${SAMPLE_SEP}worktrees${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}refactor-theme-ui`,
+      worktree_branch: "zf/refactor-theme-ui",
+      worktree_base: "main",
+      worktree_state: "ready",
       created_at: "2026-12-05T10:15:00Z",
       updated_at: "2026-12-05T15:40:00Z",
     },
@@ -722,6 +772,10 @@ const state: {
       active_node_key: "patch",
       total_reworks: 0,
       total_human_turns: 1,
+      worktree_path: `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow${SAMPLE_SEP}worktrees${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}fix-win-pipe-timeout`,
+      worktree_branch: "zf/fix-win-pipe-timeout",
+      worktree_base: "main",
+      worktree_state: "ready",
       created_at: "2026-12-05T11:30:00Z",
       updated_at: "2026-12-05T15:25:00Z",
     },
@@ -739,6 +793,10 @@ const state: {
       active_node_key: "static-scan",
       total_reworks: 0,
       total_human_turns: 0,
+      worktree_path: null,
+      worktree_branch: null,
+      worktree_base: null,
+      worktree_state: null,
       created_at: "2026-12-05T14:20:00Z",
       updated_at: "2026-12-05T14:20:00Z",
     },
@@ -756,6 +814,10 @@ const state: {
       active_node_key: "dev-tasks",
       total_reworks: 2,
       total_human_turns: 3,
+      worktree_path: `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow${SAMPLE_SEP}worktrees${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}gerrit-split-diff`,
+      worktree_branch: "zf/gerrit-split-diff",
+      worktree_base: "main",
+      worktree_state: "missing",
       created_at: "2026-12-04T15:00:00Z",
       updated_at: "2026-12-05T09:10:00Z",
     },
@@ -773,6 +835,10 @@ const state: {
       active_node_key: null,
       total_reworks: 0,
       total_human_turns: 1,
+      worktree_path: `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow${SAMPLE_SEP}worktrees${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}delta-coalescer-120hz`,
+      worktree_branch: "zf/delta-coalescer-120hz",
+      worktree_base: "main",
+      worktree_state: "ready",
       created_at: "2026-12-03T09:30:00Z",
       updated_at: "2026-12-03T18:45:00Z",
     },
@@ -3080,6 +3146,589 @@ const mockNotificationChannels: NotificationChannel[] = [
   },
 ];
 
+// ============================================================================
+// 高仿真 Worktree 生命周期模拟引擎（支持多项目、分支切换、体检、安全删除与异步 Setup）
+// ============================================================================
+
+const MOCK_DEFAULT_WT_ROOT = `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow${SAMPLE_SEP}worktrees`;
+
+function emitMockBackendEvent(event: string, payload: unknown): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("zf:mock-event", { detail: { event, payload } }));
+}
+
+function defaultWorkspaceWorktreeConfig(): WorkspaceWorktreeConfig {
+  return {
+    default_base_branch: "main",
+    branch_template: "zf/{slug}",
+    shared_directories: [],
+    copy_paths: [],
+    setup_command: null,
+    setup_timeout_secs: 300,
+  };
+}
+
+function slugifyMockSegment(raw: string, fallback = "task"): string {
+  const ascii = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9/_-]+/g, "-")
+    .replace(/\/+/g, "/")
+    .replace(/-+/g, "-")
+    .replace(/^[-/]+|[-/]+$/g, "");
+  return ascii || fallback;
+}
+
+function mockShortOid(): string {
+  return Math.random().toString(16).slice(2, 10).padEnd(8, "0");
+}
+
+function renderMockBranchTemplate(template: string, hintText?: string | null): string {
+  const cleanTemplate = (template || "zf/{slug}").trim() || "zf/{slug}";
+  const rawHint = (hintText || "").trim();
+  const slug = slugifyMockSegment(rawHint, `task-${Date.now().toString(36).slice(-4)}`);
+  return cleanTemplate
+    .replace(/\{slug\}/g, slug.replace(/\//g, "-").slice(0, 36))
+    .replace(/\{type\}/g, rawHint.toLowerCase().includes("fix") ? "fix" : "feat")
+    .replace(/\{issue\}/g, "0101");
+}
+
+interface MockWorktreeEntry {
+  workspace_id: string;
+  path: string;
+  branch: string;
+  base_branch: string;
+  head_oid: string;
+  exists: boolean;
+  is_main: boolean;
+  is_zeroflow: boolean;
+  flow_id: string | null;
+  task_key: string | null;
+  dirty_files_count: number;
+  dirty_preview: string[];
+  ahead_commits: number;
+  unpushed_commits: number;
+  merged_into_base: boolean;
+  has_conflict: boolean;
+  open_terminals_count: number;
+  setup_state: WorktreeState | null;
+}
+
+let mockWorktreeGlobalSettings: WorktreeGlobalSettings = {
+  root_dir: null,
+  effective_root_dir: MOCK_DEFAULT_WT_ROOT,
+  show_external_worktrees: true,
+};
+
+const mockBranchesByWorkspace: Record<
+  string,
+  {
+    is_git_repo: boolean;
+    current_branch: string | null;
+    default_base: string;
+    local: Array<{ name: string; oid: string }>;
+    remote: Array<{ name: string; oid: string }>;
+  }
+> = {
+  "ws-zeroflow": {
+    is_git_repo: true,
+    current_branch: "main",
+    default_base: "main",
+    local: [
+      { name: "main", oid: "9f8e7d6c" },
+      { name: "develop", oid: "8c7b6a5d" },
+      { name: "release/v2.4", oid: "51a4e90c" },
+      { name: "zf/refactor-theme-ui", oid: "4b21a9e3" },
+      { name: "zf/fix-win-pipe-timeout", oid: "7c40d21f" },
+      { name: "zf/delta-coalescer-120hz", oid: "3a91c08b" },
+      { name: "perf/sqlite-wal-bench", oid: "e61b5a02" },
+    ],
+    remote: [
+      { name: "origin/main", oid: "9f8e7d6c" },
+      { name: "origin/develop", oid: "8c7b6a5d" },
+      { name: "origin/release/v2.4", oid: "51a4e90c" },
+    ],
+  },
+  "ws-zpf": {
+    is_git_repo: true,
+    current_branch: "main",
+    default_base: "main",
+    local: [
+      { name: "main", oid: "2d4f8a10" },
+      { name: "feat/host-bridge", oid: "6b910e4a" },
+      { name: "zf/feat/wasm-abi-v2", oid: "88f12c9a" },
+    ],
+    remote: [
+      { name: "origin/main", oid: "2d4f8a10" },
+      { name: "origin/feat/host-bridge", oid: "6b910e4a" },
+    ],
+  },
+};
+
+let mockWorktreeEntries: MockWorktreeEntry[] = [
+  {
+    workspace_id: "ws-zeroflow",
+    path: `${SAMPLE_ROOT}${SAMPLE_SEP}Zero${SAMPLE_SEP}ZeroFlow`,
+    branch: "main",
+    base_branch: "main",
+    head_oid: "9f8e7d6c",
+    exists: true,
+    is_main: true,
+    is_zeroflow: false,
+    flow_id: null,
+    task_key: null,
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 0,
+    unpushed_commits: 0,
+    merged_into_base: true,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "ready",
+  },
+  {
+    workspace_id: "ws-zeroflow",
+    path: `${MOCK_DEFAULT_WT_ROOT}${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}refactor-theme-ui`,
+    branch: "zf/refactor-theme-ui",
+    base_branch: "main",
+    head_oid: "4b21a9e3",
+    exists: true,
+    is_main: false,
+    is_zeroflow: true,
+    flow_id: "20261205-001",
+    task_key: "dev-tasks/auth-token",
+    dirty_files_count: 3,
+    dirty_preview: [
+      " M apps/desktop/src/styles/tokens.css",
+      " M apps/desktop/src/components/ui/Card.tsx",
+      "?? apps/desktop/src/components/worktree/RemoveWorktreeDialog.tsx",
+    ],
+    ahead_commits: 4,
+    unpushed_commits: 2,
+    merged_into_base: false,
+    has_conflict: false,
+    open_terminals_count: 1,
+    setup_state: "ready",
+  },
+  {
+    workspace_id: "ws-zeroflow",
+    path: `${MOCK_DEFAULT_WT_ROOT}${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}fix-win-pipe-timeout`,
+    branch: "zf/fix-win-pipe-timeout",
+    base_branch: "main",
+    head_oid: "7c40d21f",
+    exists: true,
+    is_main: false,
+    is_zeroflow: true,
+    flow_id: "20261205-002",
+    task_key: "patch",
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 1,
+    unpushed_commits: 1,
+    merged_into_base: false,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "ready",
+  },
+  {
+    workspace_id: "ws-zeroflow",
+    path: `${MOCK_DEFAULT_WT_ROOT}${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}delta-coalescer-120hz`,
+    branch: "zf/delta-coalescer-120hz",
+    base_branch: "main",
+    head_oid: "3a91c08b",
+    exists: true,
+    is_main: false,
+    is_zeroflow: true,
+    flow_id: "20261203-012",
+    task_key: null,
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 0,
+    unpushed_commits: 0,
+    merged_into_base: true,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "ready",
+  },
+  {
+    workspace_id: "ws-zeroflow",
+    path: `${MOCK_DEFAULT_WT_ROOT}${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}gerrit-split-diff`,
+    branch: "zf/gerrit-split-diff",
+    base_branch: "main",
+    head_oid: "c05e12aa",
+    exists: false,
+    is_main: false,
+    is_zeroflow: true,
+    flow_id: "20261204-008",
+    task_key: "dev-tasks",
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 2,
+    unpushed_commits: 2,
+    merged_into_base: false,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "missing",
+  },
+  {
+    workspace_id: "ws-zeroflow",
+    path: `${SAMPLE_ROOT}${SAMPLE_SEP}Zero${SAMPLE_SEP}ZeroFlow-bench`,
+    branch: "perf/sqlite-wal-bench",
+    base_branch: "main",
+    head_oid: "e61b5a02",
+    exists: true,
+    is_main: false,
+    is_zeroflow: false,
+    flow_id: null,
+    task_key: null,
+    dirty_files_count: 1,
+    dirty_preview: [" M crates/zf-store/benches/wal.rs"],
+    ahead_commits: 2,
+    unpushed_commits: 2,
+    merged_into_base: false,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "ready",
+  },
+  {
+    workspace_id: "ws-zpf",
+    path: `${SAMPLE_ROOT}${SAMPLE_SEP}Zero${SAMPLE_SEP}ZeroPluginFW`,
+    branch: "main",
+    base_branch: "main",
+    head_oid: "2d4f8a10",
+    exists: true,
+    is_main: true,
+    is_zeroflow: false,
+    flow_id: null,
+    task_key: null,
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 0,
+    unpushed_commits: 0,
+    merged_into_base: true,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "ready",
+  },
+  {
+    workspace_id: "ws-zpf",
+    path: `${MOCK_DEFAULT_WT_ROOT}${SAMPLE_SEP}zeropluginfw${SAMPLE_SEP}feat-wasm-abi-v2`,
+    branch: "zf/feat/wasm-abi-v2",
+    base_branch: "main",
+    head_oid: "88f12c9a",
+    exists: true,
+    is_main: false,
+    is_zeroflow: true,
+    flow_id: null,
+    task_key: null,
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 0,
+    unpushed_commits: 0,
+    merged_into_base: true,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "ready",
+  },
+];
+
+const mockSetupStates = new Map<string, WorktreeSetupState>();
+
+function ensureMockBranchRepo(workspaceId: string) {
+  let repo = mockBranchesByWorkspace[workspaceId];
+  if (!repo) {
+    repo = {
+      is_git_repo: true,
+      current_branch: "main",
+      default_base: "main",
+      local: [{ name: "main", oid: mockShortOid() }],
+      remote: [{ name: "origin/main", oid: mockShortOid() }],
+    };
+    mockBranchesByWorkspace[workspaceId] = repo;
+  }
+  return repo;
+}
+
+function getBoundSessionsForPath(worktreePath: string): WorktreeBoundSession[] {
+  return state.flows
+    .filter((f) => f.worktree_path === worktreePath && f.worktree_state !== "removed")
+    .map((f) => ({
+      flow_id: f.flow_id,
+      workspace_id: f.workspace_id,
+      title: f.session_title?.trim() || f.workflow_name || f.flow_id,
+      status: f.status,
+      is_running: ["running", "reworking", "waiting_approval", "waiting_for_approval"].includes(
+        f.status
+      ),
+      is_plain_chat: isPlainChatFlow(f),
+    }));
+}
+
+function toWorktreeInfo(entry: MockWorktreeEntry): WorktreeInfo {
+  const ws = state.workspaces.find((w) => w.id === entry.workspace_id);
+  const bound = getBoundSessionsForPath(entry.path);
+  return {
+    workspace_id: entry.workspace_id,
+    workspace_name: ws?.name ?? entry.workspace_id,
+    path: entry.path,
+    branch: entry.branch,
+    base_branch: entry.base_branch,
+    head_oid: entry.head_oid,
+    is_main: entry.is_main,
+    is_zeroflow: entry.is_zeroflow,
+    flow_id: bound[0]?.flow_id ?? entry.flow_id,
+    task_key: entry.task_key,
+    dirty_files_count: entry.dirty_files_count,
+    dirty_preview: [...entry.dirty_preview],
+    ahead_commits: entry.ahead_commits,
+    unpushed_commits: entry.unpushed_commits,
+    merged_into_base: entry.merged_into_base,
+    has_conflict: entry.has_conflict,
+    bound_sessions: bound,
+    setup_state: entry.setup_state,
+  };
+}
+
+function runMockWorktreeSetupAsync(
+  workspaceId: string,
+  worktreePath: string,
+  command: string,
+  shouldFail = false
+): WorktreeSetupState {
+  const startedAt = Date.now();
+  const initial: WorktreeSetupState = {
+    worktree_path: worktreePath,
+    state: "preparing",
+    command,
+    log_tail: `$ ${command}\n[zeroflow] 正在初始化工作树依赖环境...\n`,
+    error: null,
+    started_at_ms: startedAt,
+    finished_at_ms: null,
+  };
+  mockSetupStates.set(worktreePath, initial);
+
+  const entry = mockWorktreeEntries.find((e) => e.path === worktreePath);
+  if (entry) entry.setup_state = "preparing";
+  for (const f of state.flows) {
+    if (f.worktree_path === worktreePath) {
+      f.worktree_state = "preparing";
+      f.updated_at = new Date().toISOString();
+    }
+  }
+  emitMockBackendEvent("zeroflow://worktree-setup-updated", { ...initial });
+
+  if (typeof window !== "undefined") {
+    window.setTimeout(() => {
+      const cur = mockSetupStates.get(worktreePath);
+      if (!cur || cur.started_at_ms !== startedAt) return;
+      const mid: WorktreeSetupState = {
+        ...cur,
+        log_tail: `${cur.log_tail}[zeroflow] 已复用共享目录并校验本地配置...\n`,
+      };
+      mockSetupStates.set(worktreePath, mid);
+      emitMockBackendEvent("zeroflow://worktree-setup-updated", { ...mid });
+    }, 550);
+
+    window.setTimeout(() => {
+      const cur = mockSetupStates.get(worktreePath);
+      if (!cur || cur.started_at_ms !== startedAt) return;
+      const nextState: WorktreeState = shouldFail ? "setup_failed" : "ready";
+      const finished: WorktreeSetupState = shouldFail
+        ? {
+            ...cur,
+            state: "setup_failed",
+            log_tail: `${cur.log_tail}ERR! 初始化命令退出码 1（预览模式模拟失败，可点击重试恢复）\n`,
+            error: "初始化脚本退出码 1",
+            finished_at_ms: Date.now(),
+          }
+        : {
+            ...cur,
+            state: "ready",
+            log_tail: `${cur.log_tail}[zeroflow] Setup 执行完成，工作树已就绪。\n`,
+            error: null,
+            finished_at_ms: Date.now(),
+          };
+      mockSetupStates.set(worktreePath, finished);
+      const targetEntry = mockWorktreeEntries.find((e) => e.path === worktreePath);
+      if (targetEntry) targetEntry.setup_state = nextState;
+      for (const f of state.flows) {
+        if (f.worktree_path === worktreePath) {
+          f.worktree_state = nextState;
+          f.updated_at = new Date().toISOString();
+        }
+      }
+      emitMockBackendEvent("zeroflow://worktree-setup-updated", { ...finished });
+      emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+      emitMockBackendEvent("zeroflow://flow-updated", { workspace_id: workspaceId });
+    }, 1250);
+  }
+
+  return { ...initial };
+}
+
+function createMockWorktreeSync(
+  workspaceId: string,
+  spec: WorktreeCreateSpec
+): WorktreeCreateResult {
+  const ws = state.workspaces.find((w) => w.id === workspaceId);
+  const cfg = ws?.worktree_config ?? defaultWorkspaceWorktreeConfig();
+  const repo = ensureMockBranchRepo(workspaceId);
+  const baseRef = (spec.base_ref || cfg.default_base_branch || repo.default_base || "main").trim();
+
+  // 生成不与现有本地分支碰撞的分支名
+  const candidateBase = spec.branch_name?.trim()
+    ? spec.branch_name.trim()
+    : renderMockBranchTemplate(cfg.branch_template, spec.hint_text);
+  let branchName = candidateBase;
+  let suffix = 2;
+  const existingBranches = new Set([
+    ...repo.local.map((b) => b.name),
+    ...mockWorktreeEntries.filter((e) => e.workspace_id === workspaceId).map((e) => e.branch),
+  ]);
+  while (existingBranches.has(branchName)) {
+    branchName = `${candidateBase}-${suffix++}`;
+  }
+
+  const wsSlug = slugifyMockSegment(ws?.name ?? workspaceId, "project");
+  const dirSlug = slugifyMockSegment(branchName.replace(/^zf\//, ""), "wt").replace(/\//g, "-");
+  const rootBase = mockWorktreeGlobalSettings.effective_root_dir || MOCK_DEFAULT_WT_ROOT;
+  const wtPath = `${rootBase}${SAMPLE_SEP}${wsSlug}${SAMPLE_SEP}${dirSlug}`;
+  const oid = mockShortOid();
+
+  repo.local.push({ name: branchName, oid });
+
+  const willRunSetup = Boolean(spec.run_setup !== false && cfg.setup_command?.trim());
+  const entry: MockWorktreeEntry = {
+    workspace_id: workspaceId,
+    path: wtPath,
+    branch: branchName,
+    base_branch: baseRef.replace(/^origin\//, ""),
+    head_oid: oid,
+    exists: true,
+    is_main: false,
+    is_zeroflow: true,
+    flow_id: null,
+    task_key: null,
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 0,
+    unpushed_commits: 0,
+    merged_into_base: true,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: willRunSetup ? "preparing" : "ready",
+  };
+  mockWorktreeEntries = [entry, ...mockWorktreeEntries];
+
+  if (willRunSetup && cfg.setup_command) {
+    runMockWorktreeSetupAsync(
+      workspaceId,
+      wtPath,
+      cfg.setup_command,
+      branchName.includes("fail-setup")
+    );
+  }
+
+  emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+  return {
+    worktree: toWorktreeInfo(entry),
+    copied_files: cfg.copy_paths.length > 0 ? [...cfg.copy_paths] : [".env.local"],
+    shared_dirs: [...cfg.shared_directories],
+    warnings: [],
+    setup_started: willRunSetup,
+  };
+}
+
+function removeMockWorktreeSync(
+  workspaceId: string,
+  worktreePath: string,
+  branchAction: WorktreeBranchAction,
+  forceRemoveDir: boolean
+): WorktreeRemoveResult {
+  const idx = mockWorktreeEntries.findIndex(
+    (e) => e.workspace_id === workspaceId && e.path === worktreePath
+  );
+  const entry = idx >= 0 ? mockWorktreeEntries[idx] : null;
+  if (entry?.is_main) {
+    throw new Error("主工作区不可移除");
+  }
+  if (entry && entry.exists && (entry.dirty_files_count > 0 || entry.has_conflict) && !forceRemoveDir) {
+    throw new Error("该工作树存在未提交改动或冲突，请勾选强制移除或先处理本地改动");
+  }
+
+  const branch = entry?.branch ?? "";
+  const headOid = entry?.head_oid ?? "00000000";
+  const merged = entry ? entry.merged_into_base && entry.ahead_commits === 0 : true;
+  const closedTerminals = entry?.open_terminals_count ?? 0;
+  const ws = state.workspaces.find((w) => w.id === workspaceId);
+  const repo = ensureMockBranchRepo(workspaceId);
+
+  let deletedBranch = false;
+  let branchPreserved = false;
+  let savedRef: string | null = null;
+  let recoverCommand: string | null = null;
+
+  if (branchAction === "keep") {
+    deletedBranch = false;
+    branchPreserved = Boolean(branch);
+  } else if (branchAction === "delete_if_merged") {
+    if (merged && branch) {
+      deletedBranch = true;
+      branchPreserved = false;
+      repo.local = repo.local.filter((b) => b.name !== branch);
+    } else {
+      deletedBranch = false;
+      branchPreserved = Boolean(branch);
+    }
+  } else if (branchAction === "force_delete") {
+    if (branch) {
+      deletedBranch = true;
+      branchPreserved = false;
+      repo.local = repo.local.filter((b) => b.name !== branch);
+      if (!merged) {
+        const safeSlug = slugifyMockSegment(branch, "branch").replace(/\//g, "-");
+        const ts = Math.floor(Date.now() / 1000);
+        savedRef = `refs/zeroflow/saved/${ts}-${safeSlug}`;
+        const repoPath = ws?.root_path ?? ".";
+        recoverCommand = `git -C "${repoPath}" branch recovered-${safeSlug} ${headOid}`;
+      }
+    }
+  }
+
+  if (idx >= 0) {
+    mockWorktreeEntries.splice(idx, 1);
+  }
+  mockSetupStates.delete(worktreePath);
+
+  for (const f of state.flows) {
+    if (f.worktree_path === worktreePath) {
+      f.worktree_state = "removed";
+      f.updated_at = new Date().toISOString();
+    }
+  }
+
+  emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+  emitMockBackendEvent("zeroflow://flow-updated", { workspace_id: workspaceId });
+
+  const branchNote = deletedBranch
+    ? savedRef
+      ? `已删除未合并分支 ${branch}（已保存恢复快照）`
+      : `已删除分支 ${branch}`
+    : branchPreserved
+    ? `已保留分支 ${branch}`
+    : "";
+  const termNote = closedTerminals > 0 ? `，已关闭 ${closedTerminals} 个占用终端` : "";
+
+  return {
+    removed_dir: true,
+    deleted_branch: deletedBranch,
+    branch_preserved: branchPreserved,
+    closed_terminals: closedTerminals,
+    saved_ref: savedRef,
+    recover_command: recoverCommand,
+    message: `已移除 Worktree${branchNote ? `，${branchNote}` : ""}${termNote}`,
+  };
+}
+
 export const mockBackend = {
   listWorkspaces: async (): Promise<WorkspaceRecord[]> => [...state.workspaces],
 
@@ -3097,9 +3746,31 @@ export const mockBackend = {
       hooks: [],
       cli_tools: ["zf"],
       env: {},
+      worktree_config: defaultWorkspaceWorktreeConfig(),
       created_at: new Date().toISOString(),
     };
     state.workspaces = [ws, ...state.workspaces];
+    ensureMockBranchRepo(ws.id);
+    mockWorktreeEntries.push({
+      workspace_id: ws.id,
+      path: rootPath,
+      branch: "main",
+      base_branch: "main",
+      head_oid: mockShortOid(),
+      exists: true,
+      is_main: true,
+      is_zeroflow: false,
+      flow_id: null,
+      task_key: null,
+      dirty_files_count: 0,
+      dirty_preview: [],
+      ahead_commits: 0,
+      unpushed_commits: 0,
+      merged_into_base: true,
+      has_conflict: false,
+      open_terminals_count: 0,
+      setup_state: "ready",
+    });
     return ws;
   },
 
@@ -3126,9 +3797,34 @@ export const mockBackend = {
     workspaceId: string,
     workflowYaml: string,
     inputs: Record<string, unknown>,
-    flowId?: string
+    flowId?: string,
+    worktree?: SessionWorktreeLaunchOption | null
   ): Promise<FlowRecord> => {
     const newId = flowId || `20261205-${String(state.flows.length + 10).padStart(3, "0")}`;
+    let wtPath: string | null = null;
+    let wtBranch: string | null = null;
+    let wtBase: string | null = null;
+    let wtState: WorktreeState | null = null;
+
+    if (worktree?.mode === "new") {
+      const createdWt = createMockWorktreeSync(workspaceId, {
+        base_ref: worktree.base_ref ?? null,
+        branch_name: worktree.branch_name ?? null,
+        hint_text: worktree.hint_text ?? (typeof inputs.user_request === "string" ? inputs.user_request : null),
+        run_setup: true,
+      });
+      wtPath = createdWt.worktree.path;
+      wtBranch = createdWt.worktree.branch;
+      wtBase = createdWt.worktree.base_branch ?? worktree.base_ref ?? "main";
+      wtState = createdWt.setup_started ? "preparing" : "ready";
+    } else if (worktree?.mode === "existing" && worktree.existing_path) {
+      const hit = mockWorktreeEntries.find((e) => e.path === worktree.existing_path);
+      wtPath = hit?.path ?? worktree.existing_path;
+      wtBranch = hit?.branch ?? worktree.branch_name ?? "main";
+      wtBase = hit?.base_branch ?? worktree.base_ref ?? "main";
+      wtState = hit?.setup_state ?? "ready";
+    }
+
     const created: FlowRecord = {
       flow_id: newId,
       workspace_id: workspaceId,
@@ -3143,23 +3839,56 @@ export const mockBackend = {
       active_node_key: "stage-1",
       total_reworks: 0,
       total_human_turns: 0,
+      worktree_path: wtPath,
+      worktree_branch: wtBranch,
+      worktree_base: wtBase,
+      worktree_state: wtState,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
     state.flows = [created, ...state.flows];
+    if (wtPath) {
+      emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+    }
     return created;
   },
 
   startPlainChat: async (
     workspaceId: string,
     runtimeId?: string,
-    modelId?: string
+    modelId?: string,
+    worktree?: SessionWorktreeLaunchOption | null
   ): Promise<FlowRecord> => {
     const newId = `20261205-${String(state.flows.length + 10).padStart(3, "0")}`;
     const now = new Date().toISOString();
     const inputs: Record<string, unknown> = {};
     if (runtimeId) inputs.runtime_id = runtimeId;
     if (modelId) inputs.model_id = modelId;
+
+    let wtPath: string | null = null;
+    let wtBranch: string | null = null;
+    let wtBase: string | null = null;
+    let wtState: WorktreeState | null = null;
+
+    if (worktree?.mode === "new") {
+      const createdWt = createMockWorktreeSync(workspaceId, {
+        base_ref: worktree.base_ref ?? null,
+        branch_name: worktree.branch_name ?? null,
+        hint_text: worktree.hint_text ?? "chat",
+        run_setup: true,
+      });
+      wtPath = createdWt.worktree.path;
+      wtBranch = createdWt.worktree.branch;
+      wtBase = createdWt.worktree.base_branch ?? worktree.base_ref ?? "main";
+      wtState = createdWt.setup_started ? "preparing" : "ready";
+    } else if (worktree?.mode === "existing" && worktree.existing_path) {
+      const hit = mockWorktreeEntries.find((e) => e.path === worktree.existing_path);
+      wtPath = hit?.path ?? worktree.existing_path;
+      wtBranch = hit?.branch ?? worktree.branch_name ?? "main";
+      wtBase = hit?.base_branch ?? worktree.base_ref ?? "main";
+      wtState = hit?.setup_state ?? "ready";
+    }
+
     const created: FlowRecord = {
       flow_id: newId,
       workspace_id: workspaceId,
@@ -3174,10 +3903,17 @@ export const mockBackend = {
       active_node_key: null,
       total_reworks: 0,
       total_human_turns: 0,
+      worktree_path: wtPath,
+      worktree_branch: wtBranch,
+      worktree_base: wtBase,
+      worktree_state: wtState,
       created_at: now,
       updated_at: now,
     };
     state.flows = [created, ...state.flows];
+    if (wtPath) {
+      emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+    }
     return created;
   },
 
@@ -5599,52 +6335,184 @@ export const mockBackend = {
     },
   ],
 
-  getMetricsSummary: async (flowId: string | null): Promise<FlowMetricsSummary> => ({
-    scope_flow_id: flowId,
-    total_runs: 12,
-    completed_runs: 11,
-    failed_runs: 1,
-    first_pass_rate: 91.7,
-    total_duration_ms: 482000,
-    avg_node_duration_ms: 40166,
-    total_retries: 1,
-    total_fallbacks: 1,
-    total_reworks: 1,
-    total_input_tokens: 184200,
-    total_output_tokens: 61400,
-    total_estimated_cost_usd: 1.482,
-    by_runtime: [
-      {
-        runtime_id: "claude-code",
-        model_id: "claude-sonnet-4",
-        runs: 7,
-        failures: 0,
-        total_duration_ms: 280000,
-        total_tokens: 145000,
-        estimated_cost_usd: 0.84,
-      },
-      {
-        runtime_id: "codex",
-        model_id: "gpt-5-codex",
-        runs: 5,
-        failures: 1,
-        total_duration_ms: 202000,
-        total_tokens: 100600,
-        estimated_cost_usd: 0.642,
-      },
-    ],
-    by_node: [
-      {
-        node_key: "dev-tasks/token-layer",
-        runs: 3,
-        failures: 0,
-        avg_duration_ms: 52000,
-        total_retries: 0,
-        estimated_cost_usd: 0.42,
-      },
-    ],
-    recent: [],
-  }),
+  getMetricsSummary: async (flowId: string | null): Promise<FlowMetricsSummary> => {
+    if (flowId === "20261205-002") {
+      return {
+        scope_flow_id: flowId,
+        total_runs: 6,
+        completed_runs: 5,
+        failed_runs: 1,
+        first_pass_rate: 83.3,
+        total_duration_ms: 214000,
+        avg_node_duration_ms: 35667,
+        total_retries: 2,
+        total_fallbacks: 0,
+        total_reworks: 1,
+        total_input_tokens: 94200,
+        total_output_tokens: 31800,
+        total_estimated_cost_usd: 0.742,
+        by_runtime: [
+          {
+            runtime_id: "claude-code",
+            model_id: "claude-sonnet-4-6",
+            runs: 4,
+            failures: 0,
+            total_duration_ms: 142000,
+            total_tokens: 82000,
+            estimated_cost_usd: 0.49,
+          },
+          {
+            runtime_id: "codex",
+            model_id: "gpt-5-codex",
+            runs: 2,
+            failures: 1,
+            total_duration_ms: 72000,
+            total_tokens: 44000,
+            estimated_cost_usd: 0.252,
+          },
+        ],
+        by_node: [
+          {
+            node_key: "fix-cycle/patch",
+            runs: 2,
+            failures: 1,
+            avg_duration_ms: 49500,
+            total_retries: 1,
+            estimated_cost_usd: 0.31,
+          },
+          {
+            node_key: "repro",
+            runs: 2,
+            failures: 0,
+            avg_duration_ms: 38200,
+            total_retries: 1,
+            estimated_cost_usd: 0.24,
+          },
+          {
+            node_key: "fix-cycle/self-review",
+            runs: 2,
+            failures: 0,
+            avg_duration_ms: 19300,
+            total_retries: 0,
+            estimated_cost_usd: 0.192,
+          },
+        ],
+        recent: [],
+      };
+    }
+    return {
+      scope_flow_id: flowId,
+      total_runs: flowId ? 9 : 24,
+      completed_runs: flowId ? 9 : 22,
+      failed_runs: flowId ? 0 : 2,
+      first_pass_rate: flowId ? 96.4 : 91.7,
+      total_duration_ms: flowId ? 318000 : 948000,
+      avg_node_duration_ms: flowId ? 35333 : 39500,
+      total_retries: flowId ? 1 : 3,
+      total_fallbacks: flowId ? 0 : 1,
+      total_reworks: flowId ? 1 : 2,
+      total_input_tokens: flowId ? 128400 : 384200,
+      total_output_tokens: flowId ? 42600 : 121400,
+      total_estimated_cost_usd: flowId ? 0.96 : 2.842,
+      by_runtime: [
+        {
+          runtime_id: "claude-code",
+          model_id: "claude-sonnet-4-6",
+          runs: flowId ? 5 : 14,
+          failures: 0,
+          total_duration_ms: 520000,
+          total_tokens: 285000,
+          estimated_cost_usd: 1.64,
+        },
+        {
+          runtime_id: "codex",
+          model_id: "gpt-5-codex",
+          runs: flowId ? 4 : 10,
+          failures: flowId ? 0 : 2,
+          total_duration_ms: 428000,
+          total_tokens: 220600,
+          estimated_cost_usd: 1.202,
+        },
+      ],
+      by_node: [
+        {
+          node_key: "dev-tasks/auth-token",
+          runs: 4,
+          failures: 1,
+          avg_duration_ms: 68400,
+          total_retries: 2,
+          estimated_cost_usd: 0.72,
+        },
+        {
+          node_key: "dev-tasks/token-layer",
+          runs: 5,
+          failures: 0,
+          avg_duration_ms: 52100,
+          total_retries: 0,
+          estimated_cost_usd: 0.56,
+        },
+        {
+          node_key: "design",
+          runs: 6,
+          failures: 0,
+          avg_duration_ms: 41800,
+          total_retries: 1,
+          estimated_cost_usd: 0.49,
+        },
+        {
+          node_key: "clarify",
+          runs: 6,
+          failures: 0,
+          avg_duration_ms: 24500,
+          total_retries: 0,
+          estimated_cost_usd: 0.28,
+        },
+      ],
+      recent: [],
+    };
+  },
+
+  getUsageSummary: async (query: UsageSummaryQuery): Promise<UsageSummaryPayload> =>
+    buildMockUsageSummary(query),
+
+  getUsageStatus: async (): Promise<UsageStatusPayload> => buildMockUsageStatus(),
+
+  triggerUsageScan: async (
+    _runtimeId: string | null,
+    _fullRebuild = false
+  ): Promise<UsageStatusPayload> => {
+    mockUsageLastScanAtMs = Date.now();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: { event: "zeroflow://usage-updated", payload: {} },
+        })
+      );
+    }
+    return buildMockUsageStatus();
+  },
+
+  saveUsageSettings: async (settings: UsageSettings): Promise<UsageStatusPayload> => {
+    mockUsageSettings = {
+      scan_local_logs: Boolean(settings.scan_local_logs),
+      disabled_runtimes: [...settings.disabled_runtimes],
+      custom_paths: Object.fromEntries(
+        Object.entries(settings.custom_paths ?? {}).map(([k, v]) => [k, [...v]])
+      ),
+    };
+    mockUsageLastScanAtMs = Date.now();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: { event: "zeroflow://usage-updated", payload: {} },
+        })
+      );
+    }
+    return buildMockUsageStatus();
+  },
+
+  exportUsageData: async (format: ExportFormat, query: UsageSummaryQuery): Promise<string> =>
+    buildMockUsageExport(format, query),
 
   getFleetAudit: async (params?: {
     workspaceId?: string | null;
@@ -6022,40 +6890,368 @@ export const mockBackend = {
     return { ...cleaned };
   },
 
-  listWorkspaceWorktrees: async (workspaceId: string): Promise<WorktreeInfo[]> => [
-    {
-      workspace_id: workspaceId,
-      path: "/workspace/zeroflow",
-      branch: "main",
-      head_oid: "a1b2c3d4",
-      is_main: true,
-      is_zeroflow: false,
-      flow_id: null,
-      task_key: null,
-      dirty_files_count: 0,
-      dirty_preview: [],
-      ahead_commits: 0,
-      has_conflict: false,
-    },
-  ],
+  listWorkspaceWorktrees: async (workspaceId: string): Promise<WorktreeInfo[]> =>
+    mockWorktreeEntries.filter((e) => e.workspace_id === workspaceId).map(toWorktreeInfo),
 
-  mergeWorktree: async (
-    _workspaceId: string,
-    _worktreePath: string,
-    targetBranch: string
-  ): Promise<WorktreeMergeOutcome> => ({
-    merged: true,
-    target_branch: targetBranch,
-    source_branch: "zf/demo/slice-a",
-    conflict_files: [],
-    message: `预览模式：已模拟合入 ${targetBranch}`,
+  listAllWorktrees: async (
+    workspaceId?: string | null,
+    includeExternal = true
+  ): Promise<WorktreeInfo[]> =>
+    mockWorktreeEntries
+      .filter((e) => {
+        if (workspaceId && e.workspace_id !== workspaceId) return false;
+        if (!includeExternal && !e.is_main && !e.is_zeroflow) return false;
+        return true;
+      })
+      .map(toWorktreeInfo),
+
+  listWorkspaceBranches: async (workspaceId: string): Promise<WorkspaceBranchSnapshot> => {
+    const repo = ensureMockBranchRepo(workspaceId);
+    const checkedOutMap = new Map<string, string>();
+    for (const wt of mockWorktreeEntries) {
+      if (wt.workspace_id === workspaceId && wt.exists && wt.branch) {
+        checkedOutMap.set(wt.branch, wt.path);
+      }
+    }
+    const localBranches: WorktreeBranchInfo[] = repo.local.map((b) => ({
+      name: b.name,
+      is_remote: false,
+      is_current: b.name === repo.current_branch,
+      checked_out_in_worktree: checkedOutMap.get(b.name) ?? null,
+      oid: b.oid,
+    }));
+    const remoteBranches: WorktreeBranchInfo[] = repo.remote.map((b) => ({
+      name: b.name,
+      is_remote: true,
+      is_current: false,
+      checked_out_in_worktree: null,
+      oid: b.oid,
+    }));
+    const currentHit = repo.local.find((b) => b.name === repo.current_branch);
+    return {
+      is_git_repo: repo.is_git_repo,
+      current_branch: repo.current_branch,
+      head_oid: currentHit?.oid ?? repo.local[0]?.oid ?? "00000000",
+      is_detached: !repo.current_branch,
+      default_base: repo.default_base,
+      local_branches: localBranches,
+      remote_branches: remoteBranches,
+    };
+  },
+
+  switchWorkspaceBranch: async (
+    workspaceId: string,
+    branch: string,
+    createNew = false
+  ): Promise<{ branch: string }> => {
+    const trimmed = branch.trim();
+    if (!trimmed) throw new Error("分支名称不能为空");
+    const repo = ensureMockBranchRepo(workspaceId);
+    const usedElsewhere = mockWorktreeEntries.find(
+      (e) => e.workspace_id === workspaceId && !e.is_main && e.exists && e.branch === trimmed
+    );
+    if (usedElsewhere) {
+      throw new Error(`分支 ${trimmed} 已在工作树 ${usedElsewhere.path} 中检出`);
+    }
+    if (createNew) {
+      if (repo.local.some((b) => b.name === trimmed)) {
+        throw new Error(`本地分支 ${trimmed} 已存在`);
+      }
+      repo.local.push({ name: trimmed, oid: mockShortOid() });
+    } else if (!repo.local.some((b) => b.name === trimmed)) {
+      throw new Error(`本地分支 ${trimmed} 不存在`);
+    }
+    repo.current_branch = trimmed;
+    const mainWt = mockWorktreeEntries.find((e) => e.workspace_id === workspaceId && e.is_main);
+    if (mainWt) {
+      mainWt.branch = trimmed;
+    }
+    emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+    return { branch: trimmed };
+  },
+
+  createWorktree: async (
+    workspaceId: string,
+    spec: WorktreeCreateSpec
+  ): Promise<WorktreeCreateResult> => createMockWorktreeSync(workspaceId, spec),
+
+  inspectWorktree: async (
+    workspaceId: string,
+    worktreePath: string
+  ): Promise<WorktreeInspection> => {
+    const entry = mockWorktreeEntries.find(
+      (e) => e.workspace_id === workspaceId && e.path === worktreePath
+    );
+    const repo = ensureMockBranchRepo(workspaceId);
+    const boundSessions = getBoundSessionsForPath(worktreePath);
+    if (!entry) {
+      // 回退从会话记录读取（目录可能已被外部移除）
+      const flowHit = state.flows.find((f) => f.worktree_path === worktreePath);
+      const branch = flowHit?.worktree_branch ?? "";
+      return {
+        workspace_id: workspaceId,
+        path: worktreePath,
+        branch,
+        base_branch: flowHit?.worktree_base ?? repo.default_base,
+        head_oid: "00000000",
+        exists: false,
+        branch_exists: Boolean(branch && repo.local.some((b) => b.name === branch)),
+        is_main: false,
+        is_zeroflow: true,
+        uncommitted_count: 0,
+        uncommitted_preview: [],
+        ahead_commits: 0,
+        unpushed_commits: 0,
+        merged_into_base: true,
+        has_conflict: false,
+        bound_sessions: boundSessions,
+        open_terminals_count: 0,
+        at_stake: false,
+      };
+    }
+    const atStake =
+      entry.dirty_files_count > 0 ||
+      (entry.ahead_commits > 0 && !entry.merged_into_base) ||
+      entry.has_conflict;
+    return {
+      workspace_id: entry.workspace_id,
+      path: entry.path,
+      branch: entry.branch,
+      base_branch: entry.base_branch,
+      head_oid: entry.head_oid,
+      exists: entry.exists,
+      branch_exists: repo.local.some((b) => b.name === entry.branch),
+      is_main: entry.is_main,
+      is_zeroflow: entry.is_zeroflow,
+      uncommitted_count: entry.dirty_files_count,
+      uncommitted_preview: [...entry.dirty_preview],
+      ahead_commits: entry.ahead_commits,
+      unpushed_commits: entry.unpushed_commits,
+      merged_into_base: entry.merged_into_base,
+      has_conflict: entry.has_conflict,
+      bound_sessions: boundSessions,
+      open_terminals_count: entry.open_terminals_count,
+      at_stake: atStake,
+    };
+  },
+
+  removeWorktreeSafe: async (
+    workspaceId: string,
+    worktreePath: string,
+    branchAction: WorktreeBranchAction,
+    forceRemoveDir = false
+  ): Promise<WorktreeRemoveResult> =>
+    removeMockWorktreeSync(workspaceId, worktreePath, branchAction, forceRemoveDir),
+
+  batchRemoveWorktrees: async (
+    items: BatchWorktreeRemoveItem[]
+  ): Promise<BatchWorktreeRemoveResult> => {
+    let succeeded = 0;
+    const failed: BatchWorktreeRemoveResult["failed"] = [];
+    const preserved_branches: BatchWorktreeRemoveResult["preserved_branches"] = [];
+    const saved_refs: BatchWorktreeRemoveResult["saved_refs"] = [];
+
+    for (const item of items) {
+      const hit = mockWorktreeEntries.find(
+        (e) => e.workspace_id === item.workspace_id && e.path === item.worktree_path
+      );
+      const branchBefore = hit?.branch ?? "";
+      try {
+        const res = removeMockWorktreeSync(
+          item.workspace_id,
+          item.worktree_path,
+          item.branch_action,
+          item.force_remove_dir
+        );
+        succeeded += 1;
+        if (res.branch_preserved && branchBefore) {
+          preserved_branches.push({
+            workspace_id: item.workspace_id,
+            branch: branchBefore,
+            worktree_path: item.worktree_path,
+          });
+        }
+        if (res.saved_ref && res.recover_command && branchBefore) {
+          saved_refs.push({
+            branch: branchBefore,
+            saved_ref: res.saved_ref,
+            recover_command: res.recover_command,
+          });
+        }
+      } catch (e) {
+        failed.push({
+          workspace_id: item.workspace_id,
+          worktree_path: item.worktree_path,
+          error: e instanceof Error ? e.message : String(e),
+        });
+      }
+    }
+
+    return { succeeded, failed, preserved_branches, saved_refs };
+  },
+
+  recreateSessionWorktree: async (
+    workspaceId: string,
+    flowId: string,
+    mode: WorktreeRecreateMode
+  ): Promise<FlowRecord> => {
+    const flow = state.flows.find((f) => f.flow_id === flowId);
+    if (!flow) throw new Error(`未找到会话：${flowId}`);
+
+    if (mode === "fallback_main") {
+      flow.worktree_path = null;
+      flow.worktree_branch = null;
+      flow.worktree_base = null;
+      flow.worktree_state = null;
+      flow.updated_at = new Date().toISOString();
+      emitMockBackendEvent("zeroflow://flow-updated", { workspace_id: workspaceId, flow_id: flowId });
+      emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+      return { ...flow };
+    }
+
+    // 移除旧的缺失占位条目
+    if (flow.worktree_path) {
+      mockWorktreeEntries = mockWorktreeEntries.filter((e) => e.path !== flow.worktree_path);
+    }
+    const created = createMockWorktreeSync(workspaceId, {
+      base_ref: flow.worktree_base ?? null,
+      branch_name: flow.worktree_branch ? `${flow.worktree_branch}-rebuilt` : null,
+      hint_text: flow.session_title ?? flow.workflow_name,
+      run_setup: true,
+    });
+    flow.worktree_path = created.worktree.path;
+    flow.worktree_branch = created.worktree.branch;
+    flow.worktree_base = created.worktree.base_branch ?? "main";
+    flow.worktree_state = created.setup_started ? "preparing" : "ready";
+    flow.updated_at = new Date().toISOString();
+    emitMockBackendEvent("zeroflow://flow-updated", { workspace_id: workspaceId, flow_id: flowId });
+    return { ...flow };
+  },
+
+  retryWorktreeSetup: async (
+    workspaceId: string,
+    worktreePath: string
+  ): Promise<WorktreeSetupState> => {
+    const ws = state.workspaces.find((w) => w.id === workspaceId);
+    const cmd = ws?.worktree_config?.setup_command?.trim() || "pnpm install --frozen-lockfile";
+    return runMockWorktreeSetupAsync(workspaceId, worktreePath, cmd, false);
+  },
+
+  getWorktreeSetupLog: async (worktreePath: string): Promise<WorktreeSetupState> => {
+    const hit = mockSetupStates.get(worktreePath);
+    if (hit) return { ...hit };
+    const entry = mockWorktreeEntries.find((e) => e.path === worktreePath);
+    const stateVal =
+      entry?.setup_state === "preparing" ||
+      entry?.setup_state === "ready" ||
+      entry?.setup_state === "setup_failed"
+        ? entry.setup_state
+        : "idle";
+    return {
+      worktree_path: worktreePath,
+      state: stateVal,
+      command: null,
+      log_tail: "",
+      error: null,
+      started_at_ms: null,
+      finished_at_ms: null,
+    };
+  },
+
+  getWorkspaceWorktreeConfig: async (workspaceId: string): Promise<WorkspaceWorktreeConfig> => {
+    const ws = state.workspaces.find((w) => w.id === workspaceId);
+    const cfg = ws?.worktree_config ?? defaultWorkspaceWorktreeConfig();
+    return {
+      ...cfg,
+      shared_directories: [...cfg.shared_directories],
+      copy_paths: [...cfg.copy_paths],
+    };
+  },
+
+  saveWorkspaceWorktreeConfig: async (
+    workspaceId: string,
+    config: WorkspaceWorktreeConfig
+  ): Promise<WorkspaceWorktreeConfig> => {
+    const normalized: WorkspaceWorktreeConfig = {
+      default_base_branch: config.default_base_branch?.trim() || null,
+      branch_template: config.branch_template?.trim() || "zf/{slug}",
+      shared_directories: config.shared_directories.map((s) => s.trim()).filter(Boolean),
+      copy_paths: config.copy_paths.map((s) => s.trim()).filter(Boolean),
+      setup_command: config.setup_command?.trim() || null,
+      setup_timeout_secs: Math.max(30, Number(config.setup_timeout_secs) || 300),
+    };
+    const ws = state.workspaces.find((w) => w.id === workspaceId);
+    if (ws) {
+      ws.worktree_config = normalized;
+    }
+    return {
+      ...normalized,
+      shared_directories: [...normalized.shared_directories],
+      copy_paths: [...normalized.copy_paths],
+    };
+  },
+
+  getWorktreeGlobalSettings: async (): Promise<WorktreeGlobalSettings> => ({
+    ...mockWorktreeGlobalSettings,
   }),
 
+  saveWorktreeGlobalSettings: async (
+    settings: WorktreeGlobalSettings
+  ): Promise<WorktreeGlobalSettings> => {
+    const cleanedRoot = settings.root_dir?.trim() || null;
+    mockWorktreeGlobalSettings = {
+      root_dir: cleanedRoot,
+      effective_root_dir: cleanedRoot || MOCK_DEFAULT_WT_ROOT,
+      show_external_worktrees: Boolean(settings.show_external_worktrees),
+    };
+    return { ...mockWorktreeGlobalSettings };
+  },
+
+  openPathInFileManager: async (_path: string): Promise<void> => {
+    // 浏览器预览模式下无法直接拉起本地 Finder/资源管理器，返回成功供交互演示
+  },
+
+  mergeWorktree: async (
+    workspaceId: string,
+    worktreePath: string,
+    targetBranch: string
+  ): Promise<WorktreeMergeOutcome> => {
+    const entry = mockWorktreeEntries.find(
+      (e) => e.workspace_id === workspaceId && e.path === worktreePath
+    );
+    const sourceBranch = entry?.branch ?? "zf/demo";
+    if (entry && entry.has_conflict) {
+      return {
+        merged: false,
+        target_branch: targetBranch,
+        source_branch: sourceBranch,
+        conflict_files: ["apps/desktop/src/App.tsx"],
+        message: `合并存在冲突，已安全回滚未修改 ${targetBranch}`,
+      };
+    }
+    if (entry) {
+      entry.merged_into_base = true;
+      entry.ahead_commits = 0;
+      entry.unpushed_commits = 0;
+      entry.base_branch = targetBranch;
+    }
+    emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+    return {
+      merged: true,
+      target_branch: targetBranch,
+      source_branch: sourceBranch,
+      conflict_files: [],
+      message: `已将 ${sourceBranch} 合入 ${targetBranch}`,
+    };
+  },
+
   removeWorktree: async (
-    _workspaceId: string,
-    _worktreePath: string,
-    _force = false
-  ): Promise<void> => {},
+    workspaceId: string,
+    worktreePath: string,
+    force = false
+  ): Promise<void> => {
+    removeMockWorktreeSync(workspaceId, worktreePath, "delete_if_merged", force);
+  },
 
   listNotificationChannels: async (): Promise<NotificationChannel[]> =>
     mockNotificationChannels.map((c) => ({ ...c })),
@@ -6827,3 +8023,1147 @@ export const mockBackend = {
 
   ptyClose: async (_sessionId: string): Promise<void> => {},
 };
+
+// ============================================================================
+// 预览模式高仿真用量引擎（365 天多运行时、双源防重、全维下钻与 CSV/JSON 导出）
+// ============================================================================
+
+interface MockUsageRecord {
+  at_ms: number;
+  source: UsageSource;
+  runtime_id: string;
+  kind: UsageKind;
+  model: string;
+  project_path: string;
+  input: number;
+  output: number;
+  reasoning: number;
+  cache_read: number;
+  cache_write: number;
+  cache_write_1h: number;
+  requests: number;
+  unknown_requests: number;
+  turns: number;
+  cost_usd: number;
+  unpriced_tokens: number;
+  cache_saved_usd: number;
+}
+
+interface MockPriceSpec {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+  cache_write_1h: number;
+}
+
+const MOCK_PRICES_AS_OF = "2026-12-31";
+const MOCK_PRICE_BOOK: Record<string, MockPriceSpec> = {
+  "claude-sonnet-4-6": {
+    input: 3 / 1e6,
+    output: 15 / 1e6,
+    cache_read: 0.3 / 1e6,
+    cache_write: 3.75 / 1e6,
+    cache_write_1h: 6 / 1e6,
+  },
+  "claude-opus-4-6": {
+    input: 15 / 1e6,
+    output: 75 / 1e6,
+    cache_read: 1.5 / 1e6,
+    cache_write: 18.75 / 1e6,
+    cache_write_1h: 30 / 1e6,
+  },
+  "gpt-5-codex": {
+    input: 2.5 / 1e6,
+    output: 10 / 1e6,
+    cache_read: 0.25 / 1e6,
+    cache_write: 2.5 / 1e6,
+    cache_write_1h: 2.5 / 1e6,
+  },
+  "gpt-6.2-sol": {
+    input: 3 / 1e6,
+    output: 12 / 1e6,
+    cache_read: 0.3 / 1e6,
+    cache_write: 3 / 1e6,
+    cache_write_1h: 3 / 1e6,
+  },
+  "gemini-2.5-pro": {
+    input: 1.25 / 1e6,
+    output: 10 / 1e6,
+    cache_read: 0.31 / 1e6,
+    cache_write: 1.25 / 1e6,
+    cache_write_1h: 1.25 / 1e6,
+  },
+  "deepseek-r1": {
+    input: 0.55 / 1e6,
+    output: 2.19 / 1e6,
+    cache_read: 0.14 / 1e6,
+    cache_write: 0.55 / 1e6,
+    cache_write_1h: 0.55 / 1e6,
+  },
+  "grok-4": {
+    input: 3 / 1e6,
+    output: 15 / 1e6,
+    cache_read: 0.75 / 1e6,
+    cache_write: 3 / 1e6,
+    cache_write_1h: 3 / 1e6,
+  },
+  "qwen3-coder": {
+    input: 0.8 / 1e6,
+    output: 2.4 / 1e6,
+    cache_read: 0.16 / 1e6,
+    cache_write: 0.8 / 1e6,
+    cache_write_1h: 0.8 / 1e6,
+  },
+};
+
+const ALL_MOCK_LOG_SOURCES: Array<{
+  runtime_id: string;
+  default_paths: string[];
+  discovered: boolean;
+  files: number;
+}> = [
+  {
+    runtime_id: "claude-code",
+    default_paths: [`${SAMPLE_HOME}${SAMPLE_SEP}.claude${SAMPLE_SEP}projects`],
+    discovered: true,
+    files: 48,
+  },
+  {
+    runtime_id: "codex",
+    default_paths: [`${SAMPLE_HOME}${SAMPLE_SEP}.codex${SAMPLE_SEP}sessions`],
+    discovered: true,
+    files: 36,
+  },
+  {
+    runtime_id: "antigravity",
+    default_paths: [`${SAMPLE_HOME}${SAMPLE_SEP}.gemini${SAMPLE_SEP}antigravity${SAMPLE_SEP}conversations`],
+    discovered: true,
+    files: 29,
+  },
+  {
+    runtime_id: "opencode",
+    default_paths: [`${SAMPLE_HOME}${SAMPLE_SEP}.local${SAMPLE_SEP}share${SAMPLE_SEP}opencode${SAMPLE_SEP}opencode.db`],
+    discovered: true,
+    files: 1,
+  },
+  {
+    runtime_id: "codebuddy",
+    default_paths: [`${SAMPLE_HOME}${SAMPLE_SEP}.codebuddy${SAMPLE_SEP}projects`],
+    discovered: true,
+    files: 19,
+  },
+  {
+    runtime_id: "grok-build",
+    default_paths: [`${SAMPLE_HOME}${SAMPLE_SEP}.grok${SAMPLE_SEP}sessions`],
+    discovered: true,
+    files: 14,
+  },
+  {
+    runtime_id: "dsh",
+    default_paths: [`${SAMPLE_HOME}${SAMPLE_SEP}.dsh${SAMPLE_SEP}sessions`],
+    discovered: true,
+    files: 11,
+  },
+  {
+    runtime_id: "pi",
+    default_paths: [`${SAMPLE_HOME}${SAMPLE_SEP}.pi${SAMPLE_SEP}agent${SAMPLE_SEP}sessions`],
+    discovered: true,
+    files: 9,
+  },
+  {
+    runtime_id: "qoder",
+    default_paths: [`${SAMPLE_HOME}${SAMPLE_SEP}.qoder${SAMPLE_SEP}projects`],
+    discovered: false,
+    files: 0,
+  },
+  {
+    runtime_id: "gemini",
+    default_paths: [`${SAMPLE_HOME}${SAMPLE_SEP}.gemini${SAMPLE_SEP}tmp`],
+    discovered: false,
+    files: 0,
+  },
+  {
+    runtime_id: "copilot",
+    default_paths: [`${SAMPLE_HOME}${SAMPLE_SEP}.copilot${SAMPLE_SEP}session-state`],
+    discovered: false,
+    files: 0,
+  },
+];
+
+let mockUsageSettings: UsageSettings = {
+  scan_local_logs: true,
+  disabled_runtimes: [],
+  custom_paths: {},
+};
+let mockUsageLastScanAtMs: number = Date.now() - 42_000;
+let cachedMockUsageRecords: MockUsageRecord[] | null = null;
+
+function createSeededRng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 0x100000000;
+  };
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+/** 根据本地时区偏移将 UTC 毫秒投影到本地日历分量（使用 UTC getters 读取偏移后 Date） */
+function toShiftedDate(utcMs: number, tzOffsetMinutes: number): Date {
+  return new Date(utcMs + tzOffsetMinutes * 60_000);
+}
+
+function formatShiftedDateKey(d: Date): string {
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
+function getShiftedDayStartUtcMs(utcMs: number, tzOffsetMinutes: number): number {
+  const shifted = toShiftedDate(utcMs, tzOffsetMinutes);
+  const shiftedMidnight = Date.UTC(
+    shifted.getUTCFullYear(),
+    shifted.getUTCMonth(),
+    shifted.getUTCDate(),
+    0,
+    0,
+    0,
+    0
+  );
+  return shiftedMidnight - tzOffsetMinutes * 60_000;
+}
+
+/** 生成 365 天确定性多运行时用量记录 */
+function getMockUsageRecords(): MockUsageRecord[] {
+  if (cachedMockUsageRecords) return cachedMockUsageRecords;
+  const rng = createSeededRng(20270101);
+  const nowMs = Date.now();
+  const tzMin = -new Date().getTimezoneOffset();
+  const todayStartUtc = getShiftedDayStartUtcMs(nowMs, tzMin);
+  const dayMs = 86_400_000;
+
+  const projects = [
+    `${SAMPLE_ROOT}${SAMPLE_SEP}Zero${SAMPLE_SEP}ZeroFlow`,
+    `${SAMPLE_ROOT}${SAMPLE_SEP}Zero${SAMPLE_SEP}ZeroPluginFW`,
+    `${SAMPLE_ROOT}${SAMPLE_SEP}nexus-gateway`,
+    `${SAMPLE_ROOT}${SAMPLE_SEP}aurora-ui`,
+    `${SAMPLE_ROOT}${SAMPLE_SEP}data-pipeline`,
+    "",
+  ];
+  const projectWeights = [0.38, 0.22, 0.16, 0.13, 0.08, 0.03];
+
+  const runtimeSpecs: Array<{
+    id: string;
+    weight: number;
+    models: Array<{ id: string; weight: number; reasoningRatio: number }>;
+    cacheRatio: number;
+    hasZeroFlow: boolean;
+  }> = [
+    {
+      id: "claude-code",
+      weight: 0.34,
+      models: [
+        { id: "claude-sonnet-4-6", weight: 0.72, reasoningRatio: 0.04 },
+        { id: "claude-opus-4-6", weight: 0.28, reasoningRatio: 0.08 },
+      ],
+      cacheRatio: 0.89,
+      hasZeroFlow: true,
+    },
+    {
+      id: "codex",
+      weight: 0.25,
+      models: [
+        { id: "gpt-5-codex", weight: 0.65, reasoningRatio: 0.09 },
+        { id: "gpt-6.2-sol", weight: 0.35, reasoningRatio: 0.11 },
+      ],
+      cacheRatio: 0.84,
+      hasZeroFlow: true,
+    },
+    {
+      id: "antigravity",
+      weight: 0.14,
+      models: [
+        { id: "gemini-2.5-pro", weight: 0.64, reasoningRatio: 0.07 },
+        { id: "claude-sonnet-4-6", weight: 0.36, reasoningRatio: 0.04 },
+      ],
+      cacheRatio: 0.86,
+      hasZeroFlow: true,
+    },
+    {
+      id: "opencode",
+      weight: 0.08,
+      models: [
+        { id: "claude-sonnet-4-6", weight: 0.55, reasoningRatio: 0.03 },
+        { id: "deepseek-r1", weight: 0.45, reasoningRatio: 0.14 },
+      ],
+      cacheRatio: 0.78,
+      hasZeroFlow: true,
+    },
+    {
+      id: "codebuddy",
+      weight: 0.06,
+      models: [
+        { id: "claude-sonnet-4-6", weight: 0.58, reasoningRatio: 0.03 },
+        { id: "local-preview-experimental", weight: 0.42, reasoningRatio: 0.05 },
+      ],
+      cacheRatio: 0.74,
+      hasZeroFlow: false,
+    },
+    {
+      id: "grok-build",
+      weight: 0.05,
+      models: [{ id: "grok-4", weight: 1, reasoningRatio: 0.06 }],
+      cacheRatio: 0.72,
+      hasZeroFlow: false,
+    },
+    {
+      id: "dsh",
+      weight: 0.045,
+      models: [{ id: "deepseek-r1", weight: 1, reasoningRatio: 0.16 }],
+      cacheRatio: 0.76,
+      hasZeroFlow: false,
+    },
+    {
+      id: "pi",
+      weight: 0.035,
+      models: [{ id: "qwen3-coder", weight: 1, reasoningRatio: 0.04 }],
+      cacheRatio: 0.7,
+      hasZeroFlow: true,
+    },
+  ];
+
+  // 小时活跃权重：上午 10-12，下午 14-18，晚间 20-23 为编码主高峰
+  const hourWeights = [
+    0.15, 0.08, 0.05, 0.03, 0.02, 0.04, 0.09, 0.22,
+    0.48, 0.85, 1.18, 1.12, 0.62, 0.78, 1.24, 1.38,
+    1.32, 1.15, 0.82, 0.68, 0.94, 1.08, 0.76, 0.36,
+  ];
+  const hourCum: number[] = [];
+  let hAcc = 0;
+  for (const w of hourWeights) {
+    hAcc += w;
+    hourCum.push(hAcc);
+  }
+  const pickHour = (): number => {
+    const r = rng() * hAcc;
+    for (let h = 0; h < 24; h++) {
+      if (r <= hourCum[h]) return h;
+    }
+    return 15;
+  };
+
+  const pickWeighted = <T,>(items: T[], weights: number[]): T => {
+    const sum = weights.reduce((a, b) => a + b, 0);
+    let r = rng() * sum;
+    for (let i = 0; i < items.length; i++) {
+      r -= weights[i];
+      if (r <= 0) return items[i];
+    }
+    return items[items.length - 1];
+  };
+
+  const zfKinds: UsageKind[] = ["workflow", "chat", "assistant", "copilot"];
+  const zfKindWeights = [0.46, 0.3, 0.14, 0.1];
+
+  const makeEntry = (
+    atMs: number,
+    source: UsageSource,
+    runtimeId: string,
+    kind: UsageKind,
+    model: string,
+    projectPath: string,
+    scale: number,
+    cacheRatio: number,
+    reasoningRatio: number
+  ): MockUsageRecord => {
+    const baseTotal = Math.max(8_000, Math.round((45_000 + rng() * 340_000) * scale));
+    const cacheRead = Math.round(baseTotal * Math.min(0.94, Math.max(0.45, cacheRatio + (rng() - 0.5) * 0.12)));
+    const rem = Math.max(1_000, baseTotal - cacheRead);
+    const cacheWrite = Math.round(rem * (0.22 + rng() * 0.16));
+    const cacheWrite1h = rng() > 0.72 ? Math.round(cacheWrite * 0.3) : 0;
+    const input = Math.round(rem * (0.42 + rng() * 0.15));
+    const reasoning = Math.round(rem * reasoningRatio);
+    const output = Math.max(400, rem - cacheWrite - input - reasoning);
+    const totalTokens = input + output + reasoning + cacheRead + cacheWrite;
+    const requests = Math.max(1, Math.round(1 + rng() * 4 * Math.min(2.2, scale)));
+    const turns = Math.max(1, Math.round(requests * (0.7 + rng() * 0.5)));
+    const unknownRequests = rng() < 0.02 ? 1 : 0;
+
+    const price = MOCK_PRICE_BOOK[model];
+    let costUsd = 0;
+    let unpricedTokens = 0;
+    let cacheSavedUsd = 0;
+    if (price) {
+      costUsd =
+        input * price.input +
+        (output + reasoning) * price.output +
+        cacheRead * price.cache_read +
+        Math.max(0, cacheWrite - cacheWrite1h) * price.cache_write +
+        cacheWrite1h * price.cache_write_1h;
+      cacheSavedUsd = cacheRead * Math.max(0, price.input - price.cache_read);
+    } else {
+      unpricedTokens = totalTokens;
+    }
+
+    return {
+      at_ms: atMs,
+      source,
+      runtime_id: runtimeId,
+      kind,
+      model,
+      project_path: projectPath,
+      input,
+      output,
+      reasoning,
+      cache_read: cacheRead,
+      cache_write: cacheWrite,
+      cache_write_1h: cacheWrite1h,
+      requests,
+      unknown_requests: unknownRequests,
+      turns,
+      cost_usd: costUsd,
+      unpriced_tokens: unpricedTokens,
+      cache_saved_usd: cacheSavedUsd,
+    };
+  };
+
+  const records: MockUsageRecord[] = [];
+  const totalDays = 365;
+
+  for (let daysAgo = totalDays - 1; daysAgo >= 0; daysAgo--) {
+    const dayStart = todayStartUtc - daysAgo * dayMs;
+    const shifted = toShiftedDate(dayStart + 12 * 3_600_000, tzMin);
+    const dow = shifted.getUTCDay(); // 0 周日 .. 6 周六
+    const isWeekend = dow === 0 || dow === 6;
+
+    // 模拟偶发休假静默日（约 12% 周末与 4% 工作日无活动），让 12 个月热力图真实自然
+    if (daysAgo > 2 && rng() < (isWeekend ? 0.34 : 0.06)) {
+      continue;
+    }
+
+    // 越靠近最近 60 天研发强度略高，并包含偶发冲刺高峰日
+    const recencyBoost = daysAgo < 30 ? 1.45 : daysAgo < 90 ? 1.2 : 0.85;
+    const sprintBoost = rng() > 0.88 ? 2.15 : 1;
+    const weekendFactor = isWeekend ? 0.45 : 1;
+    const dayScale = recencyBoost * sprintBoost * weekendFactor;
+
+    const eventsToday =
+      daysAgo === 0
+        ? 10
+        : Math.max(2, Math.round((4 + rng() * 8) * weekendFactor * (daysAgo < 30 ? 1.3 : 1)));
+
+    const nowHour = toShiftedDate(nowMs, tzMin).getUTCHours();
+
+    for (let e = 0; e < eventsToday; e++) {
+      let hour = pickHour();
+      if (daysAgo === 0) {
+        hour = Math.min(hour, Math.max(0, nowHour));
+      }
+      const minute = Math.floor(rng() * 60);
+      const atMs = Math.min(nowMs - 30_000, dayStart + hour * 3_600_000 + minute * 60_000);
+
+      const rtSpec = pickWeighted(
+        runtimeSpecs,
+        runtimeSpecs.map((r) => r.weight)
+      );
+      const modelSpec = pickWeighted(
+        rtSpec.models,
+        rtSpec.models.map((m) => m.weight)
+      );
+      const projectPath = pickWeighted(projects, projectWeights);
+
+      // 日志源记录（外部 CLI 扫描汇总）
+      records.push(
+        makeEntry(
+          atMs,
+          "log",
+          rtSpec.id,
+          "cli_log",
+          modelSpec.id,
+          projectPath,
+          dayScale * (0.75 + rng() * 0.7),
+          rtSpec.cacheRatio,
+          modelSpec.reasoningRatio
+        )
+      );
+
+      // ZeroFlow 自身记录（工作流 / 普通对话 / 助手 / 编排助手）
+      if (rtSpec.hasZeroFlow && rng() < 0.68) {
+        const zfKind = pickWeighted(zfKinds, zfKindWeights);
+        records.push(
+          makeEntry(
+            atMs + 15_000,
+            "zeroflow",
+            rtSpec.id,
+            zfKind,
+            modelSpec.id,
+            projectPath,
+            dayScale * (0.45 + rng() * 0.55),
+            rtSpec.cacheRatio * 0.94,
+            modelSpec.reasoningRatio
+          )
+        );
+      }
+    }
+  }
+
+  cachedMockUsageRecords = records;
+  return records;
+}
+
+function getEffectiveMockRecords(
+  scope: "all" | "zeroflow"
+): { rows: MockUsageRecord[]; sourcesUsed: Record<string, UsageSource> } {
+  const all = getMockUsageRecords();
+  const sourcesUsed: Record<string, UsageSource> = {};
+
+  if (scope === "zeroflow") {
+    const rows = all.filter((r) => r.source === "zeroflow");
+    for (const r of rows) {
+      sourcesUsed[r.runtime_id] = "zeroflow";
+    }
+    return { rows, sourcesUsed };
+  }
+
+  const disabledSet = new Set(mockUsageSettings.disabled_runtimes);
+  const logEnabledRuntimes = new Set<string>();
+  if (mockUsageSettings.scan_local_logs) {
+    for (const src of ALL_MOCK_LOG_SOURCES) {
+      if (src.discovered && !disabledSet.has(src.runtime_id)) {
+        logEnabledRuntimes.add(src.runtime_id);
+      }
+    }
+  }
+
+  // 防双计：已启用日志扫描且有本地日志的运行时采用 log，否则回落 zeroflow
+  const rows: MockUsageRecord[] = [];
+  for (const r of all) {
+    const useLog = logEnabledRuntimes.has(r.runtime_id);
+    if (useLog && r.source === "log") {
+      rows.push(r);
+      sourcesUsed[r.runtime_id] = "log";
+    } else if (!useLog && r.source === "zeroflow") {
+      rows.push(r);
+      sourcesUsed[r.runtime_id] = "zeroflow";
+    }
+  }
+  return { rows, sourcesUsed };
+}
+
+function resolveMockRangeBounds(
+  preset: UsageRangePreset,
+  fromMs: number | null | undefined,
+  toMs: number | null | undefined,
+  tzOffsetMinutes: number,
+  firstAtMs: number | null
+): { from: number; to: number } {
+  const nowMs = Date.now();
+  const todayStart = getShiftedDayStartUtcMs(nowMs, tzOffsetMinutes);
+  const dayMs = 86_400_000;
+  const todayEnd = todayStart + dayMs - 1;
+
+  if (preset === "custom" && fromMs != null && toMs != null) {
+    return { from: Math.min(fromMs, toMs), to: Math.max(fromMs, toMs) };
+  }
+  switch (preset) {
+    case "today":
+      return { from: todayStart, to: todayEnd };
+    case "7d":
+      return { from: todayStart - 6 * dayMs, to: todayEnd };
+    case "30d":
+      return { from: todayStart - 29 * dayMs, to: todayEnd };
+    case "90d":
+      return { from: todayStart - 89 * dayMs, to: todayEnd };
+    case "1y":
+      return { from: todayStart - 364 * dayMs, to: todayEnd };
+    case "all":
+    default:
+      return { from: firstAtMs ?? todayStart - 364 * dayMs, to: todayEnd };
+  }
+}
+
+function buildBreakdownList(
+  rows: MockUsageRecord[],
+  keyFn: (r: MockUsageRecord) => string,
+  labelFn: (id: string) => string
+): UsageBreakdownItem[] {
+  const map = new Map<string, UsageBreakdownItem>();
+  let grandTotal = 0;
+
+  for (const r of rows) {
+    const id = keyFn(r);
+    const total = r.input + r.output + r.reasoning + r.cache_read + r.cache_write;
+    grandTotal += total;
+    let item = map.get(id);
+    if (!item) {
+      item = {
+        id,
+        label: labelFn(id),
+        total_tokens: 0,
+        input: 0,
+        output: 0,
+        reasoning: 0,
+        cache_read: 0,
+        cache_write: 0,
+        requests: 0,
+        cost_usd: 0,
+        unpriced_tokens: 0,
+        share: 0,
+      };
+      map.set(id, item);
+    }
+    item.total_tokens += total;
+    item.input += r.input;
+    item.output += r.output;
+    item.reasoning += r.reasoning;
+    item.cache_read += r.cache_read;
+    item.cache_write += r.cache_write;
+    item.requests += r.requests;
+    item.cost_usd += r.cost_usd;
+    item.unpriced_tokens += r.unpriced_tokens;
+  }
+
+  const list = Array.from(map.values()).sort((a, b) => b.total_tokens - a.total_tokens);
+  for (const item of list) {
+    item.share = grandTotal > 0 ? item.total_tokens / grandTotal : 0;
+  }
+  return list;
+}
+
+function buildMockUsageSummary(query: UsageSummaryQuery): UsageSummaryPayload {
+  const tzMin = Number.isFinite(query.tz_offset_minutes)
+    ? query.tz_offset_minutes
+    : -new Date().getTimezoneOffset();
+  const { rows: scopedRows, sourcesUsed } = getEffectiveMockRecords(query.scope);
+
+  // 顶部双摘要卡（hero）与热力图按全局 scope（未下钻前）计算，确保全局脉络稳定
+  const nowMs = Date.now();
+  const dayMs = 86_400_000;
+  const todayStart = getShiftedDayStartUtcMs(nowMs, tzMin);
+  const todayKey = formatShiftedDateKey(toShiftedDate(todayStart + 43_200_000, tzMin));
+
+  let firstAtMs: number | null = null;
+  for (const r of scopedRows) {
+    if (firstAtMs === null || r.at_ms < firstAtMs) firstAtMs = r.at_ms;
+  }
+
+  // Hero: 近 30 天每日柱图 + 今日汇总
+  const heroDayMap = new Map<string, { tokens: number; cost: number }>();
+  const thirtyDaysStart = todayStart - 29 * dayMs;
+  for (const r of scopedRows) {
+    if (r.at_ms < thirtyDaysStart) continue;
+    const key = formatShiftedDateKey(toShiftedDate(r.at_ms, tzMin));
+    const cur = heroDayMap.get(key) ?? { tokens: 0, cost: 0 };
+    cur.tokens += r.input + r.output + r.reasoning + r.cache_read + r.cache_write;
+    cur.cost += r.cost_usd;
+    heroDayMap.set(key, cur);
+  }
+  const daily30d: UsageHeroDayPoint[] = [];
+  let last30dTokens = 0;
+  let last30dCost = 0;
+  let todayTokens = 0;
+  let todayCost = 0;
+  for (let i = 29; i >= 0; i--) {
+    const dMs = todayStart - i * dayMs + 43_200_000;
+    const dateKey = formatShiftedDateKey(toShiftedDate(dMs, tzMin));
+    const stat = heroDayMap.get(dateKey) ?? { tokens: 0, cost: 0 };
+    const isToday = dateKey === todayKey;
+    daily30d.push({
+      date: dateKey,
+      tokens: stat.tokens,
+      cost_usd: stat.cost,
+      is_today: isToday,
+    });
+    last30dTokens += stat.tokens;
+    last30dCost += stat.cost;
+    if (isToday) {
+      todayTokens = stat.tokens;
+      todayCost = stat.cost;
+    }
+  }
+
+  // 范围裁剪与下钻过滤
+  const { from, to } = resolveMockRangeBounds(
+    query.range_preset,
+    query.from_ms,
+    query.to_ms,
+    tzMin,
+    firstAtMs
+  );
+
+  // 未应用下钻但已应用时间范围的全运行时总量，用于保持运行时下拉始终可选
+  const rangeScopedRows = scopedRows.filter((r) => r.at_ms >= from && r.at_ms <= to);
+
+  const filteredRows = rangeScopedRows.filter((r) => {
+    if (query.runtime_id && r.runtime_id !== query.runtime_id) return false;
+    if (query.model && r.model !== query.model) return false;
+    if (query.project_path != null && query.project_path !== "" && r.project_path !== query.project_path) {
+      return false;
+    }
+    if (query.kind && r.kind !== query.kind) return false;
+    return true;
+  });
+
+  // Totals
+  let input = 0;
+  let output = 0;
+  let reasoning = 0;
+  let cacheRead = 0;
+  let cacheWrite = 0;
+  let cacheWrite1h = 0;
+  let requests = 0;
+  let unknownRequests = 0;
+  let turns = 0;
+  let costUsd = 0;
+  let unpricedTokens = 0;
+  let cacheSavedUsd = 0;
+  const activeDaySet = new Set<string>();
+
+  for (const r of filteredRows) {
+    input += r.input;
+    output += r.output;
+    reasoning += r.reasoning;
+    cacheRead += r.cache_read;
+    cacheWrite += r.cache_write;
+    cacheWrite1h += r.cache_write_1h;
+    requests += r.requests;
+    unknownRequests += r.unknown_requests;
+    turns += r.turns;
+    costUsd += r.cost_usd;
+    unpricedTokens += r.unpriced_tokens;
+    cacheSavedUsd += r.cache_saved_usd;
+    activeDaySet.add(formatShiftedDateKey(toShiftedDate(r.at_ms, tzMin)));
+  }
+
+  const totalTokens = input + output + reasoning + cacheRead + cacheWrite;
+  const effectiveSpanDays = Math.max(1, Math.ceil((to - from + 1) / dayMs));
+
+  // 自适应分桶粒度：today -> hour，<= 92 天 -> day，> 92 天 -> week
+  const granularity =
+    query.range_preset === "today" || effectiveSpanDays <= 2
+      ? "hour"
+      : effectiveSpanDays <= 92
+        ? "day"
+        : "week";
+
+  const seriesPoints: UsageSeriesPoint[] = [];
+  const bucketIndexByKey = new Map<string, number>();
+
+  if (granularity === "hour") {
+    const startBase = getShiftedDayStartUtcMs(from, tzMin);
+    for (let h = 0; h < 24; h++) {
+      const key = `${pad2(h)}:00`;
+      bucketIndexByKey.set(key, seriesPoints.length);
+      seriesPoints.push({
+        key,
+        label: `${pad2(h)}:00`,
+        start_ms: startBase + h * 3_600_000,
+        end_ms: startBase + (h + 1) * 3_600_000 - 1,
+        total_tokens: 0,
+        requests: 0,
+        cost_usd: 0,
+        by_runtime: {},
+      });
+    }
+    for (const r of filteredRows) {
+      const h = toShiftedDate(r.at_ms, tzMin).getUTCHours();
+      const pt = seriesPoints[h];
+      if (!pt) continue;
+      const tok = r.input + r.output + r.reasoning + r.cache_read + r.cache_write;
+      pt.total_tokens += tok;
+      pt.requests += r.requests;
+      pt.cost_usd += r.cost_usd;
+      pt.by_runtime[r.runtime_id] = (pt.by_runtime[r.runtime_id] ?? 0) + tok;
+    }
+  } else if (granularity === "day") {
+    const startDay = getShiftedDayStartUtcMs(from, tzMin);
+    const endDay = getShiftedDayStartUtcMs(to, tzMin);
+    for (let cursor = startDay; cursor <= endDay; cursor += dayMs) {
+      const d = toShiftedDate(cursor + 43_200_000, tzMin);
+      const key = formatShiftedDateKey(d);
+      bucketIndexByKey.set(key, seriesPoints.length);
+      seriesPoints.push({
+        key,
+        label: `${d.getUTCMonth() + 1}/${d.getUTCDate()}`,
+        start_ms: cursor,
+        end_ms: cursor + dayMs - 1,
+        total_tokens: 0,
+        requests: 0,
+        cost_usd: 0,
+        by_runtime: {},
+      });
+    }
+    for (const r of filteredRows) {
+      const key = formatShiftedDateKey(toShiftedDate(r.at_ms, tzMin));
+      const idx = bucketIndexByKey.get(key);
+      if (idx === undefined) continue;
+      const pt = seriesPoints[idx];
+      const tok = r.input + r.output + r.reasoning + r.cache_read + r.cache_write;
+      pt.total_tokens += tok;
+      pt.requests += r.requests;
+      pt.cost_usd += r.cost_usd;
+      pt.by_runtime[r.runtime_id] = (pt.by_runtime[r.runtime_id] ?? 0) + tok;
+    }
+  } else {
+    // 按周（周一为起始）分桶
+    const getWeekStartUtc = (ms: number): number => {
+      const dayStart = getShiftedDayStartUtcMs(ms, tzMin);
+      const dow = toShiftedDate(dayStart + 43_200_000, tzMin).getUTCDay();
+      const offsetFromMon = (dow + 6) % 7;
+      return dayStart - offsetFromMon * dayMs;
+    };
+    const firstWeek = getWeekStartUtc(from);
+    const lastWeek = getWeekStartUtc(to);
+    for (let w = firstWeek; w <= lastWeek; w += 7 * dayMs) {
+      const d = toShiftedDate(w + 43_200_000, tzMin);
+      const key = formatShiftedDateKey(d);
+      bucketIndexByKey.set(key, seriesPoints.length);
+      seriesPoints.push({
+        key,
+        label: `${d.getUTCMonth() + 1}/${d.getUTCDate()}`,
+        start_ms: w,
+        end_ms: w + 7 * dayMs - 1,
+        total_tokens: 0,
+        requests: 0,
+        cost_usd: 0,
+        by_runtime: {},
+      });
+    }
+    for (const r of filteredRows) {
+      const wStart = getWeekStartUtc(r.at_ms);
+      const key = formatShiftedDateKey(toShiftedDate(wStart + 43_200_000, tzMin));
+      const idx = bucketIndexByKey.get(key);
+      if (idx === undefined) continue;
+      const pt = seriesPoints[idx];
+      const tok = r.input + r.output + r.reasoning + r.cache_read + r.cache_write;
+      pt.total_tokens += tok;
+      pt.requests += r.requests;
+      pt.cost_usd += r.cost_usd;
+      pt.by_runtime[r.runtime_id] = (pt.by_runtime[r.runtime_id] ?? 0) + tok;
+    }
+  }
+
+  let peakTokens = 0;
+  let peakLabel: string | null = null;
+  let activePeriods = 0;
+  let seriesSum = 0;
+  for (const pt of seriesPoints) {
+    seriesSum += pt.total_tokens;
+    if (pt.total_tokens > 0) activePeriods += 1;
+    if (pt.total_tokens > peakTokens) {
+      peakTokens = pt.total_tokens;
+      peakLabel = pt.label;
+    }
+  }
+  const avgTokens = seriesPoints.length > 0 ? seriesSum / seriesPoints.length : 0;
+
+  // Spark 微柱（最多压缩成 24 点）
+  const sparkMax = 24;
+  const sparkStep = Math.max(1, Math.ceil(seriesPoints.length / sparkMax));
+  const spark: UsageSummaryPayload["spark"] = [];
+  for (let i = 0; i < seriesPoints.length; i += sparkStep) {
+    const slice = seriesPoints.slice(i, i + sparkStep);
+    spark.push({
+      label: slice[0]?.label ?? "",
+      tokens: slice.reduce((a, b) => a + b.total_tokens, 0),
+      requests: slice.reduce((a, b) => a + b.requests, 0),
+      cost_usd: slice.reduce((a, b) => a + b.cost_usd, 0),
+    });
+  }
+
+  // by_runtime_totals（降序）
+  const runtimeTotalMap = new Map<
+    string,
+    { runtime_id: string; total_tokens: number; requests: number; cost_usd: number }
+  >();
+  for (const r of filteredRows) {
+    const tok = r.input + r.output + r.reasoning + r.cache_read + r.cache_write;
+    const prev = runtimeTotalMap.get(r.runtime_id) ?? {
+      runtime_id: r.runtime_id,
+      total_tokens: 0,
+      requests: 0,
+      cost_usd: 0,
+    };
+    prev.total_tokens += tok;
+    prev.requests += r.requests;
+    prev.cost_usd += r.cost_usd;
+    runtimeTotalMap.set(r.runtime_id, prev);
+  }
+  const byRuntimeTotals = Array.from(runtimeTotalMap.values()).sort(
+    (a, b) => b.total_tokens - a.total_tokens
+  );
+
+  // Breakdowns
+  const breakdowns = {
+    models: buildBreakdownList(filteredRows, (r) => r.model || "unknown", (id) => id),
+    projects: buildBreakdownList(
+      filteredRows,
+      (r) => r.project_path || "",
+      (id) => id || "未归属项目"
+    ),
+    runtimes: buildBreakdownList(filteredRows, (r) => r.runtime_id, (id) => id),
+    kinds: buildBreakdownList(filteredRows, (r) => r.kind, (id) => id),
+  };
+
+  // 近 12 个月活动热力图（应用除时间范围外的筛选条件，保持 52 周完整上下文）
+  const heatmapFiltered = scopedRows.filter((r) => {
+    if (query.runtime_id && r.runtime_id !== query.runtime_id) return false;
+    if (query.model && r.model !== query.model) return false;
+    if (query.project_path != null && query.project_path !== "" && r.project_path !== query.project_path) {
+      return false;
+    }
+    if (query.kind && r.kind !== query.kind) return false;
+    return true;
+  });
+
+  const heatStart = todayStart - 364 * dayMs;
+  const heatMap = new Map<string, { tokens: number; requests: number; cost: number }>();
+  for (const r of heatmapFiltered) {
+    if (r.at_ms < heatStart) continue;
+    const key = formatShiftedDateKey(toShiftedDate(r.at_ms, tzMin));
+    const cur = heatMap.get(key) ?? { tokens: 0, requests: 0, cost: 0 };
+    cur.tokens += r.input + r.output + r.reasoning + r.cache_read + r.cache_write;
+    cur.requests += r.requests;
+    cur.cost += r.cost_usd;
+    heatMap.set(key, cur);
+  }
+  const nonZeroDayTokens = Array.from(heatMap.values())
+    .map((v) => v.tokens)
+    .filter((v) => v > 0)
+    .sort((a, b) => a - b);
+  const quantile = (q: number): number => {
+    if (nonZeroDayTokens.length === 0) return 0;
+    const idx = Math.min(
+      nonZeroDayTokens.length - 1,
+      Math.floor(nonZeroDayTokens.length * q)
+    );
+    return nonZeroDayTokens[idx];
+  };
+  const q1 = quantile(0.25);
+  const q2 = quantile(0.5);
+  const q3 = quantile(0.8);
+
+  const activity12m: UsageActivityDay[] = [];
+  for (let i = 364; i >= 0; i--) {
+    const dMs = todayStart - i * dayMs + 43_200_000;
+    const d = toShiftedDate(dMs, tzMin);
+    const dateKey = formatShiftedDateKey(d);
+    const stat = heatMap.get(dateKey) ?? { tokens: 0, requests: 0, cost: 0 };
+    let level = 0;
+    if (stat.tokens > 0) {
+      if (stat.tokens <= q1) level = 1;
+      else if (stat.tokens <= q2) level = 2;
+      else if (stat.tokens <= q3) level = 3;
+      else level = 4;
+    }
+    activity12m.push({
+      date: dateKey,
+      weekday: (d.getUTCDay() + 6) % 7,
+      total_tokens: stat.tokens,
+      requests: stat.requests,
+      cost_usd: stat.cost,
+      level,
+      is_today: dateKey === todayKey,
+    });
+  }
+
+  // 24 小时分布 + 自动计算连续 4 小时高峰窗口
+  const hours: UsageHourBucket[] = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    total_tokens: 0,
+    requests: 0,
+    cost_usd: 0,
+    share: 0,
+  }));
+  let hourlyGrandTotal = 0;
+  for (const r of filteredRows) {
+    const h = toShiftedDate(r.at_ms, tzMin).getUTCHours();
+    const tok = r.input + r.output + r.reasoning + r.cache_read + r.cache_write;
+    hours[h].total_tokens += tok;
+    hours[h].requests += r.requests;
+    hours[h].cost_usd += r.cost_usd;
+    hourlyGrandTotal += tok;
+  }
+  for (const b of hours) {
+    b.share = hourlyGrandTotal > 0 ? b.total_tokens / hourlyGrandTotal : 0;
+  }
+
+  const windowSize = 4;
+  let peakStart = 14;
+  let peakEnd = 17;
+  let peakWindowTokens = 0;
+  for (let start = 0; start <= 24 - windowSize; start++) {
+    let sum = 0;
+    for (let k = 0; k < windowSize; k++) {
+      sum += hours[start + k].total_tokens;
+    }
+    if (sum > peakWindowTokens) {
+      peakWindowTokens = sum;
+      peakStart = start;
+      peakEnd = start + windowSize - 1;
+    }
+  }
+
+  return {
+    hero: {
+      today_tokens: todayTokens,
+      today_cost_usd: todayCost,
+      last_30d_tokens: last30dTokens,
+      last_30d_cost_usd: last30dCost,
+      daily_30d: daily30d,
+    },
+    range: {
+      preset: query.range_preset,
+      from_ms: from,
+      to_ms: to,
+      first_at_ms: firstAtMs,
+      prices_as_of: MOCK_PRICES_AS_OF,
+    },
+    totals: {
+      input,
+      output,
+      reasoning,
+      cache_read: cacheRead,
+      cache_write: cacheWrite,
+      cache_write_1h: cacheWrite1h,
+      total_tokens: totalTokens,
+      requests,
+      unknown_requests: unknownRequests,
+      turns,
+      cost_usd: costUsd,
+      unpriced_tokens: unpricedTokens,
+      cache_saved_usd: cacheSavedUsd,
+      cache_share: totalTokens > 0 ? cacheRead / totalTokens : 0,
+      active_days: activeDaySet.size,
+      span_days: effectiveSpanDays,
+    },
+    spark,
+    series: {
+      granularity,
+      points: seriesPoints,
+      avg_tokens: avgTokens,
+      active_periods: activePeriods,
+      total_periods: seriesPoints.length,
+      peak_label: peakLabel,
+      peak_tokens: peakTokens,
+    },
+    by_runtime_totals: byRuntimeTotals,
+    breakdowns,
+    activity_12m: activity12m,
+    hourly: {
+      hours,
+      peak_start: peakStart,
+      peak_end: peakEnd,
+      peak_tokens: peakWindowTokens,
+      peak_share: hourlyGrandTotal > 0 ? peakWindowTokens / hourlyGrandTotal : 0,
+    },
+    sources_used: sourcesUsed,
+  };
+}
+
+function buildMockUsageStatus(): UsageStatusPayload {
+  const all = getMockUsageRecords();
+  const disabledSet = new Set(mockUsageSettings.disabled_runtimes);
+  let globalFirst: number | null = null;
+
+  const sources: UsageLogSourceStatus[] = ALL_MOCK_LOG_SOURCES.map((spec) => {
+    const rtRows = all.filter((r) => r.source === "log" && r.runtime_id === spec.runtime_id);
+    const customPaths = mockUsageSettings.custom_paths[spec.runtime_id] ?? [];
+    const enabled = mockUsageSettings.scan_local_logs && !disabledSet.has(spec.runtime_id);
+
+    let firstAt: number | null = null;
+    let lastAt: number | null = null;
+    let reqs = 0;
+    for (const r of rtRows) {
+      reqs += r.requests;
+      if (firstAt === null || r.at_ms < firstAt) firstAt = r.at_ms;
+      if (lastAt === null || r.at_ms > lastAt) lastAt = r.at_ms;
+    }
+    if (firstAt !== null && (globalFirst === null || firstAt < globalFirst)) {
+      globalFirst = firstAt;
+    }
+
+    const status = !enabled
+      ? "disabled"
+      : spec.discovered || customPaths.length > 0
+        ? "discovered"
+        : "not_found";
+
+    return {
+      runtime_id: spec.runtime_id,
+      enabled,
+      status,
+      default_paths: spec.default_paths,
+      custom_paths: customPaths,
+      matched_files: enabled ? spec.files + customPaths.length * 3 : 0,
+      imported_requests: enabled ? reqs : 0,
+      first_at_ms: enabled ? firstAt : null,
+      last_at_ms: enabled ? lastAt : null,
+      last_scan_at_ms: enabled ? mockUsageLastScanAtMs : null,
+      error: null,
+    };
+  });
+
+  return {
+    enabled: mockUsageSettings.scan_local_logs,
+    scanning: false,
+    scan_progress: null,
+    last_scan_at_ms: mockUsageLastScanAtMs,
+    first_at_ms: globalFirst,
+    settings: {
+      scan_local_logs: mockUsageSettings.scan_local_logs,
+      disabled_runtimes: [...mockUsageSettings.disabled_runtimes],
+      custom_paths: Object.fromEntries(
+        Object.entries(mockUsageSettings.custom_paths).map(([k, v]) => [k, [...v]])
+      ),
+    },
+    sources,
+  };
+}
+
+function buildMockUsageExport(format: ExportFormat, query: UsageSummaryQuery): string {
+  const summary = buildMockUsageSummary(query);
+  if (format === "json") {
+    return JSON.stringify(
+      {
+        exported_at: new Date().toISOString(),
+        query,
+        range: summary.range,
+        totals: summary.totals,
+        breakdowns: summary.breakdowns,
+        series: summary.series,
+      },
+      null,
+      2
+    );
+  }
+  const escapeCsv = (val: string | number): string => {
+    const s = String(val);
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const header = [
+    "周期",
+    "开始时间戳(ms)",
+    "结束时间戳(ms)",
+    "总Token",
+    "请求数",
+    "估算费用(USD)",
+  ];
+  const lines = [
+    header.map(escapeCsv).join(","),
+    ...summary.series.points.map((pt) =>
+      [
+        pt.label,
+        pt.start_ms,
+        pt.end_ms,
+        pt.total_tokens,
+        pt.requests,
+        pt.cost_usd.toFixed(4),
+      ]
+        .map(escapeCsv)
+        .join(",")
+    ),
+  ];
+  return `\uFEFF${lines.join("\n")}\n`;
+}

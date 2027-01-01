@@ -34,7 +34,7 @@ pub use secrets::{SecretVault, VAULT_SECRET_PREFIX};
 pub use executor::{
     build_bot_exec_env, resolve_runtime_candidate, resolve_zf_cli_binary, run_bot_turn,
     run_bot_turn_with_delta, run_heartbeat, BotDeltaCallback, BotTurnRequest, BotTurnResponse,
-    HeartbeatRunResult,
+    BotUsageCallback, BotUsageEvent, HeartbeatRunResult,
 };
 pub use memory::{
     append_daily_log, assemble_system_prompt, init_bot_home_files, list_memory_files,

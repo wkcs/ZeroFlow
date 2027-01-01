@@ -14,11 +14,15 @@ use zf_contracts::dsl::{
 use zf_contracts::model::{ArtifactType, StudioCopilotRequest, StudioCopilotResult};
 use zf_store::RuntimeConfigRecord;
 
+/// Studio Copilot 单轮推理完成后上报给工作台用量引擎的回调。
+pub type CopilotUsageCallback = Arc<dyn Fn(zf_usage::ZeroFlowUsageInput) + Send + Sync>;
+
 /// 尝试通过 ZPF 运行时适配器契约调用任意已加载的本地 Runtime 生成工作流 YAML（35s 超时保护）；失败时返回 Err 供调用方回退。
 pub async fn try_llm_copilot_generate(
     zpf_host: &ZeroFlowZpfHost,
     req: &StudioCopilotRequest,
     runtime_cfg: &RuntimeConfigRecord,
+    usage_cb: Option<&CopilotUsageCallback>,
 ) -> Result<StudioCopilotResult, String> {
     let adapter = zpf_host
         .runtime_adapter(&runtime_cfg.adapter_id)
@@ -61,6 +65,7 @@ pub async fn try_llm_copilot_generate(
     ));
     let _ = std::fs::create_dir_all(&stage_dir);
 
+    let model_for_usage = model.clone();
     let exec_req = ExecRequest {
         cwd: stage_dir.display().to_string(),
         stage_dir: stage_dir.display().to_string(),
@@ -123,9 +128,17 @@ pub async fn try_llm_copilot_generate(
 
     let collected = tokio::time::timeout(Duration::from_secs(35), async {
         let mut buf = String::new();
+        let mut input_tokens: u64 = 0;
+        let mut output_tokens: u64 = 0;
+        let mut cache_read_tokens: u64 = 0;
         while let Some(item) = stream.recv().await {
             match item {
                 Ok(AgentEvent::TextDelta(t)) => buf.push_str(&t),
+                Ok(AgentEvent::Usage(u)) => {
+                    input_tokens = input_tokens.saturating_add(u.input_tokens);
+                    output_tokens = output_tokens.saturating_add(u.output_tokens);
+                    cache_read_tokens = cache_read_tokens.saturating_add(u.cache_read_tokens);
+                }
                 Ok(AgentEvent::Completed(opt)) => {
                     if let Some(final_text) = opt {
                         if buf.trim().is_empty() {
@@ -139,16 +152,43 @@ pub async fn try_llm_copilot_generate(
                 Err(err) => return Err(format!("Runtime 事件流异常: {err}")),
             }
         }
-        Ok(buf)
+        Ok((buf, input_tokens, output_tokens, cache_read_tokens))
     })
     .await;
 
     let _ = std::fs::remove_dir_all(&stage_dir);
-    let stdout = match collected {
-        Ok(Ok(text)) => text,
+    let (stdout, in_tok, out_tok, cache_read_tok) = match collected {
+        Ok(Ok(v)) => v,
         Ok(Err(err)) => return Err(err),
         Err(_) => return Err("Runtime 推理超时（35s）".into()),
     };
+
+    // 编排助手单次生成推理完成即记录自身用量（即使后续 YAML 校验未通过也已发生真实调用）
+    if let Some(cb) = usage_cb {
+        let has_real_usage = in_tok > 0 || out_tok > 0 || cache_read_tok > 0;
+        cb(zf_usage::ZeroFlowUsageInput {
+            key: None,
+            runtime_id: runtime_cfg.runtime_id.clone(),
+            kind: zf_usage::UsageKind::Copilot,
+            session_id: None,
+            project_path: None,
+            model: if model_for_usage == "default" {
+                String::new()
+            } else {
+                model_for_usage
+            },
+            at_ms: None,
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            reasoning_tokens: 0,
+            cache_read: cache_read_tok,
+            cache_write: 0,
+            cache_write_1h: 0,
+            turns: 1,
+            reported_cost: None,
+            usage_unknown: !has_real_usage,
+        });
+    }
 
     let extracted = extract_yaml_block(&stdout)
         .ok_or_else(|| "模型回复中未提取到合法 YAML 代码块".to_string())?;
@@ -1560,6 +1600,7 @@ mod tests {
             &hub,
             &tx,
             &sessions,
+            None,
             &StudioCopilotChatRequest {
                 session_id: "bound-s1".into(),
                 message: "误发给工作流 B".into(),
@@ -3899,6 +3940,9 @@ struct CopilotRuntimeAttemptOutcome {
     drain_error: Option<String>,
     runtime_failure: Option<String>,
     launch_error: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
 }
 
 impl CopilotRuntimeAttemptOutcome {
@@ -3951,6 +3995,9 @@ async fn execute_copilot_runtime_once(
                 launch_error: Some(format!(
                     "运行时 `{runtime_id}` 执行失败，已降级为确定性引擎（{err}）"
                 )),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
             };
         }
         Err(err) => {
@@ -3968,6 +4015,9 @@ async fn execute_copilot_runtime_once(
                 launch_error: Some(format!(
                     "启动运行时 `{runtime_id}` 失败，已降级为确定性引擎（{err}）"
                 )),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
             };
         }
     };
@@ -4001,6 +4051,9 @@ async fn execute_copilot_runtime_once(
                 drain_error: None,
                 runtime_failure: None,
                 launch_error: Some(format!("订阅运行时事件流失败: {err}")),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
             };
         }
     };
@@ -4017,6 +4070,9 @@ async fn execute_copilot_runtime_once(
         std::collections::HashMap::new();
     let mut new_vendor_sid: Option<String> = None;
     let mut runtime_failure: Option<String> = None;
+    let mut input_tokens: u64 = 0;
+    let mut output_tokens: u64 = 0;
+    let mut cache_read_tokens: u64 = 0;
 
     let session_id_owned = session_id.to_string();
     let runtime_id_owned = runtime_id.to_string();
@@ -4241,6 +4297,11 @@ async fn execute_copilot_runtime_once(
                     },
                 );
             }
+            AgentEvent::Usage(u) => {
+                input_tokens = input_tokens.saturating_add(u.input_tokens);
+                output_tokens = output_tokens.saturating_add(u.output_tokens);
+                cache_read_tokens = cache_read_tokens.saturating_add(u.cache_read_tokens);
+            }
             AgentEvent::Completed(sum) => {
                 final_summary = sum.clone();
             }
@@ -4290,6 +4351,9 @@ async fn execute_copilot_runtime_once(
         drain_error,
         runtime_failure,
         launch_error: None,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
     }
 }
 
@@ -4306,6 +4370,7 @@ pub async fn run_studio_copilot_chat(
     approval_hub: &StudioApprovalHub,
     event_tx: &broadcast::Sender<WorkbenchEvent>,
     sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
+    usage_cb: Option<&CopilotUsageCallback>,
     req: &StudioCopilotChatRequest,
 ) -> Result<StudioCopilotChatResponse, String> {
     let t0 = Instant::now();
@@ -4371,6 +4436,7 @@ pub async fn run_studio_copilot_chat(
         event_tx,
         sessions,
         &active_buffer,
+        usage_cb,
         req,
         msg,
         t0,
@@ -4432,6 +4498,7 @@ async fn run_studio_copilot_chat_inner(
     event_tx: &broadcast::Sender<WorkbenchEvent>,
     sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
     active_buffer: &Arc<std::sync::Mutex<ActiveCopilotStreamBuffer>>,
+    usage_cb: Option<&CopilotUsageCallback>,
     req: &StudioCopilotChatRequest,
     msg: &str,
     t0: Instant,
@@ -4801,6 +4868,37 @@ async fn run_studio_copilot_chat_inner(
     }
     if let Some(f) = outcome.runtime_failure {
         warnings.push(format!("运行时返回错误: {f}"));
+    }
+
+    // 编排助手流式对话轮次完成：存在真实用量或正常结束时上报至独立用量引擎（kind = "copilot"）
+    if let Some(cb) = usage_cb {
+        let has_real_usage = outcome.input_tokens > 0
+            || outcome.output_tokens > 0
+            || outcome.cache_read_tokens > 0;
+        if has_real_usage || (!interrupted && !has_runtime_err) {
+            cb(zf_usage::ZeroFlowUsageInput {
+                key: None,
+                runtime_id: cfg.runtime_id.clone(),
+                kind: zf_usage::UsageKind::Copilot,
+                session_id: outcome
+                    .new_vendor_sid
+                    .clone()
+                    .or_else(|| used_resume_sid.clone())
+                    .or_else(|| Some(req.session_id.clone())),
+                project_path: None,
+                model: model_id_opt.clone().unwrap_or_default(),
+                at_ms: None,
+                input_tokens: outcome.input_tokens,
+                output_tokens: outcome.output_tokens,
+                reasoning_tokens: 0,
+                cache_read: outcome.cache_read_tokens,
+                cache_write: 0,
+                cache_write_1h: 0,
+                turns: 1,
+                reported_cost: None,
+                usage_unknown: !has_real_usage,
+            });
+        }
     }
 
     let (proposed_yaml, proposal_valid, proposal_error, changes) =

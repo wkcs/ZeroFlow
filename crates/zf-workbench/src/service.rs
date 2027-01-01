@@ -1,6 +1,6 @@
 //! 无头工作台核心服务方法与 DTO（本地桌面宿主与远端 `zf serve` 共用同一份实现）。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -16,9 +16,14 @@ use zf_contracts::dsl::{
     PLAIN_CHAT_WORKFLOW_YAML,
 };
 use zf_contracts::model::{
-    ApprovalVerdict, InlineCommentThread, PackageFileContent, PackageFileEntry,
-    PlaybookExportRequest, PlaybookExportResult, StudioCopilotRequest, StudioCopilotResult,
-    TimeTravelForkRequest,
+    ApprovalVerdict, BatchWorktreeRemoveFailure, BatchWorktreeRemoveItem,
+    BatchWorktreeRemoveResult, InlineCommentThread, PackageFileContent, PackageFileEntry,
+    PlaybookExportRequest, PlaybookExportResult, PreservedBranchItem, SavedBranchRefItem,
+    SessionWorktreeLaunchMode, SessionWorktreeLaunchOption, StudioCopilotRequest,
+    StudioCopilotResult, TimeTravelForkRequest, WorkspaceBranchSnapshot, WorkspaceWorktreeConfig,
+    WorktreeBoundSession, WorktreeBranchAction, WorktreeCreateResult, WorktreeCreateSpec,
+    WorktreeGlobalSettings, WorktreeInfo, WorktreeInspection, WorktreeRecreateMode,
+    WorktreeRemoveResult, WorktreeSetupState, WorktreeSetupStatus, WorktreeState,
 };
 use zf_contracts::plan::is_valid_slug;
 pub use zf_engine::TimeTravelForkOutcome;
@@ -72,6 +77,12 @@ pub struct PromptTemplateItemDto {
     pub builtin_content: String,
     pub has_user_override: bool,
     pub has_evolution_override: bool,
+}
+
+/// 主目录切换分支返回结果（对应 JSON `{ "branch": string }`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchWorkspaceBranchResultDto {
+    pub branch: String,
 }
 
 /// IPC / RPC 插件安装入参 DTO：显式拒绝未知字段（含 `trust_store_path`），防止外部调用方覆盖宿主机信任锚。
@@ -1587,9 +1598,47 @@ impl WorkbenchBackend {
     }
 
     pub fn svc_list_flows(&self, workspace_id: &str) -> Result<Vec<FlowRecord>, String> {
-        self.store
+        let mut flows = self
+            .store
             .list_flows_by_workspace(workspace_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        for flow in &mut flows {
+            self.reconcile_flow_worktree_state(flow);
+        }
+        Ok(flows)
+    }
+
+    /// 校验并矫正单个会话绑定的 Worktree 磁盘存在状态：
+    /// 若会话绑定了 `worktree_path` 且状态为活跃态（`ready | preparing | setup_failed` 或空）但磁盘目录已消失，
+    /// 则自动将其状态矫正为 `missing` 并持久化，确保外部误删立即被前端感知。
+    fn reconcile_flow_worktree_state(&self, flow: &mut FlowRecord) {
+        let Some(wt_path) = flow
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let should_check = matches!(
+            flow.worktree_state
+                .as_deref()
+                .and_then(WorktreeState::parse_lossy),
+            Some(WorktreeState::Ready)
+                | Some(WorktreeState::Preparing)
+                | Some(WorktreeState::SetupFailed)
+                | None
+        );
+        if should_check && !Path::new(wt_path).is_dir() {
+            let _ = self.store.update_flow_worktree(
+                &flow.flow_id,
+                flow.worktree_path.as_deref(),
+                flow.worktree_branch.as_deref(),
+                flow.worktree_base.as_deref(),
+                Some(WorktreeState::Missing.as_str()),
+            );
+            flow.worktree_state = Some(WorktreeState::Missing.as_str().to_string());
+        }
     }
 
     /// 校验工作流声明的必填输入项已填写且非空（布尔项始终有隐式 false 取值，不参与校验）。
@@ -1631,9 +1680,14 @@ impl WorkbenchBackend {
         workflow_yaml: &str,
         inputs: serde_json::Value,
         flow_id: Option<String>,
+        worktree: Option<SessionWorktreeLaunchOption>,
     ) -> Result<FlowRecord, String> {
         let wf = parse_workflow_yaml(workflow_yaml).map_err(|e| e.to_string())?;
         Self::validate_required_inputs(&wf.inputs, &inputs)?;
+        // 先行校验并准备会话级 Worktree（避免准备失败时在库里遗留半残 Flow 记录）
+        let fallback_hint = extract_flow_hint_text(&inputs, &wf.name);
+        let prepared_wt =
+            self.prepare_session_worktree(workspace_id, worktree, fallback_hint.as_deref())?;
         let (engine, _) = self
             .get_workspace_services(workspace_id)
             .await
@@ -1645,7 +1699,7 @@ impl WorkbenchBackend {
                 &uuid::Uuid::new_v4().simple().to_string()[..4]
             )
         });
-        let flow = engine
+        let mut flow = engine
             .create_flow(&fid, workflow_yaml, inputs)
             .map_err(|e| e.to_string())?;
         // 绑定 Flow 实例对应的资产插件快照（优先命名空间匹配，其次直接匹配 plugin_id，最后回退本地市场）
@@ -1669,6 +1723,9 @@ impl WorkbenchBackend {
                 let _ = engine.attach_flow_package(&flow.flow_id, &pkg_dir);
             }
         }
+        if let Some(wt) = prepared_wt {
+            flow = self.attach_prepared_session_worktree(workspace_id, &flow.flow_id, wt)?;
+        }
         self.emit_event("zeroflow://flow-updated", flow.flow_id.clone());
         Ok(flow)
     }
@@ -1680,6 +1737,7 @@ impl WorkbenchBackend {
         workspace_id: &str,
         runtime_id: Option<&str>,
         model_id: Option<&str>,
+        worktree: Option<SessionWorktreeLaunchOption>,
     ) -> Result<FlowRecord, String> {
         let (engine, orch) = self
             .get_workspace_services(workspace_id)
@@ -1690,6 +1748,8 @@ impl WorkbenchBackend {
             orch.resolve_plain_chat_runtime_config(rt)
                 .map_err(|e| e.to_string())?;
         }
+        // 先行校验并准备会话级 Worktree（默认 None 等价 Main）
+        let prepared_wt = self.prepare_session_worktree(workspace_id, worktree, None)?;
         let flow_id = format!(
             "{}-{}",
             Utc::now().format("%Y%m%d"),
@@ -1718,14 +1778,21 @@ impl WorkbenchBackend {
             active_node_key: None,
             total_reworks: 0,
             total_human_turns: 0,
+            worktree_path: None,
+            worktree_branch: None,
+            worktree_base: None,
+            worktree_state: None,
             created_at: now.clone(),
             updated_at: now,
         };
         engine.store().insert_flow(&flow).map_err(|e| e.to_string())?;
-        let created = engine
+        let mut created = engine
             .store()
             .get_flow(&flow.flow_id)
             .map_err(|e| e.to_string())?;
+        if let Some(wt) = prepared_wt {
+            created = self.attach_prepared_session_worktree(workspace_id, &created.flow_id, wt)?;
+        }
         self.emit_event("zeroflow://flow-updated", created.flow_id.clone());
         Ok(created)
     }
@@ -1739,7 +1806,8 @@ impl WorkbenchBackend {
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
-        let flow = engine.store().get_flow(flow_id).map_err(|e| e.to_string())?;
+        let mut flow = engine.store().get_flow(flow_id).map_err(|e| e.to_string())?;
+        self.reconcile_flow_worktree_state(&mut flow);
         let nodes = engine.store().list_nodes(flow_id).map_err(|e| e.to_string())?;
         let edges = engine.store().list_edges(flow_id).map_err(|e| e.to_string())?;
         let artifacts = engine
@@ -2174,6 +2242,194 @@ impl WorkbenchBackend {
         })
     }
 
+    /// 轻量读取单个项目目录对应的 Git Worktree 与 `.zeroflow/worktrees/` 路径列表（纯文件系统，零子进程阻塞）。
+    fn collect_workspace_worktree_paths(root_path: &str) -> Vec<String> {
+        let root = Path::new(root_path);
+        if !root.is_dir() {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        let mut push_path = |p: PathBuf| {
+            let raw = p.to_string_lossy().to_string();
+            if !raw.is_empty() && raw != root_path {
+                seen.insert(raw);
+            }
+            if let Ok(canon) = p.canonicalize() {
+                let c = canon.to_string_lossy().to_string();
+                if !c.is_empty() && c != root_path {
+                    seen.insert(c);
+                }
+            }
+        };
+
+        // 1. 解析主仓或 worktree 指向的公共 `.git` 目录，再读取 `.git/worktrees/*/gitdir`
+        let dot_git = root.join(".git");
+        let git_common_dir: Option<PathBuf> = if dot_git.is_dir() {
+            Some(dot_git)
+        } else if dot_git.is_file() {
+            fs::read_to_string(&dot_git).ok().and_then(|txt| {
+                let gitdir_raw = txt
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("gitdir:"))?
+                    .trim();
+                let gitdir_path = {
+                    let p = PathBuf::from(gitdir_raw);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        root.join(p)
+                    }
+                };
+                if let Ok(common_raw) = fs::read_to_string(gitdir_path.join("commondir")) {
+                    let trimmed = common_raw.trim();
+                    if !trimmed.is_empty() {
+                        let cp = PathBuf::from(trimmed);
+                        return Some(if cp.is_absolute() {
+                            cp
+                        } else {
+                            gitdir_path.join(cp)
+                        });
+                    }
+                }
+                // 兼容缺少 commondir 文件时由 `<common>/worktrees/<name>` 向上两级推导
+                gitdir_path.parent().and_then(|p| p.parent()).map(Path::to_path_buf)
+            })
+        } else {
+            None
+        };
+
+        if let Some(common_dir) = git_common_dir {
+            let wt_meta_dir = common_dir.join("worktrees");
+            if let Ok(entries) = fs::read_dir(&wt_meta_dir) {
+                for ent in entries.flatten() {
+                    let gitdir_file = ent.path().join("gitdir");
+                    let Ok(raw) = fs::read_to_string(&gitdir_file) else {
+                        continue;
+                    };
+                    let line = raw.lines().next().unwrap_or("").trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let mut target = PathBuf::from(line);
+                    if !target.is_absolute() {
+                        target = ent.path().join(target);
+                    }
+                    if target.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                        if let Some(parent) = target.parent() {
+                            push_path(parent.to_path_buf());
+                        }
+                    } else {
+                        push_path(target);
+                    }
+                }
+            }
+        }
+
+        // 2. 扫描 ZeroFlow 项目本地 `.zeroflow/worktrees/*` 目录，覆盖尚未登记或已脱离 git 的工作树路径
+        let zf_wt_dir = root.join(".zeroflow").join("worktrees");
+        if let Ok(entries) = fs::read_dir(&zf_wt_dir) {
+            for ent in entries.flatten() {
+                if ent.path().is_dir() {
+                    push_path(ent.path());
+                }
+            }
+        }
+
+        seen.into_iter().collect()
+    }
+
+    /// 构造供 `zf-usage` 归并 Worktree 项目归属的工作区映射列表。
+    fn build_usage_workspace_mappings(&self) -> Vec<zf_usage::WorkspaceMapping> {
+        let Ok(workspaces) = self.store.list_workspaces() else {
+            return Vec::new();
+        };
+        workspaces
+            .into_iter()
+            .map(|ws| {
+                let worktree_paths = Self::collect_workspace_worktree_paths(&ws.root_path);
+                zf_usage::WorkspaceMapping {
+                    project_path: ws.root_path,
+                    worktree_paths,
+                }
+            })
+            .collect()
+    }
+
+    /// 查询多维算力用量统计汇总（自动归并各工作区 Worktree 至主项目路径）。
+    pub fn svc_get_usage_summary(
+        &self,
+        query: zf_usage::UsageSummaryQuery,
+    ) -> Result<zf_usage::UsageSummaryPayload, String> {
+        let mappings = self.build_usage_workspace_mappings();
+        self.usage
+            .summary(&query, &mappings)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 查询本机 CLI 日志扫描开关、实时进度及各运行时日志源状态。
+    pub fn svc_get_usage_status(&self) -> zf_usage::UsageStatusPayload {
+        self.usage.status()
+    }
+
+    /// 触发本机 CLI 日志增量扫描或强制重建日志索引，完成后向前端广播 `zeroflow://usage-updated`。
+    pub async fn svc_trigger_usage_scan(
+        &self,
+        runtime_id: Option<String>,
+        full_rebuild: bool,
+    ) -> Result<zf_usage::UsageStatusPayload, String> {
+        let (_status, _committed) = self
+            .usage
+            .scan_now_async(runtime_id, full_rebuild)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://usage-updated", serde_json::json!({}));
+        // 扫描完成后重新采集状态快照，确保早退分支下 ScanGuard 已释放、scanning 状态准确
+        Ok(self.usage.status())
+    }
+
+    /// 持久化用量日志扫描配置并广播刷新事件；若由关闭切换为开启，自动异步发起一次增量扫描。
+    pub fn svc_save_usage_settings(
+        &self,
+        settings: zf_usage::UsageSettings,
+    ) -> Result<zf_usage::UsageStatusPayload, String> {
+        let prev_enabled = self.usage.status().enabled;
+        let next_enabled = settings.scan_local_logs;
+        let status = self
+            .usage
+            .save_settings(settings)
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://usage-updated", serde_json::json!({}));
+        if !prev_enabled && next_enabled {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let usage = std::sync::Arc::clone(&self.usage);
+                let event_tx = self.event_tx.clone();
+                handle.spawn(async move {
+                    if let Ok((_, committed)) = usage.scan_now_async(None, false).await {
+                        if committed > 0 {
+                            let _ = event_tx.send(crate::state::WorkbenchEvent {
+                                event: "zeroflow://usage-updated".into(),
+                                payload: serde_json::json!({}),
+                            });
+                        }
+                    }
+                });
+            }
+        }
+        Ok(status)
+    }
+
+    /// 导出当前筛选口径下的用量报表文本（CSV / JSON），与明细视图保持一致的 Worktree 归并口径。
+    pub fn svc_export_usage_data(
+        &self,
+        format: zf_usage::ExportFormat,
+        query: zf_usage::UsageSummaryQuery,
+    ) -> Result<String, String> {
+        let mappings = self.build_usage_workspace_mappings();
+        self.usage
+            .export(format, &query, &mappings)
+            .map_err(|e| e.to_string())
+    }
+
     fn resolve_audit_workspace_id(&self, workspace_id: Option<&str>) -> Option<String> {
         if let Some(ws) = workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
             return Some(ws.to_string());
@@ -2543,137 +2799,877 @@ impl WorkbenchBackend {
         Ok(self.build_prompt_template_item(tpl))
     }
 
+    /// 加载当前实际生效的 Worktree 集中托管根目录。
+    fn load_effective_worktree_root(&self) -> Result<PathBuf, String> {
+        let settings = crate::worktree::load_worktree_global_settings(&self.store, &self.data_dir)?;
+        Ok(PathBuf::from(settings.effective_root_dir))
+    }
+
+    /// 构造指定项目下全部活跃 Worktree 绑定会话映射、基准分支记录与持久化状态表。
+    fn build_bound_sessions_for_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> (
+        HashMap<String, Vec<WorktreeBoundSession>>,
+        HashMap<String, String>,
+        HashMap<String, WorktreeState>,
+    ) {
+        let mut sessions_by_path: HashMap<String, Vec<WorktreeBoundSession>> = HashMap::new();
+        let mut base_by_path: HashMap<String, String> = HashMap::new();
+        let mut state_by_path: HashMap<String, WorktreeState> = HashMap::new();
+
+        let Ok(flows) = self.store.list_flows_by_workspace(workspace_id) else {
+            return (sessions_by_path, base_by_path, state_by_path);
+        };
+        for flow in flows {
+            let Some(raw_wt) = flow
+                .worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let parsed_state = flow
+                .worktree_state
+                .as_deref()
+                .and_then(WorktreeState::parse_lossy);
+            if matches!(parsed_state, Some(WorktreeState::Removed)) {
+                continue;
+            }
+            let key = crate::worktree::normalize_worktree_path_key(Path::new(raw_wt));
+            if let Some(base) = flow
+                .worktree_base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                base_by_path
+                    .entry(key.clone())
+                    .or_insert_with(|| base.to_string());
+            }
+            if let Some(st) = parsed_state {
+                state_by_path.entry(key.clone()).or_insert(st);
+            }
+            sessions_by_path
+                .entry(key)
+                .or_default()
+                .push(flow_to_bound_session(&flow));
+        }
+        (sessions_by_path, base_by_path, state_by_path)
+    }
+
+    /// 按 Worktree 路径反查绑定的活跃会话列表、已记录分支名与基准分支名。
+    fn build_bound_sessions_for_path(
+        &self,
+        worktree_path: &str,
+    ) -> (Vec<WorktreeBoundSession>, Option<String>, Option<String>) {
+        let Ok(flows) = self.store.list_flows_by_worktree_path(worktree_path) else {
+            return (Vec::new(), None, None);
+        };
+        let mut sessions = Vec::new();
+        let mut recorded_branch = None;
+        let mut recorded_base = None;
+        for flow in flows {
+            let parsed_state = flow
+                .worktree_state
+                .as_deref()
+                .and_then(WorktreeState::parse_lossy);
+            if recorded_branch.is_none() {
+                recorded_branch = flow
+                    .worktree_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+            }
+            if recorded_base.is_none() {
+                recorded_base = flow
+                    .worktree_base
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+            }
+            if matches!(parsed_state, Some(WorktreeState::Removed)) {
+                continue;
+            }
+            sessions.push(flow_to_bound_session(&flow));
+        }
+        (sessions, recorded_branch, recorded_base)
+    }
+
+    /// 校验并在磁盘上准备会话启动请求的 Worktree（`Main` 返回 `Ok(None)`）。
+    fn prepare_session_worktree(
+        &self,
+        workspace_id: &str,
+        worktree: Option<SessionWorktreeLaunchOption>,
+        fallback_hint: Option<&str>,
+    ) -> Result<Option<PreparedSessionWorktree>, String> {
+        let Some(opt) = worktree else {
+            return Ok(None);
+        };
+        match opt.mode {
+            SessionWorktreeLaunchMode::Main => Ok(None),
+            SessionWorktreeLaunchMode::New => {
+                let ws = self
+                    .store
+                    .get_workspace(workspace_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
+                let effective_root = self.load_effective_worktree_root()?;
+                let hint_text = opt
+                    .hint_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        fallback_hint
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    });
+                let spec = WorktreeCreateSpec {
+                    base_ref: opt.base_ref,
+                    branch_name: opt.branch_name,
+                    hint_text,
+                    run_setup: Some(true),
+                };
+                let artifacts = crate::worktree::create_worktree_on_disk(
+                    crate::worktree::CreateWorktreeParams {
+                        workspace_id: &ws.id,
+                        workspace_name: &ws.name,
+                        repo_root: Path::new(&ws.root_path),
+                        effective_root: &effective_root,
+                        config: &ws.worktree_config,
+                        spec: &spec,
+                    },
+                )?;
+                let initial_state = if artifacts.setup_command.is_some() {
+                    WorktreeState::Preparing
+                } else {
+                    WorktreeState::Ready
+                };
+                Ok(Some(PreparedSessionWorktree {
+                    path: artifacts.worktree.path,
+                    branch: artifacts.worktree.branch,
+                    base: artifacts.worktree.base_branch,
+                    initial_state,
+                    setup_command: artifacts.setup_command,
+                    setup_timeout_secs: artifacts.setup_timeout_secs,
+                }))
+            }
+            SessionWorktreeLaunchMode::Existing => {
+                let raw_existing = opt
+                    .existing_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "请选择要复用的已有 Worktree 路径".to_string())?;
+                let ws = self
+                    .store
+                    .get_workspace(workspace_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
+                let effective_root = self.load_effective_worktree_root()?;
+                let repo_wts = crate::worktree::list_repo_worktrees(
+                    crate::worktree::ListRepoWorktreesOptions {
+                        workspace_id: &ws.id,
+                        workspace_name: &ws.name,
+                        repo_root: Path::new(&ws.root_path),
+                        effective_root: &effective_root,
+                        default_base_branch: ws.worktree_config.default_base_branch.as_deref(),
+                        include_external: true,
+                        bound_sessions_by_path: HashMap::new(),
+                        recorded_base_by_path: HashMap::new(),
+                        setup_state_by_path: HashMap::new(),
+                    },
+                )?;
+                let target_path = Path::new(raw_existing);
+                let matched = repo_wts
+                    .into_iter()
+                    .find(|w| crate::worktree::worktree_paths_equal(Path::new(&w.path), target_path))
+                    .ok_or_else(|| format!("路径 `{raw_existing}` 不是该项目有效的关联 Worktree"))?;
+                if matched.is_main {
+                    return Err("不能将项目主目录作为已有 Worktree 复用，请直接选择「主目录」模式".into());
+                }
+                if !Path::new(&matched.path).is_dir() {
+                    return Err(format!("目标 Worktree 目录不存在：`{}`", matched.path));
+                }
+                let initial_state = self
+                    .worktree_setup
+                    .get_worktree_state_override(Path::new(&matched.path))
+                    .unwrap_or(WorktreeState::Ready);
+                Ok(Some(PreparedSessionWorktree {
+                    path: matched.path,
+                    branch: matched.branch,
+                    base: matched.base_branch,
+                    initial_state,
+                    setup_command: None,
+                    setup_timeout_secs: ws.worktree_config.setup_timeout_secs.max(1),
+                }))
+            }
+        }
+    }
+
+    /// 将准备好的 Worktree 绑定落库到会话，若存在 Setup 命令则在落库后立即启动后台执行并广播更新。
+    fn attach_prepared_session_worktree(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        prepared: PreparedSessionWorktree,
+    ) -> Result<FlowRecord, String> {
+        self.store
+            .update_flow_worktree(
+                flow_id,
+                Some(&prepared.path),
+                Some(&prepared.branch),
+                Some(&prepared.base),
+                Some(prepared.initial_state.as_str()),
+            )
+            .map_err(|e| e.to_string())?;
+        let updated = self
+            .store
+            .get_flow(flow_id)
+            .map_err(|e| e.to_string())?;
+        if let Some(cmd) = prepared.setup_command {
+            self.spawn_worktree_setup_for_path(
+                workspace_id,
+                PathBuf::from(&prepared.path),
+                cmd,
+                prepared.setup_timeout_secs,
+            );
+        }
+        self.emit_event(
+            crate::worktree::EVENT_WORKTREE_UPDATED,
+            serde_json::json!({
+                "workspace_id": workspace_id,
+                "worktree_path": prepared.path,
+            }),
+        );
+        Ok(updated)
+    }
+
+    /// 启动后台 Worktree Setup 任务：实时推送日志事件，终态自动更新所有绑定该路径的活跃会话并广播更新。
+    fn spawn_worktree_setup_for_path(
+        &self,
+        workspace_id: &str,
+        wt_dir: PathBuf,
+        command: String,
+        timeout_secs: u64,
+    ) -> WorktreeSetupState {
+        let store = self.store.clone();
+        let event_tx = self.event_tx.clone();
+        let ws_id = workspace_id.to_string();
+        self.worktree_setup
+            .spawn_setup(wt_dir, command, timeout_secs, move |st| {
+                crate::worktree::broadcast_setup_state(&event_tx, &st);
+                let terminal_state = match st.state {
+                    WorktreeSetupStatus::Ready => Some(WorktreeState::Ready),
+                    WorktreeSetupStatus::SetupFailed => Some(WorktreeState::SetupFailed),
+                    _ => None,
+                };
+                if let Some(wt_state) = terminal_state {
+                    if let Ok(flows) = store.list_flows_by_worktree_path(&st.worktree_path) {
+                        for flow in flows {
+                            if matches!(
+                                flow.worktree_state
+                                    .as_deref()
+                                    .and_then(WorktreeState::parse_lossy),
+                                Some(WorktreeState::Removed) | Some(WorktreeState::Missing)
+                            ) {
+                                continue;
+                            }
+                            let _ = store.update_flow_worktree(
+                                &flow.flow_id,
+                                flow.worktree_path.as_deref(),
+                                flow.worktree_branch.as_deref(),
+                                flow.worktree_base.as_deref(),
+                                Some(wt_state.as_str()),
+                            );
+                            let _ = event_tx.send(crate::state::WorkbenchEvent {
+                                event: "zeroflow://flow-updated".into(),
+                                payload: serde_json::Value::String(flow.flow_id),
+                            });
+                        }
+                    }
+                    let _ = event_tx.send(crate::state::WorkbenchEvent {
+                        event: crate::worktree::EVENT_WORKTREE_UPDATED.into(),
+                        payload: serde_json::json!({
+                            "workspace_id": ws_id,
+                            "worktree_path": st.worktree_path,
+                            "state": wt_state.as_str(),
+                        }),
+                    });
+                }
+            })
+    }
+
+    /// 跨项目或按单项目列出全部 Worktree，自动补齐项目名、绑定会话摘要与 Setup 实时状态。
+    pub fn svc_list_all_worktrees(
+        &self,
+        workspace_id: Option<&str>,
+        include_external: bool,
+    ) -> Result<Vec<WorktreeInfo>, String> {
+        let effective_root = self.load_effective_worktree_root()?;
+        let live_setup_states = self.worktree_setup.snapshot_worktree_states();
+
+        let requested_ws = workspace_id.map(str::trim).filter(|s| !s.is_empty());
+        let workspaces = if let Some(ws_id) = requested_ws {
+            let ws = self
+                .store
+                .get_workspace(ws_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("未找到项目 `{ws_id}`"))?;
+            vec![ws]
+        } else {
+            self.store.list_workspaces().map_err(|e| e.to_string())?
+        };
+
+        let mut all = Vec::new();
+        for ws in workspaces {
+            let (bound_sessions_by_path, recorded_base_by_path, mut setup_state_by_path) =
+                self.build_bound_sessions_for_workspace(&ws.id);
+            for (k, st) in &live_setup_states {
+                setup_state_by_path.insert(k.clone(), *st);
+            }
+            let list_res = crate::worktree::list_repo_worktrees(
+                crate::worktree::ListRepoWorktreesOptions {
+                    workspace_id: &ws.id,
+                    workspace_name: &ws.name,
+                    repo_root: Path::new(&ws.root_path),
+                    effective_root: &effective_root,
+                    default_base_branch: ws.worktree_config.default_base_branch.as_deref(),
+                    include_external,
+                    bound_sessions_by_path,
+                    recorded_base_by_path,
+                    setup_state_by_path,
+                },
+            );
+            match list_res {
+                Ok(mut items) => all.append(&mut items),
+                Err(err) if requested_ws.is_some() => return Err(err),
+                Err(_) => continue,
+            }
+        }
+        Ok(all)
+    }
+
     pub fn svc_list_workspace_worktrees(
         &self,
         workspace_id: &str,
-    ) -> Result<Vec<zf_contracts::model::WorktreeInfo>, String> {
+    ) -> Result<Vec<WorktreeInfo>, String> {
+        self.svc_list_all_worktrees(Some(workspace_id), true)
+    }
+
+    /// 列出项目的当前检出分支、本地分支、远端分支与默认基线快照。
+    pub fn svc_list_workspace_branches(
+        &self,
+        workspace_id: &str,
+    ) -> Result<WorkspaceBranchSnapshot, String> {
         let ws = self
             .store
             .get_workspace(workspace_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
-        let root = PathBuf::from(&ws.root_path);
-        let out = hidden_command("git")
-            .arg("-C")
-            .arg(&root)
-            .args(["worktree", "list", "--porcelain"])
-            .output()
-            .map_err(|e| format!("无法执行 git worktree list: {e}"))?;
-        if !out.status.success() {
-            return Ok(Vec::new());
+        crate::worktree::list_workspace_branches(
+            Path::new(&ws.root_path),
+            ws.worktree_config.default_base_branch.as_deref(),
+        )
+    }
+
+    /// 在项目主目录切换或新建本地分支。
+    pub fn svc_switch_workspace_branch(
+        &self,
+        workspace_id: &str,
+        branch: &str,
+        create_new: bool,
+    ) -> Result<SwitchWorkspaceBranchResultDto, String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
+        let actual =
+            crate::worktree::switch_workspace_branch(Path::new(&ws.root_path), branch, create_new)?;
+        self.emit_event(
+            crate::worktree::EVENT_WORKTREE_UPDATED,
+            serde_json::json!({
+                "workspace_id": workspace_id,
+                "branch": actual,
+            }),
+        );
+        Ok(SwitchWorkspaceBranchResultDto { branch: actual })
+    }
+
+    /// 在指定项目下新建独立 Worktree（自动执行共享大目录、附加文件拷贝与可选后台 Setup）。
+    pub fn svc_create_worktree(
+        &self,
+        workspace_id: &str,
+        spec: WorktreeCreateSpec,
+    ) -> Result<WorktreeCreateResult, String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
+        let effective_root = self.load_effective_worktree_root()?;
+        let artifacts = crate::worktree::create_worktree_on_disk(
+            crate::worktree::CreateWorktreeParams {
+                workspace_id: &ws.id,
+                workspace_name: &ws.name,
+                repo_root: Path::new(&ws.root_path),
+                effective_root: &effective_root,
+                config: &ws.worktree_config,
+                spec: &spec,
+            },
+        )?;
+        let setup_started = if let Some(cmd) = artifacts.setup_command {
+            self.spawn_worktree_setup_for_path(
+                workspace_id,
+                PathBuf::from(&artifacts.worktree.path),
+                cmd,
+                artifacts.setup_timeout_secs,
+            );
+            true
+        } else {
+            false
+        };
+        self.emit_event(
+            crate::worktree::EVENT_WORKTREE_UPDATED,
+            serde_json::json!({
+                "workspace_id": workspace_id,
+                "worktree_path": artifacts.worktree.path,
+            }),
+        );
+        Ok(WorktreeCreateResult {
+            worktree: artifacts.worktree,
+            copied_files: artifacts.copied_files,
+            shared_dirs: artifacts.shared_dirs,
+            warnings: artifacts.warnings,
+            setup_started,
+        })
+    }
+
+    /// 删除前全面体检指定 Worktree（包含绑定会话与指向该目录的活跃内置终端计数）。
+    pub async fn svc_inspect_worktree(
+        &self,
+        workspace_id: &str,
+        worktree_path: &str,
+    ) -> Result<WorktreeInspection, String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
+        let effective_root = self.load_effective_worktree_root()?;
+        let (bound_sessions, recorded_branch, recorded_base) =
+            self.build_bound_sessions_for_path(worktree_path);
+        let base_hint = recorded_base
+            .as_deref()
+            .or(ws.worktree_config.default_base_branch.as_deref());
+        let open_terminals_count = self
+            .count_terminals_for_worktree(Path::new(worktree_path))
+            .await;
+        crate::worktree::inspect_worktree_on_disk(
+            &ws.id,
+            Path::new(&ws.root_path),
+            &effective_root,
+            worktree_path,
+            recorded_branch.as_deref(),
+            base_hint,
+            bound_sessions,
+            open_terminals_count,
+        )
+    }
+
+    /// 安全删除指定 Worktree：
+    /// 依次取消进行中 Setup、关闭指向该目录的内置终端、执行带保护 ref 的磁盘与分支移除、
+    /// 将所有绑定该路径的会话标记为 `worktree_state = "removed"` 并广播更新事件。
+    pub async fn svc_remove_worktree_safe(
+        &self,
+        workspace_id: &str,
+        worktree_path: &str,
+        branch_action: WorktreeBranchAction,
+        force_remove_dir: bool,
+    ) -> Result<WorktreeRemoveResult, String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
+        let wt_path = Path::new(worktree_path.trim());
+        if crate::worktree::worktree_paths_equal(wt_path, Path::new(&ws.root_path)) {
+            return Err("严禁删除主仓库根目录 Worktree".into());
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let mut parsed: Vec<(String, String, String)> = Vec::new();
-        let mut cur_path = String::new();
-        let mut cur_head = String::new();
-        let mut cur_branch = String::new();
-        for line in stdout.lines() {
-            if let Some(p) = line.strip_prefix("worktree ") {
-                if !cur_path.is_empty() {
-                    parsed.push((cur_path.clone(), cur_head.clone(), cur_branch.clone()));
-                }
-                cur_path = p.trim().to_string();
-                cur_head.clear();
-                cur_branch.clear();
-            } else if let Some(h) = line.strip_prefix("HEAD ") {
-                cur_head = h.trim().chars().take(10).collect();
-            } else if let Some(b) = line.strip_prefix("branch ") {
-                cur_branch = b
-                    .trim()
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(b.trim())
-                    .to_string();
-            } else if line.trim() == "detached" && cur_branch.is_empty() {
-                cur_branch = "(detached)".to_string();
+        let effective_root = self.load_effective_worktree_root()?;
+        // 1. 取消进行中 Setup，避免子进程锁住目录
+        self.worktree_setup.remove_state(wt_path);
+        // 2. 自动关闭工作目录落在该 Worktree（含子目录）下的内置终端
+        let closed_terminals = self.close_terminals_for_worktree(wt_path).await;
+        let (_, recorded_branch, recorded_base) = self.build_bound_sessions_for_path(worktree_path);
+        let base_hint = recorded_base
+            .as_deref()
+            .or(ws.worktree_config.default_base_branch.as_deref());
+        // 3. 执行磁盘移除与分支处理（含强删未合并分支前的保护 ref 写入）
+        let result = crate::worktree::remove_worktree_on_disk(
+            &ws.id,
+            Path::new(&ws.root_path),
+            &effective_root,
+            worktree_path,
+            recorded_branch.as_deref(),
+            base_hint,
+            branch_action,
+            force_remove_dir,
+            closed_terminals,
+        )?;
+        // 4. 将所有绑定该路径的会话标记为 removed（保留会话历史）并广播更新
+        if let Ok(bound_flows) = self.store.list_flows_by_worktree_path(worktree_path) {
+            for flow in bound_flows {
+                let _ = self.store.update_flow_worktree(
+                    &flow.flow_id,
+                    flow.worktree_path.as_deref(),
+                    flow.worktree_branch.as_deref(),
+                    flow.worktree_base.as_deref(),
+                    Some(WorktreeState::Removed.as_str()),
+                );
+                self.emit_event("zeroflow://flow-updated", flow.flow_id);
             }
         }
-        if !cur_path.is_empty() {
-            parsed.push((cur_path, cur_head, cur_branch));
-        }
+        self.emit_event(
+            crate::worktree::EVENT_WORKTREE_UPDATED,
+            serde_json::json!({
+                "workspace_id": workspace_id,
+                "worktree_path": crate::worktree::normalize_worktree_path_key(wt_path),
+                "removed": true,
+            }),
+        );
+        Ok(result)
+    }
 
-        let main_branch = parsed
-            .first()
-            .map(|(_, _, b)| b.clone())
-            .filter(|b| !b.is_empty() && b != "(detached)")
-            .unwrap_or_else(|| "main".to_string());
-
-        let mut list = Vec::new();
-        for (idx, (wt_path, head_oid, branch)) in parsed.into_iter().enumerate() {
-            let is_main = idx == 0;
-            let (is_zeroflow, flow_id, task_key) = if let Some(rest) = branch.strip_prefix("zf/") {
-                let mut parts = rest.splitn(2, '/');
-                (
-                    true,
-                    parts.next().map(ToString::to_string),
-                    parts.next().map(ToString::to_string),
+    /// 批量安全移除多条 Worktree，汇总成功数、失败项、被保护保留的分支与强删恢复引用清单。
+    pub async fn svc_batch_remove_worktrees(
+        &self,
+        items: Vec<BatchWorktreeRemoveItem>,
+    ) -> Result<BatchWorktreeRemoveResult, String> {
+        let mut summary = BatchWorktreeRemoveResult::default();
+        for item in items {
+            let branch_name = self
+                .svc_inspect_worktree(&item.workspace_id, &item.worktree_path)
+                .await
+                .map(|i| i.branch)
+                .unwrap_or_default();
+            match self
+                .svc_remove_worktree_safe(
+                    &item.workspace_id,
+                    &item.worktree_path,
+                    item.branch_action,
+                    item.force_remove_dir,
                 )
-            } else {
-                (false, None, None)
-            };
-
-            let status_out = hidden_command("git")
-                .arg("-C")
-                .arg(&wt_path)
-                .args(["status", "--porcelain"])
-                .output()
-                .ok();
-            let mut dirty_lines: Vec<String> = Vec::new();
-            let mut has_conflict = false;
-            if let Some(st) = status_out {
-                if st.status.success() {
-                    for l in String::from_utf8_lossy(&st.stdout).lines() {
-                        let t = l.trim_end();
-                        if t.is_empty() || t.contains(".zeroflow") {
-                            continue;
-                        }
-                        if t.starts_with("UU")
-                            || t.starts_with("AA")
-                            || t.starts_with("DD")
-                            || t.starts_with("UD")
-                            || t.starts_with("DU")
-                        {
-                            has_conflict = true;
-                        }
-                        dirty_lines.push(t.to_string());
+                .await
+            {
+                Ok(res) => {
+                    summary.succeeded += 1;
+                    if res.branch_preserved && !branch_name.is_empty() {
+                        summary.preserved_branches.push(PreservedBranchItem {
+                            workspace_id: item.workspace_id.clone(),
+                            branch: branch_name.clone(),
+                            worktree_path: item.worktree_path.clone(),
+                        });
+                    }
+                    if let (Some(saved_ref), Some(recover_command)) =
+                        (res.saved_ref, res.recover_command)
+                    {
+                        summary.saved_refs.push(SavedBranchRefItem {
+                            branch: branch_name,
+                            saved_ref,
+                            recover_command,
+                        });
                     }
                 }
+                Err(error) => {
+                    summary.failed.push(BatchWorktreeRemoveFailure {
+                        workspace_id: item.workspace_id,
+                        worktree_path: item.worktree_path,
+                        error,
+                    });
+                }
             }
-
-            let ahead_commits = if !is_main && !branch.is_empty() && branch != "(detached)" {
-                hidden_command("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(["rev-list", "--count", &format!("{main_branch}..{branch}")])
-                    .output()
-                    .ok()
-                    .and_then(|o| {
-                        if o.status.success() {
-                            String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-
-            list.push(zf_contracts::model::WorktreeInfo {
-                workspace_id: workspace_id.to_string(),
-                path: wt_path,
-                branch,
-                head_oid,
-                is_main,
-                is_zeroflow,
-                flow_id,
-                task_key,
-                dirty_files_count: dirty_lines.len(),
-                dirty_preview: dirty_lines.into_iter().take(10).collect(),
-                ahead_commits,
-                has_conflict,
-            });
         }
-        Ok(list)
+        Ok(summary)
+    }
+
+    /// 外部误删会话 Worktree 后的恢复处理：
+    /// - `Recreate`：基于项目最新默认基线新建 Worktree 并重新绑定该会话；
+    /// - `FallbackMain`：清空会话的 Worktree 绑定，回落主目录继续运行。
+    pub async fn svc_recreate_session_worktree(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        mode: WorktreeRecreateMode,
+    ) -> Result<FlowRecord, String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
+        let flow = self.store.get_flow(flow_id).map_err(|e| e.to_string())?;
+        if flow.workspace_id != ws.id {
+            return Err(format!("会话 `{flow_id}` 不属于项目 `{workspace_id}`"));
+        }
+
+        match mode {
+            WorktreeRecreateMode::FallbackMain => {
+                self.store
+                    .update_flow_worktree(flow_id, None, None, None, None)
+                    .map_err(|e| e.to_string())?;
+                let updated = self.store.get_flow(flow_id).map_err(|e| e.to_string())?;
+                self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+                self.emit_event(
+                    crate::worktree::EVENT_WORKTREE_UPDATED,
+                    serde_json::json!({
+                        "workspace_id": workspace_id,
+                        "flow_id": flow_id,
+                    }),
+                );
+                Ok(updated)
+            }
+            WorktreeRecreateMode::Recreate => {
+                // 先执行 prune，清理外部删除目录后残留的 git worktree 元数据登记
+                let _ = hidden_command("git")
+                    .arg("-C")
+                    .arg(&ws.root_path)
+                    .args(["worktree", "prune"])
+                    .output();
+                let effective_root = self.load_effective_worktree_root()?;
+                let hint_text = flow
+                    .session_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        flow.worktree_branch
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        let name = flow.workflow_name.trim();
+                        (!name.is_empty()).then_some(name)
+                    })
+                    .unwrap_or(&flow.flow_id)
+                    .to_string();
+                let spec = WorktreeCreateSpec {
+                    base_ref: None,
+                    branch_name: None,
+                    hint_text: Some(hint_text),
+                    run_setup: Some(true),
+                };
+                let artifacts = crate::worktree::create_worktree_on_disk(
+                    crate::worktree::CreateWorktreeParams {
+                        workspace_id: &ws.id,
+                        workspace_name: &ws.name,
+                        repo_root: Path::new(&ws.root_path),
+                        effective_root: &effective_root,
+                        config: &ws.worktree_config,
+                        spec: &spec,
+                    },
+                )?;
+                let initial_state = if artifacts.setup_command.is_some() {
+                    WorktreeState::Preparing
+                } else {
+                    WorktreeState::Ready
+                };
+                let updated = self.attach_prepared_session_worktree(
+                    workspace_id,
+                    flow_id,
+                    PreparedSessionWorktree {
+                        path: artifacts.worktree.path,
+                        branch: artifacts.worktree.branch,
+                        base: artifacts.worktree.base_branch,
+                        initial_state,
+                        setup_command: artifacts.setup_command,
+                        setup_timeout_secs: artifacts.setup_timeout_secs,
+                    },
+                )?;
+                self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+                Ok(updated)
+            }
+        }
+    }
+
+    /// 重新执行指定 Worktree 的项目 Setup 初始化命令，并将关联活跃会话切回 `preparing`。
+    pub fn svc_retry_worktree_setup(
+        &self,
+        workspace_id: &str,
+        worktree_path: &str,
+    ) -> Result<WorktreeSetupState, String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
+        let wt_dir = PathBuf::from(worktree_path.trim());
+        if !wt_dir.is_dir() {
+            return Err(format!("Worktree 目录不存在，无法重试 Setup：`{}`", wt_dir.display()));
+        }
+        let cmd = ws
+            .worktree_config
+            .setup_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "当前项目未配置 Worktree Setup 初始化命令".to_string())?
+            .to_string();
+
+        if let Ok(flows) = self.store.list_flows_by_worktree_path(worktree_path) {
+            for flow in flows {
+                if matches!(
+                    flow.worktree_state
+                        .as_deref()
+                        .and_then(WorktreeState::parse_lossy),
+                    Some(WorktreeState::Removed) | Some(WorktreeState::Missing)
+                ) {
+                    continue;
+                }
+                let _ = self.store.update_flow_worktree(
+                    &flow.flow_id,
+                    flow.worktree_path.as_deref(),
+                    flow.worktree_branch.as_deref(),
+                    flow.worktree_base.as_deref(),
+                    Some(WorktreeState::Preparing.as_str()),
+                );
+                self.emit_event("zeroflow://flow-updated", flow.flow_id);
+            }
+        }
+
+        let state = self.spawn_worktree_setup_for_path(
+            workspace_id,
+            wt_dir,
+            cmd,
+            ws.worktree_config.setup_timeout_secs.max(1),
+        );
+        Ok(state)
+    }
+
+    /// 读取指定 Worktree 的后台 Setup 状态与尾部日志（64 KiB 环形尾部缓冲）。
+    pub fn svc_get_worktree_setup_log(
+        &self,
+        worktree_path: &str,
+    ) -> Result<WorktreeSetupState, String> {
+        Ok(self.worktree_setup.get_state_by_str(worktree_path))
+    }
+
+    /// 读取项目级 Worktree 配置。
+    pub fn svc_get_workspace_worktree_config(
+        &self,
+        workspace_id: &str,
+    ) -> Result<WorkspaceWorktreeConfig, String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
+        Ok(ws.worktree_config)
+    }
+
+    /// 校验并持久化项目级 Worktree 配置。
+    pub fn svc_save_workspace_worktree_config(
+        &self,
+        workspace_id: &str,
+        mut config: WorkspaceWorktreeConfig,
+    ) -> Result<WorkspaceWorktreeConfig, String> {
+        config.default_base_branch = config
+            .default_base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let tpl = config.branch_template.trim();
+        config.branch_template = if tpl.is_empty() {
+            "zf/{slug}".to_string()
+        } else {
+            tpl.to_string()
+        };
+
+        let mut clean_shared = Vec::new();
+        let mut seen_shared = BTreeSet::new();
+        for raw in config.shared_directories {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('*') || trimmed.contains('?') {
+                return Err(format!("共享大目录 `{trimmed}` 不支持通配符，请填写明确相对目录路径"));
+            }
+            let _ = crate::worktree::validate_safe_relative_path(trimmed)?;
+            if seen_shared.insert(trimmed.to_string()) {
+                clean_shared.push(trimmed.to_string());
+            }
+        }
+        config.shared_directories = clean_shared;
+
+        let mut clean_copy = Vec::new();
+        let mut seen_copy = BTreeSet::new();
+        for raw in config.copy_paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let _ = crate::worktree::validate_safe_relative_path(trimmed)?;
+            if seen_copy.insert(trimmed.to_string()) {
+                clean_copy.push(trimmed.to_string());
+            }
+        }
+        config.copy_paths = clean_copy;
+
+        config.setup_command = config
+            .setup_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        config.setup_timeout_secs = if config.setup_timeout_secs == 0 {
+            300
+        } else {
+            config.setup_timeout_secs.clamp(10, 3600)
+        };
+
+        self.store
+            .update_workspace_worktree_config(workspace_id, &config)
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://workspace-updated", workspace_id.to_string());
+        Ok(config)
+    }
+
+    /// 读取全局 Worktree 设置（含当前实际生效根目录 `effective_root_dir`）。
+    pub fn svc_get_worktree_global_settings(&self) -> Result<WorktreeGlobalSettings, String> {
+        crate::worktree::load_worktree_global_settings(&self.store, &self.data_dir)
+    }
+
+    /// 保存全局 Worktree 设置并广播列表刷新事件。
+    pub fn svc_save_worktree_global_settings(
+        &self,
+        settings: WorktreeGlobalSettings,
+    ) -> Result<WorktreeGlobalSettings, String> {
+        let saved =
+            crate::worktree::save_worktree_global_settings(&self.store, &self.data_dir, settings)?;
+        self.emit_event(
+            crate::worktree::EVENT_WORKTREE_UPDATED,
+            serde_json::json!({ "global_settings_updated": true }),
+        );
+        Ok(saved)
+    }
+
+    /// 使用本机系统文件管理器打开指定路径（仅本地桌面端调用）。
+    pub fn svc_open_path_in_file_manager(&self, path: &str) -> Result<(), String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("路径不能为空".into());
+        }
+        let expanded = expand_tilde(trimmed);
+        crate::worktree::open_path_in_file_manager(&expanded)
     }
 
     pub fn svc_merge_worktree(
@@ -2690,7 +3686,9 @@ impl WorkbenchBackend {
         let worktrees = self.svc_list_workspace_worktrees(workspace_id)?;
         let wt = worktrees
             .into_iter()
-            .find(|w| w.path == worktree_path)
+            .find(|w| {
+                crate::worktree::worktree_paths_equal(Path::new(&w.path), Path::new(worktree_path))
+            })
             .ok_or_else(|| format!("未找到目标 Worktree: `{worktree_path}`"))?;
         if wt.is_main {
             return Err("主工作区不支持合并到自身".into());
@@ -2788,6 +3786,14 @@ impl WorkbenchBackend {
             });
         }
 
+        self.emit_event(
+            crate::worktree::EVENT_WORKTREE_UPDATED,
+            serde_json::json!({
+                "workspace_id": workspace_id,
+                "worktree_path": wt.path,
+                "merged": true,
+            }),
+        );
         Ok(zf_contracts::model::WorktreeMergeOutcome {
             merged: true,
             target_branch: target.to_string(),
@@ -2811,11 +3817,14 @@ impl WorkbenchBackend {
         let worktrees = self.svc_list_workspace_worktrees(workspace_id)?;
         let wt = worktrees
             .into_iter()
-            .find(|w| w.path == worktree_path)
+            .find(|w| {
+                crate::worktree::worktree_paths_equal(Path::new(&w.path), Path::new(worktree_path))
+            })
             .ok_or_else(|| format!("未找到 Worktree: `{worktree_path}`"))?;
         if wt.is_main {
             return Err("严禁删除主仓库根目录 Worktree".into());
         }
+        self.worktree_setup.remove_state(Path::new(&wt.path));
         let mut cmd = hidden_command("git");
         cmd.arg("-C").arg(&ws.root_path).args(["worktree", "remove"]);
         if force {
@@ -2836,6 +3845,26 @@ impl WorkbenchBackend {
             .arg(&ws.root_path)
             .args(["worktree", "prune"])
             .output();
+        if let Ok(bound_flows) = self.store.list_flows_by_worktree_path(&wt.path) {
+            for flow in bound_flows {
+                let _ = self.store.update_flow_worktree(
+                    &flow.flow_id,
+                    flow.worktree_path.as_deref(),
+                    flow.worktree_branch.as_deref(),
+                    flow.worktree_base.as_deref(),
+                    Some(WorktreeState::Removed.as_str()),
+                );
+                self.emit_event("zeroflow://flow-updated", flow.flow_id);
+            }
+        }
+        self.emit_event(
+            crate::worktree::EVENT_WORKTREE_UPDATED,
+            serde_json::json!({
+                "workspace_id": workspace_id,
+                "worktree_path": wt.path,
+                "removed": true,
+            }),
+        );
         Ok(())
     }
 
@@ -7902,7 +8931,15 @@ impl WorkbenchBackend {
             };
 
             if let Some(cfg) = candidate_cfg {
-                match crate::copilot::try_llm_copilot_generate(&self.zpf_host, req, &cfg).await {
+                let usage_cb = self.make_copilot_usage_callback();
+                match crate::copilot::try_llm_copilot_generate(
+                    &self.zpf_host,
+                    req,
+                    &cfg,
+                    Some(&usage_cb),
+                )
+                .await
+                {
                     Ok(res) => return Ok(res),
                     Err(err) => {
                         fallback_warnings.push(format!(
@@ -7924,6 +8961,7 @@ impl WorkbenchBackend {
         &self,
         req: &crate::copilot::StudioCopilotChatRequest,
     ) -> Result<crate::copilot::StudioCopilotChatResponse, String> {
+        let usage_cb = self.make_copilot_usage_callback();
         crate::copilot::run_studio_copilot_chat(
             &self.data_dir,
             &self.builtins_root,
@@ -7934,6 +8972,7 @@ impl WorkbenchBackend {
             &self.studio_approval_hub,
             &self.event_tx,
             &self.studio_copilot_sessions,
+            Some(&usage_cb),
             req,
         )
         .await
@@ -9142,6 +10181,65 @@ fn collect_markdown_files_sorted(root: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// 会话启动阶段准备完成的 Worktree 绑定描述（待 `flows` 行落库后回写并触发可选 Setup）。
+struct PreparedSessionWorktree {
+    path: String,
+    branch: String,
+    base: String,
+    initial_state: WorktreeState,
+    setup_command: Option<String>,
+    setup_timeout_secs: u64,
+}
+
+/// 从工作流输入或名称提取用于分支模板 `{slug}` 的候选提示文本。
+fn extract_flow_hint_text(inputs: &serde_json::Value, workflow_name: &str) -> Option<String> {
+    for key in ["user_request", "requirement", "task", "prompt", "title"] {
+        if let Some(s) = inputs
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.chars().take(64).collect());
+        }
+    }
+    let trimmed = workflow_name.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// 将 `FlowRecord` 投影为 Worktree 绑定会话摘要。
+fn flow_to_bound_session(flow: &FlowRecord) -> WorktreeBoundSession {
+    let title = flow
+        .session_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            serde_json::from_str::<serde_json::Value>(&flow.inputs_json)
+                .ok()
+                .and_then(|v| extract_flow_hint_text(&v, ""))
+        })
+        .unwrap_or_else(|| {
+            let name = flow.workflow_name.trim();
+            if name.is_empty() {
+                flow.flow_id.clone()
+            } else {
+                name.to_string()
+            }
+        });
+    let is_plain_chat = flow.workflow_id == PLAIN_CHAT_WORKFLOW_ID;
+    let is_running = matches!(flow.status.as_str(), "running" | "waiting_approval");
+    WorktreeBoundSession {
+        flow_id: flow.flow_id.clone(),
+        workspace_id: flow.workspace_id.clone(),
+        title,
+        status: flow.status.clone(),
+        is_running,
+        is_plain_chat,
+    }
+}
+
 fn file_updated_at_rfc3339(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?;
@@ -9252,7 +10350,13 @@ nodes:
     name: 需求确认
 "#;
         let flow = backend
-            .svc_start_flow(&ws.id, yaml, serde_json::json!({}), Some("flow-del-ws".into()))
+            .svc_start_flow(
+                &ws.id,
+                yaml,
+                serde_json::json!({}),
+                Some("flow-del-ws".into()),
+                None,
+            )
             .await
             .unwrap();
         let truth_root = data_dir.join("vaults").join(&ws.id);
@@ -9381,6 +10485,7 @@ nodes:
                 &copilot_res.proposed_yaml,
                 serde_json::json!({ "user_request": "灰度发布服务" }),
                 Some("m4-pb-src".to_string()),
+                None,
             )
             .await
             .unwrap();
@@ -11318,6 +12423,661 @@ disable_plugins = ["@demo/wb-bundle-ext", "zf.hook.builtin"]
                 "RPC `{method}` 未知字段错误不符预期: {err}"
             );
         }
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn usage_services_self_recording_worktree_merge_and_rpc_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let builtins_dir = tmp.path().join("builtins");
+        fs::create_dir_all(&builtins_dir).unwrap();
+
+        let backend = WorkbenchBackend::boot(data_dir, builtins_dir)
+            .await
+            .expect("boot workbench");
+
+        // 构造主项目目录与一个通过 `.git/worktrees/<name>/gitdir` 关联的隔离工作树目录
+        let main_repo = tmp.path().join("my-project");
+        let wt_dir = tmp.path().join("worktrees").join("feat-usage");
+        fs::create_dir_all(main_repo.join(".git/worktrees/feat-usage")).unwrap();
+        fs::create_dir_all(&wt_dir).unwrap();
+        fs::write(
+            main_repo.join(".git/worktrees/feat-usage/gitdir"),
+            format!("{}\n", wt_dir.join(".git").display()),
+        )
+        .unwrap();
+
+        let ws = backend
+            .svc_register_workspace("MyProject", &main_repo.display().to_string())
+            .expect("注册工作空间应成功");
+        let mut ev_rx = backend.subscribe_events();
+
+        // 1. 校验初始状态与配置持久化（关闭本机扫描避免测试扫描宿主真实 HOME）
+        let init_status = backend.svc_get_usage_status();
+        assert!(init_status.enabled);
+        assert_eq!(init_status.sources.len(), 11);
+
+        let mut custom_paths = std::collections::HashMap::new();
+        custom_paths.insert("claude-code".to_string(), vec!["/tmp/custom-claude".to_string()]);
+        let saved_status = backend
+            .svc_save_usage_settings(zf_usage::UsageSettings {
+                scan_local_logs: false,
+                disabled_runtimes: vec!["qoder".to_string()],
+                custom_paths,
+            })
+            .expect("保存用量设置应成功");
+        assert!(!saved_status.enabled);
+        assert_eq!(
+            saved_status
+                .sources
+                .iter()
+                .find(|s| s.runtime_id == "qoder")
+                .map(|s| s.status),
+            Some(zf_usage::LogDiscoveryStatus::Disabled)
+        );
+        assert_eq!(
+            saved_status.settings.custom_paths.get("claude-code"),
+            Some(&vec!["/tmp/custom-claude".to_string()])
+        );
+        let ev1 = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+            .await
+            .expect("应收到设置保存广播")
+            .expect("广播通道有效");
+        assert_eq!(ev1.event, "zeroflow://usage-updated");
+
+        // 2. 写入 4 类 ZeroFlow 自身用量（含 Worktree 子目录路径、缓存读取、未知用量行）
+        let base_ms = 1_781_517_600_000_i64;
+        backend.record_zeroflow_usage_and_sync(zf_usage::ZeroFlowUsageInput {
+            key: Some("wf-wt-1".into()),
+            runtime_id: "claude-code".into(),
+            kind: zf_usage::UsageKind::Workflow,
+            session_id: Some("flow-1".into()),
+            project_path: Some(wt_dir.join("apps/desktop").display().to_string()),
+            model: "claude-sonnet-4-5".into(),
+            at_ms: Some(base_ms),
+            input_tokens: 1000,
+            output_tokens: 200,
+            reasoning_tokens: 0,
+            cache_read: 3000,
+            cache_write: 0,
+            cache_write_1h: 0,
+            turns: 1,
+            reported_cost: None,
+            usage_unknown: false,
+        });
+        backend.record_zeroflow_usage_and_sync(zf_usage::ZeroFlowUsageInput {
+            key: Some("chat-main-1".into()),
+            runtime_id: "codex".into(),
+            kind: zf_usage::UsageKind::Chat,
+            session_id: Some("flow-chat-1".into()),
+            project_path: Some(ws.root_path.clone()),
+            model: "gpt-5.4".into(),
+            at_ms: Some(base_ms + 60_000),
+            input_tokens: 500,
+            output_tokens: 150,
+            reasoning_tokens: 0,
+            cache_read: 100,
+            cache_write: 0,
+            cache_write_1h: 0,
+            turns: 1,
+            reported_cost: None,
+            usage_unknown: false,
+        });
+        backend.record_zeroflow_usage_and_sync(zf_usage::ZeroFlowUsageInput {
+            key: Some("bot-1".into()),
+            runtime_id: "pi".into(),
+            kind: zf_usage::UsageKind::Assistant,
+            session_id: Some("bot:ops:desktop:main".into()),
+            project_path: None,
+            model: "claude-sonnet-4-5".into(),
+            at_ms: Some(base_ms + 120_000),
+            input_tokens: 300,
+            output_tokens: 50,
+            reasoning_tokens: 0,
+            cache_read: 0,
+            cache_write: 0,
+            cache_write_1h: 0,
+            turns: 1,
+            reported_cost: None,
+            usage_unknown: false,
+        });
+        backend.record_zeroflow_usage_and_sync(zf_usage::ZeroFlowUsageInput {
+            key: Some("copilot-1".into()),
+            runtime_id: "claude-code".into(),
+            kind: zf_usage::UsageKind::Copilot,
+            session_id: Some("studio-1".into()),
+            project_path: None,
+            model: "claude-sonnet-4-5".into(),
+            at_ms: Some(base_ms + 180_000),
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cache_read: 0,
+            cache_write: 0,
+            cache_write_1h: 0,
+            turns: 1,
+            reported_cost: None,
+            usage_unknown: true,
+        });
+
+        // 确认写入已触发 `zeroflow://usage-updated`
+        let ev2 = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+            .await
+            .expect("应收到自身用量写入广播")
+            .expect("广播通道有效");
+        assert_eq!(ev2.event, "zeroflow://usage-updated");
+
+        // 3. 验证 svc_get_usage_summary 汇总口径与 Worktree 主项目归并
+        let query = zf_usage::UsageSummaryQuery {
+            range_preset: zf_usage::UsageRangePreset::All,
+            scope: zf_usage::UsageScope::ZeroFlow,
+            now_ms: Some(base_ms + 600_000),
+            ..Default::default()
+        };
+        let summary = backend
+            .svc_get_usage_summary(query.clone())
+            .expect("汇总查询应成功");
+        // 精确总 Token = (1000+200+3000) + (500+150+100) + (300+50) = 5300
+        assert_eq!(summary.totals.total_tokens, 5300);
+        assert_eq!(summary.totals.cache_read, 3100);
+        assert_eq!(summary.totals.requests, 4);
+        assert_eq!(summary.totals.unknown_requests, 1);
+        assert_eq!(summary.totals.turns, 4);
+
+        // Worktree 路径与主项目路径均归并到主项目 `ws.root_path` 下（无归属行单独以空串归组）
+        let merged_proj = summary
+            .breakdowns
+            .projects
+            .iter()
+            .find(|p| p.id == ws.root_path)
+            .expect("应将 Worktree 用量归并到主项目路径");
+        assert_eq!(merged_proj.total_tokens, 4950);
+        assert!(
+            !summary
+                .breakdowns
+                .projects
+                .iter()
+                .any(|p| p.id.contains("feat-usage")),
+            "不应在项目明细中泄露未归并的 Worktree 路径"
+        );
+
+        // 4. 验证 CSV / JSON 导出
+        let csv = backend
+            .svc_export_usage_data(zf_usage::ExportFormat::Csv, query.clone())
+            .expect("CSV 导出应成功");
+        assert!(csv.contains(&ws.root_path));
+        assert!(!csv.contains("feat-usage"));
+        let json_export = backend
+            .svc_export_usage_data(zf_usage::ExportFormat::Json, query.clone())
+            .expect("JSON 导出应成功");
+        assert!(json_export.contains(&ws.root_path));
+
+        // 5. 验证全部 5 个远端 RPC 契约（protocol::dispatch_rpc）
+        let rpc_status = crate::protocol::dispatch_rpc(
+            &backend,
+            "get_usage_status",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("RPC get_usage_status 应成功");
+        assert_eq!(rpc_status["enabled"], false);
+
+        let rpc_summary = crate::protocol::dispatch_rpc(
+            &backend,
+            "get_usage_summary",
+            serde_json::json!({ "query": query }),
+        )
+        .await
+        .expect("RPC get_usage_summary 应成功");
+        assert_eq!(rpc_summary["totals"]["total_tokens"], 5300);
+
+        let rpc_scan = crate::protocol::dispatch_rpc(
+            &backend,
+            "trigger_usage_scan",
+            serde_json::json!({ "runtime_id": null, "full_rebuild": false }),
+        )
+        .await
+        .expect("RPC trigger_usage_scan 应成功");
+        assert_eq!(rpc_scan["scanning"], false);
+
+        let rpc_save = crate::protocol::dispatch_rpc(
+            &backend,
+            "save_usage_settings",
+            serde_json::json!({
+                "settings": {
+                    "scan_local_logs": false,
+                    "disabled_runtimes": ["pi"],
+                    "custom_paths": {}
+                }
+            }),
+        )
+        .await
+        .expect("RPC save_usage_settings 应成功");
+        assert_eq!(rpc_save["settings"]["disabled_runtimes"], serde_json::json!(["pi"]));
+
+        let rpc_export = crate::protocol::dispatch_rpc(
+            &backend,
+            "export_usage_data",
+            serde_json::json!({
+                "format": "csv",
+                "query": query
+            }),
+        )
+        .await
+        .expect("RPC export_usage_data 应成功");
+        assert!(rpc_export.as_str().unwrap_or("").contains(&ws.root_path));
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn worktree_service_and_rpc_end_to_end_lifecycle() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root")
+            .to_path_buf();
+        let tmp = tempfile::tempdir().expect("创建临时目录失败");
+        let data_dir = tmp.path().join("home");
+        let repo_dir = tmp.path().join("demo-repo");
+        let custom_wt_root = tmp.path().join("managed-worktrees");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = hidden_command("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("执行 git 失败");
+            assert!(
+                out.status.success(),
+                "git {:?} 在 {} 失败: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        run_git(&repo_dir, &["config", "user.name", "ZeroFlow Test"]);
+        run_git(&repo_dir, &["config", "user.email", "test@zeroflow.local"]);
+        run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo_dir.join("README.md"), "# Worktree E2E\n").unwrap();
+        fs::write(repo_dir.join(".gitignore"), ".env.local\nnode_modules/\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+        // 准备未跟踪的本地配置与忽略大目录
+        fs::write(repo_dir.join(".env.local"), "SECRET_TOKEN=ok\n").unwrap();
+        fs::create_dir_all(repo_dir.join("node_modules/pkg")).unwrap();
+        fs::write(repo_dir.join("node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
+
+        let backend = WorkbenchBackend::boot(data_dir, root).await.unwrap();
+        let ws = backend
+            .svc_register_workspace("Worktree Demo", &repo_dir.display().to_string())
+            .unwrap();
+
+        // 1. 保存全局 Worktree 根目录与项目 Worktree 配置（含安全路径拦截验证）
+        let global_saved = backend
+            .svc_save_worktree_global_settings(WorktreeGlobalSettings {
+                root_dir: Some(custom_wt_root.display().to_string()),
+                effective_root_dir: String::new(),
+                show_external_worktrees: true,
+            })
+            .unwrap();
+        assert_eq!(
+            PathBuf::from(&global_saved.effective_root_dir),
+            custom_wt_root
+        );
+        assert_eq!(
+            backend.svc_get_worktree_global_settings().unwrap().effective_root_dir,
+            global_saved.effective_root_dir
+        );
+
+        let bad_cfg = WorkspaceWorktreeConfig {
+            copy_paths: vec!["../escape.txt".into()],
+            ..Default::default()
+        };
+        assert!(backend
+            .svc_save_workspace_worktree_config(&ws.id, bad_cfg)
+            .is_err());
+
+        let saved_cfg = backend
+            .svc_save_workspace_worktree_config(
+                &ws.id,
+                WorkspaceWorktreeConfig {
+                    default_base_branch: Some("main".into()),
+                    branch_template: "feat/{slug}".into(),
+                    shared_directories: vec!["node_modules".into()],
+                    copy_paths: vec![".env.local".into()],
+                    setup_command: Some("echo setup-ready-marker".into()),
+                    setup_timeout_secs: 60,
+                },
+            )
+            .unwrap();
+        assert_eq!(saved_cfg.branch_template, "feat/{slug}");
+        assert_eq!(
+            backend.svc_get_workspace_worktree_config(&ws.id).unwrap(),
+            saved_cfg
+        );
+
+        // 2. 分支探测与主目录分支切换
+        let branches = backend.svc_list_workspace_branches(&ws.id).unwrap();
+        assert!(branches.is_git_repo);
+        assert_eq!(branches.current_branch.as_deref(), Some("main"));
+        let switched = backend
+            .svc_switch_workspace_branch(&ws.id, "dev-tmp", true)
+            .unwrap();
+        assert_eq!(switched.branch, "dev-tmp");
+        let switched_back = backend
+            .svc_switch_workspace_branch(&ws.id, "main", false)
+            .unwrap();
+        assert_eq!(switched_back.branch, "main");
+
+        // 3. 以新建 Worktree 启动普通对话，并验证 Setup 异步完成自动回写 flow 状态与全链路工作目录隔离
+        let chat_flow = backend
+            .svc_start_plain_chat(
+                &ws.id,
+                None,
+                None,
+                Some(SessionWorktreeLaunchOption {
+                    mode: SessionWorktreeLaunchMode::New,
+                    base_ref: Some("main".into()),
+                    branch_name: None,
+                    existing_path: None,
+                    hint_text: Some("auth refactor".into()),
+                }),
+            )
+            .await
+            .unwrap();
+        let wt_path_str = chat_flow
+            .worktree_path
+            .clone()
+            .expect("新建 Worktree 会话必须持久化 worktree_path");
+        assert_eq!(chat_flow.worktree_branch.as_deref(), Some("feat/auth-refactor"));
+        assert_eq!(chat_flow.worktree_base.as_deref(), Some("main"));
+        assert!(Path::new(&wt_path_str).join(".env.local").is_file());
+        assert!(Path::new(&wt_path_str).join("node_modules/pkg/index.js").is_file());
+
+        // 等待后台异步 Setup 完成
+        let mut setup_done = false;
+        for _ in 0..80 {
+            let st = backend.svc_get_worktree_setup_log(&wt_path_str).unwrap();
+            if st.state == WorktreeSetupStatus::Ready {
+                assert!(st.log_tail.contains("setup-ready-marker"));
+                setup_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(setup_done, "后台 Worktree Setup 应在超时内变为 Ready");
+        let refreshed_chat = backend.store.get_flow(&chat_flow.flow_id).unwrap();
+        assert_eq!(refreshed_chat.worktree_state.as_deref(), Some("ready"));
+
+        // 校验 OrchestratorService 自动将工作目录隔离到会话 Worktree，而无 Worktree 会话保持主目录
+        let main_chat = backend
+            .svc_start_plain_chat(&ws.id, None, None, None)
+            .await
+            .unwrap();
+        assert!(main_chat.worktree_path.is_none());
+        let (_, orch) = backend.get_workspace_services(&ws.id).await.unwrap();
+        assert!(crate::worktree::worktree_paths_equal(
+            &orch.resolve_flow_workdir(&chat_flow.flow_id),
+            Path::new(&wt_path_str)
+        ));
+        assert!(crate::worktree::worktree_paths_equal(
+            &orch.resolve_flow_workdir(&main_chat.flow_id),
+            &repo_dir
+        ));
+
+        // 4. 复用已有 Worktree 启动工作流会话，并验证跨项目列表中的 bound_sessions 与 setup_state
+        let simple_yaml = r#"
+schema: zeroflow/v1
+id: wt-reuse-demo
+name: 复用工作树测试流
+version: 1.0.0
+nodes:
+  - id: step1
+    order: 1
+    name: 执行步骤
+"#;
+        let reused_flow = backend
+            .svc_start_flow(
+                &ws.id,
+                simple_yaml,
+                serde_json::json!({ "user_request": "校验复用" }),
+                Some("flow-reuse-wt".into()),
+                Some(SessionWorktreeLaunchOption {
+                    mode: SessionWorktreeLaunchMode::Existing,
+                    base_ref: None,
+                    branch_name: None,
+                    existing_path: Some(wt_path_str.clone()),
+                    hint_text: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reused_flow.worktree_path.as_deref(), Some(wt_path_str.as_str()));
+
+        let all_wts = backend.svc_list_all_worktrees(None, true).unwrap();
+        let target_wt = all_wts
+            .iter()
+            .find(|w| crate::worktree::worktree_paths_equal(Path::new(&w.path), Path::new(&wt_path_str)))
+            .expect("list_all_worktrees 应包含新建的托管 Worktree");
+        assert_eq!(target_wt.workspace_name, "Worktree Demo");
+        assert_eq!(target_wt.bound_sessions.len(), 2);
+        assert_eq!(target_wt.setup_state, Some(WorktreeState::Ready));
+
+        // 5. 在 Worktree 内制造未合并提交与未提交文件，验证 inspect_worktree 与 remove_worktree_safe
+        let wt_dir = PathBuf::from(&wt_path_str);
+        fs::write(wt_dir.join("feature.txt"), "hello feature\n").unwrap();
+        run_git(&wt_dir, &["add", "feature.txt"]);
+        run_git(&wt_dir, &["commit", "-m", "add feature"]);
+        fs::write(wt_dir.join("dirty.txt"), "uncommitted\n").unwrap();
+
+        let insp = backend
+            .svc_inspect_worktree(&ws.id, &wt_path_str)
+            .await
+            .unwrap();
+        assert_eq!(insp.uncommitted_count, 1);
+        assert_eq!(insp.ahead_commits, 1);
+        assert!(!insp.merged_into_base);
+        assert!(insp.at_stake);
+        assert_eq!(insp.bound_sessions.len(), 2);
+
+        let rm_res = backend
+            .svc_remove_worktree_safe(&ws.id, &wt_path_str, WorktreeBranchAction::ForceDelete, true)
+            .await
+            .unwrap();
+        assert!(rm_res.removed_dir);
+        assert!(rm_res.deleted_branch);
+        assert!(rm_res.saved_ref.is_some());
+        assert!(rm_res.recover_command.is_some());
+        assert!(!wt_dir.exists());
+        // 绑定的两条会话均被标记为 removed
+        assert_eq!(
+            backend
+                .store
+                .get_flow(&chat_flow.flow_id)
+                .unwrap()
+                .worktree_state
+                .as_deref(),
+            Some("removed")
+        );
+        assert_eq!(
+            backend
+                .store
+                .get_flow(&reused_flow.flow_id)
+                .unwrap()
+                .worktree_state
+                .as_deref(),
+            Some("removed")
+        );
+
+        // 6. 外部误删目录后，读取 flow 自动感知矫正为 missing，再测试重建与切回主目录
+        let mut no_setup_cfg = backend.svc_get_workspace_worktree_config(&ws.id).unwrap();
+        no_setup_cfg.setup_command = None;
+        backend
+            .svc_save_workspace_worktree_config(&ws.id, no_setup_cfg)
+            .unwrap();
+
+        let missing_flow = backend
+            .svc_start_plain_chat(
+                &ws.id,
+                None,
+                None,
+                Some(SessionWorktreeLaunchOption {
+                    mode: SessionWorktreeLaunchMode::New,
+                    base_ref: Some("main".into()),
+                    branch_name: Some("feat/missing-case".into()),
+                    existing_path: None,
+                    hint_text: None,
+                }),
+            )
+            .await
+            .unwrap();
+        let missing_wt_path = missing_flow.worktree_path.clone().unwrap();
+        assert_eq!(missing_flow.worktree_state.as_deref(), Some("ready"));
+        fs::remove_dir_all(&missing_wt_path).unwrap();
+
+        // svc_list_flows 自动检测并持久化 missing
+        let listed_flows = backend.svc_list_flows(&ws.id).unwrap();
+        let detected = listed_flows
+            .iter()
+            .find(|f| f.flow_id == missing_flow.flow_id)
+            .unwrap();
+        assert_eq!(detected.worktree_state.as_deref(), Some("missing"));
+        assert_eq!(
+            backend
+                .store
+                .get_flow(&missing_flow.flow_id)
+                .unwrap()
+                .worktree_state
+                .as_deref(),
+            Some("missing")
+        );
+
+        // 重建 Worktree
+        let recreated = backend
+            .svc_recreate_session_worktree(
+                &ws.id,
+                &missing_flow.flow_id,
+                WorktreeRecreateMode::Recreate,
+            )
+            .await
+            .unwrap();
+        let recreated_path = recreated.worktree_path.clone().unwrap();
+        assert!(Path::new(&recreated_path).is_dir());
+        assert_eq!(recreated.worktree_state.as_deref(), Some("ready"));
+
+        // 回落主目录
+        let fallback_flow = backend
+            .svc_recreate_session_worktree(
+                &ws.id,
+                &missing_flow.flow_id,
+                WorktreeRecreateMode::FallbackMain,
+            )
+            .await
+            .unwrap();
+        assert!(fallback_flow.worktree_path.is_none());
+        assert!(fallback_flow.worktree_state.is_none());
+
+        // 7. 验证全部核心 Worktree RPC 闭环（protocol::dispatch_rpc）
+        let rpc_branches = crate::protocol::dispatch_rpc(
+            &backend,
+            "list_workspace_branches",
+            serde_json::json!({ "workspace_id": ws.id }),
+        )
+        .await
+        .expect("RPC list_workspace_branches 应成功");
+        assert_eq!(rpc_branches["current_branch"], "main");
+
+        let rpc_created = crate::protocol::dispatch_rpc(
+            &backend,
+            "create_worktree",
+            serde_json::json!({
+                "workspace_id": ws.id,
+                "spec": {
+                    "base_ref": "main",
+                    "branch_name": "feat/rpc-batch",
+                    "run_setup": false
+                }
+            }),
+        )
+        .await
+        .expect("RPC create_worktree 应成功");
+        let rpc_wt_path = rpc_created["worktree"]["path"]
+            .as_str()
+            .expect("返回应含 path")
+            .to_string();
+
+        let rpc_all = crate::protocol::dispatch_rpc(
+            &backend,
+            "list_all_worktrees",
+            serde_json::json!({ "workspace_id": null, "include_external": true }),
+        )
+        .await
+        .expect("RPC list_all_worktrees 应成功");
+        assert!(rpc_all
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["branch"] == "feat/rpc-batch"));
+
+        let rpc_insp = crate::protocol::dispatch_rpc(
+            &backend,
+            "inspect_worktree",
+            serde_json::json!({ "workspace_id": ws.id, "worktree_path": rpc_wt_path }),
+        )
+        .await
+        .expect("RPC inspect_worktree 应成功");
+        assert_eq!(rpc_insp["branch"], "feat/rpc-batch");
+
+        let rpc_batch = crate::protocol::dispatch_rpc(
+            &backend,
+            "batch_remove_worktrees",
+            serde_json::json!({
+                "items": [
+                    {
+                        "workspace_id": ws.id,
+                        "worktree_path": rpc_wt_path,
+                        "branch_action": "delete_if_merged",
+                        "force_remove_dir": false
+                    },
+                    {
+                        "workspace_id": ws.id,
+                        "worktree_path": recreated_path,
+                        "branch_action": "keep",
+                        "force_remove_dir": true
+                    }
+                ]
+            }),
+        )
+        .await
+        .expect("RPC batch_remove_worktrees 应成功");
+        assert_eq!(rpc_batch["succeeded"], 2);
+        assert_eq!(rpc_batch["failed"].as_array().unwrap().len(), 0);
+        assert_eq!(rpc_batch["preserved_branches"].as_array().unwrap().len(), 1);
+
+        let rpc_global = crate::protocol::dispatch_rpc(
+            &backend,
+            "get_worktree_global_settings",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("RPC get_worktree_global_settings 应成功");
+        assert_eq!(rpc_global["show_external_worktrees"], true);
+
+        let rpc_open_err = crate::protocol::dispatch_rpc(
+            &backend,
+            "open_path_in_file_manager",
+            serde_json::json!({ "path": repo_dir.display().to_string() }),
+        )
+        .await
+        .expect_err("远端 RPC 不应支持打开本地文件管理器");
+        assert!(rpc_open_err.contains("远端宿主不支持直接打开本地文件管理器"));
 
         backend.shutdown().await;
     }

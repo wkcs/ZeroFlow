@@ -212,11 +212,19 @@ pub async fn dispatch_rpc(
                 inputs: serde_json::Value,
                 #[serde(default)]
                 flow_id: Option<String>,
+                #[serde(default)]
+                worktree: Option<zf_contracts::model::SessionWorktreeLaunchOption>,
             }
             let p: P = parse_params(params)?;
             to_json(
                 backend
-                    .svc_start_flow(&p.workspace_id, &p.workflow_yaml, p.inputs, p.flow_id)
+                    .svc_start_flow(
+                        &p.workspace_id,
+                        &p.workflow_yaml,
+                        p.inputs,
+                        p.flow_id,
+                        p.worktree,
+                    )
                     .await?,
             )
         }
@@ -228,11 +236,18 @@ pub async fn dispatch_rpc(
                 runtime_id: Option<String>,
                 #[serde(default)]
                 model_id: Option<String>,
+                #[serde(default)]
+                worktree: Option<zf_contracts::model::SessionWorktreeLaunchOption>,
             }
             let p: P = parse_params(params)?;
             to_json(
                 backend
-                    .svc_start_plain_chat(&p.workspace_id, p.runtime_id.as_deref(), p.model_id.as_deref())
+                    .svc_start_plain_chat(
+                        &p.workspace_id,
+                        p.runtime_id.as_deref(),
+                        p.model_id.as_deref(),
+                        p.worktree,
+                    )
                     .await?,
             )
         }
@@ -1171,6 +1186,47 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.svc_get_metrics_summary(p.flow_id.as_deref())?)
         }
+        "get_usage_summary" => {
+            #[derive(Deserialize)]
+            struct P {
+                query: zf_usage::UsageSummaryQuery,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_get_usage_summary(p.query)?)
+        }
+        "get_usage_status" => to_json(backend.svc_get_usage_status()),
+        "trigger_usage_scan" => {
+            #[derive(Deserialize, Default)]
+            struct P {
+                #[serde(default)]
+                runtime_id: Option<String>,
+                #[serde(default)]
+                full_rebuild: bool,
+            }
+            let p: P = parse_optional_params(params)?;
+            to_json(
+                backend
+                    .svc_trigger_usage_scan(p.runtime_id, p.full_rebuild)
+                    .await?,
+            )
+        }
+        "save_usage_settings" => {
+            #[derive(Deserialize)]
+            struct P {
+                settings: zf_usage::UsageSettings,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_save_usage_settings(p.settings)?)
+        }
+        "export_usage_data" => {
+            #[derive(Deserialize)]
+            struct P {
+                format: zf_usage::ExportFormat,
+                query: zf_usage::UsageSummaryQuery,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_export_usage_data(p.format, p.query)?)
+        }
         "get_fleet_audit" => {
             #[derive(Deserialize)]
             struct P {
@@ -1338,6 +1394,157 @@ pub async fn dispatch_rpc(
             }
             let p: P = parse_params(params)?;
             to_json(backend.svc_list_workspace_worktrees(&p.workspace_id)?)
+        }
+        "list_all_worktrees" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                workspace_id: Option<String>,
+                #[serde(default)]
+                include_external: Option<bool>,
+            }
+            let p: P = parse_optional_params(params)?;
+            to_json(backend.svc_list_all_worktrees(
+                p.workspace_id.as_deref(),
+                p.include_external.unwrap_or(true),
+            )?)
+        }
+        "list_workspace_branches" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_list_workspace_branches(&p.workspace_id)?)
+        }
+        "switch_workspace_branch" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                branch: String,
+                #[serde(default)]
+                create_new: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_switch_workspace_branch(
+                &p.workspace_id,
+                &p.branch,
+                p.create_new,
+            )?)
+        }
+        "create_worktree" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                #[serde(default)]
+                spec: zf_contracts::model::WorktreeCreateSpec,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_create_worktree(&p.workspace_id, p.spec)?)
+        }
+        "inspect_worktree" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                worktree_path: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_inspect_worktree(&p.workspace_id, &p.worktree_path)
+                    .await?,
+            )
+        }
+        "remove_worktree_safe" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                worktree_path: String,
+                branch_action: zf_contracts::model::WorktreeBranchAction,
+                #[serde(default)]
+                force_remove_dir: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_remove_worktree_safe(
+                        &p.workspace_id,
+                        &p.worktree_path,
+                        p.branch_action,
+                        p.force_remove_dir,
+                    )
+                    .await?,
+            )
+        }
+        "batch_remove_worktrees" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                items: Vec<zf_contracts::model::BatchWorktreeRemoveItem>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_batch_remove_worktrees(p.items).await?)
+        }
+        "recreate_session_worktree" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                mode: zf_contracts::model::WorktreeRecreateMode,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_recreate_session_worktree(&p.workspace_id, &p.flow_id, p.mode)
+                    .await?,
+            )
+        }
+        "retry_worktree_setup" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                worktree_path: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_retry_worktree_setup(&p.workspace_id, &p.worktree_path)?)
+        }
+        "get_worktree_setup_log" => {
+            #[derive(Deserialize)]
+            struct P {
+                worktree_path: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_get_worktree_setup_log(&p.worktree_path)?)
+        }
+        "get_workspace_worktree_config" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_get_workspace_worktree_config(&p.workspace_id)?)
+        }
+        "save_workspace_worktree_config" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                config: zf_contracts::model::WorkspaceWorktreeConfig,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_save_workspace_worktree_config(&p.workspace_id, p.config)?)
+        }
+        "get_worktree_global_settings" => to_json(backend.svc_get_worktree_global_settings()?),
+        "save_worktree_global_settings" => {
+            #[derive(Deserialize)]
+            struct P {
+                settings: zf_contracts::model::WorktreeGlobalSettings,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_save_worktree_global_settings(p.settings)?)
+        }
+        "open_path_in_file_manager" => {
+            // 远端宿主无本机桌面环境，返回明确提示避免在远端机器误弹窗
+            Err("远端宿主不支持直接打开本地文件管理器".to_string())
         }
         "merge_worktree" => {
             #[derive(Deserialize)]

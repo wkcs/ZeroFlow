@@ -192,6 +192,7 @@ nodes:
             &loaded_yaml,
             serde_json::json!({ "requirement": "桌面闭环" }),
             Some("flow-ui-001".into()),
+            None,
         )
         .await
         .unwrap();
@@ -346,6 +347,7 @@ nodes:
             custom_yaml,
             serde_json::json!({ "requirement": "待删除测试流" }),
             Some("flow-ui-del".into()),
+            None,
         )
         .await
         .unwrap();
@@ -701,6 +703,7 @@ nodes:
             wf_yaml,
             serde_json::json!({}),
             Some("flow-att-001".into()),
+            None,
         )
         .await
         .unwrap();
@@ -876,6 +879,7 @@ nodes:
             yaml,
             serde_json::json!({}),
             Some("flow-apr-tool-01".into()),
+            None,
         )
         .await
         .unwrap();

@@ -83,6 +83,10 @@ import {
   getOrchestrationModeLabel,
 } from "../components/flow/FlowLaunchForm";
 import {
+  WorktreeSessionBadge,
+  WorktreeSessionBanner,
+} from "../components/worktree/WorktreeSessionBadge";
+import {
   Badge,
   Button,
   Card,
@@ -143,6 +147,8 @@ interface Props {
   onAgentsUpdated?: (next: AgentProfile[]) => void;
   onFlowForked?: (flow: FlowRecord) => void;
   onOpenPlaybookInStudio?: (workflowYaml: string, publishedEntryKey?: string | null) => void;
+  /** 会话绑定的 Worktree 状态或目录发生变更时通知外层刷新侧栏与列表 */
+  onWorktreeChanged?: () => void;
 }
 
 const LIVE_TRANSIENT_NODE_STATUSES = new Set([
@@ -255,6 +261,7 @@ export function FlowDetailView({
   onAgentsUpdated,
   onFlowForked,
   onOpenPlaybookInStudio,
+  onWorktreeChanged,
 }: Props) {
   const [detail, setDetail] = useState<FlowDetail | null>(null);
   const [recovering, setRecovering] = useState(false);
@@ -776,7 +783,7 @@ export function FlowDetailView({
     handleAddBrowserNewTab,
   ]);
 
-  // 支持从运行态势大盘或决策收件箱直跳具体节点轨迹
+  // 支持从总览或收件箱直跳具体节点轨迹
   useEffect(() => {
     if (!focusNodeKey || !detail) return;
     const found = detail.nodes.find((n) => n.node_key === focusNodeKey);
@@ -921,6 +928,12 @@ export function FlowDetailView({
 
     void subscribeTauriEvent<string>("zeroflow://approval-updated", (fid) => {
       if (active && (fid === flowId || fid === "*")) {
+        void loadAll();
+      }
+    }).then(registerCleanup);
+
+    void subscribeTauriEvent("zeroflow://worktree-updated", () => {
+      if (active) {
         void loadAll();
       }
     }).then(registerCleanup);
@@ -1843,6 +1856,15 @@ export function FlowDetailView({
     [flowId, onFlowForked, workspaceId]
   );
 
+  const effectiveRootPath = useMemo(() => {
+    const wtPath = detail?.flow.worktree_path;
+    const wtState = detail?.flow.worktree_state;
+    if (wtPath && wtState !== "removed" && wtState !== "missing") {
+      return wtPath;
+    }
+    return activeWorkspace?.root_path ?? "";
+  }, [detail?.flow.worktree_path, detail?.flow.worktree_state, activeWorkspace?.root_path]);
+
   if (!detail) {
     return (
       <Card padding="lg" style={{ margin: "32px auto", maxWidth: 360 }}>
@@ -2395,8 +2417,8 @@ export function FlowDetailView({
       case "files":
         return (
           <WorkspaceFileTreePane
-            key={activeWorkspace?.root_path ?? "empty"}
-            rootPath={activeWorkspace?.root_path ?? ""}
+            key={effectiveRootPath || "empty"}
+            rootPath={effectiveRootPath}
             workspaceName={activeWorkspace?.name ?? "workspace"}
             activeFilePath={
               browserTabs.find((t) => t.id === activeBrowserTabId)?.filePath ?? null
@@ -2408,6 +2430,7 @@ export function FlowDetailView({
       case "file":
         return (
           <WorkspaceFileViewerPane
+            key={`${tabItem.filePath ?? ""}::${effectiveRootPath}`}
             filePath={tabItem.filePath ?? ""}
             relPath={tabItem.relPath ?? tabItem.title}
             workspaceName={activeWorkspace?.name ?? "workspace"}
@@ -2417,8 +2440,9 @@ export function FlowDetailView({
       case "terminal":
         return (
           <WorkspaceTerminalPane
+            key={`${tabItem.sessionId ?? `term:${flowId}:1`}::${effectiveRootPath}`}
             sessionId={tabItem.sessionId ?? `term:${flowId}:1`}
-            initialCwd={activeWorkspace?.root_path ?? ""}
+            initialCwd={effectiveRootPath}
             isActive={isVisible && browserOpen && tabActive}
             onNewTerminal={handleAddTerminalTab}
           />
@@ -2466,7 +2490,7 @@ export function FlowDetailView({
         }));
         return (
           <BrowserNewTabPane
-            rootPath={activeWorkspace?.root_path ?? ""}
+            rootPath={effectiveRootPath}
             artifactCount={groupedArtifacts.length}
             traceNodes={traceNodes}
             pluginDrawerSlots={pluginDrawerSlots}
@@ -2526,6 +2550,14 @@ export function FlowDetailView({
                   >
                     {detail.flow.workflow_name}
                   </strong>
+                  <WorktreeSessionBadge
+                    workspaceId={workspaceId}
+                    flow={detail.flow}
+                    onWorktreeChanged={() => {
+                      void loadAll();
+                      onWorktreeChanged?.();
+                    }}
+                  />
                   <StatusBadge status={flowDisplayStatus} />
                   {(() => {
                     const orchMode = extractWorkflowOrchestrationMode(detail.flow.workflow_yaml);
@@ -2648,7 +2680,18 @@ export function FlowDetailView({
               </div>
             </div>
           </SheetHeader>
-          <div className="zf-flow-chat-body">{renderChatPaneBody()}</div>
+          <div className="zf-flow-chat-body">
+            <WorktreeSessionBanner
+              workspaceId={workspaceId}
+              flow={detail.flow}
+              onFlowUpdated={(updated) => {
+                setDetail((prev) => (prev ? { ...prev, flow: updated } : prev));
+                onWorktreeChanged?.();
+                void loadAll();
+              }}
+            />
+            {renderChatPaneBody()}
+          </div>
         </Sheet>
       )}
 

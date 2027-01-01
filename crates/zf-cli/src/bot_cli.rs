@@ -2661,7 +2661,7 @@ pub async fn run_ctl_command(
                 let builtins = resolve_or_materialize_builtins_root(&dir)?;
                 let backend = WorkbenchBackend::boot(dir, builtins).await?;
                 let out = backend
-                    .svc_start_flow(workspace, &yaml, inputs_val, None)
+                    .svc_start_flow(workspace, &yaml, inputs_val, None, None)
                     .await
                     .map_err(|e| anyhow!(e))?;
                 backend.shutdown_shared().await;
@@ -2694,7 +2694,7 @@ pub async fn run_ctl_command(
                 let builtins = resolve_or_materialize_builtins_root(&dir)?;
                 let backend = WorkbenchBackend::boot(dir, builtins).await?;
                 let out = backend
-                    .svc_start_plain_chat(workspace, runtime.as_deref(), model.as_deref())
+                    .svc_start_plain_chat(workspace, runtime.as_deref(), model.as_deref(), None)
                     .await
                     .map_err(|e| anyhow!(e))?;
                 backend.shutdown_shared().await;

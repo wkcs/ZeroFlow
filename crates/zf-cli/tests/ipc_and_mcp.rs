@@ -43,6 +43,7 @@ async fn ipc_rbac_minimal_ui_mcp_and_migrated_tool_errors() {
             hooks: Vec::new(),
             cli_tools: vec!["zf".into()],
             env: Default::default(),
+            worktree_config: Default::default(),
             created_at: Utc::now().to_rfc3339(),
         })
         .unwrap();
@@ -79,6 +80,10 @@ nodes:
             active_node_key: Some("clarify".into()),
             total_reworks: 0,
             total_human_turns: 0,
+            worktree_path: None,
+            worktree_branch: None,
+            worktree_base: None,
+            worktree_state: None,
             created_at: Utc::now().to_rfc3339(),
             updated_at: Utc::now().to_rfc3339(),
         })

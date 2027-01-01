@@ -58,6 +58,7 @@ import type {
   EvalCaseRecord,
   EvalSuiteReport,
   ExportCustomAssetPluginInput,
+  ExportFormat,
   ExportPluginBundleInput,
   ExportPluginBundleResult,
   FleetAuditBundle,
@@ -135,13 +136,30 @@ import type {
   TimeTravelForkRequest,
   TranscriptItemRecord,
   UiSlotKind,
+  UsageSettings,
+  UsageStatusPayload,
+  UsageSummaryPayload,
+  UsageSummaryQuery,
+  BatchWorktreeRemoveItem,
+  BatchWorktreeRemoveResult,
+  SessionWorktreeLaunchOption,
   WatchdogHealthItem,
   WindowContext,
+  WorktreeBranchAction,
+  WorktreeCreateResult,
+  WorktreeCreateSpec,
+  WorktreeGlobalSettings,
   WorktreeInfo,
+  WorktreeInspection,
   WorktreeMergeOutcome,
+  WorktreeRecreateMode,
+  WorktreeRemoveResult,
+  WorktreeSetupState,
   WorkflowValidationResult,
+  WorkspaceBranchSnapshot,
   WorkspaceConfigInput,
   WorkspaceRecord,
+  WorkspaceWorktreeConfig,
 } from "./types";
 
 export function isTauriEnv(): boolean {
@@ -301,20 +319,33 @@ export const api = {
     workspaceId: string,
     workflowYaml: string,
     inputs: Record<string, unknown>,
-    flowId?: string
+    flowId?: string,
+    worktree?: SessionWorktreeLaunchOption | null
   ) =>
     isTauriEnv()
-      ? call<FlowRecord>("start_flow", { workspaceId, workflowYaml, inputs, flowId })
-      : mockBackend.startFlow(workspaceId, workflowYaml, inputs, flowId),
+      ? call<FlowRecord>("start_flow", {
+          workspaceId,
+          workflowYaml,
+          inputs,
+          flowId,
+          worktree: worktree ?? null,
+        })
+      : mockBackend.startFlow(workspaceId, workflowYaml, inputs, flowId, worktree ?? null),
   /** 创建非工作流模式「普通对话」会话（直接透传给原生 Runtime，不注入 Agent / Skill / Hook / MCP） */
-  startPlainChat: (workspaceId: string, runtimeId?: string, modelId?: string) =>
+  startPlainChat: (
+    workspaceId: string,
+    runtimeId?: string,
+    modelId?: string,
+    worktree?: SessionWorktreeLaunchOption | null
+  ) =>
     isTauriEnv()
       ? call<FlowRecord>("start_plain_chat", {
           workspaceId,
           runtimeId: runtimeId ?? null,
           modelId: modelId ?? null,
+          worktree: worktree ?? null,
         })
-      : mockBackend.startPlainChat(workspaceId, runtimeId, modelId),
+      : mockBackend.startPlainChat(workspaceId, runtimeId, modelId, worktree ?? null),
   getFlowDetail: (workspaceId: string, flowId: string) =>
     isTauriEnv()
       ? call<FlowDetail>("get_flow_detail", { workspaceId, flowId })
@@ -806,6 +837,34 @@ export const api = {
       ? call<FlowMetricsSummary>("get_metrics_summary", { flowId: flowId ?? null })
       : mockBackend.getMetricsSummary(flowId ?? null),
 
+  getUsageSummary: (query: UsageSummaryQuery) =>
+    isTauriEnv()
+      ? call<UsageSummaryPayload>("get_usage_summary", { query })
+      : mockBackend.getUsageSummary(query),
+
+  getUsageStatus: () =>
+    isTauriEnv()
+      ? call<UsageStatusPayload>("get_usage_status")
+      : mockBackend.getUsageStatus(),
+
+  triggerUsageScan: (runtimeId?: string | null, fullRebuild = false) =>
+    isTauriEnv()
+      ? call<UsageStatusPayload>("trigger_usage_scan", {
+          runtimeId: runtimeId ?? null,
+          fullRebuild,
+        })
+      : mockBackend.triggerUsageScan(runtimeId ?? null, fullRebuild),
+
+  saveUsageSettings: (settings: UsageSettings) =>
+    isTauriEnv()
+      ? call<UsageStatusPayload>("save_usage_settings", { settings })
+      : mockBackend.saveUsageSettings(settings),
+
+  exportUsageData: (format: ExportFormat, query: UsageSummaryQuery) =>
+    isTauriEnv()
+      ? call<string>("export_usage_data", { format, query })
+      : mockBackend.exportUsageData(format, query),
+
   getFleetAudit: (params?: {
     workspaceId?: string | null;
     workflowId?: string | null;
@@ -910,6 +969,120 @@ export const api = {
     isTauriEnv()
       ? call<WorktreeInfo[]>("list_workspace_worktrees", { workspaceId })
       : mockBackend.listWorkspaceWorktrees(workspaceId),
+
+  /** 跨项目或按项目列出全部 Worktree（可控制是否包含外部手动创建的工作树） */
+  listAllWorktrees: (workspaceId?: string | null, includeExternal = true) =>
+    isTauriEnv()
+      ? call<WorktreeInfo[]>("list_all_worktrees", {
+          workspaceId: workspaceId ?? null,
+          includeExternal,
+        })
+      : mockBackend.listAllWorktrees(workspaceId ?? null, includeExternal),
+
+  /** 获取项目分支快照（当前分支、本地/远端分支列表与默认基线） */
+  listWorkspaceBranches: (workspaceId: string) =>
+    isTauriEnv()
+      ? call<WorkspaceBranchSnapshot>("list_workspace_branches", { workspaceId })
+      : mockBackend.listWorkspaceBranches(workspaceId),
+
+  /** 在项目主目录切换或创建本地分支 */
+  switchWorkspaceBranch: (workspaceId: string, branch: string, createNew = false) =>
+    isTauriEnv()
+      ? call<{ branch: string }>("switch_workspace_branch", {
+          workspaceId,
+          branch,
+          createNew,
+        })
+      : mockBackend.switchWorkspaceBranch(workspaceId, branch, createNew),
+
+  /** 按项目配置创建独立 Worktree（含共享目录、拷贝与异步 Setup） */
+  createWorktree: (workspaceId: string, spec: WorktreeCreateSpec) =>
+    isTauriEnv()
+      ? call<WorktreeCreateResult>("create_worktree", { workspaceId, spec })
+      : mockBackend.createWorktree(workspaceId, spec),
+
+  /** 删除前体检 Worktree 状态（未提交改动、领先提交、绑定会话与活跃终端） */
+  inspectWorktree: (workspaceId: string, worktreePath: string) =>
+    isTauriEnv()
+      ? call<WorktreeInspection>("inspect_worktree", { workspaceId, worktreePath })
+      : mockBackend.inspectWorktree(workspaceId, worktreePath),
+
+  /** 安全移除 Worktree（自动关闭目录占用终端，支持保留分支与未合并强删快照保护） */
+  removeWorktreeSafe: (
+    workspaceId: string,
+    worktreePath: string,
+    branchAction: WorktreeBranchAction,
+    forceRemoveDir = false
+  ) =>
+    isTauriEnv()
+      ? call<WorktreeRemoveResult>("remove_worktree_safe", {
+          workspaceId,
+          worktreePath,
+          branchAction,
+          forceRemoveDir,
+        })
+      : mockBackend.removeWorktreeSafe(workspaceId, worktreePath, branchAction, forceRemoveDir),
+
+  /** 批量安全移除多个 Worktree 并汇总释放与分支保护结果 */
+  batchRemoveWorktrees: (items: BatchWorktreeRemoveItem[]) =>
+    isTauriEnv()
+      ? call<BatchWorktreeRemoveResult>("batch_remove_worktrees", { items })
+      : mockBackend.batchRemoveWorktrees(items),
+
+  /** 当会话绑定的工作树目录被外部删除时，重建或切回项目主目录 */
+  recreateSessionWorktree: (
+    workspaceId: string,
+    flowId: string,
+    mode: WorktreeRecreateMode
+  ) =>
+    isTauriEnv()
+      ? call<FlowRecord>("recreate_session_worktree", { workspaceId, flowId, mode })
+      : mockBackend.recreateSessionWorktree(workspaceId, flowId, mode),
+
+  /** 重试执行 Worktree 初始化 Setup 脚本 */
+  retryWorktreeSetup: (workspaceId: string, worktreePath: string) =>
+    isTauriEnv()
+      ? call<WorktreeSetupState>("retry_worktree_setup", { workspaceId, worktreePath })
+      : mockBackend.retryWorktreeSetup(workspaceId, worktreePath),
+
+  /** 查询指定 Worktree 的 Setup 执行状态与日志尾部 */
+  getWorktreeSetupLog: (worktreePath: string) =>
+    isTauriEnv()
+      ? call<WorktreeSetupState>("get_worktree_setup_log", { worktreePath })
+      : mockBackend.getWorktreeSetupLog(worktreePath),
+
+  /** 读取项目级 Worktree 配置 */
+  getWorkspaceWorktreeConfig: (workspaceId: string) =>
+    isTauriEnv()
+      ? call<WorkspaceWorktreeConfig>("get_workspace_worktree_config", { workspaceId })
+      : mockBackend.getWorkspaceWorktreeConfig(workspaceId),
+
+  /** 保存项目级 Worktree 配置 */
+  saveWorkspaceWorktreeConfig: (workspaceId: string, config: WorkspaceWorktreeConfig) =>
+    isTauriEnv()
+      ? call<WorkspaceWorktreeConfig>("save_workspace_worktree_config", {
+          workspaceId,
+          config,
+        })
+      : mockBackend.saveWorkspaceWorktreeConfig(workspaceId, config),
+
+  /** 读取全局 Worktree 托管设置 */
+  getWorktreeGlobalSettings: () =>
+    isTauriEnv()
+      ? call<WorktreeGlobalSettings>("get_worktree_global_settings")
+      : mockBackend.getWorktreeGlobalSettings(),
+
+  /** 保存全局 Worktree 托管设置 */
+  saveWorktreeGlobalSettings: (settings: WorktreeGlobalSettings) =>
+    isTauriEnv()
+      ? call<WorktreeGlobalSettings>("save_worktree_global_settings", { settings })
+      : mockBackend.saveWorktreeGlobalSettings(settings),
+
+  /** 在系统文件管理器中打开本地目录或文件 */
+  openPathInFileManager: (path: string) =>
+    isTauriEnv()
+      ? call<void>("open_path_in_file_manager", { path })
+      : mockBackend.openPathInFileManager(path),
 
   mergeWorktree: (workspaceId: string, worktreePath: string, targetBranch: string) =>
     isTauriEnv()

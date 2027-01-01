@@ -48,6 +48,7 @@
   --zf-sidebar-collapsed-w: var(--zf-sheet-gap);
   /* 页面居中容器规范 */
   --zf-page-max-w: 1120px;
+  --zf-usage-max-w: 1180px;
   --zf-list-max-w: 980px;
   --zf-page-gutter: clamp(24px, 4vw, 44px);
   /* Windows / Linux 极简右上角窗口控制区宽度预留 */
@@ -192,6 +193,36 @@
   --zf-chat-mention-me-fg: #ff9a9e;
   --zf-unread-bg: #d94136;
   --zf-unread-fg: #ffffff;
+
+  /* 用量图表语义令牌（暗色：低饱和高辨识，适配全部 5 套主题） */
+  --zf-chart-series-1: #6398e8;
+  --zf-chart-series-2: #9d89d6;
+  --zf-chart-series-3: #4fb39a;
+  --zf-chart-series-4: #dca14b;
+  --zf-chart-series-5: #7c8aa6;
+  --zf-chart-series-6: #dc8266;
+  --zf-chart-series-7: #91b36b;
+  --zf-chart-series-8: #c47e94;
+  --zf-chart-other: #5b606b;
+
+  /* 缓存四段构成色（读取 / 输入 / 输出 / 推理） */
+  --zf-chart-cache-read: #52b78a;
+  --zf-chart-cache-input: #689be8;
+  --zf-chart-cache-output: #dea44e;
+  --zf-chart-cache-reasoning: #a38ddb;
+
+  /* 近 12 个月活动热力图 5 阶单色调阶梯（暗色温润赤陶） */
+  --zf-chart-heat-0: rgba(255, 255, 255, 0.055);
+  --zf-chart-heat-1: #4b2d22;
+  --zf-chart-heat-2: #7b442d;
+  --zf-chart-heat-3: #b0623f;
+  --zf-chart-heat-4: #df8a5e;
+
+  /* 图表辅助线、高亮带与静音柱体 */
+  --zf-chart-grid: rgba(255, 255, 255, 0.07);
+  --zf-chart-avg-line: rgba(255, 255, 255, 0.3);
+  --zf-chart-peak-band: rgba(223, 138, 94, 0.13);
+  --zf-chart-bar-muted: rgba(255, 255, 255, 0.14);
 }
 
 [data-mode="light"] {
@@ -266,6 +297,36 @@
   --zf-chat-mention-me-fg: #a82c24;
   --zf-unread-bg: #dc3f3a;
   --zf-unread-fg: #ffffff;
+
+  /* 用量图表语义令牌（亮色：低饱和高辨识，适配全部 5 套主题） */
+  --zf-chart-series-1: #3b73c4;
+  --zf-chart-series-2: #7e66b8;
+  --zf-chart-series-3: #2d917a;
+  --zf-chart-series-4: #cc8a2e;
+  --zf-chart-series-5: #5b6685;
+  --zf-chart-series-6: #c46447;
+  --zf-chart-series-7: #6d8f4a;
+  --zf-chart-series-8: #a35e74;
+  --zf-chart-other: #b8bcc4;
+
+  /* 缓存四段构成色（读取 / 输入 / 输出 / 推理） */
+  --zf-chart-cache-read: #34966e;
+  --zf-chart-cache-input: #4a7fd1;
+  --zf-chart-cache-output: #cf8a32;
+  --zf-chart-cache-reasoning: #856bc2;
+
+  /* 近 12 个月活动热力图 5 阶单色调阶梯（亮色温润赤陶） */
+  --zf-chart-heat-0: rgba(0, 0, 0, 0.05);
+  --zf-chart-heat-1: #f4d8c8;
+  --zf-chart-heat-2: #e6ac8d;
+  --zf-chart-heat-3: #d27c54;
+  --zf-chart-heat-4: #a94f2b;
+
+  /* 图表辅助线、高亮带与静音柱体 */
+  --zf-chart-grid: rgba(0, 0, 0, 0.06);
+  --zf-chart-avg-line: rgba(0, 0, 0, 0.28);
+  --zf-chart-peak-band: rgba(208, 120, 72, 0.11);
+  --zf-chart-bar-muted: rgba(0, 0, 0, 0.11);
 }
 
 /* ==========================================================================
