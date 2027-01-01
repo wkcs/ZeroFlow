@@ -590,7 +590,7 @@ impl Adapter for ClaudeRuntimeImpl {
         let Some(bin) = resolve_claude_binary_with_env(binary_path.as_deref(), &env) else {
             return Ok(Vec::new());
         };
-        let primary = probe_control_init(&bin, cwd.as_deref(), &env)
+        let primary = probe_control_init(&bin, cwd.as_deref(), &env, Duration::from_secs(6))
             .await
             .map(|c| c.slash_commands)
             .filter(|cmds| !cmds.is_empty())
@@ -662,17 +662,15 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
         .iter()
         .map(|kv| (kv.key.clone(), kv.value.clone()))
         .collect();
-    let cli_version = read_cli_version_raw(
-        Path::new(&bin_path),
-        &["--version"],
-        &env_pairs,
-        Duration::from_secs(5),
-    )
-    .await
-    .and_then(|raw| SemVer::parse(&raw).map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch)));
-
-    let auth_info = read_auth_status(&bin_path, env).await;
-    let ctrl_probe = probe_control_init(&bin_path, None, env).await;
+    // 三个只读探测并行执行，共享单一 6s 预算，避免串行叠加超过 WIT probe `@timeout(10s)`。
+    let probe_budget = Duration::from_secs(6);
+    let (cli_version_raw, auth_info, ctrl_probe) = tokio::join!(
+        read_cli_version_raw(Path::new(&bin_path), &["--version"], &env_pairs, probe_budget),
+        read_auth_status(&bin_path, env, probe_budget),
+        probe_control_init(&bin_path, None, env, probe_budget),
+    );
+    let cli_version = cli_version_raw
+        .and_then(|raw| SemVer::parse(&raw).map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch)));
 
     let (permission_modes, default_permission_mode) = resolve_claude_permission_modes(
         ctrl_probe.as_ref().map(|c| &c.raw_response),
@@ -686,10 +684,8 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
         .and_then(|c| c.version.clone())
         .or(cli_version);
 
-    let has_env_token = env.iter().any(|kv| {
-        matches!(kv.key.as_str(), "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN")
-            && !kv.value.trim().is_empty()
-    });
+    let has_env_token = has_non_empty_env_key(env, "ANTHROPIC_API_KEY")
+        || has_non_empty_env_key(env, "ANTHROPIC_AUTH_TOKEN");
 
     let auth = resolve_claude_auth_status(
         auth_info.as_ref(),
@@ -762,6 +758,16 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
     }
 }
 
+/// 大小写无关读取环境变量是否非空（优先尊重显式传入的空串覆写，未传时回退宿主环境）。
+fn has_non_empty_env_key(env: &[EnvPair], key: &str) -> bool {
+    match env.iter().rev().find(|kv| kv.key.eq_ignore_ascii_case(key)) {
+        Some(kv) => !kv.value.trim().is_empty(),
+        None => std::env::var(key)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty()),
+    }
+}
+
 struct AuthProbe {
     logged_in: Option<bool>,
     label: Option<String>,
@@ -805,20 +811,16 @@ fn resolve_claude_auth_status(
     }
 }
 
-async fn read_auth_status(bin: &str, env: &[EnvPair]) -> Option<AuthProbe> {
+async fn read_auth_status(bin: &str, env: &[EnvPair], timeout: Duration) -> Option<AuthProbe> {
     let mut env_pairs: Vec<(String, String)> = env
         .iter()
         .map(|kv| (kv.key.clone(), kv.value.clone()))
         .collect();
     env_pairs.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()));
     env_pairs.push(("DISABLE_AUTOUPDATER".into(), "1".into()));
-    let (_status, stdout, _stderr) = run_isolated_probe_command(
-        Path::new(bin),
-        &["auth", "status"],
-        &env_pairs,
-        Duration::from_secs(5),
-    )
-    .await?;
+    let (_status, stdout, _stderr) =
+        run_isolated_probe_command(Path::new(bin), &["auth", "status"], &env_pairs, timeout)
+            .await?;
     let val: Value = serde_json::from_str(stdout.trim()).ok()?;
     let logged_in = val.get("loggedIn").and_then(|v| v.as_bool());
     let email = val.get("email").and_then(|v| v.as_str());
@@ -856,6 +858,7 @@ async fn probe_control_init(
     bin: &str,
     cwd: Option<&str>,
     env: &[EnvPair],
+    timeout: Duration,
 ) -> Option<ControlInitProbe> {
     let (_stage_guard, empty_mcp, passive_settings) = prepare_passive_probe_stage().ok()?;
 
@@ -905,7 +908,7 @@ async fn probe_control_init(
     stdin.flush().await.ok()?;
 
     let mut lines = BufReader::new(stdout).lines();
-    let result = tokio::time::timeout(Duration::from_secs(8), async {
+    let result = tokio::time::timeout(timeout, async {
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -1006,7 +1009,9 @@ fn find_fast_mode_in_available_options(obj: &Value) -> Option<Option<String>> {
 
 /// 仅当 `initialize` 响应或模型条目真实声明支持 `fastMode` 时构造 `OptionDescriptor`。
 fn extract_claude_fast_mode_option(inner: &Value, model: &Value) -> Option<OptionDescriptor> {
-    if model.get("supportsFastMode").and_then(Value::as_bool) == Some(false) {
+    if model.get("supportsFastMode").and_then(Value::as_bool) == Some(false)
+        || inner.get("fastMode") == Some(&Value::Bool(false))
+    {
         return None;
     }
 
@@ -1250,6 +1255,8 @@ fn merge_slash_commands(
             }
             if existing.argument_hint.is_none() && cmd.argument_hint.is_some() {
                 existing.argument_hint = cmd.argument_hint;
+                // 仅在真正回填参数提示时继承 insert_only，避免重复项把可执行主命令误翻为仅插入模板。
+                existing.insert_only |= cmd.insert_only;
             }
             if existing.source.is_none() && cmd.source.is_some() {
                 existing.source = cmd.source;
@@ -1257,7 +1264,6 @@ fn merge_slash_commands(
             if cmd.kind == "mcp_prompt" {
                 existing.kind = "mcp_prompt".to_string();
             }
-            existing.insert_only |= cmd.insert_only;
             for alias in cmd.aliases {
                 if !alias.eq_ignore_ascii_case(&existing.name)
                     && !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias))

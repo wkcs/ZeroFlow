@@ -214,6 +214,8 @@ fn merge_codebuddy_slash_commands(
             }
             if existing.argument_hint.is_none() && cmd.argument_hint.is_some() {
                 existing.argument_hint = cmd.argument_hint;
+                // 仅在真正回填参数提示时继承 insert_only，避免重复项把可执行主命令误翻为仅插入模板。
+                existing.insert_only |= cmd.insert_only;
             }
             if existing.source.is_none() && cmd.source.is_some() {
                 existing.source = cmd.source;
@@ -221,7 +223,6 @@ fn merge_codebuddy_slash_commands(
             if cmd.kind == "mcp_prompt" {
                 existing.kind = "mcp_prompt".to_string();
             }
-            existing.insert_only |= cmd.insert_only;
             for alias in cmd.aliases {
                 if !alias.eq_ignore_ascii_case(&existing.name)
                     && !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias))

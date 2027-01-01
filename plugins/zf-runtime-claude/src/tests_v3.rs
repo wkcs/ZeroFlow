@@ -1635,10 +1635,11 @@ async fn claude_probe_exposes_fast_mode_option_only_when_initialize_declares_it(
         .iter()
         .all(|m| m.options.iter().all(|o| o.id != "fast_mode")));
 
-    // 3. initialize 显式 fastMode: false 亦不得误暴露。
+    // 3. initialize 显式 fastMode: false（即使同时带 fastModeState: "on"）亦不得误暴露。
     let false_fast_json = json!({
         "claude_code_version": "2.2.0",
         "fastMode": false,
+        "fastModeState": "on",
         "models": [{"value": "claude-sonnet-4-5", "displayName": "Claude Sonnet 4.5"}]
     })
     .to_string();
@@ -1897,10 +1898,21 @@ async fn claude_auth_status_distinguishes_authenticated_unauthenticated_and_unkn
     let tmp = tempfile::tempdir().unwrap();
     let cfg_dir = tmp.path().join("claude-cfg");
     std::fs::create_dir_all(&cfg_dir).unwrap();
-    let base_env = vec![EnvPair {
-        key: "CLAUDE_CONFIG_DIR".into(),
-        value: cfg_dir.display().to_string(),
-    }];
+    let base_env = vec![
+        EnvPair {
+            key: "CLAUDE_CONFIG_DIR".into(),
+            value: cfg_dir.display().to_string(),
+        },
+        // 显式置空覆写，防止宿主机 shell 环境变量影响离线认证测试判定。
+        EnvPair {
+            key: "ANTHROPIC_API_KEY".into(),
+            value: String::new(),
+        },
+        EnvPair {
+            key: "ANTHROPIC_AUTH_TOKEN".into(),
+            value: String::new(),
+        },
+    ];
     let empty_init = json!({"claude_code_version": "2.2.0", "models": []}).to_string();
 
     // 1. 已登录
@@ -1963,4 +1975,54 @@ async fn claude_auth_status_distinguishes_authenticated_unauthenticated_and_unkn
         .unwrap();
     assert_eq!(info_err.auth.state, AuthState::Unknown);
     assert_eq!(info_err.auth.login_hint.as_deref(), Some("claude login"));
+}
+
+#[test]
+fn claude_merge_slash_commands_preserves_primary_insert_only_when_hint_present() {
+    let primary = vec![SlashCommandDescriptor {
+        name: "compact".into(),
+        description: Some("Compact context".into()),
+        argument_hint: Some("[focus]".into()),
+        kind: "command".into(),
+        source: Some("builtin".into()),
+        aliases: Vec::new(),
+        insert_only: false,
+    }];
+    let local = vec![SlashCommandDescriptor {
+        name: "compact".into(),
+        description: Some("Local compact".into()),
+        argument_hint: Some("{{focus}}".into()),
+        kind: "command".into(),
+        source: Some("project".into()),
+        aliases: Vec::new(),
+        insert_only: true,
+    }];
+    let merged = crate::merge_slash_commands(primary, local);
+    assert_eq!(merged.len(), 1);
+    assert!(!merged[0].insert_only, "主命令已有 argument_hint 时不得被重复项翻转为 insert_only");
+    assert_eq!(merged[0].argument_hint.as_deref(), Some("[focus]"));
+
+    // 当主命令缺少 argument_hint 且被副项回填时，按规则继承 insert_only。
+    let primary_missing_hint = vec![SlashCommandDescriptor {
+        name: "deploy".into(),
+        description: Some("Deploy".into()),
+        argument_hint: None,
+        kind: "command".into(),
+        source: Some("custom".into()),
+        aliases: Vec::new(),
+        insert_only: false,
+    }];
+    let local_with_hint = vec![SlashCommandDescriptor {
+        name: "deploy".into(),
+        description: None,
+        argument_hint: Some("{{env}}".into()),
+        kind: "command".into(),
+        source: Some("project".into()),
+        aliases: Vec::new(),
+        insert_only: true,
+    }];
+    let merged_fill = crate::merge_slash_commands(primary_missing_hint, local_with_hint);
+    assert_eq!(merged_fill.len(), 1);
+    assert_eq!(merged_fill[0].argument_hint.as_deref(), Some("{{env}}"));
+    assert!(merged_fill[0].insert_only);
 }

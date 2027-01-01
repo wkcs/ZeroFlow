@@ -253,10 +253,17 @@ sys.exit(1)
 "#,
     );
 
-    let no_cred_env = vec![EnvPair {
-        key: "CODEBUDDY_CONFIG_DIR".into(),
-        value: cfg_dir.display().to_string(),
-    }];
+    let no_cred_env = vec![
+        EnvPair {
+            key: "CODEBUDDY_CONFIG_DIR".into(),
+            value: cfg_dir.display().to_string(),
+        },
+        // 显式置空覆写，防止宿主机 shell 环境变量导致测试结果抖动。
+        EnvPair {
+            key: "CODEBUDDY_API_KEY".into(),
+            value: String::new(),
+        },
+    ];
     let unknown_info = CodeBuddyRuntimeImpl
         .probe_with_config(Some(bin.display().to_string()), no_cred_env)
         .await
@@ -442,4 +449,32 @@ for raw in sys.stdin:
         }),
         "start_turn 应同步 extra_options_override: {msgs:?}"
     );
+}
+
+#[test]
+fn codebuddy_merge_slash_commands_does_not_flip_primary_insert_only_when_hint_present() {
+    use zf_contracts::zeroflow_runtime::types::SlashCommandDescriptor;
+
+    let primary = vec![SlashCommandDescriptor {
+        name: "deploy".into(),
+        description: Some("Primary deploy".into()),
+        argument_hint: Some("[env]".into()),
+        kind: "command".into(),
+        source: Some("acp".into()),
+        aliases: Vec::new(),
+        insert_only: false,
+    }];
+    let local = vec![SlashCommandDescriptor {
+        name: "deploy".into(),
+        description: Some("Local template".into()),
+        argument_hint: Some("{{env}}".into()),
+        kind: "command".into(),
+        source: Some("project".into()),
+        aliases: Vec::new(),
+        insert_only: true,
+    }];
+    let merged = crate::merge_codebuddy_slash_commands(primary, local);
+    assert_eq!(merged.len(), 1);
+    assert!(!merged[0].insert_only, "主命令已有 argument_hint 时不得被重复项翻转为 insert_only");
+    assert_eq!(merged[0].argument_hint.as_deref(), Some("[env]"));
 }
