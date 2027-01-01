@@ -15,8 +15,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, McpServerSpec, McpTransport, ModelDescriptor, TextChunkEvent,
-    TokenUsage, ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent, TurnTerminalEvent,
+    AgentEvent, AttachmentItem, McpServerSpec, McpTransport, ModelDescriptor,
+    PermissionModeDescriptor, SlashCommandDescriptor, TextChunkEvent, TokenUsage,
+    ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent, TurnTerminalEvent,
 };
 
 use crate::proc::{configure_isolated_command, kill_process_tree};
@@ -40,7 +41,7 @@ pub struct AcpLaunchConfig {
 }
 
 /// 内部 RPC 调用错误分类：区分服务端业务错误与传输/超时中断。
-enum RpcError {
+pub(crate) enum RpcError {
     /// 服务端返回的 JSON-RPC error 对象（如方法不支持、会话不存在）。
     Server(String),
     /// 通道关闭、写入失败或调用超时等传输层错误。
@@ -48,7 +49,7 @@ enum RpcError {
 }
 
 impl RpcError {
-    fn into_message(self) -> String {
+    pub(crate) fn into_message(self) -> String {
         match self {
             Self::Server(msg) | Self::Transport(msg) => msg,
         }
@@ -56,14 +57,14 @@ impl RpcError {
 }
 
 /// 待决 RPC 请求表与连接关闭状态，确保通道断开或进程退出时立即唤醒所有等待方。
-struct PendingState {
-    closed: bool,
-    close_reason: Option<String>,
-    waiters: HashMap<u64, oneshot::Sender<std::result::Result<Value, RpcError>>>,
+pub(crate) struct PendingState {
+    pub(crate) closed: bool,
+    pub(crate) close_reason: Option<String>,
+    pub(crate) waiters: HashMap<u64, oneshot::Sender<std::result::Result<Value, RpcError>>>,
 }
 
 impl PendingState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             closed: false,
             close_reason: None,
@@ -71,7 +72,7 @@ impl PendingState {
         }
     }
 
-    fn close_and_drain(&mut self, reason: String) {
+    pub(crate) fn close_and_drain(&mut self, reason: String) {
         if !self.closed {
             self.closed = true;
             self.close_reason = Some(reason.clone());
@@ -111,7 +112,7 @@ pub struct AcpSessionHandle {
 }
 
 /// RAII 作用域清理守卫：无论 `session/new` / `session/load` 成功、失败还是被取消，离开作用域必定执行清理。
-struct ScopeCleanup(Option<Box<dyn FnOnce() + Send>>);
+pub(crate) struct ScopeCleanup(pub(crate) Option<Box<dyn FnOnce() + Send>>);
 
 impl Drop for ScopeCleanup {
     fn drop(&mut self) {
@@ -855,7 +856,7 @@ impl AcpSessionHandle {
     }
 }
 
-async fn write_json_line(
+pub(crate) async fn write_json_line(
     stdin: &Arc<Mutex<Option<ChildStdin>>>,
     payload: &Value,
 ) -> std::result::Result<(), String> {
@@ -869,7 +870,7 @@ async fn write_json_line(
     w.flush().await.map_err(|e| e.to_string())
 }
 
-fn build_prompt_blocks(message: String, attachments: Vec<AttachmentItem>) -> Vec<Value> {
+pub(crate) fn build_prompt_blocks(message: String, attachments: Vec<AttachmentItem>) -> Vec<Value> {
     let mut prompt_blocks = vec![json!({ "type": "text", "text": message })];
     for att in attachments {
         prompt_blocks.push(json!({
@@ -883,7 +884,7 @@ fn build_prompt_blocks(message: String, attachments: Vec<AttachmentItem>) -> Vec
 }
 
 /// 判断 `initialize.authMethods` 是否需要前置执行 `authenticate`（如 Antigravity ACP）。
-fn select_acp_auto_auth_method(
+pub(crate) fn select_acp_auto_auth_method(
     init_result: &Value,
     env: &[(String, String)],
 ) -> Option<&'static str> {
@@ -908,7 +909,7 @@ fn select_acp_auto_auth_method(
     None
 }
 
-fn available_models_contains(result: &Value, target: &str) -> bool {
+pub(crate) fn available_models_contains(result: &Value, target: &str) -> bool {
     result
         .pointer("/models/availableModels")
         .or_else(|| result.pointer("/models/available_models"))
@@ -938,7 +939,7 @@ fn config_options_contain_value(items: &[Value], target: &str) -> bool {
 
 /// 从 `session/new`、`session/load` 或 `session/set_config_option` 响应的 `configOptions` 中查找模型配置项。
 /// 返回 `(config_id, current_value, options_contains_target)`，以便在目标模型仅存在于 `models.availableModels` 时回退 `session/set_model`。
-fn find_model_config_option(result: &Value, target_model: &str) -> Option<(String, Option<String>, bool)> {
+pub(crate) fn find_model_config_option(result: &Value, target_model: &str) -> Option<(String, Option<String>, bool)> {
     let options = result.get("configOptions").and_then(Value::as_array)?;
     let opt = options
         .iter()
@@ -965,7 +966,7 @@ fn find_model_config_option(result: &Value, target_model: &str) -> Option<(Strin
 }
 
 /// 从 `configOptions` 中查找思考等级配置项（优先 `category == "thought_level"`，其次 `id == "effort"`）。
-fn find_effort_config_option(result: &Value) -> Option<(String, Option<String>)> {
+pub(crate) fn find_effort_config_option(result: &Value) -> Option<(String, Option<String>)> {
     let options = result.get("configOptions").and_then(Value::as_array)?;
     let opt = options
         .iter()
@@ -986,7 +987,7 @@ fn find_effort_config_option(result: &Value) -> Option<(String, Option<String>)>
     Some((id.to_string(), current))
 }
 
-fn is_method_not_found_error(msg: &str) -> bool {
+pub(crate) fn is_method_not_found_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("method not found") || lower.contains("-32601")
 }
@@ -994,21 +995,21 @@ fn is_method_not_found_error(msg: &str) -> bool {
 /// 单个 ACP 工具调用的增量状态缓存：用于合并 OpenCode 2.x 等流式发送的
 /// `tool_call (pending)` -> `tool_call_update (in_progress)` -> `tool_call_update (completed)` 事件。
 #[derive(Debug, Default, Clone)]
-struct AcpToolCallState {
-    name: Option<String>,
-    title: Option<String>,
-    kind: Option<String>,
-    status: Option<String>,
-    raw_input: Option<Value>,
-    locations: Vec<String>,
-    content_items: Vec<Value>,
-    raw_output: Option<Value>,
-    started_emitted: bool,
-    finished_emitted: bool,
+pub(crate) struct AcpToolCallState {
+    pub(crate) name: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) kind: Option<String>,
+    pub(crate) status: Option<String>,
+    pub(crate) raw_input: Option<Value>,
+    pub(crate) locations: Vec<String>,
+    pub(crate) content_items: Vec<Value>,
+    pub(crate) raw_output: Option<Value>,
+    pub(crate) started_emitted: bool,
+    pub(crate) finished_emitted: bool,
 }
 
 impl AcpToolCallState {
-    fn merge_update(&mut self, update: &Value) {
+    pub(crate) fn merge_update(&mut self, update: &Value) {
         if let Some(s) = update
             .get("name")
             .and_then(Value::as_str)
@@ -1090,7 +1091,7 @@ impl AcpToolCallState {
         }
     }
 
-    fn has_meaningful_input(&self) -> bool {
+    pub(crate) fn has_meaningful_input(&self) -> bool {
         let Some(input) = self.raw_input.as_ref() else {
             return false;
         };
@@ -1113,7 +1114,7 @@ impl AcpToolCallState {
         }
     }
 
-    fn has_distinct_title(&self) -> bool {
+    pub(crate) fn has_distinct_title(&self) -> bool {
         let Some(title) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
         };
@@ -1149,7 +1150,7 @@ impl AcpToolCallState {
         "tool".to_string()
     }
 
-    fn format_tool_spec(&self) -> String {
+    pub(crate) fn format_tool_spec(&self) -> String {
         let tool_name = self.tool_display_name();
         let detail = self.extract_primary_detail(&tool_name);
         match detail {
@@ -1261,7 +1262,7 @@ impl AcpToolCallState {
         self.locations.first().cloned()
     }
 
-    fn format_tool_output(&self, is_err: bool) -> String {
+    pub(crate) fn format_tool_output(&self, is_err: bool) -> String {
         let mut parts: Vec<String> = Vec::new();
         for item in &self.content_items {
             if let Some(text) = format_acp_content_item(item) {
@@ -1530,7 +1531,7 @@ fn is_file_write_tool_call(tool_title: &str, tool_kind: &str) -> bool {
 }
 
 /// 从 ACP `toolCall.rawInput` 或 `toolCall.title` 提取待执行的 Shell 命令行，用于 `zf-only` 词法校验。
-fn extract_acp_shell_command(raw_input: &Value, tool_title: &str) -> Option<String> {
+pub(crate) fn extract_acp_shell_command(raw_input: &Value, tool_title: &str) -> Option<String> {
     if let Some(obj) = raw_input.as_object() {
         for key in ["command", "cmd", "script", "CommandLine", "input"] {
             if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
@@ -1727,6 +1728,10 @@ pub struct AcpCatalogProbeResult {
     pub models: Vec<ModelDescriptor>,
     pub supports_load_session: bool,
     pub supports_reasoning_effort: bool,
+    pub permission_modes: Vec<PermissionModeDescriptor>,
+    pub default_permission_mode: Option<String>,
+    pub supports_steering: bool,
+    pub slash_commands: Vec<SlashCommandDescriptor>,
 }
 
 async fn acp_probe_rpc(
@@ -1735,6 +1740,7 @@ async fn acp_probe_rpc(
     id: u64,
     method: &str,
     params: Value,
+    collected_commands: &mut Vec<SlashCommandDescriptor>,
 ) -> Option<Value> {
     let payload = json!({
         "jsonrpc": "2.0",
@@ -1754,6 +1760,19 @@ async fn acp_probe_rpc(
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
+        if val.get("method").and_then(Value::as_str) == Some("session/update") {
+            if let Some(upd) = val.pointer("/params/update") {
+                if upd.get("sessionUpdate").and_then(Value::as_str)
+                    == Some("available_commands_update")
+                {
+                    let cmds = crate::acp_subagent::parse_available_commands_update(upd);
+                    if !cmds.is_empty() {
+                        *collected_commands = cmds;
+                    }
+                }
+            }
+            continue;
+        }
         if val.get("id").and_then(Value::as_u64) == Some(id) {
             if val.get("error").is_some_and(|e| !e.is_null()) {
                 return None;
@@ -1995,6 +2014,7 @@ pub async fn probe_acp_catalog(
     let mut lines = BufReader::new(stdout).lines();
 
     let probe_fut = async {
+        let mut slash_commands = Vec::new();
         let init_res = acp_probe_rpc(
             &mut stdin,
             &mut lines,
@@ -2007,6 +2027,7 @@ pub async fn probe_acp_catalog(
                     "terminal": false
                 }
             }),
+            &mut slash_commands,
         )
         .await?;
 
@@ -2022,8 +2043,14 @@ pub async fn probe_acp_catalog(
             .or_else(|| init_res.pointer("/agentCapabilities/load_session"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let supports_steering = init_res
+            .pointer("/_meta/steering/supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let can_delete_session = init_res
+            .pointer("/agentCapabilities/sessionCapabilities/delete")
+            .is_some();
 
-        // 优先从 initialize._meta.modelState 提取（如 Grok Build 直接在握手响应返回完整模型目录与思考等级）
         let mut models = init_res
             .pointer("/_meta/modelState")
             .map(parse_acp_available_models_block)
@@ -2031,8 +2058,14 @@ pub async fn probe_acp_catalog(
         let mut supports_reasoning_effort = models
             .iter()
             .any(|m| !m.supported_reasoning_efforts.is_empty());
+        let (mut permission_modes, mut default_permission_mode) =
+            crate::acp_modes::extract_acp_permission_modes(
+                &init_res,
+                &[],
+                zf_contracts::zeroflow_runtime::types::PermissionEnforcement::Hybrid,
+            );
 
-        if models.is_empty() {
+        if models.is_empty() || permission_modes.is_empty() {
             if let Some(auth_id) = select_acp_auto_auth_method(&init_res, env) {
                 let _ = acp_probe_rpc(
                     &mut stdin,
@@ -2040,6 +2073,7 @@ pub async fn probe_acp_catalog(
                     10,
                     "authenticate",
                     json!({ "methodId": auth_id }),
+                    &mut slash_commands,
                 )
                 .await;
             }
@@ -2049,38 +2083,55 @@ pub async fn probe_acp_catalog(
                 &mut lines,
                 2,
                 "session/new",
-                json!({
-                    "cwd": probe_cwd,
-                    "mcpServers": [],
-                }),
+                json!({ "cwd": probe_cwd, "mcpServers": [] }),
+                &mut slash_commands,
             )
             .await
             {
-                let (cfg_models, cfg_has_effort) = parse_acp_config_options_catalog(&new_res);
-                let avail_models = new_res
-                    .get("models")
-                    .map(parse_acp_available_models_block)
-                    .unwrap_or_default();
-                if !avail_models.is_empty() && avail_models.len() >= cfg_models.len() {
-                    models = avail_models;
-                    supports_reasoning_effort = supports_reasoning_effort
-                        || cfg_has_effort
-                        || models
-                            .iter()
-                            .any(|m| !m.supported_reasoning_efforts.is_empty());
-                } else if !cfg_models.is_empty() {
-                    models = cfg_models;
-                    supports_reasoning_effort = supports_reasoning_effort || cfg_has_effort;
+                if models.is_empty() {
+                    let (cfg_models, cfg_has_effort) = parse_acp_config_options_catalog(&new_res);
+                    let avail_models = new_res
+                        .get("models")
+                        .map(parse_acp_available_models_block)
+                        .unwrap_or_default();
+                    if !avail_models.is_empty() && avail_models.len() >= cfg_models.len() {
+                        models = avail_models;
+                        supports_reasoning_effort = supports_reasoning_effort
+                            || cfg_has_effort
+                            || models
+                                .iter()
+                                .any(|m| !m.supported_reasoning_efforts.is_empty());
+                    } else if !cfg_models.is_empty() {
+                        models = cfg_models;
+                        supports_reasoning_effort = supports_reasoning_effort || cfg_has_effort;
+                    }
+                }
+                if permission_modes.is_empty() {
+                    let (new_modes, new_def) = crate::acp_modes::extract_acp_permission_modes(
+                        &new_res,
+                        &[],
+                        zf_contracts::zeroflow_runtime::types::PermissionEnforcement::Hybrid,
+                    );
+                    if !new_modes.is_empty() {
+                        permission_modes = new_modes;
+                        default_permission_mode = new_def;
+                    }
                 }
                 if let Some(sid) = new_res.get("sessionId").and_then(Value::as_str) {
+                    let close_method = if can_delete_session {
+                        "session/delete"
+                    } else {
+                        "session/close"
+                    };
                     let _ = tokio::time::timeout(
                         Duration::from_millis(300),
                         acp_probe_rpc(
                             &mut stdin,
                             &mut lines,
                             3,
-                            "session/close",
+                            close_method,
                             json!({ "sessionId": sid }),
+                            &mut slash_commands,
                         ),
                     )
                     .await;
@@ -2093,6 +2144,10 @@ pub async fn probe_acp_catalog(
             models,
             supports_load_session,
             supports_reasoning_effort,
+            permission_modes,
+            default_permission_mode,
+            supports_steering,
+            slash_commands,
         })
     };
 
@@ -4040,4 +4095,6 @@ for line in sys.stdin:
             handle3.shutdown().await;
         }
     }
+
+    include!("acp_v3_tests.rs");
 }

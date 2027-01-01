@@ -372,6 +372,117 @@ pub async fn kill_process_tree(child: &mut tokio::process::Child) {
     }
 }
 
+/// 探测由 `configure_isolated_command` 启动的进程组（`pgid == pid`）内是否存在仍在运行的后代后台子进程。
+/// 用于 `health_check().has_active_background_work` 防止空闲回收器误杀 Dev Server 等后台子进程。
+pub async fn process_group_has_descendants(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(entry_pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if entry_pid == pid {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                continue;
+            };
+            let rest = stat.get(rparen + 2..).unwrap_or("");
+            let mut parts = rest.split_whitespace();
+            let Some(state) = parts.next() else {
+                continue;
+            };
+            if state == "Z" || state == "X" {
+                continue;
+            }
+            let ppid = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let pgrp = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            if ppid == pid || pgrp == pid {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let mut cmd = tokio::process::Command::new("ps");
+        cmd.args(["-Ao", "pid=,ppid=,pgid=,stat="])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        configure_isolated_command(&mut cmd);
+        let Ok(mut child) = cmd.spawn() else {
+            return false;
+        };
+        let stdout_task = child
+            .stdout
+            .take()
+            .map(|s| tokio::spawn(read_capped_and_drain(s, 262_144)));
+        let status_ok = tokio::time::timeout(Duration::from_millis(500), child.wait())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|s| s.success());
+        if !status_ok {
+            kill_process_tree(&mut child).await;
+            if let Some(h) = stdout_task {
+                h.abort();
+            }
+            return false;
+        }
+        let bytes = match stdout_task {
+            Some(mut h) => match tokio::time::timeout(Duration::from_millis(200), &mut h).await {
+                Ok(Ok(b)) => b,
+                _ => {
+                    h.abort();
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        let output = String::from_utf8_lossy(&bytes);
+        for line in output.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(entry_pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if entry_pid == pid {
+                continue;
+            }
+            let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(pgid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let stat = parts.next().unwrap_or("");
+            if stat.starts_with('Z') {
+                continue;
+            }
+            if ppid == pid || pgid == pid {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
