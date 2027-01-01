@@ -1201,21 +1201,24 @@ mod tests {
         assert_eq!(mcp.kind, "mcp_prompt");
         assert!(mcp.insert_only);
 
-        // 验证静态强刷合并辅助函数保留活会话 mcp_prompt
-        let merged_after_static = crate::service_runtime_v3::merge_static_commands_with_live_mcp(
-            &backend.runtime_commands_cache,
-            &ws_id,
-            "scripted-rt",
-            vec![crate::service::SlashCommandDescriptorDto {
-                name: "build".into(),
-                description: Some("静态构建".into()),
-                argument_hint: None,
-                kind: "command".into(),
-                source: Some("project".into()),
-                aliases: Vec::new(),
-                insert_only: false,
-            }],
-        );
+        // 验证静态强刷合并辅助函数在单次加锁内保留活会话 mcp_prompt
+        let merged_after_static =
+            crate::service_runtime_v3::store_static_commands_preserving_live_mcp(
+                &backend.runtime_commands_cache,
+                &ws_id,
+                "scripted-rt",
+                vec![crate::service::SlashCommandDescriptorDto {
+                    name: "build".into(),
+                    description: Some("静态构建".into()),
+                    argument_hint: None,
+                    kind: "command".into(),
+                    source: Some("project".into()),
+                    aliases: Vec::new(),
+                    insert_only: false,
+                }],
+                true,
+                "2026-01-02T00:00:00Z".into(),
+            );
         assert!(merged_after_static.iter().any(|c| c.name == "build"));
         assert!(
             merged_after_static

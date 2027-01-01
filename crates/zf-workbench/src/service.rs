@@ -6698,12 +6698,6 @@ impl WorkbenchBackend {
             .map_err(|e| e.to_string())?;
         let static_cmds: Vec<SlashCommandDescriptorDto> =
             raw_cmds.into_iter().map(Into::into).collect();
-        let commands = crate::service_runtime_v3::merge_static_commands_with_live_mcp(
-            &self.runtime_commands_cache,
-            workspace_id,
-            runtime_id,
-            static_cmds,
-        );
         let cached_supports_compact = cfg
             .cached_scan_json
             .as_deref()
@@ -6711,21 +6705,15 @@ impl WorkbenchBackend {
             .map(|info| info.capabilities.supports_compact)
             .unwrap_or(false);
         let scanned_at = Utc::now().to_rfc3339();
-        {
-            let mut guard = self
-                .runtime_commands_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.insert(
-                cache_key,
-                crate::state::CachedRuntimeCommands {
-                    fetched_at: Instant::now(),
-                    commands: commands.clone(),
-                    supports_compact: cached_supports_compact,
-                    scanned_at: scanned_at.clone(),
-                },
-            );
-        }
+        let commands = crate::service_runtime_v3::store_static_commands_preserving_live_mcp(
+            &self.runtime_commands_cache,
+            workspace_id,
+            runtime_id,
+            static_cmds,
+            cached_supports_compact,
+            scanned_at.clone(),
+        );
+        let _ = cache_key;
         Ok(RuntimeCommandsResultDto {
             runtime_id: runtime_id.to_string(),
             supports_compact: cached_supports_compact,

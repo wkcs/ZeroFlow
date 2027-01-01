@@ -661,17 +661,18 @@ pub fn validate_interaction_mode(raw: &str) -> Result<String, String> {
     }
 }
 
-/// 合并静态探测结果与缓存中既有的活会话 `mcp_prompt` 条目，避免手动强刷抹掉活会话动态提示。
-pub(crate) fn merge_static_commands_with_live_mcp(
+/// 在单次加锁内合并静态探测结果与缓存中既有的活会话 `mcp_prompt` 条目并写回缓存，避免手动强刷抹掉活会话动态提示。
+pub(crate) fn store_static_commands_preserving_live_mcp(
     cache: &StdMutex<HashMap<(String, String), CachedRuntimeCommands>>,
     workspace_id: &str,
     runtime_id: &str,
     static_commands: Vec<SlashCommandDescriptorDto>,
+    supports_compact: bool,
+    scanned_at: String,
 ) -> Vec<SlashCommandDescriptorDto> {
     let key = (workspace_id.to_string(), runtime_id.to_string());
-    let live_mcp: Vec<SlashCommandDescriptor> = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let live_mcp: Vec<SlashCommandDescriptor> = guard
         .get(&key)
         .map(|entry| {
             entry
@@ -682,17 +683,28 @@ pub(crate) fn merge_static_commands_with_live_mcp(
                 .collect()
         })
         .unwrap_or_default();
-    if live_mcp.is_empty() {
-        return static_commands;
-    }
-    let secondary = static_commands
-        .iter()
-        .map(SlashCommandDescriptorDto::to_descriptor)
-        .collect();
-    merge_slash_commands(live_mcp, secondary)
-        .into_iter()
-        .map(Into::into)
-        .collect()
+    let commands = if live_mcp.is_empty() {
+        static_commands
+    } else {
+        let secondary = static_commands
+            .iter()
+            .map(SlashCommandDescriptorDto::to_descriptor)
+            .collect();
+        merge_slash_commands(live_mcp, secondary)
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    };
+    guard.insert(
+        key,
+        CachedRuntimeCommands {
+            fetched_at: Instant::now(),
+            commands: commands.clone(),
+            supports_compact,
+            scanned_at,
+        },
+    );
+    commands
 }
 
 /// 处理活会话 `CommandsUpdated`：与 `(workspace_id, runtime_id)` 命令缓存合并刷新 TTL 并广播 `zeroflow://commands-updated`。
@@ -706,14 +718,23 @@ pub(crate) fn handle_commands_updated(
     live_commands: Vec<SlashCommandDescriptor>,
 ) {
     let key = (workspace_id.to_string(), runtime_id.to_string());
-    let fallback_compact = store
-        .get_runtime_config(runtime_id)
-        .ok()
-        .flatten()
-        .and_then(|cfg| cfg.cached_scan_json)
-        .and_then(|s| serde_json::from_str::<RuntimeInfoDto>(&s).ok())
-        .map(|info| info.capabilities.supports_compact)
-        .unwrap_or(false);
+    // 热路径先查缓存命中情况；仅未命中时在锁外读取 SQLite 兜底 supports_compact，避免每次更新都查库或持锁查库。
+    let has_cached = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&key);
+    let fallback_compact = if has_cached {
+        false
+    } else {
+        store
+            .get_runtime_config(runtime_id)
+            .ok()
+            .flatten()
+            .and_then(|cfg| cfg.cached_scan_json)
+            .and_then(|s| serde_json::from_str::<RuntimeInfoDto>(&s).ok())
+            .map(|info| info.capabilities.supports_compact)
+            .unwrap_or(false)
+    };
     let scanned_at = Utc::now().to_rfc3339();
     let merged_dtos: Vec<SlashCommandDescriptorDto> = {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());

@@ -2033,8 +2033,77 @@ async fn runtime_v3_phase2_extra_options_preferences_and_commands_updated_parity
         other => panic!("预期远端 list_model_option_preferences 成功返回，实际: {other:?}"),
     }
 
-    let req_shutdown = encode_wire_frame(&WireMessage::Request {
+    // 通过远端线协议调用 update_flow_runtime_options 修改 reasoning_effort 与 extra_options，并回读校验偏好已更新
+    let req_update = encode_wire_frame(&WireMessage::Request {
         id: 102,
+        method: "update_flow_runtime_options".into(),
+        params: serde_json::json!({
+            "flow_id": flow.flow_id,
+            "runtime_id": "codex",
+            "model_id": "gpt-5.4",
+            "reasoning_effort": "low",
+            "extra_options": [
+                { "id": "service_tier", "value": "standard" },
+                { "id": "verbosity", "value": "concise" }
+            ]
+        }),
+    })
+    .unwrap();
+    client_write.write_all(&req_update).await.unwrap();
+    client_write.flush().await.unwrap();
+    loop {
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        match decode_wire_frame(&line).unwrap().unwrap() {
+            WireMessage::Event { .. } => continue,
+            WireMessage::Response {
+                id: 102,
+                ok: true,
+                result: Some(val),
+                ..
+            } => {
+                assert_eq!(val["reasoning_effort"], "low");
+                assert_eq!(val["extra_options"]["service_tier"], "standard");
+                assert_eq!(val["extra_options"]["verbosity"], "concise");
+                break;
+            }
+            other => panic!("预期远端 update_flow_runtime_options 成功返回，实际: {other:?}"),
+        }
+    }
+
+    let req_prefs_after = encode_wire_frame(&WireMessage::Request {
+        id: 103,
+        method: "list_model_option_preferences".into(),
+        params: serde_json::json!({ "runtime_id": "codex" }),
+    })
+    .unwrap();
+    client_write.write_all(&req_prefs_after).await.unwrap();
+    client_write.flush().await.unwrap();
+    loop {
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        match decode_wire_frame(&line).unwrap().unwrap() {
+            WireMessage::Event { .. } => continue,
+            WireMessage::Response {
+                id: 103,
+                ok: true,
+                result: Some(val),
+                ..
+            } => {
+                let arr = val.as_array().unwrap();
+                assert_eq!(arr.len(), 1);
+                assert_eq!(arr[0]["canonical_model_id"], "gpt-5.4");
+                assert_eq!(arr[0]["reasoning_effort"], "low");
+                assert_eq!(arr[0]["extra_options"]["service_tier"], "standard");
+                assert_eq!(arr[0]["extra_options"]["verbosity"], "concise");
+                break;
+            }
+            other => panic!("预期远端 list_model_option_preferences 返回更新后偏好，实际: {other:?}"),
+        }
+    }
+
+    let req_shutdown = encode_wire_frame(&WireMessage::Request {
+        id: 104,
         method: "shutdown".into(),
         params: serde_json::json!({}),
     })
