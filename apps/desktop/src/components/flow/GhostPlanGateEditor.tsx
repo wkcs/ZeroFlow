@@ -4,7 +4,6 @@ import {
   BackgroundVariant,
   Controls,
   Handle,
-  MarkerType,
   Position,
   ReactFlow,
   ReactFlowProvider,
@@ -35,6 +34,7 @@ import type {
   PlanGateTaskSummary,
   RuntimeView,
 } from "../../types";
+import { resolveFlowEdgeMarkerUrl } from "../studio/FlowEdgeMarkerDefs";
 import { computeElkLayout } from "../studio/canvas/elkLayout";
 import type { Point } from "../studio/canvas/types";
 import { computeStudioLayout } from "../studio/studioLayout";
@@ -394,12 +394,7 @@ function GhostPlanGateEditorInner({
           strokeWidth: 1.8,
           strokeDasharray: "6 4",
         },
-        markerEnd: {
-          type: MarkerType.ArrowClosed,
-          color: "var(--zf-dynamic)",
-          width: 15,
-          height: 15,
-        },
+        markerEnd: resolveFlowEdgeMarkerUrl("dynamic"),
       }))
     );
   }, [
