@@ -487,7 +487,10 @@ enum TopCmd {
         #[arg(long)]
         builtins_root: Option<PathBuf>,
         /// 仅输出协议版本与主机平台信息 JSON 并立即退出（供远端探测使用）
-        #[arg(long)]
+        #[arg(
+            long,
+            conflicts_with_all = ["listen", "allow_public", "refuse_public", "pairing_address"]
+        )]
         info: bool,
     },
 }
@@ -3562,6 +3565,11 @@ async fn main() -> Result<()> {
     } = &cli.cmd
     {
         if *info {
+            if listen.is_some() || *allow_public || *refuse_public || pairing_address.is_some() {
+                bail!(
+                    "`--info` 与 `--listen`、`--allow-public`、`--refuse-public`、`--pairing-address` 互斥，不能同时指定"
+                );
+            }
             // 透传 --data-dir，确保远端探针准确反映目标目录的 daemon_running / daemon_pid / has_prev_backup
             println!(
                 "{}",
@@ -5030,6 +5038,18 @@ mod v7_cli_tests {
             "127.0.0.1:0",
             "--allow-public",
             "--refuse-public",
+        ])
+        .is_err());
+        // --info 与监听参数必须互斥
+        assert!(Cli::try_parse_from(["zf", "serve", "--info", "--listen", "127.0.0.1:0"]).is_err());
+        assert!(Cli::try_parse_from(["zf", "serve", "--info", "--allow-public"]).is_err());
+        assert!(Cli::try_parse_from(["zf", "serve", "--info", "--refuse-public"]).is_err());
+        assert!(Cli::try_parse_from([
+            "zf",
+            "serve",
+            "--info",
+            "--pairing-address",
+            "wss://dev.example.com",
         ])
         .is_err());
 

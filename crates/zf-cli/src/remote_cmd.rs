@@ -606,16 +606,17 @@ pub async fn run_serve_listen(
     let backend = Arc::new(WorkbenchBackend::boot(resolved_data_dir, resolved_builtins).await?);
     backend.bind_remote_listener_backend();
 
-    let configure_input = RemoteAccessConfigureInput {
-        enabled: Some(true),
-        bind_addr: Some(args.bind_addr.ip().to_string()),
-        port: Some(args.bind_addr.port()),
-        access_scope: Some(args.access_scope),
-        advertised_url: args.pairing_address.clone().map(Some),
-        host_name: None,
-    };
-
-    let status = match backend.remote_listener.configure(configure_input).await {
+    // 使用仅内存运行态有效的临时监听，绝不改写 $ZF_HOME/remote_access.json，也不混入旧 advertised_url
+    let status = match backend
+        .remote_listener
+        .start_ephemeral(
+            args.bind_addr.ip().to_string(),
+            args.bind_addr.port(),
+            args.access_scope,
+            args.pairing_address.clone(),
+        )
+        .await
+    {
         Ok(s) => s,
         Err(e) => {
             backend.shutdown_shared().await;
@@ -640,7 +641,8 @@ pub async fn run_serve_listen(
         );
     }
 
-    if as_json {
+    // 捕获输出错误（例如 stdout BrokenPipe），确保无论如何都会执行 stop() 与 shutdown_shared()
+    let print_res = if as_json {
         let payload = serde_json::json!({
             "listening": status.listening,
             "listen_addr": actual_listen_addr,
@@ -653,20 +655,22 @@ pub async fn run_serve_listen(
             "expires_at": pairing.expires_at,
             "addresses": pairing.addresses,
         });
-        print_json(&payload)?;
+        print_json(&payload)
     } else {
         print_line_flush(&format_serve_listen_text(
             &actual_listen_addr,
             &status,
             &pairing,
-        ))?;
-    }
+        ))
+    };
 
-    wait_for_shutdown_signal().await;
+    if print_res.is_ok() {
+        wait_for_shutdown_signal().await;
+    }
 
     backend.remote_listener.stop().await;
     backend.shutdown_shared().await;
-    Ok(())
+    print_res
 }
 
 /// 格式化 `zf serve --listen` 启动横幅文本。

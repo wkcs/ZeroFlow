@@ -1211,6 +1211,9 @@ fn validate_remote_access_config(cfg: &RemoteAccessConfig) -> Result<(), String>
         return Err("主机展示名称不能为空".to_string());
     }
     if let Some(url) = cfg.advertised_url.as_deref() {
+        if url.chars().any(char::is_control) {
+            return Err("外部访问地址 advertised_url 不能包含控制字符".to_string());
+        }
         let trimmed = url.trim();
         if !trimmed.is_empty() {
             if !trimmed.starts_with("wss://") {
@@ -1218,6 +1221,13 @@ fn validate_remote_access_config(cfg: &RemoteAccessConfig) -> Result<(), String>
             }
             if trimmed.chars().any(char::is_whitespace) || trimmed.len() <= "wss://".len() {
                 return Err("外部访问地址 advertised_url 格式不合法".to_string());
+            }
+            let authority = trimmed["wss://".len()..]
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default();
+            if authority.is_empty() {
+                return Err("外部访问地址 advertised_url 缺少主机名".to_string());
             }
         }
     }
@@ -1240,6 +1250,8 @@ struct ActiveSessionEntry {
 struct ListenerShared {
     data_dir: PathBuf,
     config: StdRwLock<RemoteAccessConfig>,
+    /// 仅在 `start_ephemeral` 运行期间生效的临时内存配置（绝不写盘，`stop()` 时自动清除）。
+    ephemeral_config: StdRwLock<Option<RemoteAccessConfig>>,
     devices: StdRwLock<Vec<PairedDeviceRecord>>,
     /// 串行化设备表变更与 `paired_devices.json` 写盘，确保先落盘再提交内存，杜绝并发覆盖导致已吊销设备复活。
     devices_persist_lock: StdMutex<()>,
@@ -1253,6 +1265,18 @@ struct ListenerShared {
 }
 
 impl ListenerShared {
+    /// 返回当前生效配置（临时运行态 `start_ephemeral` 优先于磁盘持久化配置）。
+    fn effective_config(&self) -> RemoteAccessConfig {
+        if let Some(eph) = self.ephemeral_config.read().unwrap().as_ref() {
+            return eph.clone();
+        }
+        self.config.read().unwrap().clone()
+    }
+
+    fn is_ephemeral_active(&self) -> bool {
+        self.ephemeral_config.read().unwrap().is_some()
+    }
+
     fn compute_addresses(&self, cfg: &RemoteAccessConfig, active_bind: Option<SocketAddr>) -> Vec<String> {
         let port = active_bind.map(|a| a.port()).unwrap_or(cfg.port);
         if port == 0 {
@@ -1408,7 +1432,7 @@ impl ListenerShared {
     }
 
     fn status_snapshot(&self) -> RemoteAccessStatusDto {
-        let cfg = self.config.read().unwrap().clone();
+        let cfg = self.effective_config();
         let active_bind = *self.active_bind.read().unwrap();
         let spki_sha256 = self
             .tls_identity
@@ -1484,6 +1508,7 @@ impl RemoteListenerController {
             shared: Arc::new(ListenerShared {
                 data_dir,
                 config: StdRwLock::new(cfg),
+                ephemeral_config: StdRwLock::new(None),
                 devices: StdRwLock::new(devices),
                 devices_persist_lock: StdMutex::new(()),
                 pairing: StdMutex::new(PairingState::default()),
@@ -1513,9 +1538,9 @@ impl RemoteListenerController {
         *self.shared.active_bind.read().unwrap()
     }
 
-    /// 返回当前配置副本。
+    /// 返回当前生效配置副本（若处于 `start_ephemeral` 运行态则返回临时配置）。
     pub fn config(&self) -> RemoteAccessConfig {
-        self.shared.config.read().unwrap().clone()
+        self.shared.effective_config()
     }
 
     /// 返回当前远程访问状态快照。
@@ -1549,14 +1574,14 @@ impl RemoteListenerController {
         }
     }
 
-    /// 显式启动监听（供测试或 `zf serve --listen` 使用）。
+    /// 显式启动监听（供测试或无头启动使用）。
     pub async fn start(&self, backend: Arc<WorkbenchBackend>) -> Result<SocketAddr, String> {
         self.attach_backend(&backend);
         let mut rt = self.runtime.lock().await;
         if let Some(addr) = *self.shared.active_bind.read().unwrap() {
             return Ok(addr);
         }
-        let cfg = self.shared.config.read().unwrap().clone();
+        let cfg = self.shared.effective_config();
         let (tcp_listener, local_addr, tls_acceptor) =
             self.bind_and_prepare_listener(&cfg).await.map_err(|err| {
                 *self.shared.last_error.write().unwrap() = Some(err.clone());
@@ -1566,6 +1591,61 @@ impl RemoteListenerController {
         *self.shared.last_error.write().unwrap() = None;
         self.shared.emit_updated_event();
         Ok(local_addr)
+    }
+
+    /// 仅在当前进程运行态以临时配置启动 WSS 监听器（供 `zf serve --listen` 使用）。
+    ///
+    /// 安全保证：
+    /// - **绝不改写**磁盘上的 `$ZF_HOME/remote_access.json`；
+    /// - 严格仅使用本次显式传入的 `advertised_url`，不混入旧持久化 `advertised_url`；
+    /// - `stop()` 时自动清理临时运行态覆盖，恢复为持久化配置视图。
+    pub async fn start_ephemeral(
+        &self,
+        bind_addr: String,
+        port: u16,
+        access_scope: AccessScope,
+        advertised_url: Option<String>,
+    ) -> Result<RemoteAccessStatusDto, String> {
+        let mut rt = self.runtime.lock().await;
+        let base_cfg = self.shared.config.read().unwrap().clone();
+        let eph_cfg = RemoteAccessConfig {
+            enabled: true,
+            bind_addr: bind_addr.trim().to_string(),
+            port,
+            access_scope,
+            advertised_url: advertised_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            host_name: base_cfg.host_name,
+            instance_id: base_cfg.instance_id,
+        };
+        validate_remote_access_config(&eph_cfg)?;
+
+        let backend = self
+            .shared
+            .backend_weak
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .ok_or_else(|| "远程 WSS 监听器尚未绑定 WorkbenchBackend".to_string())?;
+
+        if rt.is_some() {
+            self.stop_locked(&mut rt, KickReason::ServerStopping).await;
+        }
+
+        let (tcp_listener, local_addr, tls_acceptor) =
+            self.bind_and_prepare_listener(&eph_cfg).await.map_err(|err| {
+                *self.shared.last_error.write().unwrap() = Some(err.clone());
+                err
+            })?;
+
+        // 先写入运行态临时覆盖再启动 accept_loop，确保首条连入请求立即读取本次 access_scope
+        *self.shared.ephemeral_config.write().unwrap() = Some(eph_cfg);
+        *rt = Some(self.launch_bound_listener(tcp_listener, local_addr, tls_acceptor, backend));
+        *self.shared.last_error.write().unwrap() = None;
+        self.shared.emit_updated_event();
+        Ok(self.shared.status_snapshot())
     }
 
     /// 停止 WSS 监听并优雅关闭所有活跃连接。
@@ -1583,6 +1663,7 @@ impl RemoteListenerController {
             self.shared.kick_all(kick_reason);
         }
         *self.shared.active_bind.write().unwrap() = None;
+        *self.shared.ephemeral_config.write().unwrap() = None;
     }
 
     async fn bind_and_prepare_listener(
@@ -1637,6 +1718,8 @@ impl RemoteListenerController {
         let mut rt = self.runtime.lock().await;
 
         let old_cfg = self.shared.config.read().unwrap().clone();
+        let prev_effective = self.shared.effective_config();
+        let was_ephemeral = self.shared.is_ephemeral_active();
         let mut next_cfg = old_cfg.clone();
 
         if let Some(enabled) = input.enabled {
@@ -1688,7 +1771,7 @@ impl RemoteListenerController {
         // next_cfg.enabled == true：先确保 TLS 身份就绪
         self.shared.ensure_tls_identity(&next_cfg.host_name)?;
 
-        let need_restart = !was_running || bind_changed;
+        let need_restart = !was_running || was_ephemeral || bind_changed;
         if need_restart {
             if let Some(backend) = backend_opt {
                 if was_running {
@@ -1714,6 +1797,7 @@ impl RemoteListenerController {
                             return Err(io_err);
                         }
                         *self.shared.config.write().unwrap() = next_cfg;
+                        *self.shared.ephemeral_config.write().unwrap() = None;
                         *rt = Some(self.launch_bound_listener(
                             tcp_listener,
                             local_addr,
@@ -1748,8 +1832,9 @@ impl RemoteListenerController {
             let next_scope = next_cfg.access_scope;
             save_remote_access_config(&self.shared.data_dir, &next_cfg)?;
             *self.shared.config.write().unwrap() = next_cfg;
+            *self.shared.ephemeral_config.write().unwrap() = None;
             *self.shared.last_error.write().unwrap() = None;
-            if next_scope != old_cfg.access_scope {
+            if next_scope != prev_effective.access_scope {
                 self.shared.kick_disallowed_sessions(next_scope);
             }
         }
@@ -1761,7 +1846,7 @@ impl RemoteListenerController {
     /// 签发一次性短时配对码与 `zf://pair?...` 配对链接（全程持有 `runtime` 锁，与 `configure`/`reset_identity` 严格串行）。
     pub async fn create_pairing(&self, ttl_secs: Option<u64>) -> Result<PairingSessionDto, String> {
         let _rt = self.runtime.lock().await;
-        let cfg = self.shared.config.read().unwrap().clone();
+        let cfg = self.shared.effective_config();
         if !cfg.enabled {
             return Err("尚未启用远程被控访问，请先启用后再生成配对码".to_string());
         }
@@ -1776,8 +1861,10 @@ impl RemoteListenerController {
         }
 
         let tls_id = self.shared.ensure_tls_identity(&cfg.host_name)?;
-        // 确保配置持久化以固定 instance_id
-        save_remote_access_config(&self.shared.data_dir, &cfg)?;
+        // 仅非临时运行态（持久化配置模式）才落盘固定 instance_id，避免 zf serve --listen 改写 remote_access.json
+        if !self.shared.is_ephemeral_active() {
+            save_remote_access_config(&self.shared.data_dir, &cfg)?;
+        }
 
         let ttl = ttl_secs.unwrap_or(DEFAULT_PAIRING_TTL_SECS);
         let issued = self.shared.pairing.lock().unwrap().issue(ttl);
@@ -1943,8 +2030,8 @@ fn run_wss_accept_loop(
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((tcp_stream, peer_addr)) => {
-                            // TCP accept 后、TLS 握手前立即按 AccessScope 拦截非法来源 IP
-                            let scope = shared.config.read().unwrap().access_scope;
+                            // TCP accept 后、TLS 握手前立即按有效 AccessScope 拦截非法来源 IP
+                            let scope = shared.effective_config().access_scope;
                             if !is_ip_allowed(peer_addr.ip(), scope) {
                                 drop(tcp_stream);
                                 continue;
@@ -2241,8 +2328,8 @@ async fn handle_pair_endpoint<S>(
     }
 
     let (instance_id, host_name) = {
-        let cfg = shared.config.read().unwrap();
-        (cfg.instance_id.clone(), cfg.host_name.clone())
+        let cfg = shared.effective_config();
+        (cfg.instance_id, cfg.host_name)
     };
     let host_info = backend.svc_host_info();
     let resp = serde_json::json!({
@@ -2417,7 +2504,7 @@ async fn handle_ws_session<S>(
         let _ = tokio::time::timeout(Duration::from_secs(WS_WRITE_TIMEOUT_SECS), ws.flush()).await;
         return;
     }
-    let current_scope = shared.config.read().unwrap().access_scope;
+    let current_scope = shared.effective_config().access_scope;
     if !is_ip_allowed(peer_ip, current_scope) {
         shared.unregister_session(&device_id, conn_id);
         let _ = ws_send_bounded(
@@ -4409,5 +4496,91 @@ mod tests {
         let _ = srv_task.await;
         let _ = ws.close(None).await;
         backend.shutdown_shared().await;
+    }
+
+    #[tokio::test]
+    async fn start_ephemeral_does_not_persist_or_leak_old_advertised_url() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 场景 A：预先存在关闭态配置且带旧 advertised_url
+        let data_dir_a = dir.path().join("home_with_existing_cfg");
+        std::fs::create_dir_all(&data_dir_a).unwrap();
+        let persisted = RemoteAccessConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1".into(),
+            port: 17860,
+            access_scope: AccessScope::PrivateAndTailscale,
+            advertised_url: Some("wss://stale.example.com".into()),
+            host_name: "persisted-host".into(),
+            instance_id: "inst-persisted-01".into(),
+        };
+        save_remote_access_config(&data_dir_a, &persisted).unwrap();
+        let cfg_path_a = remote_access_config_path(&data_dir_a);
+        let raw_before = std::fs::read_to_string(&cfg_path_a).unwrap();
+
+        let builtins_a = crate::assets::resolve_or_materialize_builtins_root(&data_dir_a).unwrap();
+        let backend_a = Arc::new(WorkbenchBackend::boot(data_dir_a.clone(), builtins_a).await.unwrap());
+        backend_a.bind_remote_listener_backend();
+
+        // 不传 advertised_url 启动临时监听（并切换为 AllowPublic），验证不继承旧 advertised_url
+        let st_eph = backend_a
+            .remote_listener
+            .start_ephemeral("127.0.0.1".into(), 0, AccessScope::AllowPublic, None)
+            .await
+            .unwrap();
+        assert!(st_eph.enabled);
+        assert!(st_eph.listening);
+        assert_eq!(st_eph.access_scope, AccessScope::AllowPublic);
+        assert_eq!(st_eph.advertised_url, None);
+        assert_eq!(st_eph.instance_id, "inst-persisted-01");
+        assert!(st_eph.active_port.is_some_and(|p| p > 0));
+
+        let pairing = backend_a.remote_listener.create_pairing(None).await.unwrap();
+        assert!(
+            !pairing.uri.contains("stale.example.com") && !pairing.uri.contains("&url="),
+            "临时监听生成的配对链接绝不能混入旧持久化 advertised_url，实际：{}",
+            pairing.uri
+        );
+
+        // 运行中磁盘配置保持原样未被篡改
+        assert_eq!(std::fs::read_to_string(&cfg_path_a).unwrap(), raw_before);
+
+        // 停机后临时覆盖自动清除，状态恢复为持久化配置
+        backend_a.remote_listener.stop().await;
+        let st_after = backend_a.remote_listener.status().await;
+        assert!(!st_after.enabled);
+        assert!(!st_after.listening);
+        assert_eq!(st_after.access_scope, AccessScope::PrivateAndTailscale);
+        assert_eq!(st_after.advertised_url.as_deref(), Some("wss://stale.example.com"));
+        assert_eq!(std::fs::read_to_string(&cfg_path_a).unwrap(), raw_before);
+
+        backend_a.shutdown_shared().await;
+
+        // 场景 B：磁盘无 remote_access.json 时启动临时监听并创建配对链接，结束后仍不得创建该文件
+        let data_dir_b = dir.path().join("home_clean");
+        let cfg_path_b = remote_access_config_path(&data_dir_b);
+        assert!(!cfg_path_b.exists());
+        let builtins_b = crate::assets::resolve_or_materialize_builtins_root(&data_dir_b).unwrap();
+        let backend_b = Arc::new(WorkbenchBackend::boot(data_dir_b.clone(), builtins_b).await.unwrap());
+        backend_b.bind_remote_listener_backend();
+
+        let st_b = backend_b
+            .remote_listener
+            .start_ephemeral(
+                "127.0.0.1".into(),
+                0,
+                AccessScope::PrivateAndTailscale,
+                Some("wss://temp.example.com".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_b.advertised_url.as_deref(), Some("wss://temp.example.com"));
+        let pairing_b = backend_b.remote_listener.create_pairing(None).await.unwrap();
+        assert!(pairing_b.uri.contains("url=wss%3A%2F%2Ftemp.example.com"));
+        assert!(!cfg_path_b.exists(), "临时监听及创建配对链接不得新建 remote_access.json");
+
+        backend_b.remote_listener.stop().await;
+        assert!(!cfg_path_b.exists(), "停止临时监听后仍不得存在 remote_access.json");
+        backend_b.shutdown_shared().await;
     }
 }
