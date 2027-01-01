@@ -7182,6 +7182,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "zf-remote"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "chrono",
+ "hex",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "uuid",
+ "zf-vault",
+ "zf-workbench",
+]
+
+[[package]]
 name = "zf-runtime-agy"
 version = "0.1.0"
 dependencies = [
