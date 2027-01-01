@@ -72,8 +72,14 @@ const TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 const PAIR_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
 /// 目标回环 TCP 连接超时（秒）。
 const TUNNEL_CONNECT_TIMEOUT_SECS: u64 = 5;
-/// 单流写入背压超时（秒），避免慢速后端拖死整条 WSS 连接。
-const TUNNEL_WRITE_BACKPRESSURE_TIMEOUT_SECS: u64 = 5;
+/// 单流写入背压超时（毫秒），防止慢速后端阻塞主 WS 读取循环。
+const TUNNEL_WRITE_BACKPRESSURE_TIMEOUT_MS: u64 = 200;
+/// WS 帧写入超时（秒），避免对端半开僵死导致写协程永驻。
+const WS_WRITE_TIMEOUT_SECS: u64 = 10;
+/// WS 断线后等待子任务优雅退出的最大时长（秒）。
+const WS_DISCONNECT_CLEANUP_TIMEOUT_SECS: u64 = 2;
+/// WS HTTP 升级阶段统一认证失败提示（不区分未知设备与错误令牌，防设备枚举）。
+const AUTH_FAILED_UNIFIED_MSG: &str = "AUTH_FAILED: 认证失败";
 
 const TUNNEL_OP_OPEN: u8 = 0x01;
 const TUNNEL_OP_OPEN_OK: u8 = 0x02;
@@ -465,13 +471,14 @@ pub fn is_allowed_tunnel_target(host: &str) -> bool {
 
 /// 探测本机活跃非环回网卡地址，按「Tailscale IPv4 → 私网 IPv4 → IPv6 ULA（Tailscale IPv6 优先）」排序去重。
 pub fn discover_advertisable_addrs(port: u16) -> Vec<String> {
-    discover_advertisable_addrs_inner(port, false)
+    discover_advertisable_addrs_inner(port, false, false)
 }
 
 fn rank_and_format_addrs(
     ips: impl IntoIterator<Item = IpAddr>,
     port: u16,
     include_public: bool,
+    ipv4_only: bool,
 ) -> Vec<String> {
     let mut ranked: Vec<(u8, String)> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -479,6 +486,9 @@ fn rank_and_format_addrs(
     for raw_ip in ips {
         let ip = normalize_ip(raw_ip);
         if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            continue;
+        }
+        if ipv4_only && ip.is_ipv6() {
             continue;
         }
         let priority = match ip {
@@ -519,7 +529,11 @@ fn rank_and_format_addrs(
     ranked.into_iter().map(|(_, addr)| addr).collect()
 }
 
-fn discover_advertisable_addrs_inner(port: u16, include_public: bool) -> Vec<String> {
+fn discover_advertisable_addrs_inner(
+    port: u16,
+    include_public: bool,
+    ipv4_only: bool,
+) -> Vec<String> {
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
@@ -527,7 +541,7 @@ fn discover_advertisable_addrs_inner(port: u16, include_public: bool) -> Vec<Str
         .into_iter()
         .filter(|iface| !iface.is_loopback())
         .map(|iface| iface.ip());
-    rank_and_format_addrs(ips, port, include_public)
+    rank_and_format_addrs(ips, port, include_public, ipv4_only)
 }
 
 /// 探测本机所有非环回活跃网卡 IP（用于写入自签证书 SAN）。
@@ -558,11 +572,15 @@ fn collect_local_non_loopback_ips() -> Vec<IpAddr> {
 }
 
 /// 解析单个 DER TLV 节点，返回 `(tag, 完整 TLV 原始切片, value 切片, 剩余未解析切片)`。
+/// 严格执行 DER 规范：拒绝高标签号形式、不定长、前导零与非最小长度编码。
 fn parse_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8], &[u8]), String> {
     if input.len() < 2 {
         return Err("DER 数据截断：缺少标签或长度字节".to_string());
     }
     let tag = input[0];
+    if (tag & 0x1f) == 0x1f {
+        return Err(format!("不支持 DER 高标签号编码（0x{tag:02x}）"));
+    }
     let first_len = input[1];
     let (header_len, value_len) = if first_len < 0x80 {
         (2usize, first_len as usize)
@@ -574,9 +592,16 @@ fn parse_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8], &[u8]), String> {
         if input.len() < 2 + len_octets {
             return Err("DER 数据截断：长格式长度字段不完整".to_string());
         }
+        // DER 规范要求最小长度编码：禁止前导零且长度必须 >= 128
+        if input[2] == 0 {
+            return Err("非法非最小 DER 长度编码：长格式存在前导零字节".to_string());
+        }
         let mut len = 0usize;
         for &b in &input[2..2 + len_octets] {
             len = (len << 8) | (b as usize);
+        }
+        if len < 0x80 {
+            return Err("非法非最小 DER 长度编码：小于 128 字节必须使用短格式".to_string());
         }
         (2 + len_octets, len)
     };
@@ -1050,20 +1075,11 @@ impl PairingState {
     }
 }
 
-/// 从高熵 Base64URL 密钥派生 8 位大写分组短码（如 `ABCD-EFGH`）供人工视觉核对。
+/// 从高熵密钥的 SHA-256 摘要派生 8 位大写分组短码（如 `A3F1-9C04`），供人工视觉核对且绝不泄露原始密钥前缀。
 fn derive_short_code(secret: &str) -> String {
-    let mut chars: Vec<char> = secret
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
-        .take(8)
-        .collect();
-    while chars.len() < 8 {
-        chars.push('0');
-    }
-    let left: String = chars[..4].iter().collect();
-    let right: String = chars[4..8].iter().collect();
-    format!("{left}-{right}")
+    let digest = sha256_bytes(secret.as_bytes());
+    let hex_upper = hex::encode_upper(&digest[..4]);
+    format!("{}-{}", &hex_upper[..4], &hex_upper[4..8])
 }
 
 /// 标准 RFC 3986 URL query 值百分号编码。
@@ -1202,10 +1218,12 @@ fn validate_remote_access_config(cfg: &RemoteAccessConfig) -> Result<(), String>
 enum KickReason {
     TokenRevoked,
     ServerStopping,
+    AccessScopeDenied,
 }
 
 struct ActiveSessionEntry {
     conn_id: u64,
+    peer_ip: IpAddr,
     kick_tx: watch::Sender<Option<KickReason>>,
 }
 
@@ -1213,6 +1231,8 @@ struct ListenerShared {
     data_dir: PathBuf,
     config: StdRwLock<RemoteAccessConfig>,
     devices: StdRwLock<Vec<PairedDeviceRecord>>,
+    /// 串行化设备表变更与 `paired_devices.json` 写盘，确保先落盘再提交内存，杜绝并发覆盖导致已吊销设备复活。
+    devices_persist_lock: StdMutex<()>,
     pairing: StdMutex<PairingState>,
     tls_identity: StdRwLock<Option<TlsIdentity>>,
     active_sessions: StdMutex<HashMap<String, Vec<ActiveSessionEntry>>>,
@@ -1246,12 +1266,29 @@ impl ListenerShared {
             return list;
         }
 
+        // 绑定在 IPv4 `0.0.0.0` 时不监听 IPv6 套接字，必须过滤 IPv6 候选地址避免客户端连接不可达目标
+        let ipv4_only = matches!(bind_ip, Some(IpAddr::V4(_)));
         let include_public = cfg.access_scope == AccessScope::AllowPublic;
-        let mut addrs = discover_advertisable_addrs_inner(port, include_public);
+        let mut addrs = discover_advertisable_addrs_inner(port, include_public, ipv4_only);
         if addrs.is_empty() {
             addrs.push(format!("127.0.0.1:{port}"));
         }
         addrs
+    }
+
+    /// 在串行持久化锁下执行设备表变更：先原子写盘，仅写盘成功后再提交内存（失败零脏状态）。
+    fn mutate_devices_persist<F, T>(&self, mutator: F) -> Result<Option<T>, String>
+    where
+        F: FnOnce(&mut Vec<PairedDeviceRecord>) -> Result<Option<T>, String>,
+    {
+        let _persist_guard = self.devices_persist_lock.lock().unwrap();
+        let mut candidate = self.devices.read().unwrap().clone();
+        let Some(ret) = mutator(&mut candidate)? else {
+            return Ok(None);
+        };
+        save_paired_devices(&self.data_dir, &candidate)?;
+        *self.devices.write().unwrap() = candidate;
+        Ok(Some(ret))
     }
 
     fn ensure_tls_identity(&self, host_name: &str) -> Result<TlsIdentity, String> {
@@ -1271,9 +1308,14 @@ impl ListenerShared {
             .any(|d| d.device_id == device_id && d.revoked_at.is_none())
     }
 
-    fn register_session(&self, device_id: &str) -> (u64, watch::Receiver<Option<KickReason>>) {
+    fn register_session(
+        &self,
+        device_id: &str,
+        peer_ip: IpAddr,
+    ) -> (u64, watch::Receiver<Option<KickReason>>) {
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = watch::channel(None);
+        let normalized_peer = normalize_ip(peer_ip);
         {
             let mut guard = self.active_sessions.lock().unwrap();
             guard
@@ -1281,10 +1323,10 @@ impl ListenerShared {
                 .or_default()
                 .push(ActiveSessionEntry {
                     conn_id,
+                    peer_ip: normalized_peer,
                     kick_tx: tx,
                 });
         }
-        self.touch_device_last_seen(device_id);
         (conn_id, rx)
     }
 
@@ -1311,6 +1353,24 @@ impl ListenerShared {
         }
     }
 
+    /// 当 `access_scope` 在线收紧时，立即踢掉不再符合新来源策略的活跃会话，保留合规会话不断线。
+    fn kick_disallowed_sessions(&self, scope: AccessScope) -> usize {
+        let senders: Vec<watch::Sender<Option<KickReason>>> = {
+            let guard = self.active_sessions.lock().unwrap();
+            guard
+                .values()
+                .flat_map(|list| list.iter())
+                .filter(|entry| !is_ip_allowed(entry.peer_ip, scope))
+                .map(|entry| entry.kick_tx.clone())
+                .collect()
+        };
+        let count = senders.len();
+        for tx in senders {
+            let _ = tx.send(Some(KickReason::AccessScopeDenied));
+        }
+        count
+    }
+
     fn kick_all(&self, reason: KickReason) {
         let senders: Vec<watch::Sender<Option<KickReason>>> = {
             let guard = self.active_sessions.lock().unwrap();
@@ -1326,21 +1386,15 @@ impl ListenerShared {
 
     fn touch_device_last_seen(&self, device_id: &str) {
         let now = Utc::now().to_rfc3339();
-        let snapshot = {
-            let mut guard = self.devices.write().unwrap();
-            let mut updated = false;
-            for dev in guard.iter_mut() {
-                if dev.device_id == device_id {
-                    dev.last_seen_at = Some(now.clone());
-                    updated = true;
-                    break;
+        let _ = self.mutate_devices_persist(|list| {
+            for dev in list.iter_mut() {
+                if dev.device_id == device_id && dev.revoked_at.is_none() {
+                    dev.last_seen_at = Some(now);
+                    return Ok(Some(()));
                 }
             }
-            updated.then(|| guard.clone())
-        };
-        if let Some(list) = snapshot {
-            let _ = save_paired_devices(&self.data_dir, &list);
-        }
+            Ok(None)
+        });
     }
 
     fn status_snapshot(&self) -> RemoteAccessStatusDto {
@@ -1421,6 +1475,7 @@ impl RemoteListenerController {
                 data_dir,
                 config: StdRwLock::new(cfg),
                 devices: StdRwLock::new(devices),
+                devices_persist_lock: StdMutex::new(()),
                 pairing: StdMutex::new(PairingState::default()),
                 tls_identity: StdRwLock::new(tls_identity),
                 active_sessions: StdMutex::new(HashMap::new()),
@@ -1461,16 +1516,17 @@ impl RemoteListenerController {
     /// 若当前配置 `enabled == true`，则在已绑定的 `WorkbenchBackend` 上启动 WSS 监听。
     pub async fn start_if_enabled(&self, backend: Arc<WorkbenchBackend>) -> Result<(), String> {
         self.attach_backend(&backend);
-        if !self.shared.config.read().unwrap().enabled {
+        let mut rt = self.runtime.lock().await;
+        let cfg = self.shared.config.read().unwrap().clone();
+        if !cfg.enabled {
             return Ok(());
         }
-        let mut rt = self.runtime.lock().await;
         if rt.is_some() {
             return Ok(());
         }
-        match self.spawn_listener_locked(backend).await {
-            Ok(running) => {
-                *rt = Some(running);
+        match self.bind_and_prepare_listener(&cfg).await {
+            Ok((tcp_listener, local_addr, tls_acceptor)) => {
+                *rt = Some(self.launch_bound_listener(tcp_listener, local_addr, tls_acceptor, backend));
                 *self.shared.last_error.write().unwrap() = None;
                 self.shared.emit_updated_event();
                 Ok(())
@@ -1490,20 +1546,16 @@ impl RemoteListenerController {
         if let Some(addr) = *self.shared.active_bind.read().unwrap() {
             return Ok(addr);
         }
-        let running = self.spawn_listener_locked(backend).await.map_err(|err| {
-            *self.shared.last_error.write().unwrap() = Some(err.clone());
-            err
-        })?;
-        *rt = Some(running);
+        let cfg = self.shared.config.read().unwrap().clone();
+        let (tcp_listener, local_addr, tls_acceptor) =
+            self.bind_and_prepare_listener(&cfg).await.map_err(|err| {
+                *self.shared.last_error.write().unwrap() = Some(err.clone());
+                err
+            })?;
+        *rt = Some(self.launch_bound_listener(tcp_listener, local_addr, tls_acceptor, backend));
         *self.shared.last_error.write().unwrap() = None;
-        let addr = self
-            .shared
-            .active_bind
-            .read()
-            .unwrap()
-            .ok_or_else(|| "远程监听已启动但未能读取绑定地址".to_string())?;
         self.shared.emit_updated_event();
-        Ok(addr)
+        Ok(local_addr)
     }
 
     /// 停止 WSS 监听并优雅关闭所有活跃连接。
@@ -1523,12 +1575,11 @@ impl RemoteListenerController {
         *self.shared.active_bind.write().unwrap() = None;
     }
 
-    async fn spawn_listener_locked(
+    async fn bind_and_prepare_listener(
         &self,
-        backend: Arc<WorkbenchBackend>,
-    ) -> Result<RunningListener, String> {
-        let cfg = self.shared.config.read().unwrap().clone();
-        validate_remote_access_config(&cfg)?;
+        cfg: &RemoteAccessConfig,
+    ) -> Result<(TcpListener, SocketAddr, TlsAcceptor), String> {
+        validate_remote_access_config(cfg)?;
         let tls_id = self.shared.ensure_tls_identity(&cfg.host_name)?;
         let tls_acceptor = build_tls_acceptor_from_pem(&tls_id.cert_pem, &tls_id.key_pem)?;
 
@@ -1545,25 +1596,36 @@ impl RemoteListenerController {
             .local_addr()
             .map_err(|e| format!("读取本地监听地址失败: {e}"))?;
 
+        Ok((tcp_listener, local_addr, tls_acceptor))
+    }
+
+    fn launch_bound_listener(
+        &self,
+        tcp_listener: TcpListener,
+        local_addr: SocketAddr,
+        tls_acceptor: TlsAcceptor,
+        backend: Arc<WorkbenchBackend>,
+    ) -> RunningListener {
         *self.shared.active_bind.write().unwrap() = Some(local_addr);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shared = Arc::clone(&self.shared);
-
         let join_handle = tokio::spawn(async move {
             run_wss_accept_loop(tcp_listener, tls_acceptor, backend, shared, shutdown_rx).await;
         });
-
-        Ok(RunningListener {
+        RunningListener {
             shutdown_tx,
             join_handle,
-        })
+        }
     }
 
-    /// 增量修改配置并按需热启停/重载 WSS 监听器。
+    /// 增量修改配置并按需热启停/重载 WSS 监听器（全程在 `runtime` 锁下串行化，先写盘再提交内存）。
     pub async fn configure(
         &self,
         input: RemoteAccessConfigureInput,
     ) -> Result<RemoteAccessStatusDto, String> {
+        // 入口即加锁，彻底杜绝并发 configure / reset_identity 的读-改-写丢更新竞态
+        let mut rt = self.runtime.lock().await;
+
         let old_cfg = self.shared.config.read().unwrap().clone();
         let mut next_cfg = old_cfg.clone();
 
@@ -1590,12 +1652,10 @@ impl RemoteListenerController {
 
         validate_remote_access_config(&next_cfg)?;
 
-        let mut rt = self.runtime.lock().await;
         let bind_changed =
             old_cfg.bind_addr != next_cfg.bind_addr || old_cfg.port != next_cfg.port;
         let was_running = rt.is_some();
 
-        // 若将要启用且当前具备活跃宿主后端，确保先完成落盘与端口绑定，失败则回滚配置
         let backend_opt = self
             .shared
             .backend_weak
@@ -1605,8 +1665,9 @@ impl RemoteListenerController {
             .and_then(|w| w.upgrade());
 
         if !next_cfg.enabled {
-            *self.shared.config.write().unwrap() = next_cfg.clone();
+            // 先写盘再提交内存与停机，写盘失败时原状态保持一致
             save_remote_access_config(&self.shared.data_dir, &next_cfg)?;
+            *self.shared.config.write().unwrap() = next_cfg;
             self.stop_locked(&mut rt, KickReason::ServerStopping).await;
             self.shared.pairing.lock().unwrap().clear();
             *self.shared.last_error.write().unwrap() = None;
@@ -1623,19 +1684,43 @@ impl RemoteListenerController {
                 if was_running {
                     self.stop_locked(&mut rt, KickReason::ServerStopping).await;
                 }
-                *self.shared.config.write().unwrap() = next_cfg.clone();
-                match self.spawn_listener_locked(Arc::clone(&backend)).await {
-                    Ok(running) => {
-                        *rt = Some(running);
-                        save_remote_access_config(&self.shared.data_dir, &next_cfg)?;
+                match self.bind_and_prepare_listener(&next_cfg).await {
+                    Ok((tcp_listener, local_addr, tls_acceptor)) => {
+                        // 端口绑定成功后再原子落盘；若落盘失败则释放新端口并尝试恢复旧监听，不污染内存配置
+                        if let Err(io_err) =
+                            save_remote_access_config(&self.shared.data_dir, &next_cfg)
+                        {
+                            drop(tcp_listener);
+                            if was_running && old_cfg.enabled {
+                                if let Ok((old_l, old_a, old_t)) =
+                                    self.bind_and_prepare_listener(&old_cfg).await
+                                {
+                                    *rt = Some(self.launch_bound_listener(
+                                        old_l, old_a, old_t, backend,
+                                    ));
+                                }
+                            }
+                            *self.shared.last_error.write().unwrap() = Some(io_err.clone());
+                            return Err(io_err);
+                        }
+                        *self.shared.config.write().unwrap() = next_cfg;
+                        *rt = Some(self.launch_bound_listener(
+                            tcp_listener,
+                            local_addr,
+                            tls_acceptor,
+                            backend,
+                        ));
                         *self.shared.last_error.write().unwrap() = None;
                     }
                     Err(err) => {
-                        // 回滚内存配置；若原先正在监听，尝试恢复旧监听
-                        *self.shared.config.write().unwrap() = old_cfg.clone();
+                        // 绑定失败：未动磁盘与内存，若原先正在监听则恢复旧监听
                         if was_running && old_cfg.enabled {
-                            if let Ok(restored) = self.spawn_listener_locked(backend).await {
-                                *rt = Some(restored);
+                            if let Ok((old_l, old_a, old_t)) =
+                                self.bind_and_prepare_listener(&old_cfg).await
+                            {
+                                *rt = Some(self.launch_bound_listener(
+                                    old_l, old_a, old_t, backend,
+                                ));
                             }
                         }
                         *self.shared.last_error.write().unwrap() = Some(err.clone());
@@ -1643,16 +1728,20 @@ impl RemoteListenerController {
                     }
                 }
             } else {
-                // 非常驻进程场景：仅持久化配置（例如离线 CLI 配置），等待 daemon 启动时承载监听
-                *self.shared.config.write().unwrap() = next_cfg.clone();
+                // 非常驻进程场景：先落盘再更新内存配置
                 save_remote_access_config(&self.shared.data_dir, &next_cfg)?;
+                *self.shared.config.write().unwrap() = next_cfg;
                 *self.shared.last_error.write().unwrap() = None;
             }
         } else {
-            // 仅变更 access_scope / advertised_url / host_name：零中断实时生效
-            *self.shared.config.write().unwrap() = next_cfg.clone();
+            // 仅变更 access_scope / advertised_url / host_name：先落盘再更新内存，零中断生效并即时踢掉不再合规的会话
+            let next_scope = next_cfg.access_scope;
             save_remote_access_config(&self.shared.data_dir, &next_cfg)?;
+            *self.shared.config.write().unwrap() = next_cfg;
             *self.shared.last_error.write().unwrap() = None;
+            if next_scope != old_cfg.access_scope {
+                self.shared.kick_disallowed_sessions(next_scope);
+            }
         }
 
         self.shared.emit_updated_event();
@@ -1665,10 +1754,14 @@ impl RemoteListenerController {
         if !cfg.enabled {
             return Err("尚未启用远程被控访问，请先启用后再生成配对码".to_string());
         }
-        let active_bind = *self.shared.active_bind.read().unwrap();
-        let addresses = self.shared.compute_addresses(&cfg, active_bind);
+        let Some(active_bind) = *self.shared.active_bind.read().unwrap() else {
+            return Err(
+                "远程 WSS 监听器当前未绑定运行，请先启动监听服务后再生成配对码".to_string(),
+            );
+        };
+        let addresses = self.shared.compute_addresses(&cfg, Some(active_bind));
         if addresses.is_empty() && cfg.advertised_url.is_none() {
-            return Err("远程监听端口尚未分配且未配置 advertised_url，无法生成配对链接".to_string());
+            return Err("未能确定可访问的远程监听地址，无法生成配对链接".to_string());
         }
 
         let tls_id = self.shared.ensure_tls_identity(&cfg.host_name)?;
@@ -1727,35 +1820,35 @@ impl RemoteListenerController {
         list
     }
 
-    /// 吊销指定已配对设备，持久化 `revoked_at` 并立即切断其所有活跃 WSS 连接与隧道（关闭码 `4401`）。
+    /// 吊销指定已配对设备：先持久化 `revoked_at` 再提交内存，并立即切断其全部活跃 WSS 连接与隧道（关闭码 `4401`）。
     pub async fn revoke_device(&self, device_id: &str) -> Result<PairedDeviceDto, String> {
         let trimmed = device_id.trim();
         if trimmed.is_empty() {
             return Err("device_id 不能为空".to_string());
         }
         let now = Utc::now().to_rfc3339();
-        let (updated_dto, snapshot) = {
-            let mut guard = self.shared.devices.write().unwrap();
-            let Some(rec) = guard.iter_mut().find(|d| d.device_id == trimmed) else {
-                return Err(format!("未找到已配对设备 `{trimmed}`"));
-            };
-            if rec.revoked_at.is_none() {
-                rec.revoked_at = Some(now);
-            }
-            let dto = PairedDeviceDto {
-                device_id: rec.device_id.clone(),
-                device_name: rec.device_name.clone(),
-                client_os: rec.client_os.clone(),
-                client_arch: rec.client_arch.clone(),
-                paired_at: rec.paired_at.clone(),
-                last_seen_at: rec.last_seen_at.clone(),
-                online: false,
-                revoked_at: rec.revoked_at.clone(),
-            };
-            (dto, guard.clone())
-        };
+        let updated_dto = self
+            .shared
+            .mutate_devices_persist(|list| {
+                let Some(rec) = list.iter_mut().find(|d| d.device_id == trimmed) else {
+                    return Err(format!("未找到已配对设备 `{trimmed}`"));
+                };
+                if rec.revoked_at.is_none() {
+                    rec.revoked_at = Some(now);
+                }
+                Ok(Some(PairedDeviceDto {
+                    device_id: rec.device_id.clone(),
+                    device_name: rec.device_name.clone(),
+                    client_os: rec.client_os.clone(),
+                    client_arch: rec.client_arch.clone(),
+                    paired_at: rec.paired_at.clone(),
+                    last_seen_at: rec.last_seen_at.clone(),
+                    online: false,
+                    revoked_at: rec.revoked_at.clone(),
+                }))
+            })?
+            .ok_or_else(|| format!("未找到已配对设备 `{trimmed}`"))?;
 
-        save_paired_devices(&self.shared.data_dir, &snapshot)?;
         // 立即向该设备所有活跃连接发送 4401 TOKEN_REVOKED 踢线信号
         self.shared.kick_device(trimmed, KickReason::TokenRevoked);
         self.shared.emit_updated_event();
@@ -1771,27 +1864,26 @@ impl RemoteListenerController {
         // 1. 立即切断所有在线客户端（TOKEN_REVOKED）并释放旧监听器
         self.stop_locked(&mut rt, KickReason::TokenRevoked).await;
 
-        // 2. 清空配对码与已配对设备表
+        // 2. 清空配对码并先落盘清空已配对设备表（串行持久化锁防并发覆盖）
         self.shared.pairing.lock().unwrap().clear();
-        {
-            let mut devices = self.shared.devices.write().unwrap();
-            devices.clear();
-        }
-        save_paired_devices(&self.shared.data_dir, &[])?;
+        self.shared.mutate_devices_persist(|list| {
+            list.clear();
+            Ok(Some(()))
+        })?;
 
-        // 3. 重新生成 instance_id 并覆写自签 TLS 证书与私钥
-        let host_name = {
-            let mut cfg = self.shared.config.write().unwrap();
-            cfg.instance_id = generate_instance_id();
-            save_remote_access_config(&self.shared.data_dir, &cfg)?;
-            cfg.host_name.clone()
+        // 3. 重新生成 instance_id（先落盘再提交内存）并覆写自签 TLS 证书与私钥
+        let next_cfg = {
+            let mut candidate = self.shared.config.read().unwrap().clone();
+            candidate.instance_id = generate_instance_id();
+            save_remote_access_config(&self.shared.data_dir, &candidate)?;
+            *self.shared.config.write().unwrap() = candidate.clone();
+            candidate
         };
-        let fresh_id = create_and_persist_tls_identity(&self.shared.data_dir, &host_name)?;
+        let fresh_id = create_and_persist_tls_identity(&self.shared.data_dir, &next_cfg.host_name)?;
         *self.shared.tls_identity.write().unwrap() = Some(fresh_id);
 
         // 4. 若原本处于监听态，使用新证书重新启动监听
-        let still_enabled = self.shared.config.read().unwrap().enabled;
-        if was_running && still_enabled {
+        if was_running && next_cfg.enabled {
             let backend_opt = self
                 .shared
                 .backend_weak
@@ -1800,11 +1892,19 @@ impl RemoteListenerController {
                 .as_ref()
                 .and_then(|w| w.upgrade());
             if let Some(backend) = backend_opt {
-                let running = self.spawn_listener_locked(backend).await.map_err(|err| {
-                    *self.shared.last_error.write().unwrap() = Some(err.clone());
-                    err
-                })?;
-                *rt = Some(running);
+                let (tcp_listener, local_addr, tls_acceptor) = self
+                    .bind_and_prepare_listener(&next_cfg)
+                    .await
+                    .map_err(|err| {
+                        *self.shared.last_error.write().unwrap() = Some(err.clone());
+                        err
+                    })?;
+                *rt = Some(self.launch_bound_listener(
+                    tcp_listener,
+                    local_addr,
+                    tls_acceptor,
+                    backend,
+                ));
             }
         }
         *self.shared.last_error.write().unwrap() = None;
@@ -1842,8 +1942,10 @@ fn run_wss_accept_loop(
                             let acceptor = tls_acceptor.clone();
                             let b = Arc::clone(&backend);
                             let s = Arc::clone(&shared);
+                            let peer_ip = peer_addr.ip();
                             tokio::spawn(async move {
-                                handle_incoming_connection(tcp_stream, acceptor, b, s).await;
+                                handle_incoming_connection(tcp_stream, peer_ip, acceptor, b, s)
+                                    .await;
                             });
                         }
                         Err(e) => {
@@ -1894,6 +1996,7 @@ fn build_ws_config() -> WebSocketConfig {
 
 async fn handle_incoming_connection(
     tcp_stream: TcpStream,
+    peer_ip: IpAddr,
     tls_acceptor: TlsAcceptor,
     backend: Arc<WorkbenchBackend>,
     shared: Arc<ListenerShared>,
@@ -1912,65 +2015,70 @@ async fn handle_incoming_connection(
     let route_capture = Arc::clone(&route_slot);
     let shared_for_hdr = Arc::clone(&shared);
 
-    let ws_stream = match tokio_tungstenite::accept_hdr_async_with_config(
-        tls_stream,
-        move |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
-            match req.uri().path() {
-                "/zf/v1/pair" => {
-                    *route_capture.lock().unwrap() = Some(WsRoute::Pair);
-                    Ok(response)
-                }
-                "/zf/v1/ws" => {
-                    let Some(token) = extract_bearer_token(req) else {
-                        return Err(build_http_error_response(
-                            StatusCode::UNAUTHORIZED,
-                            "AUTH_FAILED: 缺少 Bearer 认证令牌",
-                        ));
-                    };
-                    let Some(device_id) = extract_device_id(req) else {
-                        return Err(build_http_error_response(
-                            StatusCode::UNAUTHORIZED,
-                            "AUTH_FAILED: 缺少 X-ZF-Device-Id 请求头",
-                        ));
-                    };
-
-                    let devices = shared_for_hdr.devices.read().unwrap();
-                    let matched = devices.iter().find(|d| d.device_id == device_id);
-                    let Some(rec) = matched else {
-                        return Err(build_http_error_response(
-                            StatusCode::UNAUTHORIZED,
-                            "AUTH_FAILED: 设备未授权",
-                        ));
-                    };
-
-                    // 无论设备是否已吊销，先恒定时间校验令牌哈希，防止伪造请求探测设备存在或吊销状态
-                    if !constant_time_verify_token_hash(&token, &rec.token_sha256) {
-                        return Err(build_http_error_response(
-                            StatusCode::UNAUTHORIZED,
-                            "AUTH_FAILED: 令牌校验失败",
-                        ));
+    // 为 WebSocket HTTP Upgrade 握手增加超时，抵御 Slowloris / 挂起升级攻击
+    let ws_stream = match tokio::time::timeout(
+        Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
+        tokio_tungstenite::accept_hdr_async_with_config(
+            tls_stream,
+            move |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
+                match req.uri().path() {
+                    "/zf/v1/pair" => {
+                        *route_capture.lock().unwrap() = Some(WsRoute::Pair);
+                        Ok(response)
                     }
+                    "/zf/v1/ws" => {
+                        let Some(token) = extract_bearer_token(req) else {
+                            return Err(build_http_error_response(
+                                StatusCode::UNAUTHORIZED,
+                                AUTH_FAILED_UNIFIED_MSG,
+                            ));
+                        };
+                        let Some(device_id) = extract_device_id(req) else {
+                            return Err(build_http_error_response(
+                                StatusCode::UNAUTHORIZED,
+                                AUTH_FAILED_UNIFIED_MSG,
+                            ));
+                        };
 
-                    if rec.revoked_at.is_some() {
-                        *route_capture.lock().unwrap() = Some(WsRoute::RevokedDevice);
-                        return Ok(response);
+                        let devices = shared_for_hdr.devices.read().unwrap();
+                        let matched = devices.iter().find(|d| d.device_id == device_id);
+                        let Some(rec) = matched else {
+                            // 未知设备与错误令牌返回完全一致的 401 提示，防止枚举已配对 device_id
+                            return Err(build_http_error_response(
+                                StatusCode::UNAUTHORIZED,
+                                AUTH_FAILED_UNIFIED_MSG,
+                            ));
+                        };
+
+                        // 无论设备是否已吊销，先恒定时间校验令牌哈希，防止伪造请求探测设备存在或吊销状态
+                        if !constant_time_verify_token_hash(&token, &rec.token_sha256) {
+                            return Err(build_http_error_response(
+                                StatusCode::UNAUTHORIZED,
+                                AUTH_FAILED_UNIFIED_MSG,
+                            ));
+                        }
+
+                        if rec.revoked_at.is_some() {
+                            *route_capture.lock().unwrap() = Some(WsRoute::RevokedDevice);
+                            return Ok(response);
+                        }
+
+                        *route_capture.lock().unwrap() = Some(WsRoute::Session { device_id });
+                        Ok(response)
                     }
-
-                    *route_capture.lock().unwrap() = Some(WsRoute::Session { device_id });
-                    Ok(response)
+                    _ => Err(build_http_error_response(
+                        StatusCode::NOT_FOUND,
+                        "未找到对应的 ZeroFlow WSS 端点",
+                    )),
                 }
-                _ => Err(build_http_error_response(
-                    StatusCode::NOT_FOUND,
-                    "未找到对应的 ZeroFlow WSS 端点",
-                )),
-            }
-        },
-        Some(build_ws_config()),
+            },
+            Some(build_ws_config()),
+        ),
     )
     .await
     {
-        Ok(ws) => ws,
-        Err(_) => return,
+        Ok(Ok(ws)) => ws,
+        _ => return,
     };
 
     let route = route_slot.lock().unwrap().take();
@@ -1980,16 +2088,19 @@ async fn handle_incoming_connection(
         }
         Some(WsRoute::RevokedDevice) => {
             let mut ws = ws_stream;
-            let _ = ws
-                .send(Message::Close(Some(CloseFrame {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
+                ws.send(Message::Close(Some(CloseFrame {
                     code: CloseCode::Library(WS_CLOSE_CODE_TOKEN_REVOKED),
                     reason: WS_CLOSE_REASON_TOKEN_REVOKED.into(),
-                })))
+                }))),
+            )
+            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(WS_WRITE_TIMEOUT_SECS), ws.flush())
                 .await;
-            let _ = ws.flush().await;
         }
         Some(WsRoute::Session { device_id }) => {
-            handle_ws_session(ws_stream, backend, shared, device_id).await;
+            handle_ws_session(ws_stream, backend, shared, device_id, peer_ip).await;
         }
         None => {}
     }
@@ -2096,12 +2207,11 @@ async fn handle_pair_endpoint<S>(
         revoked_at: None,
     };
 
-    let snapshot = {
-        let mut guard = shared.devices.write().unwrap();
-        guard.push(record);
-        guard.clone()
-    };
-    if let Err(e) = save_paired_devices(&shared.data_dir, &snapshot) {
+    // 先原子落盘再提交内存，磁盘失败时不留下内存脏设备
+    if let Err(e) = shared.mutate_devices_persist(|list| {
+        list.push(record);
+        Ok(Some(()))
+    }) {
         let resp = serde_json::json!({
             "ok": false,
             "error": format!("保存已配对设备失败: {e}"),
@@ -2181,27 +2291,114 @@ async fn connect_loopback_target(host: &str, port: u16) -> Result<TcpStream, Str
     ))
 }
 
+enum TunnelStreamState {
+    /// 正在异步连接回环目标 TCP，已预占 `stream_id` 槽位防止并发重复打开。
+    Connecting,
+    /// 回环目标 TCP 已就绪，可接收客户端发来的 `DATA` 载荷。
+    Open { tx: mpsc::Sender<Vec<u8>> },
+}
+
+struct TunnelStreamSlot {
+    generation: u64,
+    cancel_tx: watch::Sender<bool>,
+    state: TunnelStreamState,
+}
+
+fn close_frame_for_kick(reason: KickReason) -> CloseFrame {
+    match reason {
+        KickReason::TokenRevoked => CloseFrame {
+            code: CloseCode::Library(WS_CLOSE_CODE_TOKEN_REVOKED),
+            reason: WS_CLOSE_REASON_TOKEN_REVOKED.into(),
+        },
+        KickReason::ServerStopping => CloseFrame {
+            code: CloseCode::Away,
+            reason: "SERVER_STOPPING".into(),
+        },
+        KickReason::AccessScopeDenied => CloseFrame {
+            code: CloseCode::Policy,
+            reason: "ACCESS_SCOPE_DENIED".into(),
+        },
+    }
+}
+
+/// 非阻塞向二进制发送通道投递控制帧（`OpenErr` / `Close`），防止主 WS 读取循环因发送队列满而死锁。
+fn send_bin_control_nonblocking(bin_tx: &mpsc::Sender<Vec<u8>>, payload: Vec<u8>) {
+    match bin_tx.try_send(payload) {
+        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+        Err(mpsc::error::TrySendError::Full(p)) => {
+            let tx = bin_tx.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(1), tx.send(p)).await;
+            });
+        }
+    }
+}
+
+/// 仅当槽位 `generation` 匹配时移除并取消，返回是否移除了自身（避免旧流收尾误删已被客户端复用重开的同 `stream_id` 新流）。
+async fn remove_tunnel_slot_if_gen(
+    streams_map: &AsyncMutex<HashMap<u32, TunnelStreamSlot>>,
+    stream_id: u32,
+    expected_gen: u64,
+) -> bool {
+    let mut guard = streams_map.lock().await;
+    if guard
+        .get(&stream_id)
+        .is_some_and(|slot| slot.generation == expected_gen)
+    {
+        if let Some(slot) = guard.remove(&stream_id) {
+            let _ = slot.cancel_tx.send(true);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// 异步带超时发送 WS 帧（写超时即视为对端僵死）。
+async fn ws_send_bounded<SinkT>(sink: &mut SinkT, msg: Message) -> bool
+where
+    SinkT: futures_util::Sink<Message> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(Duration::from_secs(WS_WRITE_TIMEOUT_SECS), sink.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn handle_ws_session<S>(
     mut ws: tokio_tungstenite::WebSocketStream<S>,
     backend: Arc<WorkbenchBackend>,
     shared: Arc<ListenerShared>,
     device_id: String,
+    peer_ip: IpAddr,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (conn_id, mut kick_rx) = shared.register_session(&device_id);
-    // 二次复核设备状态：杜绝 HTTP 升级校验通过后、登记会话前并发吊销或重置身份导致的 TOCTOU 绕过
+    let (conn_id, mut kick_rx) = shared.register_session(&device_id, peer_ip);
+    // 二次复核设备状态与来源网段：杜绝 HTTP 升级校验通过后、登记会话前并发吊销/收紧策略导致的 TOCTOU 绕过
     if !shared.is_device_active(&device_id) {
         shared.unregister_session(&device_id, conn_id);
-        let _ = ws
-            .send(Message::Close(Some(CloseFrame {
-                code: CloseCode::Library(WS_CLOSE_CODE_TOKEN_REVOKED),
-                reason: WS_CLOSE_REASON_TOKEN_REVOKED.into(),
-            })))
-            .await;
-        let _ = ws.flush().await;
+        let _ = ws_send_bounded(
+            &mut ws,
+            Message::Close(Some(close_frame_for_kick(KickReason::TokenRevoked))),
+        )
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(WS_WRITE_TIMEOUT_SECS), ws.flush()).await;
         return;
     }
+    let current_scope = shared.config.read().unwrap().access_scope;
+    if !is_ip_allowed(peer_ip, current_scope) {
+        shared.unregister_session(&device_id, conn_id);
+        let _ = ws_send_bounded(
+            &mut ws,
+            Message::Close(Some(close_frame_for_kick(KickReason::AccessScopeDenied))),
+        )
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(WS_WRITE_TIMEOUT_SECS), ws.flush()).await;
+        return;
+    }
+    // 确认设备仍有效后再更新 last_seen_at，避免为已吊销设备额外落盘
+    shared.touch_device_last_seen(&device_id);
     shared.emit_updated_event();
 
     let (mut ws_sink, mut ws_stream) = ws.split();
@@ -2214,7 +2411,7 @@ async fn handle_ws_session<S>(
     let (bridge_io, server_io) = tokio::io::duplex(256 * 1024);
     let (srv_r, srv_w) = tokio::io::split(server_io);
     let (bridge_r, mut bridge_w) = tokio::io::split(bridge_io);
-    let serve_task = tokio::spawn(async move {
+    let mut serve_task = tokio::spawn(async move {
         let _ = serve_io(backend, srv_r, srv_w).await;
     });
 
@@ -2245,26 +2442,24 @@ async fn handle_ws_session<S>(
         }
     });
 
-    // 3. 唯一 WS 写入循环（严格 biased 优先级：踢线关闭 > 文本 RPC/事件/Pong > 二进制隧道帧）
+    // 3. 唯一 WS 写入循环（严格 biased 优先级：踢线关闭 > 文本 RPC/事件/Pong > 二进制隧道帧，且所有写操作均有界超时）
     let mut writer_kick_rx = kick_rx.clone();
     let writer_cancel_tx = conn_cancel_tx.clone();
-    let ws_writer_task = tokio::spawn(async move {
+    let mut ws_writer_task = tokio::spawn(async move {
         loop {
             // 每轮先直检一次踢线标志，避免登记与任务调度间隙已触发信号时的版本边缘问题
             let pending_kick = *writer_kick_rx.borrow();
             if let Some(reason) = pending_kick {
-                let close_frame = match reason {
-                    KickReason::TokenRevoked => CloseFrame {
-                        code: CloseCode::Library(WS_CLOSE_CODE_TOKEN_REVOKED),
-                        reason: WS_CLOSE_REASON_TOKEN_REVOKED.into(),
-                    },
-                    KickReason::ServerStopping => CloseFrame {
-                        code: CloseCode::Away,
-                        reason: "SERVER_STOPPING".into(),
-                    },
-                };
-                let _ = ws_sink.send(Message::Close(Some(close_frame))).await;
-                let _ = ws_sink.flush().await;
+                let _ = ws_send_bounded(
+                    &mut ws_sink,
+                    Message::Close(Some(close_frame_for_kick(reason))),
+                )
+                .await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
+                    ws_sink.flush(),
+                )
+                .await;
                 let _ = writer_cancel_tx.send(true);
                 break;
             }
@@ -2277,18 +2472,16 @@ async fn handle_ws_session<S>(
                     }
                     let kick_reason = *writer_kick_rx.borrow();
                     if let Some(reason) = kick_reason {
-                        let close_frame = match reason {
-                            KickReason::TokenRevoked => CloseFrame {
-                                code: CloseCode::Library(WS_CLOSE_CODE_TOKEN_REVOKED),
-                                reason: WS_CLOSE_REASON_TOKEN_REVOKED.into(),
-                            },
-                            KickReason::ServerStopping => CloseFrame {
-                                code: CloseCode::Away,
-                                reason: "SERVER_STOPPING".into(),
-                            },
-                        };
-                        let _ = ws_sink.send(Message::Close(Some(close_frame))).await;
-                        let _ = ws_sink.flush().await;
+                        let _ = ws_send_bounded(
+                            &mut ws_sink,
+                            Message::Close(Some(close_frame_for_kick(reason))),
+                        )
+                        .await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(WS_WRITE_TIMEOUT_SECS),
+                            ws_sink.flush(),
+                        )
+                        .await;
                         let _ = writer_cancel_tx.send(true);
                         break;
                     }
@@ -2296,12 +2489,14 @@ async fn handle_ws_session<S>(
                 maybe_high = high_rx.recv() => {
                     match maybe_high {
                         Some(HighPriorityWsMsg::Text(txt)) => {
-                            if ws_sink.send(Message::Text(txt.into())).await.is_err() {
+                            if !ws_send_bounded(&mut ws_sink, Message::Text(txt.into())).await {
+                                let _ = writer_cancel_tx.send(true);
                                 break;
                             }
                         }
                         Some(HighPriorityWsMsg::Pong(data)) => {
-                            if ws_sink.send(Message::Pong(data.into())).await.is_err() {
+                            if !ws_send_bounded(&mut ws_sink, Message::Pong(data.into())).await {
+                                let _ = writer_cancel_tx.send(true);
                                 break;
                             }
                         }
@@ -2311,7 +2506,8 @@ async fn handle_ws_session<S>(
                 maybe_bin = bin_rx.recv() => {
                     match maybe_bin {
                         Some(bin) => {
-                            if ws_sink.send(Message::Binary(bin.into())).await.is_err() {
+                            if !ws_send_bounded(&mut ws_sink, Message::Binary(bin.into())).await {
+                                let _ = writer_cancel_tx.send(true);
                                 break;
                             }
                         }
@@ -2322,15 +2518,26 @@ async fn handle_ws_session<S>(
         }
     });
 
-    // 4. WS 读取循环：分发文本 RPC 与二进制多路复用隧道帧
-    let tunnel_streams: Arc<AsyncMutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>> =
+    // 4. WS 读取循环：分发文本 RPC 与二进制多路复用隧道帧（全路径不阻塞在 bin_tx.send）
+    let tunnel_streams: Arc<AsyncMutex<HashMap<u32, TunnelStreamSlot>>> =
         Arc::new(AsyncMutex::new(HashMap::new()));
+    let mut next_stream_gen: u64 = 1;
+    let mut read_conn_cancel_rx = conn_cancel_rx.clone();
 
     loop {
+        if kick_rx.borrow().is_some() || *read_conn_cancel_rx.borrow() {
+            break;
+        }
         let next_item = tokio::select! {
             biased;
             changed = kick_rx.changed() => {
                 if changed.is_err() || kick_rx.borrow().is_some() {
+                    break;
+                }
+                continue;
+            }
+            changed = read_conn_cancel_rx.changed() => {
+                if changed.is_err() || *read_conn_cancel_rx.borrow() {
                     break;
                 }
                 continue;
@@ -2388,18 +2595,20 @@ async fn handle_ws_session<S>(
                                     "安全策略拒绝转发目标 `{host}:{port}`：仅允许回环地址 127.0.0.1 / ::1 / localhost"
                                 ),
                             };
-                            let _ = bin_tx.send(err_frame.encode()).await;
+                            send_bin_control_nonblocking(&bin_tx, err_frame.encode());
                             continue;
                         }
-                        {
-                            let guard = tunnel_streams.lock().await;
+
+                        // 在同一把锁内校验重复/上限并立即预占 Connecting 槽位，杜绝并发重复 Open 竞态与连接数超限
+                        let (stream_gen, mut stream_cancel_rx) = {
+                            let mut guard = tunnel_streams.lock().await;
                             if guard.contains_key(&stream_id) {
                                 let err_frame = TunnelFrame::OpenErr {
                                     stream_id,
                                     message: format!("隧道流 ID `{stream_id}` 已存在"),
                                 };
                                 drop(guard);
-                                let _ = bin_tx.send(err_frame.encode()).await;
+                                send_bin_control_nonblocking(&bin_tx, err_frame.encode());
                                 continue;
                             }
                             if guard.len() >= MAX_TUNNEL_STREAMS_PER_CONN {
@@ -2408,28 +2617,63 @@ async fn handle_ws_session<S>(
                                     message: "当前连接并发端口转发流数量已达上限".to_string(),
                                 };
                                 drop(guard);
-                                let _ = bin_tx.send(err_frame.encode()).await;
+                                send_bin_control_nonblocking(&bin_tx, err_frame.encode());
                                 continue;
                             }
-                        }
+                            let gen = next_stream_gen;
+                            next_stream_gen = next_stream_gen.wrapping_add(1).max(1);
+                            let (cancel_tx, cancel_rx) = watch::channel(false);
+                            guard.insert(
+                                stream_id,
+                                TunnelStreamSlot {
+                                    generation: gen,
+                                    cancel_tx,
+                                    state: TunnelStreamState::Connecting,
+                                },
+                            );
+                            (gen, cancel_rx)
+                        };
 
-                        // 异步建立回环 TCP 连接，避免阻塞主 WS 读取循环
+                        // 异步建立回环 TCP 连接并双向泵送数据，全程受 conn_cancel_rx 与单流 stream_cancel_rx 双重取消保护
                         let streams_map = Arc::clone(&tunnel_streams);
                         let bin_out = bin_tx.clone();
-                        let cancel_rx = conn_cancel_rx.clone();
+                        let mut conn_cancel = conn_cancel_rx.clone();
                         tokio::spawn(async move {
-                            let tcp = match connect_loopback_target(&host, port).await {
-                                Ok(s) => s,
-                                Err(msg) => {
-                                    let _ = bin_out
-                                        .send(
+                            let connect_outcome = tokio::select! {
+                                biased;
+                                _ = conn_cancel.changed() => None,
+                                _ = stream_cancel_rx.changed() => None,
+                                res = connect_loopback_target(&host, port) => Some(res),
+                            };
+
+                            let tcp = match connect_outcome {
+                                None => {
+                                    let _ = remove_tunnel_slot_if_gen(
+                                        &streams_map,
+                                        stream_id,
+                                        stream_gen,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                Some(Ok(s)) => s,
+                                Some(Err(msg)) => {
+                                    let removed = remove_tunnel_slot_if_gen(
+                                        &streams_map,
+                                        stream_id,
+                                        stream_gen,
+                                    )
+                                    .await;
+                                    if removed {
+                                        send_bin_control_nonblocking(
+                                            &bin_out,
                                             TunnelFrame::OpenErr {
                                                 stream_id,
                                                 message: msg,
                                             }
                                             .encode(),
-                                        )
-                                        .await;
+                                        );
+                                    }
                                     return;
                                 }
                             };
@@ -2439,30 +2683,62 @@ async fn handle_ws_session<S>(
                                 mpsc::channel::<Vec<u8>>(TUNNEL_STREAM_QUEUE_FRAMES);
                             {
                                 let mut guard = streams_map.lock().await;
-                                if *cancel_rx.borrow() || guard.contains_key(&stream_id) {
+                                if *conn_cancel.borrow() || *stream_cancel_rx.borrow() {
+                                    drop(guard);
+                                    let _ = remove_tunnel_slot_if_gen(
+                                        &streams_map,
+                                        stream_id,
+                                        stream_gen,
+                                    )
+                                    .await;
                                     return;
                                 }
-                                guard.insert(stream_id, stream_tx);
+                                match guard.get_mut(&stream_id) {
+                                    Some(slot) if slot.generation == stream_gen => {
+                                        slot.state = TunnelStreamState::Open { tx: stream_tx };
+                                    }
+                                    _ => return,
+                                }
                             }
 
                             // 必须先发出 OpenOk，再开始向 WS 推送远端 TCP 回读字节，避免帧序错乱
-                            if bin_out
-                                .send(TunnelFrame::OpenOk { stream_id }.encode())
-                                .await
-                                .is_err()
-                            {
-                                streams_map.lock().await.remove(&stream_id);
+                            let open_ok_sent = tokio::select! {
+                                biased;
+                                _ = conn_cancel.changed() => false,
+                                _ = stream_cancel_rx.changed() => false,
+                                r = bin_out.send(TunnelFrame::OpenOk { stream_id }.encode()) => r.is_ok(),
+                            };
+                            if !open_ok_sent {
+                                let _ = remove_tunnel_slot_if_gen(
+                                    &streams_map,
+                                    stream_id,
+                                    stream_gen,
+                                )
+                                .await;
                                 return;
                             }
 
                             let (mut tcp_read, mut tcp_write) = tcp.into_split();
-                            let mut write_cancel = cancel_rx.clone();
+                            let mut write_conn_cancel = conn_cancel.clone();
+                            let mut write_stream_cancel = stream_cancel_rx.clone();
                             let write_task = tokio::spawn(async move {
                                 loop {
+                                    if *write_conn_cancel.borrow() || *write_stream_cancel.borrow()
+                                    {
+                                        let _ = tcp_write.shutdown().await;
+                                        break;
+                                    }
                                     tokio::select! {
                                         biased;
-                                        _ = write_cancel.changed() => {
-                                            if *write_cancel.borrow() {
+                                        _ = write_conn_cancel.changed() => {
+                                            if *write_conn_cancel.borrow() {
+                                                let _ = tcp_write.shutdown().await;
+                                                break;
+                                            }
+                                        }
+                                        _ = write_stream_cancel.changed() => {
+                                            if *write_stream_cancel.borrow() {
+                                                let _ = tcp_write.shutdown().await;
                                                 break;
                                             }
                                         }
@@ -2483,13 +2759,20 @@ async fn handle_ws_session<S>(
                                 }
                             });
 
-                            let mut read_cancel = cancel_rx;
                             let mut buf = vec![0u8; TUNNEL_MAX_CHUNK_BYTES];
                             loop {
+                                if *conn_cancel.borrow() || *stream_cancel_rx.borrow() {
+                                    break;
+                                }
                                 tokio::select! {
                                     biased;
-                                    _ = read_cancel.changed() => {
-                                        if *read_cancel.borrow() {
+                                    _ = conn_cancel.changed() => {
+                                        if *conn_cancel.borrow() {
+                                            break;
+                                        }
+                                    }
+                                    _ = stream_cancel_rx.changed() => {
+                                        if *stream_cancel_rx.borrow() {
                                             break;
                                         }
                                     }
@@ -2497,11 +2780,18 @@ async fn handle_ws_session<S>(
                                         match n {
                                             Ok(0) | Err(_) => break,
                                             Ok(len) => {
-                                                let frame = TunnelFrame::Data {
+                                                let encoded = TunnelFrame::Data {
                                                     stream_id,
                                                     payload: buf[..len].to_vec(),
+                                                }
+                                                .encode();
+                                                let sent = tokio::select! {
+                                                    biased;
+                                                    _ = conn_cancel.changed() => false,
+                                                    _ = stream_cancel_rx.changed() => false,
+                                                    r = bin_out.send(encoded) => r.is_ok(),
                                                 };
-                                                if bin_out.send(frame.encode()).await.is_err() {
+                                                if !sent {
                                                     break;
                                                 }
                                             }
@@ -2510,25 +2800,44 @@ async fn handle_ws_session<S>(
                                 }
                             }
 
-                            streams_map.lock().await.remove(&stream_id);
                             write_task.abort();
-                            let _ = bin_out
-                                .send(TunnelFrame::Close { stream_id }.encode())
-                                .await;
+                            drop(tcp_read);
+                            // 仅当本流 generation 仍占据槽位时移除并通知对端 Close，防止误删/误关已复用的同 ID 新流
+                            let removed_self = remove_tunnel_slot_if_gen(
+                                &streams_map,
+                                stream_id,
+                                stream_gen,
+                            )
+                            .await;
+                            if removed_self && !*conn_cancel.borrow() && !*stream_cancel_rx.borrow()
+                            {
+                                send_bin_control_nonblocking(
+                                    &bin_out,
+                                    TunnelFrame::Close { stream_id }.encode(),
+                                );
+                            }
                         });
                     }
                     TunnelFrame::Data { stream_id, payload } => {
-                        let sender_opt = { tunnel_streams.lock().await.get(&stream_id).cloned() };
-                        if let Some(tx) = sender_opt {
+                        let target_opt = {
+                            let guard = tunnel_streams.lock().await;
+                            guard.get(&stream_id).and_then(|slot| match &slot.state {
+                                TunnelStreamState::Open { tx } => {
+                                    Some((slot.generation, tx.clone()))
+                                }
+                                TunnelStreamState::Connecting => None,
+                            })
+                        };
+                        if let Some((stream_gen, tx)) = target_opt {
                             match tx.try_send(payload) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(data)) => {
-                                    // 单流背压满载时做有界等待，超时仍无法写入则关闭该单流并保护整条 WSS
+                                    // 单流背压满载时仅等待极短有界时长（200ms），超时立即驱逐该慢流以保护整条 WSS 的 RPC 与心跳
                                     let send_res = tokio::select! {
                                         biased;
                                         _ = kick_rx.changed() => Err(()),
                                         r = tokio::time::timeout(
-                                            Duration::from_secs(TUNNEL_WRITE_BACKPRESSURE_TIMEOUT_SECS),
+                                            Duration::from_millis(TUNNEL_WRITE_BACKPRESSURE_TIMEOUT_MS),
                                             tx.send(data),
                                         ) => match r {
                                             Ok(Ok(())) => Ok(()),
@@ -2536,20 +2845,37 @@ async fn handle_ws_session<S>(
                                         }
                                     };
                                     if send_res.is_err() {
-                                        tunnel_streams.lock().await.remove(&stream_id);
-                                        let _ = bin_tx
-                                            .send(TunnelFrame::Close { stream_id }.encode())
-                                            .await;
+                                        let removed = remove_tunnel_slot_if_gen(
+                                            &tunnel_streams,
+                                            stream_id,
+                                            stream_gen,
+                                        )
+                                        .await;
+                                        if removed {
+                                            send_bin_control_nonblocking(
+                                                &bin_tx,
+                                                TunnelFrame::Close { stream_id }.encode(),
+                                            );
+                                        }
                                     }
                                 }
                                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    tunnel_streams.lock().await.remove(&stream_id);
+                                    let _ = remove_tunnel_slot_if_gen(
+                                        &tunnel_streams,
+                                        stream_id,
+                                        stream_gen,
+                                    )
+                                    .await;
                                 }
                             }
                         }
                     }
                     TunnelFrame::Close { stream_id } => {
-                        tunnel_streams.lock().await.remove(&stream_id);
+                        // 立即移除槽位并触发单流取消信号（无论处于 Connecting 还是 Open 态，均立刻退出并释放 TCP socket）
+                        let removed_slot = tunnel_streams.lock().await.remove(&stream_id);
+                        if let Some(slot) = removed_slot {
+                            let _ = slot.cancel_tx.send(true);
+                        }
                     }
                     TunnelFrame::OpenOk { .. } | TunnelFrame::OpenErr { .. } => {}
                 }
@@ -2563,18 +2889,40 @@ async fn handle_ws_session<S>(
         }
     }
 
-    // 5. 断线彻底清理：取消该连接全部活跃隧道流、关闭 serve_io 并注销活跃会话
+    // 5. 断线立即注销在线态，随后中止转发/取消所有隧道并在有界超时内收尾子任务（杜绝挂死清理）
+    shared.unregister_session(&device_id, conn_id);
+    shared.emit_updated_event();
+
     let _ = conn_cancel_tx.send(true);
-    tunnel_streams.lock().await.clear();
+    {
+        let mut guard = tunnel_streams.lock().await;
+        for (_, slot) in guard.drain() {
+            let _ = slot.cancel_tx.send(true);
+        }
+    }
+    rpc_out_task.abort();
     drop(bridge_w);
     drop(high_tx);
     drop(bin_tx);
-    let _ = serve_task.await;
-    rpc_out_task.abort();
-    let _ = ws_writer_task.await;
 
-    shared.unregister_session(&device_id, conn_id);
-    shared.emit_updated_event();
+    if tokio::time::timeout(
+        Duration::from_secs(WS_DISCONNECT_CLEANUP_TIMEOUT_SECS),
+        &mut serve_task,
+    )
+    .await
+    .is_err()
+    {
+        serve_task.abort();
+    }
+    if tokio::time::timeout(
+        Duration::from_secs(WS_DISCONNECT_CLEANUP_TIMEOUT_SECS),
+        &mut ws_writer_task,
+    )
+    .await
+    .is_err()
+    {
+        ws_writer_task.abort();
+    }
 }
 
 #[cfg(test)]
@@ -2718,6 +3066,22 @@ mod tests {
         assert!(extract_spki_sha256_from_cert_der(&[0x31, 0x00]).is_err());
         assert!(extract_spki_sha256_from_cert_der(&[0x30, 0x80, 0x00, 0x00]).is_err());
         assert!(extract_spki_sha256_from_cert_der(&[0x30, 0x05, 0x30, 0x01]).is_err());
+        // 拒绝非最小长格式长度（<128 使用长格式、前导零）以及高标签号形式
+        assert!(extract_spki_sha256_from_cert_der(&[0x30, 0x81, 0x02, 0x30, 0x00]).is_err());
+        assert!(extract_spki_sha256_from_cert_der(&[0x30, 0x82, 0x00, 0x02, 0x30, 0x00]).is_err());
+        assert!(extract_spki_sha256_from_cert_der(&[0x1f, 0x01, 0x00]).is_err());
+    }
+
+    #[test]
+    fn short_code_derived_from_sha256_not_raw_secret_prefix() {
+        let secret = "AAAABBBBccccdddd111122223333444455556666777";
+        let code = derive_short_code(secret);
+        assert_eq!(code.len(), 9);
+        assert_eq!(code.as_bytes()[4], b'-');
+        assert_ne!(code, "AAAA-BBBB", "短码不得直接取原始密钥前缀");
+        let digest = sha256_bytes(secret.as_bytes());
+        let expected_hex = hex::encode_upper(&digest[..4]);
+        assert_eq!(code, format!("{}-{}", &expected_hex[..4], &expected_hex[4..8]));
     }
 
     #[test]
@@ -2734,7 +3098,7 @@ mod tests {
             "100.88.12.5".parse().unwrap(),
         ];
 
-        let private_only = rank_and_format_addrs(ips.clone(), 17860, false);
+        let private_only = rank_and_format_addrs(ips.clone(), 17860, false, false);
         assert_eq!(
             private_only,
             vec![
@@ -2745,7 +3109,13 @@ mod tests {
             ]
         );
 
-        let with_public = rank_and_format_addrs(ips, 17860, true);
+        let ipv4_only = rank_and_format_addrs(ips.clone(), 17860, false, true);
+        assert_eq!(
+            ipv4_only,
+            vec!["100.88.12.5:17860", "192.168.1.20:17860"]
+        );
+
+        let with_public = rank_and_format_addrs(ips, 17860, true, false);
         assert_eq!(
             with_public,
             vec![
@@ -3348,6 +3718,332 @@ mod tests {
         assert!(!stopped_status.listening);
         assert_eq!(stopped_status.active_port, None);
 
+        backend.shutdown_shared().await;
+    }
+
+    #[tokio::test]
+    async fn create_pairing_rejected_when_listener_not_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = RemoteListenerController::new(dir.path().to_path_buf());
+        // 未绑定 WorkbenchBackend 时 configure(enabled=true) 仅落盘配置但不启动监听
+        let st = ctrl
+            .configure(RemoteAccessConfigureInput {
+                enabled: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(st.enabled);
+        assert!(!st.listening);
+        let err = ctrl.create_pairing(Some(300)).await.unwrap_err();
+        assert!(
+            err.contains("未绑定运行"),
+            "未实际绑定监听时必须拒绝签发配对码: {err}"
+        );
+    }
+
+    #[test]
+    fn tightening_access_scope_kicks_non_compliant_sessions_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = RemoteListenerController::new(dir.path().to_path_buf());
+
+        let (_, lan_rx) = ctrl
+            .shared
+            .register_session("dev-lan", "192.168.1.50".parse().unwrap());
+        let (_, lo_rx) = ctrl
+            .shared
+            .register_session("dev-lo", "127.0.0.1".parse().unwrap());
+
+        let kicked = ctrl
+            .shared
+            .kick_disallowed_sessions(AccessScope::LoopbackOnly);
+        assert_eq!(kicked, 1);
+        assert_eq!(*lan_rx.borrow(), Some(KickReason::AccessScopeDenied));
+        assert_eq!(*lo_rx.borrow(), None);
+    }
+
+    #[tokio::test]
+    async fn device_persistence_rolls_back_on_write_failure_and_serializes_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = RemoteListenerController::new(dir.path().to_path_buf());
+
+        // 1. 正常写入一条设备记录
+        ctrl.shared
+            .mutate_devices_persist(|list| {
+                list.push(PairedDeviceRecord {
+                    device_id: "dev-1".into(),
+                    device_name: "Box".into(),
+                    client_os: "macos".into(),
+                    client_arch: "aarch64".into(),
+                    token_sha256: sha256_hex(b"tok-1"),
+                    paired_at: Utc::now().to_rfc3339(),
+                    last_seen_at: None,
+                    revoked_at: None,
+                });
+                Ok(Some(()))
+            })
+            .unwrap();
+        assert_eq!(ctrl.list_devices().await.len(), 1);
+
+        // 2. 模拟磁盘写入失败（用目录占住 paired_devices.json 目标路径），验证内存完全回滚不残留脏吊销
+        let devices_file = paired_devices_path(dir.path());
+        fs::remove_file(&devices_file).unwrap();
+        fs::create_dir(&devices_file).unwrap();
+        assert!(ctrl.revoke_device("dev-1").await.is_err());
+        let after_failed_revoke = ctrl.list_devices().await;
+        assert_eq!(after_failed_revoke[0].revoked_at, None);
+
+        // 3. 恢复可写文件后吊销，再并发/后续调用 touch_device_last_seen 不得覆盖或复活已吊销设备
+        fs::remove_dir(&devices_file).unwrap();
+        let revoked = ctrl.revoke_device("dev-1").await.unwrap();
+        assert!(revoked.revoked_at.is_some());
+        ctrl.shared.touch_device_last_seen("dev-1");
+        let reloaded = load_paired_devices(dir.path());
+        assert_eq!(reloaded.len(), 1);
+        assert!(
+            reloaded[0].revoked_at.is_some(),
+            "touch_device_last_seen 绝不可复活已吊销设备"
+        );
+    }
+
+    #[tokio::test]
+    async fn tunnel_close_stops_keepalive_reader_immediately_and_allows_stream_id_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("zf_home");
+        let empty_builtins = dir.path().join("builtins");
+        fs::create_dir_all(&empty_builtins).unwrap();
+
+        let backend = Arc::new(
+            WorkbenchBackend::boot(data_dir, empty_builtins)
+                .await
+                .unwrap(),
+        );
+        backend.bind_remote_listener_backend();
+
+        let status = backend
+            .remote_listener
+            .configure(RemoteAccessConfigureInput {
+                enabled: Some(true),
+                bind_addr: Some("127.0.0.1".into()),
+                port: Some(0),
+                access_scope: Some(AccessScope::LoopbackOnly),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let listen_port = status.active_port.unwrap();
+        let spki = status.spki_sha256.unwrap();
+        let pairing = backend
+            .remote_listener
+            .create_pairing(Some(300))
+            .await
+            .unwrap();
+        let pair_code = extract_query_param(&pairing.uri, "code").unwrap();
+
+        // 配对并建立 /zf/v1/ws
+        let connector = build_test_tls_connector(&spki);
+        let p_tcp = TcpStream::connect(("127.0.0.1", listen_port)).await.unwrap();
+        let p_tls = connector
+            .connect(
+                rustls_pki_types::ServerName::try_from("localhost").unwrap(),
+                p_tcp,
+            )
+            .await
+            .unwrap();
+        let (mut pair_ws, _) =
+            tokio_tungstenite::client_async(format!("wss://127.0.0.1:{listen_port}/zf/v1/pair"), p_tls)
+                .await
+                .unwrap();
+        pair_ws
+            .send(Message::Text(
+                serde_json::json!({ "code": pair_code, "client_name": "Reuse-Test" })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let pair_reply: serde_json::Value = match pair_ws.next().await.unwrap().unwrap() {
+            Message::Text(t) => serde_json::from_str(t.as_str()).unwrap(),
+            other => panic!("unexpected pair reply: {other:?}"),
+        };
+        let device_id = pair_reply["device_id"].as_str().unwrap().to_string();
+        let device_token = pair_reply["device_token"].as_str().unwrap().to_string();
+
+        let ws_tcp = TcpStream::connect(("127.0.0.1", listen_port)).await.unwrap();
+        let ws_tls = connector
+            .connect(
+                rustls_pki_types::ServerName::try_from("localhost").unwrap(),
+                ws_tcp,
+            )
+            .await
+            .unwrap();
+        let ws_req = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!("wss://127.0.0.1:{listen_port}/zf/v1/ws"))
+            .header("Host", format!("127.0.0.1:{listen_port}"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Authorization", format!("Bearer {device_token}"))
+            .header("X-ZF-Device-Id", &device_id)
+            .body(())
+            .unwrap();
+        let (mut ws, _) = tokio_tungstenite::client_async(ws_req, ws_tls).await.unwrap();
+        // 消费 Ready 帧
+        let _ = ws.next().await.unwrap().unwrap();
+
+        // 启动永不主动断开的 keep-alive 回环 Echo 服务器，并通知首条连接何时收到 EOF
+        let keepalive_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let ka_port = keepalive_listener.local_addr().unwrap().port();
+        let (eof_tx, mut eof_rx) = mpsc::channel::<usize>(4);
+        let ka_task = tokio::spawn(async move {
+            for conn_idx in 1..=2usize {
+                if let Ok((mut sock, _)) = keepalive_listener.accept().await {
+                    let tx = eof_tx.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        loop {
+                            match sock.read(&mut buf).await {
+                                Ok(0) | Err(_) => {
+                                    let _ = tx.send(conn_idx).await;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if sock.write_all(&buf[..n]).await.is_err() {
+                                        let _ = tx.send(conn_idx).await;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        // 1. 打开 stream_id = 9 并收发数据
+        ws.send(Message::Binary(
+            TunnelFrame::Open {
+                stream_id: 9,
+                host: "127.0.0.1".into(),
+                port: ka_port,
+            }
+            .encode()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let first_ok = loop {
+            if let Message::Binary(b) = ws.next().await.unwrap().unwrap() {
+                break TunnelFrame::decode(b.as_ref()).unwrap();
+            }
+        };
+        assert_eq!(first_ok, TunnelFrame::OpenOk { stream_id: 9 });
+
+        // 重复打开同 stream_id 必须立即返回 OpenErr
+        ws.send(Message::Binary(
+            TunnelFrame::Open {
+                stream_id: 9,
+                host: "127.0.0.1".into(),
+                port: ka_port,
+            }
+            .encode()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let dup_err = loop {
+            if let Message::Binary(b) = ws.next().await.unwrap().unwrap() {
+                break TunnelFrame::decode(b.as_ref()).unwrap();
+            }
+        };
+        assert!(matches!(dup_err, TunnelFrame::OpenErr { stream_id: 9, .. }));
+
+        ws.send(Message::Binary(
+            TunnelFrame::Data {
+                stream_id: 9,
+                payload: b"first-gen".to_vec(),
+            }
+            .encode()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let first_echo = loop {
+            if let Message::Binary(b) = ws.next().await.unwrap().unwrap() {
+                break TunnelFrame::decode(b.as_ref()).unwrap();
+            }
+        };
+        assert_eq!(
+            first_echo,
+            TunnelFrame::Data {
+                stream_id: 9,
+                payload: b"first-gen".to_vec(),
+            }
+        );
+
+        // 2. 发送 Close(9)：keep-alive 回环服务器必须立刻感知 TCP 关闭（证明 tcp_read 已立即退出释放 socket）
+        ws.send(Message::Binary(
+            TunnelFrame::Close { stream_id: 9 }.encode().into(),
+        ))
+        .await
+        .unwrap();
+        let closed_idx = tokio::time::timeout(Duration::from_secs(2), eof_rx.recv())
+            .await
+            .expect("Close 帧应在 2 秒内立即终止 keep-alive 回环连接的 tcp_read 并关闭 socket")
+            .expect("应收到连接关闭通知");
+        assert_eq!(closed_idx, 1);
+
+        // 3. 紧接着立即复用同一 stream_id = 9 建立新隧道并正常收发，不被旧流 generation 误删
+        ws.send(Message::Binary(
+            TunnelFrame::Open {
+                stream_id: 9,
+                host: "127.0.0.1".into(),
+                port: ka_port,
+            }
+            .encode()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let second_ok = loop {
+            if let Message::Binary(b) = ws.next().await.unwrap().unwrap() {
+                break TunnelFrame::decode(b.as_ref()).unwrap();
+            }
+        };
+        assert_eq!(second_ok, TunnelFrame::OpenOk { stream_id: 9 });
+
+        ws.send(Message::Binary(
+            TunnelFrame::Data {
+                stream_id: 9,
+                payload: b"reused-gen-2".to_vec(),
+            }
+            .encode()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let second_echo = loop {
+            if let Message::Binary(b) = ws.next().await.unwrap().unwrap() {
+                break TunnelFrame::decode(b.as_ref()).unwrap();
+            }
+        };
+        assert_eq!(
+            second_echo,
+            TunnelFrame::Data {
+                stream_id: 9,
+                payload: b"reused-gen-2".to_vec(),
+            }
+        );
+
+        ws.send(Message::Binary(
+            TunnelFrame::Close { stream_id: 9 }.encode().into(),
+        ))
+        .await
+        .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), eof_rx.recv()).await;
+        ka_task.abort();
+        let _ = ws.close(None).await;
         backend.shutdown_shared().await;
     }
 }
