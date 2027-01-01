@@ -262,9 +262,7 @@ export const StudioFlowNode = memo(function StudioFlowNode({
                 (!concreteRt ||
                   !isSameBrandAsRuntime(concreteRt, data.modelId, data.modelDisplay))
             );
-            const rightLabel = isWorkflow
-              ? `${data.subNodeCount ?? 0} 节点`
-              : data.modelDisplay || rtText;
+            const rightLabel = isWorkflow ? `${data.subNodeCount ?? 0} 节点` : "";
             const rightTitle = isFollow
               ? isWorkflow
                 ? `运行时：跟随会话 · ${data.subNodeCount ?? 0} 节点`
@@ -280,20 +278,23 @@ export const StudioFlowNode = memo(function StudioFlowNode({
               <span
                 className="zf-flow-node-meta-right zf-tabular"
                 title={rightTitle}
+                aria-label={rightTitle}
               >
                 {isFollow ? (
-                  <FollowRuntimeIcon size={12} />
+                  <FollowRuntimeIcon size={13} />
                 ) : (
-                  <RuntimeBrandIcon runtimeId={concreteRt!} size={12} />
+                  <RuntimeBrandIcon runtimeId={concreteRt!} size={13} />
                 )}
                 {showModelIcon && (
                   <ModelBrandIcon
                     modelId={data.modelId}
                     modelName={data.modelDisplay}
-                    size={12}
+                    size={13}
                   />
                 )}
-                <span className="zf-flow-node-meta-right-text">{rightLabel}</span>
+                {rightLabel && (
+                  <span className="zf-flow-node-meta-right-text">{rightLabel}</span>
+                )}
               </span>
             );
           })()}

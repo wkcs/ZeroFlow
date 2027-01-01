@@ -307,34 +307,32 @@ function NodeDetailList({
                           modelInfo ? ` · 模型：${modelInfo.tooltip}` : ""
                         }`
                   }
+                  aria-label={
+                    effectiveRt.isFollow
+                      ? "运行时：跟随会话"
+                      : `运行时：${effectiveRt.displayName}${
+                          modelInfo ? ` · 模型：${modelInfo.label}` : ""
+                        }`
+                  }
                 >
-                  <span>·</span>
                   {effectiveRt.isFollow || !effectiveRt.runtimeId ? (
-                    <FollowRuntimeIcon size={11} />
+                    <FollowRuntimeIcon size={12} />
                   ) : (
-                    <RuntimeBrandIcon runtimeId={effectiveRt.runtimeId} size={11} />
+                    <RuntimeBrandIcon runtimeId={effectiveRt.runtimeId} size={12} />
                   )}
-                  <span>{effectiveRt.displayName}</span>
-                  {modelInfo && (
-                    <>
-                      <span>·</span>
-                      {(!effectiveRt.runtimeId ||
-                        !isSameBrandAsRuntime(
-                          effectiveRt.runtimeId,
-                          explicitModelId,
-                          modelInfo.label
-                        )) && (
-                        <ModelBrandIcon
-                          modelId={explicitModelId}
-                          modelName={modelInfo.label}
-                          size={11}
-                        />
-                      )}
-                      <span className={modelInfo.isFriendly ? undefined : "zf-mono"}>
-                        {modelInfo.label}
-                      </span>
-                    </>
-                  )}
+                  {modelInfo &&
+                    (!effectiveRt.runtimeId ||
+                      !isSameBrandAsRuntime(
+                        effectiveRt.runtimeId,
+                        explicitModelId,
+                        modelInfo.label
+                      )) && (
+                      <ModelBrandIcon
+                        modelId={explicitModelId}
+                        modelName={modelInfo.label}
+                        size={12}
+                      />
+                    )}
                 </span>
               </span>
             </div>

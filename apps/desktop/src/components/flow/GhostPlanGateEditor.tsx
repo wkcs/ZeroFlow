@@ -94,13 +94,18 @@ const GhostTaskNode = memo(function GhostTaskNode({
     modelId,
     modelDisplayLabel,
     modelDisplayTooltip,
-    modelDisplayMono,
     onSelect,
     onDelete,
   } = data;
   const showModelIcon = Boolean(
     modelId && (!runtimeId || !isSameBrandAsRuntime(runtimeId, modelId, modelDisplayLabel))
   );
+  const runtimeTooltip = [
+    isFollowRuntime ? "运行时：跟随会话" : `运行时：${runtimeDisplay}`,
+    modelDisplayTooltip ? `模型：${modelDisplayTooltip}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <Card
       variant="dashed"
@@ -148,20 +153,18 @@ const GhostTaskNode = memo(function GhostTaskNode({
           <Bot size={10} /> {task.agent || "继承容器 Agent"}
         </span>
         <span
-          className={`zf-ghost-meta-chip ${modelDisplayLabel ? "is-accent" : ""} ${
-            modelDisplayMono ? "zf-mono" : ""
-          }`.trim()}
-          title={modelDisplayTooltip ?? (isFollowRuntime ? "运行时：跟随会话" : `运行时：${runtimeDisplay}`)}
+          className={`zf-ghost-meta-chip ${modelDisplayLabel ? "is-accent" : ""}`.trim()}
+          title={runtimeTooltip}
+          aria-label={runtimeTooltip}
         >
           {isFollowRuntime || !runtimeId ? (
-            <FollowRuntimeIcon size={11} />
+            <FollowRuntimeIcon size={12} />
           ) : (
-            <RuntimeBrandIcon runtimeId={runtimeId} size={11} />
+            <RuntimeBrandIcon runtimeId={runtimeId} size={12} />
           )}
           {showModelIcon && (
-            <ModelBrandIcon modelId={modelId} modelName={modelDisplayLabel} size={11} />
+            <ModelBrandIcon modelId={modelId} modelName={modelDisplayLabel} size={12} />
           )}
-          <span>{modelDisplayLabel || runtimeDisplay}</span>
         </span>
       </div>
 

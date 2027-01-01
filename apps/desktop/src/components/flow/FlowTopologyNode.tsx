@@ -288,7 +288,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
       ? `${doneChildCount}/${childCount} 子任务`
       : (templateChildCount ?? 0) > 0
       ? `${templateChildCount} 节点`
-      : effectiveRuntime
+      : ""
     : node.is_dynamic
     ? childCount > 0
       ? `${doneChildCount}/${childCount} 子任务`
@@ -296,7 +296,6 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     : isContainer && childCount > 0
     ? `${doneChildCount}/${childCount} 节点`
     : [
-        effectiveModelLabel || effectiveRuntime,
         elapsedLabel,
         node.rework_count > 0 ? `R${node.rework_count}` : null,
       ]
@@ -305,9 +304,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
   const rightMetaTooltip = [
     isFollow ? "运行时：跟随会话" : `运行时：${effectiveRuntime}`,
     effectiveModelLabel ? `模型：${effectiveModelLabel}` : null,
-    rightMetaText && rightMetaText !== effectiveRuntime && rightMetaText !== effectiveModelLabel
-      ? rightMetaText
-      : null,
+    rightMetaText || null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -484,20 +481,23 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
           <span
             className="zf-flow-node-meta-right zf-tabular"
             title={rightMetaTooltip}
+            aria-label={rightMetaTooltip}
           >
             {isFollow ? (
-              <FollowRuntimeIcon size={12} />
+              <FollowRuntimeIcon size={13} />
             ) : (
-              <RuntimeBrandIcon runtimeId={concreteRuntimeId!} size={12} />
+              <RuntimeBrandIcon runtimeId={concreteRuntimeId!} size={13} />
             )}
             {showModelIcon && (
               <ModelBrandIcon
                 modelId={effectiveModelId}
                 modelName={effectiveModelLabel}
-                size={12}
+                size={13}
               />
             )}
-            <span className="zf-flow-node-meta-right-text">{rightMetaText}</span>
+            {rightMetaText && (
+              <span className="zf-flow-node-meta-right-text">{rightMetaText}</span>
+            )}
           </span>
         </div>
       </div>
