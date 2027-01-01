@@ -5,10 +5,13 @@ import {
   getDraft,
   getFlowSessionSnapshot,
   getNativeSubagentStream,
+  handleRuntimeOptionsUpdatedEvent,
+  handleRuntimePermissionEvent,
   ingestAgentDeltaBatch,
   makeFlowSessionKey,
   makeNativeSubagentKey,
   mergeNativeSubagentStreams,
+  removeFlowPendingPermission,
   resetFlowSessionStoreForTests,
   resolveEffectiveRuntimeSelection,
   setCachedMessages,
@@ -1016,5 +1019,129 @@ describe("flowSessionStore v3 原生子代理分片与运行时选项", () => {
       expect(entry.status).toBe("completed");
       expect(entry.tool_calls_count).toBe(7);
     }
+  });
+
+  test("handleRuntimeOptionsUpdatedEvent 按主机隔离同步选项并在回合结束时清除 pendingRestartNotice", () => {
+    const localKey = makeFlowSessionKey("local", "flow-shared");
+    const remoteKey = makeFlowSessionKey("ssh-prod", "flow-shared");
+    setFlowBusy(localKey, true);
+
+    handleRuntimeOptionsUpdatedEvent(
+      {
+        flow_id: "flow-shared",
+        permission_mode: "acceptEdits",
+        interaction_mode: "plan",
+        reasoning_effort: "high",
+        outcome: "requires_restart",
+      },
+      "local"
+    );
+
+    const localSnap = getFlowSessionSnapshot(localKey);
+    expect(localSnap.permissionMode).toBe("acceptEdits");
+    expect(localSnap.interactionMode).toBe("plan");
+    expect(localSnap.pendingRestartNotice).toBe("requires_restart");
+    expect(getFlowSessionSnapshot(remoteKey).permissionMode).toBeNull();
+
+    setFlowBusy(localKey, false);
+    expect(getFlowSessionSnapshot(localKey).pendingRestartNotice).toBeNull();
+
+    handleRuntimeOptionsUpdatedEvent(
+      {
+        flow_id: "flow-shared",
+        permission_mode: "default",
+        interaction_mode: "default",
+        reasoning_effort: null,
+        outcome: "applied_live",
+      },
+      "ssh-prod"
+    );
+    expect(getFlowSessionSnapshot(remoteKey).permissionMode).toBe("default");
+    expect(getFlowSessionSnapshot(remoteKey).pendingRestartNotice).toBeNull();
+    expect(getFlowSessionSnapshot(localKey).permissionMode).toBe("acceptEdits");
+  });
+
+  test("handleRuntimePermissionEvent 维护高危与子代理元数据并在 resolved/withdrawn/手动移除后清理", () => {
+    const localKey = makeFlowSessionKey("local", "flow-perm");
+    const remoteKey = makeFlowSessionKey("ssh-dev", "flow-perm");
+
+    handleRuntimePermissionEvent(
+      {
+        event: "opened",
+        approval_id: "apr-1",
+        flow_id: "flow-perm",
+        node_key: "_orchestrator",
+        source: "native_callback",
+        request_id: "req-1",
+        turn_id: "turn-1",
+        session_generation: 2,
+        subagent_id: "sub-9",
+        subagent_title: "安全巡检",
+        tool_name: "Bash",
+        tool_kind: "bash",
+        title: "执行删除命令",
+        command: "rm -rf dist",
+        target_paths: [],
+        arguments_json: "{}",
+        plan_markdown: "# 执行计划",
+        reason: "高危操作",
+        is_destructive: true,
+        destructive_reason: "rm -rf",
+        allow_session_grant: false,
+        grant_key: null,
+        created_at: "2027-01-01T00:00:00Z",
+      },
+      "local"
+    );
+
+    const stored = getFlowSessionSnapshot(localKey).pendingPermissions["apr-1"];
+    expect(stored?.is_destructive).toBe(true);
+    expect(stored?.allow_session_grant).toBe(false);
+    expect(stored?.subagent_id).toBe("sub-9");
+    expect(stored?.plan_markdown).toBe("# 执行计划");
+    expect(getFlowSessionSnapshot(remoteKey).pendingPermissions["apr-1"]).toBeUndefined();
+
+    handleRuntimePermissionEvent(
+      {
+        event: "withdrawn",
+        flow_id: "flow-perm",
+        approval_id: "apr-1",
+        session_generation: 2,
+        reason: "session_ended",
+      },
+      "local"
+    );
+    expect(getFlowSessionSnapshot(localKey).pendingPermissions["apr-1"]).toBeUndefined();
+
+    handleRuntimePermissionEvent(
+      {
+        event: "opened",
+        approval_id: "apr-2",
+        flow_id: "flow-perm",
+        node_key: "_orchestrator",
+        source: "hook_pre_tool",
+        request_id: "req-2",
+        turn_id: null,
+        session_generation: null,
+        subagent_id: null,
+        subagent_title: null,
+        tool_name: "Edit",
+        tool_kind: "edit",
+        title: "修改文件",
+        command: null,
+        target_paths: ["src/a.ts"],
+        arguments_json: "{}",
+        plan_markdown: null,
+        reason: "需要确认",
+        is_destructive: false,
+        destructive_reason: null,
+        allow_session_grant: true,
+        grant_key: "edit:src",
+        created_at: "2027-01-01T00:01:00Z",
+      },
+      "ssh-dev"
+    );
+    removeFlowPendingPermission(remoteKey, "apr-2");
+    expect(getFlowSessionSnapshot(remoteKey).pendingPermissions["apr-2"]).toBeUndefined();
   });
 });

@@ -13,6 +13,9 @@ import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import {
   LOCAL_HOST_ID,
   type InteractionMode,
+  type RuntimeOptionsUpdatedPayload,
+  type RuntimePermissionEventPayload,
+  type RuntimePermissionRequestPayload,
   type RuntimeView,
   type SubagentLifecyclePayload,
   type SubagentRunRecord,
@@ -56,6 +59,7 @@ export interface FlowSessionSnapshot {
   permissionMode: string | null;
   interactionMode: InteractionMode;
   pendingRestartNotice: string | null;
+  pendingPermissions: Record<string, RuntimePermissionRequestPayload>;
   optimisticHuman: OptimisticHumanEntry | null;
   sending: boolean;
   busy: boolean;
@@ -73,6 +77,9 @@ const EMPTY_DRAFT: FlowDraftState = Object.freeze({
 
 const EMPTY_SUBAGENT_TURNS: Record<string, LiveStreamingTurn> = Object.freeze({});
 const EMPTY_NATIVE_SUBAGENT_RUNS: Record<string, SubagentRunRecord> = Object.freeze({});
+const EMPTY_PENDING_PERMISSIONS: Record<string, RuntimePermissionRequestPayload> = Object.freeze(
+  {}
+);
 const EMPTY_QUEUED: QueuedFollowupItem[] = Object.freeze([]) as unknown as QueuedFollowupItem[];
 const EMPTY_MESSAGES: TranscriptItemRecord[] = Object.freeze(
   []
@@ -86,6 +93,7 @@ export const EMPTY_FLOW_SESSION_SNAPSHOT: FlowSessionSnapshot = Object.freeze({
   permissionMode: null,
   interactionMode: "default",
   pendingRestartNotice: null,
+  pendingPermissions: EMPTY_PENDING_PERMISSIONS,
   optimisticHuman: null,
   sending: false,
   busy: false,
@@ -732,6 +740,61 @@ export function setFlowRuntimeOptionsState(
   });
 }
 
+/** 消费全局 `zeroflow://runtime-options-updated` 事件并按主机复合键同步选项态。 */
+export function handleRuntimeOptionsUpdatedEvent(
+  payload: RuntimeOptionsUpdatedPayload,
+  hostId: string = LOCAL_HOST_ID
+): void {
+  const flowId = payload.flow_id?.trim();
+  if (!flowId) return;
+  const sessionKey = makeFlowSessionKey(hostId, flowId);
+  const nextInteraction: InteractionMode =
+    payload.interaction_mode === "plan" ? "plan" : "default";
+  setFlowRuntimeOptionsState(sessionKey, {
+    permissionMode: payload.permission_mode ?? null,
+    interactionMode: nextInteraction,
+    pendingRestartNotice: payload.outcome === "requires_restart" ? "requires_restart" : null,
+  });
+}
+
+/** 移除指定会话下某条已裁决或撤回的实时权限审批元数据。 */
+export function removeFlowPendingPermission(sessionKey: string, approvalId: string): void {
+  const aid = approvalId.trim();
+  if (!sessionKey || !aid) return;
+  updateSnapshot(sessionKey, (cur) => {
+    if (!(aid in cur.pendingPermissions)) return cur;
+    const next = { ...cur.pendingPermissions };
+    delete next[aid];
+    return {
+      ...cur,
+      pendingPermissions: Object.keys(next).length === 0 ? EMPTY_PENDING_PERMISSIONS : next,
+    };
+  });
+}
+
+/** 消费全局 `zeroflow://permission-event` 事件并维护挂起中的实时权限元数据。 */
+export function handleRuntimePermissionEvent(
+  payload: RuntimePermissionEventPayload,
+  hostId: string = LOCAL_HOST_ID
+): void {
+  const flowId = payload.flow_id?.trim();
+  const approvalId = payload.approval_id?.trim();
+  if (!flowId || !approvalId) return;
+  const sessionKey = makeFlowSessionKey(hostId, flowId);
+  if (payload.event === "opened") {
+    const { event: _event, ...summary } = payload;
+    updateSnapshot(sessionKey, (cur) => ({
+      ...cur,
+      pendingPermissions: {
+        ...cur.pendingPermissions,
+        [approvalId]: summary,
+      },
+    }));
+    return;
+  }
+  removeFlowPendingPermission(sessionKey, approvalId);
+}
+
 /**
  * 批量合入来自全局 `zeroflow://agent-delta` 或 `zeroflow://host-event` 的流式事件，
  * 按复合键 `${hostId}::${flow_id}` 独立归约，彻底隔离多台主机同名 flowId；
@@ -845,7 +908,17 @@ export function setFlowSending(flowId: string, sending: boolean): void {
 }
 
 export function setFlowBusy(flowId: string, busy: boolean): void {
-  updateSnapshot(flowId, (cur) => (cur.busy === busy ? cur : { ...cur, busy }));
+  updateSnapshot(flowId, (cur) => {
+    if (cur.busy === busy) return cur;
+    // 回合从忙碌收敛为空闲时，待重启生效的提示随本轮结束自动清除
+    const nextNotice =
+      !busy && cur.pendingRestartNotice === "requires_restart" ? null : cur.pendingRestartNotice;
+    return {
+      ...cur,
+      busy,
+      pendingRestartNotice: nextNotice,
+    };
+  });
 }
 
 export function setOrchestratorLiveTurn(flowId: string, turn: LiveStreamingTurn | null): void {

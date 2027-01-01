@@ -1,0 +1,326 @@
+/* ==========================================================================
+   多运行时适配 v3 沉静样式：
+   - PermissionModePicker 原生权限选择器与正交 Plan 开关
+   - 运行中需重启生效的单行安静提示与双段式 Force Stop
+   - InlineApprovalDock 高危警示、子代理来源与 Plan 预览
+   严格复用 tokens.css 语义令牌：无硬编码 #hex、无 transition: all、不低于 11px
+   ========================================================================== */
+
+.zf-perm-picker-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.zf-perm-trigger {
+  height: 28px;
+  max-width: 200px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-perm-trigger:hover:not(:disabled),
+.zf-perm-trigger.is-active {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-border-subtle);
+  color: var(--zf-text-primary);
+}
+
+.zf-perm-trigger.is-elevated {
+  color: var(--zf-warn-fg);
+}
+
+.zf-perm-trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.zf-perm-trigger:focus-visible,
+.zf-perm-plan-chip:focus-visible,
+.zf-perm-menu-item:focus-visible,
+.zf-tl-stop-force:focus-visible,
+.zf-inline-subagent-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--zf-focus-ring);
+}
+
+.zf-perm-trigger-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-perm-trigger-caret {
+  color: var(--zf-text-muted);
+  flex-shrink: 0;
+}
+
+.zf-perm-plan-chip {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid var(--zf-border-subtle);
+  background: transparent;
+  color: var(--zf-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-perm-plan-chip:hover:not(:disabled) {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-border-default);
+  color: var(--zf-text-primary);
+}
+
+.zf-perm-plan-chip.is-active {
+  background: var(--zf-accent-soft);
+  border-color: var(--zf-accent-border);
+  color: var(--zf-accent);
+}
+
+.zf-perm-plan-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.zf-perm-menu-portal {
+  position: fixed;
+  z-index: var(--zf-z-popover);
+  min-width: 184px;
+  max-width: 280px;
+  padding: 4px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-elevated);
+  box-shadow: var(--zf-shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.zf-perm-menu-item {
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--zf-text-xs);
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-perm-menu-item:hover {
+  background: var(--zf-bg-hover);
+}
+
+.zf-perm-menu-item.is-selected {
+  background: var(--zf-bg-active);
+  font-weight: 500;
+}
+
+.zf-perm-menu-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.zf-perm-menu-item-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-perm-menu-item-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zf-perm-guard-tag {
+  font-size: var(--zf-text-2xs);
+  font-weight: 400;
+  color: var(--zf-text-faint);
+  white-space: nowrap;
+}
+
+.zf-perm-check-icon {
+  color: var(--zf-text-primary);
+  flex-shrink: 0;
+}
+
+/* 输入栏上方单行安静提示（本轮结束后生效） */
+.zf-composer-restart-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px 6px;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+  line-height: 1.4;
+}
+
+.zf-composer-restart-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--zf-radius-pill);
+  background: var(--zf-warn);
+  flex-shrink: 0;
+}
+
+/* 双段式停止按钮：10s 未结束就地切换为强制终止 */
+.zf-tl-stop-circle.is-stopping {
+  border-color: var(--zf-warn-border);
+  background: var(--zf-warn-soft);
+  color: var(--zf-warn-fg);
+}
+
+.zf-tl-stop-force {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-err-border);
+  background: var(--zf-err-soft);
+  color: var(--zf-err-fg);
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-tl-stop-force:hover {
+  border-color: var(--zf-err);
+  color: var(--zf-err);
+}
+
+/* InlineApprovalDock 实时审批扩展：高危语义警示、子代理来源与 Plan 预览 */
+.zf-inline-approval-dock.is-tone-err {
+  border-color: var(--zf-err-border);
+}
+
+.zf-inline-approval-dock.is-tone-err .zf-inline-approval-head {
+  background: var(--zf-err-soft);
+  border-bottom-color: var(--zf-err-border);
+}
+
+.zf-inline-perm-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--zf-radius-xs);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.zf-inline-perm-tag.is-danger {
+  background: var(--zf-err-soft);
+  border: 1px solid var(--zf-err-border);
+  color: var(--zf-err-fg);
+}
+
+.zf-inline-perm-subagent-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: var(--zf-radius-sm);
+  background: var(--zf-bg-well);
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-secondary);
+}
+
+.zf-inline-perm-subagent-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-inline-subagent-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-inline-subagent-btn:hover {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-border-default);
+}
+
+.zf-inline-perm-plan {
+  max-height: 180px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 10px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-inset);
+}
+
+.zf-inline-act-btn.is-feedback {
+  background: var(--zf-accent-soft);
+  border-color: var(--zf-accent-border);
+  color: var(--zf-accent);
+}

@@ -74,6 +74,7 @@ import {
   pruneSubagentLiveTurns,
   setCachedMessages,
   setFlowBusy,
+  setFlowRuntimeOptionsState,
   setFlowSending,
   setOptimisticHuman as storeSetOptimisticHuman,
   setOrchestratorLiveTurn,
@@ -844,6 +845,10 @@ export function FlowDetailView({
     );
     setOrchMessages(orch);
     setCachedMessages(reqKey, orch);
+    setFlowRuntimeOptionsState(reqKey, {
+      permissionMode: d.flow.permission_mode ?? null,
+      interactionMode: d.flow.interaction_mode === "plan" ? "plan" : "default",
+    });
     setFlowBusy(reqKey, Boolean(d.orchestrator_busy));
     if (!d.orchestrator_busy && !getFlowSessionSnapshot(reqKey).sending) {
       clearOrchestratorLiveTurn(reqKey);
@@ -1238,17 +1243,17 @@ export function FlowDetailView({
     }
   }, [sessionKey, isOrchestratorBusy, isOrchestratorTurnBusy, isSending, queuedMessages, handleSendChat]);
 
-  const handleInterrupt = async () => {
-    if (stoppingRef.current) return;
+  const handleInterrupt = async (force = false) => {
+    if (!force && stoppingRef.current) return;
     stoppingRef.current = true;
     interruptedByUserRef.current = true;
     try {
-      const interruptedNodes = await hostApi.interruptOrchestrator(workspaceId, flowId);
+      const interruptedNodes = await hostApi.interruptOrchestrator(workspaceId, flowId, force);
       clearAllLiveTurns(sessionKey);
       toast.info(
         interruptedNodes.length > 0
-          ? `已停止编排及子节点：${interruptedNodes.join(", ")}`
-          : "已停止当前编排会话"
+          ? `${force ? "已强制终止" : "已停止"}编排及子节点：${interruptedNodes.join(", ")}`
+          : force ? "已强制终止当前编排会话" : "已停止当前编排会话"
       );
       await loadAll();
     } catch (e) {
@@ -1999,6 +2004,7 @@ export function FlowDetailView({
           />
 
           <ChatComposer
+            hostId={hostId} workspaceId={workspaceId} flowId={flowId}
             runtimeConfigs={runtimeConfigs}
             selectedRuntimeId={runtimeChoice}
             selectedModelId={modelChoice}
@@ -2023,7 +2029,7 @@ export function FlowDetailView({
             activeNodes={runningChildNodeItems}
             onClickActiveNode={openNodeTraceTab}
             queuedMessages={queuedMessages}
-            onInterrupt={() => void handleInterrupt()}
+            onInterrupt={(force) => void handleInterrupt(force)}
             onQueueMessage={handleQueueMessage}
             onSteerMessage={handleSteerMessage}
             onRemoveQueued={(id) =>

@@ -39,6 +39,7 @@ import {
   makeFlowSessionKey,
   setCachedMessages,
   setFlowBusy,
+  setFlowRuntimeOptionsState,
   setFlowSending,
   setOptimisticHuman as storeSetOptimisticHuman,
   setOrchestratorLiveTurn,
@@ -267,6 +268,10 @@ export function PlainChatView({
       const d = detailRes.value;
       detailRef.current = d;
       setDetail(d);
+      setFlowRuntimeOptionsState(reqKey, {
+        permissionMode: d.flow.permission_mode ?? null,
+        interactionMode: d.flow.interaction_mode === "plan" ? "plan" : "default",
+      });
       setFlowBusy(reqKey, Boolean(d.orchestrator_busy));
       if (!d.orchestrator_busy && !getFlowSessionSnapshot(reqKey).sending) {
         clearOrchestratorLiveTurn(reqKey);
@@ -523,14 +528,14 @@ export function PlainChatView({
     void handleSendChat({ text: nextItem.text, attachments: nextItem.attachments });
   }, [sessionKey, isBusy, isSending, queuedMessages, handleSendChat]);
 
-  const handleInterrupt = async () => {
-    if (stoppingRef.current) return;
+  const handleInterrupt = async (force = false) => {
+    if (!force && stoppingRef.current) return;
     stoppingRef.current = true;
     interruptedByUserRef.current = true;
     try {
-      await hostApi.interruptOrchestrator(workspaceId, flowId);
+      await hostApi.interruptOrchestrator(workspaceId, flowId, force);
       clearOrchestratorLiveTurn(sessionKey);
-      toast.info("已停止当前回复");
+      toast.info(force ? "已强制终止当前回复" : "已停止当前回复");
       await loadAll();
     } catch (e) {
       toast.err(String(e));
@@ -965,6 +970,9 @@ export function PlainChatView({
               hideNodeBadge
             />
             <ChatComposer
+              hostId={hostId}
+              workspaceId={workspaceId}
+              flowId={flowId}
               runtimeConfigs={runtimeConfigs}
               selectedRuntimeId={runtimeChoice}
               selectedModelId={modelChoice}
@@ -985,7 +993,7 @@ export function PlainChatView({
               restoredDraft={restoredDraft}
               isBusy={isBusy}
               queuedMessages={queuedMessages}
-              onInterrupt={() => void handleInterrupt()}
+              onInterrupt={(force) => void handleInterrupt(force)}
               onQueueMessage={handleQueueMessage}
               onSteerMessage={handleSteerMessage}
               onRemoveQueued={(id) =>
