@@ -39,6 +39,7 @@ import {
   type HostId,
   type RuntimeSwitchMeta,
   type RuntimeView,
+  type SubagentRunRecord,
   type TranscriptItemRecord,
 } from "../../types";
 import { resolveRuntimeDisplayName } from "../../utils/runtimeDisplay";
@@ -48,6 +49,11 @@ import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
 import { parseEditToolContent } from "./editToolDiff";
 import { DiffStatBadge, EditToolDiffPanel } from "./EditToolDiffView";
 import { MarkdownContent } from "./MarkdownContent";
+import {
+  mergeSubagentWorkEntry,
+  SubagentRunGroup,
+  subagentRecordToDisplay,
+} from "./SubagentRunGroup";
 import { ToolDetailView } from "./ToolDetailView";
 import { DispatchPromptCardBody, PromptTracePanel } from "./PromptTracePanel";
 import {
@@ -299,6 +305,10 @@ interface Props {
   flowId?: string;
   /** 运行时配置列表，用于将时间线中的 runtime_id / model_id 映射为友好展示名称 */
   runtimeConfigs?: RuntimeView[];
+  /** 会话级原生子代理运行记录（按 `subagent_id` 索引，用于实时状态融合与未落盘分组展示） */
+  nativeSubagentRuns?: Record<string, SubagentRunRecord>;
+  onInspectSubagent?: (subagentId: string) => void;
+  onStopSubagent?: (subagentId: string) => Promise<void> | void;
   onEditHumanTurn?: (
     transcriptItemId: number,
     newText: string,
@@ -848,6 +858,11 @@ type TimelineSegment =
       kind: "system";
       key: string;
       entry: Extract<WorkEntryItem, { kind: "system" }>;
+    }
+  | {
+      kind: "subagents";
+      key: string;
+      entries: Array<Extract<WorkEntryItem, { kind: "subagent" }>>;
     };
 
 function buildChronologicalSegments(entries: WorkEntryItem[]): TimelineSegment[] {
@@ -859,8 +874,16 @@ function buildChronologicalSegments(entries: WorkEntryItem[]): TimelineSegment[]
     } else if (entry.kind === "system") {
       segments.push({ kind: "system", key: entry.id, entry });
     } else if (entry.kind === "subagent") {
-      // 原生子代理引用行由 Task 13 专属组件渲染，此处跳过以免误入工具调用行
-      continue;
+      const last = segments[segments.length - 1];
+      if (last && last.kind === "subagents") {
+        last.entries.push(entry);
+      } else {
+        segments.push({
+          kind: "subagents",
+          key: `subagents-${entry.id}`,
+          entries: [entry],
+        });
+      }
     } else {
       const last = segments[segments.length - 1];
       if (last && last.kind === "steps") {
@@ -1005,6 +1028,10 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   highlighted,
   nextTurnId,
   prevHumanTurn,
+  runtimeConfigs,
+  nativeSubagentRuns,
+  onInspectSubagent,
+  onStopSubagent,
   onFork,
   onUndo,
 }: {
@@ -1013,6 +1040,10 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   highlighted?: boolean;
   nextTurnId: number | null;
   prevHumanTurn: UndoAssistantPayload["prevHumanTurn"];
+  runtimeConfigs?: RuntimeView[];
+  nativeSubagentRuns?: Record<string, SubagentRunRecord>;
+  onInspectSubagent?: (subagentId: string) => void;
+  onStopSubagent?: (subagentId: string) => Promise<void> | void;
   onFork?: (transcriptItemId: number) => Promise<void> | void;
   onUndo?: (payload: UndoAssistantPayload) => Promise<void> | void;
 }) {
@@ -1122,6 +1153,21 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
                 />
               );
             }
+            if (seg.kind === "subagents") {
+              const displayRuns = seg.entries.map((entry) =>
+                mergeSubagentWorkEntry(entry, nativeSubagentRuns)
+              );
+              return (
+                <SubagentRunGroup
+                  key={seg.key}
+                  runs={displayRuns}
+                  runtimeConfigs={runtimeConfigs}
+                  onInspect={onInspectSubagent}
+                  onStop={onStopSubagent}
+                  onBeforeToggle={onBeforeToggle ?? undefined}
+                />
+              );
+            }
             const isStreamingSegment = turn.streaming && segIdx === lastSegIdx;
             return (
               <StepGroupBlock
@@ -1224,6 +1270,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   workspaceId,
   flowId,
   runtimeConfigs,
+  nativeSubagentRuns,
+  onInspectSubagent,
+  onStopSubagent,
   onEditHumanTurn,
   onForkTurn,
   onUndoAssistantTurn,
@@ -1246,7 +1295,42 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const [highlightedId, setHighlightedId] = useState<number | null>(null);
 
   const turns = useMemo(() => buildTimelineTurns(items, liveTurn), [items, liveTurn]);
-  const hasTurns = turns.length > 0;
+  // 收集已在历史 work_entries 中渲染的 subagent_id，避免实时记录重复挂载
+  const orphanSubagentGroups = useMemo(() => {
+    if (!nativeSubagentRuns) return [];
+    const allRuns = Object.values(nativeSubagentRuns);
+    if (allRuns.length === 0) return [];
+    const embeddedIds = new Set<string>();
+    for (const turn of turns) {
+      for (const entry of turn.work.entries) {
+        if (entry.kind === "subagent") {
+          embeddedIds.add(entry.subagent_id);
+        }
+      }
+    }
+    const groups = new Map<string, SubagentRunRecord[]>();
+    for (const run of allRuns) {
+      if (embeddedIds.has(run.subagent_id)) continue;
+      const gKey = run.parent_turn_id?.trim() || "__live__";
+      const list = groups.get(gKey);
+      if (list) {
+        list.push(run);
+      } else {
+        groups.set(gKey, [run]);
+      }
+    }
+    return Array.from(groups.entries())
+      .map(([key, list]) => ({
+        key,
+        runs: [...list]
+          .sort((a, b) => a.started_at.localeCompare(b.started_at))
+          .map(subagentRecordToDisplay),
+      }))
+      .sort((a, b) =>
+        (a.runs[0]?.started_at ?? "").localeCompare(b.runs[0]?.started_at ?? "")
+      );
+  }, [nativeSubagentRuns, turns]);
+  const hasTurns = turns.length > 0 || orphanSubagentGroups.length > 0;
 
   // 立即将滚动容器贴至最底部并同步最新几何快照
   const snapToBottom = useCallback(() => {
@@ -1605,11 +1689,29 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                 highlighted={highlightedId === t.id}
                 nextTurnId={nextPersisted ? nextPersisted.id : null}
                 prevHumanTurn={prevHuman}
+                runtimeConfigs={runtimeConfigs}
+                nativeSubagentRuns={nativeSubagentRuns}
+                onInspectSubagent={onInspectSubagent}
+                onStopSubagent={onStopSubagent}
                 onFork={onForkTurn}
                 onUndo={onUndoAssistantTurn}
               />
             );
           })}
+          {orphanSubagentGroups.length > 0 && (
+            <div className="zf-tl-native-subagents">
+              {orphanSubagentGroups.map((group) => (
+                <SubagentRunGroup
+                  key={`orphan-sub-${group.key}`}
+                  runs={group.runs}
+                  runtimeConfigs={runtimeConfigs}
+                  onInspect={onInspectSubagent}
+                  onStop={onStopSubagent}
+                  onBeforeToggle={handleBeforeDisclosureToggle}
+                />
+              ))}
+            </div>
+          )}
         </div>
       </div>
 

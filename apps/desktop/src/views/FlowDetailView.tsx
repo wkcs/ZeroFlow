@@ -1,13 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
-  type ReactNode,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import yaml from "js-yaml";
 import {
   AlertTriangle,
@@ -52,10 +43,9 @@ import { InlineAgentDrawer } from "../components/config/InlineAgentDrawer";
 import { useRegisterQuoteToChatHandler } from "../components/context-menu";
 import { ChatComposer, type QuotedInsertionPayload } from "../components/chat/ChatComposer";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
-import {
-  MessagesTimeline,
-  type UndoAssistantPayload,
-} from "../components/chat/MessagesTimeline";
+import { MessagesTimeline, type UndoAssistantPayload } from "../components/chat/MessagesTimeline";
+import { SubagentDetailDrawer } from "../components/chat/SubagentDetailDrawer";
+import { useFlowSubagents } from "../components/chat/useFlowSubagents";
 import {
   deriveLastActiveRuntimeId,
   latestTranscriptId,
@@ -91,27 +81,7 @@ import {
   WorktreeSessionBadge,
   WorktreeSessionBanner,
 } from "../components/worktree/WorktreeSessionBadge";
-import {
-  Badge,
-  Button,
-  Card,
-  Checkbox,
-  EmptyState,
-  Field,
-  Input,
-  Modal,
-  SegmentedControl,
-  Select,
-  Sheet,
-  SheetHeader,
-  SheetSplitResizer,
-  StatusBadge,
-  Textarea,
-  HorizontalScrollStrip,
-  resolveFlowDisplayStatus,
-  resolveNodeDisplayStatus,
-  toast,
-} from "../components/ui";
+import { Badge, Button, Card, Checkbox, EmptyState, Field, Input, Modal, SegmentedControl, Select, Sheet, SheetHeader, SheetSplitResizer, StatusBadge, Textarea, HorizontalScrollStrip, resolveFlowDisplayStatus, resolveNodeDisplayStatus, toast } from "../components/ui";
 import {
   LOCAL_HOST_ID,
   type AgentProfile,
@@ -222,6 +192,7 @@ export function FlowDetailView({
   const [orchMessages, setOrchMessages] = useState<TranscriptItemRecord[]>(
     () => getFlowSessionSnapshot(sessionKey).cachedMessages
   );
+  const subagents = useFlowSubagents({ hostId, flowId, sessionKey, hostPhase });
   const [centerOrchMessages, setCenterOrchMessages] = useState<TranscriptItemRecord[]>([]);
   const [subMessagesByNode, setSubMessagesByNode] = useState<
     Record<string, TranscriptItemRecord[]>
@@ -826,6 +797,7 @@ export function FlowDetailView({
     const seq = ++loadSeqRef.current;
     const reqKey = sessionKey;
     const d = await hostApi.getFlowDetail(workspaceId, flowId);
+    void subagents.refreshSubagents();
     if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
     const orch = await hostApi.listTranscripts(flowId, "orchestrator");
     if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
@@ -853,7 +825,7 @@ export function FlowDetailView({
     if (!d.orchestrator_busy && !getFlowSessionSnapshot(reqKey).sending) {
       clearOrchestratorLiveTurn(reqKey);
     }
-  }, [hostApi, sessionKey, workspaceId, flowId]);
+  }, [hostApi, sessionKey, workspaceId, flowId, subagents.refreshSubagents]);
 
   useEffect(() => {
     if (hostPhase === "connected") {
@@ -1972,36 +1944,13 @@ export function FlowDetailView({
             readOnly
           />
 
-          <InlineApprovalDock
-            hostId={hostId}
-            workspaceId={workspaceId}
-            approvals={detail.approvals}
-            onResolved={loadAll}
-            onOpenApprovalCenter={onOpenApprovals}
-          />
+          <InlineApprovalDock hostId={hostId} workspaceId={workspaceId} approvals={detail.approvals} onResolved={loadAll} onOpenApprovalCenter={onOpenApprovals} onInspectSubagent={subagents.setInspectedSubagentId} />
         </>
       ) : (
         <>
-          <MessagesTimeline
-            items={displayedOrchMessages}
-            liveTurn={liveTurn}
-            hostId={hostId}
-            workspaceId={workspaceId}
-            flowId={flowId}
-            runtimeConfigs={runtimeConfigs}
-            onEditHumanTurn={handleEditHumanTurn}
-            onForkTurn={handleForkTurn}
-            onUndoAssistantTurn={handleUndoAssistantTurn}
-            onMessageLinkCopied={handleMessageLinkCopied}
-          />
+          <MessagesTimeline items={displayedOrchMessages} liveTurn={liveTurn} hostId={hostId} workspaceId={workspaceId} flowId={flowId} runtimeConfigs={runtimeConfigs} nativeSubagentRuns={sessionSnap.nativeSubagentRuns} onInspectSubagent={subagents.setInspectedSubagentId} onStopSubagent={subagents.stopSubagent} onEditHumanTurn={handleEditHumanTurn} onForkTurn={handleForkTurn} onUndoAssistantTurn={handleUndoAssistantTurn} onMessageLinkCopied={handleMessageLinkCopied} />
 
-          <InlineApprovalDock
-            hostId={hostId}
-            workspaceId={workspaceId}
-            approvals={detail.approvals}
-            onResolved={loadAll}
-            onOpenApprovalCenter={onOpenApprovals}
-          />
+          <InlineApprovalDock hostId={hostId} workspaceId={workspaceId} approvals={detail.approvals} onResolved={loadAll} onOpenApprovalCenter={onOpenApprovals} onInspectSubagent={subagents.setInspectedSubagentId} />
 
           <ChatComposer
             hostId={hostId} workspaceId={workspaceId} flowId={flowId}
@@ -2668,7 +2617,7 @@ export function FlowDetailView({
             </div>
           </SheetHeader>
           <HostConnectionBanner hostId={hostId} onOpenRemoteSettings={onOpenRemoteSettings} />
-          <div className="zf-flow-chat-body">
+          <div ref={subagents.setDrawerPortalEl} className="zf-flow-chat-body">
             <WorktreeSessionBanner
               workspaceId={workspaceId}
               flow={detail.flow}
@@ -2679,6 +2628,24 @@ export function FlowDetailView({
               }}
             />
             {renderChatPaneBody()}
+            {subagents.inspectedSubagentId && detail && (
+              <SubagentDetailDrawer
+                hostId={hostId}
+                workspaceId={workspaceId}
+                flowId={flowId}
+                sessionKey={sessionKey}
+                subagentId={subagents.inspectedSubagentId}
+                portalContainer={subagents.drawerPortalEl}
+                runs={Object.values(sessionSnap.nativeSubagentRuns)}
+                approvals={detail.approvals}
+                runtimeConfigs={runtimeConfigs}
+                permissionScopeMode="workflow"
+                onSelectSubagent={subagents.setInspectedSubagentId}
+                onStopSubagent={subagents.stopSubagent}
+                onApprovalResolved={loadAll}
+                onClose={() => subagents.setInspectedSubagentId(null)}
+              />
+            )}
           </div>
         </Sheet>
       )}

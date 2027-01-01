@@ -8,6 +8,16 @@ import {
 import { isPlainChatFlow, PLAIN_CHAT_WORKFLOW_ID } from "../utils/plainChat";
 import { mockHostBackend } from "./mockHostBackend";
 import {
+  createV3DemoApprovals,
+  createV3DemoOrchestratorTranscripts,
+  createV3DemoPlainFlow,
+  enrichMockRuntimesV3,
+  getMockSubagentRuns,
+  getMockSubagentTranscript,
+  resolveMockRuntimePermission,
+  stopMockSubagent,
+} from "./mockRuntimeV3Fixtures";
+import {
   buildMockUsageExport,
   buildMockUsageStatus,
   buildMockUsageSummary,
@@ -846,6 +856,7 @@ const state: {
       created_at: "2026-12-03T09:30:00Z",
       updated_at: "2026-12-03T18:45:00Z",
     },
+    createV3DemoPlainFlow(),
   ],
   nodesByFlow: {
     "20261205-001": [
@@ -1389,6 +1400,7 @@ const state: {
       created_at: "2026-12-05T10:18:00Z",
       resolved_at: "2026-12-05T10:19:40Z",
     },
+    ...createV3DemoApprovals(),
   ],
   threads: [
     {
@@ -1802,6 +1814,7 @@ const state: {
       metadata_json: JSON.stringify({}),
       created_at: "2026-12-05T11:40:00Z",
     },
+    ...createV3DemoOrchestratorTranscripts(),
   ],
   market: [
     {
@@ -1841,7 +1854,7 @@ const state: {
     "standard-delivery": SAMPLE_YAML_STANDARD_DELIVERY,
   },
   marketLayouts: {},
-  runtimes: [
+  runtimes: enrichMockRuntimesV3([
     {
       id: "codex",
       display_name: "OpenAI Codex CLI",
@@ -2217,7 +2230,7 @@ const state: {
         },
       ],
     },
-  ],
+  ]),
   runtimeConfigs: [],
   plugins: [
     {
@@ -2229,7 +2242,7 @@ const state: {
       loaded: true,
       category: "hook",
       description: "核心安全拦截器：强制保护 .zeroflow 只读金库、禁用原生交互提问与交付守卫",
-      interfaces: ["zeroflow.hook/interceptor@1.0.0"],
+      interfaces: ["zeroflow.hook/interceptor@2.0.0"],
       attributes: { display_name: "安全底线 Hook" },
       loader: "native",
       trust_level: "core",
@@ -4431,26 +4444,32 @@ export const mockBackend = {
   },
 
   respondRuntimePermission: async (
-    _flowId: string,
+    flowId: string,
     approvalId: string,
     decision: PermissionReplyDecision,
-    _feedback?: string | null
-  ): Promise<RespondRuntimePermissionResult> => ({
-    primary_approval_id: approvalId,
-    // 遵循铁律 1：即使本会话允许，外发决策亦降级为 allow_once
-    outbound_decision: decision === "allow_session" ? "allow_once" : decision,
-    recorded_grant_key: decision === "allow_session" ? "preview-grant" : null,
-    auto_approved_siblings: [],
-  }),
+    feedback?: string | null
+  ): Promise<RespondRuntimePermissionResult> =>
+    resolveMockRuntimePermission(
+      state.approvals,
+      flowId,
+      approvalId,
+      decision,
+      feedback,
+      emitMockBackendEvent
+    ),
 
-  listSubagentRuns: async (_flowId: string): Promise<SubagentRunRecord[]> => [],
+  listSubagentRuns: async (flowId: string): Promise<SubagentRunRecord[]> =>
+    getMockSubagentRuns(flowId),
 
   getSubagentTranscript: async (
-    _flowId: string,
-    _subagentId: string
-  ): Promise<TranscriptItemRecord[]> => [],
+    flowId: string,
+    subagentId: string
+  ): Promise<TranscriptItemRecord[]> =>
+    getMockSubagentTranscript(flowId, subagentId),
 
-  stopSubagent: async (_flowId: string, _subagentId: string): Promise<void> => {},
+  stopSubagent: async (flowId: string, subagentId: string): Promise<void> => {
+    stopMockSubagent(flowId, subagentId);
+  },
 
   revertOrchestratorTurn: async (_ws: string, flowId: string, transcriptItemId: number): Promise<number> => {
     const isRuntimeSwitchItem = (t: TranscriptItemRecord): boolean => {

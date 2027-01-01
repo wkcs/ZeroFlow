@@ -654,12 +654,17 @@ export function formatWorkSummaryZh(entries: WorkEntryItem[]): string {
   let commands = 0;
   let edits = 0;
   let dispatches = 0;
+  let subagents = 0;
   let others = 0;
 
   for (const e of entries) {
     if (e.kind === "thinking" || e.kind === "text" || e.kind === "system") continue;
-    if (e.kind === "child_node" || e.kind === "subagent") {
+    if (e.kind === "child_node") {
       dispatches += 1;
+      continue;
+    }
+    if (e.kind === "subagent") {
+      subagents += 1;
       continue;
     }
     const fmt = formatActionRow(e.tool, e.childStatus);
@@ -691,6 +696,7 @@ export function formatWorkSummaryZh(entries: WorkEntryItem[]): string {
   if (edits > 0) parts.push(`已编辑 ${edits} 处文件`);
   if (commands > 0) parts.push(`已运行 ${commands} 条命令`);
   if (dispatches > 0) parts.push(`已调度 ${dispatches} 个节点`);
+  if (subagents > 0) parts.push(`已调用 ${subagents} 个子代理`);
   if (others > 0) parts.push(`已执行 ${others} 项其他操作`);
   if (parts.length === 0) {
     return entries.some((e) => e.kind === "thinking") ? "已完成阶段推演" : "工作记录";
