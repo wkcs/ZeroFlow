@@ -1,9 +1,9 @@
 /* ==========================================================================
-   ZeroFlow Shell & View Layouts
+   ZeroFlow Shell & View Layouts（Kettu 式无顶部菜单栏 + 底座托浮圆角 Sheet）
    ========================================================================== */
 
-/* Immersive Frameless Window Shell & Custom Titlebar */
 .zf-window-frame {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -20,257 +20,7 @@
   border: none;
 }
 
-/* Windows / Linux 顶层菜单与窗口控制条：
-   独立于下方融合顶栏，菜单与窗口控制按钮均不占用三栏分栏标题区的宽度，
-   保证顶栏与主体分栏线逐像素对齐 */
-.zf-window-menubar-row {
-  height: var(--zf-menubar-h);
-  flex-shrink: 0;
-  display: flex;
-  align-items: stretch;
-  user-select: none;
-  background: var(--zf-bg-app);
-  border-bottom: 1px solid var(--zf-border-subtle);
-}
-
-.zf-window-menubar-row .zf-menubar {
-  height: 100%;
-  padding: 0 4px 0 8px;
-}
-
-.zf-window-menubar-row .zf-menubar-trigger {
-  height: 24px;
-}
-
-.zf-window-menubar-spacer {
-  flex: 1;
-  min-width: 24px;
-  height: 100%;
-}
-
-.zf-titlebar {
-  position: relative;
-  height: var(--zf-titlebar-h);
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  user-select: none;
-  background: var(--zf-bg-app);
-  border-bottom: 1px solid var(--zf-border-subtle);
-}
-
-/* 与侧栏同宽的品牌与抽屉控制槽位：宽度随侧栏展开/收起联动，保证顶栏插槽与下方主栏逐像素对齐 */
-.zf-titlebar-brand-slot {
-  width: var(--zf-sidebar-w);
-  height: 100%;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 10px 0 14px;
-  border-right: 1px solid var(--zf-border-subtle);
-  overflow: hidden;
-  transition: width 180ms var(--zf-ease);
-}
-
-/* macOS 原生 Overlay 红绿灯安全区：展开态红绿灯(16..68pt) + 22pt 呼吸间距 */
-.zf-titlebar.is-mac-overlay:not(.is-sidebar-collapsed) .zf-titlebar-brand-slot {
-  padding-left: 90px;
-}
-
-/* 侧栏收起态：品牌槽收窄为与侧栏同宽的图标轨（各平台统一 60px），隐藏品牌只保留抽屉展开按钮 */
-.zf-titlebar.is-sidebar-collapsed .zf-titlebar-brand-slot {
-  width: var(--zf-sidebar-collapsed-w);
-  padding: 0;
-  justify-content: center;
-}
-
-.zf-titlebar.is-sidebar-collapsed .zf-titlebar-brand {
-  display: none;
-}
-
-/* macOS Overlay 收起态：
-   红绿灯留在顶栏左端，展开按钮绝对定位停靠在红绿灯右侧安全间隙，
-   不再把侧栏窄轨撑宽到与红绿灯等宽；品牌标识由侧栏轨道顶部承载 */
-.zf-titlebar.is-mac-overlay.is-sidebar-collapsed .zf-titlebar-brand-slot {
-  padding: 0;
-  border-right-color: transparent;
-}
-
-.zf-titlebar.is-mac-overlay.is-sidebar-collapsed .zf-titlebar-sidebar-toggle {
-  position: absolute;
-  left: 78px;
-  top: 50%;
-  transform: translateY(-50%);
-  z-index: 2;
-}
-
-.zf-titlebar.is-mac-overlay.is-sidebar-collapsed .zf-titlebar-main {
-  padding-left: 50px;
-}
-
-.zf-titlebar-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  flex-shrink: 0;
-  pointer-events: none;
-}
-
-.zf-titlebar-brand-name {
-  font-size: 13.5px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--zf-text-primary);
-  white-space: nowrap;
-}
-
-.zf-titlebar.is-unfocused .zf-titlebar-brand,
-.zf-titlebar.is-unfocused .zf-titlebar-context,
-.zf-window-menubar-row.is-unfocused .zf-menubar-trigger,
-.zf-window-menubar-row.is-unfocused .zf-win-btn {
-  opacity: 0.65;
-}
-
-.zf-titlebar-sidebar-toggle {
-  flex-shrink: 0;
-  width: 28px !important;
-  height: 28px !important;
-  color: var(--zf-text-muted);
-}
-
-/* Windows / Linux 顶栏应用菜单栏（macOS 使用系统原生全局菜单） */
-.zf-menubar {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  height: 100%;
-  flex-shrink: 0;
-}
-
-.zf-menubar-trigger {
-  height: 28px;
-  padding: 0 8px;
-  border: none;
-  border-radius: var(--zf-radius-sm);
-  background: transparent;
-  color: var(--zf-text-secondary);
-  font-size: var(--zf-text-xs);
-  font-weight: 500;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  white-space: nowrap;
-  cursor: pointer;
-  user-select: none;
-  transition: background-color var(--zf-duration-fast) var(--zf-ease),
-    color var(--zf-duration-fast) var(--zf-ease);
-}
-
-.zf-menubar-trigger:hover,
-.zf-menubar-trigger.is-open {
-  background: var(--zf-bg-hover);
-  color: var(--zf-text-primary);
-}
-
-.zf-titlebar-divider {
-  width: 1px;
-  height: 14px;
-  background: var(--zf-border-default);
-  flex-shrink: 0;
-}
-
-.zf-titlebar-context {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  max-width: 48%;
-  margin-left: 14px;
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-muted);
-  pointer-events: none;
-}
-
-.zf-titlebar-context-sub {
-  font-weight: 500;
-  color: var(--zf-text-muted);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.zf-titlebar-context-sep {
-  color: var(--zf-text-faint);
-  flex-shrink: 0;
-}
-
-.zf-titlebar-context-title {
-  color: var(--zf-text-secondary);
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.zf-titlebar-drag-spacer {
-  flex: 1;
-  height: 100%;
-  min-width: 24px;
-}
-
-.zf-titlebar-main {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  display: flex;
-  align-items: center;
-}
-
-.zf-titlebar-slot {
-  display: none;
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  align-items: center;
-}
-
-.zf-titlebar-slot.is-active {
-  display: flex;
-}
-
-/* 顶栏融合：会话页左右分栏 */
-.zf-titlebar-flow-bar {
-  display: flex;
-  align-items: stretch;
-  width: 100%;
-  height: 100%;
-  min-width: 0;
-}
-
-.zf-titlebar-flow-chat {
-  flex: 1 1 0;
-  min-width: 0;
-  height: 100%;
-  padding: 0 8px 0 10px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  overflow: hidden;
-}
-
-.zf-titlebar-flow-browser {
-  min-width: 0;
-  height: 100%;
-  display: flex;
-  align-items: stretch;
-  border-left: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-app);
-}
-
-/* 通用横向滚动条（与内容浏览器标签栏体验一致，供顶栏与工具栏复用） */
+/* 通用横向滚动条（供长工具栏与多标签栏兜底复用） */
 .zf-hscroll-strip {
   display: flex;
   align-items: center;
@@ -480,30 +230,103 @@
   grid-template-columns: var(--zf-sidebar-collapsed-w) 1fr;
 }
 
-/* 侧边栏：4px 栅格、统一 32px 行高与轨道缩进 */
+/* 侧边栏：直接坐落于窗口底座 --zf-bg-app 上，无右硬分割竖线，靠 8px 间隙与右侧圆角 Sheet 自然分隔 */
 .zf-sidebar {
   background: var(--zf-bg-app);
-  border-right: 1px solid var(--zf-border-subtle);
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  padding: 8px 12px 12px;
-  gap: 16px;
+  padding: 0 8px 12px 12px;
+  gap: 8px;
   user-select: none;
 }
 
 .zf-sidebar.is-collapsed {
+  padding: 0 8px 12px;
   gap: 8px;
 }
 
-/* 收起态侧栏轨道顶部品牌标识：顶栏隐去品牌名后仍保留 ZeroFlow 识别 */
+/* 侧栏一体式顶部行：集成 macOS 红绿灯安全区、品牌标识与折叠按钮 */
+.zf-sidebar-topbar {
+  height: calc(var(--zf-sheet-header-h) + var(--zf-sheet-gap));
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: var(--zf-sheet-gap) 2px 0 4px;
+}
+
+.zf-sidebar-topbar.is-mac-overlay {
+  padding-left: 72px;
+}
+
+.zf-sidebar.is-collapsed .zf-sidebar-topbar {
+  justify-content: center;
+  padding: var(--zf-sheet-gap) 0 0;
+}
+
+/* macOS 收起态为左上角红绿灯留出清晰呼吸区，品牌图标置于其正下方 */
+.zf-sidebar.is-collapsed .zf-sidebar-topbar.is-mac-overlay {
+  height: auto;
+  padding-top: 44px;
+  padding-bottom: 4px;
+}
+
+.zf-sidebar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.zf-sidebar-brand-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--zf-text-primary);
+  white-space: nowrap;
+}
+
+.zf-sidebar-collapse-btn {
+  flex-shrink: 0;
+  color: var(--zf-text-muted);
+}
+
+/* 收起态侧栏轨道顶部品牌标识 */
 .zf-sidebar-rail-brand {
-  height: 24px;
+  height: 28px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+/* 统一侧栏未读与待办计数微标（低饱和克制高对比，替代刺眼纯红大药丸） */
+.zf-nav-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-warn-border);
+  background: var(--zf-warn-soft);
+  color: var(--zf-warn-fg);
+  font-size: var(--zf-text-2xs);
+  font-weight: 600;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.zf-nav-count-badge.is-mention {
+  border-color: var(--zf-err-border);
+  background: var(--zf-err-soft);
+  color: var(--zf-err-fg);
 }
 
 .zf-sidebar-scroll {
@@ -540,10 +363,10 @@
   justify-content: space-between;
   gap: 8px;
   padding: 0 8px;
-  border-radius: var(--zf-radius-md);
+  border-radius: var(--zf-radius-sm);
   border: 1px solid transparent;
   background: transparent;
-  color: var(--zf-text-muted);
+  color: var(--zf-text-secondary);
   font-size: var(--zf-text-sm);
   font-weight: 500;
   cursor: pointer;
@@ -559,11 +382,16 @@
 }
 
 .zf-nav-item.is-active {
-  background: var(--zf-bg-active);
+  background: var(--zf-bg-elevated);
   border-color: var(--zf-border-subtle);
   color: var(--zf-text-primary);
   font-weight: 500;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  box-shadow: var(--zf-shadow-sm);
+}
+
+[data-mode="light"] .zf-nav-item.is-active {
+  background: var(--zf-bg-surface);
+  border-color: var(--zf-border-default);
 }
 
 .zf-nav-item-main {
@@ -785,7 +613,7 @@
   gap: 8px;
   height: 32px;
   padding: 0 8px;
-  border-radius: var(--zf-radius-md);
+  border-radius: var(--zf-radius-sm);
   border: 1px solid transparent;
   transition: background-color var(--zf-duration-fast) var(--zf-ease),
     border-color var(--zf-duration-fast) var(--zf-ease);
@@ -796,8 +624,14 @@
 }
 
 .zf-session-row.is-active {
-  background: var(--zf-bg-active);
+  background: var(--zf-bg-elevated);
   border-color: var(--zf-border-subtle);
+  box-shadow: var(--zf-shadow-sm);
+}
+
+[data-mode="light"] .zf-session-row.is-active {
+  background: var(--zf-bg-surface);
+  border-color: var(--zf-border-default);
 }
 
 .zf-session-row.is-archived .zf-session-title {
@@ -805,17 +639,19 @@
 }
 
 .zf-session-row-main {
-  flex: 1;
+  flex: 1 1 0;
   min-width: 0;
   height: 100%;
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 7px;
+  justify-content: flex-start;
+  gap: 8px;
+  overflow: hidden;
   border: none;
   background: transparent;
   padding: 0;
   color: var(--zf-text-primary);
-  font-size: 13px;
+  font-size: var(--zf-text-sm);
   font-weight: 400;
   text-align: left;
   cursor: pointer;
@@ -826,15 +662,19 @@
 }
 
 .zf-session-title {
+  flex: 1 1 0;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+/* Signature 状态圆点：6px 实心点 + 3px 柔环，固定不挤压标题首字 */
 .zf-session-dot {
   width: 6px;
   height: 6px;
-  border-radius: 50%;
+  margin-left: 2px;
+  border-radius: var(--zf-radius-pill);
   flex-shrink: 0;
 }
 
@@ -846,19 +686,22 @@
 
 .zf-session-dot.is-running {
   background: var(--zf-info);
-  box-shadow: 0 0 0 2px var(--zf-info-soft);
+  box-shadow: 0 0 0 3px var(--zf-info-soft);
 }
 
 .zf-session-dot.is-warn {
   background: var(--zf-warn);
+  box-shadow: 0 0 0 3px var(--zf-warn-soft);
 }
 
 .zf-session-dot.is-err {
   background: var(--zf-err);
+  box-shadow: 0 0 0 3px var(--zf-err-soft);
 }
 
 .zf-session-dot.is-dynamic {
   background: var(--zf-dynamic);
+  box-shadow: 0 0 0 3px var(--zf-dynamic-soft);
 }
 
 .zf-session-dot.is-archived {
@@ -866,7 +709,7 @@
 }
 
 .zf-session-time {
-  font-size: 11.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-faint);
   flex-shrink: 0;
   line-height: 1;
@@ -1213,24 +1056,25 @@
   min-height: 0;
 }
 
-/* Main Workbench Area */
+/* Main Workbench Area：与左侧栏共用统一底座，四周 8px 柔和留白托起独立圆角 Sheet */
 .zf-main-shell {
   display: flex;
   flex-direction: column;
   height: 100%;
   min-width: 0;
   min-height: 0;
-  background: var(--zf-bg-canvas);
+  background: var(--zf-bg-app);
 }
 
 .zf-content-viewport {
-  flex: 1;
+  flex: 1 1 0;
   min-height: 0;
-  overflow: auto;
-  padding: var(--zf-content-pad);
+  min-width: 0;
+  overflow: hidden;
+  padding: var(--zf-sheet-gap) var(--zf-sheet-gap) var(--zf-sheet-gap) 0;
   display: flex;
   flex-direction: column;
-  gap: var(--zf-gap);
+  gap: var(--zf-sheet-gap);
 }
 
 /* View Toolbar */

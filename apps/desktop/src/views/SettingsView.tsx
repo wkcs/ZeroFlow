@@ -219,18 +219,3 @@ export function AppearanceSettingsPane({ onOpenOnboarding }: AppearanceSettingsP
     </div>
   );
 }
-
-/** 过渡兼容导出：供外壳切换到独立 SettingsModal 前保持编译通过。 */
-export function SettingsView(props: {
-  initialSection?: SettingsSection;
-  runtimeConfigs: unknown[];
-  onRuntimeConfigsUpdated: (next: never[]) => void;
-  plugins: unknown[];
-  onPluginsUpdated: (next: never[]) => void;
-  onOpenAssetPackages?: () => void;
-  isRemote?: boolean;
-  remoteLabel?: string | null;
-  onOpenOnboarding?: () => void;
-}) {
-  return <AppearanceSettingsPane onOpenOnboarding={props.onOpenOnboarding} />;
-}
