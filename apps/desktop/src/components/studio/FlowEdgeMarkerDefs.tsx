@@ -16,7 +16,7 @@ export type FlowEdgeMarkerTone =
   | "accent";
 
 const MARKER_TONES: ReadonlyArray<{ tone: FlowEdgeMarkerTone; stroke: string }> = [
-  { tone: "idle", stroke: "var(--zf-border-strong)" },
+  { tone: "idle", stroke: "var(--zf-edge-idle)" },
   { tone: "active", stroke: "var(--zf-info)" },
   { tone: "done", stroke: "var(--zf-ok)" },
   { tone: "warn", stroke: "var(--zf-warn)" },

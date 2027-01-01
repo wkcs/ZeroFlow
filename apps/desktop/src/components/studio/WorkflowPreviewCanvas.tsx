@@ -514,7 +514,7 @@ function WorkflowPreviewCanvasInner({
           ? "var(--zf-ok)"
           : tone === "branch"
           ? "var(--zf-warn)"
-          : "var(--zf-border-strong)";
+          : "var(--zf-edge-idle)";
       const isFocused = focusSets.hasFocus && focusSets.activeEdges.has(e.id);
       const isDimmed = focusSets.hasFocus && !focusSets.activeEdges.has(e.id);
       const route = routeByEdgeId[e.id];

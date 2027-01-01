@@ -526,7 +526,7 @@ function resolveEdgePresentation(
     if (src?.is_dynamic || tgt?.is_dynamic) {
       return { cls: "zf-edge-dynamic", markerColor: "var(--zf-dynamic)", tone: "next" };
     }
-    return { cls: "zf-edge-idle", markerColor: "var(--zf-border-strong)", tone: "next" };
+    return { cls: "zf-edge-idle", markerColor: "var(--zf-edge-idle)", tone: "next" };
   }
 
   // 2. 尚未启动（Pending）的工作流：全部静态，无流动动画
@@ -543,7 +543,7 @@ function resolveEdgePresentation(
     if (src?.is_dynamic || tgt?.is_dynamic) {
       return { cls: "zf-edge-dynamic", markerColor: "var(--zf-dynamic)", tone: "next" };
     }
-    return { cls: "zf-edge-idle", markerColor: "var(--zf-border-strong)", tone: "next" };
+    return { cls: "zf-edge-idle", markerColor: "var(--zf-edge-idle)", tone: "next" };
   }
 
   // 3. 运行中的工作流：仅在当前活跃推进前沿展示流动动效，已走完或已停止的段保持静态
@@ -595,7 +595,7 @@ function resolveEdgePresentation(
   if (src?.is_dynamic || tgt?.is_dynamic) {
     return { cls: "zf-edge-dynamic", markerColor: "var(--zf-dynamic)", tone: "next" };
   }
-  return { cls: "zf-edge-idle", markerColor: "var(--zf-border-strong)", tone: "next" };
+  return { cls: "zf-edge-idle", markerColor: "var(--zf-edge-idle)", tone: "next" };
 }
 
 export function FlowTopologyGraph({

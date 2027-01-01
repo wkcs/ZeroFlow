@@ -1036,7 +1036,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               ? "var(--zf-ok)"
               : tone === "branch"
               ? "var(--zf-warn)"
-              : "var(--zf-border-strong)";
+              : "var(--zf-edge-idle)";
 
             return {
               id: e.id,
@@ -1449,7 +1449,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             ? "var(--zf-ok)"
             : tone === "branch"
             ? "var(--zf-warn)"
-            : "var(--zf-border-strong)";
+            : "var(--zf-edge-idle)";
           return {
             ...e,
             selected: isSel,

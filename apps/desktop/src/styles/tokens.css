@@ -116,6 +116,9 @@
   --zf-card-pad-xs: 8px;
   --zf-card-pad-sm: 12px;
   --zf-card-pad-lg: 20px;
+
+  /* 工作流画布常规/未执行连线与端头：高辨识度制图钢色，避免融入浅灰/深灰画布底色 */
+  --zf-edge-idle: color-mix(in srgb, var(--zf-text-secondary) 72%, var(--zf-accent) 28%);
 }
 
 /* ==========================================================================

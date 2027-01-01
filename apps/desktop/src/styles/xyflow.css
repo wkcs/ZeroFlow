@@ -136,15 +136,15 @@
 }
 
 .zf-studio-canvas .react-flow__edge-path {
-  stroke: var(--zf-border-strong);
-  stroke-width: 1.5;
+  stroke: var(--zf-edge-idle);
+  stroke-width: 1.75;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .zf-studio-canvas .react-flow__edge.selected .react-flow__edge-path {
   stroke: var(--zf-accent);
-  stroke-width: 2;
+  stroke-width: 2.25;
 }
 
 .zf-studio-canvas .react-flow__controls,
@@ -208,7 +208,7 @@
 }
 
 .zf-studio-canvas .react-flow__handle.is-in {
-  border-color: var(--zf-border-strong);
+  border-color: var(--zf-edge-idle);
 }
 
 .zf-studio-canvas .zf-flow-node.is-selected > .react-flow__handle.is-in,
@@ -349,7 +349,7 @@
   width: 8px;
   height: 8px;
   background: var(--zf-bg-surface);
-  border: 2px solid var(--zf-border-strong);
+  border: 2px solid var(--zf-edge-idle);
   opacity: 0.95;
 }
 
@@ -395,8 +395,8 @@
 }
 
 .zf-topo-canvas .zf-edge-idle .react-flow__edge-path {
-  stroke: var(--zf-border-strong);
-  stroke-width: 1.5;
+  stroke: var(--zf-edge-idle);
+  stroke-width: 1.75;
   stroke-dasharray: 4 4;
   animation: none;
 }

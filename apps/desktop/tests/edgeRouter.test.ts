@@ -302,6 +302,7 @@ describe("edgeRouter", () => {
     expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-info)")).toBe("active");
     expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-dynamic)")).toBe("dynamic");
     expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-accent)")).toBe("accent");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-edge-idle)")).toBe("idle");
     expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-border-strong)")).toBe("idle");
   });
 });
