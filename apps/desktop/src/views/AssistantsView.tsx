@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   Bot,
   Clock,
@@ -51,9 +51,11 @@ import {
   Input,
   Modal,
   Select,
+  Sheet,
+  SheetHeader,
   Textarea,
-  TitlebarPortal,
   toast,
+  useWindowDragHandlers,
 } from "../components/ui";
 import type {
   ActionItemRecord,
@@ -72,6 +74,7 @@ import {
 } from "../utils/runtimeDisplay";
 
 interface Props {
+  leadingSlot?: ReactNode;
   runtimeConfigs: RuntimeView[];
   onOpenChannelSettings?: () => void;
 }
@@ -109,7 +112,12 @@ function formatUnreadCount(count: number): string {
  * - 协作群聊：采用 RoomChatStage（仅显示最终消息，省略工具轨迹）；
  * - 所有低频配置收进按需展开的右侧设置抽屉（AssistantSettingsDrawer / RoomInfoDrawer）。
  */
-export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props) {
+export function AssistantsView({
+  leadingSlot,
+  runtimeConfigs,
+  onOpenChannelSettings,
+}: Props) {
+  const dragHandlers = useWindowDragHandlers();
   const botChat = useBotChatStore();
   const [bots, setBots] = useState<BotSummaryRecord[]>([]);
   const [rooms, setRooms] = useState<CollaborationRoomRecord[]>([]);
@@ -633,80 +641,64 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
       )
   );
 
+  const connectedCount = channelAccounts.filter((a) => a.status === "connected").length;
+
   return (
     <div className="zf-asst-shell">
-      {/* 极简顶栏：仅保留标题 + 克制 Daemon 状态点 + 新建菜单 */}
-      <TitlebarPortal>
-        <div
-          data-tauri-drag-region
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            width: "100%",
-            height: "100%",
-            padding: "0 12px",
-            gap: 8,
-          }}
-        >
-          <div
-            data-tauri-drag-region
-            style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
-          >
-            <span
-              data-tauri-drag-region
-              style={{
-                fontSize: "var(--zf-text-sm)",
-                fontWeight: 600,
-                color: "var(--zf-text-primary)",
-              }}
-            >
-              助手
-            </span>
-            {(() => {
-              const connectedCount = channelAccounts.filter((a) => a.status === "connected").length;
-              return (
-                <span
-                  data-tauri-drag-region
-                  className="zf-asst-status-pill"
-                  title="打开桌面端时助手与 IM 通道自动运行，无需手动启动"
-                >
-                  <span className="zf-asst-status-dot is-online" />
-                  <span className="zf-tabular">
-                    {connectedCount > 0 ? `IM 已连接 ${connectedCount}` : "后台自动运行"}
-                  </span>
+      {/* 左栏：独立圆角会话列表 Sheet */}
+      <Sheet className="zf-asst-sidebar" ariaLabel="助手与群聊列表">
+        <SheetHeader
+          leadingSlot={leadingSlot}
+          left={
+            <div data-tauri-drag-region style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <span className="zf-sheet-header-title" data-tauri-drag-region>
+                助手
+              </span>
+              <span
+                data-tauri-drag-region
+                className="zf-asst-status-pill"
+                title="打开桌面端时助手与 IM 通道自动运行，无需手动启动"
+              >
+                <span className="zf-asst-status-dot is-online" />
+                <span className="zf-tabular">
+                  {connectedCount > 0 ? `IM ${connectedCount}` : "在线"}
                 </span>
-              );
-            })()}
-          </div>
-
-          <DropdownMenu
-            align="end"
-            trigger={({ ref, toggle, ariaProps }) => (
-              <Button ref={ref} variant="primary" size="sm" onClick={toggle} {...ariaProps}>
-                <Plus size={13} strokeWidth={1.5} /> 新建
-              </Button>
-            )}
-            items={[
-              {
-                id: "new-bot",
-                label: "新建助手",
-                icon: <Bot size={14} strokeWidth={1.5} />,
-                onSelect: () => setCreateOpen(true),
-              },
-              {
-                id: "new-room",
-                label: "发起协作群聊",
-                icon: <Users size={14} strokeWidth={1.5} />,
-                onSelect: () => setCreateRoomOpen(true),
-              },
-            ]}
-          />
-        </div>
-      </TitlebarPortal>
-
-      {/* 左栏：微信 / 飞书式清爽会话列表 */}
-      <aside className="zf-asst-sidebar">
+              </span>
+            </div>
+          }
+          right={
+            <DropdownMenu
+              align="end"
+              trigger={({ ref, toggle, ariaProps }) => (
+                <Button
+                  ref={ref}
+                  variant="ghost"
+                  size="icon"
+                  title="新建助手或协作群聊"
+                  aria-label="新建助手或协作群聊"
+                  onClick={toggle}
+                  {...ariaProps}
+                >
+                  <Plus size={15} strokeWidth={1.5} />
+                </Button>
+              )}
+              items={[
+                {
+                  id: "new-bot",
+                  label: "新建助手",
+                  icon: <Bot size={14} strokeWidth={1.5} />,
+                  onSelect: () => setCreateOpen(true),
+                },
+                {
+                  id: "new-room",
+                  label: "发起协作群聊",
+                  icon: <Users size={14} strokeWidth={1.5} />,
+                  onSelect: () => setCreateRoomOpen(true),
+                },
+              ]}
+            />
+          }
+        />
         <div className="zf-asst-sidebar-top">
           <Input
             value={searchQuery}
@@ -884,27 +876,34 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
             </div>
           )}
         </div>
-      </aside>
+      </Sheet>
 
-      {/* 主舞台：1v1 对话（与 ZeroFlow 普通对话完全一致）或 微信/飞书风格群聊 */}
-      <main className="zf-asst-stage">
+      {/* 主舞台：独立圆角聊天 Sheet */}
+      <Sheet className="zf-asst-stage" ariaLabel="助手对话">
         {selectionKind === "room" ? (
           !roomDetail ? (
-            <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
-              <EmptyState
-                icon={<Users size={22} strokeWidth={1.5} />}
-                title="选择或发起协作群聊"
-                description="将多个助手拉入同一群聊协作，可选同步拉起真实飞书群。"
-                action={
-                  <Button variant="primary" size="sm" onClick={() => setCreateRoomOpen(true)}>
-                    <Plus size={13} strokeWidth={1.5} /> 发起协作群聊
-                  </Button>
-                }
-              />
-            </div>
+            <>
+              <SheetHeader reserveWindowControls borderless />
+              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                <EmptyState
+                  icon={<Users size={22} strokeWidth={1.5} />}
+                  title="选择或发起协作群聊"
+                  description="将多个助手拉入同一群聊协作，可选同步拉起真实飞书群。"
+                  action={
+                    <Button variant="primary" size="sm" onClick={() => setCreateRoomOpen(true)}>
+                      <Plus size={13} strokeWidth={1.5} /> 发起协作群聊
+                    </Button>
+                  }
+                />
+              </div>
+            </>
           ) : (
             <>
-              <header className="zf-asst-stage-head">
+              <header
+                className="zf-asst-stage-head is-reserve-win-controls"
+                data-tauri-drag-region
+                onMouseDown={dragHandlers.onMouseDown}
+              >
                 <div className="zf-asst-stage-identity">
                   <RoomAvatar
                     roomId={roomDetail.room.id}
@@ -949,21 +948,28 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
             </>
           )
         ) : !detail ? (
-          <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
-            <EmptyState
-              icon={<Bot size={22} strokeWidth={1.5} />}
-              title="选择或创建一个助手"
-              description="ZeroFlow 提供记忆、工作模式、工作流与飞书接入等能力，不预定义固定角色。"
-              action={
-                <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-                  <Plus size={13} strokeWidth={1.5} /> 新建助手
-                </Button>
-              }
-            />
-          </div>
+          <>
+            <SheetHeader reserveWindowControls borderless />
+            <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
+              <EmptyState
+                icon={<Bot size={22} strokeWidth={1.5} />}
+                title="选择或创建一个助手"
+                description="ZeroFlow 提供记忆、工作模式、工作流与飞书接入等能力，不预定义固定角色。"
+                action={
+                  <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+                    <Plus size={13} strokeWidth={1.5} /> 新建助手
+                  </Button>
+                }
+              />
+            </div>
+          </>
         ) : (
           <>
-            <header className="zf-asst-stage-head">
+            <header
+              className="zf-asst-stage-head is-reserve-win-controls"
+              data-tauri-drag-region
+              onMouseDown={dragHandlers.onMouseDown}
+            >
               <div className="zf-asst-stage-identity">
                 <BotAvatar
                   botId={detail.config.id}
@@ -1185,7 +1191,7 @@ export function AssistantsView({ runtimeConfigs, onOpenChannelSettings }: Props)
             </div>
           </>
         )}
-      </main>
+      </Sheet>
 
       {/* 助手配置大弹窗（Antigravity 风格纵向标签页）或 群聊信息抽屉 */}
       {selectionKind === "room" ? (

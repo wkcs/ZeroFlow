@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
-  ArrowRight,
   CheckCircle2,
   Clock,
   FolderPlus,
@@ -26,15 +25,15 @@ import {
   Card,
   EmptyState,
   Field,
-  PageHeader,
   Panel,
   PanelBody,
   PanelHeader,
   SegmentedControl,
   Select,
+  Sheet,
+  SheetHeader,
   StatusBadge,
   resolveFlowDisplayStatus,
-  TitlebarPortal,
   toast,
 } from "../components/ui";
 import type {
@@ -45,6 +44,7 @@ import type {
 } from "../types";
 
 interface Props {
+  leadingSlot?: ReactNode;
   overviews: FlowOverview[];
   workspaces: WorkspaceRecord[];
   marketEntries: MarketEntry[];
@@ -91,6 +91,7 @@ function stageTone(status: string): string {
 }
 
 export function ControlTowerView({
+  leadingSlot,
   overviews,
   workspaces,
   marketEntries,
@@ -294,81 +295,79 @@ export function ControlTowerView({
   );
 
   return (
-    <div className="zf-tower-root">
-      {/* 单行工具栏上移融入窗口顶栏 */}
-      <TitlebarPortal>
-        <div className="zf-titlebar-page-bar" data-tauri-drag-region>
-          <PageHeader
-            left={
-              <>
-                <SegmentedControl<"all" | "active" | "attention" | "completed">
-                  size="sm"
-                  value={filter}
-                  onChange={setFilter}
-                  options={[
-                    { value: "all", label: "全部", count: nonArchived.length },
-                    { value: "active", label: "进行中", count: activeCount },
-                    { value: "attention", label: "待处理", count: attentionItems.length },
-                    {
-                      value: "completed",
-                      label: "已完成",
-                      count: nonArchived.filter((o) => o.flow.status === "completed").length,
-                    },
-                  ]}
-                />
-                <Badge variant={stats.readyRuntimes > 0 ? "ok" : "warn"} dot>
-                  {stats.readyRuntimes} 运行时就绪
-                </Badge>
-              </>
-            }
-            right={
-              <>
-                {workspaces.length > 1 && (
-                  <div style={{ width: 168 }}>
-                    <Select size="sm" value={wsFilter} onChange={(e) => setWsFilter(e.target.value)}>
-                      <option value="all">全部项目 ({workspaces.length})</option>
-                      {workspaces.map((ws) => (
-                        <option key={ws.id} value={ws.id}>
-                          {ws.name}
-                        </option>
-                      ))}
-                    </Select>
-                  </div>
-                )}
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  disabled={loading}
-                  title="刷新"
-                  aria-label="刷新"
-                  onClick={() => void onRefresh()}
-                >
-                  <RefreshCw size={14} strokeWidth={1.5} className={loading ? "zf-spin" : ""} />
-                </Button>
-                {workspaces.length > 0 ? (
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    onClick={() => setLaunchOpen((prev) => !prev)}
-                  >
-                    <Play size={13} strokeWidth={1.5} /> 启动工作流
-                  </Button>
-                ) : (
-                  <Button variant="primary" size="sm" onClick={onAddWorkspace}>
-                    <FolderPlus size={13} strokeWidth={1.5} /> 添加项目
-                  </Button>
-                )}
-              </>
-            }
-          />
-        </div>
-      </TitlebarPortal>
+    <Sheet className="zf-tower-sheet" ariaLabel="运行态势">
+      <SheetHeader
+        leadingSlot={leadingSlot}
+        reserveWindowControls
+        left={
+          <>
+            <SegmentedControl<"all" | "active" | "attention" | "completed">
+              size="sm"
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { value: "all", label: "全部", count: nonArchived.length },
+                { value: "active", label: "进行中", count: activeCount },
+                { value: "attention", label: "待处理", count: attentionItems.length },
+                {
+                  value: "completed",
+                  label: "已完成",
+                  count: nonArchived.filter((o) => o.flow.status === "completed").length,
+                },
+              ]}
+            />
+            <Badge variant={stats.readyRuntimes > 0 ? "ok" : "warn"} dot>
+              {stats.readyRuntimes} 运行时就绪
+            </Badge>
+          </>
+        }
+        right={
+          <>
+            {workspaces.length > 1 && (
+              <div style={{ width: 168 }}>
+                <Select size="sm" value={wsFilter} onChange={(e) => setWsFilter(e.target.value)}>
+                  <option value="all">全部项目 ({workspaces.length})</option>
+                  {workspaces.map((ws) => (
+                    <option key={ws.id} value={ws.id}>
+                      {ws.name}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            )}
+            <Button
+              variant="ghost"
+              size="icon"
+              disabled={loading}
+              title="刷新"
+              aria-label="刷新"
+              onClick={() => void onRefresh()}
+            >
+              <RefreshCw size={14} strokeWidth={1.5} className={loading ? "zf-spin" : ""} />
+            </Button>
+            {workspaces.length > 0 ? (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => setLaunchOpen((prev) => !prev)}
+              >
+                <Play size={13} strokeWidth={1.5} /> 启动工作流
+              </Button>
+            ) : (
+              <Button variant="primary" size="sm" onClick={onAddWorkspace}>
+                <FolderPlus size={13} strokeWidth={1.5} /> 添加项目
+              </Button>
+            )}
+          </>
+        }
+      />
 
-      {/* 一体式遥测指标带：四张卡片均可点击，筛选类支持再次点击恢复全部 */}
-      <Card padding="none" radius="lg" className="zf-telemetry-strip">
+      <div className="zf-tower-root zf-sheet-body">
+      {/* 四张独立圆角统计卡：纯数字与状态，告别直角硬切遥测条 */}
+      <div className="zf-telemetry-grid">
         <button
           type="button"
-          className={`zf-telemetry-cell${filter === "active" ? " is-active" : ""}`}
+          className={`zf-telemetry-card${filter === "active" ? " is-active" : ""}`}
           aria-pressed={filter === "active"}
           title={filter === "active" ? "再次点击显示全部工作流" : "筛选进行中的工作流"}
           onClick={() => setFilter((prev) => (prev === "active" ? "all" : "active"))}
@@ -383,7 +382,7 @@ export function ControlTowerView({
         </button>
         <button
           type="button"
-          className="zf-telemetry-cell"
+          className="zf-telemetry-card"
           title="打开决策收件箱查看待审批事项"
           onClick={onOpenApprovals}
         >
@@ -400,7 +399,7 @@ export function ControlTowerView({
         </button>
         <button
           type="button"
-          className={`zf-telemetry-cell${filter === "attention" ? " is-active" : ""}`}
+          className={`zf-telemetry-card${filter === "attention" ? " is-active" : ""}`}
           aria-pressed={filter === "attention"}
           title={filter === "attention" ? "再次点击显示全部工作流" : "筛选待处理与异常中断的工作流"}
           onClick={() => setFilter((prev) => (prev === "attention" ? "all" : "attention"))}
@@ -420,7 +419,7 @@ export function ControlTowerView({
         </button>
         <button
           type="button"
-          className="zf-telemetry-cell"
+          className="zf-telemetry-card"
           title="重置筛选并显示全部项目的活跃流程"
           onClick={() => {
             setFilter("all");
@@ -437,7 +436,7 @@ export function ControlTowerView({
             </span>
           </div>
         </button>
-      </Card>
+      </div>
 
       {/* 快捷发起面板 */}
       {launchOpen && workspaces.length > 0 && (
@@ -588,13 +587,6 @@ export function ControlTowerView({
                         <RotateCcw size={12} strokeWidth={1.5} /> 恢复断点
                       </Button>
                     )}
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => onOpenFlow(o.workspace_id, o.flow.flow_id)}
-                    >
-                      进入 <ArrowRight size={13} strokeWidth={1.5} />
-                    </Button>
                   </div>
                 </div>
 
@@ -647,6 +639,7 @@ export function ControlTowerView({
           })
         )}
       </div>
-    </div>
+      </div>
+    </Sheet>
   );
 }

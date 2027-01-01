@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   ArrowUpRight,
@@ -25,15 +25,15 @@ import {
   EmptyState,
   Input,
   ListItem,
-  PageHeader,
   Panel,
   PanelBody,
   PanelFooter,
   PanelHeader,
   SegmentedControl,
   Select,
+  Sheet,
+  SheetHeader,
   StatusBadge,
-  TitlebarPortal,
   toast,
 } from "../components/ui";
 import type {
@@ -48,6 +48,7 @@ import type {
 } from "../types";
 
 interface Props {
+  leadingSlot?: ReactNode;
   workspaceId: string | null;
   workspaces?: WorkspaceRecord[];
   flowsByWorkspace?: Record<string, FlowRecord[]>;
@@ -145,6 +146,7 @@ function ApprovalStatusBadge({
 }
 
 export function ApprovalCenterView({
+  leadingSlot,
   workspaceId,
   workspaces = [],
   flowsByWorkspace = {},
@@ -347,20 +349,27 @@ export function ApprovalCenterView({
   const pendingTotal = approvals.filter((a) => a.status === "pending").length;
 
   return (
-    <div className="zf-approval-grid">
-      {onBack && (
-        <TitlebarPortal>
-          <div className="zf-titlebar-page-bar" data-tauri-drag-region>
-            <PageHeader
-              left={
-                <Button variant="ghost" size="sm" onClick={onBack}>
-                  <ArrowLeft size={14} strokeWidth={1.5} /> {backLabel}
-                </Button>
-              }
-            />
-          </div>
-        </TitlebarPortal>
-      )}
+    <Sheet className="zf-approval-sheet" ariaLabel="决策收件箱">
+      <SheetHeader
+        leadingSlot={leadingSlot}
+        reserveWindowControls
+        left={
+          <>
+            {onBack && (
+              <Button variant="ghost" size="sm" onClick={onBack}>
+                <ArrowLeft size={14} strokeWidth={1.5} /> {backLabel}
+              </Button>
+            )}
+            <span className="zf-sheet-header-title">决策收件箱</span>
+            {pendingTotal > 0 && (
+              <Badge variant="warn" className="zf-tabular">
+                {pendingTotal} 待处理
+              </Badge>
+            )}
+          </>
+        }
+      />
+      <div className="zf-approval-grid zf-approval-sheet-body">
       <Panel>
         <div
           style={{
@@ -959,6 +968,7 @@ export function ApprovalCenterView({
           </>
         )}
       </Panel>
-    </div>
+      </div>
+    </Sheet>
   );
 }

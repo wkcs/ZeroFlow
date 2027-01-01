@@ -5,7 +5,6 @@ import {
   BackgroundVariant,
   ControlButton,
   Controls,
-  MarkerType,
   ReactFlow,
   useEdgesState,
   useNodesState,
@@ -55,6 +54,10 @@ import type {
   OutputPortSpec,
   RuntimeView,
 } from "../../types";
+import {
+  resolveFlowEdgeMarkerToneFromColor,
+  resolveFlowEdgeMarkerUrl,
+} from "../studio/FlowEdgeMarkerDefs";
 import { EffectiveConfigWaterfall } from "../config/EffectiveConfigWaterfall";
 import {
   Badge,
@@ -716,7 +719,7 @@ export function FlowTopologyGraph({
         return;
       }
       pendingFitRef.current = false;
-      void rfRef.current?.fitView({ padding: 0.16, duration: 0 });
+      void rfRef.current?.fitView({ padding: 0.14, maxZoom: 1.05, duration: 0 });
     }, delay);
   }, []);
 
@@ -736,7 +739,7 @@ export function FlowTopologyGraph({
         return;
       }
       pendingFitRef.current = false;
-      void rfRef.current?.fitView({ padding: 0.16, duration });
+      void rfRef.current?.fitView({ padding: 0.14, maxZoom: 1.05, duration });
     });
   }, []);
 
@@ -1760,12 +1763,9 @@ export function FlowTopologyGraph({
           focused: isFocused,
           obstacles: obs,
         },
-        markerEnd: {
-          type: MarkerType.ArrowClosed,
-          color: markerColor,
-          width: 16,
-          height: 16,
-        },
+        markerEnd: resolveFlowEdgeMarkerUrl(
+          resolveFlowEdgeMarkerToneFromColor(markerColor)
+        ),
       };
     });
 

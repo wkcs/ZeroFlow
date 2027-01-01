@@ -20,7 +20,7 @@ pub fn build_workbench_window(
         .decorations(true)
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
-        .traffic_light_position(tauri::LogicalPosition::new(16.0, 21.0));
+        .traffic_light_position(tauri::LogicalPosition::new(16.0, 20.0));
 
     #[cfg(not(target_os = "macos"))]
     let builder = builder.decorations(false).shadow(true);

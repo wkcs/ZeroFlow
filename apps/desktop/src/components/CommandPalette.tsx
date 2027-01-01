@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
+  AppWindow,
   Blocks,
   CheckSquare,
   FolderPlus,
   HeartPulse,
+  Info,
   Play,
+  Plug,
   Search,
   Settings,
+  SunMoon,
   Workflow,
 } from "lucide-react";
 import type { FlowOverview, WorkspaceRecord } from "../types";
@@ -33,10 +37,15 @@ interface Props {
   overviews: FlowOverview[];
   workspaces: WorkspaceRecord[];
   pendingApprovals: number;
-  onNavigateTab: (tab: "tower" | "approvals" | "ops" | "studio" | "market" | "settings") => void;
+  onNavigateTab: (tab: "tower" | "approvals" | "ops" | "studio" | "market") => void;
+  onOpenSettings: () => void;
   onOpenFlow: (workspaceId: string, flowId: string) => void;
   onNewSession: (workspaceId: string) => void;
   onAddWorkspace: () => void;
+  onNewLocalWindow?: () => void;
+  onOpenRemoteConnect?: () => void;
+  onToggleTheme?: () => void;
+  onOpenAbout?: () => void;
 }
 
 function getTitle(o: FlowOverview): string {
@@ -50,9 +59,14 @@ export function CommandPalette({
   workspaces,
   pendingApprovals,
   onNavigateTab,
+  onOpenSettings,
   onOpenFlow,
   onNewSession,
   onAddWorkspace,
+  onNewLocalWindow,
+  onOpenRemoteConnect,
+  onToggleTheme,
+  onOpenAbout,
 }: Props) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
@@ -125,7 +139,7 @@ export function CommandPalette({
         subtitle: t("cmdk.settingsSub"),
         icon: <Settings size={14} strokeWidth={1.5} />,
         keywords: "settings runtime extension language theme appearance 设置 外观 语言 运行时 系统扩展",
-        onSelect: () => onNavigateTab("settings"),
+        onSelect: onOpenSettings,
       },
       {
         id: "act-add-ws",
@@ -137,6 +151,54 @@ export function CommandPalette({
         onSelect: onAddWorkspace,
       },
     ];
+
+    if (onOpenRemoteConnect) {
+      list.push({
+        id: "act-remote",
+        group: t("cmdk.groupActions"),
+        title: t("menu.remoteConnect"),
+        subtitle: "SSH / WSL 远端工作台连接",
+        icon: <Plug size={14} strokeWidth={1.5} />,
+        keywords: "remote ssh wsl 远程 连接",
+        onSelect: onOpenRemoteConnect,
+      });
+    }
+
+    if (onToggleTheme) {
+      list.push({
+        id: "act-toggle-theme",
+        group: t("cmdk.groupActions"),
+        title: t("menu.toggleTheme"),
+        subtitle: "在暗色与亮色模式之间切换",
+        icon: <SunMoon size={14} strokeWidth={1.5} />,
+        keywords: "theme dark light appearance 主题 暗色 亮色 明暗",
+        onSelect: onToggleTheme,
+      });
+    }
+
+    if (onNewLocalWindow) {
+      list.push({
+        id: "act-new-window",
+        group: t("cmdk.groupActions"),
+        title: t("menu.newWindow"),
+        subtitle: "打开新的本地 ZeroFlow 工作台窗口",
+        icon: <AppWindow size={14} strokeWidth={1.5} />,
+        keywords: "window new 新建 窗口",
+        onSelect: onNewLocalWindow,
+      });
+    }
+
+    if (onOpenAbout) {
+      list.push({
+        id: "act-about",
+        group: t("cmdk.groupActions"),
+        title: t("menu.about"),
+        subtitle: "版本信息与开源仓库",
+        icon: <Info size={14} strokeWidth={1.5} />,
+        keywords: "about version 关于 版本",
+        onSelect: onOpenAbout,
+      });
+    }
 
     for (const ws of workspaces) {
       list.push({
@@ -181,9 +243,14 @@ export function CommandPalette({
     workspaces,
     pendingApprovals,
     onNavigateTab,
+    onOpenSettings,
     onOpenFlow,
     onNewSession,
     onAddWorkspace,
+    onNewLocalWindow,
+    onOpenRemoteConnect,
+    onToggleTheme,
+    onOpenAbout,
     t,
   ]);
 

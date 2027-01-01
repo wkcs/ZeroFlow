@@ -17,6 +17,7 @@
   border-left: none;
   border-right: none;
   border-top: none;
+  padding: 6px 12px;
   flex-shrink: 0;
   justify-content: space-between;
 }
@@ -136,12 +137,14 @@
 
 .zf-studio-canvas .react-flow__edge-path {
   stroke: var(--zf-border-strong);
-  stroke-width: 1.6;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .zf-studio-canvas .react-flow__edge.selected .react-flow__edge-path {
   stroke: var(--zf-accent);
-  stroke-width: 2.2;
+  stroke-width: 2;
 }
 
 .zf-studio-canvas .react-flow__controls,
@@ -388,26 +391,27 @@
 .zf-topo-canvas .react-flow__edge-path {
   fill: none;
   stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .zf-topo-canvas .zf-edge-idle .react-flow__edge-path {
   stroke: var(--zf-border-strong);
-  stroke-width: 1.6;
+  stroke-width: 1.5;
   stroke-dasharray: 4 4;
   animation: none;
 }
 
 .zf-topo-canvas .zf-edge-done .react-flow__edge-path {
   stroke: var(--zf-ok);
-  stroke-width: 1.8;
+  stroke-width: 1.75;
   stroke-dasharray: none;
   animation: none;
 }
 
 .zf-topo-canvas .zf-edge-active .react-flow__edge-path {
   stroke: var(--zf-info);
-  stroke-width: 2.3;
-  stroke-dasharray: 8 4;
+  stroke-width: 2;
+  stroke-dasharray: 7 4;
   animation: zf-edge-flow 0.65s linear infinite;
 }
 
@@ -449,7 +453,7 @@
 /* Live Topology Node */
 .zf-topo-node {
   width: 228px;
-  padding: 9px 11px;
+  padding: 12px;
   border-radius: var(--zf-radius-lg);
   border: 1px solid var(--zf-border-default);
   background: var(--zf-bg-surface);
@@ -457,7 +461,7 @@
   box-shadow: var(--zf-shadow-sm);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   transition: border-color var(--zf-duration-fast) var(--zf-ease),
     box-shadow var(--zf-duration-fast) var(--zf-ease),
     background-color var(--zf-duration-fast) var(--zf-ease);
@@ -824,12 +828,12 @@
 
 .zf-flow-node.zf-topo-studio-node.is-running {
   border-color: var(--zf-info);
-  box-shadow: 0 0 0 2px var(--zf-info-soft), var(--zf-shadow-md);
+  box-shadow: 0 0 0 3px var(--zf-info-soft), var(--zf-shadow-sm);
 }
 
 .zf-flow-node.zf-topo-studio-node.is-waiting {
   border-color: var(--zf-warn);
-  box-shadow: 0 0 0 2px var(--zf-warn-soft), var(--zf-shadow-md);
+  box-shadow: 0 0 0 3px var(--zf-warn-soft), var(--zf-shadow-sm);
 }
 
 .zf-flow-node.zf-topo-studio-node.is-completed {

@@ -58,10 +58,10 @@ function dedupeAndSimplify(points: Point[]): Point[] {
   return out;
 }
 
-/** 将折线点序列转换为带圆角的 SVG path 字符串。 */
+/** 将折线点序列转换为带大圆弧过渡的 SVG path 字符串。 */
 export function buildRoundedOrthogonalPath(
   rawPoints: Point[],
-  borderRadius = 10
+  borderRadius = 24
 ): string {
   const pts = dedupeAndSimplify(rawPoints);
   if (pts.length === 0) return "";
@@ -115,6 +115,127 @@ export function midpointOfPolyline(points: Point[]): Point {
     acc += seg;
   }
   return points[Math.floor(points.length / 2)];
+}
+
+/** 采样三次贝塞尔曲线上参数 t ∈ [0, 1] 处的精确坐标点。 */
+export function sampleCubicBezierPoint(
+  p0: Point,
+  c1: Point,
+  c2: Point,
+  p3: Point,
+  t = 0.5
+): Point {
+  const u = 1 - t;
+  const tt = t * t;
+  const uu = u * u;
+  const uuu = uu * u;
+  const ttt = tt * t;
+  return {
+    x: uuu * p0.x + 3 * uu * t * c1.x + 3 * u * tt * c2.x + ttt * p3.x,
+    y: uuu * p0.y + 3 * uu * t * c1.y + 3 * u * tt * c2.y + ttt * p3.y,
+  };
+}
+
+/**
+ * 构建前向常规连线的平滑三次贝塞尔曲线与精确中点：
+ * - 两端口主轴近乎共线（偏移 <= 2px）时绘制利落直线；
+ * - 否则按主轴间距动态计算柔和张力，输出丝滑自然的 S 弧线，告别锯齿折角。
+ */
+export function buildSmoothBezierPath(
+  sourcePos: Point,
+  targetPos: Point,
+  direction: LayoutDirection
+): { path: string; mid: Point } {
+  if (direction === "LR") {
+    if (Math.abs(sourcePos.y - targetPos.y) <= 2) {
+      return {
+        path: `M ${sourcePos.x} ${sourcePos.y} L ${targetPos.x} ${targetPos.y}`,
+        mid: {
+          x: (sourcePos.x + targetPos.x) / 2,
+          y: (sourcePos.y + targetPos.y) / 2,
+        },
+      };
+    }
+    const span = Math.abs(targetPos.x - sourcePos.x);
+    const offset = Math.max(36, Math.min(120, span * 0.45));
+    const c1: Point = { x: sourcePos.x + offset, y: sourcePos.y };
+    const c2: Point = { x: targetPos.x - offset, y: targetPos.y };
+    return {
+      path: `M ${sourcePos.x} ${sourcePos.y} C ${c1.x} ${c1.y} ${c2.x} ${c2.y} ${targetPos.x} ${targetPos.y}`,
+      mid: sampleCubicBezierPoint(sourcePos, c1, c2, targetPos, 0.5),
+    };
+  }
+
+  if (Math.abs(sourcePos.x - targetPos.x) <= 2) {
+    return {
+      path: `M ${sourcePos.x} ${sourcePos.y} L ${targetPos.x} ${targetPos.y}`,
+      mid: {
+        x: (sourcePos.x + targetPos.x) / 2,
+        y: (sourcePos.y + targetPos.y) / 2,
+      },
+    };
+  }
+  const span = Math.abs(targetPos.y - sourcePos.y);
+  const offset = Math.max(36, Math.min(120, span * 0.45));
+  const c1: Point = { x: sourcePos.x, y: sourcePos.y + offset };
+  const c2: Point = { x: targetPos.x, y: targetPos.y - offset };
+  return {
+    path: `M ${sourcePos.x} ${sourcePos.y} C ${c1.x} ${c1.y} ${c2.x} ${c2.y} ${targetPos.x} ${targetPos.y}`,
+    mid: sampleCubicBezierPoint(sourcePos, c1, c2, targetPos, 0.5),
+  };
+}
+
+/**
+ * 判断连线是否适合使用平滑三次贝塞尔曲线：
+ * - 排除自环边与回边（返工边需外侧大圆弧轨道）；
+ * - 校验曲线包围采样点不穿过任何第三方节点卡片，避免遮挡节点内容。
+ */
+export function shouldUseSmoothBezier(
+  source: string,
+  target: string,
+  sourcePos: Point,
+  targetPos: Point,
+  direction: LayoutDirection,
+  obstacles: NodeRect[]
+): boolean {
+  if (source === target) return false;
+  const isForward =
+    direction === "LR"
+      ? targetPos.x > sourcePos.x + 12
+      : targetPos.y > sourcePos.y + 12;
+  if (!isForward) return false;
+
+  const otherRects = obstacles.filter((r) => r.id !== source && r.id !== target);
+  if (otherRects.length === 0) return true;
+
+  const span =
+    direction === "LR"
+      ? Math.abs(targetPos.x - sourcePos.x)
+      : Math.abs(targetPos.y - sourcePos.y);
+  const offset = Math.max(36, Math.min(120, span * 0.45));
+  const c1: Point =
+    direction === "LR"
+      ? { x: sourcePos.x + offset, y: sourcePos.y }
+      : { x: sourcePos.x, y: sourcePos.y + offset };
+  const c2: Point =
+    direction === "LR"
+      ? { x: targetPos.x - offset, y: targetPos.y }
+      : { x: targetPos.x, y: targetPos.y - offset };
+
+  // 沿曲线等距采样 9 段折线，若任意段穿过第三方节点带外扩边距的包围盒，则回退大圆弧避障路由
+  const pad = 12;
+  const samples = 9;
+  let prev = sourcePos;
+  for (let i = 1; i <= samples; i++) {
+    const curr = sampleCubicBezierPoint(sourcePos, c1, c2, targetPos, i / samples);
+    for (const rect of otherRects) {
+      if (segmentHitsRect(prev, curr, rect, pad)) {
+        return false;
+      }
+    }
+    prev = curr;
+  }
+  return true;
 }
 
 /** 自环专用圆角回路，多条自环按 loopIndex 递增外侧偏移。 */

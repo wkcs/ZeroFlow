@@ -19,13 +19,15 @@
   --zf-text-lg: 18px;
   --zf-text-xl: 24px;
 
-  /* 嵌套圆角阶梯（inner = outer - padding） */
-  --zf-radius-xs: 4px;
-  --zf-radius-sm: 6px;
-  --zf-radius-md: 8px;
-  --zf-radius-lg: 12px;
+  /* 嵌套圆角阶梯（inner = outer - padding，最小不低于 6px） */
+  --zf-radius-xs: 6px;
+  --zf-radius-sm: 8px;
+  --zf-radius-md: 10px;
+  --zf-radius-lg: 14px;
+  --zf-radius-sheet: 16px;
   --zf-radius-xl: 16px;
-  --zf-radius-2xl: 16px;
+  --zf-radius-modal: 18px;
+  --zf-radius-2xl: 18px;
   --zf-radius-pill: 999px;
 
   /* 4px 间距与舒适密度默认令牌 */
@@ -36,14 +38,15 @@
   --zf-space-5: 20px;
   --zf-space-6: 24px;
   --zf-titlebar-h: 44px;
-  --zf-menubar-h: 32px;
-  /* 顶层窗口装饰总高度：macOS 仅标题栏，Windows/Linux 叠加独立菜单条 */
-  --zf-titlebar-chrome-h: var(--zf-titlebar-h);
+  --zf-sheet-header-h: 44px;
+  --zf-sheet-gap: 8px;
+  /* 统一窗口顶栏装饰高度（已移除 Windows 独立菜单行，全平台齐平） */
+  --zf-titlebar-chrome-h: var(--zf-sheet-header-h);
   --zf-topbar-h: 48px;
   --zf-sidebar-w: 256px;
   --zf-sidebar-collapsed-w: 60px;
-  /* Windows / Linux 自绘窗口控制区：三个按钮等宽，覆盖在顶栏右上角 */
-  --zf-win-btn-w: 44px;
+  /* Windows / Linux 极简右上角窗口控制区宽度预留 */
+  --zf-win-btn-w: 36px;
   --zf-win-controls-w: calc(var(--zf-win-btn-w) * 3);
   --zf-card-pad: 16px;
   --zf-panel-pad-x: 16px;
@@ -65,7 +68,8 @@
 
 [data-density="compact"] {
   --zf-titlebar-h: 40px;
-  --zf-menubar-h: 28px;
+  --zf-sheet-header-h: 40px;
+  --zf-sheet-gap: 6px;
   --zf-topbar-h: 44px;
   --zf-card-pad: 12px;
   --zf-panel-pad-x: 12px;
@@ -74,13 +78,9 @@
   --zf-gap: 6px;
 }
 
-[data-os="windows"],
-[data-os="linux"] {
-  --zf-titlebar-chrome-h: calc(var(--zf-titlebar-h) + var(--zf-menubar-h));
-}
-
 [data-os="macos"][data-density="compact"] {
   --zf-titlebar-h: 40px;
+  --zf-sheet-header-h: 40px;
 }
 
 /* ==========================================================================
@@ -89,7 +89,7 @@
    var() 延迟解析，切换 data-theme 主题与 data-mode 亮暗模式时会自动联动换色
    ========================================================================== */
 :root {
-  --zf-card-bg: var(--zf-bg-surface);
+  --zf-card-bg: var(--zf-bg-card);
   --zf-card-bg-subtle: var(--zf-bg-subtle);
   --zf-card-bg-elevated: var(--zf-bg-elevated);
   --zf-card-bg-inset: var(--zf-bg-inset);
@@ -163,9 +163,10 @@
 
   /* 暗色靠表面色阶与发丝线区分层次，仅浮层/弹窗保留中性阴影 */
   --zf-shadow-sm: none;
+  --zf-shadow-sheet: none;
   --zf-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.4);
-  --zf-shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.56);
-  --zf-backdrop: rgba(8, 8, 10, 0.72);
+  --zf-shadow-lg: 0 24px 56px -12px rgba(0, 0, 0, 0.56);
+  --zf-backdrop: rgba(8, 8, 10, 0.68);
 
   /* 群聊实色温润气泡令牌（暗色：暖炭与深灰层级，柔和克制无蓝色） */
   --zf-chat-stage-bg: var(--zf-bg-canvas);
@@ -233,9 +234,10 @@
   --zf-hl-deletion: #b91c1c;
 
   --zf-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --zf-shadow-sheet: 0 1px 2px rgba(0, 0, 0, 0.04), 0 1px 1px -1px rgba(0, 0, 0, 0.06);
   --zf-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.08);
-  --zf-shadow-lg: 0 20px 44px rgba(0, 0, 0, 0.14);
-  --zf-backdrop: rgba(15, 16, 18, 0.36);
+  --zf-shadow-lg: 0 24px 56px -16px rgba(0, 0, 0, 0.18);
+  --zf-backdrop: rgba(15, 16, 18, 0.34);
 
   /* 群聊实色温润气泡令牌（亮色：暖砂米与纯白纸面，告别浅天蓝与死黑块） */
   --zf-chat-stage-bg: var(--zf-bg-canvas);
@@ -258,12 +260,13 @@
    Theme 1: 石墨 (Graphite) — 默认
    ========================================================================== */
 [data-theme="graphite"][data-mode="dark"] {
-  --zf-bg-app: #0f0f10;
-  --zf-bg-canvas: #141415;
-  --zf-bg-surface: #19191b;
-  --zf-bg-elevated: #232325;
-  --zf-bg-subtle: #161618;
-  --zf-bg-inset: #0d0d0e;
+  --zf-bg-app: #0e0e10;
+  --zf-bg-canvas: #121214;
+  --zf-bg-surface: #151517;
+  --zf-bg-card: #1b1b1e;
+  --zf-bg-elevated: #242428;
+  --zf-bg-subtle: #18181b;
+  --zf-bg-inset: #101012;
   --zf-bg-hover: rgba(255, 255, 255, 0.05);
   --zf-bg-active: rgba(255, 255, 255, 0.09);
 
@@ -287,12 +290,13 @@
 }
 
 [data-theme="graphite"][data-mode="light"] {
-  --zf-bg-app: #f3f3f4;
-  --zf-bg-canvas: #fafafa;
+  --zf-bg-app: #f3f3f5;
+  --zf-bg-canvas: #f8f8fa;
   --zf-bg-surface: #ffffff;
+  --zf-bg-card: #fafafa;
   --zf-bg-elevated: #ffffff;
-  --zf-bg-subtle: #f4f4f5;
-  --zf-bg-inset: #efefef;
+  --zf-bg-subtle: #f6f6f8;
+  --zf-bg-inset: #f0f0f3;
   --zf-bg-hover: rgba(17, 19, 24, 0.04);
   --zf-bg-active: rgba(17, 19, 24, 0.075);
 
@@ -319,12 +323,13 @@
    Theme 2: 靛紫 (Indigo) — 表面保持低饱和中性，仅强调色带靛紫
    ========================================================================== */
 [data-theme="indigo"][data-mode="dark"] {
-  --zf-bg-app: #0f0f11;
-  --zf-bg-canvas: #141417;
-  --zf-bg-surface: #19191d;
-  --zf-bg-elevated: #232329;
-  --zf-bg-subtle: #16161a;
-  --zf-bg-inset: #0d0d0f;
+  --zf-bg-app: #0e0e11;
+  --zf-bg-canvas: #121216;
+  --zf-bg-surface: #15151a;
+  --zf-bg-card: #1c1c22;
+  --zf-bg-elevated: #25252d;
+  --zf-bg-subtle: #18181e;
+  --zf-bg-inset: #101014;
   --zf-bg-hover: rgba(255, 255, 255, 0.05);
   --zf-bg-active: rgba(255, 255, 255, 0.09);
 
@@ -348,12 +353,13 @@
 }
 
 [data-theme="indigo"][data-mode="light"] {
-  --zf-bg-app: #f3f3f6;
-  --zf-bg-canvas: #fafafc;
+  --zf-bg-app: #f2f2f6;
+  --zf-bg-canvas: #f8f8fc;
   --zf-bg-surface: #ffffff;
+  --zf-bg-card: #fafafe;
   --zf-bg-elevated: #ffffff;
-  --zf-bg-subtle: #f4f4f8;
-  --zf-bg-inset: #eeeef3;
+  --zf-bg-subtle: #f5f5fa;
+  --zf-bg-inset: #eeeef4;
   --zf-bg-hover: rgba(17, 19, 24, 0.04);
   --zf-bg-active: rgba(17, 19, 24, 0.075);
 
@@ -380,12 +386,13 @@
    Theme 3: Zero 信号绿 (Zero Signal)
    ========================================================================== */
 [data-theme="zero-emerald"][data-mode="dark"] {
-  --zf-bg-app: #0e100f;
-  --zf-bg-canvas: #131514;
-  --zf-bg-surface: #181b1a;
-  --zf-bg-elevated: #222624;
-  --zf-bg-subtle: #151817;
-  --zf-bg-inset: #0c0e0d;
+  --zf-bg-app: #0d0f0e;
+  --zf-bg-canvas: #111413;
+  --zf-bg-surface: #141716;
+  --zf-bg-card: #1a1e1d;
+  --zf-bg-elevated: #232826;
+  --zf-bg-subtle: #171a19;
+  --zf-bg-inset: #0f1110;
   --zf-bg-hover: rgba(255, 255, 255, 0.05);
   --zf-bg-active: rgba(255, 255, 255, 0.09);
 
@@ -409,12 +416,13 @@
 }
 
 [data-theme="zero-emerald"][data-mode="light"] {
-  --zf-bg-app: #f1f3f2;
-  --zf-bg-canvas: #f9faf9;
+  --zf-bg-app: #f0f3f2;
+  --zf-bg-canvas: #f7faf9;
   --zf-bg-surface: #ffffff;
+  --zf-bg-card: #f9fbfa;
   --zf-bg-elevated: #ffffff;
-  --zf-bg-subtle: #f3f5f4;
-  --zf-bg-inset: #ecefee;
+  --zf-bg-subtle: #f4f7f6;
+  --zf-bg-inset: #ecf0ee;
   --zf-bg-hover: rgba(17, 19, 24, 0.04);
   --zf-bg-active: rgba(17, 19, 24, 0.075);
 
@@ -441,12 +449,13 @@
    Theme 4: 暖砂工坊 (Warm Atelier)
    ========================================================================== */
 [data-theme="amber-studio"][data-mode="dark"] {
-  --zf-bg-app: #12110f;
-  --zf-bg-canvas: #161513;
-  --zf-bg-surface: #1c1a18;
-  --zf-bg-elevated: #262421;
-  --zf-bg-subtle: #191815;
-  --zf-bg-inset: #0e0d0c;
+  --zf-bg-app: #11100e;
+  --zf-bg-canvas: #141311;
+  --zf-bg-surface: #181714;
+  --zf-bg-card: #1f1d1a;
+  --zf-bg-elevated: #282622;
+  --zf-bg-subtle: #1b1a17;
+  --zf-bg-inset: #100f0d;
   --zf-bg-hover: rgba(255, 250, 240, 0.05);
   --zf-bg-active: rgba(255, 250, 240, 0.09);
 
@@ -470,12 +479,13 @@
 }
 
 [data-theme="amber-studio"][data-mode="light"] {
-  --zf-bg-app: #f3f0ea;
-  --zf-bg-canvas: #f8f6f1;
+  --zf-bg-app: #f2efe9;
+  --zf-bg-canvas: #f7f5f0;
   --zf-bg-surface: #fdfbf7;
+  --zf-bg-card: #f9f6f0;
   --zf-bg-elevated: #fdfbf7;
-  --zf-bg-subtle: #f4f1ea;
-  --zf-bg-inset: #ece8df;
+  --zf-bg-subtle: #f5f2eb;
+  --zf-bg-inset: #ede9e0;
   --zf-bg-hover: rgba(31, 27, 22, 0.04);
   --zf-bg-active: rgba(31, 27, 22, 0.075);
 
@@ -502,12 +512,13 @@
    Theme 5: 北欧石板 (Nordic Slate)
    ========================================================================== */
 [data-theme="ocean-nord"][data-mode="dark"] {
-  --zf-bg-app: #0d1014;
-  --zf-bg-canvas: #12161b;
-  --zf-bg-surface: #171c22;
-  --zf-bg-elevated: #212730;
-  --zf-bg-subtle: #14191f;
-  --zf-bg-inset: #0b0d11;
+  --zf-bg-app: #0c0f13;
+  --zf-bg-canvas: #10141a;
+  --zf-bg-surface: #14181f;
+  --zf-bg-card: #1a2029;
+  --zf-bg-elevated: #232a35;
+  --zf-bg-subtle: #171c24;
+  --zf-bg-inset: #0e1116;
   --zf-bg-hover: rgba(255, 255, 255, 0.05);
   --zf-bg-active: rgba(255, 255, 255, 0.09);
 
@@ -531,12 +542,13 @@
 }
 
 [data-theme="ocean-nord"][data-mode="light"] {
-  --zf-bg-app: #eff2f5;
-  --zf-bg-canvas: #f7f9fb;
+  --zf-bg-app: #eef1f5;
+  --zf-bg-canvas: #f6f8fb;
   --zf-bg-surface: #ffffff;
+  --zf-bg-card: #f8fafc;
   --zf-bg-elevated: #ffffff;
-  --zf-bg-subtle: #f2f5f8;
-  --zf-bg-inset: #e9eef3;
+  --zf-bg-subtle: #f3f6f9;
+  --zf-bg-inset: #eaeff4;
   --zf-bg-hover: rgba(17, 24, 39, 0.04);
   --zf-bg-active: rgba(17, 24, 39, 0.075);
 
