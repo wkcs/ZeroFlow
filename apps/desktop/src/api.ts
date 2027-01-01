@@ -3,8 +3,12 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { mockBackend } from "./preview/mockBackend";
 import { mockBotBackend } from "./preview/mockBotBackend";
-import type {
-  AgentProfile,
+import { mockHostBackend, type LocalRpcDelegate } from "./preview/mockHostBackend";
+import {
+  HOST_ERROR_CODES,
+  LOCAL_HOST_ID,
+  type ActiveForward,
+  type AgentProfile,
   AgentProfileInput,
   AgentSessionRecord,
   ApprovalRecord,
@@ -37,8 +41,27 @@ import type {
   CreateActionItemInput,
   CreateBotInput,
   CreateRoomInput,
+  CopyConfigKind,
+  CopyConfigResult,
+  DaemonAction,
+  DaemonLogsDto,
   DaemonServiceInstallDto,
   DaemonStatusDto,
+  FederatedResult,
+  HostConfigInput,
+  HostEventEnvelope,
+  HostId,
+  HostInventory,
+  HostRecord,
+  HostStatusSnapshot,
+  ListeningPort,
+  PairedDevice,
+  PairingSession,
+  PtySessionSummary,
+  RemoteAccessConfigureInput,
+  RemoteAccessStatus,
+  RemoteRollbackResult,
+  RemoteUpgradeResult,
   DmPolicy,
   GroupAccessPolicy,
   HeartbeatRunResult,
@@ -184,7 +207,897 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   return invoke<T>(cmd, args);
 }
 
+/** 订阅来自后端统一事件桥的 `zeroflow://host-event` 原始信封流。 */
+export async function subscribeHostEventEnvelope<TPayload = unknown>(
+  handler: (envelope: HostEventEnvelope<TPayload>) => void
+): Promise<UnlistenFn> {
+  return subscribeTauriEvent<HostEventEnvelope<TPayload>>("zeroflow://host-event", handler);
+}
+
+/**
+ * 订阅指定子事件名的跨主机事件信封（支持 `"*"` 通配全部子事件）。
+ * 组件内推荐优先使用 `stores/hostStore.ts` 中带单实例复用与同步解绑的 `subscribeHostEvent`。
+ */
+export async function subscribeHostEvent<TPayload = unknown>(
+  event: string,
+  handler: (envelope: HostEventEnvelope<TPayload>) => void
+): Promise<UnlistenFn> {
+  return subscribeHostEventEnvelope<TPayload>((envelope) => {
+    if (event === "*" || envelope.event === event) {
+      handler(envelope);
+    }
+  });
+}
+
+/** 浏览器预览模式下本机 `host_rpc` 委托，确保 `api.forHost("local")` 在纯浏览器中完整可用。 */
+const localPreviewRpcDelegate: LocalRpcDelegate = async (method, params) => {
+  switch (method) {
+    case "host_info":
+      return mockBackend.hostInfo();
+    case "list_workspaces":
+      return mockBackend.listWorkspaces();
+    case "register_workspace":
+      return mockBackend.registerWorkspace(String(params.name ?? ""), String(params.root_path ?? ""));
+    case "delete_workspace":
+      return mockBackend.deleteWorkspace(String(params.workspace_id ?? ""));
+    case "update_workspace_config":
+      return mockBackend.updateWorkspaceConfig(params.input as WorkspaceConfigInput);
+    case "list_flows":
+      return mockBackend.listFlows(String(params.workspace_id ?? ""));
+    case "list_all_flows_overview":
+      return mockBackend.listAllFlowsOverview();
+    case "start_flow":
+      return mockBackend.startFlow(
+        String(params.workspace_id ?? ""),
+        String(params.workflow_yaml ?? ""),
+        (params.inputs as Record<string, unknown>) ?? {},
+        typeof params.flow_id === "string" ? params.flow_id : undefined
+      );
+    case "start_plain_chat":
+      return mockBackend.startPlainChat(
+        String(params.workspace_id ?? ""),
+        typeof params.runtime_id === "string" ? params.runtime_id : undefined,
+        typeof params.model_id === "string" ? params.model_id : undefined
+      );
+    case "get_flow_detail":
+      return mockBackend.getFlowDetail(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? "")
+      );
+    case "archive_flow":
+      return mockBackend.archiveFlow(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? "")
+      );
+    case "unarchive_flow":
+      return mockBackend.unarchiveFlow(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? "")
+      );
+    case "delete_flow":
+      return mockBackend.deleteFlow(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? "")
+      );
+    case "recover_flow":
+      return mockBackend.recoverFlow(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? "")
+      );
+    case "chat_orchestrator":
+      return mockBackend.chatOrchestrator(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? ""),
+        String(params.message ?? ""),
+        params.attachments as ChatAttachmentUpload[] | undefined,
+        params.handoff_mode as HandoffStrategy | undefined
+      );
+    case "interrupt_orchestrator":
+      return mockBackend.interruptOrchestrator(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? "")
+      );
+    case "list_transcripts":
+      return mockBackend.listTranscripts(
+        String(params.flow_id ?? ""),
+        typeof params.channel === "string" ? params.channel : undefined,
+        typeof params.node_key === "string" ? params.node_key : undefined
+      );
+    case "list_artifacts":
+      return mockBackend.listArtifacts(String(params.flow_id ?? ""));
+    case "list_approvals":
+      return mockBackend.listApprovals(
+        typeof params.flow_id === "string" ? params.flow_id : undefined
+      );
+    case "submit_approval":
+      return mockBackend.submitApproval(
+        String(params.workspace_id ?? ""),
+        String(params.approval_id ?? ""),
+        params.verdict as ApprovalVerdict
+      );
+    case "fs_list_dir":
+      return mockBackend.fsListDir(
+        typeof params.path === "string" ? params.path : undefined,
+        Boolean(params.include_files),
+        Boolean(params.show_hidden)
+      );
+    case "fs_read_file":
+      return mockBackend.fsReadFile(String(params.path ?? ""));
+    case "fs_search_files":
+      return mockBackend.fsSearchFiles(
+        String(params.root_path ?? ""),
+        String(params.query ?? ""),
+        typeof params.limit === "number" ? params.limit : 40
+      );
+    case "pty_open":
+      return mockBackend.ptyOpen(
+        String(params.session_id ?? ""),
+        String(params.cwd ?? ""),
+        Number(params.cols ?? 80),
+        Number(params.rows ?? 24)
+      );
+    case "pty_write":
+      return mockBackend.ptyWrite(String(params.session_id ?? ""), String(params.data ?? ""));
+    case "pty_resize":
+      return mockBackend.ptyResize(
+        String(params.session_id ?? ""),
+        Number(params.cols ?? 80),
+        Number(params.rows ?? 24)
+      );
+    case "pty_close":
+      return mockBackend.ptyClose(String(params.session_id ?? ""));
+    case "pty_list":
+      return [];
+    case "ports_list":
+      return mockHostBackend.hostsListPorts(LOCAL_HOST_ID);
+    case "daemon_status":
+      return mockBotBackend.daemonStatus();
+    case "daemon_logs":
+      return mockHostBackend.hostsDaemonAction(LOCAL_HOST_ID, "logs", {
+        tailLines: typeof params.tail_lines === "number" ? params.tail_lines : 200,
+      });
+    case "list_runtime_configs":
+      return mockBackend.listRuntimeConfigs();
+    case "scan_runtime":
+      return mockBackend.scanRuntime(String(params.runtime_id ?? ""));
+    case "scan_local_runtimes":
+      return mockBackend.scanLocalRuntimes();
+    case "probe_runtimes":
+      return mockBackend.probeRuntimes();
+    case "probe_runtime_commands":
+      return mockBackend.probeRuntimeCommands(
+        String(params.workspace_id ?? ""),
+        String(params.runtime_id ?? ""),
+        Boolean(params.force_refresh)
+      );
+    case "save_runtime_config":
+      return mockBackend.saveRuntimeConfig(params.input as RuntimeConfigInput);
+    case "list_shared_skills":
+      return mockBackend.listSharedSkills();
+    case "import_skill_from_path":
+      return mockBackend.importSkillFromPath(String(params.source_path ?? ""));
+    case "save_shared_skill":
+      return mockBackend.saveSharedSkill(params.input as SaveSharedSkillInput);
+    case "delete_shared_skill":
+      return mockBackend.deleteSharedSkill(String(params.id ?? ""));
+    case "scan_local_skills":
+      return mockBackend.scanLocalSkills();
+    case "list_shared_mcps":
+      return mockBackend.listSharedMcps();
+    case "save_shared_mcp":
+      return mockBackend.saveSharedMcp(params.input as SharedMcpInput);
+    case "delete_shared_mcp":
+      return mockBackend.deleteSharedMcp(String(params.id ?? ""));
+    case "test_shared_mcp":
+      return mockBackend.testSharedMcp(params.input as SharedMcpInput);
+    case "scan_local_mcps":
+      return mockBackend.scanLocalMcps();
+    case "list_agents":
+      return mockBackend.listAgents();
+    case "save_agent":
+      return mockBackend.saveAgent(params.input as AgentProfileInput);
+    case "delete_agent":
+      return mockBackend.deleteAgent(String(params.id ?? ""));
+    case "reset_builtin_agent":
+      return mockBackend.resetBuiltinAgent(String(params.id ?? ""));
+    case "preview_merged_agent_config":
+      return mockBackend.previewMergedAgentConfig(
+        String(params.workspace_id ?? ""),
+        String(params.agent_id ?? "")
+      );
+    case "list_plugins":
+      return mockBackend.listPlugins();
+    case "load_plugin":
+      return mockBackend.loadPlugin(String(params.name ?? ""));
+    case "unload_plugin":
+      return mockBackend.unloadPlugin(String(params.name ?? ""));
+    case "install_plugin":
+      return mockBackend.installPlugin(String(params.source_dir ?? ""));
+    case "uninstall_plugin":
+      return mockBackend.uninstallPlugin(String(params.name ?? ""));
+    case "get_plugin_config":
+      return mockBackend.getPluginConfig(String(params.plugin_name ?? ""));
+    case "save_plugin_config":
+      return mockBackend.savePluginConfig(params.input as SavePluginConfigInput);
+    case "list_prompt_templates":
+      return mockBackend.listPromptTemplates();
+    case "save_prompt_template_override":
+      return mockBackend.savePromptTemplateOverride(
+        String(params.rel_path ?? ""),
+        String(params.content ?? "")
+      );
+    case "reset_prompt_template_override":
+      return mockBackend.resetPromptTemplateOverride(String(params.rel_path ?? ""));
+    case "bot_list":
+      return mockBotBackend.listBots(
+        typeof params.tag === "string" ? params.tag : undefined,
+        Boolean(params.enabled_only)
+      );
+    case "bot_show":
+      return mockBotBackend.showBot(String(params.bot_id ?? ""));
+    case "bot_create":
+      return mockBotBackend.createBot(params as unknown as CreateBotInput);
+    case "bot_update":
+      return mockBotBackend.updateBotConfig(params.config as BotConfig);
+    case "bot_set_enabled":
+      return mockBotBackend.setBotEnabled(String(params.bot_id ?? ""), Boolean(params.enabled));
+    case "bot_delete":
+      return mockBotBackend.deleteBot(String(params.bot_id ?? ""));
+    case "bot_chat":
+      return mockBotBackend.chatWithBot(
+        params as unknown as {
+          bot_id: string;
+          message: string;
+          session_scope?: string;
+          profile?: string | null;
+        }
+      );
+    case "bot_messages":
+      return mockBotBackend.listBotMessages(
+        String(params.bot_id ?? ""),
+        typeof params.session_scope === "string" ? params.session_scope : "desktop:main",
+        typeof params.limit === "number" ? params.limit : 200
+      );
+    case "bot_session_scopes":
+      return mockBotBackend.listBotSessionScopes(String(params.bot_id ?? ""));
+    case "room_list":
+      return mockBotBackend.listRooms(Boolean(params.include_archived));
+    case "room_show":
+      return mockBotBackend.showRoom(String(params.room_id ?? ""));
+    case "room_messages":
+      return mockBotBackend.listRoomMessages(
+        String(params.room_id ?? ""),
+        typeof params.limit === "number" ? params.limit : 50
+      );
+    case "list_workspace_worktrees":
+      return mockBackend.listWorkspaceWorktrees(String(params.workspace_id ?? ""));
+    case "merge_worktree":
+      return mockBackend.mergeWorktree(
+        String(params.workspace_id ?? ""),
+        String(params.worktree_path ?? ""),
+        String(params.target_branch ?? "")
+      );
+    case "remove_worktree":
+      return mockBackend.removeWorktree(
+        String(params.workspace_id ?? ""),
+        String(params.worktree_path ?? ""),
+        Boolean(params.force)
+      );
+    case "list_watchdog_health":
+      return mockBackend.listWatchdogHealth();
+    case "get_metrics_summary":
+      return mockBackend.getMetricsSummary(
+        typeof params.flow_id === "string" ? params.flow_id : null
+      );
+    case "validate_workflow_yaml":
+      return mockBackend.validateWorkflowYaml(String(params.yaml ?? ""));
+    case "market_search":
+      return mockBackend.marketSearch(String(params.query ?? ""));
+    case "market_get_yaml":
+      return mockBackend.marketGetYaml(
+        String(params.id ?? ""),
+        typeof params.version === "string" ? params.version : undefined
+      );
+    default:
+      throw new Error(`预览模式未模拟本机 RPC 方法: \`${method}\``);
+  }
+};
+
+/**
+ * 统一跨主机 JSON-RPC 网关：`hostId === "local"` 路由至本机，其余严格路由至对应在线远端。
+ * 安全红线：绝不将空、离线或未知的 `hostId` 静默回退到 `"local"`。
+ */
+export async function hostRpc<T = unknown>(
+  hostId: HostId,
+  method: string,
+  params: Record<string, unknown> = {}
+): Promise<T> {
+  const trimmedHostId = hostId.trim();
+  if (!trimmedHostId) {
+    throw new Error(`${HOST_ERROR_CODES.HOST_OFFLINE}: 无效的 hostId`);
+  }
+  if (!isTauriEnv()) {
+    return (await mockHostBackend.hostRpc(
+      trimmedHostId,
+      method,
+      params,
+      localPreviewRpcDelegate
+    )) as T;
+  }
+  return call<T>("host_rpc", { hostId: trimmedHostId, method, params });
+}
+
+/** 构造严格绑定到指定 `hostId` 的多机 RPC 客户端（内层参数统一 snake_case 对齐 protocol.rs）。 */
+export function createHostApi(hostId: HostId) {
+  const boundHostId = hostId.trim();
+  if (!boundHostId) {
+    throw new Error(`${HOST_ERROR_CODES.HOST_OFFLINE}: api.forHost 必须传入有效 hostId`);
+  }
+  const rpc = <T>(method: string, params: Record<string, unknown> = {}) =>
+    hostRpc<T>(boundHostId, method, params);
+
+  return {
+    hostId: boundHostId,
+    rpc,
+    hostInfo: () => rpc<HostInfo>("host_info"),
+    listWorkspaces: () => rpc<WorkspaceRecord[]>("list_workspaces"),
+    registerWorkspace: (name: string, rootPath: string) =>
+      rpc<WorkspaceRecord>("register_workspace", { name, root_path: rootPath }),
+    deleteWorkspace: (workspaceId: string) =>
+      rpc<void>("delete_workspace", { workspace_id: workspaceId }),
+    updateWorkspaceConfig: (input: WorkspaceConfigInput) =>
+      rpc<WorkspaceRecord>("update_workspace_config", { input }),
+    listFlows: (workspaceId: string) =>
+      rpc<FlowRecord[]>("list_flows", { workspace_id: workspaceId }),
+    listAllFlowsOverview: () => rpc<FlowOverview[]>("list_all_flows_overview"),
+    startFlow: (
+      workspaceId: string,
+      workflowYaml: string,
+      inputs: Record<string, unknown>,
+      flowId?: string
+    ) =>
+      rpc<FlowRecord>("start_flow", {
+        workspace_id: workspaceId,
+        workflow_yaml: workflowYaml,
+        inputs,
+        flow_id: flowId ?? null,
+      }),
+    startPlainChat: (workspaceId: string, runtimeId?: string, modelId?: string) =>
+      rpc<FlowRecord>("start_plain_chat", {
+        workspace_id: workspaceId,
+        runtime_id: runtimeId ?? null,
+        model_id: modelId ?? null,
+      }),
+    getFlowDetail: (workspaceId: string, flowId: string) =>
+      rpc<FlowDetail>("get_flow_detail", { workspace_id: workspaceId, flow_id: flowId }),
+    archiveFlow: (workspaceId: string, flowId: string) =>
+      rpc<FlowRecord>("archive_flow", { workspace_id: workspaceId, flow_id: flowId }),
+    unarchiveFlow: (workspaceId: string, flowId: string) =>
+      rpc<FlowRecord>("unarchive_flow", { workspace_id: workspaceId, flow_id: flowId }),
+    deleteFlow: (workspaceId: string, flowId: string) =>
+      rpc<void>("delete_flow", { workspace_id: workspaceId, flow_id: flowId }),
+    recoverFlow: (workspaceId: string, flowId: string) =>
+      rpc<{ flow_id: string; interrupted_nodes: string[]; pending_approvals: string[] }>(
+        "recover_flow",
+        { workspace_id: workspaceId, flow_id: flowId }
+      ),
+    updateNodeAgent: (
+      workspaceId: string,
+      flowId: string,
+      nodeKey: string,
+      agentId: string | null
+    ) =>
+      rpc<NodeRecord>("update_node_agent", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        node_key: nodeKey,
+        agent_id: agentId,
+      }),
+    dispatchNode: (workspaceId: string, flowId: string, nodeKey: string) =>
+      rpc<NodeRecord>("dispatch_node", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        node_key: nodeKey,
+      }),
+    expandDynamicNode: (workspaceId: string, flowId: string, containerKey: string) =>
+      rpc<NodeRecord>("expand_dynamic_node", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        container_key: containerKey,
+      }),
+    executeNodeWithRuntime: (
+      workspaceId: string,
+      flowId: string,
+      nodeKey: string,
+      brief: string,
+      runtimeOverride?: string,
+      modelOverride?: string,
+      reasoningEffort?: string
+    ) =>
+      rpc<{ session_id: string | null; final_summary: string | null }>(
+        "execute_node_with_runtime",
+        {
+          workspace_id: workspaceId,
+          flow_id: flowId,
+          node_key: nodeKey,
+          brief,
+          runtime_override: runtimeOverride ?? null,
+          model_override: modelOverride ?? null,
+          reasoning_effort: reasoningEffort ?? null,
+        }
+      ),
+    triggerRework: (workspaceId: string, flowId: string, targetNodeKey: string, reason: string) =>
+      rpc<NodeRecord>("trigger_rework", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        target_node_key: targetNodeKey,
+        reason,
+      }),
+    chatOrchestrator: (
+      workspaceId: string,
+      flowId: string,
+      message: string,
+      runtimeOverride?: string,
+      modelOverride?: string,
+      reasoningEffort?: string,
+      attachments?: ChatAttachmentUpload[],
+      handoffMode?: HandoffStrategy
+    ) =>
+      rpc<TranscriptItemRecord>("chat_orchestrator", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        message,
+        attachments: attachments ?? [],
+        runtime_override: runtimeOverride ?? null,
+        model_override: modelOverride ?? null,
+        reasoning_effort: reasoningEffort ?? null,
+        handoff_mode: handoffMode ?? null,
+      }),
+    interruptOrchestrator: (workspaceId: string, flowId: string) =>
+      rpc<string[]>("interrupt_orchestrator", { workspace_id: workspaceId, flow_id: flowId }),
+    revertOrchestratorTurn: (workspaceId: string, flowId: string, transcriptItemId: number) =>
+      rpc<number>("revert_orchestrator_turn", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        transcript_item_id: transcriptItemId,
+      }),
+    clearOrchestratorSession: (workspaceId: string, flowId: string) =>
+      rpc<TranscriptItemRecord>("clear_orchestrator_session", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+      }),
+    forkOrchestratorTurn: (workspaceId: string, flowId: string, transcriptItemId: number) =>
+      rpc<FlowRecord>("fork_orchestrator_turn", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        transcript_item_id: transcriptItemId,
+      }),
+    sendOrchestratorFollowup: (
+      workspaceId: string,
+      flowId: string,
+      message: string,
+      attachments?: ChatAttachmentUpload[]
+    ) =>
+      rpc<boolean>("send_orchestrator_followup", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        message,
+        attachments: attachments ?? [],
+      }),
+    getChatAttachment: (workspaceId: string, flowId: string, relativePath: string) =>
+      rpc<ChatAttachmentPreview>("get_chat_attachment", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        relative_path: relativePath,
+      }),
+    listAgentSessions: (flowId: string) =>
+      rpc<AgentSessionRecord[]>("list_agent_sessions", { flow_id: flowId }),
+    interruptNode: (workspaceId: string, flowId: string, nodeKey: string) =>
+      rpc<NodeRecord>("interrupt_node", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        node_key: nodeKey,
+      }),
+    sendAgentMessage: (workspaceId: string, flowId: string, toSession: string, message: string) =>
+      rpc<unknown>("send_agent_message", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        to_session: toSession,
+        message,
+      }),
+    listTranscripts: (flowId: string, channel?: string, nodeKey?: string) =>
+      rpc<TranscriptItemRecord[]>("list_transcripts", {
+        flow_id: flowId,
+        channel: channel ?? null,
+        node_key: nodeKey ?? null,
+      }),
+    listArtifacts: (flowId: string) =>
+      rpc<ArtifactVersionRecord[]>("list_artifacts", { flow_id: flowId }),
+    getArtifactDiff: (
+      workspaceId: string,
+      flowId: string,
+      artifactKey: string,
+      fromVersion?: number,
+      toVersion?: number
+    ) =>
+      rpc<string>("get_artifact_diff", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        artifact_key: artifactKey,
+        from_version: fromVersion ?? null,
+        to_version: toVersion ?? null,
+      }),
+    getArtifactContent: (
+      workspaceId: string,
+      flowId: string,
+      artifactKey: string,
+      version?: number
+    ) =>
+      rpc<string>("get_artifact_content", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        artifact_key: artifactKey,
+        version: version ?? null,
+      }),
+    getArtifactPreview: (
+      workspaceId: string,
+      flowId: string,
+      artifactKey: string,
+      version?: number
+    ) =>
+      rpc<ArtifactPreview>("get_artifact_preview", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        artifact_key: artifactKey,
+        version: version ?? null,
+      }),
+    listApprovals: (flowId?: string) =>
+      rpc<ApprovalRecord[]>("list_approvals", { flow_id: flowId ?? null }),
+    submitApproval: (workspaceId: string, approvalId: string, verdict: ApprovalVerdict) =>
+      rpc<ApprovalRecord>("submit_approval", {
+        workspace_id: workspaceId,
+        approval_id: approvalId,
+        verdict,
+      }),
+    listReviewThreads: (flowId: string, artifactKey?: string) =>
+      rpc<InlineCommentThread[]>("list_review_threads", {
+        flow_id: flowId,
+        artifact_key: artifactKey ?? null,
+      }),
+    resolveReviewThread: (workspaceId: string, flowId: string, threadId: string) =>
+      rpc<InlineCommentThread>("resolve_review_thread", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        thread_id: threadId,
+      }),
+    reopenReviewThread: (workspaceId: string, flowId: string, threadId: string) =>
+      rpc<InlineCommentThread>("reopen_review_thread", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        thread_id: threadId,
+      }),
+    replyReviewThread: (
+      workspaceId: string,
+      flowId: string,
+      threadId: string,
+      body: string,
+      author?: string
+    ) =>
+      rpc<InlineCommentThread>("reply_review_thread", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        thread_id: threadId,
+        author: author ?? "human",
+        body,
+      }),
+    fsListDir: (path?: string, includeFiles = false, showHidden = false) =>
+      rpc<FsDirListing>("fs_list_dir", {
+        path: path ?? null,
+        include_files: includeFiles,
+        show_hidden: showHidden,
+      }),
+    fsReadFile: (path: string) => rpc<FsFileContent>("fs_read_file", { path }),
+    fsSearchFiles: (rootPath: string, query = "", limit = 40) =>
+      rpc<FsSearchHit[]>("fs_search_files", { root_path: rootPath, query, limit }),
+    ptyOpen: (sessionId: string, cwd: string, cols = 80, rows = 24) =>
+      rpc<PtyOpenResult>("pty_open", { session_id: sessionId, cwd, cols, rows }),
+    ptyWrite: (sessionId: string, data: string) =>
+      rpc<void>("pty_write", { session_id: sessionId, data }),
+    ptyResize: (sessionId: string, cols: number, rows: number) =>
+      rpc<void>("pty_resize", { session_id: sessionId, cols, rows }),
+    ptyClose: (sessionId: string) => rpc<void>("pty_close", { session_id: sessionId }),
+    ptyList: () => rpc<PtySessionSummary[]>("pty_list"),
+    listPorts: (excludePort?: number) =>
+      rpc<ListeningPort[]>(
+        "ports_list",
+        excludePort !== undefined ? { exclude_port: excludePort } : {}
+      ),
+    daemonStatus: () => rpc<DaemonStatusDto>("daemon_status"),
+    daemonLogs: (tailLines = 200) => rpc<DaemonLogsDto>("daemon_logs", { tail_lines: tailLines }),
+    listRuntimeConfigs: () => rpc<RuntimeView[]>("list_runtime_configs"),
+    scanRuntime: (runtimeId: string) => rpc<RuntimeView>("scan_runtime", { runtime_id: runtimeId }),
+    scanRuntimes: () => rpc<RuntimeView[]>("scan_local_runtimes"),
+    probeRuntimes: () => rpc<RuntimeInfo[]>("probe_runtimes"),
+    probeRuntimeCommands: (workspaceId: string, runtimeId: string, forceRefresh = false) =>
+      rpc<RuntimeCommandsResult>("probe_runtime_commands", {
+        workspace_id: workspaceId,
+        runtime_id: runtimeId,
+        force_refresh: forceRefresh,
+      }),
+    saveRuntimeConfig: (input: RuntimeConfigInput) =>
+      rpc<RuntimeView>("save_runtime_config", { input }),
+    listSharedSkills: () => rpc<SharedSkill[]>("list_shared_skills"),
+    importSkillFromPath: (sourcePath: string) =>
+      rpc<SharedSkill>("import_skill_from_path", { source_path: sourcePath }),
+    saveSharedSkill: (input: SaveSharedSkillInput) =>
+      rpc<SharedSkill>("save_shared_skill", { input }),
+    deleteSharedSkill: (id: string) => rpc<void>("delete_shared_skill", { id }),
+    scanLocalSkills: () => rpc<SharedSkill[]>("scan_local_skills"),
+    listSharedMcps: () => rpc<SharedMcpServer[]>("list_shared_mcps"),
+    saveSharedMcp: (input: SharedMcpInput) => rpc<SharedMcpServer>("save_shared_mcp", { input }),
+    deleteSharedMcp: (id: string) => rpc<void>("delete_shared_mcp", { id }),
+    testSharedMcp: (input: SharedMcpInput) => rpc<McpTestResult>("test_shared_mcp", { input }),
+    scanLocalMcps: () => rpc<SharedMcpServer[]>("scan_local_mcps"),
+    listAgents: () => rpc<AgentProfile[]>("list_agents"),
+    saveAgent: (input: AgentProfileInput) => rpc<AgentProfile>("save_agent", { input }),
+    deleteAgent: (id: string) => rpc<void>("delete_agent", { id }),
+    resetBuiltinAgent: (id: string) => rpc<AgentProfile>("reset_builtin_agent", { id }),
+    previewMergedAgentConfig: (workspaceId: string, agentId: string) =>
+      rpc<MergedConfigPreview>("preview_merged_agent_config", {
+        workspace_id: workspaceId,
+        agent_id: agentId,
+      }),
+    listPlugins: () => rpc<PluginDescriptor[]>("list_plugins"),
+    loadPlugin: (name: string) => rpc<PluginDescriptor[]>("load_plugin", { name }),
+    unloadPlugin: (name: string) => rpc<PluginDescriptor[]>("unload_plugin", { name }),
+    installPlugin: (sourceDir: string) =>
+      rpc<PluginDescriptor[]>("install_plugin", { source_dir: sourceDir }),
+    uninstallPlugin: (name: string) => rpc<PluginDescriptor[]>("uninstall_plugin", { name }),
+    getPluginConfig: (pluginName: string) =>
+      rpc<PluginConfigView>("get_plugin_config", { plugin_name: pluginName }),
+    savePluginConfig: (input: SavePluginConfigInput) =>
+      rpc<PluginConfigView>("save_plugin_config", { input }),
+    listPromptTemplates: () => rpc<PromptTemplateItem[]>("list_prompt_templates"),
+    savePromptTemplateOverride: (relPath: string, content: string) =>
+      rpc<PromptTemplateItem>("save_prompt_template_override", { rel_path: relPath, content }),
+    resetPromptTemplateOverride: (relPath: string) =>
+      rpc<PromptTemplateItem>("reset_prompt_template_override", { rel_path: relPath }),
+    listBots: (tag?: string, enabledOnly = false) =>
+      rpc<BotSummaryRecord[]>("bot_list", { tag: tag ?? null, enabled_only: enabledOnly }),
+    showBot: (botId: string) => rpc<BotDetailView>("bot_show", { bot_id: botId }),
+    // 注意：protocol.rs 中 bot_create 直接平铺解析 CreateBotInput，不包裹 { input }
+    createBot: (input: CreateBotInput) =>
+      rpc<BotDetailView>("bot_create", input as unknown as Record<string, unknown>),
+    updateBotConfig: (config: BotConfig) => rpc<BotDetailView>("bot_update", { config }),
+    setBotEnabled: (botId: string, enabled: boolean) =>
+      rpc<BotDetailView>("bot_set_enabled", { bot_id: botId, enabled }),
+    deleteBot: (botId: string, purgeMemory = false) =>
+      rpc<void>("bot_delete", { bot_id: botId, purge_memory: purgeMemory }),
+    // 注意：protocol.rs 中 bot_chat 直接平铺解析 BotTurnRequest，不包裹 { req }
+    sendBotMessage: (req: {
+      bot_id: string;
+      message: string;
+      session_scope?: string;
+      profile?: string | null;
+      display_message?: string | null;
+    }) => rpc<BotTurnResponse>("bot_chat", req as unknown as Record<string, unknown>),
+    listBotMessages: (botId: string, sessionScope = "desktop:main", limit = 200) =>
+      rpc<BotMessageRecord[]>("bot_messages", {
+        bot_id: botId,
+        session_scope: sessionScope,
+        limit,
+      }),
+    listBotSessionScopes: (botId: string) =>
+      rpc<BotSessionScopeSummary[]>("bot_session_scopes", { bot_id: botId }),
+    listRooms: (includeArchived = false) =>
+      rpc<CollaborationRoomRecord[]>("room_list", { include_archived: includeArchived }),
+    showRoom: (roomId: string) => rpc<RoomDetailView>("room_show", { room_id: roomId }),
+    listRoomMessages: (roomId: string, limit = 50) =>
+      rpc<RoomMessageRecord[]>("room_messages", { room_id: roomId, limit }),
+    listWorkspaceWorktrees: (workspaceId: string) =>
+      rpc<WorktreeInfo[]>("list_workspace_worktrees", { workspace_id: workspaceId }),
+    mergeWorktree: (workspaceId: string, worktreePath: string, targetBranch: string) =>
+      rpc<WorktreeMergeOutcome>("merge_worktree", {
+        workspace_id: workspaceId,
+        worktree_path: worktreePath,
+        target_branch: targetBranch,
+      }),
+    removeWorktree: (workspaceId: string, worktreePath: string, force = false) =>
+      rpc<void>("remove_worktree", {
+        workspace_id: workspaceId,
+        worktree_path: worktreePath,
+        force,
+      }),
+    listWatchdogHealth: () => rpc<WatchdogHealthItem[]>("list_watchdog_health"),
+    getMetricsSummary: (flowId?: string | null) =>
+      rpc<FlowMetricsSummary>("get_metrics_summary", { flow_id: flowId ?? null }),
+    validateWorkflowYaml: (yaml: string) =>
+      rpc<WorkflowValidationResult>("validate_workflow_yaml", { yaml }),
+    marketSearch: (query = "") => rpc<MarketEntry[]>("market_search", { query }),
+    marketGetYaml: (id: string, version?: string) =>
+      rpc<string>("market_get_yaml", { id, version: version ?? null }),
+    // 被控端远程访问与配对 RPC（protocol.rs 严格 deny_unknown_fields，仅传有效字段）
+    remoteAccessStatus: () => rpc<RemoteAccessStatus>("remote_access_status", {}),
+    remoteAccessConfigure: (input: RemoteAccessConfigureInput) =>
+      rpc<RemoteAccessStatus>("remote_access_configure", input as unknown as Record<string, unknown>),
+    remoteAccessCreatePairing: (ttlSecs?: number | null) =>
+      rpc<PairingSession>(
+        "remote_access_create_pairing",
+        ttlSecs != null ? { ttl_secs: ttlSecs } : {}
+      ),
+    remoteAccessListDevices: () => rpc<PairedDevice[]>("remote_access_list_devices", {}),
+    remoteAccessRevokeDevice: (deviceId: string) =>
+      rpc<PairedDevice>("remote_access_revoke_device", { device_id: deviceId }),
+    remoteAccessResetIdentity: () =>
+      rpc<RemoteAccessStatus>("remote_access_reset_identity", {}),
+  };
+}
+
+export type HostApiClient = ReturnType<typeof createHostApi>;
+
 export const api = {
+  /** 跨主机统一 JSON-RPC 入口（与 Rust `host_rpc` 命令 1:1 对齐）。 */
+  hostRpc,
+  /** 返回严格绑定至指定 `hostId` 的方法集合（严禁静默回退 `"local"`）。 */
+  forHost: (hostId: HostId): HostApiClient => createHostApi(hostId),
+  /** 多机连接、探测、升级回滚、守护进程运维、端口转发与跨机配置复制。 */
+  hosts: {
+    listInventory: () =>
+      isTauriEnv()
+        ? call<HostInventory>("hosts_list_inventory")
+        : mockHostBackend.hostsListInventory(),
+    saveSsh: (input: HostConfigInput) =>
+      isTauriEnv()
+        ? call<HostRecord>("hosts_save_ssh", { input })
+        : mockHostBackend.hostsSaveSsh(input),
+    pairAdd: (uri: string, nameOverride?: string | null) =>
+      isTauriEnv()
+        ? call<HostRecord>("hosts_pair_add", { uri, nameOverride: nameOverride ?? null })
+        : mockHostBackend.hostsPairAdd(uri, nameOverride),
+    delete: (hostId: HostId) =>
+      isTauriEnv()
+        ? call<void>("hosts_delete", { hostId })
+        : mockHostBackend.hostsDelete(hostId),
+    connect: (hostId: HostId) =>
+      isTauriEnv()
+        ? call<HostStatusSnapshot>("hosts_connect", { hostId })
+        : mockHostBackend.hostsConnect(hostId),
+    disconnect: (hostId: HostId) =>
+      isTauriEnv()
+        ? call<HostStatusSnapshot>("hosts_disconnect", { hostId })
+        : mockHostBackend.hostsDisconnect(hostId),
+    reconnectNow: (hostId: HostId) =>
+      isTauriEnv()
+        ? call<HostStatusSnapshot>("hosts_reconnect_now", { hostId })
+        : mockHostBackend.hostsReconnectNow(hostId),
+    testConnection: (input: HostConfigInput) =>
+      isTauriEnv()
+        ? call<RemoteProbeResult>("hosts_test_connection", { input })
+        : mockHostBackend.hostsTestConnection(input),
+    upgradeRemote: (hostId: HostId, opts?: { localBin?: string | null; force?: boolean }) =>
+      isTauriEnv()
+        ? call<RemoteUpgradeResult>("hosts_upgrade_remote", {
+            hostId,
+            localBin: opts?.localBin ?? null,
+            force: opts?.force ?? false,
+          })
+        : mockHostBackend.hostsUpgradeRemote(hostId, opts?.localBin ?? null, Boolean(opts?.force)),
+    rollbackRemote: (hostId: HostId) =>
+      isTauriEnv()
+        ? call<RemoteRollbackResult>("hosts_rollback_remote", { hostId })
+        : mockHostBackend.hostsRollbackRemote(hostId),
+    daemonAction: <T = DaemonStatusDto | DaemonLogsDto | Record<string, unknown>>(
+      hostId: HostId,
+      action: DaemonAction,
+      opts?: { tailLines?: number | null; force?: boolean; binaryPath?: string | null }
+    ) =>
+      isTauriEnv()
+        ? call<T>("hosts_daemon_action", {
+            hostId,
+            action,
+            tailLines: opts?.tailLines ?? null,
+            force: opts?.force ?? false,
+            binaryPath: opts?.binaryPath ?? null,
+          })
+        : (mockHostBackend.hostsDaemonAction(hostId, action, opts) as Promise<T>),
+    listPorts: (hostId: HostId) =>
+      isTauriEnv()
+        ? call<ListeningPort[]>("hosts_list_ports", { hostId })
+        : mockHostBackend.hostsListPorts(hostId),
+    forwardPort: (
+      hostId: HostId,
+      remotePort: number,
+      opts?: { localPort?: number | null; autoRestore?: boolean }
+    ) =>
+      isTauriEnv()
+        ? call<ActiveForward>("hosts_forward_port", {
+            hostId,
+            remotePort,
+            localPort: opts?.localPort ?? null,
+            autoRestore: opts?.autoRestore ?? true,
+          })
+        : mockHostBackend.hostsForwardPort(hostId, remotePort, opts),
+    stopForward: (hostId: HostId, ruleId: string) =>
+      isTauriEnv()
+        ? call<void>("hosts_stop_forward", { hostId, ruleId })
+        : mockHostBackend.hostsStopForward(hostId, ruleId),
+    listPortForwards: (hostId?: HostId | null) =>
+      isTauriEnv()
+        ? call<ActiveForward[]>("hosts_list_port_forwards", { hostId: hostId ?? null })
+        : mockHostBackend.hostsListPortForwards(hostId ?? null),
+    copyConfig: (
+      fromHostId: HostId,
+      toHostId: HostId,
+      kind: CopyConfigKind,
+      ids?: string[] | null
+    ) =>
+      isTauriEnv()
+        ? call<CopyConfigResult>("hosts_copy_config", {
+            fromHostId,
+            toHostId,
+            kind,
+            ids: ids ?? null,
+          })
+        : mockHostBackend.hostsCopyConfig(fromHostId, toHostId, kind, ids ?? null),
+  },
+  /** 联邦跨机并发聚合查询（单机失败记录在 host_errors，不阻断其余主机）。 */
+  federated: {
+    listWorkspaces: async (): Promise<FederatedResult<WorkspaceRecord>> =>
+      isTauriEnv()
+        ? call<FederatedResult<WorkspaceRecord>>("federated_list_workspaces")
+        : mockHostBackend.federatedListWorkspaces(await mockBackend.listWorkspaces()),
+    listFlows: async (): Promise<FederatedResult<FlowOverview>> =>
+      isTauriEnv()
+        ? call<FederatedResult<FlowOverview>>("federated_list_flows")
+        : mockHostBackend.federatedListFlows(await mockBackend.listAllFlowsOverview()),
+    listApprovals: async (): Promise<FederatedResult<ApprovalRecord>> =>
+      isTauriEnv()
+        ? call<FederatedResult<ApprovalRecord>>("federated_list_approvals")
+        : mockHostBackend.federatedListApprovals(await mockBackend.listApprovals()),
+    listAssistants: async (): Promise<FederatedResult<BotSummaryRecord>> =>
+      isTauriEnv()
+        ? call<FederatedResult<BotSummaryRecord>>("federated_list_assistants")
+        : mockHostBackend.federatedListAssistants(await mockBotBackend.listBots()),
+    listWorktrees: async (): Promise<FederatedResult<WorktreeInfo>> => {
+      if (isTauriEnv()) {
+        return call<FederatedResult<WorktreeInfo>>("federated_list_worktrees");
+      }
+      const wsList = await mockBackend.listWorkspaces();
+      const collected: WorktreeInfo[] = [];
+      for (const ws of wsList) {
+        const list = await mockBackend.listWorkspaceWorktrees(ws.id);
+        collected.push(...list);
+      }
+      return mockHostBackend.federatedListWorktrees(collected);
+    },
+    watchdogHealth: async (): Promise<FederatedResult<WatchdogHealthItem>> =>
+      isTauriEnv()
+        ? call<FederatedResult<WatchdogHealthItem>>("federated_watchdog_health")
+        : mockHostBackend.federatedWatchdogHealth(await mockBackend.listWatchdogHealth()),
+  },
+  /** 被控端远程访问监听与设备配对管理（默认操作 `"local"`，也可指定远端 `hostId`）。 */
+  remoteAccess: {
+    status: (hostId: HostId = LOCAL_HOST_ID) =>
+      hostRpc<RemoteAccessStatus>(hostId, "remote_access_status", {}),
+    configure: (input: RemoteAccessConfigureInput, hostId: HostId = LOCAL_HOST_ID) =>
+      hostRpc<RemoteAccessStatus>(
+        hostId,
+        "remote_access_configure",
+        input as unknown as Record<string, unknown>
+      ),
+    createPairing: (ttlSecs?: number | null, hostId: HostId = LOCAL_HOST_ID) =>
+      hostRpc<PairingSession>(
+        hostId,
+        "remote_access_create_pairing",
+        ttlSecs != null ? { ttl_secs: ttlSecs } : {}
+      ),
+    listDevices: (hostId: HostId = LOCAL_HOST_ID) =>
+      hostRpc<PairedDevice[]>(hostId, "remote_access_list_devices", {}),
+    revokeDevice: (deviceId: string, hostId: HostId = LOCAL_HOST_ID) =>
+      hostRpc<PairedDevice>(hostId, "remote_access_revoke_device", { device_id: deviceId }),
+    resetIdentity: (hostId: HostId = LOCAL_HOST_ID) =>
+      hostRpc<RemoteAccessStatus>(hostId, "remote_access_reset_identity", {}),
+  },
   getWindowContext: () =>
     isTauriEnv() ? call<WindowContext>("get_window_context") : mockBackend.getWindowContext(),
   hostInfo: () => (isTauriEnv() ? call<HostInfo>("host_info") : mockBackend.hostInfo()),
@@ -229,36 +1142,44 @@ export const api = {
       ? call<void>("pty_close", { sessionId })
       : mockBackend.ptyClose(sessionId),
 
+  /** @deprecated 将在 Task 11 迁移至 `api.hosts.listInventory()` */
   remoteListTargets: () =>
     isTauriEnv()
       ? call<RemoteInventory>("remote_list_targets")
       : mockBackend.remoteListTargets(),
+  /** @deprecated 将在 Task 11 迁移至 `api.hosts.saveSsh()` */
   remoteSaveProfile: (input: RemoteProfileInput) =>
     isTauriEnv()
       ? call<RemoteProfile>("remote_save_profile", { input })
       : mockBackend.remoteSaveProfile(input),
+  /** @deprecated 将在 Task 11 迁移至 `api.hosts.delete()` */
   remoteDeleteProfile: (id: string) =>
     isTauriEnv()
       ? call<void>("remote_delete_profile", { id })
       : mockBackend.remoteDeleteProfile(id),
+  /** @deprecated 将在 Task 11 迁移至单窗口 `api.hosts.connect()` */
   remoteOpenWindow: (target: RemoteTarget, forceNewWindow = false) =>
     isTauriEnv()
       ? call<OpenRemoteWindow>("remote_open_window", {
           req: { target, force_new_window: forceNewWindow },
         })
       : mockBackend.remoteOpenWindow(target, forceNewWindow),
+  /** @deprecated 将在 Task 11 移除（已切换为单窗口多机架构） */
   remoteFocusWindow: (windowLabel: string) =>
     isTauriEnv()
       ? call<void>("remote_focus_window", { windowLabel })
       : mockBackend.remoteFocusWindow(windowLabel),
+  /** @deprecated 将在 Task 12 移除（已切换为单窗口多机架构） */
   remoteOpenLocalWindow: () =>
     isTauriEnv()
       ? call<string>("remote_open_local_window")
       : mockBackend.remoteOpenLocalWindow(),
+  /** @deprecated 将在 Task 11 迁移至 `api.hosts.reconnectNow(hostId)` */
   remoteReconnect: () =>
     isTauriEnv()
       ? call<RemoteConnectionStatus>("remote_reconnect")
       : mockBackend.remoteReconnect(),
+  /** @deprecated 将在 Task 11 迁移至 `api.hosts.saveSsh()` + `api.hosts.connect()` */
   remoteUpdateAndRetry: (opts: {
     remoteBinaryPath?: string | null;
     localServerBinary?: string | null;
@@ -273,10 +1194,12 @@ export const api = {
           allowRustupInstall: opts.allowRustupInstall ?? null,
         })
       : mockBackend.remoteReconnect(),
+  /** @deprecated 将在 Task 11 迁移至 `useHostStore().statuses[hostId]` */
   remoteGetStatus: () =>
     isTauriEnv()
       ? call<RemoteConnectionStatus>("remote_get_status")
       : mockBackend.remoteGetStatus(),
+  /** @deprecated 将在 Task 11 迁移至 `api.hosts.testConnection(input)` */
   remoteTestConnection: (target: RemoteTarget) =>
     isTauriEnv()
       ? call<RemoteProbeResult>("remote_test_connection", { target })

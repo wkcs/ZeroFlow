@@ -84,7 +84,6 @@ import {
   serializeLaunchInputs,
 } from "./components/flow/FlowLaunchForm";
 import { RemoteConnectModal } from "./components/remote/RemoteConnectModal";
-import { RemoteConnectionOverlay } from "./components/remote/RemoteConnectionOverlay";
 import { RemotePathPickerModal } from "./components/remote/RemotePathPickerModal";
 import {
   Badge,
@@ -1694,31 +1693,6 @@ export function App() {
 
       <ToastHost />
 
-      {isRemote && windowContext?.target && windowContext.status.phase !== "connected" ? (
-        <RemoteConnectionOverlay
-          target={windowContext.target}
-          status={windowContext.status}
-          onStatusUpdated={(nextStatus) =>
-            setWindowContext((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    status: nextStatus,
-                    host_info: nextStatus.host_info ?? prev.host_info,
-                  }
-                : prev
-            )
-          }
-          onCloseWindow={() => {
-            if (isTauriEnv()) {
-              const win = getCurrentWindow();
-              void win.close().catch(() => {
-                void win.destroy().catch(() => {});
-              });
-            }
-          }}
-        />
-      ) : (
       <div className={`zf-app-shell ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
         <aside className={`zf-sidebar ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
           {/* Kettu 式一体化侧栏顶行：集成原生红绿灯安全区、品牌标识与侧栏折叠按钮 */}
@@ -3074,7 +3048,6 @@ export function App() {
         />
       )}
       </div>
-      )}
 
       {/* SSH / WSL 远程连接管理弹窗（本地窗口与远端窗口均可随时呼出） */}
       <RemoteConnectModal

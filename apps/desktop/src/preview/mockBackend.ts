@@ -6,6 +6,7 @@ import {
   isMacOS,
 } from "../platform";
 import { isPlainChatFlow, PLAIN_CHAT_WORKFLOW_ID } from "../utils/plainChat";
+import { mockHostBackend } from "./mockHostBackend";
 import type {
   AgentProfile,
   AgentProfileInput,
@@ -6826,4 +6827,6 @@ export const mockBackend = {
   ptyResize: async (_sessionId: string, _cols: number, _rows: number): Promise<void> => {},
 
   ptyClose: async (_sessionId: string): Promise<void> => {},
+
+  ...mockHostBackend,
 };
