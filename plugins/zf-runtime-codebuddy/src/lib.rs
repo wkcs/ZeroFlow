@@ -393,28 +393,26 @@ impl Adapter for CodeBuddyRuntimeImpl {
         };
         let online = bin.is_some() && cli_version.is_some();
 
-        let (permission_modes, default_permission_mode) = if online {
+        let ((permission_modes, default_permission_mode), (models, supports_effort)) = if online {
             let b = bin.as_deref().unwrap();
-            match run_isolated_probe_command(b, &["--help"], &env_pairs, Duration::from_secs(3))
-                .await
-            {
+            // 并行执行 `--help` 权限模式探测与 `--acp` 模型探测并控时，防止超出 WIT probe `@timeout(10s)`
+            let (help_res, acp_res) = tokio::join!(
+                run_isolated_probe_command(b, &["--help"], &env_pairs, Duration::from_secs(3)),
+                probe_acp_catalog(b, &["--acp"], &env_pairs, Duration::from_secs(6)),
+            );
+            let modes = match help_res {
                 Some((st, stdout, _)) if st.success() || !stdout.trim().is_empty() => {
                     parse_codebuddy_permission_modes_from_help(&stdout)
                 }
                 _ => default_codebuddy_permission_modes(),
-            }
-        } else {
-            default_codebuddy_permission_modes()
-        };
-
-        let (models, supports_effort) = if online {
-            let b = bin.as_deref().unwrap();
-            match probe_acp_catalog(b, &["--acp"], &env_pairs, Duration::from_secs(10)).await {
+            };
+            let models_info = match acp_res {
                 Some(cat) => (cat.models, cat.supports_reasoning_effort || true),
                 None => (Vec::new(), true),
-            }
+            };
+            (modes, models_info)
         } else {
-            (Vec::new(), true)
+            (default_codebuddy_permission_modes(), (Vec::new(), true))
         };
 
         Ok(RuntimeInfo {

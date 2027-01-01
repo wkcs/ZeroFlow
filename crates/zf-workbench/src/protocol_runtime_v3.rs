@@ -1,0 +1,802 @@
+use super::*;
+
+use crate::service_runtime_v3::UpdateFlowRuntimeOptionsInput;
+
+/// 判断是否为多运行时 v3 控制面 RPC 方法（权限选项、实时审批、原生 Subagent 与双段式中断）。
+pub(super) fn is_runtime_v3_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        "update_flow_runtime_options"
+            | "respond_runtime_permission"
+            | "list_subagent_runs"
+            | "get_subagent_transcript"
+            | "stop_subagent"
+            | "interrupt_orchestrator"
+    )
+}
+
+/// 分发多运行时 v3 控制面 JSON-RPC 请求（供本机 `host_rpc` 与远端 SSH/WSL/WSS 共用）。
+pub(super) async fn dispatch_runtime_v3_rpc(
+    backend: &WorkbenchBackend,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    match method {
+        "update_flow_runtime_options" => {
+            // 同时兼容平铺入参 `{ flow_id, permission_mode, ... }` 与包裹入参 `{ input: { ... } }`
+            let target = match params.as_object() {
+                Some(map)
+                    if !map.contains_key("flow_id")
+                        && map.get("input").is_some_and(serde_json::Value::is_object) =>
+                {
+                    map.get("input").cloned().unwrap_or(serde_json::Value::Null)
+                }
+                _ => params,
+            };
+            let input: UpdateFlowRuntimeOptionsInput = parse_params(target)?;
+            to_json(backend.svc_update_flow_runtime_options(input).await?)
+        }
+        "respond_runtime_permission" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+                approval_id: String,
+                decision: String,
+                #[serde(default)]
+                feedback: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_respond_runtime_permission(
+                        &p.flow_id,
+                        &p.approval_id,
+                        &p.decision,
+                        p.feedback.as_deref(),
+                    )
+                    .await?,
+            )
+        }
+        "list_subagent_runs" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_list_subagent_runs(&p.flow_id).await?)
+        }
+        "get_subagent_transcript" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+                subagent_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_get_subagent_transcript(&p.flow_id, &p.subagent_id)
+                    .await?,
+            )
+        }
+        "stop_subagent" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+                subagent_id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend
+                .svc_stop_subagent(&p.flow_id, &p.subagent_id)
+                .await?;
+            Ok(serde_json::Value::Null)
+        }
+        "interrupt_orchestrator" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                #[serde(default)]
+                force: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_interrupt_orchestrator_with_force(&p.workspace_id, &p.flow_id, p.force)
+                    .await?,
+            )
+        }
+        _ => Err(format!("未知多运行时 v3 RPC 方法: {method}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use zf_contracts::zeroflow_runtime::types::{
+        HookCapabilities, ModelDescriptor, OptionChoice, OptionConflict, OptionDescriptor,
+        OptionKind, OptionRole, PermissionEnforcement, PermissionModeDescriptor,
+        PermissionReplyDecision, PermissionRequestEvent, RuntimeCapability, RuntimeInfo,
+        SkillDeliveryMode, SteeringMode, TransportMode,
+    };
+    use zf_orchestrator::{
+        AgentStreamDelta, GatewayPermissionRequest, GatewaySessionKind, PermissionGatewayOutcome,
+    };
+    use zf_store::{NewTranscriptItem, SubagentRunRecord};
+
+    use super::*;
+    use crate::assets::resolve_or_materialize_builtins_root;
+    use crate::server::serve_io;
+    use crate::service::RuntimeInfoDto;
+
+    async fn boot_test_backend() -> (tempfile::TempDir, WorkbenchBackend, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("zf_home");
+        let ws_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let builtins = resolve_or_materialize_builtins_root(&data_dir).unwrap();
+        let backend = WorkbenchBackend::boot(data_dir, builtins).await.unwrap();
+        let ws = backend
+            .svc_register_workspace("v3-rpc-test", &ws_dir.display().to_string())
+            .unwrap();
+        let flow = backend
+            .svc_start_plain_chat(&ws.id, None, None, None)
+            .await
+            .unwrap();
+        (dir, backend, ws.id, flow.flow_id)
+    }
+
+    #[test]
+    fn recognizes_all_runtime_v3_rpc_methods() {
+        for method in [
+            "update_flow_runtime_options",
+            "respond_runtime_permission",
+            "list_subagent_runs",
+            "get_subagent_transcript",
+            "stop_subagent",
+            "interrupt_orchestrator",
+        ] {
+            assert!(
+                is_runtime_v3_rpc(method),
+                "is_runtime_v3_rpc 应识别 `{method}`"
+            );
+        }
+        assert!(!is_runtime_v3_rpc("host_info"));
+        assert!(!is_runtime_v3_rpc("list_flows"));
+    }
+
+    #[test]
+    fn update_options_input_roundtrip_distinguishes_omitted_vs_explicit_null() {
+        let omitted: UpdateFlowRuntimeOptionsInput =
+            serde_json::from_value(serde_json::json!({ "flow_id": "f1" })).unwrap();
+        assert_eq!(omitted.permission_mode, None);
+        assert_eq!(omitted.reasoning_effort, None);
+        let omitted_json = serde_json::to_value(&omitted).unwrap();
+        assert!(omitted_json.get("permission_mode").is_none());
+        assert!(omitted_json.get("reasoning_effort").is_none());
+
+        let cleared: UpdateFlowRuntimeOptionsInput = serde_json::from_value(serde_json::json!({
+            "flow_id": "f1",
+            "permission_mode": null,
+            "reasoning_effort": null
+        }))
+        .unwrap();
+        assert_eq!(cleared.permission_mode, Some(None));
+        assert_eq!(cleared.reasoning_effort, Some(None));
+        let cleared_json = serde_json::to_value(&cleared).unwrap();
+        assert_eq!(cleared_json.get("permission_mode"), Some(&serde_json::Value::Null));
+        assert_eq!(cleared_json.get("reasoning_effort"), Some(&serde_json::Value::Null));
+
+        // 序列化后再反序列化（跨远端 JSON-RPC 往返）仍严格保留显式 null
+        let roundtripped: UpdateFlowRuntimeOptionsInput =
+            serde_json::from_value(cleared_json).unwrap();
+        assert_eq!(roundtripped.permission_mode, Some(None));
+        assert_eq!(roundtripped.reasoning_effort, Some(None));
+
+        let set_val: UpdateFlowRuntimeOptionsInput = serde_json::from_value(serde_json::json!({
+            "flow_id": "f1",
+            "permission_mode": "acceptEdits",
+            "reasoning_effort": "high"
+        }))
+        .unwrap();
+        assert_eq!(set_val.permission_mode, Some(Some("acceptEdits".into())));
+        assert_eq!(set_val.reasoning_effort, Some(Some("high".into())));
+    }
+
+    #[test]
+    fn runtime_info_dto_serializes_v3_capabilities_permission_modes_and_model_options() {
+        let info = RuntimeInfo {
+            id: "codex".into(),
+            display_name: "Codex".into(),
+            cli_version: Some("0.99.0".into()),
+            binary_path: Some("/usr/local/bin/codex".into()),
+            online: true,
+            authenticated: true,
+            account_label: Some("team".into()),
+            status_message: None,
+            capabilities: RuntimeCapability {
+                transport: TransportMode::AppServer,
+                supports_resume: true,
+                supports_fork: true,
+                supports_followup: true,
+                steering: SteeringMode::InjectLive,
+                supports_mcp: true,
+                supports_tool_policy: true,
+                supports_reasoning_effort: true,
+                supports_compact: true,
+                supports_compact_instructions: true,
+                supports_context_usage: true,
+                supports_orthogonal_plan: true,
+                supports_native_subagents: true,
+                supports_stop_subagent: true,
+                supports_live_option_update: true,
+                supports_live_permission_callback: true,
+                supports_user_input_callback: true,
+                skill_delivery: SkillDeliveryMode::NativeRoots,
+                instructions_each_start: false,
+                hooks: HookCapabilities {
+                    pre_tool_use: true,
+                    post_tool_use: true,
+                    session_start: true,
+                    pre_compact: false,
+                },
+            },
+            permission_modes: vec![
+                PermissionModeDescriptor {
+                    id: "read-only".into(),
+                    label: "Read Only".into(),
+                    description: Some("只读询问".into()),
+                    rank: 1,
+                    is_plan: false,
+                    enforcement: PermissionEnforcement::Native,
+                    requires_restart: false,
+                },
+                PermissionModeDescriptor {
+                    id: "workspace-write".into(),
+                    label: "Workspace Write".into(),
+                    description: None,
+                    rank: 2,
+                    is_plan: false,
+                    enforcement: PermissionEnforcement::Hybrid,
+                    requires_restart: false,
+                },
+                PermissionModeDescriptor {
+                    id: "full-access".into(),
+                    label: "Full Access".into(),
+                    description: None,
+                    rank: 4,
+                    is_plan: false,
+                    enforcement: PermissionEnforcement::AcpCallback,
+                    requires_restart: true,
+                },
+            ],
+            default_permission_mode: Some("read-only".into()),
+            models: vec![ModelDescriptor {
+                id: "gpt-5.4".into(),
+                display_name: "GPT-5.4".into(),
+                context_window: 272_000,
+                description: Some("主力模型".into()),
+                is_default: true,
+                default_reasoning_effort: Some("high".into()),
+                supported_reasoning_efforts: vec!["medium".into(), "high".into()],
+                options: vec![OptionDescriptor {
+                    id: "speed".into(),
+                    label: "Speed".into(),
+                    kind: OptionKind::Select,
+                    role: OptionRole::Speed,
+                    choices: vec![OptionChoice {
+                        value: "fast".into(),
+                        label: "Fast".into(),
+                        description: Some("低延迟档位".into()),
+                        conflicts_with: vec![OptionConflict {
+                            option_id: "reasoning".into(),
+                            value: "xhigh".into(),
+                        }],
+                    }],
+                    current_value: Some("standard".into()),
+                    idle_only: false,
+                }],
+            }],
+            slash_commands: Vec::new(),
+        };
+
+        let dto = RuntimeInfoDto::from(info);
+        let json = serde_json::to_value(&dto).unwrap();
+
+        assert_eq!(json["default_permission_mode"], serde_json::json!("read-only"));
+        let modes = json["permission_modes"]
+            .as_array()
+            .expect("permission_modes 应序列化为数组");
+        assert_eq!(modes.len(), 3);
+        assert_eq!(modes[0]["id"], "read-only");
+        assert_eq!(modes[0]["enforcement"], "native");
+        assert_eq!(modes[1]["enforcement"], "hybrid");
+        assert_eq!(modes[2]["enforcement"], "acp-callback");
+        assert_eq!(modes[2]["requires_restart"], true);
+
+        assert_eq!(json["capabilities"]["supports_fork"], true);
+        assert_eq!(json["capabilities"]["steering"], "inject-live");
+        assert_eq!(json["capabilities"]["supports_compact_instructions"], true);
+        assert_eq!(json["capabilities"]["supports_context_usage"], true);
+        assert_eq!(json["capabilities"]["supports_orthogonal_plan"], true);
+        assert_eq!(json["capabilities"]["supports_native_subagents"], true);
+        assert_eq!(json["capabilities"]["supports_stop_subagent"], true);
+        assert_eq!(json["capabilities"]["supports_live_option_update"], true);
+        assert_eq!(json["capabilities"]["supports_live_permission_callback"], true);
+        assert_eq!(json["capabilities"]["supports_user_input_callback"], true);
+
+        let opts = json["models"][0]["options"]
+            .as_array()
+            .expect("models[0].options 应序列化为数组");
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0]["id"], "speed");
+        assert_eq!(opts[0]["kind"], "select");
+        assert_eq!(opts[0]["role"], "speed");
+        assert_eq!(opts[0]["choices"][0]["conflicts_with"][0]["option_id"], "reasoning");
+
+        // 校验旧版 v2 缓存 JSON 向前兼容反序列化不报错
+        let legacy_json = serde_json::json!({
+            "id": "claude-code",
+            "display_name": "Claude Code",
+            "cli_version": "1.0.0",
+            "binary_path": "/usr/local/bin/claude",
+            "online": true,
+            "authenticated": true,
+            "account_label": null,
+            "status_message": null,
+            "capabilities": {
+                "transport": "native-stream",
+                "supports_resume": true,
+                "supports_followup": true,
+                "supports_mcp": true,
+                "supports_tool_policy": true,
+                "supports_reasoning_effort": true,
+                "supports_compact": true,
+                "skill_delivery": "native-roots",
+                "instructions_each_start": true,
+                "hooks": {
+                    "pre_tool_use": true,
+                    "post_tool_use": true,
+                    "session_start": true,
+                    "pre_compact": true
+                }
+            },
+            "models": [{
+                "id": "claude-sonnet-4-6",
+                "display_name": "Sonnet",
+                "context_window": 200000,
+                "description": null,
+                "is_default": true,
+                "default_reasoning_effort": "medium",
+                "supported_reasoning_efforts": ["low", "medium", "high"]
+            }]
+        });
+        let legacy_dto: RuntimeInfoDto =
+            serde_json::from_value(legacy_json).expect("旧版 cached_scan_json 应兼容反序列化");
+        assert_eq!(legacy_dto.id, "claude-code");
+        assert_eq!(legacy_dto.capabilities.transport, "native-stream");
+        assert_eq!(legacy_dto.capabilities.steering, "none");
+        assert!(legacy_dto.permission_modes.is_empty());
+        assert!(legacy_dto.models[0].options.is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_flow_runtime_options_distinguishes_omitted_vs_explicit_null_and_persists() {
+        let (_dir, backend, ws_id, flow_id) = boot_test_backend().await;
+        let mut ev_rx = backend.subscribe_events();
+
+        // 1. 设置权限模式、交互模式与思考等级
+        let res1 = dispatch_rpc(
+            &backend,
+            "update_flow_runtime_options",
+            serde_json::json!({
+                "flow_id": flow_id,
+                "permission_mode": "acceptEdits",
+                "interaction_mode": "plan",
+                "reasoning_effort": "high"
+            }),
+        )
+        .await
+        .expect("首次更新运行时选项应成功");
+        assert_eq!(res1["permission_mode"], "acceptEdits");
+        assert_eq!(res1["interaction_mode"], "plan");
+        assert_eq!(res1["reasoning_effort"], "high");
+
+        // 校验广播 zeroflow://runtime-options-updated 事件
+        let mut saw_opt_event = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if ev.event == "zeroflow://runtime-options-updated"
+                && ev.payload["flow_id"] == flow_id
+                && ev.payload["permission_mode"] == "acceptEdits"
+            {
+                saw_opt_event = true;
+            }
+        }
+        assert!(saw_opt_event, "应广播 zeroflow://runtime-options-updated");
+
+        // 校验 FlowDetail 与 FlowRecord 已持久化返回
+        let detail = backend.svc_get_flow_detail(&ws_id, &flow_id).await.unwrap();
+        assert_eq!(detail.flow.permission_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(detail.flow.interaction_mode, "plan");
+        assert_eq!(detail.flow.reasoning_effort.as_deref(), Some("high"));
+
+        let listed = backend.svc_list_flows(&ws_id).unwrap();
+        let listed_flow = listed.iter().find(|f| f.flow_id == flow_id).unwrap();
+        assert_eq!(listed_flow.permission_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(listed_flow.interaction_mode, "plan");
+        assert_eq!(listed_flow.reasoning_effort.as_deref(), Some("high"));
+
+        // 2. 仅更新 interaction_mode，省略 permission_mode 与 reasoning_effort：必须保留原值
+        let res2 = dispatch_rpc(
+            &backend,
+            "update_flow_runtime_options",
+            serde_json::json!({
+                "flow_id": flow_id,
+                "interaction_mode": "default"
+            }),
+        )
+        .await
+        .expect("局部更新应保留省略字段");
+        assert_eq!(res2["permission_mode"], "acceptEdits");
+        assert_eq!(res2["interaction_mode"], "default");
+        assert_eq!(res2["reasoning_effort"], "high");
+
+        // 3. 显式传 permission_mode: null 清空权限模式，同时省略 reasoning_effort：仅清空前者
+        let res3 = dispatch_rpc(
+            &backend,
+            "update_flow_runtime_options",
+            serde_json::json!({
+                "flow_id": flow_id,
+                "permission_mode": null
+            }),
+        )
+        .await
+        .expect("显式传 null 应清空 permission_mode");
+        assert!(res3["permission_mode"].is_null());
+        assert_eq!(res3["interaction_mode"], "default");
+        assert_eq!(res3["reasoning_effort"], "high");
+
+        // 4. 包裹 `{ "input": { ... } }` 形态同样兼容清空 reasoning_effort
+        let res4 = dispatch_rpc(
+            &backend,
+            "update_flow_runtime_options",
+            serde_json::json!({
+                "input": {
+                    "flow_id": flow_id,
+                    "reasoning_effort": null
+                }
+            }),
+        )
+        .await
+        .expect("包裹 input 形态同样应支持");
+        assert!(res4["reasoning_effort"].is_null());
+
+        // 5. 非法 interaction_mode 必须在边界报错
+        let bad = dispatch_rpc(
+            &backend,
+            "update_flow_runtime_options",
+            serde_json::json!({
+                "flow_id": flow_id,
+                "interaction_mode": "turbo_yolo"
+            }),
+        )
+        .await;
+        assert!(bad.is_err(), "非法 interaction_mode 应拒绝");
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn respond_runtime_permission_resolves_gateway_and_emits_permission_events() {
+        let (dir, backend, ws_id, flow_id) = boot_test_backend().await;
+        let (_, orch) = backend.get_workspace_services(&ws_id).await.unwrap();
+        let mut ev_rx = backend.subscribe_events();
+
+        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<String>();
+        let opened_tx = Arc::new(std::sync::Mutex::new(Some(opened_tx)));
+
+        let gw = Arc::clone(orch.permission_gateway());
+        let fid_for_req = flow_id.clone();
+        let ws_root = dir.path().join("repo");
+        let waiter_task = tokio::spawn(async move {
+            let ev = PermissionRequestEvent {
+                request_id: "req-rpc-1".into(),
+                turn_id: "turn-rpc-1".into(),
+                subagent_id: Some("sub-perm-1".into()),
+                tool_name: "Bash".into(),
+                tool_kind: "shell".into(),
+                title: "执行构建检查".into(),
+                arguments_json: r#"{"command":"cargo check"}"#.into(),
+                target_paths: Vec::new(),
+                command: Some("cargo check".into()),
+                plan_markdown: None,
+                native_options_json: "[]".into(),
+            };
+            let req = GatewayPermissionRequest::from_native_event(
+                fid_for_req,
+                "_orchestrator",
+                GatewaySessionKind::PlainChat,
+                1,
+                false,
+                ws_root,
+                None,
+                Some(1),
+                Some("测试子代理".into()),
+                &ev,
+            );
+            let on_opened = move |summary: &zf_orchestrator::PendingPermissionSummary| {
+                if let Some(tx) = opened_tx.lock().unwrap().take() {
+                    let _ = tx.send(summary.approval_id.clone());
+                }
+            };
+            gw.evaluate_and_wait_with_notifier(req, Some(&on_opened))
+                .await
+        });
+
+        let approval_id = opened_rx.await.expect("网关应弹出待审批单");
+
+        // 通过 JSON-RPC 裁决 allow_session（验证铁律 1：outbound_decision 必须降级为 allow_once）
+        let resp = dispatch_rpc(
+            &backend,
+            "respond_runtime_permission",
+            serde_json::json!({
+                "flow_id": flow_id,
+                "approval_id": approval_id,
+                "decision": "allow_session",
+                "feedback": "批准当前会话构建命令"
+            }),
+        )
+        .await
+        .expect("respond_runtime_permission 应成功");
+        assert_eq!(resp["primary_approval_id"], approval_id);
+        assert_eq!(resp["outbound_decision"], "allow_once");
+        assert!(resp["recorded_grant_key"].is_string());
+
+        let outcome = waiter_task.await.unwrap();
+        assert!(matches!(
+            outcome,
+            PermissionGatewayOutcome::Allow {
+                outbound_decision: PermissionReplyDecision::AllowOnce,
+                ..
+            }
+        ));
+
+        // 校验 PermissionGatewayEvent（Opened + Resolved）与 approval-updated 均已推送至工作台事件总线
+        let mut saw_opened = false;
+        let mut saw_resolved = false;
+        let mut saw_approval_updated = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if ev.event == "zeroflow://permission-event" {
+                if ev.payload["event"] == "opened"
+                    && ev.payload["approval_id"] == approval_id
+                    && ev.payload["subagent_id"] == "sub-perm-1"
+                {
+                    saw_opened = true;
+                }
+                if ev.payload["event"] == "resolved" && ev.payload["approval_id"] == approval_id {
+                    saw_resolved = true;
+                }
+            }
+            if ev.event == "zeroflow://approval-updated" && ev.payload == flow_id {
+                saw_approval_updated = true;
+            }
+        }
+        assert!(saw_opened, "应广播 permission-event(opened)");
+        assert!(saw_resolved, "应广播 permission-event(resolved)");
+        assert!(saw_approval_updated, "应广播 zeroflow://approval-updated");
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn subagent_rpcs_and_force_interrupt_and_remote_wire_parity_work_end_to_end() {
+        let (_dir, backend, ws_id, flow_id) = boot_test_backend().await;
+
+        let mut running =
+            SubagentRunRecord::new_running("sub-run-1", &flow_id, "turn-1", "claude-code", "代码审查");
+        running.parent_call_id = Some("call-agent-1".into());
+        running.model_id = Some("claude-sonnet-4-6".into());
+        running.tool_calls_count = 2;
+        backend.store.upsert_subagent_run(&running).unwrap();
+
+        let mut parked =
+            SubagentRunRecord::new_running("sub-park-1", &flow_id, "turn-1", "claude-code", "常驻监控");
+        parked.status = "parked".into();
+        backend.store.upsert_subagent_run(&parked).unwrap();
+
+        let find_subagent_status = |sid: &str| -> String {
+            backend
+                .store
+                .list_subagent_runs(&flow_id)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.subagent_id == sid)
+                .unwrap_or_else(|| panic!("未找到子代理 {sid}"))
+                .status
+        };
+
+        backend
+            .store
+            .append_transcript_item(&NewTranscriptItem {
+                flow_id: &flow_id,
+                channel: "subagent:sub-run-1",
+                node_key: Some("_orchestrator"),
+                attempt: 1,
+                role: "assistant",
+                runtime_id: Some("claude-code"),
+                model_id: Some("claude-sonnet-4-6"),
+                content: "子代理分析完成",
+                metadata: serde_json::json!({}),
+            })
+            .unwrap();
+
+        // 1. list_subagent_runs
+        let runs_val = dispatch_rpc(
+            &backend,
+            "list_subagent_runs",
+            serde_json::json!({ "flow_id": flow_id }),
+        )
+        .await
+        .expect("list_subagent_runs 应成功");
+        let runs = runs_val.as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs
+            .iter()
+            .any(|r| r["subagent_id"] == "sub-run-1" && r["tool_calls_count"] == 2));
+
+        // 2. get_subagent_transcript
+        let items_val = dispatch_rpc(
+            &backend,
+            "get_subagent_transcript",
+            serde_json::json!({ "flow_id": flow_id, "subagent_id": "sub-run-1" }),
+        )
+        .await
+        .expect("get_subagent_transcript 应成功");
+        let items = items_val.as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["channel"], "subagent:sub-run-1");
+        assert_eq!(items[0]["content"], "子代理分析完成");
+
+        // 3. stop_subagent
+        dispatch_rpc(
+            &backend,
+            "stop_subagent",
+            serde_json::json!({ "flow_id": flow_id, "subagent_id": "sub-run-1" }),
+        )
+        .await
+        .expect("stop_subagent 应成功");
+        assert_eq!(find_subagent_status("sub-run-1"), "stopped");
+
+        // 4. interrupt_orchestrator 兼容缺省 force=false 与显式 force=true，且不破坏 parked 子代理
+        let mut running2 =
+            SubagentRunRecord::new_running("sub-run-2", &flow_id, "turn-2", "claude-code", "并发检索");
+        running2.status = "running".into();
+        backend.store.upsert_subagent_run(&running2).unwrap();
+
+        let int_default = dispatch_rpc(
+            &backend,
+            "interrupt_orchestrator",
+            serde_json::json!({ "workspace_id": ws_id, "flow_id": flow_id }),
+        )
+        .await
+        .expect("缺省 force 的 interrupt_orchestrator 应向后兼容");
+        assert!(int_default.is_array());
+
+        let mut running3 =
+            SubagentRunRecord::new_running("sub-run-3", &flow_id, "turn-3", "claude-code", "强制收口");
+        running3.status = "running".into();
+        backend.store.upsert_subagent_run(&running3).unwrap();
+
+        let int_force = dispatch_rpc(
+            &backend,
+            "interrupt_orchestrator",
+            serde_json::json!({ "workspace_id": ws_id, "flow_id": flow_id, "force": true }),
+        )
+        .await
+        .expect("force=true 的 interrupt_orchestrator 应成功");
+        assert!(int_force.is_array());
+        assert_eq!(find_subagent_status("sub-run-3"), "stopped");
+        assert_eq!(
+            find_subagent_status("sub-park-1"),
+            "parked",
+            "强停不得收口 parked 停泊子代理"
+        );
+
+        // 5. respond_runtime_permission 非法 decision 必须在边界拦截
+        let bad_decision = dispatch_rpc(
+            &backend,
+            "respond_runtime_permission",
+            serde_json::json!({
+                "flow_id": flow_id,
+                "approval_id": "apr-nonexistent",
+                "decision": "allow_always_global"
+            }),
+        )
+        .await;
+        assert!(bad_decision.is_err(), "非法 decision 必须报错");
+
+        // 6. 远端 stdio 线协议透传校验：AgentStreamDelta.subagent_id 与 v3 RPC 无过滤直通
+        let backend = Arc::new(backend);
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+
+        let srv_backend = Arc::clone(&backend);
+        let srv_task = tokio::spawn(async move {
+            serve_io(srv_backend, server_read, server_write)
+                .await
+                .unwrap();
+        });
+
+        let mut reader = BufReader::new(client_read);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            decode_wire_frame(&line).unwrap().unwrap(),
+            WireMessage::Ready { .. }
+        ));
+
+        // 触发携带 subagent_id 的 agent-delta 广播，验证远端事件流无损保留 subagent_id
+        let cb = backend.make_delta_callback();
+        cb(AgentStreamDelta {
+            flow_id: flow_id.clone(),
+            channel: "subagent:sub-run-1".into(),
+            node_key: "_orchestrator".into(),
+            role: "assistant".into(),
+            runtime_id: "claude-code".into(),
+            model_id: Some("claude-sonnet-4-6".into()),
+            call_id: None,
+            tool_name: None,
+            tool_input: None,
+            is_error: None,
+            content: "子代理流式输出".into(),
+            subagent_id: Some("sub-run-1".into()),
+        });
+
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        match decode_wire_frame(&line).unwrap().unwrap() {
+            WireMessage::Event { event, payload } => {
+                assert_eq!(event, "zeroflow://agent-delta");
+                assert_eq!(payload["subagent_id"], "sub-run-1");
+                assert_eq!(payload["content"], "子代理流式输出");
+            }
+            other => panic!("预期收到 agent-delta 事件，实际: {other:?}"),
+        }
+
+        // 通过远端线协议调用 list_subagent_runs 并关闭服务
+        let req_frame = encode_wire_frame(&WireMessage::Request {
+            id: 42,
+            method: "list_subagent_runs".into(),
+            params: serde_json::json!({ "flow_id": flow_id }),
+        })
+        .unwrap();
+        client_write.write_all(&req_frame).await.unwrap();
+        client_write.flush().await.unwrap();
+
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        match decode_wire_frame(&line).unwrap().unwrap() {
+            WireMessage::Response {
+                id: 42,
+                ok: true,
+                result: Some(val),
+                ..
+            } => {
+                assert_eq!(val.as_array().unwrap().len(), 4);
+            }
+            other => panic!("预期远端 list_subagent_runs 成功返回，实际: {other:?}"),
+        }
+
+        let shutdown_frame = encode_wire_frame(&WireMessage::Request {
+            id: 43,
+            method: "shutdown".into(),
+            params: serde_json::json!({}),
+        })
+        .unwrap();
+        client_write.write_all(&shutdown_frame).await.unwrap();
+        client_write.flush().await.unwrap();
+        srv_task.await.unwrap();
+        backend.shutdown_shared().await;
+    }
+}

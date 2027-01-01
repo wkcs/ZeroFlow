@@ -449,18 +449,18 @@ impl Adapter for AgyRuntimeImpl {
 
         let (models, native_modes, native_default, supports_steering, slash_commands) = if online {
             let b = bin.as_deref().unwrap();
-            let cli_models =
-                match run_isolated_probe_command(b, &["models"], &env_pairs, Duration::from_secs(8))
-                    .await
-                {
-                    Some((st, stdout, _)) if st.success() || !stdout.trim().is_empty() => {
-                        parse_agy_models_output(&stdout)
-                    }
-                    _ => Vec::new(),
-                };
+            // 并行执行模型列表与 ACP 目录被动探测并严控单次超时，避免叠加超出 WIT probe `@timeout(10s)`；
             // 被动探测严禁附加 `--dangerously-skip-permissions`
-            let acp_cat =
-                probe_acp_catalog(b, &["acp"], &env_pairs, Duration::from_secs(12)).await;
+            let (cli_models_res, acp_cat) = tokio::join!(
+                run_isolated_probe_command(b, &["models"], &env_pairs, Duration::from_secs(6)),
+                probe_acp_catalog(b, &["acp"], &env_pairs, Duration::from_secs(6)),
+            );
+            let cli_models = match cli_models_res {
+                Some((st, stdout, _)) if st.success() || !stdout.trim().is_empty() => {
+                    parse_agy_models_output(&stdout)
+                }
+                _ => Vec::new(),
+            };
             let (acp_models, modes, def_mode, steering, cmds) = match acp_cat {
                 Some(c) => (
                     c.models,

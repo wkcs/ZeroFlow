@@ -33,22 +33,39 @@ use crate::orchestrator::{
 };
 use crate::permission_gateway::{
     infer_permission_rank, GatewayPermissionRequest, GatewaySessionKind, PendingPermissionSummary,
-    PermissionGatewayOutcome, ResolvedBatch, WorkflowPhysicalLock,
+    PermissionGatewayEventCallback, PermissionGatewayOutcome, ResolvedBatch, WorkflowPhysicalLock,
 };
 use crate::runtime_v3_bridge::interrupt_active_sessions_concurrently;
 use crate::session_pool::SessionPoolKey;
+
+/// 区分 JSON 字段「省略（`None`）」与「显式传入 `null`（`Some(None)`）」的双层可选反序列化器。
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
 
 /// 更新会话运行时选项的请求补丁（直接对齐 `flows` 持久化列与 WIT v3 `OptionPatch`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FlowRuntimeOptionsPatch {
     /// `Some(Some(mode))` 切换为指定原生权限模式；`Some(None)` 清空恢复默认安全模式；`None` 保持不变。
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub permission_mode: Option<Option<String>>,
     /// `Some("default" | "plan")` 更新交互模式；`None` 保持不变。
     #[serde(default)]
     pub interaction_mode: Option<String>,
     /// `Some(Some(effort))` 设置推理强度；`Some(None)` 清空；`None` 保持不变。
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub reasoning_effort: Option<Option<String>>,
     /// 可选同步透传给当前热会话的动态模型名（不单独覆写 `flows` 列）。
     #[serde(default)]
@@ -89,6 +106,12 @@ fn normalize_interaction_mode_str(raw: &str) -> &'static str {
 }
 
 impl OrchestratorService {
+    /// 挂载实时权限审批网关生命周期事件回调（`Opened` / `Resolved` / `Withdrawn`）。
+    pub fn with_permission_event_callback(self, cb: PermissionGatewayEventCallback) -> Self {
+        self.permission_gateway.set_event_callback(cb);
+        self
+    }
+
     /// 更新会话级运行时动态选项（持久化写回 `flows` 表，并在存在存活热会话时即时调用 `WarmSessionPool::apply_options`）。
     pub async fn update_flow_runtime_options(
         &self,

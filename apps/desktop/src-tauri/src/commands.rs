@@ -45,16 +45,18 @@ pub use zf_workbench::service::{
     ChatAttachmentPreviewDto, ConfigProvenanceItemDto, EffectiveNodeConfigDto,
     EffectiveNodeConfigInput, ExecuteOutcomeDto, ExecutePluginCommandInput,
     ExecutePluginCommandResultDto, ExportPluginBundleInput, ExportPluginBundleResultDto,
-    FleetAuditBundleDto, FlowDetailDto, FlowOverviewDto, FlowStageOverviewDto, FsDirListingDto,
-    FsEntryDto, FsFileContentDto, FsSearchHitDto, HostInfoDto, InstallPluginServiceResult,
-    InstallPluginSpecInput, InvokePluginUiActionInput, InvokePluginUiActionResultDto,
-    MarketPublishParams, McpDiscoveredToolDto, McpTestResultDto, MergedConfigPreviewDto,
-    ModelDescriptorDto, NodeOverrideInput, NotificationChannelInput, PluginConfigViewDto,
-    PluginUiAssetDto, PromptTemplateItemDto, RecoveryDto, RenderPluginUiInput,
+    FleetAuditBundleDto, FlowDetailDto, FlowOverviewDto, FlowRuntimeOptionsResultDto,
+    FlowStageOverviewDto, FsDirListingDto, FsEntryDto, FsFileContentDto, FsSearchHitDto,
+    HostInfoDto, InstallPluginServiceResult, InstallPluginSpecInput, InvokePluginUiActionInput,
+    InvokePluginUiActionResultDto, MarketPublishParams, McpDiscoveredToolDto, McpTestResultDto,
+    MergedConfigPreviewDto, ModelDescriptorDto, NodeOverrideInput, NotificationChannelInput,
+    OptionChoiceDto, OptionConflictDto, OptionDescriptorDto, OptionValueDto, PermissionModeDto,
+    PluginConfigViewDto, PluginUiAssetDto, PromptTemplateItemDto, RecoveryDto, RenderPluginUiInput,
     RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
-    RuntimeViewDto, SavePluginConfigInput, SaveSharedSkillInput, SharedMcpInput,
-    SlashCommandDescriptorDto, SwitchBundleProfileInput, SwitchWorkspaceBranchResultDto,
-    TimeTravelForkOutcome, WorkflowValidationDto, WorkspaceConfigInput,
+    RuntimePermissionResolveDto, RuntimeViewDto, SavePluginConfigInput, SaveSharedSkillInput,
+    SharedMcpInput, SlashCommandDescriptorDto, SubagentRunDto, SwitchBundleProfileInput,
+    SwitchWorkspaceBranchResultDto, TimeTravelForkOutcome, UpdateFlowRuntimeOptionsInput,
+    WorkflowValidationDto, WorkspaceConfigInput,
 };
 pub use zf_workbench::terminal::{PtyOpenResultDto, PtyOutputEventDto};
 
@@ -2013,16 +2015,161 @@ pub async fn chat_orchestrator(
         .await
 }
 
+/// 校验并解析 Tauri 命令可选 `host_id`：`None` 或 `"local"` 走本机，其余严格路由远端，空白字符串报错绝不回退。
+fn resolve_remote_host_target(host_id: Option<&str>) -> Result<Option<&str>, String> {
+    let Some(raw) = host_id else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{ERR_HOST_OFFLINE}: 主机 ID 不能为空"));
+    }
+    if trimmed == LOCAL_HOST_ID {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed))
+    }
+}
+
 #[tauri::command]
 pub async fn interrupt_orchestrator(
     hub: State<'_, HostHub>,
     workspace_id: String,
     flow_id: String,
+    force: Option<bool>,
+    host_id: Option<String>,
 ) -> Result<Vec<String>, String> {
-    hub
-        .local
-        .svc_interrupt_orchestrator(&workspace_id, &flow_id)
+    let force_flag = force.unwrap_or(false);
+    if let Some(remote_id) = resolve_remote_host_target(host_id.as_deref())? {
+        return hub
+            .call_host_typed(
+                remote_id,
+                "interrupt_orchestrator",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "flow_id": flow_id,
+                    "force": force_flag,
+                }),
+            )
+            .await;
+    }
+    hub.local
+        .svc_interrupt_orchestrator_with_force(&workspace_id, &flow_id, force_flag)
         .await
+}
+
+/// 更新会话级运行时动态选项（支持 `host_id` 本机/远端统一路由与显式 `null` 清空权限模式/思考等级）。
+#[tauri::command]
+pub async fn update_flow_runtime_options(
+    hub: State<'_, HostHub>,
+    input: UpdateFlowRuntimeOptionsInput,
+    host_id: Option<String>,
+) -> Result<FlowRuntimeOptionsResultDto, String> {
+    if let Some(remote_id) = resolve_remote_host_target(host_id.as_deref())? {
+        let params = serde_json::to_value(&input)
+            .map_err(|e| format!("序列化运行时选项入参失败: {e}"))?;
+        return hub
+            .call_host_typed(remote_id, "update_flow_runtime_options", params)
+            .await;
+    }
+    hub.local.svc_update_flow_runtime_options(input).await
+}
+
+/// 提交三路合一实时权限审批裁决（支持 `host_id` 本机/远端统一路由）。
+#[tauri::command]
+pub async fn respond_runtime_permission(
+    hub: State<'_, HostHub>,
+    flow_id: String,
+    approval_id: String,
+    decision: String,
+    feedback: Option<String>,
+    host_id: Option<String>,
+) -> Result<RuntimePermissionResolveDto, String> {
+    if let Some(remote_id) = resolve_remote_host_target(host_id.as_deref())? {
+        return hub
+            .call_host_typed(
+                remote_id,
+                "respond_runtime_permission",
+                serde_json::json!({
+                    "flow_id": flow_id,
+                    "approval_id": approval_id,
+                    "decision": decision,
+                    "feedback": feedback,
+                }),
+            )
+            .await;
+    }
+    hub.local
+        .svc_respond_runtime_permission(&flow_id, &approval_id, &decision, feedback.as_deref())
+        .await
+}
+
+/// 列出指定会话的全部原生子代理执行记录（支持 `host_id` 本机/远端统一路由）。
+#[tauri::command]
+pub async fn list_subagent_runs(
+    hub: State<'_, HostHub>,
+    flow_id: String,
+    host_id: Option<String>,
+) -> Result<Vec<SubagentRunDto>, String> {
+    if let Some(remote_id) = resolve_remote_host_target(host_id.as_deref())? {
+        return hub
+            .call_host_typed(
+                remote_id,
+                "list_subagent_runs",
+                serde_json::json!({ "flow_id": flow_id }),
+            )
+            .await;
+    }
+    hub.local.svc_list_subagent_runs(&flow_id).await
+}
+
+/// 读取指定原生子代理独立子通道完整时间线（支持 `host_id` 本机/远端统一路由）。
+#[tauri::command]
+pub async fn get_subagent_transcript(
+    hub: State<'_, HostHub>,
+    flow_id: String,
+    subagent_id: String,
+    host_id: Option<String>,
+) -> Result<Vec<TranscriptItemRecord>, String> {
+    if let Some(remote_id) = resolve_remote_host_target(host_id.as_deref())? {
+        return hub
+            .call_host_typed(
+                remote_id,
+                "get_subagent_transcript",
+                serde_json::json!({
+                    "flow_id": flow_id,
+                    "subagent_id": subagent_id,
+                }),
+            )
+            .await;
+    }
+    hub.local
+        .svc_get_subagent_transcript(&flow_id, &subagent_id)
+        .await
+}
+
+/// 定向停止指定原生子代理（支持 `host_id` 本机/远端统一路由）。
+#[tauri::command]
+pub async fn stop_subagent(
+    hub: State<'_, HostHub>,
+    flow_id: String,
+    subagent_id: String,
+    host_id: Option<String>,
+) -> Result<(), String> {
+    if let Some(remote_id) = resolve_remote_host_target(host_id.as_deref())? {
+        let _: serde_json::Value = hub
+            .call_host(
+                remote_id,
+                "stop_subagent",
+                serde_json::json!({
+                    "flow_id": flow_id,
+                    "subagent_id": subagent_id,
+                }),
+            )
+            .await?;
+        return Ok(());
+    }
+    hub.local.svc_stop_subagent(&flow_id, &subagent_id).await
 }
 
 #[tauri::command]

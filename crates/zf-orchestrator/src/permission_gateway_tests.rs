@@ -163,7 +163,7 @@ impl PermissionGateway {
             approval_hub: hub,
             pending: Arc::new(StdMutex::new(HashMap::new())),
             headless: false,
-            on_event: None,
+            on_event: Arc::new(StdMutex::new(None)),
             test_dir: Some(Arc::new(dir)),
         }
     }

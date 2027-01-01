@@ -27,9 +27,7 @@ use zf_contracts::model::{
 };
 use zf_contracts::plan::is_valid_slug;
 pub use zf_engine::TimeTravelForkOutcome;
-use zf_contracts::zeroflow_runtime::types::{
-    EnvPair, ModelDescriptor, RuntimeCapability, RuntimeInfo, SlashCommandDescriptor,
-};
+use zf_contracts::zeroflow_runtime::types::{EnvPair, SlashCommandDescriptor};
 use zf_host::{InstallPluginOutcome, PluginDescriptor, ZF_PUBLISHER};
 use zf_market::{pack_workflow_dir, CatalogEntry};
 pub use zf_orchestrator::ChatAttachmentInput;
@@ -524,122 +522,12 @@ pub struct RuntimeCommandsResultDto {
     pub scanned_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RuntimeInfoDto {
-    pub id: String,
-    pub display_name: String,
-    pub cli_version: Option<String>,
-    pub binary_path: Option<String>,
-    pub online: bool,
-    pub authenticated: bool,
-    pub account_label: Option<String>,
-    pub status_message: Option<String>,
-    pub capabilities: RuntimeCapabilityDto,
-    pub models: Vec<ModelDescriptorDto>,
-    #[serde(default)]
-    pub slash_commands: Vec<SlashCommandDescriptorDto>,
-}
-
-impl From<RuntimeInfo> for RuntimeInfoDto {
-    fn from(r: RuntimeInfo) -> Self {
-        Self {
-            id: r.id,
-            display_name: r.display_name,
-            cli_version: r.cli_version,
-            binary_path: r.binary_path,
-            online: r.online,
-            authenticated: r.authenticated,
-            account_label: r.account_label,
-            status_message: r.status_message,
-            capabilities: r.capabilities.into(),
-            models: r.models.into_iter().map(Into::into).collect(),
-            slash_commands: r.slash_commands.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct HookCapabilitiesDto {
-    pub pre_tool_use: bool,
-    pub post_tool_use: bool,
-    pub session_start: bool,
-    pub pre_compact: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RuntimeCapabilityDto {
-    pub transport: String,
-    pub supports_resume: bool,
-    pub supports_followup: bool,
-    pub supports_mcp: bool,
-    pub supports_tool_policy: bool,
-    pub supports_reasoning_effort: bool,
-    pub supports_compact: bool,
-    pub skill_delivery: String,
-    pub instructions_each_start: bool,
-    pub hooks: HookCapabilitiesDto,
-}
-
-impl From<RuntimeCapability> for RuntimeCapabilityDto {
-    fn from(c: RuntimeCapability) -> Self {
-        let transport = match c.transport {
-            zf_contracts::zeroflow_runtime::types::TransportMode::NativeStream => "native-stream",
-            zf_contracts::zeroflow_runtime::types::TransportMode::AppServer => "app-server",
-            zf_contracts::zeroflow_runtime::types::TransportMode::Acp => "acp",
-            zf_contracts::zeroflow_runtime::types::TransportMode::OneShotCli => "one-shot-cli",
-        }
-        .to_string();
-        let skill_delivery = match c.skill_delivery {
-            zf_contracts::zeroflow_runtime::types::SkillDeliveryMode::NativeRoots => "native-roots",
-            zf_contracts::zeroflow_runtime::types::SkillDeliveryMode::PromptIndexOnly => {
-                "prompt-index-only"
-            }
-        }
-        .to_string();
-        Self {
-            transport,
-            supports_resume: c.supports_resume,
-            supports_followup: c.supports_followup,
-            supports_mcp: c.supports_mcp,
-            supports_tool_policy: c.supports_tool_policy,
-            supports_reasoning_effort: c.supports_reasoning_effort,
-            supports_compact: c.supports_compact,
-            skill_delivery,
-            instructions_each_start: c.instructions_each_start,
-            hooks: HookCapabilitiesDto {
-                pre_tool_use: c.hooks.pre_tool_use,
-                post_tool_use: c.hooks.post_tool_use,
-                session_start: c.hooks.session_start,
-                pre_compact: c.hooks.pre_compact,
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelDescriptorDto {
-    pub id: String,
-    pub display_name: String,
-    pub context_window: u32,
-    pub description: Option<String>,
-    pub is_default: bool,
-    pub default_reasoning_effort: Option<String>,
-    pub supported_reasoning_efforts: Vec<String>,
-}
-
-impl From<ModelDescriptor> for ModelDescriptorDto {
-    fn from(m: ModelDescriptor) -> Self {
-        Self {
-            id: m.id,
-            display_name: m.display_name,
-            context_window: m.context_window,
-            description: m.description,
-            is_default: m.is_default,
-            default_reasoning_effort: m.default_reasoning_effort,
-            supported_reasoning_efforts: m.supported_reasoning_efforts,
-        }
-    }
-}
+pub use crate::service_runtime_v3::{
+    FlowRuntimeOptionsResultDto, HookCapabilitiesDto, ModelDescriptorDto, OptionChoiceDto,
+    OptionConflictDto, OptionDescriptorDto, OptionValueDto, PermissionModeDto,
+    RuntimeCapabilityDto, RuntimeInfoDto, RuntimePermissionResolveDto, SubagentRunDto,
+    UpdateFlowRuntimeOptionsInput,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeViewDto {
@@ -4517,17 +4405,8 @@ impl WorkbenchBackend {
         workspace_id: &str,
         flow_id: &str,
     ) -> Result<Vec<String>, String> {
-        let (_, orch) = self
-            .get_workspace_services(workspace_id)
+        self.svc_interrupt_orchestrator_with_force(workspace_id, flow_id, false)
             .await
-            .map_err(|e| e.to_string())?;
-        let interrupted = orch
-            .interrupt_flow(flow_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
-        self.emit_event("zeroflow://approval-updated", flow_id.to_string());
-        Ok(interrupted)
     }
 
     pub async fn svc_revert_orchestrator_turn(
@@ -9071,10 +8950,10 @@ impl WorkbenchBackend {
         if let Some(cancel) = cancel_opt {
             let _ = cancel.send(true);
         }
-        if let Some(rt) = rt_opt {
+        if let Some((rt, turn_id)) = rt_opt {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
-                rt.interrupt(zpf_sdk::InvokeOpts::default()),
+                rt.interrupt_turn(turn_id, false, zpf_sdk::InvokeOpts::default()),
             )
             .await;
         }

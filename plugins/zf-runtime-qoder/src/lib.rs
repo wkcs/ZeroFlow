@@ -286,8 +286,8 @@ impl Adapter for QoderRuntimeImpl {
         let (models, supports_effort, native_modes, native_default, supports_steering, slash_commands) =
             if online {
                 let b = bin.as_deref().unwrap();
-                // 被动探测严禁附加 `--yolo`
-                match probe_acp_catalog(b, &["--acp"], &env_pairs, Duration::from_secs(10)).await {
+                // 被动探测严禁附加 `--yolo`，且超时严控在 WIT probe `@timeout(10s)` 预算内
+                match probe_acp_catalog(b, &["--acp"], &env_pairs, Duration::from_secs(6)).await {
                     Some(cat) => (
                         cat.models,
                         cat.supports_reasoning_effort,

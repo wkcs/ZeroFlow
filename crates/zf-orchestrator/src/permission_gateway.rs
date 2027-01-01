@@ -833,7 +833,7 @@ pub struct PermissionGateway {
     approval_hub: ApprovalHub,
     pending: Arc<StdMutex<HashMap<String, PendingEntry>>>,
     headless: bool,
-    on_event: Option<PermissionGatewayEventCallback>,
+    on_event: Arc<StdMutex<Option<PermissionGatewayEventCallback>>>,
     #[cfg(test)]
     test_dir: Option<Arc<tempfile::TempDir>>,
 }
@@ -845,7 +845,7 @@ impl PermissionGateway {
             approval_hub,
             pending: Arc::new(StdMutex::new(HashMap::new())),
             headless: false,
-            on_event: None,
+            on_event: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             test_dir: None,
         }
@@ -856,9 +856,16 @@ impl PermissionGateway {
         self
     }
 
-    pub fn with_event_callback(mut self, cb: PermissionGatewayEventCallback) -> Self {
-        self.on_event = Some(cb);
+    pub fn with_event_callback(self, cb: PermissionGatewayEventCallback) -> Self {
+        self.set_event_callback(cb);
         self
+    }
+
+    /// 运行期挂载或替换权限审批生命周期事件回调（供 `OrchestratorService` 接入工作台事件总线）。
+    pub fn set_event_callback(&self, cb: PermissionGatewayEventCallback) {
+        if let Ok(mut guard) = self.on_event.lock() {
+            *guard = Some(cb);
+        }
     }
 
     pub fn store(&self) -> &Store {
@@ -870,7 +877,8 @@ impl PermissionGateway {
     }
 
     fn emit_event(&self, ev: PermissionGatewayEvent) {
-        if let Some(cb) = &self.on_event {
+        let cb = self.on_event.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
             cb(ev);
         }
     }
