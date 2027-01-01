@@ -4,7 +4,9 @@
 //! 实际 Runtime 调用由 `OrchestratorService::summarize_session_title` 完成。
 
 use zf_contracts::dsl::EffectiveNodeConfig;
-use zf_contracts::zeroflow_runtime::types::{EnvPair, ExecRequest, ToolPolicySpec};
+use zf_contracts::zeroflow_runtime::types::{
+    EnvPair, InteractionMode, SessionOpenSpec, ToolPolicySpec, TurnRequest,
+};
 
 /// 会话标题最大字符数（超出时安全截断并追加省略号）。
 pub const MAX_SESSION_TITLE_CHARS: usize = 32;
@@ -90,14 +92,14 @@ pub fn derive_fallback_session_title(
         .unwrap_or_else(|| "未命名会话".to_string())
 }
 
-/// 构造轻量单轮标题总结的 `ExecRequest`（禁用 Shell 与文件写入，不挂载任何 MCP/Hook/Skill）。
-pub fn build_title_exec_request(
+/// 构造轻量单轮标题总结的 `SessionOpenSpec` 与 `TurnRequest`（禁用 Shell 与文件写入，不挂载任何 MCP/Hook/Skill）。
+pub fn build_title_session_request(
     cwd: &str,
     stage_dir: &str,
     eff: &EffectiveNodeConfig,
     system_prompt: &str,
     prompt: &str,
-) -> ExecRequest {
+) -> (SessionOpenSpec, TurnRequest) {
     let env: Vec<EnvPair> = eff
         .env
         .iter()
@@ -106,16 +108,17 @@ pub fn build_title_exec_request(
             value: value.clone(),
         })
         .collect();
-    ExecRequest {
+    let open_spec = SessionOpenSpec {
         cwd: cwd.to_string(),
         stage_dir: stage_dir.to_string(),
         model: eff.model.clone().unwrap_or_default(),
         reasoning_effort: None,
+        permission_mode: None,
+        interaction_mode: InteractionMode::Default,
+        extra_options: Vec::new(),
         binary_path: eff.binary_path.clone(),
         extra_args: eff.extra_args.clone(),
         system_prompt: system_prompt.to_string(),
-        prompt: prompt.to_string(),
-        attachments: Vec::new(),
         env,
         mcp_servers: Vec::new(),
         hooks: Vec::new(),
@@ -128,7 +131,17 @@ pub fn build_title_exec_request(
             zf_bin_path: String::new(),
         },
         resume_session_id: None,
-    }
+    };
+    let turn_req = TurnRequest {
+        prompt: prompt.to_string(),
+        attachments: Vec::new(),
+        model_override: None,
+        reasoning_effort_override: None,
+        permission_mode_override: None,
+        interaction_mode_override: None,
+        system_note: None,
+    };
+    (open_spec, turn_req)
 }
 
 fn format_inputs_for_prompt(inputs_json: &str) -> String {
@@ -440,18 +453,19 @@ mod tests {
             extra_args: vec!["--flag".into()],
             system_prompt_override: None,
         };
-        let req = build_title_exec_request(
+        let (open_spec, turn_req) = build_title_session_request(
             "/tmp/ws",
             "/tmp/stage",
             &eff,
             SESSION_TITLE_SYSTEM_PROMPT,
             "prompt",
         );
-        assert_eq!(req.model, "stub/v1");
-        assert!(!req.tool_policy.allow_shell);
-        assert!(!req.tool_policy.allow_file_write);
-        assert_eq!(req.env.len(), 1);
-        assert!(req.mcp_servers.is_empty());
-        assert!(req.resume_session_id.is_none());
+        assert_eq!(open_spec.model, "stub/v1");
+        assert!(!open_spec.tool_policy.allow_shell);
+        assert!(!open_spec.tool_policy.allow_file_write);
+        assert_eq!(open_spec.env.len(), 1);
+        assert!(open_spec.mcp_servers.is_empty());
+        assert!(open_spec.resume_session_id.is_none());
+        assert_eq!(turn_req.prompt, "prompt");
     }
 }

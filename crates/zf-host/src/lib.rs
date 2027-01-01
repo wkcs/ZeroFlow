@@ -7,6 +7,8 @@ pub mod installer_bridge;
 pub mod ipc;
 pub mod plugin_config;
 pub mod policy;
+pub mod runtime_v3_validation;
+pub mod shutdown_hooks;
 pub mod token;
 pub mod zpf_host;
 
@@ -43,8 +45,8 @@ pub use installer_bridge::{
 #[cfg(windows)]
 pub use ipc::create_secured_pipe;
 pub use ipc::{
-    daemon_socket_endpoint, default_socket_endpoint, send_ipc_request, start_ipc_server,
-    IpcCommandHandler, IpcServerHandle, VaultIpcHandler,
+    daemon_socket_endpoint, default_socket_endpoint, send_ipc_request, send_ipc_request_unbounded,
+    start_ipc_server, IpcCommandHandler, IpcServerHandle, UnboundedIpcOutcome, VaultIpcHandler,
 };
 pub use plugin_config::{
     extract_secret_fields, plugin_namespace, MaskedPluginConfig, PluginConfigStore,
@@ -55,6 +57,7 @@ pub use policy::{
     SecurityPolicyResolution, SecurityPolicyStatus, SECURITY_MODE_ENV, SYSTEM_POLICY_FILE_ENV,
     ZPF_SECURITY_MODE_ENV,
 };
+pub use shutdown_hooks::ShutdownCoordinator;
 pub use token::{RunTokenSigner, TokenError};
 pub use zpf_host::{
     default_plugins_dir, detect_bundled_plugins_dir, discover_dynamic_plugins, host_target_triple,

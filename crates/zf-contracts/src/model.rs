@@ -216,6 +216,24 @@ pub enum ApprovalPayload {
         action: String,
         resource: String,
         reason: String,
+        /// 是否命中高危红线（如高危命令、越界写入或 `.git/` 变更），用于刷新后保持红线 UI 与禁会话放行
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_destructive: Option<bool>,
+        /// 是否允许「本会话允许」持久化授权（刷新后保持与网关策略一致）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_session_grant: Option<bool>,
+        /// 发起该权限请求的原生子代理 ID（刷新后仍可展示来源并打开子代理抽屉）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
+        /// 发起该权限请求的原生子代理可读标题
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_title: Option<String>,
+        /// 退出 Plan 模式等审批附带的计划 Markdown 正文
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_markdown: Option<String>,
+        /// 权限请求来源标识（`"runtime_native"` | `"hook_pre_tool"` | `"mcp"`）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     PlanGate {
         title: String,

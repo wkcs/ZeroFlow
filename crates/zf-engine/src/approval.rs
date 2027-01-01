@@ -1,6 +1,7 @@
 //! 审批中心（提问、权限、Plan 展开门禁、Gerrit 风格产物评审）与阻塞等待/裁决唤醒机制。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -48,10 +49,49 @@ pub struct SubmitOutcome {
 struct ApprovalWaiterEntry {
     flow_id: String,
     node_key: String,
-    senders: Vec<oneshot::Sender<(ApprovalVerdict, Vec<InlineCommentThread>)>>,
+    senders: Vec<(
+        u64,
+        oneshot::Sender<(ApprovalVerdict, Vec<InlineCommentThread>)>,
+    )>,
 }
 
 type WaiterMap = Arc<Mutex<HashMap<String, ApprovalWaiterEntry>>>;
+
+static NEXT_WAITER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 等待 Future 被 `select!` 取消或提前丢弃时清理自身注册项，避免 `waiters` 内存泄漏。
+struct WaiterDropGuard {
+    waiters: WaiterMap,
+    approval_id: String,
+    waiter_id: u64,
+    armed: bool,
+}
+
+impl WaiterDropGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WaiterDropGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut map = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let remove_entry = if let Some(entry) = map.get_mut(&self.approval_id) {
+            entry
+                .senders
+                .retain(|(id, tx)| *id != self.waiter_id && !tx.is_closed());
+            entry.senders.is_empty()
+        } else {
+            false
+        };
+        if remove_entry {
+            map.remove(&self.approval_id);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ApprovalHub {
@@ -205,6 +245,7 @@ impl ApprovalHub {
             return Err(ApprovalError::NotPending(approval_id.to_string()));
         }
 
+        let waiter_id = NEXT_WAITER_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.waiters
             .lock()
@@ -216,12 +257,19 @@ impl ApprovalHub {
                 senders: Vec::new(),
             })
             .senders
-            .push(tx);
+            .push((waiter_id, tx));
+        let mut waiter_guard = WaiterDropGuard {
+            waiters: Arc::clone(&self.waiters),
+            approval_id: approval_id.to_string(),
+            waiter_id,
+            armed: true,
+        };
 
         // 二次检查消除与 submit_decision 的竞态窗口
         if let Ok(recheck) = self.store.get_approval(approval_id) {
             if recheck.status == ApprovalStatus::Resolved {
                 if let Some(verdict) = recheck.verdict {
+                    waiter_guard.disarm();
                     self.waiters.lock().unwrap().remove(approval_id);
                     let threads = self.store.list_review_threads(&recheck.flow_id, None)?;
                     return Ok(WaitOutcome::Resolved {
@@ -234,11 +282,14 @@ impl ApprovalHub {
         }
 
         match rx.await {
-            Ok((verdict, threads)) => Ok(WaitOutcome::Resolved {
-                approval_id: approval_id.to_string(),
-                verdict,
-                threads,
-            }),
+            Ok((verdict, threads)) => {
+                waiter_guard.disarm();
+                Ok(WaitOutcome::Resolved {
+                    approval_id: approval_id.to_string(),
+                    verdict,
+                    threads,
+                })
+            }
             Err(_) => {
                 // 等待通道断开时二次核查 SQLite：若已被裁决直接返回 Resolved，若已取消则返回错误
                 if let Ok(latest) = self.store.get_approval(approval_id) {
@@ -268,7 +319,7 @@ impl ApprovalHub {
             .lock()
             .unwrap()
             .get(approval_id)
-            .is_some_and(|entry| !entry.senders.is_empty())
+            .is_some_and(|entry| entry.senders.iter().any(|(_, tx)| !tx.is_closed()))
     }
 
     /// 释放指定工作流关联的所有挂起审批等待器（工作流被用户主动停止时调用，不修改持久化审批单状态）。
@@ -343,26 +394,20 @@ impl ApprovalHub {
         cancelled
     }
 
-    /// 人类提交裁决或 Gerrit Review（支持草稿批注随 `RequestChanges`/`Comment` 原子落盘）。
+    /// 人类提交裁决或 Gerrit Review（支持草稿批注随 `RequestChanges`/`Comment` 原子落盘，并通过 SQLite CAS 防并发覆写）。
     pub fn submit_decision(
         &self,
         approval_id: &str,
         verdict: ApprovalVerdict,
     ) -> Result<SubmitOutcome, ApprovalError> {
-        let mut record = self.store.get_approval(approval_id)?;
+        let record = self.store.get_approval(approval_id)?;
         if record.status != ApprovalStatus::Pending {
             return Err(ApprovalError::NotPending(approval_id.to_string()));
         }
 
-        let mut created_threads = Vec::new();
-        let mut feedback_markdown = None;
-
-        if let ApprovalPayload::ArtifactReview {
-            artifact_key,
-            patchset_version,
-            ..
-        } = &record.payload
-        {
+        // 先执行只读前置校验（如未核销 Blocker），确保校验失败不消费审批单
+        let mut open_blockers_to_resolve: Vec<InlineCommentThread> = Vec::new();
+        if let ApprovalPayload::ArtifactReview { artifact_key, .. } = &record.payload {
             if let ApprovalVerdict::Approve {
                 resolve_open_blockers,
                 ..
@@ -383,17 +428,38 @@ impl ApprovalHub {
                             open_blockers.len()
                         )));
                     }
-                    for mut thr in open_blockers {
-                        thr.status = ThreadStatus::Resolved;
-                        thr.comments.push(InlineComment {
-                            author: "system".into(),
-                            created_at: Utc::now(),
-                            body: "[评审通过自动核销] 评审人批准新版本时已确认并关闭本条批注。"
-                                .into(),
-                        });
-                        self.store.upsert_review_thread(&thr)?;
-                    }
+                    open_blockers_to_resolve = open_blockers;
                 }
+            }
+        }
+
+        // 使用 SQLite CAS 原子从 pending 迁至 resolved，防止与 PermissionGateway 并发取消/裁决互相覆写
+        let won = self.store.try_resolve_approval_cas_typed(
+            approval_id,
+            ApprovalStatus::Resolved,
+            &verdict,
+        )?;
+        if !won {
+            return Err(ApprovalError::NotPending(approval_id.to_string()));
+        }
+
+        let mut created_threads = Vec::new();
+        let mut feedback_markdown = None;
+
+        if let ApprovalPayload::ArtifactReview {
+            artifact_key,
+            patchset_version,
+            ..
+        } = &record.payload
+        {
+            for mut thr in open_blockers_to_resolve {
+                thr.status = ThreadStatus::Resolved;
+                thr.comments.push(InlineComment {
+                    author: "system".into(),
+                    created_at: Utc::now(),
+                    body: "[评审通过自动核销] 评审人批准新版本时已确认并关闭本条批注。".into(),
+                });
+                self.store.upsert_review_thread(&thr)?;
             }
 
             let draft_comments = match &verdict {
@@ -441,19 +507,16 @@ impl ApprovalHub {
             }
         }
 
-        record.status = ApprovalStatus::Resolved;
-        record.verdict = Some(verdict.clone());
-        record.resolved_at = Some(Utc::now().to_rfc3339());
-        self.store.upsert_approval(&record)?;
+        let updated_record = self.store.get_approval(approval_id)?;
 
         if let Some(entry) = self.waiters.lock().unwrap().remove(approval_id) {
-            for tx in entry.senders {
+            for (_, tx) in entry.senders {
                 let _ = tx.send((verdict.clone(), created_threads.clone()));
             }
         }
 
         Ok(SubmitOutcome {
-            record,
+            record: updated_record,
             created_threads,
             feedback_markdown,
         })
@@ -736,6 +799,9 @@ mod tests {
                 worktree_branch: None,
                 worktree_base: None,
                 worktree_state: None,
+                permission_mode: None,
+                interaction_mode: "default".into(),
+                reasoning_effort: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -901,6 +967,9 @@ mod tests {
                 worktree_branch: None,
                 worktree_base: None,
                 worktree_state: None,
+                permission_mode: None,
+                interaction_mode: "default".into(),
+                reasoning_effort: None,
                 created_at: now.clone(),
                 updated_at: now,
             })
@@ -1006,6 +1075,9 @@ mod tests {
                 worktree_branch: None,
                 worktree_base: None,
                 worktree_state: None,
+                permission_mode: None,
+                interaction_mode: "default".into(),
+                reasoning_effort: None,
                 created_at: now.clone(),
                 updated_at: now,
             })
@@ -1087,6 +1159,9 @@ mod tests {
                 worktree_branch: None,
                 worktree_base: None,
                 worktree_state: None,
+                permission_mode: None,
+                interaction_mode: "default".into(),
+                reasoning_effort: None,
                 created_at: now.clone(),
                 updated_at: now,
             })
@@ -1143,5 +1218,299 @@ mod tests {
         // 非实时交互类审批（产物评审）不受暂停提问清理影响
         let review_after = store.get_approval(&review.approval_id).unwrap();
         assert_eq!(review_after.status, ApprovalStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn wait_for_resolution_dropped_in_select_cleans_waiters() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        fn noop_waker() -> Waker {
+            fn clone(_: *const ()) -> RawWaker {
+                RawWaker::new(std::ptr::null(), &VTABLE)
+            }
+            fn noop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_workspace(&zf_store::WorkspaceRecord {
+                id: "ws-drop".into(),
+                name: "WS".into(),
+                root_path: "/tmp".into(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 1,
+                skills: Vec::new(),
+                mcps: Vec::new(),
+                hooks: Vec::new(),
+                cli_tools: Vec::new(),
+                env: Default::default(),
+                worktree_config: Default::default(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .insert_flow(&zf_store::FlowRecord {
+                flow_id: "flow-drop".into(),
+                workspace_id: "ws-drop".into(),
+                workflow_id: "wf".into(),
+                workflow_name: "WF".into(),
+                workflow_version: "1.0.0".into(),
+                status: "running".into(),
+                workflow_yaml: String::new(),
+                inputs_json: "{}".into(),
+                session_title: None,
+                orchestrator_session_id: None,
+                active_node_key: None,
+                total_reworks: 0,
+                total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
+                permission_mode: None,
+                interaction_mode: "default".into(),
+                reasoning_effort: None,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let hub = ApprovalHub::new(store);
+        let apr = hub
+            .create_approval(
+                "flow-drop",
+                "dev",
+                ApprovalKind::Permission,
+                ApprovalPayload::Permission {
+                    title: "T".into(),
+                    action: "Bash".into(),
+                    resource: "yarn test".into(),
+                    reason: "R".into(),
+                    is_destructive: None,
+                    allow_session_grant: None,
+                    subagent_id: None,
+                    subagent_title: None,
+                    plan_markdown: None,
+                    source: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // 1) 单个等待者在 select! 中被提前取消，waiters 必须归零不泄漏
+        {
+            let mut wait_fut = pin!(hub.wait_for_resolution(&apr.approval_id));
+            assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(hub.has_active_waiter(&apr.approval_id));
+            assert_eq!(hub.waiters.lock().unwrap().len(), 1);
+            tokio::select! {
+                biased;
+                _ = std::future::ready(()) => {}
+                res = &mut wait_fut => panic!("不应提前完成: {res:?}"),
+            }
+        }
+        assert!(!hub.has_active_waiter(&apr.approval_id));
+        assert!(hub.waiters.lock().unwrap().is_empty());
+
+        // 2) 并发双等待者仅丢弃其一时，另一方仍保留并能被 submit_decision 正常唤醒
+        let mut fut2 = pin!(hub.wait_for_resolution(&apr.approval_id));
+        assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
+        {
+            let mut fut1 = pin!(hub.wait_for_resolution(&apr.approval_id));
+            assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(hub.waiters.lock().unwrap()[&apr.approval_id].senders.len(), 2);
+        }
+        assert!(hub.has_active_waiter(&apr.approval_id));
+        assert_eq!(hub.waiters.lock().unwrap()[&apr.approval_id].senders.len(), 1);
+
+        hub.submit_decision(&apr.approval_id, ApprovalVerdict::AllowOnce)
+            .unwrap();
+        assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+        assert!(hub.waiters.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn submit_decision_uses_sqlite_cas_and_rejects_concurrent_overwrite() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_workspace(&zf_store::WorkspaceRecord {
+                id: "ws-cas".into(),
+                name: "WS".into(),
+                root_path: "/tmp".into(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 1,
+                skills: Vec::new(),
+                mcps: Vec::new(),
+                hooks: Vec::new(),
+                cli_tools: Vec::new(),
+                env: Default::default(),
+                worktree_config: Default::default(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .insert_flow(&zf_store::FlowRecord {
+                flow_id: "flow-cas".into(),
+                workspace_id: "ws-cas".into(),
+                workflow_id: "wf".into(),
+                workflow_name: "WF".into(),
+                workflow_version: "1.0.0".into(),
+                status: "running".into(),
+                workflow_yaml: String::new(),
+                inputs_json: "{}".into(),
+                session_title: None,
+                orchestrator_session_id: None,
+                active_node_key: None,
+                total_reworks: 0,
+                total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
+                permission_mode: None,
+                interaction_mode: "default".into(),
+                reasoning_effort: None,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let hub = ApprovalHub::new(store.clone());
+
+        // 1. 已被 PermissionGateway CAS 取消的审批单，submit_decision 必须返回 NotPending 且不覆写数据库
+        let apr1 = hub
+            .create_approval(
+                "flow-cas",
+                "dev",
+                ApprovalKind::Permission,
+                ApprovalPayload::Permission {
+                    title: "执行命令".into(),
+                    action: "Bash".into(),
+                    resource: "rm -rf build".into(),
+                    reason: "需要审批".into(),
+                    is_destructive: Some(true),
+                    allow_session_grant: Some(false),
+                    subagent_id: None,
+                    subagent_title: None,
+                    plan_markdown: None,
+                    source: None,
+                },
+                None,
+            )
+            .unwrap();
+        let cancelled = store
+            .try_resolve_approval_cas_typed(
+                &apr1.approval_id,
+                ApprovalStatus::Cancelled,
+                &ApprovalVerdict::Deny {
+                    reason: "gateway_cancelled".into(),
+                },
+            )
+            .unwrap();
+        assert!(cancelled);
+
+        let err = hub.submit_decision(&apr1.approval_id, ApprovalVerdict::AllowOnce);
+        assert!(matches!(err, Err(ApprovalError::NotPending(_))));
+        let persisted1 = store.get_approval(&apr1.approval_id).unwrap();
+        assert_eq!(persisted1.status, ApprovalStatus::Cancelled);
+        assert!(matches!(
+            persisted1.verdict,
+            Some(ApprovalVerdict::Deny { ref reason }) if reason == "gateway_cancelled"
+        ));
+
+        // 2. 多线程并发竞争：多个 submit_decision 与 1 个 gateway CAS 取消同时冲刺，严格仅 1 个胜出
+        let apr2 = hub
+            .create_approval(
+                "flow-cas",
+                "dev",
+                ApprovalKind::Permission,
+                ApprovalPayload::Permission {
+                    title: "并发审批".into(),
+                    action: "Bash".into(),
+                    resource: "cargo check".into(),
+                    reason: "并发测试".into(),
+                    is_destructive: None,
+                    allow_session_grant: None,
+                    subagent_id: None,
+                    subagent_title: None,
+                    plan_markdown: None,
+                    source: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        let barrier = std::sync::Barrier::new(5);
+        let wins = std::sync::atomic::AtomicUsize::new(0);
+        let cancel_won = std::sync::atomic::AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let hub_ref = &hub;
+                let barrier_ref = &barrier;
+                let wins_ref = &wins;
+                let apr_id = apr2.approval_id.as_str();
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    match hub_ref.submit_decision(apr_id, ApprovalVerdict::AllowOnce) {
+                        Ok(_) => {
+                            wins_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Err(ApprovalError::NotPending(_)) => {}
+                        Err(other) => panic!("并发 submit_decision 出现非预期错误: {other:?}"),
+                    }
+                });
+            }
+            let store_ref = &store;
+            let barrier_ref = &barrier;
+            let wins_ref = &wins;
+            let cancel_won_ref = &cancel_won;
+            let apr_id = apr2.approval_id.as_str();
+            s.spawn(move || {
+                barrier_ref.wait();
+                let ok = store_ref
+                    .try_resolve_approval_cas_typed(
+                        apr_id,
+                        ApprovalStatus::Cancelled,
+                        &ApprovalVerdict::Deny {
+                            reason: "race_cancel".into(),
+                        },
+                    )
+                    .unwrap();
+                if ok {
+                    cancel_won_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                    wins_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        });
+
+        assert_eq!(
+            wins.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "SQLite CAS 必须保证并发竞争下严格仅 1 个写者胜出"
+        );
+        let persisted2 = store.get_approval(&apr2.approval_id).unwrap();
+        if cancel_won.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(persisted2.status, ApprovalStatus::Cancelled);
+        } else {
+            assert_eq!(persisted2.status, ApprovalStatus::Resolved);
+            assert!(matches!(
+                persisted2.verdict,
+                Some(ApprovalVerdict::AllowOnce)
+            ));
+        }
     }
 }

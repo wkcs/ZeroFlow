@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use zf_contracts::zeroflow_runtime::types::RuntimeCapability;
+use zf_contracts::zeroflow_runtime::types::{
+    PermissionEnforcement, PermissionModeDescriptor, RuntimeCapability,
+};
 use zf_store::{
     HandoffReason, PendingRuntimeHandoff, RuntimeHandleEntry, SessionRuntimeBindingRecord, Store,
 };
@@ -591,6 +593,268 @@ pub fn sanitize_cross_runtime_options(
     (model, effort)
 }
 
+/// 从 `RuntimeConfigRecord.cached_scan_json` 解析缓存的原生权限模式列表（兼容 snake_case 与 kebab-case）。
+pub fn parse_permission_modes_from_cached_scan(
+    cached_scan_json: Option<&str>,
+) -> Vec<PermissionModeDescriptor> {
+    let Some(raw) = cached_scan_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val
+        .get("permission_modes")
+        .or_else(|| val.get("permission-modes"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let label = obj
+            .get("label")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let description = obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let rank = obj
+            .get("rank")
+            .and_then(|v| v.as_u64())
+            .and_then(|r| u8::try_from(r).ok())
+            .map(|r| r.clamp(1, 4))
+            .unwrap_or_else(|| crate::permission_gateway::infer_permission_rank(Some(id)));
+        let is_plan = obj
+            .get("is_plan")
+            .or_else(|| obj.get("is-plan"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| id.eq_ignore_ascii_case("plan"));
+        let enforcement = match obj
+            .get("enforcement")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("hook-enforced") | Some("hook_enforced") => PermissionEnforcement::HookEnforced,
+            Some("acp-callback") | Some("acp_callback") => PermissionEnforcement::AcpCallback,
+            Some("hybrid") => PermissionEnforcement::Hybrid,
+            _ => PermissionEnforcement::Native,
+        };
+        let requires_restart = obj
+            .get("requires_restart")
+            .or_else(|| obj.get("requires-restart"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        out.push(PermissionModeDescriptor {
+            id: id.to_string(),
+            label,
+            description,
+            rank,
+            is_plan,
+            enforcement,
+            requires_restart,
+        });
+    }
+    out
+}
+
+/// 解析源会话当前权限模式的安全秩与是否处于 Plan 模式。
+pub fn resolve_source_permission_rank_and_plan(
+    source_mode: Option<&str>,
+    source_interaction_mode: &str,
+    source_modes: &[PermissionModeDescriptor],
+) -> (u8, bool) {
+    let interaction_is_plan = source_interaction_mode.trim().eq_ignore_ascii_case("plan");
+    let cleaned = clean_opt(source_mode);
+
+    if let Some(ref mode_id) = cleaned {
+        if let Some(desc) = source_modes.iter().find(|m| m.id == *mode_id) {
+            let is_plan = desc.is_plan || interaction_is_plan;
+            let rank = if is_plan {
+                desc.rank.min(1).max(1)
+            } else {
+                desc.rank.clamp(1, 4)
+            };
+            return (rank, is_plan);
+        }
+        let inferred_plan = interaction_is_plan || mode_id.eq_ignore_ascii_case("plan");
+        let inferred_rank = if inferred_plan {
+            1
+        } else {
+            crate::permission_gateway::infer_permission_rank(Some(mode_id.as_str()))
+        };
+        return (inferred_rank, inferred_plan);
+    }
+
+    (1, interaction_is_plan)
+}
+
+/// 跨运行时切换时通过 `select_narrowest_permission_mode` 计算“只窄不宽”的目标原生权限模式 ID。
+pub fn narrow_permission_mode_on_runtime_switch(
+    prev_permission_mode: Option<&str>,
+    prev_interaction_mode: &str,
+    source_modes: &[PermissionModeDescriptor],
+    target_modes: &[PermissionModeDescriptor],
+) -> Option<String> {
+    let prev_clean = clean_opt(prev_permission_mode);
+    let interaction_is_plan = prev_interaction_mode.trim().eq_ignore_ascii_case("plan");
+    if prev_clean.is_none() && !interaction_is_plan {
+        return None;
+    }
+    let (source_rank, source_is_plan) = resolve_source_permission_rank_and_plan(
+        prev_clean.as_deref(),
+        prev_interaction_mode,
+        source_modes,
+    );
+    zf_host::runtime_v3_validation::select_narrowest_permission_mode(
+        target_modes,
+        source_rank,
+        source_is_plan,
+        prev_clean.as_deref(),
+    )
+}
+
+/// 在不修改全局 `flows.permission_mode` 的前提下，计算跨运行时切换后的局部收敛权限模式。
+/// 调用方可在节点级 / `fallback_chain` 切换场景复用本函数，避免污染会话全局权限模式。
+pub fn preview_narrowed_permission_mode_on_switch(
+    store: &Store,
+    flow_id: &str,
+    prev_runtime_id: Option<&str>,
+    prev_mode_override: Option<Option<&str>>,
+    target_runtime_id: &str,
+    target_modes_override: Option<&[PermissionModeDescriptor]>,
+) -> Result<Option<String>, zf_store::StoreError> {
+    let flow = store.get_flow(flow_id)?;
+    let effective_prev_mode = match prev_mode_override {
+        Some(overridden) => clean_opt(overridden),
+        None => clean_opt(flow.permission_mode.as_deref()),
+    };
+    if prev_runtime_id.is_some_and(|prev| prev == target_runtime_id) {
+        return Ok(effective_prev_mode);
+    }
+    let interaction_is_plan = flow.interaction_mode.trim().eq_ignore_ascii_case("plan");
+    if effective_prev_mode.is_none() && !interaction_is_plan {
+        return Ok(None);
+    }
+
+    let source_modes = prev_runtime_id
+        .and_then(|rt| store.get_runtime_config(rt).ok().flatten())
+        .map(|cfg| parse_permission_modes_from_cached_scan(cfg.cached_scan_json.as_deref()))
+        .unwrap_or_default();
+
+    let owned_target_modes;
+    let target_modes: &[PermissionModeDescriptor] = match target_modes_override {
+        Some(modes) => modes,
+        None => {
+            owned_target_modes = store
+                .get_runtime_config(target_runtime_id)
+                .ok()
+                .flatten()
+                .map(|cfg| parse_permission_modes_from_cached_scan(cfg.cached_scan_json.as_deref()))
+                .unwrap_or_default();
+            &owned_target_modes
+        }
+    };
+
+    Ok(narrow_permission_mode_on_runtime_switch(
+        effective_prev_mode.as_deref(),
+        &flow.interaction_mode,
+        &source_modes,
+        target_modes,
+    ))
+}
+
+/// 跨运行时切换时收敛 `flows.permission_mode` 并持久化回写数据库（绝不放大权限）。
+pub fn reconcile_flow_permission_mode_on_switch(
+    store: &Store,
+    flow_id: &str,
+    prev_runtime_id: Option<&str>,
+    target_runtime_id: &str,
+    target_modes_override: Option<&[PermissionModeDescriptor]>,
+) -> Result<Option<String>, zf_store::StoreError> {
+    let flow = store.get_flow(flow_id)?;
+    if prev_runtime_id.is_some_and(|prev| prev == target_runtime_id) {
+        return Ok(flow.permission_mode);
+    }
+    let narrowed = preview_narrowed_permission_mode_on_switch(
+        store,
+        flow_id,
+        prev_runtime_id,
+        None,
+        target_runtime_id,
+        target_modes_override,
+    )?;
+
+    if narrowed != flow.permission_mode {
+        store.update_flow_runtime_options(
+            flow_id,
+            narrowed.as_deref(),
+            None,
+            flow.reasoning_effort.as_deref(),
+        )?;
+    }
+
+    Ok(narrowed)
+}
+
+/// 供普通对话入口在跨运行时切换时收敛权限模式；若 DB 回写失败则记录金库审计事件并
+/// 返回 `(None, true)` 指示调用方按 fail-closed 钳位本地权限覆盖。
+pub fn reconcile_plain_permission_mode_or_clamp(
+    store: &Store,
+    vault: &zf_vault::ArtifactVault,
+    flow_id: &str,
+    switched_runtime: bool,
+    prev_runtime_id: Option<&str>,
+    target_runtime_id: &str,
+    fallback_flow_mode: Option<String>,
+) -> (Option<String>, bool) {
+    if !switched_runtime {
+        return (fallback_flow_mode, false);
+    }
+    match reconcile_flow_permission_mode_on_switch(
+        store,
+        flow_id,
+        prev_runtime_id,
+        target_runtime_id,
+        None,
+    ) {
+        Ok(mode) => (mode, false),
+        Err(err) => {
+            let _ = vault.append_event_only(
+                flow_id,
+                "permission_reconcile_failed",
+                "orchestrator",
+                Some("_orchestrator"),
+                &serde_json::json!({
+                    "target_runtime": target_runtime_id,
+                    "error": err.to_string(),
+                }),
+            );
+            (None, true)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,11 +1083,21 @@ mod tests {
         let caps_no_effort = RuntimeCapability {
             transport: TransportMode::Acp,
             supports_resume: true,
+            supports_fork: false,
             supports_followup: true,
+            steering: zf_contracts::zeroflow_runtime::types::SteeringMode::None,
             supports_mcp: true,
             supports_tool_policy: true,
             supports_reasoning_effort: false,
             supports_compact: false,
+            supports_compact_instructions: false,
+            supports_context_usage: false,
+            supports_orthogonal_plan: false,
+            supports_native_subagents: false,
+            supports_stop_subagent: false,
+            supports_live_option_update: false,
+            supports_live_permission_callback: false,
+            supports_user_input_callback: false,
             skill_delivery: SkillDeliveryMode::PromptIndexOnly,
             instructions_each_start: false,
             hooks: HookCapabilities {
@@ -1057,5 +1331,154 @@ mod tests {
         assert_eq!(pruned.active_runtime_id, None);
         assert_eq!(pruned.active_model_id, None);
         assert_eq!(pruned.context_epoch, 2);
+    }
+
+    fn perm_mode(id: &str, rank: u8, is_plan: bool) -> PermissionModeDescriptor {
+        PermissionModeDescriptor {
+            id: id.into(),
+            label: id.into(),
+            description: None,
+            rank,
+            is_plan,
+            enforcement: PermissionEnforcement::Native,
+            requires_restart: false,
+        }
+    }
+
+    #[test]
+    fn narrows_and_persists_permission_mode_on_cross_runtime_switch_without_widening() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("switch-perm.db")).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        store
+            .upsert_workspace(&zf_store::WorkspaceRecord {
+                id: "ws-1".into(),
+                name: "ws".into(),
+                root_path: dir.path().display().to_string(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 3,
+                skills: Vec::new(),
+                mcps: Vec::new(),
+                hooks: Vec::new(),
+                cli_tools: Vec::new(),
+                env: BTreeMap::new(),
+                worktree_config: Default::default(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+
+        let claude_scan = serde_json::json!({
+            "permission_modes": [
+                { "id": "default", "label": "Default", "rank": 1, "is_plan": false, "enforcement": "native", "requires_restart": false },
+                { "id": "acceptEdits", "label": "Accept Edits", "rank": 2, "is_plan": false, "enforcement": "native", "requires_restart": false },
+                { "id": "plan", "label": "Plan", "rank": 1, "is_plan": true, "enforcement": "native", "requires_restart": false },
+                { "id": "auto", "label": "Auto", "rank": 3, "is_plan": false, "enforcement": "native", "requires_restart": false },
+                { "id": "bypassPermissions", "label": "Bypass Permissions", "rank": 4, "is_plan": false, "enforcement": "native", "requires_restart": false }
+            ]
+        })
+        .to_string();
+        let codex_scan = serde_json::json!({
+            "permission_modes": [
+                { "id": "read-only", "label": "Read Only", "rank": 1, "is_plan": false, "enforcement": "native", "requires_restart": false },
+                { "id": "workspace-write", "label": "Workspace Write", "rank": 2, "is_plan": false, "enforcement": "native", "requires_restart": false },
+                { "id": "full-access", "label": "Full Access", "rank": 4, "is_plan": false, "enforcement": "native", "requires_restart": false }
+            ]
+        })
+        .to_string();
+
+        store
+            .upsert_runtime_config(&zf_store::RuntimeConfigRecord {
+                runtime_id: "claude-code".into(),
+                adapter_id: "claude-code".into(),
+                display_name: "Claude Code".into(),
+                enabled: true,
+                binary_path: None,
+                default_model: None,
+                default_reasoning_effort: None,
+                env: BTreeMap::new(),
+                extra_args: Vec::new(),
+                cached_scan_json: Some(claude_scan),
+                last_scanned_at: Some(now.clone()),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .upsert_runtime_config(&zf_store::RuntimeConfigRecord {
+                runtime_id: "codex".into(),
+                adapter_id: "codex".into(),
+                display_name: "Codex".into(),
+                enabled: true,
+                binary_path: None,
+                default_model: None,
+                default_reasoning_effort: None,
+                env: BTreeMap::new(),
+                extra_args: Vec::new(),
+                cached_scan_json: Some(codex_scan),
+                last_scanned_at: Some(now.clone()),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+
+        store
+            .insert_flow(&zf_store::FlowRecord {
+                flow_id: "flow-sw-1".into(),
+                workspace_id: "ws-1".into(),
+                workflow_id: zf_contracts::dsl::PLAIN_CHAT_WORKFLOW_ID.into(),
+                workflow_name: "对话".into(),
+                workflow_version: "1".into(),
+                status: "running".into(),
+                workflow_yaml: zf_contracts::dsl::PLAIN_CHAT_WORKFLOW_YAML.into(),
+                inputs_json: "{}".into(),
+                permission_mode: Some("auto".into()),
+                interaction_mode: "default".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. Claude auto (rank 3) -> Codex（无 rank 3）必须向下收敛为 workspace-write (rank 2) 且落库
+        let narrowed = reconcile_flow_permission_mode_on_switch(
+            &store,
+            "flow-sw-1",
+            Some("claude-code"),
+            "codex",
+            None,
+        )
+        .unwrap();
+        assert_eq!(narrowed.as_deref(), Some("workspace-write"));
+        assert_eq!(
+            store.get_flow("flow-sw-1").unwrap().permission_mode.as_deref(),
+            Some("workspace-write")
+        );
+
+        // 2. Claude plan (rank 1, is_plan=true) -> Codex（无 is_plan 模式）必须 fail-closed 收敛为 read-only (rank 1)
+        store
+            .update_flow_runtime_options("flow-sw-1", Some("plan"), Some("default"), None)
+            .unwrap();
+        let narrowed_plan = reconcile_flow_permission_mode_on_switch(
+            &store,
+            "flow-sw-1",
+            Some("claude-code"),
+            "codex",
+            None,
+        )
+        .unwrap();
+        assert_eq!(narrowed_plan.as_deref(), Some("read-only"));
+        assert_eq!(
+            store.get_flow("flow-sw-1").unwrap().permission_mode.as_deref(),
+            Some("read-only")
+        );
+
+        // 3. 目标模式列表为空时 fail-closed 清空，绝不透传旧运行时方言高权限 ID
+        let empty_target = narrow_permission_mode_on_runtime_switch(
+            Some("bypassPermissions"),
+            "default",
+            &[perm_mode("bypassPermissions", 4, false)],
+            &[],
+        );
+        assert_eq!(empty_target, None);
     }
 }

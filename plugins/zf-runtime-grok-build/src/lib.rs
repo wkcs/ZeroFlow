@@ -1,24 +1,28 @@
-//! xAI Grok Build CLI Runtime 适配器（`grok --no-auto-update agent --always-approve stdio`，基于标准 ACP JSON-RPC 2.0 over stdio）。
+//! xAI Grok Build CLI Runtime 适配器（`grok --no-auto-update agent stdio` v3 长驻热会话 + 受管 `$GROK_HOME` Overlay）。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
-use zf_contracts::zeroflow_runtime::adapter::{
-    self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
-};
+use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, ModelDescriptor,
-    RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TransportMode,
+    EnvPair, HookCapabilities, ModelDescriptor, PermissionEnforcement, PermissionModeDescriptor,
+    RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor,
+    SteeringMode, TransportMode,
 };
-use zf_runtime_kit::acp::{probe_acp_catalog, AcpLaunchConfig, AcpSessionHandle, AcpSteerOutcome};
+use zf_runtime_kit::acp::probe_acp_catalog;
+use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
+use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
 use zf_runtime_kit::materialize::render_command_hooks_json;
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
     find_binary_with_extra_dirs, read_cli_version_raw, run_isolated_probe_command,
 };
+use zpf_codec::WitResult;
+use zpf_sdk::prelude::*;
+
+/// Grok Build 候选可执行文件名。
+const GROK_BIN_CANDIDATES: &[&str] = &["grok"];
+const GROK_ALWAYS_APPROVE_MODE: &str = "always-approve";
 
 fn grok_extra_bin_dirs() -> Vec<PathBuf> {
     std::env::var_os("HOME")
@@ -26,23 +30,47 @@ fn grok_extra_bin_dirs() -> Vec<PathBuf> {
         .map(|h| vec![PathBuf::from(h).join(".grok/bin")])
         .unwrap_or_default()
 }
-use zpf_codec::WitResult;
-use zpf_sdk::contract::TypedSender;
-use zpf_sdk::prelude::*;
 
-/// Grok Build 候选可执行文件名。
-const GROK_BIN_CANDIDATES: &[&str] = &["grok"];
+/// Grok Build 启动参数独占的 r4 全放行模式（严禁默认裸传 `--always-approve`）。
+pub fn grok_launch_only_permission_modes() -> Vec<PermissionModeDescriptor> {
+    vec![PermissionModeDescriptor {
+        id: GROK_ALWAYS_APPROVE_MODE.into(),
+        label: "Always Approve".into(),
+        description: Some("始终自动批准工具调用（需重启会话生效）".into()),
+        rank: 4,
+        is_plan: false,
+        enforcement: PermissionEnforcement::Hybrid,
+        requires_restart: true,
+    }]
+}
 
-/// 生成诚实的 Grok Build 运行时能力声明（已通过受管 `$GROK_HOME` Overlay 注入全 4 项原生 Hook）。
-pub fn grok_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
+/// 生成诚实的 Grok Build v3 运行时能力声明（已通过受管 `$GROK_HOME` Overlay 注入全 4 项原生 Hook）。
+pub fn grok_capabilities(
+    supports_reasoning_effort: bool,
+    supports_steering: bool,
+) -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::Acp,
         supports_resume: true,
+        supports_fork: false,
         supports_followup: true,
+        steering: if supports_steering {
+            SteeringMode::InjectLive
+        } else {
+            SteeringMode::None
+        },
         supports_mcp: true,
         supports_tool_policy: true,
         supports_reasoning_effort,
         supports_compact: false,
+        supports_compact_instructions: false,
+        supports_context_usage: false,
+        supports_orthogonal_plan: false,
+        supports_native_subagents: true,
+        supports_stop_subagent: false,
+        supports_live_option_update: true,
+        supports_live_permission_callback: true,
+        supports_user_input_callback: false,
         skill_delivery: SkillDeliveryMode::PromptIndexOnly,
         instructions_each_start: true,
         hooks: HookCapabilities {
@@ -127,9 +155,9 @@ fn link_user_grok_hooks(
 }
 
 /// 构造受管 `GROK_HOME` Overlay 并写入 `hooks/zeroflow-hooks.json`（0600），绝不污染用户 `~/.grok`。
-fn prepare_grok_overlay(req: &ExecRequest) -> std::result::Result<PreparedGrokOverlay, String> {
-    let source_dir = resolve_user_grok_home(&req.env);
-    let raw_stage = req.stage_dir.trim();
+fn prepare_grok_overlay(spec: &SessionOpenSpec) -> std::result::Result<PreparedGrokOverlay, String> {
+    let source_dir = resolve_user_grok_home(&spec.env);
+    let raw_stage = spec.stage_dir.trim();
     let (stage_dir, fallback_guard) = if !raw_stage.is_empty() {
         let dir = PathBuf::from(raw_stage);
         std::fs::create_dir_all(&dir)
@@ -156,8 +184,8 @@ fn prepare_grok_overlay(req: &ExecRequest) -> std::result::Result<PreparedGrokOv
     .map_err(|e| format!("准备 Grok 受管 Overlay 目录失败: {e}"))?;
 
     link_user_grok_hooks(source_dir.as_deref(), overlay.root())?;
-    if !req.hooks.is_empty() {
-        let hooks_json = render_command_hooks_json(&req.hooks);
+    if !spec.hooks.is_empty() {
+        let hooks_json = render_command_hooks_json(&spec.hooks);
         let bytes = serde_json::to_vec_pretty(&hooks_json)
             .map_err(|e| format!("序列化 Grok hooks JSON 失败: {e}"))?;
         overlay
@@ -165,7 +193,7 @@ fn prepare_grok_overlay(req: &ExecRequest) -> std::result::Result<PreparedGrokOv
             .map_err(|e| format!("写入 Grok Overlay hooks/zeroflow-hooks.json 失败: {e}"))?;
     }
 
-    let mut env = dedup_env_pairs(&req.env);
+    let mut env = dedup_env_pairs(&spec.env);
     upsert_env_case_insensitive(
         &mut env,
         "GROK_HOME".into(),
@@ -173,11 +201,11 @@ fn prepare_grok_overlay(req: &ExecRequest) -> std::result::Result<PreparedGrokOv
     );
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "grok-build".into());
     upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "nested".into());
-    let zf_bin = req.tool_policy.zf_bin_path.trim();
+    let zf_bin = spec.tool_policy.zf_bin_path.trim();
     if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
         upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
     }
-    if !req.tool_policy.allow_shell {
+    if !spec.tool_policy.allow_shell {
         upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
     } else if !has_non_empty_env_case_insensitive(&env, "ZF_ALLOW_SHELL") {
         upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
@@ -208,17 +236,17 @@ fn dedup_env_pairs(pairs: &[EnvPair]) -> Vec<(String, String)> {
     out
 }
 
-/// 构造 Grok Build ACP 启动参数：
-/// `grok --no-auto-update agent --always-approve [--effort <level>] [extra_args...] stdio`
+/// 构造 Grok Build ACP 启动参数：彻底删除默认 `--always-approve`，仅当用户显式选中 `always-approve` 模式时才附加。
+/// `grok --no-auto-update agent [--always-approve] [--effort <level>] [extra_args...] stdio`
 pub fn build_grok_acp_args(
+    permission_mode: Option<&str>,
     reasoning_effort: Option<&str>,
     extra_args: &[String],
 ) -> Vec<String> {
-    let mut args = vec![
-        "--no-auto-update".to_string(),
-        "agent".to_string(),
-        "--always-approve".to_string(),
-    ];
+    let mut args = vec!["--no-auto-update".to_string(), "agent".to_string()];
+    if permission_mode.map(str::trim) == Some(GROK_ALWAYS_APPROVE_MODE) {
+        args.push("--always-approve".to_string());
+    }
     if let Some(eff) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--effort".to_string());
         args.push(eff.to_string());
@@ -232,9 +260,13 @@ pub fn build_grok_acp_args(
         "--always-approve",
         "--no-auto-update",
     ];
+    let blocked_eq_prefixes = ["--always-approve=", "--no-auto-update="];
     for arg in extra_args {
         let trimmed = arg.trim();
-        if trimmed.is_empty() || blocked.contains(&trimmed) {
+        if trimmed.is_empty()
+            || blocked.contains(&trimmed)
+            || blocked_eq_prefixes.iter().any(|p| trimmed.starts_with(p))
+        {
             continue;
         }
         args.push(trimmed.to_string());
@@ -281,338 +313,13 @@ pub fn parse_grok_models_text(output: &str) -> Vec<ModelDescriptor> {
             is_default: is_default || rest.ends_with("(default)"),
             default_reasoning_effort: None,
             supported_reasoning_efforts: Vec::new(),
+            options: Vec::new(),
         });
     }
     out
 }
 
-fn compose_initial_prompt(system_prompt: &str, prompt: &str) -> String {
-    let sys = system_prompt.trim();
-    if sys.is_empty() {
-        prompt.to_string()
-    } else {
-        format!("[System Instructions]\n{sys}\n\n[User Task]\n{prompt}")
-    }
-}
-
-struct AcpTurnState {
-    pending_turns: usize,
-    closing: bool,
-    deferred_completed: Option<AgentEvent>,
-    handle: Option<Arc<AcpSessionHandle>>,
-}
-
-impl AcpTurnState {
-    fn new() -> Self {
-        Self {
-            pending_turns: 0,
-            closing: false,
-            deferred_completed: None,
-            handle: None,
-        }
-    }
-}
-
-struct GrokBuildSession {
-    req: ExecRequest,
-    binary: PathBuf,
-    acp_state: Arc<std::sync::Mutex<AcpTurnState>>,
-    state_notify: Arc<Notify>,
-    acp_reap_gate: Arc<AsyncMutex<()>>,
-    cancelled: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
-}
-
-impl GrokBuildSession {
-    fn new(req: ExecRequest, binary: PathBuf) -> Self {
-        Self {
-            req,
-            binary,
-            acp_state: Arc::new(std::sync::Mutex::new(AcpTurnState::new())),
-            state_notify: Arc::new(Notify::new()),
-            acp_reap_gate: Arc::new(AsyncMutex::new(())),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            cancel_notify: Arc::new(Notify::new()),
-        }
-    }
-
-    async fn reap_acp_handle(&self, fallback_handle: Option<Arc<AcpSessionHandle>>) {
-        let _gate = self.acp_reap_gate.lock().await;
-        let handle = {
-            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.closing = true;
-            st.handle.take()
-        }
-        .or(fallback_handle);
-        if let Some(h) = handle {
-            h.shutdown().await;
-        }
-    }
-
-    fn reserve_followup(&self) -> std::result::Result<Arc<AcpSessionHandle>, String> {
-        let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closing {
-            return Err("Grok Build ACP 会话正在关闭，无法追加消息".into());
-        }
-        let Some(handle) = st.handle.clone() else {
-            return Err("Grok Build ACP 会话尚未就绪或已结束".into());
-        };
-        st.pending_turns += 1;
-        Ok(handle)
-    }
-
-    fn rollback_followup(&self) {
-        let should_notify = {
-            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.pending_turns = st.pending_turns.saturating_sub(1);
-            if st.pending_turns == 0 && st.deferred_completed.is_some() {
-                st.closing = true;
-                st.handle = None;
-                true
-            } else {
-                false
-            }
-        };
-        if should_notify {
-            self.state_notify.notify_waiters();
-        }
-    }
-
-    async fn run(&self, out: TypedSender<AgentEvent>) {
-        if self.cancelled.load(Ordering::SeqCst) {
-            let _ = out.end();
-            return;
-        }
-
-        let prepared = match prepare_grok_overlay(&self.req) {
-            Ok(p) => p,
-            Err(err) => {
-                let _ = out.send(&AgentEvent::Failed(err)).await;
-                let _ = out.end();
-                return;
-            }
-        };
-        let env = prepared.env.clone();
-
-        let model = (!self.req.model.trim().is_empty() && self.req.model != "default")
-            .then(|| self.req.model.clone());
-        let effort = self
-            .req
-            .reasoning_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let cfg = AcpLaunchConfig {
-            binary: self.binary.clone(),
-            args: build_grok_acp_args(effort.as_deref(), &self.req.extra_args),
-            cwd: PathBuf::from(&self.req.cwd),
-            env,
-            runtime_name: "grok-build".into(),
-            mcp_servers: self.req.mcp_servers.clone(),
-            tool_policy: self.req.tool_policy.clone(),
-            resume_session_id: self
-                .req
-                .resume_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            model,
-            // 思考等级已通过 CLI `--effort` 传入进程级参数，避免重复触发不支持的 configOptions 降级警告
-            reasoning_effort: None,
-        };
-
-        let initial_prompt = compose_initial_prompt(&self.req.system_prompt, &self.req.prompt);
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
-        let spawn_fut = AcpSessionHandle::spawn(
-            cfg,
-            None,
-            initial_prompt,
-            self.req.attachments.clone(),
-            ev_tx,
-        );
-
-        let handle = {
-            let cancel_notified = self.cancel_notify.notified();
-            tokio::pin!(cancel_notified);
-            cancel_notified.as_mut().enable();
-            if self.cancelled.load(Ordering::SeqCst) {
-                let _ = out.end();
-                return;
-            }
-            tokio::select! {
-                biased;
-                _ = &mut cancel_notified => {
-                    let _ = out.end();
-                    return;
-                }
-                res = spawn_fut => match res {
-                    Ok(h) => Arc::new(h),
-                    Err(err) => {
-                        let _ = out.send(&AgentEvent::Failed(format!("启动 Grok Build ACP 失败: {err}"))).await;
-                        let _ = out.end();
-                        return;
-                    }
-                }
-            }
-        };
-
-        let aborted = {
-            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            if self.cancelled.load(Ordering::SeqCst) || st.closing {
-                true
-            } else {
-                st.pending_turns = 1;
-                st.handle = Some(Arc::clone(&handle));
-                false
-            }
-        };
-        if aborted {
-            self.reap_acp_handle(Some(handle)).await;
-            let _ = out.end();
-            return;
-        }
-
-        loop {
-            let ready_deferred = {
-                let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.pending_turns == 0 && st.deferred_completed.is_some() {
-                    st.closing = true;
-                    st.handle = None;
-                    st.deferred_completed.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(ev) = ready_deferred {
-                let _ = out.send(&ev).await;
-                break;
-            }
-
-            let cancel_notified = self.cancel_notify.notified();
-            tokio::pin!(cancel_notified);
-            cancel_notified.as_mut().enable();
-            let state_notified = self.state_notify.notified();
-            tokio::pin!(state_notified);
-            state_notified.as_mut().enable();
-
-            if self.cancelled.load(Ordering::SeqCst) {
-                break;
-            }
-
-            let maybe_ev = tokio::select! {
-                biased;
-                _ = &mut cancel_notified => break,
-                _ = &mut state_notified => continue,
-                ev = ev_rx.recv() => ev,
-            };
-
-            let Some(ev) = maybe_ev else {
-                break;
-            };
-
-            match ev {
-                AgentEvent::Completed(_) => {
-                    let final_ev = {
-                        let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.pending_turns = st.pending_turns.saturating_sub(1);
-                        if st.pending_turns == 0 {
-                            st.closing = true;
-                            st.handle = None;
-                            st.deferred_completed = None;
-                            Some(ev)
-                        } else {
-                            st.deferred_completed = Some(ev);
-                            None
-                        }
-                    };
-                    if let Some(done) = final_ev {
-                        let _ = out.send(&done).await;
-                        break;
-                    }
-                }
-                AgentEvent::Failed(_) => {
-                    {
-                        let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.closing = true;
-                        st.handle = None;
-                    }
-                    let _ = out.send(&ev).await;
-                    break;
-                }
-                other => {
-                    if out.send(&other).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-
-        self.reap_acp_handle(Some(handle)).await;
-        let _ = out.end();
-    }
-}
-
-#[zpf_sdk::async_trait]
-impl AgentSessionResource for GrokBuildSession {
-    async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
-        self.run(out).await;
-        Ok(())
-    }
-
-    async fn send_followup(
-        &self,
-        message: String,
-        attachments: Vec<AttachmentItem>,
-    ) -> Result<WitResult<(), String>> {
-        let steer_handle = {
-            let st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.closing && st.pending_turns > 0 {
-                st.handle.clone().filter(|h| h.supports_steering())
-            } else {
-                None
-            }
-        };
-        if let Some(handle) = steer_handle {
-            match handle
-                .steer_prompt(message.clone(), attachments.clone())
-                .await
-            {
-                Ok(AcpSteerOutcome::Injected) => return Ok(WitResult::Ok(())),
-                Ok(AcpSteerOutcome::PromptRequired) => {}
-                Err(e) => return Ok(WitResult::Err(e)),
-            }
-        }
-
-        let handle = match self.reserve_followup() {
-            Ok(h) => h,
-            Err(err) => return Ok(WitResult::Err(err)),
-        };
-        match handle.send_prompt(message, attachments).await {
-            Ok(()) => Ok(WitResult::Ok(())),
-            Err(e) => {
-                self.rollback_followup();
-                Ok(WitResult::Err(e))
-            }
-        }
-    }
-
-    async fn interrupt(&self) -> Result<WitResult<(), String>> {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        self.reap_acp_handle(None).await;
-        Ok(WitResult::Ok(()))
-    }
-
-    async fn on_release(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        self.reap_acp_handle(None).await;
-    }
-}
-
-struct GrokBuildRuntimeImpl;
+pub struct GrokBuildRuntimeImpl;
 
 #[zpf_sdk::async_trait]
 impl Adapter for GrokBuildRuntimeImpl {
@@ -639,32 +346,51 @@ impl Adapter for GrokBuildRuntimeImpl {
             None => None,
         };
         let online = bin.is_some() && cli_version.is_some();
+        let launch_only = grok_launch_only_permission_modes();
 
-        let (models, supports_effort) = if online {
-            let b = bin.as_deref().unwrap();
-            let acp_cat = probe_acp_catalog(
-                b,
-                &["--no-auto-update", "agent", "--always-approve", "stdio"],
-                &env_pairs,
-                Duration::from_secs(10),
-            )
-            .await;
-            if let Some(cat) = acp_cat.filter(|c| !c.models.is_empty()) {
-                (cat.models, cat.supports_reasoning_effort)
-            } else if let Some((st, stdout, _)) =
-                run_isolated_probe_command(b, &["models"], &env_pairs, Duration::from_secs(5)).await
-            {
-                if st.success() {
-                    (parse_grok_models_text(&stdout), true)
+        let (models, supports_effort, native_modes, native_default, supports_steering, slash_commands) =
+            if online {
+                let b = bin.as_deref().unwrap();
+                // 被动探测严禁附加 `--always-approve`
+                let acp_cat = probe_acp_catalog(
+                    b,
+                    &["--no-auto-update", "agent", "stdio"],
+                    &env_pairs,
+                    Duration::from_secs(10),
+                )
+                .await;
+                let (acp_models, acp_effort, modes, def_mode, steering, cmds) = match acp_cat {
+                    Some(cat) => (
+                        cat.models,
+                        cat.supports_reasoning_effort,
+                        cat.permission_modes,
+                        cat.default_permission_mode,
+                        cat.supports_steering,
+                        cat.slash_commands,
+                    ),
+                    None => (Vec::new(), true, Vec::new(), None, false, Vec::new()),
+                };
+                let final_models = if !acp_models.is_empty() {
+                    acp_models
+                } else if let Some((st, stdout, _)) =
+                    run_isolated_probe_command(b, &["models"], &env_pairs, Duration::from_secs(5))
+                        .await
+                {
+                    if st.success() {
+                        parse_grok_models_text(&stdout)
+                    } else {
+                        Vec::new()
+                    }
                 } else {
-                    (Vec::new(), true)
-                }
+                    Vec::new()
+                };
+                (final_models, acp_effort, modes, def_mode, steering, cmds)
             } else {
-                (Vec::new(), true)
-            }
-        } else {
-            (Vec::new(), true)
-        };
+                (Vec::new(), true, Vec::new(), None, false, Vec::new())
+            };
+
+        let (permission_modes, default_permission_mode) =
+            resolve_acp_permission_modes_with_fallback(native_modes, native_default, &launch_only);
 
         Ok(RuntimeInfo {
             id: "grok-build".into(),
@@ -679,9 +405,11 @@ impl Adapter for GrokBuildRuntimeImpl {
             } else {
                 "未检测到 grok CLI".into()
             }),
-            capabilities: grok_capabilities(supports_effort),
+            capabilities: grok_capabilities(supports_effort, supports_steering),
+            permission_modes,
+            default_permission_mode,
             models,
-            slash_commands: Vec::new(),
+            slash_commands,
         })
     }
 
@@ -694,21 +422,72 @@ impl Adapter for GrokBuildRuntimeImpl {
         Ok(Vec::new())
     }
 
-    async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        let env_pairs = dedup_env_pairs(&req.env);
-        let Some(binary) =
-            find_binary_with_extra_dirs(
-                req.binary_path.as_deref(),
-                GROK_BIN_CANDIDATES,
-                &env_pairs,
-                &grok_extra_bin_dirs(),
-            )
-        else {
+    async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
+        let env_pairs = dedup_env_pairs(&spec.env);
+        let Some(binary) = find_binary_with_extra_dirs(
+            spec.binary_path.as_deref(),
+            GROK_BIN_CANDIDATES,
+            &env_pairs,
+            &grok_extra_bin_dirs(),
+        ) else {
             return Ok(WitResult::Err("未在本机 PATH 中找到 `grok` CLI".into()));
         };
-        Ok(WitResult::Ok(AgentSession::local(GrokBuildSession::new(
-            req, binary,
-        ))))
+
+        let prepared = match prepare_grok_overlay(&spec) {
+            Ok(p) => p,
+            Err(err) => return Ok(WitResult::Err(err)),
+        };
+
+        let effort = spec
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let args = build_grok_acp_args(
+            spec.permission_mode.as_deref(),
+            effort.as_deref(),
+            &spec.extra_args,
+        );
+        let env = prepared.env.clone();
+        let launched_always = (spec.permission_mode.as_deref().map(str::trim)
+            == Some(GROK_ALWAYS_APPROVE_MODE))
+        .then(|| GROK_ALWAYS_APPROVE_MODE.to_string());
+        let model = (!spec.model.trim().is_empty() && spec.model != "default")
+            .then(|| spec.model.clone());
+        let cfg = AcpWarmConfig {
+            binary,
+            args,
+            cwd: PathBuf::from(&spec.cwd),
+            env,
+            runtime_name: "grok-build".into(),
+            mcp_servers: spec.mcp_servers,
+            tool_policy: spec.tool_policy,
+            resume_session_id: spec
+                .resume_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            model,
+            // 记录启动时的 CLI `--effort`，运行期传相同值可 no-op，切换不同值且 ACP 不支持热切时返回 RequiresRestart
+            reasoning_effort: effort,
+            permission_mode: spec.permission_mode,
+            interaction_mode: spec.interaction_mode,
+            extra_options: spec.extra_options,
+            system_prompt: Some(spec.system_prompt),
+            prepend_system_prompt_on_first_turn: true,
+            around_session_open: None,
+            launch_only_modes: grok_launch_only_permission_modes(),
+            launched_with_restart_only_mode: launched_always,
+            effort_requires_restart_if_unsupported_live: true,
+            resource_guard: Some(Box::new(prepared)),
+        };
+
+        match AcpWarmSession::open(cfg).await {
+            Ok(session) => Ok(WitResult::Ok(AgentSession::local(session))),
+            Err(err) => Ok(WitResult::Err(format!("启动 Grok Build ACP 失败: {err}"))),
+        }
     }
 }
 
@@ -740,19 +519,46 @@ impl Plugin for GrokBuildRuntimePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zf_contracts::zeroflow_runtime::types::{
+        InteractionMode, OptionPatch, OptionUpdateOutcome, PermissionReplyDecision, ToolPolicySpec,
+        TurnRequest,
+    };
+    use zf_runtime_kit::contract_test::{run_adapter_contract_suite, ContractFixture};
 
     #[test]
-    fn grok_args_place_effort_before_stdio_subcommand() {
-        let args = build_grok_acp_args(Some("high"), &["--no-leader".into(), "stdio".into()]);
+    fn grok_args_omit_always_approve_by_default_and_place_effort_before_stdio() {
+        let default_args = build_grok_acp_args(
+            None,
+            Some("high"),
+            &[
+                "--always-approve".into(),
+                "--always-approve=true".into(),
+                "--no-auto-update=false".into(),
+                "--no-leader".into(),
+                "stdio".into(),
+            ],
+        );
         assert_eq!(
-            args,
+            default_args,
+            vec![
+                "--no-auto-update",
+                "agent",
+                "--effort",
+                "high",
+                "--no-leader",
+                "stdio"
+            ]
+        );
+
+        let r4_args = build_grok_acp_args(Some("always-approve"), Some("high"), &[]);
+        assert_eq!(
+            r4_args,
             vec![
                 "--no-auto-update",
                 "agent",
                 "--always-approve",
                 "--effort",
                 "high",
-                "--no-leader",
                 "stdio"
             ]
         );
@@ -767,5 +573,263 @@ mod tests {
         assert!(!models[0].is_default);
         assert_eq!(models[1].id, "magpie/auto/gemini-4-neon");
         assert!(models[1].is_default);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_passes_v3_contract_suite_without_default_always_approve() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let args_log = tmp.path().join("grok-args.log");
+        let fake_grok = tmp.path().join("grok");
+        std::fs::write(
+            &fake_grok,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+with open({log:?}, "a") as f:
+    f.write(" ".join(args) + "\n")
+if args == ["--version"]:
+    print("grok 0.8.0")
+    sys.exit(0)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {{}})
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"_meta":{{"modelState":{{"availableModels":[{{"modelId":"grok-4.6","name":"Grok 4.6"}}]}}}}}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"grok-s1"}}}}), flush=True)
+    elif method in ("session/set_model", "session/set_config_option", "session/close"):
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text == "perm":
+            print(json.dumps({{"jsonrpc":"2.0","id":801,"method":"session/request_permission","params":{{"sessionId":"grok-s1","toolCall":{{"toolCallId":"c1","name":"Bash","kind":"execute","rawInput":{{"command":"echo grok"}}}},"options":[{{"optionId":"always","kind":"allow_always"}},{{"optionId":"once","kind":"allow_once"}},{{"optionId":"deny","kind":"reject_once"}}]}}}}), flush=True)
+            rep = json.loads(sys.stdin.readline())
+            assert rep["result"]["outcome"]["optionId"] == "once"
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+        elif text == "subagent":
+            print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"grok-s1","update":{{"sessionUpdate":"subagent_update","subagentId":"grok-sub","title":"Sub","status":"completed"}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+        elif text == "interrupt":
+            for cl in sys.stdin:
+                if json.loads(cl.strip()).get("method") == "session/cancel":
+                    print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"cancelled"}}}}), flush=True)
+                    break
+        else:
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                log = args_log.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        struct GrokTestWrapper {
+            bin: PathBuf,
+        }
+        #[zpf_sdk::async_trait]
+        impl Adapter for GrokTestWrapper {
+            async fn probe(&self) -> Result<RuntimeInfo> {
+                GrokBuildRuntimeImpl
+                    .probe_with_config(Some(self.bin.display().to_string()), vec![])
+                    .await
+            }
+            async fn probe_with_config(
+                &self,
+                binary_path: Option<String>,
+                env: Vec<EnvPair>,
+            ) -> Result<RuntimeInfo> {
+                GrokBuildRuntimeImpl
+                    .probe_with_config(binary_path, env)
+                    .await
+            }
+            async fn probe_commands(
+                &self,
+                cwd: Option<String>,
+                binary_path: Option<String>,
+                env: Vec<EnvPair>,
+            ) -> Result<Vec<SlashCommandDescriptor>> {
+                GrokBuildRuntimeImpl
+                    .probe_commands(cwd, binary_path, env)
+                    .await
+            }
+            async fn open_session(
+                &self,
+                mut spec: SessionOpenSpec,
+            ) -> Result<WitResult<AgentSession, String>> {
+                spec.binary_path = Some(self.bin.display().to_string());
+                GrokBuildRuntimeImpl.open_session(spec).await
+            }
+        }
+
+        let adapter = GrokTestWrapper { bin: fake_grok };
+        let open_spec = SessionOpenSpec {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: tmp.path().join("stage").display().to_string(),
+            model: "grok-4.6".into(),
+            reasoning_effort: None,
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            binary_path: None,
+            extra_args: vec![],
+            system_prompt: String::new(),
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+        };
+        let mk = |p: &str| TurnRequest {
+            prompt: p.into(),
+            attachments: vec![],
+            model_override: None,
+            reasoning_effort_override: None,
+            permission_mode_override: None,
+            interaction_mode_override: None,
+            system_note: None,
+        };
+        let mut fixture = ContractFixture::new(
+            open_spec,
+            mk("t1"),
+            mk("t2"),
+            OptionPatch {
+                model: None,
+                reasoning_effort: None,
+                permission_mode: Some(GROK_ALWAYS_APPROVE_MODE.into()),
+                interaction_mode: None,
+                extra_options: vec![],
+            },
+        );
+        fixture.expected_permission_mode_ids = vec![
+            "ask".into(),
+            "accept-edits".into(),
+            "full-access".into(),
+            GROK_ALWAYS_APPROVE_MODE.into(),
+        ];
+        fixture.expected_option_outcome = Some(OptionUpdateOutcome::RequiresRestart);
+        fixture.permission_turn = Some(mk("perm"));
+        fixture.permission_reply_decision = PermissionReplyDecision::AllowSession;
+        fixture.subagent_turn = Some(mk("subagent"));
+        fixture.interrupt_turn = Some(mk("interrupt"));
+
+        run_adapter_contract_suite(&adapter, fixture)
+            .await
+            .expect("grok-build 插件必须通过全部 5 项标准契约测试");
+
+        let logged = std::fs::read_to_string(&args_log).unwrap();
+        assert!(
+            !logged.contains("--always-approve"),
+            "探测与默认会话绝不得传递 --always-approve: {logged}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_same_effort_update_options_does_not_require_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_grok = tmp.path().join("grok");
+        std::fs::write(
+            &fake_grok,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"grok-eff-1"}}), flush=True)
+    elif method in ("session/set_model", "session/set_config_option", "session/close"):
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let spec = SessionOpenSpec {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: tmp.path().join("stage").display().to_string(),
+            model: "grok-4.6".into(),
+            reasoning_effort: Some("high".into()),
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            binary_path: Some(fake_grok.display().to_string()),
+            extra_args: vec![],
+            system_prompt: String::new(),
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+        };
+
+        let sess = match GrokBuildRuntimeImpl.open_session(spec).await.unwrap() {
+            WitResult::Ok(s) => s,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+
+        let same = sess
+            .update_options(
+                OptionPatch {
+                    model: None,
+                    reasoning_effort: Some("high".into()),
+                    permission_mode: None,
+                    interaction_mode: None,
+                    extra_options: vec![],
+                },
+                zpf_sdk::InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(same, WitResult::Ok(OptionUpdateOutcome::AppliedLive)));
+
+        let changed = sess
+            .update_options(
+                OptionPatch {
+                    model: None,
+                    reasoning_effort: Some("low".into()),
+                    permission_mode: None,
+                    interaction_mode: None,
+                    extra_options: vec![],
+                },
+                zpf_sdk::InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            changed,
+            WitResult::Ok(OptionUpdateOutcome::RequiresRestart)
+        ));
+
+        let _ = sess.close(zpf_sdk::InvokeOpts::default()).await.unwrap();
     }
 }

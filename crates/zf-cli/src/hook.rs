@@ -18,7 +18,7 @@ use zf_contracts::hook_rules::{
 };
 use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse};
 use zf_contracts::prompts::{render_prompt, HookAdvisoryVm, PromptTemplate};
-use zf_host::send_ipc_request;
+use zf_host::{send_ipc_request, send_ipc_request_unbounded, UnboundedIpcOutcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookEventKind {
@@ -310,7 +310,8 @@ async fn handle_pre_tool(payload: &Value, env: &HookEnvContext) -> Value {
         }
     }
 
-    // 2. 可选同步咨询宿主 IPC（执行 ZPF `zeroflow:hook` 扩展插件策略与 flow security_floor）
+    // 2. 同步咨询宿主 IPC（执行核心双闸门、ZPF 扩展 `tool:before` 与 `PermissionGateway` 实时阻塞审批）
+    // 对齐 ADR-006：建连阶段有界超时（5s），请求发出后的审批等待无短超时上限，且宿主断连/EOF 时立即唤醒并 fail-closed 拒绝。
     if let (Some(sock), Some(tok)) = (&env.socket, &env.token) {
         let req = IpcEnvelope {
             token: tok.clone(),
@@ -320,15 +321,31 @@ async fn handle_pre_tool(payload: &Value, env: &HookEnvContext) -> Value {
                 call_id,
             },
         };
-        if let Ok(Ok(IpcResponse::Ok { data })) =
-            tokio::time::timeout(Duration::from_millis(1500), send_ipc_request(sock, &req)).await
-        {
-            if data.get("decision").and_then(|v| v.as_str()) == Some("deny") {
-                let reason = data
-                    .get("reason")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("ZeroFlow 安全策略拦截了该工具调用");
-                return format_pre_tool_deny(env.output_format, reason);
+        match send_ipc_request_unbounded(sock, &req, Duration::from_secs(5)).await {
+            UnboundedIpcOutcome::Response(IpcResponse::Ok { data }) => {
+                if data.get("decision").and_then(|v| v.as_str()) == Some("deny") {
+                    let reason = data
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ZeroFlow 安全策略拦截了该工具调用");
+                    return format_pre_tool_deny(env.output_format, reason);
+                }
+            }
+            UnboundedIpcOutcome::Response(IpcResponse::Err { message, .. }) => {
+                return format_pre_tool_deny(
+                    env.output_format,
+                    &format!("ZeroFlow 宿主实时审批返回错误，已按 fail-closed 拦截：{message}"),
+                );
+            }
+            UnboundedIpcOutcome::Response(_) => {}
+            UnboundedIpcOutcome::DisconnectedDuringWait(detail) => {
+                return format_pre_tool_deny(
+                    env.output_format,
+                    &format!("与 ZeroFlow 宿主的实时审批连接已中断，已按 fail-closed 取消操作：{detail}"),
+                );
+            }
+            UnboundedIpcOutcome::ConnectUnavailable => {
+                // 离线或宿主守护进程未监听时保留第 1 步本地快速闸门结果
             }
         }
     }
@@ -1389,5 +1406,124 @@ mod tests {
         )
         .await;
         assert_eq!(allow_stage, json!({}));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_tool_ipc_waits_for_approval_without_short_timeout_and_fails_closed_on_disconnect() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+        use tokio::sync::oneshot;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("hook-approval.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (seen_allow_tx, seen_allow_rx) = oneshot::channel::<()>();
+        let (release_allow_tx, release_allow_rx) = oneshot::channel::<()>();
+        let (seen_deny_tx, seen_deny_rx) = oneshot::channel::<()>();
+        let (release_deny_tx, release_deny_rx) = oneshot::channel::<()>();
+        let (seen_eof_tx, seen_eof_rx) = oneshot::channel::<()>();
+        let (release_eof_tx, release_eof_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // 连接 1：模拟挂起等待人类批准后返回 allow
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(stream);
+            let mut br = BufReader::new(r);
+            let mut line = String::new();
+            br.read_line(&mut line).await.unwrap();
+            let _ = seen_allow_tx.send(());
+            let _ = release_allow_rx.await;
+            let resp = serde_json::to_string(&IpcResponse::Ok {
+                data: json!({ "decision": "allow" }),
+            })
+            .unwrap();
+            w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+
+            // 连接 2：模拟挂起等待人类拒绝带反馈后返回 deny
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(stream);
+            let mut br = BufReader::new(r);
+            let mut line = String::new();
+            br.read_line(&mut line).await.unwrap();
+            let _ = seen_deny_tx.send(());
+            let _ = release_deny_rx.await;
+            let resp = serde_json::to_string(&IpcResponse::Ok {
+                data: json!({ "decision": "deny", "reason": "请改用 yarn" }),
+            })
+            .unwrap();
+            w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+
+            // 连接 3：模拟等待审批期间宿主断线（直接关闭流触发 EOF）
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, w) = tokio::io::split(stream);
+            let mut br = BufReader::new(r);
+            let mut line = String::new();
+            br.read_line(&mut line).await.unwrap();
+            let _ = seen_eof_tx.send(());
+            let _ = release_eof_rx.await;
+            drop(br);
+            drop(w);
+        });
+
+        let mut env = local_env();
+        env.socket = Some(sock_path.display().to_string());
+        env.token = Some("tok-hook-wait".into());
+        env.output_format = HookOutputFormat::Flat;
+
+        // 1) 挂起等待人类放行
+        let env1 = env.clone();
+        let t1 = tokio::spawn(async move {
+            execute_hook_event(
+                HookEventKind::PreTool,
+                r#"{"tool_name":"Bash","tool_input":{"command":"cargo test"}}"#,
+                &env1,
+            )
+            .await
+        });
+        seen_allow_rx.await.unwrap();
+        assert!(!t1.is_finished(), "宿主尚未裁决前 HookPreTool 必须持续挂起等待");
+        let _ = release_allow_tx.send(());
+        assert_eq!(t1.await.unwrap(), json!({}));
+
+        // 2) 挂起等待人类带反馈拒绝
+        let env2 = env.clone();
+        let t2 = tokio::spawn(async move {
+            execute_hook_event(
+                HookEventKind::PreTool,
+                r#"{"tool_name":"Bash","tool_input":{"command":"npm install foo"}}"#,
+                &env2,
+            )
+            .await
+        });
+        seen_deny_rx.await.unwrap();
+        let _ = release_deny_tx.send(());
+        let deny_out = t2.await.unwrap();
+        assert_eq!(deny_out["decision"], "deny");
+        assert_eq!(deny_out["reason"], "请改用 yarn");
+
+        // 3) 宿主中途断线（EOF）时立即唤醒并按 fail-closed 拒绝
+        let env3 = env.clone();
+        let t3 = tokio::spawn(async move {
+            execute_hook_event(
+                HookEventKind::PreTool,
+                r#"{"tool_name":"Bash","tool_input":{"command":"cargo build"}}"#,
+                &env3,
+            )
+            .await
+        });
+        seen_eof_rx.await.unwrap();
+        let _ = release_eof_tx.send(());
+        let eof_out = t3.await.unwrap();
+        assert_eq!(eof_out["decision"], "deny");
+        assert!(
+            eof_out["reason"].as_str().unwrap_or("").contains("中断"),
+            "宿主断线后必须返回 fail-closed 拒绝原因，实际: {eof_out}"
+        );
+
+        server.await.unwrap();
     }
 }

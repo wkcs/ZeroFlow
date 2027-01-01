@@ -7,7 +7,9 @@
 
 use zf_contracts::dsl::EffectiveNodeConfig;
 use zf_contracts::prompts::{render_prompt, CrossRuntimeHandoffVm, PromptTemplate};
-use zf_contracts::zeroflow_runtime::types::{EnvPair, ExecRequest, ToolPolicySpec};
+use zf_contracts::zeroflow_runtime::types::{
+    EnvPair, InteractionMode, SessionOpenSpec, ToolPolicySpec, TurnRequest,
+};
 
 use crate::session_handoff::{
     build_snapshot_markdown, build_universal_state_header, display_runtime_name,
@@ -121,14 +123,14 @@ pub fn build_briefing_prompt(input: &BuildHandoffInput<'_>) -> String {
     prompt
 }
 
-/// 构造无工具、无 MCP/Hook/Skill 的轻量单轮简报提炼 `ExecRequest`。
-pub fn build_briefing_exec_request(
+/// 构造无工具、无 MCP/Hook/Skill 的轻量单轮简报提炼 `SessionOpenSpec` 与 `TurnRequest`。
+pub fn build_briefing_session_request(
     cwd: &str,
     stage_dir: &str,
     eff: &EffectiveNodeConfig,
     system_prompt: &str,
     prompt: &str,
-) -> ExecRequest {
+) -> (SessionOpenSpec, TurnRequest) {
     let env: Vec<EnvPair> = eff
         .env
         .iter()
@@ -137,16 +139,17 @@ pub fn build_briefing_exec_request(
             value: value.clone(),
         })
         .collect();
-    ExecRequest {
+    let open_spec = SessionOpenSpec {
         cwd: cwd.to_string(),
         stage_dir: stage_dir.to_string(),
         model: eff.model.clone().unwrap_or_default(),
         reasoning_effort: None,
+        permission_mode: None,
+        interaction_mode: InteractionMode::Default,
+        extra_options: Vec::new(),
         binary_path: eff.binary_path.clone(),
         extra_args: eff.extra_args.clone(),
         system_prompt: system_prompt.to_string(),
-        prompt: prompt.to_string(),
-        attachments: Vec::new(),
         env,
         mcp_servers: Vec::new(),
         hooks: Vec::new(),
@@ -159,7 +162,17 @@ pub fn build_briefing_exec_request(
             zf_bin_path: String::new(),
         },
         resume_session_id: None,
-    }
+    };
+    let turn_req = TurnRequest {
+        prompt: prompt.to_string(),
+        attachments: Vec::new(),
+        model_override: None,
+        reasoning_effort_override: None,
+        permission_mode_override: None,
+        interaction_mode_override: None,
+        system_note: None,
+    };
+    (open_spec, turn_req)
 }
 
 /// 清洗并校验模型输出的交接简报正文（剥离外层代码围栏，过短返回 `None`，过长安全截断）。

@@ -48,6 +48,8 @@ export interface AgentStreamDeltaPayload {
   tool_name?: string | null;
   tool_input?: string | null;
   is_error?: boolean | null;
+  /** 归属的原生子代理 ID（携带此字段的高频流事件路由至独立子分片存储） */
+  subagent_id?: string | null;
   content: string;
 }
 
@@ -91,6 +93,16 @@ export type WorkEntryItem =
       node_key: string;
       message: string;
       status: "running" | "done" | "error";
+    }
+  | {
+      kind: "subagent";
+      id: string;
+      subagent_id: string;
+      title: string;
+      role_label?: string | null;
+      model_id?: string | null;
+      status: string;
+      tool_calls_count?: number;
     };
 
 export interface LiveStreamingTurn {
@@ -342,7 +354,17 @@ type RawWorkEntry =
   | { entry_kind: "thinking"; id?: string; content: string; duration_s?: number }
   | { entry_kind: "tool"; tool: ToolCallItem }
   | { entry_kind: "text"; id?: string; content: string }
-  | { entry_kind: "system"; id?: string; content: string; is_error?: boolean };
+  | { entry_kind: "system"; id?: string; content: string; is_error?: boolean }
+  | {
+      entry_kind: "subagent";
+      id?: string;
+      subagent_id: string;
+      title: string;
+      role_label?: string | null;
+      model_id?: string | null;
+      status: string;
+      tool_calls_count?: number;
+    };
 
 interface RawMetadata {
   thinking?: ThinkingBlockData;
@@ -563,6 +585,18 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
           id: entry.id ?? `sys-${item.id}-${idx}`,
           content: entry.content ?? "",
           isError: Boolean(entry.is_error),
+        };
+      }
+      if (entry.entry_kind === "subagent") {
+        return {
+          kind: "subagent",
+          id: entry.id ?? `sub-${entry.subagent_id}`,
+          subagent_id: entry.subagent_id,
+          title: entry.title,
+          role_label: entry.role_label ?? null,
+          model_id: entry.model_id ?? null,
+          status: entry.status,
+          tool_calls_count: entry.tool_calls_count ?? 0,
         };
       }
       return {

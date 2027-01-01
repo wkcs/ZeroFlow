@@ -229,7 +229,25 @@ export function applyDeltaBatchToLiveTurn(
 }
 
 export function isOrchestratorDelta(d: AgentStreamDeltaPayload): boolean {
+  if (d.subagent_id?.trim()) return false;
   return d.channel === "orchestrator" || d.node_key === "_orchestrator";
+}
+
+/** 判断是否为携带 `subagent_id` 的高频原生子代理明细流事件（仅路由至子分片，绝不唤醒父时间线）。 */
+export function isNativeSubagentStreamDelta(d: AgentStreamDeltaPayload): boolean {
+  const sid = d.subagent_id?.trim();
+  if (!sid) return false;
+  return (
+    d.role === "thinking" ||
+    d.role === "assistant" ||
+    d.role === "tool_call" ||
+    d.role === "tool_result"
+  );
+}
+
+/** 判断是否为原生子代理生命周期汇总事件（用于更新父会话 `nativeSubagentRuns` 摘要及合并临时 ID）。 */
+export function isSubagentLifecycleDelta(d: AgentStreamDeltaPayload): boolean {
+  return d.role === "subagent_lifecycle";
 }
 
 /**

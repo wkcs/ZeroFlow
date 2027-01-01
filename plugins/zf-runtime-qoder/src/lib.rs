@@ -1,22 +1,26 @@
-//! Qoder CLI Runtime 适配器（`qodercli --yolo --acp`，基于标准 ACP JSON-RPC 2.0 over stdio）。
+//! Qoder CLI Runtime 适配器（`qodercli --acp` v3 长驻热会话 + 受管 `QODER_CONFIG_DIR` Overlay）。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
-use zf_contracts::zeroflow_runtime::adapter::{
-    self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
-};
+use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, RuntimeCapability,
-    RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TransportMode,
+    EnvPair, HookCapabilities, PermissionEnforcement, PermissionModeDescriptor, RuntimeCapability,
+    RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode,
+    TransportMode,
 };
-use zf_runtime_kit::acp::{probe_acp_catalog, AcpLaunchConfig, AcpSessionHandle, AcpSteerOutcome};
+use zf_runtime_kit::acp::probe_acp_catalog;
+use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
+use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
 use zf_runtime_kit::materialize::merge_settings_json_with_command_hooks;
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{find_binary_with_extra_dirs, read_cli_version_raw};
+use zpf_codec::WitResult;
+use zpf_sdk::prelude::*;
+
+/// Qoder CLI 候选可执行文件名（兼容国际版 `qodercli` 与国内版 `qoderclicn`）。
+const QODER_BIN_CANDIDATES: &[&str] = &["qodercli", "qoderclicn"];
+const QODER_YOLO_MODE: &str = "yolo";
 
 /// 基于用户主目录生成 Qoder CLI 的额外搜索目录。
 /// Windows 官方安装器采用嵌套布局：`~/.qoder/bin/qodercli/qodercli.exe`（`qodercli` 是目录），
@@ -37,23 +41,47 @@ fn qoder_extra_bin_dirs() -> Vec<PathBuf> {
         .map(|h| qoder_extra_bin_dirs_from_home(&PathBuf::from(h)))
         .unwrap_or_default()
 }
-use zpf_codec::WitResult;
-use zpf_sdk::contract::TypedSender;
-use zpf_sdk::prelude::*;
 
-/// Qoder CLI 候选可执行文件名（兼容国际版 `qodercli` 与国内版 `qoderclicn`）。
-const QODER_BIN_CANDIDATES: &[&str] = &["qodercli", "qoderclicn"];
+/// Qoder 启动参数独占的 r4 全放行模式（严禁默认裸传 `--yolo`）。
+pub fn qoder_launch_only_permission_modes() -> Vec<PermissionModeDescriptor> {
+    vec![PermissionModeDescriptor {
+        id: QODER_YOLO_MODE.into(),
+        label: "YOLO".into(),
+        description: Some("跳过全部权限确认（需重启会话生效）".into()),
+        rank: 4,
+        is_plan: false,
+        enforcement: PermissionEnforcement::Hybrid,
+        requires_restart: true,
+    }]
+}
 
-/// 生成诚实的 Qoder CLI 运行时能力声明（已通过受管 `QODER_CONFIG_DIR` Overlay 注入原生 Hook）。
-pub fn qoder_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
+/// 生成诚实的 Qoder CLI v3 运行时能力声明。
+pub fn qoder_capabilities(
+    supports_reasoning_effort: bool,
+    supports_steering: bool,
+) -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::Acp,
         supports_resume: true,
+        supports_fork: false,
         supports_followup: true,
+        steering: if supports_steering {
+            SteeringMode::InjectLive
+        } else {
+            SteeringMode::None
+        },
         supports_mcp: true,
         supports_tool_policy: true,
         supports_reasoning_effort,
         supports_compact: false,
+        supports_compact_instructions: false,
+        supports_context_usage: false,
+        supports_orthogonal_plan: false,
+        supports_native_subagents: true,
+        supports_stop_subagent: false,
+        supports_live_option_update: true,
+        supports_live_permission_callback: true,
+        supports_user_input_callback: false,
         skill_delivery: SkillDeliveryMode::PromptIndexOnly,
         instructions_each_start: true,
         hooks: HookCapabilities {
@@ -114,7 +142,7 @@ fn resolve_user_qoder_dir(req_env: &[EnvPair], is_cn: bool) -> Option<PathBuf> {
 
 /// 构造受管 `QODER_CONFIG_DIR` Overlay，只读合并用户 `settings.json` 与 ZeroFlow 受管 `hooks`。
 fn prepare_qoder_overlay(
-    req: &ExecRequest,
+    spec: &SessionOpenSpec,
     binary: &PathBuf,
 ) -> std::result::Result<PreparedQoderOverlay, String> {
     let is_cn = is_qoder_cn_binary(binary);
@@ -123,8 +151,8 @@ fn prepare_qoder_overlay(
     } else {
         "QODER_CONFIG_DIR"
     };
-    let source_dir = resolve_user_qoder_dir(&req.env, is_cn);
-    let raw_stage = req.stage_dir.trim();
+    let source_dir = resolve_user_qoder_dir(&spec.env, is_cn);
+    let raw_stage = spec.stage_dir.trim();
     let (stage_dir, fallback_guard) = if !raw_stage.is_empty() {
         let dir = PathBuf::from(raw_stage);
         std::fs::create_dir_all(&dir)
@@ -154,14 +182,14 @@ fn prepare_qoder_overlay(
         .as_ref()
         .and_then(|src| std::fs::read_to_string(src.join("settings.json")).ok());
     let merged_settings =
-        merge_settings_json_with_command_hooks(user_settings_raw.as_deref(), &req.hooks);
+        merge_settings_json_with_command_hooks(user_settings_raw.as_deref(), &spec.hooks);
     let merged_bytes = serde_json::to_vec_pretty(&merged_settings)
         .map_err(|e| format!("序列化 Qoder Overlay settings.json 失败: {e}"))?;
     overlay
         .write_atomic_0600("settings.json", &merged_bytes)
         .map_err(|e| format!("写入 Qoder Overlay settings.json 失败: {e}"))?;
 
-    let mut env = dedup_env_pairs(&req.env);
+    let mut env = dedup_env_pairs(&spec.env);
     upsert_env_case_insensitive(
         &mut env,
         config_var.into(),
@@ -169,11 +197,11 @@ fn prepare_qoder_overlay(
     );
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "qoder".into());
     upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "nested".into());
-    let zf_bin = req.tool_policy.zf_bin_path.trim();
+    let zf_bin = spec.tool_policy.zf_bin_path.trim();
     if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
         upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
     }
-    if !req.tool_policy.allow_shell {
+    if !spec.tool_policy.allow_shell {
         upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
     } else if !has_non_empty_env_case_insensitive(&env, "ZF_ALLOW_SHELL") {
         upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
@@ -204,15 +232,20 @@ fn dedup_env_pairs(pairs: &[EnvPair]) -> Vec<(String, String)> {
     out
 }
 
-/// 构造 Qoder ACP 启动参数（过滤冲突的 `--acp` / `acp` / `--yolo` 避免破坏协议契约）。
-pub fn build_qoder_acp_args(extra_args: &[String]) -> Vec<String> {
-    let mut args = vec!["--yolo".to_string(), "--acp".to_string()];
+/// 构造 Qoder ACP 启动参数：彻底删除默认 `--yolo`，仅当用户显式选中 `yolo` 模式时才附加。
+pub fn build_qoder_acp_args(permission_mode: Option<&str>, extra_args: &[String]) -> Vec<String> {
+    let mut args = vec!["--acp".to_string()];
+    if permission_mode.map(str::trim) == Some(QODER_YOLO_MODE) {
+        args.push("--yolo".to_string());
+    }
+    let blocked_eq_prefixes = ["--acp=", "--yolo="];
     for arg in extra_args {
         let trimmed = arg.trim();
         if trimmed.is_empty()
             || trimmed == "--acp"
             || trimmed == "acp"
             || trimmed == "--yolo"
+            || blocked_eq_prefixes.iter().any(|p| trimmed.starts_with(p))
         {
             continue;
         }
@@ -221,332 +254,7 @@ pub fn build_qoder_acp_args(extra_args: &[String]) -> Vec<String> {
     args
 }
 
-/// 将系统提示词作为前置指令拼入首轮 prompt（ACP `session/new` 无独立 system prompt 参数）。
-fn compose_initial_prompt(system_prompt: &str, prompt: &str) -> String {
-    let sys = system_prompt.trim();
-    if sys.is_empty() {
-        prompt.to_string()
-    } else {
-        format!("[System Instructions]\n{sys}\n\n[User Task]\n{prompt}")
-    }
-}
-
-struct AcpTurnState {
-    pending_turns: usize,
-    closing: bool,
-    deferred_completed: Option<AgentEvent>,
-    handle: Option<Arc<AcpSessionHandle>>,
-}
-
-impl AcpTurnState {
-    fn new() -> Self {
-        Self {
-            pending_turns: 0,
-            closing: false,
-            deferred_completed: None,
-            handle: None,
-        }
-    }
-}
-
-struct QoderSession {
-    req: ExecRequest,
-    binary: PathBuf,
-    acp_state: Arc<std::sync::Mutex<AcpTurnState>>,
-    state_notify: Arc<Notify>,
-    acp_reap_gate: Arc<AsyncMutex<()>>,
-    cancelled: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
-}
-
-impl QoderSession {
-    fn new(req: ExecRequest, binary: PathBuf) -> Self {
-        Self {
-            req,
-            binary,
-            acp_state: Arc::new(std::sync::Mutex::new(AcpTurnState::new())),
-            state_notify: Arc::new(Notify::new()),
-            acp_reap_gate: Arc::new(AsyncMutex::new(())),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            cancel_notify: Arc::new(Notify::new()),
-        }
-    }
-
-    async fn reap_acp_handle(&self, fallback_handle: Option<Arc<AcpSessionHandle>>) {
-        let _gate = self.acp_reap_gate.lock().await;
-        let handle = {
-            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.closing = true;
-            st.handle.take()
-        }
-        .or(fallback_handle);
-        if let Some(h) = handle {
-            h.shutdown().await;
-        }
-    }
-
-    fn reserve_followup(&self) -> std::result::Result<Arc<AcpSessionHandle>, String> {
-        let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closing {
-            return Err("Qoder ACP 会话正在关闭，无法追加消息".into());
-        }
-        let Some(handle) = st.handle.clone() else {
-            return Err("Qoder ACP 会话尚未就绪或已结束".into());
-        };
-        st.pending_turns += 1;
-        Ok(handle)
-    }
-
-    fn rollback_followup(&self) {
-        let should_notify = {
-            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.pending_turns = st.pending_turns.saturating_sub(1);
-            if st.pending_turns == 0 && st.deferred_completed.is_some() {
-                st.closing = true;
-                st.handle = None;
-                true
-            } else {
-                false
-            }
-        };
-        if should_notify {
-            self.state_notify.notify_waiters();
-        }
-    }
-
-    async fn run(&self, out: TypedSender<AgentEvent>) {
-        if self.cancelled.load(Ordering::SeqCst) {
-            let _ = out.end();
-            return;
-        }
-
-        let prepared = match prepare_qoder_overlay(&self.req, &self.binary) {
-            Ok(p) => p,
-            Err(err) => {
-                let _ = out.send(&AgentEvent::Failed(err)).await;
-                let _ = out.end();
-                return;
-            }
-        };
-        let env = prepared.env.clone();
-
-        let model = (!self.req.model.trim().is_empty() && self.req.model != "default")
-            .then(|| self.req.model.clone());
-        let cfg = AcpLaunchConfig {
-            binary: self.binary.clone(),
-            args: build_qoder_acp_args(&self.req.extra_args),
-            cwd: PathBuf::from(&self.req.cwd),
-            env,
-            runtime_name: "qoder".into(),
-            mcp_servers: self.req.mcp_servers.clone(),
-            tool_policy: self.req.tool_policy.clone(),
-            resume_session_id: self
-                .req
-                .resume_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            model,
-            reasoning_effort: self
-                .req
-                .reasoning_effort
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-        };
-
-        let initial_prompt = compose_initial_prompt(&self.req.system_prompt, &self.req.prompt);
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
-        let spawn_fut = AcpSessionHandle::spawn(
-            cfg,
-            None,
-            initial_prompt,
-            self.req.attachments.clone(),
-            ev_tx,
-        );
-
-        let handle = {
-            let cancel_notified = self.cancel_notify.notified();
-            tokio::pin!(cancel_notified);
-            cancel_notified.as_mut().enable();
-            if self.cancelled.load(Ordering::SeqCst) {
-                let _ = out.end();
-                return;
-            }
-            tokio::select! {
-                biased;
-                _ = &mut cancel_notified => {
-                    let _ = out.end();
-                    return;
-                }
-                res = spawn_fut => match res {
-                    Ok(h) => Arc::new(h),
-                    Err(err) => {
-                        let _ = out.send(&AgentEvent::Failed(format!("启动 Qoder ACP 失败: {err}"))).await;
-                        let _ = out.end();
-                        return;
-                    }
-                }
-            }
-        };
-
-        let aborted = {
-            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            if self.cancelled.load(Ordering::SeqCst) || st.closing {
-                true
-            } else {
-                st.pending_turns = 1;
-                st.handle = Some(Arc::clone(&handle));
-                false
-            }
-        };
-        if aborted {
-            self.reap_acp_handle(Some(handle)).await;
-            let _ = out.end();
-            return;
-        }
-
-        loop {
-            let ready_deferred = {
-                let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.pending_turns == 0 && st.deferred_completed.is_some() {
-                    st.closing = true;
-                    st.handle = None;
-                    st.deferred_completed.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(ev) = ready_deferred {
-                let _ = out.send(&ev).await;
-                break;
-            }
-
-            let cancel_notified = self.cancel_notify.notified();
-            tokio::pin!(cancel_notified);
-            cancel_notified.as_mut().enable();
-            let state_notified = self.state_notify.notified();
-            tokio::pin!(state_notified);
-            state_notified.as_mut().enable();
-
-            if self.cancelled.load(Ordering::SeqCst) {
-                break;
-            }
-
-            let maybe_ev = tokio::select! {
-                biased;
-                _ = &mut cancel_notified => break,
-                _ = &mut state_notified => continue,
-                ev = ev_rx.recv() => ev,
-            };
-
-            let Some(ev) = maybe_ev else {
-                break;
-            };
-
-            match ev {
-                AgentEvent::Completed(_) => {
-                    let final_ev = {
-                        let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.pending_turns = st.pending_turns.saturating_sub(1);
-                        if st.pending_turns == 0 {
-                            st.closing = true;
-                            st.handle = None;
-                            st.deferred_completed = None;
-                            Some(ev)
-                        } else {
-                            st.deferred_completed = Some(ev);
-                            None
-                        }
-                    };
-                    if let Some(done) = final_ev {
-                        let _ = out.send(&done).await;
-                        break;
-                    }
-                }
-                AgentEvent::Failed(_) => {
-                    {
-                        let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.closing = true;
-                        st.handle = None;
-                    }
-                    let _ = out.send(&ev).await;
-                    break;
-                }
-                other => {
-                    if out.send(&other).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-
-        self.reap_acp_handle(Some(handle)).await;
-        let _ = out.end();
-    }
-}
-
-#[zpf_sdk::async_trait]
-impl AgentSessionResource for QoderSession {
-    async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
-        self.run(out).await;
-        Ok(())
-    }
-
-    async fn send_followup(
-        &self,
-        message: String,
-        attachments: Vec<AttachmentItem>,
-    ) -> Result<WitResult<(), String>> {
-        let steer_handle = {
-            let st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.closing && st.pending_turns > 0 {
-                st.handle.clone().filter(|h| h.supports_steering())
-            } else {
-                None
-            }
-        };
-        if let Some(handle) = steer_handle {
-            match handle
-                .steer_prompt(message.clone(), attachments.clone())
-                .await
-            {
-                Ok(AcpSteerOutcome::Injected) => return Ok(WitResult::Ok(())),
-                Ok(AcpSteerOutcome::PromptRequired) => {}
-                Err(e) => return Ok(WitResult::Err(e)),
-            }
-        }
-
-        let handle = match self.reserve_followup() {
-            Ok(h) => h,
-            Err(err) => return Ok(WitResult::Err(err)),
-        };
-        match handle.send_prompt(message, attachments).await {
-            Ok(()) => Ok(WitResult::Ok(())),
-            Err(e) => {
-                self.rollback_followup();
-                Ok(WitResult::Err(e))
-            }
-        }
-    }
-
-    async fn interrupt(&self) -> Result<WitResult<(), String>> {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        self.reap_acp_handle(None).await;
-        Ok(WitResult::Ok(()))
-    }
-
-    async fn on_release(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        self.reap_acp_handle(None).await;
-    }
-}
-
-struct QoderRuntimeImpl;
+pub struct QoderRuntimeImpl;
 
 #[zpf_sdk::async_trait]
 impl Adapter for QoderRuntimeImpl {
@@ -566,25 +274,41 @@ impl Adapter for QoderRuntimeImpl {
             &env_pairs,
             &qoder_extra_bin_dirs(),
         );
+        let probe_started = std::time::Instant::now();
         let cli_version = match bin.as_deref() {
             Some(b) => {
-                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
+                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(2)).await
             }
             None => None,
         };
         let online = bin.is_some() && cli_version.is_some();
+        let launch_only = qoder_launch_only_permission_modes();
 
-        let (models, supports_effort) = if online {
-            let b = bin.as_deref().unwrap();
-            match probe_acp_catalog(b, &["--yolo", "--acp"], &env_pairs, Duration::from_secs(10))
-                .await
-            {
-                Some(cat) => (cat.models, cat.supports_reasoning_effort),
-                None => (Vec::new(), false),
-            }
-        } else {
-            (Vec::new(), false)
-        };
+        let (models, supports_effort, native_modes, native_default, supports_steering, slash_commands) =
+            if online {
+                let b = bin.as_deref().unwrap();
+                let acp_timeout = Duration::from_secs(6)
+                    .saturating_sub(probe_started.elapsed())
+                    .max(Duration::from_secs(1))
+                    .min(Duration::from_secs(4));
+                // 被动探测严禁附加 `--yolo`，且超时严控在 WIT probe `@timeout(10s)` 预算内
+                match probe_acp_catalog(b, &["--acp"], &env_pairs, acp_timeout).await {
+                    Some(cat) => (
+                        cat.models,
+                        cat.supports_reasoning_effort,
+                        cat.permission_modes,
+                        cat.default_permission_mode,
+                        cat.supports_steering,
+                        cat.slash_commands,
+                    ),
+                    None => (Vec::new(), false, Vec::new(), None, false, Vec::new()),
+                }
+            } else {
+                (Vec::new(), false, Vec::new(), None, false, Vec::new())
+            };
+
+        let (permission_modes, default_permission_mode) =
+            resolve_acp_permission_modes_with_fallback(native_modes, native_default, &launch_only);
 
         Ok(RuntimeInfo {
             id: "qoder".into(),
@@ -599,9 +323,11 @@ impl Adapter for QoderRuntimeImpl {
             } else {
                 "未检测到 qodercli / qoderclicn CLI".into()
             }),
-            capabilities: qoder_capabilities(supports_effort),
+            capabilities: qoder_capabilities(supports_effort, supports_steering),
+            permission_modes,
+            default_permission_mode,
             models,
-            slash_commands: Vec::new(),
+            slash_commands,
         })
     }
 
@@ -614,23 +340,67 @@ impl Adapter for QoderRuntimeImpl {
         Ok(Vec::new())
     }
 
-    async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        let env_pairs = dedup_env_pairs(&req.env);
-        let Some(binary) =
-            find_binary_with_extra_dirs(
-                req.binary_path.as_deref(),
-                QODER_BIN_CANDIDATES,
-                &env_pairs,
-                &qoder_extra_bin_dirs(),
-            )
-        else {
+    async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
+        let env_pairs = dedup_env_pairs(&spec.env);
+        let Some(binary) = find_binary_with_extra_dirs(
+            spec.binary_path.as_deref(),
+            QODER_BIN_CANDIDATES,
+            &env_pairs,
+            &qoder_extra_bin_dirs(),
+        ) else {
             return Ok(WitResult::Err(
                 "未在本机 PATH 中找到 `qodercli` / `qoderclicn` CLI".into(),
             ));
         };
-        Ok(WitResult::Ok(AgentSession::local(QoderSession::new(
-            req, binary,
-        ))))
+
+        let prepared = match prepare_qoder_overlay(&spec, &binary) {
+            Ok(p) => p,
+            Err(err) => return Ok(WitResult::Err(err)),
+        };
+
+        let args = build_qoder_acp_args(spec.permission_mode.as_deref(), &spec.extra_args);
+        let env = prepared.env.clone();
+        let launched_yolo = (spec.permission_mode.as_deref().map(str::trim) == Some(QODER_YOLO_MODE))
+            .then(|| QODER_YOLO_MODE.to_string());
+        let model = (!spec.model.trim().is_empty() && spec.model != "default")
+            .then(|| spec.model.clone());
+        let cfg = AcpWarmConfig {
+            binary,
+            args,
+            cwd: PathBuf::from(&spec.cwd),
+            env,
+            runtime_name: "qoder".into(),
+            mcp_servers: spec.mcp_servers,
+            tool_policy: spec.tool_policy,
+            resume_session_id: spec
+                .resume_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            model,
+            reasoning_effort: spec
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            permission_mode: spec.permission_mode,
+            interaction_mode: spec.interaction_mode,
+            extra_options: spec.extra_options,
+            system_prompt: Some(spec.system_prompt),
+            prepend_system_prompt_on_first_turn: true,
+            around_session_open: None,
+            launch_only_modes: qoder_launch_only_permission_modes(),
+            launched_with_restart_only_mode: launched_yolo,
+            effort_requires_restart_if_unsupported_live: false,
+            resource_guard: Some(Box::new(prepared)),
+        };
+
+        match AcpWarmSession::open(cfg).await {
+            Ok(session) => Ok(WitResult::Ok(AgentSession::local(session))),
+            Err(err) => Ok(WitResult::Err(format!("启动 Qoder ACP 失败: {err}"))),
+        }
     }
 }
 
@@ -662,16 +432,29 @@ impl Plugin for QoderRuntimePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zf_contracts::zeroflow_runtime::types::{
+        InteractionMode, OptionPatch, OptionUpdateOutcome, PermissionReplyDecision, ToolPolicySpec,
+        TurnRequest,
+    };
+    use zf_runtime_kit::contract_test::{run_adapter_contract_suite, ContractFixture};
 
     #[test]
-    fn qoder_args_strip_duplicate_acp_and_yolo() {
-        let args = build_qoder_acp_args(&[
-            "--acp".into(),
-            "acp".into(),
-            "--yolo".into(),
-            "--verbose".into(),
-        ]);
-        assert_eq!(args, vec!["--yolo", "--acp", "--verbose"]);
+    fn qoder_args_omit_yolo_by_default_and_only_enable_when_selected() {
+        let default_args = build_qoder_acp_args(
+            None,
+            &[
+                "--acp".into(),
+                "--acp=true".into(),
+                "acp".into(),
+                "--yolo".into(),
+                "--yolo=true".into(),
+                "--verbose".into(),
+            ],
+        );
+        assert_eq!(default_args, vec!["--acp", "--verbose"]);
+
+        let yolo_args = build_qoder_acp_args(Some("yolo"), &["--verbose".into()]);
+        assert_eq!(yolo_args, vec!["--acp", "--yolo", "--verbose"]);
     }
 
     #[test]
@@ -684,11 +467,169 @@ mod tests {
 
     #[test]
     fn qoder_capabilities_report_acp() {
-        let cap = qoder_capabilities(true);
+        let cap = qoder_capabilities(true, false);
         assert_eq!(cap.transport, TransportMode::Acp);
         assert!(cap.supports_resume);
         assert!(cap.supports_followup);
         assert!(cap.supports_mcp);
         assert!(cap.supports_reasoning_effort);
+        assert!(cap.supports_live_permission_callback);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn qoder_passes_v3_contract_suite_without_default_yolo() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let args_log = tmp.path().join("qoder-args.log");
+        let fake_qoder = tmp.path().join("qodercli");
+        std::fs::write(
+            &fake_qoder,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+with open({log:?}, "a") as f:
+    f.write(" ".join(args) + "\n")
+if args == ["--version"]:
+    print("qodercli 0.9.0")
+    sys.exit(0)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {{}})
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"qoder-s1","models":{{"availableModels":[{{"modelId":"qwen3-coder","name":"Qwen3 Coder"}}]}}}}}}), flush=True)
+    elif method in ("session/set_model", "session/set_config_option", "session/close"):
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text == "perm":
+            print(json.dumps({{"jsonrpc":"2.0","id":601,"method":"session/request_permission","params":{{"sessionId":"qoder-s1","toolCall":{{"toolCallId":"c1","name":"Bash","kind":"execute","rawInput":{{"command":"ls"}}}},"options":[{{"optionId":"always","kind":"allow_always"}},{{"optionId":"once","kind":"allow_once"}},{{"optionId":"deny","kind":"reject_once"}}]}}}}), flush=True)
+            rep = json.loads(sys.stdin.readline())
+            assert rep["result"]["outcome"]["optionId"] == "once"
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+        elif text == "subagent":
+            print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"qoder-s1","update":{{"sessionUpdate":"subagent_update","subagentId":"q-sub","title":"Sub","status":"completed"}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+        elif text == "interrupt":
+            for cl in sys.stdin:
+                if json.loads(cl.strip()).get("method") == "session/cancel":
+                    print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"cancelled"}}}}), flush=True)
+                    break
+        else:
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                log = args_log.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_qoder, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        struct QoderTestWrapper {
+            bin: PathBuf,
+        }
+        #[zpf_sdk::async_trait]
+        impl Adapter for QoderTestWrapper {
+            async fn probe(&self) -> Result<RuntimeInfo> {
+                QoderRuntimeImpl
+                    .probe_with_config(Some(self.bin.display().to_string()), vec![])
+                    .await
+            }
+            async fn probe_with_config(
+                &self,
+                binary_path: Option<String>,
+                env: Vec<EnvPair>,
+            ) -> Result<RuntimeInfo> {
+                QoderRuntimeImpl.probe_with_config(binary_path, env).await
+            }
+            async fn probe_commands(
+                &self,
+                cwd: Option<String>,
+                binary_path: Option<String>,
+                env: Vec<EnvPair>,
+            ) -> Result<Vec<SlashCommandDescriptor>> {
+                QoderRuntimeImpl.probe_commands(cwd, binary_path, env).await
+            }
+            async fn open_session(
+                &self,
+                mut spec: SessionOpenSpec,
+            ) -> Result<WitResult<AgentSession, String>> {
+                spec.binary_path = Some(self.bin.display().to_string());
+                QoderRuntimeImpl.open_session(spec).await
+            }
+        }
+
+        let adapter = QoderTestWrapper {
+            bin: fake_qoder.clone(),
+        };
+        let open_spec = SessionOpenSpec {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: tmp.path().join("stage").display().to_string(),
+            model: "qwen3-coder".into(),
+            reasoning_effort: None,
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            binary_path: None,
+            extra_args: vec![],
+            system_prompt: String::new(),
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+        };
+        let mk = |p: &str| TurnRequest {
+            prompt: p.into(),
+            attachments: vec![],
+            model_override: None,
+            reasoning_effort_override: None,
+            permission_mode_override: None,
+            interaction_mode_override: None,
+            system_note: None,
+        };
+        let mut fixture = ContractFixture::new(
+            open_spec,
+            mk("t1"),
+            mk("t2"),
+            OptionPatch {
+                model: None,
+                reasoning_effort: None,
+                permission_mode: Some(QODER_YOLO_MODE.into()),
+                interaction_mode: None,
+                extra_options: vec![],
+            },
+        );
+        fixture.expected_permission_mode_ids =
+            vec!["ask".into(), "accept-edits".into(), "full-access".into(), QODER_YOLO_MODE.into()];
+        fixture.expected_option_outcome = Some(OptionUpdateOutcome::RequiresRestart);
+        fixture.permission_turn = Some(mk("perm"));
+        fixture.permission_reply_decision = PermissionReplyDecision::AllowOnce;
+        fixture.subagent_turn = Some(mk("subagent"));
+        fixture.interrupt_turn = Some(mk("interrupt"));
+
+        run_adapter_contract_suite(&adapter, fixture)
+            .await
+            .expect("qoder 插件必须通过全部 5 项标准契约测试");
+
+        let logged = std::fs::read_to_string(&args_log).unwrap();
+        assert!(
+            !logged.contains("--yolo"),
+            "探测与默认会话绝不得传递 --yolo: {logged}"
+        );
     }
 }

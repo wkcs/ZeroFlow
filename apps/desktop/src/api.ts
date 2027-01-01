@@ -89,6 +89,7 @@ import {
   FlowOverview,
   FlowRecord,
   FlowReplayReport,
+  FlowRuntimeOptionsResult,
   FsDirListing,
   FsFileContent,
   FsSearchHit,
@@ -118,6 +119,7 @@ import {
   NotificationTestResult,
   PackageFileContent,
   PackageFileEntry,
+  PermissionReplyDecision,
   PlaybookExportRequest,
   PlaybookExportResult,
   PluginConfigView,
@@ -127,6 +129,7 @@ import {
   RemoteProbeResult,
   RenderPluginUiInput,
   ResiliencePolicy,
+  RespondRuntimePermissionResult,
   RsiProposalRecord,
   RuntimeConfigInput,
   RuntimeCommandsResult,
@@ -148,10 +151,12 @@ import {
   StudioCopilotResult,
   StudioCopilotSessionSnapshot,
   StudioCopilotSessionSummary,
+  SubagentRunRecord,
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
   UiSlotKind,
+  UpdateFlowRuntimeOptionsInput,
   UsageSettings,
   UsageStatusPayload,
   UsageSummaryPayload,
@@ -178,6 +183,7 @@ import {
   WorkspaceWorktreeConfig,
 } from "./types";
 
+import { normalizeUpdateFlowRuntimeOptionsInput } from "./runtimeV3Types";
 import { localPreviewRpcDelegate } from "./preview/localPreviewRpc";
 import { createHostApi as buildHostApi } from "./hostApi";
 export function isTauriEnv(): boolean {
@@ -636,10 +642,62 @@ export const api = {
           handoffMode,
         })
       : mockBackend.chatOrchestrator(workspaceId, flowId, message, attachments, handoffMode),
-  interruptOrchestrator: (workspaceId: string, flowId: string) =>
+  interruptOrchestrator: (workspaceId: string, flowId: string, force?: boolean) =>
     isTauriEnv()
-      ? call<string[]>("interrupt_orchestrator", { workspaceId, flowId })
-      : mockBackend.interruptOrchestrator(workspaceId, flowId),
+      ? call<string[]>("interrupt_orchestrator", {
+          workspaceId,
+          flowId,
+          force: force ?? false,
+        })
+      : mockBackend.interruptOrchestrator(workspaceId, flowId, force),
+  updateFlowRuntimeOptions: (input: UpdateFlowRuntimeOptionsInput, hostId?: HostId) => {
+    const normalized = normalizeUpdateFlowRuntimeOptionsInput(input);
+    return isTauriEnv()
+      ? call<FlowRuntimeOptionsResult>("update_flow_runtime_options", {
+          input: normalized,
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.updateFlowRuntimeOptions(normalized);
+  },
+  respondRuntimePermission: (
+    flowId: string,
+    approvalId: string,
+    decision: PermissionReplyDecision,
+    feedback?: string | null,
+    hostId?: HostId
+  ) =>
+    isTauriEnv()
+      ? call<RespondRuntimePermissionResult>("respond_runtime_permission", {
+          flowId,
+          approvalId,
+          decision,
+          feedback: feedback ?? null,
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.respondRuntimePermission(flowId, approvalId, decision, feedback ?? null),
+  listSubagentRuns: (flowId: string, hostId?: HostId) =>
+    isTauriEnv()
+      ? call<SubagentRunRecord[]>("list_subagent_runs", {
+          flowId,
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.listSubagentRuns(flowId),
+  getSubagentTranscript: (flowId: string, subagentId: string, hostId?: HostId) =>
+    isTauriEnv()
+      ? call<TranscriptItemRecord[]>("get_subagent_transcript", {
+          flowId,
+          subagentId,
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.getSubagentTranscript(flowId, subagentId),
+  stopSubagent: (flowId: string, subagentId: string, hostId?: HostId) =>
+    isTauriEnv()
+      ? call<void>("stop_subagent", {
+          flowId,
+          subagentId,
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.stopSubagent(flowId, subagentId),
   revertOrchestratorTurn: (workspaceId: string, flowId: string, transcriptItemId: number) =>
     isTauriEnv()
       ? call<number>("revert_orchestrator_turn", { workspaceId, flowId, transcriptItemId })

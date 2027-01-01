@@ -7,6 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::mpsc;
@@ -14,9 +15,11 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, ModelDescriptor,
-    RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TokenUsage,
-    TransportMode,
+    AgentEvent, AttachmentItem, EnvPair, HookCapabilities, ModelDescriptor, OptionPatch,
+    OptionUpdateOutcome, PermissionEnforcement, PermissionModeDescriptor, PermissionReply,
+    RuntimeCapability, RuntimeInfo, SessionHealth, SessionOpenSpec, SkillDeliveryMode,
+    SlashCommandDescriptor, SteeringMode, TextChunkEvent, TokenUsage, ToolFinishedEvent,
+    ToolStartedEvent, TransportMode, TurnRequest, TurnTerminalEvent,
 };
 use zf_engine::{EngineIpcHandler, WorkflowEngine};
 use zf_host::{default_socket_endpoint, start_ipc_server, RunTokenSigner, ZeroFlowZpfHost};
@@ -39,10 +42,10 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^2.0"
+"zeroflow.runtime" = "^3.0"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@2.0.0"
+interface = "zeroflow.runtime/adapter@3.0.0"
 attributes = { runtime = "stub-a" }
 "#;
 
@@ -58,10 +61,10 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^2.0"
+"zeroflow.runtime" = "^3.0"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@2.0.0"
+interface = "zeroflow.runtime/adapter@3.0.0"
 attributes = { runtime = "stub-b" }
 "#;
 
@@ -77,10 +80,10 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^2.0"
+"zeroflow.runtime" = "^3.0"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@2.0.0"
+interface = "zeroflow.runtime/adapter@3.0.0"
 attributes = { runtime = "stub-c" }
 "#;
 
@@ -138,6 +141,11 @@ enum StubAction {
         tool_output: String,
         error: String,
     },
+    /// 静默断开事件流（可选发射部分文本后直接 EOF，不发送 `TurnCompleted`/`TurnFailed`/`SessionEnded`）。
+    SilentEof {
+        session_id: String,
+        partial_reply: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -189,9 +197,14 @@ fn pop_action(runtime_id: &str) -> Option<StubAction> {
         .and_then(|q| q.pop_front())
 }
 
-fn record_call(runtime_id: &str, req: &ExecRequest) {
-    // 必须在 execute / events 期间检查 stage_dir，因为结束后 PreparedExecEnv::drop 会清理目录
-    let handoff_file_exists = req
+fn record_call(
+    runtime_id: &str,
+    spec: &SessionOpenSpec,
+    effective_resume_sid: Option<String>,
+    turn: &TurnRequest,
+) {
+    // 必须在回合执行期间检查 stage_dir，因为结束后 PreparedExecEnv::drop 会清理目录
+    let handoff_file_exists = spec
         .env
         .iter()
         .find(|e| e.key == "ZF_STAGE_DIR")
@@ -201,25 +214,31 @@ fn record_call(runtime_id: &str, req: &ExecRequest) {
     let mut guard = harness().lock().unwrap_or_else(|e| e.into_inner());
     guard.calls.push(RecordedCall {
         runtime_id: runtime_id.to_string(),
-        resume_session_id: req.resume_session_id.clone(),
-        model: req.model.clone(),
-        reasoning_effort: req.reasoning_effort.clone(),
-        prompt: req.prompt.clone(),
-        system_prompt: req.system_prompt.clone(),
+        resume_session_id: effective_resume_sid,
+        model: turn
+            .model_override
+            .clone()
+            .unwrap_or_else(|| spec.model.clone()),
+        reasoning_effort: turn
+            .reasoning_effort_override
+            .clone()
+            .or_else(|| spec.reasoning_effort.clone()),
+        prompt: turn.prompt.clone(),
+        system_prompt: spec.system_prompt.clone(),
         handoff_file_exists,
-        allow_shell: req.tool_policy.allow_shell,
-        allow_file_write: req.tool_policy.allow_file_write,
-        mcp_server_ids: req.mcp_servers.iter().map(|m| m.id.clone()).collect(),
-        mcp_ui_args: req
+        allow_shell: spec.tool_policy.allow_shell,
+        allow_file_write: spec.tool_policy.allow_file_write,
+        mcp_server_ids: spec.mcp_servers.iter().map(|m| m.id.clone()).collect(),
+        mcp_ui_args: spec
             .mcp_servers
             .iter()
             .find(|m| m.id == zf_contracts::CORE_UI_MCP_ID)
             .map(|m| m.args.clone())
             .unwrap_or_default(),
-        disallowed_tools: req.tool_policy.disallowed_tools.clone(),
-        zf_bin_path: req.tool_policy.zf_bin_path.clone(),
-        skill_roots_count: req.skill_roots.len(),
-        env_map: req
+        disallowed_tools: spec.tool_policy.disallowed_tools.clone(),
+        zf_bin_path: spec.tool_policy.zf_bin_path.clone(),
+        skill_roots_count: spec.skill_roots.len(),
+        env_map: spec
             .env
             .iter()
             .map(|kv| (kv.key.clone(), kv.value.clone()))
@@ -229,112 +248,245 @@ fn record_call(runtime_id: &str, req: &ExecRequest) {
 
 struct RecordingStubSession {
     runtime_id: String,
-    req: ExecRequest,
-    action: StubAction,
+    spec: SessionOpenSpec,
+    alive: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
+    turn_seq: AtomicU64,
+    bound_session_id: Arc<Mutex<Option<String>>>,
+    event_tx: Arc<Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>>,
+    event_rx: Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
     followup_tx: mpsc::UnboundedSender<String>,
 }
 
 #[zpf_sdk::async_trait]
 impl AgentSessionResource for RecordingStubSession {
     async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
-        match &self.action {
-            StubAction::Succeed { session_id, reply } => {
-                let _ = out
-                    .send(&AgentEvent::SessionBound(session_id.clone()))
-                    .await;
-                let _ = out.send(&AgentEvent::TextDelta(reply.clone())).await;
-                let _ = out
-                    .send(&AgentEvent::Usage(TokenUsage {
-                        input_tokens: 100,
-                        output_tokens: 40,
-                        cache_read_tokens: 0,
-                    }))
-                    .await;
-                let _ = out.send(&AgentEvent::Completed(Some(reply.clone()))).await;
-            }
-            StubAction::SucceedWithTools {
-                session_id,
-                reply,
-                input_tokens,
-                tools,
-            } => {
-                let _ = out
-                    .send(&AgentEvent::SessionBound(session_id.clone()))
-                    .await;
-                for (idx, (name, target, is_err, output)) in tools.iter().enumerate() {
-                    let cid = format!("call-{}-{}", self.runtime_id, idx + 1);
-                    let _ = out
-                        .send(&AgentEvent::ToolStarted((cid.clone(), format!("{name}:{target}"))))
-                        .await;
-                    let _ = out
-                        .send(&AgentEvent::ToolFinished((cid, *is_err, output.clone())))
-                        .await;
-                }
-                let _ = out.send(&AgentEvent::TextDelta(reply.clone())).await;
-                let _ = out
-                    .send(&AgentEvent::Usage(TokenUsage {
-                        input_tokens: *input_tokens,
-                        output_tokens: 40,
-                        cache_read_tokens: 0,
-                    }))
-                    .await;
-                let _ = out.send(&AgentEvent::Completed(Some(reply.clone()))).await;
-            }
-            StubAction::FailZeroSideEffect { error } => {
-                let _ = out.send(&AgentEvent::Failed(error.clone())).await;
-            }
-            StubAction::FailOnResumeZeroSideEffect {
-                expected_resume_id,
-                error,
-                fallback_session_id,
-                fallback_reply,
-            } => {
-                if self.req.resume_session_id.as_deref() == Some(expected_resume_id.as_str()) {
-                    let _ = out.send(&AgentEvent::Failed(error.clone())).await;
-                } else {
-                    let _ = out
-                        .send(&AgentEvent::SessionBound(fallback_session_id.clone()))
-                        .await;
-                    let _ = out
-                        .send(&AgentEvent::TextDelta(fallback_reply.clone()))
-                        .await;
-                    let _ = out
-                        .send(&AgentEvent::Completed(Some(fallback_reply.clone())))
-                        .await;
+        let Some(mut rx) = self.event_rx.lock().unwrap().take() else {
+            out.accept();
+            let _ = out.end();
+            return Ok(());
+        };
+        let is_loopback = out.max_frame_size() == usize::MAX;
+        out.accept();
+        let pump = async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = out.closed() => break,
+                    maybe_ev = rx.recv() => {
+                        let Some(ev) = maybe_ev else { break; };
+                        if out.send(&ev).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
-            StubAction::FailAfterToolSideEffect {
-                session_id,
-                tool_name,
-                tool_output,
-                error,
-            } => {
-                let _ = out
-                    .send(&AgentEvent::SessionBound(session_id.clone()))
-                    .await;
-                let call_id = format!("call-{}-1", self.runtime_id);
-                let _ = out
-                    .send(&AgentEvent::ToolStarted((
-                        call_id.clone(),
-                        format!("{tool_name}:{{}}"),
-                    )))
-                    .await;
-                let _ = out
-                    .send(&AgentEvent::ToolFinished((
-                        call_id,
-                        false,
-                        tool_output.clone(),
-                    )))
-                    .await;
-                let _ = out.send(&AgentEvent::Failed(error.clone())).await;
-            }
+            let _ = out.end();
+        };
+        if is_loopback {
+            tokio::spawn(pump);
+        } else {
+            pump.await;
         }
-        let _ = out.end();
         Ok(())
     }
 
-    async fn send_followup(
+    async fn start_turn(&self, turn: TurnRequest) -> Result<WitResult<String, String>> {
+        if !self.alive.load(Ordering::SeqCst) {
+            return Ok(WitResult::Err("RecordingStubSession 已关闭".into()));
+        }
+        let seq = self.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let turn_id = format!("{}-turn-{seq}", self.runtime_id);
+        self.busy.store(true, Ordering::SeqCst);
+
+        let effective_resume_sid = if seq == 1 {
+            self.spec.resume_session_id.clone()
+        } else {
+            self.bound_session_id
+                .lock()
+                .unwrap()
+                .clone()
+                .or_else(|| self.spec.resume_session_id.clone())
+        };
+        record_call(&self.runtime_id, &self.spec, effective_resume_sid.clone(), &turn);
+
+        let action = pop_action(&self.runtime_id).unwrap_or_else(|| {
+            let sid = effective_resume_sid
+                .clone()
+                .unwrap_or_else(|| format!("{}-sess-auto", self.runtime_id));
+            StubAction::Succeed {
+                session_id: sid,
+                reply: format!("[{}] 默认完成响应", self.runtime_id),
+            }
+        });
+
+        let runtime_id = self.runtime_id.clone();
+        let bound_slot = Arc::clone(&self.bound_session_id);
+        let busy = Arc::clone(&self.busy);
+        let event_tx = Arc::clone(&self.event_tx);
+        let tid = turn_id.clone();
+
+        tokio::spawn(async move {
+            let emit = |ev: AgentEvent| {
+                if let Some(tx) = event_tx.lock().unwrap().as_ref() {
+                    let _ = tx.send(ev);
+                }
+            };
+            emit(AgentEvent::TurnStarted(tid.clone()));
+            match action {
+                StubAction::Succeed { session_id, reply } => {
+                    *bound_slot.lock().unwrap() = Some(session_id.clone());
+                    emit(AgentEvent::SessionBound(session_id));
+                    emit(AgentEvent::TextDelta(TextChunkEvent {
+                        turn_id: tid.clone(),
+                        subagent_id: None,
+                        delta: reply.clone(),
+                    }));
+                    emit(AgentEvent::Usage(TokenUsage {
+                        input_tokens: 100,
+                        output_tokens: 40,
+                        cache_read_tokens: 0,
+                    }));
+                    emit(AgentEvent::TurnCompleted(TurnTerminalEvent {
+                        turn_id: tid,
+                        summary: Some(reply),
+                        error: None,
+                        interrupted: false,
+                    }));
+                }
+                StubAction::SucceedWithTools {
+                    session_id,
+                    reply,
+                    input_tokens,
+                    tools,
+                } => {
+                    *bound_slot.lock().unwrap() = Some(session_id.clone());
+                    emit(AgentEvent::SessionBound(session_id));
+                    for (idx, (name, target, is_err, output)) in tools.iter().enumerate() {
+                        let cid = format!("call-{}-{}", runtime_id, idx + 1);
+                        emit(AgentEvent::ToolStarted(ToolStartedEvent {
+                            turn_id: tid.clone(),
+                            subagent_id: None,
+                            call_id: cid.clone(),
+                            spec_json: format!("{name}:{target}"),
+                        }));
+                        emit(AgentEvent::ToolFinished(ToolFinishedEvent {
+                            turn_id: tid.clone(),
+                            subagent_id: None,
+                            call_id: cid,
+                            is_error: *is_err,
+                            output: output.clone(),
+                        }));
+                    }
+                    emit(AgentEvent::TextDelta(TextChunkEvent {
+                        turn_id: tid.clone(),
+                        subagent_id: None,
+                        delta: reply.clone(),
+                    }));
+                    emit(AgentEvent::Usage(TokenUsage {
+                        input_tokens,
+                        output_tokens: 40,
+                        cache_read_tokens: 0,
+                    }));
+                    emit(AgentEvent::TurnCompleted(TurnTerminalEvent {
+                        turn_id: tid,
+                        summary: Some(reply),
+                        error: None,
+                        interrupted: false,
+                    }));
+                }
+                StubAction::FailZeroSideEffect { error } => {
+                    emit(AgentEvent::TurnFailed(TurnTerminalEvent {
+                        turn_id: tid,
+                        summary: None,
+                        error: Some(error),
+                        interrupted: false,
+                    }));
+                }
+                StubAction::FailOnResumeZeroSideEffect {
+                    expected_resume_id,
+                    error,
+                    fallback_session_id,
+                    fallback_reply,
+                } => {
+                    if effective_resume_sid.as_deref() == Some(expected_resume_id.as_str()) {
+                        emit(AgentEvent::TurnFailed(TurnTerminalEvent {
+                            turn_id: tid,
+                            summary: None,
+                            error: Some(error),
+                            interrupted: false,
+                        }));
+                    } else {
+                        *bound_slot.lock().unwrap() = Some(fallback_session_id.clone());
+                        emit(AgentEvent::SessionBound(fallback_session_id));
+                        emit(AgentEvent::TextDelta(TextChunkEvent {
+                            turn_id: tid.clone(),
+                            subagent_id: None,
+                            delta: fallback_reply.clone(),
+                        }));
+                        emit(AgentEvent::TurnCompleted(TurnTerminalEvent {
+                            turn_id: tid,
+                            summary: Some(fallback_reply),
+                            error: None,
+                            interrupted: false,
+                        }));
+                    }
+                }
+                StubAction::FailAfterToolSideEffect {
+                    session_id,
+                    tool_name,
+                    tool_output,
+                    error,
+                } => {
+                    *bound_slot.lock().unwrap() = Some(session_id.clone());
+                    emit(AgentEvent::SessionBound(session_id));
+                    let call_id = format!("call-{}-1", runtime_id);
+                    emit(AgentEvent::ToolStarted(ToolStartedEvent {
+                        turn_id: tid.clone(),
+                        subagent_id: None,
+                        call_id: call_id.clone(),
+                        spec_json: format!("{tool_name}:{{}}"),
+                    }));
+                    emit(AgentEvent::ToolFinished(ToolFinishedEvent {
+                        turn_id: tid.clone(),
+                        subagent_id: None,
+                        call_id,
+                        is_error: false,
+                        output: tool_output,
+                    }));
+                    emit(AgentEvent::TurnFailed(TurnTerminalEvent {
+                        turn_id: tid,
+                        summary: None,
+                        error: Some(error),
+                        interrupted: false,
+                    }));
+                }
+                StubAction::SilentEof {
+                    session_id,
+                    partial_reply,
+                } => {
+                    *bound_slot.lock().unwrap() = Some(session_id.clone());
+                    emit(AgentEvent::SessionBound(session_id));
+                    if let Some(delta) = partial_reply {
+                        emit(AgentEvent::TextDelta(TextChunkEvent {
+                            turn_id: tid,
+                            subagent_id: None,
+                            delta,
+                        }));
+                    }
+                    // 直接丢弃 event_tx 模拟底层静默 EOF（无终态事件、无 SessionEnded）
+                    drop(event_tx.lock().unwrap().take());
+                }
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+
+        Ok(WitResult::Ok(turn_id))
+    }
+
+    async fn steer_turn(
         &self,
+        _turn_id: String,
         message: String,
         _attachments: Vec<AttachmentItem>,
     ) -> Result<WitResult<(), String>> {
@@ -342,11 +494,66 @@ impl AgentSessionResource for RecordingStubSession {
         Ok(WitResult::Ok(()))
     }
 
-    async fn interrupt(&self) -> Result<WitResult<(), String>> {
+    async fn interrupt_turn(
+        &self,
+        _turn_id: String,
+        _force: bool,
+    ) -> Result<WitResult<(), String>> {
         Ok(WitResult::Ok(()))
     }
 
-    async fn on_release(&self) {}
+    async fn respond_permission(
+        &self,
+        _request_id: String,
+        _reply: PermissionReply,
+    ) -> Result<WitResult<(), String>> {
+        Ok(WitResult::Ok(()))
+    }
+
+    async fn respond_user_input(
+        &self,
+        _request_id: String,
+        _answers_json: String,
+    ) -> Result<WitResult<(), String>> {
+        Ok(WitResult::Ok(()))
+    }
+
+    async fn update_options(
+        &self,
+        _patch: OptionPatch,
+    ) -> Result<WitResult<OptionUpdateOutcome, String>> {
+        Ok(WitResult::Ok(OptionUpdateOutcome::AppliedLive))
+    }
+
+    async fn compact(&self, _instructions: Option<String>) -> Result<WitResult<(), String>> {
+        Ok(WitResult::Ok(()))
+    }
+
+    async fn stop_subagent(&self, _subagent_id: String) -> Result<WitResult<(), String>> {
+        Ok(WitResult::Ok(()))
+    }
+
+    async fn health_check(&self) -> Result<SessionHealth> {
+        Ok(SessionHealth {
+            alive: self.alive.load(Ordering::SeqCst),
+            busy: self.busy.load(Ordering::SeqCst),
+            has_active_background_work: false,
+            pending_permission_count: 0,
+        })
+    }
+
+    async fn close(&self) -> Result<WitResult<(), String>> {
+        self.alive.store(false, Ordering::SeqCst);
+        if let Some(tx) = self.event_tx.lock().unwrap().take() {
+            let _ = tx.send(AgentEvent::SessionEnded(None));
+        }
+        Ok(WitResult::Ok(()))
+    }
+
+    async fn on_release(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        let _ = self.event_tx.lock().unwrap().take();
+    }
 }
 
 struct RecordingStubAdapter {
@@ -377,11 +584,21 @@ impl Adapter for RecordingStubAdapter {
             capabilities: RuntimeCapability {
                 transport: TransportMode::NativeStream,
                 supports_resume: true,
+                supports_fork: false,
                 supports_followup: true,
+                steering: SteeringMode::InjectLive,
                 supports_mcp: true,
                 supports_tool_policy: true,
                 supports_reasoning_effort: false,
                 supports_compact: false,
+                supports_compact_instructions: false,
+                supports_context_usage: false,
+                supports_orthogonal_plan: false,
+                supports_native_subagents: false,
+                supports_stop_subagent: false,
+                supports_live_option_update: true,
+                supports_live_permission_callback: false,
+                supports_user_input_callback: false,
                 skill_delivery: SkillDeliveryMode::NativeRoots,
                 instructions_each_start: true,
                 hooks: HookCapabilities {
@@ -391,6 +608,16 @@ impl Adapter for RecordingStubAdapter {
                     pre_compact: true,
                 },
             },
+            permission_modes: vec![PermissionModeDescriptor {
+                id: "default".into(),
+                label: "Default".into(),
+                description: None,
+                rank: 1,
+                is_plan: false,
+                enforcement: PermissionEnforcement::Native,
+                requires_restart: false,
+            }],
+            default_permission_mode: Some("default".into()),
             models: vec![ModelDescriptor {
                 id: self.default_model.into(),
                 display_name: self.default_model.into(),
@@ -399,6 +626,7 @@ impl Adapter for RecordingStubAdapter {
                 is_default: true,
                 default_reasoning_effort: None,
                 supported_reasoning_efforts: Vec::new(),
+                options: Vec::new(),
             }],
             slash_commands: Vec::new(),
         })
@@ -413,23 +641,18 @@ impl Adapter for RecordingStubAdapter {
         Ok(Vec::new())
     }
 
-    async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        record_call(self.runtime_id, &req);
-        let action = pop_action(self.runtime_id).unwrap_or_else(|| {
-            let sid = req
-                .resume_session_id
-                .clone()
-                .unwrap_or_else(|| format!("{}-sess-auto", self.runtime_id));
-            StubAction::Succeed {
-                session_id: sid,
-                reply: format!("[{}] 默认完成响应", self.runtime_id),
-            }
-        });
+    async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
         let (tx, _rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         let session = AgentSession::local(RecordingStubSession {
             runtime_id: self.runtime_id.to_string(),
-            req,
-            action,
+            bound_session_id: Arc::new(Mutex::new(spec.resume_session_id.clone())),
+            spec,
+            alive: Arc::new(AtomicBool::new(true)),
+            busy: Arc::new(AtomicBool::new(false)),
+            turn_seq: AtomicU64::new(0),
+            event_tx: Arc::new(Mutex::new(Some(event_tx))),
+            event_rx: Mutex::new(Some(event_rx)),
             followup_tx: tx,
         });
         Ok(WitResult::Ok(session))
@@ -1338,6 +1561,9 @@ async fn new_plain_chat_test_env(
             worktree_branch: None,
             worktree_base: None,
             worktree_state: None,
+            permission_mode: None,
+            interaction_mode: "default".into(),
+            reasoning_effort: None,
             created_at: now.clone(),
             updated_at: now,
         })
@@ -2611,6 +2837,76 @@ async fn plain_chat_mounts_zeroflow_ui_mcp_zf_path_skill_and_disallows_native_as
             && call.system_prompt.contains("zf_permission_request"),
         "普通对话系统提示词应包含 zf-chat 与 zf_ask/zf_permission_request 引导，实际:\n{}",
         call.system_prompt
+    );
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn plain_chat_silent_eof_fails_cleanly_and_evicts_session() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-plain-silent-eof-1";
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let env = new_plain_chat_test_env("plain-silent-eof", flow_id, snapshots).await;
+
+    push_action(
+        "stub-a",
+        StubAction::SilentEof {
+            session_id: "plain-eof-sess-1".into(),
+            partial_reply: Some("半截输出".into()),
+        },
+    );
+    let rec = env
+        .orch
+        .chat_with_plain_runtime(flow_id, "测试静默断流", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+    let meta: serde_json::Value =
+        serde_json::from_str(&rec.metadata_json).expect("解析静默 EOF metadata_json");
+    assert_eq!(rec.role, "system", "静默 EOF 不得记为正常 assistant 回复");
+    assert_eq!(
+        meta.get("exit_status").and_then(|v| v.as_str()),
+        Some("failed"),
+        "静默 EOF 必须标记 exit_status=failed，实际: {}",
+        meta
+    );
+    assert_eq!(
+        meta.get("is_error").and_then(|v| v.as_bool()),
+        Some(true),
+        "静默 EOF 必须标记 is_error=true，实际: {}",
+        meta
+    );
+    assert!(
+        meta.get("error_message")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.contains("未收到正常完成信号")),
+        "静默 EOF 应写入明确断流错误信息，实际: {}",
+        meta
+    );
+
+    // 下一轮应重建全新会话而非复用或续接已断流句柄
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "plain-eof-sess-2".into(),
+            reply: "RECOVERY_OK".into(),
+        },
+    );
+    let rec2 = env
+        .orch
+        .chat_with_plain_runtime(flow_id, "断流后继续", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(rec2.role, "assistant");
+    assert_eq!(rec2.content, "RECOVERY_OK");
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1].resume_session_id.is_none(),
+        "断流失败轮次不得提交会话句柄，实际 resume_session_id={:?}",
+        calls[1].resume_session_id
     );
 
     env.shutdown().await;

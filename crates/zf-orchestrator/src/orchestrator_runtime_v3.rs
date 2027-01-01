@@ -1,0 +1,1116 @@
+//! `OrchestratorService` 多运行时 v3 全链路控制面与实时交互桥接模块：
+//! - 承载面向 `zf-workbench`（Task 11）的一等控制 API：
+//!   `update_flow_runtime_options`、`respond_runtime_permission`、`list_subagent_runs`、
+//!   `get_subagent_transcript`、`stop_subagent`、`interrupt_flow_with_force`；
+//! - 承载事件循环中的非阻塞双向交互桥接器 `LiveInteractionBridge`：
+//!   将 `AgentEvent::PermissionRequested` / `PermissionWithdrawn` / `UserInputRequested`
+//!   异步接入 `PermissionGateway` 与 `ApprovalHub`，联动子代理 `waiting`↔`running` 状态，
+//!   并在裁决后即时回写 `AgentSession::respond_permission` / `respond_user_input`；
+//! - 独立拆文件以严守 `orchestrator.rs` 单文件大小棘轮基线。
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use zf_contracts::model::{
+    ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, AskOption, AskQuestionItem,
+};
+use zf_contracts::zeroflow_runtime::adapter::AgentSession;
+use zf_contracts::zeroflow_runtime::types::{
+    AgentEvent, InteractionMode, OptionPatch, OptionUpdateOutcome, OptionValue,
+    PermissionReplyDecision, PermissionRequestEvent, UserInputRequestEvent,
+};
+use zf_engine::WaitOutcome;
+use zf_store::{SubagentRunRecord, TranscriptItemRecord};
+use zpf_codec::WitResult;
+use zpf_sdk::InvokeOpts;
+
+use crate::orchestrator::{
+    parse_interaction_mode, AgentDeltaCallback, OrchestratorError, OrchestratorService,
+};
+use crate::permission_gateway::{
+    infer_permission_rank, GatewayPermissionRequest, GatewaySessionKind, PendingPermissionSummary,
+    PermissionGatewayEventCallback, PermissionGatewayOutcome, ResolvedBatch, WorkflowPhysicalLock,
+};
+use crate::runtime_v3_bridge::interrupt_active_sessions_concurrently;
+use crate::session_pool::SessionPoolKey;
+
+/// 区分 JSON 字段「省略（`None`）」与「显式传入 `null`（`Some(None)`）」的双层可选反序列化器。
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// 更新会话运行时选项的请求补丁（直接对齐 `flows` 持久化列与 WIT v3 `OptionPatch`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FlowRuntimeOptionsPatch {
+    /// `Some(Some(mode))` 切换为指定原生权限模式；`Some(None)` 清空恢复默认安全模式；`None` 保持不变。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub permission_mode: Option<Option<String>>,
+    /// `Some("default" | "plan")` 更新交互模式；`None` 保持不变。
+    #[serde(default)]
+    pub interaction_mode: Option<String>,
+    /// `Some(Some(effort))` 设置推理强度；`Some(None)` 清空；`None` 保持不变。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub reasoning_effort: Option<Option<String>>,
+    /// 可选同步透传给当前热会话的动态模型名（不单独覆写 `flows` 列）。
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 可选扩展动态选项键值（透传至 `OptionPatch::extra_options`）。
+    #[serde(default)]
+    pub extra_options: Vec<OptionValue>,
+}
+
+/// 更新会话运行时选项后的权威回执（含热池下发结果与落库最新值）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowRuntimeOptionsResult {
+    pub flow_id: String,
+    pub permission_mode: Option<String>,
+    pub interaction_mode: String,
+    pub reasoning_effort: Option<String>,
+    pub outcome: OptionUpdateOutcome,
+}
+
+/// `interrupt_flow_core` 的内部详细回执，同时服务于旧 `interrupt_flow` 与双段式 `interrupt_flow_with_force`。
+pub(crate) struct InterruptFlowReport {
+    pub interrupted_nodes: Vec<String>,
+    pub did_interrupt: bool,
+}
+
+fn clean_opt_str(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn normalize_interaction_mode_str(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case("plan") {
+        "plan"
+    } else {
+        "default"
+    }
+}
+
+impl OrchestratorService {
+    /// 挂载实时权限审批网关生命周期事件回调（`Opened` / `Resolved` / `Withdrawn`）。
+    pub fn with_permission_event_callback(self, cb: PermissionGatewayEventCallback) -> Self {
+        self.permission_gateway.set_event_callback(cb);
+        self
+    }
+
+    /// 更新会话级运行时动态选项（持久化写回 `flows` 表，并在存在存活热会话时即时调用 `WarmSessionPool::apply_options`）。
+    pub async fn update_flow_runtime_options(
+        &self,
+        flow_id: &str,
+        runtime_id: Option<&str>,
+        patch: FlowRuntimeOptionsPatch,
+    ) -> Result<FlowRuntimeOptionsResult, OrchestratorError> {
+        let store = self.engine.store();
+        let existing = store.get_flow(flow_id)?;
+
+        let clearing_permission = matches!(patch.permission_mode, Some(None))
+            || matches!(patch.permission_mode, Some(Some(ref s)) if s.trim().is_empty());
+        let clearing_effort = matches!(patch.reasoning_effort, Some(None))
+            || matches!(patch.reasoning_effort, Some(Some(ref s)) if s.trim().is_empty());
+
+        let next_permission_mode = match &patch.permission_mode {
+            Some(inner) => clean_opt_str(inner.as_deref()),
+            None => existing.permission_mode.clone(),
+        };
+        let next_interaction_mode = match &patch.interaction_mode {
+            Some(raw) => normalize_interaction_mode_str(raw).to_string(),
+            None => normalize_interaction_mode_str(&existing.interaction_mode).to_string(),
+        };
+        let next_reasoning_effort = match &patch.reasoning_effort {
+            Some(inner) => clean_opt_str(inner.as_deref()),
+            None => existing.reasoning_effort.clone(),
+        };
+
+        store.update_flow_runtime_options(
+            flow_id,
+            next_permission_mode.as_deref(),
+            Some(&next_interaction_mode),
+            next_reasoning_effort.as_deref(),
+        )?;
+
+        // 解析待同步热会话的 runtime_id：显式参数 -> 活跃总编排 -> 会话绑定 -> 热池现有 _orchestrator 槽位
+        let target_rt = clean_opt_str(runtime_id)
+            .or_else(|| self.active_runs.active_orchestrator_runtime_id(flow_id))
+            .or_else(|| {
+                store
+                    .get_session_runtime_binding(flow_id, "_orchestrator")
+                    .ok()
+                    .flatten()
+                    .and_then(|b| b.active_runtime_id)
+            })
+            .or_else(|| {
+                self.warm_pool
+                    .live_sessions_for_flow(flow_id)
+                    .into_iter()
+                    .find(|(k, _)| k.channel_scope == "_orchestrator")
+                    .map(|(k, _)| k.runtime_id)
+            });
+
+        let outcome = if let Some(rt_id) = target_rt {
+            let pool_key = SessionPoolKey::new(flow_id, "_orchestrator", &rt_id);
+            if clearing_permission || clearing_effort {
+                // WIT OptionPatch 无法表达将已设置字段清空回 None，走平滑摘除/延迟重建，防止旧高权限残留
+                self.warm_pool.mark_pending_restart_or_evict(&pool_key).await
+            } else {
+                let wit_patch = OptionPatch {
+                    model: clean_opt_str(patch.model.as_deref()),
+                    reasoning_effort: patch
+                        .reasoning_effort
+                        .as_ref()
+                        .and_then(|inner| clean_opt_str(inner.as_deref())),
+                    permission_mode: patch
+                        .permission_mode
+                        .as_ref()
+                        .and_then(|inner| clean_opt_str(inner.as_deref())),
+                    interaction_mode: patch
+                        .interaction_mode
+                        .as_deref()
+                        .map(parse_interaction_mode),
+                    extra_options: patch.extra_options,
+                };
+                let has_patch = wit_patch.model.is_some()
+                    || wit_patch.reasoning_effort.is_some()
+                    || wit_patch.permission_mode.is_some()
+                    || wit_patch.interaction_mode.is_some()
+                    || !wit_patch.extra_options.is_empty();
+                if has_patch {
+                    self.warm_pool
+                        .apply_options(&pool_key, wit_patch)
+                        .await
+                        .map_err(OrchestratorError::Runtime)?
+                } else {
+                    OptionUpdateOutcome::AppliedLive
+                }
+            }
+        } else {
+            OptionUpdateOutcome::ApplyOnNextTurn
+        };
+
+        self.notify_flow_updated(flow_id);
+        Ok(FlowRuntimeOptionsResult {
+            flow_id: flow_id.to_string(),
+            permission_mode: next_permission_mode,
+            interaction_mode: next_interaction_mode,
+            reasoning_effort: next_reasoning_effort,
+            outcome,
+        })
+    }
+
+    /// 提交人类对三路合一运行时权限审批单的裁决（CAS 原子落盘 + 兄弟卡批放行 + 零污染降级回传）。
+    pub async fn respond_runtime_permission(
+        &self,
+        flow_id: &str,
+        approval_id: &str,
+        decision: PermissionReplyDecision,
+        feedback: Option<String>,
+    ) -> Result<ResolvedBatch, OrchestratorError> {
+        let batch = self
+            .permission_gateway
+            .resolve_human_verdict(flow_id, approval_id, decision, feedback)
+            .await
+            .map_err(|e| OrchestratorError::Runtime(e.to_string()))?;
+        self.notify_approval_updated(flow_id);
+        self.notify_flow_updated(flow_id);
+        Ok(batch)
+    }
+
+    /// 列出指定会话的全部原生子代理执行记录（读取前先刷新内存流缓冲）。
+    pub fn list_subagent_runs(
+        &self,
+        flow_id: &str,
+    ) -> Result<Vec<SubagentRunRecord>, OrchestratorError> {
+        Ok(self.subagent_tracker.list_runs(flow_id)?)
+    }
+
+    /// 读取指定原生子代理独立通道（`channel = "subagent:<id>"`）下的完整时间线明细。
+    pub fn get_subagent_transcript(
+        &self,
+        flow_id: &str,
+        subagent_id: &str,
+    ) -> Result<Vec<TranscriptItemRecord>, OrchestratorError> {
+        let sid = subagent_id.trim();
+        if sid.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.subagent_tracker.flush_subagent(flow_id, sid)?;
+        let channel = format!("subagent:{sid}");
+        Ok(self
+            .engine
+            .store()
+            .list_transcript_items(flow_id, Some(&channel), None)?)
+    }
+
+    /// 定向中止指定原生子代理：向存活热会话下发 `stop_subagent(subagent_id)`，并将未终态记录收口为 `stopped`。
+    pub async fn stop_subagent(
+        &self,
+        flow_id: &str,
+        subagent_id: &str,
+    ) -> Result<(), OrchestratorError> {
+        let sid = subagent_id.trim();
+        if sid.is_empty() {
+            return Err(OrchestratorError::Runtime("subagent_id 不能为空".into()));
+        }
+
+        // 收集该 flow 下全部去重的存活会话句柄（优先活跃会话，再补全热池空闲/存活句柄）
+        let mut sessions: Vec<Arc<AgentSession>> = Vec::new();
+        let mut seen_ptrs = HashSet::new();
+        for active in self.active_runs.all_active_sessions_for_flow(flow_id) {
+            let ptr = Arc::as_ptr(&active.session) as usize;
+            if seen_ptrs.insert(ptr) {
+                sessions.push(active.session);
+            }
+        }
+        for (_, sess) in self.warm_pool.live_sessions_for_flow(flow_id) {
+            let ptr = Arc::as_ptr(&sess) as usize;
+            if seen_ptrs.insert(ptr) {
+                sessions.push(sess);
+            }
+        }
+
+        let mut last_err: Option<String> = None;
+        let mut stopped_in_runtime = false;
+        for session in sessions {
+            match tokio::time::timeout(
+                Duration::from_secs(15),
+                session.stop_subagent(sid.to_string(), InvokeOpts::default()),
+            )
+            .await
+            {
+                Ok(Ok(WitResult::Ok(()))) => {
+                    stopped_in_runtime = true;
+                    break;
+                }
+                Ok(Ok(WitResult::Err(err))) => {
+                    last_err = Some(err);
+                }
+                Ok(Err(err)) => {
+                    last_err = Some(err.to_string());
+                }
+                Err(_) => {
+                    last_err = Some("停止子代理超时".to_string());
+                }
+            }
+        }
+
+        let updated_db = self.subagent_tracker.mark_subagent_stopped(
+            flow_id,
+            sid,
+            Some("用户主动停止子代理"),
+            None,
+        )?;
+
+        if !stopped_in_runtime && !updated_db {
+            if let Some(err) = last_err {
+                return Err(OrchestratorError::Runtime(err));
+            }
+        }
+        self.notify_flow_updated(flow_id);
+        Ok(())
+    }
+
+    /// 双段式中断入口：
+    /// - `force = false`：优雅中断（向活跃会话发 `interrupt_turn(tid, false)`、取消交互审批、收口非 `parked` 子代理为 `stopped`）；
+    /// - `force = true`：强制强杀（`interrupt_turn(tid, true)` + 驱逐全部热池会话 + 撤回所有挂起审批 + 收口所有非 `parked` 子代理为 `stopped`）。
+    pub async fn interrupt_flow_with_force(
+        &self,
+        flow_id: &str,
+        force: bool,
+    ) -> Result<bool, OrchestratorError> {
+        let report = self.interrupt_flow_core(flow_id, force).await?;
+        Ok(report.did_interrupt)
+    }
+
+    /// `interrupt_flow` 与 `interrupt_flow_with_force` 共享的双段式中断核心实现。
+    pub(crate) async fn interrupt_flow_core(
+        &self,
+        flow_id: &str,
+        force: bool,
+    ) -> Result<InterruptFlowReport, OrchestratorError> {
+        let mark_db_sessions_interrupted = || -> usize {
+            let mut marked = 0usize;
+            let now = Utc::now().to_rfc3339();
+            if let Ok(agent_sessions) = self.engine.store().list_agent_sessions(flow_id) {
+                for s in agent_sessions {
+                    if matches!(
+                        s.status.as_str(),
+                        "running" | "dispatched" | "waiting_children" | "waiting_approval" | "stalled"
+                    ) {
+                        self.reset_finish_nudges(&s.run_id);
+                        if s.node_key != "_orchestrator" {
+                            let _ = self
+                                .engine
+                                .store()
+                                .mark_agent_session_parent_notified(&s.run_id, true);
+                        }
+                        if self
+                            .engine
+                            .store()
+                            .update_agent_session_status(
+                                &s.run_id,
+                                "interrupted",
+                                Some(if force {
+                                    "用户强制终止工作流"
+                                } else {
+                                    "用户主动停止工作流"
+                                }),
+                                Some(&now),
+                            )
+                            .is_ok()
+                        {
+                            marked += 1;
+                        }
+                    }
+                }
+            }
+            marked
+        };
+
+        let marked_1 = mark_db_sessions_interrupted();
+        let cancel = self.active_runs.signal_cancel_all(flow_id);
+        let cancelled_sessions_1 = cancel.sessions.len();
+        for tid in &cancel.token_ids {
+            self.signer.revoke_token_id(tid);
+        }
+        let cancelled_hub_1 = self
+            .engine
+            .approvals()
+            .cancel_pending_interactive_for_flow(flow_id);
+        let withdrawn_1 = self.permission_gateway.withdraw_for_flow(flow_id).await;
+        interrupt_active_sessions_concurrently(cancel.sessions, force).await;
+
+        // 二次清扫：收尾 await 期间刚落盘或刚注册的并发派发，防止子 Agent 漏停
+        let marked_2 = mark_db_sessions_interrupted();
+        let cancel_second = self.active_runs.signal_cancel_all(flow_id);
+        let cancelled_sessions_2 = cancel_second.sessions.len();
+        for tid in &cancel_second.token_ids {
+            self.signer.revoke_token_id(tid);
+        }
+        let cancelled_hub_2 = self
+            .engine
+            .approvals()
+            .cancel_pending_interactive_for_flow(flow_id);
+        let withdrawn_2 = self.permission_gateway.withdraw_for_flow(flow_id).await;
+        if !cancel_second.sessions.is_empty() {
+            interrupt_active_sessions_concurrently(cancel_second.sessions, force).await;
+            let _ = mark_db_sessions_interrupted();
+        }
+
+        // 强制中断（Stage 2）驱逐该 flow 全部热池会话，彻底释放卡死/失联进程树；
+        // 优雅中断（Stage 1）不强驱空闲热池，活跃回合在收到取消信号后于 finalize(true) 自清理。
+        let closed_warm = if force {
+            self.warm_pool.close_flow_sessions(flow_id).await
+        } else {
+            0
+        };
+
+        // 确定性收口非 parked 原生子代理为 stopped（严格保留 parked 停泊子代理）
+        let stop_reason = if force {
+            "用户强制终止会话"
+        } else {
+            "用户主动停止会话"
+        };
+        let finalized_subagents = self
+            .subagent_tracker
+            .finalize_turn_orphans(flow_id, None, "stopped", Some(stop_reason), None)
+            .unwrap_or(0);
+
+        let db_interrupted = self.engine.interrupt_running_nodes(flow_id)?;
+        let mut merged = BTreeSet::new();
+        merged.extend(db_interrupted);
+        merged.extend(cancel.cancelled_node_keys);
+        merged.extend(cancel_second.cancelled_node_keys);
+        let interrupted_nodes: Vec<String> = merged.into_iter().collect();
+
+        let did_interrupt = !interrupted_nodes.is_empty()
+            || cancelled_sessions_1 > 0
+            || cancelled_sessions_2 > 0
+            || marked_1 > 0
+            || marked_2 > 0
+            || cancelled_hub_1 > 0
+            || cancelled_hub_2 > 0
+            || !withdrawn_1.is_empty()
+            || !withdrawn_2.is_empty()
+            || closed_warm > 0
+            || finalized_subagents > 0;
+
+        if !withdrawn_1.is_empty() || !withdrawn_2.is_empty() || cancelled_hub_1 > 0 || cancelled_hub_2 > 0
+        {
+            self.notify_approval_updated(flow_id);
+        }
+        self.notify_flow_updated(flow_id);
+
+        Ok(InterruptFlowReport {
+            interrupted_nodes,
+            did_interrupt,
+        })
+    }
+}
+
+struct PendingUserInputEntry {
+    approval_id: String,
+    subagent_id: Option<String>,
+    abort_handle: Option<tokio::task::AbortHandle>,
+}
+
+/// 挂接在单轮事件流消费循环旁的非阻塞实时交互桥接器：
+/// 将 `PermissionRequested`、`PermissionWithdrawn` 与 `UserInputRequested` 异步桥接至
+/// `PermissionGateway` / `ApprovalHub`，绝不阻塞主事件泵，并在回合收尾或异常退出时零残留清理。
+pub(crate) struct LiveInteractionBridge {
+    orchestrator: OrchestratorService,
+    session: Arc<AgentSession>,
+    session_generation: u64,
+    flow_id: String,
+    node_key: String,
+    session_kind: GatewaySessionKind,
+    permission_rank: u8,
+    is_plan_mode: bool,
+    has_local_permission_override: bool,
+    workspace_root: PathBuf,
+    workflow_lock: Option<WorkflowPhysicalLock>,
+    on_delta: Option<AgentDeltaCallback>,
+    pending_user_inputs: Arc<StdMutex<HashMap<String, PendingUserInputEntry>>>,
+    pending_permission_aborts:
+        Arc<StdMutex<HashMap<String, (tokio::task::AbortHandle, Option<String>)>>>,
+    withdrawn_request_ids: Arc<StdMutex<HashSet<String>>>,
+    spawned: Vec<tokio::task::JoinHandle<()>>,
+    shut_down: bool,
+}
+
+impl LiveInteractionBridge {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        orchestrator: OrchestratorService,
+        session: Arc<AgentSession>,
+        session_generation: u64,
+        flow_id: impl Into<String>,
+        node_key: impl Into<String>,
+        session_kind: GatewaySessionKind,
+        permission_mode: Option<&str>,
+        interaction_mode: InteractionMode,
+        has_local_permission_override: bool,
+        workspace_root: PathBuf,
+        workflow_lock: Option<WorkflowPhysicalLock>,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Self {
+        let permission_rank = infer_permission_rank(permission_mode);
+        let is_plan_mode = interaction_mode == InteractionMode::Plan
+            || permission_mode
+                .map(str::trim)
+                .is_some_and(|m| m.eq_ignore_ascii_case("plan"));
+        Self {
+            orchestrator,
+            session,
+            session_generation,
+            flow_id: flow_id.into(),
+            node_key: node_key.into(),
+            session_kind,
+            permission_rank,
+            is_plan_mode,
+            has_local_permission_override,
+            workspace_root,
+            workflow_lock,
+            on_delta,
+            pending_user_inputs: Arc::new(StdMutex::new(HashMap::new())),
+            pending_permission_aborts: Arc::new(StdMutex::new(HashMap::new())),
+            withdrawn_request_ids: Arc::new(StdMutex::new(HashSet::new())),
+            spawned: Vec::new(),
+            shut_down: false,
+        }
+    }
+
+    /// 非阻塞消费单条运行时交互事件（在同步 `drain_pooled_events_with_watchdog_cancelable` 回调中调用）。
+    pub fn handle_event(&mut self, ev: &AgentEvent) {
+        match ev {
+            AgentEvent::PermissionRequested(perm_ev) => {
+                self.spawn_permission_bridge(perm_ev.clone());
+            }
+            AgentEvent::PermissionWithdrawn(req_id) => {
+                self.handle_permission_withdrawn(req_id);
+            }
+            AgentEvent::UserInputRequested(ui_ev) => {
+                self.spawn_user_input_bridge(ui_ev.clone());
+            }
+            AgentEvent::SessionEnded(_) => {
+                self.cancel_all_pending_user_inputs("运行时会话已退出，自动撤回用户输入请求");
+                let withdrawn = self
+                    .orchestrator
+                    .permission_gateway
+                    .withdraw_for_session_sync(&self.flow_id, self.session_generation);
+                if !withdrawn.is_empty() {
+                    self.orchestrator.notify_approval_updated(&self.flow_id);
+                    self.orchestrator.notify_flow_updated(&self.flow_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn spawn_permission_bridge(&mut self, perm_ev: PermissionRequestEvent) {
+        let subagent_title = perm_ev
+            .subagent_id
+            .as_deref()
+            .and_then(|sid| self.orchestrator.subagent_tracker.subagent_title(&self.flow_id, sid));
+
+        if let Some(sid) = perm_ev.subagent_id.as_deref() {
+            let action_label = if perm_ev.title.trim().is_empty() {
+                perm_ev.tool_name.as_str()
+            } else {
+                perm_ev.title.as_str()
+            };
+            let _ = self.orchestrator.subagent_tracker.mark_waiting_for_approval(
+                &self.flow_id,
+                sid,
+                Some(action_label),
+                self.on_delta.as_ref(),
+            );
+        }
+
+        // 实时从 flows 表读取最新持久化权限模式，保证运行中热切后新到达的权限请求立刻遵循最新秩；
+        // 若本回合存在单节点/回退局部权限覆盖（含 fail-closed 的 None），绝不能被全局 flows.permission_mode 放宽。
+        let (live_rank, live_plan) = self
+            .orchestrator
+            .engine
+            .store()
+            .get_flow(&self.flow_id)
+            .ok()
+            .map(|f| {
+                let rank = infer_permission_rank(f.permission_mode.as_deref());
+                let plan = f.interaction_mode.eq_ignore_ascii_case("plan")
+                    || f.permission_mode
+                        .as_deref()
+                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("plan"));
+                (rank, plan)
+            })
+            .unwrap_or((self.permission_rank, self.is_plan_mode));
+        let (effective_rank, effective_plan) = if self.has_local_permission_override {
+            (live_rank.min(self.permission_rank), live_plan || self.is_plan_mode)
+        } else {
+            (live_rank, live_plan)
+        };
+
+        let req = GatewayPermissionRequest::from_native_event(
+            self.flow_id.clone(),
+            self.node_key.clone(),
+            self.session_kind,
+            effective_rank,
+            effective_plan,
+            self.workspace_root.clone(),
+            self.workflow_lock.clone(),
+            Some(self.session_generation),
+            subagent_title,
+            &perm_ev,
+        );
+
+        let orch = self.orchestrator.clone();
+        let session = Arc::clone(&self.session);
+        let flow_id = self.flow_id.clone();
+        let on_delta = self.on_delta.clone();
+        let request_id = perm_ev.request_id.clone();
+        let request_id_key = request_id.clone();
+        let subagent_id = perm_ev.subagent_id.clone();
+        let abort_subagent_id = subagent_id.clone();
+        let withdrawn_set = Arc::clone(&self.withdrawn_request_ids);
+        let abort_map = Arc::clone(&self.pending_permission_aborts);
+
+        let handle = tokio::spawn(async move {
+            // 闭合 PermissionRequested 与 PermissionWithdrawn 之间的并发 TOCTOU 窗口：
+            // 若在任务调度前该 request_id 已被撤回，直接恢复子代理状态并退出，绝不创建幽灵审批卡。
+            if withdrawn_set
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&request_id)
+            {
+                abort_map
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&request_id);
+                if let Some(sid) = subagent_id.as_deref() {
+                    let _ = orch.subagent_tracker.restore_running_after_approval(
+                        &flow_id,
+                        sid,
+                        on_delta.as_ref(),
+                    );
+                }
+                return;
+            }
+
+            let orch_open = orch.clone();
+            let fid_open = flow_id.clone();
+            let on_opened = move |_summary: &PendingPermissionSummary| {
+                orch_open.notify_approval_updated(&fid_open);
+                orch_open.notify_flow_updated(&fid_open);
+            };
+            let outcome = orch
+                .permission_gateway
+                .evaluate_and_wait_with_notifier(req, Some(&on_opened))
+                .await;
+
+            abort_map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&request_id);
+
+            if let Some(sid) = subagent_id.as_deref() {
+                let _ = orch.subagent_tracker.restore_running_after_approval(
+                    &flow_id,
+                    sid,
+                    on_delta.as_ref(),
+                );
+            }
+
+            let reply = outcome.to_permission_reply();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(15),
+                session.respond_permission(request_id, reply, InvokeOpts::default()),
+            )
+            .await;
+
+            if !matches!(
+                outcome,
+                PermissionGatewayOutcome::Allow {
+                    auto_approved: true,
+                    ..
+                }
+            ) {
+                orch.notify_approval_updated(&flow_id);
+                orch.notify_flow_updated(&flow_id);
+            }
+        });
+        self.pending_permission_aborts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id_key, (handle.abort_handle(), abort_subagent_id));
+        self.spawned.push(handle);
+    }
+
+    fn handle_permission_withdrawn(&mut self, request_id: &str) {
+        let mut any_changed = false;
+
+        // 0. 立即登记已撤回 request_id 并中止尚未落盘的对应异步任务，杜绝并发竞态留下幽灵卡
+        self.withdrawn_request_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id.to_string());
+        if let Some((abort, pending_sid)) = self
+            .pending_permission_aborts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id)
+        {
+            abort.abort();
+            // 若在 spawned 任务首次被 poll 前即已撤回，立即幂等恢复子代理，绝不让其滞留在 waiting
+            if let Some(sid) = pending_sid.as_deref() {
+                let _ = self
+                    .orchestrator
+                    .subagent_tracker
+                    .restore_running_after_approval(&self.flow_id, sid, self.on_delta.as_ref());
+            }
+        }
+
+        // 1. 撤回匹配的权限审批卡并恢复归属子代理状态
+        let withdrawn = self
+            .orchestrator
+            .permission_gateway
+            .withdraw_for_request_id(&self.flow_id, request_id);
+        if !withdrawn.is_empty() {
+            any_changed = true;
+            for summary in withdrawn {
+                if let Some(sid) = summary.subagent_id.as_deref() {
+                    let _ = self
+                        .orchestrator
+                        .subagent_tracker
+                        .restore_running_after_approval(
+                            &self.flow_id,
+                            sid,
+                            self.on_delta.as_ref(),
+                        );
+                }
+            }
+        }
+
+        // 2. 兼容 Claude 等运行时用 PermissionWithdrawn 撤回挂起的用户输入请求
+        let removed_ui = self
+            .pending_user_inputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id);
+        if let Some(entry) = removed_ui {
+            any_changed = true;
+            if let Some(abort) = entry.abort_handle {
+                abort.abort();
+            }
+            let _ = self
+                .orchestrator
+                .engine
+                .store()
+                .try_resolve_approval_cas_typed(
+                    &entry.approval_id,
+                    ApprovalStatus::Cancelled,
+                    &ApprovalVerdict::Dismissed {
+                        reason: Some(format!("运行时主动撤回用户输入请求（request_id={request_id}）")),
+                    },
+                );
+            if let Some(sid) = entry.subagent_id.as_deref() {
+                let _ = self
+                    .orchestrator
+                    .subagent_tracker
+                    .restore_running_after_approval(&self.flow_id, sid, self.on_delta.as_ref());
+            }
+        }
+
+        if any_changed {
+            self.orchestrator.notify_approval_updated(&self.flow_id);
+            self.orchestrator.notify_flow_updated(&self.flow_id);
+        }
+    }
+
+    fn spawn_user_input_bridge(&mut self, ui_ev: UserInputRequestEvent) {
+        let payload = parse_user_input_payload(&ui_ev.payload_json);
+        let Ok(apr) = self.orchestrator.engine.approvals().create_approval(
+            &self.flow_id,
+            &self.node_key,
+            ApprovalKind::Question,
+            payload,
+            None,
+        ) else {
+            // 创建 Ask 审批失败时按 fail-closed 立刻回复已取消，避免底层运行时无限挂起
+            let session = Arc::clone(&self.session);
+            let req_id = ui_ev.request_id.clone();
+            let handle = tokio::spawn(async move {
+                let fallback = serde_json::json!({
+                    "dismissed": true,
+                    "reason": "创建用户输入审批单失败"
+                })
+                .to_string();
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    session.respond_user_input(req_id, fallback, InvokeOpts::default()),
+                )
+                .await;
+            });
+            self.spawned.push(handle);
+            return;
+        };
+
+        if let Some(sid) = ui_ev.subagent_id.as_deref() {
+            let _ = self.orchestrator.subagent_tracker.mark_waiting_for_approval(
+                &self.flow_id,
+                sid,
+                Some("等待用户输入"),
+                self.on_delta.as_ref(),
+            );
+        }
+
+        let approval_id = apr.approval_id.clone();
+        let req_id = ui_ev.request_id.clone();
+        let subagent_id = ui_ev.subagent_id.clone();
+
+        // 同步段立即落表与登记，确保紧随其后的 PermissionWithdrawn / SessionEnded 零竞态命中
+        self.orchestrator.notify_approval_updated(&self.flow_id);
+        self.orchestrator.notify_flow_updated(&self.flow_id);
+
+        let orch = self.orchestrator.clone();
+        let session = Arc::clone(&self.session);
+        let flow_id = self.flow_id.clone();
+        let on_delta = self.on_delta.clone();
+        let pending_map = Arc::clone(&self.pending_user_inputs);
+        let req_id_task = req_id.clone();
+        let approval_id_task = approval_id.clone();
+        let subagent_id_task = subagent_id.clone();
+
+        let handle = tokio::spawn(async move {
+            let wait_res = orch
+                .engine
+                .approvals()
+                .wait_for_resolution(&approval_id_task)
+                .await;
+
+            // 从挂起表摘除自己，若已被外部撤回则不再误回写
+            let still_tracked = pending_map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req_id_task)
+                .is_some();
+
+            if let Some(sid) = subagent_id_task.as_deref() {
+                let _ = orch.subagent_tracker.restore_running_after_approval(
+                    &flow_id,
+                    sid,
+                    on_delta.as_ref(),
+                );
+            }
+
+            if !still_tracked {
+                return;
+            }
+
+            let answers_json = match wait_res {
+                Ok(WaitOutcome::Resolved { verdict, .. }) => serialize_user_input_verdict(&verdict),
+                Err(_) => serde_json::json!({
+                    "dismissed": true,
+                    "reason": "用户输入请求已取消"
+                })
+                .to_string(),
+            };
+
+            let _ = tokio::time::timeout(
+                Duration::from_secs(15),
+                session.respond_user_input(req_id_task, answers_json, InvokeOpts::default()),
+            )
+            .await;
+
+            orch.notify_approval_updated(&flow_id);
+            orch.notify_flow_updated(&flow_id);
+        });
+
+        self.pending_user_inputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                req_id,
+                PendingUserInputEntry {
+                    approval_id,
+                    subagent_id,
+                    abort_handle: Some(handle.abort_handle()),
+                },
+            );
+        self.spawned.push(handle);
+    }
+
+    fn cancel_all_pending_user_inputs(&mut self, reason: &str) {
+        let entries: Vec<PendingUserInputEntry> = {
+            let mut guard = self
+                .pending_user_inputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let verdict = ApprovalVerdict::Dismissed {
+            reason: Some(reason.to_string()),
+        };
+        for entry in entries {
+            if let Some(abort) = entry.abort_handle {
+                abort.abort();
+            }
+            let _ = self
+                .orchestrator
+                .engine
+                .store()
+                .try_resolve_approval_cas_typed(
+                    &entry.approval_id,
+                    ApprovalStatus::Cancelled,
+                    &verdict,
+                );
+            if let Some(sid) = entry.subagent_id.as_deref() {
+                let _ = self
+                    .orchestrator
+                    .subagent_tracker
+                    .restore_running_after_approval(&self.flow_id, sid, self.on_delta.as_ref());
+            }
+        }
+        self.orchestrator.notify_approval_updated(&self.flow_id);
+        self.orchestrator.notify_flow_updated(&self.flow_id);
+    }
+
+    /// 回合收尾清理：中止所有尚未完成的交互等待任务，并按需撤回挂起审批单。
+    pub fn shutdown(&mut self, withdraw_session_approvals: bool) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
+        self.cancel_all_pending_user_inputs("当前回合已结束，自动撤回未完成的用户输入请求");
+        if withdraw_session_approvals {
+            let withdrawn = self
+                .orchestrator
+                .permission_gateway
+                .withdraw_for_session_sync(&self.flow_id, self.session_generation);
+            if !withdrawn.is_empty() {
+                self.orchestrator.notify_approval_updated(&self.flow_id);
+                self.orchestrator.notify_flow_updated(&self.flow_id);
+            }
+        }
+        for handle in self.spawned.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for LiveInteractionBridge {
+    fn drop(&mut self) {
+        self.shutdown(false);
+    }
+}
+
+/// 将运行时上报的 `UserInputRequestEvent.payload_json` 解析为统一的 `ApprovalPayload::Question`，
+/// 兼容 Claude `AskUserQuestion`、ZeroFlow 结构化问题数组与 MCP Elicitation 载荷。
+pub(crate) fn parse_user_input_payload(payload_json: &str) -> ApprovalPayload {
+    let val = serde_json::from_str::<serde_json::Value>(payload_json.trim())
+        .unwrap_or_else(|_| serde_json::json!({ "question": payload_json.trim() }));
+
+    if let Some(arr) = val.get("questions").and_then(|v| v.as_array()) {
+        let mut questions = Vec::new();
+        for (idx, item) in arr.iter().enumerate() {
+            if let Ok(parsed) = serde_json::from_value::<AskQuestionItem>(item.clone()) {
+                if !parsed.question.trim().is_empty() {
+                    questions.push(parsed);
+                    continue;
+                }
+            }
+            if let Some(q_text) = item
+                .get("question")
+                .or_else(|| item.get("prompt"))
+                .or_else(|| item.get("text"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let header = item
+                    .get("header")
+                    .or_else(|| item.get("title"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("问题 {}", idx + 1));
+                let options = parse_ask_options(item.get("options"));
+                let multi_select = item
+                    .get("multi_select")
+                    .or_else(|| item.get("multiSelect"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                questions.push(AskQuestionItem {
+                    header,
+                    question: q_text.to_string(),
+                    options,
+                    multi_select,
+                });
+            }
+        }
+        if !questions.is_empty() {
+            return ApprovalPayload::ask(questions);
+        }
+    }
+
+    // 单题形态或 MCP Elicitation（message / prompt / question）
+    let question_text = val
+        .get("question")
+        .or_else(|| val.get("message"))
+        .or_else(|| val.get("prompt"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            let trimmed = payload_json.trim();
+            if trimmed.is_empty() {
+                "请补充确认信息".to_string()
+            } else {
+                trimmed.chars().take(240).collect()
+            }
+        });
+    let header = val
+        .get("header")
+        .or_else(|| val.get("title"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("输入确认")
+        .to_string();
+    let options = parse_ask_options(val.get("options"));
+    let multi_select = val
+        .get("multi_select")
+        .or_else(|| val.get("multiSelect"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    ApprovalPayload::ask(vec![AskQuestionItem {
+        header,
+        question: question_text,
+        options,
+        multi_select,
+    }])
+}
+
+fn parse_ask_options(raw: Option<&serde_json::Value>) -> Vec<AskOption> {
+    let Some(arr) = raw.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(AskOption {
+                label: s.to_string(),
+                description: String::new(),
+                preview: None,
+            });
+            continue;
+        }
+        if let Some(label) = item
+            .get("label")
+            .or_else(|| item.get("value"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let description = item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let preview = item
+                .get("preview")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            out.push(AskOption {
+                label: label.to_string(),
+                description,
+                preview,
+            });
+        }
+    }
+    out
+}
+
+fn serialize_user_input_verdict(verdict: &ApprovalVerdict) -> String {
+    match verdict {
+        ApprovalVerdict::Answered { answers, notes } => {
+            if notes.is_empty() {
+                serde_json::json!({ "answers": answers }).to_string()
+            } else {
+                serde_json::json!({ "answers": answers, "notes": notes }).to_string()
+            }
+        }
+        ApprovalVerdict::Dismissed { reason } => serde_json::json!({
+            "dismissed": true,
+            "reason": reason.clone().unwrap_or_else(|| "用户取消输入".into()),
+        })
+        .to_string(),
+        other => serde_json::json!({ "verdict": other }).to_string(),
+    }
+}
+
+#[cfg(test)]
+#[path = "orchestrator_runtime_v3_tests.rs"]
+mod tests;

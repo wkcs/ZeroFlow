@@ -24,6 +24,8 @@ import {
   MessagesTimeline,
   type UndoAssistantPayload,
 } from "../components/chat/MessagesTimeline";
+import { SubagentDetailDrawer } from "../components/chat/SubagentDetailDrawer";
+import { useFlowSubagents } from "../components/chat/useFlowSubagents";
 import {
   deriveLastActiveRuntimeId,
   latestTranscriptId,
@@ -39,6 +41,7 @@ import {
   makeFlowSessionKey,
   setCachedMessages,
   setFlowBusy,
+  setFlowRuntimeOptionsState,
   setFlowSending,
   setOptimisticHuman as storeSetOptimisticHuman,
   setOrchestratorLiveTurn,
@@ -146,6 +149,14 @@ export function PlainChatView({
   const [messages, setMessages] = useState<TranscriptItemRecord[]>(
     () => getFlowSessionSnapshot(sessionKey).cachedMessages
   );
+  const {
+    inspectedSubagentId,
+    setInspectedSubagentId,
+    drawerPortalEl,
+    setDrawerPortalEl,
+    refreshSubagents,
+    stopSubagent,
+  } = useFlowSubagents({ hostId, flowId, sessionKey, hostPhase });
   // 右侧内容浏览器（仅工作区文件 / 终端），宽度与标签状态均按主机 + 会话独立
   const browser = useContentBrowserTabs({
     hostId,
@@ -261,6 +272,7 @@ export function PlainChatView({
     const [detailRes, orchRes] = await Promise.allSettled([
       hostApi.getFlowDetail(workspaceId, flowId),
       hostApi.listTranscripts(flowId, "orchestrator"),
+      refreshSubagents(),
     ]);
     if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
     if (orchRes.status === "fulfilled") {
@@ -272,12 +284,16 @@ export function PlainChatView({
       const d = detailRes.value;
       detailRef.current = d;
       setDetail(d);
+      setFlowRuntimeOptionsState(reqKey, {
+        permissionMode: d.flow.permission_mode ?? null,
+        interactionMode: d.flow.interaction_mode === "plan" ? "plan" : "default",
+      });
       setFlowBusy(reqKey, Boolean(d.orchestrator_busy));
       if (!d.orchestrator_busy && !getFlowSessionSnapshot(reqKey).sending) {
         clearOrchestratorLiveTurn(reqKey);
       }
     }
-  }, [hostApi, sessionKey, workspaceId, flowId]);
+  }, [hostApi, sessionKey, workspaceId, flowId, refreshSubagents]);
 
   useEffect(() => {
     if (hostPhase === "connected") {
@@ -528,14 +544,14 @@ export function PlainChatView({
     void handleSendChat({ text: nextItem.text, attachments: nextItem.attachments });
   }, [sessionKey, isBusy, isSending, queuedMessages, handleSendChat]);
 
-  const handleInterrupt = async () => {
-    if (stoppingRef.current) return;
+  const handleInterrupt = async (force = false) => {
+    if (!force && stoppingRef.current) return;
     stoppingRef.current = true;
     interruptedByUserRef.current = true;
     try {
-      await hostApi.interruptOrchestrator(workspaceId, flowId);
+      await hostApi.interruptOrchestrator(workspaceId, flowId, force);
       clearOrchestratorLiveTurn(sessionKey);
-      toast.info("已停止当前回复");
+      toast.info(force ? "已强制终止当前回复" : "已停止当前回复");
       await loadAll();
     } catch (e) {
       toast.err(String(e));
@@ -770,6 +786,10 @@ export function PlainChatView({
       ),
     [messages, optimisticHumanEntry]
   );
+  const nativeSubagentRunList = useMemo(
+    () => Object.values(sessionSnap.nativeSubagentRuns),
+    [sessionSnap.nativeSubagentRuns]
+  );
 
   const showChatPane = !browser.browserOpen || !browser.browserMaximized;
 
@@ -951,7 +971,7 @@ export function PlainChatView({
             </div>
           </SheetHeader>
           <HostConnectionBanner hostId={hostId} onOpenRemoteSettings={onOpenRemoteSettings} />
-          <div className="zf-flow-chat-body">
+          <div ref={setDrawerPortalEl} className="zf-flow-chat-body">
             <WorktreeSessionBanner
               workspaceId={workspaceId}
               flow={activeFlowRecord}
@@ -969,6 +989,9 @@ export function PlainChatView({
               workspaceId={workspaceId}
               flowId={flowId}
               runtimeConfigs={runtimeConfigs}
+              nativeSubagentRuns={sessionSnap.nativeSubagentRuns}
+              onInspectSubagent={setInspectedSubagentId}
+              onStopSubagent={stopSubagent}
               onEditHumanTurn={handleEditHumanTurn}
               onUndoAssistantTurn={handleUndoAssistantTurn}
             />
@@ -978,10 +1001,32 @@ export function PlainChatView({
               approvals={detail?.approvals ?? []}
               onResolved={loadAll}
               onOpenApprovalCenter={onOpenApprovals}
+              onInspectSubagent={setInspectedSubagentId}
               permissionScopeMode="session"
               hideNodeBadge
             />
+            {inspectedSubagentId && (
+              <SubagentDetailDrawer
+                hostId={hostId}
+                workspaceId={workspaceId}
+                flowId={flowId}
+                sessionKey={sessionKey}
+                subagentId={inspectedSubagentId}
+                portalContainer={drawerPortalEl}
+                runs={nativeSubagentRunList}
+                approvals={detail?.approvals ?? []}
+                runtimeConfigs={runtimeConfigs}
+                permissionScopeMode="session"
+                onSelectSubagent={setInspectedSubagentId}
+                onStopSubagent={stopSubagent}
+                onApprovalResolved={loadAll}
+                onClose={() => setInspectedSubagentId(null)}
+              />
+            )}
             <ChatComposer
+              hostId={hostId}
+              workspaceId={workspaceId}
+              flowId={flowId}
               runtimeConfigs={runtimeConfigs}
               selectedRuntimeId={runtimeChoice}
               selectedModelId={modelChoice}
@@ -1002,7 +1047,7 @@ export function PlainChatView({
               restoredDraft={restoredDraft}
               isBusy={isBusy}
               queuedMessages={queuedMessages}
-              onInterrupt={() => void handleInterrupt()}
+              onInterrupt={(force) => handleInterrupt(force)}
               onQueueMessage={handleQueueMessage}
               onSteerMessage={handleSteerMessage}
               onRemoveQueued={(id) =>

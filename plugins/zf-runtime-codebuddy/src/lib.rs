@@ -1,46 +1,58 @@
-//! Tencent CodeBuddy CLI Runtime 适配器（`codebuddy -p --output-format stream-json --input-format stream-json`）。
+//! Tencent CodeBuddy CLI Runtime v3 适配器（`zeroflow:runtime@3.0.0`）。
+//! 支持长驻 `stream-json` 多轮热会话、真实原生 `--permission-mode` 透传（彻底清除硬编码 `bypassPermissions`
+//! 与盲放 `control_request`）、PlainChat 放开 Plan 工具，以及基于 `parent_tool_use_id` 的嵌套 Subagent 归因。
+
+pub mod permissions;
+pub mod session_v3;
+pub mod subagent;
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
-use tokio::sync::{Mutex, Notify};
-use zf_contracts::zeroflow_runtime::adapter::{
-    self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
-};
+use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, RuntimeCapability,
-    RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TokenUsage, TransportMode,
+    AgentEvent, AttachmentItem, EnvPair, HookCapabilities, InteractionMode, RuntimeCapability,
+    RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode,
+    TextChunkEvent, ToolFinishedEvent, ToolStartedEvent, TransportMode,
 };
 use zf_runtime_kit::acp::probe_acp_catalog;
 use zf_runtime_kit::materialize::{
     merge_settings_json_with_command_hooks, render_standard_mcp_servers_json,
 };
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
-use zf_runtime_kit::proc::{
-    configure_isolated_command, find_binary, kill_process_tree, read_cli_version_raw,
-};
+use zf_runtime_kit::proc::{find_binary, read_cli_version_raw, run_isolated_probe_command};
 use zpf_codec::WitResult;
-use zpf_sdk::contract::TypedSender;
 use zpf_sdk::prelude::*;
+
+use crate::permissions::{
+    default_codebuddy_permission_modes, parse_codebuddy_permission_modes_from_help,
+    CODEBUDDY_MODE_DEFAULT, CODEBUDDY_MODE_PLAN,
+};
+use crate::session_v3::CodeBuddyWarmSession;
 
 const CODEBUDDY_BIN_CANDIDATES: &[&str] = &["codebuddy"];
 
-/// 生成诚实的 CodeBuddy 运行时能力声明（已通过受管 `CODEBUDDY_CONFIG_DIR` Overlay 注入原生 Hook）。
+/// 生成诚实的 CodeBuddy v3 运行时能力声明（通过受管 `CODEBUDDY_CONFIG_DIR` Overlay 注入原生 Hook）。
 pub fn codebuddy_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::NativeStream,
         supports_resume: true,
+        supports_fork: false,
         supports_followup: true,
+        steering: SteeringMode::BetweenSteps,
         supports_mcp: true,
         supports_tool_policy: true,
         supports_reasoning_effort,
         supports_compact: false,
+        supports_compact_instructions: false,
+        supports_context_usage: false,
+        supports_orthogonal_plan: false,
+        supports_native_subagents: true,
+        supports_stop_subagent: false,
+        supports_live_option_update: true,
+        supports_live_permission_callback: true,
+        supports_user_input_callback: true,
         skill_delivery: SkillDeliveryMode::NativeRoots,
         instructions_each_start: true,
         hooks: HookCapabilities {
@@ -72,7 +84,7 @@ fn resolve_user_codebuddy_dir(req_env: &[EnvPair]) -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".codebuddy"))
 }
 
-struct FallbackStageGuard(Option<PathBuf>);
+pub(crate) struct FallbackStageGuard(pub(crate) Option<PathBuf>);
 
 impl Drop for FallbackStageGuard {
     fn drop(&mut self) {
@@ -80,6 +92,12 @@ impl Drop for FallbackStageGuard {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
+}
+
+/// CodeBuddy 受管 Overlay 与临时暂存目录守卫（必须严格在子进程彻底退出后释放）。
+pub(crate) struct CodeBuddyResourcesGuard {
+    _overlay: OverlayGuard,
+    _fallback_stage: FallbackStageGuard,
 }
 
 fn upsert_env_case_insensitive(env: &mut Vec<(String, String)>, key: String, value: String) {
@@ -121,7 +139,7 @@ fn write_stage_file_0600(path: &Path, content: &[u8]) -> std::result::Result<(),
 }
 
 /// 构造 CodeBuddy stream-json 用户消息行。
-fn build_codebuddy_user_line(prompt: &str, attachments: &[AttachmentItem]) -> Vec<u8> {
+pub(crate) fn build_codebuddy_user_line(prompt: &str, attachments: &[AttachmentItem]) -> Vec<u8> {
     let mut text = prompt.to_string();
     if !attachments.is_empty() {
         text.push_str("\n\n[Attached Files]");
@@ -141,18 +159,20 @@ fn build_codebuddy_user_line(prompt: &str, attachments: &[AttachmentItem]) -> Ve
     bytes
 }
 
-struct PreparedCodeBuddyLaunch {
-    _overlay: OverlayGuard,
-    args: Vec<String>,
-    env: Vec<(String, String)>,
-    stdin_bytes: Vec<u8>,
-    _fallback_stage: FallbackStageGuard,
+pub struct PreparedCodeBuddyLaunch {
+    pub(crate) resources: CodeBuddyResourcesGuard,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub effective_permission_mode: String,
 }
 
-fn prepare_codebuddy_launch(
-    req: &ExecRequest,
+/// 纯可测的 CodeBuddy v3 启动装配函数：
+/// - 彻底清除硬编码 `--permission-mode bypassPermissions`，按选中原生模式传参（缺省收敛为安全 `default`）；
+/// - PlainChat 下不再硬禁 `EnterPlanMode`/`ExitPlanMode`/`AskUserQuestion`，仅透传 `tool_policy.disallowed_tools` 显式列表。
+pub fn prepare_codebuddy_launch(
+    spec: &SessionOpenSpec,
 ) -> std::result::Result<PreparedCodeBuddyLaunch, String> {
-    let raw_stage = req.stage_dir.trim();
+    let raw_stage = spec.stage_dir.trim();
     let (stage_dir, fallback_guard) = if !raw_stage.is_empty() {
         let dir = PathBuf::from(raw_stage);
         std::fs::create_dir_all(&dir)
@@ -169,6 +189,20 @@ fn prepare_codebuddy_launch(
         (dir, guard)
     };
 
+    let effective_permission_mode = spec
+        .permission_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            if spec.interaction_mode == InteractionMode::Plan {
+                CODEBUDDY_MODE_PLAN.to_string()
+            } else {
+                CODEBUDDY_MODE_DEFAULT.to_string()
+            }
+        });
+
     let mut args = vec![
         "-p".to_string(),
         "--output-format".to_string(),
@@ -177,27 +211,27 @@ fn prepare_codebuddy_launch(
         "stream-json".to_string(),
         "--verbose".to_string(),
         "--permission-mode".to_string(),
-        "bypassPermissions".to_string(),
-        // CodeBuddy 的 --disallowedTools 为 variadic 参数，必须逐项传递；
-        // 禁用交互阻塞工具避免无头会话永久挂起
-        "--disallowedTools".to_string(),
-        "AskUserQuestion".to_string(),
-        "EnterPlanMode".to_string(),
-        "ExitPlanMode".to_string(),
+        effective_permission_mode.clone(),
     ];
 
-    for t in &req.tool_policy.disallowed_tools {
+    // 仅透传 tool_policy 显式禁用的工具（variadic 逐项传递），PlainChat 不再硬禁 EnterPlanMode / ExitPlanMode
+    let mut disallowed: Vec<String> = Vec::new();
+    for t in &spec.tool_policy.disallowed_tools {
         let trimmed = t.trim();
-        if !trimmed.is_empty() && !args.iter().any(|existing| existing == trimmed) {
-            args.push(trimmed.to_string());
+        if !trimmed.is_empty() && !disallowed.iter().any(|existing| existing == trimmed) {
+            disallowed.push(trimmed.to_string());
         }
     }
-
-    if !req.model.trim().is_empty() && req.model != "default" {
-        args.push("--model".to_string());
-        args.push(req.model.trim().to_string());
+    if !disallowed.is_empty() {
+        args.push("--disallowedTools".to_string());
+        args.extend(disallowed);
     }
-    if let Some(eff) = req
+
+    if !spec.model.trim().is_empty() && spec.model != "default" {
+        args.push("--model".to_string());
+        args.push(spec.model.trim().to_string());
+    }
+    if let Some(eff) = spec
         .reasoning_effort
         .as_deref()
         .map(str::trim)
@@ -206,11 +240,11 @@ fn prepare_codebuddy_launch(
         args.push("--effort".to_string());
         args.push(eff.to_string());
     }
-    if !req.system_prompt.trim().is_empty() {
+    if !spec.system_prompt.trim().is_empty() {
         args.push("--append-system-prompt".to_string());
-        args.push(req.system_prompt.clone());
+        args.push(spec.system_prompt.clone());
     }
-    if let Some(rsid) = req
+    if let Some(rsid) = spec
         .resume_session_id
         .as_deref()
         .map(str::trim)
@@ -221,8 +255,8 @@ fn prepare_codebuddy_launch(
     }
 
     // 写入托管 MCP 配置（不传 --strict-mcp-config，保留用户级与项目级已有 MCP 配置）
-    if !req.mcp_servers.is_empty() {
-        let mcp_json = render_standard_mcp_servers_json(&req.mcp_servers);
+    if !spec.mcp_servers.is_empty() {
+        let mcp_json = render_standard_mcp_servers_json(&spec.mcp_servers);
         let mcp_path = stage_dir.join("codebuddy-mcp.json");
         let serialized = serde_json::to_string_pretty(&mcp_json)
             .map_err(|e| format!("序列化 CodeBuddy MCP 配置失败: {e}"))?;
@@ -231,9 +265,8 @@ fn prepare_codebuddy_launch(
         args.push(mcp_path.display().to_string());
     }
 
-    // 挂载 Skill 根目录与工作区外附件父目录
     let mut added_dirs = Vec::new();
-    for sr in &req.skill_roots {
+    for sr in &spec.skill_roots {
         let dir = if !sr.plugin_dir.trim().is_empty() {
             sr.plugin_dir.trim()
         } else {
@@ -245,15 +278,37 @@ fn prepare_codebuddy_launch(
             args.push(dir.to_string());
         }
     }
-    for arg in &req.extra_args {
-        let trimmed = arg.trim();
-        if !trimmed.is_empty() {
-            args.push(trimmed.to_string());
+
+    // 过滤 extra_args 中的越权提权参数，确保权限模式只由受控字段决定
+    let mut skip_next = false;
+    for arg in &spec.extra_args {
+        if skip_next {
+            skip_next = false;
+            continue;
         }
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(
+            trimmed,
+            "-y" | "--dangerously-skip-permissions" | "--permission-mode"
+        ) {
+            if trimmed == "--permission-mode" {
+                skip_next = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("--permission-mode=")
+            || trimmed.starts_with("--dangerously-skip-permissions=")
+        {
+            continue;
+        }
+        args.push(trimmed.to_string());
     }
 
     // 准备受管 CODEBUDDY_CONFIG_DIR Overlay：只读继承用户认证/插件，合并写入受管 hooks 到 settings.json
-    let source_dir = resolve_user_codebuddy_dir(&req.env);
+    let source_dir = resolve_user_codebuddy_dir(&spec.env);
     let overlay_dir = stage_dir.join("overlay-codebuddy");
     let overlay = OverlayGuard::prepare(&OverlayOptions {
         source_dir: source_dir.clone(),
@@ -267,14 +322,14 @@ fn prepare_codebuddy_launch(
         .as_ref()
         .and_then(|src| std::fs::read_to_string(src.join("settings.json")).ok());
     let merged_settings =
-        merge_settings_json_with_command_hooks(user_settings_raw.as_deref(), &req.hooks);
+        merge_settings_json_with_command_hooks(user_settings_raw.as_deref(), &spec.hooks);
     let merged_bytes = serde_json::to_vec_pretty(&merged_settings)
         .map_err(|e| format!("序列化 CodeBuddy Overlay settings.json 失败: {e}"))?;
     overlay
         .write_atomic_0600("settings.json", &merged_bytes)
         .map_err(|e| format!("写入 CodeBuddy Overlay settings.json 失败: {e}"))?;
 
-    let mut env = dedup_env_pairs(&req.env);
+    let mut env = dedup_env_pairs(&spec.env);
     upsert_env_case_insensitive(
         &mut env,
         "CODEBUDDY_CONFIG_DIR".into(),
@@ -287,7 +342,7 @@ fn prepare_codebuddy_launch(
         "CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS".into(),
         "1".into(),
     );
-    let zf_bin = req.tool_policy.zf_bin_path.trim();
+    let zf_bin = spec.tool_policy.zf_bin_path.trim();
     if !zf_bin.is_empty()
         && !env
             .iter()
@@ -295,7 +350,7 @@ fn prepare_codebuddy_launch(
     {
         upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
     }
-    if !req.tool_policy.allow_shell {
+    if !spec.tool_policy.allow_shell {
         upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
     } else if !env
         .iter()
@@ -304,383 +359,18 @@ fn prepare_codebuddy_launch(
         upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
     }
 
-    let stdin_bytes = build_codebuddy_user_line(&req.prompt, &req.attachments);
     Ok(PreparedCodeBuddyLaunch {
-        _overlay: overlay,
+        resources: CodeBuddyResourcesGuard {
+            _overlay: overlay,
+            _fallback_stage: fallback_guard,
+        },
         args,
         env,
-        stdin_bytes,
-        _fallback_stage: fallback_guard,
+        effective_permission_mode,
     })
 }
 
-struct CodeBuddyTurnState {
-    stdin: Option<tokio::process::ChildStdin>,
-    pending_turns: usize,
-    closed: bool,
-}
-
-struct CodeBuddySession {
-    req: ExecRequest,
-    binary: PathBuf,
-    child: Arc<Mutex<Option<tokio::process::Child>>>,
-    turn_state: Arc<Mutex<CodeBuddyTurnState>>,
-    cancelled: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
-}
-
-impl CodeBuddySession {
-    fn new(req: ExecRequest, binary: PathBuf) -> Self {
-        Self {
-            req,
-            binary,
-            child: Arc::new(Mutex::new(None)),
-            turn_state: Arc::new(Mutex::new(CodeBuddyTurnState {
-                stdin: None,
-                pending_turns: 0,
-                closed: false,
-            })),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            cancel_notify: Arc::new(Notify::new()),
-        }
-    }
-
-    async fn close_and_kill(&self) {
-        {
-            let mut st = self.turn_state.lock().await;
-            st.closed = true;
-            st.stdin = None;
-        }
-        if let Some(mut c) = self.child.lock().await.take() {
-            kill_process_tree(&mut c).await;
-        }
-    }
-}
-
-#[zpf_sdk::async_trait]
-impl AgentSessionResource for CodeBuddySession {
-    async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
-        if self.cancelled.load(Ordering::SeqCst) {
-            let _ = out.end();
-            return Ok(());
-        }
-
-        let launch = match prepare_codebuddy_launch(&self.req) {
-            Ok(l) => l,
-            Err(err) => {
-                let _ = out.send(&AgentEvent::Failed(err)).await;
-                let _ = out.end();
-                return Ok(());
-            }
-        };
-
-        let mut cmd = Command::new(&self.binary);
-        cmd.current_dir(&self.req.cwd)
-            .args(&launch.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_isolated_command(&mut cmd);
-        for (k, v) in &launch.env {
-            cmd.env(k, v);
-        }
-
-        let mut spawned = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = out
-                    .send(&AgentEvent::Failed(format!("启动 `codebuddy` 失败: {e}")))
-                    .await;
-                let _ = out.end();
-                return Ok(());
-            }
-        };
-
-        let Some(mut stdin) = spawned.stdin.take() else {
-            kill_process_tree(&mut spawned).await;
-            let _ = out
-                .send(&AgentEvent::Failed("codebuddy stdin 管道不可用".into()))
-                .await;
-            let _ = out.end();
-            return Ok(());
-        };
-        if let Err(e) = stdin.write_all(&launch.stdin_bytes).await {
-            kill_process_tree(&mut spawned).await;
-            let _ = out
-                .send(&AgentEvent::Failed(format!("写入 CodeBuddy stdin 失败: {e}")))
-                .await;
-            let _ = out.end();
-            return Ok(());
-        }
-        let _ = stdin.flush().await;
-        {
-            let mut st = self.turn_state.lock().await;
-            st.stdin = Some(stdin);
-            st.pending_turns = 1;
-            st.closed = false;
-        }
-
-        let Some(stdout) = spawned.stdout.take() else {
-            self.close_and_kill().await;
-            let _ = out
-                .send(&AgentEvent::Failed("codebuddy stdout 管道不可用".into()))
-                .await;
-            let _ = out.end();
-            return Ok(());
-        };
-        let stderr_handle = spawned.stderr.take().map(|mut err| {
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                while let Ok(n) = err.read(&mut chunk).await {
-                    if n == 0 {
-                        break;
-                    }
-                    if buf.len() < 16_384 {
-                        let remain = 16_384 - buf.len();
-                        buf.extend_from_slice(&chunk[..n.min(remain)]);
-                    }
-                }
-                String::from_utf8_lossy(&buf).trim().to_string()
-            })
-        });
-        *self.child.lock().await = Some(spawned);
-
-        let mut lines = BufReader::new(stdout).lines();
-        let mut completed_sent = false;
-        let mut last_error: Option<String> = None;
-        let mut streamed_text_in_turn = false;
-        let mut streamed_thinking_in_turn = false;
-
-        loop {
-            let cancel_notified = self.cancel_notify.notified();
-            tokio::pin!(cancel_notified);
-            cancel_notified.as_mut().enable();
-            if self.cancelled.load(Ordering::SeqCst) {
-                break;
-            }
-            let line = tokio::select! {
-                biased;
-                _ = &mut cancel_notified => break,
-                res = lines.next_line() => match res {
-                    Ok(Some(l)) => l,
-                    Ok(None) | Err(_) => break,
-                },
-            };
-
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
-                let _ = out.send(&AgentEvent::SessionBound(sid.to_string())).await;
-            }
-
-            let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
-            if ev_type == "control_request" {
-                // 自动放行无头模式下的 control_request 权限询问，防止子进程阻塞
-                if let Some(req_id) = v.get("request_id").and_then(Value::as_str) {
-                    let reply = json!({
-                        "type": "control_response",
-                        "response": {
-                            "subtype": "success",
-                            "request_id": req_id,
-                            "response": { "behavior": "allow" }
-                        }
-                    });
-                    let mut st = self.turn_state.lock().await;
-                    if let Some(w) = st.stdin.as_mut() {
-                        if let Ok(mut buf) = serde_json::to_vec(&reply) {
-                            buf.push(b'\n');
-                            let _ = w.write_all(&buf).await;
-                            let _ = w.flush().await;
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if ev_type == "error" {
-                let err_msg = v
-                    .pointer("/error/message")
-                    .or_else(|| v.get("message"))
-                    .or_else(|| v.get("error"))
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| trimmed.to_string());
-                last_error = Some(err_msg.clone());
-                let _ = out.send(&AgentEvent::Failed(err_msg)).await;
-                completed_sent = true;
-                break;
-            }
-
-            if ev_type == "stream_event" {
-                if let Some(ev) = v.get("event") {
-                    let inner = ev.get("type").and_then(Value::as_str).unwrap_or("");
-                    if inner == "message_start" {
-                        streamed_text_in_turn = false;
-                        streamed_thinking_in_turn = false;
-                    } else if inner == "content_block_delta" {
-                        if let Some(delta) = ev.get("delta") {
-                            match delta.get("type").and_then(Value::as_str) {
-                                Some("text_delta") => {
-                                    if let Some(txt) = delta.get("text").and_then(Value::as_str) {
-                                        if !txt.is_empty() {
-                                            streamed_text_in_turn = true;
-                                            let _ = out
-                                                .send(&AgentEvent::TextDelta(txt.to_string()))
-                                                .await;
-                                        }
-                                    }
-                                }
-                                Some("thinking_delta") => {
-                                    if let Some(th) = delta.get("thinking").and_then(Value::as_str)
-                                    {
-                                        if !th.is_empty() {
-                                            streamed_thinking_in_turn = true;
-                                            let _ = out
-                                                .send(&AgentEvent::ThinkingDelta(th.to_string()))
-                                                .await;
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if matches!(ev_type, "user" | "assistant") {
-                for ev in parse_codebuddy_message_events(
-                    ev_type,
-                    &v,
-                    &mut streamed_text_in_turn,
-                    &mut streamed_thinking_in_turn,
-                ) {
-                    let _ = out.send(&ev).await;
-                }
-                continue;
-            }
-
-            if ev_type == "result" {
-                if let Some(u) = v.get("usage") {
-                    let _ = out
-                        .send(&AgentEvent::Usage(TokenUsage {
-                            input_tokens: u
-                                .get("input_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                            output_tokens: u
-                                .get("output_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                            cache_read_tokens: u
-                                .get("cache_read_input_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                        }))
-                        .await;
-                }
-                let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false)
-                    || v.get("subtype")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s.starts_with("error"));
-                let summary = v
-                    .get("result")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                if is_err {
-                    let msg = summary.unwrap_or_else(|| "CodeBuddy 执行返回错误".into());
-                    last_error = Some(msg.clone());
-                    let _ = out.send(&AgentEvent::Failed(msg)).await;
-                    completed_sent = true;
-                    break;
-                } else {
-                    let done = {
-                        let mut st = self.turn_state.lock().await;
-                        st.pending_turns = st.pending_turns.saturating_sub(1);
-                        if st.pending_turns == 0 {
-                            st.closed = true;
-                            st.stdin = None;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if done {
-                        let _ = out.send(&AgentEvent::Completed(summary)).await;
-                        completed_sent = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        self.close_and_kill().await;
-        let stderr_text = match stderr_handle {
-            Some(h) => tokio::time::timeout(Duration::from_secs(1), h)
-                .await
-                .ok()
-                .and_then(std::result::Result::ok)
-                .unwrap_or_default(),
-            None => String::new(),
-        };
-
-        if !completed_sent && !self.cancelled.load(Ordering::SeqCst) {
-            let msg = last_error.unwrap_or_else(|| {
-                if !stderr_text.is_empty() {
-                    format!("CodeBuddy 执行失败: {stderr_text}")
-                } else {
-                    "CodeBuddy 会话提前结束".into()
-                }
-            });
-            let _ = out.send(&AgentEvent::Failed(msg)).await;
-        }
-        let _ = out.end();
-        Ok(())
-    }
-
-    async fn send_followup(
-        &self,
-        message: String,
-        attachments: Vec<AttachmentItem>,
-    ) -> Result<WitResult<(), String>> {
-        let mut st = self.turn_state.lock().await;
-        if st.closed {
-            return Ok(WitResult::Err("CodeBuddy 会话已关闭".into()));
-        }
-        let Some(stdin) = st.stdin.as_mut() else {
-            return Ok(WitResult::Err("CodeBuddy stdin 不可用".into()));
-        };
-        let bytes = build_codebuddy_user_line(&message, &attachments);
-        if let Err(e) = stdin.write_all(&bytes).await {
-            return Ok(WitResult::Err(format!("写入 CodeBuddy 续话失败: {e}")));
-        }
-        let _ = stdin.flush().await;
-        st.pending_turns += 1;
-        Ok(WitResult::Ok(()))
-    }
-
-    async fn interrupt(&self) -> Result<WitResult<(), String>> {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        self.close_and_kill().await;
-        Ok(WitResult::Ok(()))
-    }
-
-    async fn on_release(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        self.close_and_kill().await;
-    }
-}
-
-struct CodeBuddyRuntimeImpl;
+pub struct CodeBuddyRuntimeImpl;
 
 #[zpf_sdk::async_trait]
 impl Adapter for CodeBuddyRuntimeImpl {
@@ -695,22 +385,44 @@ impl Adapter for CodeBuddyRuntimeImpl {
     ) -> Result<RuntimeInfo> {
         let env_pairs = dedup_env_pairs(&env);
         let bin = find_binary(binary_path.as_deref(), CODEBUDDY_BIN_CANDIDATES, &env_pairs);
+        let probe_started = std::time::Instant::now();
         let cli_version = match bin.as_deref() {
             Some(b) => {
-                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
+                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(2)).await
             }
             None => None,
         };
         let online = bin.is_some() && cli_version.is_some();
 
-        let (models, supports_effort) = if online {
+        let ((permission_modes, default_permission_mode), (models, supports_effort)) = if online {
             let b = bin.as_deref().unwrap();
-            match probe_acp_catalog(b, &["--acp"], &env_pairs, Duration::from_secs(10)).await {
+            let acp_timeout = Duration::from_secs(6)
+                .saturating_sub(probe_started.elapsed())
+                .max(Duration::from_secs(1))
+                .min(Duration::from_secs(4));
+            // 并行执行 `--help` 权限模式探测与 `--acp` 模型探测并控时，防止超出 WIT probe `@timeout(10s)`
+            let (help_res, acp_res) = tokio::join!(
+                run_isolated_probe_command(
+                    b,
+                    &["--help"],
+                    &env_pairs,
+                    acp_timeout.min(Duration::from_secs(3)),
+                ),
+                probe_acp_catalog(b, &["--acp"], &env_pairs, acp_timeout),
+            );
+            let modes = match help_res {
+                Some((st, stdout, _)) if st.success() || !stdout.trim().is_empty() => {
+                    parse_codebuddy_permission_modes_from_help(&stdout)
+                }
+                _ => default_codebuddy_permission_modes(),
+            };
+            let models_info = match acp_res {
                 Some(cat) => (cat.models, cat.supports_reasoning_effort || true),
                 None => (Vec::new(), true),
-            }
+            };
+            (modes, models_info)
         } else {
-            (Vec::new(), true)
+            (default_codebuddy_permission_modes(), (Vec::new(), true))
         };
 
         Ok(RuntimeInfo {
@@ -727,6 +439,8 @@ impl Adapter for CodeBuddyRuntimeImpl {
                 "未检测到 codebuddy CLI".into()
             }),
             capabilities: codebuddy_capabilities(supports_effort),
+            permission_modes,
+            default_permission_mode,
             models,
             slash_commands: Vec::new(),
         })
@@ -741,16 +455,17 @@ impl Adapter for CodeBuddyRuntimeImpl {
         Ok(Vec::new())
     }
 
-    async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        let env_pairs = dedup_env_pairs(&req.env);
+    async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
+        let env_pairs = dedup_env_pairs(&spec.env);
         let Some(binary) =
-            find_binary(req.binary_path.as_deref(), CODEBUDDY_BIN_CANDIDATES, &env_pairs)
+            find_binary(spec.binary_path.as_deref(), CODEBUDDY_BIN_CANDIDATES, &env_pairs)
         else {
             return Ok(WitResult::Err("未在本机 PATH 中找到 `codebuddy` CLI".into()));
         };
-        Ok(WitResult::Ok(AgentSession::local(CodeBuddySession::new(
-            req, binary,
-        ))))
+        match CodeBuddyWarmSession::open(spec, binary).await {
+            Ok(session) => Ok(WitResult::Ok(AgentSession::local(session))),
+            Err(err) => Ok(WitResult::Err(err)),
+        }
     }
 }
 
@@ -779,112 +494,17 @@ impl Plugin for CodeBuddyRuntimePlugin {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zf_contracts::zeroflow_runtime::types::ToolPolicySpec;
-
-    #[test]
-    fn codebuddy_launch_uses_variadic_disallowed_tools_and_no_strict_mcp() {
-        let tmp = tempfile::tempdir().unwrap();
-        let req = ExecRequest {
-            cwd: tmp.path().display().to_string(),
-            stage_dir: tmp.path().display().to_string(),
-            model: "claude-sonnet-4.6".into(),
-            reasoning_effort: Some("high".into()),
-            binary_path: None,
-            extra_args: vec![],
-            system_prompt: "Be helpful".into(),
-            prompt: "hi".into(),
-            attachments: vec![],
-            env: vec![],
-            mcp_servers: vec![],
-            hooks: vec![],
-            skill_roots: vec![],
-            tool_policy: ToolPolicySpec {
-                allow_shell: true,
-                allow_file_write: true,
-                allowed_tools: vec![],
-                disallowed_tools: vec!["WebFetch".into()],
-                zf_bin_path: String::new(),
-            },
-            resume_session_id: None,
-        };
-        let launch = prepare_codebuddy_launch(&req).unwrap();
-        assert!(launch.args.contains(&"AskUserQuestion".to_string()));
-        assert!(launch.args.contains(&"EnterPlanMode".to_string()));
-        assert!(launch.args.contains(&"ExitPlanMode".to_string()));
-        assert!(launch.args.contains(&"WebFetch".to_string()));
-        assert!(!launch.args.contains(&"--strict-mcp-config".to_string()));
-        assert!(launch
-            .env
-            .iter()
-            .any(|(k, v)| k == "CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS" && v == "1"));
-    }
-
-    #[test]
-    fn extract_tool_result_text_decodes_text_blocks_and_fallbacks() {
-        let blocks = json!([
-            { "type": "text", "text": "a\nb" },
-            { "type": "text", "text": "c" }
-        ]);
-        assert_eq!(extract_tool_result_text(Some(&blocks)), "a\nb\nc");
-
-        let mixed = json!([
-            { "type": "text", "text": "header" },
-            { "type": "image", "source": { "type": "base64" } }
-        ]);
-        assert_eq!(extract_tool_result_text(Some(&mixed)), "header\n[image]");
-
-        let obj = json!({ "text": "single" });
-        assert_eq!(extract_tool_result_text(Some(&obj)), "single");
-        assert_eq!(extract_tool_result_text(Some(&json!("raw"))), "raw");
-        assert_eq!(extract_tool_result_text(None), "");
-    }
-
-    #[test]
-    fn user_event_text_is_not_emitted_as_agent_text() {
-        let mut streamed_text = false;
-        let mut streamed_thinking = false;
-        let v = json!({
-            "type": "user",
-            "isMeta": true,
-            "message": {
-                "content": [
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": "skill-1",
-                        "is_error": false,
-                        "content": "Launching skill: demo"
-                    },
-                    { "type": "text", "text": "Base directory for this skill: /tmp/SKILL.md" },
-                    { "type": "thinking", "thinking": "不应泄露" }
-                ]
-            }
-        });
-        let evs = parse_codebuddy_message_events(
-            "user",
-            &v,
-            &mut streamed_text,
-            &mut streamed_thinking,
-        );
-        assert_eq!(evs.len(), 1);
-        assert!(matches!(
-            &evs[0],
-            AgentEvent::ToolFinished((id, false, out)) if id == "skill-1" && out == "Launching skill: demo"
-        ));
-    }
-}
-
-/// 解析 CodeBuddy `user` 与 `assistant` stream-json 事件：
-/// `user` 仅发射 `tool_result` 对应的 `ToolFinished`，防止 Skill meta 文本等注入内容误显示为 Agent 消息。
-fn parse_codebuddy_message_events(
+/// 解析 CodeBuddy `user` 与 `assistant` stream-json 事件，透传 `turn_id` 与可选 `subagent_id`。
+pub(crate) fn parse_codebuddy_message_events(
     ev_type: &str,
     v: &Value,
+    turn_id: &str,
+    subagent_id: Option<&str>,
     streamed_text_in_turn: &mut bool,
     streamed_thinking_in_turn: &mut bool,
 ) -> Vec<AgentEvent> {
     let mut events = Vec::new();
+    let sid_owned = subagent_id.map(ToString::to_string);
     let Some(arr) = v.pointer("/message/content").and_then(Value::as_array) else {
         if ev_type == "assistant" {
             *streamed_text_in_turn = false;
@@ -906,7 +526,13 @@ fn parse_codebuddy_message_events(
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let output_txt = extract_tool_result_text(block.get("content"));
-                events.push(AgentEvent::ToolFinished((cid, is_err, output_txt)));
+                events.push(AgentEvent::ToolFinished(ToolFinishedEvent {
+                    turn_id: turn_id.to_string(),
+                    subagent_id: sid_owned.clone(),
+                    call_id: cid,
+                    is_error: is_err,
+                    output: output_txt,
+                }));
             }
         }
         return events;
@@ -918,14 +544,22 @@ fn parse_codebuddy_message_events(
                 Some("text") => {
                     if !*streamed_text_in_turn {
                         if let Some(txt) = block.get("text").and_then(Value::as_str) {
-                            events.push(AgentEvent::TextDelta(txt.to_string()));
+                            events.push(AgentEvent::TextDelta(TextChunkEvent {
+                                turn_id: turn_id.to_string(),
+                                subagent_id: sid_owned.clone(),
+                                delta: txt.to_string(),
+                            }));
                         }
                     }
                 }
                 Some("thinking") => {
                     if !*streamed_thinking_in_turn {
                         if let Some(th) = block.get("thinking").and_then(Value::as_str) {
-                            events.push(AgentEvent::ThinkingDelta(th.to_string()));
+                            events.push(AgentEvent::ThinkingDelta(TextChunkEvent {
+                                turn_id: turn_id.to_string(),
+                                subagent_id: sid_owned.clone(),
+                                delta: th.to_string(),
+                            }));
                         }
                     }
                 }
@@ -943,7 +577,12 @@ fn parse_codebuddy_message_events(
                         .get("input")
                         .map(|i| i.to_string())
                         .unwrap_or_else(|| "{}".into());
-                    events.push(AgentEvent::ToolStarted((cid, format!("{name}:{input}"))));
+                    events.push(AgentEvent::ToolStarted(ToolStartedEvent {
+                        turn_id: turn_id.to_string(),
+                        subagent_id: sid_owned.clone(),
+                        call_id: cid,
+                        spec_json: format!("{name}:{input}"),
+                    }));
                 }
                 _ => {}
             }
@@ -955,7 +594,6 @@ fn parse_codebuddy_message_events(
     events
 }
 
-/// 将 CodeBuddy tool_result 的 content 字段（字符串或内容块数组）解码为可读纯文本
 fn extract_tool_result_text(content: Option<&Value>) -> String {
     match content {
         None | Some(Value::Null) => String::new(),
@@ -967,7 +605,10 @@ fn extract_tool_result_text(content: Option<&Value>) -> String {
                     return Some(s.to_string());
                 }
                 match item.get("type").and_then(Value::as_str) {
-                    Some("text") => item.get("text").and_then(Value::as_str).map(ToString::to_string),
+                    Some("text") => item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
                     Some("image") => Some("[image]".to_string()),
                     _ => (!item.is_null()).then(|| item.to_string()),
                 }
@@ -980,5 +621,596 @@ fn extract_tool_result_text(content: Option<&Value>) -> String {
             .map(ToString::to_string)
             .unwrap_or_else(|| Value::Object(obj.clone()).to_string()),
         Some(other) => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zf_contracts::zeroflow_runtime::types::{
+        OptionPatch, OptionUpdateOutcome, PermissionReply, PermissionReplyDecision, ToolPolicySpec,
+        TurnRequest,
+    };
+    use zf_runtime_kit::contract_test::{run_adapter_contract_suite, ContractFixture};
+    use zpf_sdk::InvokeOpts;
+
+    fn sample_open_spec(stage_dir: &Path) -> SessionOpenSpec {
+        SessionOpenSpec {
+            cwd: stage_dir.display().to_string(),
+            stage_dir: stage_dir.display().to_string(),
+            model: "claude-sonnet-4.6".into(),
+            reasoning_effort: Some("high".into()),
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            binary_path: None,
+            extra_args: vec![],
+            system_prompt: "Be helpful".into(),
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+        }
+    }
+
+    fn plain_turn(prompt: &str) -> TurnRequest {
+        TurnRequest {
+            prompt: prompt.into(),
+            attachments: vec![],
+            model_override: None,
+            reasoning_effort_override: None,
+            permission_mode_override: None,
+            interaction_mode_override: None,
+            system_note: None,
+        }
+    }
+
+    #[test]
+    fn codebuddy_launch_defaults_to_safe_default_and_leaves_plan_tools_open_in_plain_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_open_spec(tmp.path());
+        spec.extra_args = vec![
+            "-y".into(),
+            "--dangerously-skip-permissions".into(),
+            "--permission-mode".into(),
+            "bypassPermissions".into(),
+        ];
+        // PlainChat：disallowed_tools 为空，绝不可硬禁 EnterPlanMode / ExitPlanMode，也绝不可默认 bypassPermissions
+        let launch = prepare_codebuddy_launch(&spec).unwrap();
+        let pmode_pos = launch
+            .args
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .unwrap();
+        assert_eq!(launch.args[pmode_pos + 1], "default");
+        assert!(!launch.args.contains(&"bypassPermissions".to_string()));
+        assert!(!launch.args.contains(&"--disallowedTools".to_string()));
+        assert!(!launch.args.contains(&"EnterPlanMode".to_string()));
+        assert!(!launch.args.contains(&"ExitPlanMode".to_string()));
+        assert!(!launch.args.contains(&"--strict-mcp-config".to_string()));
+        assert!(launch
+            .env
+            .iter()
+            .any(|(k, v)| k == "CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS" && v == "1"));
+
+        // 显式指定原生模式与 disallowed_tools 时精确透传
+        spec.permission_mode = Some("acceptEdits".into());
+        spec.tool_policy.disallowed_tools = vec!["EnterPlanMode".into(), "WebFetch".into()];
+        let launch_wf = prepare_codebuddy_launch(&spec).unwrap();
+        let pos2 = launch_wf
+            .args
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .unwrap();
+        assert_eq!(launch_wf.args[pos2 + 1], "acceptEdits");
+        assert!(launch_wf.args.contains(&"--disallowedTools".to_string()));
+        assert!(launch_wf.args.contains(&"EnterPlanMode".to_string()));
+        assert!(launch_wf.args.contains(&"WebFetch".to_string()));
+        assert!(!launch_wf.args.contains(&"ExitPlanMode".to_string()));
+    }
+
+    #[test]
+    fn codebuddy_parses_native_permission_modes_from_help_output() {
+        let sample = "  --permission-mode <mode>  Default permission mode. Choices: acceptEdits, bypassPermissions, default, plan. Does not write settings.";
+        let (modes, def) = parse_codebuddy_permission_modes_from_help(sample);
+        let ids: Vec<&str> = modes.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["default", "acceptEdits", "plan", "bypassPermissions"]);
+        assert_eq!(def.as_deref(), Some("default"));
+        assert!(modes.iter().find(|m| m.id == "plan").unwrap().is_plan);
+    }
+
+    #[test]
+    fn extract_tool_result_text_and_user_event_isolation() {
+        let blocks = json!([
+            { "type": "text", "text": "a\nb" },
+            { "type": "text", "text": "c" }
+        ]);
+        assert_eq!(extract_tool_result_text(Some(&blocks)), "a\nb\nc");
+
+        let mut streamed_text = false;
+        let mut streamed_thinking = false;
+        let v = json!({
+            "type": "user",
+            "isMeta": true,
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "skill-1",
+                        "is_error": false,
+                        "content": "Launching skill: demo"
+                    },
+                    { "type": "text", "text": "Base directory for this skill: /tmp/SKILL.md" }
+                ]
+            }
+        });
+        let evs = parse_codebuddy_message_events(
+            "user",
+            &v,
+            "t1",
+            Some("sub-1"),
+            &mut streamed_text,
+            &mut streamed_thinking,
+        );
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            &evs[0],
+            AgentEvent::ToolFinished(tf)
+                if tf.call_id == "skill-1"
+                    && tf.turn_id == "t1"
+                    && tf.subagent_id.as_deref() == Some("sub-1")
+                    && !tf.is_error
+                    && tf.output == "Launching skill: demo"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codebuddy_passes_v3_contract_suite_and_never_blindly_allows_control_request() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cb-user-cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let args_log = tmp.path().join("cb-args.log");
+        let ctrl_log = tmp.path().join("cb-ctrl.log");
+        let fake_cb = tmp.path().join("fake-codebuddy");
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open({args_log:?}, "a") as f:
+    f.write(" ".join(args) + "\n")
+if args == ["--version"]:
+    print("codebuddy 2.1.0")
+    sys.exit(0)
+if args == ["--help"]:
+    print("  --permission-mode <mode>  Choices: acceptEdits, bypassPermissions, default, plan. Does not write settings.")
+    sys.exit(0)
+if args == ["--acp"]:
+    sys.exit(1)
+
+SESSION_ID = f"cb-warm-{{os.getpid()}}"
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+def log_ctrl(obj):
+    with open({ctrl_log:?}, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+def handle_ctrl(msg):
+    rid = msg.get("request_id", "")
+    req = msg.get("request", {{}})
+    sub = req.get("subtype", "")
+    log_ctrl(msg)
+    if sub in ("set_permission_mode", "set_model", "apply_flag_settings", "interrupt"):
+        emit({{"type": "control_response", "response": {{"subtype": "success", "request_id": rid, "response": {{}}}}}})
+    else:
+        emit({{"type": "control_response", "response": {{"subtype": "error", "request_id": rid, "error": "unsupported"}}}})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request":
+        handle_ctrl(msg)
+        continue
+    if msg.get("type") != "user":
+        continue
+    prompt = msg.get("message", {{}}).get("content", "")
+    emit({{"type": "system", "subtype": "init", "session_id": SESSION_ID}})
+
+    if prompt == "perm":
+        emit({{
+            "type": "control_request",
+            "request_id": "cb-req-1",
+            "request": {{
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "input": {{"command": "cargo check"}},
+                "permission_suggestions": [
+                    {{"type": "addRules", "rules": [{{"toolName": "Bash"}}], "behavior": "allow", "destination": "projectSettings"}}
+                ]
+            }}
+        }})
+        for rep_raw in sys.stdin:
+            rep = json.loads(rep_raw.strip())
+            if rep.get("type") == "control_response":
+                log_ctrl(rep)
+                break
+        emit({{"type": "result", "subtype": "success", "is_error": False, "result": "perm-done"}})
+    elif prompt == "hard_deny_test":
+        emit({{
+            "type": "control_request",
+            "request_id": "cb-req-hard",
+            "request": {{
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "input": {{"command": "echo forbidden"}}
+            }}
+        }})
+        for rep_raw in sys.stdin:
+            rep = json.loads(rep_raw.strip())
+            if rep.get("type") == "control_response":
+                log_ctrl(rep)
+                break
+        emit({{"type": "result", "subtype": "success", "is_error": False, "result": "denied-ok"}})
+    elif prompt == "subagent":
+        emit({{
+            "type": "assistant",
+            "parent_tool_use_id": "cb_toolu_1",
+            "message": {{"content": [{{"type": "tool_use", "id": "cb_read_1", "name": "Read", "input": {{"path": "README.md"}}}}]}}
+        }})
+        emit({{"type": "system", "subtype": "task_started", "task_id": "cb-sub-1", "tool_use_id": "cb_toolu_1", "description": "CB Parent"}})
+        emit({{"type": "system", "subtype": "task_started", "task_id": "cb-sub-2", "tool_use_id": "cb_toolu_2", "parent_tool_use_id": "cb_toolu_1", "description": "CB Child"}})
+        emit({{"type": "system", "subtype": "task_notification", "task_id": "cb-sub-2", "status": "completed"}})
+        emit({{"type": "system", "subtype": "task_notification", "task_id": "cb-sub-1", "status": "completed"}})
+        emit({{"type": "result", "subtype": "success", "is_error": False, "result": "sub-done"}})
+    elif prompt == "interrupt":
+        for ctrl_raw in sys.stdin:
+            cmsg = json.loads(ctrl_raw.strip())
+            if cmsg.get("type") == "control_request":
+                handle_ctrl(cmsg)
+                if cmsg.get("request", {{}}).get("subtype") == "interrupt":
+                    emit({{"type": "result", "subtype": "interrupted", "is_error": False, "interrupted": True}})
+                    break
+    else:
+        emit({{"type": "stream_event", "event": {{"type": "content_block_delta", "delta": {{"type": "text_delta", "text": f"cb:{{prompt}}"}}}}}})
+        emit({{"type": "result", "subtype": "success", "is_error": False, "result": f"cb:{{prompt}}"}})
+"#,
+            args_log = args_log.display().to_string(),
+            ctrl_log = ctrl_log.display().to_string(),
+        );
+        std::fs::write(&fake_cb, script).unwrap();
+        std::fs::set_permissions(&fake_cb, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        struct CbFakeAdapter {
+            bin: PathBuf,
+            env: Vec<EnvPair>,
+        }
+        #[zpf_sdk::async_trait]
+        impl Adapter for CbFakeAdapter {
+            async fn probe(&self) -> Result<RuntimeInfo> {
+                CodeBuddyRuntimeImpl
+                    .probe_with_config(Some(self.bin.display().to_string()), self.env.clone())
+                    .await
+            }
+            async fn probe_with_config(
+                &self,
+                binary_path: Option<String>,
+                env: Vec<EnvPair>,
+            ) -> Result<RuntimeInfo> {
+                CodeBuddyRuntimeImpl.probe_with_config(binary_path, env).await
+            }
+            async fn probe_commands(
+                &self,
+                cwd: Option<String>,
+                binary_path: Option<String>,
+                env: Vec<EnvPair>,
+            ) -> Result<Vec<SlashCommandDescriptor>> {
+                CodeBuddyRuntimeImpl.probe_commands(cwd, binary_path, env).await
+            }
+            async fn open_session(
+                &self,
+                mut spec: SessionOpenSpec,
+            ) -> Result<WitResult<AgentSession, String>> {
+                spec.binary_path = Some(self.bin.display().to_string());
+                CodeBuddyRuntimeImpl.open_session(spec).await
+            }
+        }
+
+        let isolated_env = vec![EnvPair {
+            key: "CODEBUDDY_CONFIG_DIR".into(),
+            value: cfg_dir.display().to_string(),
+        }];
+        let adapter = CbFakeAdapter {
+            bin: fake_cb.clone(),
+            env: isolated_env.clone(),
+        };
+
+        let mut open_spec = sample_open_spec(&tmp.path().join("stage"));
+        open_spec.cwd = tmp.path().display().to_string();
+        open_spec.env = isolated_env.clone();
+
+        let mut fixture = ContractFixture::new(
+            open_spec,
+            plain_turn("turn-1"),
+            plain_turn("turn-2"),
+            OptionPatch {
+                model: Some("claude-sonnet-4.6".into()),
+                reasoning_effort: None,
+                permission_mode: Some("acceptEdits".into()),
+                interaction_mode: None,
+                extra_options: vec![],
+            },
+        );
+        fixture.expected_permission_mode_ids = vec![
+            "default".into(),
+            "acceptEdits".into(),
+            "plan".into(),
+            "bypassPermissions".into(),
+        ];
+        fixture.expected_option_outcome = Some(OptionUpdateOutcome::AppliedLive);
+        fixture.permission_turn = Some(plain_turn("perm"));
+        fixture.permission_reply_decision = PermissionReplyDecision::AllowSession;
+        fixture.subagent_turn = Some(plain_turn("subagent"));
+        fixture.require_nested_subagent = true;
+        fixture.require_provisional_merge = true;
+        fixture.interrupt_turn = Some(plain_turn("interrupt"));
+
+        run_adapter_contract_suite(&adapter, fixture)
+            .await
+            .expect("CodeBuddy 适配器必须通过全部 5 项 v3 标准契约校验");
+
+        // 验证从未默认传 bypassPermissions 且 AllowSession 强改 destination 为 "session"
+        let logged_args = std::fs::read_to_string(&args_log).unwrap();
+        assert!(!logged_args.contains("--permission-mode bypassPermissions"));
+
+        let ctrl_lines = std::fs::read_to_string(&ctrl_log).unwrap();
+        let perm_resp: Value = ctrl_lines
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v.get("type").and_then(Value::as_str) == Some("control_response"))
+            .expect("应收到发往 CodeBuddy 的 control_response");
+        assert_eq!(
+            perm_resp["response"]["response"]["updatedPermissions"][0]["destination"],
+            "session"
+        );
+
+        // 专项验证：拒绝带 feedback 与硬性 tool_policy 前置拒绝（绝不盲放 allow）
+        let mut deny_spec = sample_open_spec(&tmp.path().join("stage-deny"));
+        deny_spec.cwd = tmp.path().display().to_string();
+        deny_spec.env = isolated_env;
+        deny_spec.tool_policy.allow_shell = false;
+        let deny_session = match adapter.open_session(deny_spec).await.unwrap() {
+            WitResult::Ok(s) => s,
+            WitResult::Err(e) => panic!("open_session(deny) 失败: {e}"),
+        };
+        let mut drx = deny_session.events(InvokeOpts::default()).await.unwrap();
+        let tid = match deny_session
+            .start_turn(plain_turn("hard_deny_test"), InvokeOpts::default())
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("start_turn(hard_deny_test) 失败: {e}"),
+        };
+        let mut saw_perm_event = false;
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), drx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match ev {
+                AgentEvent::PermissionRequested(_) => saw_perm_event = true,
+                AgentEvent::TurnCompleted(done) if done.turn_id == tid => break,
+                _ => {}
+            }
+        }
+        assert!(
+            !saw_perm_event,
+            "allow_shell=false 命中硬性 tool_policy 拒绝时不得发射 PermissionRequested"
+        );
+        let _ = deny_session.close(InvokeOpts::default()).await.unwrap();
+
+        let ctrl_after = std::fs::read_to_string(&ctrl_log).unwrap();
+        let hard_resp: Value = ctrl_after
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| {
+                v.pointer("/response/request_id").and_then(Value::as_str) == Some("cb-req-hard")
+            })
+            .expect("硬策略拒绝应立即向 CLI 回传 deny control_response");
+        assert_eq!(hard_resp["response"]["response"]["behavior"], "deny");
+
+        // 专项验证：Deny(feedback) 路径回传纠偏意见
+        let mut fb_spec = sample_open_spec(&tmp.path().join("stage-fb"));
+        fb_spec.cwd = tmp.path().display().to_string();
+        fb_spec.env = vec![EnvPair {
+            key: "CODEBUDDY_CONFIG_DIR".into(),
+            value: cfg_dir.display().to_string(),
+        }];
+        let fb_session = match adapter.open_session(fb_spec).await.unwrap() {
+            WitResult::Ok(s) => s,
+            WitResult::Err(e) => panic!("open_session(fb) 失败: {e}"),
+        };
+        let mut frx = fb_session.events(InvokeOpts::default()).await.unwrap();
+        let ftid = match fb_session
+            .start_turn(plain_turn("perm"), InvokeOpts::default())
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("start_turn(perm) 失败: {e}"),
+        };
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), frx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match ev {
+                AgentEvent::PermissionRequested(req) => {
+                    let _ = fb_session
+                        .respond_permission(
+                            req.request_id,
+                            PermissionReply {
+                                decision: PermissionReplyDecision::Deny,
+                                feedback: Some("请先只读检查代码".into()),
+                                updated_input_json: None,
+                            },
+                            InvokeOpts::default(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                AgentEvent::TurnCompleted(done) if done.turn_id == ftid => break,
+                _ => {}
+            }
+        }
+        let _ = fb_session.close(InvokeOpts::default()).await.unwrap();
+        let ctrl_final = std::fs::read_to_string(&ctrl_log).unwrap();
+        assert!(ctrl_final.contains("用户拒绝执行 `Bash`：请先只读检查代码"));
+    }
+
+    #[test]
+    fn codebuddy_task_progress_stays_running_and_terminal_subtypes_derive_default_status() {
+        use crate::subagent::CodeBuddySubagentTracker;
+        use zf_contracts::zeroflow_runtime::types::SubagentStatus;
+
+        let mut tracker = CodeBuddySubagentTracker::new();
+        let _ = tracker.handle_task_started(
+            &json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "task-prog",
+                "description": "Runner"
+            }),
+            "t1",
+        );
+
+        let prog_evs = tracker.handle_task_progress(
+            &json!({
+                "type": "system",
+                "subtype": "task_progress",
+                "task_id": "task-prog",
+                "last_tool_name": "Read"
+            }),
+            "t1",
+        );
+        assert!(
+            prog_evs.iter().any(|ev| matches!(
+                ev,
+                AgentEvent::SubagentUpdated(u)
+                    if u.subagent_id == "task-prog"
+                        && u.status == SubagentStatus::Running
+                        && u.current_action.as_deref() == Some("Read")
+            )),
+            "task_progress 缺少 status 时必须保持 Running"
+        );
+        assert!(
+            !prog_evs.iter().any(|ev| matches!(ev, AgentEvent::SubagentFinished(_))),
+            "task_progress 严禁提前收口为终态"
+        );
+
+        let failed_evs = tracker.handle_task_notification(
+            &json!({ "type": "system", "subtype": "task_failed", "task_id": "task-fail" }),
+            "t1",
+        );
+        assert!(failed_evs.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::SubagentFinished(f)
+                if f.subagent_id == "task-fail" && f.status == SubagentStatus::Failed
+        )));
+
+        let stopped_evs = tracker.handle_task_notification(
+            &json!({ "type": "system", "subtype": "task_stopped", "task_id": "task-stop" }),
+            "t1",
+        );
+        assert!(stopped_evs.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::SubagentFinished(f)
+                if f.subagent_id == "task-stop" && f.status == SubagentStatus::Stopped
+        )));
+
+        let notif_evs = tracker.handle_task_notification(
+            &json!({ "type": "system", "subtype": "task_notification", "task_id": "task-done" }),
+            "t1",
+        );
+        assert!(notif_evs.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::SubagentFinished(f)
+                if f.subagent_id == "task-done" && f.status == SubagentStatus::Completed
+        )));
+
+        let completed_evs = tracker.handle_task_notification(
+            &json!({ "type": "system", "subtype": "task_completed", "task_id": "task-comp" }),
+            "t1",
+        );
+        assert!(completed_evs.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::SubagentFinished(f)
+                if f.subagent_id == "task-comp" && f.status == SubagentStatus::Completed
+        )));
+    }
+
+    #[test]
+    fn codebuddy_permission_control_response_fails_closed_and_formats_deny_feedback() {
+        use crate::permissions::build_codebuddy_permission_control_response;
+
+        let orig = json!({ "command": "cargo test" });
+        let bad_allow = build_codebuddy_permission_control_response(
+            "cb-1",
+            "Bash",
+            &orig,
+            &[],
+            &PermissionReply {
+                decision: PermissionReplyDecision::AllowOnce,
+                feedback: None,
+                updated_input_json: Some("{bad".into()),
+            },
+        );
+        assert_eq!(bad_allow["response"]["response"]["behavior"], "deny");
+
+        let non_obj_allow = build_codebuddy_permission_control_response(
+            "cb-2",
+            "Bash",
+            &orig,
+            &[],
+            &PermissionReply {
+                decision: PermissionReplyDecision::AllowSession,
+                feedback: None,
+                updated_input_json: Some("[]".into()),
+            },
+        );
+        assert_eq!(non_obj_allow["response"]["response"]["behavior"], "deny");
+
+        let deny = build_codebuddy_permission_control_response(
+            "cb-3",
+            "Bash",
+            &orig,
+            &[],
+            &PermissionReply {
+                decision: PermissionReplyDecision::Deny,
+                feedback: Some("先看测试".into()),
+                updated_input_json: None,
+            },
+        );
+        assert_eq!(
+            deny["response"]["response"]["message"].as_str(),
+            Some("用户拒绝执行 `Bash`：先看测试")
+        );
     }
 }

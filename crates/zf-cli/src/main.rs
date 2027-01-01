@@ -4747,6 +4747,12 @@ fn build_permission_cmd(
             action: action.context("缺少 --action")?,
             resource: resource.context("缺少 --resource")?,
             reason: reason.context("缺少 --reason")?,
+            is_destructive: None,
+            allow_session_grant: None,
+            subagent_id: None,
+            subagent_title: None,
+            plan_markdown: None,
+            source: None,
         }
     };
     Ok(IpcCommand::PermissionRequest {

@@ -1,26 +1,28 @@
-//! Google Antigravity (`agy`) CLI Runtime 适配器（`agy acp` 长连接协议 + `--gemini-dir` 受管 Overlay Hooks + 原生 MCP / Skill 目录）。
+//! Google Antigravity (`agy`) CLI Runtime 适配器（`agy acp` v3 长驻热会话 + `--gemini-dir` 受管 Overlay Hooks + 原生 MCP / Skill 目录）。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
-use zf_contracts::zeroflow_runtime::adapter::{
-    self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
-};
 use serde_json::{json, Map, Value};
+use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, HookEventKind, HookSpec,
-    ModelDescriptor, RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor,
-    TransportMode,
+    EnvPair, HookCapabilities, HookEventKind, HookSpec, ModelDescriptor, PermissionEnforcement,
+    PermissionModeDescriptor, RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode,
+    SlashCommandDescriptor, SteeringMode, TransportMode,
 };
-use zf_runtime_kit::acp::{probe_acp_catalog, AcpLaunchConfig, AcpSessionHandle, AcpSteerOutcome};
+use zf_runtime_kit::acp::probe_acp_catalog;
+use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
+use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
 use zf_runtime_kit::materialize::shell_join_command;
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
     find_binary_with_extra_dirs, read_cli_version_raw, run_isolated_probe_command,
 };
+use zpf_codec::WitResult;
+use zpf_sdk::prelude::*;
+
+const AGY_BIN_CANDIDATES: &[&str] = &["agy"];
+const AGY_SKIP_PERMISSIONS_MODE: &str = "dangerously-skip-permissions";
 
 fn agy_extra_bin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -34,23 +36,44 @@ fn agy_extra_bin_dirs() -> Vec<PathBuf> {
     }
     dirs
 }
-use zpf_codec::WitResult;
-use zpf_sdk::contract::TypedSender;
-use zpf_sdk::prelude::*;
 
-const AGY_BIN_CANDIDATES: &[&str] = &["agy"];
+/// Antigravity 启动参数独占的 r4 全放行模式（严禁默认开启，仅用户显式选中时传参并标 `requires_restart = true`）。
+pub fn agy_launch_only_permission_modes() -> Vec<PermissionModeDescriptor> {
+    vec![PermissionModeDescriptor {
+        id: AGY_SKIP_PERMISSIONS_MODE.into(),
+        label: "Dangerously Skip Permissions".into(),
+        description: Some("跳过权限确认（需重启会话生效）".into()),
+        rank: 4,
+        is_plan: false,
+        enforcement: PermissionEnforcement::Hybrid,
+        requires_restart: true,
+    }]
+}
 
-/// 生成诚实的 Antigravity (`agy acp`) 运行时能力声明：
-/// 支持 ACP 长连接热续话、原生 MCP 注入、`--add-dir` 原生 Skill 目录与 `--gemini-dir` 隔离受管 Hooks。
-pub fn agy_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
+/// 生成诚实的 Antigravity (`agy acp`) v3 运行时能力声明。
+pub fn agy_capabilities(supports_reasoning_effort: bool, supports_steering: bool) -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::Acp,
         supports_resume: true,
+        supports_fork: false,
         supports_followup: true,
+        steering: if supports_steering {
+            SteeringMode::InjectLive
+        } else {
+            SteeringMode::None
+        },
         supports_mcp: true,
         supports_tool_policy: true,
         supports_reasoning_effort,
         supports_compact: false,
+        supports_compact_instructions: false,
+        supports_context_usage: false,
+        supports_orthogonal_plan: false,
+        supports_native_subagents: true,
+        supports_stop_subagent: false,
+        supports_live_option_update: true,
+        supports_live_permission_callback: true,
+        supports_user_input_callback: false,
         skill_delivery: SkillDeliveryMode::NativeRoots,
         instructions_each_start: true,
         hooks: HookCapabilities {
@@ -204,9 +227,9 @@ fn link_user_gemini_config_entries(
 }
 
 /// 构造受管 `--gemini-dir` Overlay，合并写入 `config/hooks.json`（0600），绝不污染 `~/.gemini`。
-fn prepare_agy_overlay(req: &ExecRequest) -> std::result::Result<PreparedAgyEnv, String> {
+fn prepare_agy_overlay(spec: &SessionOpenSpec) -> std::result::Result<PreparedAgyEnv, String> {
     let source_dir = resolve_user_gemini_dir();
-    let raw_stage = req.stage_dir.trim();
+    let raw_stage = spec.stage_dir.trim();
     let (stage_dir, fallback_guard) = if !raw_stage.is_empty() {
         let dir = PathBuf::from(raw_stage);
         std::fs::create_dir_all(&dir)
@@ -237,7 +260,7 @@ fn prepare_agy_overlay(req: &ExecRequest) -> std::result::Result<PreparedAgyEnv,
     let user_hooks_raw = source_dir
         .as_ref()
         .and_then(|src| std::fs::read_to_string(src.join("config").join("hooks.json")).ok());
-    let merged_hooks = merge_agy_hooks_json(user_hooks_raw.as_deref(), &req.hooks);
+    let merged_hooks = merge_agy_hooks_json(user_hooks_raw.as_deref(), &spec.hooks);
     if !merged_hooks
         .as_object()
         .map(|m| m.is_empty())
@@ -250,14 +273,14 @@ fn prepare_agy_overlay(req: &ExecRequest) -> std::result::Result<PreparedAgyEnv,
             .map_err(|e| format!("写入 Antigravity Overlay config/hooks.json 失败: {e}"))?;
     }
 
-    let mut env = dedup_env_pairs(&req.env);
+    let mut env = dedup_env_pairs(&spec.env);
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "agy".into());
     upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "flat".into());
-    let zf_bin = req.tool_policy.zf_bin_path.trim();
+    let zf_bin = spec.tool_policy.zf_bin_path.trim();
     if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
         upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
     }
-    if !req.tool_policy.allow_shell {
+    if !spec.tool_policy.allow_shell {
         upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
     } else if !has_non_empty_env_case_insensitive(&env, "ZF_ALLOW_SHELL") {
         upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
@@ -272,23 +295,24 @@ fn prepare_agy_overlay(req: &ExecRequest) -> std::result::Result<PreparedAgyEnv,
     })
 }
 
-/// 构造 `agy acp` 启动参数（包含 `--gemini-dir` 受管 Overlay、`--add-dir` Skill/附件目录与策略标志）。
-pub fn build_agy_acp_args(req: &ExecRequest, gemini_dir: &Path) -> Vec<String> {
+/// 构造 `agy acp` 启动参数（包含 `--gemini-dir` 受管 Overlay、`--add-dir` Skill 目录与按需策略标志）。
+/// 严禁默认裸传 `--dangerously-skip-permissions`：仅当用户显式选中 `dangerously-skip-permissions` 模式时才附加。
+pub fn build_agy_acp_args(spec: &SessionOpenSpec, gemini_dir: &Path) -> Vec<String> {
     let mut args = vec![
         "acp".to_string(),
         "--gemini-dir".to_string(),
         gemini_dir.display().to_string(),
     ];
 
-    if req.tool_policy.allow_shell && req.tool_policy.allow_file_write {
+    if spec.permission_mode.as_deref().map(str::trim) == Some(AGY_SKIP_PERMISSIONS_MODE) {
         args.push("--dangerously-skip-permissions".to_string());
     }
-    if !req.tool_policy.allow_shell {
+    if !spec.tool_policy.allow_shell {
         args.push("--sandbox".to_string());
     }
 
     let mut added_dirs = Vec::new();
-    for sr in &req.skill_roots {
+    for sr in &spec.skill_roots {
         let dir = if !sr.plugin_dir.trim().is_empty() {
             sr.plugin_dir.trim()
         } else {
@@ -298,19 +322,6 @@ pub fn build_agy_acp_args(req: &ExecRequest, gemini_dir: &Path) -> Vec<String> {
             added_dirs.push(dir.to_string());
             args.push("--add-dir".to_string());
             args.push(dir.to_string());
-        }
-    }
-    let cwd_path = Path::new(&req.cwd);
-    for att in &req.attachments {
-        if let Some(parent) = Path::new(&att.path).parent() {
-            if !parent.as_os_str().is_empty() && !parent.starts_with(cwd_path) {
-                let p = parent.display().to_string();
-                if !added_dirs.iter().any(|d| d == &p) {
-                    added_dirs.push(p.clone());
-                    args.push("--add-dir".to_string());
-                    args.push(p);
-                }
-            }
         }
     }
 
@@ -323,9 +334,20 @@ pub fn build_agy_acp_args(req: &ExecRequest, gemini_dir: &Path) -> Vec<String> {
         "--prompt-interactive",
         "--gemini-dir",
         "--gemini_dir",
+        "--dangerously-skip-permissions",
+    ];
+    let blocked_eq_prefixes = [
+        "-p=",
+        "--print=",
+        "--prompt=",
+        "-i=",
+        "--prompt-interactive=",
+        "--gemini-dir=",
+        "--gemini_dir=",
+        "--dangerously-skip-permissions=",
     ];
     let mut skip_next = false;
-    for arg in &req.extra_args {
+    for arg in &spec.extra_args {
         if skip_next {
             skip_next = false;
             continue;
@@ -335,9 +357,15 @@ pub fn build_agy_acp_args(req: &ExecRequest, gemini_dir: &Path) -> Vec<String> {
             continue;
         }
         if blocked.contains(&trimmed) {
-            if matches!(trimmed, "--gemini-dir" | "--gemini_dir" | "-p" | "--print" | "--prompt") {
+            if matches!(
+                trimmed,
+                "--gemini-dir" | "--gemini_dir" | "-p" | "--print" | "--prompt"
+            ) {
                 skip_next = true;
             }
+            continue;
+        }
+        if blocked_eq_prefixes.iter().any(|p| trimmed.starts_with(p)) {
             continue;
         }
         args.push(trimmed.to_string());
@@ -384,335 +412,13 @@ pub fn parse_agy_models_output(output: &str) -> Vec<ModelDescriptor> {
                 "xhigh".into(),
                 "max".into(),
             ],
+            options: Vec::new(),
         });
     }
     out
 }
 
-fn compose_initial_prompt(system_prompt: &str, prompt: &str) -> String {
-    let sys = system_prompt.trim();
-    if sys.is_empty() {
-        prompt.to_string()
-    } else {
-        format!("[System Instructions]\n{sys}\n\n[User Task]\n{prompt}")
-    }
-}
-
-struct AcpTurnState {
-    pending_turns: usize,
-    closing: bool,
-    deferred_completed: Option<AgentEvent>,
-    handle: Option<Arc<AcpSessionHandle>>,
-}
-
-impl AcpTurnState {
-    fn new() -> Self {
-        Self {
-            pending_turns: 0,
-            closing: false,
-            deferred_completed: None,
-            handle: None,
-        }
-    }
-}
-
-struct AgySession {
-    req: ExecRequest,
-    binary: PathBuf,
-    acp_state: Arc<std::sync::Mutex<AcpTurnState>>,
-    state_notify: Arc<Notify>,
-    acp_reap_gate: Arc<AsyncMutex<()>>,
-    cancelled: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
-}
-
-impl AgySession {
-    fn new(req: ExecRequest, binary: PathBuf) -> Self {
-        Self {
-            req,
-            binary,
-            acp_state: Arc::new(std::sync::Mutex::new(AcpTurnState::new())),
-            state_notify: Arc::new(Notify::new()),
-            acp_reap_gate: Arc::new(AsyncMutex::new(())),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            cancel_notify: Arc::new(Notify::new()),
-        }
-    }
-
-    async fn reap_acp_handle(&self, fallback_handle: Option<Arc<AcpSessionHandle>>) {
-        let _gate = self.acp_reap_gate.lock().await;
-        let handle = {
-            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.closing = true;
-            st.handle.take()
-        }
-        .or(fallback_handle);
-        if let Some(h) = handle {
-            h.shutdown().await;
-        }
-    }
-
-    fn reserve_followup(&self) -> std::result::Result<Arc<AcpSessionHandle>, String> {
-        let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closing {
-            return Err("Antigravity ACP 会话正在关闭，无法追加消息".into());
-        }
-        let Some(handle) = st.handle.clone() else {
-            return Err("Antigravity ACP 会话尚未就绪或已结束".into());
-        };
-        st.pending_turns += 1;
-        Ok(handle)
-    }
-
-    fn rollback_followup(&self) {
-        let should_notify = {
-            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.pending_turns = st.pending_turns.saturating_sub(1);
-            if st.pending_turns == 0 && st.deferred_completed.is_some() {
-                st.closing = true;
-                st.handle = None;
-                true
-            } else {
-                false
-            }
-        };
-        if should_notify {
-            self.state_notify.notify_waiters();
-        }
-    }
-
-    async fn run(&self, out: TypedSender<AgentEvent>) {
-        if self.cancelled.load(Ordering::SeqCst) {
-            let _ = out.end();
-            return;
-        }
-
-        let prepared = match prepare_agy_overlay(&self.req) {
-            Ok(p) => p,
-            Err(err) => {
-                let _ = out.send(&AgentEvent::Failed(err)).await;
-                let _ = out.end();
-                return;
-            }
-        };
-
-        let model = (!self.req.model.trim().is_empty() && self.req.model != "default")
-            .then(|| self.req.model.clone());
-        let cfg = AcpLaunchConfig {
-            binary: self.binary.clone(),
-            args: build_agy_acp_args(&self.req, &prepared.gemini_dir),
-            cwd: PathBuf::from(&self.req.cwd),
-            env: prepared.env.clone(),
-            runtime_name: "agy".into(),
-            mcp_servers: self.req.mcp_servers.clone(),
-            tool_policy: self.req.tool_policy.clone(),
-            resume_session_id: self
-                .req
-                .resume_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            model,
-            reasoning_effort: self
-                .req
-                .reasoning_effort
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-        };
-
-        let initial_prompt = compose_initial_prompt(&self.req.system_prompt, &self.req.prompt);
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
-        let spawn_fut = AcpSessionHandle::spawn(
-            cfg,
-            None,
-            initial_prompt,
-            self.req.attachments.clone(),
-            ev_tx,
-        );
-
-        let handle = {
-            let cancel_notified = self.cancel_notify.notified();
-            tokio::pin!(cancel_notified);
-            cancel_notified.as_mut().enable();
-            if self.cancelled.load(Ordering::SeqCst) {
-                let _ = out.end();
-                return;
-            }
-            tokio::select! {
-                biased;
-                _ = &mut cancel_notified => {
-                    let _ = out.end();
-                    return;
-                }
-                res = spawn_fut => match res {
-                    Ok(h) => Arc::new(h),
-                    Err(err) => {
-                        let _ = out.send(&AgentEvent::Failed(format!("启动 Antigravity ACP 失败: {err}"))).await;
-                        let _ = out.end();
-                        return;
-                    }
-                }
-            }
-        };
-
-        let aborted = {
-            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            if self.cancelled.load(Ordering::SeqCst) || st.closing {
-                true
-            } else {
-                st.pending_turns = 1;
-                st.handle = Some(Arc::clone(&handle));
-                false
-            }
-        };
-        if aborted {
-            self.reap_acp_handle(Some(handle)).await;
-            let _ = out.end();
-            return;
-        }
-
-        loop {
-            let ready_deferred = {
-                let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.pending_turns == 0 && st.deferred_completed.is_some() {
-                    st.closing = true;
-                    st.handle = None;
-                    st.deferred_completed.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(ev) = ready_deferred {
-                let _ = out.send(&ev).await;
-                break;
-            }
-
-            let cancel_notified = self.cancel_notify.notified();
-            tokio::pin!(cancel_notified);
-            cancel_notified.as_mut().enable();
-            let state_notified = self.state_notify.notified();
-            tokio::pin!(state_notified);
-            state_notified.as_mut().enable();
-
-            if self.cancelled.load(Ordering::SeqCst) {
-                break;
-            }
-
-            let maybe_ev = tokio::select! {
-                biased;
-                _ = &mut cancel_notified => break,
-                _ = &mut state_notified => continue,
-                ev = ev_rx.recv() => ev,
-            };
-
-            let Some(ev) = maybe_ev else {
-                break;
-            };
-
-            match ev {
-                AgentEvent::Completed(_) => {
-                    let final_ev = {
-                        let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.pending_turns = st.pending_turns.saturating_sub(1);
-                        if st.pending_turns == 0 {
-                            st.closing = true;
-                            st.handle = None;
-                            st.deferred_completed = None;
-                            Some(ev)
-                        } else {
-                            st.deferred_completed = Some(ev);
-                            None
-                        }
-                    };
-                    if let Some(done) = final_ev {
-                        let _ = out.send(&done).await;
-                        break;
-                    }
-                }
-                AgentEvent::Failed(_) => {
-                    {
-                        let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.closing = true;
-                        st.handle = None;
-                    }
-                    let _ = out.send(&ev).await;
-                    break;
-                }
-                other => {
-                    if out.send(&other).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-
-        self.reap_acp_handle(Some(handle)).await;
-        let _ = out.end();
-    }
-}
-
-#[zpf_sdk::async_trait]
-impl AgentSessionResource for AgySession {
-    async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
-        self.run(out).await;
-        Ok(())
-    }
-
-    async fn send_followup(
-        &self,
-        message: String,
-        attachments: Vec<AttachmentItem>,
-    ) -> Result<WitResult<(), String>> {
-        let steer_handle = {
-            let st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.closing && st.pending_turns > 0 {
-                st.handle.clone().filter(|h| h.supports_steering())
-            } else {
-                None
-            }
-        };
-        if let Some(handle) = steer_handle {
-            match handle
-                .steer_prompt(message.clone(), attachments.clone())
-                .await
-            {
-                Ok(AcpSteerOutcome::Injected) => return Ok(WitResult::Ok(())),
-                Ok(AcpSteerOutcome::PromptRequired) => {}
-                Err(e) => return Ok(WitResult::Err(e)),
-            }
-        }
-
-        let handle = match self.reserve_followup() {
-            Ok(h) => h,
-            Err(err) => return Ok(WitResult::Err(err)),
-        };
-        match handle.send_prompt(message, attachments).await {
-            Ok(()) => Ok(WitResult::Ok(())),
-            Err(e) => {
-                self.rollback_followup();
-                Ok(WitResult::Err(e))
-            }
-        }
-    }
-
-    async fn interrupt(&self) -> Result<WitResult<(), String>> {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        self.reap_acp_handle(None).await;
-        Ok(WitResult::Ok(()))
-    }
-
-    async fn on_release(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        self.reap_acp_handle(None).await;
-    }
-}
-
-struct AgyRuntimeImpl;
+pub struct AgyRuntimeImpl;
 
 #[zpf_sdk::async_trait]
 impl Adapter for AgyRuntimeImpl {
@@ -732,45 +438,56 @@ impl Adapter for AgyRuntimeImpl {
             &env_pairs,
             &agy_extra_bin_dirs(),
         );
+        let probe_started = std::time::Instant::now();
         let cli_version = match bin.as_deref() {
             Some(b) => {
-                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
+                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(2)).await
             }
             None => None,
         };
         let online = bin.is_some() && cli_version.is_some();
+        let launch_only = agy_launch_only_permission_modes();
 
-        let models = if online {
+        let (models, native_modes, native_default, supports_steering, slash_commands) = if online {
             let b = bin.as_deref().unwrap();
-            let cli_models = match run_isolated_probe_command(
-                b,
-                &["models"],
-                &env_pairs,
-                Duration::from_secs(8),
-            )
-            .await
-            {
+            let acp_timeout = Duration::from_secs(6)
+                .saturating_sub(probe_started.elapsed())
+                .max(Duration::from_secs(1))
+                .min(Duration::from_secs(4));
+            // 并行执行模型列表与 ACP 目录被动探测并严控单次超时，避免叠加超出 WIT probe `@timeout(10s)`；
+            // 被动探测严禁附加 `--dangerously-skip-permissions`
+            let (cli_models_res, acp_cat) = tokio::join!(
+                run_isolated_probe_command(b, &["models"], &env_pairs, acp_timeout),
+                probe_acp_catalog(b, &["acp"], &env_pairs, acp_timeout),
+            );
+            let cli_models = match cli_models_res {
                 Some((st, stdout, _)) if st.success() || !stdout.trim().is_empty() => {
                     parse_agy_models_output(&stdout)
                 }
                 _ => Vec::new(),
             };
-            if !cli_models.is_empty() {
+            let (acp_models, modes, def_mode, steering, cmds) = match acp_cat {
+                Some(c) => (
+                    c.models,
+                    c.permission_modes,
+                    c.default_permission_mode,
+                    c.supports_steering,
+                    c.slash_commands,
+                ),
+                None => (Vec::new(), Vec::new(), None, false, Vec::new()),
+            };
+            let final_models = if !cli_models.is_empty() {
                 cli_models
             } else {
-                probe_acp_catalog(
-                    b,
-                    &["acp", "--dangerously-skip-permissions"],
-                    &env_pairs,
-                    Duration::from_secs(12),
-                )
-                .await
-                .map(|c| c.models)
-                .unwrap_or_default()
-            }
+                acp_models
+            };
+            (final_models, modes, def_mode, steering, cmds)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new(), None, false, Vec::new())
         };
+
+        let (permission_modes, default_permission_mode) =
+            resolve_acp_permission_modes_with_fallback(native_modes, native_default, &launch_only);
 
         Ok(RuntimeInfo {
             id: "agy".into(),
@@ -785,9 +502,11 @@ impl Adapter for AgyRuntimeImpl {
             } else {
                 "未检测到 agy CLI".into()
             }),
-            capabilities: agy_capabilities(true),
+            capabilities: agy_capabilities(true, supports_steering),
+            permission_modes,
+            default_permission_mode,
             models,
-            slash_commands: Vec::new(),
+            slash_commands,
         })
     }
 
@@ -800,20 +519,66 @@ impl Adapter for AgyRuntimeImpl {
         Ok(Vec::new())
     }
 
-    async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        let env_pairs = dedup_env_pairs(&req.env);
+    async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
+        let env_pairs = dedup_env_pairs(&spec.env);
         let Some(binary) = find_binary_with_extra_dirs(
-            req.binary_path.as_deref(),
+            spec.binary_path.as_deref(),
             AGY_BIN_CANDIDATES,
             &env_pairs,
             &agy_extra_bin_dirs(),
-        )
-        else {
+        ) else {
             return Ok(WitResult::Err("未在本机 PATH 中找到 `agy` CLI".into()));
         };
-        Ok(WitResult::Ok(AgentSession::local(AgySession::new(
-            req, binary,
-        ))))
+
+        let prepared = match prepare_agy_overlay(&spec) {
+            Ok(p) => p,
+            Err(err) => return Ok(WitResult::Err(err)),
+        };
+
+        let args = build_agy_acp_args(&spec, &prepared.gemini_dir);
+        let env = prepared.env.clone();
+        let launched_skip = (spec.permission_mode.as_deref().map(str::trim)
+            == Some(AGY_SKIP_PERMISSIONS_MODE))
+        .then(|| AGY_SKIP_PERMISSIONS_MODE.to_string());
+        let model = (!spec.model.trim().is_empty() && spec.model != "default")
+            .then(|| spec.model.clone());
+        let cfg = AcpWarmConfig {
+            binary,
+            args,
+            cwd: PathBuf::from(&spec.cwd),
+            env,
+            runtime_name: "agy".into(),
+            mcp_servers: spec.mcp_servers,
+            tool_policy: spec.tool_policy,
+            resume_session_id: spec
+                .resume_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            model,
+            reasoning_effort: spec
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            permission_mode: spec.permission_mode,
+            interaction_mode: spec.interaction_mode,
+            extra_options: spec.extra_options,
+            system_prompt: Some(spec.system_prompt),
+            prepend_system_prompt_on_first_turn: true,
+            around_session_open: None,
+            launch_only_modes: agy_launch_only_permission_modes(),
+            launched_with_restart_only_mode: launched_skip,
+            effort_requires_restart_if_unsupported_live: false,
+            resource_guard: Some(Box::new(prepared)),
+        };
+
+        match AcpWarmSession::open(cfg).await {
+            Ok(session) => Ok(WitResult::Ok(AgentSession::local(session))),
+            Err(err) => Ok(WitResult::Err(format!("启动 Antigravity ACP 失败: {err}"))),
+        }
     }
 }
 
@@ -845,33 +610,31 @@ impl Plugin for AgyRuntimePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zf_contracts::zeroflow_runtime::types::{SkillRootSpec, ToolPolicySpec};
+    use zf_contracts::zeroflow_runtime::types::{
+        InteractionMode, OptionPatch, OptionUpdateOutcome, PermissionReplyDecision, SkillRootSpec,
+        ToolPolicySpec, TurnRequest,
+    };
+    use zf_runtime_kit::contract_test::{run_adapter_contract_suite, ContractFixture};
 
-    #[test]
-    fn parses_agy_models_tab_separated_output() {
-        let sample = "Fetching available models...\nauto/gemini-4-neon:high\tGemini 4 Neon · routing group (High)\ncodex/gpt-6.2-sol:low\tGPT-6.2 Sol · ChatGPT (Low)\n";
-        let models = parse_agy_models_output(sample);
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "auto/gemini-4-neon:high");
-        assert_eq!(
-            models[0].display_name,
-            "Gemini 4 Neon · routing group (High)"
-        );
-        assert_eq!(models[1].id, "codex/gpt-6.2-sol:low");
-    }
-
-    #[test]
-    fn agy_acp_args_include_gemini_dir_and_skill_roots() {
-        let req = ExecRequest {
-            cwd: "/tmp/ws".into(),
-            stage_dir: "/tmp/stage".into(),
+    fn sample_open_spec(cwd: &Path, stage_dir: &Path, permission_mode: Option<&str>) -> SessionOpenSpec {
+        SessionOpenSpec {
+            cwd: cwd.display().to_string(),
+            stage_dir: stage_dir.display().to_string(),
             model: "auto/gemini-4-neon:high".into(),
             reasoning_effort: Some("high".into()),
+            permission_mode: permission_mode.map(ToString::to_string),
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
             binary_path: None,
-            extra_args: vec!["--gemini-dir".into(), "/bad".into(), "--disable-telemetry".into()],
+            extra_args: vec![
+                "--gemini-dir".into(),
+                "/bad".into(),
+                "--gemini-dir=/bad-eq".into(),
+                "--dangerously-skip-permissions".into(),
+                "--dangerously-skip-permissions=true".into(),
+                "--disable-telemetry".into(),
+            ],
             system_prompt: String::new(),
-            prompt: "hi".into(),
-            attachments: vec![],
             env: vec![],
             mcp_servers: vec![],
             hooks: vec![],
@@ -888,14 +651,202 @@ mod tests {
                 zf_bin_path: String::new(),
             },
             resume_session_id: None,
+        }
+    }
+
+    #[test]
+    fn parses_agy_models_tab_separated_output() {
+        let sample = "Fetching available models...\nauto/gemini-4-neon:high\tGemini 4 Neon · routing group (High)\ncodex/gpt-6.2-sol:low\tGPT-6.2 Sol · ChatGPT (Low)\n";
+        let models = parse_agy_models_output(sample);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "auto/gemini-4-neon:high");
+        assert_eq!(
+            models[0].display_name,
+            "Gemini 4 Neon · routing group (High)"
+        );
+        assert_eq!(models[1].id, "codex/gpt-6.2-sol:low");
+    }
+
+    #[test]
+    fn agy_acp_args_omit_skip_permissions_by_default_and_only_pass_when_explicitly_selected() {
+        let default_spec = sample_open_spec(Path::new("/tmp/ws"), Path::new("/tmp/stage"), None);
+        let default_args = build_agy_acp_args(&default_spec, Path::new("/tmp/stage/overlay-agy"));
+        assert_eq!(default_args[0], "acp");
+        assert!(default_args.contains(&"--gemini-dir".to_string()));
+        assert!(default_args.contains(&"/tmp/stage/overlay-agy".to_string()));
+        assert!(!default_args.contains(&"/bad".to_string()));
+        assert!(!default_args.iter().any(|a| a.contains("/bad-eq")));
+        assert!(
+            !default_args
+                .iter()
+                .any(|a| a.starts_with("--dangerously-skip-permissions")),
+            "默认启动严禁裸传 --dangerously-skip-permissions: {default_args:?}"
+        );
+        assert!(default_args.contains(&"/tmp/stage/plugin".to_string()));
+        assert!(default_args.contains(&"--disable-telemetry".to_string()));
+
+        let r4_spec = sample_open_spec(
+            Path::new("/tmp/ws"),
+            Path::new("/tmp/stage"),
+            Some("dangerously-skip-permissions"),
+        );
+        let r4_args = build_agy_acp_args(&r4_spec, Path::new("/tmp/stage/overlay-agy"));
+        assert_eq!(
+            r4_args
+                .iter()
+                .filter(|a| a.as_str() == "--dangerously-skip-permissions")
+                .count(),
+            1,
+            "仅当用户显式选中 r4 模式时传一次 --dangerously-skip-permissions"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_passes_v3_contract_suite_and_requires_restart_for_skip_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let args_log = tmp.path().join("agy-args.log");
+        let fake_agy = tmp.path().join("fake-agy");
+        std::fs::write(
+            &fake_agy,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+with open({log:?}, "a") as f:
+    f.write(" ".join(args) + "\n")
+if args == ["--version"]:
+    print("agy 1.2.0")
+    sys.exit(0)
+if args == ["models"]:
+    print("auto/gemini-4-neon:high\tGemini 4 Neon")
+    sys.exit(0)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {{}})
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"_meta":{{"steering":{{"supported":True}}}}}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"agy-s1","modes":{{"currentModeId":"default","availableModes":[{{"id":"default","name":"Default"}},{{"id":"accept-edits","name":"Accept Edits"}},{{"id":"plan","name":"Plan"}},{{"id":"auto","name":"Auto"}}]}}}}}}), flush=True)
+    elif method == "session/set_mode" or method == "session/set_model" or method == "session/set_config_option" or method == "session/close":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text == "perm":
+            print(json.dumps({{"jsonrpc":"2.0","id":501,"method":"session/request_permission","params":{{"sessionId":"agy-s1","toolCall":{{"toolCallId":"c1","name":"Bash","kind":"execute","rawInput":{{"command":"echo ok"}}}},"options":[{{"optionId":"always","kind":"allow_always"}},{{"optionId":"once","kind":"allow_once"}},{{"optionId":"deny","kind":"reject_once"}}]}}}}), flush=True)
+            rep = json.loads(sys.stdin.readline())
+            assert rep["result"]["outcome"]["optionId"] == "once"
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+        elif text == "subagent":
+            print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-s1","update":{{"sessionUpdate":"subagent_update","subagentId":"sub-1","title":"Planner","status":"running"}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-s1","update":{{"sessionUpdate":"subagent_update","subagentId":"sub-2","parentSubagentId":"sub-1","title":"Leaf","status":"completed"}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-s1","update":{{"sessionUpdate":"subagent_update","subagentId":"sub-1","status":"completed"}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+        elif text == "interrupt":
+            for cl in sys.stdin:
+                if json.loads(cl.strip()).get("method") == "session/cancel":
+                    print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"cancelled"}}}}), flush=True)
+                    break
+        else:
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                log = args_log.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        struct AgyTestWrapper {
+            bin: PathBuf,
+        }
+        #[zpf_sdk::async_trait]
+        impl Adapter for AgyTestWrapper {
+            async fn probe(&self) -> Result<RuntimeInfo> {
+                AgyRuntimeImpl
+                    .probe_with_config(Some(self.bin.display().to_string()), vec![])
+                    .await
+            }
+            async fn probe_with_config(
+                &self,
+                binary_path: Option<String>,
+                env: Vec<EnvPair>,
+            ) -> Result<RuntimeInfo> {
+                AgyRuntimeImpl.probe_with_config(binary_path, env).await
+            }
+            async fn probe_commands(
+                &self,
+                cwd: Option<String>,
+                binary_path: Option<String>,
+                env: Vec<EnvPair>,
+            ) -> Result<Vec<SlashCommandDescriptor>> {
+                AgyRuntimeImpl.probe_commands(cwd, binary_path, env).await
+            }
+            async fn open_session(
+                &self,
+                mut spec: SessionOpenSpec,
+            ) -> Result<WitResult<AgentSession, String>> {
+                spec.binary_path = Some(self.bin.display().to_string());
+                AgyRuntimeImpl.open_session(spec).await
+            }
+        }
+
+        let adapter = AgyTestWrapper {
+            bin: fake_agy.clone(),
         };
-        let args = build_agy_acp_args(&req, Path::new("/tmp/stage/overlay-agy"));
-        assert_eq!(args[0], "acp");
-        assert!(args.contains(&"--gemini-dir".to_string()));
-        assert!(args.contains(&"/tmp/stage/overlay-agy".to_string()));
-        assert!(!args.contains(&"/bad".to_string()));
-        assert!(args.contains(&"--dangerously-skip-permissions".to_string()));
-        assert!(args.contains(&"/tmp/stage/plugin".to_string()));
-        assert!(args.contains(&"--disable-telemetry".to_string()));
+        let mut open_spec = sample_open_spec(tmp.path(), &tmp.path().join("stage"), None);
+        open_spec.extra_args.clear();
+        open_spec.skill_roots.clear();
+        open_spec.model = "auto/gemini-4-neon:high".into();
+        open_spec.reasoning_effort = None;
+
+        let mk = |p: &str| TurnRequest {
+            prompt: p.into(),
+            attachments: vec![],
+            model_override: None,
+            reasoning_effort_override: None,
+            permission_mode_override: None,
+            interaction_mode_override: None,
+            system_note: None,
+        };
+        let mut fixture = ContractFixture::new(
+            open_spec.clone(),
+            mk("turn-1"),
+            mk("turn-2"),
+            OptionPatch {
+                model: None,
+                reasoning_effort: None,
+                permission_mode: Some(AGY_SKIP_PERMISSIONS_MODE.into()),
+                interaction_mode: None,
+                extra_options: vec![],
+            },
+        );
+        fixture.expected_permission_mode_ids = vec![
+            "default".into(),
+            "accept-edits".into(),
+            "plan".into(),
+            AGY_SKIP_PERMISSIONS_MODE.into(),
+        ];
+        fixture.expected_option_outcome = Some(OptionUpdateOutcome::RequiresRestart);
+        fixture.permission_turn = Some(mk("perm"));
+        fixture.permission_reply_decision = PermissionReplyDecision::AllowSession;
+        fixture.subagent_turn = Some(mk("subagent"));
+        fixture.require_nested_subagent = true;
+        fixture.interrupt_turn = Some(mk("interrupt"));
+
+        run_adapter_contract_suite(&adapter, fixture)
+            .await
+            .expect("agy 插件必须通过全部 5 项标准契约测试");
+
+        let logged = std::fs::read_to_string(&args_log).unwrap();
+        assert!(
+            !logged.contains("--dangerously-skip-permissions"),
+            "探测与默认会话绝不得传递 --dangerously-skip-permissions: {logged}"
+        );
     }
 }

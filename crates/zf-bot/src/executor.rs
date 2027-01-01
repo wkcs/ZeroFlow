@@ -1,4 +1,4 @@
-//! Bot 执行器：完全复用 `zeroflow:runtime@2.0.0` BYOS 插件，支持按场景 Profile 覆写与会话恢复。
+//! Bot 执行器：完全复用 `zeroflow:runtime@3.0.0` BYOS 插件，支持按场景 Profile 覆写与会话恢复。
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -13,7 +13,9 @@ use zf_contracts::bot::{validate_target_host_id, BotConfig};
 use zf_contracts::prompts::{
     render_prompt_with_home, BotActionItemVm, BotHeartbeatVm, PromptTemplate,
 };
-use zf_contracts::zeroflow_runtime::types::{AgentEvent, EnvPair, ExecRequest, ToolPolicySpec};
+use zf_contracts::zeroflow_runtime::types::{
+    AgentEvent, EnvPair, InteractionMode, SessionOpenSpec, ToolPolicySpec, TurnRequest,
+};
 use zf_host::ZeroFlowZpfHost;
 use zf_store::{ActionItemFilter, BotMessageRecord, NewBotMessage, RuntimeConfigRecord, Store};
 use zpf_codec::WitResult;
@@ -985,16 +987,17 @@ pub async fn run_bot_turn_with_delta(
             is_fallback_retry,
         );
 
-        let exec_req = ExecRequest {
+        let open_spec = SessionOpenSpec {
             cwd: cwd_str.clone(),
             stage_dir: stage_dir.display().to_string(),
             model: model.clone(),
             reasoning_effort: reasoning_effort.clone(),
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: Vec::new(),
             binary_path: runtime_cfg.binary_path.clone(),
             extra_args: runtime_cfg.extra_args.clone(),
             system_prompt: attempt_system_prompt,
-            prompt: attempt_prompt,
-            attachments: Vec::new(),
             env: exec_env.clone(),
             mcp_servers: Vec::new(),
             hooks: Vec::new(),
@@ -1008,10 +1011,19 @@ pub async fn run_bot_turn_with_delta(
             },
             resume_session_id: current_resume_sid.clone(),
         };
+        let turn_req = TurnRequest {
+            prompt: attempt_prompt,
+            attachments: Vec::new(),
+            model_override: None,
+            reasoning_effort_override: None,
+            permission_mode_override: None,
+            interaction_mode_override: None,
+            system_note: None,
+        };
 
         let session = match tokio::time::timeout(
             Duration::from_secs(60),
-            adapter.execute(exec_req, InvokeOpts::default()),
+            adapter.open_session(open_spec, InvokeOpts::default()),
         )
         .await
         {
@@ -1063,9 +1075,15 @@ pub async fn run_bot_turn_with_delta(
             }
         };
 
+        // 必须先订阅事件流再发起 start_turn，避免早到事件丢失
         let mut stream = match session.events(InvokeOpts::default()).await {
             Ok(s) => s,
             Err(e) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    session.close(InvokeOpts::default()),
+                )
+                .await;
                 if current_resume_sid.is_some() && !is_fallback_retry {
                     clear_runtime_session_handle(
                         &bot_dir,
@@ -1079,6 +1097,75 @@ pub async fn run_bot_turn_with_delta(
                 let msg = format!("打开 Runtime 事件流失败: {e}");
                 record_err(&msg);
                 return Err(msg);
+            }
+        };
+
+        let active_turn_id = match tokio::time::timeout(
+            Duration::from_secs(30),
+            session.start_turn(turn_req, InvokeOpts::default()),
+        )
+        .await
+        {
+            Ok(Ok(WitResult::Ok(tid))) => tid,
+            Ok(Ok(WitResult::Err(err))) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    session.close(InvokeOpts::default()),
+                )
+                .await;
+                if current_resume_sid.is_some() && !is_fallback_retry {
+                    clear_runtime_session_handle(
+                        &bot_dir,
+                        &req.session_scope,
+                        &runtime_cfg.runtime_id,
+                    );
+                    attempt_resume_handle = None;
+                    is_fallback_retry = true;
+                    continue;
+                }
+                let msg = format!("发起 Runtime 回合失败: {err}");
+                record_err(&msg);
+                return Err(msg);
+            }
+            Ok(Err(err)) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    session.close(InvokeOpts::default()),
+                )
+                .await;
+                if current_resume_sid.is_some() && !is_fallback_retry {
+                    clear_runtime_session_handle(
+                        &bot_dir,
+                        &req.session_scope,
+                        &runtime_cfg.runtime_id,
+                    );
+                    attempt_resume_handle = None;
+                    is_fallback_retry = true;
+                    continue;
+                }
+                let msg = format!("调用 Runtime 回合接口失败: {err}");
+                record_err(&msg);
+                return Err(msg);
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    session.close(InvokeOpts::default()),
+                )
+                .await;
+                if current_resume_sid.is_some() && !is_fallback_retry {
+                    clear_runtime_session_handle(
+                        &bot_dir,
+                        &req.session_scope,
+                        &runtime_cfg.runtime_id,
+                    );
+                    attempt_resume_handle = None;
+                    is_fallback_retry = true;
+                    continue;
+                }
+                let msg = "发起 Runtime 回合超时（30s）";
+                record_err(msg);
+                return Err(msg.into());
             }
         };
 
@@ -1117,7 +1204,8 @@ pub async fn run_bot_turn_with_delta(
                             },
                         );
                     }
-                    Ok(AgentEvent::ThinkingDelta(t)) => {
+                    Ok(AgentEvent::ThinkingDelta(chunk)) if chunk.subagent_id.is_none() => {
+                        let t = chunk.delta;
                         attempt_has_side_effect = true;
                         if attempt_thinking_started_at.is_none() {
                             attempt_thinking_started_at = Some(Instant::now());
@@ -1150,7 +1238,8 @@ pub async fn run_bot_turn_with_delta(
                         }
                         emit_delta("thinking", None, None, None, None, t);
                     }
-                    Ok(AgentEvent::ToolStarted((cid, spec))) => {
+                    Ok(AgentEvent::ToolStarted(ev)) if ev.subagent_id.is_none() => {
+                        let (cid, spec) = (ev.call_id, ev.spec_json);
                         attempt_has_side_effect = true;
                         // 进入新一轮工具调用时，归档上一段文本并清空最终段缓冲，防止工具前旁白混入对外回复
                         if !final_segment_buf.trim().is_empty() {
@@ -1191,7 +1280,8 @@ pub async fn run_bot_turn_with_delta(
                             target_str.unwrap_or(spec),
                         );
                     }
-                    Ok(AgentEvent::ToolFinished((cid, is_err, out))) => {
+                    Ok(AgentEvent::ToolFinished(ev)) if ev.subagent_id.is_none() => {
+                        let (cid, is_err, out) = (ev.call_id, ev.is_error, ev.output);
                         let dur_ms = tool_start_times
                             .remove(cid.as_str())
                             .map(|t| t.elapsed().as_millis() as u64);
@@ -1237,7 +1327,8 @@ pub async fn run_bot_turn_with_delta(
                             out.chars().take(2000).collect(),
                         );
                     }
-                    Ok(AgentEvent::TextDelta(t)) => {
+                    Ok(AgentEvent::TextDelta(chunk)) if chunk.subagent_id.is_none() => {
+                        let t = chunk.delta;
                         attempt_has_side_effect = true;
                         if attempt_thinking_started_at.is_some()
                             && attempt_thinking_ended_at.is_none()
@@ -1281,6 +1372,19 @@ pub async fn run_bot_turn_with_delta(
                         }
                         emit_delta("assistant", None, None, None, None, t);
                     }
+                    Ok(
+                        ev @ (AgentEvent::PermissionRequested(_)
+                        | AgentEvent::UserInputRequested(_)),
+                    ) => {
+                        // Bot 无头回合不支持交互式审批/追问弹窗，立即按 fail-closed 回复避免死锁至超时
+                        zf_orchestrator::reject_headless_interaction_async(
+                            &session,
+                            &ev,
+                            "Bot 后台回合不支持交互式权限审批，已按 fail-closed 拒绝",
+                            "Bot 后台回合不支持交互式追问",
+                        )
+                        .await;
+                    }
                     Ok(AgentEvent::Usage(u)) => {
                         attempt_input_tokens = attempt_input_tokens.saturating_add(u.input_tokens);
                         attempt_output_tokens =
@@ -1288,8 +1392,12 @@ pub async fn run_bot_turn_with_delta(
                         attempt_cache_read_tokens =
                             attempt_cache_read_tokens.saturating_add(u.cache_read_tokens);
                     }
-                    Ok(AgentEvent::Completed(opt)) => {
-                        if let Some(final_text) = opt {
+                    Ok(AgentEvent::TurnCompleted(term))
+                        if active_turn_id.is_empty()
+                            || term.turn_id.is_empty()
+                            || term.turn_id == active_turn_id =>
+                    {
+                        if let Some(final_text) = term.summary {
                             if final_segment_buf.trim().is_empty() && !final_text.trim().is_empty()
                             {
                                 final_segment_buf.push_str(&final_text);
@@ -1302,13 +1410,40 @@ pub async fn run_bot_turn_with_delta(
                         }
                         break;
                     }
-                    Ok(AgentEvent::Failed(err)) => return Err(format!("Runtime 推理失败: {err}")),
+                    Ok(AgentEvent::TurnFailed(term))
+                        if active_turn_id.is_empty()
+                            || term.turn_id.is_empty()
+                            || term.turn_id == active_turn_id =>
+                    {
+                        let err = term.error.unwrap_or_else(|| "未知运行时错误".into());
+                        return Err(format!("Runtime 推理失败: {err}"));
+                    }
+                    Ok(AgentEvent::SessionEnded(err_opt)) => {
+                        if let Some(err) = err_opt.filter(|s| !s.trim().is_empty()) {
+                            return Err(format!("Runtime 会话意外终止: {err}"));
+                        }
+                        break;
+                    }
                     Ok(_) => {}
                     Err(err) => return Err(format!("Runtime 事件流异常: {err}")),
                 }
             }
             Ok(extract_final_reply(&final_segment_buf, &last_nonempty_segment, &buf))
         })
+        .await;
+
+        // 无论正常完成、出错或超时，立即中断并关闭临时会话进程防止孤儿子进程残留
+        if !matches!(outcome, Ok(Ok(_))) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                session.interrupt_turn(active_turn_id.clone(), true, InvokeOpts::default()),
+            )
+            .await;
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.close(InvokeOpts::default()),
+        )
         .await;
 
         match outcome {

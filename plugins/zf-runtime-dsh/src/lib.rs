@@ -1,21 +1,23 @@
-//! DeepSeek Harness (`dsh`) CLI Runtime 适配器（`dsh --profile acp`，基于标准 ACP JSON-RPC 2.0 over stdio）。
+//! DeepSeek Harness (`dsh`) CLI Runtime 适配器（`dsh --profile acp` v3 长驻热会话 + 受管 Hook Patch）。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
-use zf_contracts::zeroflow_runtime::adapter::{
-    self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
-};
+use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, RuntimeCapability,
-    RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TransportMode,
+    EnvPair, HookCapabilities, RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode,
+    SlashCommandDescriptor, SteeringMode, TransportMode,
 };
-use zf_runtime_kit::acp::{probe_acp_catalog, AcpLaunchConfig, AcpSessionHandle, AcpSteerOutcome};
+use zf_runtime_kit::acp::probe_acp_catalog;
+use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
+use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
 use zf_runtime_kit::materialize::render_command_hooks_json;
 use zf_runtime_kit::proc::{find_binary_with_extra_dirs, read_cli_version_raw};
+use zpf_codec::WitResult;
+use zpf_sdk::prelude::*;
+
+/// DeepSeek Harness 候选可执行文件名。
+const DSH_BIN_CANDIDATES: &[&str] = &["dsh"];
 
 fn dsh_extra_bin_dirs() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
@@ -29,23 +31,34 @@ fn dsh_extra_bin_dirs() -> Vec<PathBuf> {
         Vec::new()
     }
 }
-use zpf_codec::WitResult;
-use zpf_sdk::contract::TypedSender;
-use zpf_sdk::prelude::*;
 
-/// DeepSeek Harness 候选可执行文件名。
-const DSH_BIN_CANDIDATES: &[&str] = &["dsh"];
-
-/// 生成诚实的 DeepSeek Harness (dsh) 运行时能力声明（已通过 `--patch` 挂载 `@deepseek-ai/dsh-hooks-claude-code`）。
-pub fn dsh_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
+/// 生成诚实的 DeepSeek Harness (dsh) v3 运行时能力声明。
+pub fn dsh_capabilities(
+    supports_reasoning_effort: bool,
+    supports_steering: bool,
+) -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::Acp,
         supports_resume: true,
+        supports_fork: false,
         supports_followup: true,
+        steering: if supports_steering {
+            SteeringMode::InjectLive
+        } else {
+            SteeringMode::None
+        },
         supports_mcp: true,
         supports_tool_policy: true,
         supports_reasoning_effort,
         supports_compact: false,
+        supports_compact_instructions: false,
+        supports_context_usage: false,
+        supports_orthogonal_plan: false,
+        supports_native_subagents: true,
+        supports_stop_subagent: false,
+        supports_live_option_update: true,
+        supports_live_permission_callback: true,
+        supports_user_input_callback: false,
         skill_delivery: SkillDeliveryMode::PromptIndexOnly,
         instructions_each_start: true,
         hooks: HookCapabilities {
@@ -67,14 +80,14 @@ impl Drop for FallbackStageGuard {
     }
 }
 
-/// 若 `req.hooks` 非空，在 `stage_dir` 落盘受管 `zf-hooks.json` 与 `zf-hooks-patch.yml` 并返回 `--patch` 路径。
+/// 若 `spec.hooks` 非空，在 `stage_dir` 落盘受管 `zf-hooks.json` 与 `zf-hooks-patch.yml` 并返回 `--patch` 路径。
 fn prepare_dsh_hooks_patch(
-    req: &ExecRequest,
+    spec: &SessionOpenSpec,
 ) -> std::result::Result<(Option<PathBuf>, FallbackStageGuard), String> {
-    if req.hooks.is_empty() {
+    if spec.hooks.is_empty() {
         return Ok((None, FallbackStageGuard(None)));
     }
-    let raw_stage = req.stage_dir.trim();
+    let raw_stage = spec.stage_dir.trim();
     let (stage_dir, fallback_guard) = if !raw_stage.is_empty() {
         let dir = PathBuf::from(raw_stage);
         std::fs::create_dir_all(&dir)
@@ -92,7 +105,7 @@ fn prepare_dsh_hooks_patch(
     };
 
     let hooks_path = stage_dir.join("zf-hooks.json");
-    let hooks_json = render_command_hooks_json(&req.hooks);
+    let hooks_json = render_command_hooks_json(&spec.hooks);
     let hooks_bytes = serde_json::to_vec_pretty(&hooks_json)
         .map_err(|e| format!("序列化 dsh hooks JSON 失败: {e}"))?;
     std::fs::write(&hooks_path, hooks_bytes)
@@ -161,349 +174,7 @@ pub fn build_dsh_acp_args(extra_args: &[String]) -> Vec<String> {
     args
 }
 
-fn compose_initial_prompt(system_prompt: &str, prompt: &str) -> String {
-    let sys = system_prompt.trim();
-    if sys.is_empty() {
-        prompt.to_string()
-    } else {
-        format!("[System Instructions]\n{sys}\n\n[User Task]\n{prompt}")
-    }
-}
-
-struct AcpTurnState {
-    pending_turns: usize,
-    closing: bool,
-    deferred_completed: Option<AgentEvent>,
-    handle: Option<Arc<AcpSessionHandle>>,
-}
-
-impl AcpTurnState {
-    fn new() -> Self {
-        Self {
-            pending_turns: 0,
-            closing: false,
-            deferred_completed: None,
-            handle: None,
-        }
-    }
-}
-
-struct DshSession {
-    req: ExecRequest,
-    binary: PathBuf,
-    acp_state: Arc<std::sync::Mutex<AcpTurnState>>,
-    state_notify: Arc<Notify>,
-    acp_reap_gate: Arc<AsyncMutex<()>>,
-    cancelled: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
-}
-
-impl DshSession {
-    fn new(req: ExecRequest, binary: PathBuf) -> Self {
-        Self {
-            req,
-            binary,
-            acp_state: Arc::new(std::sync::Mutex::new(AcpTurnState::new())),
-            state_notify: Arc::new(Notify::new()),
-            acp_reap_gate: Arc::new(AsyncMutex::new(())),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            cancel_notify: Arc::new(Notify::new()),
-        }
-    }
-
-    async fn reap_acp_handle(&self, fallback_handle: Option<Arc<AcpSessionHandle>>) {
-        let _gate = self.acp_reap_gate.lock().await;
-        let handle = {
-            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.closing = true;
-            st.handle.take()
-        }
-        .or(fallback_handle);
-        if let Some(h) = handle {
-            h.shutdown().await;
-        }
-    }
-
-    fn reserve_followup(&self) -> std::result::Result<Arc<AcpSessionHandle>, String> {
-        let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closing {
-            return Err("DeepSeek Harness (dsh) ACP 会话正在关闭，无法追加消息".into());
-        }
-        let Some(handle) = st.handle.clone() else {
-            return Err("DeepSeek Harness (dsh) ACP 会话尚未就绪或已结束".into());
-        };
-        st.pending_turns += 1;
-        Ok(handle)
-    }
-
-    fn rollback_followup(&self) {
-        let should_notify = {
-            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.pending_turns = st.pending_turns.saturating_sub(1);
-            if st.pending_turns == 0 && st.deferred_completed.is_some() {
-                st.closing = true;
-                st.handle = None;
-                true
-            } else {
-                false
-            }
-        };
-        if should_notify {
-            self.state_notify.notify_waiters();
-        }
-    }
-
-    async fn run(&self, out: TypedSender<AgentEvent>) {
-        if self.cancelled.load(Ordering::SeqCst) {
-            let _ = out.end();
-            return;
-        }
-
-        let mut env = dedup_env_pairs(&self.req.env);
-        upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "dsh".into());
-        upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "nested".into());
-        let zf_bin = self.req.tool_policy.zf_bin_path.trim();
-        if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
-            upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
-        }
-        if !self.req.tool_policy.allow_shell {
-            upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
-        } else if !has_non_empty_env_case_insensitive(&env, "ZF_ALLOW_SHELL") {
-            upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
-        }
-
-        let (hooks_patch_path, _fallback_stage) = match prepare_dsh_hooks_patch(&self.req) {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = out.send(&AgentEvent::Failed(err)).await;
-                let _ = out.end();
-                return;
-            }
-        };
-
-        let mut args = build_dsh_acp_args(&self.req.extra_args);
-        if let Some(patch) = hooks_patch_path {
-            args.push("--patch".to_string());
-            args.push(patch.display().to_string());
-        }
-
-        let model = (!self.req.model.trim().is_empty() && self.req.model != "default")
-            .then(|| self.req.model.clone());
-        let cfg = AcpLaunchConfig {
-            binary: self.binary.clone(),
-            args,
-            cwd: PathBuf::from(&self.req.cwd),
-            env,
-            runtime_name: "dsh".into(),
-            mcp_servers: self.req.mcp_servers.clone(),
-            tool_policy: self.req.tool_policy.clone(),
-            resume_session_id: self
-                .req
-                .resume_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            model,
-            reasoning_effort: self
-                .req
-                .reasoning_effort
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-        };
-
-        let initial_prompt = compose_initial_prompt(&self.req.system_prompt, &self.req.prompt);
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
-        let spawn_fut = AcpSessionHandle::spawn(
-            cfg,
-            None,
-            initial_prompt,
-            self.req.attachments.clone(),
-            ev_tx,
-        );
-
-        let handle = {
-            let cancel_notified = self.cancel_notify.notified();
-            tokio::pin!(cancel_notified);
-            cancel_notified.as_mut().enable();
-            if self.cancelled.load(Ordering::SeqCst) {
-                let _ = out.end();
-                return;
-            }
-            tokio::select! {
-                biased;
-                _ = &mut cancel_notified => {
-                    let _ = out.end();
-                    return;
-                }
-                res = spawn_fut => match res {
-                    Ok(h) => Arc::new(h),
-                    Err(err) => {
-                        let _ = out.send(&AgentEvent::Failed(format!("启动 DeepSeek Harness (dsh) ACP 失败: {err}"))).await;
-                        let _ = out.end();
-                        return;
-                    }
-                }
-            }
-        };
-
-        let aborted = {
-            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            if self.cancelled.load(Ordering::SeqCst) || st.closing {
-                true
-            } else {
-                st.pending_turns = 1;
-                st.handle = Some(Arc::clone(&handle));
-                false
-            }
-        };
-        if aborted {
-            self.reap_acp_handle(Some(handle)).await;
-            let _ = out.end();
-            return;
-        }
-
-        loop {
-            let ready_deferred = {
-                let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.pending_turns == 0 && st.deferred_completed.is_some() {
-                    st.closing = true;
-                    st.handle = None;
-                    st.deferred_completed.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(ev) = ready_deferred {
-                let _ = out.send(&ev).await;
-                break;
-            }
-
-            let cancel_notified = self.cancel_notify.notified();
-            tokio::pin!(cancel_notified);
-            cancel_notified.as_mut().enable();
-            let state_notified = self.state_notify.notified();
-            tokio::pin!(state_notified);
-            state_notified.as_mut().enable();
-
-            if self.cancelled.load(Ordering::SeqCst) {
-                break;
-            }
-
-            let maybe_ev = tokio::select! {
-                biased;
-                _ = &mut cancel_notified => break,
-                _ = &mut state_notified => continue,
-                ev = ev_rx.recv() => ev,
-            };
-
-            let Some(ev) = maybe_ev else {
-                break;
-            };
-
-            match ev {
-                AgentEvent::Completed(_) => {
-                    let final_ev = {
-                        let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.pending_turns = st.pending_turns.saturating_sub(1);
-                        if st.pending_turns == 0 {
-                            st.closing = true;
-                            st.handle = None;
-                            st.deferred_completed = None;
-                            Some(ev)
-                        } else {
-                            st.deferred_completed = Some(ev);
-                            None
-                        }
-                    };
-                    if let Some(done) = final_ev {
-                        let _ = out.send(&done).await;
-                        break;
-                    }
-                }
-                AgentEvent::Failed(_) => {
-                    {
-                        let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.closing = true;
-                        st.handle = None;
-                    }
-                    let _ = out.send(&ev).await;
-                    break;
-                }
-                other => {
-                    if out.send(&other).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-
-        self.reap_acp_handle(Some(handle)).await;
-        let _ = out.end();
-    }
-}
-
-#[zpf_sdk::async_trait]
-impl AgentSessionResource for DshSession {
-    async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
-        self.run(out).await;
-        Ok(())
-    }
-
-    async fn send_followup(
-        &self,
-        message: String,
-        attachments: Vec<AttachmentItem>,
-    ) -> Result<WitResult<(), String>> {
-        let steer_handle = {
-            let st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.closing && st.pending_turns > 0 {
-                st.handle.clone().filter(|h| h.supports_steering())
-            } else {
-                None
-            }
-        };
-        if let Some(handle) = steer_handle {
-            match handle
-                .steer_prompt(message.clone(), attachments.clone())
-                .await
-            {
-                Ok(AcpSteerOutcome::Injected) => return Ok(WitResult::Ok(())),
-                Ok(AcpSteerOutcome::PromptRequired) => {}
-                Err(e) => return Ok(WitResult::Err(e)),
-            }
-        }
-
-        let handle = match self.reserve_followup() {
-            Ok(h) => h,
-            Err(err) => return Ok(WitResult::Err(err)),
-        };
-        match handle.send_prompt(message, attachments).await {
-            Ok(()) => Ok(WitResult::Ok(())),
-            Err(e) => {
-                self.rollback_followup();
-                Ok(WitResult::Err(e))
-            }
-        }
-    }
-
-    async fn interrupt(&self) -> Result<WitResult<(), String>> {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        self.reap_acp_handle(None).await;
-        Ok(WitResult::Ok(()))
-    }
-
-    async fn on_release(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
-        self.reap_acp_handle(None).await;
-    }
-}
-
-struct DshRuntimeImpl;
+pub struct DshRuntimeImpl;
 
 #[zpf_sdk::async_trait]
 impl Adapter for DshRuntimeImpl {
@@ -531,17 +202,28 @@ impl Adapter for DshRuntimeImpl {
         };
         let online = bin.is_some() && cli_version.is_some();
 
-        let (models, supports_effort) = if online {
-            let b = bin.as_deref().unwrap();
-            match probe_acp_catalog(b, &["--profile", "acp"], &env_pairs, Duration::from_secs(10))
-                .await
-            {
-                Some(cat) => (cat.models, cat.supports_reasoning_effort),
-                None => (Vec::new(), false),
-            }
-        } else {
-            (Vec::new(), false)
-        };
+        let (models, supports_effort, native_modes, native_default, supports_steering, slash_commands) =
+            if online {
+                let b = bin.as_deref().unwrap();
+                match probe_acp_catalog(b, &["--profile", "acp"], &env_pairs, Duration::from_secs(10))
+                    .await
+                {
+                    Some(cat) => (
+                        cat.models,
+                        cat.supports_reasoning_effort,
+                        cat.permission_modes,
+                        cat.default_permission_mode,
+                        cat.supports_steering,
+                        cat.slash_commands,
+                    ),
+                    None => (Vec::new(), false, Vec::new(), None, false, Vec::new()),
+                }
+            } else {
+                (Vec::new(), false, Vec::new(), None, false, Vec::new())
+            };
+
+        let (permission_modes, default_permission_mode) =
+            resolve_acp_permission_modes_with_fallback(native_modes, native_default, &[]);
 
         Ok(RuntimeInfo {
             id: "dsh".into(),
@@ -556,9 +238,11 @@ impl Adapter for DshRuntimeImpl {
             } else {
                 "未检测到 dsh CLI".into()
             }),
-            capabilities: dsh_capabilities(supports_effort),
+            capabilities: dsh_capabilities(supports_effort, supports_steering),
+            permission_modes,
+            default_permission_mode,
             models,
-            slash_commands: Vec::new(),
+            slash_commands,
         })
     }
 
@@ -571,20 +255,81 @@ impl Adapter for DshRuntimeImpl {
         Ok(Vec::new())
     }
 
-    async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        let env_pairs = dedup_env_pairs(&req.env);
+    async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
+        let mut env = dedup_env_pairs(&spec.env);
         let Some(binary) = find_binary_with_extra_dirs(
-            req.binary_path.as_deref(),
+            spec.binary_path.as_deref(),
             DSH_BIN_CANDIDATES,
-            &env_pairs,
+            &env,
             &dsh_extra_bin_dirs(),
-        )
-        else {
+        ) else {
             return Ok(WitResult::Err("未在本机 PATH 中找到 `dsh` CLI".into()));
         };
-        Ok(WitResult::Ok(AgentSession::local(DshSession::new(
-            req, binary,
-        ))))
+
+        upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "dsh".into());
+        upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "nested".into());
+        let zf_bin = spec.tool_policy.zf_bin_path.trim();
+        if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
+            upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
+        }
+        if !spec.tool_policy.allow_shell {
+            upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
+        } else if !has_non_empty_env_case_insensitive(&env, "ZF_ALLOW_SHELL") {
+            upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
+        }
+
+        let (hooks_patch_path, fallback_stage) = match prepare_dsh_hooks_patch(&spec) {
+            Ok(v) => v,
+            Err(err) => return Ok(WitResult::Err(err)),
+        };
+
+        let mut args = build_dsh_acp_args(&spec.extra_args);
+        if let Some(patch) = hooks_patch_path {
+            args.push("--patch".to_string());
+            args.push(patch.display().to_string());
+        }
+
+        let model = (!spec.model.trim().is_empty() && spec.model != "default")
+            .then(|| spec.model.clone());
+        let cfg = AcpWarmConfig {
+            binary,
+            args,
+            cwd: PathBuf::from(&spec.cwd),
+            env,
+            runtime_name: "dsh".into(),
+            mcp_servers: spec.mcp_servers,
+            tool_policy: spec.tool_policy,
+            resume_session_id: spec
+                .resume_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            model,
+            reasoning_effort: spec
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            permission_mode: spec.permission_mode,
+            interaction_mode: spec.interaction_mode,
+            extra_options: spec.extra_options,
+            system_prompt: Some(spec.system_prompt),
+            prepend_system_prompt_on_first_turn: true,
+            around_session_open: None,
+            launch_only_modes: Vec::new(),
+            launched_with_restart_only_mode: None,
+            effort_requires_restart_if_unsupported_live: false,
+            resource_guard: Some(Box::new(fallback_stage)),
+        };
+
+        match AcpWarmSession::open(cfg).await {
+            Ok(session) => Ok(WitResult::Ok(AgentSession::local(session))),
+            Err(err) => Ok(WitResult::Err(format!(
+                "启动 DeepSeek Harness (dsh) ACP 失败: {err}"
+            ))),
+        }
     }
 }
 
@@ -616,6 +361,11 @@ impl Plugin for DshRuntimePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zf_contracts::zeroflow_runtime::types::{
+        InteractionMode, OptionPatch, OptionUpdateOutcome, PermissionReplyDecision, ToolPolicySpec,
+        TurnRequest,
+    };
+    use zf_runtime_kit::contract_test::{run_adapter_contract_suite, ContractFixture};
 
     #[test]
     fn dsh_args_always_force_acp_profile() {
@@ -631,10 +381,154 @@ mod tests {
 
     #[test]
     fn dsh_capabilities_report_acp() {
-        let cap = dsh_capabilities(false);
+        let cap = dsh_capabilities(false, false);
         assert_eq!(cap.transport, TransportMode::Acp);
         assert!(cap.supports_resume);
         assert!(cap.supports_followup);
         assert!(cap.supports_mcp);
+        assert!(cap.supports_live_permission_callback);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dsh_passes_v3_contract_suite() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_dsh = tmp.path().join("dsh");
+        std::fs::write(
+            &fake_dsh,
+            r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("dsh 1.0.0")
+    sys.exit(0)
+assert "--profile" in args and "acp" in args, f"unexpected args: {args}"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {})
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"dsh-s1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"code","name":"Code"}]}}}), flush=True)
+    elif method in ("session/set_mode", "session/set_model", "session/set_config_option", "session/close"):
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        if text == "perm":
+            print(json.dumps({"jsonrpc":"2.0","id":701,"method":"session/request_permission","params":{"sessionId":"dsh-s1","toolCall":{"toolCallId":"c1","name":"Bash","kind":"execute","rawInput":{"command":"echo dsh"}},"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"once","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}), flush=True)
+            rep = json.loads(sys.stdin.readline())
+            assert rep["result"]["outcome"]["optionId"] == "once"
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        elif text == "subagent":
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh-s1","update":{"sessionUpdate":"subagent_update","subagentId":"dsh-sub","title":"Worker","status":"completed"}}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        elif text == "interrupt":
+            for cl in sys.stdin:
+                if json.loads(cl.strip()).get("method") == "session/cancel":
+                    print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"cancelled"}}), flush=True)
+                    break
+        else:
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        struct DshTestWrapper {
+            bin: PathBuf,
+        }
+        #[zpf_sdk::async_trait]
+        impl Adapter for DshTestWrapper {
+            async fn probe(&self) -> Result<RuntimeInfo> {
+                DshRuntimeImpl
+                    .probe_with_config(Some(self.bin.display().to_string()), vec![])
+                    .await
+            }
+            async fn probe_with_config(
+                &self,
+                binary_path: Option<String>,
+                env: Vec<EnvPair>,
+            ) -> Result<RuntimeInfo> {
+                DshRuntimeImpl.probe_with_config(binary_path, env).await
+            }
+            async fn probe_commands(
+                &self,
+                cwd: Option<String>,
+                binary_path: Option<String>,
+                env: Vec<EnvPair>,
+            ) -> Result<Vec<SlashCommandDescriptor>> {
+                DshRuntimeImpl.probe_commands(cwd, binary_path, env).await
+            }
+            async fn open_session(
+                &self,
+                mut spec: SessionOpenSpec,
+            ) -> Result<WitResult<AgentSession, String>> {
+                spec.binary_path = Some(self.bin.display().to_string());
+                DshRuntimeImpl.open_session(spec).await
+            }
+        }
+
+        let adapter = DshTestWrapper { bin: fake_dsh };
+        let open_spec = SessionOpenSpec {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: tmp.path().join("stage").display().to_string(),
+            model: "default".into(),
+            reasoning_effort: None,
+            permission_mode: Some("default".into()),
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            binary_path: None,
+            extra_args: vec![],
+            system_prompt: String::new(),
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+        };
+        let mk = |p: &str| TurnRequest {
+            prompt: p.into(),
+            attachments: vec![],
+            model_override: None,
+            reasoning_effort_override: None,
+            permission_mode_override: None,
+            interaction_mode_override: None,
+            system_note: None,
+        };
+        let mut fixture = ContractFixture::new(
+            open_spec,
+            mk("t1"),
+            mk("t2"),
+            OptionPatch {
+                model: None,
+                reasoning_effort: None,
+                permission_mode: Some("code".into()),
+                interaction_mode: None,
+                extra_options: vec![],
+            },
+        );
+        fixture.expected_permission_mode_ids = vec!["default".into(), "code".into()];
+        fixture.expected_option_outcome = Some(OptionUpdateOutcome::AppliedLive);
+        fixture.permission_turn = Some(mk("perm"));
+        fixture.permission_reply_decision = PermissionReplyDecision::AllowSession;
+        fixture.subagent_turn = Some(mk("subagent"));
+        fixture.interrupt_turn = Some(mk("interrupt"));
+
+        run_adapter_contract_suite(&adapter, fixture)
+            .await
+            .expect("dsh 插件必须通过全部 5 项标准契约测试");
     }
 }

@@ -1,15 +1,7 @@
 /// ZeroFlow 核心插件契约集（基于 ZeroPluginFW WIT 规范）。
-package zeroflow:runtime@2.0.0;
+package zeroflow:runtime@3.0.0;
 
 interface types {
-  /// 运行时加载 Skill 的原生投放方式。
-  enum skill-delivery-mode {
-    /// 支持原生目录/根路径挂载（Claude --add-dir / Codex skills/extraRoots/set / OpenCode >=2.0.14 skills.paths）。
-    native-roots,
-    /// 不支持原生 Skill 目录，仅在系统提示词注入精简路径索引由模型按需 Read。
-    prompt-index-only,
-  }
-
   /// 运行时底层会话传输协议形态。
   enum transport-mode {
     /// 原生流式控制协议（如 Claude Code stream-json）。
@@ -22,6 +14,34 @@ interface types {
     one-shot-cli,
   }
 
+  /// 运行时加载 Skill 的原生投放方式。
+  enum skill-delivery-mode {
+    /// 支持原生目录/根路径挂载（Claude --add-dir / Codex skills/extraRoots/set / OpenCode >=2.0.14 skills.paths）。
+    native-roots,
+    /// 不支持原生 Skill 目录，仅在系统提示词注入精简路径索引由模型按需 Read。
+    prompt-index-only,
+  }
+
+  /// 权限策略在底层的真实强制来源。
+  enum permission-enforcement {
+    /// 运行时自身原生强制（如 Claude permissionMode、Codex approval/sandboxPolicy）。
+    native,
+    /// 由 ZeroFlow `zf hook pre-tool` 物理锁实时拦截并挂起审批强制。
+    hook-enforced,
+    /// 由 ZeroFlow 在 ACP `session/request_permission` 回调层真实拦截强制。
+    acp-callback,
+    /// 原生策略与 ZeroFlow 物理锁/回调双层协同强制。
+    hybrid,
+  }
+
+  /// 运行中插入引导消息的能力形态。
+  enum steering-mode {
+    none,
+    queue-only,
+    inject-live,
+    between-steps,
+  }
+
   /// 运行时原生支持拦截的 4 类 Hook 能力位。
   record hook-capabilities {
     pre-tool-use: bool,
@@ -30,15 +50,79 @@ interface types {
     pre-compact: bool,
   }
 
-  /// 运行时精细化真实能力声明（诚实反映当前本机版本探测结果）。
+  /// 运行时原生权限模式描述符：100% 保留原厂 ID 与名称，绝不改名捏造。
+  record permission-mode-descriptor {
+    /// 运行时原生模式 ID（如 Claude: "default"|"acceptEdits"|"plan"|"auto"|"bypassPermissions"）。
+    id: string,
+    /// 运行时原生展示名称（如 "Default"、"Accept Edits"、"Plan"、"Bypass Permissions"）。
+    label: string,
+    description: option<string>,
+    /// 仅供内部跨运行时切换、父→子代理继承与工作流上限做“只窄不宽”比较的安全秩：
+    /// 1=询问/只读/Plan，2=自动接受编辑，3=智能自动审校，4=全放行。
+    rank: u8,
+    /// 该模式本身是否即代表 Plan 模式（例如 Claude/Agy 的 "plan"）。
+    is-plan: bool,
+    /// 底层真实强制方式。
+    enforcement: permission-enforcement,
+    /// 运行中切到此模式是否要求重启底层会话进程。
+    requires-restart: bool,
+  }
+
+  enum option-kind {
+    select,
+    boolean,
+  }
+
+  enum option-role {
+    reasoning,
+    speed,
+    mode,
+    other,
+  }
+
+  record option-conflict {
+    option-id: string,
+    value: string,
+  }
+
+  record option-choice {
+    value: string,
+    label: string,
+    description: option<string>,
+    conflicts-with: list<option-conflict>,
+  }
+
+  /// 泛化动态选项描述符（承载思考等级、速度档、模型族选项及后续二期扩展）。
+  record option-descriptor {
+    id: string,
+    label: string,
+    kind: option-kind,
+    role: option-role,
+    choices: list<option-choice>,
+    current-value: option<string>,
+    idle-only: bool,
+  }
+
+  /// 精细化真实能力声明（宿主注册期强校验“只窄不宽”，禁止虚标）。
   record runtime-capability {
     transport: transport-mode,
     supports-resume: bool,
+    supports-fork: bool,
     supports-followup: bool,
+    steering: steering-mode,
     supports-mcp: bool,
     supports-tool-policy: bool,
     supports-reasoning-effort: bool,
     supports-compact: bool,
+    supports-compact-instructions: bool,
+    supports-context-usage: bool,
+    /// 是否支持与权限模式正交的独立 Plan 模式开关（如 Codex collaboration_mode=plan）。
+    supports-orthogonal-plan: bool,
+    supports-native-subagents: bool,
+    supports-stop-subagent: bool,
+    supports-live-option-update: bool,
+    supports-live-permission-callback: bool,
+    supports-user-input-callback: bool,
     skill-delivery: skill-delivery-mode,
     /// 恢复已有会话（resume）时是否仍需在每次启动时重新下发 system-prompt。
     /// true：恢复态也完整下发（如 Claude CLI 每次调用需 --append-system-prompt）；
@@ -63,20 +147,7 @@ interface types {
     is-default: bool,
     default-reasoning-effort: option<string>,
     supported-reasoning-efforts: list<string>,
-  }
-
-  record runtime-info {
-    id: string,
-    display-name: string,
-    cli-version: option<string>,
-    binary-path: option<string>,
-    online: bool,
-    authenticated: bool,
-    account-label: option<string>,
-    status-message: option<string>,
-    capabilities: runtime-capability,
-    models: list<model-descriptor>,
-    slash-commands: list<slash-command-descriptor>,
+    options: list<option-descriptor>,
   }
 
   record env-pair {
@@ -150,17 +221,52 @@ interface types {
     zf-bin-path: string,
   }
 
-  record exec-request {
+  record token-usage {
+    input-tokens: u64,
+    output-tokens: u64,
+    cache-read-tokens: u64,
+  }
+
+  record runtime-info {
+    id: string,
+    display-name: string,
+    cli-version: option<string>,
+    binary-path: option<string>,
+    online: bool,
+    authenticated: bool,
+    account-label: option<string>,
+    status-message: option<string>,
+    capabilities: runtime-capability,
+    permission-modes: list<permission-mode-descriptor>,
+    default-permission-mode: option<string>,
+    models: list<model-descriptor>,
+    slash-commands: list<slash-command-descriptor>,
+  }
+
+  enum interaction-mode {
+    default,
+    plan,
+  }
+
+  record option-value {
+    id: string,
+    value: string,
+  }
+
+  /// 打开长驻会话规格（一经建立可承接任意多轮 start-turn）。
+  record session-open-spec {
     cwd: string,
     /// 本次节点执行的隔离暂存目录（用于存放 Overlay、审计清单与插件私有中间文件）。
     stage-dir: string,
     model: string,
     reasoning-effort: option<string>,
+    /// 选中传给该运行时的原生权限模式 ID（空值则使用该运行时默认安全模式）。
+    permission-mode: option<string>,
+    interaction-mode: interaction-mode,
+    extra-options: list<option-value>,
     binary-path: option<string>,
     extra-args: list<string>,
     system-prompt: string,
-    prompt: string,
-    attachments: list<attachment-item>,
     env: list<env-pair>,
     mcp-servers: list<mcp-server-spec>,
     hooks: list<hook-spec>,
@@ -169,31 +275,204 @@ interface types {
     resume-session-id: option<string>,
   }
 
-  record token-usage {
-    input-tokens: u64,
-    output-tokens: u64,
+  /// 单轮执行请求。
+  record turn-request {
+    prompt: string,
+    attachments: list<attachment-item>,
+    /// 允许支持单轮生效的运行时（如 Codex）在轮次级覆写模型/思考/权限/Plan。
+    model-override: option<string>,
+    reasoning-effort-override: option<string>,
+    permission-mode-override: option<string>,
+    interaction-mode-override: option<interaction-mode>,
+    /// 若本轮需附加增量系统提醒（如恢复态），随本轮送达。
+    system-note: option<string>,
+  }
+
+  record option-patch {
+    model: option<string>,
+    reasoning-effort: option<string>,
+    permission-mode: option<string>,
+    interaction-mode: option<interaction-mode>,
+    extra-options: list<option-value>,
+  }
+
+  enum option-update-outcome {
+    /// 已在当前存活进程中即时生效。
+    applied-live,
+    /// 将在下一轮 start-turn 时生效，无需重启进程。
+    apply-on-next-turn,
+    /// 底层 CLI 限制必须重启会话进程才能生效（调用方在本轮结束后平滑重建）。
+    requires-restart,
+  }
+
+  /// 运行时发起的实时权限审批请求。
+  record permission-request-event {
+    request-id: string,
+    turn-id: string,
+    subagent-id: option<string>,
+    tool-name: string,
+    tool-kind: string,
+    title: string,
+    arguments-json: string,
+    target-paths: list<string>,
+    command: option<string>,
+    /// 若属于 Plan 退出审批，携带计划 Markdown 正文。
+    plan-markdown: option<string>,
+    /// 运行时原生上报的候选动作标识（仅用于回传映射，客户端不直接透传永久落盘选项）。
+    native-options-json: string,
+  }
+
+  enum permission-reply-decision {
+    allow-once,
+    allow-session,
+    deny,
+    cancel,
+  }
+
+  record permission-reply {
+    decision: permission-reply-decision,
+    /// 拒绝时携带给模型的纠偏反馈或 Plan 修订建议。
+    feedback: option<string>,
+    /// 允许且需附带参数改写时使用（如结构化参数补全）。
+    updated-input-json: option<string>,
+  }
+
+  record user-input-request-event {
+    request-id: string,
+    turn-id: string,
+    subagent-id: option<string>,
+    /// 统一结构化问题列表 JSON（兼容 AskUserQuestion 与 MCP Elicitation）。
+    payload-json: string,
+  }
+
+  enum subagent-status {
+    running,
+    waiting,
+    parked,
+    completed,
+    failed,
+    stopped,
+  }
+
+  record subagent-started-event {
+    subagent-id: string,
+    turn-id: string,
+    parent-subagent-id: option<string>,
+    parent-call-id: option<string>,
+    title: string,
+    description: option<string>,
+    role-label: option<string>,
+    model-id: option<string>,
+    reasoning-effort: option<string>,
+    /// 若此事件修正了先前乱序到达的临时 ID，填入该 provisional_id 供宿主原地合并。
+    replaces-provisional-id: option<string>,
+  }
+
+  record subagent-updated-event {
+    subagent-id: string,
+    turn-id: string,
+    status: subagent-status,
+    title: option<string>,
+    current-action: option<string>,
+    model-id: option<string>,
+    reasoning-effort: option<string>,
+    input-tokens: option<u64>,
+    output-tokens: option<u64>,
+    tool-calls-count: option<u32>,
+  }
+
+  record subagent-finished-event {
+    subagent-id: string,
+    turn-id: string,
+    status: subagent-status,
+    summary: option<string>,
+    error: option<string>,
+    input-tokens: option<u64>,
+    output-tokens: option<u64>,
+    tool-calls-count: option<u32>,
+  }
+
+  record context-usage-snapshot {
+    used-tokens: u64,
+    context-window: u64,
+    auto-compact-window: option<u64>,
     cache-read-tokens: u64,
+    cache-write-tokens: u64,
+    /// 可选分项明细 JSON（system/tools/mcp/messages 等，供三期 Context 环使用）。
+    breakdown-json: option<string>,
+  }
+
+  record tool-started-event {
+    turn-id: string,
+    subagent-id: option<string>,
+    call-id: string,
+    spec-json: string,
+  }
+
+  record tool-finished-event {
+    turn-id: string,
+    subagent-id: option<string>,
+    call-id: string,
+    is-error: bool,
+    output: string,
+  }
+
+  record text-chunk-event {
+    turn-id: string,
+    subagent-id: option<string>,
+    delta: string,
+  }
+
+  record turn-terminal-event {
+    turn-id: string,
+    summary: option<string>,
+    error: option<string>,
+    interrupted: bool,
+  }
+
+  record session-health {
+    alive: bool,
+    busy: bool,
+    /// 进程树是否持有活跃后台子进程或监听端口（如 Dev Server），true 时禁止空闲回收。
+    has-active-background-work: bool,
+    pending-permission-count: u32,
   }
 
   /// 开放变体（ZPF ADR-015）：未来新增遥测事件仅升 minor。
   /// @open
   variant agent-event {
     session-bound(string),
-    thinking-delta(string),
-    text-delta(string),
-    tool-started(tuple<string, string>),
-    tool-finished(tuple<string, bool, string>),
+    turn-started(string),
+    thinking-delta(text-chunk-event),
+    text-delta(text-chunk-event),
+    tool-started(tool-started-event),
+    tool-finished(tool-finished-event),
+    permission-requested(permission-request-event),
+    permission-withdrawn(string),
+    user-input-requested(user-input-request-event),
+    subagent-started(subagent-started-event),
+    subagent-updated(subagent-updated-event),
+    subagent-finished(subagent-finished-event),
     usage(token-usage),
+    context-usage(context-usage-snapshot),
+    options-updated(list<option-descriptor>),
+    permission-modes-updated(list<permission-mode-descriptor>),
+    commands-updated(list<slash-command-descriptor>),
     warning(string),
     /// 当请求中的某项非致命能力无法在当前 CLI 版本原生落地而触发显式降级时发射。
     capability-degraded(string),
-    completed(option<string>),
-    failed(string),
+    turn-completed(turn-terminal-event),
+    turn-failed(turn-terminal-event),
+    session-ended(option<string>),
   }
 }
 
 interface adapter {
-  use types.{runtime-info, exec-request, agent-event, env-pair, attachment-item, slash-command-descriptor};
+  use types.{
+    runtime-info, session-open-spec, turn-request, option-patch, option-update-outcome,
+    permission-reply, session-health, agent-event, env-pair, attachment-item,
+    slash-command-descriptor,
+  };
 
   /// @idempotent
   /// @timeout(10s)
@@ -210,16 +489,40 @@ interface adapter {
   resource agent-session {
     /// @timeout(none)
     events: func() -> stream<agent-event>;
-    send-followup: func(message: string, attachments: list<attachment-item>) -> result<_, string>;
-    interrupt: func() -> result<_, string>;
+    /// @timeout(30s)
+    start-turn: func(turn: turn-request) -> result<string, string>;
+    /// @timeout(15s)
+    steer-turn: func(turn-id: string, message: string, attachments: list<attachment-item>) -> result<_, string>;
+    /// @timeout(15s)
+    interrupt-turn: func(turn-id: string, force: bool) -> result<_, string>;
+    /// @timeout(15s)
+    respond-permission: func(request-id: string, reply: permission-reply) -> result<_, string>;
+    /// @timeout(15s)
+    respond-user-input: func(request-id: string, answers-json: string) -> result<_, string>;
+    /// @timeout(15s)
+    update-options: func(patch: option-patch) -> result<option-update-outcome, string>;
+    /// @timeout(none)
+    compact: func(instructions: option<string>) -> result<_, string>;
+    /// @timeout(15s)
+    stop-subagent: func(subagent-id: string) -> result<_, string>;
+    /// @timeout(5s)
+    health-check: func() -> session-health;
+    /// @timeout(10s)
+    close: func() -> result<_, string>;
   }
 
-  /// @timeout(none)
-  execute: func(req: exec-request) -> result<own<agent-session>, string>;
+  /// @timeout(30s)
+  open-session: func(spec: session-open-spec) -> result<own<agent-session>, string>;
 }
 
-package zeroflow:hook@1.0.0 {
+package zeroflow:hook@2.0.0 {
   interface types {
+    /// 会话类型：区分普通对话与工作流节点执行。
+    enum session-kind {
+      plain-chat,
+      workflow-node,
+    }
+
     record hook-context {
       flow-id: string,
       node-id: string,
@@ -227,6 +530,12 @@ package zeroflow:hook@1.0.0 {
       agent-id: string,
       runtime-id: string,
       workspace-root: string,
+      session-kind: session-kind,
+      allow-native-subagent: bool,
+      readonly-zeroflow: bool,
+      protect-secrets: bool,
+      allow-shell: bool,
+      forbidden-write-paths: list<string>,
     }
 
     record tool-invocation {

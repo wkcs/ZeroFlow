@@ -1,3 +1,10 @@
+import type {
+  InteractionMode,
+  OptionDescriptor,
+  PermissionModeDescriptor,
+  SteeringMode,
+} from "./runtimeV3Types";
+
 export interface WorkspaceRecord {
   id: string;
   name: string;
@@ -50,6 +57,12 @@ export interface FlowRecord {
   worktree_base?: string | null;
   /** 会话工作树生命周期状态 */
   worktree_state?: WorktreeState | null;
+  /** 当前会话选中的运行时原生权限模式 ID（空值表示默认安全模式） */
+  permission_mode?: string | null;
+  /** 当前会话交互模式（与权限模式正交） */
+  interaction_mode?: InteractionMode | string;
+  /** 当前会话选中的思考等级覆写 */
+  reasoning_effort?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -246,6 +259,12 @@ export type ApprovalPayload =
       action: string;
       resource: string;
       reason: string;
+      is_destructive?: boolean;
+      allow_session_grant?: boolean;
+      subagent_id?: string | null;
+      subagent_title?: string | null;
+      plan_markdown?: string | null;
+      source?: string | null;
     }
   | {
       kind: "plan_gate";
@@ -388,6 +407,8 @@ export interface ModelDescriptor {
   is_default: boolean;
   default_reasoning_effort?: string | null;
   supported_reasoning_efforts: string[];
+  /** 模型级泛化动态选项（思考等级、速度档与扩展开关） */
+  options?: OptionDescriptor[];
 }
 
 export interface SlashCommandDescriptor {
@@ -417,11 +438,21 @@ export interface HookCapabilities {
 export interface RuntimeCapability {
   transport: "native-stream" | "app-server" | "acp" | "one-shot-cli";
   supports_resume: boolean;
+  supports_fork?: boolean;
   supports_followup: boolean;
+  steering?: SteeringMode;
   supports_mcp: boolean;
   supports_tool_policy: boolean;
   supports_reasoning_effort: boolean;
   supports_compact: boolean;
+  supports_compact_instructions?: boolean;
+  supports_context_usage?: boolean;
+  supports_orthogonal_plan?: boolean;
+  supports_native_subagents?: boolean;
+  supports_stop_subagent?: boolean;
+  supports_live_option_update?: boolean;
+  supports_live_permission_callback?: boolean;
+  supports_user_input_callback?: boolean;
   skill_delivery: "native-roots" | "prompt-index-only";
   instructions_each_start: boolean;
   hooks: HookCapabilities;
@@ -437,6 +468,10 @@ export interface RuntimeInfo {
   account_label: string | null;
   status_message: string | null;
   capabilities: RuntimeCapability;
+  /** 运行时原生权限模式列表（空数组表示未声明原厂档位） */
+  permission_modes?: PermissionModeDescriptor[];
+  /** 运行时默认安全权限模式 ID */
+  default_permission_mode?: string | null;
   models: ModelDescriptor[];
   slash_commands?: SlashCommandDescriptor[];
 }
@@ -2608,6 +2643,7 @@ export interface DaemonServiceInstallDto {
   rendered_config?: string | null;
 }
 
-// 多机远程与用量统计类型已按领域拆分至独立模块，此处统一重导出保持引用不变
+// 多机远程、用量统计与多运行时 v3 契约类型已按领域拆分至独立模块，此处统一重导出保持引用不变
 export * from "./remoteTypes";
 export * from "./usageTypes";
+export * from "./runtimeV3Types";

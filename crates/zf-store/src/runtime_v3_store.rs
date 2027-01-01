@@ -1,0 +1,1193 @@
+//! 多运行时适配 v3 存储扩展：原生子代理追踪、会话级权限授权、CAS 审批裁决与会话运行选项更新。
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use zf_contracts::model::{ApprovalStatus, ApprovalVerdict};
+
+use crate::store::{FlowRecord, Store, StoreError};
+
+/// 为 `FlowRecord` 提供与 SQLite 表默认列一致的默认值，避免调用方和测试夹具重复手写大量可选空字段。
+impl Default for FlowRecord {
+    fn default() -> Self {
+        Self {
+            flow_id: String::new(),
+            workspace_id: String::new(),
+            workflow_id: String::new(),
+            workflow_name: String::new(),
+            workflow_version: String::new(),
+            status: "pending".to_string(),
+            workflow_yaml: String::new(),
+            inputs_json: "{}".to_string(),
+            session_title: None,
+            orchestrator_session_id: None,
+            active_node_key: None,
+            total_reworks: 0,
+            total_human_turns: 0,
+            worktree_path: None,
+            worktree_branch: None,
+            worktree_base: None,
+            worktree_state: None,
+            permission_mode: None,
+            interaction_mode: "default".to_string(),
+            reasoning_effort: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+/// 原生子代理执行记录（对应 `subagent_runs` 表）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentRunRecord {
+    pub subagent_id: String,
+    pub flow_id: String,
+    pub parent_turn_id: String,
+    pub parent_subagent_id: Option<String>,
+    pub parent_call_id: Option<String>,
+    pub runtime_id: String,
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub title: String,
+    pub description: Option<String>,
+    pub role_label: Option<String>,
+    pub status: String,
+    pub current_action: Option<String>,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub tool_calls_count: u32,
+    pub started_at: String,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+
+impl SubagentRunRecord {
+    /// 创建一条处于 `running` 初始状态的原生子代理记录。
+    pub fn new_running(
+        subagent_id: impl Into<String>,
+        flow_id: impl Into<String>,
+        parent_turn_id: impl Into<String>,
+        runtime_id: impl Into<String>,
+        title: impl Into<String>,
+    ) -> Self {
+        let now = Utc::now().to_rfc3339();
+        Self {
+            subagent_id: subagent_id.into(),
+            flow_id: flow_id.into(),
+            parent_turn_id: parent_turn_id.into(),
+            parent_subagent_id: None,
+            parent_call_id: None,
+            runtime_id: runtime_id.into(),
+            model_id: None,
+            reasoning_effort: None,
+            title: title.into(),
+            description: None,
+            role_label: None,
+            status: "running".to_string(),
+            current_action: None,
+            summary: None,
+            error: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            tool_calls_count: 0,
+            started_at: now.clone(),
+            updated_at: now,
+            finished_at: None,
+        }
+    }
+}
+
+/// 会话级权限授权记忆记录（对应 `session_permission_grants` 表）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPermissionGrantRecord {
+    pub id: i64,
+    pub flow_id: String,
+    pub grant_key: String,
+    pub tool_name: String,
+    pub scope: String,
+    pub created_at: String,
+}
+
+const SUBAGENT_RUN_SELECT_COLS: &str = "subagent_id, flow_id, parent_turn_id, parent_subagent_id, parent_call_id, runtime_id, model_id, reasoning_effort, title, description, role_label, status, current_action, summary, error, input_tokens, output_tokens, tool_calls_count, started_at, updated_at, finished_at";
+
+fn norm_opt(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn cross_flow_error(msg: String) -> StoreError {
+    StoreError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg),
+    )))
+}
+
+fn row_to_subagent_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRunRecord> {
+    Ok(SubagentRunRecord {
+        subagent_id: row.get(0)?,
+        flow_id: row.get(1)?,
+        parent_turn_id: row.get(2)?,
+        parent_subagent_id: row.get(3)?,
+        parent_call_id: row.get(4)?,
+        runtime_id: row.get(5)?,
+        model_id: row.get(6)?,
+        reasoning_effort: row.get(7)?,
+        title: row.get(8)?,
+        description: row.get(9)?,
+        role_label: row.get(10)?,
+        status: row.get(11)?,
+        current_action: row.get(12)?,
+        summary: row.get(13)?,
+        error: row.get(14)?,
+        input_tokens: row.get::<_, i64>(15)?.max(0) as u64,
+        output_tokens: row.get::<_, i64>(16)?.max(0) as u64,
+        tool_calls_count: u32::try_from(row.get::<_, i64>(17)?.max(0)).unwrap_or(u32::MAX),
+        started_at: row.get(18)?,
+        updated_at: row.get(19)?,
+        finished_at: row.get(20)?,
+    })
+}
+
+fn get_subagent_run_conn(
+    conn: &Connection,
+    subagent_id: &str,
+) -> Result<Option<SubagentRunRecord>, StoreError> {
+    let sql = format!("SELECT {SUBAGENT_RUN_SELECT_COLS} FROM subagent_runs WHERE subagent_id = ?1");
+    conn.query_row(&sql, params![subagent_id], row_to_subagent_run)
+        .optional()
+        .map_err(StoreError::from)
+}
+
+fn upsert_subagent_run_conn(conn: &Connection, rec: &SubagentRunRecord) -> Result<(), StoreError> {
+    let existing_flow_id: Option<String> = conn
+        .query_row(
+            "SELECT flow_id FROM subagent_runs WHERE subagent_id = ?1",
+            params![rec.subagent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(owner_flow_id) = existing_flow_id {
+        if owner_flow_id != rec.flow_id {
+            return Err(cross_flow_error(format!(
+                "subagent_id {} 已归属会话 {}，拒绝被会话 {} 覆盖",
+                rec.subagent_id, owner_flow_id, rec.flow_id
+            )));
+        }
+    }
+
+    conn.execute(
+        "INSERT INTO subagent_runs (
+            subagent_id, flow_id, parent_turn_id, parent_subagent_id, parent_call_id,
+            runtime_id, model_id, reasoning_effort, title, description, role_label,
+            status, current_action, summary, error, input_tokens, output_tokens,
+            tool_calls_count, started_at, updated_at, finished_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            ?6, ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19, ?20, ?21
+         )
+         ON CONFLICT(subagent_id) DO UPDATE SET
+            parent_turn_id = excluded.parent_turn_id,
+            parent_subagent_id = excluded.parent_subagent_id,
+            parent_call_id = excluded.parent_call_id,
+            runtime_id = excluded.runtime_id,
+            model_id = excluded.model_id,
+            reasoning_effort = excluded.reasoning_effort,
+            title = excluded.title,
+            description = excluded.description,
+            role_label = excluded.role_label,
+            status = excluded.status,
+            current_action = excluded.current_action,
+            summary = excluded.summary,
+            error = excluded.error,
+            input_tokens = excluded.input_tokens,
+            output_tokens = excluded.output_tokens,
+            tool_calls_count = excluded.tool_calls_count,
+            started_at = CASE WHEN TRIM(excluded.started_at) <> '' AND (TRIM(subagent_runs.started_at) = '' OR excluded.started_at < subagent_runs.started_at) THEN excluded.started_at ELSE subagent_runs.started_at END,
+            updated_at = excluded.updated_at,
+            finished_at = excluded.finished_at
+         WHERE subagent_runs.flow_id = excluded.flow_id",
+        params![
+            rec.subagent_id,
+            rec.flow_id,
+            rec.parent_turn_id,
+            rec.parent_subagent_id,
+            rec.parent_call_id,
+            rec.runtime_id,
+            rec.model_id,
+            rec.reasoning_effort,
+            rec.title,
+            rec.description,
+            rec.role_label,
+            rec.status,
+            rec.current_action,
+            rec.summary,
+            rec.error,
+            i64::try_from(rec.input_tokens).unwrap_or(i64::MAX),
+            i64::try_from(rec.output_tokens).unwrap_or(i64::MAX),
+            i64::from(rec.tool_calls_count),
+            rec.started_at,
+            rec.updated_at,
+            rec.finished_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn earliest_timestamp(a: &str, b: &str) -> String {
+    let a_trimmed = a.trim();
+    let b_trimmed = b.trim();
+    if a_trimmed.is_empty() {
+        return b.to_string();
+    }
+    if b_trimmed.is_empty() {
+        return a.to_string();
+    }
+    match (
+        chrono::DateTime::parse_from_rfc3339(a_trimmed),
+        chrono::DateTime::parse_from_rfc3339(b_trimmed),
+    ) {
+        (Ok(da), Ok(db)) => {
+            if db < da {
+                b.to_string()
+            } else {
+                a.to_string()
+            }
+        }
+        _ => {
+            if b_trimmed < a_trimmed {
+                b.to_string()
+            } else {
+                a.to_string()
+            }
+        }
+    }
+}
+
+fn subagent_status_priority(status: &str) -> u8 {
+    match status {
+        "completed" | "failed" | "stopped" => 3,
+        "parked" => 2,
+        "waiting" | "running" => 1,
+        _ => 0,
+    }
+}
+
+fn parse_approval_status_str(raw: &str) -> Result<ApprovalStatus, StoreError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') {
+        serde_json::from_str::<ApprovalStatus>(trimmed).map_err(StoreError::Serde)
+    } else {
+        let quoted = serde_json::to_string(trimmed)?;
+        serde_json::from_str::<ApprovalStatus>(&quoted).map_err(StoreError::Serde)
+    }
+}
+
+fn merge_subagent_fields(
+    canonical: &SubagentRunRecord,
+    fallback: &SubagentRunRecord,
+) -> SubagentRunRecord {
+    let started_at = earliest_timestamp(&canonical.started_at, &fallback.started_at);
+    let status = if subagent_status_priority(&fallback.status)
+        > subagent_status_priority(&canonical.status)
+    {
+        fallback.status.clone()
+    } else {
+        canonical.status.clone()
+    };
+    let mut parent_subagent_id = canonical
+        .parent_subagent_id
+        .clone()
+        .or_else(|| fallback.parent_subagent_id.clone());
+    if parent_subagent_id.as_deref() == Some(canonical.subagent_id.as_str()) {
+        parent_subagent_id = None;
+    }
+    SubagentRunRecord {
+        subagent_id: canonical.subagent_id.clone(),
+        flow_id: canonical.flow_id.clone(),
+        parent_turn_id: if canonical.parent_turn_id.trim().is_empty() {
+            fallback.parent_turn_id.clone()
+        } else {
+            canonical.parent_turn_id.clone()
+        },
+        parent_subagent_id,
+        parent_call_id: canonical
+            .parent_call_id
+            .clone()
+            .or_else(|| fallback.parent_call_id.clone()),
+        runtime_id: if canonical.runtime_id.trim().is_empty() {
+            fallback.runtime_id.clone()
+        } else {
+            canonical.runtime_id.clone()
+        },
+        model_id: canonical
+            .model_id
+            .clone()
+            .or_else(|| fallback.model_id.clone()),
+        reasoning_effort: canonical
+            .reasoning_effort
+            .clone()
+            .or_else(|| fallback.reasoning_effort.clone()),
+        title: if canonical.title.trim().is_empty() {
+            fallback.title.clone()
+        } else {
+            canonical.title.clone()
+        },
+        description: canonical
+            .description
+            .clone()
+            .or_else(|| fallback.description.clone()),
+        role_label: canonical
+            .role_label
+            .clone()
+            .or_else(|| fallback.role_label.clone()),
+        status,
+        current_action: canonical
+            .current_action
+            .clone()
+            .or_else(|| fallback.current_action.clone()),
+        summary: canonical
+            .summary
+            .clone()
+            .or_else(|| fallback.summary.clone()),
+        error: canonical.error.clone().or_else(|| fallback.error.clone()),
+        input_tokens: canonical.input_tokens.max(fallback.input_tokens),
+        output_tokens: canonical.output_tokens.max(fallback.output_tokens),
+        tool_calls_count: canonical.tool_calls_count.max(fallback.tool_calls_count),
+        started_at,
+        updated_at: canonical.updated_at.clone(),
+        finished_at: canonical
+            .finished_at
+            .clone()
+            .or_else(|| fallback.finished_at.clone()),
+    }
+}
+
+impl Store {
+    /// 更新会话的运行时选项；`interaction_mode` 为 `None` 时保留既有值，其余可空列为 `None` 时清空为 `NULL`。
+    pub fn update_flow_runtime_options(
+        &self,
+        flow_id: &str,
+        permission_mode: Option<&str>,
+        interaction_mode: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "UPDATE flows
+             SET permission_mode = ?2,
+                 interaction_mode = COALESCE(?3, interaction_mode),
+                 reasoning_effort = ?4,
+                 updated_at = ?5
+             WHERE flow_id = ?1",
+            params![
+                flow_id,
+                norm_opt(permission_mode),
+                norm_opt(interaction_mode),
+                norm_opt(reasoning_effort),
+                now,
+            ],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(format!("flow {flow_id}")));
+        }
+        Ok(())
+    }
+
+    /// 写入或更新一条原生子代理执行记录；禁止跨 `flow_id` 覆盖既有 `subagent_id`。
+    pub fn upsert_subagent_run(&self, rec: &SubagentRunRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        upsert_subagent_run_conn(&conn, rec)
+    }
+
+    /// 在单事务内将临时子代理合并为规范子代理，并原子改写子代理引用与 `transcript_items.channel`。
+    pub fn merge_provisional_subagent(
+        &self,
+        flow_id: &str,
+        provisional_id: &str,
+        canonical: &SubagentRunRecord,
+    ) -> Result<(), StoreError> {
+        if canonical.flow_id != flow_id {
+            return Err(cross_flow_error(format!(
+                "canonical subagent {} 所属会话 {} 与目标会话 {} 不一致",
+                canonical.subagent_id, canonical.flow_id, flow_id
+            )));
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let is_same_id = provisional_id == canonical.subagent_id;
+        let prov = if is_same_id {
+            None
+        } else {
+            get_subagent_run_conn(&tx, provisional_id)?
+        };
+        if let Some(ref p) = prov {
+            if p.flow_id != flow_id {
+                return Err(cross_flow_error(format!(
+                    "临时 subagent_id {} 已归属会话 {}，拒绝在会话 {} 中合并",
+                    provisional_id, p.flow_id, flow_id
+                )));
+            }
+        }
+
+        let existing_canon = get_subagent_run_conn(&tx, &canonical.subagent_id)?;
+        if let Some(ref ec) = existing_canon {
+            if ec.flow_id != flow_id {
+                return Err(cross_flow_error(format!(
+                    "规范 subagent_id {} 已归属会话 {}，拒绝在会话 {} 中合并",
+                    canonical.subagent_id, ec.flow_id, flow_id
+                )));
+            }
+        }
+
+        let mut merged = canonical.clone();
+        if let Some(ref ec) = existing_canon {
+            merged = merge_subagent_fields(&merged, ec);
+        }
+        if let Some(ref p) = prov {
+            merged = merge_subagent_fields(&merged, p);
+        }
+        if merged.parent_subagent_id.as_deref() == Some(canonical.subagent_id.as_str())
+            || merged.parent_subagent_id.as_deref() == Some(provisional_id)
+        {
+            merged.parent_subagent_id = None;
+        }
+        let now = Utc::now().to_rfc3339();
+        if merged.updated_at.trim().is_empty() {
+            merged.updated_at = now.clone();
+        }
+
+        upsert_subagent_run_conn(&tx, &merged)?;
+
+        if !is_same_id {
+            // 将挂在临时 ID 下的嵌套子代理原子改挂到规范 ID（跳过自环）
+            tx.execute(
+                "UPDATE subagent_runs
+                 SET parent_subagent_id = ?3, updated_at = ?4
+                 WHERE flow_id = ?1 AND parent_subagent_id = ?2 AND subagent_id <> ?3",
+                params![flow_id, provisional_id, canonical.subagent_id, now],
+            )?;
+
+            // 原子迁移子代理明细流通道，保持主对话通道不受影响
+            let prov_channel = format!("subagent:{provisional_id}");
+            let canonical_channel = format!("subagent:{}", canonical.subagent_id);
+            tx.execute(
+                "UPDATE transcript_items SET channel = ?3 WHERE flow_id = ?1 AND channel = ?2",
+                params![flow_id, prov_channel, canonical_channel],
+            )?;
+
+            if prov.is_some() {
+                tx.execute(
+                    "DELETE FROM subagent_runs WHERE flow_id = ?1 AND subagent_id = ?2",
+                    params![flow_id, provisional_id],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 列出指定会话下的全部原生子代理记录，按启动时间升序返回。
+    pub fn list_subagent_runs(&self, flow_id: &str) -> Result<Vec<SubagentRunRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {SUBAGENT_RUN_SELECT_COLS} FROM subagent_runs WHERE flow_id = ?1 ORDER BY started_at ASC, rowid ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![flow_id], row_to_subagent_run)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 将孤儿原生子代理收口为终态；仅更新 `running` 与 `waiting`，绝不触碰 `parked` 或已终态记录。
+    pub fn finalize_orphaned_subagents(
+        &self,
+        flow_id: &str,
+        turn_id: Option<&str>,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<usize, StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let turn_id = norm_opt(turn_id);
+        let error = norm_opt(error);
+        let conn = self.conn.lock().unwrap();
+        let affected = if let Some(tid) = turn_id {
+            conn.execute(
+                "UPDATE subagent_runs
+                 SET status = ?3,
+                     current_action = NULL,
+                     error = COALESCE(?4, error),
+                     updated_at = ?5,
+                     finished_at = COALESCE(finished_at, ?5)
+                 WHERE flow_id = ?1
+                   AND parent_turn_id = ?2
+                   AND status IN ('running', 'waiting')",
+                params![flow_id, tid, status, error, now],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE subagent_runs
+                 SET status = ?2,
+                     current_action = NULL,
+                     error = COALESCE(?3, error),
+                     updated_at = ?4,
+                     finished_at = COALESCE(finished_at, ?4)
+                 WHERE flow_id = ?1
+                   AND status IN ('running', 'waiting')",
+                params![flow_id, status, error, now],
+            )?
+        };
+        Ok(affected)
+    }
+
+    /// 写入或更新会话级权限授权记忆（按 `(flow_id, grant_key)` 幂等）。
+    pub fn insert_session_permission_grant(
+        &self,
+        flow_id: &str,
+        grant_key: &str,
+        tool_name: &str,
+        scope: &str,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO session_permission_grants (flow_id, grant_key, tool_name, scope, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(flow_id, grant_key) DO UPDATE SET
+                tool_name = excluded.tool_name,
+                scope = excluded.scope",
+            params![flow_id, grant_key, tool_name, scope, now],
+        )?;
+        Ok(())
+    }
+
+    /// 判断指定会话是否已授予过 `grant_key` 对应的权限记忆。
+    pub fn has_session_permission_grant(
+        &self,
+        flow_id: &str,
+        grant_key: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let hit: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM session_permission_grants WHERE flow_id = ?1 AND grant_key = ?2 LIMIT 1",
+                params![flow_id, grant_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(hit.is_some())
+    }
+
+    /// 强类型 CAS 原子裁决审批记录；兼容纯文本 `'pending'` 与 `upsert_approval` 写入的 JSON 引号 `'"pending"'`，
+    /// 仅首次从待处理态流转至终态（`resolved` / `cancelled`）时返回 `true`。
+    pub fn try_resolve_approval_cas_typed(
+        &self,
+        approval_id: &str,
+        status: ApprovalStatus,
+        verdict: &ApprovalVerdict,
+    ) -> Result<bool, StoreError> {
+        if status == ApprovalStatus::Pending {
+            return Err(StoreError::Serde(serde::de::Error::custom(
+                "CAS 裁决目标状态不能为 pending",
+            )));
+        }
+        let status_json = serde_json::to_string(&status)?;
+        let verdict_json = serde_json::to_string(verdict)?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "UPDATE approvals
+             SET status = ?2, verdict_json = ?3, resolved_at = ?4
+             WHERE approval_id = ?1 AND status IN ('pending', '\"pending\"')",
+            params![approval_id, status_json, verdict_json, now],
+        )?;
+        Ok(affected == 1)
+    }
+
+    /// CAS 原子裁决审批记录；将 `status`（兼容裸 `snake_case` 与 JSON 引号格式）校验并归一化为规范
+    /// `ApprovalStatus` JSON，并校验 `verdict_json` 可反序列化为 `ApprovalVerdict`，避免污染
+    /// `get_approval` / `list_approvals` / `sync_flow_docs` 读取路径。
+    pub fn try_resolve_approval_cas(
+        &self,
+        approval_id: &str,
+        status: &str,
+        verdict_json: &str,
+    ) -> Result<bool, StoreError> {
+        let parsed_status = parse_approval_status_str(status)?;
+        let parsed_verdict: ApprovalVerdict = serde_json::from_str(verdict_json)?;
+        self.try_resolve_approval_cas_typed(approval_id, parsed_status, &parsed_verdict)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_flow_for_test(&self, workspace_id: &str, flow_id: &str) {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO workspaces (id, name, root_path, default_runtime, max_concurrency, created_at)
+             VALUES (?1, ?1, ?2, 'claude-code', 3, ?3)",
+            params![workspace_id, format!("/tmp/{workspace_id}"), now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, created_at, updated_at)
+             VALUES (?1, ?2, 'zeroflow:plain-chat', 'chat', '1', 'running', '', '{}', ?3, ?3)",
+            params![flow_id, workspace_id, now],
+        )
+        .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_pending_approval_for_test(
+        &self,
+        approval_id: &str,
+        flow_id: &str,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO approvals (approval_id, flow_id, node_key, step_key, kind, status, payload_json, verdict_json, resume_session_id, created_at, resolved_at)
+             VALUES (?1, ?2, 'orchestrator', NULL, '\"permission\"', 'pending', '{\"kind\":\"permission\",\"title\":\"t\",\"action\":\"exec\",\"resource\":\"echo\",\"reason\":\"test\"}', NULL, NULL, ?3, NULL)",
+            params![approval_id, flow_id, now],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+
+    use super::*;
+    use crate::store::{NewTranscriptItem, Store, StoreError};
+    use zf_contracts::model::{ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict};
+
+    #[test]
+    fn migrates_legacy_flows_table_and_enforces_cas_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE workspaces (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    root_path TEXT NOT NULL UNIQUE,
+                    default_runtime TEXT NOT NULL DEFAULT 'claude-code',
+                    max_concurrency INTEGER NOT NULL DEFAULT 3,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE flows (
+                    flow_id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL,
+                    workflow_id TEXT NOT NULL,
+                    workflow_name TEXT NOT NULL,
+                    workflow_version TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    workflow_yaml TEXT NOT NULL,
+                    inputs_json TEXT NOT NULL,
+                    orchestrator_session_id TEXT,
+                    active_node_key TEXT,
+                    total_reworks INTEGER NOT NULL DEFAULT 0,
+                    total_human_turns INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO workspaces VALUES ('ws1', 'w', '/tmp/w', 'claude-code', 3, '2027-01-01T00:00:00Z');
+                INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, created_at, updated_at)
+                VALUES ('f1', 'ws1', 'zeroflow:plain-chat', 'chat', '1', 'running', '', '{}', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z');
+                INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, created_at, updated_at)
+                VALUES ('f2', 'ws1', 'zeroflow:plain-chat', 'chat', '1', 'running', '', '{}', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        // 连续打开两次验证增量迁移幂等
+        let _first_open = Store::open(&db_path).unwrap();
+        let store = Store::open(&db_path).unwrap();
+
+        let legacy_flow = store.get_flow("f1").unwrap();
+        assert_eq!(legacy_flow.permission_mode, None);
+        assert_eq!(legacy_flow.interaction_mode, "default");
+        assert_eq!(legacy_flow.reasoning_effort, None);
+
+        store
+            .update_flow_runtime_options("f1", Some("acceptEdits"), Some("plan"), Some("high"))
+            .unwrap();
+        let flow = store.get_flow("f1").unwrap();
+        assert_eq!(flow.permission_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(flow.interaction_mode, "plan");
+        assert_eq!(flow.reasoning_effort.as_deref(), Some("high"));
+
+        // 传 interaction_mode=None 保留既有值；permission_mode/reasoning_effort=None 清空为 NULL
+        store
+            .update_flow_runtime_options("f1", None, None, Some("medium"))
+            .unwrap();
+        let flow = store.get_flow("f1").unwrap();
+        assert_eq!(flow.permission_mode, None);
+        assert_eq!(flow.interaction_mode, "plan");
+        assert_eq!(flow.reasoning_effort.as_deref(), Some("medium"));
+
+        // 显式传 Some("default") 可切回默认交互模式
+        store
+            .update_flow_runtime_options("f1", Some("default"), Some("default"), None)
+            .unwrap();
+        let flow = store.get_flow("f1").unwrap();
+        assert_eq!(flow.permission_mode.as_deref(), Some("default"));
+        assert_eq!(flow.interaction_mode, "default");
+        assert_eq!(flow.reasoning_effort, None);
+
+        assert!(matches!(
+            store.update_flow_runtime_options("missing-flow", Some("default"), None, None),
+            Err(StoreError::NotFound(_))
+        ));
+
+        // 零污染会话授权记忆（按 flow_id 严格隔离）
+        assert!(!store
+            .has_session_permission_grant("f1", "tool:Edit")
+            .unwrap());
+        store
+            .insert_session_permission_grant("f1", "tool:Edit", "Edit", "session")
+            .unwrap();
+        assert!(store
+            .has_session_permission_grant("f1", "tool:Edit")
+            .unwrap());
+        assert!(!store
+            .has_session_permission_grant("f2", "tool:Edit")
+            .unwrap());
+
+        // CAS 审批仅首次生效（兼容纯 'pending' 与既有 JSON 引号 '"pending"'），并严格校验状态与裁决 JSON
+        store.insert_pending_approval_for_test("ap1", "f1").unwrap();
+        let allow_once_json = serde_json::to_string(&ApprovalVerdict::AllowOnce).unwrap();
+        let deny_json = serde_json::to_string(&ApprovalVerdict::Deny {
+            reason: "nope".into(),
+        })
+        .unwrap();
+
+        // 非法状态、回退到 pending 与非法 verdict JSON 均被拒绝且不得污染数据库
+        assert!(matches!(
+            store.try_resolve_approval_cas("ap1", "approved", &allow_once_json),
+            Err(StoreError::Serde(_))
+        ));
+        assert!(matches!(
+            store.try_resolve_approval_cas("ap1", "pending", &allow_once_json),
+            Err(StoreError::Serde(_))
+        ));
+        assert!(matches!(
+            store.try_resolve_approval_cas("ap1", r#""pending""#, &allow_once_json),
+            Err(StoreError::Serde(_))
+        ));
+        assert!(matches!(
+            store.try_resolve_approval_cas("ap1", "resolved", r#"{"decision":"allow_once"}"#),
+            Err(StoreError::Serde(_))
+        ));
+        assert!(matches!(
+            store.try_resolve_approval_cas_typed(
+                "ap1",
+                ApprovalStatus::Pending,
+                &ApprovalVerdict::AllowOnce
+            ),
+            Err(StoreError::Serde(_))
+        ));
+
+        // 支持裸 snake_case "resolved" 并归一化为规范 JSON '"resolved"'
+        assert!(store
+            .try_resolve_approval_cas("ap1", "resolved", &allow_once_json)
+            .unwrap());
+        assert!(!store
+            .try_resolve_approval_cas("ap1", "cancelled", &deny_json)
+            .unwrap());
+
+        let conn_check = store.conn.lock().unwrap();
+        let (saved_status, saved_verdict): (String, Option<String>) = conn_check
+            .query_row(
+                "SELECT status, verdict_json FROM approvals WHERE approval_id = 'ap1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        drop(conn_check);
+        assert_eq!(saved_status, r#""resolved""#);
+        assert_eq!(saved_verdict.as_deref(), Some(allow_once_json.as_str()));
+        let loaded_ap1 = store.get_approval("ap1").unwrap();
+        assert_eq!(loaded_ap1.status, ApprovalStatus::Resolved);
+        assert!(matches!(
+            loaded_ap1.verdict,
+            Some(ApprovalVerdict::AllowOnce)
+        ));
+
+        // 既有 upsert_approval 写入 JSON 引号 '"pending"' 状态也可被强类型 CAS 与 JSON 引号入口原子裁决
+        store
+            .upsert_approval(&crate::store::ApprovalRecord {
+                approval_id: "ap-json".into(),
+                flow_id: "f1".into(),
+                node_key: "orchestrator".into(),
+                kind: ApprovalKind::Question,
+                status: ApprovalStatus::Pending,
+                payload: ApprovalPayload::Question {
+                    questions: vec![],
+                    title: "test".into(),
+                    prompt: String::new(),
+                    fields: vec![],
+                },
+                verdict: None,
+                resume_session_id: None,
+                created_at: "2027-01-01T00:00:00Z".into(),
+                resolved_at: None,
+            })
+            .unwrap();
+        let cancelled_status = serde_json::to_string(&ApprovalStatus::Cancelled).unwrap();
+        assert!(store
+            .try_resolve_approval_cas_typed(
+                "ap-json",
+                ApprovalStatus::Resolved,
+                &ApprovalVerdict::AllowOnce
+            )
+            .unwrap());
+        assert!(!store
+            .try_resolve_approval_cas("ap-json", &cancelled_status, &deny_json)
+            .unwrap());
+        let loaded = store.get_approval("ap-json").unwrap();
+        assert_eq!(loaded.status, ApprovalStatus::Resolved);
+        assert!(matches!(loaded.verdict, Some(ApprovalVerdict::AllowOnce)));
+
+        // 多线程并发 CAS：仅一个线程胜出，且落库记录可被 get_approval/list_approvals 正常反序列化
+        store
+            .insert_pending_approval_for_test("ap-race", "f1")
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(4));
+        let wins = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|i| {
+                    let st = store.clone();
+                    let br = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        br.wait();
+                        let verdict = serde_json::to_string(&ApprovalVerdict::Deny {
+                            reason: format!("winner-{i}"),
+                        })
+                        .unwrap();
+                        st.try_resolve_approval_cas("ap-race", r#""resolved""#, &verdict)
+                            .unwrap()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|&won| won)
+                .count()
+        });
+        assert_eq!(wins, 1);
+        let race_loaded = store.get_approval("ap-race").unwrap();
+        assert_eq!(race_loaded.status, ApprovalStatus::Resolved);
+        assert!(matches!(
+            race_loaded.verdict,
+            Some(ApprovalVerdict::Deny { .. })
+        ));
+        let listed = store.list_approvals("f1").unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().any(|a| a.approval_id == "ap1"));
+        assert!(listed.iter().any(|a| a.approval_id == "ap-json"));
+        assert!(listed.iter().any(|a| a.approval_id == "ap-race"));
+    }
+
+    #[test]
+    fn merges_provisional_subagent_and_finalizes_orphans_without_touching_parked() {
+        let store = Store::open_in_memory().unwrap();
+        store.seed_flow_for_test("ws1", "f1");
+        store.seed_flow_for_test("ws1", "f2");
+
+        let mut prov =
+            SubagentRunRecord::new_running("prov-1", "f1", "turn-1", "claude-code", "探索代码");
+        prov.started_at = "2027-01-01T00:00:01Z".into();
+        prov.description = Some("临时描述".into());
+        prov.input_tokens = 120;
+        prov.output_tokens = 45;
+        prov.tool_calls_count = 3;
+        store.upsert_subagent_run(&prov).unwrap();
+
+        // 挂在临时 ID 下的嵌套子代理，合并后应原子改挂到规范 ID
+        let mut child =
+            SubagentRunRecord::new_running("sub-child", "f1", "turn-2", "claude-code", "子检索");
+        child.parent_subagent_id = Some("prov-1".into());
+        store.upsert_subagent_run(&child).unwrap();
+
+        // 写入临时子代理通道与主通道消息
+        store
+            .append_transcript_item(&NewTranscriptItem {
+                flow_id: "f1",
+                channel: "subagent:prov-1",
+                node_key: None,
+                attempt: 1,
+                role: "assistant",
+                runtime_id: Some("claude-code"),
+                model_id: None,
+                content: "正在搜索符号",
+                metadata: serde_json::json!({}),
+            })
+            .unwrap();
+        store
+            .append_transcript_item(&NewTranscriptItem {
+                flow_id: "f1",
+                channel: "orchestrator",
+                node_key: None,
+                attempt: 1,
+                role: "human",
+                runtime_id: None,
+                model_id: None,
+                content: "主对话消息",
+                metadata: serde_json::json!({}),
+            })
+            .unwrap();
+
+        // 规范 ID 到达，合并临时记录
+        let canonical =
+            SubagentRunRecord::new_running("sub-real-1", "f1", "turn-1", "claude-code", "探索代码");
+        store
+            .merge_provisional_subagent("f1", "prov-1", &canonical)
+            .unwrap();
+
+        // 跨 flow_id 冲突必须拒绝覆盖
+        let evil =
+            SubagentRunRecord::new_running("sub-real-1", "f2", "turn-x", "claude-code", "越权覆盖");
+        assert!(store.upsert_subagent_run(&evil).is_err());
+
+        // 常驻停泊态与已终态记录不得被孤儿收口误伤
+        let mut parked =
+            SubagentRunRecord::new_running("sub-parked", "f1", "turn-1", "agy", "常驻 Worker");
+        parked.status = "parked".into();
+        store.upsert_subagent_run(&parked).unwrap();
+
+        let mut completed =
+            SubagentRunRecord::new_running("sub-done", "f1", "turn-1", "codex", "已完成");
+        completed.status = "completed".into();
+        store.upsert_subagent_run(&completed).unwrap();
+
+        let closed = store
+            .finalize_orphaned_subagents("f1", Some("turn-1"), "stopped", Some("父轮次已中止"))
+            .unwrap();
+        assert_eq!(closed, 1);
+
+        let runs = store.list_subagent_runs("f1").unwrap();
+        assert_eq!(runs.len(), 4);
+        assert!(runs.iter().all(|r| r.subagent_id != "prov-1"));
+
+        let real = runs.iter().find(|r| r.subagent_id == "sub-real-1").unwrap();
+        assert_eq!(real.status, "stopped");
+        assert_eq!(real.error.as_deref(), Some("父轮次已中止"));
+        assert!(real.finished_at.is_some());
+        assert_eq!(real.started_at, "2027-01-01T00:00:01Z");
+        assert_eq!(real.description.as_deref(), Some("临时描述"));
+        assert_eq!(real.input_tokens, 120);
+        assert_eq!(real.output_tokens, 45);
+        assert_eq!(real.tool_calls_count, 3);
+
+        let child_after = runs.iter().find(|r| r.subagent_id == "sub-child").unwrap();
+        assert_eq!(child_after.parent_subagent_id.as_deref(), Some("sub-real-1"));
+        assert_eq!(child_after.status, "running");
+
+        assert_eq!(
+            runs.iter()
+                .find(|r| r.subagent_id == "sub-parked")
+                .unwrap()
+                .status,
+            "parked"
+        );
+        assert_eq!(
+            runs.iter()
+                .find(|r| r.subagent_id == "sub-done")
+                .unwrap()
+                .status,
+            "completed"
+        );
+
+        // transcript_items 通道已原子迁移，主通道不受影响
+        let all_items = store.list_transcript_items("f1", None, None).unwrap();
+        assert!(all_items
+            .iter()
+            .all(|item| item.channel != "subagent:prov-1"));
+        assert_eq!(
+            all_items
+                .iter()
+                .filter(|item| item.channel == "subagent:sub-real-1")
+                .count(),
+            1
+        );
+        assert_eq!(
+            all_items
+                .iter()
+                .filter(|item| item.channel == "orchestrator")
+                .count(),
+            1
+        );
+
+        // turn_id=None 收口剩余运行中子代理，仍跳过 parked / completed / stopped
+        let closed_all = store
+            .finalize_orphaned_subagents("f1", None, "failed", Some("会话崩溃"))
+            .unwrap();
+        assert_eq!(closed_all, 1);
+        let runs_after = store.list_subagent_runs("f1").unwrap();
+        assert_eq!(
+            runs_after
+                .iter()
+                .find(|r| r.subagent_id == "sub-child")
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert_eq!(
+            runs_after
+                .iter()
+                .find(|r| r.subagent_id == "sub-parked")
+                .unwrap()
+                .status,
+            "parked"
+        );
+    }
+
+    #[test]
+    fn merge_provisional_keeps_earliest_started_at_terminal_status_and_prevents_self_parent() {
+        let store = Store::open_in_memory().unwrap();
+        store.seed_flow_for_test("ws1", "f1");
+
+        // 规范子代理已先落库且处于终态，started_at 晚于临时记录
+        let mut existing_canon =
+            SubagentRunRecord::new_running("sub-real-1", "f1", "turn-1", "claude-code", "规范任务");
+        existing_canon.started_at = "2027-01-01T00:00:10Z".into();
+        existing_canon.status = "completed".into();
+        existing_canon.summary = Some("已完成".into());
+        existing_canon.finished_at = Some("2027-01-01T00:00:20Z".into());
+        store.upsert_subagent_run(&existing_canon).unwrap();
+
+        // 临时子代理 started_at 更早，且错误自指到规范 ID
+        let mut prov =
+            SubagentRunRecord::new_running("prov-1", "f1", "turn-1", "claude-code", "临时任务");
+        prov.started_at = "2027-01-01T00:00:02Z".into();
+        prov.parent_subagent_id = Some("sub-real-1".into());
+        prov.tool_calls_count = 7;
+        store.upsert_subagent_run(&prov).unwrap();
+
+        // 合并时 canonical 携带较晚时间戳、running 状态及自环 parent_subagent_id
+        let mut canonical =
+            SubagentRunRecord::new_running("sub-real-1", "f1", "turn-1", "claude-code", "规范任务");
+        canonical.started_at = "2027-01-01T00:00:12Z".into();
+        canonical.status = "running".into();
+        canonical.parent_subagent_id = Some("sub-real-1".into());
+
+        store
+            .merge_provisional_subagent("f1", "prov-1", &canonical)
+            .unwrap();
+
+        let runs = store.list_subagent_runs("f1").unwrap();
+        assert_eq!(runs.len(), 1);
+        let merged = &runs[0];
+        assert_eq!(merged.subagent_id, "sub-real-1");
+        assert_eq!(merged.started_at, prov.started_at);
+        assert_eq!(merged.status, "completed");
+        assert_eq!(merged.finished_at.as_deref(), Some("2027-01-01T00:00:20Z"));
+        assert_eq!(merged.parent_subagent_id, None);
+        assert_eq!(merged.tool_calls_count, 7);
+    }
+
+    #[test]
+    fn merge_keeps_canonical_earlier_start_protects_parked_and_handles_same_id() {
+        let store = Store::open_in_memory().unwrap();
+        store.seed_flow_for_test("ws1", "f1");
+
+        // 场景 1：canonical.started_at 早于 prov.started_at，合并后保留最早时间，且不降级 parked
+        let mut prov =
+            SubagentRunRecord::new_running("prov-late", "f1", "turn-1", "claude-code", "临时任务");
+        prov.started_at = "2027-01-01T00:00:10Z".into();
+        prov.status = "parked".into();
+        prov.description = Some("临时描述".into());
+        store.upsert_subagent_run(&prov).unwrap();
+
+        let mut canonical =
+            SubagentRunRecord::new_running("canon-early", "f1", "turn-1", "claude-code", "规范任务");
+        canonical.started_at = "2027-01-01T00:00:01Z".into();
+        canonical.status = "running".into();
+        store
+            .merge_provisional_subagent("f1", "prov-late", &canonical)
+            .unwrap();
+
+        let runs = store.list_subagent_runs("f1").unwrap();
+        let early = runs
+            .iter()
+            .find(|r| r.subagent_id == "canon-early")
+            .unwrap();
+        assert_eq!(early.started_at, "2027-01-01T00:00:01Z");
+        assert_eq!(early.status, "parked");
+        assert_eq!(early.description.as_deref(), Some("临时描述"));
+
+        // 场景 2：provisional_id == canonical.subagent_id 也走 merge_subagent_fields，防止迟到的 running 降级终态
+        let mut done =
+            SubagentRunRecord::new_running("same-id", "f1", "turn-1", "codex", "同 ID 终态任务");
+        done.started_at = "2027-01-01T00:00:03Z".into();
+        done.status = "completed".into();
+        done.finished_at = Some("2027-01-01T00:00:09Z".into());
+        done.tool_calls_count = 5;
+        store.upsert_subagent_run(&done).unwrap();
+
+        let mut late_running =
+            SubagentRunRecord::new_running("same-id", "f1", "turn-1", "codex", "同 ID 终态任务");
+        late_running.started_at = "2027-01-01T00:00:08Z".into();
+        late_running.status = "running".into();
+        late_running.tool_calls_count = 2;
+        store
+            .merge_provisional_subagent("f1", "same-id", &late_running)
+            .unwrap();
+
+        let same = store
+            .list_subagent_runs("f1")
+            .unwrap()
+            .into_iter()
+            .find(|r| r.subagent_id == "same-id")
+            .unwrap();
+        assert_eq!(same.status, "completed");
+        assert_eq!(same.started_at, "2027-01-01T00:00:03Z");
+        assert_eq!(same.finished_at.as_deref(), Some("2027-01-01T00:00:09Z"));
+        assert_eq!(same.tool_calls_count, 5);
+    }
+
+    #[test]
+    fn finalize_orphaned_subagents_normalizes_empty_strings_and_clears_current_action() {
+        let store = Store::open_in_memory().unwrap();
+        store.seed_flow_for_test("ws1", "f1");
+
+        let mut active =
+            SubagentRunRecord::new_running("sub-active", "f1", "turn-9", "claude-code", "执行中");
+        active.current_action = Some("正在读取文件".into());
+        active.error = Some("历史告警".into());
+        store.upsert_subagent_run(&active).unwrap();
+
+        let mut parked =
+            SubagentRunRecord::new_running("sub-parked", "f1", "turn-9", "agy", "停泊中");
+        parked.status = "parked".into();
+        parked.current_action = Some("等待消息".into());
+        store.upsert_subagent_run(&parked).unwrap();
+
+        // turn_id=Some("") 视为 None（跨轮次收口），error=Some("") 视为 None（不覆盖既有 error）
+        let closed = store
+            .finalize_orphaned_subagents("f1", Some(""), "stopped", Some(""))
+            .unwrap();
+        assert_eq!(closed, 1);
+
+        let runs = store.list_subagent_runs("f1").unwrap();
+        let active_after = runs.iter().find(|r| r.subagent_id == "sub-active").unwrap();
+        assert_eq!(active_after.status, "stopped");
+        assert_eq!(active_after.current_action, None);
+        assert_eq!(active_after.error.as_deref(), Some("历史告警"));
+        assert!(active_after.finished_at.is_some());
+
+        let parked_after = runs.iter().find(|r| r.subagent_id == "sub-parked").unwrap();
+        assert_eq!(parked_after.status, "parked");
+        assert_eq!(parked_after.current_action.as_deref(), Some("等待消息"));
+    }
+}

@@ -16,6 +16,10 @@ use crate::orchestrator::{
     build_acceptance_summary_vm, AgentDeltaCallback, AgentStreamDelta, FlowUpdatedCallback,
     OrchestratorService,
 };
+use crate::permission_gateway::{
+    infer_permission_rank, GatewayPermissionRequest, GatewaySessionKind, PendingPermissionSummary,
+    PermissionGatewayOutcome, WorkflowPhysicalLock,
+};
 
 pub type ApprovalUpdatedCallback = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -83,6 +87,7 @@ impl OrchestratorIpcHandler {
                 tool_input: None,
                 is_error,
                 content,
+                subagent_id: None,
             });
         }
     }
@@ -95,6 +100,75 @@ impl OrchestratorIpcHandler {
             if let Some(cb) = &self.on_approval_updated {
                 cb(flow_id.to_string());
             }
+        }
+    }
+
+    /// 按会话模式（普通对话 / 工作流节点）、工作流 `security_floor` 与节点能力配置构造 `HookContext`。
+    fn build_hook_context(
+        &self,
+        claims: &RunTokenClaims,
+        runtime_id: &str,
+    ) -> zf_contracts::zeroflow_hook::types::HookContext {
+        let node_id = claims
+            .node_key
+            .clone()
+            .unwrap_or_else(|| "_orchestrator".into());
+        let agent_id = claims
+            .agent_run_id
+            .clone()
+            .unwrap_or_else(|| format!("{:?}", claims.role));
+        let workspace_root = self
+            .orchestrator
+            .engine()
+            .workspace_root()
+            .display()
+            .to_string();
+        let flow_rec = self
+            .orchestrator
+            .engine()
+            .store()
+            .get_flow(&claims.flow_id)
+            .ok();
+        let is_plain_chat = flow_rec
+            .as_ref()
+            .is_some_and(|f| zf_contracts::dsl::is_plain_chat_workflow_id(&f.workflow_id));
+        if is_plain_chat {
+            return zf_contracts::zeroflow_hook::types::HookContext {
+                flow_id: claims.flow_id.clone(),
+                node_id,
+                step_id: None,
+                agent_id,
+                runtime_id: runtime_id.to_string(),
+                workspace_root,
+                session_kind: zf_contracts::zeroflow_hook::types::SessionKind::PlainChat,
+                allow_native_subagent: true,
+                readonly_zeroflow: false,
+                protect_secrets: false,
+                allow_shell: true,
+                forbidden_write_paths: Vec::new(),
+            };
+        }
+
+        // 工作流节点：失败或缺失流定义时回退默认安全底线（fail-closed）
+        let floor = flow_rec
+            .as_ref()
+            .and_then(|f| zf_contracts::dsl::parse_workflow_yaml(&f.workflow_yaml).ok())
+            .map(|wf| wf.security_floor)
+            .unwrap_or_default();
+        let (allow_shell, _caps) = self.inner.resolve_caller_capabilities(claims);
+        zf_contracts::zeroflow_hook::types::HookContext {
+            flow_id: claims.flow_id.clone(),
+            node_id,
+            step_id: None,
+            agent_id,
+            runtime_id: runtime_id.to_string(),
+            workspace_root,
+            session_kind: zf_contracts::zeroflow_hook::types::SessionKind::WorkflowNode,
+            allow_native_subagent: !floor.disallow_native_subagent,
+            readonly_zeroflow: true,
+            protect_secrets: true,
+            allow_shell,
+            forbidden_write_paths: floor.forbidden_write_paths,
         }
     }
 
@@ -153,27 +227,7 @@ impl OrchestratorIpcHandler {
         }
 
         // 2) 第二道核心闸门：核心 `zf.hook.builtin` 插件（严格 fail-closed）
-        let node_key = claims
-            .node_key
-            .clone()
-            .unwrap_or_else(|| "_orchestrator".into());
-        let workspace_root = self
-            .orchestrator
-            .engine()
-            .workspace_root()
-            .display()
-            .to_string();
-        let hctx = zf_contracts::zeroflow_hook::types::HookContext {
-            flow_id: claims.flow_id.clone(),
-            node_id: node_key,
-            step_id: None,
-            agent_id: claims
-                .agent_run_id
-                .clone()
-                .unwrap_or_else(|| format!("{:?}", claims.role)),
-            runtime_id: runtime_id.to_string(),
-            workspace_root,
-        };
+        let hctx = self.build_hook_context(claims, runtime_id);
         let hook = match self.orchestrator.zpf_host().hook_client() {
             Ok(h) => h,
             Err(err) => {
@@ -268,6 +322,125 @@ impl OrchestratorIpcHandler {
                 reason: format!("内置安全 Hook 执行失败，已按 fail-closed 拒绝: {err}"),
             },
         }
+    }
+
+    /// 按会话记录与令牌上下文解析 `PermissionGateway` 所需的会话类型、权限秩、工作区与工作流物理锁。
+    fn build_gateway_context(
+        &self,
+        claims: &RunTokenClaims,
+    ) -> (
+        String,
+        GatewaySessionKind,
+        u8,
+        bool,
+        std::path::PathBuf,
+        Option<WorkflowPhysicalLock>,
+    ) {
+        let node_key = claims
+            .node_key
+            .clone()
+            .unwrap_or_else(|| "_orchestrator".into());
+        let engine = self.orchestrator.engine();
+        let flow_rec = engine.store().get_flow(&claims.flow_id).ok();
+        let is_plain_chat = flow_rec
+            .as_ref()
+            .is_some_and(|f| zf_contracts::dsl::is_plain_chat_workflow_id(&f.workflow_id));
+        let session_kind = if is_plain_chat {
+            GatewaySessionKind::PlainChat
+        } else {
+            GatewaySessionKind::WorkflowNode
+        };
+        let permission_rank =
+            infer_permission_rank(flow_rec.as_ref().and_then(|f| f.permission_mode.as_deref()));
+        let is_plan_mode = flow_rec.as_ref().is_some_and(|f| {
+            f.interaction_mode.eq_ignore_ascii_case("plan")
+                || f.permission_mode
+                    .as_deref()
+                    .is_some_and(|m| m.trim().eq_ignore_ascii_case("plan"))
+        });
+        let workspace_root = if !is_plain_chat && node_key != "_orchestrator" {
+            engine
+                .get_node_worktree_dir(&claims.flow_id, &node_key)
+                .unwrap_or_else(|| self.orchestrator.resolve_flow_workdir(&claims.flow_id))
+        } else {
+            self.orchestrator.resolve_flow_workdir(&claims.flow_id)
+        };
+        let workflow_lock = if is_plain_chat {
+            None
+        } else {
+            let floor = flow_rec
+                .as_ref()
+                .and_then(|f| zf_contracts::dsl::parse_workflow_yaml(&f.workflow_yaml).ok())
+                .map(|wf| wf.security_floor)
+                .unwrap_or_default();
+            let (allow_shell, caps) = self.inner.resolve_caller_capabilities(claims);
+            let stage_dir = claims
+                .node_key
+                .as_deref()
+                .and_then(|nk| engine.get_node_stage_dir(&claims.flow_id, nk));
+            let zf_bin = std::env::var("ZF_BIN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            Some(WorkflowPhysicalLock {
+                readonly_zeroflow: floor.readonly_zeroflow,
+                readonly_role: matches!(caps.write_scope, zf_contracts::agent::WriteScope::None),
+                protect_secrets: floor.protect_secrets,
+                allow_shell,
+                shell_mode: Some(caps.shell_mode),
+                write_scope: Some(caps.write_scope),
+                stage_dir,
+                allowed_write_paths: caps.write_paths,
+                forbidden_write_paths: floor.forbidden_write_paths,
+                disallow_native_subagent: floor.disallow_native_subagent,
+                enforce_workspace_bounds: true,
+                zf_bin,
+            })
+        };
+        (
+            node_key,
+            session_kind,
+            permission_rank,
+            is_plan_mode,
+            workspace_root,
+            workflow_lock,
+        )
+    }
+
+    /// 将 `HookPreTool` 中的 `RequireApproval` 真实挂起至三路合一 `PermissionGateway` 等待人工裁决。
+    async fn evaluate_hook_approval(
+        &self,
+        claims: &RunTokenClaims,
+        tool_name: &str,
+        arguments_json: &str,
+        call_id: Option<&str>,
+        reason: &str,
+    ) -> PermissionGatewayOutcome {
+        let (node_key, session_kind, permission_rank, is_plan_mode, workspace_root, workflow_lock) =
+            self.build_gateway_context(claims);
+        let req = GatewayPermissionRequest::from_hook_pre_tool(
+            claims.flow_id.clone(),
+            node_key,
+            session_kind,
+            permission_rank,
+            is_plan_mode,
+            workspace_root,
+            workflow_lock,
+            call_id.map(ToString::to_string),
+            tool_name,
+            arguments_json,
+            reason,
+        );
+        let on_opened = |summary: &PendingPermissionSummary| {
+            self.emit_updates(&summary.flow_id, true);
+        };
+        let outcome = self
+            .orchestrator
+            .permission_gateway()
+            .evaluate_and_wait_with_notifier(req, Some(&on_opened))
+            .await;
+        self.emit_updates(&claims.flow_id, true);
+        outcome
     }
 
     /// 触发 `tool:after` 并行扩展钩子并将非空告警落盘至工作流审计事件。
@@ -1136,17 +1309,7 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     Err(err) => (true, err.to_string().chars().take(2000).collect::<String>()),
                 };
                 if let Ok(hook) = zpf_host.hook_client() {
-                    let hctx = zf_contracts::zeroflow_hook::types::HookContext {
-                        flow_id: claims.flow_id.clone(),
-                        node_id: node_key.clone(),
-                        step_id: None,
-                        agent_id: claims
-                            .agent_run_id
-                            .clone()
-                            .unwrap_or_else(|| format!("{:?}", claims.role)),
-                        runtime_id: "plugin-mcp".into(),
-                        workspace_root,
-                    };
+                    let hctx = self.build_hook_context(claims, "plugin-mcp");
                     let inv = zf_contracts::zeroflow_hook::types::ToolInvocation {
                         call_id: call_id.unwrap_or_default(),
                         tool_name: mcp_tool_name.clone(),
@@ -1221,12 +1384,36 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         };
                     }
                     CorePreToolGateOutcome::RequireApproval { reason } => {
-                        return IpcResponse::Ok {
-                            data: serde_json::json!({
-                                "decision": "deny",
-                                "reason": format!("该工具调用需要审批：{reason}，请先调用 `zf_permission_request`。"),
-                            }),
-                        };
+                        match self
+                            .evaluate_hook_approval(
+                                claims,
+                                &tool_name,
+                                &arguments_json,
+                                call_id.as_deref(),
+                                &reason,
+                            )
+                            .await
+                        {
+                            PermissionGatewayOutcome::Allow { .. } => (arguments_json, false),
+                            PermissionGatewayOutcome::Deny {
+                                reason, feedback, ..
+                            } => {
+                                return IpcResponse::Ok {
+                                    data: serde_json::json!({
+                                        "decision": "deny",
+                                        "reason": feedback.unwrap_or(reason),
+                                    }),
+                                };
+                            }
+                            PermissionGatewayOutcome::Cancel { reason, .. } => {
+                                return IpcResponse::Ok {
+                                    data: serde_json::json!({
+                                        "decision": "deny",
+                                        "reason": reason,
+                                    }),
+                                };
+                            }
+                        }
                     }
                 };
 
@@ -1257,12 +1444,47 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                             "reason": reason,
                         }),
                     },
-                    zf_host::ToolBeforeDecision::RequireApproval(reason) => IpcResponse::Ok {
-                        data: serde_json::json!({
-                            "decision": "deny",
-                            "reason": format!("该工具调用需要审批：{reason}，请先调用 `zf_permission_request`。"),
-                        }),
-                    },
+                    zf_host::ToolBeforeDecision::RequireApproval(reason) => {
+                        match self
+                            .evaluate_hook_approval(
+                                claims,
+                                &tool_name,
+                                &effective_args,
+                                call_id.as_deref(),
+                                &reason,
+                            )
+                            .await
+                        {
+                            PermissionGatewayOutcome::Allow { .. } => {
+                                if was_rewritten {
+                                    IpcResponse::Ok {
+                                        data: serde_json::json!({
+                                            "decision": "rewrite",
+                                            "payload": effective_args,
+                                        }),
+                                    }
+                                } else {
+                                    IpcResponse::Ok {
+                                        data: serde_json::json!({ "decision": "allow" }),
+                                    }
+                                }
+                            }
+                            PermissionGatewayOutcome::Deny {
+                                reason, feedback, ..
+                            } => IpcResponse::Ok {
+                                data: serde_json::json!({
+                                    "decision": "deny",
+                                    "reason": feedback.unwrap_or(reason),
+                                }),
+                            },
+                            PermissionGatewayOutcome::Cancel { reason, .. } => IpcResponse::Ok {
+                                data: serde_json::json!({
+                                    "decision": "deny",
+                                    "reason": reason,
+                                }),
+                            },
+                        }
+                    }
                     zf_host::ToolBeforeDecision::Rewrite(new_args) => {
                         if let Err(err) = serde_json::from_str::<serde_json::Value>(&new_args) {
                             return IpcResponse::Ok {
@@ -1298,12 +1520,41 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                     "reason": reason,
                                 }),
                             },
-                            CorePreToolGateOutcome::RequireApproval { reason } => IpcResponse::Ok {
-                                data: serde_json::json!({
-                                    "decision": "deny",
-                                    "reason": format!("改写后的工具调用需要审批：{reason}，请先调用 `zf_permission_request`。"),
-                                }),
-                            },
+                            CorePreToolGateOutcome::RequireApproval { reason } => {
+                                match self
+                                    .evaluate_hook_approval(
+                                        claims,
+                                        &tool_name,
+                                        &new_args,
+                                        call_id.as_deref(),
+                                        &reason,
+                                    )
+                                    .await
+                                {
+                                    PermissionGatewayOutcome::Allow { .. } => IpcResponse::Ok {
+                                        data: serde_json::json!({
+                                            "decision": "rewrite",
+                                            "payload": new_args,
+                                        }),
+                                    },
+                                    PermissionGatewayOutcome::Deny {
+                                        reason, feedback, ..
+                                    } => IpcResponse::Ok {
+                                        data: serde_json::json!({
+                                            "decision": "deny",
+                                            "reason": feedback.unwrap_or(reason),
+                                        }),
+                                    },
+                                    PermissionGatewayOutcome::Cancel { reason, .. } => {
+                                        IpcResponse::Ok {
+                                            data: serde_json::json!({
+                                                "decision": "deny",
+                                                "reason": reason,
+                                            }),
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     zf_host::ToolBeforeDecision::Allow => {
@@ -1336,22 +1587,7 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     .unwrap_or_else(|| "_orchestrator".into());
                 let zpf_host = self.orchestrator.zpf_host();
                 if let Ok(hook) = zpf_host.hook_client() {
-                    let hctx = zf_contracts::zeroflow_hook::types::HookContext {
-                        flow_id: claims.flow_id.clone(),
-                        node_id: node_key.clone(),
-                        step_id: None,
-                        agent_id: claims
-                            .agent_run_id
-                            .clone()
-                            .unwrap_or_else(|| format!("{:?}", claims.role)),
-                        runtime_id: "hook".into(),
-                        workspace_root: self
-                            .orchestrator
-                            .engine()
-                            .workspace_root()
-                            .display()
-                            .to_string(),
-                    };
+                    let hctx = self.build_hook_context(claims, "hook");
                     let inv = zf_contracts::zeroflow_hook::types::ToolInvocation {
                         call_id: call_id.clone().unwrap_or_default(),
                         tool_name: tool_name.clone(),
@@ -1423,17 +1659,182 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                 }
             }
 
-            // 6. 其他引擎命令（含阻塞式 Ask / PermissionRequest / ReviewSubmit / review_gate / PlanGate）
+            // 5c. 三路合一权限申请通道兼容（`zf_permission_request`）：先经 `approval:before` 审查，再汇入 `PermissionGateway`
+            IpcCommand::PermissionRequest {
+                payload,
+                resume_session_id,
+            } => {
+                let node_key = claims
+                    .node_key
+                    .clone()
+                    .unwrap_or_else(|| "_orchestrator".into());
+                let hook_payload = serde_json::json!({
+                    "flow_id": claims.flow_id,
+                    "node_key": node_key,
+                    "approval_kind": "permission",
+                    "payload": serde_json::to_value(&payload).unwrap_or_default(),
+                })
+                .to_string();
+                let mut bypass_session_grants = false;
+                match self
+                    .orchestrator
+                    .zpf_host()
+                    .run_approval_before_hooks(&hook_payload)
+                    .await
+                {
+                    zf_host::ApprovalBeforeDecision::Deny(reason) => {
+                        return IpcResponse::Err {
+                            code: "APPROVAL_DENIED_BY_PLUGIN".into(),
+                            message: format!("审批请求已被插件钩子拒绝：{reason}"),
+                        };
+                    }
+                    zf_host::ApprovalBeforeDecision::RequireApproval(reason) => {
+                        bypass_session_grants = true;
+                        let _ = self.orchestrator.engine().vault().append_event_only(
+                            &claims.flow_id,
+                            "approval_before_hook_require_approval",
+                            "extension_hook",
+                            claims.node_key.as_deref(),
+                            &serde_json::json!({
+                                "approval_kind": "permission",
+                                "reason": reason,
+                            }),
+                        );
+                    }
+                    zf_host::ApprovalBeforeDecision::NoObjection => {}
+                }
+
+                if let zf_contracts::model::ApprovalPayload::Permission {
+                    title,
+                    action,
+                    resource,
+                    reason,
+                    ..
+                } = payload
+                {
+                    let (
+                        gw_node_key,
+                        session_kind,
+                        permission_rank,
+                        is_plan_mode,
+                        workspace_root,
+                        workflow_lock,
+                    ) = self.build_gateway_context(claims);
+                    let effective_resume_id = resume_session_id.or_else(|| {
+                        claims
+                            .agent_run_id
+                            .as_deref()
+                            .and_then(|rid| {
+                                self.orchestrator
+                                    .engine()
+                                    .store()
+                                    .get_agent_session(rid)
+                                    .ok()
+                            })
+                            .and_then(|s| s.vendor_session_id.or(Some(s.run_id)))
+                    });
+                    let req = GatewayPermissionRequest::from_mcp_permission(
+                        claims.flow_id.clone(),
+                        gw_node_key.clone(),
+                        session_kind,
+                        permission_rank,
+                        is_plan_mode,
+                        workspace_root,
+                        workflow_lock,
+                        effective_resume_id,
+                        title,
+                        action,
+                        resource,
+                        reason,
+                        bypass_session_grants,
+                    );
+                    let on_opened = |summary: &PendingPermissionSummary| {
+                        let _ = self.orchestrator.engine().vault().append_event_and_refresh(
+                            &summary.flow_id,
+                            "approval_requested",
+                            "executor",
+                            Some(&summary.node_key),
+                            &serde_json::json!({
+                                "approval_id": summary.approval_id,
+                                "kind": zf_contracts::model::ApprovalKind::Permission,
+                            }),
+                        );
+                        self.emit_updates(&summary.flow_id, true);
+                    };
+                    let outcome = self
+                        .orchestrator
+                        .permission_gateway()
+                        .evaluate_and_wait_with_notifier(req, Some(&on_opened))
+                        .await;
+                    if let Some(rid) = claims.agent_run_id.as_deref() {
+                        self.orchestrator.reset_finish_nudges(rid);
+                    }
+                    self.emit_updates(&claims.flow_id, true);
+                    match outcome {
+                        PermissionGatewayOutcome::Allow {
+                            approval_id,
+                            recorded_grant_key,
+                            ..
+                        } => IpcResponse::Approved {
+                            approval_id: approval_id.unwrap_or_else(|| "session-grant".into()),
+                            verdict: if recorded_grant_key.is_some() {
+                                zf_contracts::model::ApprovalVerdict::AllowForFlow
+                            } else {
+                                zf_contracts::model::ApprovalVerdict::AllowOnce
+                            },
+                            threads: Vec::new(),
+                        },
+                        PermissionGatewayOutcome::Deny {
+                            approval_id,
+                            reason,
+                            feedback,
+                            by_physical_lock,
+                            ..
+                        } => {
+                            if by_physical_lock {
+                                IpcResponse::Err {
+                                    code: "PERMISSION_DENIED_BY_PHYSICAL_LOCK".into(),
+                                    message: reason,
+                                }
+                            } else {
+                                IpcResponse::Approved {
+                                    approval_id: approval_id.unwrap_or_default(),
+                                    verdict: zf_contracts::model::ApprovalVerdict::Deny {
+                                        reason: feedback.unwrap_or(reason),
+                                    },
+                                    threads: Vec::new(),
+                                }
+                            }
+                        }
+                        PermissionGatewayOutcome::Cancel { reason, .. } => IpcResponse::Err {
+                            code: "APPROVAL_CANCELLED".into(),
+                            message: reason,
+                        },
+                    }
+                } else {
+                    let notify_approval = |fid: &str| {
+                        self.emit_updates(fid, true);
+                    };
+                    self.inner
+                        .handle_with_notifier(
+                            claims,
+                            IpcCommand::PermissionRequest {
+                                payload,
+                                resume_session_id,
+                            },
+                            Some(&notify_approval),
+                        )
+                        .await
+                }
+            }
+
+            // 6. 其他引擎命令（含阻塞式 Ask / ReviewSubmit / review_gate / PlanGate）
             other => {
                 // 审批/评审类命令在进入人工审批流前先经扩展插件 `approval:before` 审查（严禁自动批准）
                 let approval_hook_info = match &other {
                     IpcCommand::Ask { payload, .. } => {
                         Some(("ask", serde_json::to_value(payload).unwrap_or_default()))
                     }
-                    IpcCommand::PermissionRequest { payload, .. } => Some((
-                        "permission",
-                        serde_json::to_value(payload).unwrap_or_default(),
-                    )),
                     IpcCommand::ReviewSubmit {
                         artifact_key,
                         patchset_version,
@@ -1496,7 +1897,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                 let is_approval_event = matches!(
                     &other,
                     IpcCommand::Ask { .. }
-                        | IpcCommand::PermissionRequest { .. }
                         | IpcCommand::ReviewSubmit { .. }
                         | IpcCommand::NodeComplete { .. }
                         | IpcCommand::DynamicExpand { .. }
@@ -1514,7 +1914,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         | IpcCommand::NodeComplete { .. }
                         | IpcCommand::GraphPatch { .. }
                         | IpcCommand::Ask { .. }
-                        | IpcCommand::PermissionRequest { .. }
                         | IpcCommand::ReviewSubmit { .. }
                 );
                 let is_progress_mutation = matches!(
@@ -1525,7 +1924,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         | IpcCommand::DynamicExpand { .. }
                         | IpcCommand::NodeComplete { .. }
                         | IpcCommand::Ask { .. }
-                        | IpcCommand::PermissionRequest { .. }
                 );
                 let is_node_complete_target = match &other {
                     IpcCommand::NodeComplete { target, .. } => Some(target.clone()),
@@ -1607,4 +2005,194 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use zf_contracts::model::RunRole;
+    use zf_contracts::zeroflow_hook::types::SessionKind;
+    use zf_engine::WorkflowEngine;
+    use zf_host::{RunTokenSigner, ZeroFlowZpfHost};
+    use zf_store::Store;
+
+    fn make_claims(flow_id: &str, role: RunRole, node_key: &str) -> RunTokenClaims {
+        RunTokenClaims {
+            token_id: format!("tok-{flow_id}-{node_key}"),
+            role,
+            workspace_id: "ws-hook".into(),
+            flow_id: flow_id.into(),
+            node_key: Some(node_key.into()),
+            agent_run_id: Some(format!("run-{flow_id}-{node_key}")),
+            parent_run_id: None,
+            allowed_artifacts: Vec::new(),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_context_dual_mode_enforces_plain_chat_and_workflow_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let tpl_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("ZeroFlow root")
+            .to_path_buf();
+        let store = Store::open(&dir.path().join("hook_ctx.db")).unwrap();
+        let engine =
+            WorkflowEngine::new("ws-hook", "HookTest", &ws_root, &tpl_root, store.clone()).unwrap();
+        let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&runtime_dir, &ws_root).await.unwrap());
+        let orch = OrchestratorService::new(
+            engine.clone(),
+            zpf_host.clone(),
+            RunTokenSigner::random(),
+            "ipc://test-hook-ctx",
+            "ws-hook",
+        );
+        let ipc = OrchestratorIpcHandler::new(orch);
+
+        // 1) 普通对话：放行原生 Subagent 与 .zeroflow，但依然拦截原生 Ask
+        store
+            .insert_flow(&zf_store::FlowRecord {
+                flow_id: "f-plain".into(),
+                workspace_id: "ws-hook".into(),
+                workflow_id: zf_contracts::dsl::PLAIN_CHAT_WORKFLOW_ID.into(),
+                workflow_name: zf_contracts::dsl::PLAIN_CHAT_WORKFLOW_NAME.into(),
+                workflow_version: "0.0.1".into(),
+                status: "running".into(),
+                workflow_yaml: zf_contracts::dsl::PLAIN_CHAT_WORKFLOW_YAML.into(),
+                inputs_json: "{}".into(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                updated_at: chrono::Utc::now().to_rfc3339(),
+                ..zf_store::FlowRecord::default()
+            })
+            .unwrap();
+        let plain_claims = make_claims("f-plain", RunRole::Orchestrator, "_orchestrator");
+        let plain_ctx = ipc.build_hook_context(&plain_claims, "claude-code");
+        assert_eq!(plain_ctx.session_kind, SessionKind::PlainChat);
+        assert!(plain_ctx.allow_native_subagent);
+        assert!(!plain_ctx.readonly_zeroflow);
+        assert!(!plain_ctx.protect_secrets);
+        assert!(plain_ctx.allow_shell);
+        assert!(plain_ctx.forbidden_write_paths.is_empty());
+
+        let resp_plain_agent = ipc
+            .handle(
+                &plain_claims,
+                IpcCommand::HookPreTool {
+                    tool_name: "Agent".into(),
+                    arguments_json: r#"{"prompt":"search"}"#.into(),
+                    call_id: Some("c1".into()),
+                },
+            )
+            .await;
+        assert!(
+            matches!(resp_plain_agent, IpcResponse::Ok { ref data } if data["decision"] == "allow"),
+            "PlainChat 应放行原生 Agent，实际: {resp_plain_agent:?}"
+        );
+        let resp_plain_ask = ipc
+            .handle(
+                &plain_claims,
+                IpcCommand::HookPreTool {
+                    tool_name: "AskUserQuestion".into(),
+                    arguments_json: r#"{"questions":[]}"#.into(),
+                    call_id: Some("c2".into()),
+                },
+            )
+            .await;
+        assert!(
+            matches!(resp_plain_ask, IpcResponse::Ok { ref data } if data["decision"] == "deny"),
+            "PlainChat 仍须拦截原生 Ask，实际: {resp_plain_ask:?}"
+        );
+
+        // 2) 工作流默认严格策略：拦截原生 Agent，且 Orchestrator 角色 allow_shell=false
+        let wf_strict = "schema: zeroflow/v1\nid: wf-strict\nname: 严格工作流\nversion: 1.0.0\nnodes:\n  - id: start\n    name: 开始\n    kind: start\n  - id: dev\n    name: 开发\n    kind: task\n  - id: end\n    name: 结束\n    kind: end\nedges:\n  - id: e1\n    source: start\n    target: dev\n  - id: e2\n    source: dev\n    target: end\n";
+        engine
+            .start_flow("f-wf-strict", wf_strict, serde_json::json!({}))
+            .unwrap();
+        let strict_exec = make_claims("f-wf-strict", RunRole::Executor, "dev");
+        let strict_ctx = ipc.build_hook_context(&strict_exec, "claude-code");
+        assert_eq!(strict_ctx.session_kind, SessionKind::WorkflowNode);
+        assert!(!strict_ctx.allow_native_subagent);
+        assert!(strict_ctx.readonly_zeroflow);
+        assert!(strict_ctx.protect_secrets);
+        let strict_orch_ctx = ipc.build_hook_context(
+            &make_claims("f-wf-strict", RunRole::Orchestrator, "_orchestrator"),
+            "claude-code",
+        );
+        assert!(!strict_orch_ctx.allow_shell);
+        let resp_strict_agent = ipc
+            .handle(
+                &strict_exec,
+                IpcCommand::HookPreTool {
+                    tool_name: "Agent".into(),
+                    arguments_json: r#"{"prompt":"sub"}"#.into(),
+                    call_id: Some("c3".into()),
+                },
+            )
+            .await;
+        assert!(
+            matches!(resp_strict_agent, IpcResponse::Ok { ref data } if data["decision"] == "deny"),
+            "默认工作流应拦截原生 Agent，实际: {resp_strict_agent:?}"
+        );
+
+        // 3) 工作流显式放开原生 Subagent 且配置 forbidden_write_paths：放行 Agent，仍拦截 .zeroflow 与禁写目录
+        let wf_open = "schema: zeroflow/v1\nid: wf-open\nname: 开放子代理工作流\nversion: 1.0.0\nsecurity_floor:\n  disallow_native_subagent: false\n  forbidden_write_paths:\n    - docs/frozen\nnodes:\n  - id: start\n    name: 开始\n    kind: start\n  - id: dev\n    name: 开发\n    kind: task\n  - id: end\n    name: 结束\n    kind: end\nedges:\n  - id: e1\n    source: start\n    target: dev\n  - id: e2\n    source: dev\n    target: end\n";
+        engine
+            .start_flow("f-wf-open", wf_open, serde_json::json!({}))
+            .unwrap();
+        let open_exec = make_claims("f-wf-open", RunRole::Executor, "dev");
+        let open_ctx = ipc.build_hook_context(&open_exec, "claude-code");
+        assert_eq!(open_ctx.session_kind, SessionKind::WorkflowNode);
+        assert!(open_ctx.allow_native_subagent);
+        assert!(open_ctx.readonly_zeroflow);
+        assert!(open_ctx.protect_secrets);
+        assert_eq!(open_ctx.forbidden_write_paths, vec!["docs/frozen"]);
+
+        let resp_open_agent = ipc
+            .handle(
+                &open_exec,
+                IpcCommand::HookPreTool {
+                    tool_name: "Agent".into(),
+                    arguments_json: r#"{"prompt":"sub"}"#.into(),
+                    call_id: Some("c4".into()),
+                },
+            )
+            .await;
+        assert!(
+            matches!(resp_open_agent, IpcResponse::Ok { ref data } if data["decision"] == "allow"),
+            "显式放开的工作流应允许原生 Agent，实际: {resp_open_agent:?}"
+        );
+        for (tool, args) in [
+            ("Write", r#"{"path":".zeroflow/state.json","content":"x"}"#),
+            ("Write", r#"{"path":"docs/frozen/a.md","content":"x"}"#),
+            ("Read", r#"{"file_path":".env"}"#),
+        ] {
+            let denied = ipc
+                .handle(
+                    &open_exec,
+                    IpcCommand::HookPreTool {
+                        tool_name: tool.into(),
+                        arguments_json: args.into(),
+                        call_id: Some("c5".into()),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(denied, IpcResponse::Ok { ref data } if data["decision"] == "deny"),
+                "显式放开原生 Subagent 后仍须拦截 {tool} {args}，实际: {denied:?}"
+            );
+        }
+
+        drop(ipc);
+        if let Ok(host) = Arc::try_unwrap(zpf_host) {
+            host.shutdown().await;
+        }
+    }
+
 }

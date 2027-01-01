@@ -49,6 +49,8 @@ import {
 import { getSessionDisplayTitle } from "./utils/sessionTitle";
 import {
   clearFlowSession,
+  handleRuntimeOptionsUpdatedEvent,
+  handleRuntimePermissionEvent,
   ingestAgentDeltaBatch,
   makeFlowSessionKey,
 } from "./components/chat/flowSessionStore";
@@ -71,7 +73,11 @@ import {
   useStudioCopilot,
 } from "./components/studio/studioCopilotStore";
 import type { AgentStreamDeltaPayload } from "./components/chat/chatTypes";
-import type { RoomStreamDeltaPayload } from "./types";
+import type {
+  RoomStreamDeltaPayload,
+  RuntimeOptionsUpdatedPayload,
+  RuntimePermissionEventPayload,
+} from "./types";
 import {
   ContextMenuProvider,
   attachContextMenu,
@@ -1270,6 +1276,30 @@ export function App() {
           void refreshFlowOverviews();
         }
       })
+    );
+
+    cleanups.push(
+      subscribeHostEvent<RuntimeOptionsUpdatedPayload>(
+        "zeroflow://runtime-options-updated",
+        (envelope) => {
+          if (!active || !envelope.payload) return;
+          const hostId = envelope.host_id?.trim();
+          if (!hostId) return;
+          handleRuntimeOptionsUpdatedEvent(envelope.payload, hostId);
+        }
+      )
+    );
+
+    cleanups.push(
+      subscribeHostEvent<RuntimePermissionEventPayload>(
+        "zeroflow://permission-event",
+        (envelope) => {
+          if (!active || !envelope.payload) return;
+          const hostId = envelope.host_id?.trim();
+          if (!hostId) return;
+          handleRuntimePermissionEvent(envelope.payload, hostId);
+        }
+      )
     );
 
     cleanups.push(

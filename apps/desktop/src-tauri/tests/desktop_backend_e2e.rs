@@ -1224,11 +1224,21 @@ nodes:
         runtime_capabilities: zf_contracts::zeroflow_runtime::types::RuntimeCapability {
             transport: zf_contracts::zeroflow_runtime::types::TransportMode::NativeStream,
             supports_resume: true,
+            supports_fork: false,
             supports_followup: true,
+            steering: zf_contracts::zeroflow_runtime::types::SteeringMode::InjectLive,
             supports_mcp: true,
             supports_tool_policy: true,
             supports_reasoning_effort: true,
             supports_compact: true,
+            supports_compact_instructions: false,
+            supports_context_usage: false,
+            supports_orthogonal_plan: false,
+            supports_native_subagents: false,
+            supports_stop_subagent: false,
+            supports_live_option_update: true,
+            supports_live_permission_callback: true,
+            supports_user_input_callback: false,
             skill_delivery: zf_contracts::zeroflow_runtime::types::SkillDeliveryMode::NativeRoots,
             instructions_each_start: true,
             hooks: zf_contracts::zeroflow_runtime::types::HookCapabilities {
@@ -1263,17 +1273,17 @@ nodes:
     })
     .unwrap();
     assert!(prep
-        .request
+        .open_spec
         .mcp_servers
         .iter()
         .any(|m| m.id == "sec-suite__sec-mcp" && !m.priority));
     assert!(!prep
-        .request
+        .open_spec
         .mcp_servers
         .iter()
         .any(|m| m.id == "sec-suite:sec-mcp"));
     assert!(prep
-        .request
+        .open_spec
         .hooks
         .iter()
         .any(|h| h.command.contains("echo sec-check")));
@@ -1462,4 +1472,432 @@ async fn boot_cleans_retired_official_plugins_and_preserves_imported_and_vaults(
     assert!(!skills.iter().any(|s| s.id.starts_with("hotfix-triage:")));
 
     state.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_backend_runtime_v3_options_permission_and_subagents_e2e() {
+    use std::sync::Arc;
+    use zf_contracts::zeroflow_runtime::types::{PermissionReplyDecision, PermissionRequestEvent};
+    use zf_orchestrator::{
+        GatewayPermissionRequest, GatewaySessionKind, PendingPermissionSummary,
+        PermissionGatewayOutcome,
+    };
+    use zf_store::{NewTranscriptItem, SubagentRunRecord};
+    use zeroflow_desktop::state::HostHub;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app_data = dir.path().join("app_data_v3");
+    let ws_dir = dir.path().join("repo_v3");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let state = Arc::new(
+        DesktopAppState::boot_with_extra_plugins(
+            app_data,
+            repo_root(),
+            &[("zf.test.stub", &stub_runtime::PLUGIN)],
+        )
+        .await
+        .unwrap(),
+    );
+    let hub = HostHub::new(Arc::clone(&state));
+
+    // 1. 扫描 stub 运行时，验证 RuntimeViewDto.scan 与 SQLite cached_scan_json 完整保留 v3 能力与原生权限模式
+    let scanned = state.svc_scan_runtime("stub").await.unwrap();
+    let scan_info = scanned.scan.as_ref().expect("扫描后应存在 RuntimeInfoDto");
+    assert_eq!(scan_info.default_permission_mode.as_deref(), Some("default"));
+    assert_eq!(scan_info.permission_modes.len(), 2);
+    assert_eq!(scan_info.permission_modes[0].id, "default");
+    assert_eq!(scan_info.permission_modes[1].id, "acceptEdits");
+    assert!(scan_info.capabilities.supports_live_option_update);
+    assert_eq!(scan_info.capabilities.steering, "inject-live");
+
+    // 验证从 SQLite cached_scan_json 重新读取列表后 v3 字段无损保留
+    let reloaded = state
+        .svc_list_runtime_configs()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.runtime_id == "stub")
+        .expect("应能从持久化配置列表读回 stub 运行时");
+    let reloaded_scan = reloaded.scan.expect("cached_scan_json 应反序列化成功");
+    assert_eq!(reloaded_scan.permission_modes.len(), 2);
+    assert_eq!(
+        reloaded_scan.default_permission_mode.as_deref(),
+        Some("default")
+    );
+    assert!(reloaded_scan.capabilities.supports_live_option_update);
+
+    // 2. 注册工作空间并跑通一轮 PlainChat，建立 WarmSessionPool 热会话
+    let ws = state
+        .svc_register_workspace("v3-e2e-ws", &ws_dir.display().to_string())
+        .unwrap();
+    let flow = state
+        .svc_start_plain_chat(&ws.id, Some("stub"), Some("stub/v1"), None)
+        .await
+        .unwrap();
+    let _reply = state
+        .svc_chat_orchestrator_opts(
+            &ws.id,
+            &flow.flow_id,
+            "预热测试会话",
+            Some("stub"),
+            Some("stub/v1"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 3. 经 HostHub::call_host("local", "update_flow_runtime_options") 热切权限/Plan/思考等级，
+    //    验证热会话即时 AppliedLive、FlowDetail/FlowOverview 持久化，以及显式 null 清空权限模式
+    let opt_set = hub
+        .call_host(
+            "local",
+            "update_flow_runtime_options",
+            serde_json::json!({
+                "flow_id": flow.flow_id,
+                "runtime_id": "stub",
+                "permission_mode": "acceptEdits",
+                "interaction_mode": "plan",
+                "reasoning_effort": "high"
+            }),
+        )
+        .await
+        .expect("热会话切换选项应成功");
+    assert_eq!(opt_set["permission_mode"], "acceptEdits");
+    assert_eq!(opt_set["interaction_mode"], "plan");
+    assert_eq!(opt_set["reasoning_effort"], "high");
+    assert_eq!(opt_set["outcome"], "applied_live");
+
+    let detail = state
+        .svc_get_flow_detail(&ws.id, &flow.flow_id)
+        .await
+        .unwrap();
+    assert_eq!(detail.flow.permission_mode.as_deref(), Some("acceptEdits"));
+    assert_eq!(detail.flow.interaction_mode, "plan");
+    assert_eq!(detail.flow.reasoning_effort.as_deref(), Some("high"));
+
+    let overview = state
+        .svc_list_all_flows_overview()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|o| o.flow.flow_id == flow.flow_id)
+        .expect("概览列表应包含新建会话");
+    assert_eq!(
+        overview.flow.permission_mode.as_deref(),
+        Some("acceptEdits")
+    );
+    assert_eq!(overview.flow.interaction_mode, "plan");
+    assert_eq!(overview.flow.reasoning_effort.as_deref(), Some("high"));
+
+    // 显式传 null 清空 permission_mode，同时省略 reasoning_effort 保持原值
+    let opt_clear = hub
+        .call_host(
+            "local",
+            "update_flow_runtime_options",
+            serde_json::json!({
+                "flow_id": flow.flow_id,
+                "runtime_id": "stub",
+                "permission_mode": null
+            }),
+        )
+        .await
+        .expect("显式 null 清空权限模式应成功");
+    assert!(opt_clear["permission_mode"].is_null());
+    assert_eq!(opt_clear["interaction_mode"], "plan");
+    assert_eq!(opt_clear["reasoning_effort"], "high");
+
+    // 4. 实时审批端到端：双兄弟待审卡经 respond_runtime_permission(allow_session) 批放行 + 零污染降级 + deny 带反馈
+    let (_, orch) = state.get_workspace_services(&ws.id).await.unwrap();
+    let gw = Arc::clone(orch.permission_gateway());
+
+    let spawn_perm = |req_id: &'static str, sub_id: Option<&'static str>| {
+        let gw_c = Arc::clone(&gw);
+        let fid = flow.flow_id.clone();
+        let root = ws_dir.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let tx_cell = Arc::new(std::sync::Mutex::new(Some(tx)));
+        let task = tokio::spawn(async move {
+            let ev = PermissionRequestEvent {
+                request_id: req_id.into(),
+                turn_id: "turn-e2e".into(),
+                subagent_id: sub_id.map(ToString::to_string),
+                tool_name: "Bash".into(),
+                tool_kind: "shell".into(),
+                title: "执行构建检查".into(),
+                arguments_json: r#"{"command":"cargo check"}"#.into(),
+                target_paths: Vec::new(),
+                command: Some("cargo check".into()),
+                plan_markdown: None,
+                native_options_json: "[]".into(),
+            };
+            let req = GatewayPermissionRequest::from_native_event(
+                fid,
+                "_orchestrator",
+                GatewaySessionKind::PlainChat,
+                1,
+                false,
+                root,
+                None,
+                Some(1),
+                sub_id.map(|_| "E2E 子代理".to_string()),
+                &ev,
+            );
+            let on_opened = move |s: &PendingPermissionSummary| {
+                if let Some(t) = tx_cell.lock().unwrap().take() {
+                    let _ = t.send(s.approval_id.clone());
+                }
+            };
+            gw_c.evaluate_and_wait_with_notifier(req, Some(&on_opened))
+                .await
+        });
+        (rx, task)
+    };
+
+    let (apr1_rx, task1) = spawn_perm("req-e2e-1", Some("sub-e2e-1"));
+    let (apr2_rx, task2) = spawn_perm("req-e2e-2", None);
+    let apr1_id = apr1_rx.await.unwrap();
+    let apr2_id = apr2_rx.await.unwrap();
+
+    let resolved = hub
+        .call_host(
+            "local",
+            "respond_runtime_permission",
+            serde_json::json!({
+                "flow_id": flow.flow_id,
+                "approval_id": apr1_id,
+                "decision": "allow_session"
+            }),
+        )
+        .await
+        .expect("allow_session 审批裁决应成功");
+    assert_eq!(resolved["primary_approval_id"], apr1_id);
+    assert_eq!(resolved["outbound_decision"], "allow_once");
+    let siblings = resolved["auto_approved_siblings"].as_array().unwrap();
+    assert!(
+        siblings.iter().any(|s| s == &apr2_id),
+        "兄弟待审卡应自动批放行，实际: {siblings:?}"
+    );
+
+    assert!(matches!(
+        task1.await.unwrap(),
+        PermissionGatewayOutcome::Allow {
+            outbound_decision: PermissionReplyDecision::AllowOnce,
+            ..
+        }
+    ));
+    assert!(matches!(
+        task2.await.unwrap(),
+        PermissionGatewayOutcome::Allow {
+            outbound_decision: PermissionReplyDecision::AllowOnce,
+            ..
+        }
+    ));
+
+    // 再发一条不同命令触发人工审批并以 deny + feedback 拒绝
+    let gw_deny = Arc::clone(&gw);
+    let fid_deny = flow.flow_id.clone();
+    let root_deny = ws_dir.clone();
+    let (deny_tx, deny_rx) = tokio::sync::oneshot::channel::<String>();
+    let deny_tx_cell = Arc::new(std::sync::Mutex::new(Some(deny_tx)));
+    let deny_task = tokio::spawn(async move {
+        let ev = PermissionRequestEvent {
+            request_id: "req-e2e-deny".into(),
+            turn_id: "turn-e2e".into(),
+            subagent_id: None,
+            tool_name: "Bash".into(),
+            tool_kind: "shell".into(),
+            title: "执行发布脚本".into(),
+            arguments_json: r#"{"command":"npm publish"}"#.into(),
+            target_paths: Vec::new(),
+            command: Some("npm publish".into()),
+            plan_markdown: None,
+            native_options_json: "[]".into(),
+        };
+        let req = GatewayPermissionRequest::from_native_event(
+            fid_deny,
+            "_orchestrator",
+            GatewaySessionKind::PlainChat,
+            1,
+            false,
+            root_deny,
+            None,
+            Some(1),
+            None,
+            &ev,
+        );
+        let on_opened = move |s: &PendingPermissionSummary| {
+            if let Some(t) = deny_tx_cell.lock().unwrap().take() {
+                let _ = t.send(s.approval_id.clone());
+            }
+        };
+        gw_deny
+            .evaluate_and_wait_with_notifier(req, Some(&on_opened))
+            .await
+    });
+    let deny_apr_id = deny_rx.await.unwrap();
+    let deny_res = hub
+        .call_host(
+            "local",
+            "respond_runtime_permission",
+            serde_json::json!({
+                "flow_id": flow.flow_id,
+                "approval_id": deny_apr_id,
+                "decision": "deny",
+                "feedback": "请改用只读检查命令"
+            }),
+        )
+        .await
+        .expect("deny 带反馈应成功");
+    assert_eq!(deny_res["outbound_decision"], "deny");
+    match deny_task.await.unwrap() {
+        PermissionGatewayOutcome::Deny { feedback, .. } => {
+            assert_eq!(feedback.as_deref(), Some("请改用只读检查命令"));
+        }
+        other => panic!("预期 Deny 带反馈，实际: {other:?}"),
+    }
+
+    // 5. Subagent 列表、独立子通道查询、单点停止与 force=true 双段式强停
+    let mut sub_active = SubagentRunRecord::new_running(
+        "sub-e2e-1",
+        &flow.flow_id,
+        "turn-e2e",
+        "stub",
+        "接口审查子代理",
+    );
+    sub_active.tool_calls_count = 3;
+    state.store.upsert_subagent_run(&sub_active).unwrap();
+
+    let mut sub_parked = SubagentRunRecord::new_running(
+        "sub-e2e-parked",
+        &flow.flow_id,
+        "turn-e2e",
+        "stub",
+        "常驻监听子代理",
+    );
+    sub_parked.status = "parked".into();
+    state.store.upsert_subagent_run(&sub_parked).unwrap();
+
+    state
+        .store
+        .append_transcript_item(&NewTranscriptItem {
+            flow_id: &flow.flow_id,
+            channel: "subagent:sub-e2e-1",
+            node_key: Some("_orchestrator"),
+            attempt: 1,
+            role: "assistant",
+            runtime_id: Some("stub"),
+            model_id: Some("stub/v1"),
+            content: "子代理已完成接口多面核查",
+            metadata: serde_json::json!({}),
+        })
+        .unwrap();
+
+    let sub_runs = hub
+        .call_host(
+            "local",
+            "list_subagent_runs",
+            serde_json::json!({ "flow_id": flow.flow_id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub_runs.as_array().unwrap().len(), 2);
+
+    let sub_transcript = hub
+        .call_host(
+            "local",
+            "get_subagent_transcript",
+            serde_json::json!({ "flow_id": flow.flow_id, "subagent_id": "sub-e2e-1" }),
+        )
+        .await
+        .unwrap();
+    let sub_items = sub_transcript.as_array().unwrap();
+    assert_eq!(sub_items.len(), 1);
+    assert_eq!(sub_items[0]["content"], "子代理已完成接口多面核查");
+
+    // 确认主对话通道未被子代理内容污染
+    let main_items = state
+        .svc_list_transcripts(&flow.flow_id, Some("orchestrator"), None)
+        .unwrap();
+    assert!(
+        !main_items
+            .iter()
+            .any(|it| it.content.contains("子代理已完成接口多面核查")),
+        "子代理明细不得污染主通道"
+    );
+
+    hub.call_host(
+        "local",
+        "stop_subagent",
+        serde_json::json!({ "flow_id": flow.flow_id, "subagent_id": "sub-e2e-1" }),
+    )
+    .await
+    .unwrap();
+
+    let mut sub_force = SubagentRunRecord::new_running(
+        "sub-e2e-force",
+        &flow.flow_id,
+        "turn-e2e-2",
+        "stub",
+        "强停目标子代理",
+    );
+    sub_force.status = "running".into();
+    state.store.upsert_subagent_run(&sub_force).unwrap();
+
+    let force_res = hub
+        .call_host(
+            "local",
+            "interrupt_orchestrator",
+            serde_json::json!({
+                "workspace_id": ws.id,
+                "flow_id": flow.flow_id,
+                "force": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(force_res.is_array());
+
+    let final_runs = state.svc_list_subagent_runs(&flow.flow_id).await.unwrap();
+    assert_eq!(
+        final_runs
+            .iter()
+            .find(|r| r.subagent_id == "sub-e2e-1")
+            .unwrap()
+            .status,
+        "stopped"
+    );
+    assert_eq!(
+        final_runs
+            .iter()
+            .find(|r| r.subagent_id == "sub-e2e-force")
+            .unwrap()
+            .status,
+        "stopped"
+    );
+    assert_eq!(
+        final_runs
+            .iter()
+            .find(|r| r.subagent_id == "sub-e2e-parked")
+            .unwrap()
+            .status,
+        "parked"
+    );
+
+    // 6. 远端主机离线隔离红线：绝不静默回退至 local
+    let offline_err = hub
+        .call_host(
+            "ssh:offline-v3-node",
+            "update_flow_runtime_options",
+            serde_json::json!({ "flow_id": flow.flow_id, "interaction_mode": "default" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        offline_err.contains("HOST_OFFLINE")
+            || offline_err.contains("未连接")
+            || offline_err.contains("不存在"),
+        "离线远端调用必须报错且绝不回退 local: {offline_err}"
+    );
+
+    hub.shutdown().await;
 }

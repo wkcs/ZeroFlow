@@ -7309,12 +7309,16 @@ dependencies = [
 name = "zf-runtime-kit"
 version = "0.5.7"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "uuid",
  "zf-contracts",
+ "zpf-codec",
+ "zpf-sdk",
 ]
 
 [[package]]

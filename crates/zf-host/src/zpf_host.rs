@@ -293,9 +293,9 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.hook" = "^1.0"
+"zeroflow.hook" = "^2.0"
 "zeroflow.vcs" = "^1.0"
-"zeroflow.runtime" = "^2.0"
+"zeroflow.runtime" = "^3.0"
 "zeroflow.market" = "^1.0"
 "zeroflow.checker" = "^1.0"
 "zeroflow.notifier" = "^1.0"
@@ -304,13 +304,13 @@ loader = "native"
 "zeroflow.ui" = "^1.0"
 
 [[requires]]
-interface = "zeroflow.hook/interceptor@^1.0"
+interface = "zeroflow.hook/interceptor@^2.0"
 
 [[requires]]
 interface = "zeroflow.vcs/vcs@^1.0"
 
 [[requires]]
-interface = "zeroflow.runtime/adapter@^2.0"
+interface = "zeroflow.runtime/adapter@^3.0"
 cardinality = "many"
 when = "lazy"
 
@@ -1002,6 +1002,7 @@ pub struct ZeroFlowZpfHost {
     plugin_config_store: Mutex<Option<PluginConfigStore>>,
     /// 宿主 5 大动态扩展点中心（工具/斜杠命令/钩子/工作流节点/配置 Schema）
     extension_hub: ExtensionHub,
+    shutdown_coordinator: Arc<crate::ShutdownCoordinator>,
 }
 
 impl ZeroFlowZpfHost {
@@ -1232,6 +1233,7 @@ impl ZeroFlowZpfHost {
             host_api_state,
             plugin_config_store: Mutex::new(None),
             extension_hub: ExtensionHub::new(),
+            shutdown_coordinator: Arc::new(crate::ShutdownCoordinator::new()),
         };
 
         if opts.autoload_dynamic_plugins {
@@ -3615,17 +3617,10 @@ impl ZeroFlowZpfHost {
             .collect()
     }
 
-    pub async fn probe_runtime_with_config(
-        &self,
-        runtime_id: &str,
-        binary_path: Option<String>,
-        env: Vec<EnvPair>,
-    ) -> Result<RuntimeInfo> {
-        let client = self.runtime_adapter(runtime_id)?;
-        client
-            .probe_with_config(binary_path, env, InvokeOpts::default())
-            .await
-            .map_err(|e| anyhow::anyhow!("探测 Runtime `{runtime_id}` 失败: {e}"))
+    pub async fn probe_runtime_with_config(&self, runtime_id: &str, binary_path: Option<String>, env: Vec<EnvPair>) -> Result<RuntimeInfo> {
+        let info = self.runtime_adapter(runtime_id)?.probe_with_config(binary_path, env, InvokeOpts::default()).await.map_err(|e| anyhow::anyhow!("探测 Runtime `{runtime_id}` 失败: {e}"))?;
+        crate::runtime_v3_validation::validate_runtime_info_message(runtime_id, &info).map_err(anyhow::Error::msg)?;
+        Ok(info)
     }
 
     pub async fn probe_runtime_commands(
@@ -3651,7 +3646,10 @@ impl ZeroFlowZpfHost {
         for svc in svcs {
             let client = AdapterClient::with_service(&self.ctx, svc);
             if let Ok(info) = client.probe(InvokeOpts::default()).await {
-                out.push(info);
+                match crate::runtime_v3_validation::validate_runtime_info_message(&info.id, &info) {
+                    Ok(()) => out.push(info),
+                    Err(msg) => self.ctx.log(LogLevel::Warn, &msg),
+                }
             }
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -4042,9 +4040,8 @@ impl ZeroFlowZpfHost {
             .collect()
     }
 
-    pub async fn shutdown(self) {
-        let _ = self.embedded.shutdown().await;
-    }
+    pub fn shutdown_coordinator(&self) -> Arc<crate::ShutdownCoordinator> { Arc::clone(&self.shutdown_coordinator) }
+    pub async fn shutdown(self) { self.shutdown_coordinator.drain_before_kernel_shutdown().await; let _ = self.embedded.shutdown().await; }
 }
 
 fn ui_asset_content_type(path: &Path) -> &'static str {
@@ -4387,7 +4384,7 @@ pub fn sync_bundled_dynamic_plugins(bundled_dir: &Path, plugins_dir: &Path) -> R
 mod tests {
     use super::*;
     use crate::plugin_config::{plugin_namespace, secret_vault_prefix};
-    use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision, ToolInvocation};
+    use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision, SessionKind, ToolInvocation};
     use zf_contracts::zeroflow_notifier::notifier::NotifyKind;
 
     #[test]
@@ -4959,12 +4956,12 @@ entry = "index.wasm"
         // 实测核心 Hook 插件
         let hook = host.hook_client().unwrap();
         let hctx = HookContext {
-            flow_id: "flow-1".into(),
-            node_id: "clarify".into(),
-            step_id: None,
-            agent_id: "analyst".into(),
-            runtime_id: "test-runtime".into(),
+            flow_id: "flow-1".into(), node_id: "clarify".into(), step_id: None,
+            agent_id: "analyst".into(), runtime_id: "test-runtime".into(),
             workspace_root: dir.path().display().to_string(),
+            session_kind: SessionKind::WorkflowNode, allow_native_subagent: false,
+            readonly_zeroflow: true, protect_secrets: true, allow_shell: true,
+            forbidden_write_paths: Vec::new(),
         };
 
         let d1 = hook

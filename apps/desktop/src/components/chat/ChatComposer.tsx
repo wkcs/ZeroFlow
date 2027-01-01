@@ -31,18 +31,22 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { api } from "../../api";
 import { useI18n } from "../../i18n";
 import { formatModCombo, formatShortcut, matchesModKey, matchesShortcut } from "../../platform";
 import { useImeCompositionGuard } from "../../utils/ime";
-import type {
-  HandoffStrategy,
-  HostKind,
-  IndexedCommand,
-  ModelDescriptor,
-  RuntimeStatus,
-  RuntimeView,
-  SharedSkill,
-  SlashCommandDescriptor,
+import {
+  LOCAL_HOST_ID,
+  type HandoffStrategy,
+  type HostId,
+  type HostKind,
+  type IndexedCommand,
+  type InteractionMode,
+  type ModelDescriptor,
+  type RuntimeStatus,
+  type RuntimeView,
+  type SharedSkill,
+  type SlashCommandDescriptor,
 } from "../../types";
 import { Card, ModelBrandIcon, Popover, RuntimeBrandIcon } from "../ui";
 import {
@@ -52,6 +56,7 @@ import {
 } from "../../utils/runtimeDisplay";
 import { AttachmentFileIcon, classifyAttachment } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
+import { PermissionModePicker } from "./PermissionModePicker";
 import {
   buildSlashMenuItems,
   detectSlashTrigger,
@@ -69,7 +74,14 @@ import {
   type QueuedFollowupItem,
   type SlashCommandDef,
 } from "./chatTypes";
-import { clearDraft, getDraft, setDraft } from "./flowSessionStore";
+import {
+  clearDraft,
+  getDraft,
+  makeFlowSessionKey,
+  setDraft,
+  setFlowRuntimeOptionsState,
+  useFlowSession,
+} from "./flowSessionStore";
 
 interface RestoredDraftPayload {
   id: number;
@@ -124,7 +136,7 @@ interface Props {
   activeNodes?: Array<string | ActiveRunningNodeItem>;
   onClickActiveNode?: (nodeKey: string) => void;
   queuedMessages?: QueuedFollowupItem[];
-  onInterrupt?: () => void;
+  onInterrupt?: (force?: boolean) => Promise<void> | void;
   onQueueMessage?: (payload: { text: string; attachments: ChatAttachment[] }) => void;
   onSteerMessage?: (payload: { text: string; attachments: ChatAttachment[] }) => Promise<void> | void;
   onRemoveQueued?: (id: string) => void;
@@ -143,8 +155,21 @@ interface Props {
   selectedTargetHostId?: string;
   /** 切换本轮执行目标主机回调 */
   onSelectTargetHost?: (hostId: string) => void;
+  /** 会话所属主机 ID（提供 `flowId` 时用于权限模式与 Plan 热更新） */
+  hostId?: HostId;
+  /** 会话所属工作区 ID（提供 `flowId` 时用于权限模式热更新路由校验） */
+  workspaceId?: string;
+  /** 当前会话 Flow ID（传入时启用原生权限选择器与 `Shift+Tab` 轮切持久化） */
+  flowId?: string;
+  /** 可选初始权限模式兜底值（优先读取 `flowSessionStore` 最新同步值） */
+  permissionMode?: string | null;
+  /** 可选初始交互模式兜底值（优先读取 `flowSessionStore` 最新同步值） */
+  interactionMode?: InteractionMode;
   disabled?: boolean;
 }
+
+/** 优雅中断后切换为「强制终止」按钮的等待宽限（毫秒）。 */
+const FORCE_STOP_GRACE_MS = 10_000;
 
 const HANDOFF_MODE_OPTIONS: ReadonlyArray<{
   value: HandoffStrategy;
@@ -363,9 +388,19 @@ export function ChatComposer({
   hostMentions = [],
   selectedTargetHostId,
   onSelectTargetHost,
+  hostId = LOCAL_HOST_ID,
+  workspaceId,
+  flowId,
+  permissionMode: permissionModeProp = null,
+  interactionMode: interactionModeProp = "default",
   disabled = false,
 }: Props) {
   const { t } = useI18n();
+  const sessionKey = useMemo(
+    () => (flowId ? makeFlowSessionKey(hostId, flowId) : ""),
+    [hostId, flowId]
+  );
+  const sessionSnap = useFlowSession(sessionKey);
   const [text, setText] = useState(() => (draftKey ? getDraft(draftKey).text : ""));
   const [cursorPos, setCursorPos] = useState(0);
   const [attachments, setAttachments] = useState<ChatAttachment[]>(() =>
@@ -387,8 +422,15 @@ export function ChatComposer({
   const [sending, setSending] = useState(false);
   const [queueExpanded, setQueueExpanded] = useState(true);
   const [previewAtt, setPreviewAtt] = useState<ChatAttachment | null>(null);
+  const [stoppingSince, setStoppingSince] = useState<number | null>(null);
+  const [forceStopReady, setForceStopReady] = useState(false);
+  const [forceStopPending, setForceStopPending] = useState(false);
+  const [updatingRuntimeOpt, setUpdatingRuntimeOpt] = useState(false);
   const ime = useImeCompositionGuard();
 
+  const mountedRef = useRef(true);
+  const forceStopTimerRef = useRef<number | null>(null);
+  const runtimeOptSeqRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerRef = useRef<HTMLDivElement | null>(null);
@@ -410,6 +452,124 @@ export function ChatComposer({
   const activeModels = activeRuntime?.scan?.models ?? [];
   const activeModelObj = activeModels.find((m) => m.id === selectedModelId);
   const activeSupportedEfforts = activeModelObj?.supported_reasoning_efforts ?? [];
+  const activePermissionModes = activeRuntime?.scan?.permission_modes ?? [];
+  const activeDefaultPermissionMode = activeRuntime?.scan?.default_permission_mode ?? null;
+  const activeSupportsOrthogonalPlan = Boolean(
+    activeRuntime?.scan?.capabilities?.supports_orthogonal_plan
+  );
+  const effectivePermissionMode =
+    sessionSnap.permissionMode ?? permissionModeProp ?? activeDefaultPermissionMode ?? null;
+  const effectiveInteractionMode: InteractionMode = flowId
+    ? sessionSnap.interactionMode
+    : interactionModeProp;
+  const showPendingRestartHint =
+    Boolean(isBusy) && sessionSnap.pendingRestartNotice === "requires_restart";
+
+  const clearForceStopTimer = () => {
+    if (forceStopTimerRef.current !== null) {
+      window.clearTimeout(forceStopTimerRef.current);
+      forceStopTimerRef.current = null;
+    }
+  };
+
+  // 回合退出忙碌态或组件卸载时立即清理双段式停止计时器与状态
+  useEffect(() => {
+    if (!isBusy) {
+      clearForceStopTimer();
+      setStoppingSince(null);
+      setForceStopReady(false);
+      setForceStopPending(false);
+    }
+  }, [isBusy]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearForceStopTimer();
+    };
+  }, []);
+
+  const handleStopClick = () => {
+    if (!onInterrupt) return;
+    if (forceStopReady) {
+      if (forceStopPending) return;
+      clearForceStopTimer();
+      setForceStopPending(true);
+      const res = onInterrupt(true);
+      if (res && typeof (res as Promise<unknown>).finally === "function") {
+        void (res as Promise<unknown>).finally(() => {
+          if (mountedRef.current) {
+            setForceStopPending(false);
+          }
+        });
+      }
+      return;
+    }
+    if (stoppingSince === null) {
+      setStoppingSince(Date.now());
+      clearForceStopTimer();
+      forceStopTimerRef.current = window.setTimeout(() => {
+        forceStopTimerRef.current = null;
+        setForceStopReady(true);
+      }, FORCE_STOP_GRACE_MS);
+    }
+    onInterrupt(false);
+  };
+
+  const applyRuntimeOptions = async (patch: {
+    permission_mode?: string;
+    interaction_mode?: InteractionMode;
+  }) => {
+    if (!flowId || disabled) return;
+    const seq = ++runtimeOptSeqRef.current;
+    setUpdatingRuntimeOpt(true);
+    try {
+      const res = await api.forHost(hostId).updateFlowRuntimeOptions({
+        flow_id: flowId,
+        workspace_id: workspaceId,
+        runtime_id: selectedRuntimeId || undefined,
+        ...patch,
+      });
+      if (seq !== runtimeOptSeqRef.current) return;
+      setFlowRuntimeOptionsState(sessionKey, {
+        permissionMode: res.permission_mode,
+        interactionMode: res.interaction_mode === "plan" ? "plan" : "default",
+        pendingRestartNotice:
+          res.outcome === "requires_restart" && isBusy ? "requires_restart" : null,
+      });
+    } catch (err) {
+      if (seq === runtimeOptSeqRef.current) {
+        onAttachmentError?.(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (seq === runtimeOptSeqRef.current) {
+        setUpdatingRuntimeOpt(false);
+      }
+    }
+  };
+
+  const cyclePermissionMode = () => {
+    if (!flowId || disabled || activePermissionModes.length <= 1) return;
+    const currentIdx = activePermissionModes.findIndex(
+      (m) => m.id === (effectivePermissionMode ?? activeDefaultPermissionMode)
+    );
+    const nextIdx = currentIdx >= 0 ? (currentIdx + 1) % activePermissionModes.length : 0;
+    const nextMode = activePermissionModes[nextIdx];
+    if (nextMode) {
+      void applyRuntimeOptions({ permission_mode: nextMode.id });
+    }
+  };
+
+  const handleComposerKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    // React 合成事件会跨 Portal 冒泡，仅响应真实落在本输入区 DOM 内的 Shift+Tab
+    if (!composerRef.current?.contains(e.target as Node | null)) return;
+    if (ime.isImeEvent(e) || hostMentionOpen || slashOpen) return;
+    if (!matchesShortcut(e, "cyclePermissionMode")) return;
+    if (!flowId || disabled || activePermissionModes.length <= 1) return;
+    e.preventDefault();
+    cyclePermissionMode();
+  };
 
   const allModelEntries = useMemo<FlatModelEntry[]>(() => {
     const out: FlatModelEntry[] = [];
@@ -1187,7 +1347,7 @@ export function ChatComposer({
   );
 
   return (
-    <div ref={composerRef} className="zf-tl-composer-shell">
+    <div ref={composerRef} className="zf-tl-composer-shell" onKeyDown={handleComposerKeyDown}>
       {normalizedActiveNodes.length > 0 && (
         <div className="zf-tl-active-nodes-bar" role="region" aria-label="正在运行的节点">
           <span className="zf-tl-active-nodes-label">
@@ -1321,6 +1481,13 @@ export function ChatComposer({
               })}
             </div>
           )}
+        </div>
+      )}
+
+      {showPendingRestartHint && (
+        <div className="zf-composer-restart-hint" role="status" aria-live="polite">
+          <span className="zf-composer-restart-dot" aria-hidden="true" />
+          <span>{t("runtime.pendingRestartNotice")}</span>
         </div>
       )}
 
@@ -1925,6 +2092,19 @@ export function ChatComposer({
               </>
             )}
 
+            {flowId && (
+              <PermissionModePicker
+                permissionModes={activePermissionModes}
+                selectedModeId={effectivePermissionMode}
+                defaultModeId={activeDefaultPermissionMode}
+                supportsOrthogonalPlan={activeSupportsOrthogonalPlan}
+                interactionMode={effectiveInteractionMode}
+                disabled={disabled || updatingRuntimeOpt}
+                onSelectMode={(modeId) => void applyRuntimeOptions({ permission_mode: modeId })}
+                onTogglePlanMode={(next) => void applyRuntimeOptions({ interaction_mode: next })}
+              />
+            )}
+
             {showTargetHostPicker && onSelectTargetHost && (
               <>
                 <button
@@ -2083,15 +2263,32 @@ export function ChatComposer({
             )}
 
             {isBusy && onInterrupt ? (
-              <button
-                type="button"
-                className="zf-tl-stop-circle"
-                title="停止编排与所有运行中的子节点 Agent"
-                aria-label="停止"
-                onClick={onInterrupt}
-              >
-                <Square size={10} fill="currentColor" />
-              </button>
+              forceStopReady ? (
+                <button
+                  type="button"
+                  className="zf-tl-stop-force"
+                  disabled={forceStopPending}
+                  aria-label={t("permission.forceStop")}
+                  onClick={handleStopClick}
+                >
+                  <Square size={10} fill="currentColor" aria-hidden="true" />
+                  <span>{t("permission.forceStop")}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={`zf-tl-stop-circle ${stoppingSince !== null ? "is-stopping" : ""}`.trim()}
+                  title={
+                    stoppingSince !== null
+                      ? t("permission.stoppingHint")
+                      : t("permission.gracefulStop")
+                  }
+                  aria-label={t("permission.gracefulStop")}
+                  onClick={handleStopClick}
+                >
+                  <Square size={10} fill="currentColor" aria-hidden="true" />
+                </button>
+              )
             ) : (
               <button
                 type="button"

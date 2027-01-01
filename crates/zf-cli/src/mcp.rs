@@ -724,6 +724,12 @@ pub fn parse_permission_payload(args: &Value) -> Result<ApprovalPayload, String>
         action,
         resource,
         reason,
+        is_destructive: None,
+        allow_session_grant: None,
+        subagent_id: None,
+        subagent_title: None,
+        plan_markdown: None,
+        source: None,
     })
 }
 

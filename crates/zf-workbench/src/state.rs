@@ -773,6 +773,8 @@ impl WorkbenchBackend {
         }
         let endpoint = default_socket_endpoint(&ws.id);
         let flow_tx = self.event_tx.clone();
+        let apr_tx = self.event_tx.clone();
+        let perm_ev_tx = self.event_tx.clone();
         let orch_usage_sync = self.usage_sync.clone();
         let orchestrator = OrchestratorService::new(
             engine.clone(),
@@ -786,6 +788,20 @@ impl WorkbenchBackend {
                 event: "zeroflow://flow-updated".into(),
                 payload: serde_json::Value::String(fid),
             });
+        }))
+        .with_approval_updated_callback(Arc::new(move |fid| {
+            let _ = apr_tx.send(WorkbenchEvent {
+                event: "zeroflow://approval-updated".into(),
+                payload: serde_json::Value::String(fid),
+            });
+        }))
+        .with_permission_event_callback(Arc::new(move |ev| {
+            if let Ok(payload) = serde_json::to_value(&ev) {
+                let _ = perm_ev_tx.send(WorkbenchEvent {
+                    event: "zeroflow://permission-event".into(),
+                    payload,
+                });
+            }
         }))
         .with_usage_recorded_callback(Arc::new(move |ev: UsageRecordedEvent| {
             let kind = match ev.kind {
@@ -851,6 +867,15 @@ impl WorkbenchBackend {
             },
         );
         Ok((engine, orchestrator))
+    }
+
+    /// 若指定工作空间的编排服务已在内存中缓存则返回其克隆，避免只读查询触发冷启 IPC。
+    pub(crate) async fn get_cached_orchestrator(
+        &self,
+        workspace_id: &str,
+    ) -> Option<OrchestratorService> {
+        let guard = self.engines.lock().await;
+        guard.get(workspace_id).map(|c| c.orchestrator.clone())
     }
 
     pub async fn shutdown(self) {

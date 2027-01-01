@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use zf_contracts::agent::{normalize_agent_id, parse_agent_markdown, AgentHookKind};
 use zf_contracts::zeroflow_runtime::types::{
-    EnvPair, ExecRequest, HookCapabilities, HookEventKind, HookSpec, McpServerSpec, McpTransport,
-    SkillDeliveryMode, SkillRootSpec, ToolPolicySpec,
+    EnvPair, HookCapabilities, HookEventKind, HookSpec, InteractionMode, McpServerSpec,
+    McpTransport, SessionOpenSpec, SkillDeliveryMode, SkillRootSpec, ToolPolicySpec, TurnRequest,
 };
 
 use super::context_assembler::{assemble_context, ContextAssembleInput, ContextLayerBytes};
@@ -215,16 +215,17 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         &zf_bin,
     );
 
-    let request = ExecRequest {
+    let open_spec = SessionOpenSpec {
         cwd: spec.workspace_root.display().to_string(),
         stage_dir: stage_dir.display().to_string(),
         model: spec.eff.model.clone().unwrap_or_default(),
         reasoning_effort: spec.eff.reasoning_effort.clone(),
+        permission_mode: None,
+        interaction_mode: InteractionMode::Default,
+        extra_options: Vec::new(),
         binary_path: spec.eff.binary_path.clone(),
         extra_args: spec.eff.extra_args.clone(),
         system_prompt: assembled.system_prompt,
-        prompt: final_prompt,
-        attachments: spec.attachments,
         env,
         mcp_servers: mcp_server_specs,
         hooks: hook_specs,
@@ -233,12 +234,23 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         resume_session_id: spec.resume_session_id,
     };
 
+    let turn_request = TurnRequest {
+        prompt: final_prompt,
+        attachments: spec.attachments,
+        model_override: None,
+        reasoning_effort_override: None,
+        permission_mode_override: None,
+        interaction_mode_override: None,
+        system_note: None,
+    };
+
     Ok(PreparedExecEnv {
         root_dir,
         stage_dir,
         manifest_path,
         manifest,
-        request,
+        open_spec,
+        turn_request,
     })
 }
 
@@ -478,9 +490,9 @@ fn build_tool_policy(
         }
     }
     if spec.security_floor.disallow_native_subagent {
-        for sub in ["Agent", "Task", "spawn_agent"] {
-            if !disallowed_tools.iter().any(|t| t == sub) {
-                disallowed_tools.push(sub.to_string());
+        for tool in zf_contracts::hook_rules::NATIVE_SUBAGENT_TOOLS {
+            if !disallowed_tools.iter().any(|t| t.eq_ignore_ascii_case(tool)) {
+                disallowed_tools.push((*tool).to_string());
             }
         }
     }
@@ -580,9 +592,10 @@ fn build_hook_specs(spec: &ExecEnvSpec<'_>, zf_bin: &str) -> Vec<HookSpec> {
     let hook_caps = &spec.runtime_capabilities.hooks;
 
     // 1. ZeroFlow Core 原生实时钩子（严格按 RuntimeCapability.hooks 诚实裁剪）
+    //    - PreToolUse 设为 3600s 长审批窗口，防止 Hook 阻塞型人工审批在 5s 被截断
     //    - SessionStart 严格收紧为 "compact|resume|clear"（剔除 startup，避免首轮重复注入上下文）
     let core_hooks = [
-        (HookEventKind::PreToolUse, "*", "pre-tool", 5u32),
+        (HookEventKind::PreToolUse, "*", "pre-tool", 3600u32),
         (
             HookEventKind::SessionStart,
             "compact|resume|clear",
@@ -930,7 +943,7 @@ pub fn build_native_ask_guard_hooks(hook_caps: &HookCapabilities, zf_bin: &str) 
         matcher: Some("*".to_string()),
         command: zf_bin.to_string(),
         args: vec!["hook".into(), "pre-tool".into()],
-        timeout_secs: 5,
+        timeout_secs: 3600,
     }]
 }
 

@@ -10,6 +10,7 @@ pub mod protocol;
 pub mod remote_listener;
 pub mod server;
 pub mod service;
+pub mod service_runtime_v3;
 pub mod state;
 pub mod terminal;
 pub mod worktree;
@@ -33,6 +34,11 @@ pub use service::{
     RuntimeViewDto, SavePluginConfigInput, SharedMcpInput, SharedTemplateInput,
     SlashCommandDescriptorDto, SwitchBundleProfileInput, WorkflowValidationDto,
     WorkspaceConfigInput,
+};
+pub use service_runtime_v3::{
+    FlowRuntimeOptionsResultDto, OptionChoiceDto, OptionConflictDto, OptionDescriptorDto,
+    OptionValueDto, PermissionModeDto, RuntimePermissionResolveDto, SubagentRunDto,
+    UpdateFlowRuntimeOptionsInput,
 };
 pub use state::{NotifyEventDto, WorkbenchBackend, WorkbenchEvent};
 pub use terminal::{PtyOpenResultDto, PtyOutputEventDto};

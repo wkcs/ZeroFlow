@@ -1,5 +1,7 @@
 //! ZeroFlow 远端工作台多路复用 JSON-RPC + 事件流线协议。
 
+#[path = "protocol_runtime_v3.rs"]
+mod protocol_runtime_v3;
 #[path = "protocol_worktree.rs"]
 mod protocol_worktree;
 
@@ -95,6 +97,9 @@ pub async fn dispatch_rpc(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if protocol_runtime_v3::is_runtime_v3_rpc(method) {
+        return protocol_runtime_v3::dispatch_runtime_v3_rpc(backend, method, params).await;
+    }
     if protocol_worktree::is_worktree_rpc(method) {
         return protocol_worktree::dispatch_worktree_rpc(backend, method, params).await;
     }
@@ -486,19 +491,6 @@ pub async fn dispatch_rpc(
                         p.reasoning_effort.as_deref(),
                         p.handoff_mode.as_deref(),
                     )
-                    .await?,
-            )
-        }
-        "interrupt_orchestrator" => {
-            #[derive(Deserialize)]
-            struct P {
-                workspace_id: String,
-                flow_id: String,
-            }
-            let p: P = parse_params(params)?;
-            to_json(
-                backend
-                    .svc_interrupt_orchestrator(&p.workspace_id, &p.flow_id)
                     .await?,
             )
         }

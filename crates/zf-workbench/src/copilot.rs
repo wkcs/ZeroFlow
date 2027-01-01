@@ -66,88 +66,92 @@ pub async fn try_llm_copilot_generate(
     let _ = std::fs::create_dir_all(&stage_dir);
 
     let model_for_usage = model.clone();
-    let exec_req = ExecRequest {
+    let open_spec = SessionOpenSpec {
         cwd: stage_dir.display().to_string(),
         stage_dir: stage_dir.display().to_string(),
         model,
         reasoning_effort: runtime_cfg.default_reasoning_effort.clone(),
+        permission_mode: None,
+        interaction_mode: InteractionMode::Default,
+        extra_options: Vec::new(),
         binary_path: runtime_cfg.binary_path.clone(),
         extra_args: runtime_cfg.extra_args.clone(),
         system_prompt: String::new(),
-        prompt,
-        attachments: Vec::new(),
-        env: runtime_cfg
-            .env
-            .iter()
-            .map(|(k, v)| EnvPair {
-                key: k.clone(),
-                value: v.clone(),
-            })
-            .collect(),
+        env: runtime_cfg.env.iter().map(|(k, v)| EnvPair { key: k.clone(), value: v.clone() }).collect(),
         mcp_servers: Vec::new(),
         hooks: Vec::new(),
         skill_roots: Vec::new(),
         tool_policy: ToolPolicySpec {
-            allow_shell: false,
-            allow_file_write: false,
-            allowed_tools: Vec::new(),
+            allow_shell: false, allow_file_write: false, allowed_tools: Vec::new(),
             disallowed_tools: zf_orchestrator::execenv::native_ask_disallowed_tools(),
             zf_bin_path: String::new(),
         },
         resume_session_id: None,
     };
+    let turn_req = TurnRequest {
+        prompt, attachments: Vec::new(), model_override: None, reasoning_effort_override: None,
+        permission_mode_override: None, interaction_mode_override: None, system_note: None,
+    };
 
-    let session = match tokio::time::timeout(
-        Duration::from_secs(15),
-        adapter.execute(exec_req, InvokeOpts::default()),
-    )
-    .await
-    {
+    let session = match tokio::time::timeout(Duration::from_secs(15), adapter.open_session(open_spec, InvokeOpts::default())).await {
         Ok(Ok(WitResult::Ok(s))) => s,
-        Ok(Ok(WitResult::Err(err))) => {
+        Ok(Ok(WitResult::Err(err))) => { let _ = std::fs::remove_dir_all(&stage_dir); return Err(format!("启动 Runtime 适配器失败: {err}")); }
+        Ok(Err(err)) => { let _ = std::fs::remove_dir_all(&stage_dir); return Err(format!("调用 Runtime 插件失败: {err}")); }
+        Err(_) => { let _ = std::fs::remove_dir_all(&stage_dir); return Err("启动 Runtime 适配器超时（15s）".into()); }
+    };
+
+    let mut stream = match session.events(InvokeOpts::default()).await {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = tokio::time::timeout(Duration::from_secs(3), session.close(InvokeOpts::default())).await;
             let _ = std::fs::remove_dir_all(&stage_dir);
-            return Err(format!("启动 Runtime 适配器失败: {err}"));
-        }
-        Ok(Err(err)) => {
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            return Err(format!("调用 Runtime 插件失败: {err}"));
-        }
-        Err(_) => {
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            return Err("启动 Runtime 适配器超时（15s）".into());
+            return Err(format!("打开 Runtime 事件流失败: {e}"));
         }
     };
 
-    let mut stream = session
-        .events(InvokeOpts::default())
-        .await
-        .map_err(|e| {
+    let turn_id = match tokio::time::timeout(Duration::from_secs(15), session.start_turn(turn_req, InvokeOpts::default())).await {
+        Ok(Ok(WitResult::Ok(tid))) => tid,
+        Ok(Ok(WitResult::Err(err))) => {
+            let _ = tokio::time::timeout(Duration::from_secs(3), session.close(InvokeOpts::default())).await;
             let _ = std::fs::remove_dir_all(&stage_dir);
-            format!("打开 Runtime 事件流失败: {e}")
-        })?;
+            return Err(format!("发起 Runtime 回合失败: {err}"));
+        }
+        Ok(Err(err)) => {
+            let _ = tokio::time::timeout(Duration::from_secs(3), session.close(InvokeOpts::default())).await;
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(format!("调用 Runtime 回合接口失败: {err}"));
+        }
+        Err(_) => {
+            let _ = tokio::time::timeout(Duration::from_secs(3), session.close(InvokeOpts::default())).await;
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err("发起 Runtime 回合超时（15s）".into());
+        }
+    };
 
     let collected = tokio::time::timeout(Duration::from_secs(35), async {
-        let mut buf = String::new();
-        let mut input_tokens: u64 = 0;
-        let mut output_tokens: u64 = 0;
-        let mut cache_read_tokens: u64 = 0;
+        let (mut buf, mut input_tokens, mut output_tokens, mut cache_read_tokens) = (String::new(), 0u64, 0u64, 0u64);
         while let Some(item) = stream.recv().await {
             match item {
-                Ok(AgentEvent::TextDelta(t)) => buf.push_str(&t),
+                Ok(AgentEvent::TextDelta(chunk)) if chunk.subagent_id.is_none() => buf.push_str(&chunk.delta),
+                Ok(ev @ (AgentEvent::PermissionRequested(_) | AgentEvent::UserInputRequested(_))) => {
+                    zf_orchestrator::reject_headless_interaction_async(&session, &ev, "Studio Copilot 单次生成回合不支持交互式权限审批", "Studio Copilot 单次生成回合不支持交互式追问").await;
+                }
                 Ok(AgentEvent::Usage(u)) => {
                     input_tokens = input_tokens.saturating_add(u.input_tokens);
                     output_tokens = output_tokens.saturating_add(u.output_tokens);
                     cache_read_tokens = cache_read_tokens.saturating_add(u.cache_read_tokens);
                 }
-                Ok(AgentEvent::Completed(opt)) => {
-                    if let Some(final_text) = opt {
-                        if buf.trim().is_empty() {
-                            buf.push_str(&final_text);
-                        }
-                    }
+                Ok(AgentEvent::TurnCompleted(term)) if turn_id.is_empty() || term.turn_id.is_empty() || term.turn_id == turn_id => {
+                    if let Some(final_text) = term.summary.filter(|_| buf.trim().is_empty()) { buf.push_str(&final_text); }
                     break;
                 }
-                Ok(AgentEvent::Failed(err)) => return Err(format!("Runtime 推理失败: {err}")),
+                Ok(AgentEvent::TurnFailed(term)) if turn_id.is_empty() || term.turn_id.is_empty() || term.turn_id == turn_id => {
+                    return Err(format!("Runtime 推理失败: {}", term.error.unwrap_or_else(|| "未知运行时错误".into())));
+                }
+                Ok(AgentEvent::SessionEnded(err_opt)) => {
+                    if let Some(err) = err_opt.filter(|s| !s.trim().is_empty()) { return Err(format!("Runtime 会话意外终止: {err}")); }
+                    break;
+                }
                 Ok(_) => {}
                 Err(err) => return Err(format!("Runtime 事件流异常: {err}")),
             }
@@ -156,6 +160,14 @@ pub async fn try_llm_copilot_generate(
     })
     .await;
 
+    if collected.is_err() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            session.interrupt_turn(turn_id.clone(), true, InvokeOpts::default()),
+        )
+        .await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(3), session.close(InvokeOpts::default())).await;
     let _ = std::fs::remove_dir_all(&stage_dir);
     let (stdout, in_tok, out_tok, cache_read_tok) = match collected {
         Ok(Ok(v)) => v,
@@ -1402,6 +1414,12 @@ mod tests {
                             action: "file:overwrite".into(),
                             resource: "draft.workflow.yaml".into(),
                             reason: "全量重建工作流".into(),
+                            is_destructive: None,
+                            allow_session_grant: None,
+                            subagent_id: None,
+                            subagent_title: None,
+                            plan_markdown: None,
+                            source: None,
                         },
                         resume_session_id: None,
                     },
@@ -1636,7 +1654,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use zf_contracts::zeroflow_runtime::adapter::AgentSession;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ToolPolicySpec,
+    AgentEvent, AttachmentItem, EnvPair, InteractionMode, SessionOpenSpec, ToolPolicySpec,
+    TurnRequest,
 };
 use zf_host::ZeroFlowZpfHost;
 use zf_orchestrator::execenv::resolve_runtime_capability;
@@ -2394,7 +2413,7 @@ pub struct StudioCopilotSessionState {
     pub model_id: Option<String>,
     pub vendor_session_id: Option<String>,
     pub active_cancel: Option<Arc<watch::Sender<bool>>>,
-    pub active_runtime_session: Option<Arc<AgentSession>>,
+    pub active_runtime_session: Option<(Arc<AgentSession>, String)>,
     pub busy: bool,
     pub active_user_message: Option<String>,
     pub active_base_yaml: Option<String>,
@@ -2881,10 +2900,10 @@ pub async fn delete_studio_copilot_session(
     if let Some(cancel) = cancel_opt {
         let _ = cancel.send(true);
     }
-    if let Some(rt) = rt_opt {
+    if let Some((rt, turn_id)) = rt_opt {
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            rt.interrupt(zpf_sdk::InvokeOpts::default()),
+            rt.interrupt_turn(turn_id, false, zpf_sdk::InvokeOpts::default()),
         )
         .await;
     }
@@ -3960,6 +3979,15 @@ impl CopilotRuntimeAttemptOutcome {
     }
 }
 
+fn copilot_launch_err(msg: String) -> CopilotRuntimeAttemptOutcome {
+    CopilotRuntimeAttemptOutcome {
+        reply_buf: String::new(), final_summary: None, thinking_buf: String::new(),
+        thinking_duration_s: None, recorded_tools: Vec::new(), recorded_work: Vec::new(),
+        new_vendor_sid: None, interrupted: false, drain_error: None, runtime_failure: None,
+        launch_error: Some(msg), input_tokens: 0, output_tokens: 0, cache_read_tokens: 0,
+    }
+}
+
 /// 执行单次 Studio Copilot 运行时调用并消费流式事件，同时实时同步活跃内存缓冲。
 #[allow(clippy::too_many_arguments)]
 async fn execute_copilot_runtime_once(
@@ -3970,7 +3998,8 @@ async fn execute_copilot_runtime_once(
     session_id: &str,
     runtime_id: &str,
     model_id_opt: Option<String>,
-    exec_req: ExecRequest,
+    open_spec: SessionOpenSpec,
+    turn_req: TurnRequest,
 ) -> CopilotRuntimeAttemptOutcome {
     if let Ok(mut guard) = active_buffer.lock() {
         guard.reset_for_attempt(runtime_id, model_id_opt.clone());
@@ -3978,47 +4007,33 @@ async fn execute_copilot_runtime_once(
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let cancel_tx = Arc::new(cancel_tx);
 
-    let session = match adapter.execute(exec_req, InvokeOpts::default()).await {
+    let session = match adapter.open_session(open_spec, InvokeOpts::default()).await {
         Ok(WitResult::Ok(s)) => Arc::new(s),
         Ok(WitResult::Err(err)) => {
-            return CopilotRuntimeAttemptOutcome {
-                reply_buf: String::new(),
-                final_summary: None,
-                thinking_buf: String::new(),
-                thinking_duration_s: None,
-                recorded_tools: Vec::new(),
-                recorded_work: Vec::new(),
-                new_vendor_sid: None,
-                interrupted: false,
-                drain_error: None,
-                runtime_failure: None,
-                launch_error: Some(format!(
-                    "运行时 `{runtime_id}` 执行失败，已降级为确定性引擎（{err}）"
-                )),
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_read_tokens: 0,
-            };
+            return copilot_launch_err(format!("运行时 `{runtime_id}` 执行失败，已降级为确定性引擎（{err}）"));
         }
         Err(err) => {
-            return CopilotRuntimeAttemptOutcome {
-                reply_buf: String::new(),
-                final_summary: None,
-                thinking_buf: String::new(),
-                thinking_duration_s: None,
-                recorded_tools: Vec::new(),
-                recorded_work: Vec::new(),
-                new_vendor_sid: None,
-                interrupted: false,
-                drain_error: None,
-                runtime_failure: None,
-                launch_error: Some(format!(
-                    "启动运行时 `{runtime_id}` 失败，已降级为确定性引擎（{err}）"
-                )),
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_read_tokens: 0,
-            };
+            return copilot_launch_err(format!("启动运行时 `{runtime_id}` 失败，已降级为确定性引擎（{err}）"));
+        }
+    };
+
+    let rx = match session.events(InvokeOpts::default()).await {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = tokio::time::timeout(Duration::from_secs(3), session.close(InvokeOpts::default())).await;
+            return copilot_launch_err(format!("订阅运行时事件流失败: {err}"));
+        }
+    };
+
+    let turn_id = match session.start_turn(turn_req, InvokeOpts::default()).await {
+        Ok(WitResult::Ok(tid)) => tid,
+        Ok(WitResult::Err(err)) => {
+            let _ = tokio::time::timeout(Duration::from_secs(3), session.close(InvokeOpts::default())).await;
+            return copilot_launch_err(format!("运行时 `{runtime_id}` 启动回合失败，已降级为确定性引擎（{err}）"));
+        }
+        Err(err) => {
+            let _ = tokio::time::timeout(Duration::from_secs(3), session.close(InvokeOpts::default())).await;
+            return copilot_launch_err(format!("调用运行时 `{runtime_id}` 回合失败，已降级为确定性引擎（{err}）"));
         }
     };
 
@@ -4028,35 +4043,8 @@ async fn execute_copilot_runtime_once(
         let entry = map.entry(session_id.to_string()).or_default();
         entry.runtime_id = Some(runtime_id.to_string());
         entry.active_cancel = Some(Arc::clone(&cancel_tx));
-        entry.active_runtime_session = Some(Arc::clone(&session));
+        entry.active_runtime_session = Some((Arc::clone(&session), turn_id.clone()));
     }
-
-    let rx = match session.events(InvokeOpts::default()).await {
-        Ok(r) => r,
-        Err(err) => {
-            let mut map = sessions.lock().await;
-            if let Some(entry) = map.get_mut(session_id) {
-                entry.active_cancel = None;
-                entry.active_runtime_session = None;
-            }
-            return CopilotRuntimeAttemptOutcome {
-                reply_buf: String::new(),
-                final_summary: None,
-                thinking_buf: String::new(),
-                thinking_duration_s: None,
-                recorded_tools: Vec::new(),
-                recorded_work: Vec::new(),
-                new_vendor_sid: None,
-                interrupted: false,
-                drain_error: None,
-                runtime_failure: None,
-                launch_error: Some(format!("订阅运行时事件流失败: {err}")),
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_read_tokens: 0,
-            };
-        }
-    };
 
     let mut reply_buf = String::new();
     let mut final_summary: Option<String> = None;
@@ -4079,13 +4067,18 @@ async fn execute_copilot_runtime_once(
 
     let drain_res = drain_events_with_watchdog_cancelable(
         &session,
+        &turn_id,
         rx,
         cancel_rx.clone(),
         |ev| match ev {
             AgentEvent::SessionBound(sid) => {
                 new_vendor_sid = Some(sid.clone());
             }
-            AgentEvent::ThinkingDelta(t) => {
+            AgentEvent::PermissionRequested(_) | AgentEvent::UserInputRequested(_) => {
+                zf_orchestrator::spawn_reject_headless_interaction(&session, ev, "Studio Copilot 会话不支持交互式权限审批，已按 fail-closed 拒绝", "Studio Copilot 会话不支持交互式追问弹窗，请直接用文字提问");
+            }
+            AgentEvent::ThinkingDelta(chunk) if chunk.subagent_id.is_none() => {
+                let t = &chunk.delta;
                 if thinking_started_at.is_none() {
                     thinking_started_at = Some(Instant::now());
                 }
@@ -4120,7 +4113,8 @@ async fn execute_copilot_runtime_once(
                     },
                 );
             }
-            AgentEvent::TextDelta(t) => {
+            AgentEvent::TextDelta(chunk) if chunk.subagent_id.is_none() => {
+                let t = &chunk.delta;
                 if thinking_started_at.is_some() && thinking_ended_at.is_none() {
                     thinking_ended_at = Some(Instant::now());
                 }
@@ -4161,7 +4155,8 @@ async fn execute_copilot_runtime_once(
                     },
                 );
             }
-            AgentEvent::ToolStarted((cid, spec)) => {
+            AgentEvent::ToolStarted(ev) if ev.subagent_id.is_none() => {
+                let (cid, spec) = (&ev.call_id, &ev.spec_json);
                 if let Some(RecordedWorkEntry::Thinking { duration_s, .. }) =
                     recorded_work.last_mut()
                 {
@@ -4204,7 +4199,8 @@ async fn execute_copilot_runtime_once(
                     },
                 );
             }
-            AgentEvent::ToolFinished((cid, is_err, out)) => {
+            AgentEvent::ToolFinished(ev) if ev.subagent_id.is_none() => {
+                let (cid, is_err, out) = (&ev.call_id, &ev.is_error, &ev.output);
                 let dur_ms = tool_start_times
                     .remove(cid.as_str())
                     .map(|t| t.elapsed().as_millis() as u64);
@@ -4302,16 +4298,25 @@ async fn execute_copilot_runtime_once(
                 output_tokens = output_tokens.saturating_add(u.output_tokens);
                 cache_read_tokens = cache_read_tokens.saturating_add(u.cache_read_tokens);
             }
-            AgentEvent::Completed(sum) => {
-                final_summary = sum.clone();
+            AgentEvent::TurnCompleted(term)
+                if turn_id.is_empty() || term.turn_id.is_empty() || term.turn_id == turn_id =>
+            {
+                final_summary = term.summary.clone();
             }
-            AgentEvent::Failed(f) => {
-                runtime_failure = Some(f.clone());
+            AgentEvent::TurnFailed(term)
+                if turn_id.is_empty() || term.turn_id.is_empty() || term.turn_id == turn_id =>
+            {
+                runtime_failure = Some(term.error.clone().unwrap_or_else(|| "未知运行时错误".into()));
+            }
+            AgentEvent::SessionEnded(Some(err)) if !err.trim().is_empty() => {
+                runtime_failure.get_or_insert_with(|| format!("Runtime 会话意外终止: {err}"));
             }
             _ => {}
         },
     )
     .await;
+
+    let _ = tokio::time::timeout(Duration::from_secs(3), session.close(InvokeOpts::default())).await;
 
     let interrupted = matches!(drain_res, Err(WatchdogError::Cancelled)) || *cancel_rx.borrow();
     let drain_error = match drain_res {
@@ -4719,51 +4724,49 @@ async fn run_studio_copilot_chat_inner(
         skills_flat_dir.as_deref(),
     );
 
-    let build_exec_req = |handoff: Option<&str>, resume_sid: Option<String>| -> ExecRequest {
+    let build_turn = |handoff: Option<&str>, resume_sid: Option<String>| -> (SessionOpenSpec, TurnRequest) {
         let prompt = match handoff {
             Some(block) if !block.trim().is_empty() => format!("{block}\n\n{base_prompt_text}"),
             _ => base_prompt_text.clone(),
         };
-        ExecRequest {
+        let open_spec = SessionOpenSpec {
             cwd: ws.session_dir.display().to_string(),
             stage_dir: stage_dir.display().to_string(),
             model: model.clone(),
             reasoning_effort: effort.clone(),
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: Vec::new(),
             binary_path: cfg.binary_path.clone(),
             extra_args: cfg.extra_args.clone(),
             system_prompt: ws.system_prompt.clone(),
-            prompt,
-            attachments: exec_attachments.clone(),
             env: env.clone(),
             mcp_servers: mcp_servers.clone(),
             hooks: hooks.clone(),
             skill_roots: skill_roots.clone(),
             // Studio Copilot 运行于独立内置工作区 `ws.session_dir`：保持允许 Shell 与文件读写，同时禁用原生提问工具并注入 `zf` 路径
             tool_policy: ToolPolicySpec {
-                allow_shell: true,
-                allow_file_write: true,
-                allowed_tools: Vec::new(),
-                disallowed_tools: disallowed_tools.clone(),
-                zf_bin_path: zf_bin.clone(),
+                allow_shell: true, allow_file_write: true, allowed_tools: Vec::new(),
+                disallowed_tools: disallowed_tools.clone(), zf_bin_path: zf_bin.clone(),
             },
             resume_session_id: resume_sid,
-        }
+        };
+        let turn_req = TurnRequest {
+            prompt, attachments: exec_attachments.clone(), model_override: None,
+            reasoning_effort_override: None, permission_mode_override: None,
+            interaction_mode_override: None, system_note: None,
+        };
+        (open_spec, turn_req)
     };
 
-    let first_req = build_exec_req(launch_ctx.handoff_block.as_deref(), resume_session_id.clone());
-    let mut active_prompt_text = first_req.prompt.clone();
+    let (first_open, first_turn) = build_turn(launch_ctx.handoff_block.as_deref(), resume_session_id.clone());
+    let mut active_prompt_text = first_turn.prompt.clone();
     let mut used_resume_sid = resume_session_id.clone();
     let mut runtime_switch = launch_ctx.runtime_switch.clone();
 
     let mut outcome = execute_copilot_runtime_once(
-        &adapter,
-        event_tx,
-        sessions,
-        active_buffer,
-        &req.session_id,
-        &cfg.runtime_id,
-        model_id_opt.clone(),
-        first_req,
+        &adapter, event_tx, sessions, active_buffer, &req.session_id,
+        &cfg.runtime_id, model_id_opt.clone(), first_open, first_turn,
     )
     .await;
 
@@ -4801,19 +4804,13 @@ async fn run_studio_copilot_chat_inner(
             None => (None, None),
         };
 
-        let retry_req = build_exec_req(fallback_handoff.as_deref(), None);
-        active_prompt_text = retry_req.prompt.clone();
+        let (retry_open, retry_turn) = build_turn(fallback_handoff.as_deref(), None);
+        active_prompt_text = retry_turn.prompt.clone();
         used_resume_sid = None;
 
         let retry_outcome = execute_copilot_runtime_once(
-            &adapter,
-            event_tx,
-            sessions,
-            active_buffer,
-            &req.session_id,
-            &cfg.runtime_id,
-            model_id_opt.clone(),
-            retry_req,
+            &adapter, event_tx, sessions, active_buffer, &req.session_id,
+            &cfg.runtime_id, model_id_opt.clone(), retry_open, retry_turn,
         )
         .await;
 

@@ -16,6 +16,8 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../../api";
+import { useI18n } from "../../i18n";
+import { useImeCompositionGuard } from "../../utils/ime";
 import {
   LOCAL_HOST_ID,
   type ApprovalKind,
@@ -24,6 +26,8 @@ import {
   type DraftInlineComment,
   type HostId,
   type InlineCommentThread,
+  type PermissionReplyDecision,
+  type RuntimePermissionRequestPayload,
 } from "../../types";
 import {
   AskQuestionPanel,
@@ -31,6 +35,12 @@ import {
 } from "../approvals/AskQuestionPanel";
 import { GerritArtifactReviewer } from "../review/GerritArtifactReviewer";
 import { Button, Card, Input, Modal } from "../ui";
+import { MarkdownContent } from "./MarkdownContent";
+import {
+  makeFlowSessionKey,
+  removeFlowPendingPermission,
+  useFlowSession,
+} from "./flowSessionStore";
 
 interface Props {
   /** 所属主机 ID（默认 `"local"`，远端严格走 `api.forHost(hostId)`） */
@@ -45,6 +55,8 @@ interface Props {
   permissionScopeMode?: "workflow" | "session";
   /** 非工作流会话可隐藏 `_orchestrator` / `studio-copilot` 内部节点标识 */
   hideNodeBadge?: boolean;
+  /** 点击子代理上浮审批卡片的「查看明细」回调 */
+  onInspectSubagent?: (subagentId: string) => void;
 }
 
 const KIND_META: Record<ApprovalKind, { label: string; tone: "accent" | "warn" | "info" }> = {
@@ -64,10 +76,14 @@ export function InlineApprovalDock({
   onSubmitVerdict,
   permissionScopeMode = "workflow",
   hideNodeBadge = false,
+  onInspectSubagent,
 }: Props) {
+  const { t } = useI18n();
+  const feedbackIme = useImeCompositionGuard();
   const pending = approvals.filter((a) => a.status === "pending");
   const [index, setIndex] = useState(0);
   const [reviewComment, setReviewComment] = useState("");
+  const [permFeedback, setPermFeedback] = useState("");
   const [showDiff, setShowDiff] = useState(false);
   const [diffText, setDiffText] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -86,11 +102,18 @@ export function InlineApprovalDock({
 
   const safeIndex = pending.length > 0 ? Math.min(index, pending.length - 1) : 0;
   const active = pending[safeIndex] ?? null;
+  const activeSessionKey = active ? makeFlowSessionKey(hostId, active.flow_id) : "";
+  const sessionSnap = useFlowSession(activeSessionKey);
+  const runtimePerm: RuntimePermissionRequestPayload | null =
+    active && active.kind === "permission"
+      ? sessionSnap.pendingPermissions[active.approval_id] ?? null
+      : null;
 
   useEffect(() => {
     if (!active) return;
     setErrorMsg(null);
     setReviewComment("");
+    setPermFeedback("");
     setShowDiff(false);
     setDiffText(null);
     setReviewModalOpen(false);
@@ -207,6 +230,71 @@ export function InlineApprovalDock({
     }
   };
 
+  const submitRuntimePermission = async (
+    decision: PermissionReplyDecision,
+    feedback?: string
+  ): Promise<boolean> => {
+    setSubmitting(true);
+    setErrorMsg(null);
+    try {
+      await api
+        .forHost(hostId)
+        .respondRuntimePermission(active.flow_id, active.approval_id, decision, feedback);
+      removeFlowPendingPermission(activeSessionKey, active.approval_id);
+      await onResolved();
+      return true;
+    } catch (e) {
+      setErrorMsg(String(e));
+      return false;
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const permPayload = active.payload.kind === "permission" ? active.payload : null;
+  const effectiveSource = permPayload?.source ?? null;
+  const hasDestructiveReasonPrefix = Boolean(
+    permPayload?.reason?.startsWith("[高危红线]")
+  );
+  const isDestructivePerm =
+    active.kind === "permission" &&
+    Boolean(
+      runtimePerm?.is_destructive ||
+        permPayload?.is_destructive ||
+        hasDestructiveReasonPrefix
+    );
+  const allowSessionGrant = isDestructivePerm
+    ? false
+    : runtimePerm
+      ? runtimePerm.allow_session_grant
+      : permPayload?.allow_session_grant !== false;
+  const permSubagentId =
+    runtimePerm?.subagent_id?.trim() || permPayload?.subagent_id?.trim() || null;
+  const permSubagentTitle =
+    runtimePerm?.subagent_title?.trim() ||
+    permPayload?.subagent_title?.trim() ||
+    permSubagentId;
+  const permPlanMarkdown =
+    runtimePerm?.plan_markdown?.trim() || permPayload?.plan_markdown?.trim() || null;
+  const useRuntimePermissionRpc =
+    Boolean(runtimePerm) ||
+    effectiveSource === "runtime_native" ||
+    effectiveSource === "hook_pre_tool";
+  const trimmedPermFeedback = permFeedback.trim();
+  const hasPermFeedback = trimmedPermFeedback.length > 0;
+  const dockToneClass = isDestructivePerm ? "is-tone-err" : `is-tone-${meta.tone}`;
+
+  const submitPermDeny = () => {
+    if (useRuntimePermissionRpc) {
+      void submitRuntimePermission("deny", hasPermFeedback ? trimmedPermFeedback : undefined);
+      return;
+    }
+    void submit({
+      verdict: "deny",
+      reason: hasPermFeedback ? trimmedPermFeedback : "人工拒绝授权",
+    });
+  };
+
   const handleToggleDiff = async () => {
     if (active.payload.kind !== "artifact_review") return;
     if (showDiff) {
@@ -237,7 +325,7 @@ export function InlineApprovalDock({
         variant="elevated"
         padding="none"
         radius="lg"
-        className={`zf-inline-approval-dock is-tone-${meta.tone}${
+        className={`zf-inline-approval-dock ${dockToneClass}${
           collapsed ? " is-collapsed" : ""
         }`}
         role="region"
@@ -259,6 +347,11 @@ export function InlineApprovalDock({
               <FileCode2 size={13} strokeWidth={1.5} />
             )}
             <span className="zf-inline-approval-kind">{meta.label}</span>
+            {isDestructivePerm && (
+              <span className="zf-inline-perm-tag is-danger">
+                {t("permission.destructiveTag")}
+              </span>
+            )}
             {!hideNodeBadge && (
               <code className="zf-inline-approval-node">{active.node_key}</code>
             )}
@@ -342,59 +435,117 @@ export function InlineApprovalDock({
 
         {active.payload.kind === "permission" && (
           <>
+            {permSubagentId && (
+              <div className="zf-inline-perm-subagent-row">
+                <span
+                  className="zf-inline-perm-subagent-label"
+                  title={permSubagentTitle ?? permSubagentId}
+                >
+                  {t("permission.fromSubagent", { title: permSubagentTitle ?? permSubagentId })}
+                </span>
+                {onInspectSubagent && (
+                  <button
+                    type="button"
+                    className="zf-inline-subagent-btn"
+                    onClick={() => onInspectSubagent(permSubagentId)}
+                  >
+                    {t("subagent.openDetails")}
+                  </button>
+                )}
+              </div>
+            )}
             <div className="zf-inline-approval-title">{active.payload.title}</div>
             <div className="zf-inline-perm-meta">
               <span>操作：<code>{active.payload.action}</code></span>
               <span>资源：<code>{active.payload.resource}</code></span>
             </div>
+            {permPlanMarkdown && (
+              <div className="zf-inline-perm-plan">
+                <MarkdownContent content={permPlanMarkdown} compact variant="document" />
+              </div>
+            )}
             {active.payload.reason && (
               <div className="zf-inline-approval-desc">{active.payload.reason}</div>
             )}
+            <input
+              type="text"
+              className="zf-inline-input"
+              placeholder={t("permission.feedbackPlaceholder")}
+              value={permFeedback}
+              onChange={(e) => setPermFeedback(e.target.value)}
+              onCompositionStart={feedbackIme.onCompositionStart}
+              onCompositionEnd={feedbackIme.onCompositionEnd}
+              onKeyDown={(e) => {
+                if (feedbackIme.isImeEvent(e)) return;
+                if (e.key === "Enter" && !e.shiftKey && hasPermFeedback && !submitting) {
+                  e.preventDefault();
+                  submitPermDeny();
+                }
+              }}
+            />
             <div className="zf-inline-approval-actions">
               <button
                 type="button"
                 className="zf-inline-act-btn is-success"
                 disabled={submitting}
-                onClick={() => void submit({ verdict: "allow_once" })}
+                onClick={() => {
+                  if (useRuntimePermissionRpc) {
+                    void submitRuntimePermission("allow_once");
+                  } else {
+                    void submit({ verdict: "allow_once" });
+                  }
+                }}
               >
-                <CheckCircle2 size={13} /> 允许本次
+                <CheckCircle2 size={13} strokeWidth={1.5} aria-hidden="true" />{" "}
+                {t("permission.allowOnce")}
               </button>
-              {permissionScopeMode === "workflow" ? (
-                <>
+              {allowSessionGrant &&
+                (useRuntimePermissionRpc ? (
                   <button
                     type="button"
                     className="zf-inline-act-btn is-secondary"
                     disabled={submitting}
-                    onClick={() => void submit({ verdict: "allow_for_node" })}
+                    onClick={() => void submitRuntimePermission("allow_session")}
                   >
-                    本节点允许
+                    {t("permission.allowSession")}
                   </button>
+                ) : permissionScopeMode === "workflow" ? (
+                  <>
+                    <button
+                      type="button"
+                      className="zf-inline-act-btn is-secondary"
+                      disabled={submitting}
+                      onClick={() => void submit({ verdict: "allow_for_node" })}
+                    >
+                      本节点允许
+                    </button>
+                    <button
+                      type="button"
+                      className="zf-inline-act-btn is-secondary"
+                      disabled={submitting}
+                      onClick={() => void submit({ verdict: "allow_for_flow" })}
+                    >
+                      本工作流允许
+                    </button>
+                  </>
+                ) : (
                   <button
                     type="button"
                     className="zf-inline-act-btn is-secondary"
                     disabled={submitting}
                     onClick={() => void submit({ verdict: "allow_for_flow" })}
                   >
-                    本工作流允许
+                    {t("permission.allowSession")}
                   </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="zf-inline-act-btn is-secondary"
-                  disabled={submitting}
-                  onClick={() => void submit({ verdict: "allow_for_flow" })}
-                >
-                  本会话允许
-                </button>
-              )}
+                ))}
               <button
                 type="button"
-                className="zf-inline-act-btn is-danger"
+                className={`zf-inline-act-btn ${hasPermFeedback ? "is-feedback" : "is-danger"}`}
                 disabled={submitting}
-                onClick={() => void submit({ verdict: "deny", reason: "人工拒绝授权" })}
+                onClick={submitPermDeny}
               >
-                <XCircle size={13} /> 拒绝
+                <XCircle size={13} strokeWidth={1.5} aria-hidden="true" />{" "}
+                {hasPermFeedback ? t("permission.sendFeedback") : t("permission.deny")}
               </button>
             </div>
           </>

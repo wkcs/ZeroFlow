@@ -15,8 +15,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, McpServerSpec, McpTransport, ModelDescriptor, TokenUsage,
-    ToolPolicySpec,
+    AgentEvent, AttachmentItem, McpServerSpec, McpTransport, ModelDescriptor,
+    PermissionModeDescriptor, SlashCommandDescriptor, TextChunkEvent, TokenUsage,
+    ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent, TurnTerminalEvent,
 };
 
 use crate::proc::{configure_isolated_command, kill_process_tree};
@@ -40,7 +41,7 @@ pub struct AcpLaunchConfig {
 }
 
 /// 内部 RPC 调用错误分类：区分服务端业务错误与传输/超时中断。
-enum RpcError {
+pub(crate) enum RpcError {
     /// 服务端返回的 JSON-RPC error 对象（如方法不支持、会话不存在）。
     Server(String),
     /// 通道关闭、写入失败或调用超时等传输层错误。
@@ -48,7 +49,7 @@ enum RpcError {
 }
 
 impl RpcError {
-    fn into_message(self) -> String {
+    pub(crate) fn into_message(self) -> String {
         match self {
             Self::Server(msg) | Self::Transport(msg) => msg,
         }
@@ -56,14 +57,14 @@ impl RpcError {
 }
 
 /// 待决 RPC 请求表与连接关闭状态，确保通道断开或进程退出时立即唤醒所有等待方。
-struct PendingState {
-    closed: bool,
-    close_reason: Option<String>,
-    waiters: HashMap<u64, oneshot::Sender<std::result::Result<Value, RpcError>>>,
+pub(crate) struct PendingState {
+    pub(crate) closed: bool,
+    pub(crate) close_reason: Option<String>,
+    pub(crate) waiters: HashMap<u64, oneshot::Sender<std::result::Result<Value, RpcError>>>,
 }
 
 impl PendingState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             closed: false,
             close_reason: None,
@@ -71,7 +72,7 @@ impl PendingState {
         }
     }
 
-    fn close_and_drain(&mut self, reason: String) {
+    pub(crate) fn close_and_drain(&mut self, reason: String) {
         if !self.closed {
             self.closed = true;
             self.close_reason = Some(reason.clone());
@@ -111,7 +112,7 @@ pub struct AcpSessionHandle {
 }
 
 /// RAII 作用域清理守卫：无论 `session/new` / `session/load` 成功、失败还是被取消，离开作用域必定执行清理。
-struct ScopeCleanup(Option<Box<dyn FnOnce() + Send>>);
+pub(crate) struct ScopeCleanup(pub(crate) Option<Box<dyn FnOnce() + Send>>);
 
 impl Drop for ScopeCleanup {
     fn drop(&mut self) {
@@ -756,15 +757,9 @@ impl AcpSessionHandle {
             let result = rx.await;
             active_prompts.fetch_sub(1, Ordering::SeqCst);
             match result {
-                Ok(Ok(_)) => {
-                    let _ = ev_tx.send(AgentEvent::Completed(None));
-                }
-                Ok(Err(err)) => {
-                    let _ = ev_tx.send(AgentEvent::Failed(err.into_message()));
-                }
-                Err(_) => {
-                    let _ = ev_tx.send(AgentEvent::Failed("ACP 通道意外关闭".into()));
-                }
+                Ok(Ok(_)) => { let _ = ev_tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent { turn_id: String::new(), summary: None, error: None, interrupted: false })); }
+                Ok(Err(err)) => { let _ = ev_tx.send(AgentEvent::TurnFailed(TurnTerminalEvent { turn_id: String::new(), summary: None, error: Some(err.into_message()), interrupted: false })); }
+                Err(_) => { let _ = ev_tx.send(AgentEvent::TurnFailed(TurnTerminalEvent { turn_id: String::new(), summary: None, error: Some("ACP 通道意外关闭".into()), interrupted: false })); }
             }
         });
         Ok(())
@@ -861,7 +856,7 @@ impl AcpSessionHandle {
     }
 }
 
-async fn write_json_line(
+pub(crate) async fn write_json_line(
     stdin: &Arc<Mutex<Option<ChildStdin>>>,
     payload: &Value,
 ) -> std::result::Result<(), String> {
@@ -875,7 +870,7 @@ async fn write_json_line(
     w.flush().await.map_err(|e| e.to_string())
 }
 
-fn build_prompt_blocks(message: String, attachments: Vec<AttachmentItem>) -> Vec<Value> {
+pub(crate) fn build_prompt_blocks(message: String, attachments: Vec<AttachmentItem>) -> Vec<Value> {
     let mut prompt_blocks = vec![json!({ "type": "text", "text": message })];
     for att in attachments {
         prompt_blocks.push(json!({
@@ -889,7 +884,7 @@ fn build_prompt_blocks(message: String, attachments: Vec<AttachmentItem>) -> Vec
 }
 
 /// 判断 `initialize.authMethods` 是否需要前置执行 `authenticate`（如 Antigravity ACP）。
-fn select_acp_auto_auth_method(
+pub(crate) fn select_acp_auto_auth_method(
     init_result: &Value,
     env: &[(String, String)],
 ) -> Option<&'static str> {
@@ -914,7 +909,7 @@ fn select_acp_auto_auth_method(
     None
 }
 
-fn available_models_contains(result: &Value, target: &str) -> bool {
+pub(crate) fn available_models_contains(result: &Value, target: &str) -> bool {
     result
         .pointer("/models/availableModels")
         .or_else(|| result.pointer("/models/available_models"))
@@ -944,7 +939,7 @@ fn config_options_contain_value(items: &[Value], target: &str) -> bool {
 
 /// 从 `session/new`、`session/load` 或 `session/set_config_option` 响应的 `configOptions` 中查找模型配置项。
 /// 返回 `(config_id, current_value, options_contains_target)`，以便在目标模型仅存在于 `models.availableModels` 时回退 `session/set_model`。
-fn find_model_config_option(result: &Value, target_model: &str) -> Option<(String, Option<String>, bool)> {
+pub(crate) fn find_model_config_option(result: &Value, target_model: &str) -> Option<(String, Option<String>, bool)> {
     let options = result.get("configOptions").and_then(Value::as_array)?;
     let opt = options
         .iter()
@@ -971,7 +966,7 @@ fn find_model_config_option(result: &Value, target_model: &str) -> Option<(Strin
 }
 
 /// 从 `configOptions` 中查找思考等级配置项（优先 `category == "thought_level"`，其次 `id == "effort"`）。
-fn find_effort_config_option(result: &Value) -> Option<(String, Option<String>)> {
+pub(crate) fn find_effort_config_option(result: &Value) -> Option<(String, Option<String>)> {
     let options = result.get("configOptions").and_then(Value::as_array)?;
     let opt = options
         .iter()
@@ -992,7 +987,7 @@ fn find_effort_config_option(result: &Value) -> Option<(String, Option<String>)>
     Some((id.to_string(), current))
 }
 
-fn is_method_not_found_error(msg: &str) -> bool {
+pub(crate) fn is_method_not_found_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("method not found") || lower.contains("-32601")
 }
@@ -1000,21 +995,21 @@ fn is_method_not_found_error(msg: &str) -> bool {
 /// 单个 ACP 工具调用的增量状态缓存：用于合并 OpenCode 2.x 等流式发送的
 /// `tool_call (pending)` -> `tool_call_update (in_progress)` -> `tool_call_update (completed)` 事件。
 #[derive(Debug, Default, Clone)]
-struct AcpToolCallState {
-    name: Option<String>,
-    title: Option<String>,
-    kind: Option<String>,
-    status: Option<String>,
-    raw_input: Option<Value>,
-    locations: Vec<String>,
-    content_items: Vec<Value>,
-    raw_output: Option<Value>,
-    started_emitted: bool,
-    finished_emitted: bool,
+pub(crate) struct AcpToolCallState {
+    pub(crate) name: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) kind: Option<String>,
+    pub(crate) status: Option<String>,
+    pub(crate) raw_input: Option<Value>,
+    pub(crate) locations: Vec<String>,
+    pub(crate) content_items: Vec<Value>,
+    pub(crate) raw_output: Option<Value>,
+    pub(crate) started_emitted: bool,
+    pub(crate) finished_emitted: bool,
 }
 
 impl AcpToolCallState {
-    fn merge_update(&mut self, update: &Value) {
+    pub(crate) fn merge_update(&mut self, update: &Value) {
         if let Some(s) = update
             .get("name")
             .and_then(Value::as_str)
@@ -1096,7 +1091,7 @@ impl AcpToolCallState {
         }
     }
 
-    fn has_meaningful_input(&self) -> bool {
+    pub(crate) fn has_meaningful_input(&self) -> bool {
         let Some(input) = self.raw_input.as_ref() else {
             return false;
         };
@@ -1119,7 +1114,7 @@ impl AcpToolCallState {
         }
     }
 
-    fn has_distinct_title(&self) -> bool {
+    pub(crate) fn has_distinct_title(&self) -> bool {
         let Some(title) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
         };
@@ -1155,7 +1150,7 @@ impl AcpToolCallState {
         "tool".to_string()
     }
 
-    fn format_tool_spec(&self) -> String {
+    pub(crate) fn format_tool_spec(&self) -> String {
         let tool_name = self.tool_display_name();
         let detail = self.extract_primary_detail(&tool_name);
         match detail {
@@ -1267,7 +1262,7 @@ impl AcpToolCallState {
         self.locations.first().cloned()
     }
 
-    fn format_tool_output(&self, is_err: bool) -> String {
+    pub(crate) fn format_tool_output(&self, is_err: bool) -> String {
         let mut parts: Vec<String> = Vec::new();
         for item in &self.content_items {
             if let Some(text) = format_acp_content_item(item) {
@@ -1431,12 +1426,12 @@ fn handle_session_update(
     match kind {
         "agent_message_chunk" => {
             if let Some(t) = update.pointer("/content/text").and_then(|v| v.as_str()) {
-                let _ = tx.send(AgentEvent::TextDelta(t.to_string()));
+                let _ = tx.send(AgentEvent::TextDelta(TextChunkEvent { turn_id: String::new(), subagent_id: None, delta: t.to_string() }));
             }
         }
         "agent_thought_chunk" => {
             if let Some(t) = update.pointer("/content/text").and_then(|v| v.as_str()) {
-                let _ = tx.send(AgentEvent::ThinkingDelta(t.to_string()));
+                let _ = tx.send(AgentEvent::ThinkingDelta(TextChunkEvent { turn_id: String::new(), subagent_id: None, delta: t.to_string() }));
             }
         }
         "tool_call" | "tool_call_update" => {
@@ -1461,14 +1456,14 @@ fn handle_session_update(
 
             if !entry.started_emitted && ready_to_start {
                 let spec = entry.format_tool_spec();
-                let _ = tx.send(AgentEvent::ToolStarted((cid.clone(), spec)));
+                let _ = tx.send(AgentEvent::ToolStarted(ToolStartedEvent { turn_id: String::new(), subagent_id: None, call_id: cid.clone(), spec_json: spec }));
                 entry.started_emitted = true;
             }
 
             if is_terminal && !entry.finished_emitted {
                 let is_err = status == "failed";
                 let out = entry.format_tool_output(is_err);
-                let _ = tx.send(AgentEvent::ToolFinished((cid.clone(), is_err, out)));
+                let _ = tx.send(AgentEvent::ToolFinished(ToolFinishedEvent { turn_id: String::new(), subagent_id: None, call_id: cid.clone(), is_error: is_err, output: out }));
                 entry.finished_emitted = true;
                 tool_states.remove(&cid);
             }
@@ -1501,7 +1496,7 @@ fn matches_any_ci(value: &str, candidates: &[&str]) -> bool {
 }
 
 /// 判定 ACP 工具调用是否属于 Shell/终端命令执行类工具。
-fn is_shell_tool_call(tool_title: &str, tool_kind: &str) -> bool {
+pub(crate) fn is_shell_tool_call(tool_title: &str, tool_kind: &str) -> bool {
     tool_kind.eq_ignore_ascii_case("execute")
         || matches_any_ci(
             tool_title,
@@ -1518,7 +1513,7 @@ fn is_shell_tool_call(tool_title: &str, tool_kind: &str) -> bool {
 }
 
 /// 判定 ACP 工具调用是否属于文件写入/修改/删除类工具。
-fn is_file_write_tool_call(tool_title: &str, tool_kind: &str) -> bool {
+pub(crate) fn is_file_write_tool_call(tool_title: &str, tool_kind: &str) -> bool {
     matches_any_ci(tool_kind, &["edit", "delete", "move"])
         || matches_any_ci(
             tool_title,
@@ -1536,7 +1531,7 @@ fn is_file_write_tool_call(tool_title: &str, tool_kind: &str) -> bool {
 }
 
 /// 从 ACP `toolCall.rawInput` 或 `toolCall.title` 提取待执行的 Shell 命令行，用于 `zf-only` 词法校验。
-fn extract_acp_shell_command(raw_input: &Value, tool_title: &str) -> Option<String> {
+pub(crate) fn extract_acp_shell_command(raw_input: &Value, tool_title: &str) -> Option<String> {
     if let Some(obj) = raw_input.as_object() {
         for key in ["command", "cmd", "script", "CommandLine", "input"] {
             if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
@@ -1614,25 +1609,9 @@ async fn evaluate_acp_permission(
         .unwrap_or_else(|| json!({}));
 
     let zf_bin_trimmed = policy.zf_bin_path.trim();
-    let zf_bin_opt = (!zf_bin_trimmed.is_empty()).then_some(zf_bin_trimmed);
 
-    // 1. 强策略门禁：allow_shell == false 遵循 ZeroFlow 全链路 zf-only 语义（允许单条 zf CLI，拒绝其余与链式拼接）
-    if !policy.allow_shell && is_shell_tool_call(tool_title, tool_kind) {
-        let is_valid_zf_only = extract_acp_shell_command(&raw_input, tool_title)
-            .is_some_and(|cmd| zf_contracts::hook_rules::shell_is_zf_only_command(&cmd, zf_bin_opt));
-        if !is_valid_zf_only {
-            return pick_option(false);
-        }
-    }
-    if !policy.allow_file_write && is_file_write_tool_call(tool_title, tool_kind) {
-        return pick_option(false);
-    }
-
-    // 2. 显式禁用工具列表（同时匹配 title 与 kind，零子进程开销）
-    if policy.disallowed_tools.iter().any(|d| {
-        (!tool_title.is_empty() && d.eq_ignore_ascii_case(tool_title))
-            || (!tool_kind.is_empty() && d.eq_ignore_ascii_case(tool_kind))
-    }) {
+    // 1. 强策略门禁与显式禁用工具列表（与 ACP v3 共用 fail-closed 硬拒规则）
+    if crate::acp_modes::check_acp_tool_policy_hard_deny(params, policy).is_some() {
         return pick_option(false);
     }
 
@@ -1733,6 +1712,10 @@ pub struct AcpCatalogProbeResult {
     pub models: Vec<ModelDescriptor>,
     pub supports_load_session: bool,
     pub supports_reasoning_effort: bool,
+    pub permission_modes: Vec<PermissionModeDescriptor>,
+    pub default_permission_mode: Option<String>,
+    pub supports_steering: bool,
+    pub slash_commands: Vec<SlashCommandDescriptor>,
 }
 
 async fn acp_probe_rpc(
@@ -1741,6 +1724,7 @@ async fn acp_probe_rpc(
     id: u64,
     method: &str,
     params: Value,
+    collected_commands: &mut Vec<SlashCommandDescriptor>,
 ) -> Option<Value> {
     let payload = json!({
         "jsonrpc": "2.0",
@@ -1760,6 +1744,19 @@ async fn acp_probe_rpc(
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
+        if val.get("method").and_then(Value::as_str) == Some("session/update") {
+            if let Some(upd) = val.pointer("/params/update") {
+                if upd.get("sessionUpdate").and_then(Value::as_str)
+                    == Some("available_commands_update")
+                {
+                    let cmds = crate::acp_subagent::parse_available_commands_update(upd);
+                    if !cmds.is_empty() {
+                        *collected_commands = cmds;
+                    }
+                }
+            }
+            continue;
+        }
         if val.get("id").and_then(Value::as_u64) == Some(id) {
             if val.get("error").is_some_and(|e| !e.is_null()) {
                 return None;
@@ -1819,8 +1816,7 @@ fn collect_acp_config_model_options(
             context_window: 0,
             description,
             is_default: current_value == Some(id),
-            default_reasoning_effort: default_effort.map(ToString::to_string),
-            supported_reasoning_efforts: supported_efforts.to_vec(),
+            default_reasoning_effort: default_effort.map(ToString::to_string), supported_reasoning_efforts: supported_efforts.to_vec(), options: Vec::new(),
         });
     }
 }
@@ -1904,8 +1900,7 @@ fn parse_acp_available_models_block(block: &Value) -> Vec<ModelDescriptor> {
             context_window,
             description,
             is_default: current_id == Some(id),
-            default_reasoning_effort,
-            supported_reasoning_efforts,
+            default_reasoning_effort, supported_reasoning_efforts, options: Vec::new(),
         });
     }
     out
@@ -2003,6 +1998,7 @@ pub async fn probe_acp_catalog(
     let mut lines = BufReader::new(stdout).lines();
 
     let probe_fut = async {
+        let mut slash_commands = Vec::new();
         let init_res = acp_probe_rpc(
             &mut stdin,
             &mut lines,
@@ -2015,6 +2011,7 @@ pub async fn probe_acp_catalog(
                     "terminal": false
                 }
             }),
+            &mut slash_commands,
         )
         .await?;
 
@@ -2030,8 +2027,14 @@ pub async fn probe_acp_catalog(
             .or_else(|| init_res.pointer("/agentCapabilities/load_session"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let supports_steering = init_res
+            .pointer("/_meta/steering/supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let can_delete_session = init_res
+            .pointer("/agentCapabilities/sessionCapabilities/delete")
+            .is_some();
 
-        // 优先从 initialize._meta.modelState 提取（如 Grok Build 直接在握手响应返回完整模型目录与思考等级）
         let mut models = init_res
             .pointer("/_meta/modelState")
             .map(parse_acp_available_models_block)
@@ -2039,8 +2042,14 @@ pub async fn probe_acp_catalog(
         let mut supports_reasoning_effort = models
             .iter()
             .any(|m| !m.supported_reasoning_efforts.is_empty());
+        let (mut permission_modes, mut default_permission_mode) =
+            crate::acp_modes::extract_acp_permission_modes(
+                &init_res,
+                &[],
+                zf_contracts::zeroflow_runtime::types::PermissionEnforcement::Hybrid,
+            );
 
-        if models.is_empty() {
+        if models.is_empty() || permission_modes.is_empty() {
             if let Some(auth_id) = select_acp_auto_auth_method(&init_res, env) {
                 let _ = acp_probe_rpc(
                     &mut stdin,
@@ -2048,6 +2057,7 @@ pub async fn probe_acp_catalog(
                     10,
                     "authenticate",
                     json!({ "methodId": auth_id }),
+                    &mut slash_commands,
                 )
                 .await;
             }
@@ -2057,38 +2067,55 @@ pub async fn probe_acp_catalog(
                 &mut lines,
                 2,
                 "session/new",
-                json!({
-                    "cwd": probe_cwd,
-                    "mcpServers": [],
-                }),
+                json!({ "cwd": probe_cwd, "mcpServers": [] }),
+                &mut slash_commands,
             )
             .await
             {
-                let (cfg_models, cfg_has_effort) = parse_acp_config_options_catalog(&new_res);
-                let avail_models = new_res
-                    .get("models")
-                    .map(parse_acp_available_models_block)
-                    .unwrap_or_default();
-                if !avail_models.is_empty() && avail_models.len() >= cfg_models.len() {
-                    models = avail_models;
-                    supports_reasoning_effort = supports_reasoning_effort
-                        || cfg_has_effort
-                        || models
-                            .iter()
-                            .any(|m| !m.supported_reasoning_efforts.is_empty());
-                } else if !cfg_models.is_empty() {
-                    models = cfg_models;
-                    supports_reasoning_effort = supports_reasoning_effort || cfg_has_effort;
+                if models.is_empty() {
+                    let (cfg_models, cfg_has_effort) = parse_acp_config_options_catalog(&new_res);
+                    let avail_models = new_res
+                        .get("models")
+                        .map(parse_acp_available_models_block)
+                        .unwrap_or_default();
+                    if !avail_models.is_empty() && avail_models.len() >= cfg_models.len() {
+                        models = avail_models;
+                        supports_reasoning_effort = supports_reasoning_effort
+                            || cfg_has_effort
+                            || models
+                                .iter()
+                                .any(|m| !m.supported_reasoning_efforts.is_empty());
+                    } else if !cfg_models.is_empty() {
+                        models = cfg_models;
+                        supports_reasoning_effort = supports_reasoning_effort || cfg_has_effort;
+                    }
+                }
+                if permission_modes.is_empty() {
+                    let (new_modes, new_def) = crate::acp_modes::extract_acp_permission_modes(
+                        &new_res,
+                        &[],
+                        zf_contracts::zeroflow_runtime::types::PermissionEnforcement::Hybrid,
+                    );
+                    if !new_modes.is_empty() {
+                        permission_modes = new_modes;
+                        default_permission_mode = new_def;
+                    }
                 }
                 if let Some(sid) = new_res.get("sessionId").and_then(Value::as_str) {
+                    let close_method = if can_delete_session {
+                        "session/delete"
+                    } else {
+                        "session/close"
+                    };
                     let _ = tokio::time::timeout(
                         Duration::from_millis(300),
                         acp_probe_rpc(
                             &mut stdin,
                             &mut lines,
                             3,
-                            "session/close",
+                            close_method,
                             json!({ "sessionId": sid }),
+                            &mut slash_commands,
                         ),
                     )
                     .await;
@@ -2101,6 +2128,10 @@ pub async fn probe_acp_catalog(
             models,
             supports_load_session,
             supports_reasoning_effort,
+            permission_modes,
+            default_permission_mode,
+            supports_steering,
+            slash_commands,
         })
     };
 
@@ -2323,27 +2354,13 @@ for line in sys.stdin:
                         assert!(marker_seen_flag.is_file(), "session/new 期间临时规则必须可见");
                         assert!(!marker.exists(), "session/new 返回后临时规则必须已被删除");
                     }
-                    AgentEvent::ThinkingDelta(t) if t == "thinking..." => {
-                        saw_thinking = true;
-                    }
-                    AgentEvent::ToolStarted((cid, title)) if cid == "t1" && title == "Read" => {
-                        saw_tool_started = true;
-                    }
-                    AgentEvent::ToolFinished((cid, is_err, _)) if cid == "t1" && !is_err => {
-                        saw_tool_finished = true;
-                    }
-                    AgentEvent::Usage(TokenUsage {
-                        input_tokens: 12,
-                        output_tokens: 34,
-                        cache_read_tokens: 5,
-                    }) => {
-                        saw_usage = true;
-                    }
-                    AgentEvent::TextDelta(t) if t.contains("perm=reject_once") => {
-                        saw_perm_reject = true;
-                    }
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::ThinkingDelta(TextChunkEvent { delta: t, .. }) if t == "thinking..." => { saw_thinking = true; }
+                    AgentEvent::ToolStarted(ToolStartedEvent { call_id: cid, spec_json: title, .. }) if cid == "t1" && title == "Read" => { saw_tool_started = true; }
+                    AgentEvent::ToolFinished(ToolFinishedEvent { call_id: cid, is_error: is_err, .. }) if cid == "t1" && !is_err => { saw_tool_finished = true; }
+                    AgentEvent::Usage(TokenUsage { input_tokens: 12, output_tokens: 34, cache_read_tokens: 5 }) => { saw_usage = true; }
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) if t.contains("perm=reject_once") => { saw_perm_reject = true; }
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -2361,11 +2378,9 @@ for line in sys.stdin:
             let mut saw_followup = false;
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    AgentEvent::TextDelta(t) if t.contains("followup:second") => {
-                        saw_followup = true;
-                    }
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("续话失败: {e}"),
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) if t.contains("followup:second") => { saw_followup = true; }
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("续话失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -2456,9 +2471,9 @@ for line in sys.stdin:
             let mut result_text = String::new();
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    AgentEvent::TextDelta(t) => result_text.push_str(&t),
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) => result_text.push_str(&t),
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -2605,8 +2620,8 @@ for line in sys.stdin:
 
             let failed = tokio::time::timeout(Duration::from_secs(3), async {
                 while let Some(ev) = rx.recv().await {
-                    if let AgentEvent::Failed(msg) = ev {
-                        return Some(msg);
+                    if let AgentEvent::TurnFailed(ev) = ev {
+                        return ev.error;
                     }
                 }
                 None
@@ -2766,7 +2781,7 @@ for line in sys.stdin:
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(matches!(completed, AgentEvent::Completed(_)));
+            assert!(matches!(completed, AgentEvent::TurnCompleted(_)));
             assert!(cancel_flag.is_file(), "服务端应收到 session/cancel 通知");
             handle.shutdown().await;
         }
@@ -2845,27 +2860,16 @@ for line in sys.stdin:
                         assert_eq!(sid, "loaded-sess");
                         saw_bound = true;
                     }
-                    AgentEvent::TextDelta(t) => {
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) => {
                         assert_eq!(t, "NEW_REPLY", "重放的历史 agent 文本不得下发: {t}");
                         saw_new_reply = true;
                     }
-                    AgentEvent::ThinkingDelta(t) => {
-                        panic!("重放的历史思考不得下发: {t}");
-                    }
-                    AgentEvent::ToolStarted((cid, title)) => {
-                        panic!("重放的历史工具调用不得下发: {cid} {title}");
-                    }
-                    AgentEvent::ToolFinished((cid, _, _)) => {
-                        panic!("重放的历史工具结果不得下发: {cid}");
-                    }
-                    AgentEvent::Usage(u) => {
-                        panic!("重放的历史 usage 不得下发: {u:?}");
-                    }
-                    AgentEvent::Completed(_) => {
-                        completed = true;
-                        break;
-                    }
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::ThinkingDelta(TextChunkEvent { delta: t, .. }) => panic!("重放的历史思考不得下发: {t}"),
+                    AgentEvent::ToolStarted(ToolStartedEvent { call_id: cid, spec_json: title, .. }) => panic!("重放的历史工具调用不得下发: {cid} {title}"),
+                    AgentEvent::ToolFinished(ToolFinishedEvent { call_id: cid, .. }) => panic!("重放的历史工具结果不得下发: {cid}"),
+                    AgentEvent::Usage(u) => panic!("重放的历史 usage 不得下发: {u:?}"),
+                    AgentEvent::TurnCompleted(_) => { completed = true; break; }
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -2948,12 +2952,12 @@ for line in sys.stdin:
                 .unwrap()
             {
                 match ev {
-                    AgentEvent::TextDelta(t) if t == "AFTER_STEER" => saw_after = true,
-                    AgentEvent::Completed(_) => {
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) if t == "AFTER_STEER" => saw_after = true,
+                    AgentEvent::TurnCompleted(_) => {
                         completed_count += 1;
                         break;
                     }
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -3020,7 +3024,7 @@ for line in sys.stdin:
                 .await
                 .unwrap()
             {
-                if matches!(ev, AgentEvent::Completed(_)) {
+                if matches!(ev, AgentEvent::TurnCompleted(_)) {
                     completed = true;
                     break;
                 }
@@ -3249,9 +3253,9 @@ for line in sys.stdin:
             {
                 match ev {
                     AgentEvent::SessionBound(sid) if sid == "sess-null-err" => saw_bound = true,
-                    AgentEvent::TextDelta(t) if t == "unknown_rpc=-32601" => saw_text = true,
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) if t == "unknown_rpc=-32601" => saw_text = true,
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -3458,10 +3462,7 @@ echo '{{}}'
             &tx,
             &mut states,
         );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolStarted(("call_1".into(), "shell:echo zf_acp_probe_ok".into()))
-        );
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolStarted(ToolStartedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_1".into(), spec_json: "shell:echo zf_acp_probe_ok".into() }));
 
         // 重复的 in_progress 不得重复发射 ToolStarted
         handle_session_update(
@@ -3499,10 +3500,7 @@ echo '{{}}'
             &tx,
             &mut states,
         );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolFinished(("call_1".into(), false, "zf_acp_probe_ok".into()))
-        );
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolFinished(ToolFinishedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_1".into(), is_error: false, output: "zf_acp_probe_ok".into() }));
         assert!(states.is_empty(), "终态完成后应清理状态缓存");
 
         // 4. truncated + 非零退出码时追加可读徽标
@@ -3521,18 +3519,8 @@ echo '{{}}'
             &tx,
             &mut states,
         );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolStarted(("call_2".into(), "shell:false".into()))
-        );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolFinished((
-                "call_2".into(),
-                false,
-                "partial\n[exit=1 · 输出已截断]".into()
-            ))
-        );
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolStarted(ToolStartedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_2".into(), spec_json: "shell:false".into() }));
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolFinished(ToolFinishedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_2".into(), is_error: false, output: "partial\n[exit=1 · 输出已截断]".into() }));
 
         // 5. 无 content 仅有 metadata 时输出简洁中文摘要，不暴露裸 metadata JSON
         handle_session_update(
@@ -3550,14 +3538,7 @@ echo '{{}}'
             &mut states,
         );
         let _ = rx.try_recv().unwrap();
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolFinished((
-                "call_3".into(),
-                false,
-                "已完成（exit=0，输出已截断）".into()
-            ))
-        );
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolFinished(ToolFinishedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_3".into(), is_error: false, output: "已完成（exit=0，输出已截断）".into() }));
 
         // 6. read 工具 camelCase filePath 与 diff 内容块解析
         handle_session_update(
@@ -3574,10 +3555,7 @@ echo '{{}}'
             &tx,
             &mut states,
         );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolStarted(("call_4".into(), "edit:/repo/src/main.rs".into()))
-        );
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolStarted(ToolStartedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_4".into(), spec_json: "edit:/repo/src/main.rs".into() }));
         handle_session_update(
             &json!({
                 "update": {
@@ -3590,14 +3568,7 @@ echo '{{}}'
             &tx,
             &mut states,
         );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolFinished((
-                "call_4".into(),
-                false,
-                "[diff] /repo/src/main.rs\n- a\n+ b".into()
-            ))
-        );
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolFinished(ToolFinishedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_4".into(), is_error: false, output: "[diff] /repo/src/main.rs\n- a\n+ b".into() }));
 
         // 7. edit 工具携带 oldString/newString 时保留完整 JSON；25 行 diff 不得被 20 行截断
         handle_session_update(
@@ -3619,7 +3590,7 @@ echo '{{}}'
             &mut states,
         );
         match rx.try_recv().unwrap() {
-            AgentEvent::ToolStarted((cid, spec)) => {
+            AgentEvent::ToolStarted(ToolStartedEvent { call_id: cid, spec_json: spec, .. }) => {
                 assert_eq!(cid, "call_5");
                 let (name, rest) = spec.split_once(':').unwrap();
                 assert_eq!(name, "edit");
@@ -3652,7 +3623,7 @@ echo '{{}}'
             &mut states,
         );
         match rx.try_recv().unwrap() {
-            AgentEvent::ToolFinished((cid, is_err, out)) => {
+            AgentEvent::ToolFinished(ToolFinishedEvent { call_id: cid, is_error: is_err, output: out, .. }) => {
                 assert_eq!(cid, "call_5");
                 assert!(!is_err);
                 assert!(out.contains("- line 25"), "25 行 oldText 不应被 20 行截断");
@@ -3677,7 +3648,7 @@ echo '{{}}'
             &mut states,
         );
         match rx.try_recv().unwrap() {
-            AgentEvent::ToolStarted((cid, spec)) => {
+            AgentEvent::ToolStarted(ToolStartedEvent { call_id: cid, spec_json: spec, .. }) => {
                 assert_eq!(cid, "call_6");
                 let (name, rest) = spec.split_once(':').unwrap();
                 assert_eq!(name, "read");
@@ -3704,7 +3675,7 @@ echo '{{}}'
             &mut states,
         );
         match rx.try_recv().unwrap() {
-            AgentEvent::ToolStarted((cid, spec)) => {
+            AgentEvent::ToolStarted(ToolStartedEvent { call_id: cid, spec_json: spec, .. }) => {
                 assert_eq!(cid, "call_7");
                 let (name, rest) = spec.split_once(':').unwrap();
                 assert_eq!(name, "grep");
@@ -3823,9 +3794,9 @@ for line in sys.stdin:
             let mut got = String::new();
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    AgentEvent::TextDelta(t) => got.push_str(&t),
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) => got.push_str(&t),
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -3924,9 +3895,9 @@ for line in sys.stdin:
             let mut got = String::new();
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    AgentEvent::TextDelta(t) => got.push_str(&t),
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) => got.push_str(&t),
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -4035,9 +4006,9 @@ for line in sys.stdin:
             let mut got = String::new();
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    AgentEvent::TextDelta(t) => got.push_str(&t),
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) => got.push_str(&t),
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -4099,8 +4070,8 @@ for line in sys.stdin:
                     AgentEvent::CapabilityDegraded(r) if r.contains("acp_effort_unsupported") => {
                         saw_degraded = true;
                     }
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -4108,4 +4079,6 @@ for line in sys.stdin:
             handle3.shutdown().await;
         }
     }
+
+    include!("acp_v3_tests.rs");
 }

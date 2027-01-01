@@ -8,6 +8,17 @@ import {
 import { isPlainChatFlow, PLAIN_CHAT_WORKFLOW_ID } from "../utils/plainChat";
 import { mockHostBackend } from "./mockHostBackend";
 import {
+  applyMockFlowRuntimeOptions,
+  createV3DemoApprovals,
+  createV3DemoOrchestratorTranscripts,
+  createV3DemoPlainFlow,
+  enrichMockRuntimesV3,
+  getMockSubagentRuns,
+  getMockSubagentTranscript,
+  resolveMockRuntimePermission,
+  stopMockSubagent,
+} from "./mockRuntimeV3Fixtures";
+import {
   buildMockUsageExport,
   buildMockUsageStatus,
   buildMockUsageSummary,
@@ -50,11 +61,13 @@ import type {
   FlowOverview,
   FlowRecord,
   FlowReplayReport,
+  FlowRuntimeOptionsResult,
   FsDirListing,
   FsFileContent,
   FsSearchHit,
   GraphPatchOutcome,
   GraphPatchTx,
+  HostEventEnvelope,
   HostInfo,
   IndexedCommand,
   IndexedUiSlot,
@@ -78,6 +91,7 @@ import type {
   OpenRemoteWindow,
   PackageFileContent,
   PackageFileEntry,
+  PermissionReplyDecision,
   PlaybookExportRequest,
   PlaybookExportResult,
   PluginConfigView,
@@ -92,6 +106,7 @@ import type {
   RemoteTarget,
   RenderPluginUiInput,
   ResiliencePolicy,
+  RespondRuntimePermissionResult,
   RsiProposalRecord,
   RuntimeConfigInput,
   RuntimeCommandsResult,
@@ -114,10 +129,12 @@ import type {
   StudioCopilotResult,
   StudioCopilotSessionSnapshot,
   StudioCopilotSessionSummary,
+  SubagentRunRecord,
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
   UiSlotKind,
+  UpdateFlowRuntimeOptionsInput,
   UsageSettings,
   UsageStatusPayload,
   UsageSummaryPayload,
@@ -146,6 +163,7 @@ import type {
   WorkspaceRecord,
   WorkspaceWorktreeConfig,
 } from "../types";
+import { LOCAL_HOST_ID } from "../types";
 
 let mockPromptTemplatesState: PromptTemplateItem[] | null = null;
 let mockRsiProposalsState: RsiProposalRecord[] | null = null;
@@ -841,6 +859,7 @@ const state: {
       created_at: "2026-12-03T09:30:00Z",
       updated_at: "2026-12-03T18:45:00Z",
     },
+    createV3DemoPlainFlow(),
   ],
   nodesByFlow: {
     "20261205-001": [
@@ -1384,6 +1403,7 @@ const state: {
       created_at: "2026-12-05T10:18:00Z",
       resolved_at: "2026-12-05T10:19:40Z",
     },
+    ...createV3DemoApprovals(),
   ],
   threads: [
     {
@@ -1797,6 +1817,7 @@ const state: {
       metadata_json: JSON.stringify({}),
       created_at: "2026-12-05T11:40:00Z",
     },
+    ...createV3DemoOrchestratorTranscripts(),
   ],
   market: [
     {
@@ -1836,7 +1857,7 @@ const state: {
     "standard-delivery": SAMPLE_YAML_STANDARD_DELIVERY,
   },
   marketLayouts: {},
-  runtimes: [
+  runtimes: enrichMockRuntimesV3([
     {
       id: "codex",
       display_name: "OpenAI Codex CLI",
@@ -2248,7 +2269,7 @@ const state: {
         },
       ],
     },
-  ],
+  ]),
   runtimeConfigs: [],
   plugins: [
     {
@@ -2260,7 +2281,7 @@ const state: {
       loaded: true,
       category: "hook",
       description: "核心安全拦截器：强制保护 .zeroflow 只读金库、禁用原生交互提问与交付守卫",
-      interfaces: ["zeroflow.hook/interceptor@1.0.0"],
+      interfaces: ["zeroflow.hook/interceptor@2.0.0"],
       attributes: { display_name: "安全底线 Hook" },
       loader: "native",
       trust_level: "core",
@@ -3189,7 +3210,18 @@ const MOCK_DEFAULT_WT_ROOT = `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow${SAMPLE_SEP}w
 
 function emitMockBackendEvent(event: string, payload: unknown): void {
   if (typeof window === "undefined") return;
-  window.dispatchEvent(new CustomEvent("zf:mock-event", { detail: { event, payload } }));
+  window.dispatchEvent(
+    new CustomEvent("zf:mock-event", {
+      detail: {
+        event: "zeroflow://host-event",
+        payload: {
+          host_id: LOCAL_HOST_ID,
+          event,
+          payload,
+        } satisfies HostEventEnvelope,
+      },
+    })
+  );
 }
 
 function defaultWorkspaceWorktreeConfig(): WorkspaceWorktreeConfig {
@@ -4406,7 +4438,11 @@ export const mockBackend = {
     state.transcripts = state.transcripts.filter((t) => t.flow_id !== flowId);
   },
 
-  interruptOrchestrator: async (_ws: string, flowId: string): Promise<string[]> => {
+  interruptOrchestrator: async (
+    _ws: string,
+    flowId: string,
+    _force?: boolean
+  ): Promise<string[]> => {
     const nodes = ensureNodesForFlow(flowId);
     const interrupted: string[] = [];
     for (const n of nodes) {
@@ -4422,6 +4458,39 @@ export const mockBackend = {
       flow.updated_at = new Date().toISOString();
     }
     return interrupted;
+  },
+
+  updateFlowRuntimeOptions: async (
+    input: UpdateFlowRuntimeOptionsInput
+  ): Promise<FlowRuntimeOptionsResult> =>
+    applyMockFlowRuntimeOptions(state, input, emitMockBackendEvent),
+
+  respondRuntimePermission: async (
+    flowId: string,
+    approvalId: string,
+    decision: PermissionReplyDecision,
+    feedback?: string | null
+  ): Promise<RespondRuntimePermissionResult> =>
+    resolveMockRuntimePermission(
+      state.approvals,
+      flowId,
+      approvalId,
+      decision,
+      feedback,
+      emitMockBackendEvent
+    ),
+
+  listSubagentRuns: async (flowId: string): Promise<SubagentRunRecord[]> =>
+    getMockSubagentRuns(flowId),
+
+  getSubagentTranscript: async (
+    flowId: string,
+    subagentId: string
+  ): Promise<TranscriptItemRecord[]> =>
+    getMockSubagentTranscript(flowId, subagentId),
+
+  stopSubagent: async (flowId: string, subagentId: string): Promise<void> => {
+    stopMockSubagent(flowId, subagentId);
   },
 
   revertOrchestratorTurn: async (_ws: string, flowId: string, transcriptItemId: number): Promise<number> => {

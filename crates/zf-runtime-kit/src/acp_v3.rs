@@ -1,0 +1,2130 @@
+//! ACP v3 长驻热会话内核（`AcpWarmSession`），统一支撑 `opencode`、`agy`、`qoder`、`dsh`、`grok-build` 等 ACP 插件。
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{mpsc, oneshot, Mutex};
+use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
+use zf_contracts::zeroflow_runtime::types::{
+    AgentEvent, AttachmentItem, ContextUsageSnapshot, InteractionMode, McpServerSpec, McpTransport,
+    OptionPatch, OptionUpdateOutcome, OptionValue, PermissionEnforcement, PermissionModeDescriptor,
+    PermissionReply, PermissionReplyDecision, SessionHealth, TextChunkEvent, TokenUsage,
+    ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent, TurnRequest, TurnTerminalEvent,
+};
+use zpf_codec::WitResult;
+use zpf_sdk::contract::TypedSender;
+
+use crate::acp::{
+    available_models_contains, build_prompt_blocks, find_effort_config_option,
+    find_model_config_option, is_method_not_found_error, select_acp_auto_auth_method,
+    to_acp_mcp_servers, write_json_line, AcpOpenGuard, AcpToolCallState, PendingState, RpcError,
+    ScopeCleanup,
+};
+use crate::acp_modes::{
+    build_acp_permission_result, check_acp_tool_policy_hard_deny, extract_acp_options_from_config,
+    extract_acp_permission_modes, extract_acp_permission_request, find_mode_config_option,
+    has_native_modes_block, resolve_acp_permission_modes_with_fallback,
+};
+use crate::acp_subagent::{parse_available_commands_update, AcpSubagentTracker};
+use crate::proc::{configure_isolated_command, kill_process_tree, process_group_has_descendants};
+
+/// 打开长驻 ACP v3 热会话的启动配置。
+pub struct AcpWarmConfig {
+    pub binary: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub runtime_name: String,
+    pub mcp_servers: Vec<McpServerSpec>,
+    pub tool_policy: ToolPolicySpec,
+    pub resume_session_id: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub permission_mode: Option<String>,
+    pub interaction_mode: InteractionMode,
+    pub extra_options: Vec<OptionValue>,
+    pub system_prompt: Option<String>,
+    pub prepend_system_prompt_on_first_turn: bool,
+    pub around_session_open: Option<AcpOpenGuard>,
+    pub launch_only_modes: Vec<PermissionModeDescriptor>,
+    pub launched_with_restart_only_mode: Option<String>,
+    pub effort_requires_restart_if_unsupported_live: bool,
+    /// 插件附带的受管资源守卫（如 `OverlayGuard` / `FallbackStageGuard`），确保子进程彻底退出后才释放。
+    pub resource_guard: Option<Box<dyn Send + Sync>>,
+}
+
+/// 组合单轮发送给 ACP 的提示词（首轮按需注入系统指令，后续轮次按需拼接增量系统提醒）。
+pub fn compose_turn_prompt(
+    system_prompt: Option<&str>,
+    system_note: Option<&str>,
+    prompt: &str,
+    is_first_turn: bool,
+    prepend_system_prompt: bool,
+) -> String {
+    let mut sections = Vec::new();
+    if is_first_turn && prepend_system_prompt {
+        if let Some(sys) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            sections.push(format!("[System Instructions]\n{sys}"));
+        }
+    }
+    if let Some(note) = system_note.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("[System Note]\n{note}"));
+    }
+    if sections.is_empty() {
+        prompt.to_string()
+    } else {
+        sections.push(format!("[User Task]\n{prompt}"));
+        sections.join("\n\n")
+    }
+}
+
+/// 统一事件出口中枢：持唯一 `UnboundedSender`，确保 `SessionEnded` 至多发射一次且关闭后立刻终止 `events()` 泵。
+pub struct EventHub {
+    tx: std::sync::Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>,
+}
+
+impl EventHub {
+    pub fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<AgentEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                tx: std::sync::Mutex::new(Some(tx)),
+            }),
+            rx,
+        )
+    }
+
+    pub fn emit(&self, ev: AgentEvent) {
+        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = tx.send(ev);
+        }
+    }
+
+    pub fn end_session(&self, reason: Option<String>) {
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tx) = tx {
+            let _ = tx.send(AgentEvent::SessionEnded(reason));
+        }
+    }
+}
+
+/// 将事件接收通道桥接至 ZPF `TypedSender`：
+/// - 进程内 loopback（`AgentSession::local`）须后台 spawn 以防调用方同步 await `events()` 死锁；
+/// - ZPF 真实跨边界流（`open_stream`）须 `out.accept()` 后保持 future 存活至流结束，避免 `finish_provider` 提前补发 `End`。
+pub async fn pump_event_receiver_to_typed_sender(
+    rx: mpsc::UnboundedReceiver<AgentEvent>,
+    out: TypedSender<AgentEvent>,
+) {
+    let is_loopback = out.max_frame_size() == usize::MAX;
+    out.accept();
+    let pump = async move {
+        let mut rx = rx;
+        loop {
+            tokio::select! {
+                biased;
+                _ = out.closed() => break,
+                maybe_ev = rx.recv() => {
+                    let Some(ev) = maybe_ev else {
+                        break;
+                    };
+                    if out.send(&ev).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = out.end();
+    };
+
+    if is_loopback {
+        tokio::spawn(pump);
+    } else {
+        pump.await;
+    }
+}
+
+struct ActiveTurnState {
+    turn_id: String,
+    interrupted: bool,
+    force_killed: bool,
+}
+
+struct PendingPermissionEntry {
+    turn_id: String,
+    tx: oneshot::Sender<PermissionReply>,
+}
+
+#[derive(Debug, Clone)]
+enum TurnOutcome {
+    Completed { interrupted: bool },
+    Failed { error: String, interrupted: bool },
+}
+
+/// 将新响应中的 `configOptions` / `modes` / `models` 字段增量合并到缓存的 `open_payload` 中，
+/// 避免 `session/set_config_option` 返回精简载荷时抹除 `session/new` 原有的 `modes` 块。
+fn merge_open_payload(dst: &mut Value, incoming: &Value) {
+    let Some(inc_obj) = incoming.as_object() else {
+        return;
+    };
+    if !dst.is_object() {
+        *dst = Value::Object(serde_json::Map::new());
+    }
+    if let Some(dst_obj) = dst.as_object_mut() {
+        for (k, v) in inc_obj {
+            if !v.is_null() {
+                dst_obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+/// 进程与协议状态共享内核（供后台 stdout 读循环、轮次监听任务与 `AgentSessionResource` 方法安全共用）。
+struct AcpWarmCore {
+    runtime_name: String,
+    tool_policy: ToolPolicySpec,
+    session_id: Mutex<Option<String>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    child: Mutex<Option<Child>>,
+    pending_rpc: Arc<Mutex<PendingState>>,
+    next_rpc_id: AtomicU64,
+    next_turn_seq: AtomicU64,
+    next_perm_seq: AtomicU64,
+    hub: Arc<EventHub>,
+    suppress_session_updates: AtomicBool,
+    steering_supported: AtomicBool,
+    has_native_modes: AtomicBool,
+    alive: AtomicBool,
+    busy: AtomicBool,
+    closing: AtomicBool,
+    active_turn: std::sync::Mutex<Option<ActiveTurnState>>,
+    pending_permissions: Mutex<HashMap<String, PendingPermissionEntry>>,
+    pending_permission_count: AtomicU32,
+    subagent_tracker: std::sync::Mutex<AcpSubagentTracker>,
+    tool_states: std::sync::Mutex<HashMap<String, AcpToolCallState>>,
+    open_payload: Mutex<Value>,
+    permission_modes: Mutex<Vec<PermissionModeDescriptor>>,
+    current_mode: Mutex<Option<String>>,
+    current_model: Mutex<Option<String>>,
+    current_effort: Mutex<Option<String>>,
+    launch_only_modes: Vec<PermissionModeDescriptor>,
+    launched_with_restart_only_mode: Option<String>,
+    effort_requires_restart_if_unsupported_live: bool,
+    system_prompt: Option<String>,
+    prepend_system_prompt_on_first_turn: bool,
+    close_gate: Mutex<()>,
+    resource_guard: std::sync::Mutex<Option<Box<dyn Send + Sync>>>,
+}
+
+impl AcpWarmCore {
+    fn current_turn_id(&self) -> String {
+        self.active_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|t| t.turn_id.clone())
+            .unwrap_or_default()
+    }
+
+    async fn register_rpc_waiter(
+        &self,
+    ) -> std::result::Result<(u64, oneshot::Receiver<std::result::Result<Value, RpcError>>), String>
+    {
+        let mut state = self.pending_rpc.lock().await;
+        if state.closed {
+            return Err(state
+                .close_reason
+                .clone()
+                .unwrap_or_else(|| "ACP 通道已关闭".to_string()));
+        }
+        let id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        state.waiters.insert(id, tx);
+        Ok((id, rx))
+    }
+
+    async fn rpc_call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> std::result::Result<Value, RpcError> {
+        let (id, rx) = self
+            .register_rpc_waiter()
+            .await
+            .map_err(RpcError::Transport)?;
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = write_json_line(&self.stdin, &payload).await {
+            self.pending_rpc.lock().await.waiters.remove(&id);
+            return Err(RpcError::Transport(err));
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(RpcError::Transport(format!(
+                "ACP RPC `{method}` 响应通道关闭"
+            ))),
+            Err(_) => {
+                self.pending_rpc.lock().await.waiters.remove(&id);
+                Err(RpcError::Transport(format!("ACP RPC `{method}` 超时")))
+            }
+        }
+    }
+
+    async fn send_session_cancel(&self) {
+        let sid = self.session_id.lock().await.clone();
+        if let Some(sid) = sid {
+            let note = json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": sid }
+            });
+            let _ = write_json_line(&self.stdin, &note).await;
+        }
+    }
+
+    /// 撤回指定轮次（或全部）挂起中的双向权限审批，并自动唤醒对应 waiter 向 ACP 回传 `cancelled`。
+    async fn withdraw_pending_permissions(&self, only_turn_id: Option<&str>) {
+        let removed: Vec<String> = {
+            let mut map = self.pending_permissions.lock().await;
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, entry)| {
+                    only_turn_id.is_none_or(|tid| entry.turn_id == tid)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in &keys {
+                if map.remove(k).is_some() {
+                    let _ = self.pending_permission_count.try_update(
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                        |v| Some(v.saturating_sub(1)),
+                    );
+                }
+            }
+            keys
+        };
+        for req_id in removed {
+            self.hub.emit(AgentEvent::PermissionWithdrawn(req_id));
+        }
+    }
+
+    /// 原子收口当前活跃轮次（保证单轮只发射一次终态事件，且 `busy=false` 先于终态事件生效）。
+    async fn finish_active_turn(&self, expected_turn_id: Option<&str>, outcome: TurnOutcome) {
+        let taken = {
+            let mut guard = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
+            let matches = match (guard.as_ref(), expected_turn_id) {
+                (Some(cur), Some(tid)) => cur.turn_id == tid,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if matches {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        let Some(turn) = taken else {
+            return;
+        };
+
+        self.withdraw_pending_permissions(Some(&turn.turn_id)).await;
+
+        let (interrupted, failed, error_msg) = match outcome {
+            TurnOutcome::Completed { interrupted } => {
+                (interrupted || turn.interrupted || turn.force_killed, false, None)
+            }
+            TurnOutcome::Failed { error, interrupted } => {
+                let is_int = interrupted || turn.interrupted || turn.force_killed;
+                if is_int {
+                    (true, false, None)
+                } else {
+                    (false, true, Some(error))
+                }
+            }
+        };
+
+        let orphan_events = {
+            let mut tracker = self
+                .subagent_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.finalize_turn_orphans(&turn.turn_id, interrupted, failed)
+        };
+        for ev in orphan_events {
+            self.hub.emit(ev);
+        }
+
+        self.tool_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        // 必须在发射 TurnCompleted/TurnFailed 之前置 busy=false，确保调用方紧随其后的 health_check 零竞态
+        self.busy.store(false, Ordering::SeqCst);
+
+        if let Some(err) = error_msg {
+            self.hub.emit(AgentEvent::TurnFailed(TurnTerminalEvent {
+                turn_id: turn.turn_id,
+                summary: None,
+                error: Some(err),
+                interrupted,
+            }));
+        } else {
+            self.hub.emit(AgentEvent::TurnCompleted(TurnTerminalEvent {
+                turn_id: turn.turn_id,
+                summary: None,
+                error: None,
+                interrupted,
+            }));
+        }
+    }
+
+    async fn apply_session_model(
+        &self,
+        session_id: &str,
+        model: &str,
+    ) -> std::result::Result<(), String> {
+        let open_payload = self.open_payload.lock().await.clone();
+        if let Some((config_id, current_val, contains_in_cfg)) =
+            find_model_config_option(&open_payload, model)
+        {
+            if current_val.as_deref() == Some(model) {
+                *self.current_model.lock().await = Some(model.to_string());
+                return Ok(());
+            }
+            let only_in_available =
+                !contains_in_cfg && available_models_contains(&open_payload, model);
+            if !only_in_available {
+                match self
+                    .rpc_call(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": config_id,
+                            "value": model,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        if let Some((_, updated_val, _)) = find_model_config_option(&res, model) {
+                            if let Some(actual) = updated_val.as_deref() {
+                                if actual != model {
+                                    self.hub.emit(AgentEvent::CapabilityDegraded(format!(
+                                        "acp_model_mismatch:requested={model},actual={actual}"
+                                    )));
+                                }
+                            }
+                        }
+                        if !res.is_null() {
+                            let mut payload_guard = self.open_payload.lock().await;
+                            merge_open_payload(&mut payload_guard, &res);
+                        }
+                        *self.current_model.lock().await = Some(model.to_string());
+                        return Ok(());
+                    }
+                    Err(RpcError::Server(msg)) if is_method_not_found_error(&msg) => {}
+                    Err(RpcError::Server(msg)) => {
+                        return Err(format!("切换 ACP 模型 `{model}` 失败: {msg}"));
+                    }
+                    Err(RpcError::Transport(err)) => return Err(err),
+                }
+            }
+        }
+
+        match self
+            .rpc_call(
+                "session/set_model",
+                json!({ "sessionId": session_id, "modelId": model }),
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            Ok(res) => {
+                if !res.is_null() {
+                    let mut payload_guard = self.open_payload.lock().await;
+                    merge_open_payload(&mut payload_guard, &res);
+                }
+                *self.current_model.lock().await = Some(model.to_string());
+                Ok(())
+            }
+            Err(RpcError::Server(msg)) if is_method_not_found_error(&msg) => {
+                match self
+                    .rpc_call(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": "model",
+                            "value": model,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        if !res.is_null() {
+                            let mut payload_guard = self.open_payload.lock().await;
+                            merge_open_payload(&mut payload_guard, &res);
+                        }
+                        *self.current_model.lock().await = Some(model.to_string());
+                        Ok(())
+                    }
+                    Err(RpcError::Server(fallback_msg)) => {
+                        self.hub.emit(AgentEvent::CapabilityDegraded(format!(
+                            "acp_set_model_unsupported:{model}:{fallback_msg}"
+                        )));
+                        Ok(())
+                    }
+                    Err(RpcError::Transport(err)) => Err(err),
+                }
+            }
+            Err(RpcError::Server(msg)) => {
+                self.hub.emit(AgentEvent::CapabilityDegraded(format!(
+                    "acp_set_model_failed:{model}:{msg}"
+                )));
+                Ok(())
+            }
+            Err(RpcError::Transport(err)) => Err(err),
+        }
+    }
+
+    async fn apply_session_effort(
+        &self,
+        session_id: &str,
+        effort: &str,
+    ) -> std::result::Result<bool, String> {
+        let config_payload = self.open_payload.lock().await.clone();
+        let Some((config_id, current_val)) = find_effort_config_option(&config_payload) else {
+            if self.effort_requires_restart_if_unsupported_live {
+                if self.current_effort.lock().await.as_deref() == Some(effort) {
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            self.hub.emit(AgentEvent::CapabilityDegraded(format!(
+                "acp_effort_unsupported:{effort}"
+            )));
+            return Ok(true);
+        };
+        if current_val.as_deref() == Some(effort) {
+            *self.current_effort.lock().await = Some(effort.to_string());
+            return Ok(true);
+        }
+        match self
+            .rpc_call(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": effort,
+                }),
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            Ok(res) => {
+                if let Some((_, updated_val)) = find_effort_config_option(&res) {
+                    if let Some(actual) = updated_val.as_deref() {
+                        if actual != effort {
+                            self.hub.emit(AgentEvent::CapabilityDegraded(format!(
+                                "acp_effort_mismatch:requested={effort},actual={actual}"
+                            )));
+                        }
+                    }
+                }
+                if !res.is_null() {
+                    let mut payload_guard = self.open_payload.lock().await;
+                    merge_open_payload(&mut payload_guard, &res);
+                }
+                *self.current_effort.lock().await = Some(effort.to_string());
+                Ok(true)
+            }
+            Err(RpcError::Server(msg)) => {
+                Err(format!("设置 ACP 思考等级 `{effort}` 失败: {msg}"))
+            }
+            Err(RpcError::Transport(err)) => Err(err),
+        }
+    }
+
+    fn is_restart_only_mode(&self, mode_id: &str) -> bool {
+        self.launch_only_modes
+            .iter()
+            .any(|m| m.requires_restart && m.id == mode_id)
+    }
+
+    /// 切换权限模式：返回 `Ok(OptionUpdateOutcome)`，遇到启动参数独占模式时返回 `RequiresRestart` 而不强杀当前会话。
+    async fn apply_session_mode(
+        &self,
+        session_id: &str,
+        target_mode: &str,
+    ) -> std::result::Result<OptionUpdateOutcome, String> {
+        let current = self.current_mode.lock().await.clone();
+        if current.as_deref() == Some(target_mode) {
+            return Ok(OptionUpdateOutcome::AppliedLive);
+        }
+
+        // 启动参数独占模式切入或切出均必须平滑重启底层进程
+        if self.is_restart_only_mode(target_mode)
+            || (self.launched_with_restart_only_mode.is_some()
+                && self.launched_with_restart_only_mode.as_deref() != Some(target_mode))
+        {
+            return Ok(OptionUpdateOutcome::RequiresRestart);
+        }
+
+        if !self.has_native_modes.load(Ordering::SeqCst) {
+            // 网关兜底模式（ask / accept-edits / full-access）由 ZeroFlow 的 PermissionGateway
+            // 在 PermissionRequested 回调层强制执行；硬性 tool_policy 拒绝则在适配器层立即 fail-closed 拦截。
+            *self.current_mode.lock().await = Some(target_mode.to_string());
+            return Ok(OptionUpdateOutcome::AppliedLive);
+        }
+
+        let payload = self.open_payload.lock().await.clone();
+        if let Some((config_id, _)) = find_mode_config_option(&payload) {
+            match self
+                .rpc_call(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": target_mode,
+                    }),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                Ok(res) => {
+                    if !res.is_null() {
+                        let mut payload_guard = self.open_payload.lock().await;
+                        merge_open_payload(&mut payload_guard, &res);
+                    }
+                    *self.current_mode.lock().await = Some(target_mode.to_string());
+                    return Ok(OptionUpdateOutcome::AppliedLive);
+                }
+                Err(RpcError::Server(msg)) if is_method_not_found_error(&msg) => {}
+                Err(RpcError::Server(msg)) => {
+                    return Err(format!("切换 ACP 权限模式 `{target_mode}` 失败: {msg}"));
+                }
+                Err(RpcError::Transport(err)) => return Err(err),
+            }
+        }
+
+        if has_native_modes_block(&payload) {
+            match self
+                .rpc_call(
+                    "session/set_mode",
+                    json!({
+                        "sessionId": session_id,
+                        "modeId": target_mode,
+                    }),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                Ok(_) => {
+                    *self.current_mode.lock().await = Some(target_mode.to_string());
+                    return Ok(OptionUpdateOutcome::AppliedLive);
+                }
+                Err(RpcError::Server(msg)) if is_method_not_found_error(&msg) => {
+                    self.hub.emit(AgentEvent::CapabilityDegraded(format!(
+                        "acp_set_mode_unsupported:{target_mode}"
+                    )));
+                    *self.current_mode.lock().await = Some(target_mode.to_string());
+                    return Ok(OptionUpdateOutcome::ApplyOnNextTurn);
+                }
+                Err(RpcError::Server(msg)) => {
+                    return Err(format!("切换 ACP 权限模式 `{target_mode}` 失败: {msg}"));
+                }
+                Err(RpcError::Transport(err)) => return Err(err),
+            }
+        }
+
+        *self.current_mode.lock().await = Some(target_mode.to_string());
+        Ok(OptionUpdateOutcome::AppliedLive)
+    }
+
+    async fn resolve_plan_mode_id(&self) -> Option<String> {
+        let modes = self.permission_modes.lock().await;
+        modes.iter().find(|m| m.is_plan).map(|m| m.id.clone())
+    }
+
+    async fn resolve_default_non_plan_mode_id(&self) -> Option<String> {
+        let modes = self.permission_modes.lock().await;
+        modes
+            .iter()
+            .find(|m| !m.is_plan && m.rank == 1)
+            .or_else(|| modes.iter().find(|m| !m.is_plan))
+            .map(|m| m.id.clone())
+    }
+
+    /// 串行化彻底关闭子进程树、回收挂起审批与未决 RPC，并在子进程 100% 退出后释放插件资源守卫。
+    async fn shutdown_all(&self, end_reason: Option<String>, send_cancel: bool) {
+        let _gate = self.close_gate.lock().await;
+        self.closing.store(true, Ordering::SeqCst);
+
+        if send_cancel && self.alive.load(Ordering::SeqCst) {
+            let _ = tokio::time::timeout(Duration::from_millis(300), self.send_session_cancel())
+                .await;
+        }
+
+        self.withdraw_pending_permissions(None).await;
+
+        let stdin_cleared = tokio::time::timeout(Duration::from_millis(200), async {
+            *self.stdin.lock().await = None;
+        })
+        .await
+        .is_ok();
+
+        let child = self.child.lock().await.take();
+        if let Some(mut child) = child {
+            kill_process_tree(&mut child).await;
+        }
+        self.alive.store(false, Ordering::SeqCst);
+
+        if !stdin_cleared {
+            *self.stdin.lock().await = None;
+        }
+
+        self.pending_rpc
+            .lock()
+            .await
+            .close_and_drain("ACP 会话已主动关闭".to_string());
+
+        self.finish_active_turn(
+            None,
+            TurnOutcome::Completed { interrupted: true },
+        )
+        .await;
+
+        self.hub.end_session(end_reason);
+
+        // 仅在子进程树彻底退出后才销毁 Overlay / 临时目录守卫，严禁提前删除运行中子进程的配置目录
+        let guard = self
+            .resource_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(guard);
+    }
+}
+
+async fn handle_v3_session_update(core: &Arc<AcpWarmCore>, params: &Value) {
+    let Some(update) = params.get("update") else {
+        return;
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let turn_id = core.current_turn_id();
+
+    match kind {
+        "available_commands_update" => {
+            let cmds = parse_available_commands_update(update);
+            core.hub.emit(AgentEvent::CommandsUpdated(cmds));
+        }
+        "subagent_update" | "subagent" | "subagent_lifecycle" => {
+            let events = {
+                let mut tracker = core
+                    .subagent_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tracker.handle_subagent_update(update, &turn_id)
+            };
+            for ev in events {
+                core.hub.emit(ev);
+            }
+        }
+        "config_option_update" | "available_modes_update" | "current_mode_update" => {
+            let (native_modes, cur_mode) = extract_acp_permission_modes(
+                update,
+                &core.launch_only_modes,
+                PermissionEnforcement::Hybrid,
+            );
+            let options = extract_acp_options_from_config(update);
+            if update.get("configOptions").is_some() || update.get("modes").is_some() {
+                let mut payload_guard = core.open_payload.lock().await;
+                merge_open_payload(&mut payload_guard, update);
+            }
+            if !native_modes.is_empty() {
+                core.has_native_modes.store(true, Ordering::SeqCst);
+                let (merged, _) = resolve_acp_permission_modes_with_fallback(
+                    native_modes,
+                    cur_mode.clone(),
+                    &core.launch_only_modes,
+                );
+                *core.permission_modes.lock().await = merged.clone();
+                if let Some(m) = cur_mode {
+                    *core.current_mode.lock().await = Some(m);
+                }
+                core.hub.emit(AgentEvent::PermissionModesUpdated(merged));
+            } else if let Some(cur) = update
+                .get("currentModeId")
+                .or_else(|| update.get("modeId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            {
+                *core.current_mode.lock().await = Some(cur);
+            }
+            if !options.is_empty() {
+                core.hub.emit(AgentEvent::OptionsUpdated(options));
+            }
+        }
+        "agent_message_chunk" => {
+            if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
+                let (subagent_id, pre_ev) = {
+                    let mut tracker = core
+                        .subagent_tracker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    tracker.resolve_child_event_subagent(params, update, &turn_id)
+                };
+                if let Some(ev) = pre_ev {
+                    core.hub.emit(ev);
+                }
+                core.hub.emit(AgentEvent::TextDelta(TextChunkEvent {
+                    turn_id,
+                    subagent_id,
+                    delta: t.to_string(),
+                }));
+            }
+        }
+        "agent_thought_chunk" => {
+            if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
+                let (subagent_id, pre_ev) = {
+                    let mut tracker = core
+                        .subagent_tracker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    tracker.resolve_child_event_subagent(params, update, &turn_id)
+                };
+                if let Some(ev) = pre_ev {
+                    core.hub.emit(ev);
+                }
+                core.hub.emit(AgentEvent::ThinkingDelta(TextChunkEvent {
+                    turn_id,
+                    subagent_id,
+                    delta: t.to_string(),
+                }));
+            }
+        }
+        "tool_call" | "tool_call_update" => {
+            let (subagent_id, pre_ev) = {
+                let mut tracker = core
+                    .subagent_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tracker.resolve_child_event_subagent(params, update, &turn_id)
+            };
+            if let Some(ev) = pre_ev {
+                core.hub.emit(ev);
+            }
+
+            let cid = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let mut to_emit = Vec::new();
+            {
+                let mut states = core.tool_states.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = states.entry(cid.clone()).or_default();
+                entry.merge_update(update);
+
+                let status = entry.status.as_deref().unwrap_or("");
+                let is_terminal = matches!(status, "completed" | "failed");
+                let ready_to_start = if kind == "tool_call" {
+                    status != "pending"
+                        || entry.has_meaningful_input()
+                        || entry.has_distinct_title()
+                } else {
+                    is_terminal
+                        || status == "in_progress"
+                        || entry.has_meaningful_input()
+                        || entry.has_distinct_title()
+                };
+
+                if !entry.started_emitted && ready_to_start {
+                    let spec = entry.format_tool_spec();
+                    to_emit.push(AgentEvent::ToolStarted(ToolStartedEvent {
+                        turn_id: turn_id.clone(),
+                        subagent_id: subagent_id.clone(),
+                        call_id: cid.clone(),
+                        spec_json: spec,
+                    }));
+                    entry.started_emitted = true;
+                }
+
+                if is_terminal && !entry.finished_emitted {
+                    let is_err = status == "failed";
+                    let out = entry.format_tool_output(is_err);
+                    to_emit.push(AgentEvent::ToolFinished(ToolFinishedEvent {
+                        turn_id: turn_id.clone(),
+                        subagent_id,
+                        call_id: cid.clone(),
+                        is_error: is_err,
+                        output: out,
+                    }));
+                    entry.finished_emitted = true;
+                    states.remove(&cid);
+                }
+            }
+            for ev in to_emit {
+                core.hub.emit(ev);
+            }
+        }
+        "usage" => {
+            let input_tokens = update
+                .get("inputTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output_tokens = update
+                .get("outputTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_read_tokens = update
+                .get("cacheReadTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            core.hub.emit(AgentEvent::Usage(TokenUsage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+            }));
+            if let Some(ctx_win) = update
+                .get("contextWindow")
+                .or_else(|| update.get("totalContextTokens"))
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+            {
+                let used = update
+                    .get("usedTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(input_tokens.saturating_add(output_tokens));
+                let cache_write_tokens = update
+                    .get("cacheWriteTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                core.hub.emit(AgentEvent::ContextUsage(ContextUsageSnapshot {
+                    used_tokens: used,
+                    context_window: ctx_win,
+                    auto_compact_window: update
+                        .get("autoCompactWindow")
+                        .and_then(Value::as_u64),
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    breakdown_json: None,
+                }));
+            }
+        }
+        "context_usage" => {
+            let used_tokens = update
+                .get("usedTokens")
+                .or_else(|| update.get("used_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let context_window = update
+                .get("contextWindow")
+                .or_else(|| update.get("context_window"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if context_window > 0 {
+                core.hub.emit(AgentEvent::ContextUsage(ContextUsageSnapshot {
+                    used_tokens,
+                    context_window,
+                    auto_compact_window: update
+                        .get("autoCompactWindow")
+                        .or_else(|| update.get("auto_compact_window"))
+                        .and_then(Value::as_u64),
+                    cache_read_tokens: update
+                        .get("cacheReadTokens")
+                        .or_else(|| update.get("cache_read_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    cache_write_tokens: update
+                        .get("cacheWriteTokens")
+                        .or_else(|| update.get("cache_write_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    breakdown_json: update.get("breakdown").map(|v| v.to_string()),
+                }));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 长驻 ACP v3 热会话对象，直接实现 `zeroflow:runtime@3.0.0` 的 `AgentSessionResource`。
+pub struct AcpWarmSession {
+    core: Arc<AcpWarmCore>,
+    event_rx: Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
+}
+
+impl AcpWarmSession {
+    /// 启动 ACP 子进程、完成握手建连并保持热态等待后续任意多轮 `start_turn`。
+    pub async fn open(mut cfg: AcpWarmConfig) -> std::result::Result<Self, String> {
+        let resource_guard = cfg.resource_guard.take();
+        let around_open = cfg.around_session_open.take();
+
+        let mut cmd = Command::new(&cfg.binary);
+        cmd.args(&cfg.args)
+            .current_dir(&cfg.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure_isolated_command(&mut cmd);
+        for (k, v) in &cfg.env {
+            cmd.env(k, v);
+        }
+        cmd.env("ZF_RUNTIME", &cfg.runtime_name);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                drop(resource_guard);
+                return Err(format!(
+                    "启动 ACP 进程 `{}` 失败: {e}",
+                    cfg.binary.display()
+                ));
+            }
+        };
+        let Some(stdin) = child.stdin.take() else {
+            kill_process_tree(&mut child).await;
+            drop(resource_guard);
+            return Err("ACP stdin 不可用".into());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            drop(stdin);
+            kill_process_tree(&mut child).await;
+            drop(resource_guard);
+            return Err("ACP stdout 不可用".into());
+        };
+        let stderr = child.stderr.take();
+
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(8)));
+        let stderr_task = stderr.map(|stderr_pipe| {
+            let tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr_pipe).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let mut buf = tail.lock().await;
+                    if buf.len() >= 8 {
+                        buf.pop_front();
+                    }
+                    buf.push_back(trimmed.to_string());
+                }
+            })
+        });
+
+        let (hub, event_rx) = EventHub::new();
+        let core = Arc::new(AcpWarmCore {
+            runtime_name: cfg.runtime_name.clone(),
+            tool_policy: cfg.tool_policy.clone(),
+            session_id: Mutex::new(None),
+            stdin: Arc::new(Mutex::new(Some(stdin))),
+            child: Mutex::new(Some(child)),
+            pending_rpc: Arc::new(Mutex::new(PendingState::new())),
+            next_rpc_id: AtomicU64::new(1),
+            next_turn_seq: AtomicU64::new(1),
+            next_perm_seq: AtomicU64::new(1),
+            hub,
+            suppress_session_updates: AtomicBool::new(false),
+            steering_supported: AtomicBool::new(false),
+            has_native_modes: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+            busy: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            active_turn: std::sync::Mutex::new(None),
+            pending_permissions: Mutex::new(HashMap::new()),
+            pending_permission_count: AtomicU32::new(0),
+            subagent_tracker: std::sync::Mutex::new(AcpSubagentTracker::new()),
+            tool_states: std::sync::Mutex::new(HashMap::new()),
+            open_payload: Mutex::new(Value::Null),
+            permission_modes: Mutex::new(Vec::new()),
+            current_mode: Mutex::new(cfg.launched_with_restart_only_mode.clone()),
+            current_model: Mutex::new(None),
+            current_effort: Mutex::new(
+                cfg.reasoning_effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
+                    .map(ToString::to_string),
+            ),
+            launch_only_modes: cfg.launch_only_modes.clone(),
+            launched_with_restart_only_mode: cfg.launched_with_restart_only_mode.clone(),
+            effort_requires_restart_if_unsupported_live: cfg
+                .effort_requires_restart_if_unsupported_live,
+            system_prompt: cfg.system_prompt.clone(),
+            prepend_system_prompt_on_first_turn: cfg.prepend_system_prompt_on_first_turn,
+            close_gate: Mutex::new(()),
+            resource_guard: std::sync::Mutex::new(resource_guard),
+        });
+
+        // 启动常驻 stdout 读循环：分发 RPC 响应、`session/update` 通知与双向挂起 `session/request_permission`
+        let reader_core = Arc::clone(&core);
+        let reader_stderr = Arc::clone(&stderr_tail);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let has_method = val.get("method").and_then(Value::as_str).is_some();
+                let id_opt = val.get("id").and_then(Value::as_u64);
+
+                if !has_method {
+                    if let Some(id) = id_opt {
+                        let waiter = reader_core.pending_rpc.lock().await.waiters.remove(&id);
+                        if let Some(tx) = waiter {
+                            if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+                                let msg = err
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("ACP RPC 返回错误")
+                                    .to_string();
+                                let _ = tx.send(Err(RpcError::Server(msg)));
+                            } else {
+                                let _ = tx.send(Ok(
+                                    val.get("result").cloned().unwrap_or(Value::Null),
+                                ));
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let method = val["method"].as_str().unwrap_or("");
+                let params = val.get("params").cloned().unwrap_or(Value::Null);
+                let req_id_opt = val.get("id").filter(|v| !v.is_null()).cloned();
+
+                if method == "session/update" {
+                    let is_metadata_update = params
+                        .pointer("/update/sessionUpdate")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| {
+                            matches!(
+                                k,
+                                "available_commands_update"
+                                    | "config_option_update"
+                                    | "available_modes_update"
+                                    | "current_mode_update"
+                            )
+                        });
+                    if is_metadata_update
+                        || !reader_core.suppress_session_updates.load(Ordering::SeqCst)
+                    {
+                        handle_v3_session_update(&reader_core, &params).await;
+                    }
+                } else if method == "session/request_permission" {
+                    if let Some(rpc_req_id) = req_id_opt {
+                        let options = params
+                            .get("options")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        // 先在适配器层执行硬性 tool_policy fail-closed 拦截，命中时直接拒绝且不上报 PermissionRequested
+                        if let Some(deny_reason) =
+                            check_acp_tool_policy_hard_deny(&params, &reader_core.tool_policy)
+                        {
+                            let result_val = build_acp_permission_result(
+                                &PermissionReply {
+                                    decision: PermissionReplyDecision::Deny,
+                                    feedback: Some(deny_reason),
+                                    updated_input_json: None,
+                                },
+                                &options,
+                            );
+                            let stdin_for_perm = Arc::clone(&reader_core.stdin);
+                            tokio::spawn(async move {
+                                let reply_frame = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_req_id,
+                                    "result": result_val,
+                                });
+                                let _ = write_json_line(&stdin_for_perm, &reply_frame).await;
+                            });
+                            continue;
+                        }
+
+                        let turn_id = reader_core.current_turn_id();
+                        let (subagent_id, pre_ev) = {
+                            let mut tracker = reader_core
+                                .subagent_tracker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let tc = params.get("toolCall").unwrap_or(&Value::Null);
+                            tracker.resolve_child_event_subagent(&params, tc, &turn_id)
+                        };
+                        if let Some(ev) = pre_ev {
+                            reader_core.hub.emit(ev);
+                        }
+
+                        let perm_id = format!(
+                            "acp-perm-{}",
+                            reader_core.next_perm_seq.fetch_add(1, Ordering::SeqCst)
+                        );
+                        let perm_event = extract_acp_permission_request(
+                            perm_id.clone(),
+                            turn_id.clone(),
+                            subagent_id,
+                            &params,
+                        );
+
+                        let (ptx, prx) = oneshot::channel::<PermissionReply>();
+                        {
+                            let mut map = reader_core.pending_permissions.lock().await;
+                            map.insert(
+                                perm_id.clone(),
+                                PendingPermissionEntry {
+                                    turn_id,
+                                    tx: ptx,
+                                },
+                            );
+                            // 必须在发射 PermissionRequested 之前递增计数，避免调用方立即 health_check 看到 0
+                            reader_core
+                                .pending_permission_count
+                                .fetch_add(1, Ordering::SeqCst);
+                        }
+                        reader_core
+                            .hub
+                            .emit(AgentEvent::PermissionRequested(perm_event));
+
+                        let stdin_for_perm = Arc::clone(&reader_core.stdin);
+                        tokio::spawn(async move {
+                            let result_val = match prx.await {
+                                Ok(reply) => build_acp_permission_result(&reply, &options),
+                                Err(_) => json!({ "outcome": { "outcome": "cancelled" } }),
+                            };
+                            let reply_frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_req_id,
+                                "result": result_val,
+                            });
+                            let _ = write_json_line(&stdin_for_perm, &reply_frame).await;
+                        });
+                    }
+                } else if let Some(req_id) = req_id_opt {
+                    let stdin_for_err = Arc::clone(&reader_core.stdin);
+                    tokio::spawn(async move {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "Method not found",
+                            }
+                        });
+                        let _ = write_json_line(&stdin_for_err, &reply).await;
+                    });
+                }
+            }
+
+            if let Some(task) = stderr_task {
+                let _ = tokio::time::timeout(Duration::from_millis(80), task).await;
+            }
+
+            reader_core.alive.store(false, Ordering::SeqCst);
+            let tail_lines: Vec<String> = reader_stderr.lock().await.iter().cloned().collect();
+            let reason = if tail_lines.is_empty() {
+                "ACP 进程已退出或输出通道关闭".to_string()
+            } else {
+                format!(
+                    "ACP 进程已退出或输出通道关闭（stderr: {}）",
+                    tail_lines.join(" | ")
+                )
+            };
+            reader_core
+                .pending_rpc
+                .lock()
+                .await
+                .close_and_drain(reason.clone());
+            reader_core.withdraw_pending_permissions(None).await;
+
+            if !reader_core.closing.load(Ordering::SeqCst) {
+                reader_core
+                    .finish_active_turn(
+                        None,
+                        TurnOutcome::Failed {
+                            error: reason.clone(),
+                            interrupted: false,
+                        },
+                    )
+                    .await;
+                reader_core.hub.end_session(Some(reason));
+            }
+        });
+
+        let session = Self {
+            core,
+            event_rx: Mutex::new(Some(event_rx)),
+        };
+
+        if let Err(err) = session.handshake(cfg, around_open).await {
+            session.core.shutdown_all(Some(err.clone()), false).await;
+            return Err(err);
+        }
+
+        Ok(session)
+    }
+
+    async fn handshake(
+        &self,
+        cfg: AcpWarmConfig,
+        around_session_open: Option<AcpOpenGuard>,
+    ) -> std::result::Result<(), String> {
+        let init_result = self
+            .core
+            .rpc_call(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": false, "writeTextFile": false },
+                        "terminal": false
+                    }
+                }),
+                Duration::from_secs(20),
+            )
+            .await
+            .map_err(RpcError::into_message)?;
+
+        let steering_supported = init_result
+            .pointer("/_meta/steering/supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.core
+            .steering_supported
+            .store(steering_supported, Ordering::SeqCst);
+
+        if let Some(auth_method_id) = select_acp_auto_auth_method(&init_result, &cfg.env) {
+            let _ = self
+                .core
+                .rpc_call(
+                    "authenticate",
+                    json!({ "methodId": auth_method_id }),
+                    Duration::from_secs(15),
+                )
+                .await;
+        }
+
+        let mcp_caps = init_result.pointer("/agentCapabilities/mcpCapabilities");
+        let allow_http = mcp_caps
+            .and_then(|c| c.get("http"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let allow_sse = mcp_caps
+            .and_then(|c| c.get("sse"))
+            .and_then(Value::as_bool)
+            .unwrap_or(mcp_caps.is_none());
+        let filtered_mcps: Vec<McpServerSpec> = cfg
+            .mcp_servers
+            .iter()
+            .filter(|srv| match srv.transport {
+                McpTransport::Stdio => true,
+                McpTransport::Http => allow_http,
+                McpTransport::Sse => allow_sse,
+            })
+            .cloned()
+            .collect();
+        let mcp_arr = to_acp_mcp_servers(&filtered_mcps);
+
+        let open_result: std::result::Result<(String, Value), String> = {
+            let _cleanup = match around_session_open {
+                Some(hook) => Some(ScopeCleanup(Some(hook(&cfg.cwd)?))),
+                None => None,
+            };
+            if let Some(rsid) = cfg
+                .resume_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.core
+                    .suppress_session_updates
+                    .store(true, Ordering::SeqCst);
+                let res = self
+                    .core
+                    .rpc_call(
+                        "session/load",
+                        json!({
+                            "sessionId": rsid,
+                            "cwd": cfg.cwd.display().to_string(),
+                            "mcpServers": mcp_arr,
+                        }),
+                        Duration::from_secs(30),
+                    )
+                    .await;
+                self.core
+                    .suppress_session_updates
+                    .store(false, Ordering::SeqCst);
+                match res {
+                    Ok(v) => {
+                        let sid = v
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or(rsid)
+                            .to_string();
+                        Ok((sid, v))
+                    }
+                    Err(RpcError::Server(msg)) => {
+                        Err(format!("ACP session/load 恢复会话 `{rsid}` 失败: {msg}"))
+                    }
+                    Err(RpcError::Transport(err)) => Err(err),
+                }
+            } else {
+                let v = self
+                    .core
+                    .rpc_call(
+                        "session/new",
+                        json!({
+                            "cwd": cfg.cwd.display().to_string(),
+                            "mcpServers": mcp_arr,
+                        }),
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    .map_err(RpcError::into_message)?;
+                let sid = v
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "ACP session/new 未返回 sessionId".to_string())?
+                    .to_string();
+                Ok((sid, v))
+            }
+        };
+        let (bound_session_id, open_payload) = open_result?;
+
+        *self.core.session_id.lock().await = Some(bound_session_id.clone());
+        *self.core.open_payload.lock().await = open_payload.clone();
+
+        // 提取原生权限模式列表（无原生列表时回退网关可真实强制的 ask / accept-edits / full-access）
+        let (native_modes, native_current) = extract_acp_permission_modes(
+            &open_payload,
+            &self.core.launch_only_modes,
+            PermissionEnforcement::Hybrid,
+        );
+        let has_native = !native_modes.is_empty();
+        self.core
+            .has_native_modes
+            .store(has_native, Ordering::SeqCst);
+        let (modes, default_mode) = resolve_acp_permission_modes_with_fallback(
+            native_modes,
+            native_current.clone(),
+            &self.core.launch_only_modes,
+        );
+        let native_current_is_rank4 = native_current
+            .as_deref()
+            .and_then(|cur| modes.iter().find(|m| m.id == cur))
+            .is_some_and(|m| m.rank == 4);
+        let explicit_permission_mode = cfg
+            .permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        let safe_convergence_mode = if explicit_permission_mode.is_none()
+            && cfg.interaction_mode != InteractionMode::Plan
+            && native_current_is_rank4
+        {
+            default_mode
+                .as_deref()
+                .filter(|def_id| Some(*def_id) != native_current.as_deref())
+                .map(ToString::to_string)
+        } else {
+            None
+        };
+        *self.core.permission_modes.lock().await = modes.clone();
+        if self.core.launched_with_restart_only_mode.is_none() {
+            *self.core.current_mode.lock().await =
+                native_current.clone().or_else(|| default_mode.clone());
+        }
+
+        self.core
+            .hub
+            .emit(AgentEvent::SessionBound(bound_session_id.clone()));
+        if !modes.is_empty() {
+            self.core.hub.emit(AgentEvent::PermissionModesUpdated(modes));
+        }
+        let options = extract_acp_options_from_config(&open_payload);
+        if !options.is_empty() {
+            self.core.hub.emit(AgentEvent::OptionsUpdated(options));
+        }
+
+        // 应用初始模型、思考等级、权限模式与额外选项
+        if let Some(model) = cfg
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "default")
+        {
+            self.core
+                .apply_session_model(&bound_session_id, model)
+                .await?;
+        }
+        if let Some(effort) = cfg
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
+        {
+            let _ = self
+                .core
+                .apply_session_effort(&bound_session_id, effort)
+                .await?;
+        }
+
+        let initial_mode = match explicit_permission_mode {
+            Some(m) => Some(m.to_string()),
+            None if cfg.interaction_mode == InteractionMode::Plan => {
+                self.core.resolve_plan_mode_id().await
+            }
+            None => safe_convergence_mode,
+        };
+        if let Some(mode_id) = initial_mode {
+            if self.core.launched_with_restart_only_mode.as_deref() != Some(mode_id.as_str())
+                && !self.core.is_restart_only_mode(&mode_id)
+            {
+                match self
+                    .core
+                    .apply_session_mode(&bound_session_id, &mode_id)
+                    .await
+                {
+                    Ok(OptionUpdateOutcome::RequiresRestart) => {
+                        self.core.hub.emit(AgentEvent::CapabilityDegraded(format!(
+                            "acp_initial_mode_requires_restart:{mode_id}"
+                        )));
+                    }
+                    Err(err) => {
+                        self.core.hub.emit(AgentEvent::CapabilityDegraded(format!(
+                            "acp_initial_mode_failed:{mode_id}:{err}"
+                        )));
+                    }
+                    Ok(OptionUpdateOutcome::AppliedLive | OptionUpdateOutcome::ApplyOnNextTurn) => {}
+                }
+            }
+        }
+
+        for extra in &cfg.extra_options {
+            let cid = extra.id.trim();
+            let val = extra.value.trim();
+            if cid.is_empty() || val.is_empty() {
+                continue;
+            }
+            let _ = self
+                .core
+                .rpc_call(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": bound_session_id,
+                        "configId": cid,
+                        "value": val,
+                    }),
+                    Duration::from_secs(10),
+                )
+                .await;
+        }
+
+        Ok(())
+    }
+
+    pub async fn bound_session_id(&self) -> Option<String> {
+        self.core.session_id.lock().await.clone()
+    }
+
+    pub fn supports_steering(&self) -> bool {
+        self.core.steering_supported.load(Ordering::SeqCst)
+    }
+
+    pub async fn permission_modes(&self) -> Vec<PermissionModeDescriptor> {
+        self.core.permission_modes.lock().await.clone()
+    }
+}
+
+#[zpf_sdk::async_trait]
+impl AgentSessionResource for AcpWarmSession {
+    async fn events(&self, out: TypedSender<AgentEvent>) -> zpf_sdk::Result<()> {
+        let rx_opt = self.event_rx.lock().await.take();
+        if let Some(rx) = rx_opt {
+            pump_event_receiver_to_typed_sender(rx, out).await;
+        } else {
+            out.accept();
+            let _ = out.end();
+        }
+        Ok(())
+    }
+
+    async fn start_turn(
+        &self,
+        turn: TurnRequest,
+    ) -> zpf_sdk::Result<WitResult<String, String>> {
+        if !self.core.alive.load(Ordering::SeqCst) || self.core.closing.load(Ordering::SeqCst) {
+            return Ok(WitResult::Err(format!(
+                "{} ACP 会话已关闭",
+                self.core.runtime_name
+            )));
+        }
+        let Some(sid) = self.core.session_id.lock().await.clone() else {
+            return Ok(WitResult::Err("ACP 会话尚未绑定 sessionId".into()));
+        };
+
+        // 单会话一次只允许一轮活跃 `session/prompt`
+        let turn_num = self.core.next_turn_seq.fetch_add(1, Ordering::SeqCst);
+        let turn_id = format!("acp-turn-{turn_num}");
+        {
+            let mut active = self
+                .core
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active.is_some() {
+                return Ok(WitResult::Err("当前已有进行中的 ACP 轮次，请等待结束或使用 steer".into()));
+            }
+            *active = Some(ActiveTurnState {
+                turn_id: turn_id.clone(),
+                interrupted: false,
+                force_killed: false,
+            });
+            self.core.busy.store(true, Ordering::SeqCst);
+        }
+
+        let rollback_turn = || {
+            let mut active = self
+                .core
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active.as_ref().is_some_and(|cur| cur.turn_id == turn_id) {
+                *active = None;
+                self.core.busy.store(false, Ordering::SeqCst);
+            }
+        };
+
+        // 若本轮提供单轮覆写项，在发送 prompt 前尝试即时应用
+        if let Some(model) = turn
+            .model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "default")
+        {
+            if let Err(err) = self.core.apply_session_model(&sid, model).await {
+                rollback_turn();
+                return Ok(WitResult::Err(err));
+            }
+        }
+        if let Some(effort) = turn
+            .reasoning_effort_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
+        {
+            if let Err(err) = self.core.apply_session_effort(&sid, effort).await {
+                rollback_turn();
+                return Ok(WitResult::Err(err));
+            }
+        }
+        let target_mode_override = if let Some(mode) = turn
+            .permission_mode_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            Some(mode.to_string())
+        } else if let Some(imode) = turn.interaction_mode_override {
+            match imode {
+                InteractionMode::Plan => self.core.resolve_plan_mode_id().await,
+                InteractionMode::Default => {
+                    let cur_is_plan = {
+                        let cur = self.core.current_mode.lock().await.clone();
+                        let modes = self.core.permission_modes.lock().await;
+                        cur.as_deref()
+                            .and_then(|id| modes.iter().find(|m| m.id == id))
+                            .is_some_and(|m| m.is_plan)
+                    };
+                    if cur_is_plan {
+                        self.core.resolve_default_non_plan_mode_id().await
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(mode_id) = target_mode_override {
+            match self.core.apply_session_mode(&sid, &mode_id).await {
+                Ok(OptionUpdateOutcome::RequiresRestart) => {
+                    rollback_turn();
+                    return Ok(WitResult::Err(format!(
+                        "切换权限模式 `{mode_id}` 需要重启会话（启动参数独占模式）"
+                    )));
+                }
+                Err(err) => {
+                    rollback_turn();
+                    return Ok(WitResult::Err(err));
+                }
+                Ok(OptionUpdateOutcome::AppliedLive | OptionUpdateOutcome::ApplyOnNextTurn) => {}
+            }
+        }
+
+        // 若在等待 apply_session_* 期间已收到中断/关闭信号，直接收口并不再发送 session/prompt
+        let pre_interrupted = {
+            let active = self
+                .core
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match active.as_ref() {
+                Some(cur) if cur.turn_id == turn_id => cur.interrupted || cur.force_killed,
+                _ => true,
+            }
+        };
+        if pre_interrupted {
+            self.core
+                .finish_active_turn(
+                    Some(&turn_id),
+                    TurnOutcome::Completed { interrupted: true },
+                )
+                .await;
+            return Ok(WitResult::Ok(turn_id));
+        }
+
+        {
+            let mut tracker = self
+                .core
+                .subagent_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.reset_for_new_turn();
+        }
+        self.core
+            .tool_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        let composed = compose_turn_prompt(
+            self.core.system_prompt.as_deref(),
+            turn.system_note.as_deref(),
+            &turn.prompt,
+            turn_num == 1,
+            self.core.prepend_system_prompt_on_first_turn,
+        );
+        let prompt_blocks = build_prompt_blocks(composed, turn.attachments);
+
+        let (rpc_id, rx) = match self.core.register_rpc_waiter().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                rollback_turn();
+                return Ok(WitResult::Err(err));
+            }
+        };
+
+        self.core.hub.emit(AgentEvent::TurnStarted(turn_id.clone()));
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": prompt_blocks,
+            }
+        });
+        if let Err(err) = write_json_line(&self.core.stdin, &payload).await {
+            self.core.pending_rpc.lock().await.waiters.remove(&rpc_id);
+            self.core
+                .finish_active_turn(
+                    Some(&turn_id),
+                    TurnOutcome::Failed {
+                        error: err.clone(),
+                        interrupted: false,
+                    },
+                )
+                .await;
+            return Ok(WitResult::Err(err));
+        }
+
+        let core_for_watch = Arc::clone(&self.core);
+        let tid_for_watch = turn_id.clone();
+        tokio::spawn(async move {
+            let outcome = match rx.await {
+                Ok(Ok(val)) => {
+                    let stop_reason = val
+                        .get("stopReason")
+                        .or_else(|| val.get("stop_reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let interrupted = matches!(
+                        stop_reason.to_ascii_lowercase().as_str(),
+                        "cancelled" | "canceled" | "interrupted" | "aborted"
+                    );
+                    TurnOutcome::Completed { interrupted }
+                }
+                Ok(Err(err)) => TurnOutcome::Failed {
+                    error: err.into_message(),
+                    interrupted: false,
+                },
+                Err(_) => TurnOutcome::Failed {
+                    error: "ACP 通道意外关闭".into(),
+                    interrupted: false,
+                },
+            };
+            // 回合结束仅收口本轮并发射 TurnCompleted/TurnFailed，保持子进程存活承接下一轮
+            core_for_watch
+                .finish_active_turn(Some(&tid_for_watch), outcome)
+                .await;
+        });
+
+        Ok(WitResult::Ok(turn_id))
+    }
+
+    async fn steer_turn(
+        &self,
+        _turn_id: String,
+        message: String,
+        attachments: Vec<AttachmentItem>,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        if !self.core.steering_supported.load(Ordering::SeqCst) {
+            return Ok(WitResult::Err("当前 ACP 服务端不支持回合内 steering".into()));
+        }
+        let Some(sid) = self.core.session_id.lock().await.clone() else {
+            return Ok(WitResult::Err("ACP 会话尚未绑定 sessionId".into()));
+        };
+        let prompt_blocks = build_prompt_blocks(message, attachments);
+        match self
+            .core
+            .rpc_call(
+                "_session/steering",
+                json!({ "sessionId": sid, "prompt": prompt_blocks }),
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(v) => match v.get("outcome").and_then(Value::as_str) {
+                Some("injected") => Ok(WitResult::Ok(())),
+                Some("promptRequired") => Ok(WitResult::Err("当前无活跃回合可注入 steering".into())),
+                other => Ok(WitResult::Err(format!(
+                    "ACP steering 返回未知 outcome: {}",
+                    other.unwrap_or("<missing>")
+                ))),
+            },
+            Err(err) => Ok(WitResult::Err(err.into_message())),
+        }
+    }
+
+    async fn interrupt_turn(
+        &self,
+        turn_id: String,
+        force: bool,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        {
+            let mut active = self
+                .core
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !turn_id.is_empty() {
+                match active.as_mut() {
+                    Some(cur) if cur.turn_id == turn_id => {
+                        cur.interrupted = true;
+                        if force {
+                            cur.force_killed = true;
+                        }
+                    }
+                    // 陈旧或不匹配的 turn_id 必须直接忽略，避免误撤回/误杀新轮次或空闲热会话
+                    _ => return Ok(WitResult::Ok(())),
+                }
+            } else if let Some(cur) = active.as_mut() {
+                cur.interrupted = true;
+                if force {
+                    cur.force_killed = true;
+                }
+            }
+        }
+
+        if force {
+            // 第二段强制终止：整树回收进程组并确定性收口当前轮次与挂起审批
+            self.core
+                .shutdown_all(Some("force_interrupted".into()), false)
+                .await;
+            return Ok(WitResult::Ok(()));
+        }
+
+        // 第一段优雅中断：撤回阻塞中的权限审批并发送 ACP `session/cancel`，保持子进程存活
+        let filter_tid = (!turn_id.is_empty()).then_some(turn_id.as_str());
+        self.core.withdraw_pending_permissions(filter_tid).await;
+        self.core.send_session_cancel().await;
+        Ok(WitResult::Ok(()))
+    }
+
+    async fn respond_permission(
+        &self,
+        request_id: String,
+        reply: PermissionReply,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        let entry = {
+            let mut map = self.core.pending_permissions.lock().await;
+            let taken = map.remove(&request_id);
+            if taken.is_some() {
+                let _ = self.core.pending_permission_count.try_update(
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |v| Some(v.saturating_sub(1)),
+                );
+            }
+            taken
+        };
+        if let Some(entry) = entry {
+            let _ = entry.tx.send(reply);
+            Ok(WitResult::Ok(()))
+        } else {
+            Ok(WitResult::Err(format!("未找到待审批权限请求: {request_id}")))
+        }
+    }
+
+    async fn respond_user_input(
+        &self,
+        _request_id: String,
+        _answers_json: String,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err(
+            "当前 ACP 协议未启用原生用户输入回调通道".into(),
+        ))
+    }
+
+    async fn update_options(
+        &self,
+        patch: OptionPatch,
+    ) -> zpf_sdk::Result<WitResult<OptionUpdateOutcome, String>> {
+        if !self.core.alive.load(Ordering::SeqCst) || self.core.closing.load(Ordering::SeqCst) {
+            return Ok(WitResult::Err("ACP 会话已关闭，无法更新选项".into()));
+        }
+        let Some(sid) = self.core.session_id.lock().await.clone() else {
+            return Ok(WitResult::Err("ACP 会话尚未绑定 sessionId".into()));
+        };
+
+        let mut outcome = OptionUpdateOutcome::AppliedLive;
+
+        // 1. 先检查权限模式/Plan 切换是否命中启动参数独占模式（需重启）
+        let target_mode = patch
+            .permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| match patch.interaction_mode {
+                Some(InteractionMode::Plan) => Some("__plan__".to_string()),
+                Some(InteractionMode::Default) => Some("__default__".to_string()),
+                None => None,
+            });
+
+        if let Some(mode_req) = target_mode {
+            let resolved_mode = if mode_req == "__plan__" {
+                self.core.resolve_plan_mode_id().await
+            } else if mode_req == "__default__" {
+                let cur_is_plan = {
+                    let cur = self.core.current_mode.lock().await.clone();
+                    let modes = self.core.permission_modes.lock().await;
+                    cur.as_deref()
+                        .and_then(|id| modes.iter().find(|m| m.id == id))
+                        .is_some_and(|m| m.is_plan)
+                };
+                if cur_is_plan {
+                    self.core.resolve_default_non_plan_mode_id().await
+                } else {
+                    None
+                }
+            } else {
+                Some(mode_req)
+            };
+
+            if let Some(mode_id) = resolved_mode {
+                match self.core.apply_session_mode(&sid, &mode_id).await {
+                    Ok(OptionUpdateOutcome::RequiresRestart) => {
+                        return Ok(WitResult::Ok(OptionUpdateOutcome::RequiresRestart));
+                    }
+                    Ok(OptionUpdateOutcome::ApplyOnNextTurn) => {
+                        outcome = OptionUpdateOutcome::ApplyOnNextTurn;
+                    }
+                    Ok(OptionUpdateOutcome::AppliedLive) => {}
+                    Err(e) => return Ok(WitResult::Err(e)),
+                }
+            }
+        }
+
+        // 2. 热切模型
+        if let Some(model) = patch
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "default")
+        {
+            if let Err(e) = self.core.apply_session_model(&sid, model).await {
+                return Ok(WitResult::Err(e));
+            }
+        }
+
+        // 3. 热切思考等级
+        if let Some(effort) = patch
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
+        {
+            match self.core.apply_session_effort(&sid, effort).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Ok(WitResult::Ok(OptionUpdateOutcome::RequiresRestart));
+                }
+                Err(e) => return Ok(WitResult::Err(e)),
+            }
+        }
+
+        // 4. 其余泛化 configOptions
+        for extra in &patch.extra_options {
+            let cid = extra.id.trim();
+            let val = extra.value.trim();
+            if cid.is_empty() || val.is_empty() {
+                continue;
+            }
+            if let Ok(res) = self
+                .core
+                .rpc_call(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": sid,
+                        "configId": cid,
+                        "value": val,
+                    }),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                if !res.is_null() {
+                    let mut payload_guard = self.core.open_payload.lock().await;
+                    merge_open_payload(&mut payload_guard, &res);
+                }
+            }
+        }
+
+        Ok(WitResult::Ok(outcome))
+    }
+
+    async fn compact(
+        &self,
+        _instructions: Option<String>,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        Ok(WitResult::Err(format!(
+            "{} 当前不支持 ACP 原生会话压缩",
+            self.core.runtime_name
+        )))
+    }
+
+    async fn stop_subagent(
+        &self,
+        subagent_id: String,
+    ) -> zpf_sdk::Result<WitResult<(), String>> {
+        let active = self
+            .core
+            .subagent_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_active(&subagent_id);
+        if !active {
+            return Ok(WitResult::Err(format!("未找到活跃子代理: {subagent_id}")));
+        }
+        let Some(sid) = self.core.session_id.lock().await.clone() else {
+            return Ok(WitResult::Err("ACP 会话尚未绑定 sessionId".into()));
+        };
+        match self
+            .core
+            .rpc_call(
+                "_session/stop_subagent",
+                json!({ "sessionId": sid, "subagentId": subagent_id }),
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            Ok(_) => Ok(WitResult::Ok(())),
+            Err(RpcError::Server(msg)) if is_method_not_found_error(&msg) => Ok(WitResult::Err(
+                "当前 ACP 服务端不支持单独终止子代理".into(),
+            )),
+            Err(err) => Ok(WitResult::Err(err.into_message())),
+        }
+    }
+
+    async fn health_check(&self) -> zpf_sdk::Result<SessionHealth> {
+        let pid_opt = {
+            let mut guard = self.core.child.lock().await;
+            match guard.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(Some(_)) => {
+                        *guard = None;
+                        self.core.alive.store(false, Ordering::SeqCst);
+                        None
+                    }
+                    Ok(None) => child.id(),
+                    Err(_) => None,
+                },
+                None => None,
+            }
+        };
+        let alive = pid_opt.is_some()
+            && self.core.alive.load(Ordering::SeqCst)
+            && !self.core.closing.load(Ordering::SeqCst);
+        let busy = self.core.busy.load(Ordering::SeqCst);
+        let pending_permission_count = self.core.pending_permission_count.load(Ordering::SeqCst);
+        let has_parked = self
+            .core
+            .subagent_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_parked_subagents();
+        let has_descendants = if alive && !busy {
+            match pid_opt {
+                Some(pid) => process_group_has_descendants(pid).await,
+                None => false,
+            }
+        } else {
+            false
+        };
+
+        Ok(SessionHealth {
+            alive,
+            busy,
+            has_active_background_work: has_parked || has_descendants,
+            pending_permission_count,
+        })
+    }
+
+    async fn close(&self) -> zpf_sdk::Result<WitResult<(), String>> {
+        self.core.shutdown_all(Some("closed".into()), true).await;
+        Ok(WitResult::Ok(()))
+    }
+
+    async fn on_release(&self) {
+        self.core.shutdown_all(Some("released".into()), true).await;
+    }
+}
