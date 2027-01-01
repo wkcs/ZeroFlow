@@ -802,7 +802,73 @@ function handleRemoteRpc(
     case "channel_plugin_list":
     case "channel_account_list":
     case "channel_pairing_list":
+    case "channel_contacts_list":
+    case "list_notification_channels":
+    case "list_eval_cases":
+    case "list_rsi_proposals":
       return [];
+    case "get_metrics_summary":
+      return {
+        total_runs: 0,
+        failed_runs: 0,
+        first_pass_rate: 100,
+        total_retries: 0,
+        total_reworks: 0,
+        total_fallbacks: 0,
+        avg_node_duration_ms: 0,
+        total_duration_ms: 0,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        total_estimated_cost_usd: 0,
+        by_runtime: [],
+        by_node: [],
+        recent: [],
+      };
+    case "get_fleet_audit":
+      return {
+        report: {
+          flows_count: 0,
+          nodes_total: 0,
+          node_first_pass_rate: 1,
+          artifacts_total: 0,
+          artifact_first_pass_rate: 1,
+          avg_artifact_versions: 0,
+          total_incidents: 0,
+          top_incidents: [],
+          by_model: [],
+          by_template_version: [],
+          active_overlays_count: 0,
+          ineffective_overlays_count: 0,
+        },
+        recent_incidents: [],
+        overlays: [],
+      };
+    case "validate_workflow_yaml":
+      return { valid: true, id: "preview", version: "1.0.0", node_count: 0, error: null };
+    case "market_publish_from_yaml":
+      return {
+        id: String(params.id ?? "custom"),
+        name: String(params.name ?? params.id ?? "custom"),
+        version: String(params.version ?? "1.0.0"),
+        description: String(params.description ?? ""),
+        tags: Array.isArray(params.tags) ? params.tags.map(String) : [],
+        readonly: false,
+        builtin: false,
+        source_kind: "custom",
+        plugin_id: null,
+        entry_key: `${String(params.id ?? "custom")}@${String(params.version ?? "1.0.0")}`,
+      };
+    case "save_agent": {
+      const input = (params.input ?? {}) as Record<string, unknown>;
+      return {
+        ...input,
+        id: String(input.id ?? "custom-agent"),
+        name: String(input.name ?? input.id ?? "custom-agent"),
+        is_builtin: false,
+        source: "user",
+        updated_at: nowIso(),
+      };
+    }
     case "get_security_policy_status":
       return {
         mode: "strict",

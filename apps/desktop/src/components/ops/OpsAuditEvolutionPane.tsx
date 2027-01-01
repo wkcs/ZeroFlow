@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -13,6 +13,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { api } from "../../api";
+import { LOCAL_HOST_ID } from "../../stores/hostStore";
 import {
   Badge,
   Button,
@@ -32,6 +33,7 @@ import type {
   FleetAuditBundle,
   FlowOverview,
   FlowReplayReport,
+  HostId,
   IncidentCategory,
   OverlayStatus,
   RsiProposalRecord,
@@ -40,6 +42,7 @@ import type {
 } from "../../types";
 
 interface Props {
+  hostId?: HostId;
   workspaces: WorkspaceRecord[];
   activeWorkspaceId: string | null;
   flowOverviews?: FlowOverview[];
@@ -94,6 +97,7 @@ function fmtPct(ratio: number): string {
 }
 
 export function OpsAuditEvolutionPane({
+  hostId = LOCAL_HOST_ID,
   workspaces,
   activeWorkspaceId,
   flowOverviews = [],
@@ -114,66 +118,141 @@ export function OpsAuditEvolutionPane({
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
   const [exportingIncidentId, setExportingIncidentId] = useState<string | null>(null);
 
+  // 严格分离主机切换代际与列表加载序号，杜绝跨机串写或按钮锁死
+  const activeHostIdRef = useRef<HostId>(hostId);
+  const hostScopeGenRef = useRef(0);
+  const loadReqSeqRef = useRef(0);
+  const prevHostIdRef = useRef<HostId>(hostId);
+
+  activeHostIdRef.current = hostId;
+
+  // 切换目标主机时立即递增代际并清空旧主机状态
   useEffect(() => {
-    if (!wsId && (activeWorkspaceId || workspaces[0]?.id)) {
-      setWsId(activeWorkspaceId ?? workspaces[0]?.id ?? "");
+    if (prevHostIdRef.current === hostId) return;
+    prevHostIdRef.current = hostId;
+    hostScopeGenRef.current += 1;
+    setBundle(null);
+    setEvalCases([]);
+    setProposals([]);
+    setSelectedOverlayId("");
+    setEvalReport(null);
+    setReplayReport(null);
+    setWsId(activeWorkspaceId ?? workspaces[0]?.id ?? "");
+    setReplayFlowId(flowOverviews[0]?.flow.flow_id ?? "");
+    setRunningEval(false);
+    setRunningReplay(false);
+    setBusyProposalId(null);
+    setExportingIncidentId(null);
+  }, [hostId, activeWorkspaceId, workspaces, flowOverviews]);
+
+  useEffect(() => {
+    if (wsId && workspaces.some((w) => w.id === wsId)) return;
+    if (activeWorkspaceId && workspaces.some((w) => w.id === activeWorkspaceId)) {
+      setWsId(activeWorkspaceId);
+    } else if (workspaces[0]?.id) {
+      setWsId(workspaces[0].id);
+    } else if (wsId) {
+      setWsId("");
     }
   }, [activeWorkspaceId, workspaces, wsId]);
 
   useEffect(() => {
-    if (!replayFlowId && flowOverviews[0]?.flow.flow_id) {
+    if (replayFlowId && flowOverviews.some((f) => f.flow.flow_id === replayFlowId)) return;
+    if (flowOverviews[0]?.flow.flow_id) {
       setReplayFlowId(flowOverviews[0].flow.flow_id);
+    } else if (replayFlowId) {
+      setReplayFlowId("");
     }
   }, [flowOverviews, replayFlowId]);
 
   const loadAll = useCallback(async () => {
+    const targetHostId = activeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
+    const seq = ++loadReqSeqRef.current;
     setLoading(true);
     try {
+      const hostApi = api.forHost(targetHostId);
       const [auditRes, casesRes, propRes] = await Promise.all([
-        api.getFleetAudit({
+        hostApi.getFleetAudit({
           workspaceId: wsId || null,
           category: category || null,
         }),
-        api.listEvalCases(null),
-        api.listRsiProposals({ limit: 50 }),
+        hostApi.listEvalCases(null),
+        hostApi.listRsiProposals({ limit: 50 }),
       ]);
+      if (
+        activeHostIdRef.current !== targetHostId ||
+        hostScopeGenRef.current !== scopeGen ||
+        loadReqSeqRef.current !== seq
+      ) {
+        return;
+      }
       setBundle(auditRes);
       setEvalCases(casesRes);
       setProposals(propRes);
     } catch (e) {
+      if (
+        activeHostIdRef.current !== targetHostId ||
+        hostScopeGenRef.current !== scopeGen ||
+        loadReqSeqRef.current !== seq
+      ) {
+        return;
+      }
       toast.err(`加载审计与演化数据失败：${String(e)}`);
     } finally {
-      setLoading(false);
+      if (
+        activeHostIdRef.current === targetHostId &&
+        hostScopeGenRef.current === scopeGen &&
+        loadReqSeqRef.current === seq
+      ) {
+        setLoading(false);
+      }
     }
-  }, [wsId, category]);
+  }, [hostId, wsId, category]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
   const handleRunEval = useCallback(async () => {
+    const targetHostId = activeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
     setRunningEval(true);
     try {
-      const rep = await api.runEvalSuite({
+      const rep = await api.forHost(targetHostId).runEvalSuite({
         workspaceId: wsId || null,
         candidateOverlayId: selectedOverlayId || null,
       });
+      if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) {
+        return;
+      }
       setEvalReport(rep);
       toast.ok(
         `评测完成：基线 ${rep.baseline_passed}/${rep.total_cases} → 候选 ${rep.candidate_passed}/${rep.total_cases}`
       );
     } catch (e) {
-      toast.err(`运行评测套件失败：${String(e)}`);
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        toast.err(`运行评测套件失败：${String(e)}`);
+      }
     } finally {
-      setRunningEval(false);
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        setRunningEval(false);
+      }
     }
   }, [wsId, selectedOverlayId]);
 
   const handleReplay = useCallback(async () => {
     if (!replayFlowId) return;
+    const targetHostId = activeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
     setRunningReplay(true);
     try {
-      const rep = await api.replayFlow({ workspaceId: wsId || null, flowId: replayFlowId });
+      const rep = await api
+        .forHost(targetHostId)
+        .replayFlow({ workspaceId: wsId || null, flowId: replayFlowId });
+      if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) {
+        return;
+      }
       setReplayReport(rep);
       if (rep.passed) {
         toast.ok(`离线重放通过：${rep.events_replayed} 条事件 · ${rep.verified_blobs} 个 Blob 完整`);
@@ -181,27 +260,43 @@ export function OpsAuditEvolutionPane({
         toast.warn(`离线重放发现 ${rep.divergences.length} 项偏差`);
       }
     } catch (e) {
-      toast.err(`离线重放失败：${String(e)}`);
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        toast.err(`离线重放失败：${String(e)}`);
+      }
     } finally {
-      setRunningReplay(false);
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        setRunningReplay(false);
+      }
     }
   }, [wsId, replayFlowId]);
 
   const handleExportIncident = useCallback(
     async (incidentId: string) => {
+      const targetHostId = activeHostIdRef.current;
+      const scopeGen = hostScopeGenRef.current;
       setExportingIncidentId(incidentId);
       try {
-        const ec = await api.exportEvalFromIncident({
+        const hostApi = api.forHost(targetHostId);
+        const ec = await hostApi.exportEvalFromIncident({
           workspaceId: wsId || null,
           incidentId,
         });
+        if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) {
+          return;
+        }
         toast.ok(`已导出评测用例：${ec.case_id}`);
-        const nextCases = await api.listEvalCases(null);
-        setEvalCases(nextCases);
+        const nextCases = await hostApi.listEvalCases(null);
+        if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+          setEvalCases(nextCases);
+        }
       } catch (e) {
-        toast.err(`导出评测用例失败：${String(e)}`);
+        if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+          toast.err(`导出评测用例失败：${String(e)}`);
+        }
       } finally {
-        setExportingIncidentId(null);
+        if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+          setExportingIncidentId(null);
+        }
       }
     },
     [wsId]
@@ -212,19 +307,28 @@ export function OpsAuditEvolutionPane({
       proposalId: string,
       action: "approve" | "reject" | "apply" | "rollback"
     ) => {
+      const targetHostId = activeHostIdRef.current;
+      const scopeGen = hostScopeGenRef.current;
       setBusyProposalId(proposalId);
       try {
-        await api.transitionRsiProposal({
+        await api.forHost(targetHostId).transitionRsiProposal({
           workspaceId: wsId || null,
           proposalId,
           action,
         });
+        if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) {
+          return;
+        }
         toast.ok(`提案 ${proposalId} 已执行 ${action}`);
         await loadAll();
       } catch (e) {
-        toast.err(`提案流转失败：${String(e)}`);
+        if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+          toast.err(`提案流转失败：${String(e)}`);
+        }
       } finally {
-        setBusyProposalId(null);
+        if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+          setBusyProposalId(null);
+        }
       }
     },
     [wsId, loadAll]
@@ -319,7 +423,7 @@ export function OpsAuditEvolutionPane({
             onClick={() => void loadAll()}
             disabled={loading}
           >
-            <RefreshCw size={14} strokeWidth={1.5} />
+            <RefreshCw size={14} strokeWidth={1.5} className={loading ? "zf-spin" : ""} />
             {loading ? "刷新中…" : "刷新审计数据"}
           </Button>
         </PanelBody>
@@ -341,8 +445,13 @@ export function OpsAuditEvolutionPane({
               <Badge variant={replayReport.passed ? "ok" : "err"}>
                 {replayReport.passed ? "重放一致" : "发现偏差"}
               </Badge>
-              <span className="zf-tabular" style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-primary)" }}>
-                {replayReport.flow_id} · 事件 {replayReport.events_replayed} · Blob 完整 {replayReport.verified_blobs} · 缺失 {replayReport.missing_blobs.length} · Incidents {replayReport.incidents_count}
+              <span
+                className="zf-tabular"
+                style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-primary)" }}
+              >
+                {replayReport.flow_id} · 事件 {replayReport.events_replayed} · Blob 完整{" "}
+                {replayReport.verified_blobs} · 缺失 {replayReport.missing_blobs.length} · Incidents{" "}
+                {replayReport.incidents_count}
               </span>
               {replayReport.divergences.length > 0 && (
                 <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-err-fg)" }}>
@@ -468,7 +577,12 @@ export function OpsAuditEvolutionPane({
                       bordered
                       leading={<Badge variant={meta.variant}>{meta.label}</Badge>}
                       title={
-                        <span style={{ fontFamily: "var(--zf-font-mono)", fontSize: "var(--zf-text-xs)" }}>
+                        <span
+                          style={{
+                            fontFamily: "var(--zf-font-mono)",
+                            fontSize: "var(--zf-text-xs)",
+                          }}
+                        >
                           {inc.code}
                         </span>
                       }
@@ -489,7 +603,10 @@ export function OpsAuditEvolutionPane({
                             </span>
                           )}
                           {inc.template_version && (
-                            <span className="zf-tabular" style={{ fontFamily: "var(--zf-font-mono)" }}>
+                            <span
+                              className="zf-tabular"
+                              style={{ fontFamily: "var(--zf-font-mono)" }}
+                            >
                               模板：{inc.template_version}
                             </span>
                           )}
@@ -499,7 +616,10 @@ export function OpsAuditEvolutionPane({
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                           <span
                             className="zf-tabular"
-                            style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
+                            style={{
+                              fontSize: "var(--zf-text-2xs)",
+                              color: "var(--zf-text-muted)",
+                            }}
                           >
                             {inc.node_key ?? "_orchestrator"}
                           </span>
@@ -649,14 +769,22 @@ export function OpsAuditEvolutionPane({
                       leading={<Badge variant={st.variant}>{st.label}</Badge>}
                       title={`${ov.target_kind} · v${ov.version}`}
                       subtitle={
-                        <span style={{ fontFamily: "var(--zf-font-mono)", fontSize: "var(--zf-text-2xs)" }}>
+                        <span
+                          style={{
+                            fontFamily: "var(--zf-font-mono)",
+                            fontSize: "var(--zf-text-2xs)",
+                          }}
+                        >
                           {ov.target_ref}
                         </span>
                       }
                       trailing={
                         <span
                           className="zf-tabular"
-                          style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
+                          style={{
+                            fontSize: "var(--zf-text-2xs)",
+                            color: "var(--zf-text-muted)",
+                          }}
                         >
                           注入 {ov.injected_count} 次
                         </span>

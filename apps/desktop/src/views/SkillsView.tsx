@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   BookOpen,
@@ -27,7 +27,16 @@ import {
   type AssetOriginFilter,
   type AssetOriginLabels,
 } from "../components/config/assetOrigin";
+import {
+  HostScopeBar,
+  RemoteHostOfflineState,
+} from "../components/remote/HostScopeBar";
 import { RemotePathPickerModal } from "../components/remote/RemotePathPickerModal";
+import {
+  LOCAL_HOST_ID,
+  makeDisconnectedHostStatus,
+  useHostStore,
+} from "../stores/hostStore";
 import { splitNamespacedId } from "../components/studio/studioModel";
 import { useI18n } from "../i18n";
 import { matchesShortcut } from "../platform";
@@ -52,7 +61,7 @@ import {
   Textarea,
   toast,
 } from "../components/ui";
-import type { SharedSkill } from "../types";
+import type { HostId, SharedSkill } from "../types";
 
 interface Props {
   skills: SharedSkill[];
@@ -117,6 +126,30 @@ export function SkillsView({
   onInspectPlugin,
 }: Props) {
   const { t } = useI18n();
+  const { hosts, statuses } = useHostStore();
+  const [scopedHostId, setScopedHostId] = useState<HostId>(LOCAL_HOST_ID);
+  const [remoteSkills, setRemoteSkills] = useState<SharedSkill[]>([]);
+  const [loadingRemote, setLoadingRemote] = useState(false);
+  const activeHostIdRef = useRef<HostId>(scopedHostId);
+  const hostScopeGenRef = useRef(0);
+  const loadReqSeqRef = useRef(0);
+  activeHostIdRef.current = scopedHostId;
+
+  const isRemoteScope = scopedHostId !== LOCAL_HOST_ID;
+  const scopedHost = isRemoteScope
+    ? hosts.find((h) => h.id === scopedHostId) ?? null
+    : null;
+  const isScopedOnline = useMemo(() => {
+    if (!isRemoteScope) return true;
+    const st = statuses[scopedHostId] ?? makeDisconnectedHostStatus(scopedHostId);
+    return st.phase === "connected";
+  }, [isRemoteScope, scopedHostId, statuses]);
+  const effectiveIsRemote = isRemote || isRemoteScope;
+  const effectiveRemoteLabel = isRemoteScope
+    ? scopedHost?.name ?? scopedHostId
+    : remoteLabel;
+  const visibleSkills = isRemoteScope ? remoteSkills : skills;
+
   const [query, setQuery] = useState(initialQuery);
   const [originFilter, setOriginFilter] = useState<AssetOriginFilter>(initialOriginFilter);
   const [selectedId, setSelectedId] = useState<string>(skills[0]?.id ?? "");
@@ -132,6 +165,79 @@ export function SkillsView({
   const [draftDesc, setDraftDesc] = useState("");
   const [draftContent, setDraftContent] = useState("");
 
+  // 切换主机时递增代际并清空远端缓存与草稿，防止跨机串数据或 busy 锁死
+  const handleSelectScopeHost = useCallback((nextHostId: HostId) => {
+    if (nextHostId === activeHostIdRef.current) return;
+    hostScopeGenRef.current += 1;
+    activeHostIdRef.current = nextHostId;
+    setScopedHostId(nextHostId);
+    setRemoteSkills([]);
+    setLoadingRemote(false);
+    setIsNew(false);
+    setSelectedId("");
+    setDeleteTarget(null);
+    setRemoteSkillPickerOpen(false);
+    setBusy(false);
+    setDraftId("");
+    setDraftName("");
+    setDraftDesc("");
+    setDraftContent("");
+  }, []);
+
+  const loadScopedSkills = useCallback(async (targetHostId: HostId) => {
+    const scopeGen = hostScopeGenRef.current;
+    const seq = ++loadReqSeqRef.current;
+    if (targetHostId !== LOCAL_HOST_ID) {
+      setLoadingRemote(true);
+    }
+    try {
+      const list = await api.forHost(targetHostId).listSharedSkills();
+      if (
+        activeHostIdRef.current !== targetHostId ||
+        hostScopeGenRef.current !== scopeGen ||
+        loadReqSeqRef.current !== seq
+      ) {
+        return;
+      }
+      if (targetHostId === LOCAL_HOST_ID) {
+        onUpdated(list);
+      } else {
+        setRemoteSkills(list);
+      }
+    } catch (e) {
+      if (
+        activeHostIdRef.current === targetHostId &&
+        hostScopeGenRef.current === scopeGen &&
+        loadReqSeqRef.current === seq
+      ) {
+        toast.err(`加载技能库失败：${String(e)}`);
+      }
+    } finally {
+      if (
+        activeHostIdRef.current === targetHostId &&
+        hostScopeGenRef.current === scopeGen &&
+        loadReqSeqRef.current === seq
+      ) {
+        setLoadingRemote(false);
+      }
+    }
+  }, [onUpdated]);
+
+  // 远端主机在线时自动拉取其技能库；掉线时立即清空远端视图状态防旧数据误改
+  useEffect(() => {
+    if (!isRemoteScope) return;
+    if (!isScopedOnline) {
+      hostScopeGenRef.current += 1;
+      setRemoteSkills([]);
+      setLoadingRemote(false);
+      setDeleteTarget(null);
+      setRemoteSkillPickerOpen(false);
+      setBusy(false);
+      return;
+    }
+    void loadScopedSkills(scopedHostId);
+  }, [isRemoteScope, isScopedOnline, scopedHostId, loadScopedSkills]);
+
   useEffect(() => {
     if (initialQuery) setQuery(initialQuery);
   }, [initialQuery]);
@@ -141,7 +247,7 @@ export function SkillsView({
   }, [initialOriginFilter]);
 
   const selected = !isNew
-    ? skills.find((s) => s.id === selectedId) ?? skills[0] ?? null
+    ? visibleSkills.find((s) => s.id === selectedId) ?? visibleSkills[0] ?? null
     : null;
 
   useEffect(() => {
@@ -200,37 +306,56 @@ export function SkillsView({
         draftDesc !== selected.description ||
         draftContent !== selected.content_md));
 
+  const applyScopedList = useCallback(
+    (targetHostId: HostId, next: SharedSkill[]) => {
+      if (targetHostId === LOCAL_HOST_ID) {
+        onUpdated(next);
+      } else {
+        setRemoteSkills(next);
+      }
+    },
+    [onUpdated]
+  );
+
   const handleSaveSkill = useCallback(async () => {
     const cleanId = draftId.trim();
     if (!cleanId) {
       toast.err("请填写 Skill ID");
       return;
     }
+    const targetHostId = activeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
     setBusy(true);
     try {
-      const saved = await api.saveSharedSkill({
+      const hostApi = api.forHost(targetHostId);
+      const saved = await hostApi.saveSharedSkill({
         id: cleanId,
         name: draftName.trim() || cleanId,
         description: draftDesc.trim(),
         content_md: draftContent,
         tags: ["zeroflow"],
       });
-      const next = await api.listSharedSkills();
-      onUpdated(next);
+      const next = await hostApi.listSharedSkills();
+      if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) return;
+      applyScopedList(targetHostId, next);
       setIsNew(false);
       setSelectedId(saved.id);
       toast.ok(`已保存 Skill「${saved.name}」`);
     } catch (e) {
-      toast.err(String(e));
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        toast.err(String(e));
+      }
     } finally {
-      setBusy(false);
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        setBusy(false);
+      }
     }
-  }, [draftId, draftName, draftDesc, draftContent, onUpdated]);
+  }, [draftId, draftName, draftDesc, draftContent, applyScopedList]);
 
   // 支持 ⌘S / Ctrl+S 快捷保存
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!canEdit || !hasUnsaved || !draftId.trim()) return;
+      if (!isScopedOnline || !canEdit || !hasUnsaved || !draftId.trim()) return;
       if (matchesShortcut(e, "skillSave")) {
         e.preventDefault();
         void handleSaveSkill();
@@ -238,26 +363,34 @@ export function SkillsView({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [canEdit, hasUnsaved, draftId, handleSaveSkill]);
+  }, [isScopedOnline, canEdit, hasUnsaved, draftId, handleSaveSkill]);
 
   const importSkillPath = async (picked: string) => {
+    const targetHostId = activeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
     setBusy(true);
     try {
-      const imported = await api.importSkillFromPath(picked);
-      const next = await api.listSharedSkills();
-      onUpdated(next);
+      const hostApi = api.forHost(targetHostId);
+      const imported = await hostApi.importSkillFromPath(picked);
+      const next = await hostApi.listSharedSkills();
+      if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) return;
+      applyScopedList(targetHostId, next);
       setIsNew(false);
       setSelectedId(imported.id);
       toast.ok(`已导入 Skill：${imported.id}`);
     } catch (e) {
-      toast.err(String(e));
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        toast.err(String(e));
+      }
     } finally {
-      setBusy(false);
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        setBusy(false);
+      }
     }
   };
 
   const handleImportSkillDir = async () => {
-    if (isRemote) {
+    if (effectiveIsRemote) {
       setRemoteSkillPickerOpen(true);
       return;
     }
@@ -279,34 +412,49 @@ export function SkillsView({
   };
 
   const handleScanLocal = async () => {
+    const targetHostId = activeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
     setBusy(true);
     try {
-      const next = await api.scanLocalSkills();
-      onUpdated(next);
+      const next = await api.forHost(targetHostId).scanLocalSkills();
+      if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) return;
+      applyScopedList(targetHostId, next);
       toast.ok(`已同步 Skills，共 ${next.length} 个`);
     } catch (e) {
-      toast.err(String(e));
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        toast.err(String(e));
+      }
     } finally {
-      setBusy(false);
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        setBusy(false);
+      }
     }
   };
 
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
+    const targetHostId = activeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
     setBusy(true);
     try {
-      await api.deleteSharedSkill(deleteTarget.id);
-      const next = await api.listSharedSkills();
-      onUpdated(next);
+      const hostApi = api.forHost(targetHostId);
+      await hostApi.deleteSharedSkill(deleteTarget.id);
+      const next = await hostApi.listSharedSkills();
+      if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) return;
+      applyScopedList(targetHostId, next);
       if (selected?.id === deleteTarget.id) {
         setSelectedId(next[0]?.id ?? "");
       }
       toast.ok(`已删除 Skill：${deleteTarget.id}`);
       setDeleteTarget(null);
     } catch (e) {
-      toast.err(String(e));
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        toast.err(String(e));
+      }
     } finally {
-      setBusy(false);
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        setBusy(false);
+      }
     }
   };
 
@@ -332,41 +480,55 @@ export function SkillsView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      <ResizableConfigSplit
-        storageKey="zf.assets.skills.leftPaneWidth"
-        ariaLabel="调整技能库列表与编辑区宽度"
-      >
-        <AssetListPane
-          title={t("skills.listTitle")}
-          icon={<BookOpen size={14} strokeWidth={1.5} />}
-          headerActions={
-            <div style={{ display: "inline-flex", gap: 4 }}>
-              <Button
-                variant="ghost"
-                size="icon"
-                disabled={busy}
-                title={t("skills.sync")}
-                aria-label={t("skills.sync")}
-                onClick={() => void handleScanLocal()}
-              >
-                <RefreshCw size={13} strokeWidth={1.5} className={busy ? "zf-spin" : ""} />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                disabled={busy}
-                title={t("skills.importDir")}
-                aria-label={t("skills.importDir")}
-                onClick={() => void handleImportSkillDir()}
-              >
-                <FolderInput size={13} strokeWidth={1.5} />
-              </Button>
-              <Button variant="primary" size="sm" disabled={busy} onClick={handleStartNew}>
-                <Plus size={13} strokeWidth={1.5} /> {t("skills.new")}
-              </Button>
-            </div>
-          }
-          items={skills}
+      <HostScopeBar
+        selectedHostId={scopedHostId}
+        onSelectHost={handleSelectScopeHost}
+        copyConfigKind="skills"
+        onCopied={() => void loadScopedSkills(scopedHostId)}
+      />
+
+      {isRemoteScope && !isScopedOnline ? (
+        <RemoteHostOfflineState hostId={scopedHostId} resourceLabel="共享技能库" />
+      ) : (
+        <ResizableConfigSplit
+          storageKey="zf.assets.skills.leftPaneWidth"
+          ariaLabel="调整技能库列表与编辑区宽度"
+        >
+          <AssetListPane
+            title={t("skills.listTitle")}
+            icon={<BookOpen size={14} strokeWidth={1.5} />}
+            headerActions={
+              <div style={{ display: "inline-flex", gap: 4 }}>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  disabled={busy || loadingRemote}
+                  title={t("skills.sync")}
+                  aria-label={t("skills.sync")}
+                  onClick={() => void handleScanLocal()}
+                >
+                  <RefreshCw
+                    size={13}
+                    strokeWidth={1.5}
+                    className={busy || loadingRemote ? "zf-spin" : ""}
+                  />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  disabled={busy}
+                  title={t("skills.importDir")}
+                  aria-label={t("skills.importDir")}
+                  onClick={() => void handleImportSkillDir()}
+                >
+                  <FolderInput size={13} strokeWidth={1.5} />
+                </Button>
+                <Button variant="primary" size="sm" disabled={busy} onClick={handleStartNew}>
+                  <Plus size={13} strokeWidth={1.5} /> {t("skills.new")}
+                </Button>
+              </div>
+            }
+            items={visibleSkills}
           query={query}
           onQueryChange={setQuery}
           searchPlaceholder={t("skills.searchPlaceholder")}
@@ -628,6 +790,7 @@ export function SkillsView({
           )}
         </Panel>
       </ResizableConfigSplit>
+      )}
 
       <Modal
         open={deleteTarget !== null}
@@ -649,13 +812,14 @@ export function SkillsView({
         </div>
       </Modal>
 
-      {isRemote && (
+      {effectiveIsRemote && isScopedOnline && (
         <RemotePathPickerModal
           open={remoteSkillPickerOpen}
           onClose={() => setRemoteSkillPickerOpen(false)}
           mode="directory"
-          title="Select remote Skill folder"
-          hostLabel={remoteLabel ?? undefined}
+          title="选择远端 Skill 目录"
+          hostId={isRemoteScope ? scopedHostId : undefined}
+          hostLabel={effectiveRemoteLabel ?? undefined}
           onSelect={(picked) => {
             void importSkillPath(picked);
           }}

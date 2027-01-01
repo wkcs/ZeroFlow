@@ -2930,10 +2930,16 @@ export function App() {
                 const aprs = await api.listApprovals();
                 setApprovals(aprs);
               }}
-              onOpenFlow={(wsId, flowId, nodeKey) => {
-                setActiveHostId(LOCAL_HOST_ID);
+              onOpenFlow={(wsId, flowId, nodeKey, hostId) => {
+                const targetHostId = hostId ?? LOCAL_HOST_ID;
+                setActiveHostId(targetHostId);
                 setActiveWsId(wsId);
                 setActiveFlowId(flowId);
+                setCollapsedHosts((prev) => ({ ...prev, [targetHostId]: false }));
+                setCollapsedProjects((prev) => ({
+                  ...prev,
+                  [makeWsKey(targetHostId, wsId)]: false,
+                }));
                 if (nodeKey) setFocusNodeKey(nodeKey);
                 setTab("flow");
               }}
@@ -3130,10 +3136,16 @@ export function App() {
                   await refreshProjectFlows(LOCAL_HOST_ID, activeWsId);
                 }
               }}
-              onJumpToFlowNode={(wsId, flowId, nodeKey) => {
-                setActiveHostId(LOCAL_HOST_ID);
+              onJumpToFlowNode={(wsId, flowId, nodeKey, hostId) => {
+                const targetHostId = hostId ?? LOCAL_HOST_ID;
+                setActiveHostId(targetHostId);
                 setActiveWsId(wsId);
                 setActiveFlowId(flowId);
+                setCollapsedHosts((prev) => ({ ...prev, [targetHostId]: false }));
+                setCollapsedProjects((prev) => ({
+                  ...prev,
+                  [makeWsKey(targetHostId, wsId)]: false,
+                }));
                 setFocusNodeKey(nodeKey);
                 setTab("flow");
               }}
@@ -3159,10 +3171,16 @@ export function App() {
               flowOverviews={flowOverviews}
               runtimeConfigs={runtimeConfigs}
               onOpenChannelSettings={() => openSettings("channels")}
-              onJumpToFlowNode={(wsId, flowId, nodeKey) => {
-                setActiveHostId(LOCAL_HOST_ID);
+              onJumpToFlowNode={(wsId, flowId, nodeKey, hostId) => {
+                const targetHostId = hostId ?? LOCAL_HOST_ID;
+                setActiveHostId(targetHostId);
                 setActiveWsId(wsId);
                 setActiveFlowId(flowId);
+                setCollapsedHosts((prev) => ({ ...prev, [targetHostId]: false }));
+                setCollapsedProjects((prev) => ({
+                  ...prev,
+                  [makeWsKey(targetHostId, wsId)]: false,
+                }));
                 setFocusNodeKey(nodeKey ?? null);
                 setTab("flow");
               }}
@@ -3215,19 +3233,23 @@ export function App() {
               sharedSkills={sharedSkills}
               sharedMcps={sharedMcps}
               hasWorkspace={activeWsId !== null}
+              defaultHostId={activeHostId}
+              defaultWorkspaceId={activeWsId}
               isRemote={false}
               remoteLabel={null}
               onRefreshAssets={refreshAllAssetsAndPlugins}
-              onInstantiate={async (mid, ver) => {
-                if (!activeWsId) return;
+              onInstantiate={async (mid, ver, targetHostId, targetWsId) => {
+                const hostId = targetHostId ?? activeHostId;
+                const wsId = targetWsId ?? activeWsId;
+                if (!wsId) return;
                 await handleStartFromMarket(
-                  activeWsId,
+                  wsId,
                   mid,
                   ver,
                   {},
                   undefined,
                   undefined,
-                  activeHostId
+                  hostId
                 );
               }}
               onOpenInStudio={(entryKey) => {

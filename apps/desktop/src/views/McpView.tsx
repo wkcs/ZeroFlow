@@ -19,6 +19,15 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../api";
+import {
+  HostScopeBar,
+  RemoteHostOfflineState,
+} from "../components/remote/HostScopeBar";
+import {
+  LOCAL_HOST_ID,
+  makeDisconnectedHostStatus,
+  useHostStore,
+} from "../stores/hostStore";
 import { AssetListPane } from "../components/config/AssetListPane";
 import { ResizableConfigSplit } from "../components/config/ResizableConfigSplit";
 import {
@@ -57,7 +66,7 @@ import {
   Textarea,
   toast,
 } from "../components/ui";
-import type { McpTestResult, SharedMcpInput, SharedMcpServer } from "../types";
+import type { HostId, McpTestResult, SharedMcpInput, SharedMcpServer } from "../types";
 
 interface Props {
   mcps: SharedMcpServer[];
@@ -180,6 +189,24 @@ export function McpView({
   onInspectPlugin,
 }: Props) {
   const { t } = useI18n();
+  const { statuses } = useHostStore();
+  const [scopedHostId, setScopedHostId] = useState<HostId>(LOCAL_HOST_ID);
+  const [remoteMcps, setRemoteMcps] = useState<SharedMcpServer[]>([]);
+  const [loadingRemote, setLoadingRemote] = useState(false);
+  const activeHostIdRef = useRef<HostId>(scopedHostId);
+  const hostScopeGenRef = useRef(0);
+  const loadReqSeqRef = useRef(0);
+  activeHostIdRef.current = scopedHostId;
+
+  const isRemoteScope = scopedHostId !== LOCAL_HOST_ID;
+  const isScopedOnline = useMemo(() => {
+    if (!isRemoteScope) return true;
+    const st = statuses[scopedHostId] ?? makeDisconnectedHostStatus(scopedHostId);
+    return st.phase === "connected";
+  }, [isRemoteScope, scopedHostId, statuses]);
+  const effectiveIsRemote = isRemote || isRemoteScope;
+  const visibleMcps = isRemoteScope ? remoteMcps : mcps;
+
   const [query, setQuery] = useState(initialQuery);
   const [originFilter, setOriginFilter] = useState<AssetOriginFilter>(initialOriginFilter);
   const [selectedId, setSelectedId] = useState<string>(mcps[0]?.id ?? "");
@@ -187,6 +214,97 @@ export function McpView({
   const [editorMode, setEditorMode] = useState<"form" | "json">("form");
   const [jsonEditorDraft, setJsonEditorDraft] = useState("");
   const [jsonCopied, setJsonCopied] = useState(false);
+
+  const applyScopedList = useCallback(
+    (targetHostId: HostId, next: SharedMcpServer[]) => {
+      if (targetHostId === LOCAL_HOST_ID) {
+        onUpdated(next);
+      } else {
+        setRemoteMcps(next);
+      }
+    },
+    [onUpdated]
+  );
+
+  // 切换主机时递增代际并清空上一台主机的缓存、草稿与测试结果
+  const handleSelectScopeHost = useCallback((nextHostId: HostId) => {
+    if (nextHostId === activeHostIdRef.current) return;
+    hostScopeGenRef.current += 1;
+    activeHostIdRef.current = nextHostId;
+    setScopedHostId(nextHostId);
+    setRemoteMcps([]);
+    setLoadingRemote(false);
+    setIsNew(false);
+    setSelectedId("");
+    setTogglingId(null);
+    setTesting(false);
+    setTestResultsById({});
+    setJsonImportOpen(false);
+    setJsonDraft("");
+    setJsonEditorDraft("");
+    setMcpId("");
+    setMcpName("");
+    setMcpDesc("");
+    setMcpCommand("");
+    setMcpArgsText("");
+    setMcpUrl("");
+    setMcpEnvPairs([]);
+    setMcpHeaderPairs([]);
+    setMcpEnabled(true);
+  }, []);
+
+  const loadScopedMcps = useCallback(
+    async (targetHostId: HostId) => {
+      const scopeGen = hostScopeGenRef.current;
+      const seq = ++loadReqSeqRef.current;
+      if (targetHostId !== LOCAL_HOST_ID) {
+        setLoadingRemote(true);
+      }
+      try {
+        const list = await api.forHost(targetHostId).listSharedMcps();
+        if (
+          activeHostIdRef.current !== targetHostId ||
+          hostScopeGenRef.current !== scopeGen ||
+          loadReqSeqRef.current !== seq
+        ) {
+          return;
+        }
+        applyScopedList(targetHostId, list);
+      } catch (e) {
+        if (
+          activeHostIdRef.current === targetHostId &&
+          hostScopeGenRef.current === scopeGen &&
+          loadReqSeqRef.current === seq
+        ) {
+          toast.err(`加载 MCP 配置失败：${String(e)}`);
+        }
+      } finally {
+        if (
+          activeHostIdRef.current === targetHostId &&
+          hostScopeGenRef.current === scopeGen &&
+          loadReqSeqRef.current === seq
+        ) {
+          setLoadingRemote(false);
+        }
+      }
+    },
+    [applyScopedList]
+  );
+
+  // 远端主机在线时自动拉取；离线时立即清空远端列表与操作态防误改
+  useEffect(() => {
+    if (!isRemoteScope) return;
+    if (!isScopedOnline) {
+      hostScopeGenRef.current += 1;
+      setRemoteMcps([]);
+      setLoadingRemote(false);
+      setTogglingId(null);
+      setTesting(false);
+      setJsonImportOpen(false);
+      return;
+    }
+    void loadScopedMcps(scopedHostId);
+  }, [isRemoteScope, isScopedOnline, scopedHostId, loadScopedMcps]);
 
   useEffect(() => {
     if (initialQuery) setQuery(initialQuery);
@@ -216,7 +334,7 @@ export function McpView({
   const [jsonDraft, setJsonDraft] = useState("");
 
   const selected = !isNew
-    ? mcps.find((m) => m.id === selectedId) ?? mcps[0] ?? null
+    ? visibleMcps.find((m) => m.id === selectedId) ?? visibleMcps[0] ?? null
     : null;
 
   const editorModeRef = useRef(editorMode);
@@ -280,9 +398,12 @@ export function McpView({
 
   const handleToggleEnabled = async (m: SharedMcpServer) => {
     if (m.id === "zeroflow-ui" || m.id === "zeroflow-core" || m.source === "plugin" || m.plugin_id) return;
+    const targetHostId = activeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
     setTogglingId(m.id);
     try {
-      const updated = await api.saveSharedMcp({
+      const hostApi = api.forHost(targetHostId);
+      const updated = await hostApi.saveSharedMcp({
         id: m.id,
         name: m.name,
         description: m.description,
@@ -295,14 +416,19 @@ export function McpView({
         enabled: !m.enabled,
         tags: m.tags,
       });
-      const next = await api.listSharedMcps();
-      onUpdated(next);
+      const next = await hostApi.listSharedMcps();
+      if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) return;
+      applyScopedList(targetHostId, next);
       if (selected?.id === updated.id) setMcpEnabled(updated.enabled);
       toast.ok(`${updated.name} · ${updated.enabled ? t("common.enabled") : t("common.disabled")}`);
     } catch (e) {
-      toast.err(String(e));
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        toast.err(String(e));
+      }
     } finally {
-      setTogglingId(null);
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        setTogglingId(null);
+      }
     }
   };
 
@@ -424,6 +550,9 @@ export function McpView({
         toast.warn("未识别到有效的 MCP Server 定义");
         return;
       }
+      const targetHostId = activeHostIdRef.current;
+      const scopeGen = hostScopeGenRef.current;
+      const hostApi = api.forHost(targetHostId);
       let importedCount = 0;
       let lastId = "";
       for (const [id, cfg] of entries) {
@@ -444,7 +573,7 @@ export function McpView({
             headers[k] = String(v ?? "");
           }
         }
-        const saved = await api.saveSharedMcp({
+        const saved = await hostApi.saveSharedMcp({
           id,
           name: typeof cfg.name === "string" ? cfg.name : id,
           description: typeof cfg.description === "string" ? cfg.description : "",
@@ -460,8 +589,9 @@ export function McpView({
         importedCount += 1;
         lastId = saved.id;
       }
-      const next = await api.listSharedMcps();
-      onUpdated(next);
+      const next = await hostApi.listSharedMcps();
+      if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) return;
+      applyScopedList(targetHostId, next);
       setIsNew(false);
       if (lastId) setSelectedId(lastId);
       setJsonImportOpen(false);
@@ -474,33 +604,46 @@ export function McpView({
 
   const handleTestConnection = async () => {
     const input = buildInput();
+    const targetHostId = activeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
     setTesting(true);
     try {
-      const res = await api.testSharedMcp(input);
+      const res = await api.forHost(targetHostId).testSharedMcp(input);
+      if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) return;
       setTestResultsById((prev) => ({ ...prev, [input.id || "__draft__"]: res }));
       if (res.ok) toast.ok(res.message);
       else toast.warn(res.message);
     } catch (e) {
-      toast.err(String(e));
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        toast.err(String(e));
+      }
     } finally {
-      setTesting(false);
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        setTesting(false);
+      }
     }
   };
 
   const handleSave = useCallback(async () => {
     const input = buildInput();
     if (!input.id) return;
+    const targetHostId = activeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
     try {
-      const saved = await api.saveSharedMcp(input);
-      const next = await api.listSharedMcps();
-      onUpdated(next);
+      const hostApi = api.forHost(targetHostId);
+      const saved = await hostApi.saveSharedMcp(input);
+      const next = await hostApi.listSharedMcps();
+      if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) return;
+      applyScopedList(targetHostId, next);
       setIsNew(false);
       setSelectedId(saved.id);
       toast.ok(`已保存 ${saved.id}`);
     } catch (e) {
-      toast.err(String(e));
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        toast.err(String(e));
+      }
     }
-  }, [buildInput, onUpdated]);
+  }, [buildInput, applyScopedList]);
 
   const selectedOrigin = !isNew && selected ? getMcpOrigin(selected) : "custom";
   const selectedPluginId = selected ? resolveAssetPluginId(selected.id, selected.plugin_id) : null;
@@ -541,7 +684,7 @@ export function McpView({
   // 支持 ⌘S / Ctrl+S 快捷保存
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isReadonlyMcp) return;
+      if (!isScopedOnline || isReadonlyMcp) return;
       if (matchesShortcut(e, "mcpSave")) {
         e.preventDefault();
         void handleSave();
@@ -549,28 +692,39 @@ export function McpView({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isReadonlyMcp, handleSave]);
+  }, [isScopedOnline, isReadonlyMcp, handleSave]);
 
   const handleDelete = async () => {
     if (!selected || isReadonlyMcp) return;
+    const targetHostId = activeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
     try {
-      await api.deleteSharedMcp(selected.id);
-      const next = await api.listSharedMcps();
-      onUpdated(next);
+      const hostApi = api.forHost(targetHostId);
+      await hostApi.deleteSharedMcp(selected.id);
+      const next = await hostApi.listSharedMcps();
+      if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) return;
+      applyScopedList(targetHostId, next);
       setSelectedId(next[0]?.id ?? "");
       toast.ok(`已删除 ${selected.id}`);
     } catch (e) {
-      toast.err(String(e));
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        toast.err(String(e));
+      }
     }
   };
 
   const handleScanLocal = async () => {
+    const targetHostId = activeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
     try {
-      const next = await api.scanLocalMcps();
-      onUpdated(next);
+      const next = await api.forHost(targetHostId).scanLocalMcps();
+      if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) return;
+      applyScopedList(targetHostId, next);
       toast.info(`已同步 MCP，共 ${next.length} 个`);
     } catch (e) {
-      toast.err(String(e));
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        toast.err(String(e));
+      }
     }
   };
 
@@ -600,40 +754,55 @@ export function McpView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      <ResizableConfigSplit
-        storageKey="zf.assets.mcp.leftPaneWidth"
-        ariaLabel="调整 MCP 列表与编辑区宽度"
-      >
-        {/* 左侧统一四层来源分组控制面 */}
-        <AssetListPane
-          title={t("mcp.listTitle")}
-          icon={<Plug size={14} strokeWidth={1.5} />}
-          headerActions={
-            <div style={{ display: "inline-flex", gap: 4 }}>
-              <Button
-                variant="ghost"
-                size="icon"
-                title={isRemote ? "同步远端 MCP" : t("mcp.scan")}
-                aria-label={isRemote ? "同步远端 MCP" : t("mcp.scan")}
-                onClick={() => void handleScanLocal()}
-              >
-                <RefreshCw size={13} strokeWidth={1.5} />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                title={t("mcp.importJson")}
-                aria-label={t("mcp.importJson")}
-                onClick={() => setJsonImportOpen(true)}
-              >
-                <FileJson size={13} strokeWidth={1.5} />
-              </Button>
-              <Button variant="primary" size="sm" onClick={handleNew}>
-                <Plus size={13} strokeWidth={1.5} /> {t("mcp.new")}
-              </Button>
-            </div>
-          }
-          items={mcps}
+      <HostScopeBar
+        selectedHostId={scopedHostId}
+        onSelectHost={handleSelectScopeHost}
+        copyConfigKind="mcp"
+        onCopied={() => void loadScopedMcps(scopedHostId)}
+      />
+
+      {isRemoteScope && !isScopedOnline ? (
+        <RemoteHostOfflineState hostId={scopedHostId} resourceLabel="MCP 服务配置" />
+      ) : (
+        <ResizableConfigSplit
+          storageKey="zf.assets.mcp.leftPaneWidth"
+          ariaLabel="调整 MCP 列表与编辑区宽度"
+        >
+          {/* 左侧统一四层来源分组控制面 */}
+          <AssetListPane
+            title={t("mcp.listTitle")}
+            icon={<Plug size={14} strokeWidth={1.5} />}
+            headerActions={
+              <div style={{ display: "inline-flex", gap: 4 }}>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  disabled={loadingRemote}
+                  title={effectiveIsRemote ? "同步远端 MCP" : t("mcp.scan")}
+                  aria-label={effectiveIsRemote ? "同步远端 MCP" : t("mcp.scan")}
+                  onClick={() => void handleScanLocal()}
+                >
+                  <RefreshCw
+                    size={13}
+                    strokeWidth={1.5}
+                    className={loadingRemote ? "zf-spin" : ""}
+                  />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  title={t("mcp.importJson")}
+                  aria-label={t("mcp.importJson")}
+                  onClick={() => setJsonImportOpen(true)}
+                >
+                  <FileJson size={13} strokeWidth={1.5} />
+                </Button>
+                <Button variant="primary" size="sm" onClick={handleNew}>
+                  <Plus size={13} strokeWidth={1.5} /> {t("mcp.new")}
+                </Button>
+              </div>
+            }
+            items={visibleMcps}
           query={query}
           onQueryChange={setQuery}
           searchPlaceholder={t("mcp.searchPlaceholder")}
@@ -1054,6 +1223,7 @@ export function McpView({
           )}
         </Panel>
       </ResizableConfigSplit>
+      )}
 
       {/* 精选预设库 */}
       <Modal

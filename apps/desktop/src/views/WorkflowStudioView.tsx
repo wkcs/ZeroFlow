@@ -186,10 +186,19 @@ import {
   toast,
 } from "../components/ui";
 import { useTheme } from "../theme/ThemeProvider";
+import {
+  LOCAL_HOST_ID,
+  makeDisconnectedHostStatus,
+  refreshHostRuntimes,
+  useHostStore,
+} from "../stores/hostStore";
+import { resolveHostDisplayName } from "../components/remote/HostSourceBadge";
 import { exportFlowCanvasImage } from "../utils/canvasImageExport";
+import { resolveRuntimeDisplayName } from "../utils/runtimeDisplay";
 import type {
   AgentProfile,
   AssetPluginSummary,
+  HostId,
   IndexedUiSlot,
   MarketEntry,
   RuntimeView,
@@ -224,7 +233,8 @@ interface Props {
     workspaceId: string,
     workflowYaml: string,
     inputs: Record<string, unknown>,
-    flowId?: string
+    flowId?: string,
+    targetHostId?: HostId
   ) => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
 }
@@ -295,6 +305,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
   ) {
     const { t } = useI18n();
     const { resolvedMode } = useTheme();
+    const { hosts, statuses, runtimeConfigsByHost } = useHostStore();
+    const hasRemoteHosts = hosts.length > 0;
     const initialStarterYaml = useMemo(() => createStarterCanvasYaml(), []);
 
     const [yamlText, setYamlText] = useState(initialStarterYaml);
@@ -463,8 +475,13 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const [renameWfName, setRenameWfName] = useState("");
     const [renameWfId, setRenameWfId] = useState("");
     const [renameWfVersion, setRenameWfVersion] = useState("1.0.0");
+    const [renameTargetHostId, setRenameTargetHostId] = useState<HostId>(LOCAL_HOST_ID);
     const [renameSourceLabel, setRenameSourceLabel] = useState("");
     const renameAfterPublishRef = useRef<(() => void) | null>(null);
+
+    // 多机目标主机发布 Modal 状态
+    const [publishTargetModalOpen, setPublishTargetModalOpen] = useState(false);
+    const [publishTargetHostId, setPublishTargetHostId] = useState<HostId>(LOCAL_HOST_ID);
 
     // Unsaved Leave Guard Modal state
     const [pendingLeave, setPendingLeave] = useState<{
@@ -483,6 +500,12 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     } = useCanvasHistory(50);
     const [problemsOpen, setProblemsOpen] = useState(false);
     const [runModalOpen, setRunModalOpen] = useState(false);
+    const [runHostId, setRunHostId] = useState<HostId>(LOCAL_HOST_ID);
+    const [runRemoteWorkspaces, setRunRemoteWorkspaces] = useState<WorkspaceRecord[]>([]);
+    const [runWsLoading, setRunWsLoading] = useState(false);
+    const runScopeGenRef = useRef(0);
+    const runHostIdRef = useRef<HostId>(runHostId);
+    runHostIdRef.current = runHostId;
     const [runWorkspaceId, setRunWorkspaceId] = useState<string>(
       activeWorkspaceId ?? workspaces[0]?.id ?? ""
     );
@@ -2714,11 +2737,13 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       async (
         cleanedDoc: StudioWorkflowDoc,
         cleanedYaml: string,
-        successPrefix = "已发布"
+        successPrefix = "已发布",
+        targetHostId: HostId = LOCAL_HOST_ID
       ): Promise<boolean> => {
         setPublishing(true);
         try {
-          const res = await api.validateWorkflowYaml(cleanedYaml);
+          const hostApi = api.forHost(targetHostId);
+          const res = await hostApi.validateWorkflowYaml(cleanedYaml);
           if (!res.valid) {
             toast.err(`校验失败：${res.error}`);
             return false;
@@ -2729,7 +2754,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             directionRef.current,
             edgeRoutesRef.current
           );
-          const entry = await api.marketPublishFromYaml(
+          const entry = await hostApi.marketPublishFromYaml(
             cleanedDoc.id,
             cleanedDoc.name || cleanedDoc.id,
             cleanedDoc.version || "1.0.0",
@@ -2739,23 +2764,28 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             layoutPayload
           );
           const publishedKey = `${entry.id}@${entry.version}`;
-          const curSig = serializeLayoutSignature(positionsRef.current, directionRef.current);
-          yamlTextRef.current = cleanedYaml;
-          setYamlText(cleanedYaml);
-          setBaselineYaml(cleanedYaml);
-          setBaselineLayoutSig(curSig);
-          setLayoutSig(curSig);
-          setActiveEntryKey(publishedKey);
-          setIsNewDraft(false);
-          // 草稿发布成功后，将当前编排助手会话重绑为正式工作流
-          void bindStudioCopilotSessionWorkflow({
-            workflowId: entry.id,
-            workflowName: entry.name || entry.id,
-            entryKey: publishedKey,
-            isDraft: false,
-          });
-          await onPublished();
-          toast.ok(`${successPrefix} ${entry.name} (${publishedKey})`);
+          if (targetHostId === LOCAL_HOST_ID) {
+            const curSig = serializeLayoutSignature(positionsRef.current, directionRef.current);
+            yamlTextRef.current = cleanedYaml;
+            setYamlText(cleanedYaml);
+            setBaselineYaml(cleanedYaml);
+            setBaselineLayoutSig(curSig);
+            setLayoutSig(curSig);
+            setActiveEntryKey(publishedKey);
+            setIsNewDraft(false);
+            // 草稿发布成功后，将当前编排助手会话重绑为正式工作流
+            void bindStudioCopilotSessionWorkflow({
+              workflowId: entry.id,
+              workflowName: entry.name || entry.id,
+              entryKey: publishedKey,
+              isDraft: false,
+            });
+            await onPublished();
+            toast.ok(`${successPrefix} ${entry.name} (${publishedKey})`);
+          } else {
+            const hostName = resolveHostDisplayName(targetHostId, hosts);
+            toast.ok(`${successPrefix}至「${hostName}」：${entry.name} (${publishedKey})`);
+          }
           return true;
         } catch (e) {
           toast.err(`发布失败：${String(e)}`);
@@ -2764,7 +2794,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           setPublishing(false);
         }
       },
-      [onPublished]
+      [onPublished, hosts]
     );
 
     const openRenamePublishModal = useCallback(
@@ -2773,6 +2803,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         setRenameWfName(suggestion.name);
         setRenameWfId(suggestion.id);
         setRenameWfVersion(suggestion.version);
+        setRenameTargetHostId(LOCAL_HOST_ID);
         setRenameSourceLabel(
           `${sourceDoc.name || sourceDoc.id} (${sourceDoc.id}@${sourceDoc.version || "1.0.0"})`
         );
@@ -2793,7 +2824,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           openRenamePublishModal(cleaned.doc, afterSuccess);
           return false;
         }
-        const ok = await publishSanitizedDoc(cleaned.doc, cleaned.yaml);
+        const ok = await publishSanitizedDoc(cleaned.doc, cleaned.yaml, "已发布", LOCAL_HOST_ID);
         if (ok) {
           afterSuccess?.();
         }
@@ -2801,6 +2832,37 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       },
       [marketEntries, openRenamePublishModal, publishSanitizedDoc, yamlText]
     );
+
+    const handleOpenPublishToHost = () => {
+      const cleaned = sanitizeWorkflowYaml(yamlText);
+      if (!cleaned) {
+        toast.err("YAML 语法无效");
+        return;
+      }
+      if (isBuiltinWorkflowId(cleaned.doc.id, marketEntries)) {
+        openRenamePublishModal(cleaned.doc);
+        return;
+      }
+      setPublishTargetHostId(LOCAL_HOST_ID);
+      setPublishTargetModalOpen(true);
+    };
+
+    const handleConfirmPublishToHost = async () => {
+      const cleaned = sanitizeWorkflowYaml(yamlText);
+      if (!cleaned) {
+        toast.err("YAML 语法无效");
+        return;
+      }
+      const ok = await publishSanitizedDoc(
+        cleaned.doc,
+        cleaned.yaml,
+        "已发布",
+        publishTargetHostId
+      );
+      if (ok) {
+        setPublishTargetModalOpen(false);
+      }
+    };
 
     const handleConfirmRenamePublish = async () => {
       const cleanId = renameWfId.trim();
@@ -2821,7 +2883,12 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       };
       const { doc: sanitized } = sanitizeWorkflowDoc(forked);
       const nextYaml = dumpWorkflowYaml(sanitized);
-      const ok = await publishSanitizedDoc(sanitized, nextYaml, "已重命名并发布");
+      const ok = await publishSanitizedDoc(
+        sanitized,
+        nextYaml,
+        "已重命名并发布",
+        renameTargetHostId
+      );
       if (ok) {
         setRenamePublishOpen(false);
         const after = renameAfterPublishRef.current;
@@ -2946,8 +3013,83 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       }
     };
 
+    // 试跑弹窗切换目标主机时动态拉取目标主机工作区与运行时缓存（带防竞态代际）
+    useEffect(() => {
+      if (!runModalOpen) return;
+      const targetHostId = runHostId;
+      if (targetHostId === LOCAL_HOST_ID) {
+        setRunWsLoading(false);
+        setRunWorkspaceId((prev) =>
+          prev && workspaces.some((w) => w.id === prev)
+            ? prev
+            : activeWorkspaceId ?? workspaces[0]?.id ?? ""
+        );
+        return;
+      }
+      const st = statuses[targetHostId] ?? makeDisconnectedHostStatus(targetHostId);
+      if (st.phase !== "connected") {
+        setRunRemoteWorkspaces([]);
+        setRunWorkspaceId("");
+        setRunWsLoading(false);
+        return;
+      }
+      if ((runtimeConfigsByHost[targetHostId] ?? []).length === 0) {
+        void refreshHostRuntimes(targetHostId).catch(() => {});
+      }
+      const gen = ++runScopeGenRef.current;
+      setRunWsLoading(true);
+      void api
+        .forHost(targetHostId)
+        .listWorkspaces()
+        .then((list) => {
+          if (runScopeGenRef.current !== gen || runHostIdRef.current !== targetHostId) return;
+          setRunRemoteWorkspaces(list);
+          setRunWorkspaceId((prev) =>
+            prev && list.some((w) => w.id === prev) ? prev : list[0]?.id ?? ""
+          );
+        })
+        .catch((e) => {
+          if (runScopeGenRef.current === gen && runHostIdRef.current === targetHostId) {
+            setRunRemoteWorkspaces([]);
+            setRunWorkspaceId("");
+            toast.err(`加载目标主机项目失败：${String(e)}`);
+          }
+        })
+        .finally(() => {
+          if (runScopeGenRef.current === gen && runHostIdRef.current === targetHostId) {
+            setRunWsLoading(false);
+          }
+        });
+    }, [runModalOpen, runHostId, workspaces, activeWorkspaceId, statuses, runtimeConfigsByHost]);
+
+    const runTargetWorkspaces = runHostId === LOCAL_HOST_ID ? workspaces : runRemoteWorkspaces;
+    const runTargetRuntimes =
+      runHostId === LOCAL_HOST_ID ? runtimeConfigs : runtimeConfigsByHost[runHostId] ?? [];
+    const runReadyRuntimeNames = useMemo(
+      () =>
+        runTargetRuntimes
+          .filter((r) => r.status === "ready")
+          .map((r) => resolveRuntimeDisplayName(runTargetRuntimes, r.runtime_id)),
+      [runTargetRuntimes]
+    );
+
+    const targetHostSelectOptions = useMemo(
+      () => [
+        { value: LOCAL_HOST_ID, label: "本机" },
+        ...hosts.map((h) => {
+          const st = statuses[h.id] ?? makeDisconnectedHostStatus(h.id);
+          return {
+            value: h.id,
+            label: `${h.name}${st.phase === "connected" ? "" : "（离线）"}`,
+            disabled: st.phase !== "connected",
+          };
+        }),
+      ],
+      [hosts, statuses]
+    );
+
     const handleOpenQuickRun = () => {
-      if (workspaces.length === 0) {
+      if (!hasRemoteHosts && workspaces.length === 0) {
         toast.warn("请先在左侧添加至少一个本地或远端项目，再试跑工作流");
         return;
       }
@@ -2956,6 +3098,9 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         toast.warn(`当前工作流存在 ${errorCount} 处校验错误，请先修复后再试跑`);
         return;
       }
+      runScopeGenRef.current += 1;
+      runHostIdRef.current = LOCAL_HOST_ID;
+      setRunHostId(LOCAL_HOST_ID);
       const targetWs = activeWorkspaceId ?? workspaces[0]?.id ?? "";
       setRunWorkspaceId(targetWs);
       const parsedFields = extractWorkflowInputs(yamlText);
@@ -2987,12 +3132,17 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           runWorkspaceId,
           finalYaml,
           payload,
-          runCustomFlowId.trim() || undefined
+          runCustomFlowId.trim() || undefined,
+          runHostId
         );
         setRunModalOpen(false);
         setRunOrchMode("");
         setRunInvalidKeys([]);
-        toast.ok("已启动试跑并打开运行画布");
+        toast.ok(
+          runHostId === LOCAL_HOST_ID
+            ? "已启动试跑并打开运行画布"
+            : `已在「${resolveHostDisplayName(runHostId, hosts)}」启动试跑并打开画布`
+        );
       } catch (e) {
         toast.err(`启动试跑失败：${String(e)}`);
       } finally {
@@ -3214,6 +3364,17 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                       : "发布"}
                     {!isCurrentBuiltin && isDirty && !publishing && <span className="zf-studio-btn-dot" aria-hidden="true" />}
                   </Button>
+                  {hasRemoteHosts && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={publishing}
+                      title="选择目标主机发布"
+                      onClick={handleOpenPublishToHost}
+                    >
+                      发布到…
+                    </Button>
+                  )}
                 </div>
               </div>
             </SheetHeader>
@@ -4210,6 +4371,60 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               />
             </Field>
           </div>
+          {hasRemoteHosts && (
+            <Field label="目标主机">
+              <Select
+                value={renameTargetHostId}
+                onValueChange={setRenameTargetHostId}
+                options={targetHostSelectOptions}
+              />
+            </Field>
+          )}
+        </Modal>
+
+        {/* 选择目标主机发布工作流 Modal */}
+        <Modal
+          open={publishTargetModalOpen}
+          onClose={() => {
+            if (!publishing) setPublishTargetModalOpen(false);
+          }}
+          title={`发布工作流 · ${doc?.name || doc?.id || "当前工作流"}`}
+          subtitle="将当前工作流与画布布局校验后发布至所选主机"
+          size="md"
+          footer={
+            <>
+              <Button
+                variant="ghost"
+                disabled={publishing}
+                onClick={() => setPublishTargetModalOpen(false)}
+              >
+                取消
+              </Button>
+              <Button
+                variant="primary"
+                disabled={publishing}
+                onClick={() => void handleConfirmPublishToHost()}
+              >
+                <Upload size={13} strokeWidth={1.5} />
+                {publishing ? "发布中…" : "确认发布"}
+              </Button>
+            </>
+          }
+        >
+          <Field
+            label="目标主机"
+            hint={
+              publishTargetHostId === LOCAL_HOST_ID
+                ? "发布至本机资产中心并更新当前画布基线"
+                : "发布至所选在线远端主机（不会覆盖本机未发布基线）"
+            }
+          >
+            <Select
+              value={publishTargetHostId}
+              onValueChange={setPublishTargetHostId}
+              options={targetHostSelectOptions}
+            />
+          </Field>
         </Modal>
 
         {/* 未发布修改离开确认 Modal */}
@@ -4296,16 +4511,50 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           }
         >
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <Field label="目标项目">
+            {hasRemoteHosts && (
+              <Field
+                label="目标主机"
+                hint={
+                  runReadyRuntimeNames.length > 0
+                    ? `就绪运行时（${runReadyRuntimeNames.length}）：${runReadyRuntimeNames.join("、")}`
+                    : "目标主机暂无就绪运行时，启动前请确认该主机环境"
+                }
+              >
+                <Select
+                  value={runHostId}
+                  onValueChange={(next) => {
+                    runHostIdRef.current = next;
+                    setRunHostId(next);
+                    setRunWorkspaceId("");
+                  }}
+                  options={targetHostSelectOptions}
+                />
+              </Field>
+            )}
+            <Field
+              label="目标项目"
+              hint={
+                runWsLoading
+                  ? "正在加载目标主机项目…"
+                  : runTargetWorkspaces.length === 0
+                    ? "该主机暂无项目，请先在左侧添加项目"
+                    : undefined
+              }
+            >
               <Select
                 value={runWorkspaceId}
+                disabled={runWsLoading || runTargetWorkspaces.length === 0}
                 onChange={(e) => setRunWorkspaceId(e.target.value)}
               >
-                {workspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>
-                    {ws.name} ({ws.root_path})
-                  </option>
-                ))}
+                {runTargetWorkspaces.length === 0 ? (
+                  <option value="">暂无可用项目</option>
+                ) : (
+                  runTargetWorkspaces.map((ws) => (
+                    <option key={ws.id} value={ws.id}>
+                      {ws.name} ({ws.root_path})
+                    </option>
+                  ))
+                )}
               </Select>
             </Field>
             <FlowLaunchForm

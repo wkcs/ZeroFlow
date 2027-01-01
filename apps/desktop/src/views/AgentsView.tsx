@@ -7,11 +7,14 @@ import {
   Package,
   Plus,
   Save,
+  Send,
   ShieldCheck,
   Terminal,
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
+import { PushAssetModal } from "../components/remote/PushAssetModal";
+import { LOCAL_HOST_ID, useHostStore } from "../stores/hostStore";
 import { AssetListPane } from "../components/config/AssetListPane";
 import { AssetPickerList, type AssetPickerItem } from "../components/config/AssetPickerList";
 import { ResizableConfigSplit } from "../components/config/ResizableConfigSplit";
@@ -266,6 +269,8 @@ export function AgentsView({
   onInspectPlugin,
 }: Props) {
   const { t, resolvedLocale } = useI18n();
+  const { hosts } = useHostStore();
+  const [pushModalOpen, setPushModalOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string>(agents[0]?.id ?? "");
   const [isNew, setIsNew] = useState(false);
   const [selectedTemplate, setSelectedTemplate] = useState<AgentTemplateKey>("blank");
@@ -702,6 +707,30 @@ export function AgentsView({
   };
 
   const saveShortcutLabel = formatShortcut("agentSave");
+
+  const handlePushAgentToHost = useCallback(
+    async (targetHostId: string) => {
+      if (!selected) throw new Error("未选择智能体");
+      const payload: AgentProfileInput = {
+        id: selected.id,
+        name: selected.name,
+        description: selected.description,
+        role_kind: selected.role_kind,
+        runtime_id: selected.runtime_id,
+        model_id: selected.model_id,
+        reasoning_effort: selected.reasoning_effort,
+        skills: selected.skills,
+        mcps: selected.mcps,
+        hooks: selected.hooks,
+        cli_tools: selected.cli_tools,
+        tools_policy: selected.tools_policy,
+        env: selected.env,
+        system_prompt: selected.system_prompt,
+      };
+      await api.forHost(targetHostId).saveAgent(payload);
+    },
+    [selected]
+  );
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
@@ -1379,43 +1408,70 @@ export function AgentsView({
                     </span>
                   ) : null}
                 </div>
-                {isReadonly ? (
-                  <Button variant="primary" size="md" onClick={handleForkAgent}>
-                    <Copy size={14} strokeWidth={1.5} /> {t("assets.forkCopy")}
-                  </Button>
-                ) : (
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    {isNew && (
-                      <Button
-                        variant="ghost"
-                        size="md"
-                        disabled={saving}
-                        onClick={() => {
-                          setIsNew(false);
-                          setActiveTab("prompt");
-                        }}
-                      >
-                        {t("common.cancel")}
-                      </Button>
-                    )}
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  {!isNew && selected && hosts.length > 0 && (
                     <Button
-                      variant="primary"
+                      variant="secondary"
                       size="md"
-                      disabled={saving || !id.trim()}
-                      title={`${t("common.save")} (${saveShortcutLabel})`}
-                      onClick={() => void handleSave()}
+                      onClick={() => setPushModalOpen(true)}
                     >
-                      <Save size={14} strokeWidth={1.5} />
-                      <span>{saving ? t("common.saving") : t("common.save")}</span>
-                      <Kbd shortcut="agentSave" />
+                      <Send size={14} strokeWidth={1.5} /> 推送到主机
                     </Button>
-                  </div>
-                )}
+                  )}
+                  {isReadonly ? (
+                    <Button variant="primary" size="md" onClick={handleForkAgent}>
+                      <Copy size={14} strokeWidth={1.5} /> {t("assets.forkCopy")}
+                    </Button>
+                  ) : (
+                    <>
+                      {isNew && (
+                        <Button
+                          variant="ghost"
+                          size="md"
+                          disabled={saving}
+                          onClick={() => {
+                            setIsNew(false);
+                            setActiveTab("prompt");
+                          }}
+                        >
+                          {t("common.cancel")}
+                        </Button>
+                      )}
+                      <Button
+                        variant="primary"
+                        size="md"
+                        disabled={saving || !id.trim()}
+                        title={`${t("common.save")} (${saveShortcutLabel})`}
+                        onClick={() => void handleSave()}
+                      >
+                        <Save size={14} strokeWidth={1.5} />
+                        <span>{saving ? t("common.saving") : t("common.save")}</span>
+                        <Kbd shortcut="agentSave" />
+                      </Button>
+                    </>
+                  )}
+                </div>
               </PanelFooter>
             </>
           )}
         </Panel>
       </ResizableConfigSplit>
+
+      {selected && (
+        <PushAssetModal
+          open={pushModalOpen}
+          onClose={() => setPushModalOpen(false)}
+          title="推送智能体到主机"
+          assetLabel={`${selected.name} (${selected.id})`}
+          description="将当前已保存的智能体定义同步到所选在线主机（目标主机若存在同 ID 智能体将被覆盖）。"
+          onPushToHost={handlePushAgentToHost}
+          onAnySucceeded={(succeededIds) => {
+            if (succeededIds.includes(LOCAL_HOST_ID)) {
+              void api.forHost(LOCAL_HOST_ID).listAgents().then(onUpdated).catch(() => {});
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

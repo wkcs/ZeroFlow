@@ -525,6 +525,62 @@ const localPreviewRpcDelegate: LocalRpcDelegate = async (method, params) => {
       return mockBackend.getMetricsSummary(
         typeof params.flow_id === "string" ? params.flow_id : null
       );
+    case "get_fleet_audit":
+      return mockBackend.getFleetAudit({
+        workspaceId: typeof params.workspace_id === "string" ? params.workspace_id : null,
+        workflowId: typeof params.workflow_id === "string" ? params.workflow_id : null,
+        modelId: typeof params.model_id === "string" ? params.model_id : null,
+        templateVersion:
+          typeof params.template_version === "string" ? params.template_version : null,
+        category: typeof params.category === "string" ? params.category : null,
+      });
+    case "list_eval_cases":
+      return mockBackend.listEvalCases(
+        typeof params.workflow_id === "string" ? params.workflow_id : null
+      );
+    case "run_eval_suite":
+      return mockBackend.runEvalSuite({
+        workspaceId: typeof params.workspace_id === "string" ? params.workspace_id : null,
+        workflowId: typeof params.workflow_id === "string" ? params.workflow_id : null,
+        candidateOverlayId:
+          typeof params.candidate_overlay_id === "string" ? params.candidate_overlay_id : null,
+      });
+    case "list_rsi_proposals":
+      return mockBackend.listRsiProposals({
+        flowId: typeof params.flow_id === "string" ? params.flow_id : null,
+        status: typeof params.status === "string" ? params.status : null,
+        limit: typeof params.limit === "number" ? params.limit : null,
+      });
+    case "transition_rsi_proposal":
+      return mockBackend.transitionRsiProposal({
+        workspaceId: typeof params.workspace_id === "string" ? params.workspace_id : null,
+        proposalId: String(params.proposal_id ?? ""),
+        action: params.action as "approve" | "reject" | "apply" | "rollback",
+        reason: typeof params.reason === "string" ? params.reason : null,
+      });
+    case "export_eval_from_incident":
+      return mockBackend.exportEvalFromIncident({
+        workspaceId: typeof params.workspace_id === "string" ? params.workspace_id : null,
+        incidentId: String(params.incident_id ?? ""),
+      });
+    case "replay_flow":
+      return mockBackend.replayFlow({
+        workspaceId: typeof params.workspace_id === "string" ? params.workspace_id : null,
+        flowId: String(params.flow_id ?? ""),
+      });
+    case "list_notification_channels":
+      return mockBackend.listNotificationChannels();
+    case "save_notification_channel":
+      return mockBackend.saveNotificationChannel(params.input as NotificationChannelInput);
+    case "delete_notification_channel":
+      return mockBackend.deleteNotificationChannel(String(params.id ?? ""));
+    case "test_notification_channel":
+      return mockBackend.testNotificationChannel(String(params.id ?? ""));
+    case "channel_contacts_list":
+      return mockBotBackend.listChannelContacts(
+        typeof params.account_id === "string" ? params.account_id : null,
+        typeof params.limit === "number" ? params.limit : 50
+      );
     case "validate_workflow_yaml":
       return mockBackend.validateWorkflowYaml(String(params.yaml ?? ""));
     case "market_search":
@@ -533,6 +589,21 @@ const localPreviewRpcDelegate: LocalRpcDelegate = async (method, params) => {
       return mockBackend.marketGetYaml(
         String(params.id ?? ""),
         typeof params.version === "string" ? params.version : undefined
+      );
+    case "market_get_layout":
+      return mockBackend.marketGetLayout(
+        String(params.id ?? ""),
+        typeof params.version === "string" ? params.version : undefined
+      );
+    case "market_publish_from_yaml":
+      return mockBackend.marketPublishFromYaml(
+        String(params.id ?? ""),
+        String(params.name ?? ""),
+        String(params.version ?? "1.0.0"),
+        String(params.description ?? ""),
+        Array.isArray(params.tags) ? params.tags.map(String) : [],
+        String(params.workflow_yaml ?? ""),
+        typeof params.layout_json === "string" ? params.layout_json : undefined
       );
     case "get_project_harness_config":
       return mockBackend.getProjectHarnessConfig(String(params.workspace_id ?? ""));
@@ -1046,11 +1117,100 @@ export function createHostApi(hostId: HostId) {
     listWatchdogHealth: () => rpc<WatchdogHealthItem[]>("list_watchdog_health"),
     getMetricsSummary: (flowId?: string | null) =>
       rpc<FlowMetricsSummary>("get_metrics_summary", { flow_id: flowId ?? null }),
+    getFleetAudit: (params?: {
+      workspaceId?: string | null;
+      workflowId?: string | null;
+      modelId?: string | null;
+      templateVersion?: string | null;
+      category?: string | null;
+    }) =>
+      rpc<FleetAuditBundle>("get_fleet_audit", {
+        workspace_id: params?.workspaceId ?? null,
+        workflow_id: params?.workflowId ?? null,
+        model_id: params?.modelId ?? null,
+        template_version: params?.templateVersion ?? null,
+        category: params?.category ?? null,
+      }),
+    listEvalCases: (workflowId?: string | null) =>
+      rpc<EvalCaseRecord[]>("list_eval_cases", { workflow_id: workflowId ?? null }),
+    runEvalSuite: (params?: {
+      workspaceId?: string | null;
+      workflowId?: string | null;
+      candidateOverlayId?: string | null;
+    }) =>
+      rpc<EvalSuiteReport>("run_eval_suite", {
+        workspace_id: params?.workspaceId ?? null,
+        workflow_id: params?.workflowId ?? null,
+        candidate_overlay_id: params?.candidateOverlayId ?? null,
+      }),
+    listRsiProposals: (params?: {
+      flowId?: string | null;
+      status?: string | null;
+      limit?: number | null;
+    }) =>
+      rpc<RsiProposalRecord[]>("list_rsi_proposals", {
+        flow_id: params?.flowId ?? null,
+        status: params?.status ?? null,
+        limit: params?.limit ?? null,
+      }),
+    transitionRsiProposal: (params: {
+      workspaceId?: string | null;
+      proposalId: string;
+      action: "approve" | "reject" | "apply" | "rollback";
+      reason?: string | null;
+    }) =>
+      rpc<RsiProposalRecord>("transition_rsi_proposal", {
+        workspace_id: params.workspaceId ?? null,
+        proposal_id: params.proposalId,
+        action: params.action,
+        reason: params.reason ?? null,
+      }),
+    exportEvalFromIncident: (params: { workspaceId?: string | null; incidentId: string }) =>
+      rpc<EvalCaseRecord>("export_eval_from_incident", {
+        workspace_id: params.workspaceId ?? null,
+        incident_id: params.incidentId,
+      }),
+    replayFlow: (params: { workspaceId?: string | null; flowId: string }) =>
+      rpc<FlowReplayReport>("replay_flow", {
+        workspace_id: params.workspaceId ?? null,
+        flow_id: params.flowId,
+      }),
+    listNotificationChannels: () => rpc<NotificationChannel[]>("list_notification_channels"),
+    saveNotificationChannel: (input: NotificationChannelInput) =>
+      rpc<NotificationChannel>("save_notification_channel", { input }),
+    deleteNotificationChannel: (id: string) => rpc<void>("delete_notification_channel", { id }),
+    testNotificationChannel: (id: string) =>
+      rpc<NotificationTestResult>("test_notification_channel", { id }),
+    listChannelContacts: (accountId?: string | null, limit = 50) =>
+      rpc<ChannelContactRecord[]>("channel_contacts_list", {
+        account_id: accountId ?? null,
+        limit,
+      }),
     validateWorkflowYaml: (yaml: string) =>
       rpc<WorkflowValidationResult>("validate_workflow_yaml", { yaml }),
     marketSearch: (query = "") => rpc<MarketEntry[]>("market_search", { query }),
     marketGetYaml: (id: string, version?: string) =>
       rpc<string>("market_get_yaml", { id, version: version ?? null }),
+    marketGetLayout: (id: string, version?: string) =>
+      rpc<string | null>("market_get_layout", { id, version: version ?? null }),
+    marketPublishFromYaml: (
+      id: string,
+      name: string,
+      version: string,
+      description: string,
+      tags: string[],
+      workflowYaml: string,
+      layoutJson?: string | null
+    ) =>
+      rpc<MarketEntry>("market_publish_from_yaml", {
+        id,
+        name,
+        version,
+        description,
+        tags,
+        workflow_yaml: workflowYaml,
+        layout_json: layoutJson ?? null,
+      }),
     assetMarketCatalog: (query = "") =>
       rpc<AssetMarketCatalog>("asset_market_catalog", { query }),
     updateNodeOverrides: (input: NodeOverrideInput) =>
