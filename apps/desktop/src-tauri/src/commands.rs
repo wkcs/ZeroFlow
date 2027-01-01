@@ -5,10 +5,14 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State, Window};
 use zf_contracts::dsl::{AutonomyProfile, ResiliencePolicy};
 use zf_contracts::model::{
-    ApprovalVerdict, FlowMetricsSummary, GraphPatchOutcome, GraphPatchTx, InlineCommentThread,
-    NotificationChannelRecord, NotificationTestResult, PackageFileContent, PackageFileEntry,
-    PlaybookExportRequest, PlaybookExportResult, StudioCopilotRequest, StudioCopilotResult,
-    TimeTravelForkRequest, WatchdogHealthItem, WorktreeInfo, WorktreeMergeOutcome,
+    ApprovalVerdict, BatchWorktreeRemoveItem, BatchWorktreeRemoveResult, FlowMetricsSummary,
+    GraphPatchOutcome, GraphPatchTx, InlineCommentThread, NotificationChannelRecord,
+    NotificationTestResult, PackageFileContent, PackageFileEntry, PlaybookExportRequest,
+    PlaybookExportResult, SessionWorktreeLaunchOption, StudioCopilotRequest, StudioCopilotResult,
+    TimeTravelForkRequest, WatchdogHealthItem, WorkspaceBranchSnapshot, WorkspaceWorktreeConfig,
+    WorktreeBranchAction, WorktreeCreateResult, WorktreeCreateSpec, WorktreeGlobalSettings,
+    WorktreeInfo, WorktreeInspection, WorktreeMergeOutcome, WorktreeRecreateMode,
+    WorktreeRemoveResult, WorktreeSetupState,
 };
 use zf_host::PluginDescriptor;
 use zf_market::CatalogEntry;
@@ -30,8 +34,8 @@ pub use zf_workbench::service::{
     PluginUiAssetDto, PromptTemplateItemDto, RecoveryDto, RenderPluginUiInput,
     RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
     RuntimeViewDto, SavePluginConfigInput, SaveSharedSkillInput, SharedMcpInput,
-    SlashCommandDescriptorDto, SwitchBundleProfileInput, TimeTravelForkOutcome,
-    WorkflowValidationDto, WorkspaceConfigInput,
+    SlashCommandDescriptorDto, SwitchBundleProfileInput, SwitchWorkspaceBranchResultDto,
+    TimeTravelForkOutcome, WorkflowValidationDto, WorkspaceConfigInput,
 };
 pub use zf_workbench::terminal::{PtyOpenResultDto, PtyOutputEventDto};
 
@@ -679,12 +683,13 @@ pub async fn start_flow(
     workflow_yaml: String,
     inputs: serde_json::Value,
     flow_id: Option<String>,
+    worktree: Option<SessionWorktreeLaunchOption>,
 ) -> Result<FlowRecord, String> {
     match router.resolve_backend(window.label())? {
         WindowBackend::Local => {
             router
                 .local
-                .svc_start_flow(&workspace_id, &workflow_yaml, inputs, flow_id)
+                .svc_start_flow(&workspace_id, &workflow_yaml, inputs, flow_id, worktree)
                 .await
         }
         WindowBackend::Remote(sess) => {
@@ -695,6 +700,7 @@ pub async fn start_flow(
                     "workflow_yaml": workflow_yaml,
                     "inputs": inputs,
                     "flow_id": flow_id,
+                    "worktree": worktree,
                 }),
             )
             .await
@@ -710,12 +716,18 @@ pub async fn start_plain_chat(
     workspace_id: String,
     runtime_id: Option<String>,
     model_id: Option<String>,
+    worktree: Option<SessionWorktreeLaunchOption>,
 ) -> Result<FlowRecord, String> {
     match router.resolve_backend(window.label())? {
         WindowBackend::Local => {
             router
                 .local
-                .svc_start_plain_chat(&workspace_id, runtime_id.as_deref(), model_id.as_deref())
+                .svc_start_plain_chat(
+                    &workspace_id,
+                    runtime_id.as_deref(),
+                    model_id.as_deref(),
+                    worktree,
+                )
                 .await
         }
         WindowBackend::Remote(sess) => {
@@ -725,6 +737,7 @@ pub async fn start_plain_chat(
                     "workspace_id": workspace_id,
                     "runtime_id": runtime_id,
                     "model_id": model_id,
+                    "worktree": worktree,
                 }),
             )
             .await
@@ -3010,6 +3023,332 @@ pub async fn list_workspace_worktrees(
             )
             .await
         }
+    }
+}
+
+#[tauri::command]
+pub async fn list_all_worktrees(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: Option<String>,
+    include_external: Option<bool>,
+) -> Result<Vec<WorktreeInfo>, String> {
+    let include_ext = include_external.unwrap_or(true);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router
+            .local
+            .svc_list_all_worktrees(workspace_id.as_deref(), include_ext),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "list_all_worktrees",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "include_external": include_ext,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn list_workspace_branches(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+) -> Result<WorkspaceBranchSnapshot, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_list_workspace_branches(&workspace_id),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "list_workspace_branches",
+                serde_json::json!({ "workspace_id": workspace_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn switch_workspace_branch(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    branch: String,
+    create_new: Option<bool>,
+) -> Result<SwitchWorkspaceBranchResultDto, String> {
+    let create = create_new.unwrap_or(false);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router
+            .local
+            .svc_switch_workspace_branch(&workspace_id, &branch, create),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "switch_workspace_branch",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "branch": branch,
+                    "create_new": create,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn create_worktree(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    spec: WorktreeCreateSpec,
+) -> Result<WorktreeCreateResult, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_create_worktree(&workspace_id, spec),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "create_worktree",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "spec": spec,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn inspect_worktree(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    worktree_path: String,
+) -> Result<WorktreeInspection, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_inspect_worktree(&workspace_id, &worktree_path)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "inspect_worktree",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "worktree_path": worktree_path,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn remove_worktree_safe(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    worktree_path: String,
+    branch_action: WorktreeBranchAction,
+    force_remove_dir: Option<bool>,
+) -> Result<WorktreeRemoveResult, String> {
+    let force_dir = force_remove_dir.unwrap_or(false);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_remove_worktree_safe(&workspace_id, &worktree_path, branch_action, force_dir)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "remove_worktree_safe",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "worktree_path": worktree_path,
+                    "branch_action": branch_action,
+                    "force_remove_dir": force_dir,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn batch_remove_worktrees(
+    window: Window,
+    router: State<'_, AppRouter>,
+    items: Vec<BatchWorktreeRemoveItem>,
+) -> Result<BatchWorktreeRemoveResult, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_batch_remove_worktrees(items).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "batch_remove_worktrees",
+                serde_json::json!({ "items": items }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn recreate_session_worktree(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    flow_id: String,
+    mode: WorktreeRecreateMode,
+) -> Result<FlowRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_recreate_session_worktree(&workspace_id, &flow_id, mode)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "recreate_session_worktree",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "flow_id": flow_id,
+                    "mode": mode,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn retry_worktree_setup(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    worktree_path: String,
+) -> Result<WorktreeSetupState, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router
+            .local
+            .svc_retry_worktree_setup(&workspace_id, &worktree_path),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "retry_worktree_setup",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "worktree_path": worktree_path,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_worktree_setup_log(
+    window: Window,
+    router: State<'_, AppRouter>,
+    worktree_path: String,
+) -> Result<WorktreeSetupState, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_get_worktree_setup_log(&worktree_path),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "get_worktree_setup_log",
+                serde_json::json!({ "worktree_path": worktree_path }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_workspace_worktree_config(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+) -> Result<WorkspaceWorktreeConfig, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_get_workspace_worktree_config(&workspace_id),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "get_workspace_worktree_config",
+                serde_json::json!({ "workspace_id": workspace_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn save_workspace_worktree_config(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    config: WorkspaceWorktreeConfig,
+) -> Result<WorkspaceWorktreeConfig, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router
+            .local
+            .svc_save_workspace_worktree_config(&workspace_id, config),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "save_workspace_worktree_config",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "config": config,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_worktree_global_settings(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<WorktreeGlobalSettings, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_get_worktree_global_settings(),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("get_worktree_global_settings", serde_json::json!({}))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn save_worktree_global_settings(
+    window: Window,
+    router: State<'_, AppRouter>,
+    settings: WorktreeGlobalSettings,
+) -> Result<WorktreeGlobalSettings, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_save_worktree_global_settings(settings),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "save_worktree_global_settings",
+                serde_json::json!({ "settings": settings }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn open_path_in_file_manager(
+    window: Window,
+    router: State<'_, AppRouter>,
+    path: String,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_open_path_in_file_manager(&path),
+        WindowBackend::Remote(_) => Err("远端宿主不支持直接打开本地文件管理器".to_string()),
     }
 }
 

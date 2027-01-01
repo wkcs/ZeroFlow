@@ -135,6 +135,7 @@ pub struct WorkbenchBackend {
     engines: Mutex<HashMap<String, CachedWorkspace>>,
     pub(crate) runtime_commands_cache: Mutex<HashMap<(String, String), CachedRuntimeCommands>>,
     pub(crate) terminals: Mutex<HashMap<String, Arc<Mutex<crate::terminal::TerminalSession>>>>,
+    pub worktree_setup: Arc<crate::worktree::WorktreeSetupHub>,
     pub(crate) studio_copilot_sessions:
         Mutex<HashMap<String, crate::copilot::StudioCopilotSessionState>>,
     pub(crate) studio_approval_hub: crate::copilot::StudioApprovalHub,
@@ -390,6 +391,7 @@ impl WorkbenchBackend {
             engines: Mutex::new(HashMap::new()),
             runtime_commands_cache: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
+            worktree_setup: Arc::new(crate::worktree::WorktreeSetupHub::new()),
             studio_copilot_sessions: Mutex::new(HashMap::new()),
             studio_approval_hub,
             studio_ipc_endpoint,
@@ -779,6 +781,9 @@ impl WorkbenchBackend {
             handle.abort();
         }
         self.usage_sync.abort_all_debounced();
+        for wt_path in self.worktree_setup.snapshot_worktree_states().into_keys() {
+            self.worktree_setup.cancel(Path::new(&wt_path));
+        }
         let mut guard = self.engines.lock().await;
         for (_, item) in guard.drain() {
             item._ipc_guard.lock().await.shutdown();
@@ -799,6 +804,9 @@ impl WorkbenchBackend {
             handle.abort();
         }
         self.usage_sync.abort_all_debounced();
+        for wt_path in self.worktree_setup.snapshot_worktree_states().into_keys() {
+            self.worktree_setup.cancel(Path::new(&wt_path));
+        }
         let mut guard = self.engines.lock().await;
         for (_, item) in guard.drain() {
             item._ipc_guard.lock().await.shutdown();

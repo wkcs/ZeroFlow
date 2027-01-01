@@ -373,4 +373,77 @@ impl WorkbenchBackend {
         }
         Ok(())
     }
+
+    /// 统计当前工作目录位于指定 Worktree 目录（或其子目录）内的活跃内置终端数量。
+    pub async fn count_terminals_for_worktree(&self, worktree_path: &Path) -> usize {
+        let sessions: Vec<Arc<tokio::sync::Mutex<TerminalSession>>> = {
+            let map = self.terminals.lock().await;
+            map.values().cloned().collect()
+        };
+        let mut count = 0usize;
+        for session_arc in sessions {
+            let session = session_arc.lock().await;
+            if session.alive.load(Ordering::SeqCst)
+                && is_cwd_in_worktree(&session.cwd, worktree_path)
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// 关闭所有工作目录位于指定 Worktree 目录（或其子目录）内的内置终端，解除目录句柄占用。
+    pub async fn close_terminals_for_worktree(&self, worktree_path: &Path) -> usize {
+        let entries: Vec<(String, Arc<tokio::sync::Mutex<TerminalSession>>)> = {
+            let map = self.terminals.lock().await;
+            map.iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        let mut matched_ids = Vec::new();
+        for (sid, session_arc) in entries {
+            let session = session_arc.lock().await;
+            if is_cwd_in_worktree(&session.cwd, worktree_path) {
+                matched_ids.push(sid);
+            }
+        }
+        if matched_ids.is_empty() {
+            return 0;
+        }
+        let mut closed = 0usize;
+        for sid in matched_ids {
+            let removed = {
+                let mut map = self.terminals.lock().await;
+                map.remove(&sid)
+            };
+            if let Some(session_arc) = removed {
+                let mut session = session_arc.lock().await;
+                let was_alive = session.alive.swap(false, Ordering::SeqCst);
+                let _ = session.child.kill();
+                if was_alive {
+                    closed += 1;
+                }
+            }
+        }
+        closed
+    }
+}
+
+/// 判断终端工作目录 `cwd` 是否等于 `worktree_path` 或位于其子目录内。
+fn is_cwd_in_worktree(cwd: &Path, worktree_path: &Path) -> bool {
+    let c_key = crate::worktree::normalize_worktree_path_key(cwd);
+    let w_key = crate::worktree::normalize_worktree_path_key(worktree_path);
+    if c_key.is_empty() || w_key.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let c = c_key.replace('\\', "/").to_ascii_lowercase();
+        let w = w_key.replace('\\', "/").to_ascii_lowercase();
+        c == w || c.starts_with(&format!("{w}/"))
+    }
+    #[cfg(not(windows))]
+    {
+        c_key == w_key || c_key.starts_with(&format!("{w_key}/"))
+    }
 }

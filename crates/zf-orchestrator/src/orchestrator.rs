@@ -37,8 +37,9 @@ use zf_contracts::zeroflow_vcs::vcs::{WorktreeLease, WorktreeSpec};
 use zf_engine::{render_review_feedback, EngineError, NodeReportOutcome, WorkflowEngine};
 use zf_host::{RunTokenSigner, ZeroFlowZpfHost};
 use zf_store::{
-    AgentMessageRecord, AgentSessionRecord, ApprovalRecord, HandoffReason, NewTranscriptItem,
-    NodeRecord, NodeReportRecord, RuntimeConfigRecord, Store, StoreError, TranscriptItemRecord,
+    AgentMessageRecord, AgentSessionRecord, ApprovalRecord, FlowRecord, HandoffReason,
+    NewTranscriptItem, NodeRecord, NodeReportRecord, RuntimeConfigRecord, Store, StoreError,
+    TranscriptItemRecord,
 };
 use zf_vault::DeliverableCompleteness;
 use zpf_codec::WitResult;
@@ -1704,7 +1705,71 @@ impl OrchestratorService {
         *entry
     }
 
+    /// 解析指定会话当前有效的工作目录：
+    /// 若会话绑定了处于活跃态（`ready` / `preparing` / `setup_failed` 或空状态）且磁盘存在的 Worktree，
+    /// 则返回该 Worktree 路径；否则回落项目主仓库根目录（历史无 Worktree 会话 100% 行为不变）。
+    pub fn resolve_flow_workdir(&self, flow_id: &str) -> PathBuf {
+        let fallback = self.engine.workspace_root().to_path_buf();
+        let Ok(flow) = self.engine.store().get_flow(flow_id) else {
+            return fallback;
+        };
+        Self::resolve_flow_workdir_from_record(&fallback, &flow)
+    }
+
+    /// 基于已有 `FlowRecord` 解析当前有效工作目录，避免重复查库。
+    fn resolve_flow_workdir_from_record(workspace_root: &Path, flow: &FlowRecord) -> PathBuf {
+        let Some(raw_wt) = flow
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return workspace_root.to_path_buf();
+        };
+        let state_allows = match flow
+            .worktree_state
+            .as_deref()
+            .and_then(zf_contracts::model::WorktreeState::parse_lossy)
+        {
+            Some(zf_contracts::model::WorktreeState::Removed)
+            | Some(zf_contracts::model::WorktreeState::Missing) => false,
+            Some(zf_contracts::model::WorktreeState::Ready)
+            | Some(zf_contracts::model::WorktreeState::Preparing)
+            | Some(zf_contracts::model::WorktreeState::SetupFailed)
+            | None => true,
+        };
+        if !state_allows {
+            return workspace_root.to_path_buf();
+        }
+        let wt_path = PathBuf::from(raw_wt);
+        if wt_path.is_dir() {
+            wt_path
+        } else {
+            workspace_root.to_path_buf()
+        }
+    }
+
+    /// 判断指定会话是否绑定了不同于主仓库目录的有效会话级 Worktree；
+    /// 若有效，返回 `(worktree_path, worktree_branch)`。
+    fn active_session_worktree(&self, flow: &FlowRecord) -> Option<(PathBuf, Option<String>)> {
+        let main_root = self.engine.workspace_root();
+        let wt_dir = Self::resolve_flow_workdir_from_record(main_root, flow);
+        let main_canon = std::fs::canonicalize(main_root).unwrap_or_else(|_| main_root.to_path_buf());
+        let wt_canon = std::fs::canonicalize(&wt_dir).unwrap_or_else(|_| wt_dir.clone());
+        if wt_canon == main_canon {
+            return None;
+        }
+        let branch = flow
+            .worktree_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "(detached)")
+            .map(ToString::to_string);
+        Some((wt_dir, branch))
+    }
+
     /// 针对声明 `worktree: isolated`（或从父工作流/Agent 策略继承）的节点，按作用域获取或复用真实 Git Worktree 租约。
+    /// 若所属会话已绑定会话级 Worktree，则基于会话 Worktree 与其分支切出，节点完成时合回会话分支而非主仓库。
     /// 恢复场景下内存租约丢失但磁盘 Worktree 仍有效时，由 VCS 插件幂等复用原工作区，绝不清空现场。
     async fn ensure_node_worktree(
         &self,
@@ -1726,7 +1791,12 @@ impl OrchestratorService {
             return Ok(None);
         };
 
-        let repo_root = self.engine.workspace_root();
+        let session_wt = self.active_session_worktree(&flow);
+        let repo_root_buf = session_wt
+            .as_ref()
+            .map(|(p, _)| p.clone())
+            .unwrap_or_else(|| self.engine.workspace_root().to_path_buf());
+        let repo_root = repo_root_buf.as_path();
         if !zf_vault::git_checkpoint::is_git_repo(repo_root) || !git_has_head(repo_root) {
             return Ok(None);
         }
@@ -1763,7 +1833,27 @@ impl OrchestratorService {
         let Ok(vcs) = self.zpf_host.vcs_client() else {
             return Ok(None);
         };
-        let target_branch = git_current_branch(repo_root).unwrap_or_else(|| "main".to_string());
+        let (target_branch, base_ref) = if let Some((_, ref session_branch)) = session_wt {
+            let resolved_branch = session_branch
+                .clone()
+                .or_else(|| git_current_branch(repo_root))
+                .unwrap_or_else(|| "main".to_string());
+            // 若会话分支在仓库中有效则直接作为基线引用，否则回落会话 Worktree 当前 HEAD
+            let base = if session_branch
+                .as_deref()
+                .is_some_and(|b| git_ref_exists(repo_root, b))
+            {
+                resolved_branch.clone()
+            } else {
+                "HEAD".to_string()
+            };
+            (resolved_branch, base)
+        } else {
+            (
+                git_current_branch(repo_root).unwrap_or_else(|| "main".to_string()),
+                "HEAD".to_string(),
+            )
+        };
         let sanitized_scope = scope_key
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -1782,7 +1872,7 @@ impl OrchestratorService {
             repo_root: repo_root.display().to_string(),
             flow_id: flow_id.to_string(),
             task_key: sanitized_scope,
-            base_ref: "HEAD".to_string(),
+            base_ref,
             target_dir: wt_target_dir.display().to_string(),
         };
         match vcs
@@ -2333,6 +2423,7 @@ impl OrchestratorService {
         let target_account_fingerprint =
             Self::resolve_runtime_account_fingerprint(store, target_runtime);
         let display_names = Self::load_runtime_display_name_map(store);
+        let effective_workdir = self.resolve_flow_workdir(flow_id);
 
         let (gap_turn_count, intervening_runtimes) = binding
             .as_ref()
@@ -2416,7 +2507,7 @@ impl OrchestratorService {
                         delta_from_seq: Some(from_seq),
                         intervening_runtimes: &intervening_runtimes,
                         neutral_style,
-                        workspace_root: Some(self.engine.workspace_root()),
+                        workspace_root: Some(&effective_workdir),
                         context_window: target_context_window,
                         runtime_display_names: Some(&display_names),
                     })
@@ -2488,7 +2579,7 @@ impl OrchestratorService {
                         delta_from_seq: None,
                         intervening_runtimes: &[],
                         neutral_style,
-                        workspace_root: Some(self.engine.workspace_root()),
+                        workspace_root: Some(&effective_workdir),
                         context_window: target_context_window,
                         runtime_display_names: Some(&display_names),
                     })
@@ -2624,6 +2715,7 @@ impl OrchestratorService {
             &target_eff.runtime,
             target_eff.model.as_deref(),
         );
+        let effective_workdir = self.resolve_flow_workdir(flow_id);
         let input = BuildHandoffInput {
             mode: if neutral_style {
                 "plain_chat_briefing"
@@ -2639,7 +2731,7 @@ impl OrchestratorService {
             delta_from_seq,
             intervening_runtimes: &intervening_runtimes,
             neutral_style,
-            workspace_root: Some(self.engine.workspace_root()),
+            workspace_root: Some(&effective_workdir),
             context_window: target_context_window,
             runtime_display_names: Some(&display_names),
         };
@@ -2661,7 +2753,7 @@ impl OrchestratorService {
         let _stage_guard = StageDirGuard(stage_dir.clone());
 
         let req = build_briefing_exec_request(
-            &self.engine.workspace_root().display().to_string(),
+            &effective_workdir.display().to_string(),
             &stage_dir.display().to_string(),
             target_eff,
             HANDOFF_BRIEFING_SYSTEM_PROMPT,
@@ -3418,6 +3510,9 @@ impl OrchestratorService {
         let plain_display_names = Self::load_runtime_display_name_map(store);
         let plain_context_window =
             Self::resolve_runtime_model_context_window(store, &rt_id, model.as_deref());
+        // 若普通对话会话绑定了有效会话级 Worktree，全链路自动隔离至 Worktree 工作目录
+        let effective_workdir =
+            Self::resolve_flow_workdir_from_record(self.engine.workspace_root(), &flow);
         let fallback_payload = build_handoff_payload(&BuildHandoffInput {
             mode: "plain_chat_handoff",
             from_runtime: Some(rt_id.as_str()),
@@ -3429,7 +3524,7 @@ impl OrchestratorService {
             delta_from_seq: None,
             intervening_runtimes: &[],
             neutral_style: true,
-            workspace_root: Some(self.engine.workspace_root()),
+            workspace_root: Some(&effective_workdir),
             context_window: plain_context_window,
             runtime_display_names: Some(&plain_display_names),
         });
@@ -3513,7 +3608,7 @@ impl OrchestratorService {
                 &chat_skill_ids,
                 &[],
                 None,
-                self.engine.workspace_root(),
+                &effective_workdir,
                 self.engine.template_root(),
             ) {
                 Ok(bundle) if !bundle.skills.is_empty() => {
@@ -3535,7 +3630,7 @@ impl OrchestratorService {
                 flow_id,
                 "_orchestrator",
                 &stage_dir,
-                self.engine.workspace_root(),
+                &effective_workdir,
                 Some("ask,permission"),
             )];
             if self.zpf_host.extension_hub().tool_count() > 0 {
@@ -3546,7 +3641,7 @@ impl OrchestratorService {
                     flow_id,
                     "_orchestrator",
                     &stage_dir,
-                    self.engine.workspace_root(),
+                    &effective_workdir,
                 ));
             }
             servers
@@ -3563,7 +3658,7 @@ impl OrchestratorService {
             flow_id,
             "_orchestrator",
             &stage_dir,
-            self.engine.workspace_root(),
+            &effective_workdir,
             skills_flat_dir.as_deref(),
         );
         let plain_system_prompt = build_plain_chat_system_prompt(
@@ -3576,7 +3671,7 @@ impl OrchestratorService {
             // 交接块（如有）置于用户消息之前，其余内容均为用户原文与中性附件清单
             let prompt = compose_plain_chat_prompt(&prompt_text, handoff);
             ExecRequest {
-                cwd: self.engine.workspace_root().display().to_string(),
+                cwd: effective_workdir.display().to_string(),
                 stage_dir: stage_dir.display().to_string(),
                 model: model.clone().unwrap_or_default(),
                 reasoning_effort: effort.clone(),
@@ -4466,8 +4561,10 @@ impl OrchestratorService {
         })?;
         let _stage_guard = StageDirGuard(stage_dir.clone());
 
+        let title_workdir =
+            Self::resolve_flow_workdir_from_record(self.engine.workspace_root(), &flow);
         let req = crate::session_title::build_title_exec_request(
-            &self.engine.workspace_root().display().to_string(),
+            &title_workdir.display().to_string(),
             &stage_dir.display().to_string(),
             &eff,
             crate::session_title::SESSION_TITLE_SYSTEM_PROMPT,
@@ -5763,7 +5860,7 @@ impl OrchestratorService {
             let ctx_json = serde_json::json!({
                 "flow_id": flow_id,
                 "node_key": node_key,
-                "workspace_root": self.engine.workspace_root().display().to_string(),
+                "workspace_root": self.resolve_flow_workdir(flow_id).display().to_string(),
                 "agent_run_id": agent_run_id,
             })
             .to_string();
@@ -10165,6 +10262,10 @@ impl OrchestratorService {
                     &target.eff.runtime,
                     target.eff.model.as_deref(),
                 );
+                let fb_workdir = self
+                    .engine
+                    .get_node_worktree_dir(target.flow_id, target.node_key)
+                    .unwrap_or_else(|| self.resolve_flow_workdir(target.flow_id));
                 target.resume_session_id = None;
                 target.pre_registered = None;
                 target.handoff = build_handoff_payload(&BuildHandoffInput {
@@ -10178,7 +10279,7 @@ impl OrchestratorService {
                     delta_from_seq: None,
                     intervening_runtimes: &[],
                     neutral_style: false,
-                    workspace_root: Some(self.engine.workspace_root()),
+                    workspace_root: Some(&fb_workdir),
                     context_window: fb_context_window,
                     runtime_display_names: Some(&fb_display_names),
                 });
@@ -10529,13 +10630,37 @@ impl OrchestratorService {
             }
         });
 
-        // 若当前执行节点声明或继承 `worktree: isolated` 且工作空间为 Git 仓库，自动申请/复用真实隔离 Worktree
+        // 先解析会话级有效工作目录（若会话绑定了有效 Worktree 则为 flow.worktree_path，否则为主项目根）
+        let session_ws_dir = self.resolve_flow_workdir(target.flow_id);
+        let session_uses_worktree = session_ws_dir.as_path() != self.engine.workspace_root().as_path();
+        // 若当前执行节点声明或继承 `worktree: isolated` 且工作空间为 Git 仓库，自动申请/复用真实隔离 Worktree；
+        // 普通节点与编排中枢默认落在会话有效工作目录下，并对会话级 Worktree 同步登记至引擎供校验/快照对齐
         let effective_ws_dir = if target.role == RunRole::Executor && target.channel != "orchestrator" {
-            self.ensure_node_worktree(target.flow_id, target.node_key, &target.eff)
+            match self
+                .ensure_node_worktree(target.flow_id, target.node_key, &target.eff)
                 .await?
-                .unwrap_or_else(|| self.engine.workspace_root().to_path_buf())
+            {
+                Some(node_wt_dir) => node_wt_dir,
+                None => {
+                    if session_uses_worktree {
+                        self.engine.set_node_worktree_dir(
+                            target.flow_id,
+                            target.node_key,
+                            session_ws_dir.clone(),
+                        );
+                    }
+                    session_ws_dir.clone()
+                }
+            }
         } else {
-            self.engine.workspace_root().to_path_buf()
+            if session_uses_worktree {
+                self.engine.set_node_worktree_dir(
+                    target.flow_id,
+                    target.node_key,
+                    session_ws_dir.clone(),
+                );
+            }
+            session_ws_dir.clone()
         };
 
         if *cancel_rx.borrow() {
@@ -13183,6 +13308,15 @@ fn git_current_branch(repo_root: &Path) -> Option<String> {
     } else {
         Some(name)
     }
+}
+
+fn git_ref_exists(repo_root: &Path, rev: &str) -> bool {
+    zf_vault::proc::hidden_command("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn strip_data_url_prefix(s: &str) -> &str {
