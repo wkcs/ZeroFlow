@@ -41,6 +41,7 @@ interface UseFlowModelAndSlashParams {
   flowId: string;
   sessionKey: string;
   runtimeChoice: string;
+  modelChoice?: string;
   flowScope: SlashFlowScope;
   probedCommands: SlashCommandDescriptor[];
   pluginCommands: IndexedCommand[];
@@ -57,6 +58,7 @@ export function useFlowModelAndSlash({
   flowId,
   sessionKey,
   runtimeChoice,
+  modelChoice = "",
   flowScope,
   probedCommands,
   pluginCommands,
@@ -102,6 +104,20 @@ export function useFlowModelAndSlash({
       const sanitizedExtra = patch.extra_options
         ? stripSyntheticExtraOptions(patch.extra_options)
         : undefined;
+      const runtimeChanged = Boolean(
+        patch.runtime_id !== undefined && patch.runtime_id !== runtimeChoice
+      );
+      const nextMemKey = patch.model_id ? canonicalModelMemoryKey(patch.model_id) : null;
+      const curMemKey = modelChoice ? canonicalModelMemoryKey(modelChoice) : null;
+      const modelChanged = Boolean(
+        patch.model_id !== undefined &&
+          patch.model_id !== modelChoice &&
+          (nextMemKey !== curMemKey || nextMemKey === null)
+      );
+      // 跨运行时或跨模型族切换时先清空旧会话动态选项，杜绝旧选项串入新模型
+      if (runtimeChanged || modelChanged) {
+        setFlowRuntimeOptionsState(sessionKey, { dynamicOptions: [] });
+      }
       try {
         const res = await hostApi.updateFlowRuntimeOptions({
           ...patch,
@@ -114,7 +130,8 @@ export function useFlowModelAndSlash({
           permissionMode: res.permission_mode,
           interactionMode: res.interaction_mode === "plan" ? "plan" : "default",
           extraOptions: res.extra_options ?? {},
-          dynamicOptions: res.options,
+          dynamicOptions:
+            runtimeChanged || modelChanged ? (res.options ?? []) : res.options,
           pendingRestartNotice:
             res.outcome === "requires_restart" && isBusy ? "requires_restart" : null,
         });
@@ -148,7 +165,7 @@ export function useFlowModelAndSlash({
         }
       }
     },
-    [hostApi, flowId, workspaceId, sessionKey, isBusy, runtimeChoice]
+    [hostApi, flowId, workspaceId, sessionKey, isBusy, runtimeChoice, modelChoice]
   );
 
   // 严格执行优先级：作用域内 builtin → provider / mcp_prompt / skill（直透后端）→ pluginCommands

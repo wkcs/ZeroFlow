@@ -39,7 +39,9 @@ import {
 import {
   applyOptionSelectionWithConflicts,
   mergeModelDisplayOptions,
+  mergePreservedExtraOptions,
   recordToOptionValues,
+  resolveBooleanOptionValues,
   resolveRuntimeAuthView,
   type RuntimeAuthView,
 } from "../../utils/runtimeAuthView";
@@ -389,14 +391,17 @@ export function ModelOptionPopover({
     group: FoldedModelGroup,
     desiredEffort: string | null,
     optionValues: Record<string, string>,
-    clearEffortExplicit = false
+    clearEffortExplicit = false,
+    preserveBaseExtra?: Record<string, string>
   ) => {
     const resolved = resolveFoldedModelSelection(
       group,
       desiredEffort,
       recordToOptionValues(optionValues)
     );
-    const realExtraOptions = stripSyntheticExtraOptions(recordToOptionValues(optionValues));
+    const realExtraOptions = preserveBaseExtra
+      ? mergePreservedExtraOptions(preserveBaseExtra, optionValues)
+      : stripSyntheticExtraOptions(recordToOptionValues(optionValues));
     const effectiveEffort = resolved.reasoningEffort ?? "";
     onSelectModel?.(rt.runtime_id, resolved.modelId, effectiveEffort);
     void onCommitRuntimeOptions?.({
@@ -460,7 +465,14 @@ export function ModelOptionPopover({
       if (!nextEffort) clearExplicit = true;
     }
 
-    commitFoldedSelection(runtime, group, nextEffort || null, optionValues, clearExplicit);
+    commitFoldedSelection(
+      runtime,
+      group,
+      nextEffort || null,
+      optionValues,
+      clearExplicit,
+      isSameGroup ? sessionExtraOptions : undefined
+    );
   };
 
   // 选择某个日期快照版本
@@ -481,11 +493,18 @@ export function ModelOptionPopover({
     commitFoldedSelection(runtime, snapGroup, snappedEffort || null, optionValues, !snappedEffort);
   };
 
-  // 切换思考等级：支持 Default 显式清空与固化变体 ID 解析
+  // 切换思考等级：支持 Default 显式清空、固化变体 ID 解析与既有扩展选项保留
   const handlePickReasoning = (effortValue: string) => {
     if (!inspectedEntry || !inspectedActiveGroup) return;
     setConflictNote(null);
     const clearExplicit = !effortValue;
+    const memKey = canonicalModelMemoryKey(inspectedActiveGroup.primaryModelId);
+    const savedPref = memKey
+      ? prefByKey.get(`${inspectedEntry.runtime.runtime_id}::${memKey}`)
+      : undefined;
+    const preserveBase = isInspectedSelected
+      ? sessionExtraOptions
+      : (savedPref?.extra_options ?? {});
     if (isInspectedSelected && inspectedActiveGroup.variants.length <= 1) {
       onSelectEffort?.(effortValue);
       void onCommitRuntimeOptions?.({
@@ -493,7 +512,7 @@ export function ModelOptionPopover({
         model_id: selectedModelId || inspectedActiveGroup.primaryModelId,
         reasoning_effort: clearExplicit ? null : effortValue,
         clear_reasoning_effort: clearExplicit ? true : undefined,
-        extra_options: stripSyntheticExtraOptions(recordToOptionValues(inspectedOptionValues)),
+        extra_options: mergePreservedExtraOptions(preserveBase, inspectedOptionValues),
       });
       return;
     }
@@ -502,14 +521,22 @@ export function ModelOptionPopover({
       inspectedActiveGroup,
       clearExplicit ? null : effortValue,
       inspectedOptionValues,
-      clearExplicit
+      clearExplicit,
+      preserveBase
     );
   };
 
-  // 切换动态选项：执行 `conflicts_with` 互斥自动解除并立即落盘热切（剥离 `__zf_*`）
+  // 切换动态选项：执行 `conflicts_with` 互斥自动解除、保留既有非合成键并立即落盘热切
   const handleChangeOption = (opt: OptionDescriptor, nextValue: string) => {
     if (!inspectedEntry || !inspectedActiveGroup) return;
     if (opt.idle_only && isBusy) return;
+    const memKey = canonicalModelMemoryKey(inspectedActiveGroup.primaryModelId);
+    const savedPref = memKey
+      ? prefByKey.get(`${inspectedEntry.runtime.runtime_id}::${memKey}`)
+      : undefined;
+    const preserveBase = isInspectedSelected
+      ? sessionExtraOptions
+      : (savedPref?.extra_options ?? {});
     const { values, clearedLabels } = applyOptionSelectionWithConflicts(
       inspectedOptions,
       inspectedOptionValues,
@@ -527,25 +554,30 @@ export function ModelOptionPopover({
       inspectedActiveGroup,
       desiredEffort,
       values,
-      !desiredEffort
+      !desiredEffort,
+      preserveBase
     );
   };
 
-  // 支持 Mod+1..9 快捷切换前 9 个折叠模型组
+  const handleSelectModelGroupRef = useRef(handleSelectModelGroup);
+  handleSelectModelGroupRef.current = handleSelectModelGroup;
+
+  // 支持 Mod+1..9 快捷切换前 9 个折叠模型组（仅在栈顶响应）
   useEffect(() => {
     if (!open) return;
     const onModDigit = (e: globalThis.KeyboardEvent) => {
+      if (!isTopModal(modalIdRef.current!)) return;
       if (!matchesModKey(e) || e.altKey || e.shiftKey) return;
       const digit = Number(e.key);
       if (digit < 1 || digit > 9) return;
       const entry = visibleEntries[digit - 1];
       if (!entry) return;
       e.preventDefault();
-      handleSelectModelGroup(entry);
+      handleSelectModelGroupRef.current(entry);
     };
     window.addEventListener("keydown", onModDigit);
     return () => window.removeEventListener("keydown", onModDigit);
-  });
+  }, [open, visibleEntries]);
 
   const authViewMap = useMemo(() => {
     const map = new Map<string, RuntimeAuthView>();
@@ -595,19 +627,19 @@ export function ModelOptionPopover({
       maxHeight={400}
       closeOnEsc={false}
       role="dialog"
-      ariaLabel="模型与思考等级选择"
+      ariaLabel={t("modelPicker.ariaLabel")}
       className="zf-mp3-card zf-mp3-card-v2"
     >
       <div className="zf-mp3-body zf-mp3-body-v2">
         {/* 左栏：运行时图标轨 + 三态认证点 */}
-        <div className="zf-mp3-rail" role="tablist" aria-label="运行时筛选">
+        <div className="zf-mp3-rail" role="tablist" aria-label={t("modelPicker.runtimeFilter")}>
           <button
             type="button"
             role="tab"
             aria-selected={railRuntimeId === "all"}
             className={`zf-mp3-rail-btn ${railRuntimeId === "all" ? "is-active" : ""}`.trim()}
-            title="全部已启用运行时"
-            aria-label="全部已启用运行时"
+            title={t("modelPicker.allRuntimes")}
+            aria-label={t("modelPicker.allRuntimes")}
             onClick={() => {
               setRailRuntimeId("all");
               setHoveredEntryKey(null);
@@ -660,22 +692,22 @@ export function ModelOptionPopover({
               <button
                 type="button"
                 className="zf-mp3-search-clear"
-                aria-label="清空搜索"
+                aria-label={t("modelPicker.clearSearch")}
                 onClick={() => setModelSearch("")}
               >
-                <X size={12} strokeWidth={1.5} />
+                <X size={13} strokeWidth={1.5} />
               </button>
             )}
           </div>
 
-          <div className="zf-mp3-model-list" role="listbox" aria-label="模型列表">
+          <div className="zf-mp3-model-list" role="listbox" aria-label={t("modelPicker.modelList")}>
             {enabledRuntimes.length === 0 ? (
-              <div className="zf-mp3-empty">暂无已启用的运行时</div>
+              <div className="zf-mp3-empty">{t("modelPicker.noRuntimes")}</div>
             ) : visibleEntries.length === 0 ? (
               <div className="zf-mp3-empty">
                 {modelSearch.trim()
-                  ? `未找到匹配「${modelSearch.trim()}」的模型`
-                  : "当前运行时未发现模型"}
+                  ? t("modelPicker.noMatches", { query: modelSearch.trim() })
+                  : t("modelPicker.noModels")}
               </div>
             ) : (
               visibleEntries.map((entry, idx) => {
@@ -762,9 +794,9 @@ export function ModelOptionPopover({
                           }}
                         >
                           {snapOpen ? (
-                            <ChevronDown size={11} strokeWidth={1.5} aria-hidden="true" />
+                            <ChevronDown size={13} strokeWidth={1.5} aria-hidden="true" />
                           ) : (
-                            <ChevronRight size={11} strokeWidth={1.5} aria-hidden="true" />
+                            <ChevronRight size={13} strokeWidth={1.5} aria-hidden="true" />
                           )}
                           <span className="zf-tabular">
                             {t("runtime.snapshotVersions")} ({group.snapshots.length})
@@ -798,7 +830,7 @@ export function ModelOptionPopover({
                                     )}
                                     {snapSelected && (
                                       <Check
-                                        size={12}
+                                        size={13}
                                         strokeWidth={1.5}
                                         className="zf-mp3-model-check"
                                       />
@@ -832,14 +864,14 @@ export function ModelOptionPopover({
             )}
           </div>
 
-          <div className="zf-mp3-reasoning-list" role="listbox" aria-label="思考等级列表">
+          <div className="zf-mp3-reasoning-list" role="listbox" aria-label={t("modelPicker.effortList")}>
             {!inspectedActiveGroup ? (
-              <div className="zf-mp3-empty">请选择模型</div>
+              <div className="zf-mp3-empty">{t("modelPicker.selectModel")}</div>
             ) : (
               <>
                 {inspectedEfforts.length === 0 ? (
                   inspectedOptions.length === 0 && (
-                    <div className="zf-mp3-empty">当前模型无附加选项</div>
+                    <div className="zf-mp3-empty">{t("modelPicker.noOptions")}</div>
                   )
                 ) : (
                   <>
@@ -899,28 +931,32 @@ export function ModelOptionPopover({
                       const label = formatOptionLabel(opt);
 
                       if (opt.kind === "boolean") {
-                        const checked = val === "true" || val === "1" || val === "fast";
+                        const { offValue, onValue } = resolveBooleanOptionValues(opt);
+                        const checked = val === onValue;
                         return (
                           <div
                             key={opt.id}
-                            className={`zf-mp3-option-block is-inline ${
+                            className={`zf-mp3-option-block ${
                               disabledByBusy ? "is-disabled" : ""
                             }`.trim()}
-                            title={
-                              disabledByBusy
-                                ? t("runtime.pendingRestartNotice")
-                                : undefined
-                            }
+                            title={disabledByBusy ? t("runtime.idleOnlyHint") : undefined}
                           >
-                            <span className="zf-mp3-option-label">{label}</span>
-                            <Switch
-                              checked={checked}
-                              disabled={disabledByBusy}
-                              ariaLabel={label}
-                              onChange={(nextChecked) =>
-                                handleChangeOption(opt, nextChecked ? "true" : "false")
-                              }
-                            />
+                            <div className="zf-mp3-option-inline-row">
+                              <span className="zf-mp3-option-label">{label}</span>
+                              <Switch
+                                checked={checked}
+                                disabled={disabledByBusy}
+                                ariaLabel={label}
+                                onChange={(nextChecked) =>
+                                  handleChangeOption(opt, nextChecked ? onValue : offValue)
+                                }
+                              />
+                            </div>
+                            {disabledByBusy && (
+                              <span className="zf-mp3-option-hint">
+                                {t("runtime.idleOnlyHint")}
+                              </span>
+                            )}
                           </div>
                         );
                       }
@@ -932,11 +968,7 @@ export function ModelOptionPopover({
                             className={`zf-mp3-option-block ${
                               disabledByBusy ? "is-disabled" : ""
                             }`.trim()}
-                            title={
-                              disabledByBusy
-                                ? t("runtime.pendingRestartNotice")
-                                : undefined
-                            }
+                            title={disabledByBusy ? t("runtime.idleOnlyHint") : undefined}
                           >
                             <span className="zf-mp3-option-label">{label}</span>
                             <div className="zf-mp3-option-seg" role="group" aria-label={label}>
@@ -960,7 +992,7 @@ export function ModelOptionPopover({
                             </div>
                             {disabledByBusy && (
                               <span className="zf-mp3-option-hint">
-                                {t("runtime.pendingRestartNotice")}
+                                {t("runtime.idleOnlyHint")}
                               </span>
                             )}
                           </div>
@@ -973,6 +1005,7 @@ export function ModelOptionPopover({
                           className={`zf-mp3-option-block ${
                             disabledByBusy ? "is-disabled" : ""
                           }`.trim()}
+                          title={disabledByBusy ? t("runtime.idleOnlyHint") : undefined}
                         >
                           <span className="zf-mp3-option-label">{label}</span>
                           <Select
@@ -989,7 +1022,7 @@ export function ModelOptionPopover({
                           />
                           {disabledByBusy && (
                             <span className="zf-mp3-option-hint">
-                              {t("runtime.pendingRestartNotice")}
+                              {t("runtime.idleOnlyHint")}
                             </span>
                           )}
                         </div>
@@ -1026,7 +1059,10 @@ export function ModelOptionPopover({
             </>
           ) : (
             <span className="zf-tabular">
-              已就绪 {readyRuntimeCount}/{enabledRuntimes.length} 运行时
+              {t("modelPicker.readySummary", {
+                ready: readyRuntimeCount,
+                total: enabledRuntimes.length,
+              })}
             </span>
           )}
         </span>

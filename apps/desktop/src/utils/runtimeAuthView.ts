@@ -252,3 +252,50 @@ export function applyOptionSelectionWithConflicts(
 export function recordToOptionValues(record: Record<string, string>): OptionValue[] {
   return Object.entries(record).map(([id, value]) => ({ id, value }));
 }
+
+const TRUE_BOOL_TOKENS = new Set(["true", "1", "yes", "on", "fast", "enabled"]);
+const FALSE_BOOL_TOKENS = new Set(["false", "0", "no", "off", "standard", "default", "disabled"]);
+
+/** 从 `boolean` 选项的 `choices` 中解析真实的开/关值（缺省回退 `"true"` / `"false"`）。 */
+export function resolveBooleanOptionValues(
+  opt: Pick<OptionDescriptor, "choices">
+): { offValue: string; onValue: string } {
+  const choices = opt.choices ?? [];
+  const matchedOn = choices.find((c) => TRUE_BOOL_TOKENS.has(c.value.trim().toLowerCase()));
+  const matchedOff = choices.find((c) => FALSE_BOOL_TOKENS.has(c.value.trim().toLowerCase()));
+  if (matchedOn && matchedOff) {
+    return { offValue: matchedOff.value, onValue: matchedOn.value };
+  }
+  if (choices.length >= 2) {
+    return { offValue: choices[0]!.value, onValue: choices[1]!.value };
+  }
+  if (matchedOn) {
+    return { offValue: "false", onValue: matchedOn.value };
+  }
+  if (matchedOff) {
+    return { offValue: matchedOff.value, onValue: "true" };
+  }
+  return { offValue: "false", onValue: "true" };
+}
+
+/**
+ * 合并既有非合成 `extra_options` 与本次选项变更结果，保留未出现在当前选项列表中的既有键；
+ * 同时剔除空白键与 `__zf_*` 合成键。
+ */
+export function mergePreservedExtraOptions(
+  existingExtra: Record<string, string>,
+  updatedValues: Record<string, string>
+): OptionValue[] {
+  const merged = new Map<string, string>();
+  for (const [rawId, val] of Object.entries(existingExtra)) {
+    const id = rawId.trim();
+    if (!id || id.startsWith("__zf_")) continue;
+    merged.set(id, val);
+  }
+  for (const [rawId, val] of Object.entries(updatedValues)) {
+    const id = rawId.trim();
+    if (!id || id.startsWith("__zf_")) continue;
+    merged.set(id, val);
+  }
+  return Array.from(merged.entries()).map(([id, value]) => ({ id, value }));
+}

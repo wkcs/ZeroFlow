@@ -1027,7 +1027,8 @@
   gap: 5px;
 }
 
-.zf-mp3-option-block.is-inline {
+.zf-mp3-option-inline-row {
+  display: flex;
   flex-direction: row;
   align-items: center;
   justify-content: space-between;

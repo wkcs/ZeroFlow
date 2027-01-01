@@ -17,6 +17,7 @@ import {
   enrichMockPluginsV3,
   enrichMockRuntimesV3,
   guardMockPlainChatSlash,
+  resolveMockChatRuntimeId,
 } from "./mockRuntimeV3Fixtures";
 import {
   buildMockUsageExport,
@@ -4639,6 +4640,7 @@ export const mockBackend = {
       created_at: now,
     };
 
+    const activeRuntimeId = resolveMockChatRuntimeId(flowRec, state.transcripts, modelId);
     const replyMsg: TranscriptItemRecord = {
       id: state.transcripts.length + 2,
       flow_id: flowId,
@@ -4646,7 +4648,7 @@ export const mockBackend = {
       node_key: null,
       attempt: 1,
       role: "assistant",
-      runtime_id: "codex",
+      runtime_id: activeRuntimeId,
       model_id: modelId,
       content: isPlainChatFlow(flowRec)
         ? `已使用 \`${modelId}\` 以纯原生模式回复${attachments.length > 0 ? `（附带 ${attachments.map((a) => `\`${a.name}\``).join("、")}）` : ""}。\n\n这是浏览器预览模式下的模拟回复；在桌面端，消息会直接发送给所选运行时，不附加任何 Agent、Skill、Hook 或 MCP。`
@@ -4675,7 +4677,7 @@ export const mockBackend = {
       created_at: now,
     };
     state.transcripts.push(humanMsg, replyMsg);
-    emitMockCommandsUpdatedAfterSend(state.runtimes, flowRec, replyMsg.runtime_id || "claude-code", emitMockBackendEvent);
+    emitMockCommandsUpdatedAfterSend(state.runtimes, flowRec, activeRuntimeId, emitMockBackendEvent);
     return replyMsg;
   },
 

@@ -354,6 +354,47 @@ export function guardMockPlainChatSlash(
   }
 }
 
+/** 根据当前模型、会话 `inputs_json` 或最近历史消息推导预览回复运行时 ID（避免硬编码 `"codex"`）。 */
+export function resolveMockChatRuntimeId(
+  flowRec: FlowRecord | undefined,
+  transcripts: readonly TranscriptItemRecord[],
+  modelId?: string | null
+): string {
+  const mLower = (modelId ?? "").trim().toLowerCase();
+  if (
+    mLower.startsWith("claude") ||
+    mLower.includes("sonnet") ||
+    mLower.includes("opus") ||
+    mLower.includes("haiku")
+  ) {
+    return "claude-code";
+  }
+  if (mLower.includes("opencode")) {
+    return "opencode";
+  }
+  if (flowRec?.inputs_json) {
+    try {
+      const parsed = JSON.parse(flowRec.inputs_json) as Record<string, unknown>;
+      const inputRt =
+        typeof parsed.runtime_id === "string" && parsed.runtime_id.trim()
+          ? parsed.runtime_id.trim()
+          : typeof parsed.runtime === "string" && parsed.runtime.trim()
+            ? parsed.runtime.trim()
+            : "";
+      if (inputRt) return inputRt;
+    } catch {
+      // 忽略无效 JSON 并继续回退
+    }
+  }
+  if (flowRec) {
+    const lastWithRt = [...transcripts]
+      .reverse()
+      .find((t) => t.flow_id === flowRec.flow_id && t.runtime_id?.trim());
+    if (lastWithRt?.runtime_id) return lastWithRt.runtime_id.trim();
+  }
+  return "codex";
+}
+
 /** 模拟消息发送后从活会话推送含新增 `mcp_prompt` 的 `zeroflow://commands-updated`。 */
 export function emitMockCommandsUpdatedAfterSend(
   runtimes: readonly RuntimeInfo[],

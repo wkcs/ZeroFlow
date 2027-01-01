@@ -5,11 +5,14 @@ import {
   isProviderDeclaredSlashCommand,
   mergeLiveAndProbedCommands,
   mergeModelDisplayOptions,
+  mergePreservedExtraOptions,
+  resolveBooleanOptionValues,
   resolveRuntimeAuthView,
 } from "../src/utils/runtimeAuthView";
 import {
   deriveMockRuntimeStatus,
   guardMockPlainChatSlash,
+  resolveMockChatRuntimeId,
 } from "../src/preview/mockRuntimeV3Fixtures";
 import { PLAIN_CHAT_WORKFLOW_ID } from "../src/utils/plainChat";
 import type {
@@ -17,6 +20,7 @@ import type {
   OptionDescriptor,
   RuntimeView,
   SlashCommandDescriptor,
+  TranscriptItemRecord,
 } from "../src/types";
 
 const AUTH_LABELS = {
@@ -229,5 +233,60 @@ describe("guardMockPlainChatSlash", () => {
     expect(() => guardMockPlainChatSlash(plainFlow, "/rework node-a reason")).toThrow();
     expect(() => guardMockPlainChatSlash(plainFlow, "/compact")).not.toThrow();
     expect(() => guardMockPlainChatSlash(wfFlow, "/dispatch")).not.toThrow();
+  });
+});
+
+describe("mergePreservedExtraOptions / resolveBooleanOptionValues / resolveMockChatRuntimeId", () => {
+  test("同模型组修改选项时保留暂时缺席的非合成扩展键并剥离 __zf_*", () => {
+    const merged = mergePreservedExtraOptions(
+      { hidden_acp_opt: "strict", fast_mode: "false", __zf_context_tier: "1m" },
+      { fast_mode: "true", __zf_speed: "true", " ": "ignored" }
+    );
+    expect(merged).toEqual([
+      { id: "hidden_acp_opt", value: "strict" },
+      { id: "fast_mode", value: "true" },
+    ]);
+  });
+
+  test("boolean 选项优先读取 choices 声明的开关值", () => {
+    expect(
+      resolveBooleanOptionValues({
+        choices: [
+          { value: "standard", label: "Standard" },
+          { value: "fast", label: "Fast" },
+        ],
+      })
+    ).toEqual({ offValue: "standard", onValue: "fast" });
+    expect(
+      resolveBooleanOptionValues({
+        choices: [
+          { value: "mode_a", label: "A" },
+          { value: "mode_b", label: "B" },
+        ],
+      })
+    ).toEqual({ offValue: "mode_a", onValue: "mode_b" });
+    expect(resolveBooleanOptionValues({ choices: [] })).toEqual({
+      offValue: "false",
+      onValue: "true",
+    });
+  });
+
+  test("resolveMockChatRuntimeId 正确从 modelId、inputs_json 与历史消息推导运行时", () => {
+    const claudeFlow = {
+      flow_id: "f-claude",
+      inputs_json: JSON.stringify({ runtime: "claude-code" }),
+    } as FlowRecord;
+    const emptyFlow = {
+      flow_id: "f-hist",
+      inputs_json: "{}",
+    } as FlowRecord;
+    const transcripts = [
+      { flow_id: "f-hist", runtime_id: "claude-code" } as TranscriptItemRecord,
+    ];
+    expect(resolveMockChatRuntimeId(claudeFlow, [], "gpt-5-codex")).toBe("claude-code");
+    expect(resolveMockChatRuntimeId(emptyFlow, [], "claude-sonnet-4-6")).toBe("claude-code");
+    expect(resolveMockChatRuntimeId(emptyFlow, [], "opencode/big-pickle")).toBe("opencode");
+    expect(resolveMockChatRuntimeId(emptyFlow, transcripts, "gpt-5-codex")).toBe("claude-code");
+    expect(resolveMockChatRuntimeId(emptyFlow, [], "gpt-5-codex")).toBe("codex");
   });
 });

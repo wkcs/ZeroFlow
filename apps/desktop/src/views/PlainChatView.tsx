@@ -228,6 +228,7 @@ export function PlainChatView({
     flowId,
     sessionKey,
     runtimeChoice,
+    modelChoice,
     flowScope: "plain",
     probedCommands: providerCommands,
     pluginCommands,

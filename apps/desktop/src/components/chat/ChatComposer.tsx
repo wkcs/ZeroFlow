@@ -889,15 +889,23 @@ export function ChatComposer({
       item.argumentHint && findFirstCommandPlaceholderRange(item.argumentHint) !== null
     );
 
-    // 仅插入命令或包含 `{{slot}}`/`$ARGUMENTS` 模板占位符时，写入输入框并自动反选首个槽位
+    // 仅插入命令或包含 `{{slot}}`/`$ARGUMENTS` 模板占位符时，写入输入框并仅在新插入区间内反选首个槽位
     if (item.insertOnly || hintHasPlaceholder) {
       const insertion = item.argumentHint
         ? `${item.command} ${item.argumentHint}`
         : `${item.command} `;
+      const insertStart = trigger ? trigger.rangeStart : 0;
       const next = trigger
         ? replaceTextRange(text, trigger.rangeStart, trigger.rangeEnd, insertion)
         : { text: insertion, cursor: insertion.length };
-      const slot = findFirstCommandPlaceholderRange(next.text);
+      const localSlot = findFirstCommandPlaceholderRange(insertion);
+      const slot = localSlot
+        ? {
+            start: insertStart + localSlot.start,
+            end: insertStart + localSlot.end,
+            token: localSlot.token,
+          }
+        : null;
       setSelectedCommand(null);
       setText(next.text);
       setCursorPos(slot ? slot.end : next.cursor);

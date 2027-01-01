@@ -273,6 +273,7 @@ export function FlowDetailView({
     flowId,
     sessionKey,
     runtimeChoice,
+    modelChoice,
     flowScope: "workflow",
     probedCommands: providerCommands,
     pluginCommands,
