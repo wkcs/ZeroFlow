@@ -820,13 +820,15 @@ export function MarketView({
                       }}
                     >
                       {previewDoc && (
-                        <span className="zf-tabular">
+                        <span className="zf-tabular" style={{ whiteSpace: "nowrap" }}>
                           {previewStats.taskCount} 任务
                           {previewStats.subflowCount > 0 ? ` · ${previewStats.subflowCount} 子流程` : ""}
                         </span>
                       )}
                       <span>·</span>
-                      <span>{previewWf.readonly ? "只读模板" : "可编辑"}</span>
+                      <span style={{ whiteSpace: "nowrap" }}>
+                        {previewWf.readonly ? "只读模板" : "可编辑"}
+                      </span>
                     </div>
                     <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                       {previewWf.plugin_id && (

@@ -710,10 +710,17 @@ a.zf-card:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  row-gap: 2px;
+  column-gap: 8px;
   font-size: var(--zf-text-xs);
   font-weight: 500;
   color: var(--zf-text-secondary);
+}
+
+.zf-field-label > span:first-child {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .zf-field-hint {
@@ -1181,7 +1188,7 @@ a.zf-card:focus-visible {
 
 .zf-segmented-full .zf-segmented-item {
   flex: 1 1 0;
-  padding: 0 8px;
+  padding: 0 6px;
 }
 
 .zf-segmented-label {
