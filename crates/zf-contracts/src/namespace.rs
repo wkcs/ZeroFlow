@@ -68,7 +68,7 @@ pub fn is_core_agent_ref(raw: &str) -> bool {
 pub fn is_core_skill_id(id: &str) -> bool {
     matches!(
         id.trim(),
-        "zf-chat" | "zf-core" | "zf-orchestrator" | "zf-workflow-studio"
+        "zf-chat" | "zf-core" | "zf-orchestrator" | "zf-plugin-creator" | "zf-workflow-studio"
     )
 }
 
@@ -141,6 +141,7 @@ mod tests {
         assert!(is_core_skill_id("zf-chat"));
         assert!(is_core_skill_id("zf-core"));
         assert!(is_core_skill_id("zf-orchestrator"));
+        assert!(is_core_skill_id("zf-plugin-creator"));
         assert!(is_core_skill_id("zf-workflow-studio"));
         assert!(!is_core_skill_id("sp-brainstorming"));
 

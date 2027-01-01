@@ -1050,3 +1050,256 @@ disable_plugins = ["@demo/cli-bundle-js", "zf.hook.builtin"]
         serde_json::json!(["@demo/cli-bundle-js"])
     );
 }
+
+#[test]
+fn plugin_init_and_dev_once_smoke_e2e_and_strict_mode_rejection() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let empty_bundled = tmp.path().join("empty_bundled");
+    fs::create_dir_all(&empty_bundled).unwrap();
+
+    let plugin_dir = tmp.path().join("demo-ui-studio");
+    let plugin_dir_arg = plugin_dir.to_string_lossy().to_string();
+    let plugins_dir = tmp.path().join("plugins");
+    fs::create_dir_all(&plugins_dir).unwrap();
+    let plugins_arg = plugins_dir.to_string_lossy().to_string();
+
+    // 1. 生成带 L1 + L2 UI 的免构建 JS 插件脚手架
+    let init_out = run_zf_isolated(
+        &[
+            "plugin",
+            "init",
+            "demo-ui-studio",
+            "--lang",
+            "js",
+            "--with-ui",
+            "--dir",
+            &plugin_dir_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        init_out.status.success(),
+        "`zf plugin init` 应成功，stdout={}\nstderr={}",
+        String::from_utf8_lossy(&init_out.stdout),
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_json: serde_json::Value =
+        serde_json::from_slice(&init_out.stdout).expect("init 输出应为合法 JSON");
+    assert_eq!(init_json["ok"], true);
+    assert_eq!(init_json["name"], "demo-ui-studio");
+    assert_eq!(init_json["lang"], "js");
+    assert_eq!(init_json["with_ui"], true);
+    assert!(plugin_dir.join("package.json").is_file());
+    assert!(plugin_dir.join("index.mjs").is_file());
+    assert!(plugin_dir.join("ui/dist/index.html").is_file());
+    assert!(plugin_dir.join("README.md").is_file());
+
+    // 校验生成的 L2 ui/dist/index.html 严格遵循安全桥契约，绝不访问 window.parent / __TAURI_INTERNALS__
+    let ui_html =
+        fs::read_to_string(plugin_dir.join("ui/dist/index.html")).expect("读取 ui/dist/index.html 失败");
+    assert!(
+        !ui_html.contains("window.parent"),
+        "L2 ui/dist/index.html 严禁访问 window.parent"
+    );
+    assert!(
+        !ui_html.contains("__TAURI_INTERNALS__"),
+        "L2 ui/dist/index.html 严禁访问 __TAURI_INTERNALS__"
+    );
+    for expected in [
+        "zeroflow-plugin-ui",
+        "zf:ready",
+        "zf:init",
+        "zf:theme",
+        "zf:action",
+        "--zf-",
+    ] {
+        assert!(
+            ui_html.contains(expected),
+            "L2 ui/dist/index.html 应包含 `{expected}` 桥接协议与令牌"
+        );
+    }
+
+    // 2. 运行 `zf plugin dev <dir> --once --plugins-dir <pdir> --format json` 执行真实热加载 + L1/L2 烟雾自测
+    let dev_out = run_zf_isolated(
+        &[
+            "plugin",
+            "dev",
+            &plugin_dir_arg,
+            "--once",
+            "--plugins-dir",
+            &plugins_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        dev_out.status.success(),
+        "`zf plugin dev --once` 应成功，stdout={}\nstderr={}",
+        String::from_utf8_lossy(&dev_out.stdout),
+        String::from_utf8_lossy(&dev_out.stderr)
+    );
+    let dev_json: serde_json::Value =
+        serde_json::from_slice(&dev_out.stdout).expect("dev --once 输出应为合法 JSON");
+    assert_eq!(dev_json["ok"], true);
+    assert_eq!(dev_json["plugin_name"], "demo-ui-studio");
+    assert!(
+        dev_json["tools"].as_array().map_or(0, Vec::len) >= 1,
+        "tools 应至少包含 1 项: {dev_json}"
+    );
+    assert!(
+        dev_json["commands"].as_array().map_or(0, Vec::len) >= 1,
+        "commands 应至少包含 1 项: {dev_json}"
+    );
+    assert_eq!(dev_json["has_settings_schema"], true);
+
+    let ui_slots = dev_json["ui_slots"]
+        .as_array()
+        .expect("dev 输出应包含 ui_slots 数组");
+    assert_eq!(
+        ui_slots.len(),
+        2,
+        "开启 --with-ui 应索引恰好 2 个 UI 插槽（1 L1 + 1 L2）: {dev_json}"
+    );
+    assert!(
+        ui_slots.iter().any(|s| s["layer"] == "declarative"),
+        "ui_slots 应包含 1 个 declarative L1 插槽: {dev_json}"
+    );
+    assert!(
+        ui_slots.iter().any(|s| s["layer"] == "iframe"),
+        "ui_slots 应包含 1 个 iframe L2 插槽: {dev_json}"
+    );
+
+    let smoke_checks = dev_json["smoke_checks"]
+        .as_array()
+        .expect("dev 输出应包含 smoke_checks 数组");
+    assert!(
+        smoke_checks.len() >= 3,
+        "smoke_checks 应至少包含插件激活、L1 渲染与 L2 资产解析 3 项检查: {dev_json}"
+    );
+    assert!(
+        smoke_checks.iter().all(|c| c["ok"] == true),
+        "smoke_checks 必须全部通过: {dev_json}"
+    );
+    let l2_check = smoke_checks
+        .iter()
+        .find(|c| c["kind"] == "l2_ui_asset_resolve")
+        .expect("应包含 L2 静态资产解析烟雾检查");
+    assert_eq!(l2_check["content_type"], "text/html; charset=utf-8");
+    assert!(l2_check["bytes"].as_u64().unwrap_or(0) > 100);
+
+    // 3. 验证已热加载插件的斜杠命令可直接经 `zf plugin cmd` 执行
+    let cmd_out = run_zf_isolated(
+        &[
+            "plugin",
+            "cmd",
+            "/demo-ui-studio",
+            "smoke",
+            "--plugins-dir",
+            &plugins_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        cmd_out.status.success(),
+        "`zf plugin cmd /demo-ui-studio smoke` 应成功，stdout={}\nstderr={}",
+        String::from_utf8_lossy(&cmd_out.stdout),
+        String::from_utf8_lossy(&cmd_out.stderr)
+    );
+    let cmd_json: serde_json::Value = serde_json::from_slice(&cmd_out.stdout).unwrap();
+    assert_eq!(cmd_json["plugin_name"], "demo-ui-studio");
+    assert!(cmd_json["output"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("smoke"));
+
+    // 4. 在 ZEROFLOW_SECURITY_MODE=strict 下运行 `zf plugin dev --once` 必须被安全策略硬拦截并返回非零退出码
+    let strict_plugins_dir = tmp.path().join("strict_plugins");
+    fs::create_dir_all(&strict_plugins_dir).unwrap();
+    let strict_plugins_arg = strict_plugins_dir.to_string_lossy().to_string();
+    let strict_dev = run_zf_isolated(
+        &[
+            "plugin",
+            "dev",
+            &plugin_dir_arg,
+            "--once",
+            "--plugins-dir",
+            &strict_plugins_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[("ZEROFLOW_SECURITY_MODE", "strict")],
+    );
+    assert!(
+        !strict_dev.status.success(),
+        "ZEROFLOW_SECURITY_MODE=strict 下 `zf plugin dev` 必须硬性拒绝未签名本地目录并返回非零退出码"
+    );
+
+    // 5. 同步验证 `--lang ts --with-ui` 脚手架同样可经 Node 22+ 原生 strip-types 通过 `zf plugin dev --once` 烟雾自测
+    let ts_plugin_dir = tmp.path().join("demo-ts-studio");
+    let ts_plugin_dir_arg = ts_plugin_dir.to_string_lossy().to_string();
+    let ts_plugins_dir = tmp.path().join("ts_plugins");
+    fs::create_dir_all(&ts_plugins_dir).unwrap();
+    let ts_plugins_arg = ts_plugins_dir.to_string_lossy().to_string();
+
+    let ts_init = run_zf_isolated(
+        &[
+            "plugin",
+            "init",
+            "@acme/demo-ts-studio",
+            "--lang",
+            "ts",
+            "--with-ui",
+            "--dir",
+            &ts_plugin_dir_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        ts_init.status.success(),
+        "`zf plugin init --lang ts --with-ui` 应成功，stderr={}",
+        String::from_utf8_lossy(&ts_init.stderr)
+    );
+    assert!(ts_plugin_dir.join("index.ts").is_file());
+
+    let ts_dev = run_zf_isolated(
+        &[
+            "plugin",
+            "dev",
+            &ts_plugin_dir_arg,
+            "--once",
+            "--plugins-dir",
+            &ts_plugins_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        ts_dev.status.success(),
+        "TS 插件 `zf plugin dev --once` 应成功，stdout={}\nstderr={}",
+        String::from_utf8_lossy(&ts_dev.stdout),
+        String::from_utf8_lossy(&ts_dev.stderr)
+    );
+    let ts_dev_json: serde_json::Value = serde_json::from_slice(&ts_dev.stdout).unwrap();
+    assert_eq!(ts_dev_json["ok"], true);
+    assert_eq!(ts_dev_json["plugin_name"], "@acme/demo-ts-studio");
+    assert_eq!(ts_dev_json["ui_slots"].as_array().unwrap().len(), 2);
+    assert!(ts_dev_json["smoke_checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["ok"] == true));
+}
