@@ -1949,9 +1949,9 @@ impl PermissionGateway {
         approved
     }
 
-    /// 底层会话崩溃或关闭时撤回指定 `(flow_id, session_generation)` 的全部挂起审批，
+    /// 底层会话崩溃或关闭时同步撤回指定 `(flow_id, session_generation)` 的全部挂起审批，
     /// 先拍快照再逐条尝试 CAS 置为 `Cancelled`，仅 CAS 获胜项才移除并发送撤回通知，避免覆盖并发已裁决结果。
-    pub async fn withdraw_for_session(&self, flow_id: &str, session_generation: u64) -> Vec<String> {
+    pub fn withdraw_for_session_sync(&self, flow_id: &str, session_generation: u64) -> Vec<String> {
         let candidate_ids: Vec<String> = {
             let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let mut ids: Vec<String> = guard
@@ -1970,10 +1970,47 @@ impl PermissionGateway {
             "运行时会话（generation={session_generation}）已退出，自动撤回未决权限审批"
         );
         self.finalize_withdrawals(flow_id, Some(session_generation), candidate_ids, reason)
+            .into_iter()
+            .map(|s| s.approval_id)
+            .collect()
     }
 
-    /// 会话整体中止时撤回指定 `flow_id` 下的全部活跃挂起审批。
-    pub async fn withdraw_for_flow(&self, flow_id: &str) -> Vec<String> {
+    /// 底层会话崩溃或关闭时撤回指定 `(flow_id, session_generation)` 的全部挂起审批（异步兼容入口）。
+    pub async fn withdraw_for_session(&self, flow_id: &str, session_generation: u64) -> Vec<String> {
+        self.withdraw_for_session_sync(flow_id, session_generation)
+    }
+
+    /// 收到 Runtime 原生 `PermissionWithdrawn(request_id)` 时精确撤回匹配的挂起审批卡，
+    /// 返回被实际撤回的卡片摘要列表（供调用方联动恢复子代理 `waiting -> running` 状态）。
+    pub fn withdraw_for_request_id(
+        &self,
+        flow_id: &str,
+        request_id: &str,
+    ) -> Vec<PendingPermissionSummary> {
+        let req_id = request_id.trim();
+        if req_id.is_empty() {
+            return Vec::new();
+        }
+        let candidate_ids: Vec<String> = {
+            let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, e)| {
+                    e.summary.flow_id == flow_id
+                        && e.summary.request_id.as_deref() == Some(req_id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        let reason = format!("运行时主动撤回权限请求（request_id={req_id}）");
+        self.finalize_withdrawals(flow_id, None, candidate_ids, reason)
+    }
+
+    /// 会话整体中止时同步撤回指定 `flow_id` 下的全部活跃挂起审批。
+    pub fn withdraw_for_flow_sync(&self, flow_id: &str) -> Vec<String> {
         let candidate_ids: Vec<String> = {
             let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let mut ids: Vec<String> = guard
@@ -1987,6 +2024,14 @@ impl PermissionGateway {
 
         let reason = "会话已中止，自动撤回未决权限审批".to_string();
         self.finalize_withdrawals(flow_id, None, candidate_ids, reason)
+            .into_iter()
+            .map(|s| s.approval_id)
+            .collect()
+    }
+
+    /// 会话整体中止时撤回指定 `flow_id` 下的全部活跃挂起审批（异步兼容入口）。
+    pub async fn withdraw_for_flow(&self, flow_id: &str) -> Vec<String> {
+        self.withdraw_for_flow_sync(flow_id)
     }
 
     fn finalize_withdrawals(
@@ -1995,8 +2040,8 @@ impl PermissionGateway {
         session_generation: Option<u64>,
         candidate_ids: Vec<String>,
         reason: String,
-    ) -> Vec<String> {
-        let mut withdrawn_ids = Vec::with_capacity(candidate_ids.len());
+    ) -> Vec<PendingPermissionSummary> {
+        let mut withdrawn = Vec::with_capacity(candidate_ids.len());
         let verdict = ApprovalVerdict::Dismissed {
             reason: Some(reason.clone()),
         };
@@ -2013,7 +2058,12 @@ impl PermissionGateway {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&approval_id);
+            let mut effective_gen = session_generation;
             if let Some(entry) = removed {
+                if effective_gen.is_none() {
+                    effective_gen = entry.summary.session_generation;
+                }
+                let summary = entry.summary;
                 let _ = entry.responder.send(GatewayDecision {
                     approval_id: approval_id.clone(),
                     outbound_decision: PermissionReplyDecision::Cancel,
@@ -2023,16 +2073,16 @@ impl PermissionGateway {
                     auto_approved: false,
                     granted_key: None,
                 });
+                withdrawn.push(summary);
             }
             self.emit_event(PermissionGatewayEvent::Withdrawn {
                 flow_id: flow_id.to_string(),
                 approval_id: approval_id.clone(),
-                session_generation,
+                session_generation: effective_gen,
                 reason: reason.clone(),
             });
-            withdrawn_ids.push(approval_id);
         }
-        withdrawn_ids
+        withdrawn
     }
 }
 

@@ -4,12 +4,14 @@ pub mod execenv;
 pub mod handoff_briefing;
 pub mod ipc_handler;
 pub mod orchestrator;
+pub mod orchestrator_runtime_v3;
 pub mod permission_gateway;
 pub(crate) mod runtime_v3_bridge;
 pub mod session_binding;
 pub mod session_handoff;
 pub mod session_pool;
 pub mod session_title;
+pub mod subagent_tracker;
 pub mod watchdog;
 
 pub use execenv::{
@@ -32,7 +34,13 @@ pub use orchestrator::{
     ScopeAdvanceOutcome, StoredChatAttachment, SupervisedRunOutcome, UsageRecordedCallback,
     UsageRecordedEvent,
 };
-pub use session_binding::HandoffStrategy;
+pub use orchestrator_runtime_v3::{FlowRuntimeOptionsPatch, FlowRuntimeOptionsResult};
+pub use session_binding::{
+    narrow_permission_mode_on_runtime_switch, parse_permission_modes_from_cached_scan,
+    reconcile_flow_permission_mode_on_switch, resolve_source_permission_rank_and_plan,
+    HandoffStrategy,
+};
+pub use subagent_tracker::{subagent_status_str, SubagentEventContext, SubagentTracker};
 pub use session_pool::{
     compute_stage_fingerprint, AppliedSessionOptions, IdleReaperGuard, OptionSyncPlan,
     PoolEventSubscription, PoolSessionEvent, PooledSessionHandle, SessionOpenAttachments,

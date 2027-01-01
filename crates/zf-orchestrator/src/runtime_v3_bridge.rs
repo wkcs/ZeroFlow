@@ -222,6 +222,112 @@ impl TurnStreamAccumulator {
                         .push(("tool_result".into(), format!("{cid} (err={is_err}): {out}")));
                 }
             }
+            AgentEvent::SubagentStarted(ev) => {
+                // 主对话仅记录轻量引用元数据，绝不把子代理内部思考/工具正文混入主通道
+                let status = "running".to_string();
+                let replace_id = ev
+                    .replaces_provisional_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(existing) = self.recorded_work.iter_mut().find(|w| {
+                    matches!(
+                        w,
+                        RecordedWorkEntry::Subagent { subagent_id, .. }
+                        if subagent_id == &ev.subagent_id
+                            || replace_id.is_some_and(|p| subagent_id == p)
+                    )
+                }) {
+                    if let RecordedWorkEntry::Subagent {
+                        subagent_id,
+                        title,
+                        role_label,
+                        model_id,
+                        ..
+                    } = existing
+                    {
+                        *subagent_id = ev.subagent_id.clone();
+                        if !ev.title.trim().is_empty() {
+                            *title = ev.title.clone();
+                        }
+                        if ev.role_label.is_some() {
+                            *role_label = ev.role_label.clone();
+                        }
+                        if ev.model_id.is_some() {
+                            *model_id = ev.model_id.clone();
+                        }
+                    }
+                } else {
+                    self.recorded_work.push(RecordedWorkEntry::Subagent {
+                        subagent_id: ev.subagent_id.clone(),
+                        title: ev.title.clone(),
+                        role_label: ev.role_label.clone(),
+                        model_id: ev.model_id.clone(),
+                        status,
+                        tool_calls_count: 0,
+                    });
+                }
+            }
+            AgentEvent::SubagentUpdated(ev) => {
+                let status_str = crate::subagent_tracker::subagent_status_str(ev.status);
+                if let Some(RecordedWorkEntry::Subagent {
+                    title,
+                    model_id,
+                    status,
+                    tool_calls_count,
+                    ..
+                }) = self.recorded_work.iter_mut().find(|w| {
+                    matches!(
+                        w,
+                        RecordedWorkEntry::Subagent { subagent_id, .. } if subagent_id == &ev.subagent_id
+                    )
+                }) {
+                    *status = status_str.to_string();
+                    if let Some(ref t) = ev.title {
+                        if !t.trim().is_empty() {
+                            *title = t.clone();
+                        }
+                    }
+                    if ev.model_id.is_some() {
+                        *model_id = ev.model_id.clone();
+                    }
+                    if let Some(cnt) = ev.tool_calls_count {
+                        *tool_calls_count = (*tool_calls_count).max(cnt);
+                    }
+                }
+            }
+            AgentEvent::SubagentFinished(ev) => {
+                let status_str = crate::subagent_tracker::subagent_status_str(ev.status);
+                if let Some(RecordedWorkEntry::Subagent {
+                    status,
+                    tool_calls_count,
+                    ..
+                }) = self.recorded_work.iter_mut().find(|w| {
+                    matches!(
+                        w,
+                        RecordedWorkEntry::Subagent { subagent_id, .. } if subagent_id == &ev.subagent_id
+                    )
+                }) {
+                    *status = status_str.to_string();
+                    if let Some(cnt) = ev.tool_calls_count {
+                        *tool_calls_count = (*tool_calls_count).max(cnt);
+                    }
+                }
+            }
+            AgentEvent::ToolStarted(ev) if ev.subagent_id.is_some() => {
+                if let Some(sid) = ev.subagent_id.as_deref() {
+                    if let Some(RecordedWorkEntry::Subagent {
+                        tool_calls_count, ..
+                    }) = self.recorded_work.iter_mut().find(|w| {
+                        matches!(
+                            w,
+                            RecordedWorkEntry::Subagent { subagent_id, .. } if subagent_id == sid
+                        )
+                    }) {
+                        *tool_calls_count = tool_calls_count.saturating_add(1);
+                    }
+                }
+            }
             AgentEvent::Usage(u) => {
                 self.last_input_tokens = self.last_input_tokens.max(u.input_tokens);
                 self.input_tokens = self.input_tokens.saturating_add(u.input_tokens);

@@ -87,6 +87,7 @@ impl OrchestratorIpcHandler {
                 tool_input: None,
                 is_error,
                 content,
+                subagent_id: None,
             });
         }
     }

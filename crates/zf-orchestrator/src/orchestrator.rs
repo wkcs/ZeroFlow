@@ -53,7 +53,9 @@ use crate::handoff_briefing::{
     build_briefing_handoff_payload, build_briefing_prompt, build_briefing_session_request,
     parse_generated_briefing, HANDOFF_BRIEFING_SYSTEM_PROMPT,
 };
-use crate::permission_gateway::PermissionGateway;
+use crate::ipc_handler::ApprovalUpdatedCallback;
+use crate::orchestrator_runtime_v3::LiveInteractionBridge;
+use crate::permission_gateway::{GatewaySessionKind, PermissionGateway, WorkflowPhysicalLock};
 use crate::runtime_v3_bridge::{
     acquire_and_start_pooled_turn, interrupt_active_sessions_concurrently,
     run_ephemeral_single_turn, ActiveSessionRef, TurnStreamAccumulator,
@@ -61,8 +63,9 @@ use crate::runtime_v3_bridge::{
 use crate::session_binding::{
     apply_commit_session_turn_with_meta, apply_invalidate_runtime_handle,
     apply_mark_divider_written, apply_prune_handles_on_revert, infer_legacy_handle_for_scope,
-    resolve_session_launch_v2, sanitize_cross_runtime_options, CommitSessionMeta, HandoffStrategy,
-    SessionLaunchDecision, SessionLaunchOptions,
+    reconcile_flow_permission_mode_on_switch, resolve_session_launch_v2,
+    sanitize_cross_runtime_options, CommitSessionMeta, HandoffStrategy, SessionLaunchDecision,
+    SessionLaunchOptions,
 };
 use crate::session_handoff::{
     build_handoff_payload, compute_gap_summary, is_runtime_switch_item, is_session_boundary_item,
@@ -71,6 +74,7 @@ use crate::session_handoff::{
     BuildHandoffInput, ManifestHandoffInfo, PreparedHandoffPayload,
 };
 use crate::session_pool::{IdleReaperGuard, SessionPoolKey, WarmSessionPool};
+use crate::subagent_tracker::{SubagentEventContext, SubagentTracker};
 use crate::watchdog::{drain_pooled_events_with_watchdog_cancelable, WatchdogError};
 
 #[derive(Debug, Error)]
@@ -129,6 +133,17 @@ pub enum RecordedWorkEntry {
         content: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
+    },
+    Subagent {
+        subagent_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+        status: String,
+        #[serde(default)]
+        tool_calls_count: u32,
     },
 }
 
@@ -256,6 +271,9 @@ pub struct AgentStreamDelta {
     pub tool_input: Option<String>,
     pub is_error: Option<bool>,
     pub content: String,
+    /// 归属原生子代理 ID（子代理嵌套流与 `subagent_lifecycle` 增量事件携带）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<String>,
 }
 
 pub type AgentDeltaCallback = Arc<dyn Fn(AgentStreamDelta) + Send + Sync>;
@@ -457,14 +475,14 @@ struct ActiveFlowRunsInner {
     interrupt_epochs: HashMap<String, u64>,
 }
 
-struct CancelResult {
-    sessions: Vec<ActiveSessionRef>,
-    token_ids: Vec<String>,
-    cancelled_node_keys: Vec<String>,
+pub(crate) struct CancelResult {
+    pub(crate) sessions: Vec<ActiveSessionRef>,
+    pub(crate) token_ids: Vec<String>,
+    pub(crate) cancelled_node_keys: Vec<String>,
 }
 
 #[derive(Clone)]
-struct ActiveFlowRuns {
+pub(crate) struct ActiveFlowRuns {
     inner: Arc<StdMutex<ActiveFlowRunsInner>>,
     next_token: Arc<AtomicU64>,
 }
@@ -837,7 +855,46 @@ impl ActiveFlowRuns {
         })
     }
 
-    fn signal_cancel_all(&self, flow_id: &str) -> CancelResult {
+    pub(crate) fn active_orchestrator_runtime_id(&self, flow_id: &str) -> Option<String> {
+        let guard = self.inner.lock().unwrap();
+        guard.flows.get(flow_id).and_then(|s| {
+            s.orchestrator
+                .as_ref()
+                .filter(|h| !*h.cancel_tx.borrow())
+                .map(|h| h.runtime_id.clone())
+        })
+    }
+
+    pub(crate) fn all_active_sessions_for_flow(&self, flow_id: &str) -> Vec<ActiveSessionRef> {
+        let guard = self.inner.lock().unwrap();
+        let mut sessions = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(state) = guard.flows.get(flow_id) {
+            let mut push_if_active = |h: &ActiveRunHandle| {
+                if *h.cancel_tx.borrow() {
+                    return;
+                }
+                if let Some(s) = &h.session {
+                    let ptr = Arc::as_ptr(&s.session) as usize;
+                    if seen.insert(ptr) {
+                        sessions.push(s.clone());
+                    }
+                }
+            };
+            if let Some(orch) = &state.orchestrator {
+                push_if_active(orch);
+            }
+            for h in state.nodes.values() {
+                push_if_active(h);
+            }
+            for h in state.by_run_id.values() {
+                push_if_active(h);
+            }
+        }
+        sessions
+    }
+
+    pub(crate) fn signal_cancel_all(&self, flow_id: &str) -> CancelResult {
         let mut guard = self.inner.lock().unwrap();
         let next_ep = guard
             .interrupt_epochs
@@ -1021,6 +1078,7 @@ fn emit_turn_end_delta(
             tool_input: None,
             is_error: None,
             content: String::new(),
+            subagent_id: None,
         });
     }
 }
@@ -1090,7 +1148,7 @@ impl Drop for TurnEndGuard {
     }
 }
 
-fn parse_interaction_mode(raw: &str) -> InteractionMode {
+pub(crate) fn parse_interaction_mode(raw: &str) -> InteractionMode {
     if raw.trim().eq_ignore_ascii_case("plan") {
         InteractionMode::Plan
     } else {
@@ -1142,16 +1200,18 @@ enum SubtreeActivity {
 
 #[derive(Clone)]
 pub struct OrchestratorService {
-    engine: WorkflowEngine,
-    zpf_host: Arc<ZeroFlowZpfHost>,
-    signer: RunTokenSigner,
+    pub(crate) engine: WorkflowEngine,
+    pub(crate) zpf_host: Arc<ZeroFlowZpfHost>,
+    pub(crate) signer: RunTokenSigner,
     socket_endpoint: String,
     workspace_id: String,
-    flow_updated_cb: Option<FlowUpdatedCallback>,
+    pub(crate) flow_updated_cb: Option<FlowUpdatedCallback>,
+    pub(crate) approval_updated_cb: Option<ApprovalUpdatedCallback>,
     usage_recorded_cb: Option<UsageRecordedCallback>,
-    active_runs: ActiveFlowRuns,
-    warm_pool: Arc<WarmSessionPool>,
-    permission_gateway: Arc<PermissionGateway>,
+    pub(crate) active_runs: ActiveFlowRuns,
+    pub(crate) warm_pool: Arc<WarmSessionPool>,
+    pub(crate) permission_gateway: Arc<PermissionGateway>,
+    pub(crate) subagent_tracker: Arc<SubagentTracker>,
     _idle_reaper: Option<Arc<IdleReaperGuard>>,
     session_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     worktree_leases: Arc<StdMutex<HashMap<(String, String), ActiveWorktreeLease>>>,
@@ -1684,6 +1744,10 @@ impl OrchestratorService {
             engine.store().clone(),
             engine.approvals().clone(),
         ));
+        let subagent_tracker = Arc::new(
+            SubagentTracker::new(engine.store().clone())
+                .with_permission_gateway(Arc::clone(&permission_gateway)),
+        );
         let idle_reaper = tokio::runtime::Handle::try_current()
             .ok()
             .map(|_| Arc::new(WarmSessionPool::spawn_idle_reaper(Arc::clone(&warm_pool))));
@@ -1694,10 +1758,12 @@ impl OrchestratorService {
             socket_endpoint: socket_endpoint.into(),
             workspace_id: workspace_id.into(),
             flow_updated_cb: None,
+            approval_updated_cb: None,
             usage_recorded_cb: None,
             active_runs: ActiveFlowRuns::default(),
             warm_pool,
             permission_gateway,
+            subagent_tracker,
             _idle_reaper: idle_reaper,
             session_locks: Arc::new(StdMutex::new(HashMap::new())),
             worktree_leases: Arc::new(StdMutex::new(HashMap::new())),
@@ -1711,6 +1777,10 @@ impl OrchestratorService {
 
     pub fn permission_gateway(&self) -> &Arc<PermissionGateway> {
         &self.permission_gateway
+    }
+
+    pub fn subagent_tracker(&self) -> &Arc<SubagentTracker> {
+        &self.subagent_tracker
     }
 
     /// 优雅关闭编排服务持有的全部热会话句柄。
@@ -2365,12 +2435,24 @@ impl OrchestratorService {
         explicit_model_override: Option<&str>,
     ) {
         let store = self.engine.store();
-        let switched_runtime = store
+        let prev_active_rt = store
             .get_session_runtime_binding(flow_id, scope_key)
             .ok()
             .flatten()
-            .and_then(|b| b.active_runtime_id)
+            .and_then(|b| b.active_runtime_id);
+        let switched_runtime = prev_active_rt
+            .as_deref()
             .is_some_and(|active_rt| active_rt != eff.runtime);
+        if switched_runtime {
+            // 跨运行时切换时通过 select_narrowest_permission_mode 收敛并持久化回写 flows.permission_mode，绝不放宽权限
+            let _ = reconcile_flow_permission_mode_on_switch(
+                store,
+                flow_id,
+                prev_active_rt.as_deref(),
+                &eff.runtime,
+                None,
+            );
+        }
         let rt_cfg = store.get_runtime_config(&eff.runtime).ok().flatten();
         let adapter_id = rt_cfg
             .as_ref()
@@ -2906,14 +2988,25 @@ impl OrchestratorService {
         self
     }
 
+    pub fn with_approval_updated_callback(mut self, cb: ApprovalUpdatedCallback) -> Self {
+        self.approval_updated_cb = Some(cb);
+        self
+    }
+
     /// 注入自身用量记录回调（供上层工作台写入独立 `usage.db` 并同步防抖日志扫描）。
     pub fn with_usage_recorded_callback(mut self, cb: UsageRecordedCallback) -> Self {
         self.usage_recorded_cb = Some(cb);
         self
     }
 
-    fn notify_flow_updated(&self, flow_id: &str) {
+    pub(crate) fn notify_flow_updated(&self, flow_id: &str) {
         if let Some(cb) = &self.flow_updated_cb {
+            cb(flow_id.to_string());
+        }
+    }
+
+    pub(crate) fn notify_approval_updated(&self, flow_id: &str) {
+        if let Some(cb) = &self.approval_updated_cb {
             cb(flow_id.to_string());
         }
     }
@@ -2940,68 +3033,10 @@ impl OrchestratorService {
         self.active_runs.active_nodes(flow_id)
     }
 
-    /// 停止总编排 Agent，并级联中止该工作流当前所有运行中/启动中/唤醒队列中的子节点与子编排 Agent。
+    /// 停止总编排 Agent，并级联中止该工作流当前所有运行中/启动中/唤醒队列中的子节点与子编排 Agent（优雅中断，兼容既有调用方）。
     pub async fn interrupt_flow(&self, flow_id: &str) -> Result<Vec<String>, OrchestratorError> {
-        // 先将运行中/已派发的会话落盘标记为 interrupted 并抑制自动完成唤醒，消除并发竞态
-        let mark_db_sessions_interrupted = || {
-            let now = Utc::now().to_rfc3339();
-            if let Ok(agent_sessions) = self.engine.store().list_agent_sessions(flow_id) {
-                for s in agent_sessions {
-                    if matches!(
-                        s.status.as_str(),
-                        "running" | "dispatched" | "waiting_children" | "waiting_approval" | "stalled"
-                    ) {
-                        self.reset_finish_nudges(&s.run_id);
-                        if s.node_key != "_orchestrator" {
-                            let _ = self
-                                .engine
-                                .store()
-                                .mark_agent_session_parent_notified(&s.run_id, true);
-                        }
-                        let _ = self.engine.store().update_agent_session_status(
-                            &s.run_id,
-                            "interrupted",
-                            Some("用户主动停止工作流"),
-                            Some(&now),
-                        );
-                    }
-                }
-            }
-        };
-
-        mark_db_sessions_interrupted();
-        let cancel = self.active_runs.signal_cancel_all(flow_id);
-        for tid in &cancel.token_ids {
-            self.signer.revoke_token_id(tid);
-        }
-        self.engine
-            .approvals()
-            .cancel_pending_interactive_for_flow(flow_id);
-        interrupt_active_sessions_concurrently(cancel.sessions, false).await;
-
-        // 二次清扫：收尾 await 期间刚落盘或刚注册的并发派发，防止子 Agent 漏停
-        mark_db_sessions_interrupted();
-        let cancel_second = self.active_runs.signal_cancel_all(flow_id);
-        for tid in &cancel_second.token_ids {
-            self.signer.revoke_token_id(tid);
-        }
-        self.engine
-            .approvals()
-            .cancel_pending_interactive_for_flow(flow_id);
-        if !cancel_second.sessions.is_empty() {
-            interrupt_active_sessions_concurrently(cancel_second.sessions, false).await;
-            mark_db_sessions_interrupted();
-        }
-        let _ = self.warm_pool.close_flow_sessions(flow_id).await;
-
-        let db_interrupted = self.engine.interrupt_running_nodes(flow_id)?;
-        let mut merged = BTreeSet::new();
-        merged.extend(db_interrupted);
-        merged.extend(cancel.cancelled_node_keys);
-        merged.extend(cancel_second.cancelled_node_keys);
-        let interrupted: Vec<String> = merged.into_iter().collect();
-        self.notify_flow_updated(flow_id);
-        Ok(interrupted)
+        let report = self.interrupt_flow_core(flow_id, false).await?;
+        Ok(report.interrupted_nodes)
     }
 
     /// 定向停止某个运行中节点（或子工作流编排节点及其内部所有子节点）Agent，并保留其 `resume_session_id` 以供后续恢复。
@@ -3386,13 +3421,27 @@ impl OrchestratorService {
             &rt_cfg.adapter_id,
             rt_cfg.cached_scan_json.as_deref(),
         );
-        // 若上一轮活跃运行时与本次不同，视为跨运行时切换：丢弃旧运行时模型，回退目标运行时默认模型
-        let switched_runtime = store
+        // 若上一轮活跃运行时与本次不同，视为跨运行时切换：丢弃旧运行时模型，收敛原生权限模式（只窄不宽）并持久化回写
+        let prev_active_rt = store
             .get_session_runtime_binding(flow_id, "_orchestrator")
             .ok()
             .flatten()
-            .and_then(|b| b.active_runtime_id)
+            .and_then(|b| b.active_runtime_id);
+        let switched_runtime = prev_active_rt
+            .as_deref()
             .is_some_and(|active_rt| active_rt != rt_id);
+        let effective_flow_permission_mode = if switched_runtime {
+            reconcile_flow_permission_mode_on_switch(
+                store,
+                flow_id,
+                prev_active_rt.as_deref(),
+                &rt_id,
+                None,
+            )
+            .unwrap_or_else(|_| flow.permission_mode.clone())
+        } else {
+            flow.permission_mode.clone()
+        };
         let (model, effort) = sanitize_cross_runtime_options(
             switched_runtime,
             model_override,
@@ -3402,6 +3451,7 @@ impl OrchestratorService {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
+                .or_else(|| flow.reasoning_effort.clone())
                 .or_else(|| rt_cfg.default_reasoning_effort.clone()),
             &target_caps,
         );
@@ -3657,7 +3707,7 @@ impl OrchestratorService {
             chat_skill_md_path.as_deref(),
         );
 
-        let flow_permission_mode = flow.permission_mode.clone();
+        let flow_permission_mode = effective_flow_permission_mode;
         let flow_interaction_mode = parse_interaction_mode(&flow.interaction_mode);
         let build_exec_req = |resume_sid: Option<String>, handoff: Option<&str>| {
             // 交接块（如有）置于用户消息之前，其余内容均为用户原文与中性附件清单
@@ -3724,6 +3774,7 @@ impl OrchestratorService {
                 tool_input: None,
                 is_error: None,
                 content: "正在连接运行时…".to_string(),
+                subagent_id: None,
             });
         }
 
@@ -4043,6 +4094,9 @@ impl OrchestratorService {
         );
         let active_token = active_guard.token;
         let pool_key = SessionPoolKey::new(flow_id, "_orchestrator", runtime_id);
+        let bridge_perm_mode = open_spec.permission_mode.clone();
+        let bridge_interaction_mode = open_spec.interaction_mode;
+        let bridge_workspace_root = PathBuf::from(&open_spec.cwd);
         // Codex DeltaResume 写入新 stage_dir/handoff-inject-items.json 时强制淘汰旧热会话，确保新会话读取最新交接文件
         if force_rebuild {
             let _ = self.warm_pool.evict_dead(&pool_key).await;
@@ -4136,8 +4190,33 @@ impl OrchestratorService {
                     tool_input,
                     is_error,
                     content,
+                    subagent_id: None,
                 });
             }
+        };
+
+        let mut interaction_bridge = LiveInteractionBridge::new(
+            self.clone(),
+            Arc::clone(&turn_guard.handle.session),
+            turn_guard.handle.generation,
+            flow_id,
+            "_orchestrator",
+            GatewaySessionKind::PlainChat,
+            bridge_perm_mode.as_deref(),
+            bridge_interaction_mode,
+            bridge_workspace_root,
+            None,
+            on_delta.clone(),
+        );
+        let sub_ctx = SubagentEventContext {
+            flow_id,
+            channel: "orchestrator",
+            node_key: "_orchestrator",
+            turn_id: &turn_guard.turn_id,
+            runtime_id,
+            model_id,
+            session_generation: Some(turn_guard.handle.generation),
+            on_delta: on_delta.as_ref(),
         };
 
         let cancel_rx_check = cancel_rx.clone();
@@ -4146,16 +4225,20 @@ impl OrchestratorService {
             &turn_guard.turn_id,
             event_sub,
             cancel_rx,
-            |ev| match ev {
-                AgentEvent::CapabilityDegraded(reason) => {
-                    acc.push_system_note(
-                        format!("[能力降级] {reason}"),
-                        false,
-                        "system",
-                        &emit_delta,
-                    );
+            |ev| {
+                interaction_bridge.handle_event(ev);
+                let _ = self.subagent_tracker.handle_event_with_context(&sub_ctx, ev);
+                match ev {
+                    AgentEvent::CapabilityDegraded(reason) => {
+                        acc.push_system_note(
+                            format!("[能力降级] {reason}"),
+                            false,
+                            "system",
+                            &emit_delta,
+                        );
+                    }
+                    _ => acc.handle_common_event(&turn_guard.turn_id, ev, &emit_delta),
                 }
-                _ => acc.handle_common_event(&turn_guard.turn_id, ev, &emit_delta),
             },
         )
         .await;
@@ -4184,6 +4267,24 @@ impl OrchestratorService {
             || acc.session_ended
             || drain_error.is_some()
             || acc.runtime_failure.is_some();
+        interaction_bridge.shutdown(should_evict);
+        let orphan_status = if acc.runtime_failure.is_some() || drain_error.is_some() {
+            "failed"
+        } else {
+            "stopped"
+        };
+        let orphan_err = acc
+            .runtime_failure
+            .as_deref()
+            .or(drain_error.as_deref())
+            .or(interrupted.then_some("用户主动停止回合"));
+        let _ = self.subagent_tracker.finalize_turn_orphans(
+            flow_id,
+            Some(&turn_guard.turn_id),
+            orphan_status,
+            orphan_err,
+            on_delta.as_ref(),
+        );
         turn_guard.finalize(should_evict).await;
 
         // 若 Runtime 仅在 TurnCompleted 携带最终正文而未流式发送 TextDelta，则补入时间轴末尾
@@ -4275,6 +4376,14 @@ impl OrchestratorService {
             Ok(WitResult::Ok(())) => {
                 let mut meta = serde_json::Map::new();
                 meta.insert("steered".into(), serde_json::json!(true));
+                // Steer 前台保护：绝不杀掉正在运行中的前台原生 Subagent，允许其留在后台继续完成并回注主会话
+                let active_subagents = self.subagent_tracker.list_active_subagent_ids(flow_id);
+                if !active_subagents.is_empty() {
+                    meta.insert(
+                        "preserved_active_subagents".into(),
+                        serde_json::json!(active_subagents),
+                    );
+                }
                 meta.insert(
                     "prompt_trace".into(),
                     serde_json::json!({
@@ -4913,6 +5022,7 @@ impl OrchestratorService {
                         } else {
                             format!("正在连接 {orch_rt}...")
                         },
+                        subagent_id: None,
                     });
                 }
                 let ready_keys: Vec<&str> = ready_nodes.iter().map(|n| n.node_key.as_str()).collect();
@@ -5748,6 +5858,7 @@ impl OrchestratorService {
                             tool_input: None,
                             is_error: Some(false),
                             content: output_str.clone(),
+                            subagent_id: None,
                         });
                     }
 
@@ -5866,6 +5977,7 @@ impl OrchestratorService {
                             tool_input: None,
                             is_error: Some(true),
                             content: err_msg.clone(),
+                            subagent_id: None,
                         });
                     }
                     let _ = store.append_transcript_item(&NewTranscriptItem {
@@ -6111,6 +6223,7 @@ impl OrchestratorService {
                 } else {
                     format!("正在启动 {}...", eff.runtime)
                 },
+                subagent_id: None,
             });
         }
 
@@ -6279,7 +6392,14 @@ impl OrchestratorService {
                                 let explicit_fb_model = fb_model.filter(|s| !s.is_empty());
                                 cur_eff.runtime = fb_rt.to_string();
                                 if prev_rt != cur_eff.runtime {
-                                    // 容错降级切换运行时时清洗未显式指定的模型与不支持的推理强度
+                                    // 容错降级切换运行时时收敛原生权限模式（只窄不宽）并清洗模型与推理强度
+                                    let _ = reconcile_flow_permission_mode_on_switch(
+                                        store,
+                                        flow_id,
+                                        Some(&prev_rt),
+                                        &cur_eff.runtime,
+                                        None,
+                                    );
                                     let rt_cfg =
                                         store.get_runtime_config(&cur_eff.runtime).ok().flatten();
                                     let adapter_id = rt_cfg
@@ -6343,6 +6463,7 @@ impl OrchestratorService {
                                 tool_input: None,
                                 is_error: None,
                                 content: retry_msg.clone(),
+                                subagent_id: None,
                             });
                         }
                         let _ = store.append_transcript_item(&NewTranscriptItem {
@@ -6488,6 +6609,7 @@ impl OrchestratorService {
                             tool_input: None,
                             is_error: Some(true),
                             content: err_msg.clone(),
+                            subagent_id: None,
                         });
                     }
                 }
@@ -7393,6 +7515,7 @@ impl OrchestratorService {
                             content: format!(
                                 "收到审批单 `{approval_id}` 裁决结果，正在唤醒总编排 Agent..."
                             ),
+                            subagent_id: None,
                         });
                     }
                     orch.notify_flow_updated(&flow_id_owned);
@@ -9050,6 +9173,7 @@ impl OrchestratorService {
                             "收到来自 `{}` 的消息，正在唤醒继续执行...",
                             msg.from_node_key
                         ),
+                        subagent_id: None,
                     });
                 }
                 let (active_guard, active_cancel_rx) = orch.active_runs.register_pending(
@@ -9167,6 +9291,7 @@ impl OrchestratorService {
                     "收到来自 `{}` 的消息，正在唤醒总编排 Agent...",
                     msg.from_node_key
                 ),
+                subagent_id: None,
             });
         }
         self.notify_flow_updated(flow_id);
@@ -10101,6 +10226,7 @@ impl OrchestratorService {
                             "运行时 `{}` 原生会话恢复失败，已自动降级为上下文交接重试...",
                             target.eff.runtime
                         ),
+                        subagent_id: None,
                     });
                 }
                 let node_filter = (target.node_key != "_orchestrator").then_some(target.node_key);
@@ -10899,8 +11025,68 @@ impl OrchestratorService {
                     tool_input,
                     is_error,
                     content,
+                    subagent_id: None,
                 });
             }
+        };
+
+        let is_plain_chat_flow = store
+            .get_flow(target.flow_id)
+            .map(|f| is_plain_chat_workflow_id(&f.workflow_id))
+            .unwrap_or(false);
+        let bridge_session_kind = if is_plain_chat_flow {
+            GatewaySessionKind::PlainChat
+        } else {
+            GatewaySessionKind::WorkflowNode
+        };
+        let bridge_workflow_lock = (!is_plain_chat_flow).then(|| WorkflowPhysicalLock {
+            readonly_zeroflow: security_floor.readonly_zeroflow,
+            readonly_role: matches!(
+                eff_for_exec.capabilities.write_scope,
+                zf_contracts::agent::WriteScope::None
+            ),
+            protect_secrets: security_floor.protect_secrets,
+            allow_shell: !matches!(
+                eff_for_exec.capabilities.shell_mode,
+                zf_contracts::agent::ShellMode::None
+            ),
+            shell_mode: Some(eff_for_exec.capabilities.shell_mode),
+            write_scope: Some(eff_for_exec.capabilities.write_scope),
+            stage_dir: Some(
+                turn_guard
+                    .handle
+                    .stage_dir
+                    .clone()
+                    .unwrap_or_else(|| prepared.stage_dir.clone()),
+            ),
+            allowed_write_paths: eff_for_exec.capabilities.write_paths.clone(),
+            forbidden_write_paths: security_floor.forbidden_write_paths.clone(),
+            disallow_native_subagent: security_floor.disallow_native_subagent,
+            enforce_workspace_bounds: true,
+            zf_bin: Some(prepared.open_spec.tool_policy.zf_bin_path.clone()),
+        });
+        let mut interaction_bridge = LiveInteractionBridge::new(
+            self.clone(),
+            Arc::clone(&turn_guard.handle.session),
+            turn_guard.handle.generation,
+            target.flow_id,
+            target.node_key,
+            bridge_session_kind,
+            prepared.open_spec.permission_mode.as_deref(),
+            prepared.open_spec.interaction_mode,
+            effective_ws_dir.clone(),
+            bridge_workflow_lock,
+            on_delta.clone(),
+        );
+        let sub_ctx = SubagentEventContext {
+            flow_id: target.flow_id,
+            channel: target.channel,
+            node_key: target.node_key,
+            turn_id: &turn_guard.turn_id,
+            runtime_id: &target.eff.runtime,
+            model_id: target.eff.model.as_deref(),
+            session_generation: Some(turn_guard.handle.generation),
+            on_delta: on_delta.as_ref(),
         };
 
         let run_id_for_bind = target.agent_run_id.map(ToString::to_string);
@@ -10910,69 +11096,77 @@ impl OrchestratorService {
             &turn_guard.turn_id,
             event_sub,
             cancel_rx,
-            |ev| match ev {
-                AgentEvent::SessionBound(sid) => {
-                    acc.vendor_session_id = Some(sid.clone());
-                    outcome.session_id = Some(sid.clone());
-                    if let Some(rid) = &run_id_for_bind {
-                        let _ = store.update_agent_session_vendor_id(rid, sid);
-                        self.notify_flow_updated(&flow_id_owned);
+            |ev| {
+                interaction_bridge.handle_event(ev);
+                let _ = self.subagent_tracker.handle_event_with_context(&sub_ctx, ev);
+                match ev {
+                    AgentEvent::SessionBound(sid) => {
+                        acc.vendor_session_id = Some(sid.clone());
+                        outcome.session_id = Some(sid.clone());
+                        if let Some(rid) = &run_id_for_bind {
+                            let _ = store.update_agent_session_vendor_id(rid, sid);
+                            self.notify_flow_updated(&flow_id_owned);
+                        }
+                        if channel_owned == "orchestrator" {
+                            let _ =
+                                store.update_flow_orchestrator_session(&flow_id_owned, Some(sid));
+                        } else if channel_owned == "subagent" {
+                            let _ = self.engine.set_node_session_id(
+                                &flow_id_owned,
+                                &node_key_owned,
+                                Some(sid),
+                            );
+                        }
                     }
-                    if channel_owned == "orchestrator" {
-                        let _ = store.update_flow_orchestrator_session(&flow_id_owned, Some(sid));
-                    } else if channel_owned == "subagent" {
-                        let _ = self.engine.set_node_session_id(
-                            &flow_id_owned,
-                            &node_key_owned,
-                            Some(sid),
+                    AgentEvent::CapabilityDegraded(reason) => {
+                        // 将能力降级原因原子追加写回 context-manifest.json，并同步记录低噪时间线与 dev_trace
+                        let _ = append_manifest_degradation(&prepared.manifest_path, reason);
+                        let deg_now_iso = Utc::now().to_rfc3339();
+                        let _ = self.engine.record_dev_trace_span(
+                            &zf_contracts::model::DevTraceSpan {
+                                span_id: format!(
+                                    "sp-{}",
+                                    &uuid::Uuid::new_v4().simple().to_string()[..10]
+                                ),
+                                flow_id: flow_id_owned.clone(),
+                                node_key: Some(node_key_owned.clone()),
+                                agent_run_id: run_id_for_bind.clone(),
+                                attempt: target.attempt.max(1),
+                                span_kind: "capability_degraded".into(),
+                                name: format!(
+                                    "capability_degraded:{}:{}",
+                                    channel_owned, node_key_owned
+                                ),
+                                status: "warning".into(),
+                                runtime_id: Some(runtime_id_owned.clone()),
+                                model_id: model_id_owned.clone(),
+                                prompt_hash: None,
+                                skills: Vec::new(),
+                                duration_ms: 0,
+                                input_tokens: 0,
+                                output_tokens: 0,
+                                estimated_cost_usd: 0.0,
+                                input_summary: Some(reason.clone()),
+                                output_summary: None,
+                                error_message: None,
+                                evidence_json: serde_json::json!({
+                                    "reason": reason,
+                                    "manifest_path": prepared.manifest_path.display().to_string(),
+                                }),
+                                started_at: deg_now_iso.clone(),
+                                ended_at: deg_now_iso,
+                                ..Default::default()
+                            },
+                        );
+                        acc.push_system_note(
+                            format!("[能力降级] {reason}"),
+                            false,
+                            "warning",
+                            &emit_delta,
                         );
                     }
+                    _ => acc.handle_common_event(&turn_guard.turn_id, ev, &emit_delta),
                 }
-                AgentEvent::CapabilityDegraded(reason) => {
-                    // 将能力降级原因原子追加写回 context-manifest.json，并同步记录低噪时间线与 dev_trace
-                    let _ = append_manifest_degradation(&prepared.manifest_path, reason);
-                    let deg_now_iso = Utc::now().to_rfc3339();
-                    let _ = self
-                        .engine
-                        .record_dev_trace_span(&zf_contracts::model::DevTraceSpan {
-                            span_id: format!(
-                                "sp-{}",
-                                &uuid::Uuid::new_v4().simple().to_string()[..10]
-                            ),
-                            flow_id: flow_id_owned.clone(),
-                            node_key: Some(node_key_owned.clone()),
-                            agent_run_id: run_id_for_bind.clone(),
-                            attempt: target.attempt.max(1),
-                            span_kind: "capability_degraded".into(),
-                            name: format!("capability_degraded:{}:{}", channel_owned, node_key_owned),
-                            status: "warning".into(),
-                            runtime_id: Some(runtime_id_owned.clone()),
-                            model_id: model_id_owned.clone(),
-                            prompt_hash: None,
-                            skills: Vec::new(),
-                            duration_ms: 0,
-                            input_tokens: 0,
-                            output_tokens: 0,
-                            estimated_cost_usd: 0.0,
-                            input_summary: Some(reason.clone()),
-                            output_summary: None,
-                            error_message: None,
-                            evidence_json: serde_json::json!({
-                                "reason": reason,
-                                "manifest_path": prepared.manifest_path.display().to_string(),
-                            }),
-                            started_at: deg_now_iso.clone(),
-                            ended_at: deg_now_iso,
-                            ..Default::default()
-                        });
-                    acc.push_system_note(
-                        format!("[能力降级] {reason}"),
-                        false,
-                        "warning",
-                        &emit_delta,
-                    );
-                }
-                _ => acc.handle_common_event(&turn_guard.turn_id, ev, &emit_delta),
             },
         )
         .await;
@@ -11012,6 +11206,24 @@ impl OrchestratorService {
             || acc.session_ended
             || drain_err.is_some()
             || runtime_failure.is_some();
+        interaction_bridge.shutdown(should_evict);
+        let orphan_status = if runtime_failure.is_some() || drain_err.is_some() {
+            "failed"
+        } else {
+            "stopped"
+        };
+        let drain_err_str = drain_err.as_ref().map(|e| e.to_string());
+        let orphan_err = runtime_failure
+            .as_deref()
+            .or(drain_err_str.as_deref())
+            .or(cancelled.then_some("用户或编排中枢中止回合"));
+        let _ = self.subagent_tracker.finalize_turn_orphans(
+            target.flow_id,
+            Some(&turn_guard.turn_id),
+            orphan_status,
+            orphan_err,
+            on_delta.as_ref(),
+        );
         turn_guard.finalize(should_evict).await;
 
         // 若某些 Runtime 仅在 TurnCompleted 携带最终正文而未流式发送 TextDelta，则补入时间轴末尾

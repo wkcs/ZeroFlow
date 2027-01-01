@@ -1181,6 +1181,45 @@ impl WarmSessionPool {
             .await
     }
 
+    /// 当存在无法用 `OptionPatch` 表达的选项重置（如清空 `permission_mode` / `reasoning_effort`）时，
+    /// 若槽位存在且空闲则立即平滑摘除重建，若忙碌则标记 `pending_restart = true` 延迟至本轮结束重建。
+    pub async fn mark_pending_restart_or_evict(&self, key: &SessionPoolKey) -> OptionUpdateOutcome {
+        let (has_entry, close_task) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.entries.get_mut(key) {
+                Some(entry) => {
+                    if !entry.busy {
+                        let removed = guard.entries.remove(key).map(spawn_close_entry);
+                        (true, removed)
+                    } else {
+                        entry.pending_restart = true;
+                        (true, None)
+                    }
+                }
+                None => (false, None),
+            }
+        };
+        if let Some(task) = close_task {
+            self.await_detached_close(task).await;
+        }
+        if has_entry {
+            OptionUpdateOutcome::RequiresRestart
+        } else {
+            OptionUpdateOutcome::ApplyOnNextTurn
+        }
+    }
+
+    /// 列出指定工作流当前仍在热池中存活的所有会话句柄（供定向 `stop_subagent` 等运维操作查找）。
+    pub fn live_sessions_for_flow(&self, flow_id: &str) -> Vec<(SessionPoolKey, Arc<AgentSession>)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entries
+            .iter()
+            .filter(|(k, e)| k.flow_id == flow_id && !e.dispatcher.is_stream_ended())
+            .map(|(k, e)| (k.clone(), Arc::clone(&e.session)))
+            .collect()
+    }
+
     /// 若目标槽位存在空闲会话且其已生效选项与新 `SessionOpenSpec` 存在差异：
     /// - 若包含清空/回退选项（`RequiresRebuild`），立即精确摘除并关闭旧代际以触发冷启重建；
     /// - 若可增量热切（`Patch`），先持 `BusyClaimGuard` 占住槽位防止并发借用冲突，再调用 `update_options`；
