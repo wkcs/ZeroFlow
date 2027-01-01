@@ -2,7 +2,7 @@ schema = 1
 
 [plugin]
 name = "zf.market.git"
-version = "0.1.0"
+version = "0.2.0"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 description = "Git 远程签名 .zfw 工作流市场源同步与缓存"
 
