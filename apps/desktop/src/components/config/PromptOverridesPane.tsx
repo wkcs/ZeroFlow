@@ -82,7 +82,8 @@ export function PromptOverridesPane({
     ? statuses[activeHostId] ?? makeDisconnectedHostStatus(activeHostId)
     : null;
   const isTargetOffline = Boolean(!isLocalScope && activeHostStatus?.phase !== "connected");
-  const reqSeqRef = useRef(0);
+  const hostScopeGenRef = useRef(0);
+  const loadReqSeqRef = useRef(0);
   const activeHostIdRef = useRef<HostId>(activeHostId);
   activeHostIdRef.current = activeHostId;
 
@@ -130,7 +131,8 @@ export function PromptOverridesPane({
 
   const loadTemplates = useCallback(async () => {
     const targetHostId = activeHostId;
-    const seq = ++reqSeqRef.current;
+    const scopeGen = hostScopeGenRef.current;
+    const loadSeq = ++loadReqSeqRef.current;
     if (isTargetOffline) {
       setItems([]);
       setSelectedRel("");
@@ -142,7 +144,13 @@ export function PromptOverridesPane({
     setLoading(true);
     try {
       const list = await api.forHost(targetHostId).listPromptTemplates();
-      if (activeHostIdRef.current !== targetHostId || seq !== reqSeqRef.current) return;
+      if (
+        activeHostIdRef.current !== targetHostId ||
+        hostScopeGenRef.current !== scopeGen ||
+        loadReqSeqRef.current !== loadSeq
+      ) {
+        return;
+      }
       setItems(list);
       // 将关联状态更新移出 setSelectedRel updater，保证 updater 纯净无副作用
       const prevRel = selectedRelRef.current;
@@ -156,16 +164,28 @@ export function PromptOverridesPane({
         setDraft("");
       }
     } catch (e) {
-      if (activeHostIdRef.current !== targetHostId || seq !== reqSeqRef.current) return;
+      if (
+        activeHostIdRef.current !== targetHostId ||
+        hostScopeGenRef.current !== scopeGen ||
+        loadReqSeqRef.current !== loadSeq
+      ) {
+        return;
+      }
       toast.err(t("prompts.loadFailed", { error: String(e) }));
     } finally {
-      if (activeHostIdRef.current === targetHostId && seq === reqSeqRef.current) {
+      if (
+        activeHostIdRef.current === targetHostId &&
+        hostScopeGenRef.current === scopeGen &&
+        loadReqSeqRef.current === loadSeq
+      ) {
         setLoading(false);
       }
     }
   }, [activeHostId, isTargetOffline, t]);
 
   useEffect(() => {
+    // 仅在作用域主机或在线状态变化时递增代际并复位编辑态，避免手动刷新吞掉保存/重置复位
+    hostScopeGenRef.current += 1;
     setItems([]);
     setSelectedRel("");
     setDraft("");
@@ -234,8 +254,9 @@ export function PromptOverridesPane({
   const handleSave = useCallback(async () => {
     if (!selected || isTargetOffline) return;
     const targetHostId = activeHostIdRef.current;
-    const seq = reqSeqRef.current;
-    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
+    const scopeGen = hostScopeGenRef.current;
+    const isStale = () =>
+      activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen;
     setSaving(true);
     setValidationError(null);
     try {
@@ -261,8 +282,9 @@ export function PromptOverridesPane({
   const handleReset = useCallback(async () => {
     if (!selected || isTargetOffline) return;
     const targetHostId = activeHostIdRef.current;
-    const seq = reqSeqRef.current;
-    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
+    const scopeGen = hostScopeGenRef.current;
+    const isStale = () =>
+      activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen;
     setResetting(true);
     setValidationError(null);
     try {

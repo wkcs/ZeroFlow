@@ -238,6 +238,9 @@ export function validateListenPort(raw: string): { ok: true; port: number } | { 
   if (!text) {
     return { ok: false, error: "请填写监听端口（0 表示系统自动分配）" };
   }
+  if (!/^\d+$/.test(text)) {
+    return { ok: false, error: "监听端口须为 0–65535 之间的整数" };
+  }
   const parsed = Number(text);
   if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
     return { ok: false, error: "监听端口须为 0–65535 之间的整数" };
@@ -766,7 +769,8 @@ export function RemoteSettingsPane() {
       setConfirmDaemonAction(null);
       await refreshHostInventory();
       if (action === "stop") {
-        // 停止守护进程后通道预期断开，直接更新本地视图而不触发误导性的离线读取报错
+        // 停止守护进程后立即失效在途读取并更新本地视图，避免断连误报读取失败
+        daemonReqSeqRef.current += 1;
         setDaemonStatus((prev) =>
           prev ? { ...prev, running: false, active_flows: 0, active_ptys: 0 } : prev
         );

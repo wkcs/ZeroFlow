@@ -388,14 +388,15 @@ export function PluginsView({
   );
 
   const loadExtensions = useCallback(async () => {
+    const targetHostId = activeHostId;
     const seq = hostReqSeqRef.current;
     if (isTargetOffline) {
       setExtensionsMap({});
       return;
     }
     try {
-      const snaps = await api.forHost(activeHostId).listPluginExtensions();
-      if (seq !== hostReqSeqRef.current) return;
+      const snaps = await api.forHost(targetHostId).listPluginExtensions();
+      if (activeHostIdRef.current !== targetHostId || seq !== hostReqSeqRef.current) return;
       const map: Record<string, PluginExtensionSnapshot> = {};
       for (const snap of snaps) {
         map[snap.plugin_name] = snap;
@@ -412,11 +413,12 @@ export function PluginsView({
       setBundlesLoading(false);
       return;
     }
+    const targetHostId = activeHostId;
     const seq = hostReqSeqRef.current;
     setBundlesLoading(true);
     try {
-      const list = await api.forHost(activeHostId).listPluginBundles();
-      if (seq !== hostReqSeqRef.current) return;
+      const list = await api.forHost(targetHostId).listPluginBundles();
+      if (activeHostIdRef.current !== targetHostId || seq !== hostReqSeqRef.current) return;
       setSavedBundles(list);
       setProfileSelections((prev) => {
         const next: Record<string, string> = { ...prev };
@@ -426,10 +428,10 @@ export function PluginsView({
         return next;
       });
     } catch (e) {
-      if (seq !== hostReqSeqRef.current) return;
+      if (activeHostIdRef.current !== targetHostId || seq !== hostReqSeqRef.current) return;
       toast.err(String(e));
     } finally {
-      if (seq === hostReqSeqRef.current) {
+      if (activeHostIdRef.current === targetHostId && seq === hostReqSeqRef.current) {
         setBundlesLoading(false);
       }
     }
@@ -439,7 +441,22 @@ export function PluginsView({
     const seq = ++hostReqSeqRef.current;
     let cancelled = false;
     setExtensionsMap({});
-    // 切换主机时复位进行中操作态，防止旧主机请求锁住新主机界面
+    // 切换主机或在线状态变化时（含外部受控切换），统一失效详情请求、关闭旧浮层并复位操作态
+    detailReqSeqRef.current += 1;
+    setDetailPlugin(null);
+    setConfigView(null);
+    setConfigError(null);
+    setFormValues({});
+    setSecretInputs({});
+    setConfigLoading(false);
+    setInstallModalOpen(false);
+    setPendingPermission(null);
+    setPendingCargo(null);
+    setConfirmRemove(null);
+    setBundleModalOpen(false);
+    setApplyOutcome(null);
+    setSavedBundles([]);
+    setExportedBundle(null);
     setBusyPlugin(null);
     setVerifyingLock(false);
     setInstalling(false);
@@ -465,17 +482,17 @@ export function PluginsView({
       void hostApi
         .listPlugins()
         .then((list) => {
-          if (!cancelled && seq === hostReqSeqRef.current) {
+          if (!cancelled && activeHostIdRef.current === activeHostId && seq === hostReqSeqRef.current) {
             setRemotePlugins(list);
           }
         })
         .catch((e) => {
-          if (!cancelled && seq === hostReqSeqRef.current) {
+          if (!cancelled && activeHostIdRef.current === activeHostId && seq === hostReqSeqRef.current) {
             toast.err(`读取远端插件失败：${String(e)}`);
           }
         })
         .finally(() => {
-          if (!cancelled && seq === hostReqSeqRef.current) {
+          if (!cancelled && activeHostIdRef.current === activeHostId && seq === hostReqSeqRef.current) {
             setLoading(false);
           }
         });
@@ -486,13 +503,13 @@ export function PluginsView({
     hostApi
       .getSecurityPolicyStatus()
       .then((status) => {
-        if (!cancelled && seq === hostReqSeqRef.current) {
+        if (!cancelled && activeHostIdRef.current === activeHostId && seq === hostReqSeqRef.current) {
           setPolicyStatus(status);
           setPolicyLoading(false);
         }
       })
       .catch(() => {
-        if (!cancelled && seq === hostReqSeqRef.current) {
+        if (!cancelled && activeHostIdRef.current === activeHostId && seq === hostReqSeqRef.current) {
           setPolicyStatus(null);
           setPolicyLoading(false);
         }
@@ -501,7 +518,7 @@ export function PluginsView({
     let unlisten: (() => void) | null = null;
     if (isLocalScope) {
       void subscribeTauriEvent("zeroflow://plugins-changed", () => {
-        if (!cancelled && seq === hostReqSeqRef.current) {
+        if (!cancelled && activeHostIdRef.current === activeHostId && seq === hostReqSeqRef.current) {
           void loadExtensions();
         }
       })
@@ -555,8 +572,9 @@ export function PluginsView({
 
   const handleRefresh = async () => {
     if (isTargetOffline) return;
-    const targetHostId = activeHostId;
+    const targetHostId = activeHostIdRef.current;
     const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setLoading(true);
     try {
       const hostApi = api.forHost(targetHostId);
@@ -564,16 +582,16 @@ export function PluginsView({
         hostApi.listPlugins(),
         hostApi.getSecurityPolicyStatus().catch(() => null),
       ]);
-      if (seq !== hostReqSeqRef.current) return;
+      if (isStale()) return;
       applyPluginsUpdate(targetHostId, list);
       if (status) setPolicyStatus(status);
       await loadExtensions();
       await syncRuntimesAfterChange(targetHostId);
     } catch (e) {
-      if (seq !== hostReqSeqRef.current) return;
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      if (seq === hostReqSeqRef.current) {
+      if (!isStale()) {
         setLoading(false);
       }
     }
@@ -942,7 +960,13 @@ export function PluginsView({
 
   const handleOpenPluginDetail = async (plugin: PluginDescriptor) => {
     if (isTargetOffline) return;
-    const seq = ++detailReqSeqRef.current;
+    const targetHostId = activeHostIdRef.current;
+    const hostSeq = hostReqSeqRef.current;
+    const detailSeq = ++detailReqSeqRef.current;
+    const isStale = () =>
+      activeHostIdRef.current !== targetHostId ||
+      hostReqSeqRef.current !== hostSeq ||
+      detailReqSeqRef.current !== detailSeq;
     setDetailPlugin(plugin);
     setConfigView(null);
     setConfigError(null);
@@ -950,15 +974,15 @@ export function PluginsView({
     setSecretInputs({});
     setConfigLoading(true);
     try {
-      const view = await api.forHost(activeHostId).getPluginConfig(plugin.name);
-      if (seq !== detailReqSeqRef.current) return;
+      const view = await api.forHost(targetHostId).getPluginConfig(plugin.name);
+      if (isStale()) return;
       setConfigView(view);
       setFormValues(buildInitialFormValues(view));
     } catch (e) {
-      if (seq !== detailReqSeqRef.current) return;
+      if (isStale()) return;
       setConfigError(String(e));
     } finally {
-      if (seq === detailReqSeqRef.current) {
+      if (!isStale()) {
         setConfigLoading(false);
       }
     }

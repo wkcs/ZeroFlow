@@ -122,7 +122,8 @@ export function ChannelSettingsPane({
     ? statuses[activeHostId] ?? makeDisconnectedHostStatus(activeHostId)
     : null;
   const isTargetOffline = Boolean(!isLocalScope && activeHostStatus?.phase !== "connected");
-  const reqSeqRef = useRef(0);
+  const hostScopeGenRef = useRef(0);
+  const loadReqSeqRef = useRef(0);
   const conflictReqSeqRef = useRef(0);
   const activeHostIdRef = useRef<HostId>(activeHostId);
   activeHostIdRef.current = activeHostId;
@@ -205,7 +206,8 @@ export function ChannelSettingsPane({
 
   const loadAll = useCallback(async () => {
     const targetHostId = activeHostId;
-    const seq = ++reqSeqRef.current;
+    const scopeGen = hostScopeGenRef.current;
+    const loadSeq = ++loadReqSeqRef.current;
     if (isTargetOffline) {
       setPlugins([]);
       setAccounts([]);
@@ -221,27 +223,46 @@ export function ChannelSettingsPane({
         hostApi.listChannelAccounts(),
         hostApi.listChannelPairings(false),
       ]);
-      if (activeHostIdRef.current !== targetHostId || seq !== reqSeqRef.current) return;
+      if (
+        activeHostIdRef.current !== targetHostId ||
+        hostScopeGenRef.current !== scopeGen ||
+        loadReqSeqRef.current !== loadSeq
+      ) {
+        return;
+      }
       setPlugins(plugs);
       setAccounts(accs);
       setPairings(pairs);
     } catch (e) {
-      if (activeHostIdRef.current !== targetHostId || seq !== reqSeqRef.current) return;
+      if (
+        activeHostIdRef.current !== targetHostId ||
+        hostScopeGenRef.current !== scopeGen ||
+        loadReqSeqRef.current !== loadSeq
+      ) {
+        return;
+      }
       toast.err(`加载 IM 通道失败：${String(e)}`);
     } finally {
-      if (activeHostIdRef.current === targetHostId && seq === reqSeqRef.current) {
+      if (
+        activeHostIdRef.current === targetHostId &&
+        hostScopeGenRef.current === scopeGen &&
+        loadReqSeqRef.current === loadSeq
+      ) {
         setLoading(false);
       }
     }
   }, [activeHostId, isTargetOffline]);
 
   useEffect(() => {
-    // 切换主机时立刻清空旧主机数据并复位操作态，避免跨机残留与按钮锁死
+    // 仅在主机或在线态切换时递增作用域代际并清空旧主机状态（与列表刷新解耦）
+    hostScopeGenRef.current += 1;
     setPlugins([]);
     setAccounts([]);
     setPairings([]);
     setBusyId(null);
     setBgServiceBusy(false);
+    setModalOpen(false);
+    setEditingAccount(null);
     void loadAll();
   }, [loadAll]);
 
@@ -314,8 +335,9 @@ export function ChannelSettingsPane({
       return;
     }
     const targetHostId = activeHostIdRef.current;
-    const seq = reqSeqRef.current;
-    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
+    const scopeGen = hostScopeGenRef.current;
+    const isStale = () =>
+      activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen;
     setBusyId("__save__");
     try {
       const hostApi = api.forHost(targetHostId);
@@ -365,8 +387,9 @@ export function ChannelSettingsPane({
 
   const handleTest = async (id: string) => {
     const targetHostId = activeHostIdRef.current;
-    const seq = reqSeqRef.current;
-    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
+    const scopeGen = hostScopeGenRef.current;
+    const isStale = () =>
+      activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen;
     setBusyId(id);
     try {
       const res = await api.forHost(targetHostId).testChannelAccount(id);
@@ -386,8 +409,9 @@ export function ChannelSettingsPane({
 
   const handleConnectToggle = async (acc: ChannelAccountRecord) => {
     const targetHostId = activeHostIdRef.current;
-    const seq = reqSeqRef.current;
-    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
+    const scopeGen = hostScopeGenRef.current;
+    const isStale = () =>
+      activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen;
     setBusyId(acc.id);
     try {
       const hostApi = api.forHost(targetHostId);
@@ -415,8 +439,9 @@ export function ChannelSettingsPane({
 
   const handleRemove = async (acc: ChannelAccountRecord) => {
     const targetHostId = activeHostIdRef.current;
-    const seq = reqSeqRef.current;
-    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
+    const scopeGen = hostScopeGenRef.current;
+    const isStale = () =>
+      activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen;
     setBusyId(acc.id);
     try {
       await api.forHost(targetHostId).removeChannelAccount(acc.id);
@@ -436,8 +461,9 @@ export function ChannelSettingsPane({
 
   const handlePairing = async (code: string, approve: boolean) => {
     const targetHostId = activeHostIdRef.current;
-    const seq = reqSeqRef.current;
-    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
+    const scopeGen = hostScopeGenRef.current;
+    const isStale = () =>
+      activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen;
     setBusyId(code);
     try {
       const hostApi = api.forHost(targetHostId);
@@ -463,8 +489,9 @@ export function ChannelSettingsPane({
 
   const handleToggleBackgroundService = async (install: boolean) => {
     const targetHostId = activeHostIdRef.current;
-    const seq = reqSeqRef.current;
-    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
+    const scopeGen = hostScopeGenRef.current;
+    const isStale = () =>
+      activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen;
     setBgServiceBusy(true);
     try {
       const hostApi = api.forHost(targetHostId);

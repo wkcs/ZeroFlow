@@ -349,14 +349,18 @@ export function RuntimesView({
         toast.ok(`已禁用运行时 ${updated.display_name}`);
       }
     } catch (e) {
-      if (isStale()) return;
-      // 保存失败时回滚乐观更新，恢复开关原状态
-      applyRuntimesUpdate(
-        targetHostId,
-        baseList.map((r) =>
-          r.runtime_id === rt.runtime_id ? { ...r, enabled: rt.enabled } : r
-        )
+      const rolledBack = baseList.map((r) =>
+        r.runtime_id === rt.runtime_id ? { ...r, enabled: rt.enabled } : r
       );
+      if (isStale()) {
+        // 即使已切离目标主机，也必须回滚该远端主机缓存中的乐观更新
+        if (targetHostId !== LOCAL_HOST_ID) {
+          setHostRuntimesCache(targetHostId, rolledBack);
+        }
+        return;
+      }
+      // 保存失败时回滚乐观更新，恢复开关原状态
+      applyRuntimesUpdate(targetHostId, rolledBack);
       toast.err(String(e));
     } finally {
       if (!isStale()) {
