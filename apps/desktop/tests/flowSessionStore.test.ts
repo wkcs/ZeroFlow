@@ -15,8 +15,15 @@ import {
   setRuntimeSelection,
   subscribeFlowSession,
 } from "../src/components/chat/flowSessionStore";
-import { formatActionRow } from "../src/components/chat/timelineLogic";
-import type { AgentStreamDeltaPayload } from "../src/components/chat/chatTypes";
+import {
+  buildChronologicalSegments,
+  buildTimelineTurns,
+  formatActionRow,
+  isStepSegmentActive,
+  resolveStepGroupOpen,
+} from "../src/components/chat/timelineLogic";
+import { applyDeltaBatchToLiveTurn } from "../src/components/chat/liveTurnDelta";
+import type { AgentStreamDeltaPayload, WorkEntryItem } from "../src/components/chat/chatTypes";
 import type { RuntimeView, TranscriptItemRecord } from "../src/types";
 
 function makeOrchDelta(
@@ -344,5 +351,159 @@ describe("formatActionRow Skill 工具展示", () => {
     });
     expect(done.iconKind).toBe("read");
     expect(done.label).toBe("已加载技能 zf-workflow-studio");
+  });
+});
+
+describe("StepGroupBlock 工具执行过程自动折叠", () => {
+  test("流式执行过程中自动展开，开始输出正文与回合结束后自动折叠", () => {
+    // 1. 思考 + 第一个工具执行中：末尾步骤分组应保持展开
+    let live = applyDeltaBatchToLiveTurn(null, [
+      makeOrchDelta("flow-collapse", "thinking", "分析项目目录结构"),
+      makeOrchDelta("flow-collapse", "tool_call", "readme.md", {
+        call_id: "tc-read-1",
+        tool_name: "Read",
+        tool_input: '{"file_path":"readme.md"}',
+      }),
+    ]);
+    let turn = buildTimelineTurns([], live)[0];
+    let segments = buildChronologicalSegments(turn.work.entries);
+    expect(segments.length).toBe(1);
+    expect(segments[0].kind).toBe("steps");
+    expect(isStepSegmentActive(segments, 0, turn.streaming)).toBe(true);
+    expect(resolveStepGroupOpen(null, isStepSegmentActive(segments, 0, turn.streaming))).toBe(true);
+
+    // 2. 第一个工具返回结果、等待下一工具或回复期间：仍在末尾步骤分组，不闪烁折叠
+    live = applyDeltaBatchToLiveTurn(live, [
+      makeOrchDelta("flow-collapse", "tool_result", "# README", {
+        call_id: "tc-read-1",
+        is_error: false,
+      }),
+    ]);
+    turn = buildTimelineTurns([], live)[0];
+    segments = buildChronologicalSegments(turn.work.entries);
+    expect(isStepSegmentActive(segments, 0, turn.streaming)).toBe(true);
+
+    // 3. 正文开始输出：前置工具执行过程立即自动折叠
+    live = applyDeltaBatchToLiveTurn(live, [
+      makeOrchDelta("flow-collapse", "assistant", "已读取项目说明，"),
+    ]);
+    turn = buildTimelineTurns([], live)[0];
+    segments = buildChronologicalSegments(turn.work.entries);
+    expect(segments.map((s) => s.kind)).toEqual(["steps", "text"]);
+    expect(isStepSegmentActive(segments, 0, turn.streaming)).toBe(false);
+    expect(resolveStepGroupOpen(null, isStepSegmentActive(segments, 0, turn.streaming))).toBe(
+      false
+    );
+
+    // 4. 同一轮次发起第二段工具执行：前段保持折叠，新工具段展开
+    live = applyDeltaBatchToLiveTurn(live, [
+      makeOrchDelta("flow-collapse", "tool_call", "git status", {
+        call_id: "tc-cmd-2",
+        tool_name: "Bash",
+        tool_input: '{"command":"git status"}',
+      }),
+    ]);
+    turn = buildTimelineTurns([], live)[0];
+    segments = buildChronologicalSegments(turn.work.entries);
+    expect(segments.map((s) => s.kind)).toEqual(["steps", "text", "steps"]);
+    expect(isStepSegmentActive(segments, 0, turn.streaming)).toBe(false);
+    expect(isStepSegmentActive(segments, 2, turn.streaming)).toBe(true);
+
+    // 5. 第二段工具完成并输出后续正文：两段工具过程均自动折叠
+    live = applyDeltaBatchToLiveTurn(live, [
+      makeOrchDelta("flow-collapse", "tool_result", "clean", {
+        call_id: "tc-cmd-2",
+        is_error: false,
+      }),
+      makeOrchDelta("flow-collapse", "assistant", "仓库工作区干净。"),
+    ]);
+    turn = buildTimelineTurns([], live)[0];
+    segments = buildChronologicalSegments(turn.work.entries);
+    expect(segments.map((s) => s.kind)).toEqual(["steps", "text", "steps", "text"]);
+    expect(isStepSegmentActive(segments, 0, turn.streaming)).toBe(false);
+    expect(isStepSegmentActive(segments, 2, turn.streaming)).toBe(false);
+
+    // 6. 回合结束并落盘历史记录：默认全部折叠
+    const persisted = buildTimelineTurns(
+      [
+        {
+          ...makeTranscript(10, "flow-collapse", "assistant", "已完成检查"),
+          metadata_json: JSON.stringify({
+            duration_ms: 5200,
+            tool_calls: [
+              {
+                id: "tc-read-1",
+                kind: "read",
+                title: "Read",
+                target: "readme.md",
+                status: "done",
+                duration_ms: 40,
+              },
+            ],
+          }),
+        },
+      ],
+      null
+    )[0];
+    const persistedSegs = buildChronologicalSegments(persisted.work.entries);
+    expect(persistedSegs.map((s) => s.kind)).toEqual(["steps", "text"]);
+    expect(isStepSegmentActive(persistedSegs, 0, persisted.streaming)).toBe(false);
+  });
+
+  test("穿插系统提示、无正文收口与历史残留 running 状态的边界折叠逻辑", () => {
+    // 工具仍在执行时穿插 system 提示，原步骤分组保持展开
+    const entriesWithRunningAndSys: WorkEntryItem[] = [
+      {
+        kind: "tool",
+        id: "tc-run-1",
+        tool: { id: "tc-run-1", kind: "command", title: "Bash", target: "cargo test", status: "running" },
+      },
+      { kind: "system", id: "sys-1", content: "上下文接近阈值" },
+    ];
+    const segsRunningSys = buildChronologicalSegments(entriesWithRunningAndSys);
+    expect(segsRunningSys.map((s) => s.kind)).toEqual(["steps", "system"]);
+    expect(isStepSegmentActive(segsRunningSys, 0, true)).toBe(true);
+
+    // 工具完成且后接 system 提示后自动折叠
+    const entriesDoneAndSys: WorkEntryItem[] = [
+      {
+        kind: "tool",
+        id: "tc-run-1",
+        tool: { id: "tc-run-1", kind: "command", title: "Bash", target: "cargo test", status: "done" },
+      },
+      { kind: "system", id: "sys-1", content: "上下文接近阈值" },
+    ];
+    const segsDoneSys = buildChronologicalSegments(entriesDoneAndSys);
+    expect(isStepSegmentActive(segsDoneSys, 0, true)).toBe(false);
+
+    // 即使工具因异常缺失 tool_result 仍标为 running，只要正文已开始输出仍自动折叠
+    const entriesOrphanRunningAndText: WorkEntryItem[] = [
+      {
+        kind: "tool",
+        id: "tc-orphan",
+        tool: { id: "tc-orphan", kind: "read", title: "Read", target: "a.ts", status: "running" },
+      },
+      { kind: "text", id: "txt-1", content: "最终答复" },
+    ];
+    const segsOrphanText = buildChronologicalSegments(entriesOrphanRunningAndText);
+    expect(isStepSegmentActive(segsOrphanText, 0, true)).toBe(false);
+
+    // 非流式历史记录（含纯工具无正文回合或残留 running 状态）一律默认折叠
+    const segsToolOnly = buildChronologicalSegments([entriesWithRunningAndSys[0]]);
+    expect(isStepSegmentActive(segsToolOnly, 0, false)).toBe(false);
+  });
+
+  test("用户手动展开或折叠优先于自动状态", () => {
+    // 未手动干预时完全跟随活跃执行态
+    expect(resolveStepGroupOpen(null, true)).toBe(true);
+    expect(resolveStepGroupOpen(null, false)).toBe(false);
+
+    // 执行中手动收起后保持收起
+    expect(resolveStepGroupOpen(false, true)).toBe(false);
+    expect(resolveStepGroupOpen(false, false)).toBe(false);
+
+    // 完成后手动展开后保持展开
+    expect(resolveStepGroupOpen(true, false)).toBe(true);
+    expect(resolveStepGroupOpen(true, true)).toBe(true);
   });
 });

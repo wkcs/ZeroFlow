@@ -51,13 +51,17 @@ import { MarkdownContent } from "./MarkdownContent";
 import { ToolDetailView } from "./ToolDetailView";
 import { DispatchPromptCardBody, PromptTracePanel } from "./PromptTracePanel";
 import {
+  buildChronologicalSegments,
   buildTimelineTurns,
   extractThinkingPreview,
   formatActionRow,
   formatWorkDurationZh,
   formatWorkSummaryZh,
+  isStepSegmentActive,
   normalizeThinkingMarkdown,
+  resolveStepGroupOpen,
   type ActionIconKind,
+  type StepWorkEntry,
   type TimelineTurn,
 } from "./timelineLogic";
 import type {
@@ -830,53 +834,9 @@ function ToolMessageCard({
   );
 }
 
-type TimelineSegment =
-  | {
-      kind: "steps";
-      key: string;
-      items: Array<{
-        entry: Extract<WorkEntryItem, { kind: "thinking" | "tool" | "child_node" }>;
-        index: number;
-      }>;
-    }
-  | {
-      kind: "text";
-      key: string;
-      entry: Extract<WorkEntryItem, { kind: "text" }>;
-    }
-  | {
-      kind: "system";
-      key: string;
-      entry: Extract<WorkEntryItem, { kind: "system" }>;
-    };
-
-function buildChronologicalSegments(entries: WorkEntryItem[]): TimelineSegment[] {
-  const segments: TimelineSegment[] = [];
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    if (entry.kind === "text") {
-      segments.push({ kind: "text", key: entry.id, entry });
-    } else if (entry.kind === "system") {
-      segments.push({ kind: "system", key: entry.id, entry });
-    } else {
-      const last = segments[segments.length - 1];
-      if (last && last.kind === "steps") {
-        last.items.push({ entry, index: i });
-      } else {
-        segments.push({
-          kind: "steps",
-          key: `steps-${entry.id}`,
-          items: [{ entry, index: i }],
-        });
-      }
-    }
-  }
-  return segments;
-}
-
 function computeSegmentDurationMs(
   items: Array<{
-    entry: Extract<WorkEntryItem, { kind: "thinking" | "tool" | "child_node" }>;
+    entry: StepWorkEntry;
     index: number;
   }>
 ): number | undefined {
@@ -909,7 +869,7 @@ function StepGroupBlock({
   lastEntryIdx,
 }: {
   items: Array<{
-    entry: Extract<WorkEntryItem, { kind: "thinking" | "tool" | "child_node" }>;
+    entry: StepWorkEntry;
     index: number;
   }>;
   isStreamingSegment: boolean;
@@ -920,7 +880,8 @@ function StepGroupBlock({
   lastEntryIdx: number;
 }) {
   const onBeforeToggle = useContext(TimelineDisclosureContext);
-  const [open, setOpen] = useState(true);
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const open = resolveStepGroupOpen(manualOpen, isStreamingSegment);
   const segEntries = useMemo(() => items.map((x) => x.entry), [items]);
   const summaryText = useMemo(() => formatWorkSummaryZh(segEntries), [segEntries]);
   const segDurMs = useMemo(() => computeSegmentDurationMs(items), [items]);
@@ -943,9 +904,10 @@ function StepGroupBlock({
       <button
         type="button"
         className="zf-tl-step-header"
+        aria-expanded={open}
         onClick={(e) => {
           onBeforeToggle?.(e.currentTarget);
-          setOpen((prev) => !prev);
+          setManualOpen(!open);
         }}
       >
         <span className="zf-tl-step-header-left">
@@ -1072,7 +1034,6 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   };
 
   const lastEntryIdx = turn.work.entries.length - 1;
-  const lastSegIdx = segments.length - 1;
 
   return (
     <div
@@ -1119,7 +1080,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
                 />
               );
             }
-            const isStreamingSegment = turn.streaming && segIdx === lastSegIdx;
+            const isStreamingSegment = isStepSegmentActive(segments, segIdx, turn.streaming);
             return (
               <StepGroupBlock
                 key={seg.key}
