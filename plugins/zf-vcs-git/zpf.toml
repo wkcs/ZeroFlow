@@ -2,7 +2,7 @@ schema = 1
 
 [plugin]
 name = "zf.vcs.git"
-version = "0.5.2"
+version = "0.5.3"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 description = "核心版本控制：Git Worktree 隔离租约与隐藏 Checkpoint Ref 版本管理"
 
