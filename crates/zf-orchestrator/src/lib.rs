@@ -27,9 +27,9 @@ pub use orchestrator::{
 };
 pub use session_binding::HandoffStrategy;
 pub use session_pool::{
-    compute_stage_fingerprint, AppliedSessionOptions, IdleReaperGuard, PoolEventSubscription,
-    PoolSessionEvent, PooledSessionHandle, SessionOpenAttachments, SessionPoolKey, WarmSessionPool,
-    DEFAULT_IDLE_TTL, DEFAULT_MAX_IDLE, DEFAULT_REAP_INTERVAL,
+    compute_stage_fingerprint, AppliedSessionOptions, IdleReaperGuard, OptionSyncPlan,
+    PoolEventSubscription, PoolSessionEvent, PooledSessionHandle, SessionOpenAttachments,
+    SessionPoolKey, WarmSessionPool, DEFAULT_IDLE_TTL, DEFAULT_MAX_IDLE, DEFAULT_REAP_INTERVAL,
 };
 pub use watchdog::{
     drain_events_with_watchdog, drain_events_with_watchdog_cancelable,

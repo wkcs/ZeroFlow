@@ -3727,19 +3727,23 @@ impl OrchestratorService {
             attempt_idx += 1;
             let (open_spec, turn_req) =
                 build_exec_req(used_resume_sid.clone(), active_handoff.as_deref());
-            // 若目标为 Codex 且携带结构化交接条目，写入 <stage_dir>/handoff-inject-items.json
-            if is_codex_target {
+            // 若目标为 Codex 且携带结构化交接条目，写入 <stage_dir>/handoff-inject-items.json 并强制重建热会话
+            let wrote_codex_inject = if is_codex_target {
                 if let Some(items) = active_codex_inject.as_deref().filter(|arr| !arr.is_empty()) {
-                    let _ = write_codex_handoff_inject_file(
+                    write_codex_handoff_inject_file(
                         &stage_dir,
                         items,
                         &prompt_text,
                         &turn_req.prompt,
-                    );
+                    )
+                    .is_ok()
                 } else {
                     let _ = std::fs::remove_file(stage_dir.join("handoff-inject-items.json"));
+                    false
                 }
-            }
+            } else {
+                false
+            };
             // 若降级重试导致实际发送文本变化（例如带入 fallback_handoff），立即回写 prompt_trace 并广播
             if turn_req.prompt != last_traced_prompt {
                 let _ = store.patch_transcript_item_metadata(
@@ -3766,6 +3770,7 @@ impl OrchestratorService {
                     Arc::clone(&plain_resources),
                     open_spec,
                     turn_req,
+                    wrote_codex_inject,
                     on_delta.clone(),
                 )
                 .await;
@@ -4015,6 +4020,7 @@ impl OrchestratorService {
         resource_guard: Arc<dyn Send + Sync>,
         open_spec: SessionOpenSpec,
         turn_req: TurnRequest,
+        force_rebuild: bool,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<PlainChatRunOutcome, String> {
         let t0 = Instant::now();
@@ -4026,6 +4032,10 @@ impl OrchestratorService {
         );
         let active_token = active_guard.token;
         let pool_key = SessionPoolKey::new(flow_id, "_orchestrator", runtime_id);
+        // Codex DeltaResume 写入新 stage_dir/handoff-inject-items.json 时强制淘汰旧热会话，确保新会话读取最新交接文件
+        if force_rebuild {
+            let _ = self.warm_pool.evict_dead(&pool_key).await;
+        }
         let (turn_guard, event_sub) = acquire_and_start_pooled_turn(
             &self.warm_pool,
             adapter,
@@ -4134,7 +4144,7 @@ impl OrchestratorService {
                         &emit_delta,
                     );
                 }
-                _ => acc.handle_common_event(ev, &emit_delta),
+                _ => acc.handle_common_event(&turn_guard.turn_id, ev, &emit_delta),
             },
         )
         .await;
@@ -4150,6 +4160,14 @@ impl OrchestratorService {
         };
         if acc.vendor_session_id.is_none() {
             acc.vendor_session_id = turn_guard.handle.bound_vendor_session_id();
+        }
+        // 静默 EOF（未收到 TurnCompleted/TurnFailed 且无中断或解码错误）按失败断流处理并淘汰会话
+        if !interrupted
+            && !acc.saw_completed
+            && acc.runtime_failure.is_none()
+            && drain_error.is_none()
+        {
+            acc.runtime_failure = Some("运行时事件流意外断开（未收到正常完成信号）".to_string());
         }
         let should_evict = interrupted
             || acc.session_ended
@@ -10943,7 +10961,7 @@ impl OrchestratorService {
                         &emit_delta,
                     );
                 }
-                _ => acc.handle_common_event(ev, &emit_delta),
+                _ => acc.handle_common_event(&turn_guard.turn_id, ev, &emit_delta),
             },
         )
         .await;

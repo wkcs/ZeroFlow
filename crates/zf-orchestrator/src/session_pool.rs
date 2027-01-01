@@ -1,10 +1,11 @@
 //! `WarmSessionPool` 热会话进程池：
 //! - 按 `(flow_id, channel_scope, runtime_id)` 持有存活的 `AgentSession` 长驻句柄；
 //! - 基于 `SessionOpenSpec` 计算确定性 `stage_fingerprint`，同指纹免冷启复用，变更时在空闲态平滑重建；
-//! - 单条持久化 `events()` 流由独立泵任务多路复用至多轮连续回合，避免重复打开事件流或丢失早到事件；
-//! - 支持 `update_options` 热切与 `RequiresRestart` 延迟重启（忙碌时置 `pending_restart`，本轮结束后自动回收）；
-//! - 后台 Idle Reaper 按默认 10 分钟 TTL 与最多 6 个空闲槽位 LRU 回收，并在回收前强制 `health_check()`
-//!   保护运行中会话、待审批会话与持有活跃后台进程（如 Dev Server）的会话不被误杀。
+//! - 单条持久化 `events()` 流由独立泵任务多路复用至多轮连续回合，避免重复打开事件流或丢失早到事件，
+//!   且在回合间隙仅缓存会话级事件，阻断上一回合晚到帧串入下一回合；
+//! - 支持 `update_options` 热切、清空/回退选项强制重建，以及 `RequiresRestart` 延迟重启；
+//! - 后台 Idle Reaper 按默认 10 分钟 TTL 与最多 6 个空闲槽位 LRU 回收，回收前强制 `health_check()`
+//!   并在持锁复核期重验 `generation` / `busy` / `last_active_at` / `activity_seq`，保护活跃会话不被误杀。
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -29,8 +30,10 @@ pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(600);
 pub const DEFAULT_MAX_IDLE: usize = 6;
 /// 默认后台空闲巡检间隔：60 秒。
 pub const DEFAULT_REAP_INTERVAL: Duration = Duration::from_secs(60);
-/// 无活跃回合订阅时允许缓存的早到事件上限（例如 `open_session` 后立即可达的 `SessionBound`）。
+/// 无活跃回合订阅时允许缓存的早到会话级事件上限（例如 `open_session` 后立即可达的 `SessionBound`）。
 const PRE_TURN_BUFFER_CAP: usize = 256;
+/// 最近关闭记录滑动窗口上限（超过窗口视为发生回绕，保守拒绝对在途 `opener` 入池）。
+const RECENT_CLOSES_CAP: usize = 256;
 /// 关闭或健康检查的保护超时上限，避免失联子进程阻塞池操作。
 const SESSION_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -56,7 +59,24 @@ impl SessionPoolKey {
     }
 }
 
-/// 记录热会话当前已生效的动态选项，用于跨轮比对并决定是否下发 `update_options`。
+/// 将热会话当前已生效动态选项对齐到新 `SessionOpenSpec` 所需的同步计划。
+#[derive(Debug, Clone, PartialEq)]
+pub enum OptionSyncPlan {
+    /// 已生效选项与目标完全一致，无需变更。
+    NoOp,
+    /// 差异可由 `OptionPatch` 完整表达，可尝试 `update_options` 热切。
+    Patch(OptionPatch),
+    /// 存在 `OptionPatch` 无法表达的清空或键移除（例如 `permission_mode` / `reasoning_effort` 从 `Some`
+    /// 回到 `None`、`model` 从非空清空，或移除了已设置的 `extra_options` 键），必须平滑关闭并重建，
+    /// 严禁静默保留旧高权限或旧选项。
+    RequiresRebuild,
+}
+
+fn norm_opt_str(opt: &Option<String>) -> Option<&str> {
+    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// 记录热会话当前已生效的动态选项，用于跨轮比对并决定热切或平滑重建。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppliedSessionOptions {
     pub model: String,
@@ -77,32 +97,68 @@ impl AppliedSessionOptions {
         }
     }
 
-    /// 计算从当前已生效选项变更到目标 `spec` 所需的增量补丁；无差异时返回 `None`。
-    pub fn diff_to_open_spec(&self, target: &SessionOpenSpec) -> Option<OptionPatch> {
-        let model = (self.model != target.model && !target.model.trim().is_empty())
-            .then(|| target.model.clone());
-        let reasoning_effort = (self.reasoning_effort != target.reasoning_effort)
-            .then(|| target.reasoning_effort.clone())
-            .flatten();
-        let permission_mode = (self.permission_mode != target.permission_mode)
-            .then(|| target.permission_mode.clone())
-            .flatten();
+    /// 计算从当前已生效选项变更到目标 `spec` 所需的同步计划。
+    pub fn diff_to_open_spec(&self, target: &SessionOpenSpec) -> OptionSyncPlan {
+        let cur_model = self.model.trim();
+        let tgt_model = target.model.trim();
+        if !cur_model.is_empty() && tgt_model.is_empty() {
+            return OptionSyncPlan::RequiresRebuild;
+        }
+        let model = (cur_model != tgt_model && !tgt_model.is_empty()).then(|| target.model.clone());
+
+        let reasoning_effort = match (
+            norm_opt_str(&self.reasoning_effort),
+            norm_opt_str(&target.reasoning_effort),
+        ) {
+            (Some(_), None) => return OptionSyncPlan::RequiresRebuild,
+            (cur, Some(tgt)) if cur != Some(tgt) => {
+                Some(target.reasoning_effort.clone().unwrap_or_else(|| tgt.to_string()))
+            }
+            _ => None,
+        };
+
+        let permission_mode = match (
+            norm_opt_str(&self.permission_mode),
+            norm_opt_str(&target.permission_mode),
+        ) {
+            (Some(_), None) => return OptionSyncPlan::RequiresRebuild,
+            (cur, Some(tgt)) if cur != Some(tgt) => {
+                Some(target.permission_mode.clone().unwrap_or_else(|| tgt.to_string()))
+            }
+            _ => None,
+        };
+
         let interaction_mode = (self.interaction_mode != target.interaction_mode)
             .then_some(target.interaction_mode);
-        let extra_options = if self.extra_options != target.extra_options {
+
+        let cur_extra: HashMap<&str, &str> = self
+            .extra_options
+            .iter()
+            .map(|o| (o.id.as_str(), o.value.as_str()))
+            .collect();
+        let tgt_extra: HashMap<&str, &str> = target
+            .extra_options
+            .iter()
+            .map(|o| (o.id.as_str(), o.value.as_str()))
+            .collect();
+        if cur_extra.keys().any(|k| !tgt_extra.contains_key(k)) {
+            return OptionSyncPlan::RequiresRebuild;
+        }
+        let extra_options = if cur_extra != tgt_extra {
             target.extra_options.clone()
         } else {
             Vec::new()
         };
+
         if model.is_none()
             && reasoning_effort.is_none()
             && permission_mode.is_none()
             && interaction_mode.is_none()
             && extra_options.is_empty()
         {
-            return None;
+            return OptionSyncPlan::NoOp;
         }
-        Some(OptionPatch {
+        OptionSyncPlan::Patch(OptionPatch {
             model,
             reasoning_effort,
             permission_mode,
@@ -124,8 +180,12 @@ impl AppliedSessionOptions {
         if let Some(im) = patch.interaction_mode {
             self.interaction_mode = im;
         }
-        if !patch.extra_options.is_empty() {
-            self.extra_options = patch.extra_options.clone();
+        for opt in &patch.extra_options {
+            if let Some(existing) = self.extra_options.iter_mut().find(|o| o.id == opt.id) {
+                existing.value = opt.value.clone();
+            } else {
+                self.extra_options.push(opt.clone());
+            }
         }
     }
 }
@@ -136,6 +196,21 @@ pub enum PoolSessionEvent {
     Event(AgentEvent),
     StreamError(String),
     Closed,
+}
+
+/// 判断事件是否属于允许在回合间隙缓存的会话级元数据/生命周期事件。
+/// 回合级事件（`TextDelta`、`ThinkingDelta`、`ToolStarted`、`ToolFinished`、`TurnCompleted`、
+/// `TurnFailed`、`Usage` 等）在无活跃回合订阅时直接丢弃，严禁上一回合晚到帧重放污染下一回合。
+fn is_session_level_event(ev: &AgentEvent) -> bool {
+    matches!(
+        ev,
+        AgentEvent::SessionBound(_)
+            | AgentEvent::SessionEnded(_)
+            | AgentEvent::OptionsUpdated(_)
+            | AgentEvent::PermissionModesUpdated(_)
+            | AgentEvent::CommandsUpdated(_)
+            | AgentEvent::CapabilityDegraded(_)
+    )
 }
 
 struct DispatcherInner {
@@ -191,10 +266,13 @@ impl PoolEventDispatcher {
             }
             guard.active_tx = None;
         }
-        if guard.pre_turn_buffer.len() >= PRE_TURN_BUFFER_CAP {
-            guard.pre_turn_buffer.pop_front();
+        // 无活跃订阅者时，仅缓存会话级事件，丢弃跨回合残留的回合级帧
+        if is_session_level_event(&ev) {
+            if guard.pre_turn_buffer.len() >= PRE_TURN_BUFFER_CAP {
+                guard.pre_turn_buffer.pop_front();
+            }
+            guard.pre_turn_buffer.push_back(ev);
         }
-        guard.pre_turn_buffer.push_back(ev);
     }
 
     fn push_error(&self, err: String) {
@@ -295,6 +373,8 @@ struct PooledSessionEntry {
     pending_restart: bool,
     busy: bool,
     last_active_at: Instant,
+    /// 单调活跃序号：每次借出、回合开始、归还空闲或选项同步均递增，消除与 `reap_idle_once` 的时钟分辨率 TOCTOU。
+    activity_seq: u64,
     bound_vendor_session_id: Option<String>,
     token_id: Option<String>,
     stage_dir: Option<PathBuf>,
@@ -302,6 +382,124 @@ struct PooledSessionEntry {
     _resource_guard: Option<Arc<dyn Send + Sync>>,
     dispatcher: Arc<PoolEventDispatcher>,
     _pump_abort: AbortOnDrop,
+}
+
+enum CloseTarget {
+    All,
+    Flow(String),
+    Scope {
+        flow_id: String,
+        channel_scope: String,
+    },
+    ScopeRuntimes {
+        flow_id: String,
+        channel_scope: String,
+        runtimes: HashSet<String>,
+    },
+}
+
+impl CloseTarget {
+    fn matches(&self, key: &SessionPoolKey) -> bool {
+        match self {
+            Self::All => true,
+            Self::Flow(fid) => key.flow_id == *fid,
+            Self::Scope {
+                flow_id,
+                channel_scope,
+            } => key.flow_id == *flow_id && key.channel_scope == *channel_scope,
+            Self::ScopeRuntimes {
+                flow_id,
+                channel_scope,
+                runtimes,
+            } => {
+                key.flow_id == *flow_id
+                    && key.channel_scope == *channel_scope
+                    && runtimes.contains(&key.runtime_id)
+            }
+        }
+    }
+}
+
+struct PoolState {
+    entries: HashMap<SessionPoolKey, PooledSessionEntry>,
+    recent_closes: VecDeque<(u64, CloseTarget)>,
+}
+
+/// 异步路径中持有的 `busy = true` 占坑 RAII 守卫：一旦中途被取消或提前返回，自动归还空闲位。
+struct BusyClaimGuard<'a> {
+    state: &'a StdMutex<PoolState>,
+    key: SessionPoolKey,
+    generation: u64,
+    armed: bool,
+}
+
+impl<'a> BusyClaimGuard<'a> {
+    fn new(state: &'a StdMutex<PoolState>, key: SessionPoolKey, generation: u64) -> Self {
+        Self {
+            state,
+            key,
+            generation,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BusyClaimGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.entries.get_mut(&self.key) {
+            if entry.generation == self.generation {
+                entry.busy = false;
+            }
+        }
+    }
+}
+
+/// 尚未入池的新建 `AgentSession` 取消安全守卫：若在 `events().await` 期间被取消，自动后台发起 `close()`。
+struct CloseSessionOnDrop<'a> {
+    session: Option<Arc<AgentSession>>,
+    coord: &'a StdMutex<Option<Arc<zf_host::ShutdownCoordinator>>>,
+}
+
+impl Drop for CloseSessionOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let task = rt.spawn(async move {
+                    close_session_gracefully(&session).await;
+                });
+                if let Some(c) = self.coord.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                    c.track_drain_task(task);
+                }
+            }
+        }
+    }
+}
+
+/// 等待后台关闭任务时的取消保护守卫：一旦调用方 Future 被 `timeout`/`select!` 丢弃，
+/// 后台任务保持分离继续执行 `close()`，同时将句柄移交 `ShutdownCoordinator` 供停机前排空。
+struct TrackCloseOnCancel<'a> {
+    coord: &'a StdMutex<Option<Arc<zf_host::ShutdownCoordinator>>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for TrackCloseOnCancel<'_> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            if !handle.is_finished() {
+                if let Some(c) = self.coord.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                    c.track_drain_task(handle);
+                }
+            }
+        }
+    }
 }
 
 /// 从 `WarmSessionPool` 借出的存活热会话句柄。
@@ -367,7 +565,9 @@ pub struct SessionOpenAttachments {
 pub struct WarmSessionPool {
     idle_ttl: Duration,
     max_idle: usize,
-    entries: StdMutex<HashMap<SessionPoolKey, PooledSessionEntry>>,
+    state: StdMutex<PoolState>,
+    key_locks: StdMutex<HashMap<SessionPoolKey, Weak<tokio::sync::Mutex<()>>>>,
+    close_epoch: AtomicU64,
     next_generation: AtomicU64,
     shutdown_coordinator: StdMutex<Option<Arc<zf_host::ShutdownCoordinator>>>,
 }
@@ -381,8 +581,9 @@ impl Default for WarmSessionPool {
 impl Drop for WarmSessionPool {
     fn drop(&mut self) {
         let remaining: Vec<PooledSessionEntry> = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard.drain().map(|(_, v)| v).collect()
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.record_close_under_lock(&mut guard, CloseTarget::All);
+            guard.entries.drain().map(|(_, v)| v).collect()
         };
         if remaining.is_empty() {
             return;
@@ -408,10 +609,88 @@ impl WarmSessionPool {
         Self {
             idle_ttl,
             max_idle,
-            entries: StdMutex::new(HashMap::new()),
+            state: StdMutex::new(PoolState {
+                entries: HashMap::new(),
+                recent_closes: VecDeque::new(),
+            }),
+            key_locks: StdMutex::new(HashMap::new()),
+            close_epoch: AtomicU64::new(0),
             next_generation: AtomicU64::new(1),
             shutdown_coordinator: StdMutex::new(None),
         }
+    }
+
+    fn key_lock(&self, key: &SessionPoolKey) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.key_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        // 清理已无引用方的弱键，避免长驻守护进程长期累积内存
+        guard.retain(|_, w| w.strong_count() > 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(key.clone(), Arc::downgrade(&lock));
+        lock
+    }
+
+    fn record_close_under_lock(&self, state: &mut PoolState, target: CloseTarget) {
+        let ep = self.close_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        if state.recent_closes.len() >= RECENT_CLOSES_CAP {
+            state.recent_closes.pop_front();
+        }
+        state.recent_closes.push_back((ep, target));
+    }
+
+    fn was_key_closed_since(
+        &self,
+        state: &PoolState,
+        key: &SessionPoolKey,
+        epoch_before: u64,
+    ) -> bool {
+        let epoch_after = self.close_epoch.load(Ordering::SeqCst);
+        if epoch_after == epoch_before {
+            return false;
+        }
+        let truncated = state
+            .recent_closes
+            .front()
+            .is_none_or(|(first_ep, _)| *first_ep > epoch_before + 1);
+        if truncated {
+            return true;
+        }
+        state
+            .recent_closes
+            .iter()
+            .any(|(ep, target)| *ep > epoch_before && target.matches(key))
+    }
+
+    /// 等待已分离的后台关闭任务完成；若当前 Future 被取消，后台任务仍会继续完成 `close()` 并登记到停机协调器。
+    pub(crate) async fn await_detached_close(&self, task: tokio::task::JoinHandle<()>) {
+        let mut guard = TrackCloseOnCancel {
+            coord: &self.shutdown_coordinator,
+            handle: Some(task),
+        };
+        if let Some(ref mut handle) = guard.handle {
+            let _ = handle.await;
+        }
+        guard.handle = None;
+    }
+
+    async fn close_entry_safely(&self, entry: PooledSessionEntry) {
+        let task = spawn_close_entry(entry);
+        self.await_detached_close(task).await;
+    }
+
+    async fn close_entries_safely(&self, entries: Vec<PooledSessionEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        let task = spawn_close_entries(entries);
+        self.await_detached_close(task).await;
+    }
+
+    async fn close_session_safely(&self, session: Arc<AgentSession>) {
+        let task = spawn_close_session(session);
+        self.await_detached_close(task).await;
     }
 
     /// 绑定宿主停机协调器：确保 `ZeroFlowZpfHost::shutdown` 之前主动关闭全部存活热会话，零 30s 排空等待。
@@ -440,14 +719,25 @@ impl WarmSessionPool {
     }
 
     pub fn len(&self) -> usize {
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// 查询指定池键当前存活会话持有的真实 `stage_dir`（不存在或未登记时返回 `None`）。
+    pub fn live_stage_dir(&self, key: &SessionPoolKey) -> Option<PathBuf> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(key)
+            .and_then(|e| e.stage_dir.clone())
     }
 
     /// 命中同指纹存活会话则零冷启复用；指纹变化、标记延迟重启或已死亡时平滑关闭旧句柄并新建会话。
@@ -470,6 +760,8 @@ impl WarmSessionPool {
     }
 
     /// 带受管生命周期资源（`stage_dir`、`TokenRevokeGuard`、初始选项快照）获取或打开热会话。
+    /// 同一 `SessionPoolKey` 的检查与冷启序列由每键异步互斥锁串行化，杜绝并发双开与互相踩杀，
+    /// 并通过 `close_epoch` 防止并发关闭期间在途 `opener` 插入孤儿会话。
     pub async fn acquire_or_open_with_attachments<Fut>(
         &self,
         key: SessionPoolKey,
@@ -491,17 +783,21 @@ impl WarmSessionPool {
             stage_dir: Option<PathBuf>,
         }
 
-        let existing = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get_mut(&key) {
+        let _key_guard = self.key_lock(&key).lock_owned().await;
+
+        let (epoch_before, existing) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = self.close_epoch.load(Ordering::SeqCst);
+            let cand = if let Some(entry) = guard.entries.get_mut(&key) {
                 if entry.busy {
                     return Err(format!(
                         "热会话 `{}:{}:{}` 正在执行中，无法并发复用或重建",
                         key.flow_id, key.channel_scope, key.runtime_id
                     ));
                 }
-                // 先在锁内占住 busy 位，防止并发 Idle Reaper 在 health_check 期间误回收
+                // 先在锁内占住 busy 位并递增活跃序号，防止并发 Idle Reaper 在 health_check 期间误回收
                 entry.busy = true;
+                entry.activity_seq = entry.activity_seq.wrapping_add(1);
                 Some(ExistingCandidate {
                     generation: entry.generation,
                     fingerprint_matches: entry.stage_fingerprint == fingerprint,
@@ -514,36 +810,12 @@ impl WarmSessionPool {
                 })
             } else {
                 None
-            }
+            };
+            (epoch, cand)
         };
 
-        struct BusyClaimGuard<'a> {
-            entries: &'a StdMutex<HashMap<SessionPoolKey, PooledSessionEntry>>,
-            key: SessionPoolKey,
-            generation: u64,
-            armed: bool,
-        }
-        impl Drop for BusyClaimGuard<'_> {
-            fn drop(&mut self) {
-                if !self.armed {
-                    return;
-                }
-                let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = guard.get_mut(&self.key) {
-                    if entry.generation == self.generation {
-                        entry.busy = false;
-                    }
-                }
-            }
-        }
-
         if let Some(cand) = existing {
-            let mut claim_guard = BusyClaimGuard {
-                entries: &self.entries,
-                key: key.clone(),
-                generation: cand.generation,
-                armed: true,
-            };
+            let mut claim_guard = BusyClaimGuard::new(&self.state, key.clone(), cand.generation);
             if cand.fingerprint_matches && !cand.pending_restart && !cand.stream_ended {
                 let healthy = matches!(
                     tokio::time::timeout(
@@ -554,11 +826,12 @@ impl WarmSessionPool {
                     Ok(Ok(health)) if health.alive && !health.busy
                 );
                 if healthy {
-                    let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = guard.get_mut(&key) {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = guard.entries.get_mut(&key) {
                         if entry.generation == cand.generation {
-                            claim_guard.armed = false;
+                            claim_guard.disarm();
                             entry.last_active_at = Instant::now();
+                            entry.activity_seq = entry.activity_seq.wrapping_add(1);
                             entry.bound_vendor_session_id =
                                 entry.dispatcher.bound_vendor_session_id();
                             return Ok(PooledSessionHandle {
@@ -576,26 +849,57 @@ impl WarmSessionPool {
                 }
             }
 
-            // 指纹变化、挂起延迟重启、底层断流或不健康：在空闲态平滑关闭旧句柄后再重建
-            claim_guard.armed = false;
-            let removed = {
-                let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-                if guard
+            // 指纹变化、挂起延迟重启、底层断流或不健康：在空闲态平滑关闭旧句柄后再重建（取消安全）
+            let close_task = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let removed = if guard
+                    .entries
                     .get(&key)
                     .is_some_and(|e| e.generation == cand.generation)
                 {
-                    guard.remove(&key)
+                    guard.entries.remove(&key)
                 } else {
                     None
-                }
+                };
+                claim_guard.disarm();
+                removed.map(spawn_close_entry)
             };
-            if let Some(old_entry) = removed {
-                close_session_gracefully(&old_entry.session).await;
-                drop(old_entry);
+            if let Some(task) = close_task {
+                self.await_detached_close(task).await;
+            }
+        }
+
+        // 若检查或淘汰旧句柄期间该键已被并发关闭，直接中止，不再启动新进程
+        {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.was_key_closed_since(&guard, &key, epoch_before) {
+                return Err(format!(
+                    "热会话 `{}:{}:{}` 在重建准备期间已被并发关闭",
+                    key.flow_id, key.channel_scope, key.runtime_id
+                ));
             }
         }
 
         let session = Arc::new(opener.await?);
+        let mut uninserted_guard = CloseSessionOnDrop {
+            session: Some(Arc::clone(&session)),
+            coord: &self.shutdown_coordinator,
+        };
+
+        // `opener.await` 期间若发生匹配当前键的并发关闭，立即回收新会话并拒绝入池
+        let closed_during_open = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.was_key_closed_since(&guard, &key, epoch_before)
+        };
+        if closed_during_open {
+            uninserted_guard.session = None;
+            self.close_session_safely(session).await;
+            return Err(format!(
+                "热会话 `{}:{}:{}` 在打开期间已被并发关闭，已安全回收",
+                key.flow_id, key.channel_scope, key.runtime_id
+            ));
+        }
+
         let rx = match tokio::time::timeout(
             Duration::from_secs(30),
             session.events(InvokeOpts::default()),
@@ -604,11 +908,13 @@ impl WarmSessionPool {
         {
             Ok(Ok(rx)) => rx,
             Ok(Err(err)) => {
-                close_session_gracefully(&session).await;
+                uninserted_guard.session = None;
+                self.close_session_safely(session).await;
                 return Err(format!("订阅热会话事件流失败: {err}"));
             }
             Err(_) => {
-                close_session_gracefully(&session).await;
+                uninserted_guard.session = None;
+                self.close_session_safely(session).await;
                 return Err("订阅热会话事件流超时".to_string());
             }
         };
@@ -647,6 +953,7 @@ impl WarmSessionPool {
             pending_restart: false,
             busy: true,
             last_active_at: Instant::now(),
+            activity_seq: 1,
             bound_vendor_session_id: attachments.initial_bound_session_id,
             token_id: token_id.clone(),
             stage_dir: stage_dir.clone(),
@@ -656,13 +963,30 @@ impl WarmSessionPool {
             _pump_abort: AbortOnDrop(pump_handle.abort_handle()),
         };
 
-        let replaced = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(key.clone(), entry)
+        // 入池前在持锁临界区再次核验 close_epoch，确保与并发 close_* 严格线性化，杜绝孤儿入池
+        let insert_outcome = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.was_key_closed_since(&guard, &key, epoch_before) {
+                Err(entry)
+            } else {
+                let replaced = guard.entries.insert(key.clone(), entry);
+                Ok(replaced)
+            }
         };
-        if let Some(old_entry) = replaced {
-            close_session_gracefully(&old_entry.session).await;
-            drop(old_entry);
+        uninserted_guard.session = None;
+
+        match insert_outcome {
+            Err(rejected_entry) => {
+                self.close_entry_safely(rejected_entry).await;
+                return Err(format!(
+                    "热会话 `{}:{}:{}` 在打开期间已被并发关闭，已安全回收",
+                    key.flow_id, key.channel_scope, key.runtime_id
+                ));
+            }
+            Ok(Some(old_entry)) => {
+                self.close_entry_safely(old_entry).await;
+            }
+            Ok(None) => {}
         }
 
         Ok(PooledSessionHandle {
@@ -679,63 +1003,86 @@ impl WarmSessionPool {
 
     /// 查询指定热会话当前运行中的回合 ID（空闲或不存在时返回 `None`）。
     pub fn active_turn_id(&self, key: &SessionPoolKey) -> Option<String> {
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .get(key)
             .and_then(|e| e.active_turn_id.clone())
     }
 
     /// 记录指定代际会话已启动新回合。
     pub fn mark_turn_started(&self, key: &SessionPoolKey, generation: u64, turn_id: String) {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get_mut(key) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.entries.get_mut(key) {
             if entry.generation == generation {
                 entry.active_turn_id = Some(turn_id);
                 entry.busy = true;
                 entry.last_active_at = Instant::now();
+                entry.activity_seq = entry.activity_seq.wrapping_add(1);
             }
         }
     }
 
-    async fn finish_turn_inner(
+    fn finish_turn_detach(
         &self,
         key: &SessionPoolKey,
         expected_gen: Option<u64>,
         now: Instant,
-    ) -> bool {
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let to_close = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let should_remove = match guard.get_mut(key) {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let should_remove = match guard.entries.get_mut(key) {
                 Some(entry) => {
                     if expected_gen.is_some_and(|g| entry.generation != g) {
-                        return false;
+                        return None;
                     }
                     entry.busy = false;
                     entry.active_turn_id = None;
                     entry.last_active_at = now;
+                    entry.activity_seq = entry.activity_seq.wrapping_add(1);
                     entry.bound_vendor_session_id = entry.dispatcher.bound_vendor_session_id();
                     entry.pending_restart || entry.dispatcher.is_stream_ended()
                 }
-                None => return false,
+                None => return None,
             };
             if should_remove {
-                guard.remove(key)
+                guard.entries.remove(key)
             } else {
                 None
             }
         };
-        if let Some(entry) = to_close {
-            close_session_gracefully(&entry.session).await;
-            drop(entry);
-            return true;
-        }
-        false
+        to_close.map(spawn_close_entry)
+    }
+
+    /// 同步按精确代际摘除槽位并派生后台关闭任务（供取消安全收口与 `StartRollback` 复用）。
+    pub(crate) fn detach_generation_for_close(
+        &self,
+        key: &SessionPoolKey,
+        generation: u64,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let removed = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .entries
+                .get(key)
+                .is_some_and(|e| e.generation == generation)
+            {
+                guard.entries.remove(key)
+            } else {
+                None
+            }
+        };
+        removed.map(spawn_close_entry)
     }
 
     /// 将指定池键的会话标记为空闲；若已挂起 `pending_restart` 或流已结束，则立即平滑回收关闭。
     pub async fn mark_idle(&self, key: &SessionPoolKey, now: Instant) -> bool {
-        self.finish_turn_inner(key, None, now).await
+        if let Some(task) = self.finish_turn_detach(key, None, now) {
+            self.await_detached_close(task).await;
+            return true;
+        }
+        false
     }
 
     /// 指定代际回合完成收口；仅当当前池项代际匹配时置为空闲并处理 `pending_restart`。
@@ -745,27 +1092,21 @@ impl WarmSessionPool {
         generation: u64,
         now: Instant,
     ) -> bool {
-        self.finish_turn_inner(key, Some(generation), now).await
+        if let Some(task) = self.finish_turn_detach(key, Some(generation), now) {
+            self.await_detached_close(task).await;
+            return true;
+        }
+        false
     }
 
-    /// 向存活热会话下发动态选项补丁：
-    /// - `AppliedLive` / `ApplyOnNextTurn`：立即更新快照，零重启；
-    /// - `RequiresRestart`：空闲时立即关闭摘除；运行中置 `pending_restart = true` 延迟到回合结束重建。
-    pub async fn apply_options(
+    async fn apply_options_on_entry(
         &self,
         key: &SessionPoolKey,
+        generation: u64,
+        session: Arc<AgentSession>,
         patch: OptionPatch,
+        close_immediately_on_restart: bool,
     ) -> Result<OptionUpdateOutcome, String> {
-        let target = {
-            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .get(key)
-                .map(|e| (e.generation, Arc::clone(&e.session)))
-        };
-        let Some((generation, session)) = target else {
-            return Ok(OptionUpdateOutcome::ApplyOnNextTurn);
-        };
-
         let outcome = match tokio::time::timeout(
             Duration::from_secs(15),
             session.update_options(patch.clone(), InvokeOpts::default()),
@@ -780,8 +1121,8 @@ impl WarmSessionPool {
 
         match outcome {
             OptionUpdateOutcome::AppliedLive | OptionUpdateOutcome::ApplyOnNextTurn => {
-                let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = guard.get_mut(key) {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.entries.get_mut(key) {
                     if entry.generation == generation {
                         if let Some(applied) = entry.applied_options.as_mut() {
                             applied.apply_patch(&patch);
@@ -791,53 +1132,124 @@ impl WarmSessionPool {
                 Ok(outcome)
             }
             OptionUpdateOutcome::RequiresRestart => {
-                let to_close = {
-                    let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-                    let should_remove = match guard.get_mut(key) {
+                let close_task = {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let should_remove = match guard.entries.get_mut(key) {
                         Some(entry) if entry.generation == generation => {
-                            if entry.busy {
+                            if close_immediately_on_restart || !entry.busy {
+                                true
+                            } else {
                                 entry.pending_restart = true;
                                 false
-                            } else {
-                                true
                             }
                         }
                         _ => false,
                     };
                     if should_remove {
-                        guard.remove(key)
+                        guard.entries.remove(key).map(spawn_close_entry)
                     } else {
                         None
                     }
                 };
-                if let Some(entry) = to_close {
-                    close_session_gracefully(&entry.session).await;
-                    drop(entry);
+                if let Some(task) = close_task {
+                    self.await_detached_close(task).await;
                 }
                 Ok(OptionUpdateOutcome::RequiresRestart)
             }
         }
     }
 
-    /// 若目标槽位存在空闲会话且其已生效选项与新 `SessionOpenSpec` 存在差异，则先尝试动态热切。
+    /// 向存活热会话下发动态选项补丁：
+    /// - `AppliedLive` / `ApplyOnNextTurn`：立即更新快照，零重启；
+    /// - `RequiresRestart`：空闲时立即关闭摘除；运行中置 `pending_restart = true` 延迟到回合结束重建。
+    pub async fn apply_options(
+        &self,
+        key: &SessionPoolKey,
+        patch: OptionPatch,
+    ) -> Result<OptionUpdateOutcome, String> {
+        let target = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .entries
+                .get(key)
+                .map(|e| (e.generation, Arc::clone(&e.session)))
+        };
+        let Some((generation, session)) = target else {
+            return Ok(OptionUpdateOutcome::ApplyOnNextTurn);
+        };
+        self.apply_options_on_entry(key, generation, session, patch, false)
+            .await
+    }
+
+    /// 若目标槽位存在空闲会话且其已生效选项与新 `SessionOpenSpec` 存在差异：
+    /// - 若包含清空/回退选项（`RequiresRebuild`），立即精确摘除并关闭旧代际以触发冷启重建；
+    /// - 若可增量热切（`Patch`），先持 `BusyClaimGuard` 占住槽位防止并发借用冲突，再调用 `update_options`；
+    ///   热切出错时按精确代际 `evict_generation` 回收，绝不误删新代际。
     pub async fn sync_spec_options_if_idle(
         &self,
         key: &SessionPoolKey,
         spec: &SessionOpenSpec,
     ) -> Option<OptionUpdateOutcome> {
-        let patch = {
-            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.get(key)?;
+        enum IdleSyncAction {
+            Rebuild(tokio::task::JoinHandle<()>),
+            Patch {
+                generation: u64,
+                session: Arc<AgentSession>,
+                patch: OptionPatch,
+            },
+        }
+
+        let action = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entries.get_mut(key)?;
             if entry.busy {
                 return None;
             }
-            entry.applied_options.as_ref()?.diff_to_open_spec(spec)?
+            match entry.applied_options.as_ref()?.diff_to_open_spec(spec) {
+                OptionSyncPlan::NoOp => return None,
+                OptionSyncPlan::RequiresRebuild => {
+                    let removed = guard.entries.remove(key)?;
+                    IdleSyncAction::Rebuild(spawn_close_entry(removed))
+                }
+                OptionSyncPlan::Patch(patch) => {
+                    entry.busy = true;
+                    entry.activity_seq = entry.activity_seq.wrapping_add(1);
+                    IdleSyncAction::Patch {
+                        generation: entry.generation,
+                        session: Arc::clone(&entry.session),
+                        patch,
+                    }
+                }
+            }
         };
-        match self.apply_options(key, patch).await {
-            Ok(outcome) => Some(outcome),
-            Err(_) => {
-                let _ = self.evict_dead(key).await;
-                None
+
+        match action {
+            IdleSyncAction::Rebuild(task) => {
+                self.await_detached_close(task).await;
+                Some(OptionUpdateOutcome::RequiresRestart)
+            }
+            IdleSyncAction::Patch {
+                generation,
+                session,
+                patch,
+            } => {
+                let mut claim_guard = BusyClaimGuard::new(&self.state, key.clone(), generation);
+                match self
+                    .apply_options_on_entry(key, generation, session, patch, true)
+                    .await
+                {
+                    Ok(outcome) => {
+                        if outcome == OptionUpdateOutcome::RequiresRestart {
+                            claim_guard.disarm();
+                        }
+                        Some(outcome)
+                    }
+                    Err(_) => {
+                        claim_guard.disarm();
+                        let _ = self.evict_generation(key, generation).await;
+                        None
+                    }
+                }
             }
         }
     }
@@ -851,9 +1263,9 @@ impl WarmSessionPool {
         let req = requested_resume_session_id
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let to_close = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let mismatch = match guard.get(key) {
+        let close_task = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mismatch = match guard.entries.get(key) {
                 Some(entry) if !entry.busy => {
                     let bound = entry
                         .dispatcher
@@ -865,32 +1277,35 @@ impl WarmSessionPool {
                 _ => false,
             };
             if mismatch {
-                guard.remove(key)
+                guard.entries.remove(key).map(spawn_close_entry)
             } else {
                 None
             }
         };
-        if let Some(entry) = to_close {
-            close_session_gracefully(&entry.session).await;
-            drop(entry);
+        if let Some(task) = close_task {
+            self.await_detached_close(task).await;
             return true;
         }
         false
     }
 
-    /// 执行一次确定性空闲巡检（TTL + LRU）；回收前强制 `health_check()`，保护忙碌、待审批与活跃后台任务。
+    /// 执行一次确定性空闲巡检（TTL + LRU）；回收前强制 `health_check()`，保护忙碌、待审批与活跃后台任务，
+    /// 并在探测完成后持锁重验 `generation`、`!busy`、`last_active_at` 与 `activity_seq` 后重新评估 TTL/LRU，
+    /// 杜绝探测窗口期刚被复用的会话被误回收。
     pub async fn reap_idle_once(&self, now: Instant) -> usize {
         struct IdleCandidate {
             key: SessionPoolKey,
             generation: u64,
             session: Arc<AgentSession>,
             last_active_at: Instant,
+            activity_seq: u64,
             stream_ended: bool,
         }
 
         let mut candidates: Vec<IdleCandidate> = {
-            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard
+                .entries
                 .iter()
                 .filter(|(_, e)| !e.busy)
                 .map(|(k, e)| IdleCandidate {
@@ -898,6 +1313,7 @@ impl WarmSessionPool {
                     generation: e.generation,
                     session: Arc::clone(&e.session),
                     last_active_at: e.last_active_at,
+                    activity_seq: e.activity_seq,
                     stream_ended: e.dispatcher.is_stream_ended(),
                 })
                 .collect()
@@ -914,7 +1330,6 @@ impl WarmSessionPool {
 
         let mut dead_list = Vec::new();
         let mut evictable = Vec::new();
-        let mut remaining_idle = candidates.len();
 
         for cand in candidates {
             if cand.stream_ended {
@@ -946,68 +1361,86 @@ impl WarmSessionPool {
             }
         }
 
-        let mut to_reap_keys: Vec<(SessionPoolKey, u64)> = Vec::new();
-        // 1. 优先清理已死亡/失联条目
-        for cand in dead_list {
-            to_reap_keys.push((cand.key, cand.generation));
-            remaining_idle = remaining_idle.saturating_sub(1);
-        }
-
-        // 2. 按 TTL 清理超期空闲条目，保留未超期的用于第 3 步 LRU 检查
-        let mut non_expired = Vec::new();
-        for cand in evictable {
-            if now.saturating_duration_since(cand.last_active_at) >= self.idle_ttl {
-                to_reap_keys.push((cand.key, cand.generation));
-                remaining_idle = remaining_idle.saturating_sub(1);
-            } else {
-                non_expired.push(cand);
-            }
-        }
-
-        // 3. 若空闲总数仍超出 max_idle，按最久未活跃顺序（LRU）淘汰可回收条目
-        for cand in non_expired {
-            if remaining_idle <= self.max_idle {
-                break;
-            }
-            to_reap_keys.push((cand.key, cand.generation));
-            remaining_idle = remaining_idle.saturating_sub(1);
-        }
-
-        if to_reap_keys.is_empty() {
-            return 0;
-        }
-
-        // 持锁二次校验代际与空闲态，防止并发 acquire_or_open 复用刚检查过的句柄
+        // 持锁二次核验当前最新池状态并重算 TTL/LRU，彻底消除探测窗口期 TOCTOU
         let removed: Vec<PooledSessionEntry> = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::new();
-            for (key, gen) in to_reap_keys {
-                if guard
-                    .get(&key)
-                    .is_some_and(|e| e.generation == gen && !e.busy)
-                {
-                    if let Some(entry) = guard.remove(&key) {
+            let mut current_idle = guard.entries.values().filter(|e| !e.busy).count();
+
+            // 1. 清理仍处于相同代际且未被重新激活（或确认流已终止）的死亡/失联条目
+            for cand in dead_list {
+                let still_dead = guard.entries.get(&cand.key).is_some_and(|e| {
+                    e.generation == cand.generation
+                        && !e.busy
+                        && ((e.last_active_at == cand.last_active_at
+                            && e.activity_seq == cand.activity_seq)
+                            || e.dispatcher.is_stream_ended())
+                });
+                if still_dead {
+                    if let Some(entry) = guard.entries.remove(&cand.key) {
                         out.push(entry);
+                        current_idle = current_idle.saturating_sub(1);
                     }
+                }
+            }
+
+            // 2. 仅保留探测前后代际、空闲态、活跃时间戳与活跃序号均未变化的候选条目
+            let mut verified_evictable: Vec<IdleCandidate> = evictable
+                .into_iter()
+                .filter(|cand| {
+                    guard.entries.get(&cand.key).is_some_and(|e| {
+                        e.generation == cand.generation
+                            && !e.busy
+                            && e.last_active_at == cand.last_active_at
+                            && e.activity_seq == cand.activity_seq
+                    })
+                })
+                .collect();
+            verified_evictable.sort_by(|a, b| {
+                a.last_active_at
+                    .cmp(&b.last_active_at)
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+
+            // 3. 按当前真实状态评估 TTL 超期回收
+            let mut non_expired = Vec::new();
+            for cand in verified_evictable {
+                if now.saturating_duration_since(cand.last_active_at) >= self.idle_ttl {
+                    if let Some(entry) = guard.entries.remove(&cand.key) {
+                        out.push(entry);
+                        current_idle = current_idle.saturating_sub(1);
+                    }
+                } else {
+                    non_expired.push(cand);
+                }
+            }
+
+            // 4. 按当前真实空闲总数与 LRU 顺序淘汰超额条目
+            for cand in non_expired {
+                if current_idle <= self.max_idle {
+                    break;
+                }
+                if let Some(entry) = guard.entries.remove(&cand.key) {
+                    out.push(entry);
+                    current_idle = current_idle.saturating_sub(1);
                 }
             }
             out
         };
 
         let reaped = removed.len();
-        close_entries_concurrently(removed).await;
+        self.close_entries_safely(removed).await;
         reaped
     }
 
     /// 摘除并尝试关闭故障/失联会话句柄。
     pub async fn evict_dead(&self, key: &SessionPoolKey) -> bool {
-        let removed = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(key)
+        let close_task = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.entries.remove(key).map(spawn_close_entry)
         };
-        if let Some(entry) = removed {
-            close_session_gracefully(&entry.session).await;
-            drop(entry);
+        if let Some(task) = close_task {
+            self.await_detached_close(task).await;
             return true;
         }
         false
@@ -1015,17 +1448,8 @@ impl WarmSessionPool {
 
     /// 按精确代际摘除故障或被中断会话句柄，防止误删已重建的新代际。
     pub async fn evict_generation(&self, key: &SessionPoolKey, generation: u64) -> bool {
-        let removed = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.get(key).is_some_and(|e| e.generation == generation) {
-                guard.remove(key)
-            } else {
-                None
-            }
-        };
-        if let Some(entry) = removed {
-            close_session_gracefully(&entry.session).await;
-            drop(entry);
+        if let Some(task) = self.detach_generation_for_close(key, generation) {
+            self.await_detached_close(task).await;
             return true;
         }
         false
@@ -1040,9 +1464,13 @@ impl WarmSessionPool {
         turn_id: Option<String>,
     ) -> bool {
         let removed = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.get(key).is_some_and(|e| e.generation == generation) {
-                guard.remove(key)
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .entries
+                .get(key)
+                .is_some_and(|e| e.generation == generation)
+            {
+                guard.entries.remove(key)
             } else {
                 None
             }
@@ -1060,7 +1488,9 @@ impl WarmSessionPool {
                 if let Some(tid) = turn_id {
                     let _ = tokio::time::timeout(
                         Duration::from_secs(2),
-                        entry.session.interrupt_turn(tid, true, InvokeOpts::default()),
+                        entry
+                            .session
+                            .interrupt_turn(tid, true, InvokeOpts::default()),
                     )
                     .await;
                 }
@@ -1077,36 +1507,46 @@ impl WarmSessionPool {
     /// 关闭并清理指定工作流下的全部热会话。
     pub async fn close_flow_sessions(&self, flow_id: &str) -> usize {
         let removed: Vec<PooledSessionEntry> = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.record_close_under_lock(&mut guard, CloseTarget::Flow(flow_id.to_string()));
             let keys: Vec<SessionPoolKey> = guard
+                .entries
                 .keys()
                 .filter(|k| k.flow_id == flow_id)
                 .cloned()
                 .collect();
             keys.into_iter()
-                .filter_map(|k| guard.remove(&k))
+                .filter_map(|k| guard.entries.remove(&k))
                 .collect()
         };
         let count = removed.len();
-        close_entries_concurrently(removed).await;
+        self.close_entries_safely(removed).await;
         count
     }
 
     /// 关闭并清理指定工作流与作用域下的全部热会话（例如 `/clear` 或节点中断）。
     pub async fn close_scope(&self, flow_id: &str, channel_scope: &str) -> usize {
         let removed: Vec<PooledSessionEntry> = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.record_close_under_lock(
+                &mut guard,
+                CloseTarget::Scope {
+                    flow_id: flow_id.to_string(),
+                    channel_scope: channel_scope.to_string(),
+                },
+            );
             let keys: Vec<SessionPoolKey> = guard
+                .entries
                 .keys()
                 .filter(|k| k.flow_id == flow_id && k.channel_scope == channel_scope)
                 .cloned()
                 .collect();
             keys.into_iter()
-                .filter_map(|k| guard.remove(&k))
+                .filter_map(|k| guard.entries.remove(&k))
                 .collect()
         };
         let count = removed.len();
-        close_entries_concurrently(removed).await;
+        self.close_entries_safely(removed).await;
         count
     }
 
@@ -1121,8 +1561,17 @@ impl WarmSessionPool {
             return 0;
         }
         let removed: Vec<PooledSessionEntry> = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.record_close_under_lock(
+                &mut guard,
+                CloseTarget::ScopeRuntimes {
+                    flow_id: flow_id.to_string(),
+                    channel_scope: channel_scope.to_string(),
+                    runtimes: runtimes.clone(),
+                },
+            );
             let keys: Vec<SessionPoolKey> = guard
+                .entries
                 .keys()
                 .filter(|k| {
                     k.flow_id == flow_id
@@ -1132,22 +1581,23 @@ impl WarmSessionPool {
                 .cloned()
                 .collect();
             keys.into_iter()
-                .filter_map(|k| guard.remove(&k))
+                .filter_map(|k| guard.entries.remove(&k))
                 .collect()
         };
         let count = removed.len();
-        close_entries_concurrently(removed).await;
+        self.close_entries_safely(removed).await;
         count
     }
 
     /// 关闭池内全部热会话（用于宿主退出清理）。
     pub async fn close_all(&self) -> usize {
         let removed: Vec<PooledSessionEntry> = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard.drain().map(|(_, v)| v).collect()
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.record_close_under_lock(&mut guard, CloseTarget::All);
+            guard.entries.drain().map(|(_, v)| v).collect()
         };
         let count = removed.len();
-        close_entries_concurrently(removed).await;
+        self.close_entries_safely(removed).await;
         count
     }
 
@@ -1195,6 +1645,25 @@ impl WarmSessionPool {
             abort: task.abort_handle(),
         }
     }
+}
+
+fn spawn_close_entry(entry: PooledSessionEntry) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        close_session_gracefully(&entry.session).await;
+        drop(entry);
+    })
+}
+
+fn spawn_close_entries(entries: Vec<PooledSessionEntry>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        close_entries_concurrently(entries).await;
+    })
+}
+
+fn spawn_close_session(session: Arc<AgentSession>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        close_session_gracefully(&session).await;
+    })
 }
 
 async fn close_entries_concurrently(entries: Vec<PooledSessionEntry>) {
@@ -1432,749 +1901,5 @@ async fn close_session_gracefully(session: &AgentSession) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU32, AtomicUsize};
-    use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
-    use zf_contracts::zeroflow_runtime::types::{
-        AttachmentItem, EnvPair, HookSpec, McpServerSpec, PermissionReply, SessionHealth,
-        SkillRootSpec, TextChunkEvent, ToolPolicySpec, TurnRequest, TurnTerminalEvent,
-    };
-    use zpf_sdk::contract::TypedSender;
-
-    #[derive(Clone)]
-    struct MockSessionControl {
-        alive: Arc<AtomicBool>,
-        busy: Arc<AtomicBool>,
-        has_background_work: Arc<AtomicBool>,
-        pending_permissions: Arc<AtomicU32>,
-        update_outcome: Arc<StdMutex<OptionUpdateOutcome>>,
-        close_count: Arc<AtomicUsize>,
-        events_open_count: Arc<AtomicUsize>,
-        turn_seq: Arc<AtomicU64>,
-        event_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<AgentEvent>>>>,
-    }
-
-    impl MockSessionControl {
-        fn new(outcome: OptionUpdateOutcome) -> (Self, mpsc::UnboundedReceiver<AgentEvent>) {
-            let (tx, rx) = mpsc::unbounded_channel();
-            (
-                Self {
-                    alive: Arc::new(AtomicBool::new(true)),
-                    busy: Arc::new(AtomicBool::new(false)),
-                    has_background_work: Arc::new(AtomicBool::new(false)),
-                    pending_permissions: Arc::new(AtomicU32::new(0)),
-                    update_outcome: Arc::new(StdMutex::new(outcome)),
-                    close_count: Arc::new(AtomicUsize::new(0)),
-                    events_open_count: Arc::new(AtomicUsize::new(0)),
-                    turn_seq: Arc::new(AtomicU64::new(0)),
-                    event_tx: Arc::new(StdMutex::new(Some(tx))),
-                },
-                rx,
-            )
-        }
-
-        fn emit(&self, ev: AgentEvent) {
-            if let Some(tx) = self.event_tx.lock().unwrap().as_ref() {
-                let _ = tx.send(ev);
-            }
-        }
-    }
-
-    struct MockWarmSession {
-        ctrl: MockSessionControl,
-        event_rx: StdMutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
-        session_id: String,
-    }
-
-    #[zpf_sdk::async_trait]
-    impl AgentSessionResource for MockWarmSession {
-        async fn events(&self, out: TypedSender<AgentEvent>) -> zpf_sdk::Result<()> {
-            self.ctrl.events_open_count.fetch_add(1, Ordering::SeqCst);
-            let rx = self.event_rx.lock().unwrap().take();
-            let sid = self.session_id.clone();
-            out.accept();
-            tokio::spawn(async move {
-                let _ = out.send(&AgentEvent::SessionBound(sid)).await;
-                if let Some(mut rx) = rx {
-                    while let Some(ev) = rx.recv().await {
-                        if out.send(&ev).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                let _ = out.end();
-            });
-            Ok(())
-        }
-
-        async fn start_turn(
-            &self,
-            turn: TurnRequest,
-        ) -> zpf_sdk::Result<WitResult<String, String>> {
-            let seq = self.ctrl.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let turn_id = format!("turn-{seq}");
-            self.ctrl.emit(AgentEvent::TurnStarted(turn_id.clone()));
-            self.ctrl.emit(AgentEvent::TextDelta(TextChunkEvent {
-                turn_id: turn_id.clone(),
-                subagent_id: None,
-                delta: format!("reply:{}:{turn_id}", turn.prompt),
-            }));
-            self.ctrl.emit(AgentEvent::TurnCompleted(TurnTerminalEvent {
-                turn_id: turn_id.clone(),
-                summary: Some(format!("done:{turn_id}")),
-                error: None,
-                interrupted: false,
-            }));
-            Ok(WitResult::Ok(turn_id))
-        }
-
-        async fn steer_turn(
-            &self,
-            _turn_id: String,
-            _message: String,
-            _attachments: Vec<AttachmentItem>,
-        ) -> zpf_sdk::Result<WitResult<(), String>> {
-            Ok(WitResult::Ok(()))
-        }
-
-        async fn interrupt_turn(
-            &self,
-            _turn_id: String,
-            _force: bool,
-        ) -> zpf_sdk::Result<WitResult<(), String>> {
-            Ok(WitResult::Ok(()))
-        }
-
-        async fn respond_permission(
-            &self,
-            _request_id: String,
-            _reply: PermissionReply,
-        ) -> zpf_sdk::Result<WitResult<(), String>> {
-            Ok(WitResult::Ok(()))
-        }
-
-        async fn respond_user_input(
-            &self,
-            _request_id: String,
-            _answers_json: String,
-        ) -> zpf_sdk::Result<WitResult<(), String>> {
-            Ok(WitResult::Ok(()))
-        }
-
-        async fn update_options(
-            &self,
-            _patch: OptionPatch,
-        ) -> zpf_sdk::Result<WitResult<OptionUpdateOutcome, String>> {
-            let outcome = *self.ctrl.update_outcome.lock().unwrap();
-            Ok(WitResult::Ok(outcome))
-        }
-
-        async fn compact(
-            &self,
-            _instructions: Option<String>,
-        ) -> zpf_sdk::Result<WitResult<(), String>> {
-            Ok(WitResult::Ok(()))
-        }
-
-        async fn stop_subagent(
-            &self,
-            _subagent_id: String,
-        ) -> zpf_sdk::Result<WitResult<(), String>> {
-            Ok(WitResult::Ok(()))
-        }
-
-        async fn health_check(&self) -> zpf_sdk::Result<SessionHealth> {
-            Ok(SessionHealth {
-                alive: self.ctrl.alive.load(Ordering::SeqCst),
-                busy: self.ctrl.busy.load(Ordering::SeqCst),
-                has_active_background_work: self.ctrl.has_background_work.load(Ordering::SeqCst),
-                pending_permission_count: self.ctrl.pending_permissions.load(Ordering::SeqCst),
-            })
-        }
-
-        async fn close(&self) -> zpf_sdk::Result<WitResult<(), String>> {
-            self.ctrl.close_count.fetch_add(1, Ordering::SeqCst);
-            self.ctrl.alive.store(false, Ordering::SeqCst);
-            if let Some(tx) = self.ctrl.event_tx.lock().unwrap().take() {
-                let _ = tx.send(AgentEvent::SessionEnded(None));
-            }
-            Ok(WitResult::Ok(()))
-        }
-    }
-
-    fn spawn_mock_session(
-        opens: &Arc<AtomicUsize>,
-        outcome: OptionUpdateOutcome,
-        bg_work: bool,
-    ) -> (AgentSession, MockSessionControl) {
-        let idx = opens.fetch_add(1, Ordering::SeqCst) + 1;
-        let (ctrl, rx) = MockSessionControl::new(outcome);
-        ctrl.has_background_work.store(bg_work, Ordering::SeqCst);
-        let session = AgentSession::local(MockWarmSession {
-            ctrl: ctrl.clone(),
-            event_rx: StdMutex::new(Some(rx)),
-            session_id: format!("mock-sess-{idx}"),
-        });
-        (session, ctrl)
-    }
-
-    fn sample_open_spec() -> SessionOpenSpec {
-        SessionOpenSpec {
-            cwd: "/workspace/demo".into(),
-            stage_dir: "/tmp/zf-stage-1".into(),
-            model: "claude-sonnet-4-5".into(),
-            reasoning_effort: Some("medium".into()),
-            permission_mode: Some("default".into()),
-            interaction_mode: InteractionMode::Default,
-            extra_options: Vec::new(),
-            binary_path: Some("/usr/local/bin/claude".into()),
-            extra_args: vec!["--flag".into()],
-            system_prompt: "系统提示，路径 /tmp/zf-stage-1/skills/SKILL.md".into(),
-            env: vec![
-                EnvPair {
-                    key: "ANTHROPIC_API_KEY".into(),
-                    value: "k1".into(),
-                },
-                EnvPair {
-                    key: "ZF_RUN_TOKEN".into(),
-                    value: "tok-ephemeral-1".into(),
-                },
-                EnvPair {
-                    key: "ZF_STAGE_DIR".into(),
-                    value: "/tmp/zf-stage-1".into(),
-                },
-            ],
-            mcp_servers: vec![McpServerSpec {
-                id: "zeroflow-ui".into(),
-                transport: McpTransport::Stdio,
-                command: Some("/usr/bin/zf".into()),
-                args: vec!["ui-mcp".into()],
-                url: None,
-                headers: Vec::new(),
-                env: vec![EnvPair {
-                    key: "ZF_RUN_TOKEN".into(),
-                    value: "tok-ephemeral-1".into(),
-                }],
-                priority: true,
-            }],
-            hooks: vec![HookSpec {
-                event: HookEventKind::PreToolUse,
-                matcher: Some("*".into()),
-                command: "/usr/bin/zf".into(),
-                args: vec!["hook".into(), "pre-tool".into()],
-                timeout_secs: 5,
-            }],
-            skill_roots: vec![SkillRootSpec {
-                id: "zeroflow-skills".into(),
-                root_dir: "/tmp/zf-stage-1/skills/flat".into(),
-                plugin_dir: "/tmp/zf-stage-1/skills/plugin".into(),
-            }],
-            tool_policy: ToolPolicySpec {
-                allow_shell: true,
-                allow_file_write: true,
-                allowed_tools: vec!["Read".into(), "Bash".into()],
-                disallowed_tools: vec!["AskUserQuestion".into()],
-                zf_bin_path: "/usr/bin/zf".into(),
-            },
-            resume_session_id: None,
-        }
-    }
-
-    #[test]
-    fn compute_stage_fingerprint_is_deterministic_and_sensitive_to_isolation_changes() {
-        let base = sample_open_spec();
-        let fp_base = compute_stage_fingerprint(&base);
-
-        // 变更易变 temp stage_dir、ZF_RUN_TOKEN 与重排 env / allowed_tools 不应破坏指纹命中
-        let mut same_logical = base.clone();
-        same_logical.stage_dir = "/tmp/zf-stage-2".into();
-        same_logical.system_prompt = "系统提示，路径 /tmp/zf-stage-2/skills/SKILL.md".into();
-        same_logical.skill_roots[0].root_dir = "/tmp/zf-stage-2/skills/flat".into();
-        same_logical.skill_roots[0].plugin_dir = "/tmp/zf-stage-2/skills/plugin".into();
-        same_logical.env.reverse();
-        for kv in &mut same_logical.env {
-            if kv.key == "ZF_RUN_TOKEN" {
-                kv.value = "tok-ephemeral-2".into();
-            } else if kv.key == "ZF_STAGE_DIR" {
-                kv.value = "/tmp/zf-stage-2".into();
-            }
-        }
-        same_logical.mcp_servers[0].env[0].value = "tok-ephemeral-2".into();
-        same_logical.tool_policy.allowed_tools.reverse();
-        same_logical.resume_session_id = Some("vendor-sess-99".into());
-        same_logical.model = "claude-opus-4-6".into();
-        assert_eq!(
-            compute_stage_fingerprint(&same_logical),
-            fp_base,
-            "易变临时路径/令牌与动态选项变化不应改变 stage_fingerprint"
-        );
-
-        // 任意核心隔离配置变动均应改变指纹
-        let mut diff_cwd = base.clone();
-        diff_cwd.cwd = "/workspace/other".into();
-        assert_ne!(compute_stage_fingerprint(&diff_cwd), fp_base);
-
-        let mut diff_bin = base.clone();
-        diff_bin.binary_path = Some("/opt/claude".into());
-        assert_ne!(compute_stage_fingerprint(&diff_bin), fp_base);
-
-        let mut diff_mcp = base.clone();
-        diff_mcp.mcp_servers.clear();
-        assert_ne!(compute_stage_fingerprint(&diff_mcp), fp_base);
-
-        let mut diff_hook = base.clone();
-        diff_hook.hooks.clear();
-        assert_ne!(compute_stage_fingerprint(&diff_hook), fp_base);
-
-        let mut diff_policy = base.clone();
-        diff_policy.tool_policy.allow_shell = false;
-        assert_ne!(compute_stage_fingerprint(&diff_policy), fp_base);
-
-        let mut diff_prompt = base.clone();
-        diff_prompt.system_prompt = "新系统提示词".into();
-        assert_ne!(compute_stage_fingerprint(&diff_prompt), fp_base);
-
-        let mut diff_env = base.clone();
-        diff_env.env[0].value = "k2".into();
-        assert_ne!(compute_stage_fingerprint(&diff_env), fp_base);
-    }
-
-    #[tokio::test]
-    async fn warm_pool_reuses_same_fingerprint_and_protects_background_work_from_reaping() {
-        let pool = WarmSessionPool::new(Duration::from_secs(600), 2);
-        let key1 = SessionPoolKey::new("f1", "orchestrator", "claude-code");
-        let opens = Arc::new(AtomicUsize::new(0));
-        let ctrl_slot: Arc<StdMutex<Option<MockSessionControl>>> = Arc::new(StdMutex::new(None));
-
-        let opens_1 = Arc::clone(&opens);
-        let ctrl_slot_1 = Arc::clone(&ctrl_slot);
-        let h1 = pool
-            .acquire_or_open(key1.clone(), "fp-a".into(), async move {
-                let (sess, ctrl) =
-                    spawn_mock_session(&opens_1, OptionUpdateOutcome::AppliedLive, false);
-                *ctrl_slot_1.lock().unwrap() = Some(ctrl);
-                Ok(sess)
-            })
-            .await
-            .unwrap();
-        assert!(!h1.reused);
-        pool.mark_idle(&key1, Instant::now() - Duration::from_secs(900))
-            .await;
-
-        // 同指纹第二次获取应零冷启复用
-        let opens_2 = Arc::clone(&opens);
-        let h2 = pool
-            .acquire_or_open(key1.clone(), "fp-a".into(), async move {
-                let (sess, _) =
-                    spawn_mock_session(&opens_2, OptionUpdateOutcome::AppliedLive, false);
-                Ok(sess)
-            })
-            .await
-            .unwrap();
-        assert!(h2.reused);
-        assert_eq!(opens.load(Ordering::SeqCst), 1);
-        assert_eq!(h1.generation, h2.generation);
-
-        // 活跃后台服务绝不被 Idle Reaper 误杀
-        let ctrl = ctrl_slot.lock().unwrap().clone().unwrap();
-        ctrl.has_background_work.store(true, Ordering::SeqCst);
-        pool.mark_idle(&key1, Instant::now() - Duration::from_secs(900))
-            .await;
-        assert_eq!(pool.reap_idle_once(Instant::now()).await, 0);
-        assert_eq!(ctrl.close_count.load(Ordering::SeqCst), 0);
-
-        // 后台服务结束后正常回收
-        ctrl.has_background_work.store(false, Ordering::SeqCst);
-        assert_eq!(pool.reap_idle_once(Instant::now()).await, 1);
-        assert_eq!(ctrl.close_count.load(Ordering::SeqCst), 1);
-        assert!(pool.is_empty());
-    }
-
-    #[tokio::test]
-    async fn warm_pool_rebuilds_cleanly_when_stage_fingerprint_changes() {
-        let pool = WarmSessionPool::default();
-        let key = SessionPoolKey::new("f-fp", "orchestrator", "claude-code");
-        let opens = Arc::new(AtomicUsize::new(0));
-        let first_ctrl: Arc<StdMutex<Option<MockSessionControl>>> = Arc::new(StdMutex::new(None));
-
-        let opens_1 = Arc::clone(&opens);
-        let ctrl_1 = Arc::clone(&first_ctrl);
-        let h1 = pool
-            .acquire_or_open(key.clone(), "fp-v1".into(), async move {
-                let (sess, ctrl) =
-                    spawn_mock_session(&opens_1, OptionUpdateOutcome::AppliedLive, false);
-                *ctrl_1.lock().unwrap() = Some(ctrl);
-                Ok(sess)
-            })
-            .await
-            .unwrap();
-        pool.mark_idle(&key, Instant::now()).await;
-
-        let opens_2 = Arc::clone(&opens);
-        let h2 = pool
-            .acquire_or_open(key.clone(), "fp-v2".into(), async move {
-                let (sess, _) =
-                    spawn_mock_session(&opens_2, OptionUpdateOutcome::AppliedLive, false);
-                Ok(sess)
-            })
-            .await
-            .unwrap();
-
-        assert!(!h2.reused);
-        assert_ne!(h1.generation, h2.generation);
-        assert_eq!(opens.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            first_ctrl
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .close_count
-                .load(Ordering::SeqCst),
-            1,
-            "指纹变更重建前必须平滑关闭旧句柄"
-        );
-    }
-
-    #[tokio::test]
-    async fn warm_pool_defers_requires_restart_while_busy_and_closes_when_idle() {
-        let pool = WarmSessionPool::default();
-        let key = SessionPoolKey::new("f-opt", "orchestrator", "agy");
-        let opens = Arc::new(AtomicUsize::new(0));
-        let ctrl_1_slot: Arc<StdMutex<Option<MockSessionControl>>> = Arc::new(StdMutex::new(None));
-
-        let opens_1 = Arc::clone(&opens);
-        let c1 = Arc::clone(&ctrl_1_slot);
-        let h1 = pool
-            .acquire_or_open(key.clone(), "fp-opt".into(), async move {
-                let (sess, ctrl) =
-                    spawn_mock_session(&opens_1, OptionUpdateOutcome::RequiresRestart, false);
-                *c1.lock().unwrap() = Some(ctrl);
-                Ok(sess)
-            })
-            .await
-            .unwrap();
-
-        let patch = OptionPatch {
-            model: None,
-            reasoning_effort: None,
-            permission_mode: Some("dangerously-skip-permissions".into()),
-            interaction_mode: None,
-            extra_options: Vec::new(),
-        };
-
-        // 忙碌状态下返回 RequiresRestart：不得中途强杀，应延迟到 mark_idle 自动回收
-        let outcome = pool.apply_options(&key, patch.clone()).await.unwrap();
-        assert_eq!(outcome, OptionUpdateOutcome::RequiresRestart);
-        let ctrl1 = ctrl_1_slot.lock().unwrap().clone().unwrap();
-        assert_eq!(ctrl1.close_count.load(Ordering::SeqCst), 0);
-
-        // 回合完成进入空闲时自动平滑关闭并摘除
-        let recycled = pool.mark_idle(&key, Instant::now()).await;
-        assert!(recycled, "挂起 pending_restart 的会话在空闲时应自动回收");
-        assert_eq!(ctrl1.close_count.load(Ordering::SeqCst), 1);
-        assert!(pool.is_empty());
-
-        // 下一轮获取自动新建第二代句柄
-        let opens_2 = Arc::clone(&opens);
-        let ctrl_2_slot: Arc<StdMutex<Option<MockSessionControl>>> = Arc::new(StdMutex::new(None));
-        let c2 = Arc::clone(&ctrl_2_slot);
-        let h2 = pool
-            .acquire_or_open(key.clone(), "fp-opt".into(), async move {
-                let (sess, ctrl) =
-                    spawn_mock_session(&opens_2, OptionUpdateOutcome::RequiresRestart, false);
-                *c2.lock().unwrap() = Some(ctrl);
-                Ok(sess)
-            })
-            .await
-            .unwrap();
-        assert_ne!(h1.generation, h2.generation);
-        pool.mark_idle(&key, Instant::now()).await;
-
-        // 空闲状态下返回 RequiresRestart：立即关闭摘除
-        let outcome_idle = pool.apply_options(&key, patch).await.unwrap();
-        assert_eq!(outcome_idle, OptionUpdateOutcome::RequiresRestart);
-        let ctrl2 = ctrl_2_slot.lock().unwrap().clone().unwrap();
-        assert_eq!(ctrl2.close_count.load(Ordering::SeqCst), 1);
-        assert!(pool.is_empty());
-    }
-
-    #[tokio::test]
-    async fn warm_pool_applies_live_and_next_turn_options_without_restart() {
-        let pool = WarmSessionPool::default();
-        let key = SessionPoolKey::new("f-live", "orchestrator", "claude-code");
-        let opens = Arc::new(AtomicUsize::new(0));
-        let ctrl_slot: Arc<StdMutex<Option<MockSessionControl>>> = Arc::new(StdMutex::new(None));
-
-        let opens_1 = Arc::clone(&opens);
-        let c1 = Arc::clone(&ctrl_slot);
-        let _h1 = pool
-            .acquire_or_open(key.clone(), "fp-live".into(), async move {
-                let (sess, ctrl) =
-                    spawn_mock_session(&opens_1, OptionUpdateOutcome::AppliedLive, false);
-                *c1.lock().unwrap() = Some(ctrl);
-                Ok(sess)
-            })
-            .await
-            .unwrap();
-        pool.mark_idle(&key, Instant::now()).await;
-
-        let ctrl = ctrl_slot.lock().unwrap().clone().unwrap();
-        let patch = OptionPatch {
-            model: Some("claude-opus-4-6".into()),
-            reasoning_effort: Some("high".into()),
-            permission_mode: None,
-            interaction_mode: None,
-            extra_options: Vec::new(),
-        };
-        assert_eq!(
-            pool.apply_options(&key, patch.clone()).await.unwrap(),
-            OptionUpdateOutcome::AppliedLive
-        );
-        *ctrl.update_outcome.lock().unwrap() = OptionUpdateOutcome::ApplyOnNextTurn;
-        assert_eq!(
-            pool.apply_options(&key, patch).await.unwrap(),
-            OptionUpdateOutcome::ApplyOnNextTurn
-        );
-        assert_eq!(ctrl.close_count.load(Ordering::SeqCst), 0);
-        assert_eq!(pool.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn warm_pool_reaps_by_lru_and_protects_pending_permissions() {
-        let pool = WarmSessionPool::new(Duration::from_secs(600), 2);
-        let opens = Arc::new(AtomicUsize::new(0));
-        let now = Instant::now();
-
-        let k1 = SessionPoolKey::new("f1", "orchestrator", "claude");
-        let k2 = SessionPoolKey::new("f2", "orchestrator", "claude");
-        let k3 = SessionPoolKey::new("f3", "orchestrator", "claude");
-
-        let mut ctrls = Vec::new();
-        for (k, age_secs) in [(&k1, 300u64), (&k2, 200u64), (&k3, 100u64)] {
-            let opens_i = Arc::clone(&opens);
-            let slot: Arc<StdMutex<Option<MockSessionControl>>> = Arc::new(StdMutex::new(None));
-            let slot_i = Arc::clone(&slot);
-            pool.acquire_or_open(k.clone(), "fp".into(), async move {
-                let (sess, ctrl) =
-                    spawn_mock_session(&opens_i, OptionUpdateOutcome::AppliedLive, false);
-                *slot_i.lock().unwrap() = Some(ctrl);
-                Ok(sess)
-            })
-            .await
-            .unwrap();
-            pool.mark_idle(k, now - Duration::from_secs(age_secs)).await;
-            ctrls.push(slot.lock().unwrap().clone().unwrap());
-        }
-
-        // 最老的 k1 处于待审批状态，LRU 应跳过 k1 并淘汰次老的 k2
-        ctrls[0].pending_permissions.store(1, Ordering::SeqCst);
-        let reaped = pool.reap_idle_once(now).await;
-        assert_eq!(reaped, 1);
-        assert_eq!(ctrls[0].close_count.load(Ordering::SeqCst), 0, "待审批会话绝不可被回收");
-        assert_eq!(ctrls[1].close_count.load(Ordering::SeqCst), 1, "应按 LRU 淘汰次老空闲会话 k2");
-        assert_eq!(ctrls[2].close_count.load(Ordering::SeqCst), 0, "最新空闲会话 k3 应保留");
-        assert_eq!(pool.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn warm_pool_evicts_dead_and_closes_flow_sessions() {
-        let pool = WarmSessionPool::default();
-        let opens = Arc::new(AtomicUsize::new(0));
-        let k_a = SessionPoolKey::new("flow-1", "orchestrator", "claude");
-        let k_b = SessionPoolKey::new("flow-1", "node-a", "codex");
-        let k_other = SessionPoolKey::new("flow-2", "orchestrator", "claude");
-
-        for k in [&k_a, &k_b, &k_other] {
-            let opens_i = Arc::clone(&opens);
-            pool.acquire_or_open(k.clone(), "fp".into(), async move {
-                let (sess, _) =
-                    spawn_mock_session(&opens_i, OptionUpdateOutcome::AppliedLive, false);
-                Ok(sess)
-            })
-            .await
-            .unwrap();
-            pool.mark_idle(k, Instant::now()).await;
-        }
-        assert_eq!(pool.len(), 3);
-
-        assert!(pool.evict_dead(&k_a).await);
-        assert!(!pool.evict_dead(&k_a).await);
-        assert_eq!(pool.len(), 2);
-
-        let closed = pool.close_flow_sessions("flow-1").await;
-        assert_eq!(closed, 1);
-        assert_eq!(pool.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn warm_pool_multiplexes_single_events_stream_across_sequential_turns() {
-        let pool = WarmSessionPool::default();
-        let key = SessionPoolKey::new("f-multi", "orchestrator", "claude");
-        let opens = Arc::new(AtomicUsize::new(0));
-        let ctrl_slot: Arc<StdMutex<Option<MockSessionControl>>> = Arc::new(StdMutex::new(None));
-
-        // 第 1 轮
-        let opens_1 = Arc::clone(&opens);
-        let c1 = Arc::clone(&ctrl_slot);
-        let h1 = pool
-            .acquire_or_open(key.clone(), "fp-m".into(), async move {
-                let (sess, ctrl) =
-                    spawn_mock_session(&opens_1, OptionUpdateOutcome::AppliedLive, false);
-                *c1.lock().unwrap() = Some(ctrl);
-                Ok(sess)
-            })
-            .await
-            .unwrap();
-
-        let mut sub1 = h1.subscribe_events();
-        let turn1 = match h1
-            .session
-            .start_turn(
-                TurnRequest {
-                    prompt: "hello-1".into(),
-                    attachments: Vec::new(),
-                    model_override: None,
-                    reasoning_effort_override: None,
-                    permission_mode_override: None,
-                    interaction_mode_override: None,
-                    system_note: None,
-                },
-                InvokeOpts::default(),
-            )
-            .await
-            .unwrap()
-        {
-            WitResult::Ok(tid) => tid,
-            WitResult::Err(e) => panic!("turn 1 failed: {e}"),
-        };
-        let mut text1 = String::new();
-        while let Some(ev) = sub1.recv().await {
-            if let PoolSessionEvent::Event(agent_ev) = ev {
-                match agent_ev {
-                    AgentEvent::TextDelta(c) => text1.push_str(&c.delta),
-                    AgentEvent::TurnCompleted(t) if t.turn_id == turn1 => break,
-                    _ => {}
-                }
-            }
-        }
-        drop(sub1);
-        assert_eq!(text1, "reply:hello-1:turn-1");
-        assert_eq!(h1.bound_vendor_session_id().as_deref(), Some("mock-sess-1"));
-        pool.finish_turn(&key, h1.generation, Instant::now()).await;
-
-        // 第 2 轮复用同一持久 events() 流
-        let opens_2 = Arc::clone(&opens);
-        let h2 = pool
-            .acquire_or_open(key.clone(), "fp-m".into(), async move {
-                let (sess, _) =
-                    spawn_mock_session(&opens_2, OptionUpdateOutcome::AppliedLive, false);
-                Ok(sess)
-            })
-            .await
-            .unwrap();
-        assert!(h2.reused);
-        assert_eq!(h2.generation, h1.generation);
-        let mut sub2 = h2.subscribe_events();
-        let turn2 = match h2
-            .session
-            .start_turn(
-                TurnRequest {
-                    prompt: "hello-2".into(),
-                    attachments: Vec::new(),
-                    model_override: None,
-                    reasoning_effort_override: None,
-                    permission_mode_override: None,
-                    interaction_mode_override: None,
-                    system_note: None,
-                },
-                InvokeOpts::default(),
-            )
-            .await
-            .unwrap()
-        {
-            WitResult::Ok(tid) => tid,
-            WitResult::Err(e) => panic!("turn 2 failed: {e}"),
-        };
-        let mut text2 = String::new();
-        while let Some(ev) = sub2.recv().await {
-            if let PoolSessionEvent::Event(agent_ev) = ev {
-                match agent_ev {
-                    AgentEvent::TextDelta(c) => text2.push_str(&c.delta),
-                    AgentEvent::TurnCompleted(t) if t.turn_id == turn2 => break,
-                    _ => {}
-                }
-            }
-        }
-        assert_eq!(text2, "reply:hello-2:turn-2");
-        let ctrl = ctrl_slot.lock().unwrap().clone().unwrap();
-        assert_eq!(
-            ctrl.events_open_count.load(Ordering::SeqCst),
-            1,
-            "多轮复用只允许调用一次 events() 持久化事件流"
-        );
-    }
-
-    #[tokio::test]
-    async fn spawn_idle_reaper_stops_cleanly_on_drop() {
-        let pool = Arc::new(WarmSessionPool::default());
-        let guard = WarmSessionPool::spawn_idle_reaper_with_interval(
-            Arc::clone(&pool),
-            Duration::from_secs(3600),
-        );
-        drop(guard);
-        assert!(pool.is_empty());
-    }
-
-    #[tokio::test]
-    async fn warm_pool_cancel_in_drop_releases_busy_slot_and_mismatch_evicts_stale_binding() {
-        let pool = Arc::new(WarmSessionPool::default());
-        let key = SessionPoolKey::new("f-cancel", "clarify", "stub");
-        let opens = Arc::new(AtomicUsize::new(0));
-        let ctrl_slot: Arc<StdMutex<Option<MockSessionControl>>> = Arc::new(StdMutex::new(None));
-
-        let opens_1 = Arc::clone(&opens);
-        let c1 = Arc::clone(&ctrl_slot);
-        let h1 = pool
-            .acquire_or_open(key.clone(), "fp-c".into(), async move {
-                let (sess, ctrl) =
-                    spawn_mock_session(&opens_1, OptionUpdateOutcome::AppliedLive, false);
-                *c1.lock().unwrap() = Some(ctrl);
-                Ok(sess)
-            })
-            .await
-            .unwrap();
-        pool.mark_turn_started(&key, h1.generation, "turn-stalled".into());
-
-        // 模拟调用方 Future 被 timeout 丢弃：同步摘除忙碌槽位，允许下一次立即重新获取
-        assert!(pool.cancel_and_evict_generation_in_drop(
-            &key,
-            h1.generation,
-            Some("turn-stalled".into())
-        ));
-        assert!(pool.is_empty());
-
-        let opens_2 = Arc::clone(&opens);
-        let h2 = pool
-            .acquire_or_open(key.clone(), "fp-c".into(), async move {
-                let (sess, _) =
-                    spawn_mock_session(&opens_2, OptionUpdateOutcome::AppliedLive, false);
-                Ok(sess)
-            })
-            .await
-            .unwrap();
-        assert_ne!(h1.generation, h2.generation);
-        // 消费一次事件流确保 SessionBound("mock-sess-2") 已落入 dispatcher
-        let mut sub = h2.subscribe_events();
-        let _ = sub.recv().await;
-        drop(sub);
-        pool.finish_turn(&key, h2.generation, Instant::now()).await;
-
-        // 相同 resume_session_id 兼容保留，请求 None（FreshFullHandoff）或不同 ID 则摘除防时间倒流
-        assert!(!pool.evict_if_session_mismatch(&key, Some("mock-sess-2")).await);
-        assert_eq!(pool.len(), 1);
-        assert!(pool.evict_if_session_mismatch(&key, None).await);
-        assert!(pool.is_empty());
-    }
-}
+#[path = "session_pool_tests.rs"]
+mod tests;

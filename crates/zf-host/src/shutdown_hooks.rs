@@ -8,7 +8,8 @@ use std::time::Duration;
 
 type PreShutdownHook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
-const PRE_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// 停机前单阶段排空上限：高于单会话 5s RPC 超时，留出关闭收敛余量。
+const PRE_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// 宿主停机前协调器（不持有 `Arc<ZeroFlowZpfHost>`，零引用环）。
 #[derive(Default)]

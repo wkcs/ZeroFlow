@@ -95,10 +95,14 @@ impl TurnStreamAccumulator {
     }
 
     /// 消费单条通用 v3 `AgentEvent`（仅处理主回合事件，子代理嵌套帧留由后续任务独立路由）。
-    pub fn handle_common_event<F>(&mut self, ev: &AgentEvent, emit: &F)
+    /// 若 `expected_turn_id` 非空，携有不同非空 `turn_id` 的跨回合陈旧事件会在修改状态前被丢弃。
+    pub fn handle_common_event<F>(&mut self, expected_turn_id: &str, ev: &AgentEvent, emit: &F)
     where
         F: Fn(&str, Option<String>, Option<String>, Option<String>, Option<bool>, String),
     {
+        if crate::watchdog::is_mismatched_turn_event(ev, expected_turn_id) {
+            return;
+        }
         match ev {
             AgentEvent::SessionBound(sid) => {
                 self.vendor_session_id = Some(sid.clone());
@@ -602,5 +606,70 @@ pub(crate) async fn finalize_pooled_turn(
         warm_pool
             .finish_turn(&handle.key, handle.generation, Instant::now())
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zf_contracts::zeroflow_runtime::types::{TextChunkEvent, ToolStartedEvent, TurnTerminalEvent};
+
+    #[test]
+    fn accumulator_ignores_mismatched_turn_events() {
+        let mut acc = TurnStreamAccumulator::new(None, true);
+        let emitted = std::cell::RefCell::new(Vec::new());
+        let emit = |role: &str,
+                    _call_id: Option<String>,
+                    _name: Option<String>,
+                    _input: Option<String>,
+                    _is_err: Option<bool>,
+                    content: String| {
+            emitted.borrow_mut().push((role.to_string(), content));
+        };
+        acc.handle_common_event(
+            "turn-2",
+            &AgentEvent::TextDelta(TextChunkEvent {
+                turn_id: "turn-1".into(),
+                subagent_id: None,
+                delta: "stale-text".into(),
+            }),
+            &emit,
+        );
+        acc.handle_common_event(
+            "turn-2",
+            &AgentEvent::ToolStarted(ToolStartedEvent {
+                turn_id: "turn-1".into(),
+                subagent_id: None,
+                call_id: "c-stale".into(),
+                spec_json: "Read:a.rs".into(),
+            }),
+            &emit,
+        );
+        acc.handle_common_event(
+            "turn-2",
+            &AgentEvent::TurnFailed(TurnTerminalEvent {
+                turn_id: "turn-1".into(),
+                summary: None,
+                error: Some("stale-err".into()),
+                interrupted: false,
+            }),
+            &emit,
+        );
+        assert!(acc.reply.is_empty());
+        assert!(acc.recorded_tools.is_empty());
+        assert!(acc.runtime_failure.is_none());
+        assert!(emitted.borrow().is_empty());
+
+        acc.handle_common_event(
+            "turn-2",
+            &AgentEvent::TextDelta(TextChunkEvent {
+                turn_id: "turn-2".into(),
+                subagent_id: None,
+                delta: "fresh-text".into(),
+            }),
+            &emit,
+        );
+        assert_eq!(acc.reply, "fresh-text");
+        assert_eq!(emitted.borrow().len(), 1);
     }
 }

@@ -141,6 +141,11 @@ enum StubAction {
         tool_output: String,
         error: String,
     },
+    /// 静默断开事件流（可选发射部分文本后直接 EOF，不发送 `TurnCompleted`/`TurnFailed`/`SessionEnded`）。
+    SilentEof {
+        session_id: String,
+        partial_reply: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -455,6 +460,22 @@ impl AgentSessionResource for RecordingStubSession {
                         error: Some(error),
                         interrupted: false,
                     }));
+                }
+                StubAction::SilentEof {
+                    session_id,
+                    partial_reply,
+                } => {
+                    *bound_slot.lock().unwrap() = Some(session_id.clone());
+                    emit(AgentEvent::SessionBound(session_id));
+                    if let Some(delta) = partial_reply {
+                        emit(AgentEvent::TextDelta(TextChunkEvent {
+                            turn_id: tid,
+                            subagent_id: None,
+                            delta,
+                        }));
+                    }
+                    // 直接丢弃 event_tx 模拟底层静默 EOF（无终态事件、无 SessionEnded）
+                    drop(event_tx.lock().unwrap().take());
                 }
             }
             busy.store(false, Ordering::SeqCst);
@@ -2816,6 +2837,76 @@ async fn plain_chat_mounts_zeroflow_ui_mcp_zf_path_skill_and_disallows_native_as
             && call.system_prompt.contains("zf_permission_request"),
         "普通对话系统提示词应包含 zf-chat 与 zf_ask/zf_permission_request 引导，实际:\n{}",
         call.system_prompt
+    );
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn plain_chat_silent_eof_fails_cleanly_and_evicts_session() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-plain-silent-eof-1";
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let env = new_plain_chat_test_env("plain-silent-eof", flow_id, snapshots).await;
+
+    push_action(
+        "stub-a",
+        StubAction::SilentEof {
+            session_id: "plain-eof-sess-1".into(),
+            partial_reply: Some("半截输出".into()),
+        },
+    );
+    let rec = env
+        .orch
+        .chat_with_plain_runtime(flow_id, "测试静默断流", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+    let meta: serde_json::Value =
+        serde_json::from_str(&rec.metadata_json).expect("解析静默 EOF metadata_json");
+    assert_eq!(rec.role, "system", "静默 EOF 不得记为正常 assistant 回复");
+    assert_eq!(
+        meta.get("exit_status").and_then(|v| v.as_str()),
+        Some("failed"),
+        "静默 EOF 必须标记 exit_status=failed，实际: {}",
+        meta
+    );
+    assert_eq!(
+        meta.get("is_error").and_then(|v| v.as_bool()),
+        Some(true),
+        "静默 EOF 必须标记 is_error=true，实际: {}",
+        meta
+    );
+    assert!(
+        meta.get("error_message")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.contains("未收到正常完成信号")),
+        "静默 EOF 应写入明确断流错误信息，实际: {}",
+        meta
+    );
+
+    // 下一轮应重建全新会话而非复用或续接已断流句柄
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "plain-eof-sess-2".into(),
+            reply: "RECOVERY_OK".into(),
+        },
+    );
+    let rec2 = env
+        .orch
+        .chat_with_plain_runtime(flow_id, "断流后继续", &[], Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(rec2.role, "assistant");
+    assert_eq!(rec2.content, "RECOVERY_OK");
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1].resume_session_id.is_none(),
+        "断流失败轮次不得提交会话句柄，实际 resume_session_id={:?}",
+        calls[1].resume_session_id
     );
 
     env.shutdown().await;

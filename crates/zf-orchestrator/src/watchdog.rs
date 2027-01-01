@@ -1,5 +1,7 @@
 //! 会话事件流消费循环：仅响应主动取消与事件流错误，不施加任何执行时长或失活超时限制。
 
+use std::time::Duration;
+
 use thiserror::Error;
 use tokio::sync::watch;
 use zf_contracts::zeroflow_runtime::adapter::AgentSession;
@@ -8,6 +10,42 @@ use zpf_sdk::contract::TypedReceiver;
 use zpf_sdk::InvokeOpts;
 
 use crate::session_pool::{PoolEventSubscription, PoolSessionEvent};
+
+/// 优雅中断单次 RPC 超时上限：避免失联或卡死子进程无限阻塞取消路径。
+const INTERRUPT_TURN_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn interrupt_turn_with_timeout(session: &AgentSession, turn_id: &str) {
+    let _ = tokio::time::timeout(
+        INTERRUPT_TURN_TIMEOUT,
+        session.interrupt_turn(turn_id.to_string(), false, InvokeOpts::default()),
+    )
+    .await;
+}
+
+/// 提取回合级事件携带的 `turn_id`；会话级事件或未携带 `turn_id` 的事件返回 `None`。
+pub(crate) fn event_turn_id(ev: &AgentEvent) -> Option<&str> {
+    match ev {
+        AgentEvent::TurnStarted(tid) => Some(tid.as_str()),
+        AgentEvent::ThinkingDelta(e) | AgentEvent::TextDelta(e) => Some(e.turn_id.as_str()),
+        AgentEvent::ToolStarted(e) => Some(e.turn_id.as_str()),
+        AgentEvent::ToolFinished(e) => Some(e.turn_id.as_str()),
+        AgentEvent::PermissionRequested(e) => Some(e.turn_id.as_str()),
+        AgentEvent::UserInputRequested(e) => Some(e.turn_id.as_str()),
+        AgentEvent::SubagentStarted(e) => Some(e.turn_id.as_str()),
+        AgentEvent::SubagentUpdated(e) => Some(e.turn_id.as_str()),
+        AgentEvent::SubagentFinished(e) => Some(e.turn_id.as_str()),
+        AgentEvent::TurnCompleted(e) | AgentEvent::TurnFailed(e) => Some(e.turn_id.as_str()),
+        _ => None,
+    }
+}
+
+/// 若 `expected_turn_id` 非空，且事件携带了非空但不同的 `turn_id`，判定为跨回合陈旧事件。
+pub(crate) fn is_mismatched_turn_event(ev: &AgentEvent, expected_turn_id: &str) -> bool {
+    if expected_turn_id.is_empty() {
+        return false;
+    }
+    event_turn_id(ev).is_some_and(|tid| !tid.is_empty() && tid != expected_turn_id)
+}
 
 #[derive(Debug, Error)]
 pub enum WatchdogError {
@@ -52,9 +90,7 @@ where
     F: FnMut(&AgentEvent),
 {
     if *cancel_rx.borrow() {
-        let _ = session
-            .interrupt_turn(turn_id.to_string(), false, InvokeOpts::default())
-            .await;
+        interrupt_turn_with_timeout(session, turn_id).await;
         return Err(WatchdogError::Cancelled);
     }
     let mut cancel_closed = false;
@@ -65,9 +101,7 @@ where
                 match changed {
                     Ok(()) => {
                         if *cancel_rx.borrow() {
-                            let _ = session
-                                .interrupt_turn(turn_id.to_string(), false, InvokeOpts::default())
-                                .await;
+                            interrupt_turn_with_timeout(session, turn_id).await;
                             return Err(WatchdogError::Cancelled);
                         }
                     }
@@ -78,9 +112,7 @@ where
             }
             recv = rx.recv() => {
                 if *cancel_rx.borrow() {
-                    let _ = session
-                        .interrupt_turn(turn_id.to_string(), false, InvokeOpts::default())
-                        .await;
+                    interrupt_turn_with_timeout(session, turn_id).await;
                     return Err(WatchdogError::Cancelled);
                 }
                 match recv {
@@ -125,9 +157,7 @@ where
     F: FnMut(&AgentEvent),
 {
     if *cancel_rx.borrow() {
-        let _ = session
-            .interrupt_turn(turn_id.to_string(), false, InvokeOpts::default())
-            .await;
+        interrupt_turn_with_timeout(session, turn_id).await;
         return Err(WatchdogError::Cancelled);
     }
     let mut cancel_closed = false;
@@ -138,9 +168,7 @@ where
                 match changed {
                     Ok(()) => {
                         if *cancel_rx.borrow() {
-                            let _ = session
-                                .interrupt_turn(turn_id.to_string(), false, InvokeOpts::default())
-                                .await;
+                            interrupt_turn_with_timeout(session, turn_id).await;
                             return Err(WatchdogError::Cancelled);
                         }
                     }
@@ -151,9 +179,7 @@ where
             }
             recv = sub.recv() => {
                 if *cancel_rx.borrow() {
-                    let _ = session
-                        .interrupt_turn(turn_id.to_string(), false, InvokeOpts::default())
-                        .await;
+                    interrupt_turn_with_timeout(session, turn_id).await;
                     return Err(WatchdogError::Cancelled);
                 }
                 match recv {
@@ -170,6 +196,10 @@ where
                         return Err(WatchdogError::Stream(err));
                     }
                     Some(PoolSessionEvent::Event(ev)) => {
+                        // 在触发回调前丢弃携有不同 turn_id 的跨回合陈旧事件，避免污染当前回合
+                        if is_mismatched_turn_event(&ev, turn_id) {
+                            continue;
+                        }
                         let is_terminal = is_terminal_turn_event(&ev, turn_id);
                         on_event(&ev);
                         if is_terminal {
@@ -182,5 +212,141 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+    use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
+    use zf_contracts::zeroflow_runtime::types::{
+        AttachmentItem, OptionPatch, OptionUpdateOutcome, PermissionReply, SessionHealth,
+        TextChunkEvent, TurnRequest, TurnTerminalEvent,
+    };
+    use zpf_codec::WitResult;
+    use zpf_sdk::contract::TypedSender;
+
+    use crate::session_pool::{SessionPoolKey, WarmSessionPool};
+
+    struct DummySession {
+        event_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
+    }
+
+    #[zpf_sdk::async_trait]
+    impl AgentSessionResource for DummySession {
+        async fn events(&self, out: TypedSender<AgentEvent>) -> zpf_sdk::Result<()> {
+            let rx = self.event_rx.lock().unwrap().take();
+            out.accept();
+            tokio::spawn(async move {
+                if let Some(mut rx) = rx {
+                    while let Some(ev) = rx.recv().await {
+                        if out.send(&ev).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = out.end();
+            });
+            Ok(())
+        }
+
+        async fn start_turn(&self, _turn: TurnRequest) -> zpf_sdk::Result<WitResult<String, String>> {
+            Ok(WitResult::Ok("turn-2".into()))
+        }
+        async fn steer_turn(&self, _t: String, _m: String, _a: Vec<AttachmentItem>) -> zpf_sdk::Result<WitResult<(), String>> {
+            Ok(WitResult::Ok(()))
+        }
+        async fn interrupt_turn(&self, _t: String, _f: bool) -> zpf_sdk::Result<WitResult<(), String>> {
+            Ok(WitResult::Ok(()))
+        }
+        async fn respond_permission(&self, _r: String, _p: PermissionReply) -> zpf_sdk::Result<WitResult<(), String>> {
+            Ok(WitResult::Ok(()))
+        }
+        async fn respond_user_input(&self, _r: String, _a: String) -> zpf_sdk::Result<WitResult<(), String>> {
+            Ok(WitResult::Ok(()))
+        }
+        async fn update_options(&self, _p: OptionPatch) -> zpf_sdk::Result<WitResult<OptionUpdateOutcome, String>> {
+            Ok(WitResult::Ok(OptionUpdateOutcome::AppliedLive))
+        }
+        async fn compact(&self, _i: Option<String>) -> zpf_sdk::Result<WitResult<(), String>> {
+            Ok(WitResult::Ok(()))
+        }
+        async fn stop_subagent(&self, _s: String) -> zpf_sdk::Result<WitResult<(), String>> {
+            Ok(WitResult::Ok(()))
+        }
+        async fn health_check(&self) -> zpf_sdk::Result<SessionHealth> {
+            Ok(SessionHealth {
+                alive: true,
+                busy: false,
+                has_active_background_work: false,
+                pending_permission_count: 0,
+            })
+        }
+        async fn close(&self) -> zpf_sdk::Result<WitResult<(), String>> {
+            Ok(WitResult::Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_pooled_events_drops_mismatched_turn_events_before_callback() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pool = WarmSessionPool::default();
+        let key = SessionPoolKey::new("f-wd", "s", "rt");
+        let handle = pool
+            .acquire_or_open(key, "fp".into(), async move {
+                Ok(AgentSession::local(DummySession {
+                    event_rx: std::sync::Mutex::new(Some(rx)),
+                }))
+            })
+            .await
+            .unwrap();
+        let sub = handle.subscribe_events();
+
+        // 预先压入上一轮陈旧事件与本轮真实事件
+        tx.send(AgentEvent::TextDelta(TextChunkEvent {
+            turn_id: "turn-1".into(),
+            subagent_id: None,
+            delta: "stale".into(),
+        }))
+        .unwrap();
+        tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent {
+            turn_id: "turn-1".into(),
+            summary: Some("stale-done".into()),
+            error: None,
+            interrupted: false,
+        }))
+        .unwrap();
+        tx.send(AgentEvent::TextDelta(TextChunkEvent {
+            turn_id: "turn-2".into(),
+            subagent_id: None,
+            delta: "fresh".into(),
+        }))
+        .unwrap();
+        tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent {
+            turn_id: "turn-2".into(),
+            summary: Some("fresh-done".into()),
+            error: None,
+            interrupted: false,
+        }))
+        .unwrap();
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut seen = Vec::new();
+        drain_pooled_events_with_watchdog_cancelable(
+            &handle.session,
+            "turn-2",
+            sub,
+            cancel_rx,
+            |ev| seen.push(ev.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(seen.len(), 2, "应丢弃 turn-1 的全部事件，仅保留 turn-2 帧: {seen:?}");
+        assert!(matches!(&seen[0], AgentEvent::TextDelta(c) if c.delta == "fresh"));
+        assert!(matches!(&seen[1], AgentEvent::TurnCompleted(t) if t.turn_id == "turn-2"));
+        drop(Arc::new(tx));
     }
 }
