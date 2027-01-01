@@ -1,146 +1,93 @@
-# AGENTS.md — ZeroFlow 开发与 Modern UI 设计规范
+# AGENTS.md — ZeroFlow 仓库工程约束与设计总纲
 
-本文件定义了 ZeroFlow 仓库的协作约定、工程红线与桌面端 Modern UI 设计规范。所有后续功能开发、界面改造与代码审查均应严格遵守。
+本文件是 ZeroFlow 仓库的唯一顶层工程规则书（`CLAUDE.md` 直接引用本文件）。保持高信噪比：本文件只写全局红线、核心品味、UI 摘要与命令入口；深度细则按需查阅 `docs/design/design-system.md`、`docs/engineering/` 与 `.agents/skills/`。
 
----
-
-## 一、项目概述与工程红线
-
-- **技术架构**：Rust Workspace（`zf-contracts`、`zf-engine`、`zf-orchestrator`、`zf-store`、`zf-workbench` 等）+ Tauri v2 + React 19 + TypeScript + Vite（桌面端位于 `apps/desktop/`）。
-- **语言规范**：
-  1. 对话交流、文档与设计说明统一使用**中文**。
-  2. 新增或修改的代码注释统一使用**中文**。
-- **React Hooks 铁律**：严禁在任何提前 `return` 语句之后调用 `useState`、`useMemo`、`useCallback`、`useEffect` 等 Hook，避免条件渲染导致白屏崩溃。
-- **Git 约定**：未经用户明确要求，不要主动执行 `git push`。提交前先确认 `git status`，避免把无关草稿或临时文件混入同一笔提交。
-- **版本管理与自动发版红线**：
-  1. **单一真相源与统一入口**：ZeroFlow 全仓主版本号以根 `Cargo.toml` 的 `[workspace.package].version` 为唯一真相源，受控锁步范围包含 `Cargo.toml`、`Cargo.lock`（本地 workspace 成员包）、`apps/desktop/src-tauri/tauri.conf.json`、`apps/desktop/package.json`、`packages/zeroflow-plugin-sdk/package.json` 及动态扫描的 `plugins/*/zpf.toml`；所有版本同步、校验、`CHANGELOG.md` 写入与打 Tag 必须统一通过 `node scripts/version.mjs` 执行，**严禁手工逐个编辑版本号文件或绕过脚本直接 `git tag`**。`official-plugins/*/zfw.toml` 独立版本化，不得跟随主版本号覆盖。
-  2. **面向用户交付自动触发**：每当完成一项面向用户的新功能、Bug 修复、性能优化或可见 UI/行为改动并准备收尾提交时，**必须加载并遵循 [`.agents/skills/version-release/SKILL.md`](.agents/skills/version-release/SKILL.md)**，按「先验证并提交独立业务 commit → `node scripts/version.mjs release` 升版、写入中文 `CHANGELOG.md`、提交 `chore(release): vX.Y.Z` 并打本地 Annotated Tag `vX.Y.Z` → `node scripts/version.mjs check --tag vX.Y.Z --strict-changelog` 复核」完成闭环；纯文档（`docs:`）、纯测试（`test:`）、无用户感知内部重构及开发中 WIP 提交跳过发版。
-  3. **安全护栏**：`0.x` 开发阶段未经用户明确指令严禁升级至 `1.0.0`（破坏性变更升 `minor` 并在变更日志标明「破坏性变更」）；严禁自动执行 `git push`，仅在汇报中给出手动推送命令。
-- **Windows 子进程拉起红线（杜绝黑色命令行弹窗）**：release 版桌面端是无控制台的 GUI 进程，在 Windows 上用 `Command` 拉起 `git` / `cmd` / 运行时 CLI 等控制台程序时，若不带 `CREATE_NO_WINDOW`，系统会为每个子进程弹出黑色命令行窗口（长驻子进程期间一直停留）；该标志**不会向孙进程传递**，所以每个拉起点都必须单独设置。
-  1. 同步拉起（`std::process::Command`）统一通过 `zf_vault::proc::hidden_command(program)` 构造，禁止直接 `Command::new`；
-  2. 异步拉起（`tokio::process::Command`）统一在构造后调用 `zf_runtime_kit::proc::configure_isolated_command`，或在 `#[cfg(windows)]` 块内设置 `cmd.creation_flags(zf_vault::proc::CREATE_NO_WINDOW)`；
-  3. 每个拉起点（含 `.output()` / `.spawn()` / `.status()`）都要设置，仅测试代码（`#[cfg(test)]`）可豁免；
-  4. 该问题只在 release 安装包下可见（debug 版桌面端自带控制台，子进程会继承），macOS / Linux 开发期无法复现，新增子进程调用后必须按本条自查。
+> **资产边界声明**：`.agents/skills/` 是供**开发 ZeroFlow 仓库本身**的编程 Agent 使用的技能；`builtins/skills/`、`builtins/agents/` 与 `official-plugins/` 是 ZeroFlow **产品运行时**注入给用户工作流智能体的内置资产，二者职责完全独立，严禁混淆。
 
 ---
 
-## 二、Modern UI 设计方向（Direction）
+## 一、核心架构理念与工程品味
 
-ZeroFlow 是一款面向工程师的**沉静、精密、有呼吸感的工程工作流调度台**，完整规范见 [design-system.md](file:///Users/nick/.gemini/antigravity/worktrees/ZeroFlow/redesign_zeroflow_layout_style/docs/design/design-system.md)。
-
-- **产品定位**：本地与远端多智能体工作流编排、审批与执行工作台。
-- **气质关键词**：沉静、精密、克制、有呼吸感（calm, exact, breathable, unhurried）。
-- **世界与材质**：建筑制图桌与精密纸面仪器——柔和浅灰/深炭桌面底座托起纯净无杂线的圆角纸页，依靠 `6%` 极细发丝线、无边框浅灰凹槽与温润石墨墨色建立层次，拒绝粗灰硬框与十字分割线。
-- **唯一视觉焦点原则**：界面外壳（侧栏、桌面标题行、工具条、卡片壳）保持绝对安静；色彩与视觉丰富度只留给**真实内容与需要人介入的语义状态**（待审批/异常提醒、运行中节点脉络、工作流拓扑图、工程度量图表、Diff）。
-
-### 严禁出现的 AI Slop 与粗糙布局反模式
-
-- 禁止紫蓝/彩虹渐变背景、渐变文字、发光阴影（colored glow）、霓虹描边、毛玻璃光球（glossy blobs）。
-- 禁止在标签、标题、按钮前堆砌装饰性 Emoji（统一使用 `lucide-react` 线性图标）。
-- 禁止感叹号文案、迎宾口号（如「欢迎回来！」「立即解锁」）、无意义的 `PRO` / `New` / `Beta` 闪烁徽章。
-- 禁止在所有卡片内随意塞入毫无意义的小火花图或装饰性图标。
-- **禁止十字分割线与贴边挤压**：禁止在圆角纸页内部顶上画贯穿横线，禁止在纸页内切出带竖线+横线的二次侧轨，禁止内容容器 `padding: 0` 让卡片紧贴边缘或全宽拉扁，禁止把一切列表都硬塞进带粗灰边框的盒子里。
+- **技术栈与底座**：Rust Workspace（`zf-contracts`、`zf-runtime-kit`、`zf-store`、`zf-vault`、`zf-host`、`zf-cli`、`zf-engine`、`zf-market`、`zf-orchestrator`、`zf-bot`、`zf-usage`、`zf-workbench`）+ ZeroPluginFW v2（ZPF）+ Tauri v2 + React 19 + TypeScript + Vite（桌面端位于 `apps/desktop/`）。
+- **核心支柱（见 `docs/adr/README.md` ADR-001~012）**：
+  1. **确定性引擎与语义编排双核分离**：状态机流转、DAG 调度、环检测、Worktree 隔离、快照与客观校验 100% 由 Rust 引擎确定性执行；编排 Agent 专注对话与语义决策。
+  2. **CLI 优先 + 极简 3 工具 UI MCP**：编排与运行主干走 `zf` CLI，仅人机阻塞交互保留 `zeroflow-ui`（`zf_ask` / `zf_review_request` / `zf_permission_request`）。
+  3. **宿主真相金库 + 工作区只读镜像**：唯一真相存于 `$ZF_HOME/vaults/`，工作区 `.zeroflow/` 仅作单向镜像。
+  4. **零端口面与分层插件**：不监听任何 TCP/UDP 端口（本地用户级 IPC）；仅静态链接 3 个核心必须插件（`zf-hook-builtin`、`zf-vcs-git`、`zf-checker-builtin`），其余 `plugins/*` 动态热加载，`official-plugins/*.zfw` 独立版本化。
+- **工程品味准则**：
+  - **先修根因再加 UI**：优先更好默认值、自动检测或消除混乱状态，不为罕见边界劣化日常视图或堆砌开关与警告。
+  - **边界一次校验**：在 Tauri IPC、远端 RPC、CLI、文件反序列化入口做严格校验，内部传递强类型，避免内层层层重复防御。
+  - **不过早抽象**：单次使用的逻辑直接内联，仅在真实复用、清晰边界或显著提升可读性时提取抽象。
+  - **保护核心热路径**：启动、切换会话、发送消息、流式渲染路径不引入无必要的同步阻塞或全量重算。
+  - **不隐瞒代价**：汇报改动时用直白中文说明验证范围、引入的折中、变慢或未测试路径。
 
 ---
 
-## 三、三层 Design Tokens 与主题规范
+## 二、不可谈判的工程红线
 
-**唯一真相源**：[tokens.css](file:///Users/nick/.gemini/antigravity/worktrees/ZeroFlow/redesign_zeroflow_layout_style/apps/desktop/src/styles/tokens.css)（含 Primitive / Semantic / Density 三层令牌，以及石墨、靛紫、信号绿、暖砂工坊、北欧石板五套主题与亮/暗双模式）。
-
-- **严禁硬编码**：业务 CSS（`layout.css`、`primitives.css`、`xyflow.css`、`assistants.css`）及 TSX 内联样式中**禁止硬编码**色值（`#hex` / 语义 `rgba(...)`）与阴影（`rgba(15, 23, 42, ...)`），统一引用 CSS 变量（`--zf-bg-*`、`--zf-border-*`、`--zf-text-*`、`--zf-accent*`、`--zf-primary-*`、`--zf-ok/warn/err/info/dynamic*`、`--zf-shadow-*`）。
-- **文本三级层级**：仅使用 `--zf-text-primary`（温润深石墨，主标题/正文）、`--zf-text-secondary`（次要信息）、`--zf-text-muted` / `--zf-text-faint`（辅助说明/时间/占位），不要发明散落的中间灰。
-- **发丝线降噪与暗色景深**：亮色发丝线控制在 `6%`（`subtle`）/ `10%`（`default`）；暗色模式下依靠表面色阶（`app` < `surface` < `well` / `card` < `elevated`）与发丝线建立景深，普通卡片不加厚重阴影，仅悬浮对话框、弹出菜单、抽屉与 Modal 使用 `--zf-shadow-md` / `--zf-shadow-lg`。
-- **柔和主操作按钮与对比度底线**：默认石墨主题主操作按钮使用柔和信号蓝柔底（`--zf-primary-bg` / `--zf-primary-fg`），兼顾克制不喧宾夺主与高辨识度；所有强调与主按钮对比度必须 ≥ `4.5:1`，严禁写死 `color: #ffffff`。
-- **语义色极端克制**：琥珀（`warn`）与朱红（`err`）优先留给**待审批与异常中断**，信号蓝（`info`）用于运行中状态；已完成与常规元信息保持低饱和中性灰，避免满屏绿色边框药丸喧宾夺主。
-
----
-
-## 四、排版与中文（CJK）规范
-
-- **字体栈**：中文优先无衬线（`--zf-font-sans`：`PingFang SC`, `Noto Sans SC`, `Hiragino Sans GB`, `Microsoft YaHei`, `Inter`）搭配等宽数字与代码字体（`--zf-font-mono`：`JetBrains Mono`, `Cascadia Code`, `SFMono-Regular`）。
-- **字号阶梯与最小底线**：
-  - 使用令牌 `--zf-text-2xs`（`11px`）、`--zf-text-xs`（`12px`）、`--zf-text-sm`（`13px`）、`--zf-text-base`（`14px`）、`--zf-text-md`（`15px`）、`--zf-text-lg`（`18px`）、`--zf-text-xl`（`24px`）。
-  - **严格底线**：全站禁止低于 `11px` 的字号（禁止 `10px`、`10.5px`），确保中文笔画密集字符清晰可读。
-- **字重与样式**：
-  - 仅使用 `400`（正文）、`500`（标签/列表项/按钮）、`600`（标题/大数字/强强调）；禁止 `700`–`900` 粗黑标题。
-  - **禁止斜体**（`font-style: italic`）与大字距全大写标签（`text-transform: uppercase`）。
-- **排版细节**：
-  - `html` 显式声明 `lang="zh-Hans"` / `en`，全局启用 `line-break: strict;`，标题启用 `text-wrap: balance;`。
-  - 所有计数器、耗时、指标、版本、表格数字必须添加 `.zf-tabular`（`font-variant-numeric: tabular-nums`），避免实时刷新抖动。
-  - 中文与按钮/标签文案简洁直接，不使用句末句号；多句说明段落保留规范中文全角标点。加载态统一使用省略号 `…`（如「加载中…」「保存中…」）。
+1. **全中文规范**：对话交流、文档说明、新增/修改代码注释与 `CHANGELOG.md` 统一使用中文。
+2. **保护生产数据与运行中实例**：严禁直接拿用户真实 `$ZF_HOME` 做破坏性调试或写入测试数据；开发与预览使用隔离数据目录或高仿真 Mock。严禁按进程名 `pkill` / `killall` 误杀用户正在运行的 ZeroFlow 或 `zf daemon`，仅停止本轮自己启动并记录 PID 的子进程。
+3. **Git 与版本发版红线**：
+   - 未经用户明确要求，严禁自动执行 `git push`；提交前核查 `git status`，不混入无关草稿或临时脚本。
+   - 全仓主版本号以根 `Cargo.toml` 的 `[workspace.package].version` 为唯一真相源，受控同步范围见 `scripts/version.mjs`；**严禁手工逐个修改版本号文件或绕过脚本直接 `git tag`**。`official-plugins/*/zfw.toml` 独立版本化，不得跟随主版本覆盖。
+   - 完成面向用户的新功能、Bug 修复、性能优化或可见 UI/行为改动准备收尾提交时，**必须加载 [`.agents/skills/version-release/SKILL.md`](.agents/skills/version-release/SKILL.md)** 走完整闭环；纯文档（`docs:`）、纯测试（`test:`）、仓库工程基建及开发中 WIP 提交跳过发版。`0.x` 阶段未经用户明确指令严禁升至 `1.0.0`。
+4. **多面一致性铁律（Hit Every Surface）**：涉及后端能力、协议字段或桌面端可见功能改动时，必须同步核对并保持对齐：Rust Service（`zf-workbench`）↔ Tauri Commands（`apps/desktop/src-tauri/src/commands.rs`）↔ 远端 SSH/WSL RPC（`apps/desktop/src-tauri/src/remote/`）↔ 前端 `apps/desktop/src/api.ts` & `types.ts` ↔ 浏览器高仿真预览 `apps/desktop/src/preview/mockBackend.ts`（或 `mockBotBackend.ts`）↔ 双语字典 `apps/desktop/src/i18n/messages/{zh-Hans,en}.ts`。
+5. **SQLite 向前兼容迁移红线**：在 `zf-store` / `zf-usage` / `zf-bot` 中新增或调整表字段时，**必须**同步在既有增量迁移入口（如 `crates/zf-store/src/store.rs` 的 `ALTER TABLE ... ADD COLUMN` 迁移逻辑）中补齐幂等迁移，绝不能只改 `CREATE TABLE` 导致存量用户库升级崩溃。
+6. **状态同步与 React 纯度铁律**：
+   - 严禁在任何提前 `return` 之后调用 React Hooks（`useState`、`useMemo`、`useCallback`、`useEffect` 等）。
+   - 派生状态在渲染期直接计算，状态更新归属触发事件，避免无理由 `useEffect` 同步回写导致更新循环。
+   - 实时流式消息与后端快照对账时，禁止用旧快照覆盖正在进行的实时流或导致乐观发送消息双浮/消失（遵循 `flowSessionStore` 与 `optimisticHumanMessage` 现有约定）。
+7. **跨平台与 Windows 子进程红线**：
+   - macOS、Windows、Linux 为同等一等公民；不假设工作区必为 Git 仓库或 Worktree，不硬编码路径分隔符。
+   - **杜绝 Windows Release 黑色命令行弹窗**：同步子进程统一用 `zf_vault::proc::hidden_command(program)`（禁裸 `std::process::Command::new`）；异步 `tokio::process::Command` 统一调用 `zf_runtime_kit::proc::configure_isolated_command` 或在 `#[cfg(windows)]` 下设 `CREATE_NO_WINDOW`（`#[cfg(test)]` 除外，macOS/Linux 开发期不可复现，新增子进程必须自查）。
+   - **快捷键与输入法**：快捷键统一在 `apps/desktop/src/platform/shortcuts.ts`（`SHORTCUTS` + `matchesModKey`）注册与展示，禁硬编码 `e.metaKey`；所有 Enter 发送/提交输入框必须接入 `apps/desktop/src/utils/ime.ts`（`useImeCompositionGuard`），防止中文/日文输入法选词误发。
+8. **单文件膨胀治理**：仓库中已有超 2,500 行的历史大文件受 `scripts/guardrails.mjs` 棘轮锁定（只降不升）；新增功能应按领域拆分独立模块，禁止继续往巨型文件堆砌新特性。
 
 ---
 
-## 五、间距、圆角与桌面端布局规范
+## 三、Modern UI 设计与去 AI 味红线摘要
 
-- **严格 `4px` 栅格**：所有 `margin`、`padding`、`gap`、固定行高优先取 `4px` 的倍数（控件内部微调允许 `2px`）。
-- **桌面密度令牌与居中留白**：
-  - 舒适模式（默认）：`--zf-sheet-gap: 8px`，`--zf-sheet-header-h: 44px`，`--zf-card-pad: 16px`，`--zf-sidebar-w: 248px`，`--zf-page-max-w: 1120px`。
-  - 紧凑模式（`[data-density="compact"]`）：`--zf-sheet-gap: 6px`，`--zf-sheet-header-h: 40px`，`--zf-card-pad: 12px`。
-  - **居中阅读容器**：仪表盘、运行态势、运维与度量、资产中心等信息类页面在圆角纸页内居中限宽（`960px–1120px`）并保持充裕水平呼吸边距（`clamp(24px, 4vw, 44px)`）与纵向区块间距（`16–24px`），严禁 `padding: 0` 贴边拉扁。
-- **嵌套圆角法则**：内圆角 = 外圆角 - 间距（最小 `6px`）。居中弹窗 `--zf-radius-modal`（`18px`）> 主工作区圆角纸页 `--zf-radius-sheet`（`14px`）& 业务卡片 `--zf-radius-lg`（`14px`）> 按钮与输入框 `--zf-radius-md`（`10px`）> 侧栏行与轻量选项 `--zf-radius-sm`（`8px`）> 徽标与键帽 `--zf-radius-xs`（`6px`）。
-- **Desk + Title Row + Below-Titlebar Sheet 架构（核心原则）**：
-  - 全站取消顶部菜单栏与全局横贯顶栏，**左上角不放置应用 Logo 图标与品牌文字**（品牌标识仅出现在「关于」与引导弹窗），红绿灯右侧留 `14px` 呼吸间距后排列无框极简控制图标（折叠侧栏、搜索命令等）。
-  - 窗口底座 `--zf-bg-app` 同时承载左侧栏与**顶部 `44px` 标题行**；`<SheetHeader>` 位于底座上、透明无底边线；真正的圆角白纸 `.zf-sheet-paper` 从标题行**正下方**浮起，彻底消除顶部横切线与十字交叉线。
-  - **侧边栏收起即全隐藏**：收起态不留 60px 带 Logo 窄轨，左侧仅保留 `8px` 底座留白；左上角控制图标驻留原地，右侧首张 `<SheetHeader>` 左侧自动缩进避让。侧栏导航与会话选中态采用无框柔和柔灰底（`--zf-bg-active`），不画白底边框与阴影。
-  - **单 Sheet 页面与反十字线二级导航**：运行态势、决策收件箱、资产中心、运维与度量、扩展视图均包裹在单 `<Sheet>` 内；资产中心与运维与度量取消纸内竖向侧轨，改为纸页顶部的轻量无框分段导航栏。
-  - **双 Sheet 并排工作台**：项目会话页（`flow`）、编排工坊（`studio`）与助手页（`assistants`）由两张齐平的独立圆角 `<Sheet>` 构成，各自拥有底座内 `44px` 标题行，中间 `8px` 缝隙由 `<SheetSplitResizer>` 负责拖拽。
-  - **独立设置弹窗**：设置通过独立居中圆角弹窗 `SettingsModal`（`18px` 圆角、左侧 `224px` 纵向分类导航 + 搜索过滤、右侧独立滚动区）唤起，不打断背景会话或编排工坊草稿。
-- **四级表面材质规范**：
-  - **Well（静谧槽 `variant="well"`）**：极淡柔灰底 `--zf-bg-well`，**零外边框**，用于图表与只读统计块；
-  - **Tile（发丝砖）**：默认极细 `6%` 内发丝线，三段垂直数字排版（标签 / `24–26px` 主数 / 对比说明），选中态切柔灰实底并去边框，用于 KPI 与指标摘要；
-  - **Lifted Card（轻浮白卡）**：纯白底 + `6%` 极细柔边 + 轻柔双层微影（暗色靠表面明度阶梯），用于资产卡、模板卡与快捷表单；
-  - **Borderless Row（无框列表行）**：按项目分组、无边框、悬停柔和灰底，用于运行态势流程清单与密集列表。
-- **跨平台窗口控制与原生拖拽双保险**：
-  - macOS：原生 Overlay 红绿灯集成在窗口左上角 `44px` 底座行，控制图标与其保持 `14px` 间距；侧栏收起时控制图标原地不动，首张 `<SheetHeader>` 左侧安全缩进避让。
-  - Windows / Linux：极简三键 `<WindowControls />` 悬置于右上角 `44px` 底座行，最右侧 `<SheetHeader reserveWindowControls>` 自动预留右侧安全宽度。
-  - 侧栏顶行与所有 `<SheetHeader>` 统一挂载 `data-tauri-drag-region` 与 `useWindowDragHandlers()` 非交互区单击拖窗 / 双击最大化兜底。
+完整规范以 [`docs/design/design-system.md`](docs/design/design-system.md) 与 [`apps/desktop/src/styles/tokens.css`](apps/desktop/src/styles/tokens.css) 为唯一真相源，以下为不可破底线：
+
+- **设计方向**：沉静、精密、克制、有呼吸感（建筑制图桌 + 精密纸面仪器）。界面外壳（侧栏、标题行、工具条、卡片壳）彻底安静退后，色彩与视觉丰富度只留给 **1–2 个真实内容焦点**（工作流拓扑画布、工程度量主图、审批/Diff 正文）。
+- **Desk + Below-Titlebar Sheet 架构**：无顶部菜单栏，左上角**无应用 Logo 与品牌文字**；`<SheetHeader>`（`44px` / 紧凑 `40px`）坐落底座 `--zf-bg-app` 上无底边线，圆角白纸 `.zf-sheet-paper` 从其正下方浮起；侧栏收起即全隐藏；全站零十字分割线、零纸内 `.zf-view-rail` 竖轨、零内容容器 `padding: 0` 贴边拉扁。
+- **反 AI 味与反话痨文案铁律（硬约束）**：
+  - **严格限制解释性文字**：控件名称与上下文能说明白的，**默认零副标题、零说明行、零引导横幅**。表单/开关确需说明时最多 **1 句 ≤ 24 个汉字（单行）**直写后果或格式；弹窗正文最多 1–2 句；空状态最多 1 句（≤ 16 字）+ 1 个行动按钮；占位符 2–6 字；已有文字标签的按钮禁复读 Tooltip。
+  - 禁用紫蓝渐变、渐变字、彩色发光（colored glow）、毛玻璃光球、霓虹边框、Emoji 图标、`✨` 闪星表征 AI、感叹号（`!`/`！`）、迎宾口号与营销吹捧词、`PRO`/`New`/`Beta` 闪烁徽标、统计卡装饰火花图与彩虹柱图。
+- **三层 Tokens 与排版**：业务 CSS/TSX 严禁硬编码 `#hex` / 语义 `rgba` / 阴影，严禁借用无关语义色 Token；亮色发丝线 `6%`/`10%`，主按钮柔和信号蓝且全主题亮暗对比度 ≥ `4.5:1`；全站严禁 `< 11px` 字号、仅用字重 `400`/`500`/`600`、禁斜体与全大写大字距标签；数字统一 `.zf-tabular`；短文案无句号，加载态用省略号 `…`。
+- **公共组件、友好名称与交互**：严禁原生 `<select>`（统一 `components/ui/Select`）；浮层走 Portal 并接入 `modalStack`；画布统一平滑贝塞尔/大圆弧与开放 V 尖；图标统一 `lucide-react`（`13–16px`、`strokeWidth={1.5}`）；所有运行时与模型名必须经 [`apps/desktop/src/utils/runtimeDisplay.ts`](apps/desktop/src/utils/runtimeDisplay.ts) 映射友好名；禁 `transition: all` 与布局属性动画，保留 `prefers-reduced-motion`、`:focus-visible` 与 `overscroll-behavior: contain`；所有用户可见文案接入 `useI18n()` 并保持 `zh-Hans.ts`/`en.ts` 键完全同步。
 
 ---
 
-## 六、公共组件库与交互组件规范
+## 四、测试纪律与权威校验命令
 
-所有界面必须优先复用 `apps/desktop/src/components/ui/` 中的统一组件，禁止各页面各自造风格：
+- **分层测试原则**（详读 [`docs/engineering/testing-and-verification.md`](docs/engineering/testing-and-verification.md)）：
+  - 核心不变量（引擎状态机/DAG、安全与 Hook 拦截、金库防篡改、SQLite 迁移、协议/RPC/解析器、Worktree 安全、关键前端状态 Store）必须写精准回归测试并先红后绿（RED → GREEN），优先向既有归属测试文件追加用例。
+  - 纯视觉样式、静态文案、常量枚举与纯 mock 胶水不写脆弱单元测试，通过类型检查、静态护栏与浏览器实景验收证明。
+  - 严禁固定 `sleep` 等待异步、严禁墙钟耗时断言、严禁 `mock.module` 跨文件污染与依赖生产 `$ZF_HOME`/外网。
+- **迭代期定向跑，收口前跑变更面门禁**：
 
-- **禁止原生 `<select>`**：全部使用基于 Portal 定位的 `<Select>` 组件（解决 macOS WKWebView 下覆盖触发框、位置跳动与外部点击不收起问题）。
-- **浮层与菜单**：`<Popover>` / `<DropdownMenu>` / `<Modal>` 统一通过 Portal 渲染并接入 `modalStack` 顶层 `Escape` 栈，层级严格遵循 `--zf-z-dropdown (60) < --zf-z-modal (80) < --zf-z-popover (100) < --zf-z-toast (140)`。
-- **工作流画布曲线与端头规范**：全站工作流画布禁止使用生硬的 90° 硬折线与 `MarkerType.ArrowClosed` 实心尖三角箭头；前向无障碍边统一走三次贝塞尔平滑曲线，绕障/回边走 `24px` 大圆弧平滑轨道，端头统一引用顶层常驻 `<FlowEdgeMarkerDefs />` 提供的 `8×8px` 圆角微弧开放 V 尖。
-- **列表项边界**：在卡片底色容易与列表项混淆的主从分栏中（如资产集市、告警通道），使用 `<ListItem bordered>` 确保每张列表卡片边界清晰。
-- **图标规范**：统一使用 `lucide-react`，常规尺寸 `13px`–`16px`，统一 `strokeWidth={1.5}`，颜色继承文字语义角色，不给图标滥涂彩虹色。
-- **运行时与模型友好名称展示规范（强制）**：
-  - 凡在桌面端界面（列表、选择器、徽标、时间线分割线、工程度量、抽屉摘要等）展示运行时或模型名称时，**严禁直接裸露原始 `runtime_id` / `model_id`**（如 `magpie/qoder/dfmodel`、`grok-build`）。
-  - 统一通过 [runtimeDisplay.ts](file:///Volumes/nick-disk/projects/Zero-win/ZeroFlow/apps/desktop/src/utils/runtimeDisplay.ts)（`resolveRuntimeDisplayName` / `resolveModelDisplayInfo` / `resolveModelDisplayName`）从 `runtimeConfigs` 反查 `rt.display_name` 与 `rt.scan?.models[].display_name`，仅在扫描缓存未命中时回退显示原始 ID。
-  - **字体与悬浮提示配套**：命中友好展示名时使用常规无衬线字体（`--zf-font-sans`），仅回退原始 ID 时使用等宽字体（`mono` / `--zf-font-mono`）；当友好展示名与原始 ID 不同时，必须在 `title` 中保留 `友好名 (原始ID)` 以便排查。
-- **编排工坊与内置工作区**：
-  - 编排助手入口为画布右下角悬浮智能体气泡（`.zf-studio-copilot-fab`），`<MiniMap />` 位于 `top-right` 避免遮挡。
-  - 悬浮对话窗口直接复用 `T3MessagesTimeline` 与 `ChatComposer`，后端运行于 ZeroFlow 专用内置工作区 `$ZEROFLOW_HOME/studio_workspace/`，自带内置技能 `builtins/skills/zf-workflow-studio/`。
-
----
-
-## 七、动效、滚动与可访问性规范
-
-- **动效克制**：禁止 `transition: all`，必须显式列出过渡属性（如 `background-color`、`border-color`、`opacity`、`transform`）；持续时间控制在 `120ms–200ms`，曲线统一使用 `var(--zf-ease)`；必须保留 `@media (prefers-reduced-motion: reduce)` 支持。
-- **原生滚动隔离**：桌面端细指针环境启用 `@media (pointer: fine) { html { overscroll-behavior: none; } }`；所有弹窗、抽屉、浮层与滚动面板主体设置 `overscroll-behavior: contain;`。
-- **交互响应与焦点**：
-  - 所有纯图标按钮（`size="icon"` / `icon-sm` / `icon-md`）必须同时提供 `title` 与 `aria-label`。
-  - 严禁裸 `outline: none`；凡自定义抑制原生轮廓的控件，必须配套可见的 `:focus-visible` 样式（`--zf-focus-ring` 或 `--zf-accent-border`）。
-  - 交互控件设置 `touch-action: manipulation;`。
-  - 异步或危险操作必须有明确的加载态、禁用态、确认弹窗或撤销机制（如编排工坊应用提案支持 Undo）。
+| 场景 | 命令 | 说明 |
+| --- | --- | --- |
+| 静态工程护栏（增量 / 全仓） | `node scripts/guardrails.mjs --changed` / `node scripts/guardrails.mjs` | 校验 i18n、防 AI 味文案、文档路径、CSS Tokens、原生 `<select>`、Windows 子进程与文件大小棘轮 |
+| 前端类型检查与构建 | `cd apps/desktop && npx tsc --noEmit && npm run build` | 每次前端/样式改动必跑（0 errors） |
+| 前端逻辑单测 | `cd apps/desktop && bun test`（定向：`bun test tests/<name>.test.ts`） | 新 worktree 首次需先 `yarn install --frozen-lockfile` |
+| Rust 编译与定向单测 | `cargo check -p <crate>` / `cargo test -p <crate> <filter>` | 涉及桌面宿主额外跑 `cargo check -p zf-workbench -p zeroflow-desktop` |
+| 桌面后端端到端测试 | `cargo test -p zeroflow-desktop --test desktop_backend_e2e` | 改动宿主命令、会话或事件流时跑 |
+| 脚本与版本一致校验 | `node --test scripts/guardrails.test.mjs scripts/version.test.mjs` 与 `node scripts/version.mjs check` | 改动脚本或发版前必跑 |
+| 浏览器高仿真预览 | `cd apps/desktop && npm run dev`（访问 `http://localhost:1420`） | 亮暗双模式 × 中英双语实景核查，零真实数据污染 |
 
 ---
 
-## 八、UI 改动验收清单
+## 五、按需深潜文档与开发者 Skills 导航
 
-每次完成前端或样式调整后，必须按顺序验证：
-
-1. **类型检查与构建**：`cd apps/desktop && npx tsc --noEmit && npm run build`（0 errors）。
-2. **Rust 侧同步校验**（若涉及命令/协议/后端）：`cargo check -p zf-workbench -p zeroflow-desktop`（0 errors, 0 warnings）；若新增了任何子进程拉起点，核查其已按「Windows 子进程拉起红线」设置 `CREATE_NO_WINDOW`。
-3. **浏览器实景核查（`http://localhost:1420`）**：
-   - 核查暗色与亮色双模式下的对比度（尤其柔和信号蓝主按钮、悬浮气泡、选中态与 `6%` 发丝线）。
-   - 核查左上角无应用 Logo 图标与文字，无顶部菜单栏，顶部 `44px` 标题行坐落于底座之上，圆角纸页从标题行下方浮起，全站无十字分割线。
-   - 核查运行态势、运维与度量、资产中心均具备居中呼吸容器与充裕留白，无卡片贴边挤压、无纸内竖轨十字交叉、无满屏绿色药丸轰炸。
-   - 核查独立设置弹窗（左侧纵向分类栏、搜索过滤、二级弹窗层级与 `Esc` 逐层关闭）与侧栏无框柔和选中态。
-   - 核查工作流画布连线为平滑曲线与圆角微弧端头，且侧栏选中会话状态点与文字零重叠。
-   - 核查控制台无未捕获 JS / React 错误。
-   - 核查未引入低于 `11px` 的字号、硬编码色值或 `transition: all`。
-   - 核查所有展示运行时与模型的位置均已映射友好名称（未裸露原始 `runtime_id` / `model_id`）。
+| 任务场景 | 必读文档 / 必加载 Skill |
+| --- | --- |
+| 界面设计、文案精简、去 AI 味、主题与组件样式 | [`docs/design/design-system.md`](docs/design/design-system.md) |
+| 桌面端 UI 实景预览走查与九步去 AI 味验收 | [`.agents/skills/verify-desktop-ui/SKILL.md`](.agents/skills/verify-desktop-ui/SKILL.md) |
+| 新增/修改后端命令、IPC/远端 RPC、SQLite 迁移、状态同步 | [`docs/engineering/architecture-and-parity.md`](docs/engineering/architecture-and-parity.md) |
+| 跨平台子进程/路径/快捷键/IME/SSH 延迟与 Rust 稳健性 | [`docs/engineering/cross-platform-and-runtime.md`](docs/engineering/cross-platform-and-runtime.md) |
+| 编写/重构/排障 Rust 或前端测试与反模式自查 | [`docs/engineering/testing-and-verification.md`](docs/engineering/testing-and-verification.md) + [`.agents/skills/testing-discipline/SKILL.md`](.agents/skills/testing-discipline/SKILL.md) |
+| 提交代码或结束任务前多面一致性与护栏自检 | [`.agents/skills/change-preflight/SKILL.md`](.agents/skills/change-preflight/SKILL.md) |
+| 面向用户交付收尾、升版、写中文 CHANGELOG 与打本地 Tag | [`.agents/skills/version-release/SKILL.md`](.agents/skills/version-release/SKILL.md) |
+| 系统架构设计背景与历史拍板原因 | [`docs/design/README.md`](docs/design/README.md) + [`docs/adr/README.md`](docs/adr/README.md) |
