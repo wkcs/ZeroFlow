@@ -2,7 +2,7 @@ schema = 1
 
 [plugin]
 name = "zf.runtime.pi"
-version = "0.5.0"
+version = "0.5.1"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 description = "提供 Pi Coding Agent RPC 适配能力（需本机安装 pi CLI）"
 

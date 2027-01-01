@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2027-01-01
+
+### 优化
+- **助手工作区**：将会话线程切换改造为可收起的左侧纵向列表并支持按关键词筛选，方便管理多来源会话线程。
+- **助手顶栏**：使用对应运行时品牌图标替代冗长的运行时文本标识，并配合本地化思考等级文案保持顶栏紧凑清爽。
+- **线程栏交互**：将线程栏展开/收起按钮放大至与全局侧栏一致的尺寸并固定在顶栏左侧原地切换，补齐网格平滑抽屉过渡动效并尊重系统减弱动态效果偏好。
+
 ## [0.5.0] - 2027-01-01
 
 ### 变更
@@ -67,7 +74,8 @@
 - **桌面端 Modern UI 与三平台打包体系**：提供沉静纸页架构、多主题与亮/暗双模式支持，以及 Windows / macOS / Linux 三平台一键打包与 GitHub Actions 自动发布流水线。
 - **统一版本号管理与发版闭环**：建立以根 `Cargo.toml` 为单一真相源的全仓版本同步/校验脚本 `scripts/version.mjs`、`CHANGELOG.md`、CI 版本一致性前置门禁与项目级发版 Skill（`version-release`）。
 
-[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/wkcs/ZeroFlow/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/wkcs/ZeroFlow/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/wkcs/ZeroFlow/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/wkcs/ZeroFlow/compare/v0.2.0...v0.3.0
