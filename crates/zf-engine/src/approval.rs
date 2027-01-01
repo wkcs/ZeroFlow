@@ -802,6 +802,7 @@ mod tests {
                 permission_mode: None,
                 interaction_mode: "default".into(),
                 reasoning_effort: None,
+                extra_options: Default::default(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -970,6 +971,7 @@ mod tests {
                 permission_mode: None,
                 interaction_mode: "default".into(),
                 reasoning_effort: None,
+                extra_options: Default::default(),
                 created_at: now.clone(),
                 updated_at: now,
             })
@@ -1078,6 +1080,7 @@ mod tests {
                 permission_mode: None,
                 interaction_mode: "default".into(),
                 reasoning_effort: None,
+                extra_options: Default::default(),
                 created_at: now.clone(),
                 updated_at: now,
             })
@@ -1162,6 +1165,7 @@ mod tests {
                 permission_mode: None,
                 interaction_mode: "default".into(),
                 reasoning_effort: None,
+                extra_options: Default::default(),
                 created_at: now.clone(),
                 updated_at: now,
             })
@@ -1277,6 +1281,7 @@ mod tests {
                 permission_mode: None,
                 interaction_mode: "default".into(),
                 reasoning_effort: None,
+                extra_options: Default::default(),
                 created_at: now.clone(),
                 updated_at: now,
             })
@@ -1383,6 +1388,7 @@ mod tests {
                 permission_mode: None,
                 interaction_mode: "default".into(),
                 reasoning_effort: None,
+                extra_options: Default::default(),
                 created_at: now.clone(),
                 updated_at: now,
             })

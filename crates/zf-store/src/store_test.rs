@@ -45,6 +45,7 @@ fn sqlite_wal_store_and_render_roundtrip() {
             permission_mode: None,
             interaction_mode: "default".into(),
             reasoning_effort: None,
+            extra_options: Default::default(),
             created_at: "2026-12-05T14:00:00+08:00".into(),
             updated_at: "2026-12-05T14:05:00+08:00".into(),
         })
@@ -269,6 +270,7 @@ fn reconcile_orphaned_running_state_marks_stale_sessions_and_preserves_completed
             permission_mode: None,
             interaction_mode: "default".into(),
             reasoning_effort: None,
+            extra_options: Default::default(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -464,6 +466,7 @@ fn delete_workspace_cascades_flows_and_cleans_non_fk_tables() {
             permission_mode: None,
             interaction_mode: "default".into(),
             reasoning_effort: None,
+            extra_options: Default::default(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -568,6 +571,7 @@ fn list_all_approvals_returns_pending_resolved_and_cancelled_records() {
             permission_mode: None,
             interaction_mode: "default".into(),
             reasoning_effort: None,
+            extra_options: Default::default(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -646,6 +650,7 @@ fn legacy_flows_table_migrates_and_roundtrips_session_title() {
             permission_mode: None,
             interaction_mode: "default".into(),
             reasoning_effort: None,
+            extra_options: Default::default(),
             created_at: now.clone(),
             updated_at: now,
         })
@@ -733,6 +738,7 @@ fn session_runtime_binding_roundtrip_stage_reset_and_legacy_migration() {
             permission_mode: None,
             interaction_mode: "default".into(),
             reasoning_effort: None,
+            extra_options: Default::default(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -1226,6 +1232,7 @@ fn worktree_legacy_migration_and_crud_roundtrip() {
             permission_mode: None,
             interaction_mode: "default".into(),
             reasoning_effort: None,
+            extra_options: Default::default(),
             created_at: now.clone(),
             updated_at: now,
         })

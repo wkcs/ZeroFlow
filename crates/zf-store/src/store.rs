@@ -214,6 +214,9 @@ pub struct FlowRecord {
     /// 当前会话选中的思考等级覆写
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// 当前会话扩展运行时选项键值对（已剥离 `__zf_*` 合成选项）
+    #[serde(default)]
+    pub extra_options: BTreeMap<String, String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -520,25 +523,14 @@ impl Store {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let conn = Connection::open(path)?;
-        conn.execute_batch(INIT_SQL)?;
-        ensure_workspace_columns(&conn)?;
-        ensure_node_columns(&conn)?;
-        ensure_node_metric_columns(&conn)?;
-        ensure_notification_channel_columns(&conn)?;
-        ensure_flow_columns(&conn)?;
-        ensure_artifact_version_columns(&conn)?;
-        ensure_bot_columns(&conn)?;
-        ensure_room_columns(&conn)?;
-        ensure_dev_trace_span_columns(&conn)?;
-        ensure_asset_plugin_columns(&conn)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+        Self::init_conn(Connection::open(path)?)
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        let conn = Connection::open_in_memory()?;
+        Self::init_conn(Connection::open_in_memory()?)
+    }
+
+    fn init_conn(conn: Connection) -> Result<Self, StoreError> {
         conn.execute_batch(INIT_SQL)?;
         ensure_workspace_columns(&conn)?;
         ensure_node_columns(&conn)?;
@@ -1708,10 +1700,12 @@ impl Store {
     }
 
     pub fn insert_flow(&self, flow: &FlowRecord) -> Result<(), StoreError> {
+        let extra_options_json =
+            crate::runtime_v3_store::serialize_extra_options(&flow.extra_options)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, permission_mode, interaction_mode, reasoning_effort, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            "INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, permission_mode, interaction_mode, reasoning_effort, extra_options_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 flow.flow_id,
                 flow.workspace_id,
@@ -1733,6 +1727,7 @@ impl Store {
                 flow.permission_mode,
                 flow.interaction_mode,
                 flow.reasoning_effort,
+                extra_options_json,
                 flow.created_at,
                 flow.updated_at,
             ],
@@ -1743,7 +1738,7 @@ impl Store {
     pub fn get_flow(&self, flow_id: &str) -> Result<FlowRecord, StoreError> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, permission_mode, interaction_mode, reasoning_effort, created_at, updated_at FROM flows WHERE flow_id = ?1",
+            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, permission_mode, interaction_mode, reasoning_effort, extra_options_json, created_at, updated_at FROM flows WHERE flow_id = ?1",
             params![flow_id],
             row_to_flow_record,
         )
@@ -1754,7 +1749,7 @@ impl Store {
     pub fn list_flows_by_workspace(&self, workspace_id: &str) -> Result<Vec<FlowRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, permission_mode, interaction_mode, reasoning_effort, created_at, updated_at FROM flows WHERE workspace_id = ?1 ORDER BY created_at DESC",
+            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, permission_mode, interaction_mode, reasoning_effort, extra_options_json, created_at, updated_at FROM flows WHERE workspace_id = ?1 ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map(params![workspace_id], row_to_flow_record)?;
         let mut out = Vec::new();
@@ -1807,7 +1802,7 @@ impl Store {
         let target_raw = worktree_path.trim();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, permission_mode, interaction_mode, reasoning_effort, created_at, updated_at FROM flows WHERE worktree_path IS NOT NULL ORDER BY created_at DESC",
+            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, permission_mode, interaction_mode, reasoning_effort, extra_options_json, created_at, updated_at FROM flows WHERE worktree_path IS NOT NULL ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], row_to_flow_record)?;
         let mut out = Vec::new();
@@ -5039,8 +5034,11 @@ fn row_to_flow_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<FlowRecord> {
         permission_mode: row.get(17)?,
         interaction_mode: row.get(18)?,
         reasoning_effort: row.get(19)?,
-        created_at: row.get(20)?,
-        updated_at: row.get(21)?,
+        extra_options: crate::runtime_v3_store::parse_extra_options_json(
+            row.get::<_, Option<String>>(20)?.as_deref(),
+        ),
+        created_at: row.get(21)?,
+        updated_at: row.get(22)?,
     })
 }
 
@@ -5123,24 +5121,13 @@ fn ensure_flow_columns(conn: &Connection) -> Result<(), StoreError> {
             "worktree_state",
             "ALTER TABLE flows ADD COLUMN worktree_state TEXT",
         ),
-        (
-            "permission_mode",
-            "ALTER TABLE flows ADD COLUMN permission_mode TEXT",
-        ),
-        (
-            "interaction_mode",
-            "ALTER TABLE flows ADD COLUMN interaction_mode TEXT NOT NULL DEFAULT 'default'",
-        ),
-        (
-            "reasoning_effort",
-            "ALTER TABLE flows ADD COLUMN reasoning_effort TEXT",
-        ),
     ];
     for (col_name, sql) in migrations {
         if !cols.iter().any(|c| c == col_name) {
             conn.execute(sql, [])?;
         }
     }
+    crate::runtime_v3_store::ensure_flow_v3_schema(conn, &cols)?;
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_flows_worktree_path ON flows(worktree_path)",
         [],

@@ -1,9 +1,13 @@
 //! 多运行时适配 v3 存储扩展：原生子代理追踪、会话级权限授权、CAS 审批裁决与会话运行选项更新。
 
+use std::collections::BTreeMap;
+
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use zf_contracts::model::{ApprovalStatus, ApprovalVerdict};
+use zf_contracts::model_catalog::SYNTHETIC_OPTION_PREFIX;
+use zf_contracts::reasoning::canonical_model_memory_key;
 
 use crate::store::{FlowRecord, Store, StoreError};
 
@@ -31,6 +35,7 @@ impl Default for FlowRecord {
             permission_mode: None,
             interaction_mode: "default".to_string(),
             reasoning_effort: None,
+            extra_options: BTreeMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
         }
@@ -108,6 +113,99 @@ pub struct SessionPermissionGrantRecord {
     pub tool_name: String,
     pub scope: String,
     pub created_at: String,
+}
+
+/// 按规范 `modelId` 持久化的运行时选项偏好记忆记录（对应 `model_option_preferences` 表）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOptionPreferenceRecord {
+    pub runtime_id: String,
+    pub canonical_model_id: String,
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub extra_options: BTreeMap<String, String>,
+    pub updated_at: String,
+}
+
+/// 幂等迁移 `flows` 表的 v3 运行选项列并创建 `model_option_preferences` 表。
+pub(crate) fn ensure_flow_v3_schema(
+    conn: &Connection,
+    existing_cols: &[String],
+) -> Result<(), StoreError> {
+    let migrations = [
+        (
+            "permission_mode",
+            "ALTER TABLE flows ADD COLUMN permission_mode TEXT",
+        ),
+        (
+            "interaction_mode",
+            "ALTER TABLE flows ADD COLUMN interaction_mode TEXT NOT NULL DEFAULT 'default'",
+        ),
+        (
+            "reasoning_effort",
+            "ALTER TABLE flows ADD COLUMN reasoning_effort TEXT",
+        ),
+        (
+            "extra_options_json",
+            "ALTER TABLE flows ADD COLUMN extra_options_json TEXT NOT NULL DEFAULT '{}'",
+        ),
+    ];
+    for (col_name, sql) in migrations {
+        if !existing_cols.iter().any(|c| c == col_name) {
+            conn.execute(sql, [])?;
+        }
+    }
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS model_option_preferences (
+            runtime_id TEXT NOT NULL,
+            canonical_model_id TEXT NOT NULL,
+            reasoning_effort TEXT,
+            extra_options_json TEXT NOT NULL DEFAULT '{}',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (runtime_id, canonical_model_id)
+        )",
+        [],
+    )?;
+    Ok(())
+}
+
+/// 清洗扩展运行时选项：去除 `__zf_*` 合成键以及空白键/值，防止污染底层插件与持久化层。
+pub(crate) fn sanitize_extra_options(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut cleaned = BTreeMap::new();
+    for (k, v) in raw {
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || val.is_empty() || key.starts_with(SYNTHETIC_OPTION_PREFIX) {
+            continue;
+        }
+        cleaned.insert(key.to_string(), val.to_string());
+    }
+    cleaned
+}
+
+/// 清洗并序列化扩展运行时选项为 JSON 字符串。
+pub(crate) fn serialize_extra_options(raw: &BTreeMap<String, String>) -> Result<String, StoreError> {
+    Ok(serde_json::to_string(&sanitize_extra_options(raw))?)
+}
+
+/// 安全反序列化扩展运行时选项 JSON；为空或损坏时回退为空映射，绝不崩溃。
+pub(crate) fn parse_extra_options_json(raw: Option<&str>) -> BTreeMap<String, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<BTreeMap<String, String>>(s).unwrap_or_default()
+}
+
+fn row_to_model_option_preference(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ModelOptionPreferenceRecord> {
+    let extra_json: Option<String> = row.get(3)?;
+    Ok(ModelOptionPreferenceRecord {
+        runtime_id: row.get(0)?,
+        canonical_model_id: row.get(1)?,
+        reasoning_effort: row.get(2)?,
+        extra_options: parse_extra_options_json(extra_json.as_deref()),
+        updated_at: row.get(4)?,
+    })
 }
 
 const SUBAGENT_RUN_SELECT_COLS: &str = "subagent_id, flow_id, parent_turn_id, parent_subagent_id, parent_call_id, runtime_id, model_id, reasoning_effort, title, description, role_label, status, current_action, summary, error, input_tokens, output_tokens, tool_calls_count, started_at, updated_at, finished_at";
@@ -365,7 +463,7 @@ fn merge_subagent_fields(
 }
 
 impl Store {
-    /// 更新会话的运行时选项；`interaction_mode` 为 `None` 时保留既有值，其余可空列为 `None` 时清空为 `NULL`。
+    /// 更新会话的运行时选项；保留原签名并委托 `update_flow_runtime_options_full(..., None)` 以零破坏既有调用方。
     pub fn update_flow_runtime_options(
         &self,
         flow_id: &str,
@@ -373,6 +471,28 @@ impl Store {
         interaction_mode: Option<&str>,
         reasoning_effort: Option<&str>,
     ) -> Result<(), StoreError> {
+        self.update_flow_runtime_options_full(
+            flow_id,
+            permission_mode,
+            interaction_mode,
+            reasoning_effort,
+            None,
+        )
+    }
+
+    /// 完整更新会话运行时选项；`interaction_mode` 与 `extra_options` 为 `None` 时保留既有值，其余可空列为 `None` 时清空为 `NULL`。
+    pub fn update_flow_runtime_options_full(
+        &self,
+        flow_id: &str,
+        permission_mode: Option<&str>,
+        interaction_mode: Option<&str>,
+        reasoning_effort: Option<&str>,
+        extra_options: Option<&BTreeMap<String, String>>,
+    ) -> Result<(), StoreError> {
+        let extra_json = match extra_options {
+            Some(map) => Some(serialize_extra_options(map)?),
+            None => None,
+        };
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         let affected = conn.execute(
@@ -380,13 +500,15 @@ impl Store {
              SET permission_mode = ?2,
                  interaction_mode = COALESCE(?3, interaction_mode),
                  reasoning_effort = ?4,
-                 updated_at = ?5
+                 extra_options_json = COALESCE(?5, extra_options_json),
+                 updated_at = ?6
              WHERE flow_id = ?1",
             params![
                 flow_id,
                 norm_opt(permission_mode),
                 norm_opt(interaction_mode),
                 norm_opt(reasoning_effort),
+                extra_json,
                 now,
             ],
         )?;
@@ -394,6 +516,99 @@ impl Store {
             return Err(StoreError::NotFound(format!("flow {flow_id}")));
         }
         Ok(())
+    }
+
+    /// 按规范 `modelId` 查询单条模型选项偏好记忆；浮动别名返回 `Ok(None)`。
+    pub fn get_model_option_preference(
+        &self,
+        runtime_id: &str,
+        raw_model_id: &str,
+    ) -> Result<Option<ModelOptionPreferenceRecord>, StoreError> {
+        let Some(rt) = norm_opt(Some(runtime_id)) else {
+            return Ok(None);
+        };
+        let Some(canonical_model_id) = canonical_model_memory_key(raw_model_id) else {
+            return Ok(None);
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT runtime_id, canonical_model_id, reasoning_effort, extra_options_json, updated_at
+             FROM model_option_preferences
+             WHERE runtime_id = ?1 AND canonical_model_id = ?2",
+            params![rt, canonical_model_id],
+            row_to_model_option_preference,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// 列出模型选项偏好记忆；传入有效 `runtime_id` 时仅返回该运行时条目。
+    pub fn list_model_option_preferences(
+        &self,
+        runtime_id: Option<&str>,
+    ) -> Result<Vec<ModelOptionPreferenceRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(rt) = norm_opt(runtime_id) {
+            let mut stmt = conn.prepare(
+                "SELECT runtime_id, canonical_model_id, reasoning_effort, extra_options_json, updated_at
+                 FROM model_option_preferences
+                 WHERE runtime_id = ?1
+                 ORDER BY runtime_id, canonical_model_id",
+            )?;
+            let rows = stmt.query_map(params![rt], row_to_model_option_preference)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT runtime_id, canonical_model_id, reasoning_effort, extra_options_json, updated_at
+                 FROM model_option_preferences
+                 ORDER BY runtime_id, canonical_model_id",
+            )?;
+            let rows = stmt.query_map([], row_to_model_option_preference)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 写入或更新模型选项偏好记忆；会自动规范化模型键并剥离 `__zf_*` 合成键，浮动别名返回 `Ok(None)` 且不落库。
+    pub fn upsert_model_option_preference(
+        &self,
+        runtime_id: &str,
+        raw_model_id: &str,
+        reasoning_effort: Option<&str>,
+        extra_options: &BTreeMap<String, String>,
+    ) -> Result<Option<ModelOptionPreferenceRecord>, StoreError> {
+        let Some(rt) = norm_opt(Some(runtime_id)) else {
+            return Ok(None);
+        };
+        let Some(canonical_model_id) = canonical_model_memory_key(raw_model_id) else {
+            return Ok(None);
+        };
+        let cleaned_extra = sanitize_extra_options(extra_options);
+        let extra_json = serde_json::to_string(&cleaned_extra)?;
+        let effort = norm_opt(reasoning_effort).map(str::to_string);
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO model_option_preferences (runtime_id, canonical_model_id, reasoning_effort, extra_options_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(runtime_id, canonical_model_id) DO UPDATE SET
+                 reasoning_effort = excluded.reasoning_effort,
+                 extra_options_json = excluded.extra_options_json,
+                 updated_at = excluded.updated_at",
+            params![rt, canonical_model_id, effort, extra_json, now],
+        )?;
+        Ok(Some(ModelOptionPreferenceRecord {
+            runtime_id: rt.to_string(),
+            canonical_model_id,
+            reasoning_effort: effort,
+            extra_options: cleaned_extra,
+            updated_at: now,
+        }))
     }
 
     /// 写入或更新一条原生子代理执行记录；禁止跨 `flow_id` 覆盖既有 `subagent_id`。
@@ -1189,5 +1404,157 @@ mod tests {
         let parked_after = runs.iter().find(|r| r.subagent_id == "sub-parked").unwrap();
         assert_eq!(parked_after.status, "parked");
         assert_eq!(parked_after.current_action.as_deref(), Some("等待消息"));
+    }
+
+    #[test]
+    fn legacy_db_migrates_flows_extra_options_json_and_model_option_preferences_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v2.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE workspaces (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    root_path TEXT NOT NULL UNIQUE,
+                    default_runtime TEXT NOT NULL DEFAULT 'claude-code',
+                    max_concurrency INTEGER NOT NULL DEFAULT 3,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE flows (
+                    flow_id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL,
+                    workflow_id TEXT NOT NULL,
+                    workflow_name TEXT NOT NULL,
+                    workflow_version TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    workflow_yaml TEXT NOT NULL,
+                    inputs_json TEXT NOT NULL,
+                    orchestrator_session_id TEXT,
+                    active_node_key TEXT,
+                    total_reworks INTEGER NOT NULL DEFAULT 0,
+                    total_human_turns INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO workspaces VALUES ('ws1', 'w', '/tmp/w', 'claude-code', 3, '2027-01-01T00:00:00Z');
+                INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, created_at, updated_at)
+                VALUES ('f-legacy', 'ws1', 'zeroflow:plain-chat', 'chat', '1', 'running', '', '{}', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        // 连续打开两次，确认增量列与新表迁移幂等且无报错
+        drop(Store::open(&db_path).unwrap());
+        let store = Store::open(&db_path).unwrap();
+
+        let flow = store.get_flow("f-legacy").unwrap();
+        assert!(flow.extra_options.is_empty());
+        assert!(store.list_model_option_preferences(None).unwrap().is_empty());
+
+        // 损坏的 JSON 应安全回退为空映射，不导致读取崩溃
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE flows SET extra_options_json = '{broken' WHERE flow_id = 'f-legacy'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(store.get_flow("f-legacy").unwrap().extra_options.is_empty());
+    }
+
+    #[test]
+    fn model_option_preferences_normalizes_key_and_ignores_floating_aliases() {
+        let store = Store::open_in_memory().unwrap();
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("__zf_context_tier".into(), "1m".into());
+        extra.insert("fast_mode".into(), "true".into());
+        extra.insert("empty_val".into(), "   ".into());
+
+        let saved = store
+            .upsert_model_option_preference("claude-code", "claude-sonnet-4-6[1m]", Some("high"), &extra)
+            .unwrap()
+            .expect("具体模型应成功落库");
+        assert_eq!(saved.runtime_id, "claude-code");
+        assert_eq!(saved.canonical_model_id, "claude-sonnet-4-6");
+        assert_eq!(saved.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(saved.extra_options.len(), 1);
+        assert_eq!(saved.extra_options.get("fast_mode").map(String::as_str), Some("true"));
+
+        let fetched = store
+            .get_model_option_preference("claude-code", "claude-sonnet-4-6")
+            .unwrap()
+            .expect("用主干模型名应读取到同一条偏好");
+        assert_eq!(fetched.canonical_model_id, "claude-sonnet-4-6");
+        assert_eq!(fetched.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(fetched.extra_options, saved.extra_options);
+
+        // 验证按运行时过滤与全量列出
+        assert_eq!(
+            store.list_model_option_preferences(Some("claude-code")).unwrap().len(),
+            1
+        );
+        assert!(store.list_model_option_preferences(Some("codex")).unwrap().is_empty());
+        assert_eq!(store.list_model_option_preferences(None).unwrap().len(), 1);
+
+        // 浮动别名不应落库
+        for alias in ["default", "auto", "latest", ""] {
+            let res = store
+                .upsert_model_option_preference("claude-code", alias, Some("max"), &extra)
+                .unwrap();
+            assert!(res.is_none(), "别名 {alias:?} 不应写入偏好");
+        }
+        assert_eq!(store.list_model_option_preferences(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn update_flow_runtime_options_full_persists_extra_options_and_strips_synthetic_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("flow_extra_opts.db");
+        let store = Store::open(&db_path).unwrap();
+        store.seed_flow_for_test("ws1", "f1");
+
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("__zf_context_tier".into(), "1m".into());
+        extra.insert("__zf_speed".into(), "fast".into());
+        extra.insert("fast_mode".into(), "true".into());
+        extra.insert("blank".into(), "  ".into());
+
+        store
+            .update_flow_runtime_options_full(
+                "f1",
+                Some("acceptEdits"),
+                Some("plan"),
+                Some("high"),
+                Some(&extra),
+            )
+            .unwrap();
+
+        let flow = store.get_flow("f1").unwrap();
+        assert_eq!(flow.extra_options.len(), 1);
+        assert_eq!(flow.extra_options.get("fast_mode").map(String::as_str), Some("true"));
+
+        // 传 extra_options=None 时应保留原有值
+        store
+            .update_flow_runtime_options_full("f1", Some("default"), None, Some("medium"), None)
+            .unwrap();
+        drop(store);
+
+        // 重启后重新打开数据库确认持久化一致
+        let reopened = Store::open(&db_path).unwrap();
+        let after = reopened.get_flow("f1").unwrap();
+        assert_eq!(after.permission_mode.as_deref(), Some("default"));
+        assert_eq!(after.interaction_mode, "plan");
+        assert_eq!(after.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(after.extra_options.len(), 1);
+        assert_eq!(after.extra_options.get("fast_mode").map(String::as_str), Some("true"));
+
+        // 传空映射可显式清空
+        let empty = std::collections::BTreeMap::new();
+        reopened
+            .update_flow_runtime_options_full("f1", None, None, None, Some(&empty))
+            .unwrap();
+        assert!(reopened.get_flow("f1").unwrap().extra_options.is_empty());
     }
 }

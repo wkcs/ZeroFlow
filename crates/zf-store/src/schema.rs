@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS flows (
     permission_mode TEXT,
     interaction_mode TEXT NOT NULL DEFAULT 'default',
     reasoning_effort TEXT,
+    extra_options_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
@@ -846,5 +847,15 @@ CREATE TABLE IF NOT EXISTS session_permission_grants (
     created_at TEXT NOT NULL,
     UNIQUE(flow_id, grant_key),
     FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
+-- 多运行时适配 v3 二期：按规范 modelId 持久化运行时选项偏好记忆
+CREATE TABLE IF NOT EXISTS model_option_preferences (
+    runtime_id TEXT NOT NULL,
+    canonical_model_id TEXT NOT NULL,
+    reasoning_effort TEXT,
+    extra_options_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (runtime_id, canonical_model_id)
 );
 "#;
