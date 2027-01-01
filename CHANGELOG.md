@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [0.5.4] - 2027-01-01
+
+### 优化
+- **工作流卡片精简**：编排工坊画布、资产中心预览与详情、运行态拓扑画布及展开计划任务卡片改为仅展示运行时或跟随 Logo，不再显示运行时与模型名称文字（完整信息保留在悬停提示中）。
+
 ## [0.5.3] - 2027-01-01
 
 ### 变更
@@ -96,7 +101,8 @@
 - **桌面端 Modern UI 与三平台打包体系**：提供沉静纸页架构、多主题与亮/暗双模式支持，以及 Windows / macOS / Linux 三平台一键打包与 GitHub Actions 自动发布流水线。
 - **统一版本号管理与发版闭环**：建立以根 `Cargo.toml` 为单一真相源的全仓版本同步/校验脚本 `scripts/version.mjs`、`CHANGELOG.md`、CI 版本一致性前置门禁与项目级发版 Skill（`version-release`）。
 
-[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/wkcs/ZeroFlow/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/wkcs/ZeroFlow/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/wkcs/ZeroFlow/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/wkcs/ZeroFlow/compare/v0.5.0...v0.5.1
