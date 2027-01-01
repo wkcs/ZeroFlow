@@ -198,6 +198,8 @@ impl UsageManager {
             if full_rebuild {
                 self.db.rebuild_buckets()?;
             }
+            // 早退前先释放 scanning 标记，确保返回的 payload.scanning == false。
+            drop(_guard);
             return Ok((self.status(), 0));
         }
 
