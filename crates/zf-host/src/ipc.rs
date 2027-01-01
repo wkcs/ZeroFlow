@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
 use zf_contracts::dsl::WorkflowSpec;
 use zf_contracts::ipc::{check_rbac, IpcCommand, IpcEnvelope, IpcResponse};
@@ -190,7 +190,12 @@ async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         message: msg,
                     }
                 } else {
-                    handler.handle(&claims, env.command).await
+                    // 并发监听读端 EOF/断连：若客户端在等待阻塞审批期间断开，立即丢弃 handle Future 触发撤回守卫
+                    tokio::select! {
+                        biased;
+                        resp = handler.handle(&claims, env.command) => resp,
+                        _ = wait_for_client_disconnect(&mut buf) => return,
+                    }
                 }
             }
         },
@@ -200,6 +205,17 @@ async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(
         bytes.push(b'\n');
         let _ = writer.write_all(&bytes).await;
         let _ = writer.flush().await;
+    }
+}
+
+/// 持续监控单次请求连接读端直至 EOF 或 IO 错误，忽略客户端可能附带的尾随字节。
+async fn wait_for_client_disconnect<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) {
+    let mut discard = [0u8; 64];
+    loop {
+        match reader.read(&mut discard).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => continue,
+        }
     }
 }
 
@@ -926,5 +942,80 @@ mod unbounded_ipc_tests {
         ));
 
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_stream_drops_handler_when_client_disconnects() {
+        struct BlockingHandler {
+            started: tokio::sync::Mutex<Option<oneshot::Sender<()>>>,
+            dropped: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
+        }
+
+        struct DropSignal(Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        #[async_trait]
+        impl IpcCommandHandler for BlockingHandler {
+            async fn handle(&self, _claims: &RunTokenClaims, _cmd: IpcCommand) -> IpcResponse {
+                let _guard = DropSignal(Arc::clone(&self.dropped));
+                if let Some(tx) = self.started.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<IpcResponse>().await
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("disconnect_drop.sock").display().to_string();
+        let signer = RunTokenSigner::random();
+        let claims = RunTokenClaims {
+            token_id: "tok-disc".into(),
+            role: zf_contracts::model::RunRole::Orchestrator,
+            workspace_id: "ws-disc".into(),
+            flow_id: "f-disc".into(),
+            node_key: Some("_orchestrator".into()),
+            agent_run_id: Some("run-disc".into()),
+            parent_run_id: None,
+            allowed_artifacts: Vec::new(),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        };
+        let token = signer.sign(&claims).unwrap();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (dropped_tx, mut dropped_rx) = oneshot::channel();
+        let handler = Arc::new(BlockingHandler {
+            started: tokio::sync::Mutex::new(Some(started_tx)),
+            dropped: Arc::new(std::sync::Mutex::new(Some(dropped_tx))),
+        });
+
+        let mut srv = start_ipc_server(sock.clone(), signer, handler).await.unwrap();
+        let mut client = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let mut payload = serde_json::to_vec(&IpcEnvelope {
+            token,
+            command: IpcCommand::HookPreTool {
+                tool_name: "Bash".into(),
+                arguments_json: r#"{"command":"yarn test"}"#.into(),
+                call_id: Some("c-disc".into()),
+            },
+        })
+        .unwrap();
+        payload.push(b'\n');
+        client.write_all(&payload).await.unwrap();
+        client.flush().await.unwrap();
+
+        started_rx.await.unwrap();
+        assert!(dropped_rx.try_recv().is_err(), "客户端未断开时不得取消 handler");
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), &mut dropped_rx)
+            .await
+            .expect("客户端断连后应立即丢弃阻塞中的 handler")
+            .unwrap();
+        srv.shutdown();
     }
 }

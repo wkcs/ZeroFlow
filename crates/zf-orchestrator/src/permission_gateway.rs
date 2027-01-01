@@ -775,6 +775,8 @@ fn is_path_inside_stage(raw_path: &str, ws_root: &Path, stage_dir: Option<&Path>
 
 struct PendingEntry {
     summary: PendingPermissionSummary,
+    node_key: String,
+    bypass_session_grants: bool,
     candidate_grant_keys: Vec<String>,
     responder: oneshot::Sender<GatewayDecision>,
 }
@@ -1029,19 +1031,15 @@ impl PermissionGateway {
             compute_grant_keys(is_shell, &canonical_tool, command.as_deref());
 
         // ── Step 3：session_permission_grants 查表与安全秩自动放行 ──
-        if !req.bypass_session_grants {
-            for key in &candidate_grant_keys {
-                if self
-                    .store
-                    .has_session_permission_grant(&req.flow_id, key)
-                    .unwrap_or(false)
-                {
-                    return GatewayPreDecision::Allow {
-                        outbound_decision: PermissionReplyDecision::AllowOnce,
-                        source: AutoApproveSource::SessionGrant,
-                    };
-                }
-            }
+        if !req.bypass_session_grants
+            && self
+                .find_effective_session_grant(&req.flow_id, &req.node_key, &candidate_grant_keys)
+                .is_some()
+        {
+            return GatewayPreDecision::Allow {
+                outbound_decision: PermissionReplyDecision::AllowOnce,
+                source: AutoApproveSource::SessionGrant,
+            };
         }
 
         let effective_rank = if req.is_plan_mode {
@@ -1251,7 +1249,7 @@ impl PermissionGateway {
             destructive_reason,
             allow_session_grant,
             grant_key.clone(),
-            candidate_grant_keys,
+            candidate_grant_keys.clone(),
         ) {
             Ok(pair) => pair,
             Err(err) => {
@@ -1274,9 +1272,37 @@ impl PermissionGateway {
             armed: true,
         };
 
-        self.emit_event(PermissionGatewayEvent::Opened(summary.clone()));
-        if let Some(cb) = on_opened {
-            cb(&summary);
+        // TOCTOU 竞态闭合：登记挂起后立刻复查一次授权记忆，避免并发 AllowSession 擦肩而过留下卡死卡片
+        if let Some(matched_key) = self.try_auto_approve_after_register(
+            &req.flow_id,
+            &approval_id,
+            &summary.node_key,
+            req.bypass_session_grants,
+            is_destructive,
+            allow_session_grant,
+            summary.plan_markdown.is_none(),
+            &candidate_grant_keys,
+        ) {
+            wait_guard.disarm();
+            return PermissionGatewayOutcome::Allow {
+                approval_id: Some(approval_id),
+                outbound_decision: PermissionReplyDecision::AllowOnce,
+                updated_input_json: None,
+                auto_approved: true,
+                auto_source: Some(AutoApproveSource::SessionGrant),
+                recorded_grant_key: Some(matched_key),
+            };
+        }
+
+        if self
+            .store
+            .get_approval(&approval_id)
+            .is_ok_and(|rec| rec.status == ApprovalStatus::Pending)
+        {
+            self.emit_event(PermissionGatewayEvent::Opened(summary.clone()));
+            if let Some(cb) = on_opened {
+                cb(&summary);
+            }
         }
 
         // 同时监听 PermissionGateway 直推通道与既有 ApprovalHub 通道（biased 优先 rx，消除竞态窗口）
@@ -1299,6 +1325,7 @@ impl PermissionGateway {
             hub_res = self.approval_hub.wait_for_resolution(&approval_id) => {
                 self.handle_legacy_hub_resolution(
                     &req.flow_id,
+                    &summary.node_key,
                     &approval_id,
                     &req.tool_name,
                     is_destructive,
@@ -1382,11 +1409,7 @@ impl PermissionGateway {
             resource,
             reason: display_reason.clone(),
         };
-        let node_key = if req.node_key.trim().is_empty() {
-            "_orchestrator"
-        } else {
-            req.node_key.trim()
-        };
+        let node_key = normalize_node_key(&req.node_key);
         let apr = self.approval_hub.create_approval(
             &req.flow_id,
             node_key,
@@ -1428,6 +1451,8 @@ impl PermissionGateway {
                 apr.approval_id.clone(),
                 PendingEntry {
                     summary: summary.clone(),
+                    node_key: node_key.to_string(),
+                    bypass_session_grants: req.bypass_session_grants,
                     candidate_grant_keys,
                     responder: tx,
                 },
@@ -1435,10 +1460,70 @@ impl PermissionGateway {
         Ok((summary, rx))
     }
 
+    fn find_effective_session_grant(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        candidate_grant_keys: &[String],
+    ) -> Option<(String, ApprovalVerdict)> {
+        let norm_node = normalize_node_key(node_key);
+        for key in candidate_grant_keys {
+            if self
+                .store
+                .has_session_permission_grant(flow_id, key)
+                .unwrap_or(false)
+            {
+                return Some((key.clone(), ApprovalVerdict::AllowForFlow));
+            }
+            let scoped_key = node_scoped_grant_key(norm_node, key);
+            if self
+                .store
+                .has_session_permission_grant(flow_id, &scoped_key)
+                .unwrap_or(false)
+            {
+                return Some((scoped_key, ApprovalVerdict::AllowForNode));
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_auto_approve_after_register(
+        &self,
+        flow_id: &str,
+        approval_id: &str,
+        node_key: &str,
+        bypass_session_grants: bool,
+        is_destructive: bool,
+        allow_session_grant: bool,
+        is_not_plan: bool,
+        candidate_grant_keys: &[String],
+    ) -> Option<String> {
+        if bypass_session_grants || is_destructive || !allow_session_grant || !is_not_plan {
+            return None;
+        }
+        let (matched_key, matched_verdict) =
+            self.find_effective_session_grant(flow_id, node_key, candidate_grant_keys)?;
+        let Ok(true) = self.store.try_resolve_approval_cas_typed(
+            approval_id,
+            ApprovalStatus::Resolved,
+            &matched_verdict,
+        ) else {
+            return None;
+        };
+        let _ = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(approval_id);
+        Some(matched_key)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_legacy_hub_resolution(
         &self,
         flow_id: &str,
+        node_key: &str,
         approval_id: &str,
         tool_name: &str,
         is_destructive: bool,
@@ -1472,7 +1557,50 @@ impl PermissionGateway {
                         granted_key: None,
                     }
                 }
-                ApprovalVerdict::AllowForNode | ApprovalVerdict::AllowForFlow => {
+                ApprovalVerdict::AllowForNode => {
+                    let norm_node = normalize_node_key(node_key);
+                    let mut recorded_grant = None;
+                    if allow_session_grant && !is_destructive {
+                        if let Some(gk) = grant_key {
+                            let scoped_key = node_scoped_grant_key(norm_node, gk);
+                            if self
+                                .store
+                                .insert_session_permission_grant(
+                                    flow_id,
+                                    &scoped_key,
+                                    tool_name,
+                                    "node",
+                                )
+                                .is_ok()
+                            {
+                                recorded_grant = Some(scoped_key);
+                                let _ = self.batch_approve_matching_siblings_scoped(
+                                    flow_id,
+                                    approval_id,
+                                    gk,
+                                    Some(norm_node),
+                                );
+                            }
+                        }
+                    }
+                    self.emit_event(PermissionGatewayEvent::Resolved {
+                        flow_id: flow_id.to_string(),
+                        approval_id: approval_id.to_string(),
+                        outbound_decision: decision_label(PermissionReplyDecision::AllowOnce).into(),
+                        feedback: None,
+                        auto_approved: false,
+                    });
+                    GatewayDecision {
+                        approval_id: approval_id.to_string(),
+                        outbound_decision: PermissionReplyDecision::AllowOnce,
+                        original_decision: PermissionReplyDecision::AllowSession,
+                        feedback: None,
+                        updated_input_json: None,
+                        auto_approved: false,
+                        granted_key: recorded_grant,
+                    }
+                }
+                ApprovalVerdict::AllowForFlow => {
                     let mut recorded_grant = None;
                     if allow_session_grant && !is_destructive {
                         if let Some(gk) = grant_key {
@@ -1747,6 +1875,23 @@ impl PermissionGateway {
         exclude_approval_id: &str,
         grant_key: &str,
     ) -> Vec<String> {
+        self.batch_approve_matching_siblings_scoped(flow_id, exclude_approval_id, grant_key, None)
+    }
+
+    fn batch_approve_matching_siblings_scoped(
+        &self,
+        flow_id: &str,
+        exclude_approval_id: &str,
+        grant_key: &str,
+        node_scope: Option<&str>,
+    ) -> Vec<String> {
+        let (target_verdict, recorded_key) = match node_scope {
+            Some(nk) => (
+                ApprovalVerdict::AllowForNode,
+                node_scoped_grant_key(nk, grant_key),
+            ),
+            None => (ApprovalVerdict::AllowForFlow, grant_key.to_string()),
+        };
         let candidate_ids: Vec<String> = {
             let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let mut ids: Vec<(String, String)> = guard
@@ -1755,8 +1900,10 @@ impl PermissionGateway {
                     e.summary.flow_id == flow_id
                         && e.summary.approval_id != exclude_approval_id
                         && !e.summary.is_destructive
+                        && !e.bypass_session_grants
                         && e.summary.allow_session_grant
                         && e.summary.plan_markdown.is_none()
+                        && node_scope.is_none_or(|nk| e.node_key == nk)
                         && e.candidate_grant_keys.iter().any(|k| k == grant_key)
                 })
                 .map(|e| (e.summary.created_at.clone(), e.summary.approval_id.clone()))
@@ -1770,7 +1917,7 @@ impl PermissionGateway {
             let Ok(true) = self.store.try_resolve_approval_cas_typed(
                 &sib_id,
                 ApprovalStatus::Resolved,
-                &ApprovalVerdict::AllowForFlow,
+                &target_verdict,
             ) else {
                 continue;
             };
@@ -1787,7 +1934,7 @@ impl PermissionGateway {
                     feedback: None,
                     updated_input_json: None,
                     auto_approved: true,
-                    granted_key: Some(grant_key.to_string()),
+                    granted_key: Some(recorded_key.clone()),
                 });
             }
             self.emit_event(PermissionGatewayEvent::Resolved {
@@ -1803,11 +1950,11 @@ impl PermissionGateway {
     }
 
     /// 底层会话崩溃或关闭时撤回指定 `(flow_id, session_generation)` 的全部挂起审批，
-    /// 通过 SQLite CAS 将其置为 `Cancelled` 并唤醒等待方，彻底消除幽灵审批卡。
+    /// 先拍快照再逐条尝试 CAS 置为 `Cancelled`，仅 CAS 获胜项才移除并发送撤回通知，避免覆盖并发已裁决结果。
     pub async fn withdraw_for_session(&self, flow_id: &str, session_generation: u64) -> Vec<String> {
-        let targets = {
-            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<String> = guard
+        let candidate_ids: Vec<String> = {
+            let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ids: Vec<String> = guard
                 .iter()
                 .filter(|(_, e)| {
                     e.summary.flow_id == flow_id
@@ -1815,69 +1962,68 @@ impl PermissionGateway {
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
-            let mut extracted = Vec::with_capacity(ids.len());
-            for id in ids {
-                if let Some(entry) = guard.remove(&id) {
-                    extracted.push((id, entry));
-                }
-            }
-            extracted
+            ids.sort();
+            ids
         };
 
         let reason = format!(
             "运行时会话（generation={session_generation}）已退出，自动撤回未决权限审批"
         );
-        self.finalize_withdrawals(flow_id, Some(session_generation), targets, reason)
+        self.finalize_withdrawals(flow_id, Some(session_generation), candidate_ids, reason)
     }
 
     /// 会话整体中止时撤回指定 `flow_id` 下的全部活跃挂起审批。
     pub async fn withdraw_for_flow(&self, flow_id: &str) -> Vec<String> {
-        let targets = {
-            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<String> = guard
+        let candidate_ids: Vec<String> = {
+            let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ids: Vec<String> = guard
                 .iter()
                 .filter(|(_, e)| e.summary.flow_id == flow_id)
                 .map(|(id, _)| id.clone())
                 .collect();
-            let mut extracted = Vec::with_capacity(ids.len());
-            for id in ids {
-                if let Some(entry) = guard.remove(&id) {
-                    extracted.push((id, entry));
-                }
-            }
-            extracted
+            ids.sort();
+            ids
         };
 
         let reason = "会话已中止，自动撤回未决权限审批".to_string();
-        self.finalize_withdrawals(flow_id, None, targets, reason)
+        self.finalize_withdrawals(flow_id, None, candidate_ids, reason)
     }
 
     fn finalize_withdrawals(
         &self,
         flow_id: &str,
         session_generation: Option<u64>,
-        targets: Vec<(String, PendingEntry)>,
+        candidate_ids: Vec<String>,
         reason: String,
     ) -> Vec<String> {
-        let mut withdrawn_ids = Vec::with_capacity(targets.len());
+        let mut withdrawn_ids = Vec::with_capacity(candidate_ids.len());
         let verdict = ApprovalVerdict::Dismissed {
             reason: Some(reason.clone()),
         };
-        for (approval_id, entry) in targets {
-            let _ = self.store.try_resolve_approval_cas_typed(
+        for approval_id in candidate_ids {
+            let Ok(true) = self.store.try_resolve_approval_cas_typed(
                 &approval_id,
                 ApprovalStatus::Cancelled,
                 &verdict,
-            );
-            let _ = entry.responder.send(GatewayDecision {
-                approval_id: approval_id.clone(),
-                outbound_decision: PermissionReplyDecision::Cancel,
-                original_decision: PermissionReplyDecision::Cancel,
-                feedback: Some(reason.clone()),
-                updated_input_json: None,
-                auto_approved: false,
-                granted_key: None,
-            });
+            ) else {
+                continue;
+            };
+            let removed = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&approval_id);
+            if let Some(entry) = removed {
+                let _ = entry.responder.send(GatewayDecision {
+                    approval_id: approval_id.clone(),
+                    outbound_decision: PermissionReplyDecision::Cancel,
+                    original_decision: PermissionReplyDecision::Cancel,
+                    feedback: Some(reason.clone()),
+                    updated_input_json: None,
+                    auto_approved: false,
+                    granted_key: None,
+                });
+            }
             self.emit_event(PermissionGatewayEvent::Withdrawn {
                 flow_id: flow_id.to_string(),
                 approval_id: approval_id.clone(),
@@ -1888,6 +2034,19 @@ impl PermissionGateway {
         }
         withdrawn_ids
     }
+}
+
+fn normalize_node_key(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "_orchestrator"
+    } else {
+        trimmed
+    }
+}
+
+fn node_scoped_grant_key(node_key: &str, grant_key: &str) -> String {
+    format!("node:{}:{grant_key}", normalize_node_key(node_key))
 }
 
 fn downgrade_allow_for_outbound(decision: PermissionReplyDecision) -> PermissionReplyDecision {

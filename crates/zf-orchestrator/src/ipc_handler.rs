@@ -1833,10 +1833,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     IpcCommand::Ask { payload, .. } => {
                         Some(("ask", serde_json::to_value(payload).unwrap_or_default()))
                     }
-                    IpcCommand::PermissionRequest { payload, .. } => Some((
-                        "permission",
-                        serde_json::to_value(payload).unwrap_or_default(),
-                    )),
                     IpcCommand::ReviewSubmit {
                         artifact_key,
                         patchset_version,
@@ -1899,7 +1895,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                 let is_approval_event = matches!(
                     &other,
                     IpcCommand::Ask { .. }
-                        | IpcCommand::PermissionRequest { .. }
                         | IpcCommand::ReviewSubmit { .. }
                         | IpcCommand::NodeComplete { .. }
                         | IpcCommand::DynamicExpand { .. }
@@ -1917,7 +1912,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         | IpcCommand::NodeComplete { .. }
                         | IpcCommand::GraphPatch { .. }
                         | IpcCommand::Ask { .. }
-                        | IpcCommand::PermissionRequest { .. }
                         | IpcCommand::ReviewSubmit { .. }
                 );
                 let is_progress_mutation = matches!(
@@ -1928,7 +1922,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         | IpcCommand::DynamicExpand { .. }
                         | IpcCommand::NodeComplete { .. }
                         | IpcCommand::Ask { .. }
-                        | IpcCommand::PermissionRequest { .. }
                 );
                 let is_node_complete_target = match &other {
                     IpcCommand::NodeComplete { target, .. } => Some(target.clone()),

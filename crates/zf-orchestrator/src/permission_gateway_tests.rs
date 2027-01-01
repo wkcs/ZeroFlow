@@ -200,7 +200,6 @@ impl PermissionGateway {
         };
         req.workspace_root = self.test_ws_root();
         req.session_generation = session_generation;
-        req.bypass_session_grants = true;
         let pre = self.evaluate_immediate(&req);
         let (is_destructive, destructive_reason, allow_session_grant, grant_key, candidate_grant_keys) =
             match pre {
@@ -301,10 +300,10 @@ async fn enforces_four_security_invariants_and_sibling_batch_approve() {
     assert_eq!(rec2.status, ApprovalStatus::Resolved);
     assert!(matches!(rec2.verdict, Some(ApprovalVerdict::AllowForFlow)));
 
-    // 4. 拒绝带反馈准确回传给模型
-    let (rx3, id3) = gw.enqueue_pending("f1", "Bash", "npm install foo").await;
+    // 4. 拒绝带反馈准确回传给模型（使用未授权的独立会话 f2）
+    let (rx3, id3) = gw.enqueue_pending("f2", "Bash", "npm install foo").await;
     gw.resolve_human_verdict(
-        "f1",
+        "f2",
         &id3,
         PermissionReplyDecision::Deny,
         Some("请改用 yarn".into()),
@@ -1184,4 +1183,437 @@ interface = "zeroflow.extension/extension@1.0.0"
     if let Ok(host) = Arc::try_unwrap(zpf_host) {
         host.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn bypass_session_grants_card_is_not_batch_approved_by_sibling_allow_session() {
+    let gw = PermissionGateway::for_test();
+    let ws = gw.test_ws_root();
+
+    let make_bash = |bypass: bool| {
+        let mut req = GatewayReq::plain_bash("f1", "yarn test", 1);
+        req.workspace_root = ws.clone();
+        req.bypass_session_grants = bypass;
+        req
+    };
+
+    let reg = |req: &GatewayPermissionRequest| {
+        let (_, _, cmd, paths, args) = normalized_effective_inputs(req);
+        let (allow_grant, gk, cands) = match gw.evaluate_immediate(req) {
+            GatewayPreDecision::NeedsHuman {
+                allow_session_grant,
+                grant_key,
+                candidate_grant_keys,
+                ..
+            } => (allow_session_grant, grant_key, candidate_grant_keys),
+            other => panic!("预期 NeedsHuman，实际: {other:?}"),
+        };
+        gw.register_pending_approval(
+            req,
+            cmd,
+            paths,
+            args,
+            "need approval".into(),
+            false,
+            None,
+            allow_grant,
+            gk,
+            cands,
+        )
+        .unwrap()
+    };
+
+    let (primary, _rx_primary) = reg(&make_bash(false));
+    let (gated, mut rx_gated) = reg(&make_bash(true));
+    let (normal_sib, mut rx_sib) = reg(&make_bash(false));
+
+    let batch = gw
+        .resolve_human_verdict(
+            "f1",
+            &primary.approval_id,
+            PermissionReplyDecision::AllowSession,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(batch.auto_approved_siblings, vec![normal_sib.approval_id.clone()]);
+    assert!(rx_sib.try_recv().unwrap().auto_approved);
+    assert!(
+        rx_gated.try_recv().is_err(),
+        "bypass_session_grants=true 的卡片绝不得被兄弟 AllowSession 自动放行"
+    );
+    assert_eq!(
+        gw.store.get_approval(&gated.approval_id).unwrap().status,
+        ApprovalStatus::Pending
+    );
+    assert_eq!(
+        gw.list_pending("f1")
+            .into_iter()
+            .map(|p| p.approval_id)
+            .collect::<Vec<_>>(),
+        vec![gated.approval_id]
+    );
+}
+
+#[tokio::test]
+async fn allow_for_node_does_not_leak_to_other_node_or_flow_session_grant() {
+    let gw = PermissionGateway::for_test();
+    let ws = gw.test_ws_root();
+    let (opened_tx, mut opened_rx) = mpsc::unbounded_channel::<String>();
+
+    let make_node_req = |node: &str| {
+        let mut req = GatewayReq::plain_bash("f1", "yarn test", 1);
+        req.session_kind = GatewaySessionKind::WorkflowNode;
+        req.node_key = node.into();
+        req.workspace_root = ws.clone();
+        req
+    };
+
+    let spawn_wait = |gw: PermissionGateway, node: &'static str, tx: mpsc::UnboundedSender<String>| {
+        let req = make_node_req(node);
+        tokio::spawn(async move {
+            let cb = move |s: &PendingPermissionSummary| {
+                let _ = tx.send(format!("{}:{}", s.node_key, s.approval_id));
+            };
+            gw.evaluate_and_wait_with_notifier(req, Some(&cb)).await
+        })
+    };
+
+    let t_dev1 = spawn_wait(gw.clone(), "dev", opened_tx.clone());
+    let t_dev2 = spawn_wait(gw.clone(), "dev", opened_tx.clone());
+    let t_qa = spawn_wait(gw.clone(), "qa", opened_tx.clone());
+
+    let mut dev_ids = Vec::new();
+    let mut qa_id = None;
+    for _ in 0..3 {
+        let item = tokio::time::timeout(std::time::Duration::from_secs(5), opened_rx.recv())
+            .await
+            .expect("等待卡片打开超时")
+            .expect("opened 通道关闭");
+        let (node, id) = item.split_once(':').unwrap();
+        if node == "dev" {
+            dev_ids.push(id.to_string());
+        } else {
+            qa_id = Some(id.to_string());
+        }
+    }
+    let dev_primary = dev_ids[0].clone();
+    let dev_sibling = dev_ids[1].clone();
+    let qa_id = qa_id.unwrap();
+
+    gw.approval_hub()
+        .submit_decision(&dev_primary, ApprovalVerdict::AllowForNode)
+        .unwrap();
+
+    let res_dev1 = tokio::time::timeout(std::time::Duration::from_secs(5), t_dev1)
+        .await
+        .expect("dev1 未按期唤醒")
+        .unwrap();
+    let res_dev2 = tokio::time::timeout(std::time::Duration::from_secs(5), t_dev2)
+        .await
+        .expect("dev2 未按期唤醒")
+        .unwrap();
+
+    assert!(matches!(
+        res_dev1,
+        PermissionGatewayOutcome::Allow { .. }
+    ));
+    assert!(matches!(
+        res_dev2,
+        PermissionGatewayOutcome::Allow { .. }
+    ));
+    let (auto_dev1, auto_dev2) = (
+        matches!(res_dev1, PermissionGatewayOutcome::Allow { auto_approved: true, .. }),
+        matches!(res_dev2, PermissionGatewayOutcome::Allow { auto_approved: true, .. }),
+    );
+    assert!(auto_dev1 || auto_dev2, "同 node_key 兄弟卡应被自动批放行");
+
+    let other_dev_id = if auto_dev1 { dev_primary } else { dev_sibling };
+    assert!(matches!(
+        gw.store.get_approval(&other_dev_id).unwrap().verdict,
+        Some(ApprovalVerdict::AllowForNode)
+    ));
+    assert!(
+        !gw.store
+            .has_session_permission_grant("f1", "cmd:yarn test")
+            .unwrap(),
+        "AllowForNode 严禁写入 flow 级 session grant"
+    );
+    assert!(
+        gw.store
+            .has_session_permission_grant("f1", "node:dev:cmd:yarn test")
+            .unwrap(),
+        "AllowForNode 应记录 node:<node_key>:<gk> 授权"
+    );
+    assert!(
+        matches!(
+            gw.evaluate_immediate(&make_node_req("dev")),
+            GatewayPreDecision::Allow {
+                source: AutoApproveSource::SessionGrant,
+                ..
+            }
+        ),
+        "同 node_key 后续请求应命中节点级授权"
+    );
+    assert!(
+        matches!(
+            gw.evaluate_immediate(&make_node_req("qa")),
+            GatewayPreDecision::NeedsHuman { .. }
+        ),
+        "不同 node_key 不得继承其他节点的 AllowForNode 授权"
+    );
+    assert_eq!(
+        gw.store.get_approval(&qa_id).unwrap().status,
+        ApprovalStatus::Pending,
+        "不同 node_key 的挂起兄弟卡绝不得被批放行"
+    );
+
+    gw.resolve_human_verdict("f1", &qa_id, PermissionReplyDecision::Deny, None)
+        .await
+        .unwrap();
+    let res_qa = t_qa.await.unwrap();
+    assert!(matches!(res_qa, PermissionGatewayOutcome::Deny { .. }));
+}
+
+#[tokio::test]
+async fn toctou_recheck_after_register_auto_approves_without_stuck_card() {
+    let gw = PermissionGateway::for_test();
+    let ws = gw.test_ws_root();
+    let mut req = GatewayReq::plain_bash("f1", "yarn test", 1);
+    req.workspace_root = ws;
+    let (_, _, cmd, paths, args) = normalized_effective_inputs(&req);
+    let GatewayPreDecision::NeedsHuman {
+        allow_session_grant,
+        grant_key,
+        candidate_grant_keys,
+        ..
+    } = gw.evaluate_immediate(&req)
+    else {
+        panic!("初始未授权时应为 NeedsHuman");
+    };
+
+    let (summary, _rx) = gw
+        .register_pending_approval(
+            &req,
+            cmd,
+            paths,
+            args,
+            "need approval".into(),
+            false,
+            None,
+            allow_session_grant,
+            grant_key.clone(),
+            candidate_grant_keys.clone(),
+        )
+        .unwrap();
+
+    // 模拟在 evaluate_immediate 与 register_pending_approval 之间并发落盘了 AllowSession
+    gw.record_session_grant("f1", "cmd:yarn test", "Bash")
+        .unwrap();
+
+    // bypass_session_grants=true 绝不得触发 TOCTOU 自动放行
+    assert!(gw
+        .try_auto_approve_after_register(
+            "f1",
+            &summary.approval_id,
+            &summary.node_key,
+            true,
+            false,
+            allow_session_grant,
+            true,
+            &candidate_grant_keys,
+        )
+        .is_none());
+
+    let matched = gw.try_auto_approve_after_register(
+        "f1",
+        &summary.approval_id,
+        &summary.node_key,
+        false,
+        false,
+        allow_session_grant,
+        true,
+        &candidate_grant_keys,
+    );
+    assert_eq!(matched.as_deref(), Some("cmd:yarn test"));
+    assert!(gw.get_pending(&summary.approval_id).is_none());
+    let rec = gw.store.get_approval(&summary.approval_id).unwrap();
+    assert_eq!(rec.status, ApprovalStatus::Resolved);
+    assert!(matches!(rec.verdict, Some(ApprovalVerdict::AllowForFlow)));
+}
+
+#[tokio::test]
+async fn withdraw_for_session_skips_already_cas_resolved_approval() {
+    let events: Arc<StdMutex<Vec<PermissionGatewayEvent>>> = Arc::new(StdMutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    let gw = PermissionGateway::for_test().with_event_callback(Arc::new(move |ev| {
+        events_cb.lock().unwrap().push(ev);
+    }));
+
+    let (mut rx_won, id_won) = gw
+        .enqueue_pending_with_gen("f1", "Bash", "yarn test", Some(7))
+        .await;
+    let (mut rx_cancel, id_cancel) = gw
+        .enqueue_pending_with_gen("f1", "Bash", "yarn lint", Some(7))
+        .await;
+
+    // 模拟人类裁决在 withdraw_for_session 的 CAS 之前抢先赢得终态
+    let won = gw
+        .store
+        .try_resolve_approval_cas_typed(
+            &id_won,
+            ApprovalStatus::Resolved,
+            &ApprovalVerdict::AllowOnce,
+        )
+        .unwrap();
+    assert!(won);
+
+    let withdrawn = gw.withdraw_for_session("f1", 7).await;
+    assert_eq!(withdrawn, vec![id_cancel.clone()]);
+
+    let rec_won = gw.store.get_approval(&id_won).unwrap();
+    assert_eq!(rec_won.status, ApprovalStatus::Resolved);
+    assert!(matches!(rec_won.verdict, Some(ApprovalVerdict::AllowOnce)));
+    assert!(
+        rx_won.try_recv().is_err(),
+        "已被 CAS 裁决的卡片绝不得再收到 Cancel 通知"
+    );
+
+    let rec_cancel = gw.store.get_approval(&id_cancel).unwrap();
+    assert_eq!(rec_cancel.status, ApprovalStatus::Cancelled);
+    assert_eq!(
+        rx_cancel.try_recv().unwrap().outbound_decision,
+        PermissionReplyDecision::Cancel
+    );
+
+    let withdrawn_events: Vec<String> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            PermissionGatewayEvent::Withdrawn { approval_id, .. } => Some(approval_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(withdrawn_events, vec![id_cancel]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_ipc_client_disconnect_cancels_pending_hook_pre_tool_approval() {
+    use tokio::io::AsyncWriteExt;
+
+    let (opened_tx, mut opened_rx) = mpsc::unbounded_channel::<String>();
+    let (withdrawn_tx, mut withdrawn_rx) = mpsc::unbounded_channel::<String>();
+    let gw = PermissionGateway::for_test().with_event_callback(Arc::new(move |ev| match ev {
+        PermissionGatewayEvent::Opened(s) => {
+            let _ = opened_tx.send(s.approval_id);
+        }
+        PermissionGatewayEvent::Withdrawn { approval_id, .. } => {
+            let _ = withdrawn_tx.send(approval_id);
+        }
+        _ => {}
+    }));
+    let ws = gw.test_ws_root();
+
+    struct HookGatewayHandler {
+        gw: PermissionGateway,
+        ws: PathBuf,
+    }
+
+    #[zpf_sdk::async_trait]
+    impl IpcCommandHandler for HookGatewayHandler {
+        async fn handle(&self, claims: &RunTokenClaims, cmd: IpcCommand) -> IpcResponse {
+            if let IpcCommand::HookPreTool {
+                tool_name,
+                arguments_json,
+                call_id,
+            } = cmd
+            {
+                let mut req = GatewayPermissionRequest::from_hook_pre_tool(
+                    claims.flow_id.clone(),
+                    claims.node_key.clone().unwrap_or_else(|| "_orchestrator".into()),
+                    GatewaySessionKind::PlainChat,
+                    1,
+                    false,
+                    self.ws.clone(),
+                    None,
+                    call_id,
+                    tool_name,
+                    arguments_json,
+                    "需要人工确认",
+                );
+                req.bypass_session_grants = true;
+                let _ = self.gw.evaluate_and_wait(req).await;
+            }
+            IpcResponse::Ok {
+                data: serde_json::json!({ "decision": "allow" }),
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_ep = tmp.path().join("hook_disconnect.sock").display().to_string();
+    let signer = RunTokenSigner::random();
+    let claims = RunTokenClaims {
+        token_id: "tok-hook-disc".into(),
+        role: RunRole::Orchestrator,
+        workspace_id: "ws-test".into(),
+        flow_id: "f1".into(),
+        node_key: Some("_orchestrator".into()),
+        agent_run_id: Some("run-hook-disc".into()),
+        parent_run_id: None,
+        allowed_artifacts: Vec::new(),
+        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+    };
+    let token = signer.sign(&claims).unwrap();
+    let mut srv = zf_host::start_ipc_server(
+        sock_ep.clone(),
+        signer,
+        Arc::new(HookGatewayHandler {
+            gw: gw.clone(),
+            ws,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut client = tokio::net::UnixStream::connect(&sock_ep).await.unwrap();
+    let mut payload = serde_json::to_vec(&zf_contracts::ipc::IpcEnvelope {
+        token,
+        command: IpcCommand::HookPreTool {
+            tool_name: "Bash".into(),
+            arguments_json: r#"{"command":"yarn test"}"#.into(),
+            call_id: Some("c-hook-disc".into()),
+        },
+    })
+    .unwrap();
+    payload.push(b'\n');
+    client.write_all(&payload).await.unwrap();
+    client.flush().await.unwrap();
+
+    let apr_id = tokio::time::timeout(std::time::Duration::from_secs(5), opened_rx.recv())
+        .await
+        .expect("等待 HookPreTool 挂起审批超时")
+        .expect("opened 通道关闭");
+    assert_eq!(
+        gw.store.get_approval(&apr_id).unwrap().status,
+        ApprovalStatus::Pending
+    );
+
+    drop(client);
+    let withdrawn_id =
+        tokio::time::timeout(std::time::Duration::from_secs(5), withdrawn_rx.recv())
+            .await
+            .expect("客户端断连后应自动触发 Withdrawn")
+            .expect("withdrawn 通道关闭");
+    assert_eq!(withdrawn_id, apr_id);
+    assert_eq!(
+        gw.store.get_approval(&apr_id).unwrap().status,
+        ApprovalStatus::Cancelled
+    );
+    assert!(gw.list_pending("f1").is_empty());
+
+    srv.shutdown();
 }
