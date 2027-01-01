@@ -7,21 +7,98 @@
 //! - 一等公民原生 Subagent 查询、独立子流读取与定向停止（`svc_list_subagent_runs` / `svc_get_subagent_transcript` / `svc_stop_subagent`）
 //! - 双段式优雅/强制中断（`svc_interrupt_orchestrator_with_force`）
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 use zf_contracts::zeroflow_runtime::types::{
     AuthState, ModelDescriptor, OptionChoice, OptionConflict, OptionDescriptor, OptionKind,
     OptionRole, OptionUpdateOutcome, OptionValue, PermissionEnforcement, PermissionModeDescriptor,
-    PermissionReplyDecision, RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SteeringMode,
-    TransportMode,
+    PermissionReplyDecision, RuntimeCapability, RuntimeInfo, SkillDeliveryMode,
+    SlashCommandDescriptor, SteeringMode, TransportMode,
 };
 use zf_orchestrator::{FlowRuntimeOptionsPatch, FlowRuntimeOptionsResult, ResolvedBatch};
-use zf_store::{SubagentRunRecord, TranscriptItemRecord};
+use zf_runtime_kit::command_scan::merge_slash_commands;
+use zf_store::{ModelOptionPreferenceRecord, Store, SubagentRunRecord, TranscriptItemRecord};
 
-use crate::service::SlashCommandDescriptorDto;
-use crate::state::WorkbenchBackend;
+use crate::state::{CachedRuntimeCommands, WorkbenchBackend, WorkbenchEvent};
+
+fn default_slash_kind() -> String {
+    "command".into()
+}
+
+/// 斜杠命令描述符 DTO（含别名与仅插入标记，兼容旧缓存缺省反序列化）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommandDescriptorDto {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub argument_hint: Option<String>,
+    #[serde(default = "default_slash_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub insert_only: bool,
+}
+
+impl SlashCommandDescriptorDto {
+    /// 还原为 WIT 契约 `SlashCommandDescriptor`，供 `merge_slash_commands` 等共享原语复用。
+    pub(crate) fn to_descriptor(&self) -> SlashCommandDescriptor {
+        SlashCommandDescriptor {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            argument_hint: self.argument_hint.clone(),
+            kind: self.kind.clone(),
+            source: self.source.clone(),
+            aliases: self.aliases.clone(),
+            insert_only: self.insert_only,
+        }
+    }
+}
+
+impl From<SlashCommandDescriptor> for SlashCommandDescriptorDto {
+    fn from(s: SlashCommandDescriptor) -> Self {
+        Self {
+            name: s.name,
+            description: s.description,
+            argument_hint: s.argument_hint,
+            kind: s.kind,
+            source: s.source,
+            aliases: s.aliases,
+            insert_only: s.insert_only,
+        }
+    }
+}
+
+/// 模型选项偏好记忆 DTO（与 `model_option_preferences` 表字段 1:1 对齐）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOptionPreferenceDto {
+    pub runtime_id: String,
+    pub canonical_model_id: String,
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub extra_options: BTreeMap<String, String>,
+    pub updated_at: String,
+}
+
+impl From<ModelOptionPreferenceRecord> for ModelOptionPreferenceDto {
+    fn from(r: ModelOptionPreferenceRecord) -> Self {
+        Self {
+            runtime_id: r.runtime_id,
+            canonical_model_id: r.canonical_model_id,
+            reasoning_effort: r.reasoning_effort,
+            extra_options: r.extra_options,
+            updated_at: r.updated_at,
+        }
+    }
+}
 
 /// 区分 JSON 字段「省略（`None`）」与「显式传入 `null`（`Some(None)`）」的双层可选反序列化器。
 pub fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -316,6 +393,13 @@ pub struct RuntimeInfoDto {
     pub binary_path: Option<String>,
     pub online: bool,
     pub authenticated: bool,
+    /// `"authenticated"` | `"unauthenticated"` | `"unknown"`（旧缓存缺省为空串，经归一化按 `authenticated` 回退）。
+    #[serde(default)]
+    pub auth_state: String,
+    #[serde(default)]
+    pub auth_method: Option<String>,
+    #[serde(default)]
+    pub login_hint: Option<String>,
     pub account_label: Option<String>,
     pub status_message: Option<String>,
     pub capabilities: RuntimeCapabilityDto,
@@ -330,6 +414,12 @@ pub struct RuntimeInfoDto {
 
 impl From<RuntimeInfo> for RuntimeInfoDto {
     fn from(r: RuntimeInfo) -> Self {
+        let auth_state = match r.auth.state {
+            AuthState::Authenticated => "authenticated",
+            AuthState::Unauthenticated => "unauthenticated",
+            AuthState::Unknown => "unknown",
+        }
+        .to_string();
         Self {
             id: r.id,
             display_name: r.display_name,
@@ -337,6 +427,9 @@ impl From<RuntimeInfo> for RuntimeInfoDto {
             binary_path: r.binary_path,
             online: r.online,
             authenticated: r.auth.state == AuthState::Authenticated,
+            auth_state,
+            auth_method: r.auth.auth_method,
+            login_hint: r.auth.login_hint,
             account_label: r.auth.account_label,
             status_message: r.status_message,
             capabilities: r.capabilities.into(),
@@ -346,6 +439,43 @@ impl From<RuntimeInfo> for RuntimeInfoDto {
             slash_commands: r.slash_commands.into_iter().map(Into::into).collect(),
         }
     }
+}
+
+/// 归一化旧版 `cached_scan_json` 缺省的 `auth_state`，仅在字段为空时按既有 `authenticated` 布尔补齐。
+pub(crate) fn normalize_legacy_runtime_scan(scan: &mut RuntimeInfoDto) {
+    if scan.auth_state.trim().is_empty() {
+        scan.auth_state = if scan.authenticated {
+            "authenticated".to_string()
+        } else {
+            "unauthenticated".to_string()
+        };
+    }
+}
+
+/// 根据启用状态与三态认证诚实映射 `RuntimeView.status`；`unknown` 保持 `"ready"`，绝不误判为 `"need_login"`。
+pub(crate) fn resolve_runtime_view_status(enabled: bool, scan: Option<&RuntimeInfoDto>) -> String {
+    if !enabled {
+        return "disabled".to_string();
+    }
+    let Some(s) = scan else {
+        return "offline".to_string();
+    };
+    if !s.online {
+        return "offline".to_string();
+    }
+    match s.auth_state.trim() {
+        "unauthenticated" => "need_login",
+        "authenticated" | "unknown" => "ready",
+        "" => {
+            if s.authenticated {
+                "ready"
+            } else {
+                "need_login"
+            }
+        }
+        _ => "ready",
+    }
+    .to_string()
 }
 
 /// 原生子代理执行记录 DTO（与 `subagent_runs` 表字段 1:1 对齐）。
@@ -447,6 +577,11 @@ pub struct FlowRuntimeOptionsResultDto {
     pub permission_mode: Option<String>,
     pub interaction_mode: String,
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub extra_options: BTreeMap<String, String>,
+    /// 可选实时动态选项描述符快照（随热会话 `OptionsUpdated` 推送时携带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<OptionDescriptorDto>>,
     /// `"applied_live"` | `"apply_on_next_turn"` | `"requires_restart"`
     pub outcome: String,
 }
@@ -464,6 +599,8 @@ impl From<FlowRuntimeOptionsResult> for FlowRuntimeOptionsResultDto {
             permission_mode: r.permission_mode,
             interaction_mode: r.interaction_mode,
             reasoning_effort: r.reasoning_effort,
+            extra_options: r.extra_options,
+            options: None,
             outcome,
         }
     }
@@ -524,7 +661,141 @@ pub fn validate_interaction_mode(raw: &str) -> Result<String, String> {
     }
 }
 
+/// 合并静态探测结果与缓存中既有的活会话 `mcp_prompt` 条目，避免手动强刷抹掉活会话动态提示。
+pub(crate) fn merge_static_commands_with_live_mcp(
+    cache: &StdMutex<HashMap<(String, String), CachedRuntimeCommands>>,
+    workspace_id: &str,
+    runtime_id: &str,
+    static_commands: Vec<SlashCommandDescriptorDto>,
+) -> Vec<SlashCommandDescriptorDto> {
+    let key = (workspace_id.to_string(), runtime_id.to_string());
+    let live_mcp: Vec<SlashCommandDescriptor> = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .map(|entry| {
+            entry
+                .commands
+                .iter()
+                .filter(|c| c.kind == "mcp_prompt")
+                .map(SlashCommandDescriptorDto::to_descriptor)
+                .collect()
+        })
+        .unwrap_or_default();
+    if live_mcp.is_empty() {
+        return static_commands;
+    }
+    let secondary = static_commands
+        .iter()
+        .map(SlashCommandDescriptorDto::to_descriptor)
+        .collect();
+    merge_slash_commands(live_mcp, secondary)
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+/// 处理活会话 `CommandsUpdated`：与 `(workspace_id, runtime_id)` 命令缓存合并刷新 TTL 并广播 `zeroflow://commands-updated`。
+pub(crate) fn handle_commands_updated(
+    cache: &StdMutex<HashMap<(String, String), CachedRuntimeCommands>>,
+    event_tx: &broadcast::Sender<WorkbenchEvent>,
+    store: &Store,
+    workspace_id: &str,
+    flow_id: &str,
+    runtime_id: &str,
+    live_commands: Vec<SlashCommandDescriptor>,
+) {
+    let key = (workspace_id.to_string(), runtime_id.to_string());
+    let fallback_compact = store
+        .get_runtime_config(runtime_id)
+        .ok()
+        .flatten()
+        .and_then(|cfg| cfg.cached_scan_json)
+        .and_then(|s| serde_json::from_str::<RuntimeInfoDto>(&s).ok())
+        .map(|info| info.capabilities.supports_compact)
+        .unwrap_or(false);
+    let scanned_at = Utc::now().to_rfc3339();
+    let merged_dtos: Vec<SlashCommandDescriptorDto> = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (existing_cmds, supports_compact) = match guard.get(&key) {
+            Some(entry) => (
+                entry
+                    .commands
+                    .iter()
+                    .map(SlashCommandDescriptorDto::to_descriptor)
+                    .collect(),
+                entry.supports_compact,
+            ),
+            None => (Vec::new(), fallback_compact),
+        };
+        let merged = merge_slash_commands(live_commands, existing_cmds)
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<SlashCommandDescriptorDto>>();
+        guard.insert(
+            key,
+            CachedRuntimeCommands {
+                fetched_at: Instant::now(),
+                commands: merged.clone(),
+                supports_compact,
+                scanned_at,
+            },
+        );
+        merged
+    };
+    let _ = event_tx.send(WorkbenchEvent {
+        event: "zeroflow://commands-updated".into(),
+        payload: serde_json::json!({
+            "flow_id": flow_id,
+            "workspace_id": workspace_id,
+            "runtime_id": runtime_id,
+            "commands": merged_dtos,
+        }),
+    });
+}
+
+/// 处理活会话 `OptionsUpdated`：广播 `zeroflow://runtime-options-updated` 并携带最新动态选项描述符列表。
+pub(crate) fn handle_options_updated(
+    event_tx: &broadcast::Sender<WorkbenchEvent>,
+    workspace_id: &str,
+    flow_id: &str,
+    runtime_id: &str,
+    options: Vec<OptionDescriptor>,
+) {
+    let dtos: Vec<OptionDescriptorDto> = options.into_iter().map(Into::into).collect();
+    let _ = event_tx.send(WorkbenchEvent {
+        event: "zeroflow://runtime-options-updated".into(),
+        payload: serde_json::json!({
+            "flow_id": flow_id,
+            "workspace_id": workspace_id,
+            "runtime_id": runtime_id,
+            "options": dtos,
+        }),
+    });
+}
+
 impl WorkbenchBackend {
+    /// 列出已保存的模型选项偏好记忆：`None` 表示全部，显式传空/空白串一致返回空列表。
+    pub fn svc_list_model_option_preferences(
+        &self,
+        runtime_id: Option<&str>,
+    ) -> Result<Vec<ModelOptionPreferenceDto>, String> {
+        let filter = match runtime_id {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Some(trimmed)
+            }
+        };
+        let recs = self
+            .store
+            .list_model_option_preferences(filter)
+            .map_err(|e| e.to_string())?;
+        Ok(recs.into_iter().map(Into::into).collect())
+    }
     fn resolve_flow_workspace_id(
         &self,
         flow_id: &str,

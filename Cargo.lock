@@ -7454,6 +7454,7 @@ dependencies = [
  "zf-host",
  "zf-market",
  "zf-orchestrator",
+ "zf-runtime-kit",
  "zf-store",
  "zf-usage",
  "zf-vault",

@@ -20,7 +20,7 @@ use zf_host::{
 use zf_market::{pack_workflow_dir, LocalMarketCatalog};
 use zf_orchestrator::{
     default_mandatory_agent_hooks, AgentDeltaCallback, OrchestratorIpcHandler, OrchestratorService,
-    UsageRecordedEvent,
+    RuntimeMetadataCallbacks, UsageRecordedEvent,
 };
 use zf_store::{
     AgentProfileRecord, AssetPluginRecord, RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord,
@@ -133,7 +133,8 @@ pub struct WorkbenchBackend {
     pub signer: RunTokenSigner,
     pub market: LocalMarketCatalog,
     engines: Mutex<HashMap<String, CachedWorkspace>>,
-    pub(crate) runtime_commands_cache: Mutex<HashMap<(String, String), CachedRuntimeCommands>>,
+    pub(crate) runtime_commands_cache:
+        Arc<std::sync::Mutex<HashMap<(String, String), CachedRuntimeCommands>>>,
     pub(crate) terminals: Mutex<HashMap<String, Arc<Mutex<crate::terminal::TerminalSession>>>>,
     pub worktree_setup: Arc<crate::worktree::WorktreeSetupHub>,
     pub(crate) studio_copilot_sessions:
@@ -395,7 +396,7 @@ impl WorkbenchBackend {
             signer,
             market,
             engines: Mutex::new(HashMap::new()),
-            runtime_commands_cache: Mutex::new(HashMap::new()),
+            runtime_commands_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             terminals: Mutex::new(HashMap::new()),
             worktree_setup: Arc::new(crate::worktree::WorktreeSetupHub::new()),
             studio_copilot_sessions: Mutex::new(HashMap::new()),
@@ -775,6 +776,12 @@ impl WorkbenchBackend {
         let flow_tx = self.event_tx.clone();
         let apr_tx = self.event_tx.clone();
         let perm_ev_tx = self.event_tx.clone();
+        let meta_cmd_tx = self.event_tx.clone();
+        let meta_opt_tx = self.event_tx.clone();
+        let meta_cmd_cache = Arc::clone(&self.runtime_commands_cache);
+        let meta_cmd_store = self.store.clone();
+        let meta_cmd_ws = ws.id.clone();
+        let meta_opt_ws = ws.id.clone();
         let orch_usage_sync = self.usage_sync.clone();
         let orchestrator = OrchestratorService::new(
             engine.clone(),
@@ -803,6 +810,28 @@ impl WorkbenchBackend {
                 });
             }
         }))
+        .with_runtime_metadata_callbacks(RuntimeMetadataCallbacks {
+            on_commands_updated: Some(Arc::new(move |fid, rt_id, cmds| {
+                crate::service_runtime_v3::handle_commands_updated(
+                    &meta_cmd_cache,
+                    &meta_cmd_tx,
+                    &meta_cmd_store,
+                    &meta_cmd_ws,
+                    &fid,
+                    &rt_id,
+                    cmds,
+                );
+            })),
+            on_options_updated: Some(Arc::new(move |fid, rt_id, opts| {
+                crate::service_runtime_v3::handle_options_updated(
+                    &meta_opt_tx,
+                    &meta_opt_ws,
+                    &fid,
+                    &rt_id,
+                    opts,
+                );
+            })),
+        })
         .with_usage_recorded_callback(Arc::new(move |ev: UsageRecordedEvent| {
             let kind = match ev.kind {
                 "chat" => zf_usage::UsageKind::Chat,

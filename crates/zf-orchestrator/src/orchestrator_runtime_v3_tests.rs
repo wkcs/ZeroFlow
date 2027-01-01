@@ -1898,24 +1898,24 @@ async fn event_pump_forwards_commands_updated_and_options_updated_and_threads_ex
     let (_dir, _cleanup, orch, flow_id, state, event_tx, turn_started, _, _, _) =
         setup_orchestrator_with_scripted_runtime(Some("default"), "default").await;
 
-    let cmds_seen: Arc<StdMutex<Vec<(String, Vec<String>)>>> =
+    let cmds_seen: Arc<StdMutex<Vec<(String, String, Vec<String>)>>> =
         Arc::new(StdMutex::new(Vec::new()));
-    let opts_seen: Arc<StdMutex<Vec<(String, Vec<String>)>>> =
+    let opts_seen: Arc<StdMutex<Vec<(String, String, Vec<String>)>>> =
         Arc::new(StdMutex::new(Vec::new()));
     let cmds_cb_ref = Arc::clone(&cmds_seen);
     let opts_cb_ref = Arc::clone(&opts_seen);
     let orch = orch.with_runtime_metadata_callbacks(RuntimeMetadataCallbacks {
-        on_commands_updated: Some(Arc::new(move |rt_id, cmds| {
+        on_commands_updated: Some(Arc::new(move |fid, rt_id, cmds| {
             cmds_cb_ref
                 .lock()
                 .unwrap()
-                .push((rt_id, cmds.into_iter().map(|c| c.name).collect()));
+                .push((fid, rt_id, cmds.into_iter().map(|c| c.name).collect()));
         })),
-        on_options_updated: Some(Arc::new(move |rt_id, opts| {
+        on_options_updated: Some(Arc::new(move |fid, rt_id, opts| {
             opts_cb_ref
                 .lock()
                 .unwrap()
-                .push((rt_id, opts.into_iter().map(|o| o.id).collect()));
+                .push((fid, rt_id, opts.into_iter().map(|o| o.id).collect()));
         })),
     });
 
@@ -2078,11 +2078,11 @@ async fn event_pump_forwards_commands_updated_and_options_updated_and_threads_ex
 
     assert_eq!(
         *cmds_seen.lock().unwrap(),
-        vec![("scripted-v3".into(), vec!["review".into()])]
+        vec![(flow_id.clone(), "scripted-v3".into(), vec!["review".into()])]
     );
     assert_eq!(
         *opts_seen.lock().unwrap(),
-        vec![("scripted-v3".into(), vec!["service_tier".into()])]
+        vec![(flow_id, "scripted-v3".into(), vec!["service_tier".into()])]
     );
 }
 

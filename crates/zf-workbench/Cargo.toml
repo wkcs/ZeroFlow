@@ -34,6 +34,7 @@ zf-engine.workspace = true
 zf-host.workspace = true
 zf-market.workspace = true
 zf-orchestrator.workspace = true
+zf-runtime-kit.workspace = true
 zf-store.workspace = true
 zf-usage.workspace = true
 zf-vault.workspace = true

@@ -82,9 +82,12 @@ pub struct FlowRuntimeOptionsPatch {
 /// 运行时元数据热更新回调集合（供上层工作台订阅并刷新缓存、广播前端）。
 #[derive(Clone, Default)]
 pub struct RuntimeMetadataCallbacks {
+    /// 回调参数：`(flow_id, runtime_id, commands)`。
     pub on_commands_updated:
-        Option<Arc<dyn Fn(String, Vec<SlashCommandDescriptor>) + Send + Sync>>,
-    pub on_options_updated: Option<Arc<dyn Fn(String, Vec<OptionDescriptor>) + Send + Sync>>,
+        Option<Arc<dyn Fn(String, String, Vec<SlashCommandDescriptor>) + Send + Sync>>,
+    /// 回调参数：`(flow_id, runtime_id, options)`。
+    pub on_options_updated:
+        Option<Arc<dyn Fn(String, String, Vec<OptionDescriptor>) + Send + Sync>>,
 }
 
 /// 更新会话运行时选项后的权威回执（含热池下发结果与落库最新值）。
@@ -94,6 +97,8 @@ pub struct FlowRuntimeOptionsResult {
     pub permission_mode: Option<String>,
     pub interaction_mode: String,
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub extra_options: BTreeMap<String, String>,
     pub outcome: OptionUpdateOutcome,
 }
 
@@ -351,6 +356,7 @@ impl OrchestratorService {
 
     pub(crate) fn notify_commands_updated(
         &self,
+        flow_id: &str,
         runtime_id: &str,
         commands: Vec<SlashCommandDescriptor>,
     ) {
@@ -361,11 +367,16 @@ impl OrchestratorService {
             .on_commands_updated
             .clone();
         if let Some(f) = cb {
-            f(runtime_id.to_string(), commands);
+            f(flow_id.to_string(), runtime_id.to_string(), commands);
         }
     }
 
-    pub(crate) fn notify_options_updated(&self, runtime_id: &str, options: Vec<OptionDescriptor>) {
+    pub(crate) fn notify_options_updated(
+        &self,
+        flow_id: &str,
+        runtime_id: &str,
+        options: Vec<OptionDescriptor>,
+    ) {
         let cb = self
             .runtime_metadata_cb
             .lock()
@@ -373,7 +384,7 @@ impl OrchestratorService {
             .on_options_updated
             .clone();
         if let Some(f) = cb {
-            f(runtime_id.to_string(), options);
+            f(flow_id.to_string(), runtime_id.to_string(), options);
         }
     }
 
@@ -516,6 +527,7 @@ impl OrchestratorService {
             permission_mode: next_permission_mode,
             interaction_mode: next_interaction_mode,
             reasoning_effort: next_reasoning_effort,
+            extra_options: next_extra_options,
             outcome,
         })
     }
@@ -869,13 +881,13 @@ impl LiveInteractionBridge {
             AgentEvent::CommandsUpdated(cmds) => {
                 if let Some(ref rt_id) = self.runtime_id {
                     self.orchestrator
-                        .notify_commands_updated(rt_id, cmds.clone());
+                        .notify_commands_updated(&self.flow_id, rt_id, cmds.clone());
                 }
             }
             AgentEvent::OptionsUpdated(opts) => {
                 if let Some(ref rt_id) = self.runtime_id {
                     self.orchestrator
-                        .notify_options_updated(rt_id, opts.clone());
+                        .notify_options_updated(&self.flow_id, rt_id, opts.clone());
                 }
             }
             AgentEvent::SessionEnded(_) => {

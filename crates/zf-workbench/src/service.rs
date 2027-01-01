@@ -27,7 +27,7 @@ use zf_contracts::model::{
 };
 use zf_contracts::plan::is_valid_slug;
 pub use zf_engine::TimeTravelForkOutcome;
-use zf_contracts::zeroflow_runtime::types::{EnvPair, SlashCommandDescriptor};
+use zf_contracts::zeroflow_runtime::types::EnvPair;
 use zf_host::{InstallPluginOutcome, PluginDescriptor, ZF_PUBLISHER};
 use zf_market::{pack_workflow_dir, CatalogEntry};
 pub use zf_orchestrator::ChatAttachmentInput;
@@ -486,35 +486,6 @@ pub struct WorkflowValidationDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SlashCommandDescriptorDto {
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub argument_hint: Option<String>,
-    #[serde(default = "default_slash_kind")]
-    pub kind: String,
-    #[serde(default)]
-    pub source: Option<String>,
-}
-
-fn default_slash_kind() -> String {
-    "command".into()
-}
-
-impl From<SlashCommandDescriptor> for SlashCommandDescriptorDto {
-    fn from(s: SlashCommandDescriptor) -> Self {
-        Self {
-            name: s.name,
-            description: s.description,
-            argument_hint: s.argument_hint,
-            kind: s.kind,
-            source: s.source,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeCommandsResultDto {
     pub runtime_id: String,
     pub supports_compact: bool,
@@ -523,9 +494,10 @@ pub struct RuntimeCommandsResultDto {
 }
 
 pub use crate::service_runtime_v3::{
-    FlowRuntimeOptionsResultDto, HookCapabilitiesDto, ModelDescriptorDto, OptionChoiceDto,
-    OptionConflictDto, OptionDescriptorDto, OptionValueDto, PermissionModeDto,
-    RuntimeCapabilityDto, RuntimeInfoDto, RuntimePermissionResolveDto, SubagentRunDto,
+    FlowRuntimeOptionsResultDto, HookCapabilitiesDto, ModelDescriptorDto,
+    ModelOptionPreferenceDto, OptionChoiceDto, OptionConflictDto, OptionDescriptorDto,
+    OptionValueDto, PermissionModeDto, RuntimeCapabilityDto, RuntimeInfoDto,
+    RuntimePermissionResolveDto, SlashCommandDescriptorDto, SubagentRunDto,
     UpdateFlowRuntimeOptionsInput,
 };
 
@@ -1469,7 +1441,7 @@ impl WorkbenchBackend {
         self.evict_workspace_services(workspace_id).await;
         self.runtime_commands_cache
             .lock()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|(ws_id, _), _| ws_id != workspace_id);
 
         // 删除数据库记录：workspace、flows 及其级联子表与无外键派生表
@@ -6664,7 +6636,10 @@ impl WorkbenchBackend {
         const CACHE_TTL: Duration = Duration::from_secs(60);
         let cache_key = (workspace_id.to_string(), runtime_id.to_string());
         if !force_refresh {
-            let guard = self.runtime_commands_cache.lock().await;
+            let guard = self
+                .runtime_commands_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = guard.get(&cache_key) {
                 if cached.fetched_at.elapsed() < CACHE_TTL {
                     return Ok(RuntimeCommandsResultDto {
@@ -6721,8 +6696,14 @@ impl WorkbenchBackend {
             )
             .await
             .map_err(|e| e.to_string())?;
-        let commands: Vec<SlashCommandDescriptorDto> =
+        let static_cmds: Vec<SlashCommandDescriptorDto> =
             raw_cmds.into_iter().map(Into::into).collect();
+        let commands = crate::service_runtime_v3::merge_static_commands_with_live_mcp(
+            &self.runtime_commands_cache,
+            workspace_id,
+            runtime_id,
+            static_cmds,
+        );
         let cached_supports_compact = cfg
             .cached_scan_json
             .as_deref()
@@ -6731,7 +6712,10 @@ impl WorkbenchBackend {
             .unwrap_or(false);
         let scanned_at = Utc::now().to_rfc3339();
         {
-            let mut guard = self.runtime_commands_cache.lock().await;
+            let mut guard = self
+                .runtime_commands_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             guard.insert(
                 cache_key,
                 crate::state::CachedRuntimeCommands {
@@ -9049,24 +9033,14 @@ fn sanitize_skill_id(raw: &str) -> Result<String, String> {
 }
 
 fn runtime_record_to_view(cfg: RuntimeConfigRecord) -> RuntimeViewDto {
-    let scan: Option<RuntimeInfoDto> = cfg
+    let mut scan: Option<RuntimeInfoDto> = cfg
         .cached_scan_json
         .as_deref()
         .and_then(|raw| serde_json::from_str(raw).ok());
-    let status = if !cfg.enabled {
-        "disabled"
-    } else if let Some(ref s) = scan {
-        if !s.online {
-            "offline"
-        } else if !s.authenticated {
-            "need_login"
-        } else {
-            "ready"
-        }
-    } else {
-        "offline"
+    if let Some(ref mut s) = scan {
+        crate::service_runtime_v3::normalize_legacy_runtime_scan(s);
     }
-    .to_string();
+    let status = crate::service_runtime_v3::resolve_runtime_view_status(cfg.enabled, scan.as_ref());
 
     RuntimeViewDto {
         runtime_id: cfg.runtime_id,
