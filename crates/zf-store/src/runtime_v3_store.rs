@@ -1,8 +1,9 @@
 //! 多运行时适配 v3 存储扩展：原生子代理追踪、会话级权限授权、CAS 审批裁决与会话运行选项更新。
 
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use zf_contracts::model::{ApprovalStatus, ApprovalVerdict};
 
 use crate::store::{FlowRecord, Store, StoreError};
 
@@ -203,9 +204,10 @@ fn upsert_subagent_run_conn(conn: &Connection, rec: &SubagentRunRecord) -> Resul
             input_tokens = excluded.input_tokens,
             output_tokens = excluded.output_tokens,
             tool_calls_count = excluded.tool_calls_count,
-            started_at = CASE WHEN excluded.started_at <> '' AND (subagent_runs.started_at = '' OR excluded.started_at < subagent_runs.started_at) THEN excluded.started_at ELSE subagent_runs.started_at END,
+            started_at = CASE WHEN TRIM(excluded.started_at) <> '' AND (TRIM(subagent_runs.started_at) = '' OR excluded.started_at < subagent_runs.started_at) THEN excluded.started_at ELSE subagent_runs.started_at END,
             updated_at = excluded.updated_at,
-            finished_at = excluded.finished_at",
+            finished_at = excluded.finished_at
+         WHERE subagent_runs.flow_id = excluded.flow_id",
         params![
             rec.subagent_id,
             rec.flow_id,
@@ -224,7 +226,7 @@ fn upsert_subagent_run_conn(conn: &Connection, rec: &SubagentRunRecord) -> Resul
             rec.error,
             i64::try_from(rec.input_tokens).unwrap_or(i64::MAX),
             i64::try_from(rec.output_tokens).unwrap_or(i64::MAX),
-            rec.tool_calls_count as i64,
+            i64::from(rec.tool_calls_count),
             rec.started_at,
             rec.updated_at,
             rec.finished_at,
@@ -263,12 +265,23 @@ fn earliest_timestamp(a: &str, b: &str) -> String {
     }
 }
 
-fn is_terminal_subagent_status(status: &str) -> bool {
-    matches!(status, "completed" | "failed" | "stopped")
+fn subagent_status_priority(status: &str) -> u8 {
+    match status {
+        "completed" | "failed" | "stopped" => 3,
+        "parked" => 2,
+        "waiting" | "running" => 1,
+        _ => 0,
+    }
 }
 
-fn is_active_subagent_status(status: &str) -> bool {
-    matches!(status, "running" | "waiting")
+fn parse_approval_status_str(raw: &str) -> Result<ApprovalStatus, StoreError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') {
+        serde_json::from_str::<ApprovalStatus>(trimmed).map_err(StoreError::Serde)
+    } else {
+        let quoted = serde_json::to_string(trimmed)?;
+        serde_json::from_str::<ApprovalStatus>(&quoted).map_err(StoreError::Serde)
+    }
 }
 
 fn merge_subagent_fields(
@@ -276,8 +289,8 @@ fn merge_subagent_fields(
     fallback: &SubagentRunRecord,
 ) -> SubagentRunRecord {
     let started_at = earliest_timestamp(&canonical.started_at, &fallback.started_at);
-    let status = if is_terminal_subagent_status(&fallback.status)
-        && is_active_subagent_status(&canonical.status)
+    let status = if subagent_status_priority(&fallback.status)
+        > subagent_status_priority(&canonical.status)
     {
         fallback.status.clone()
     } else {
@@ -403,15 +416,14 @@ impl Store {
             )));
         }
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        if provisional_id == canonical.subagent_id {
-            upsert_subagent_run_conn(&tx, canonical)?;
-            tx.commit()?;
-            return Ok(());
-        }
-
-        let prov = get_subagent_run_conn(&tx, provisional_id)?;
+        let is_same_id = provisional_id == canonical.subagent_id;
+        let prov = if is_same_id {
+            None
+        } else {
+            get_subagent_run_conn(&tx, provisional_id)?
+        };
         if let Some(ref p) = prov {
             if p.flow_id != flow_id {
                 return Err(cross_flow_error(format!(
@@ -450,27 +462,29 @@ impl Store {
 
         upsert_subagent_run_conn(&tx, &merged)?;
 
-        // 将挂在临时 ID 下的嵌套子代理原子改挂到规范 ID（跳过自环）
-        tx.execute(
-            "UPDATE subagent_runs
-             SET parent_subagent_id = ?3, updated_at = ?4
-             WHERE flow_id = ?1 AND parent_subagent_id = ?2 AND subagent_id <> ?3",
-            params![flow_id, provisional_id, canonical.subagent_id, now],
-        )?;
-
-        // 原子迁移子代理明细流通道，保持主对话通道不受影响
-        let prov_channel = format!("subagent:{provisional_id}");
-        let canonical_channel = format!("subagent:{}", canonical.subagent_id);
-        tx.execute(
-            "UPDATE transcript_items SET channel = ?3 WHERE flow_id = ?1 AND channel = ?2",
-            params![flow_id, prov_channel, canonical_channel],
-        )?;
-
-        if prov.is_some() {
+        if !is_same_id {
+            // 将挂在临时 ID 下的嵌套子代理原子改挂到规范 ID（跳过自环）
             tx.execute(
-                "DELETE FROM subagent_runs WHERE flow_id = ?1 AND subagent_id = ?2",
-                params![flow_id, provisional_id],
+                "UPDATE subagent_runs
+                 SET parent_subagent_id = ?3, updated_at = ?4
+                 WHERE flow_id = ?1 AND parent_subagent_id = ?2 AND subagent_id <> ?3",
+                params![flow_id, provisional_id, canonical.subagent_id, now],
             )?;
+
+            // 原子迁移子代理明细流通道，保持主对话通道不受影响
+            let prov_channel = format!("subagent:{provisional_id}");
+            let canonical_channel = format!("subagent:{}", canonical.subagent_id);
+            tx.execute(
+                "UPDATE transcript_items SET channel = ?3 WHERE flow_id = ?1 AND channel = ?2",
+                params![flow_id, prov_channel, canonical_channel],
+            )?;
+
+            if prov.is_some() {
+                tx.execute(
+                    "DELETE FROM subagent_runs WHERE flow_id = ?1 AND subagent_id = ?2",
+                    params![flow_id, provisional_id],
+                )?;
+            }
         }
 
         tx.commit()?;
@@ -501,11 +515,14 @@ impl Store {
         error: Option<&str>,
     ) -> Result<usize, StoreError> {
         let now = Utc::now().to_rfc3339();
+        let turn_id = norm_opt(turn_id);
+        let error = norm_opt(error);
         let conn = self.conn.lock().unwrap();
         let affected = if let Some(tid) = turn_id {
             conn.execute(
                 "UPDATE subagent_runs
                  SET status = ?3,
+                     current_action = NULL,
                      error = COALESCE(?4, error),
                      updated_at = ?5,
                      finished_at = COALESCE(finished_at, ?5)
@@ -518,6 +535,7 @@ impl Store {
             conn.execute(
                 "UPDATE subagent_runs
                  SET status = ?2,
+                     current_action = NULL,
                      error = COALESCE(?3, error),
                      updated_at = ?4,
                      finished_at = COALESCE(finished_at, ?4)
@@ -567,27 +585,44 @@ impl Store {
         Ok(hit.is_some())
     }
 
-    /// CAS 原子裁决审批记录；兼容纯文本 `'pending'` 与 `upsert_approval` 写入的 JSON 引号 `'"pending"'`，仅首次更新返回 `true`。
-    ///
-    /// 注意：与 `Store::get_approval` / `Store::list_approvals` / `Store::list_all_approvals` 共享 `approvals` 表的调用方，
-    /// 必须传入 JSON 编码的 `ApprovalStatus`（如 `r#""resolved""#` 或 `serde_json::to_string(&ApprovalStatus::Resolved)`）
-    /// 与合法带标签的 `ApprovalVerdict` JSON（如 `serde_json::to_string(&ApprovalVerdict::AllowOnce)`），
-    /// 否则后续经 `get_approval` / `list_approvals` 反序列化将失败。
-    pub fn try_resolve_approval_cas(
+    /// 强类型 CAS 原子裁决审批记录；兼容纯文本 `'pending'` 与 `upsert_approval` 写入的 JSON 引号 `'"pending"'`，
+    /// 仅首次从待处理态流转至终态（`resolved` / `cancelled`）时返回 `true`。
+    pub fn try_resolve_approval_cas_typed(
         &self,
         approval_id: &str,
-        status: &str,
-        verdict_json: &str,
+        status: ApprovalStatus,
+        verdict: &ApprovalVerdict,
     ) -> Result<bool, StoreError> {
+        if status == ApprovalStatus::Pending {
+            return Err(StoreError::Serde(serde::de::Error::custom(
+                "CAS 裁决目标状态不能为 pending",
+            )));
+        }
+        let status_json = serde_json::to_string(&status)?;
+        let verdict_json = serde_json::to_string(verdict)?;
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         let affected = conn.execute(
             "UPDATE approvals
              SET status = ?2, verdict_json = ?3, resolved_at = ?4
              WHERE approval_id = ?1 AND status IN ('pending', '\"pending\"')",
-            params![approval_id, status, verdict_json, now],
+            params![approval_id, status_json, verdict_json, now],
         )?;
         Ok(affected == 1)
+    }
+
+    /// CAS 原子裁决审批记录；将 `status`（兼容裸 `snake_case` 与 JSON 引号格式）校验并归一化为规范
+    /// `ApprovalStatus` JSON，并校验 `verdict_json` 可反序列化为 `ApprovalVerdict`，避免污染
+    /// `get_approval` / `list_approvals` / `sync_flow_docs` 读取路径。
+    pub fn try_resolve_approval_cas(
+        &self,
+        approval_id: &str,
+        status: &str,
+        verdict_json: &str,
+    ) -> Result<bool, StoreError> {
+        let parsed_status = parse_approval_status_str(status)?;
+        let parsed_verdict: ApprovalVerdict = serde_json::from_str(verdict_json)?;
+        self.try_resolve_approval_cas_typed(approval_id, parsed_status, &parsed_verdict)
     }
 
     #[cfg(test)]
@@ -618,7 +653,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO approvals (approval_id, flow_id, node_key, step_key, kind, status, payload_json, verdict_json, resume_session_id, created_at, resolved_at)
-             VALUES (?1, ?2, 'orchestrator', NULL, 'permission', 'pending', '{}', NULL, NULL, ?3, NULL)",
+             VALUES (?1, ?2, 'orchestrator', NULL, '\"permission\"', 'pending', '{\"kind\":\"permission\",\"title\":\"t\",\"action\":\"exec\",\"resource\":\"echo\",\"reason\":\"test\"}', NULL, NULL, ?3, NULL)",
             params![approval_id, flow_id, now],
         )?;
         Ok(())
@@ -727,13 +762,46 @@ mod tests {
             .has_session_permission_grant("f2", "tool:Edit")
             .unwrap());
 
-        // CAS 审批仅首次生效（兼容纯 'pending' 与既有 JSON 引号 '"pending"'）
+        // CAS 审批仅首次生效（兼容纯 'pending' 与既有 JSON 引号 '"pending"'），并严格校验状态与裁决 JSON
         store.insert_pending_approval_for_test("ap1", "f1").unwrap();
+        let allow_once_json = serde_json::to_string(&ApprovalVerdict::AllowOnce).unwrap();
+        let deny_json = serde_json::to_string(&ApprovalVerdict::Deny {
+            reason: "nope".into(),
+        })
+        .unwrap();
+
+        // 非法状态、回退到 pending 与非法 verdict JSON 均被拒绝且不得污染数据库
+        assert!(matches!(
+            store.try_resolve_approval_cas("ap1", "approved", &allow_once_json),
+            Err(StoreError::Serde(_))
+        ));
+        assert!(matches!(
+            store.try_resolve_approval_cas("ap1", "pending", &allow_once_json),
+            Err(StoreError::Serde(_))
+        ));
+        assert!(matches!(
+            store.try_resolve_approval_cas("ap1", r#""pending""#, &allow_once_json),
+            Err(StoreError::Serde(_))
+        ));
+        assert!(matches!(
+            store.try_resolve_approval_cas("ap1", "resolved", r#"{"decision":"allow_once"}"#),
+            Err(StoreError::Serde(_))
+        ));
+        assert!(matches!(
+            store.try_resolve_approval_cas_typed(
+                "ap1",
+                ApprovalStatus::Pending,
+                &ApprovalVerdict::AllowOnce
+            ),
+            Err(StoreError::Serde(_))
+        ));
+
+        // 支持裸 snake_case "resolved" 并归一化为规范 JSON '"resolved"'
         assert!(store
-            .try_resolve_approval_cas("ap1", "approved", r#"{"decision":"allow_once"}"#)
+            .try_resolve_approval_cas("ap1", "resolved", &allow_once_json)
             .unwrap());
         assert!(!store
-            .try_resolve_approval_cas("ap1", "rejected", r#"{"decision":"deny"}"#)
+            .try_resolve_approval_cas("ap1", "cancelled", &deny_json)
             .unwrap());
 
         let conn_check = store.conn.lock().unwrap();
@@ -745,13 +813,16 @@ mod tests {
             )
             .unwrap();
         drop(conn_check);
-        assert_eq!(saved_status, "approved");
-        assert_eq!(
-            saved_verdict.as_deref(),
-            Some(r#"{"decision":"allow_once"}"#)
-        );
+        assert_eq!(saved_status, r#""resolved""#);
+        assert_eq!(saved_verdict.as_deref(), Some(allow_once_json.as_str()));
+        let loaded_ap1 = store.get_approval("ap1").unwrap();
+        assert_eq!(loaded_ap1.status, ApprovalStatus::Resolved);
+        assert!(matches!(
+            loaded_ap1.verdict,
+            Some(ApprovalVerdict::AllowOnce)
+        ));
 
-        // 既有 upsert_approval 写入 JSON 引号 '"pending"' 状态也可被 CAS 原子裁决
+        // 既有 upsert_approval 写入 JSON 引号 '"pending"' 状态也可被强类型 CAS 与 JSON 引号入口原子裁决
         store
             .upsert_approval(&crate::store::ApprovalRecord {
                 approval_id: "ap-json".into(),
@@ -771,24 +842,22 @@ mod tests {
                 resolved_at: None,
             })
             .unwrap();
-        let resolved_status = serde_json::to_string(&ApprovalStatus::Resolved).unwrap();
-        let allow_once_verdict = serde_json::to_string(&ApprovalVerdict::AllowOnce).unwrap();
         let cancelled_status = serde_json::to_string(&ApprovalStatus::Cancelled).unwrap();
-        let deny_verdict = serde_json::to_string(&ApprovalVerdict::Deny {
-            reason: "nope".into(),
-        })
-        .unwrap();
         assert!(store
-            .try_resolve_approval_cas("ap-json", &resolved_status, &allow_once_verdict)
+            .try_resolve_approval_cas_typed(
+                "ap-json",
+                ApprovalStatus::Resolved,
+                &ApprovalVerdict::AllowOnce
+            )
             .unwrap());
         assert!(!store
-            .try_resolve_approval_cas("ap-json", &cancelled_status, &deny_verdict)
+            .try_resolve_approval_cas("ap-json", &cancelled_status, &deny_json)
             .unwrap());
         let loaded = store.get_approval("ap-json").unwrap();
         assert_eq!(loaded.status, ApprovalStatus::Resolved);
         assert!(matches!(loaded.verdict, Some(ApprovalVerdict::AllowOnce)));
 
-        // 多线程并发 CAS：仅一个线程胜出
+        // 多线程并发 CAS：仅一个线程胜出，且落库记录可被 get_approval/list_approvals 正常反序列化
         store
             .insert_pending_approval_for_test("ap-race", "f1")
             .unwrap();
@@ -800,12 +869,12 @@ mod tests {
                     let br = Arc::clone(&barrier);
                     s.spawn(move || {
                         br.wait();
-                        st.try_resolve_approval_cas(
-                            "ap-race",
-                            "approved",
-                            &format!(r#"{{"winner":{i}}}"#),
-                        )
-                        .unwrap()
+                        let verdict = serde_json::to_string(&ApprovalVerdict::Deny {
+                            reason: format!("winner-{i}"),
+                        })
+                        .unwrap();
+                        st.try_resolve_approval_cas("ap-race", r#""resolved""#, &verdict)
+                            .unwrap()
                     })
                 })
                 .collect();
@@ -816,6 +885,17 @@ mod tests {
                 .count()
         });
         assert_eq!(wins, 1);
+        let race_loaded = store.get_approval("ap-race").unwrap();
+        assert_eq!(race_loaded.status, ApprovalStatus::Resolved);
+        assert!(matches!(
+            race_loaded.verdict,
+            Some(ApprovalVerdict::Deny { .. })
+        ));
+        let listed = store.list_approvals("f1").unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().any(|a| a.approval_id == "ap1"));
+        assert!(listed.iter().any(|a| a.approval_id == "ap-json"));
+        assert!(listed.iter().any(|a| a.approval_id == "ap-race"));
     }
 
     #[test]
@@ -1014,5 +1094,100 @@ mod tests {
         assert_eq!(merged.finished_at.as_deref(), Some("2027-01-01T00:00:20Z"));
         assert_eq!(merged.parent_subagent_id, None);
         assert_eq!(merged.tool_calls_count, 7);
+    }
+
+    #[test]
+    fn merge_keeps_canonical_earlier_start_protects_parked_and_handles_same_id() {
+        let store = Store::open_in_memory().unwrap();
+        store.seed_flow_for_test("ws1", "f1");
+
+        // 场景 1：canonical.started_at 早于 prov.started_at，合并后保留最早时间，且不降级 parked
+        let mut prov =
+            SubagentRunRecord::new_running("prov-late", "f1", "turn-1", "claude-code", "临时任务");
+        prov.started_at = "2027-01-01T00:00:10Z".into();
+        prov.status = "parked".into();
+        prov.description = Some("临时描述".into());
+        store.upsert_subagent_run(&prov).unwrap();
+
+        let mut canonical =
+            SubagentRunRecord::new_running("canon-early", "f1", "turn-1", "claude-code", "规范任务");
+        canonical.started_at = "2027-01-01T00:00:01Z".into();
+        canonical.status = "running".into();
+        store
+            .merge_provisional_subagent("f1", "prov-late", &canonical)
+            .unwrap();
+
+        let runs = store.list_subagent_runs("f1").unwrap();
+        let early = runs
+            .iter()
+            .find(|r| r.subagent_id == "canon-early")
+            .unwrap();
+        assert_eq!(early.started_at, "2027-01-01T00:00:01Z");
+        assert_eq!(early.status, "parked");
+        assert_eq!(early.description.as_deref(), Some("临时描述"));
+
+        // 场景 2：provisional_id == canonical.subagent_id 也走 merge_subagent_fields，防止迟到的 running 降级终态
+        let mut done =
+            SubagentRunRecord::new_running("same-id", "f1", "turn-1", "codex", "同 ID 终态任务");
+        done.started_at = "2027-01-01T00:00:03Z".into();
+        done.status = "completed".into();
+        done.finished_at = Some("2027-01-01T00:00:09Z".into());
+        done.tool_calls_count = 5;
+        store.upsert_subagent_run(&done).unwrap();
+
+        let mut late_running =
+            SubagentRunRecord::new_running("same-id", "f1", "turn-1", "codex", "同 ID 终态任务");
+        late_running.started_at = "2027-01-01T00:00:08Z".into();
+        late_running.status = "running".into();
+        late_running.tool_calls_count = 2;
+        store
+            .merge_provisional_subagent("f1", "same-id", &late_running)
+            .unwrap();
+
+        let same = store
+            .list_subagent_runs("f1")
+            .unwrap()
+            .into_iter()
+            .find(|r| r.subagent_id == "same-id")
+            .unwrap();
+        assert_eq!(same.status, "completed");
+        assert_eq!(same.started_at, "2027-01-01T00:00:03Z");
+        assert_eq!(same.finished_at.as_deref(), Some("2027-01-01T00:00:09Z"));
+        assert_eq!(same.tool_calls_count, 5);
+    }
+
+    #[test]
+    fn finalize_orphaned_subagents_normalizes_empty_strings_and_clears_current_action() {
+        let store = Store::open_in_memory().unwrap();
+        store.seed_flow_for_test("ws1", "f1");
+
+        let mut active =
+            SubagentRunRecord::new_running("sub-active", "f1", "turn-9", "claude-code", "执行中");
+        active.current_action = Some("正在读取文件".into());
+        active.error = Some("历史告警".into());
+        store.upsert_subagent_run(&active).unwrap();
+
+        let mut parked =
+            SubagentRunRecord::new_running("sub-parked", "f1", "turn-9", "agy", "停泊中");
+        parked.status = "parked".into();
+        parked.current_action = Some("等待消息".into());
+        store.upsert_subagent_run(&parked).unwrap();
+
+        // turn_id=Some("") 视为 None（跨轮次收口），error=Some("") 视为 None（不覆盖既有 error）
+        let closed = store
+            .finalize_orphaned_subagents("f1", Some(""), "stopped", Some(""))
+            .unwrap();
+        assert_eq!(closed, 1);
+
+        let runs = store.list_subagent_runs("f1").unwrap();
+        let active_after = runs.iter().find(|r| r.subagent_id == "sub-active").unwrap();
+        assert_eq!(active_after.status, "stopped");
+        assert_eq!(active_after.current_action, None);
+        assert_eq!(active_after.error.as_deref(), Some("历史告警"));
+        assert!(active_after.finished_at.is_some());
+
+        let parked_after = runs.iter().find(|r| r.subagent_id == "sub-parked").unwrap();
+        assert_eq!(parked_after.status, "parked");
+        assert_eq!(parked_after.current_action.as_deref(), Some("等待消息"));
     }
 }
