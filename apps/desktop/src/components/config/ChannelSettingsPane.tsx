@@ -51,6 +51,52 @@ interface ChannelConflictItem {
   hostNames: string[];
 }
 
+/** 按 `(kind, app_id)` 聚合跨主机已启用账号，严格以 `hostId` 去重，同名不同机自动附带 `hostId` 区分。 */
+export function detectChannelConflicts(
+  entries: ReadonlyArray<{
+    hostId: HostId;
+    hostName: string;
+    accounts: ReadonlyArray<Pick<ChannelAccountRecord, "kind" | "app_id" | "enabled">>;
+  }>
+): ChannelConflictItem[] {
+  const bucket = new Map<
+    string,
+    { kind: string; appId: string; hostMap: Map<HostId, string> }
+  >();
+  for (const item of entries) {
+    for (const acc of item.accounts) {
+      if (!acc.enabled) continue;
+      const appId = acc.app_id.trim();
+      if (!appId) continue;
+      const kind = acc.kind.trim().toLowerCase();
+      const key = `${kind}:${appId}`;
+      let entry = bucket.get(key);
+      if (!entry) {
+        entry = { kind: acc.kind, appId, hostMap: new Map() };
+        bucket.set(key, entry);
+      }
+      entry.hostMap.set(item.hostId, item.hostName);
+    }
+  }
+
+  const found: ChannelConflictItem[] = [];
+  for (const [key, entry] of bucket.entries()) {
+    if (entry.hostMap.size <= 1) continue;
+    const rawNames = [...entry.hostMap.values()];
+    const hasDuplicateName = new Set(rawNames).size < rawNames.length;
+    const hostNames = [...entry.hostMap.entries()].map(([hostId, hostName]) =>
+      hasDuplicateName ? `${hostName} (${hostId})` : hostName
+    );
+    found.push({
+      key,
+      kind: entry.kind,
+      appId: entry.appId,
+      hostNames,
+    });
+  }
+  return found;
+}
+
 export interface ChannelSettingsPaneProps {
   /** 可选：外部受控作用域主机 ID。 */
   hostId?: HostId;
@@ -78,6 +124,10 @@ export function ChannelSettingsPane({
   const isTargetOffline = Boolean(!isLocalScope && activeHostStatus?.phase !== "connected");
   const reqSeqRef = useRef(0);
   const conflictReqSeqRef = useRef(0);
+  const activeHostIdRef = useRef<HostId>(activeHostId);
+  activeHostIdRef.current = activeHostId;
+  const hostsRef = useRef(hosts);
+  hostsRef.current = hosts;
 
   const [plugins, setPlugins] = useState<ChannelPluginInfo[]>([]);
   const [accounts, setAccounts] = useState<ChannelAccountRecord[]>([]);
@@ -121,7 +171,7 @@ export function ChannelSettingsPane({
     [controlledHostId, onHostChange]
   );
 
-  // 扫描本机与所有已连接远端主机，检查是否存在相同 (platform, app_id) 同时启用
+  // 扫描本机与所有已连接远端主机，检查是否存在相同 (platform, app_id) 同时启用（按 hostId 去重）
   const checkCrossHostConflicts = useCallback(async () => {
     const seq = ++conflictReqSeqRef.current;
     if (!connectedRemoteIdsKey) {
@@ -129,58 +179,32 @@ export function ChannelSettingsPane({
       return;
     }
     const remoteIds = connectedRemoteIdsKey.split(",").filter(Boolean);
+    const currentHosts = hostsRef.current;
     const targets: Array<{ id: HostId; label: string }> = [
       { id: LOCAL_HOST_ID, label: "本机" },
       ...remoteIds.map((id) => ({
         id,
-        label: hosts.find((h) => h.id === id)?.name ?? id,
+        label: currentHosts.find((h) => h.id === id)?.name ?? id,
       })),
     ];
 
     const settled = await Promise.allSettled(
       targets.map(async (target) => ({
-        target,
-        list: await api.forHost(target.id).listChannelAccounts(),
+        hostId: target.id,
+        hostName: target.label,
+        accounts: await api.forHost(target.id).listChannelAccounts(),
       }))
     );
     if (seq !== conflictReqSeqRef.current) return;
 
-    const bucket = new Map<
-      string,
-      { kind: string; appId: string; hostNames: Set<string> }
-    >();
-    for (const item of settled) {
-      if (item.status !== "fulfilled") continue;
-      for (const acc of item.value.list) {
-        if (!acc.enabled) continue;
-        const appId = acc.app_id.trim();
-        if (!appId) continue;
-        const kind = acc.kind.trim().toLowerCase();
-        const key = `${kind}:${appId}`;
-        let entry = bucket.get(key);
-        if (!entry) {
-          entry = { kind: acc.kind, appId, hostNames: new Set() };
-          bucket.set(key, entry);
-        }
-        entry.hostNames.add(item.value.target.label);
-      }
-    }
-
-    const found: ChannelConflictItem[] = [];
-    for (const [key, entry] of bucket.entries()) {
-      if (entry.hostNames.size >= 2) {
-        found.push({
-          key,
-          kind: entry.kind,
-          appId: entry.appId,
-          hostNames: [...entry.hostNames],
-        });
-      }
-    }
-    setConflicts(found);
-  }, [connectedRemoteIdsKey, hosts]);
+    const entries = settled.flatMap((item) =>
+      item.status === "fulfilled" ? [item.value] : []
+    );
+    setConflicts(detectChannelConflicts(entries));
+  }, [connectedRemoteIdsKey]);
 
   const loadAll = useCallback(async () => {
+    const targetHostId = activeHostId;
     const seq = ++reqSeqRef.current;
     if (isTargetOffline) {
       setPlugins([]);
@@ -191,34 +215,37 @@ export function ChannelSettingsPane({
     }
     setLoading(true);
     try {
-      const hostApi = api.forHost(activeHostId);
+      const hostApi = api.forHost(targetHostId);
       const [plugs, accs, pairs] = await Promise.all([
         hostApi.listChannelPlugins(),
         hostApi.listChannelAccounts(),
         hostApi.listChannelPairings(false),
       ]);
-      if (seq !== reqSeqRef.current) return;
+      if (activeHostIdRef.current !== targetHostId || seq !== reqSeqRef.current) return;
       setPlugins(plugs);
       setAccounts(accs);
       setPairings(pairs);
-      void checkCrossHostConflicts();
     } catch (e) {
-      if (seq !== reqSeqRef.current) return;
+      if (activeHostIdRef.current !== targetHostId || seq !== reqSeqRef.current) return;
       toast.err(`加载 IM 通道失败：${String(e)}`);
     } finally {
-      if (seq === reqSeqRef.current) {
+      if (activeHostIdRef.current === targetHostId && seq === reqSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [activeHostId, isTargetOffline, checkCrossHostConflicts]);
+  }, [activeHostId, isTargetOffline]);
 
   useEffect(() => {
+    // 切换主机时立刻清空旧主机数据并复位操作态，避免跨机残留与按钮锁死
     setPlugins([]);
     setAccounts([]);
     setPairings([]);
+    setBusyId(null);
+    setBgServiceBusy(false);
     void loadAll();
   }, [loadAll]);
 
+  // 仅在在线远端主机集合变化时自动重扫跨机冲突（避免挂载双发及无关刷新）
   useEffect(() => {
     void checkCrossHostConflicts();
   }, [checkCrossHostConflicts]);
@@ -286,9 +313,12 @@ export function ChannelSettingsPane({
       toast.err("请填写通道密钥（将由 ZeroFlow 内置保险箱加密保存）");
       return;
     }
+    const targetHostId = activeHostIdRef.current;
+    const seq = reqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
     setBusyId("__save__");
     try {
-      const hostApi = api.forHost(activeHostId);
+      const hostApi = api.forHost(targetHostId);
       const savedId = formId.trim();
       const shouldEnable = editingAccount?.enabled ?? true;
       await hostApi.upsertChannelAccount({
@@ -302,13 +332,16 @@ export function ChannelSettingsPane({
         secret_ref: formSecretRef.trim() || "",
         enabled: shouldEnable,
       });
+      if (isStale()) return;
       setModalOpen(false);
       setEditingAccount(null);
       if (shouldEnable) {
         try {
           await hostApi.connectChannelAccount(savedId);
+          if (isStale()) return;
           toast.ok(isEditing ? "已更新并自动连接 IM 通道" : "已保存并自动连接 IM 通道");
         } catch (connectErr) {
+          if (isStale()) return;
           toast.err(
             `已保存账号，但自动连接失败：${String(connectErr)}（请检查凭据或在平台后台开启长连接）`
           );
@@ -316,93 +349,138 @@ export function ChannelSettingsPane({
       } else {
         toast.ok(isEditing ? "已更新 IM 通道账号" : "已保存 IM 通道账号");
       }
-      await loadAll();
+      if (!isStale()) {
+        await loadAll();
+        void checkCrossHostConflicts();
+      }
     } catch (e) {
+      if (isStale()) return;
       toast.err(`保存失败：${String(e)}`);
     } finally {
-      setBusyId(null);
+      if (!isStale()) {
+        setBusyId(null);
+      }
     }
   };
 
   const handleTest = async (id: string) => {
+    const targetHostId = activeHostIdRef.current;
+    const seq = reqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
     setBusyId(id);
     try {
-      const res = await api.forHost(activeHostId).testChannelAccount(id);
+      const res = await api.forHost(targetHostId).testChannelAccount(id);
+      if (isStale()) return;
       toast.ok(`探测成功（open_id: ${res.bot_external_id || "未知"}）`);
       await loadAll();
     } catch (e) {
+      if (isStale()) return;
       toast.err(`探测失败：${String(e)}`);
       await loadAll();
     } finally {
-      setBusyId(null);
+      if (!isStale()) {
+        setBusyId(null);
+      }
     }
   };
 
   const handleConnectToggle = async (acc: ChannelAccountRecord) => {
+    const targetHostId = activeHostIdRef.current;
+    const seq = reqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
     setBusyId(acc.id);
     try {
-      const hostApi = api.forHost(activeHostId);
+      const hostApi = api.forHost(targetHostId);
       if (acc.status === "connected") {
         await hostApi.disconnectChannelAccount(acc.id);
+        if (isStale()) return;
         toast.ok(`已断开「${acc.display_name}」`);
       } else {
         await hostApi.connectChannelAccount(acc.id);
+        if (isStale()) return;
         toast.ok(`已建立长连接「${acc.display_name}」`);
       }
       await loadAll();
+      void checkCrossHostConflicts();
     } catch (e) {
+      if (isStale()) return;
       toast.err(`操作失败：${String(e)}`);
       await loadAll();
     } finally {
-      setBusyId(null);
+      if (!isStale()) {
+        setBusyId(null);
+      }
     }
   };
 
   const handleRemove = async (acc: ChannelAccountRecord) => {
+    const targetHostId = activeHostIdRef.current;
+    const seq = reqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
     setBusyId(acc.id);
     try {
-      await api.forHost(activeHostId).removeChannelAccount(acc.id);
+      await api.forHost(targetHostId).removeChannelAccount(acc.id);
+      if (isStale()) return;
       toast.ok(`已移除账号「${acc.display_name}」`);
       await loadAll();
+      void checkCrossHostConflicts();
     } catch (e) {
+      if (isStale()) return;
       toast.err(`移除失败：${String(e)}`);
     } finally {
-      setBusyId(null);
+      if (!isStale()) {
+        setBusyId(null);
+      }
     }
   };
 
   const handlePairing = async (code: string, approve: boolean) => {
+    const targetHostId = activeHostIdRef.current;
+    const seq = reqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
     setBusyId(code);
     try {
-      const hostApi = api.forHost(activeHostId);
+      const hostApi = api.forHost(targetHostId);
       if (approve) {
         await hostApi.approveChannelPairing(code);
+        if (isStale()) return;
         toast.ok(`已批准配对码 ${code}`);
       } else {
         await hostApi.rejectChannelPairing(code);
+        if (isStale()) return;
         toast.ok(`已拒绝配对码 ${code}`);
       }
       await loadAll();
     } catch (e) {
+      if (isStale()) return;
       toast.err(`审批失败：${String(e)}`);
     } finally {
-      setBusyId(null);
+      if (!isStale()) {
+        setBusyId(null);
+      }
     }
   };
 
   const handleToggleBackgroundService = async (install: boolean) => {
+    const targetHostId = activeHostIdRef.current;
+    const seq = reqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
     setBgServiceBusy(true);
     try {
-      const hostApi = api.forHost(activeHostId);
+      const hostApi = api.forHost(targetHostId);
       const res = install
         ? await hostApi.installDaemonService(false)
         : await hostApi.uninstallDaemonService(false);
+      if (isStale()) return;
       setBgServiceMessage(res.message || (install ? "已开启后台常驻服务" : "已移除后台常驻服务"));
       toast.ok(res.message || (install ? "已开启后台常驻服务" : "已移除后台常驻服务"));
     } catch (e) {
+      if (isStale()) return;
       toast.err(`${install ? "开启" : "移除"}后台常驻服务失败：${String(e)}`);
     } finally {
-      setBgServiceBusy(false);
+      if (!isStale()) {
+        setBgServiceBusy(false);
+      }
     }
   };
 

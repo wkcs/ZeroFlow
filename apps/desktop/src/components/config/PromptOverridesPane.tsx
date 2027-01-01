@@ -83,11 +83,15 @@ export function PromptOverridesPane({
     : null;
   const isTargetOffline = Boolean(!isLocalScope && activeHostStatus?.phase !== "connected");
   const reqSeqRef = useRef(0);
+  const activeHostIdRef = useRef<HostId>(activeHostId);
+  activeHostIdRef.current = activeHostId;
 
   const [items, setItems] = useState<PromptTemplateItem[]>([]);
   const [activeTab, setActiveTab] = useState<PromptCategoryTab>("workflow");
   const [query, setQuery] = useState("");
   const [selectedRel, setSelectedRel] = useState<string>("");
+  const selectedRelRef = useRef(selectedRel);
+  selectedRelRef.current = selectedRel;
   const [draft, setDraft] = useState<string>("");
   const [showBuiltin, setShowBuiltin] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -125,6 +129,7 @@ export function PromptOverridesPane({
   );
 
   const loadTemplates = useCallback(async () => {
+    const targetHostId = activeHostId;
     const seq = ++reqSeqRef.current;
     if (isTargetOffline) {
       setItems([]);
@@ -136,24 +141,25 @@ export function PromptOverridesPane({
     }
     setLoading(true);
     try {
-      const list = await api.forHost(activeHostId).listPromptTemplates();
-      if (seq !== reqSeqRef.current) return;
+      const list = await api.forHost(targetHostId).listPromptTemplates();
+      if (activeHostIdRef.current !== targetHostId || seq !== reqSeqRef.current) return;
       setItems(list);
-      setSelectedRel((prev) => {
-        const picked = list.find((item) => item.rel_path === prev) ?? list[0];
-        if (picked) {
-          setDraft(picked.active_content);
-          setValidationError(null);
-          return picked.rel_path;
-        }
+      // 将关联状态更新移出 setSelectedRel updater，保证 updater 纯净无副作用
+      const prevRel = selectedRelRef.current;
+      const picked = list.find((item) => item.rel_path === prevRel) ?? list[0] ?? null;
+      if (picked) {
+        setSelectedRel(picked.rel_path);
+        setDraft(picked.active_content);
+        setValidationError(null);
+      } else {
+        setSelectedRel("");
         setDraft("");
-        return "";
-      });
+      }
     } catch (e) {
-      if (seq !== reqSeqRef.current) return;
+      if (activeHostIdRef.current !== targetHostId || seq !== reqSeqRef.current) return;
       toast.err(t("prompts.loadFailed", { error: String(e) }));
     } finally {
-      if (seq === reqSeqRef.current) {
+      if (activeHostIdRef.current === targetHostId && seq === reqSeqRef.current) {
         setLoading(false);
       }
     }
@@ -164,6 +170,8 @@ export function PromptOverridesPane({
     setSelectedRel("");
     setDraft("");
     setValidationError(null);
+    setSaving(false);
+    setResetting(false);
     void loadTemplates();
   }, [loadTemplates]);
 
@@ -225,49 +233,55 @@ export function PromptOverridesPane({
 
   const handleSave = useCallback(async () => {
     if (!selected || isTargetOffline) return;
-    const targetHostId = activeHostId;
+    const targetHostId = activeHostIdRef.current;
     const seq = reqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
     setSaving(true);
     setValidationError(null);
     try {
       const updated = await api
         .forHost(targetHostId)
         .savePromptTemplateOverride(selected.rel_path, draft);
-      if (seq !== reqSeqRef.current) return;
+      if (isStale()) return;
       setItems((prev) => prev.map((item) => (item.rel_path === updated.rel_path ? updated : item)));
       setDraft(updated.active_content);
       toast.ok(t("prompts.savedToast", { name: resolveTemplateTitle(updated.key) }));
     } catch (e) {
-      if (seq !== reqSeqRef.current) return;
+      if (isStale()) return;
       const msg = String(e);
       setValidationError(msg);
       toast.err(t("prompts.saveFailed", { error: msg }));
     } finally {
-      setSaving(false);
+      if (!isStale()) {
+        setSaving(false);
+      }
     }
-  }, [activeHostId, isTargetOffline, selected, draft, resolveTemplateTitle, t]);
+  }, [isTargetOffline, selected, draft, resolveTemplateTitle, t]);
 
   const handleReset = useCallback(async () => {
     if (!selected || isTargetOffline) return;
-    const targetHostId = activeHostId;
+    const targetHostId = activeHostIdRef.current;
     const seq = reqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || reqSeqRef.current !== seq;
     setResetting(true);
     setValidationError(null);
     try {
       const updated = await api
         .forHost(targetHostId)
         .resetPromptTemplateOverride(selected.rel_path);
-      if (seq !== reqSeqRef.current) return;
+      if (isStale()) return;
       setItems((prev) => prev.map((item) => (item.rel_path === updated.rel_path ? updated : item)));
       setDraft(updated.active_content);
       toast.ok(t("prompts.resetToast", { name: resolveTemplateTitle(updated.key) }));
     } catch (e) {
-      if (seq !== reqSeqRef.current) return;
+      if (isStale()) return;
       toast.err(t("prompts.resetFailed", { error: String(e) }));
     } finally {
-      setResetting(false);
+      if (!isStale()) {
+        setResetting(false);
+      }
     }
-  }, [activeHostId, isTargetOffline, selected, resolveTemplateTitle, t]);
+  }, [isTargetOffline, selected, resolveTemplateTitle, t]);
 
   const selectedTitle = selected ? resolveTemplateTitle(selected.key) : "";
   const selectedSourceMeta = selected ? resolveSourceMeta(selected.source) : null;

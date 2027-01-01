@@ -119,6 +119,8 @@ export function RuntimesView({
   const [remoteRuntimes, setRemoteRuntimes] = useState<RuntimeView[]>([]);
   const [remoteLoading, setRemoteLoading] = useState(false);
   const hostReqSeqRef = useRef(0);
+  const activeHostIdRef = useRef<HostId>(activeHostId);
+  activeHostIdRef.current = activeHostId;
 
   const activeRuntimeConfigs = isLocalScope ? runtimeConfigs : remoteRuntimes;
 
@@ -157,16 +159,21 @@ export function RuntimesView({
         return;
       }
       setHostRuntimesCache(targetHostId, next);
-      if (activeHostId === targetHostId) {
+      if (activeHostIdRef.current === targetHostId) {
         setRemoteRuntimes(next);
       }
     },
-    [activeHostId, onUpdated]
+    [onUpdated]
   );
 
   // 切换至远端主机或主机上线后拉取对应主机的运行时配置（严格防竞态与离线隔离）
   useEffect(() => {
     const seq = ++hostReqSeqRef.current;
+    // 切换主机时立刻复位进行中状态，防止旧主机操作锁住新主机控件
+    setScanningAll(false);
+    setScanningId(null);
+    setSaving(false);
+    setTogglingId(null);
     if (isLocalScope) {
       setRemoteLoading(false);
       return;
@@ -181,15 +188,15 @@ export function RuntimesView({
     setRemoteLoading(true);
     void refreshHostRuntimes(activeHostId)
       .then((list) => {
-        if (seq !== hostReqSeqRef.current) return;
+        if (activeHostIdRef.current !== activeHostId || seq !== hostReqSeqRef.current) return;
         setRemoteRuntimes(list);
       })
       .catch((e) => {
-        if (seq !== hostReqSeqRef.current) return;
+        if (activeHostIdRef.current !== activeHostId || seq !== hostReqSeqRef.current) return;
         toast.err(`读取远端运行时失败：${String(e)}`);
       })
       .finally(() => {
-        if (seq === hostReqSeqRef.current) {
+        if (activeHostIdRef.current === activeHostId && seq === hostReqSeqRef.current) {
           setRemoteLoading(false);
         }
       });
@@ -244,43 +251,55 @@ export function RuntimesView({
   };
 
   const handleScanAll = async () => {
-    const targetHostId = activeHostId;
+    const targetHostId = activeHostIdRef.current;
     const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setScanningAll(true);
     try {
       const list = await api.forHost(targetHostId).scanRuntimes();
-      if (targetHostId !== LOCAL_HOST_ID && seq !== hostReqSeqRef.current) return;
+      if (isStale()) return;
       applyRuntimesUpdate(targetHostId, list);
       const ready = list.filter((r) => r.status === "ready").length;
       toast.ok(`${targetHostId !== LOCAL_HOST_ID || isRemote ? "远端" : "本机"}支持 ${list.length} 个运行时，${ready} 个就绪`);
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setScanningAll(false);
+      if (!isStale()) {
+        setScanningAll(false);
+      }
     }
   };
 
   // 单卡片刷新：只重扫指定运行时，更新其模型列表与就绪状态
   const handleScanOne = async (rt: RuntimeView) => {
-    const targetHostId = activeHostId;
+    const targetHostId = activeHostIdRef.current;
+    const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     const baseList = activeRuntimeConfigs;
     setScanningId(rt.runtime_id);
     try {
       const updated = await api.forHost(targetHostId).scanRuntime(rt.runtime_id);
+      if (isStale()) return;
       applyRuntimesUpdate(
         targetHostId,
         baseList.map((r) => (r.runtime_id === updated.runtime_id ? updated : r))
       );
       toast.ok(`已刷新 ${updated.display_name}，发现 ${updated.scan?.models.length ?? 0} 个模型`);
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setScanningId(null);
+      if (!isStale()) {
+        setScanningId(null);
+      }
     }
   };
 
   const handleToggleRuntime = async (rt: RuntimeView) => {
-    const targetHostId = activeHostId;
+    const targetHostId = activeHostIdRef.current;
+    const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     const baseList = activeRuntimeConfigs;
     const nextEnabled = !rt.enabled;
     setTogglingId(rt.runtime_id);
@@ -314,11 +333,12 @@ export function RuntimesView({
           scanError = String(e);
         }
       }
+      if (isStale()) return;
       applyRuntimesUpdate(
         targetHostId,
         baseList.map((r) => (r.runtime_id === updated.runtime_id ? updated : r))
       );
-      if (selected?.runtime_id === updated.runtime_id && activeHostId === targetHostId) {
+      if (selected?.runtime_id === updated.runtime_id) {
         setEnabled(updated.enabled);
       }
       if (scanError) {
@@ -329,6 +349,7 @@ export function RuntimesView({
         toast.ok(`已禁用运行时 ${updated.display_name}`);
       }
     } catch (e) {
+      if (isStale()) return;
       // 保存失败时回滚乐观更新，恢复开关原状态
       applyRuntimesUpdate(
         targetHostId,
@@ -338,28 +359,36 @@ export function RuntimesView({
       );
       toast.err(String(e));
     } finally {
-      setTogglingId(null);
-      setScanningId(null);
+      if (!isStale()) {
+        setTogglingId(null);
+        setScanningId(null);
+      }
     }
   };
 
   const handleSave = async (rescan: boolean) => {
     const input = buildInput(rescan);
     if (!input) return;
-    const targetHostId = activeHostId;
+    const targetHostId = activeHostIdRef.current;
+    const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     const baseList = activeRuntimeConfigs;
     setSaving(true);
     try {
       const updated = await api.forHost(targetHostId).saveRuntimeConfig(input);
+      if (isStale()) return;
       applyRuntimesUpdate(
         targetHostId,
         baseList.map((r) => (r.runtime_id === updated.runtime_id ? updated : r))
       );
       toast.ok(`已保存 ${updated.display_name}`);
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setSaving(false);
+      if (!isStale()) {
+        setSaving(false);
+      }
     }
   };
 

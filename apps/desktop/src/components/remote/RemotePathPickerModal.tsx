@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   BookOpen,
@@ -51,9 +51,11 @@ export function RemotePathPickerModal({
   const [showHidden, setShowHidden] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
 
   const loadDir = useCallback(
     async (targetPath?: string, hiddenOverride?: boolean) => {
+      const seq = ++reqSeqRef.current;
       setLoading(true);
       setError(null);
       try {
@@ -68,22 +70,33 @@ export function RemotePathPickerModal({
               mode === "file",
               hiddenOverride ?? showHidden
             );
+        if (seq !== reqSeqRef.current) return;
         setListing(res);
         setPathInput(res.path);
         setSelectedEntry(null);
       } catch (e) {
+        if (seq !== reqSeqRef.current) return;
         setError(String(e));
       } finally {
-        setLoading(false);
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [hostId, mode, showHidden]
   );
 
+  // 切换主机或打开弹窗时立即清空旧主机目录缓存并递增代际，防止串机展示
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      reqSeqRef.current += 1;
+      return;
+    }
+    setListing(null);
+    setSelectedEntry(null);
+    setError(null);
     void loadDir(initialPath, showHidden);
-  }, [open, initialPath, showHidden, loadDir]);
+  }, [open, hostId, initialPath, showHidden, loadDir]);
 
   const handleConfirm = () => {
     if (mode === "file") {

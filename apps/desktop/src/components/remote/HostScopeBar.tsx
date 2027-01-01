@@ -112,17 +112,18 @@ export function HostScopeBar({
   onCopied,
   className = "",
 }: HostScopeBarProps) {
-  const { hosts, statuses } = useHostStore();
+  const { hosts, statuses, loaded } = useHostStore();
   const [copying, setCopying] = useState(false);
   const [connectingId, setConnectingId] = useState<HostId | null>(null);
   const [copyResult, setCopyResult] = useState<CopyConfigResult | null>(null);
 
-  // 若选中的远端主机被删除，自动将 UI 作用域切回本机
+  // 等待首次清单加载完成后再校验作用域，避免误将受控远端 hostId 提前重置为本机
   useEffect(() => {
+    if (!loaded) return;
     if (selectedHostId === LOCAL_HOST_ID) return;
     if (hosts.some((h) => h.id === selectedHostId)) return;
     onSelectHost(LOCAL_HOST_ID);
-  }, [hosts, selectedHostId, onSelectHost]);
+  }, [loaded, hosts, selectedHostId, onSelectHost]);
 
   // 切换主机时清除上一台主机的复制结果提示
   useEffect(() => {

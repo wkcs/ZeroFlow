@@ -229,6 +229,22 @@ function formatCountdown(expiresAt: string | null, nowMs: number): {
   return { expired: false, text: `${mm}:${ss}` };
 }
 
+/** 当前客户端支持的远程 RPC 协议版本（与 `zf_workbench::protocol::PROTOCOL_VERSION` 对齐）。 */
+const LOCAL_PROTOCOL_VERSION = 2;
+
+/** 校验被控端 WSS 监听端口输入（拦截空字符串避免静默转为 0）。 */
+export function validateListenPort(raw: string): { ok: true; port: number } | { ok: false; error: string } {
+  const text = raw.trim();
+  if (!text) {
+    return { ok: false, error: "请填写监听端口（0 表示系统自动分配）" };
+  }
+  const parsed = Number(text);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+    return { ok: false, error: "监听端口须为 0–65535 之间的整数" };
+  }
+  return { ok: true, port: parsed };
+}
+
 function isConfirmActiveFlowsError(err: unknown): boolean {
   const msg = String(err);
   return msg.includes(HOST_ERROR_CODES.CONFIRM_ACTIVE_FLOWS);
@@ -306,6 +322,42 @@ export function RemoteSettingsPane() {
   const [confirmResetIdentity, setConfirmResetIdentity] = useState(false);
   const [resettingIdentity, setResettingIdentity] = useState(false);
 
+  // 通过 ref 持有弹窗操作态，使二级 <Modal> 的 onClose 回调引用恒定，避免倒计时重渲染导致 modalStack 反复重注册
+  const savingSshRef = useRef(savingSsh);
+  savingSshRef.current = savingSsh;
+  const testingSshRef = useRef(testingSsh);
+  testingSshRef.current = testingSsh;
+  const pairingAddingRef = useRef(pairingAdding);
+  pairingAddingRef.current = pairingAdding;
+  const daemonActionBusyRef = useRef(daemonActionBusy);
+  daemonActionBusyRef.current = daemonActionBusy;
+
+  const closeSshModal = useCallback(() => {
+    if (!savingSshRef.current && !testingSshRef.current) {
+      setSshModalOpen(false);
+    }
+  }, []);
+  const closePairModal = useCallback(() => {
+    if (!pairingAddingRef.current) {
+      setPairModalOpen(false);
+    }
+  }, []);
+  const closeDaemonModal = useCallback(() => {
+    if (!daemonActionBusyRef.current) {
+      daemonReqSeqRef.current += 1;
+      setDaemonHost(null);
+    }
+  }, []);
+  const closeDeleteHostModal = useCallback(() => setConfirmDeleteHost(null), []);
+  const closeForceUpgradeModal = useCallback(() => setConfirmForceUpgradeHost(null), []);
+  const closeDaemonConfirmModal = useCallback(() => {
+    if (!daemonActionBusyRef.current) {
+      setConfirmDaemonAction(null);
+    }
+  }, []);
+  const closeRevokeDeviceModal = useCallback(() => setConfirmRevokeDevice(null), []);
+  const closeResetIdentityModal = useCallback(() => setConfirmResetIdentity(false), []);
+
   const syncFormFromRemoteAccess = useCallback((st: RemoteAccessStatus) => {
     setRaBindAddr(st.bind_addr);
     setRaPort(String(st.port));
@@ -317,15 +369,26 @@ export function RemoteSettingsPane() {
     setRaLoading(true);
     setRaError(null);
     try {
-      const [status, devices] = await Promise.all([
+      const [statusRes, devicesRes] = await Promise.allSettled([
         api.remoteAccess.status(LOCAL_HOST_ID),
-        api.remoteAccess.listDevices(LOCAL_HOST_ID).catch(() => [] as PairedDevice[]),
+        api.remoteAccess.listDevices(LOCAL_HOST_ID),
       ]);
-      setRemoteAccess(status);
-      syncFormFromRemoteAccess(status);
-      setPairedDevices(devices);
-    } catch (e) {
-      setRaError(String(e));
+      const errors: string[] = [];
+      if (statusRes.status === "fulfilled") {
+        setRemoteAccess(statusRes.value);
+        syncFormFromRemoteAccess(statusRes.value);
+      } else {
+        errors.push(`读取远程被控状态失败：${String(statusRes.reason)}`);
+      }
+      if (devicesRes.status === "fulfilled") {
+        setPairedDevices(devicesRes.value);
+      } else {
+        // 保留原有已加载设备列表，避免错误被静默伪装为空列表
+        errors.push(`读取已配对设备列表失败：${String(devicesRes.reason)}`);
+      }
+      if (errors.length > 0) {
+        setRaError(errors.join("；"));
+      }
     } finally {
       setRaLoading(false);
     }
@@ -336,12 +399,21 @@ export function RemoteSettingsPane() {
     void loadRemoteAccess();
   }, [loadRemoteAccess]);
 
-  // 配对会话激活期间每秒刷新倒计时
+  // 配对会话激活期间每秒刷新倒计时，过期后自动停止定时器
   useEffect(() => {
     if (!pairingSession) return;
-    setNowMs(Date.now());
+    const expiresAtMs = Date.parse(pairingSession.expires_at);
+    const initialNow = Date.now();
+    setNowMs(initialNow);
+    if (!Number.isFinite(expiresAtMs) || initialNow >= expiresAtMs) {
+      return;
+    }
     const timer = window.setInterval(() => {
-      setNowMs(Date.now());
+      const nextNow = Date.now();
+      setNowMs(nextNow);
+      if (nextNow >= expiresAtMs) {
+        window.clearInterval(timer);
+      }
     }, 1000);
     return () => window.clearInterval(timer);
   }, [pairingSession]);
@@ -370,13 +442,14 @@ export function RemoteSettingsPane() {
     });
   }, [hosts, searchQuery]);
 
-  // 过滤掉已被保存的 SSH config 别名与 WSL 发行版
+  // 过滤掉已被保存的 SSH config 别名与 WSL 发行版（仅按 id / ssh_host 匹配，不用昵称误杀）
   const undiscoveredSshHosts = useMemo(() => {
     const savedKeys = new Set<string>();
     for (const h of hosts) {
       savedKeys.add(h.id.toLowerCase());
-      if (h.ssh_host) savedKeys.add(h.ssh_host.toLowerCase());
-      savedKeys.add(h.name.toLowerCase());
+      if (h.kind === "ssh" && h.ssh_host) {
+        savedKeys.add(h.ssh_host.toLowerCase());
+      }
     }
     return sshConfigHosts.filter(
       (item) =>
@@ -692,7 +765,13 @@ export function RemoteSettingsPane() {
       );
       setConfirmDaemonAction(null);
       await refreshHostInventory();
-      if (daemonHost?.id === host.id) {
+      if (action === "stop") {
+        // 停止守护进程后通道预期断开，直接更新本地视图而不触发误导性的离线读取报错
+        setDaemonStatus((prev) =>
+          prev ? { ...prev, running: false, active_flows: 0, active_ptys: 0 } : prev
+        );
+        setDaemonError(null);
+      } else if (daemonHost?.id === host.id) {
         void loadDaemonInspector(host);
       }
     } catch (e) {
@@ -731,10 +810,13 @@ export function RemoteSettingsPane() {
         setPairingSession(null);
       }
       toast.ok(enabled ? "已开启本机远程被控监听" : "已关闭本机远程被控监听");
-      const devices = await api.remoteAccess
-        .listDevices(LOCAL_HOST_ID)
-        .catch(() => pairedDevices);
-      setPairedDevices(devices);
+      try {
+        const devices = await api.remoteAccess.listDevices(LOCAL_HOST_ID);
+        setPairedDevices(devices);
+      } catch (listErr) {
+        // 保留既有设备列表并明确呈现错误，不静默吞错
+        setRaError(`刷新已配对设备列表失败：${String(listErr)}`);
+      }
     } catch (e) {
       setRaError(String(e));
       toast.err(`切换远程被控状态失败：${String(e)}`);
@@ -744,9 +826,9 @@ export function RemoteSettingsPane() {
   };
 
   const handleSaveRemoteAccessConfig = async () => {
-    const parsedPort = Number(raPort.trim());
-    if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
-      setRaError("监听端口须为 0–65535 之间的整数");
+    const portCheck = validateListenPort(raPort);
+    if (!portCheck.ok) {
+      setRaError(portCheck.error);
       return;
     }
     setRaSaving(true);
@@ -755,7 +837,7 @@ export function RemoteSettingsPane() {
       const updated = await api.remoteAccess.configure(
         {
           bind_addr: raBindAddr.trim() || "0.0.0.0",
-          port: parsedPort,
+          port: portCheck.port,
           access_scope: raScope,
           advertised_url: raAdvertisedUrl.trim() || null,
         },
@@ -945,6 +1027,18 @@ export function RemoteSettingsPane() {
                           {toneMeta.label}
                         </Badge>
                         <Badge variant="neutral">{formatHostKindLabel(host.kind)}</Badge>
+                        {((st.remote_protocol != null &&
+                          st.remote_protocol !== LOCAL_PROTOCOL_VERSION) ||
+                          st.error_code === HOST_ERROR_CODES.PROTOCOL_MISMATCH) && (
+                          <Badge
+                            variant="warn"
+                            title={`远端协议 v${st.remote_protocol ?? "?"}，当前客户端期望 v${LOCAL_PROTOCOL_VERSION}`}
+                          >
+                            <span className="zf-tabular">
+                              协议 v{st.remote_protocol ?? "?"} ≠ v{LOCAL_PROTOCOL_VERSION}
+                            </span>
+                          </Badge>
+                        )}
                         {st.upgrade_available && isOnline && host.kind !== "paired" && (
                           <button
                             type="button"
@@ -1424,9 +1518,7 @@ export function RemoteSettingsPane() {
       {/* 二级弹窗：添加/编辑 SSH 或 WSL 主机 */}
       <Modal
         open={sshModalOpen}
-        onClose={() => {
-          if (!savingSsh && !testingSsh) setSshModalOpen(false);
-        }}
+        onClose={closeSshModal}
         size="lg"
         title={sshDraft.id ? `编辑主机：${sshDraft.name}` : "添加 SSH / WSL 主机"}
         subtitle="支持复用 ~/.ssh/config 别名、私钥路径与跳板机；保存后自动尝试连接。"
@@ -1630,9 +1722,7 @@ export function RemoteSettingsPane() {
       {/* 二级弹窗：粘贴配对码连接电脑 */}
       <Modal
         open={pairModalOpen}
-        onClose={() => {
-          if (!pairingAdding) setPairModalOpen(false);
-        }}
+        onClose={closePairModal}
         title="粘贴配对码连接电脑"
         subtitle="在目标电脑的「本机远程被控与配对中心」生成并复制配对链接。"
         footer={
@@ -1684,9 +1774,7 @@ export function RemoteSettingsPane() {
       {/* 二级弹窗：Daemon 状态与日志 */}
       <Modal
         open={daemonHost !== null}
-        onClose={() => {
-          if (!daemonActionBusy) setDaemonHost(null);
-        }}
+        onClose={closeDaemonModal}
         size="lg"
         title={daemonHost ? `Daemon 状态与日志 · ${daemonHost.name}` : "Daemon 状态与日志"}
         subtitle={daemonLogs?.log_path ?? daemonStatus?.endpoint ?? undefined}
@@ -1793,7 +1881,7 @@ export function RemoteSettingsPane() {
       {/* 二级弹窗：删除主机确认 */}
       <Modal
         open={confirmDeleteHost !== null}
-        onClose={() => setConfirmDeleteHost(null)}
+        onClose={closeDeleteHostModal}
         title="确认删除远程主机"
         footer={
           <>
@@ -1814,7 +1902,7 @@ export function RemoteSettingsPane() {
       {/* 二级弹窗：强制升级确认 */}
       <Modal
         open={confirmForceUpgradeHost !== null}
-        onClose={() => setConfirmForceUpgradeHost(null)}
+        onClose={closeForceUpgradeModal}
         title="存在运行中工作流"
         footer={
           <>
@@ -1847,9 +1935,7 @@ export function RemoteSettingsPane() {
       {/* 二级弹窗：重启或停止 Daemon 确认 */}
       <Modal
         open={confirmDaemonAction !== null}
-        onClose={() => {
-          if (!daemonActionBusy) setConfirmDaemonAction(null);
-        }}
+        onClose={closeDaemonConfirmModal}
         title={
           confirmDaemonAction?.action === "stop"
             ? "确认停止远端守护进程"
@@ -1899,7 +1985,7 @@ export function RemoteSettingsPane() {
       {/* 二级弹窗：吊销设备确认 */}
       <Modal
         open={confirmRevokeDevice !== null}
-        onClose={() => setConfirmRevokeDevice(null)}
+        onClose={closeRevokeDeviceModal}
         title="确认吊销已配对设备"
         footer={
           <>
@@ -1924,7 +2010,7 @@ export function RemoteSettingsPane() {
       {/* 二级弹窗：重置 TLS 身份确认 */}
       <Modal
         open={confirmResetIdentity}
-        onClose={() => setConfirmResetIdentity(false)}
+        onClose={closeResetIdentityModal}
         title="确认重置 TLS 身份"
         footer={
           <>

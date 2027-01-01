@@ -272,6 +272,8 @@ export function PluginsView({
   const isTargetOffline = Boolean(!isLocalScope && activeHostStatus?.phase !== "connected");
   const isRemoteScope = isRemote || !isLocalScope;
   const hostReqSeqRef = useRef(0);
+  const activeHostIdRef = useRef<HostId>(activeHostId);
+  activeHostIdRef.current = activeHostId;
 
   const [remotePlugins, setRemotePlugins] = useState<PluginDescriptor[]>([]);
   const effectivePlugins = isLocalScope ? plugins : remotePlugins;
@@ -353,11 +355,11 @@ export function PluginsView({
         onUpdated(next);
         return;
       }
-      if (activeHostId === targetHostId) {
+      if (activeHostIdRef.current === targetHostId) {
         setRemotePlugins(next);
       }
     },
-    [activeHostId, onUpdated]
+    [onUpdated]
   );
 
   const handleSelectHost = useCallback(
@@ -437,6 +439,14 @@ export function PluginsView({
     const seq = ++hostReqSeqRef.current;
     let cancelled = false;
     setExtensionsMap({});
+    // 切换主机时复位进行中操作态，防止旧主机请求锁住新主机界面
+    setBusyPlugin(null);
+    setVerifyingLock(false);
+    setInstalling(false);
+    setSavingConfig(false);
+    setApplyingBundle(false);
+    setExportingBundle(false);
+    setSwitchingBundleId(null);
     if (isTargetOffline) {
       setRemotePlugins([]);
       setPolicyStatus(null);
@@ -571,40 +581,52 @@ export function PluginsView({
 
   const handleVerifyLock = async () => {
     if (isTargetOffline) return;
+    const targetHostId = activeHostIdRef.current;
+    const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setVerifyingLock(true);
     try {
-      await api.forHost(activeHostId).verifyPluginsLock();
+      await api.forHost(targetHostId).verifyPluginsLock();
+      if (isStale()) return;
       toast.ok("插件锁文件校验通过");
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setVerifyingLock(false);
+      if (!isStale()) {
+        setVerifyingLock(false);
+      }
     }
   };
 
   const handleToggleLoad = async (p: PluginDescriptor) => {
     if (p.tier === "core" || !p.removable || isTargetOffline) return;
-    const targetHostId = activeHostId;
+    const targetHostId = activeHostIdRef.current;
     const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setBusyPlugin(p.name);
     try {
       const hostApi = api.forHost(targetHostId);
       const next = p.loaded
         ? await hostApi.unloadPlugin(p.name)
         : await hostApi.loadPlugin(p.name);
-      if (seq !== hostReqSeqRef.current) return;
+      if (isStale()) return;
       applyPluginsUpdate(targetHostId, next);
       await loadExtensions();
       await syncRuntimesAfterChange(targetHostId);
+      if (isStale()) return;
       toast.ok(
         p.loaded
           ? `已动态卸载普通插件「${p.attributes?.display_name || p.name}」`
           : `已动态加载普通插件「${p.attributes?.display_name || p.name}」`
       );
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setBusyPlugin(null);
+      if (!isStale()) {
+        setBusyPlugin(null);
+      }
     }
   };
 
@@ -615,7 +637,8 @@ export function PluginsView({
     res: InstallPluginResponse,
     flags: { approvePermissions: boolean; confirmCargoBuild: boolean }
   ) => {
-    if (seq !== hostReqSeqRef.current) return;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
+    if (isStale()) return;
     setApprovedFlags({
       spec,
       approvePermissions: flags.approvePermissions,
@@ -626,6 +649,7 @@ export function PluginsView({
       applyPluginsUpdate(targetHostId, res.plugins);
       await loadExtensions();
       await syncRuntimesAfterChange(targetHostId);
+      if (isStale()) return;
       resetInstallWorkflow();
       setInstallSpecInput("");
       toast.ok(
@@ -661,8 +685,9 @@ export function PluginsView({
   ) => {
     const spec = rawSpec.trim();
     if (!spec || isTargetOffline) return;
-    const targetHostId = activeHostId;
+    const targetHostId = activeHostIdRef.current;
     const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setInstalling(true);
     try {
       const res = await api.forHost(targetHostId).installPluginSpec({
@@ -672,9 +697,12 @@ export function PluginsView({
       });
       await handleInstallOutcome(targetHostId, seq, spec, res, flags);
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setInstalling(false);
+      if (!isStale()) {
+        setInstalling(false);
+      }
     }
   };
 
@@ -706,8 +734,9 @@ export function PluginsView({
 
   const handleSwitchBundleProfile = async (record: SavedBundleRecord) => {
     if (isTargetOffline) return;
-    const targetHostId = activeHostId;
+    const targetHostId = activeHostIdRef.current;
     const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     const selected =
       profileSelections[record.manifest.id] ?? BUNDLE_DEFAULT_PROFILE_VALUE;
     const targetProfile =
@@ -720,11 +749,12 @@ export function PluginsView({
         profile: targetProfile,
       });
       const nextPlugins = await hostApi.listPlugins();
-      if (seq !== hostReqSeqRef.current) return;
+      if (isStale()) return;
       applyPluginsUpdate(targetHostId, nextPlugins);
       await loadExtensions();
       await syncRuntimesAfterChange(targetHostId);
       await loadSavedBundles();
+      if (isStale()) return;
       const profileLabel = outcome.active_profile ?? "默认基础配置";
       setSwitchWarningsByBundle((prev) => ({
         ...prev,
@@ -737,9 +767,12 @@ export function PluginsView({
         toast.warn(outcome.warnings.join("；"));
       }
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setSwitchingBundleId(null);
+      if (!isStale()) {
+        setSwitchingBundleId(null);
+      }
     }
   };
 
@@ -753,8 +786,9 @@ export function PluginsView({
       return;
     }
     if (isTargetOffline) return;
-    const targetHostId = activeHostId;
+    const targetHostId = activeHostIdRef.current;
     const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setApplyingBundle(true);
     setBundleApplyFlags(flags);
     try {
@@ -765,17 +799,19 @@ export function PluginsView({
         approve_permissions: flags.approvePermissions,
         confirm_cargo_build: flags.confirmCargoBuild,
       });
-      if (seq !== hostReqSeqRef.current) return;
+      if (isStale()) return;
       setApplyOutcome(outcome);
       if (shouldRefreshBundlePlugins(outcome)) {
         const nextPlugins = await hostApi.listPlugins();
-        if (seq !== hostReqSeqRef.current) return;
+        if (isStale()) return;
         applyPluginsUpdate(targetHostId, nextPlugins);
         await loadExtensions();
         await syncRuntimesAfterChange(targetHostId);
       }
+      if (isStale()) return;
       if (!outcome.requires_confirmation) {
         await loadSavedBundles();
+        if (isStale()) return;
         if (outcome.all_succeeded) {
           toast.ok(`组合包「${outcome.bundle_id}」应用完成`);
         } else {
@@ -783,9 +819,12 @@ export function PluginsView({
         }
       }
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setApplyingBundle(false);
+      if (!isStale()) {
+        setApplyingBundle(false);
+      }
     }
   };
 
@@ -798,22 +837,29 @@ export function PluginsView({
       return;
     }
     if (isTargetOffline) return;
+    const targetHostId = activeHostIdRef.current;
+    const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setExportingBundle(true);
     setCopiedBundleToml(false);
     try {
-      const result = await api.forHost(activeHostId).exportPluginBundle({
+      const result = await api.forHost(targetHostId).exportPluginBundle({
         id,
         name,
         version,
         description: exportDescription,
         include_asset_packages: exportIncludeAssets,
       });
+      if (isStale()) return;
       setExportedBundle(result);
       toast.ok(`已生成组合包配方「${result.manifest.id}」`);
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setExportingBundle(false);
+      if (!isStale()) {
+        setExportingBundle(false);
+      }
     }
   };
 
@@ -871,21 +917,26 @@ export function PluginsView({
   const handleConfirmUninstall = async () => {
     if (!confirmRemove || isTargetOffline) return;
     const target = confirmRemove;
-    const targetHostId = activeHostId;
+    const targetHostId = activeHostIdRef.current;
     const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setBusyPlugin(target.name);
     setConfirmRemove(null);
     try {
       const next = await api.forHost(targetHostId).uninstallPlugin(target.name);
-      if (seq !== hostReqSeqRef.current) return;
+      if (isStale()) return;
       applyPluginsUpdate(targetHostId, next);
       await loadExtensions();
       await syncRuntimesAfterChange(targetHostId);
+      if (isStale()) return;
       toast.ok(`已彻底移除普通插件「${target.attributes?.display_name || target.name}」`);
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setBusyPlugin(null);
+      if (!isStale()) {
+        setBusyPlugin(null);
+      }
     }
   };
 
@@ -1003,16 +1054,20 @@ export function PluginsView({
       payloadValues[key] = textVal;
     }
 
-    const targetHostId = activeHostId;
+    const targetHostId = activeHostIdRef.current;
     const hostSeq = hostReqSeqRef.current;
     const detailSeq = detailReqSeqRef.current;
+    const isStale = () =>
+      activeHostIdRef.current !== targetHostId ||
+      hostReqSeqRef.current !== hostSeq ||
+      detailReqSeqRef.current !== detailSeq;
     setSavingConfig(true);
     try {
       const saved = await api.forHost(targetHostId).savePluginConfig({
         plugin_name: detailPlugin.name,
         values: payloadValues,
       });
-      if (hostSeq !== hostReqSeqRef.current || detailSeq !== detailReqSeqRef.current) return;
+      if (isStale()) return;
       setConfigView(saved);
       setFormValues(buildInitialFormValues(saved));
       setSecretInputs({});
@@ -1021,9 +1076,12 @@ export function PluginsView({
         toast.warn(saved.warning);
       }
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setSavingConfig(false);
+      if (!isStale()) {
+        setSavingConfig(false);
+      }
     }
   };
 
