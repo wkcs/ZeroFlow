@@ -1382,7 +1382,12 @@ export const mockBotBackend = {
     return mockBotBackend.showRoom(id);
   },
 
-  inviteRoomMembers: async (roomId: string, botIds: string[], memberIds: string[]): Promise<RoomDetailView> => {
+  inviteRoomMembers: async (
+    roomId: string,
+    botIds: string[],
+    memberIds: string[],
+    botDisplayNames?: Record<string, string>
+  ): Promise<RoomDetailView> => {
     const list = mockRoomMembers.get(roomId) ?? [];
     for (const b of botIds) {
       if (!list.some((m) => m.member_kind === "bot" && m.member_id === b)) {
@@ -1393,7 +1398,7 @@ export const mockBotBackend = {
           room_id: roomId,
           member_kind: "bot",
           member_id: b,
-          display_name: localCfg?.name ?? fallbackName,
+          display_name: botDisplayNames?.[b] ?? localCfg?.name ?? fallbackName,
           external_id: null,
           bound_account_id: null,
           joined_at: nowIso(),

@@ -191,6 +191,8 @@ export function AssistantConfigModal({
 
   // 行动项
   const [newActionTitle, setNewActionTitle] = useState("");
+  // 自定义主机白名单模式显式展开态（避免从 local_only 切至 custom 时被 derived 立刻折叠回 local_only）
+  const [customScopeOverride, setCustomScopeOverride] = useState(false);
   // 头像保存序号。换头像不走整页 saving，避免按钮禁用和文案切换把设置页闪一下。
   const avatarSaveSeq = useRef(0);
   const confirmedDetailRef = useRef(detail);
@@ -207,6 +209,10 @@ export function AssistantConfigModal({
   useEffect(() => {
     if (open) setActiveTab(initialTab);
   }, [open, initialTab]);
+
+  useEffect(() => {
+    setCustomScopeOverride(false);
+  }, [open, hostId, detail?.config.id]);
 
   useEffect(() => {
     if (!open) return;
@@ -348,11 +354,14 @@ export function AssistantConfigModal({
     default_target_host: LOCAL_HOST_ID,
     allowed_hosts: [LOCAL_HOST_ID],
   };
-  const remoteScopeMode: "local_only" | "all_hosts" | "custom" = remoteConfig.allowed_hosts.includes("*")
+  const derivedScopeMode: "local_only" | "all_hosts" | "custom" = remoteConfig.allowed_hosts.includes("*")
     ? "all_hosts"
     : remoteConfig.allowed_hosts.length === 1 && remoteConfig.allowed_hosts[0] === LOCAL_HOST_ID
       ? "local_only"
       : "custom";
+  const remoteScopeMode: "local_only" | "all_hosts" | "custom" = customScopeOverride
+    ? "custom"
+    : derivedScopeMode;
 
   const persistConfig = async (next: BotConfig, okMsg?: string) => {
     setSaving(true);
@@ -775,10 +784,15 @@ export function AssistantConfigModal({
                       value={remoteConfig.default_target_host}
                       disabled={saving}
                       onValueChange={(nextDefault) => {
-                        const nextAllowed = remoteConfig.allowed_hosts.includes("*") ||
-                          remoteConfig.allowed_hosts.includes(nextDefault)
+                        const alreadyAllowed =
+                          remoteConfig.allowed_hosts.includes("*") ||
+                          remoteConfig.allowed_hosts.includes(nextDefault);
+                        const nextAllowed = alreadyAllowed
                           ? remoteConfig.allowed_hosts
-                          : [...remoteConfig.allowed_hosts, nextDefault];
+                          : Array.from(new Set([...remoteConfig.allowed_hosts, nextDefault]));
+                        if (!alreadyAllowed) {
+                          setCustomScopeOverride(true);
+                        }
                         void persistConfig(
                           {
                             ...detail.config,
@@ -787,7 +801,9 @@ export function AssistantConfigModal({
                               allowed_hosts: nextAllowed,
                             },
                           },
-                          "已更新默认执行主机"
+                          alreadyAllowed
+                            ? "已更新默认执行主机"
+                            : "已更新默认执行主机并加入白名单"
                         );
                       }}
                       options={knownHostOptions}
@@ -802,17 +818,38 @@ export function AssistantConfigModal({
                       value={remoteScopeMode}
                       disabled={saving}
                       onValueChange={(mode) => {
-                        const nextAllowed =
-                          mode === "local_only"
-                            ? [LOCAL_HOST_ID]
-                            : mode === "all_hosts"
-                              ? ["*"]
-                              : Array.from(
-                                  new Set([
-                                    LOCAL_HOST_ID,
-                                    ...savedHosts.map((h) => h.id),
-                                  ])
-                                );
+                        if (mode === "custom") {
+                          setCustomScopeOverride(true);
+                          if (derivedScopeMode === "local_only") {
+                            // 最小权限原则：仅保留 local，绝不静默放行全部已保存主机
+                            toast.ok("已切换为自定义范围，请显式勾选允许调度的主机");
+                            return;
+                          }
+                          if (derivedScopeMode === "all_hosts") {
+                            // 最小权限原则：从 * 收窄为仅保留 local 与当前默认执行主机
+                            const minAllowed = Array.from(
+                              new Set(
+                                [LOCAL_HOST_ID, remoteConfig.default_target_host].filter(Boolean)
+                              )
+                            );
+                            const nextDefault = minAllowed.includes(remoteConfig.default_target_host)
+                              ? remoteConfig.default_target_host
+                              : LOCAL_HOST_ID;
+                            void persistConfig(
+                              {
+                                ...detail.config,
+                                remote: {
+                                  default_target_host: nextDefault,
+                                  allowed_hosts: minAllowed,
+                                },
+                              },
+                              "已收窄为自定义范围，请按需勾选允许调度的主机"
+                            );
+                          }
+                          return;
+                        }
+                        setCustomScopeOverride(false);
+                        const nextAllowed = mode === "local_only" ? [LOCAL_HOST_ID] : ["*"];
                         const nextDefault =
                           nextAllowed.includes("*") ||
                           nextAllowed.includes(remoteConfig.default_target_host)
@@ -841,16 +878,53 @@ export function AssistantConfigModal({
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                       {knownHostOptions.map((opt) => {
                         const checked = remoteConfig.allowed_hosts.includes(opt.value);
+                        const isDefaultHost = opt.value === remoteConfig.default_target_host;
                         return (
                           <Button
                             key={opt.value}
                             variant={checked ? "primary" : "secondary"}
                             size="sm"
                             disabled={saving}
+                            title={
+                              isDefaultHost && checked
+                                ? "当前默认执行主机（取消时将自动回退默认主机或需先切换）"
+                                : undefined
+                            }
                             onClick={() => {
-                              const nextAllowed = checked
-                                ? remoteConfig.allowed_hosts.filter((h) => h !== opt.value)
-                                : [...remoteConfig.allowed_hosts, opt.value];
+                              if (checked) {
+                                const nextAllowed = remoteConfig.allowed_hosts.filter(
+                                  (h) => h !== opt.value
+                                );
+                                if (nextAllowed.length === 0) {
+                                  toast.err("白名单至少保留 1 台允许调度的主机");
+                                  return;
+                                }
+                                let nextDefault = remoteConfig.default_target_host;
+                                let okMsg = "已更新主机白名单";
+                                if (isDefaultHost) {
+                                  if (nextAllowed.includes(LOCAL_HOST_ID)) {
+                                    nextDefault = LOCAL_HOST_ID;
+                                    okMsg = "已移除原默认主机，默认执行主机已回退为本机";
+                                  } else {
+                                    toast.err("请先切换默认执行主机后再取消勾选");
+                                    return;
+                                  }
+                                }
+                                void persistConfig(
+                                  {
+                                    ...detail.config,
+                                    remote: {
+                                      default_target_host: nextDefault,
+                                      allowed_hosts: nextAllowed,
+                                    },
+                                  },
+                                  okMsg
+                                );
+                                return;
+                              }
+                              const nextAllowed = Array.from(
+                                new Set([...remoteConfig.allowed_hosts, opt.value])
+                              );
                               void persistConfig(
                                 {
                                   ...detail.config,
@@ -863,7 +937,7 @@ export function AssistantConfigModal({
                               );
                             }}
                           >
-                            {opt.label}
+                            {isDefaultHost ? `${opt.label} · 默认` : opt.label}
                           </Button>
                         );
                       })}
@@ -1276,8 +1350,8 @@ export function AssistantConfigModal({
                                     setChBusy(true);
                                     const task =
                                       acc.status === "connected"
-                                        ? api.disconnectChannelAccount(acc.id)
-                                        : api.connectChannelAccount(acc.id);
+                                        ? hostClient.disconnectChannelAccount(acc.id)
+                                        : hostClient.connectChannelAccount(acc.id);
                                     void task
                                       .then(async () => {
                                         await onRefreshList();

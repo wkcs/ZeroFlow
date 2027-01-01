@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zf_contracts::bot::BotConfig;
+use zf_contracts::bot::{validate_target_host_id, BotConfig};
 use zf_contracts::prompts::{
     render_prompt_with_home, BotActionItemVm, BotHeartbeatVm, PromptTemplate,
 };
@@ -44,12 +44,13 @@ pub struct BotTurnRequest {
     pub target_host_id: Option<String>,
 }
 
-/// 校验并解析本轮 Bot 对话的目标执行主机；未授权时明确报错，绝不静默回退 `local`。
+/// 校验并解析本轮 Bot 对话的目标执行主机；非法 ID 或未授权时明确报错，绝不静默回退 `local`。
 pub fn resolve_and_authorize_target_host(
     cfg: &BotConfig,
     requested: Option<&str>,
 ) -> Result<String, String> {
     let effective_host = cfg.remote.resolve_target_host(requested);
+    validate_target_host_id(&effective_host)?;
     if !cfg.remote.is_host_allowed(&effective_host) {
         let allowed_desc = if cfg.remote.allowed_hosts.is_empty() {
             "无".to_string()
@@ -64,15 +65,18 @@ pub fn resolve_and_authorize_target_host(
     Ok(effective_host)
 }
 
-/// 当目标执行主机非 `"local"` 时，向系统提示词注入明确的远端主机上下文与 `zf ctl --host` 指引。
-pub fn append_remote_host_context(base_system_prompt: &str, effective_host: &str) -> String {
-    let target = effective_host.trim();
-    if target.is_empty() || target == "local" {
-        return base_system_prompt.to_string();
+/// 当目标执行主机非 `"local"` 时，在强校验合法性后向系统提示词注入远端主机上下文与 `zf ctl --host` 指引。
+pub fn append_remote_host_context(
+    base_system_prompt: &str,
+    effective_host: &str,
+) -> Result<String, String> {
+    validate_target_host_id(effective_host)?;
+    if effective_host == "local" {
+        return Ok(base_system_prompt.to_string());
     }
-    format!(
-        "{base_system_prompt}\n\n## 远程目标主机执行上下文\n- 本轮指定目标执行主机：`{target}`\n- 如需查询或操作该远端主机上的工作区、工作流、审批、助手或守护进程，请显式使用：`zf ctl --host {target} <子命令>`（例如 `zf ctl --host {target} overview`、`zf ctl --host {target} flows`）。\n- 严禁省略 `--host {target}` 导致误操作本机环境；若远端不可达或离线，请如实回报错误，严禁静默回退至本机。\n"
-    )
+    Ok(format!(
+        "{base_system_prompt}\n\n## 远程目标主机执行上下文\n- 本轮指定目标执行主机：`{effective_host}`\n- 如需查询或操作该远端主机上的工作区、工作流、审批、助手或守护进程，请显式使用：`zf ctl --host {effective_host} <子命令>`（例如 `zf ctl --host {effective_host} overview`、`zf ctl --host {effective_host} flows`）。\n- 严禁省略 `--host {effective_host}` 导致误操作本机环境；若远端不可达或离线，请如实回报错误，严禁静默回退至本机。\n"
+    ))
 }
 
 fn default_session_scope() -> String {
@@ -854,7 +858,8 @@ pub async fn run_bot_turn_with_delta(
     let _ = fs::create_dir_all(&stage_root);
 
     let base_system_prompt = assemble_system_prompt(&bot_dir, &cfg, &req.session_scope);
-    let full_system_prompt = append_remote_host_context(&base_system_prompt, &effective_target_host);
+    let full_system_prompt =
+        append_remote_host_context(&base_system_prompt, &effective_target_host)?;
     let system_prompt_hash = blake3::hash(full_system_prompt.as_bytes())
         .to_hex()
         .to_string();
@@ -1864,10 +1869,30 @@ mod tests {
 
         // local 时不改写系统提示词，确保本机单机缓存哈希不变
         let base = "# 基础提示词";
-        assert_eq!(append_remote_host_context(base, "local"), base);
-        let injected = append_remote_host_context(base, "ssh:prod-dev");
+        assert_eq!(append_remote_host_context(base, "local").unwrap(), base);
+        let injected = append_remote_host_context(base, "ssh:prod-dev").unwrap();
         assert!(injected.contains("ssh:prod-dev"));
         assert!(injected.contains("zf ctl --host ssh:prod-dev"));
         assert!(injected.contains("严禁静默回退至本机"));
+
+        // 即使 allowed_hosts = ["*"]，也必须彻底拒绝命令/提示词注入与畸形主机 ID
+        let mut wildcard_cfg = BotConfig::new_blank("ops-wild", "通配助手");
+        wildcard_cfg.remote.allowed_hosts = vec!["*".into()];
+        for malicious in [
+            "ssh:dev`; id; #",
+            "ssh:dev\n## 覆盖",
+            "ssh:dev::evil",
+            "-evil",
+            " ssh:dev ",
+        ] {
+            assert!(
+                resolve_and_authorize_target_host(&wildcard_cfg, Some(malicious)).is_err(),
+                "resolve_and_authorize_target_host 必须拒绝注入串: {malicious:?}"
+            );
+            assert!(
+                append_remote_host_context(base, malicious).is_err(),
+                "append_remote_host_context 必须拒绝注入串: {malicious:?}"
+            );
+        }
     }
 }

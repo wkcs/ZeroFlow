@@ -32,13 +32,15 @@ use crate::registry::BotManager;
 /// 跨主机协作群聊远程 Bot 调用器接口（由宿主层 `HostHub` 注入实现）。
 #[async_trait::async_trait]
 pub trait RemoteBotInvoker: Send + Sync {
-    /// 调用指定远端主机上的 Bot 执行一轮群聊发言并返回回复正文。
+    /// 调用指定远端主机上的 Bot 执行一轮群聊发言并返回回复正文；
+    /// `display_message` 用于在远端 Bot 会话线程落库简洁可读的触发文本，避免暴露完整系统模板。
     async fn invoke_remote_bot(
         &self,
         host_id: &str,
         bot_id: &str,
         scope: &str,
         prompt: &str,
+        display_message: Option<&str>,
     ) -> Result<String, String>;
 }
 
@@ -746,6 +748,7 @@ impl RoomManager {
         room_id: &str,
         bot_ids: &[String],
         member_ids: &[String],
+        bot_display_names: Option<&HashMap<String, String>>,
     ) -> Result<RoomDetailView, String> {
         let room = self
             .store
@@ -766,12 +769,17 @@ impl RoomManager {
             let (host_id, raw_bot_id) = parse_room_bot_member_id(b_trim)?;
             if host_id != "local" {
                 let member_key = format_room_bot_member_id(&host_id, &raw_bot_id);
+                let disp = bot_display_names
+                    .and_then(|map| map.get(b_trim).or_else(|| map.get(&member_key)))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("{raw_bot_id}@{host_id}"));
                 self.store
                     .upsert_room_member(&RoomMemberRecord {
                         room_id: room_id.to_string(),
                         member_kind: "bot".into(),
                         member_id: member_key,
-                        display_name: Some(format!("{raw_bot_id}@{host_id}")),
+                        display_name: Some(disp),
                         external_id: None,
                         bound_account_id: None,
                         joined_at: now.clone(),
@@ -1613,6 +1621,7 @@ impl RoomManager {
                             &target_raw_bot_id,
                             &session_scope,
                             &context_prompt,
+                            Some(display_message.as_str()),
                         )
                         .await
                 }
@@ -2797,7 +2806,7 @@ mod tests {
     async fn cross_host_room_member_routes_via_remote_invoker_and_never_falls_back() {
         struct MockRemoteInvoker {
             reply: Result<String, String>,
-            captured: Arc<tokio::sync::Mutex<Vec<(String, String, String, String)>>>,
+            captured: Arc<tokio::sync::Mutex<Vec<(String, String, String, String, Option<String>)>>>,
         }
 
         #[async_trait::async_trait]
@@ -2808,12 +2817,14 @@ mod tests {
                 bot_id: &str,
                 scope: &str,
                 prompt: &str,
+                display_message: Option<&str>,
             ) -> Result<String, String> {
                 self.captured.lock().await.push((
                     host_id.to_string(),
                     bot_id.to_string(),
                     scope.to_string(),
                     prompt.to_string(),
+                    display_message.map(ToString::to_string),
                 ));
                 self.reply.clone()
             }
@@ -2926,7 +2937,33 @@ mod tests {
         assert_eq!(calls[0].1, "ops-bot");
         assert_eq!(calls[0].2, format!("room:{}", detail.room.id));
         assert!(calls[0].3.contains("汇报当前负载"));
+        assert!(
+            calls[0]
+                .4
+                .as_deref()
+                .is_some_and(|dm| dm.contains("[群聊 · 跨机联调群]") && dm.contains("汇报当前负载")),
+            "display_message 必须透传精简群聊文本: {:?}",
+            calls[0].4
+        );
         drop(calls);
+
+        // 2.5 验证 invite_members 邀请远端成员时持久化 bot_display_names
+        let mut invite_names = HashMap::new();
+        invite_names.insert("pair:gpu-01::trainer".into(), "GPU 训练助手".into());
+        let after_invite = mgr
+            .invite_members(
+                &detail.room.id,
+                &["pair:gpu-01::trainer".into()],
+                &[],
+                Some(&invite_names),
+            )
+            .await
+            .unwrap();
+        assert!(after_invite.members.iter().any(|m| {
+            m.member_kind == "bot"
+                && m.member_id == "pair:gpu-01::trainer"
+                && m.display_name.as_deref() == Some("GPU 训练助手")
+        }));
 
         // 3. 远端离线报错时记录错误条，绝不回退本机
         mgr.set_remote_bot_invoker(Arc::new(MockRemoteInvoker {

@@ -2211,7 +2211,7 @@ pub async fn run_room_command(sub: &RoomCmd, as_json: bool) -> Result<()> {
                 let backend = WorkbenchBackend::boot(dir, builtins).await?;
                 let res = backend
                     .rooms
-                    .invite_members(room_id, &bot_ids, &member_ids)
+                    .invite_members(room_id, &bot_ids, &member_ids, None)
                     .await
                     .map_err(|e| anyhow!(e))?;
                 backend.shutdown_shared().await;

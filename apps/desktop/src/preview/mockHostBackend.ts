@@ -1104,6 +1104,32 @@ function handleRemoteRpc(
       if (nameMatch) bot.name = nameMatch[1];
       return remoteBotToDetail(fixture, bot);
     }
+    case "bot_patch": {
+      const botId = String(params.bot_id ?? "");
+      const key = String(params.key ?? "").trim();
+      const val = String(params.value ?? "").trim();
+      const bot = fixture.bots.find((b) => b.id === botId);
+      if (!bot) throw new Error(`未找到助手 \`${botId}\``);
+      if (key === "name") bot.name = val;
+      else if (key === "description") bot.description = val;
+      else if (key === "execution.runtime_id") bot.execution.runtime_id = val || null;
+      else if (key === "execution.model") bot.execution.model = val || null;
+      else if (key === "remote.default_target_host") {
+        bot.remote = {
+          default_target_host: val || "local",
+          allowed_hosts: bot.remote?.allowed_hosts ?? ["local"],
+        };
+      } else if (key === "remote.allowed_hosts") {
+        bot.remote = {
+          default_target_host: bot.remote?.default_target_host ?? "local",
+          allowed_hosts: val
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean),
+        };
+      }
+      return remoteBotToDetail(fixture, bot);
+    }
     case "bot_memory_list": {
       const botId = String(params.bot_id ?? "");
       return Object.keys(

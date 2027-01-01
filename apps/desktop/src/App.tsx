@@ -1316,7 +1316,7 @@ export function App() {
         "zeroflow://room-messages-updated",
         (envelope) => {
           if (!active) return;
-          if (envelope.host_id && envelope.host_id !== LOCAL_HOST_ID) return;
+          if (envelope.host_id !== LOCAL_HOST_ID) return;
           ingestRoomUpdatedEvent(envelope.payload ?? {});
         }
       )
@@ -1327,7 +1327,7 @@ export function App() {
         "zeroflow://room-stream-delta",
         (envelope) => {
           if (!active || !envelope.payload?.room_id || !envelope.payload?.bot_id) return;
-          if (envelope.host_id && envelope.host_id !== LOCAL_HOST_ID) return;
+          if (envelope.host_id !== LOCAL_HOST_ID) return;
           ingestRoomStreamDelta(envelope.payload);
         }
       )

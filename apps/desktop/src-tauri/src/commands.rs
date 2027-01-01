@@ -3705,11 +3705,12 @@ pub async fn room_invite(
     room_id: String,
     bot_ids: Vec<String>,
     member_ids: Vec<String>,
+    bot_display_names: Option<std::collections::HashMap<String, String>>,
 ) -> Result<zf_bot::RoomDetailView, String> {
     hub
         .local
         .rooms
-        .invite_members(&room_id, &bot_ids, &member_ids)
+        .invite_members(&room_id, &bot_ids, &member_ids, bot_display_names.as_ref())
         .await
 }
 

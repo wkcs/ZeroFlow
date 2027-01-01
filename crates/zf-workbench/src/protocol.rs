@@ -2240,12 +2240,19 @@ pub async fn dispatch_rpc(
                 bot_ids: Vec<String>,
                 #[serde(default)]
                 member_ids: Vec<String>,
+                #[serde(default)]
+                bot_display_names: Option<std::collections::HashMap<String, String>>,
             }
             let p: P = parse_params(params)?;
             to_json(
                 backend
                     .rooms
-                    .invite_members(&p.room_id, &p.bot_ids, &p.member_ids)
+                    .invite_members(
+                        &p.room_id,
+                        &p.bot_ids,
+                        &p.member_ids,
+                        p.bot_display_names.as_ref(),
+                    )
                     .await?,
             )
         }

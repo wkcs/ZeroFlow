@@ -225,7 +225,9 @@ export function RoomInfoDrawer({
   const handleInvite = async () => {
     if (!inviteBotId) return;
     try {
-      const updated = await api.inviteRoomMembers(roomDetail.room.id, [inviteBotId], []);
+      const displayName = botNameMap.get(inviteBotId);
+      const namesMap = displayName ? { [inviteBotId]: displayName } : undefined;
+      const updated = await api.inviteRoomMembers(roomDetail.room.id, [inviteBotId], [], namesMap);
       onRoomUpdated(updated);
       setInviteBotId("");
       toast.ok("已邀请助手入群");

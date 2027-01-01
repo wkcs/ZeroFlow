@@ -148,7 +148,17 @@ export function AssistantsView({
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(
     () => botChat.lastSelection.roomId
   );
-  const [detail, setDetail] = useState<BotDetailView | null>(null);
+  // 将详情与所属 hostId 原子绑定，彻底杜绝切机/慢速加载期新旧主机错配
+  const [detailState, setDetailState] = useState<{
+    hostId: string;
+    view: BotDetailView;
+  } | null>(null);
+  // 按目标主机隔离的 IM 通道插件与账号状态（仅当 hostId === selectedBotHostId 时生效）
+  const [botChannelState, setBotChannelState] = useState<{
+    hostId: string;
+    plugins: ChannelPluginInfo[];
+    accounts: ChannelAccountRecord[];
+  } | null>(null);
   const [botLoadError, setBotLoadError] = useState<string | null>(null);
   const [roomDetail, setRoomDetail] = useState<RoomDetailView | null>(null);
   const [actions, setActions] = useState<ActionItemRecord[]>([]);
@@ -160,6 +170,27 @@ export function AssistantsView({
   const botLoadSeqRef = useRef(0);
   const selectedBotHostIdRef = useRef(selectedBotHostId);
   selectedBotHostIdRef.current = selectedBotHostId;
+  const selectedBotIdRef = useRef(selectedBotId);
+  selectedBotIdRef.current = selectedBotId;
+  // 仅当详情所属 hostId 与 botId 和当前选中完全一致时才视作有效详情
+  const detail = useMemo(
+    () =>
+      detailState &&
+      detailState.hostId === selectedBotHostId &&
+      detailState.view.config.id === selectedBotId
+        ? detailState.view
+        : null,
+    [detailState, selectedBotHostId, selectedBotId]
+  );
+  // 当前选中助手所属主机的 IM 通道与账号（远端绝不混用本机账号）
+  const activeBotChannelPlugins = useMemo(
+    () => (botChannelState && botChannelState.hostId === selectedBotHostId ? botChannelState.plugins : []),
+    [botChannelState, selectedBotHostId]
+  );
+  const activeBotChannelAccounts = useMemo(
+    () => (botChannelState && botChannelState.hostId === selectedBotHostId ? botChannelState.accounts : []),
+    [botChannelState, selectedBotHostId]
+  );
 
   const [searchQuery, setSearchQuery] = useState("");
   const [listFilter, setListFilter] = useState<ListFilterKind>("all");
@@ -192,8 +223,9 @@ export function AssistantsView({
   const [newRoomMaxHops, setNewRoomMaxHops] = useState("3");
   const [newRoomAvatar, setNewRoomAvatar] = useState<string | null>("mark:trio");
 
-  // bot.toml 原文编辑 Modal
+  // bot.toml 原文编辑 Modal（记录打开时刻的主机与助手 ID，防止切换后错写）
   const [tomlModalOpen, setTomlModalOpen] = useState(false);
+  const [tomlTarget, setTomlTarget] = useState<{ hostId: string; botId: string } | null>(null);
   const [tomlPath, setTomlPath] = useState("");
   const [tomlDraft, setTomlDraft] = useState("");
   const [tomlError, setTomlError] = useState<string | null>(null);
@@ -226,6 +258,20 @@ export function AssistantsView({
       setRooms(roomList);
       setChannelPlugins(plugs);
       setChannelAccounts(accs);
+      // 若当前选中助手在本机，顺手同步当前主机的 IM 通道状态；若在远端则异步刷新该远端主机
+      const curHostId = selectedBotHostIdRef.current;
+      if (curHostId === LOCAL_HOST_ID) {
+        setBotChannelState({ hostId: LOCAL_HOST_ID, plugins: plugs, accounts: accs });
+      } else {
+        const targetClient = api.forHost(curHostId);
+        void Promise.all([
+          targetClient.listChannelPlugins().catch(() => []),
+          targetClient.listChannelAccounts().catch(() => []),
+        ]).then(([remotePlugs, remoteAccs]) => {
+          if (selectedBotHostIdRef.current !== curHostId) return;
+          setBotChannelState({ hostId: curHostId, plugins: remotePlugs, accounts: remoteAccs });
+        });
+      }
       registerFederatedAssistantsDirectory(botEntries, roomList);
 
       // 预拉取在线远端主机的运行时列表，确保左侧列表副标题也能映射友好名称
@@ -264,16 +310,24 @@ export function AssistantsView({
   const loadBotDetail = useCallback(
     async (hostId: string, botId: string) => {
       const seq = ++botLoadSeqRef.current;
+      setDetailState(null);
+      setBotChannelState(null);
+      setActions([]);
+      setAuditLogs([]);
+      setChatTargetHostId(LOCAL_HOST_ID);
       setBotLoadError(null);
       const client = api.forHost(hostId);
       try {
-        const [d, acts, logs] = await Promise.all([
+        const [d, acts, logs, plugs, accs] = await Promise.all([
           client.showBot(botId),
           client.listActionItems({ active_only: false }).catch(() => []),
           client.listBotAuditLogs(botId, 30).catch(() => []),
+          client.listChannelPlugins().catch(() => []),
+          client.listChannelAccounts().catch(() => []),
         ]);
         if (seq !== botLoadSeqRef.current) return;
-        setDetail(d);
+        setDetailState({ hostId, view: d });
+        setBotChannelState({ hostId, plugins: plugs, accounts: accs });
         setActions(acts);
         setAuditLogs(logs);
         setChatTargetHostId(d.config.remote?.default_target_host?.trim() || LOCAL_HOST_ID);
@@ -282,7 +336,8 @@ export function AssistantsView({
         }
       } catch (e) {
         if (seq !== botLoadSeqRef.current) return;
-        setDetail(null);
+        setDetailState(null);
+        setBotChannelState(null);
         setActions([]);
         setAuditLogs([]);
         const errText = String(e);
@@ -331,7 +386,7 @@ export function AssistantsView({
       "zeroflow://room-messages-updated",
       (envelope) => {
         if (!active) return;
-        if (envelope.host_id && envelope.host_id !== LOCAL_HOST_ID) return;
+        if (envelope.host_id !== LOCAL_HOST_ID) return;
         const rid = envelope.payload?.room_id?.trim();
         if (selectionKind === "room" && selectedRoomId && (!rid || rid === selectedRoomId)) {
           void loadRoomDetail(selectedRoomId);
@@ -359,7 +414,12 @@ export function AssistantsView({
       void hydrateBotMessages(selectedBotId, false, undefined, selectedBotHostId);
       markBotScopeRead(selectedBotId, undefined, selectedBotHostId);
     } else if (selectionKind === "bot") {
-      setDetail(null);
+      botLoadSeqRef.current += 1;
+      setDetailState(null);
+      setBotChannelState(null);
+      setActions([]);
+      setAuditLogs([]);
+      setChatTargetHostId(LOCAL_HOST_ID);
       setBotLoadError(null);
     }
   }, [selectionKind, selectedBotHostId, selectedBotId, loadBotDetail]);
@@ -439,17 +499,17 @@ export function AssistantsView({
     return hostRuntimesMap[createTargetHostId] ?? [];
   }, [createTargetHostId, runtimeConfigs, hostRuntimesMap]);
 
-  // 汇总每个助手的飞书在线状态（用于头像绿点）
+  // 汇总每个助手的飞书在线状态（仅使用目标助手所属主机的 IM 账号，避免远端混用本机状态）
   const onlineBotKeys = useMemo(() => {
     const connectedAccIds = new Set(
-      channelAccounts.filter((a) => a.status === "connected").map((a) => a.id)
+      activeBotChannelAccounts.filter((a) => a.status === "connected").map((a) => a.id)
     );
     const set = new Set<string>();
     if (detail && detail.config.channel_bindings.some((cb) => connectedAccIds.has(cb.account_id))) {
       set.add(makeBotKey(selectedBotHostId, detail.config.id));
     }
     return set;
-  }, [channelAccounts, detail, selectedBotHostId]);
+  }, [activeBotChannelAccounts, detail, selectedBotHostId]);
 
   const filteredBots = useMemo(() => {
     if (listFilter === "room") return [];
@@ -771,9 +831,13 @@ export function AssistantsView({
 
   const handleOpenTomlModal = async () => {
     if (!detail) return;
+    const targetHost = selectedBotHostId;
+    const targetBot = detail.config.id;
     setTomlError(null);
     try {
-      const view = await api.forHost(selectedBotHostId).getBotToml(detail.config.id);
+      const view = await api.forHost(targetHost).getBotToml(targetBot);
+      if (selectedBotHostIdRef.current !== targetHost || selectedBotIdRef.current !== targetBot) return;
+      setTomlTarget({ hostId: targetHost, botId: targetBot });
       setTomlPath(view.path);
       setTomlDraft(view.content);
       setTomlModalOpen(true);
@@ -783,16 +847,22 @@ export function AssistantsView({
   };
 
   const handleSaveToml = async () => {
-    if (!detail) return;
+    if (!tomlTarget) return;
     setTomlSaving(true);
     setTomlError(null);
     try {
       const updated = await api
-        .forHost(selectedBotHostId)
-        .updateBotToml(detail.config.id, tomlDraft);
-      setDetail(updated);
+        .forHost(tomlTarget.hostId)
+        .updateBotToml(tomlTarget.botId, tomlDraft);
+      if (
+        selectedBotHostIdRef.current === tomlTarget.hostId &&
+        selectedBotIdRef.current === tomlTarget.botId
+      ) {
+        setDetailState({ hostId: tomlTarget.hostId, view: updated });
+      }
       await loadList();
       setTomlModalOpen(false);
+      setTomlTarget(null);
       toast.ok("已保存 bot.toml");
     } catch (e) {
       setTomlError(String(e));
@@ -804,7 +874,7 @@ export function AssistantsView({
   const boundAccountConnected = Boolean(
     detail &&
       detail.config.channel_bindings.some((cb) =>
-        channelAccounts.some((a) => a.id === cb.account_id && a.status === "connected")
+        activeBotChannelAccounts.some((a) => a.id === cb.account_id && a.status === "connected")
       )
   );
 
@@ -940,6 +1010,13 @@ export function AssistantsView({
                 type="button"
                 className={`zf-asst-conv-item ${active ? "is-active" : ""}`.trim()}
                 onClick={() => {
+                  if (hostId !== selectedBotHostId || b.id !== selectedBotId) {
+                    setDetailState(null);
+                    setBotChannelState(null);
+                    setActions([]);
+                    setAuditLogs([]);
+                    setChatTargetHostId(LOCAL_HOST_ID);
+                  }
                   setSelectionKind("bot");
                   setSelectedBotHostId(hostId);
                   setSelectedBotId(b.id);
@@ -1459,12 +1536,21 @@ export function AssistantsView({
           hostName={resolveHostDisplayName(selectedBotHostId, savedHosts)}
           detail={detail}
           runtimeConfigs={activeRuntimeConfigs}
-          channelPlugins={channelPlugins}
-          channelAccounts={channelAccounts}
+          channelPlugins={activeBotChannelPlugins}
+          channelAccounts={activeBotChannelAccounts}
           actions={actions}
           auditLogs={auditLogs}
           onOpenChannelSettings={onOpenChannelSettings}
-          onDetailChange={setDetail}
+          onDetailChange={(next) => {
+            const targetHost = selectedBotHostId;
+            if (
+              selectedBotHostIdRef.current !== targetHost ||
+              selectedBotIdRef.current !== next.config.id
+            ) {
+              return;
+            }
+            setDetailState({ hostId: targetHost, view: next });
+          }}
           onRefreshList={loadList}
           onRefreshActions={refreshActions}
           onRefreshAudit={refreshAudit}

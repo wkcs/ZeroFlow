@@ -557,9 +557,13 @@ export function ChatComposer({
     currentSlashKey !== dismissedSlashKey &&
     (filteredCommands.length > 0 || providerCommandsLoading);
 
-  // 检测 1v1 助手输入框中的 @主机名 触发词（仅在传入 hostMentions 且不与邮箱/斜杠冲突时激活）
+  // 检测 1v1 助手输入框中的 @主机名 触发词（仅在存在在线远端主机且不与邮箱/斜杠冲突时激活）
+  const hasOnlineRemoteHost = useMemo(
+    () => hostMentions.some((h) => h.id !== "local" && h.online),
+    [hostMentions]
+  );
   const hostMentionTrigger = useMemo(() => {
-    if (!hostMentions.length || slashOpen) return null;
+    if (!hasOnlineRemoteHost || slashOpen) return null;
     const clamped = Math.max(0, Math.min(cursorPos, text.length));
     const before = text.slice(0, clamped);
     for (let i = before.length - 1; i >= 0; i -= 1) {
@@ -574,7 +578,7 @@ export function ChatComposer({
       }
     }
     return null;
-  }, [hostMentions.length, slashOpen, cursorPos, text]);
+  }, [hasOnlineRemoteHost, slashOpen, cursorPos, text]);
 
   const filteredHostMentions = useMemo(() => {
     if (!hostMentionTrigger) return [];

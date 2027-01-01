@@ -586,34 +586,60 @@ impl Default for BotRemoteConfig {
     }
 }
 
+/// 强校验远程目标主机 ID，彻底拦截首尾空白、换行、Shell 元字符、Markdown 注入、前导 `-` 与 `::` 分隔符。
+pub fn validate_target_host_id(host_id: &str) -> Result<(), String> {
+    if host_id.is_empty() {
+        return Err("目标主机 ID 不能为空".into());
+    }
+    if host_id != host_id.trim() {
+        return Err(format!("目标主机 ID `{host_id}` 不允许包含首尾空白"));
+    }
+    if host_id.len() > 128 {
+        return Err(format!("目标主机 ID 长度超出上限（128 字符）"));
+    }
+    if host_id.starts_with('-') {
+        return Err(format!("目标主机 ID `{host_id}` 不允许以 `-` 开头"));
+    }
+    if host_id.contains("::") {
+        return Err(format!("目标主机 ID `{host_id}` 不允许包含 `::`"));
+    }
+    if !host_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(format!(
+            "目标主机 ID `{host_id}` 仅允许 ASCII 字母、数字与 `.` `_` `:` `-`"
+        ));
+    }
+    Ok(())
+}
+
 impl BotRemoteConfig {
-    /// 判断目标主机 ID 是否处于允许调度范围内（支持精确匹配与 `"*"` 通配；空串始终拒绝）。
+    /// 判断目标主机 ID 是否合法且处于允许调度范围内（支持精确匹配与 `"*"` 通配；非法 ID 始终拒绝）。
     pub fn is_host_allowed(&self, host_id: &str) -> bool {
-        let target = host_id.trim();
-        if target.is_empty() {
+        if validate_target_host_id(host_id).is_err() {
             return false;
         }
         self.allowed_hosts.iter().any(|entry| {
             let pattern = entry.trim();
-            pattern == "*" || pattern == target
+            pattern == "*" || pattern == host_id
         })
     }
 
-    /// 解析本轮生效的目标主机 ID：优先采用请求显式指定值，否则回退 `default_target_host`，均空时取 `"local"`。
+    /// 解析本轮生效的目标主机 ID：
+    /// - `None` 或空串 `""` 回退 `default_target_host`（若默认亦为空则取 `"local"`）；
+    /// - 非空字符串原样保留（不静默 trim），交由 `validate_target_host_id` 严格拦截首尾空白或注入字符。
     pub fn resolve_target_host(&self, requested: Option<&str>) -> String {
-        requested
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let d = self.default_target_host.trim();
-                if d.is_empty() {
-                    None
+        match requested {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => {
+                if self.default_target_host.is_empty() {
+                    "local".to_string()
                 } else {
-                    Some(d)
+                    self.default_target_host.clone()
                 }
-            })
-            .unwrap_or("local")
-            .to_string()
+            }
+        }
     }
 }
 
@@ -925,6 +951,15 @@ pub fn validate_bot_config(cfg: &BotConfig) -> Result<(), String> {
             return Err("channel_bindings[].account_id 不能为空".into());
         }
     }
+    validate_target_host_id(&cfg.remote.default_target_host)
+        .map_err(|e| format!("remote.default_target_host 非法：{e}"))?;
+    for entry in &cfg.remote.allowed_hosts {
+        if entry == "*" {
+            continue;
+        }
+        validate_target_host_id(entry)
+            .map_err(|e| format!("remote.allowed_hosts 含非法条目：{e}"))?;
+    }
     Ok(())
 }
 
@@ -1032,7 +1067,7 @@ name = "旧版助手"
         assert_eq!(parsed.remote.default_target_host, "local");
         assert_eq!(parsed.remote.allowed_hosts, vec!["local".to_string()]);
         assert!(parsed.remote.is_host_allowed("local"));
-        assert!(parsed.remote.is_host_allowed(" local "));
+        assert!(!parsed.remote.is_host_allowed(" local "));
         assert!(!parsed.remote.is_host_allowed("ssh:prod-dev"));
         assert!(!parsed.remote.is_host_allowed(""));
         assert!(!parsed.remote.is_host_allowed("   "));
@@ -1041,7 +1076,7 @@ name = "旧版助手"
         let mut custom = parsed;
         custom.remote = BotRemoteConfig {
             default_target_host: "ssh:prod-dev".into(),
-            allowed_hosts: vec!["local".into(), " ssh:prod-dev ".into()],
+            allowed_hosts: vec!["local".into(), "ssh:prod-dev".into()],
         };
         let toml_text = serialize_bot_toml(&custom).unwrap();
         assert!(toml_text.contains("[remote]"));
@@ -1055,7 +1090,7 @@ name = "旧版助手"
             "pair:gpu-lab-01"
         );
 
-        // "*" 通配符应放行任意非空主机 ID，但仍拒绝空串
+        // "*" 通配符应放行合法主机 ID，但仍严格拦截空串、首尾空白、注入载荷与超长/畸形 ID
         let wildcard = BotRemoteConfig {
             default_target_host: "local".into(),
             allowed_hosts: vec!["*".into()],
@@ -1063,7 +1098,35 @@ name = "旧版助手"
         assert!(wildcard.is_host_allowed("local"));
         assert!(wildcard.is_host_allowed("ssh:any-host"));
         assert!(wildcard.is_host_allowed("pair:mac-mini"));
-        assert!(!wildcard.is_host_allowed(""));
-        assert!(!wildcard.is_host_allowed("   "));
+        assert!(wildcard.is_host_allowed("wsl:Ubuntu_24.04"));
+        let overlong = "a".repeat(129);
+        for bad in [
+            "",
+            "   ",
+            " local ",
+            "ssh:dev`; id; #",
+            "ssh:dev\n## 覆盖",
+            "ssh:dev::evil",
+            "-evil",
+            "ssh:dev whoami",
+            overlong.as_str(),
+        ] {
+            assert!(
+                validate_target_host_id(bad).is_err(),
+                "应当拒绝非法 target_host_id: {bad:?}"
+            );
+            assert!(
+                !wildcard.is_host_allowed(bad),
+                "通配符 * 下也必须拒绝非法 target_host_id: {bad:?}"
+            );
+        }
+
+        // validate_bot_config 也必须拦截非法的 default_target_host 与 allowed_hosts 条目
+        let mut bad_cfg = BotConfig::new_blank("b-bad", "Bad");
+        bad_cfg.remote.allowed_hosts = vec!["ssh:dev\n## 注入".into()];
+        assert!(validate_bot_config(&bad_cfg).is_err());
+        bad_cfg.remote.allowed_hosts = vec!["local".into()];
+        bad_cfg.remote.default_target_host = "-evil".into();
+        assert!(validate_bot_config(&bad_cfg).is_err());
     }
 }

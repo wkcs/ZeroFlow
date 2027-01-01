@@ -196,20 +196,23 @@ pub fn run() {
                     bot_id: &str,
                     scope: &str,
                     prompt: &str,
+                    display_message: Option<&str>,
                 ) -> Result<String, String> {
-                    let resp = self
-                        .remote
-                        .call(
-                            host_id,
-                            "bot_chat",
-                            serde_json::json!({
-                                "bot_id": bot_id,
-                                "message": prompt,
-                                "session_scope": scope,
-                                "profile": "group_triage",
-                            }),
-                        )
-                        .await?;
+                    let mut payload = serde_json::json!({
+                        "bot_id": bot_id,
+                        "message": prompt,
+                        "session_scope": scope,
+                        "profile": "group_triage",
+                    });
+                    if let Some(dm) = display_message {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert(
+                                "display_message".to_string(),
+                                serde_json::Value::String(dm.to_string()),
+                            );
+                        }
+                    }
+                    let resp = self.remote.call(host_id, "bot_chat", payload).await?;
                     resp.get("reply")
                         .and_then(|v| v.as_str())
                         .map(ToString::to_string)

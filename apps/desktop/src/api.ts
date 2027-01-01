@@ -2702,10 +2702,20 @@ export const api = {
       ? call<RoomDetailView>("room_create", { input })
       : mockBotBackend.createRoom(input),
 
-  inviteRoomMembers: (roomId: string, botIds: string[], memberIds: string[]) =>
+  inviteRoomMembers: (
+    roomId: string,
+    botIds: string[],
+    memberIds: string[],
+    botDisplayNames?: Record<string, string>
+  ) =>
     isTauriEnv()
-      ? call<RoomDetailView>("room_invite", { roomId, botIds, memberIds })
-      : mockBotBackend.inviteRoomMembers(roomId, botIds, memberIds),
+      ? call<RoomDetailView>("room_invite", {
+          roomId,
+          botIds,
+          memberIds,
+          botDisplayNames: botDisplayNames ?? null,
+        })
+      : mockBotBackend.inviteRoomMembers(roomId, botIds, memberIds, botDisplayNames),
 
   kickRoomMembers: (roomId: string, botIds: string[], memberIds: string[]) =>
     isTauriEnv()
