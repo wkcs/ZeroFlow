@@ -2086,6 +2086,16 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
             .clone()
             .unwrap_or_else(zf_host::default_plugins_dir),
     };
+    // 仅监听模式接管 Ctrl-C，在创建临时目录前注册，覆盖宿主启动和已有插件自动装载。
+    let dev_interrupt = if matches!(sub, PluginCmd::Dev { once: false, .. }) {
+        #[cfg(unix)]
+        let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+        #[cfg(windows)]
+        let interrupt = tokio::signal::windows::ctrl_c();
+        Some(interrupt.context("监听 Ctrl-C 信号失败")?)
+    } else {
+        None
+    };
     let rt_tmp = std::env::temp_dir().join(format!(
         "zf-plugin-cli-{}-{}",
         std::process::id(),
@@ -2719,42 +2729,38 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
                 let canon_dir = validated_dev_dir
                     .as_ref()
                     .expect("PluginCmd::Dev 已预校验插件目录");
-                let watch_ndjson = !*once;
-                // watch 模式下在首次加载前先采集目录指纹，避免首次加载窗口期内的保存被漏检
-                let mut last_fp = if *once {
-                    String::new()
+                let watch = if let Some(mut interrupt) = dev_interrupt {
+                    // 自动装载已完成。若启动期间收到信号，直接走统一清理路径，不开始新安装。
+                    tokio::select! {
+                        biased;
+                        _ = interrupt.recv() => return Ok(()),
+                        _ = std::future::ready(()) => {}
+                    }
+                    // 先采集目录指纹，避免漏掉首次安装期间的保存。
+                    Some((interrupt, compute_plugin_dir_fingerprint(canon_dir)?))
                 } else {
-                    compute_plugin_dir_fingerprint(canon_dir)?
+                    None
                 };
                 let mut reload_seq: u64 = 1;
                 let first_outcome =
                     execute_plugin_dev_cycle(&host, canon_dir, *approve_permissions, reload_seq)
                         .await?;
-                print_plugin_dev_outcome(&first_outcome, output_format, watch_ndjson)?;
-                if *once {
-                    match first_outcome {
-                        PluginDevCycleOutcome::Completed(report) => {
-                            if !report.ok {
-                                bail!(
-                                    "开发插件 `{}` 烟雾自测存在失败项，请查看上方详情",
-                                    report.plugin_name
-                                );
-                            }
-                        }
-                        PluginDevCycleOutcome::PermissionApprovalRequired { plugin_name, .. } => {
-                            bail!(
-                                "开发插件 `{plugin_name}` 等待敏感权限审批，请附加 `--approve-permissions` 重试"
-                            );
-                        }
-                    }
-                } else {
-                    if let PluginDevCycleOutcome::PermissionApprovalRequired { plugin_name, .. } =
-                        first_outcome
-                    {
+                print_plugin_dev_outcome(&first_outcome, output_format, watch.is_some())?;
+                match first_outcome {
+                    PluginDevCycleOutcome::PermissionApprovalRequired { plugin_name, .. } => {
                         bail!(
                             "开发插件 `{plugin_name}` 等待敏感权限审批，请附加 `--approve-permissions` 重试"
                         );
                     }
+                    PluginDevCycleOutcome::Completed(report) if *once && !report.ok => {
+                        bail!(
+                            "开发插件 `{}` 烟雾自测存在失败项，请查看上方详情",
+                            report.plugin_name
+                        );
+                    }
+                    _ => {}
+                }
+                if let Some((mut interrupt, mut last_fp)) = watch {
                     let interval_ms = (*poll_ms).max(250);
                     if !matches!(output_format, CliOutputFormat::Json) {
                         println!(
@@ -2770,10 +2776,9 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
                     ticker.tick().await;
                     loop {
                         tokio::select! {
-                            sig = tokio::signal::ctrl_c() => {
-                                if let Err(err) = sig {
-                                    eprintln!("[WARN] 监听 Ctrl-C 信号失败: {err}");
-                                }
+                            // 等当前安装和报告完成后优先停机，避免积压的 tick 再触发一次安装。
+                            biased;
+                            _ = interrupt.recv() => {
                                 if !matches!(output_format, CliOutputFormat::Json) {
                                     println!("\n[停止] 收到退出信号，正在优雅停机并清理开发宿主…");
                                 }

@@ -58,17 +58,22 @@ export default definePlugin({
     fs::write(dir.join("index.mjs"), entry_js).expect("写入 index.mjs 失败");
 }
 
-/// 执行隔离环境的 `zf` 子进程（清理宿主安全策略与目录环境变量，防止受外部环境污染）。
-fn run_zf_isolated(args: &[&str], empty_bundled: &Path, extra_envs: &[(&str, &str)]) -> Output {
+/// 清理宿主安全策略与目录环境变量，防止受外部环境污染。
+fn isolated_zf_command(empty_bundled: &Path) -> Command {
     let mut cmd = Command::new(zf_bin());
-    cmd.args(args)
-        .env_remove("ZEROFLOW_SECURITY_MODE")
+    cmd.env_remove("ZEROFLOW_SECURITY_MODE")
         .env_remove("ZPF_SECURITY_MODE")
         .env_remove("ZEROFLOW_SYSTEM_POLICY_FILE")
         .env_remove("ZEROFLOW_PLUGINS_DIR")
         .env_remove("ZEROFLOW_HOME")
         .env_remove("ZF_RUN_TOKEN")
         .env("ZEROFLOW_BUNDLED_PLUGINS_DIR", empty_bundled);
+    cmd
+}
+
+fn run_zf_isolated(args: &[&str], empty_bundled: &Path, extra_envs: &[(&str, &str)]) -> Output {
+    let mut cmd = isolated_zf_command(empty_bundled);
+    cmd.args(args);
     for (k, v) in extra_envs {
         cmd.env(k, v);
     }
@@ -1302,6 +1307,192 @@ fn plugin_init_and_dev_once_smoke_e2e_and_strict_mode_rejection() {
         .unwrap()
         .iter()
         .all(|c| c["ok"] == true));
+}
+
+#[cfg(unix)]
+fn spawn_dev_watch(root: &Path) -> tokio::process::Child {
+    let empty = root.join("empty");
+    fs::create_dir(&empty).unwrap();
+    tokio::process::Command::from(isolated_zf_command(&empty))
+        .current_dir(root)
+        .env("ZEROFLOW_HOME", root.join("home"))
+        .env("TMPDIR", root)
+        .args(["plugin", "dev", "demo", "--plugins-dir"])
+        .arg(root.join("plugins"))
+        .args(["--poll-ms", "250", "--format", "json"])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn send_sigint(child: &tokio::process::Child) {
+    assert!(Command::new("kill")
+        .arg("-INT")
+        .arg(child.id().unwrap().to_string())
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_dev_sigint_during_autoload() {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let plugins = root.join("plugins");
+    let existing = plugins.join("existing");
+    write_js_extension_plugin(&existing, "existing");
+    // 用宿主存储握手，确保只在旧插件初始化过程中发送一次信号。
+    fs::write(
+        existing.join("index.mjs"),
+        r#"
+import { defineZeroFlowPlugin } from "@zeroflow/plugin-sdk";
+export default defineZeroFlowPlugin(async (ctx) => {
+  await ctx.storage.set("started", true);
+  for (let i = 0; i < 200; i++) {
+    if (await ctx.storage.get("resume")) {
+      await ctx.storage.set("finished", true);
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error("等待继续自动装载超时");
+});
+"#,
+    )
+    .unwrap();
+    let host = zf_host::ZeroFlowZpfHost::boot_with_options(
+        &root.join("probe"),
+        root,
+        zf_host::HostBootOptions {
+            plugins_dir: Some(plugins.clone()),
+            autoload_dynamic_plugins: false,
+            ..Default::default()
+        },
+        &[],
+    )
+    .await
+    .unwrap();
+    let origin = host.resolve_plugin_storage_origin("existing").unwrap();
+    host.shutdown().await;
+    let ns = zf_host::plugin_namespace(&origin, "existing");
+    let store = zf_store::Store::open(&root.join("desktop.db")).unwrap();
+    write_js_plugin(&root.join("demo"), "demo-interrupt", None);
+    let mut child = spawn_dev_watch(root);
+    timeout(Duration::from_secs(15), async {
+        while store.plugin_kv_get(&ns, "started").unwrap().is_none() {
+            assert!(child.try_wait().unwrap().is_none(), "自动装载前 CLI 已退出");
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("等待旧插件开始自动装载超时");
+    let prefix = format!("zf-plugin-cli-{}-", child.id().unwrap());
+    let runtime = fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .find(|item| item.file_name().to_string_lossy().starts_with(&prefix))
+        .expect("未找到临时运行目录")
+        .path();
+    send_sigint(&child);
+    store.plugin_kv_set(&ns, "resume", "true").unwrap();
+    let output = timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .expect("自动装载后 CLI 未退出")
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "自动装载被中断，状态为 {}，临时目录残留 {}",
+        output.status,
+        runtime.exists()
+    );
+    assert_eq!(
+        store.plugin_kv_get(&ns, "finished").unwrap().as_deref(),
+        Some("true")
+    );
+    assert!(output.stdout.is_empty(), "退出前不应输出新的安装报告");
+    assert!(
+        !plugins.join("plugins.lock.json").exists(),
+        "退出前不应安装新插件"
+    );
+    assert!(!runtime.exists(), "未清理临时运行目录");
+}
+
+#[cfg(unix)]
+async fn interrupt_dev_install(during_reload: bool) {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("demo");
+    let plugins = tmp.path().join("plugins");
+    fs::create_dir(&plugins).unwrap();
+    write_js_plugin(&src, "demo-interrupt", None);
+    let entry = src.join("index.mjs");
+    // 锁文件在安装落盘后、激活前写入。延长激活窗口，确保信号到达时本轮仍在执行。
+    let delayed = fs::read_to_string(&entry).unwrap().replace(
+        "async init(ctx) {",
+        "async init(ctx) { await new Promise(resolve => setTimeout(resolve, 500));",
+    );
+    if !during_reload {
+        fs::write(&entry, &delayed).unwrap();
+    }
+    let mut child = spawn_dev_watch(tmp.path());
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let lock = plugins.join("plugins.lock.json");
+    timeout(Duration::from_secs(15), async {
+        let previous = if during_reload {
+            let first = lines.next_line().await.unwrap().expect("缺少首次加载报告");
+            let report: serde_json::Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(report["ok"], true, "{report}");
+            let previous = fs::read(&lock).unwrap();
+            fs::write(&entry, &delayed).unwrap();
+            Some(previous)
+        } else {
+            None
+        };
+        while !fs::read(&lock).is_ok_and(|data| Some(data) != previous) {
+            assert!(child.try_wait().unwrap().is_none(), "安装前 CLI 已退出");
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("等待插件安装落盘超时");
+
+    send_sigint(&child);
+    // 重载与宿主停机都可能等待 JS 进程的退出宽限期。
+    timeout(Duration::from_secs(20), async {
+        let status = child.wait().await.unwrap();
+        assert!(status.success(), "SIGINT 中断了安装，退出状态为 {status}");
+        let last = lines.next_line().await.unwrap().expect("缺少当前安装报告");
+        let report: serde_json::Value = serde_json::from_str(&last).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["reload_seq"], if during_reload { 2 } else { 1 });
+        assert!(
+            lines.next_line().await.unwrap().is_none(),
+            "退出时出现额外输出"
+        );
+    })
+    .await
+    .expect("安装期间的 SIGINT 丢失，CLI 未退出");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_dev_sigint_during_first_install() {
+    interrupt_dev_install(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_dev_sigint_during_reload() {
+    interrupt_dev_install(true).await;
 }
 
 #[test]
