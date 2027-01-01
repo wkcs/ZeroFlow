@@ -83,6 +83,7 @@ import {
   MarketEntry,
   McpTestResult,
   MergedConfigPreview,
+  ModelOptionPreferenceRecord,
   NodeOverrideInput,
   NodeRecord,
   NotificationChannel,
@@ -302,6 +303,10 @@ export function createHostApi(
         normalized as unknown as Record<string, unknown>
       );
     },
+    listModelOptionPreferences: (runtimeId?: string | null) =>
+      rpc<ModelOptionPreferenceRecord[]>("list_model_option_preferences", {
+        runtime_id: runtimeId ?? null,
+      }),
     respondRuntimePermission: (
       flowId: string,
       approvalId: string,

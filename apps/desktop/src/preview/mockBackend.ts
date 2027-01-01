@@ -1,10 +1,5 @@
 import yaml from "js-yaml";
-import {
-  getPlatformOS,
-  getSampleHomeDir,
-  getSampleProjectsRoot,
-  isMacOS,
-} from "../platform";
+import { getPlatformOS, getSampleHomeDir, getSampleProjectsRoot, isMacOS } from "../platform";
 import { isPlainChatFlow, PLAIN_CHAT_WORKFLOW_ID } from "../utils/plainChat";
 import { mockHostBackend } from "./mockHostBackend";
 import {
@@ -13,6 +8,7 @@ import {
   createV3DemoOrchestratorTranscripts,
   createV3DemoPlainFlow,
   enrichMockRuntimesV3,
+  getMockModelOptionPreferences,
   getMockSubagentRuns,
   getMockSubagentTranscript,
   resolveMockRuntimePermission,
@@ -4464,6 +4460,7 @@ export const mockBackend = {
     input: UpdateFlowRuntimeOptionsInput
   ): Promise<FlowRuntimeOptionsResult> =>
     applyMockFlowRuntimeOptions(state, input, emitMockBackendEvent),
+  listModelOptionPreferences: async (runtimeId?: string | null) => getMockModelOptionPreferences(runtimeId),
 
   respondRuntimePermission: async (
     flowId: string,

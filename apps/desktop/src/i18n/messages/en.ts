@@ -707,4 +707,20 @@ export const en = {
   "subagent.status.completed": "Completed",
   "subagent.status.failed": "Failed",
   "subagent.status.stopped": "Stopped",
+
+  // 多运行时 v3 Phase 2：认证三态、模型折叠变体与 5 组斜杠策略
+  "runtime.authUnknown": "Auth unverified",
+  "runtime.contextTierLabel": "Context",
+  "runtime.contextStandard": "Standard",
+  "runtime.speedTierLabel": "Speed",
+  "runtime.speedStandard": "Standard",
+  "runtime.speedFast": "Fast",
+  "runtime.snapshotVersions": "Snapshots",
+  "slash.group.builtin": "Controls",
+  "slash.group.provider": "Runtime",
+  "slash.group.mcpPrompt": "MCP prompts",
+  "slash.group.plugin": "Plugins",
+  "slash.group.skill": "Skills",
+  "slash.queuedInsertBlocked": "Wait for the current turn first",
+  "slash.workflowOnlyBlocked": "Workflow sessions only",
 } as const satisfies Record<MessageKey, string>;

@@ -129,6 +129,10 @@ export const localPreviewRpcDelegate: LocalRpcDelegate = async (method, params) 
           : (params as unknown as UpdateFlowRuntimeOptionsInput);
       return mockBackend.updateFlowRuntimeOptions(target);
     }
+    case "list_model_option_preferences":
+      return mockBackend.listModelOptionPreferences(
+        typeof params.runtime_id === "string" ? params.runtime_id : null
+      );
     case "respond_runtime_permission":
       return mockBackend.respondRuntimePermission(
         String(params.flow_id ?? ""),

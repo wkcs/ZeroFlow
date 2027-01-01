@@ -13,6 +13,7 @@ import type {
   ApprovalRecord,
   FlowRecord,
   FlowRuntimeOptionsResult,
+  ModelOptionPreferenceRecord,
   PermissionModeDescriptor,
   PermissionReplyDecision,
   RespondRuntimePermissionResult,
@@ -878,4 +879,20 @@ export function applyMockFlowRuntimeOptions(
   };
   emitEvent("zeroflow://runtime-options-updated", result);
   return result;
+}
+
+const mockModelOptionPreferences: ModelOptionPreferenceRecord[] = [];
+
+/** 查询预览态模型选项偏好记忆（与 Rust 一致：`null`/`undefined` 返回全部，显式空白串返回空数组）。 */
+export function getMockModelOptionPreferences(
+  runtimeId?: string | null
+): ModelOptionPreferenceRecord[] {
+  if (runtimeId === undefined || runtimeId === null) {
+    return mockModelOptionPreferences.map((r) => ({ ...r, extra_options: { ...r.extra_options } }));
+  }
+  const trimmed = runtimeId.trim();
+  if (!trimmed) return [];
+  return mockModelOptionPreferences
+    .filter((r) => r.runtime_id === trimmed)
+    .map((r) => ({ ...r, extra_options: { ...r.extra_options } }));
 }

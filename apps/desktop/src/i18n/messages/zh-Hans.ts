@@ -708,6 +708,22 @@ export const zhHans = {
   "subagent.status.completed": "已完成",
   "subagent.status.failed": "已失败",
   "subagent.status.stopped": "已停止",
+
+  // 多运行时 v3 Phase 2：认证三态、模型折叠变体与 5 组斜杠策略
+  "runtime.authUnknown": "认证待验证",
+  "runtime.contextTierLabel": "上下文",
+  "runtime.contextStandard": "标准",
+  "runtime.speedTierLabel": "速度",
+  "runtime.speedStandard": "标准",
+  "runtime.speedFast": "快速",
+  "runtime.snapshotVersions": "快照版本",
+  "slash.group.builtin": "控制指令",
+  "slash.group.provider": "运行时指令",
+  "slash.group.mcpPrompt": "MCP 提示",
+  "slash.group.plugin": "插件指令",
+  "slash.group.skill": "技能",
+  "slash.queuedInsertBlocked": "请先停止或等待本轮结束",
+  "slash.workflowOnlyBlocked": "仅工作流会话可用",
 } as const;
 
 export type MessageKey = keyof typeof zhHans;

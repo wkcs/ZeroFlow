@@ -3,6 +3,28 @@
  * `subagent_tracker.rs` 序列化字段 1:1 严格锁定）。
  */
 
+import type { SlashCommandDescriptor } from "./types";
+
+/** 运行时认证三态（`unknown` 保持就绪可用，绝不误判为需登录）。 */
+export type AuthState = "authenticated" | "unauthenticated" | "unknown";
+
+/** 模型选项偏好记忆记录（与 Rust `ModelOptionPreferenceDto` 1:1 对齐）。 */
+export interface ModelOptionPreferenceRecord {
+  runtime_id: string;
+  canonical_model_id: string;
+  reasoning_effort: string | null;
+  extra_options: Record<string, string>;
+  updated_at: string;
+}
+
+/** `zeroflow://commands-updated` 活会话实时命令流载荷。 */
+export interface RuntimeCommandsUpdatedPayload {
+  flow_id: string;
+  workspace_id: string;
+  runtime_id: string;
+  commands: SlashCommandDescriptor[];
+}
+
 /** 权限模式执行机制标签（原厂 / Hook 拦截 / 回调审批 / 混合）。 */
 export type PermissionEnforcement = "native" | "hook-enforced" | "acp-callback" | "hybrid";
 
@@ -146,11 +168,23 @@ export interface FlowRuntimeOptionsResult {
   permission_mode: string | null;
   interaction_mode: InteractionMode | string;
   reasoning_effort: string | null;
+  extra_options?: Record<string, string>;
+  options?: OptionDescriptor[];
   outcome: OptionUpdateOutcome;
 }
 
-/** `zeroflow://runtime-options-updated` 事件载荷。 */
-export type RuntimeOptionsUpdatedPayload = FlowRuntimeOptionsResult;
+/** `zeroflow://runtime-options-updated` 双形态事件载荷（持久化回执或热会话动态选项快照）。 */
+export interface RuntimeOptionsUpdatedPayload {
+  flow_id: string;
+  workspace_id?: string;
+  runtime_id?: string;
+  permission_mode?: string | null;
+  interaction_mode?: InteractionMode | string;
+  reasoning_effort?: string | null;
+  extra_options?: Record<string, string>;
+  options?: OptionDescriptor[];
+  outcome?: OptionUpdateOutcome;
+}
 
 /** 三路合一实时权限审批裁决枚举（严禁传入持久化全局放行指令）。 */
 export type PermissionReplyDecision = "allow_once" | "allow_session" | "deny" | "cancel";

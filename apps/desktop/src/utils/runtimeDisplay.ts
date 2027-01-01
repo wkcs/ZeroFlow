@@ -1,4 +1,5 @@
 import type { RuntimeView } from "../types";
+import { canonicalEffortLabel } from "./modelCatalogFold";
 
 export interface ResolvedModelDisplayInfo {
   /** 用于界面直接展示的名称（优先友好名，未命中时回退原始 ID） */
@@ -134,29 +135,8 @@ export function resolveModelDisplayName(
   return resolveModelDisplayInfo(runtimeConfigs, runtimeId, modelId).label;
 }
 
-/** 思考等级标准英文展示名映射（全站统一英文，不使用中文） */
-const REASONING_EFFORT_ENGLISH_MAP: Record<string, string> = {
-  minimal: "Minimal",
-  none: "None",
-  off: "Off",
-  low: "Low",
-  medium: "Medium",
-  med: "Medium",
-  high: "High",
-  xhigh: "XHigh",
-  extra_high: "XHigh",
-  "extra-high": "XHigh",
-  "x-high": "XHigh",
-  max: "Max",
-  ultra: "Ultra",
-  default: "Default",
-};
-
 /**
- * 将思考等级原始值统一格式化为英文标签：
- * - 空值返回 `fallback`（默认空字符串，传入 `"Default"` 时返回 `"Default"`）；
- * - 已知标准档位返回首字母大写的规范英文（如 `Low` / `Medium` / `High` / `XHigh`）；
- * - 其他未知档位保留去首尾空格后的原文。
+ * 将思考等级原始值统一格式化为英文标签（复用 10 级有序谱系；保留 `"none"` 展示为 `"None"`）。
  */
 export function formatReasoningEffortLabel(
   raw?: string | null,
@@ -164,7 +144,8 @@ export function formatReasoningEffortLabel(
 ): string {
   const clean = (raw ?? "").trim();
   if (!clean) return fallback;
-  return REASONING_EFFORT_ENGLISH_MAP[clean.toLowerCase()] ?? clean;
+  if (clean.toLowerCase() === "none") return "None";
+  return canonicalEffortLabel(clean);
 }
 
 /** 支持官方品牌 Logo 渲染的运行时标识 */
