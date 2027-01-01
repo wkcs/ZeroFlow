@@ -136,15 +136,15 @@
 }
 
 .zf-studio-canvas .react-flow__edge-path {
-  stroke: var(--zf-edge-idle);
-  stroke-width: 1.75;
+  stroke: var(--zf-edge-next-idle);
+  stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .zf-studio-canvas .react-flow__edge.selected .react-flow__edge-path {
   stroke: var(--zf-accent);
-  stroke-width: 2.25;
+  stroke-width: 2.5;
 }
 
 .zf-studio-canvas .react-flow__controls,
@@ -260,14 +260,30 @@
   color: var(--zf-err-fg);
 }
 
-.zf-studio-edge-label.is-end {
+.zf-studio-edge-label.is-done {
   border-color: var(--zf-ok-border);
   color: var(--zf-ok-fg);
 }
 
-.zf-studio-edge-label.is-branch {
+.zf-studio-edge-label.is-active {
+  border-color: var(--zf-info-border);
+  color: var(--zf-info-fg);
+}
+
+.zf-studio-edge-label.is-waiting {
   border-color: var(--zf-warn-border);
   color: var(--zf-warn-fg);
+}
+
+.zf-studio-edge-label.is-dynamic {
+  border-color: var(--zf-dynamic-border);
+  color: var(--zf-dynamic-fg);
+}
+
+.zf-studio-edge-label.is-skipped {
+  border-style: dashed;
+  border-color: var(--zf-border-subtle);
+  color: var(--zf-text-muted);
 }
 
 .zf-studio-edge-label.is-selected {
@@ -395,59 +411,62 @@
 }
 
 .zf-topo-canvas .zf-edge-idle .react-flow__edge-path {
-  stroke: var(--zf-edge-idle);
-  stroke-width: 1.75;
-  stroke-dasharray: 4 4;
+  stroke: var(--zf-edge-next-idle);
+  stroke-width: 1.9;
+  stroke-dasharray: 6 4;
+  animation: none;
+}
+
+.zf-topo-canvas .zf-edge-waiting .react-flow__edge-path {
+  stroke: var(--zf-edge-next-waiting);
+  stroke-width: 2.2;
+  stroke-dasharray: 8 4 2 4;
   animation: none;
 }
 
 .zf-topo-canvas .zf-edge-done .react-flow__edge-path {
-  stroke: var(--zf-ok);
-  stroke-width: 1.75;
+  stroke: var(--zf-edge-next-done);
+  stroke-width: 2.25;
   stroke-dasharray: none;
   animation: none;
 }
 
 .zf-topo-canvas .zf-edge-active .react-flow__edge-path {
-  stroke: var(--zf-info);
-  stroke-width: 2;
-  stroke-dasharray: 7 4;
+  stroke: var(--zf-edge-next-active);
+  stroke-width: 2.5;
+  stroke-dasharray: 8 5;
   animation: zf-edge-flow 0.65s linear infinite;
 }
 
 .zf-topo-canvas .zf-edge-dynamic .react-flow__edge-path {
-  stroke: var(--zf-dynamic);
-  stroke-width: 1.9;
-  stroke-dasharray: 6 6;
+  stroke: var(--zf-edge-next-dynamic);
+  stroke-width: 2.1;
+  stroke-dasharray: 6 5;
   animation: none;
 }
 
 .zf-topo-canvas .zf-edge-dynamic.is-active .react-flow__edge-path {
-  stroke-width: 2.2;
-  animation: zf-edge-flow 0.85s linear infinite;
+  stroke-width: 2.5;
+  animation: zf-edge-flow 0.8s linear infinite;
+}
+
+.zf-topo-canvas .zf-edge-skipped .react-flow__edge-path {
+  stroke: var(--zf-edge-next-skipped);
+  stroke-width: 1.5;
+  stroke-dasharray: 2 5;
+  animation: none;
 }
 
 .zf-topo-canvas .zf-edge-error .react-flow__edge-path,
 .zf-studio-canvas .zf-edge-error .react-flow__edge-path {
-  stroke: var(--zf-err);
-  stroke-width: 1.9;
+  stroke: var(--zf-edge-error);
+  stroke-width: 2;
   stroke-dasharray: 5 4;
 }
 
 .zf-topo-canvas .zf-edge-error.is-active .react-flow__edge-path {
+  stroke-width: 2.4;
   animation: zf-edge-flow 0.7s linear infinite;
-}
-
-.zf-topo-canvas .zf-edge-end .react-flow__edge-path,
-.zf-studio-canvas .zf-edge-end .react-flow__edge-path {
-  stroke: var(--zf-ok);
-  stroke-width: 1.9;
-}
-
-.zf-topo-canvas .zf-edge-branch .react-flow__edge-path,
-.zf-studio-canvas .zf-edge-branch .react-flow__edge-path {
-  stroke: var(--zf-warn);
-  stroke-width: 1.8;
 }
 
 /* Live Topology Node */
@@ -1021,43 +1040,13 @@
   color: var(--zf-err-fg);
 }
 
-.zf-studio-port-chip.is-end {
-  border-color: var(--zf-ok-border);
-  background: var(--zf-ok-soft);
-  color: var(--zf-ok-fg);
-}
-
-.zf-studio-port-chip.is-branch {
-  border-color: var(--zf-warn-border);
-  background: var(--zf-warn-soft);
-  color: var(--zf-warn-fg);
-}
-
 .zf-studio-canvas .zf-port-handle.is-error,
 .zf-topo-canvas .zf-port-handle.is-error {
-  border-color: var(--zf-err);
+  border-color: var(--zf-edge-error);
 }
 
 .zf-studio-canvas .zf-port-handle.is-error:hover {
   box-shadow: 0 0 0 3px var(--zf-err-soft);
-}
-
-.zf-studio-canvas .zf-port-handle.is-end,
-.zf-topo-canvas .zf-port-handle.is-end {
-  border-color: var(--zf-ok);
-}
-
-.zf-studio-canvas .zf-port-handle.is-end:hover {
-  box-shadow: 0 0 0 3px var(--zf-ok-soft);
-}
-
-.zf-studio-canvas .zf-port-handle.is-branch,
-.zf-topo-canvas .zf-port-handle.is-branch {
-  border-color: var(--zf-warn);
-}
-
-.zf-studio-canvas .zf-port-handle.is-branch:hover {
-  box-shadow: 0 0 0 3px var(--zf-warn-soft);
 }
 
 /* Live Topology Workflow / Dynamic Container & Breadcrumb */
@@ -2149,4 +2138,88 @@
 
 .zf-studio-edge-overlay.is-dimmed {
   opacity: 0.22;
+}
+
+/* 运行态连线阶段图例浮条（极简克制，位于拓扑画布右下角，自适应避让左下 HUD） */
+.zf-topo-edge-legend {
+  position: absolute;
+  right: 14px;
+  bottom: 15px;
+  z-index: 6;
+  max-width: calc(100% - 252px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 5px 10px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  box-shadow: var(--zf-shadow-sm);
+  pointer-events: auto;
+  user-select: none;
+}
+
+.zf-topo-edge-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--zf-text-secondary);
+  white-space: nowrap;
+}
+
+.zf-topo-edge-legend-swatch {
+  display: block;
+  width: 18px;
+  height: 8px;
+  flex-shrink: 0;
+}
+
+.zf-topo-edge-legend-swatch line {
+  stroke-linecap: round;
+}
+
+.zf-topo-edge-legend-swatch.is-idle line {
+  stroke: var(--zf-edge-next-idle);
+  stroke-width: 2;
+  stroke-dasharray: 5 3;
+}
+
+.zf-topo-edge-legend-swatch.is-waiting line {
+  stroke: var(--zf-edge-next-waiting);
+  stroke-width: 2.2;
+  stroke-dasharray: 6 3 1.5 3;
+}
+
+.zf-topo-edge-legend-swatch.is-active line {
+  stroke: var(--zf-edge-next-active);
+  stroke-width: 2.4;
+  stroke-dasharray: 6 3;
+}
+
+.zf-topo-edge-legend-swatch.is-done line {
+  stroke: var(--zf-edge-next-done);
+  stroke-width: 2.2;
+}
+
+.zf-topo-edge-legend-swatch.is-dynamic line {
+  stroke: var(--zf-edge-next-dynamic);
+  stroke-width: 2.1;
+  stroke-dasharray: 5 3;
+}
+
+.zf-topo-edge-legend-swatch.is-skipped line {
+  stroke: var(--zf-edge-next-skipped);
+  stroke-width: 1.6;
+  stroke-dasharray: 2 3;
+}
+
+.zf-topo-edge-legend-swatch.is-error line {
+  stroke: var(--zf-edge-error);
+  stroke-width: 2;
+  stroke-dasharray: 4 3;
 }

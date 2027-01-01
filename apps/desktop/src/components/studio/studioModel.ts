@@ -433,6 +433,11 @@ export function inferNodeKind(node: StudioNodeData): NodeKind {
   return "task";
 }
 
+/** 归一化输出端口类型（仅保留 next / error；历史 branch / end 兼容归并为 next）。 */
+export function normalizeOutputKind(kind?: string | null): OutputKind {
+  return kind === "error" ? "error" : "next";
+}
+
 export function defaultOutputsForKind(kind: NodeKind): OutputPortSpec[] {
   if (kind === "end") return [];
   if (kind === "start") {
@@ -793,7 +798,7 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
       node.outputs && node.outputs.length > 0 ? node.outputs : defaultOutputsForKind(kind);
     clean.outputs = outs.map((p) => ({
       id: p.id,
-      kind: (p.kind as OutputKind) || "next",
+      kind: normalizeOutputKind(p.kind),
       label: p.label,
     }));
   }

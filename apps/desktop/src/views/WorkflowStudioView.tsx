@@ -151,6 +151,7 @@ import {
   isValidSlug,
   lintWorkflowDoc,
   normalizeAgentId,
+  normalizeOutputKind,
   parseLayoutJson,
   posKey,
   resolveAgentProfile,
@@ -238,16 +239,7 @@ const EDGE_TYPES = {
 };
 
 function edgeToneClass(kind?: string): string {
-  switch (kind) {
-    case "error":
-      return "zf-edge-error";
-    case "end":
-      return "zf-edge-end";
-    case "branch":
-      return "zf-edge-branch";
-    default:
-      return "";
-  }
+  return normalizeOutputKind(kind) === "error" ? "zf-edge-error" : "";
 }
 
 function toLayoutInputs(scopeNodes: StudioNodeData[]): LayoutNodeInput[] {
@@ -1022,7 +1014,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             const outPort = (
               srcNode.outputs ?? defaultOutputsForKind(inferNodeKind(srcNode))
             ).find((p) => p.id === (e.source_output || "next"));
-            const tone = outPort?.kind ?? (e.source_output === "error" ? "error" : "next");
+            const tone = outPort
+              ? normalizeOutputKind(outPort.kind)
+              : e.source_output === "error"
+              ? "error"
+              : "next";
             const toneClass = edgeToneClass(tone);
             const isSel = e.id === selectedEdgeIdRef.current;
             const isFocused = focusSets.hasFocus && focusSets.activeEdges.has(e.id);
@@ -1031,12 +1027,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             const markerColor = isSel
               ? "var(--zf-accent)"
               : tone === "error"
-              ? "var(--zf-err)"
-              : tone === "end"
-              ? "var(--zf-ok)"
-              : tone === "branch"
-              ? "var(--zf-warn)"
-              : "var(--zf-edge-idle)";
+              ? "var(--zf-edge-error)"
+              : "var(--zf-edge-next-idle)";
 
             return {
               id: e.id,
@@ -1444,12 +1436,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           const markerColor = isSel
             ? "var(--zf-accent)"
             : tone === "error"
-            ? "var(--zf-err)"
-            : tone === "end"
-            ? "var(--zf-ok)"
-            : tone === "branch"
-            ? "var(--zf-warn)"
-            : "var(--zf-edge-idle)";
+            ? "var(--zf-edge-error)"
+            : "var(--zf-edge-next-idle)";
           return {
             ...e,
             selected: isSel,

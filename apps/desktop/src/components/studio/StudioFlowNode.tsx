@@ -45,11 +45,11 @@ export interface StudioFlowNodeData extends Record<string, unknown> {
 
 export type StudioFlowNodeType = Node<StudioFlowNodeData, "studioNode">;
 
-const PORT_TONE_CLASS: Record<string, string> = {
+import { normalizeOutputKind } from "./studioModel";
+
+const PORT_TONE_CLASS: Record<"next" | "error", string> = {
   next: "is-next",
   error: "is-error",
-  end: "is-end",
-  branch: "is-branch",
 };
 
 export const StudioFlowNode = memo(function StudioFlowNode({
@@ -244,7 +244,7 @@ export const StudioFlowNode = memo(function StudioFlowNode({
 
       <div className="zf-studio-ports-row">
         {outputs.map((port) => {
-          const tone = PORT_TONE_CLASS[port.kind] ?? "is-next";
+          const tone = PORT_TONE_CLASS[normalizeOutputKind(port.kind)];
           return (
             <div
               key={port.id}

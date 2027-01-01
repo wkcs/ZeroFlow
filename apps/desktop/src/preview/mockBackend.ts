@@ -1121,7 +1121,7 @@ const state: {
         depends_on: ["dev-tasks"],
         outputs: [
           { id: "next", kind: "next", label: "验收通过" },
-          { id: "end", kind: "end", label: "直通结束" },
+          { id: "error", kind: "error", label: "打回修复" },
         ],
         active_output: null,
         agent_id: null,

@@ -76,13 +76,13 @@ nodes:
     outputs:
       - id: feature
         label: 特性开发与架构设计
-        kind: branch
+        kind: next
       - id: bugfix
         label: 缺陷排查与系统化调试
-        kind: branch
+        kind: next
       - id: quick
         label: 清晰小改动快车道
-        kind: branch
+        kind: next
       - id: error
         label: 需求阻塞待补充
         kind: error

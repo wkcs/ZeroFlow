@@ -56,7 +56,7 @@ export interface FlowRecord {
 
 export type NodeKind = "start" | "end" | "task" | "workflow";
 
-export type OutputKind = "next" | "error" | "end" | "branch";
+export type OutputKind = "next" | "error";
 
 export interface OutputPortSpec {
   id: string;

@@ -3,6 +3,9 @@ import {
   resolveFlowEdgeMarkerId,
   resolveFlowEdgeMarkerToneFromColor,
 } from "../src/components/studio/FlowEdgeMarkerDefs";
+import { normalizeOutputKind } from "../src/components/studio/studioModel";
+import { resolveTopoEdgePresentation } from "../src/components/flow/edgePresentation";
+import type { EdgeRecord, NodeRecord } from "../src/types";
 import {
   assignBackEdgeLanes,
   buildFallbackEdgeRoute,
@@ -296,13 +299,217 @@ describe("edgeRouter", () => {
     expect(id.includes("url(")).toBe(false);
     expect(id.startsWith("#")).toBe(false);
 
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-edge-error)")).toBe("err");
     expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-err)")).toBe("err");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-edge-next-done)")).toBe("done");
     expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-ok)")).toBe("done");
-    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-warn)")).toBe("warn");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-edge-next-waiting)")).toBe("waiting");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-warn)")).toBe("waiting");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-edge-next-active)")).toBe("active");
     expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-info)")).toBe("active");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-edge-next-dynamic)")).toBe("dynamic");
     expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-dynamic)")).toBe("dynamic");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-edge-next-skipped)")).toBe("skipped");
     expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-accent)")).toBe("accent");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-edge-next-idle)")).toBe("idle");
     expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-edge-idle)")).toBe("idle");
     expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-border-strong)")).toBe("idle");
+  });
+
+  test("normalizeOutputKind 仅保留 next 与 error 并将历史 branch / end 归并为 next", () => {
+    expect(normalizeOutputKind("next")).toBe("next");
+    expect(normalizeOutputKind("error")).toBe("error");
+    expect(normalizeOutputKind("branch")).toBe("next");
+    expect(normalizeOutputKind("end")).toBe("next");
+    expect(normalizeOutputKind(undefined)).toBe("next");
+  });
+
+  test("resolveTopoEdgePresentation 正确区分 next 各执行阶段与 error 异常回退", () => {
+    const mkNode = (overrides: Partial<NodeRecord>): NodeRecord => ({
+      flow_id: "f1",
+      node_key: "n",
+      parent_node_key: null,
+      node_id: "n",
+      title: "节点",
+      dir_rel_path: "01-n",
+      kind: "task",
+      is_dynamic: false,
+      mode: "standard",
+      status: "pending",
+      depends_on: [],
+      outputs: [
+        { id: "next", kind: "next", label: "下一步" },
+        { id: "error", kind: "error", label: "异常" },
+      ],
+      active_output: null,
+      agent_id: null,
+      runtime_id: null,
+      model_id: null,
+      resume_session_id: null,
+      last_summary: null,
+      attempts: 0,
+      rework_count: 0,
+      human_turns: 0,
+      started_at: null,
+      finished_at: null,
+      ...overrides,
+    });
+    const mkEdge = (overrides: Partial<EdgeRecord>): EdgeRecord => ({
+      flow_id: "f1",
+      edge_id: "e1",
+      scope_node_key: null,
+      source_key: "a",
+      source_output: "next",
+      target_key: "b",
+      label: null,
+      active: false,
+      ...overrides,
+    });
+
+    const emptySet = new Set<string>();
+
+    // 1. 未执行（idle）
+    const idleRes = resolveTopoEdgePresentation(
+      mkEdge({}),
+      mkNode({ node_key: "a", status: "pending" }),
+      mkNode({ node_key: "b", status: "pending" }),
+      false,
+      false,
+      emptySet,
+      emptySet
+    );
+    expect(idleRes).toEqual({
+      stage: "idle",
+      cls: "zf-edge-idle",
+      markerTone: "idle",
+      tone: "idle",
+    });
+
+    // 2. 等待审批/就绪前沿（waiting）
+    const waitingRes = resolveTopoEdgePresentation(
+      mkEdge({ active: true }),
+      mkNode({ node_key: "a", status: "completed", active_output: "next" }),
+      mkNode({ node_key: "b", status: "waiting_review" }),
+      false,
+      false,
+      emptySet,
+      emptySet
+    );
+    expect(waitingRes).toEqual({
+      stage: "waiting",
+      cls: "zf-edge-waiting",
+      markerTone: "waiting",
+      tone: "waiting",
+    });
+
+    // 3. 活跃执行中（active）
+    const activeRes = resolveTopoEdgePresentation(
+      mkEdge({ active: true }),
+      mkNode({ node_key: "a", status: "completed", active_output: "next" }),
+      mkNode({ node_key: "b", status: "running" }),
+      false,
+      false,
+      new Set(["b"]),
+      emptySet
+    );
+    expect(activeRes).toEqual({
+      stage: "active",
+      cls: "zf-edge-active",
+      markerTone: "active",
+      tone: "active",
+    });
+
+    // 4. 已完成（done，即使涉及动态节点，完成后也统一呈现绿色已完成）
+    const doneRes = resolveTopoEdgePresentation(
+      mkEdge({ active: true }),
+      mkNode({ node_key: "a", status: "completed", active_output: "next" }),
+      mkNode({ node_key: "b", status: "completed", is_dynamic: true }),
+      false,
+      false,
+      emptySet,
+      emptySet
+    );
+    expect(doneRes).toEqual({
+      stage: "done",
+      cls: "zf-edge-done",
+      markerTone: "done",
+      tone: "done",
+    });
+
+    // 5. 多出口未命中分支（skipped）
+    const skippedRes = resolveTopoEdgePresentation(
+      mkEdge({ source_output: "bugfix", active: false }),
+      mkNode({
+        node_key: "a",
+        status: "completed",
+        active_output: "feature",
+        outputs: [
+          { id: "feature", kind: "next", label: "特性" },
+          { id: "bugfix", kind: "next", label: "调试" },
+        ],
+      }),
+      mkNode({ node_key: "b", status: "skipped" }),
+      false,
+      false,
+      emptySet,
+      emptySet
+    );
+    expect(skippedRes).toEqual({
+      stage: "skipped",
+      cls: "zf-edge-skipped",
+      markerTone: "skipped",
+      tone: "skipped",
+    });
+
+    // 6. 动态节点的活跃前沿同样严格按执行阶段着色（active），不被动态属性覆盖
+    const dynActiveRes = resolveTopoEdgePresentation(
+      mkEdge({ active: true }),
+      mkNode({ node_key: "a", status: "completed", active_output: "next" }),
+      mkNode({ node_key: "b", status: "running", is_dynamic: true }),
+      false,
+      false,
+      emptySet,
+      new Set(["b"])
+    );
+    expect(dynActiveRes).toEqual({
+      stage: "active",
+      cls: "zf-edge-active",
+      markerTone: "active",
+      tone: "active",
+    });
+
+    // 7. 动态节点尚未到达的后继边严格呈现未执行阶段（idle）
+    const dynIdleRes = resolveTopoEdgePresentation(
+      mkEdge({ active: false }),
+      mkNode({ node_key: "a", status: "running", is_dynamic: true }),
+      mkNode({ node_key: "b", status: "pending", is_dynamic: true }),
+      false,
+      false,
+      emptySet,
+      emptySet
+    );
+    expect(dynIdleRes).toEqual({
+      stage: "idle",
+      cls: "zf-edge-idle",
+      markerTone: "idle",
+      tone: "idle",
+    });
+
+    // 8. 异常回退（error，活跃返工带 is-active）
+    const errActiveRes = resolveTopoEdgePresentation(
+      mkEdge({ source_output: "error", active: true }),
+      mkNode({ node_key: "a", status: "completed", active_output: "error" }),
+      mkNode({ node_key: "b", status: "running" }),
+      false,
+      false,
+      new Set(["b"]),
+      emptySet
+    );
+    expect(errActiveRes).toEqual({
+      stage: "error",
+      cls: "zf-edge-error is-active",
+      markerTone: "err",
+      tone: "error",
+    });
   });
 });

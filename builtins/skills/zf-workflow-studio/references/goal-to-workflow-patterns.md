@@ -7,7 +7,7 @@
 
 ## 2. 按交付件里程碑拆分节点（Node Decomposition）
 - 每当存在独立可验证的阶段产物或不同角色权限边界时拆分为独立节点。
-- 每个节点定义：清晰的 `name`、`agent`、`artifacts`（`markdown` / `code` / `binary`）、`outputs`（`next` / `error` / `branch`），必要时补充简短 `prompt_brief`。
+- 每个节点定义：清晰的 `name`、`agent`、`artifacts`（`markdown` / `code` / `binary`）、`outputs`（仅 `next` 常规流转或 `error` 异常回退，多分支通过多个不同 `id` 的 `next` 出口实现），必要时补充简短 `prompt_brief`。
 
 ## 3. 精准设置人工把关点（Human Review）
 - 只在不可逆决策、定范围、高风险变更或最终交付处声明 `human_review` / `review_required: true`，并附清晰 `checklist`。
@@ -18,7 +18,7 @@
 | 场景特征 | 推荐拓扑模式 | 关键配置 |
 | --- | --- | --- |
 | 步骤线性明确、风险低 | 线性交付流 | `start -> clarify -> execute -> verify -> end` |
-| 入口需自动分诊走不同路径 | 多分支独占路由 + 统一收敛 | 入口节点配多个 `kind: branch` 出口指向不同子链，最终汇入同一验收节点（引擎自动将未选中分支级联置 `skipped`） |
+| 入口需自动分诊走不同路径 | 多分支独占路由 + 统一收敛 | 入口节点配多个不同 `id` 的 `kind: next` 出口指向不同子链，最终汇入同一验收节点（引擎自动将未选中分支级联置 `skipped`） |
 | 需要人工把关与打回重做 | 有界审核返工环 | 配 `error` 出口与 `on_failure: { max_reworks: 3, escalation_after: 2 }` |
 | 任务数量运行期才能确定 | 动态并发裂化 | `dynamic: true` + `plan_source` + `worktree: isolated` + `approve_plan_before_expand: true` |
 | 某阶段自身包含多步子闭环 | 嵌套子工作流 | `kind: workflow`，子流独立 `start/end`，收口时执行 `zf node finish` 触发递归检查 |

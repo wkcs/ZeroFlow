@@ -54,10 +54,12 @@ import type {
   OutputPortSpec,
   RuntimeView,
 } from "../../types";
+import { resolveFlowEdgeMarkerId } from "../studio/FlowEdgeMarkerDefs";
 import {
-  resolveFlowEdgeMarkerId,
-  resolveFlowEdgeMarkerToneFromColor,
-} from "../studio/FlowEdgeMarkerDefs";
+  LIVE_BUSY_NODE_STATUSES,
+  resolveTopoEdgePresentation,
+  type TopoEdgeStage,
+} from "./edgePresentation";
 import { EffectiveConfigWaterfall } from "../config/EffectiveConfigWaterfall";
 import {
   Badge,
@@ -314,8 +316,6 @@ const TERMINAL_FLOW_STATUSES = new Set([
   "cancelled",
 ]);
 
-const LIVE_BUSY_NODE_STATUSES = new Set(["expanding", "verifying"]);
-
 const MANUAL_EXPANDABLE_STATUSES = new Set([
   "ready",
   "running",
@@ -487,115 +487,6 @@ function buildTemplateScope(
     .filter((e) => nodeKeySet.has(e.source_key) && nodeKeySet.has(e.target_key));
 
   return { nodes, edges };
-}
-
-function resolveEdgePresentation(
-  edge: EdgeRecord,
-  src: NodeRecord | undefined,
-  tgt: NodeRecord | undefined,
-  isFlowTerminal: boolean,
-  isFlowPending: boolean,
-  activeKeySet: Set<string>,
-  runningContainerSet: Set<string>
-): { cls: string; markerColor: string; tone: string } {
-  const outPort = src?.outputs?.find((p) => p.id === (edge.source_output || "next"));
-  const portKind =
-    outPort?.kind ??
-    (edge.source_output === "error"
-      ? "error"
-      : edge.source_output === "end"
-      ? "end"
-      : edge.source_output === "branch"
-      ? "branch"
-      : "next");
-
-  const traversed =
-    edge.active || (src?.status === "completed" && tgt?.status === "completed");
-
-  // 1. 已结束/已归档/失败/取消的工作流：严禁任何流动动画
-  if (isFlowTerminal) {
-    if (portKind === "error") {
-      return { cls: "zf-edge-error", markerColor: "var(--zf-err)", tone: "error" };
-    }
-    if (portKind === "end" || traversed) {
-      return { cls: "zf-edge-done", markerColor: "var(--zf-ok)", tone: portKind };
-    }
-    if (portKind === "branch") {
-      return { cls: "zf-edge-branch", markerColor: "var(--zf-warn)", tone: "branch" };
-    }
-    if (src?.is_dynamic || tgt?.is_dynamic) {
-      return { cls: "zf-edge-dynamic", markerColor: "var(--zf-dynamic)", tone: "next" };
-    }
-    return { cls: "zf-edge-idle", markerColor: "var(--zf-edge-idle)", tone: "next" };
-  }
-
-  // 2. 尚未启动（Pending）的工作流：全部静态，无流动动画
-  if (isFlowPending) {
-    if (portKind === "error") {
-      return { cls: "zf-edge-error", markerColor: "var(--zf-err)", tone: "error" };
-    }
-    if (portKind === "end") {
-      return { cls: "zf-edge-end", markerColor: "var(--zf-ok)", tone: "end" };
-    }
-    if (portKind === "branch") {
-      return { cls: "zf-edge-branch", markerColor: "var(--zf-warn)", tone: "branch" };
-    }
-    if (src?.is_dynamic || tgt?.is_dynamic) {
-      return { cls: "zf-edge-dynamic", markerColor: "var(--zf-dynamic)", tone: "next" };
-    }
-    return { cls: "zf-edge-idle", markerColor: "var(--zf-edge-idle)", tone: "next" };
-  }
-
-  // 3. 运行中的工作流：仅在当前活跃推进前沿展示流动动效，已走完或已停止的段保持静态
-  const isNodeLive = (node: NodeRecord | undefined): boolean =>
-    Boolean(
-      node &&
-        (activeKeySet.has(node.node_key) ||
-          runningContainerSet.has(node.node_key) ||
-          LIVE_BUSY_NODE_STATUSES.has(node.status))
-    );
-  const tgtInFlight = isNodeLive(tgt);
-  const srcRunning = isNodeLive(src);
-
-  if (portKind === "error") {
-    const errorFlowing = edge.active && tgtInFlight;
-    return {
-      cls: errorFlowing ? "zf-edge-error is-active" : "zf-edge-error",
-      markerColor: "var(--zf-err)",
-      tone: "error",
-    };
-  }
-
-  if (src?.status === "completed" && tgt?.status === "completed") {
-    return { cls: "zf-edge-done", markerColor: "var(--zf-ok)", tone: portKind };
-  }
-
-  const normalFlowing =
-    (src?.kind === "start" && src.status === "running" && tgtInFlight) ||
-    (edge.active && tgtInFlight) ||
-    (srcRunning && tgtInFlight);
-
-  if (normalFlowing) {
-    if (src?.is_dynamic || tgt?.is_dynamic) {
-      return {
-        cls: "zf-edge-dynamic is-active",
-        markerColor: "var(--zf-dynamic)",
-        tone: portKind,
-      };
-    }
-    return { cls: "zf-edge-active", markerColor: "var(--zf-info)", tone: portKind };
-  }
-
-  if (portKind === "end") {
-    return { cls: "zf-edge-end", markerColor: "var(--zf-ok)", tone: "end" };
-  }
-  if (portKind === "branch") {
-    return { cls: "zf-edge-branch", markerColor: "var(--zf-warn)", tone: "branch" };
-  }
-  if (src?.is_dynamic || tgt?.is_dynamic) {
-    return { cls: "zf-edge-dynamic", markerColor: "var(--zf-dynamic)", tone: "next" };
-  }
-  return { cls: "zf-edge-idle", markerColor: "var(--zf-edge-idle)", tone: "next" };
 }
 
 export function FlowTopologyGraph({
@@ -1727,7 +1618,7 @@ export function FlowTopologyGraph({
     const nextEdges: Edge<StudioFlowEdgeData>[] = allEdgesToRender.map((e) => {
       const src = byKey.get(e.source_key);
       const tgt = byKey.get(e.target_key);
-      const { cls, markerColor, tone } = resolveEdgePresentation(
+      const { cls, markerTone, tone } = resolveTopoEdgePresentation(
         e,
         src,
         tgt,
@@ -1763,9 +1654,7 @@ export function FlowTopologyGraph({
           focused: isFocused,
           obstacles: obs,
         },
-        markerEnd: resolveFlowEdgeMarkerId(
-          resolveFlowEdgeMarkerToneFromColor(markerColor)
-        ),
+        markerEnd: resolveFlowEdgeMarkerId(markerTone),
       };
     });
 
@@ -1886,6 +1775,26 @@ export function FlowTopologyGraph({
       setConfigNodeKey(null);
     }
   }, [configNodeKey, configNode]);
+
+  const edgeLegendItems = useMemo<ReadonlyArray<{ stage: TopoEdgeStage; label: string }>>(() => {
+    const present = new Set<string>();
+    for (const e of rfEdges) {
+      if (typeof e.data?.tone === "string") {
+        present.add(e.data.tone);
+      }
+    }
+    const items: Array<{ stage: TopoEdgeStage; label: string }> = [
+      { stage: "idle", label: "未执行" },
+      { stage: "waiting", label: "等待" },
+      { stage: "active", label: "执行中" },
+      { stage: "done", label: "已完成" },
+    ];
+    if (present.has("skipped")) {
+      items.push({ stage: "skipped", label: "已跳过" });
+    }
+    items.push({ stage: "error", label: "异常" });
+    return items;
+  }, [rfEdges]);
 
   const handleAgentSelectChange = useCallback(
     async (nodeKey: string, nextValue: string) => {
@@ -2435,6 +2344,25 @@ export function FlowTopologyGraph({
               void rfRef.current?.fitView({ padding: 0.16, duration: 220 });
             }}
           />
+
+          <div
+            className="zf-topo-edge-legend nodrag nopan"
+            role="note"
+            aria-label="连线阶段图例"
+          >
+            {edgeLegendItems.map((item) => (
+              <span key={item.stage} className="zf-topo-edge-legend-item">
+                <svg
+                  className={`zf-topo-edge-legend-swatch is-${item.stage}`}
+                  viewBox="0 0 18 8"
+                  aria-hidden="true"
+                >
+                  <line x1="1" y1="4" x2="17" y2="4" />
+                </svg>
+                <span>{item.label}</span>
+              </span>
+            ))}
+          </div>
         </div>
       </div>
 

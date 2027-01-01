@@ -14,9 +14,9 @@ const COMPLEX_NODES: LayoutNodeInput[] = [
     order: 1,
     kind: "task",
     outputs: [
-      { id: "feature", label: "特性开发", kind: "branch" },
-      { id: "bugfix", label: "缺陷调试", kind: "branch" },
-      { id: "quick", label: "小改动", kind: "branch" },
+      { id: "feature", label: "特性开发", kind: "next" },
+      { id: "bugfix", label: "缺陷调试", kind: "next" },
+      { id: "quick", label: "小改动", kind: "next" },
       { id: "error", label: "阻塞", kind: "error" },
     ],
   },

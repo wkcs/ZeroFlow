@@ -1817,11 +1817,11 @@ pub fn parse_deliverable_spec(raw: &str) -> Result<ArtifactSpec> {
     })
 }
 
-/// 解析 `--output <id:label[:next|error|branch|end]>` 紧凑语法。
+/// 解析 `--output <id:label[:next|error]>` 紧凑语法（兼容历史 `branch` / `end` 归并至 `next`）。
 pub fn parse_output_spec(raw: &str) -> Result<OutputPortSpec> {
     let parts: Vec<&str> = raw.split(':').map(str::trim).collect();
     if parts.is_empty() || parts[0].is_empty() {
-        bail!("出口参数 `{raw}` 格式错误，应为 `<id>:<label>[:next|error|branch|end]`");
+        bail!("出口参数 `{raw}` 格式错误，应为 `<id>:<label>[:next|error]`");
     }
     let id = parts[0].to_string();
     let label = parts
@@ -1830,11 +1830,9 @@ pub fn parse_output_spec(raw: &str) -> Result<OutputPortSpec> {
         .map(|s| (*s).to_string())
         .unwrap_or_else(|| id.clone());
     let kind = match parts.get(2).map(|s| s.to_ascii_lowercase()).as_deref() {
-        None | Some("") | Some("next") => OutputKind::Next,
+        None | Some("") | Some("next") | Some("branch") | Some("end") => OutputKind::Next,
         Some("error") => OutputKind::Error,
-        Some("branch") => OutputKind::Branch,
-        Some("end") => OutputKind::End,
-        Some(other) => bail!("不支持的出口类型 `{other}`（支持 next | error | branch | end）"),
+        Some(other) => bail!("不支持的出口类型 `{other}`（支持 next | error）"),
     };
     Ok(OutputPortSpec { id, label, kind })
 }

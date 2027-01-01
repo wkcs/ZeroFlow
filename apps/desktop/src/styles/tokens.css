@@ -117,14 +117,24 @@
   --zf-card-pad-sm: 12px;
   --zf-card-pad-lg: 20px;
 
-  /* 工作流画布常规/未执行连线与端头：高辨识度制图钢色，避免融入浅灰/深灰画布底色 */
-  --zf-edge-idle: color-mix(in srgb, var(--zf-text-secondary) 72%, var(--zf-accent) 28%);
+  /* 工作流画布常规未执行连线别名（实际高对比色值定义在亮/暗共享语义层，跨主题恒定清晰） */
+  --zf-edge-idle: var(--zf-edge-next-idle);
 }
 
 /* ==========================================================================
    共享语义状态与 Diff 令牌（克制低饱和）
    ========================================================================== */
 [data-mode="dark"] {
+  /* 工作流连线阶段色阶（暗色画布 #0e1217~#111113 上高辨识度，色相大跨度错开，绝不融入背景） */
+  --zf-edge-next-idle: #9aa7bd;
+  --zf-edge-next-waiting: #f5b041;
+  --zf-edge-next-active: #38a8ff;
+  --zf-edge-next-done: #34d399;
+  --zf-edge-next-dynamic: #b085ff;
+  --zf-edge-next-skipped: #647085;
+  --zf-edge-error: #f87171;
+  --zf-edge-idle: var(--zf-edge-next-idle);
+
   --zf-ok: #5cc08e;
   --zf-ok-soft: rgba(92, 192, 142, 0.12);
   --zf-ok-border: rgba(92, 192, 142, 0.26);
@@ -229,6 +239,16 @@
 }
 
 [data-mode="light"] {
+  /* 工作流连线阶段色阶（亮色画布 #ebf0f5~#f2f2f4 / 暖砂 #eeeae1 上高辨识度，拒绝浅灰融入背景） */
+  --zf-edge-next-idle: #475569;
+  --zf-edge-next-waiting: #b85a04;
+  --zf-edge-next-active: #0066e6;
+  --zf-edge-next-done: #15803d;
+  --zf-edge-next-dynamic: #6d28d9;
+  --zf-edge-next-skipped: #8d97a8;
+  --zf-edge-error: #cf2929;
+  --zf-edge-idle: var(--zf-edge-next-idle);
+
   --zf-ok: #248a59;
   --zf-ok-soft: rgba(36, 138, 89, 0.08);
   --zf-ok-border: rgba(36, 138, 89, 0.2);

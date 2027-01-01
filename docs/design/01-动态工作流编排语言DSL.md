@@ -3,7 +3,7 @@
 ## 1. 设计目标与文件格式
 
 ZeroFlow 编排语言以 **`.zf.yaml`** 为标准持久化格式（[ADR-002](../adr/ADR-002-工作流编排DSL格式.md)），同时满足以下四项工程约束：
-1. **纯粹的递归 `Workflow / Node` 双层模型（无冗余 `Step` 层）**：节点仅分 4 种类型（`start` / `task` / `workflow` / `end`），普通节点（`task`）与子工作流节点（`workflow`）均支持 `dynamic: true` 动态裂化，单输入端口、多输出端口（`next` / `error` / `branch` / `end`）通过显式 `edges` 连线；
+1. **纯粹的递归 `Workflow / Node` 双层模型（无冗余 `Step` 层）**：节点仅分 4 种类型（`start` / `task` / `workflow` / `end`），普通节点（`task`）与子工作流节点（`workflow`）均支持 `dynamic: true` 动态裂化，单输入端口、多输出端口（仅常规流转 `next` 与异常回退 `error` 两类）通过显式 `edges` 连线；
 2. **动态可控、静态可验**：支持“上游节点产出结构化 Plan 决定下游动态子图拓扑”（[ADR-003](../adr/ADR-003-动态编排模式.md)），同时受 `max_nodes`、`max_concurrency`、`require_acyclic` 与可选 `approve_plan_before_expand` 刚性边界保护；
 3. **自包含插件资产路径**：所有引用的 `agent`、`skills`、`template` 均优先按工作流插件包（`.zfw`）相对路径解析，彻底解耦宿主内部目录；
 4. **声明式与画布双向无损同步**：YAML 存储逻辑真源，UI 布局坐标外置到 `.zf.layout.json`。
@@ -48,7 +48,7 @@ ZeroFlow 编排语言以 **`.zf.yaml`** 为标准持久化格式（[ADR-002](../
 | `name` | string | 是 | 节点展示名 |
 | `kind` | enum | 否 | `task`（默认，原子执行节点）\| `workflow`（嵌套子工作流节点）\| `start` \| `end` |
 | `dynamic` | bool | 否 | 默认 `false`；设为 `true` 时表示该节点在运行期按上游 Plan 或显式拆分指令动态裂化为多实例子 DAG |
-| `outputs` | list\<OutputPortSpec\> | 否 | 输出端口定义（`id`、`label`、`kind: next \| error \| branch \| end`）；缺省为 `task/workflow` 自动提供 `next` 与 `error` |
+| `outputs` | list\<OutputPortSpec\> | 否 | 输出端口定义（`id`、`label`、`kind: next \| error`）；缺省为 `task/workflow` 自动提供 `next` 与 `error`（多分支通过配置多个不同 `id` 的 `next` 出口实现） |
 | `agent` | string | 否 | 绑定的 Agent 引用（如插件包内 `agents/developer.md`、Agent ID `developer` 或核心角色 `zf.core/worker`）；`task` 缺省回退至 `zf.core/worker`，`workflow` 缺省回退至 `zf.core/orchestrator` |
 | `runtime` / `model` / `reasoning_effort` | string | 否 | 覆盖节点默认运行时与模型 |
 | `skills` / `hooks` / `mcp` / `env` | - | 否 | 追加到 `shared` 之上的节点级配置 |
@@ -161,7 +161,7 @@ tasks:
 - `approve_plan_before_expand`（默认 `false`）：为 `true` 时将子 DAG 提交 `PlanGate` 人工审批后再展开。
 
 ### 4.2 原语二：多出口路由与有界返工环（`edges` + `error` 出口 + `on_failure`）
-- 正向边（`next` / `branch`）必须构成无环 DAG；
+- 正向边（`kind: next`，含单出口与多分支出口）必须构成无环 DAG；
 - 异常边（`source_output: error`）允许回指上游节点形成受控返工环，受 `max_reworks`（默认 `3`）约束；
 - 集成测试失败时，编排 Agent 可调用 `zf_node_rework(target="dev-tasks/billing-api", reason="...")` 仅重跑受影响子任务，不重跑已通过的兄弟节点。
 
