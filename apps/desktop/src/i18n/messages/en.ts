@@ -549,7 +549,7 @@ export const en = {
   "prompts.name.BotHeartbeat": "Bot Heartbeat Check",
   "prompts.name.BotEventTrigger": "Bot Event Trigger",
 
-  // Multi-runtime v3: permission modes & dynamic options
+  // 多运行时 v3：权限模式与动态选项
   "runtime.permissionLabel": "Permission mode",
   "runtime.permissionDefault": "Default safe",
   "runtime.permissionCycleHint": "Cycle mode ({shortcut})",
@@ -565,7 +565,7 @@ export const en = {
   "runtime.defaultModeLabel": "Default mode",
   "runtime.optionsLabel": "Runtime options",
 
-  // Multi-runtime v3: live permission approval & two-stage stop
+  // 多运行时 v3：实时权限审批与双段式停止
   "permission.destructiveTag": "Destructive",
   "permission.workspaceBoundsTag": "Out of workspace",
   "permission.allowSession": "Allow in session",
@@ -579,7 +579,7 @@ export const en = {
   "permission.stoppingHint": "Stopping… click to force stop",
   "permission.fromSubagent": "From subagent {title}",
 
-  // Multi-runtime v3: native subagent summary & drawer
+  // 多运行时 v3：原生子代理摘要与抽屉
   "subagent.summaryActive": "{count} subagents running",
   "subagent.summaryDone": "{count} subagents",
   "subagent.drawerTitle": "Subagent details",

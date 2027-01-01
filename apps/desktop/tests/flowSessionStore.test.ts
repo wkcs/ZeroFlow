@@ -8,6 +8,7 @@ import {
   ingestAgentDeltaBatch,
   makeFlowSessionKey,
   makeNativeSubagentKey,
+  mergeNativeSubagentStreams,
   resetFlowSessionStoreForTests,
   resolveEffectiveRuntimeSelection,
   setCachedMessages,
@@ -25,7 +26,11 @@ import {
 } from "../src/components/chat/flowSessionStore";
 import { normalizeUpdateFlowRuntimeOptionsInput } from "../src/runtimeV3Types";
 import { formatActionRow } from "../src/components/chat/timelineLogic";
-import type { AgentStreamDeltaPayload } from "../src/components/chat/chatTypes";
+import {
+  parseTranscriptItem,
+  type AgentStreamDeltaPayload,
+  type LiveStreamingTurn,
+} from "../src/components/chat/chatTypes";
 import type { RuntimeView, SubagentRunRecord, TranscriptItemRecord } from "../src/types";
 
 function makeOrchDelta(
@@ -758,5 +763,258 @@ describe("flowSessionStore v3 原生子代理分片与运行时选项", () => {
     expect(clearedByFlag.clear_permission_mode).toBe(true);
     expect(clearedByFlag.reasoning_effort).toBeNull();
     expect(clearedByFlag.clear_reasoning_effort).toBe(true);
+  });
+
+  test("同批内乱序 [tool_result, tool_call] 正确重放并结算为 done 与完整输出", () => {
+    const parentKey = makeFlowSessionKey("local", "flow-intra-batch");
+    ingestAgentDeltaBatch(
+      [
+        {
+          flow_id: "flow-intra-batch",
+          channel: "subagent:sub-1",
+          node_key: "_orchestrator",
+          role: "tool_result",
+          runtime_id: "claude-code",
+          subagent_id: "sub-1",
+          call_id: "tc-1",
+          is_error: false,
+          content: "done output",
+        },
+        {
+          flow_id: "flow-intra-batch",
+          channel: "subagent:sub-1",
+          node_key: "_orchestrator",
+          role: "tool_call",
+          runtime_id: "claude-code",
+          subagent_id: "sub-1",
+          call_id: "tc-1",
+          tool_name: "Read",
+          content: "src/app.ts",
+        },
+      ],
+      "local"
+    );
+
+    const stream = getNativeSubagentStream(parentKey, "sub-1");
+    expect(stream).not.toBeNull();
+    expect(stream!.tool_calls.length).toBe(1);
+    expect(stream!.tool_calls[0].id).toBe("tc-1");
+    expect(stream!.tool_calls[0].status).toBe("done");
+    expect(stream!.tool_calls[0].output).toBe("done output");
+    const workTool = stream!.work_entries.find((w) => w.kind === "tool" && w.id === "tc-1");
+    expect(workTool?.kind === "tool" ? workTool.tool.status : null).toBe("done");
+    expect(workTool?.kind === "tool" ? workTool.tool.output : null).toBe("done output");
+  });
+
+  test("mergeNativeSubagentStreams 单调保护已结算工具终态与非空输出不被 running 覆盖", () => {
+    const prov: LiveStreamingTurn = {
+      runtime_id: "claude-code",
+      model_id: "claude-sonnet-4-6",
+      startedAt: 100,
+      thinking: "",
+      thinkingStartedAt: null,
+      thinkingDoneAt: null,
+      tool_calls: [
+        {
+          id: "tc-1",
+          kind: "read",
+          title: "Read",
+          target: "a.ts",
+          status: "done",
+          output: "ok",
+        },
+      ],
+      child_nodes: [],
+      work_entries: [
+        {
+          kind: "tool",
+          id: "tc-1",
+          tool: {
+            id: "tc-1",
+            kind: "read",
+            title: "Read",
+            target: "a.ts",
+            status: "done",
+            output: "ok",
+          },
+        },
+      ],
+      content: "",
+      statusText: null,
+      warnings: [],
+    };
+    const canon: LiveStreamingTurn = {
+      runtime_id: "claude-code",
+      model_id: "claude-sonnet-4-6",
+      startedAt: 105,
+      thinking: "",
+      thinkingStartedAt: null,
+      thinkingDoneAt: null,
+      tool_calls: [
+        {
+          id: "tc-1",
+          kind: "read",
+          title: "Read",
+          target: "a.ts",
+          status: "running",
+          output: "",
+        },
+      ],
+      child_nodes: [],
+      work_entries: [
+        {
+          kind: "tool",
+          id: "tc-1",
+          tool: {
+            id: "tc-1",
+            kind: "read",
+            title: "Read",
+            target: "a.ts",
+            status: "running",
+          },
+        },
+      ],
+      content: "",
+      statusText: null,
+      warnings: [],
+    };
+
+    const merged = mergeNativeSubagentStreams(prov, canon);
+    expect(merged.tool_calls[0].status).toBe("done");
+    expect(merged.tool_calls[0].output).toBe("ok");
+    const entry = merged.work_entries[0];
+    expect(entry.kind).toBe("tool");
+    if (entry.kind === "tool") {
+      expect(entry.tool.status).toBe("done");
+      expect(entry.tool.output).toBe("ok");
+    }
+  });
+
+  test("携带 subagent_id 的非流式事件（如 turn_end）绝不误清父编排 orchestratorLiveTurn", () => {
+    const parentKey = makeFlowSessionKey("local", "flow-sub-turn-end");
+    setFlowBusy(parentKey, true);
+    ingestAgentDeltaBatch(
+      [makeOrchDelta("flow-sub-turn-end", "assistant", "父会话进行中")],
+      "local"
+    );
+    expect(getFlowSessionSnapshot(parentKey).orchestratorLiveTurn?.content).toBe("父会话进行中");
+
+    ingestAgentDeltaBatch(
+      [
+        {
+          flow_id: "flow-sub-turn-end",
+          channel: "orchestrator",
+          node_key: "_orchestrator",
+          role: "turn_end",
+          runtime_id: "claude-code",
+          subagent_id: "sub-1",
+          content: "",
+        },
+        {
+          flow_id: "flow-sub-turn-end",
+          channel: "orchestrator",
+          node_key: "_orchestrator",
+          role: "status",
+          runtime_id: "claude-code",
+          subagent_id: "sub-1",
+          content: "子代理状态",
+        },
+      ],
+      "local"
+    );
+
+    const snap = getFlowSessionSnapshot(parentKey);
+    expect(snap.orchestratorLiveTurn?.content).toBe("父会话进行中");
+    expect(Object.keys(snap.subagentLiveTurns).length).toBe(0);
+  });
+
+  test("setFlowNativeSubagentRuns 保留已终态子代理状态与可读标题不被陈旧响应降级", () => {
+    const parentKey = makeFlowSessionKey("local", "flow-stale-runs");
+    upsertFlowNativeSubagentRun(parentKey, {
+      subagent_id: "sub-1",
+      flow_id: "flow-stale-runs",
+      parent_turn_id: "turn-1",
+      parent_subagent_id: null,
+      parent_call_id: null,
+      runtime_id: "claude-code",
+      model_id: "claude-sonnet-4-6",
+      reasoning_effort: null,
+      title: "代码审查",
+      description: null,
+      role_label: "reviewer",
+      status: "completed",
+      current_action: null,
+      summary: "已完成",
+      error: null,
+      input_tokens: 100,
+      output_tokens: 50,
+      tool_calls_count: 4,
+      started_at: "2027-01-01T00:00:01Z",
+      updated_at: "2027-01-01T00:00:09Z",
+      finished_at: "2027-01-01T00:00:09Z",
+    });
+
+    setFlowNativeSubagentRuns(parentKey, [
+      {
+        subagent_id: "sub-1",
+        flow_id: "flow-stale-runs",
+        parent_turn_id: "turn-1",
+        parent_subagent_id: null,
+        parent_call_id: null,
+        runtime_id: "claude-code",
+        model_id: null,
+        reasoning_effort: null,
+        title: "sub-1",
+        description: null,
+        role_label: null,
+        status: "running",
+        current_action: "读取文件",
+        summary: null,
+        error: null,
+        input_tokens: 20,
+        output_tokens: 10,
+        tool_calls_count: 1,
+        started_at: "2027-01-01T00:00:02Z",
+        updated_at: "2027-01-01T00:00:03Z",
+        finished_at: null,
+      },
+    ]);
+
+    const rec = getFlowSessionSnapshot(parentKey).nativeSubagentRuns["sub-1"]!;
+    expect(rec.status).toBe("completed");
+    expect(rec.title).toBe("代码审查");
+    expect(rec.tool_calls_count).toBe(4);
+    expect(rec.finished_at).toBe("2027-01-01T00:00:09Z");
+  });
+
+  test("parseTranscriptItem 在 subagent 工作项上完整保留 role_label、model_id 与 tool_calls_count", () => {
+    const parsed = parseTranscriptItem({
+      ...makeTranscript(42, "flow-sub-entry", "assistant", ""),
+      metadata_json: JSON.stringify({
+        work_entries: [
+          {
+            entry_kind: "subagent",
+            subagent_id: "sub-1",
+            title: "模块分析",
+            role_label: "reviewer",
+            model_id: "claude-sonnet-4-6",
+            status: "completed",
+            tool_calls_count: 7,
+          },
+        ],
+      }),
+    });
+
+    expect(parsed.work_entries.length).toBe(1);
+    const entry = parsed.work_entries[0];
+    expect(entry.kind).toBe("subagent");
+    if (entry.kind === "subagent") {
+      expect(entry.subagent_id).toBe("sub-1");
+      expect(entry.title).toBe("模块分析");
+      expect(entry.role_label).toBe("reviewer");
+      expect(entry.model_id).toBe("claude-sonnet-4-6");
+      expect(entry.status).toBe("completed");
+      expect(entry.tool_calls_count).toBe(7);
+    }
   });
 });

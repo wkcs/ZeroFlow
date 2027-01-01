@@ -229,6 +229,7 @@ export function applyDeltaBatchToLiveTurn(
 }
 
 export function isOrchestratorDelta(d: AgentStreamDeltaPayload): boolean {
+  if (d.subagent_id?.trim()) return false;
   return d.channel === "orchestrator" || d.node_key === "_orchestrator";
 }
 

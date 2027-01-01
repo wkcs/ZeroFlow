@@ -1,4 +1,4 @@
-import type { RuntimeSwitchMeta, SubagentStatus, TranscriptItemRecord } from "../../types";
+import type { RuntimeSwitchMeta, TranscriptItemRecord } from "../../types";
 
 export type ToolKind = "read" | "edit" | "command" | "dispatch" | "search";
 export type ToolStatus = "running" | "done" | "error";
@@ -99,8 +99,10 @@ export type WorkEntryItem =
       id: string;
       subagent_id: string;
       title: string;
-      status: SubagentStatus;
-      parent_call_id?: string | null;
+      role_label?: string | null;
+      model_id?: string | null;
+      status: string;
+      tool_calls_count?: number;
     };
 
 export interface LiveStreamingTurn {
@@ -358,8 +360,10 @@ type RawWorkEntry =
       id?: string;
       subagent_id: string;
       title: string;
-      status: SubagentStatus;
-      parent_call_id?: string | null;
+      role_label?: string | null;
+      model_id?: string | null;
+      status: string;
+      tool_calls_count?: number;
     };
 
 interface RawMetadata {
@@ -589,8 +593,10 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
           id: entry.id ?? `sub-${entry.subagent_id}`,
           subagent_id: entry.subagent_id,
           title: entry.title,
+          role_label: entry.role_label ?? null,
+          model_id: entry.model_id ?? null,
           status: entry.status,
-          parent_call_id: entry.parent_call_id ?? null,
+          tool_calls_count: entry.tool_calls_count ?? 0,
         };
       }
       return {

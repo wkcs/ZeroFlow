@@ -23,6 +23,7 @@ import type {
   ChatAttachment,
   LiveStreamingTurn,
   QueuedFollowupItem,
+  ToolCallItem,
 } from "./chatTypes";
 import {
   applyDeltaBatchToLiveTurn,
@@ -361,35 +362,38 @@ function applyNativeChildDeltas(
   deltas: AgentStreamDeltaPayload[]
 ): void {
   const prevStream = nativeSubagentStreams.get(nsKey) ?? null;
-  const knownCallIds = new Set<string>(prevStream?.tool_calls.map((t) => t.id) ?? []);
+  // 仅以已入库工具调用初始化可见集合，严禁提前扫全批，避免同批先 tool_result 后 tool_call 被静默丢弃
+  const seenCallIds = new Set<string>(prevStream?.tool_calls.map((t) => t.id) ?? []);
   const pendingOrphans = [...(nativeSubagentOrphanResults.get(nsKey) ?? [])];
-  const nextOrphans: AgentStreamDeltaPayload[] = [];
-  const replayable: AgentStreamDeltaPayload[] = [];
+  const deferredResults: AgentStreamDeltaPayload[] = [];
+  const runnable: AgentStreamDeltaPayload[] = [];
 
   for (const d of deltas) {
     if (d.role === "tool_call") {
       const cid = d.call_id?.trim();
-      if (cid) knownCallIds.add(cid);
+      if (cid) seenCallIds.add(cid);
+      runnable.push(d);
+      continue;
     }
-  }
-  for (const orphan of pendingOrphans) {
-    const cid = orphan.call_id?.trim();
-    if (cid && knownCallIds.has(cid)) {
-      replayable.push(orphan);
-    } else {
-      nextOrphans.push(orphan);
-    }
-  }
-  const runnable: AgentStreamDeltaPayload[] = [];
-  for (const d of deltas) {
     if (d.role === "tool_result") {
       const cid = d.call_id?.trim();
-      if (cid && !knownCallIds.has(cid)) {
-        nextOrphans.push(d);
+      if (cid && !seenCallIds.has(cid)) {
+        deferredResults.push(d);
         continue;
       }
     }
     runnable.push(d);
+  }
+
+  const nextOrphans: AgentStreamDeltaPayload[] = [];
+  const replayable: AgentStreamDeltaPayload[] = [];
+  for (const item of [...pendingOrphans, ...deferredResults]) {
+    const cid = item.call_id?.trim();
+    if (cid && seenCallIds.has(cid)) {
+      replayable.push(item);
+    } else {
+      nextOrphans.push(item);
+    }
   }
 
   if (nextOrphans.length > 0) {
@@ -410,24 +414,35 @@ function isTerminalSubagentStatus(status: string): boolean {
   return status === "completed" || status === "failed" || status === "stopped";
 }
 
-function mergeNativeSubagentStreams(
+function mergeToolCallItem(provTool: ToolCallItem, canonTool: ToolCallItem): ToolCallItem {
+  // 工具终态单调保护：避免刚迁移到规范流时旧的 running 帧覆盖临时流已结算的 done/error 与输出
+  const keepTerminal =
+    (provTool.status === "done" || provTool.status === "error") &&
+    canonTool.status === "running";
+  return {
+    ...provTool,
+    ...canonTool,
+    target: canonTool.target ?? provTool.target,
+    input: canonTool.input ?? provTool.input,
+    status: keepTerminal ? provTool.status : canonTool.status,
+    output: keepTerminal
+      ? provTool.output || canonTool.output
+      : canonTool.output || provTool.output,
+  };
+}
+
+export function mergeNativeSubagentStreams(
   prov: LiveStreamingTurn,
   canon: LiveStreamingTurn
 ): LiveStreamingTurn {
-  // 合并工具调用（保留临时流顺序，同 call_id 由规范流覆盖终态与输出）
+  // 合并工具调用（保留临时流顺序，同 call_id 由规范流合并并单调保护已结算终态与非空输出）
   const toolCalls = prov.tool_calls.map((t) => ({ ...t }));
   const toolIndexById = new Map<string, number>();
   toolCalls.forEach((t, idx) => toolIndexById.set(t.id, idx));
   for (const ct of canon.tool_calls) {
     const existingIdx = toolIndexById.get(ct.id);
     if (existingIdx !== undefined) {
-      toolCalls[existingIdx] = {
-        ...toolCalls[existingIdx],
-        ...ct,
-        target: ct.target ?? toolCalls[existingIdx].target,
-        input: ct.input ?? toolCalls[existingIdx].input,
-        output: ct.output ?? toolCalls[existingIdx].output,
-      };
+      toolCalls[existingIdx] = mergeToolCallItem(toolCalls[existingIdx], ct);
     } else {
       toolIndexById.set(ct.id, toolCalls.length);
       toolCalls.push({ ...ct });
@@ -442,13 +457,7 @@ function mergeNativeSubagentStreams(
     if (cw.kind === "tool") {
       const existing = workEntries.find((w) => w.kind === "tool" && w.id === cw.id);
       if (existing && existing.kind === "tool") {
-        existing.tool = {
-          ...existing.tool,
-          ...cw.tool,
-          target: cw.tool.target ?? existing.tool.target,
-          input: cw.tool.input ?? existing.tool.input,
-          output: cw.tool.output ?? existing.tool.output,
-        };
+        existing.tool = mergeToolCallItem(existing.tool, cw.tool);
         continue;
       }
     }
@@ -487,8 +496,16 @@ function mergeSubagentRunRecord(
     existing.started_at && (!incoming.started_at || existing.started_at < incoming.started_at)
       ? existing.started_at
       : incoming.started_at;
+  const incomingTitle = incoming.title.trim();
+  const existingTitle = existing.title.trim();
+  const keepExistingTitle =
+    Boolean(existingTitle) &&
+    existingTitle !== existing.subagent_id &&
+    existingTitle !== incoming.subagent_id &&
+    (!incomingTitle || incomingTitle === incoming.subagent_id);
   return {
     ...incoming,
+    title: keepExistingTitle ? existing.title : incoming.title,
     runtime_id: incoming.runtime_id || existing.runtime_id,
     model_id: incoming.model_id ?? existing.model_id,
     reasoning_effort: incoming.reasoning_effort ?? existing.reasoning_effort,
@@ -640,7 +657,7 @@ function applyLifecycleBatchToRuns(
   return changed ? nextRuns : curRuns;
 }
 
-/** 批量覆盖指定会话的原生子代理运行记录（用于首次拉取或重连校准）。 */
+/** 批量覆盖指定会话的原生子代理运行记录（用于首次拉取或重连校准，单调合并已有终态与可读标题）。 */
 export function setFlowNativeSubagentRuns(
   sessionKey: string,
   runs: SubagentRunRecord[]
@@ -653,7 +670,10 @@ export function setFlowNativeSubagentRuns(
     for (const run of runs) {
       const sid = run.subagent_id.trim();
       if (!sid) continue;
-      next[sid] = run;
+      next[sid] = mergeSubagentRunRecord(cur.nativeSubagentRuns[sid], {
+        ...run,
+        subagent_id: sid,
+      });
     }
     return {
       ...cur,
@@ -745,14 +765,17 @@ export function ingestAgentDeltaBatch(
         lifecycleBatch.push(d);
         continue;
       }
-      if (isNativeSubagentStreamDelta(d)) {
-        const sid = d.subagent_id!.trim();
-        const list = childStreamById.get(sid);
-        if (list) {
-          list.push(d);
-        } else {
-          childStreamById.set(sid, [d]);
+      if (d.subagent_id?.trim()) {
+        if (isNativeSubagentStreamDelta(d)) {
+          const sid = d.subagent_id.trim();
+          const list = childStreamById.get(sid);
+          if (list) {
+            list.push(d);
+          } else {
+            childStreamById.set(sid, [d]);
+          }
         }
+        // 携带非空 subagent_id 的非生命周期事件（如 turn_end/status）绝不落入父编排通道
         continue;
       }
       parentBatch.push(d);
