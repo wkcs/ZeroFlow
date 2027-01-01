@@ -1,18 +1,15 @@
 //! 受控 `zf-plugin://` 自定义协议处理器：为 L2 隔离 `iframe` 插件微前端面板提供安全的 `ui/` 静态资源与严格 CSP 服务。
 
 use std::collections::BTreeSet;
-use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 use tauri::http::header::{self, HeaderValue};
 use tauri::http::{Method, Request, Response, StatusCode};
 use tauri::Manager;
+use zf_host::{sanitize_single_csp_net_host, MAX_PLUGIN_SLUG_LEN};
 use zf_workbench::{contains_host_abs_path, PluginUiAssetDto};
 
 use crate::state::{AppRouter, WindowBackend};
-
-/// `plugin_slug` 允许的最大字节长度。
-const MAX_PLUGIN_SLUG_LEN: usize = 256;
 
 /// `zf-plugin://` 协议规范允许的静态资产根目录前缀。
 const UI_PREFIX: &str = "ui/";
@@ -116,7 +113,9 @@ fn validate_plugin_slug(slug: &str) -> Result<(), String> {
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
     {
-        return Err("非法插件 UI slug（仅允许非空小写 [a-z0-9_-] 且不超过 256 字节）".into());
+        return Err(format!(
+            "非法插件 UI slug（仅允许非空小写 [a-z0-9_-] 且不超过 {MAX_PLUGIN_SLUG_LEN} 字节）"
+        ));
     }
     Ok(())
 }
@@ -209,100 +208,6 @@ pub fn parse_zf_plugin_uri(uri: &str) -> Result<(String, String), String> {
     Ok((raw_slug.to_string(), rel.to_string()))
 }
 
-/// 二次防御性校验单个 CSP `connect-src` 主机规则，防止任何 CSP 注入或 CRLF 响应头拆分。
-fn sanitize_single_csp_host(raw: &str) -> Option<(Option<String>, String)> {
-    if raw.is_empty() || raw.len() > 253 {
-        return None;
-    }
-    if raw.chars().any(|c| {
-        c.is_whitespace()
-            || c.is_control()
-            || matches!(
-                c,
-                ';' | '\'' | '"' | ',' | '<' | '>' | '\\' | '#' | '?' | '@'
-            )
-    }) {
-        return None;
-    }
-
-    let (scheme_prefix, host_port) = if let Some((scheme, rest)) = raw.split_once("://") {
-        let lower_scheme = scheme.to_ascii_lowercase();
-        if !matches!(lower_scheme.as_str(), "https" | "http" | "wss" | "ws") {
-            return None;
-        }
-        (Some(lower_scheme), rest)
-    } else {
-        (None, raw)
-    };
-
-    if host_port.is_empty() || host_port.contains('/') {
-        return None;
-    }
-
-    // 拆分可选端口（支持标准 `[ipv6]:port` 与 `host:port`）
-    let (host, port_opt) = if let Some(after_bracket) = host_port.strip_prefix('[') {
-        let (ipv6, tail) = after_bracket.split_once(']')?;
-        let parsed_ipv6: Ipv6Addr = ipv6.parse().ok()?;
-        let port = if tail.is_empty() {
-            None
-        } else {
-            Some(tail.strip_prefix(':')?)
-        };
-        (format!("[{parsed_ipv6}]"), port)
-    } else if let Some((h, p)) = host_port.rsplit_once(':') {
-        if h.contains(':') {
-            return None;
-        }
-        (h.to_string(), Some(p))
-    } else {
-        (host_port.to_string(), None)
-    };
-
-    if let Some(port_str) = port_opt {
-        if port_str.is_empty()
-            || port_str.len() > 5
-            || !port_str.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let parsed_port: u16 = port_str.parse().ok()?;
-        if parsed_port == 0 {
-            return None;
-        }
-    }
-
-    let normalized_host = if !host.starts_with('[') {
-        if host.is_empty() || host == "*" {
-            return None;
-        }
-        let domain_part = host.strip_prefix("*.").unwrap_or(&host);
-        if domain_part.is_empty() || domain_part.contains('*') {
-            return None;
-        }
-        for label in domain_part.split('.') {
-            if label.is_empty()
-                || label.len() > 63
-                || label.starts_with('-')
-                || label.ends_with('-')
-                || !label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                return None;
-            }
-        }
-        host.to_ascii_lowercase()
-    } else {
-        host
-    };
-
-    let normalized_hp = match port_opt {
-        Some(port) => format!("{normalized_host}:{port}"),
-        None => normalized_host,
-    };
-    Some((scheme_prefix, normalized_hp))
-}
-
 /// 构造严格防注入的插件 `Content-Security-Policy` 响应头。
 ///
 /// 注意：不设置 `frame-ancestors 'none'`，以便宿主桌面端 `iframe` 正常嵌入，同时封禁
@@ -311,22 +216,19 @@ pub fn build_plugin_csp_header(allowed_net_hosts: &[String]) -> String {
     let mut seen = BTreeSet::new();
     let mut sources = Vec::new();
     for raw in allowed_net_hosts {
-        let Some((scheme_opt, host_port)) = sanitize_single_csp_host(raw) else {
+        // 远端传回的白名单同样需要在桌面端重新校验。
+        let Some(source) = sanitize_single_csp_net_host(raw) else {
             continue;
         };
-        match scheme_opt {
-            Some(scheme) => {
-                let entry = format!("{scheme}://{host_port}");
+        if source.contains("://") {
+            if seen.insert(source.clone()) {
+                sources.push(source);
+            }
+        } else {
+            for scheme in ["https", "wss"] {
+                let entry = format!("{scheme}://{source}");
                 if seen.insert(entry.clone()) {
                     sources.push(entry);
-                }
-            }
-            None => {
-                for scheme in ["https", "wss"] {
-                    let entry = format!("{scheme}://{host_port}");
-                    if seen.insert(entry.clone()) {
-                        sources.push(entry);
-                    }
                 }
             }
         }
@@ -876,6 +778,8 @@ mod tests {
             "javascript:alert(1)".to_string(),
             "*".to_string(),
             "https://*".to_string(),
+            "*.com".to_string(),
+            "wss://*.net:443".to_string(),
         ];
         let csp = build_plugin_csp_header(&mixed_hosts);
         assert!(

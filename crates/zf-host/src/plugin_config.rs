@@ -18,6 +18,9 @@ use zf_vault::{SecretVault, VAULT_SECRET_PREFIX};
 /// 前端回显与“保持原密钥不变”哨兵掩码。
 pub const SECRET_MASK: &str = "********";
 
+/// 插件敏感配置字段名的最大字节长度。
+pub const MAX_SECRET_FIELD_NAME_LEN: usize = 128;
+
 /// 构造无碰撞的插件命名空间（长度前缀 BLAKE3 hex）。
 ///
 /// 编码格式：`(origin.len() as u64).to_le_bytes() || origin.as_bytes() || (name.len() as u64).to_le_bytes() || name.as_bytes()`。
@@ -56,6 +59,9 @@ pub fn extract_secret_fields(schema: &Value) -> BTreeSet<String> {
 
 /// 校验插件密钥字段名：禁止空串、空白首尾、`:`（防命名空间前缀逃逸）及控制字符。
 fn validate_secret_field_name(field: &str) -> Result<()> {
+    if field.len() > MAX_SECRET_FIELD_NAME_LEN {
+        bail!("敏感配置字段名长度超过上限（最大 {MAX_SECRET_FIELD_NAME_LEN} 字节）");
+    }
     if field.is_empty()
         || field.trim() != field
         || field.contains(':')
@@ -100,7 +106,7 @@ impl PluginConfigStore {
         &self.secrets
     }
 
-    fn load_config_map(&self, origin: &str, name: &str) -> Result<Map<String, Value>> {
+    pub(crate) fn load_config_map(&self, origin: &str, name: &str) -> Result<Map<String, Value>> {
         let Some(raw) = self
             .store
             .plugin_config_get(origin, name)
@@ -123,7 +129,9 @@ impl PluginConfigStore {
             .map_err(|e| anyhow::anyhow!("检查插件密钥状态失败: {e}"))
     }
 
-    /// 保存插件配置：将 `x-secret` 字段加密写入 `SecretVault`，SQLite 仅存 `vault:` 占位引用。
+    /// 保存插件配置时，非敏感字段按传入的 `input_values` 全量替换落盘。
+    /// 敏感字段仅更新显式传入的新明文，未传、空串、掩码、`null` 或原占位引用均保持原值。
+    /// `x-secret` 字段加密写入 `SecretVault`，SQLite 仅存 `vault:` 占位引用。
     pub fn save_config(
         &self,
         origin: &str,
@@ -281,15 +289,9 @@ impl PluginConfigStore {
             .with_context(|| format!("删除插件 `{name}` 配置记录失败"))?;
 
         let prefix = secret_vault_prefix(&ns);
-        let keys = self
-            .secrets
-            .list_keys_with_prefix(&prefix)
-            .map_err(|e| anyhow::anyhow!("列举插件 `{name}` 密钥失败: {e}"))?;
-        for key in keys {
-            self.secrets
-                .delete(&key)
-                .map_err(|e| anyhow::anyhow!("删除插件 `{name}` 密钥失败: {e}"))?;
-        }
+        self.secrets
+            .delete_with_prefix(&prefix)
+            .map_err(|e| anyhow::anyhow!("删除插件 `{name}` 密钥失败：{e}"))?;
         Ok(())
     }
 }
@@ -325,6 +327,13 @@ mod tests {
         assert_ne!(ns1, ns2, "长度前缀编码必须避免 origin/name 拼接碰撞");
         assert_eq!(ns1.len(), 64, "BLAKE3 hex 长度应为 64 字符");
         assert_eq!(ns1, plugin_namespace("a", "b:c"));
+    }
+
+    #[test]
+    fn secret_field_name_is_limited_to_128_bytes() {
+        assert!(validate_secret_field_name(&"a".repeat(128)).is_ok());
+        assert!(validate_secret_field_name(&"a".repeat(129)).is_err());
+        assert!(validate_secret_field_name(&"字".repeat(43)).is_err());
     }
 
     #[test]

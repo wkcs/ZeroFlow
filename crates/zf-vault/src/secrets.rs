@@ -29,6 +29,16 @@ pub const VAULT_SECRET_PREFIX: &str = "vault:";
 const MASTER_KEY_LEN: usize = 32;
 const MASTER_KEY_FILE: &str = "master.key";
 const VAULT_DATA_FILE: &str = "vault.json";
+const VAULT_LOCK_FILE: &str = ".vault.lock";
+
+/// 始终先持有目录互斥锁，再持有文件锁。锁文件常驻，避免替换文件后锁住不同的文件对象。
+struct VaultFileLock(fs::File);
+
+impl Drop for VaultFileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EncryptedEntry {
@@ -143,6 +153,38 @@ impl SecretVault {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("检查{label} `{}` 失败: {e}", path.display())),
         }
+    }
+
+    fn lock_for_write(&self) -> Result<VaultFileLock, String> {
+        self.ensure_dir()?;
+        let path = self.dir.join(VAULT_LOCK_FILE);
+        Self::inspect_regular_file(&path, "保险箱锁文件")?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&path)
+            .map_err(|e| format!("打开保险箱锁文件 `{}` 失败: {e}", path.display()))?;
+        file.lock()
+            .map_err(|e| format!("获取保险箱独占锁 `{}` 失败: {e}", path.display()))?;
+        Ok(VaultFileLock(file))
+    }
+
+    /// 旧版保险箱可能已有数据但没有锁文件，读取时不补建任何文件。
+    fn lock_for_read(&self) -> Result<Option<VaultFileLock>, String> {
+        let path = self.dir.join(VAULT_LOCK_FILE);
+        if Self::inspect_regular_file(&path, "保险箱锁文件")?.is_none() {
+            return Ok(None);
+        }
+        let file = fs::File::open(&path)
+            .map_err(|e| format!("只读打开保险箱锁文件 `{}` 失败: {e}", path.display()))?;
+        file.lock_shared()
+            .map_err(|e| format!("获取保险箱共享锁 `{}` 失败: {e}", path.display()))?;
+        Ok(Some(VaultFileLock(file)))
     }
 
     fn sync_parent_dir(path: &Path) {
@@ -310,10 +352,9 @@ impl SecretVault {
             return Err("密钥明文不能为空".into());
         }
 
-        // 先确保目录存在再规范化加锁，保证并发首次初始化时所有线程命中同一锁键
-        self.ensure_dir()?;
         let lock = self.dir_lock();
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = self.lock_for_write()?;
 
         let master = self.load_or_create_master_key_locked()?;
         let cipher = Self::make_key(&master)?;
@@ -359,6 +400,7 @@ impl SecretVault {
             return Ok(None);
         }
 
+        let _file_lock = self.lock_for_read()?;
         let vault = self.load_vault_file_locked()?;
         if vault.entries.is_empty() {
             return Ok(None);
@@ -391,24 +433,38 @@ impl SecretVault {
 
     /// 删除指定密钥（不存在时幂等返回 `Ok(())`）。
     pub fn delete(&self, key: &str) -> Result<(), String> {
-        if !self.inspect_existing_dir()? {
-            return Ok(());
-        }
         let clean_key = key.trim();
         if clean_key.is_empty() {
             return Ok(());
         }
         let lock = self.dir_lock();
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        if !self.inspect_existing_dir()? {
-            return Ok(());
-        }
+        let _file_lock = self.lock_for_write()?;
 
         let mut vault = self.load_vault_file_locked()?;
         if vault.entries.remove(clean_key).is_some() {
             self.save_vault_file_locked(&vault)?;
         }
         Ok(())
+    }
+
+    /// 持有同一把独占锁批量删除匹配的密钥，返回实际删除条数。拒绝空前缀以防误清空保险箱。
+    pub fn delete_with_prefix(&self, prefix: &str) -> Result<usize, String> {
+        if prefix.trim().is_empty() {
+            return Err("密钥前缀不能为空".into());
+        }
+        let lock = self.dir_lock();
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = self.lock_for_write()?;
+
+        let mut vault = self.load_vault_file_locked()?;
+        let before = vault.entries.len();
+        vault.entries.retain(|key, _| !key.starts_with(prefix));
+        let removed = before - vault.entries.len();
+        if removed > 0 {
+            self.save_vault_file_locked(&vault)?;
+        }
+        Ok(removed)
     }
 
     /// 列出所有以指定前缀开头的密钥名（按字典序返回，供插件命名空间清理等场景使用）。
@@ -422,6 +478,7 @@ impl SecretVault {
             return Ok(Vec::new());
         }
 
+        let _file_lock = self.lock_for_read()?;
         let vault = self.load_vault_file_locked()?;
         Ok(vault
             .entries
@@ -563,6 +620,130 @@ mod tests {
             assert_eq!(dir_mode, 0o700);
             assert_eq!(key_mode, 0o600);
             assert_eq!(data_mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn secret_vault_deletes_only_matching_prefix_under_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::new(dir.path().join("secrets"));
+        vault.set("plugin:a:first", "one").unwrap();
+        vault.set("plugin:a:second", "two").unwrap();
+        vault.set("plugin:ab:key", "other").unwrap();
+        assert!(vault.delete_with_prefix("").is_err());
+        assert_eq!(vault.delete_with_prefix("plugin:a:").unwrap(), 2);
+        assert_eq!(vault.delete_with_prefix("plugin:a:").unwrap(), 0);
+        assert_eq!(vault.list_keys_with_prefix("").unwrap(), ["plugin:ab:key"]);
+        assert_eq!(
+            vault.get("plugin:ab:key").unwrap().as_deref(),
+            Some("other")
+        );
+    }
+
+    #[test]
+    fn secret_vault_reads_never_create_directory_or_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::new(dir.path().join("secrets"));
+        assert_eq!(vault.get("key").unwrap(), None);
+        assert!(vault.list_keys_with_prefix("").unwrap().is_empty());
+        assert!(!vault.dir().exists());
+
+        fs::create_dir(vault.dir()).unwrap();
+        assert_eq!(vault.get("key").unwrap(), None);
+        assert!(vault.list_keys_with_prefix("").unwrap().is_empty());
+        assert_eq!(fs::read_dir(vault.dir()).unwrap().count(), 0);
+
+        // 兼容旧版保险箱，读取已有数据也不补建锁文件。
+        vault.set("key", "value").unwrap();
+        let lock = vault.dir().join(".vault.lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::remove_file(&lock).unwrap();
+        assert_eq!(vault.get("key").unwrap().as_deref(), Some("value"));
+        assert_eq!(vault.list_keys_with_prefix("").unwrap(), ["key"]);
+        assert!(!lock.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_vault_rejects_symlink_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::new(dir.path().join("secrets"));
+        fs::create_dir(vault.dir()).unwrap();
+        let target = dir.path().join("external");
+        fs::write(&target, b"external").unwrap();
+        std::os::unix::fs::symlink(&target, vault.dir().join(".vault.lock")).unwrap();
+
+        assert!(vault.get("key").unwrap_err().contains("符号链接"));
+        assert!(vault
+            .list_keys_with_prefix("")
+            .unwrap_err()
+            .contains("符号链接"));
+        assert!(vault.set("key", "value").unwrap_err().contains("符号链接"));
+        assert!(vault.delete("key").unwrap_err().contains("符号链接"));
+        assert!(vault
+            .delete_with_prefix("key")
+            .unwrap_err()
+            .contains("符号链接"));
+        assert!(!vault.master_key_path().exists());
+        assert!(!vault.vault_file_path().exists());
+    }
+
+    #[test]
+    fn secret_vault_mixed_operations_across_processes_preserve_keys() {
+        const CHILD_DIR: &str = "ZF_VAULT_TEST_CHILD_DIR";
+        const ROUNDS: usize = 6;
+        // 子进程各自持有独立的进程内锁，只有文件锁能保护跨进程读改写。
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let vault = SecretVault::new(dir.into());
+            let pid = std::process::id();
+            let temp = format!("temp:{pid}");
+            for i in 0..ROUNDS {
+                let key = format!("keep:{pid}:{i}");
+                vault.set(&temp, "temporary").unwrap();
+                vault.set(&key, &key).unwrap();
+                assert_eq!(vault.get(&key).unwrap().as_deref(), Some(key.as_str()));
+                vault.delete(&temp).unwrap();
+                assert_eq!(vault.get(&temp).unwrap(), None);
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::new(dir.path().join("secrets"));
+        let exe = std::env::current_exe().unwrap();
+        let children: Vec<_> = (0..4)
+            .map(|_| {
+                crate::proc::hidden_command(exe.to_str().unwrap())
+                    .args(["--exact", "secrets::tests::secret_vault_mixed_operations_across_processes_preserve_keys"])
+                    .env(CHILD_DIR, vault.dir())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let outputs: Vec<_> = children
+            .into_iter()
+            .map(|c| c.wait_with_output().unwrap())
+            .collect();
+        for output in &outputs {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+        let keys = vault.list_keys_with_prefix("").unwrap();
+        assert_eq!(keys.len(), outputs.len() * ROUNDS);
+        for key in keys {
+            assert!(key.starts_with("keep:"));
+            assert_eq!(vault.get(&key).unwrap(), Some(key));
         }
     }
 

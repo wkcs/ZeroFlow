@@ -45,7 +45,7 @@ use crate::extension_hub::{
     aggregate_approval_before_responses, aggregate_tool_before_responses,
     apply_rewritten_args_to_payload, extract_tool_before_rewrite_args, validate_ui_asset_rel_path,
     ApprovalBeforeDecision, ExtensionHub, IndexedUiSlot, ResolvedPluginUiAsset, ToolBeforeDecision,
-    MAX_UI_ASSET_BYTES, MAX_UI_DECLARATIVE_JSON_BYTES, UI_ASSET_ROOT_PREFIX,
+    MAX_PLUGIN_SLUG_LEN, MAX_UI_ASSET_BYTES, MAX_UI_DECLARATIVE_JSON_BYTES, UI_ASSET_ROOT_PREFIX,
 };
 use crate::host_api::{
     self, compute_caller_tag, intersect_permissions, AuthenticatedCaller,
@@ -1513,12 +1513,12 @@ impl ZeroFlowZpfHost {
         rel_path: &str,
     ) -> Result<ResolvedPluginUiAsset> {
         if plugin_slug.is_empty()
-            || plugin_slug.len() > 128
+            || plugin_slug.len() > MAX_PLUGIN_SLUG_LEN
             || !plugin_slug
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
         {
-            bail!("非法插件 UI slug `{plugin_slug}`（仅允许非空小写 [a-z0-9_-]）");
+            bail!("非法插件 UI slug `{plugin_slug}`（仅允许非空小写 [a-z0-9_-] 且不超过 {MAX_PLUGIN_SLUG_LEN} 字节）");
         }
         let (plugin_name, plugin_dir) = self
             .extension_hub
@@ -1555,6 +1555,13 @@ impl ZeroFlowZpfHost {
             );
         }
 
+        // 打开命名管道可能阻塞，先检查路径，打开后仍需复核文件句柄。
+        let target_meta = fs::symlink_metadata(&canon_target).with_context(|| {
+            format!("读取插件 `{plugin_name}` UI 资产 `{normalized_rel}` 元数据失败")
+        })?;
+        if !target_meta.is_file() {
+            bail!("拒绝读取：`{normalized_rel}` 不是普通文件");
+        }
         let file = File::open(&canon_target).with_context(|| {
             format!("打开插件 `{plugin_name}` UI 资产 `{normalized_rel}` 失败")
         })?;
@@ -2371,16 +2378,6 @@ impl ZeroFlowZpfHost {
         if let Some(origin) = locked_origin {
             manifest.plugin.origin = Some(origin.to_string());
         }
-        let cfg_bytes: Bytes = self.default_config_for_plugin(discovered).into();
-        let factory = PluginFactoryBuilder::from_manifest(
-            &discovered.dir,
-            &manifest,
-            trust,
-            Bytes::new(),
-            self.policy(),
-            cfg_bytes.clone(),
-        )
-        .map_err(|e| anyhow::anyhow!("构建插件 `{}` 工厂被拒绝或失败: {e}", discovered.name))?;
         let caller_origin = manifest
             .plugin
             .origin
@@ -2390,6 +2387,29 @@ impl ZeroFlowZpfHost {
         // 与 resolve_plugin_storage_origin 共用单一 storage_origin 推导函数，消除安装与重启/卸载命名空间分叉
         let storage_origin =
             compute_plugin_storage_origin(trust, &caller_origin, &manifest, &discovered.dir);
+        // JS/TS 扩展在 setup 时就读取 JSON 配置。仅恢复本来源保存的值，保留密钥引用，
+        // 不解密，也不覆盖市场等接口专用的 TOML 初始化参数。
+        let mut cfg_bytes: Bytes = self.default_config_for_plugin(discovered).into();
+        if cfg_bytes.is_empty()
+            && manifest.runtime.loader == LoaderKind::Js
+            && discovered.interfaces.iter().any(|i| i.starts_with("zeroflow.extension/"))
+        {
+            if let Some(store) = self.plugin_config_store() {
+                let config = store.load_config_map(&storage_origin, &discovered.name)?;
+                if !config.is_empty() {
+                    cfg_bytes = serde_json::to_vec(&config)?.into();
+                }
+            }
+        }
+        let factory = PluginFactoryBuilder::from_manifest(
+            &discovered.dir,
+            &manifest,
+            trust,
+            Bytes::new(),
+            self.policy(),
+            cfg_bytes.clone(),
+        )
+        .map_err(|e| anyhow::anyhow!("构建插件 `{}` 工厂被拒绝或失败: {e}", discovered.name))?;
         let caller_tag = compute_caller_tag(manifest.effective_publisher());
         // 仅信任 declared ∩ granted_permissions 交集；未锁定本地目录插件默认零高危权限（fail-closed）
         let caller_perms = granted_permissions
@@ -2453,7 +2473,13 @@ impl ZeroFlowZpfHost {
                     discovered.name
                 );
                 if let Ok(mut guard) = self.dynamic_errors.lock() {
-                    guard.insert(discovered.name.clone(), format!("同步 UI 插槽失败: {err}"));
+                    let message = format!("同步 UI 插槽失败: {err}");
+                    guard.entry(discovered.name.clone())
+                        .and_modify(|previous| {
+                            previous.push('；');
+                            previous.push_str(&message);
+                        })
+                        .or_insert(message);
                 }
             }
         }
@@ -3788,7 +3814,7 @@ fn ui_asset_content_type(path: &Path) -> &'static str {
 }
 
 /// 校验单个 CSP `connect-src` 网络主机规则（彻底拦截空白、分号、引号、控制字符、危险协议与全通配 `*`）。
-fn sanitize_single_csp_net_host(raw: &str) -> Option<String> {
+pub fn sanitize_single_csp_net_host(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > 253 {
         return None;
     }
@@ -3817,13 +3843,7 @@ fn sanitize_single_csp_net_host(raw: &str) -> Option<String> {
     // 拆分可选端口（支持 [ipv6]:port 与 host:port）
     let (host, port_opt) = if let Some(after_bracket) = host_port.strip_prefix('[') {
         let (ipv6, tail) = after_bracket.split_once(']')?;
-        if ipv6.is_empty()
-            || !ipv6
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
-        {
-            return None;
-        }
+        let ipv6 = ipv6.parse::<std::net::Ipv6Addr>().ok()?;
         let port = if tail.is_empty() {
             None
         } else {
@@ -3859,7 +3879,7 @@ fn sanitize_single_csp_net_host(raw: &str) -> Option<String> {
             return None;
         }
         let domain_part = host.strip_prefix("*.").unwrap_or(&host);
-        if domain_part.is_empty() || domain_part.contains('*') {
+        if (host.starts_with("*.") && !domain_part.contains('.')) || domain_part.contains('*') {
             return None;
         }
         for label in domain_part.split('.') {
@@ -3876,6 +3896,7 @@ fn sanitize_single_csp_net_host(raw: &str) -> Option<String> {
         }
     }
 
+    let host = host.to_ascii_lowercase();
     let cleaned = match (scheme_prefix, port_opt) {
         (Some(scheme), Some(port)) => format!("{scheme}://{host}:{port}"),
         (Some(scheme), None) => format!("{scheme}://{host}"),
@@ -5882,11 +5903,55 @@ interface = "zeroflow.ui/ui-provider@1.0.0"
         host.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn ui_asset_slug_boundary_and_regular_file_check() {
+        use zf_contracts::zeroflow_ui::ui_provider::{UiLayer, UiSlotDescriptor, UiSlotKind};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let host = ZeroFlowZpfHost::boot_with_extra_plugins(root, root, &root.join("market"), &[])
+            .await
+            .unwrap();
+        let boundary = "a".repeat(256);
+        assert!(host.resolve_plugin_ui_asset(&boundary, "ui/index.html")
+            .unwrap_err().to_string().contains("未找到已注册"));
+        let slug = CORE_PLUGIN_NAMES[0];
+        let slot = UiSlotDescriptor {
+            slot_id: "panel".into(),
+            kind: UiSlotKind::Sidebar,
+            layer: UiLayer::Iframe,
+            title: "面板".into(),
+            icon: None,
+            entry_rel_path: Some("ui/index.html".into()),
+            order: 0,
+        };
+        fs::create_dir(root.join("ui")).unwrap();
+        fs::write(root.join("ui/index.html"), "ok").unwrap();
+        host.extension_hub.register_ui_slots(slug, vec![slot], Some(root.to_owned()));
+        let slug = crate::plugin_slug(slug);
+        assert_eq!(host.resolve_plugin_ui_asset(&slug, "ui/index.html").unwrap().bytes, b"ok");
+        assert!(host.resolve_plugin_ui_asset(&"a".repeat(257), "ui/index.html")
+            .unwrap_err().to_string().contains("非法插件 UI slug"));
+        #[cfg(unix)]
+        {
+            // 套接字和管道一样必须在打开前拒绝，回归时也不会卡住测试进程。
+            let _socket = std::os::unix::net::UnixListener::bind(root.join("ui/s")).unwrap();
+            assert!(host.resolve_plugin_ui_asset(&slug, "ui/s")
+                .unwrap_err().to_string().contains("不是普通文件"));
+        }
+        host.shutdown().await;
+    }
+
     #[test]
     fn sanitize_csp_net_hosts_and_ui_asset_mime_mapping() {
         let raw_list: Vec<toml::Value> = vec![
             "api.atlassian.com",
             "api.atlassian.com", // 重复去重
+            "API.Example.com",
+            "api.example.com",
+            "*.com",
+            "https://*.net:443",
+            "[:::]",
+            "[0:0::1]:8080",
             "*.atlassian.net",
             "https://status.example.com:8443",
             "wss://realtime.example.com",
@@ -5915,11 +5980,12 @@ interface = "zeroflow.ui/ui-provider@1.0.0"
             sanitize_csp_net_hosts(&raw_list),
             vec![
                 "api.atlassian.com",
+                "api.example.com",
+                "[::1]:8080",
                 "*.atlassian.net",
                 "https://status.example.com:8443",
                 "wss://realtime.example.com",
                 "localhost:3000",
-                "[::1]:8080",
             ]
         );
 

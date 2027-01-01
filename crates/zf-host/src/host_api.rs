@@ -10,11 +10,12 @@
 //! - 多宿主并发隔离：每个 `ZeroFlowZpfHost` 实例拥有独立的 `Arc<HostApiSharedState>`，
 //!   仅在 `BOOT_LOCK` 串行窗口内绑定给对应的 `HostApiPlugin` 实例，运行时零全局状态共享。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::broadcast;
@@ -47,6 +48,18 @@ pub const MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
 
 /// 单个插件命名空间允许的最大密钥数量。
 pub const MAX_SECRETS_PER_NAMESPACE: usize = 64;
+
+/// 通知标题的最大字节长度。
+pub const MAX_NOTIFY_TITLE_BYTES: usize = 256;
+
+/// 通知摘要的最大字节长度。
+pub const MAX_NOTIFY_SUMMARY_BYTES: usize = 4096;
+
+/// 每个插件命名空间在滑动窗口内的通知上限。
+pub const MAX_NOTIFY_PER_WINDOW: usize = 30;
+
+/// 通知限流滑动窗口的秒数。
+pub const NOTIFY_RATE_WINDOW_SECS: u64 = 60;
 
 /// 工作区只读单文件上限（1 MiB）。
 pub const MAX_WORKSPACE_READ_BYTES: u64 = 1024 * 1024;
@@ -236,47 +249,60 @@ impl HostCapabilityBridge for DefaultStoreCapabilityBridge {
         validate_non_empty_id(workspace_id, "workspace_id")?;
         validate_workspace_rel_path(rel_path)?;
 
-        let ws = self
-            .store
-            .get_workspace(workspace_id)
-            .map_err(|e| format!("查询工作区 `{workspace_id}` 失败: {e}"))?
-            .ok_or_else(|| format!("工作区 `{workspace_id}` 不存在"))?;
+        let store = Arc::clone(&self.store);
+        let workspace_id = workspace_id.to_owned();
+        let rel_path = rel_path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let ws = store
+                .get_workspace(&workspace_id)
+                .map_err(|e| format!("查询工作区 `{workspace_id}` 失败: {e}"))?
+                .ok_or_else(|| format!("工作区 `{workspace_id}` 不存在"))?;
 
-        let canon_ws_root = fs::canonicalize(&ws.root_path)
-            .map_err(|_| format!("工作区 `{workspace_id}` 根目录不可访问"))?;
-        let candidate = canon_ws_root.join(rel_path);
-        // 使用 canonicalize 拦截末级及中间目录符号链接逃逸出工作区根目录
-        let canon_target = fs::canonicalize(&candidate)
-            .map_err(|_| format!("工作区文件 `{rel_path}` 不存在或不可访问"))?;
-        if !canon_target.starts_with(&canon_ws_root) {
-            return Err(format!("拒绝读取：路径 `{rel_path}` 逃逸出工作区根目录"));
-        }
+            let canon_ws_root = fs::canonicalize(&ws.root_path)
+                .map_err(|_| format!("工作区 `{workspace_id}` 根目录不可访问"))?;
+            let candidate = canon_ws_root.join(&rel_path);
+            // 使用 canonicalize 拦截末级及中间目录符号链接逃逸出工作区根目录
+            let canon_target = fs::canonicalize(&candidate)
+                .map_err(|_| format!("工作区文件 `{rel_path}` 不存在或不可访问"))?;
+            if !canon_target.starts_with(&canon_ws_root) {
+                return Err(format!("拒绝读取：路径 `{rel_path}` 逃逸出工作区根目录"));
+            }
 
-        let file = File::open(&canon_target)
-            .map_err(|_| format!("打开工作区文件 `{rel_path}` 失败"))?;
-        let meta = file
-            .metadata()
-            .map_err(|_| format!("读取工作区文件 `{rel_path}` 元数据失败"))?;
-        if !meta.is_file() {
-            return Err(format!("拒绝读取：`{rel_path}` 不是普通文件"));
-        }
-        if meta.len() > MAX_WORKSPACE_READ_BYTES {
-            return Err(format!(
-                "工作区文件 `{rel_path}` 超过只读上限（最大 {MAX_WORKSPACE_READ_BYTES} 字节）"
-            ));
-        }
+            // FIFO 在打开时就可能阻塞，因此先检查路径类型，打开后再复核句柄。
+            let target_meta = fs::symlink_metadata(&canon_target)
+                .map_err(|_| format!("读取工作区文件 `{rel_path}` 元数据失败"))?;
+            if !target_meta.is_file() {
+                return Err(format!("拒绝读取：`{rel_path}` 不是普通文件"));
+            }
+            let file = File::open(&canon_target)
+                .map_err(|_| format!("打开工作区文件 `{rel_path}` 失败"))?;
+            let meta = file
+                .metadata()
+                .map_err(|_| format!("读取工作区文件 `{rel_path}` 元数据失败"))?;
+            if !meta.is_file() {
+                return Err(format!("拒绝读取：`{rel_path}` 不是普通文件"));
+            }
+            if meta.len() > MAX_WORKSPACE_READ_BYTES {
+                return Err(format!(
+                    "工作区文件 `{rel_path}` 超过只读上限（最大 {MAX_WORKSPACE_READ_BYTES} 字节）"
+                ));
+            }
 
-        // 以 take(上限 + 1) 二次限制，避免元数据检查与实际读取之间的 TOCTOU 扩容绕过
-        let mut buf = Vec::new();
-        file.take(MAX_WORKSPACE_READ_BYTES + 1)
-            .read_to_end(&mut buf)
-            .map_err(|_| format!("读取工作区文件 `{rel_path}` 内容失败"))?;
-        if buf.len() as u64 > MAX_WORKSPACE_READ_BYTES {
-            return Err(format!(
-                "工作区文件 `{rel_path}` 超过只读上限（最大 {MAX_WORKSPACE_READ_BYTES} 字节）"
-            ));
-        }
-        String::from_utf8(buf).map_err(|_| format!("工作区文件 `{rel_path}` 不是合法 UTF-8 文本"))
+            // 以 take(上限 + 1) 二次限制，避免元数据检查与实际读取之间的 TOCTOU 扩容绕过
+            let mut buf = Vec::new();
+            file.take(MAX_WORKSPACE_READ_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|_| format!("读取工作区文件 `{rel_path}` 内容失败"))?;
+            if buf.len() as u64 > MAX_WORKSPACE_READ_BYTES {
+                return Err(format!(
+                    "工作区文件 `{rel_path}` 超过只读上限（最大 {MAX_WORKSPACE_READ_BYTES} 字节）"
+                ));
+            }
+            String::from_utf8(buf)
+                .map_err(|_| format!("工作区文件 `{rel_path}` 不是合法 UTF-8 文本"))
+        })
+        .await
+        .map_err(|e| format!("工作区文件读取任务执行失败：{e}"))?
     }
 
     async fn notify(&self, req: NotifyRequest) -> std::result::Result<(), String> {
@@ -586,6 +612,8 @@ pub struct HostApiContext {
     pub bridge: Arc<dyn HostCapabilityBridge>,
     /// 串行化 `secret_set` 的“计数校验 + 写入”，防止多线程并发突破 `MAX_SECRETS_PER_NAMESPACE`。
     secret_write_lock: Mutex<()>,
+    /// 按插件命名空间记录滑动窗口内已放行的通知时间。
+    notify_rate_limiter: Mutex<BTreeMap<String, VecDeque<Instant>>>,
 }
 
 impl HostApiContext {
@@ -599,6 +627,7 @@ impl HostApiContext {
             secrets,
             bridge,
             secret_write_lock: Mutex::new(()),
+            notify_rate_limiter: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -1115,6 +1144,44 @@ impl HostApi for HostApiImpl {
                 caller.name
             )));
         }
+        if req.title.trim().is_empty() {
+            return Ok(WitResult::Err("通知标题不能为空".into()));
+        }
+        if req.title.len() > MAX_NOTIFY_TITLE_BYTES {
+            return Ok(WitResult::Err(format!(
+                "通知标题超过上限（最大 {MAX_NOTIFY_TITLE_BYTES} 字节）"
+            )));
+        }
+        if req.summary.len() > MAX_NOTIFY_SUMMARY_BYTES {
+            return Ok(WitResult::Err(format!(
+                "通知摘要超过上限（最大 {MAX_NOTIFY_SUMMARY_BYTES} 字节）"
+            )));
+        }
+
+        let ns = plugin_namespace(&caller.storage_origin, &caller.name);
+        {
+            let mut limiter = self
+                .api_ctx
+                .notify_rate_limiter
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let timestamps = limiter.entry(ns).or_default();
+            // 持锁后取时，保证并发请求按时间顺序入队。调用异步桥接前释放锁。
+            let now = Instant::now();
+            let window = Duration::from_secs(NOTIFY_RATE_WINDOW_SECS);
+            while timestamps
+                .front()
+                .is_some_and(|&t| now.duration_since(t) >= window)
+            {
+                timestamps.pop_front();
+            }
+            if timestamps.len() >= MAX_NOTIFY_PER_WINDOW {
+                return Ok(WitResult::Err(format!(
+                    "插件通知已限流（{NOTIFY_RATE_WINDOW_SECS} 秒内最多 {MAX_NOTIFY_PER_WINDOW} 条）"
+                )));
+            }
+            timestamps.push_back(now);
+        }
         match self.api_ctx.bridge.notify(req).await {
             Ok(()) => Ok(WitResult::Ok(())),
             Err(msg) => Ok(WitResult::Err(msg)),
@@ -1490,6 +1557,96 @@ write = ["$WORKSPACE"]
             })
             .await
             .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_read_rejects_special_files_before_open() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        // 套接字与 FIFO 同属非普通文件，误调用 open 时会立即报错，不会挂住测试。
+        let _socket = std::os::unix::net::UnixListener::bind(ws_dir.path().join("sock")).unwrap();
+        let (_, _, _, _, bridge, _tmp) = make_bridge(ws_dir.path());
+        let err = bridge
+            .workspace_read_file("ws-1", "sock")
+            .await
+            .unwrap_err();
+        assert!(err.contains("不是普通文件"), "{err}");
+    }
+
+    fn test_notify_caller() -> AuthenticatedCaller {
+        test_caller(
+            "local:a",
+            "demo",
+            "1.0.0",
+            "local",
+            r#"host = ["host:notify"]"#,
+        )
+    }
+
+    fn test_notification(title: String, summary: String) -> NotifyRequest {
+        NotifyRequest {
+            level: "info".into(),
+            title,
+            summary,
+            flow_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn notify_validates_title_and_summary_in_bytes_before_broadcast() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        let (store, secrets, _tx, mut rx, bridge, _tmp) = make_bridge(ws_dir.path());
+        let imp = HostApiImpl {
+            api_ctx: Arc::new(HostApiContext::new(store, secrets, bridge)),
+        };
+        let caller = test_notify_caller();
+        CURRENT_CALLER
+            .scope(caller, async {
+                for req in [
+                    test_notification(" \t".into(), String::new()),
+                    test_notification("字".repeat(86), String::new()),
+                    test_notification("通知".into(), "字".repeat(1366)),
+                ] {
+                    assert!(matches!(imp.notify(req).await.unwrap(), WitResult::Err(_)));
+                }
+                assert!(rx.is_empty());
+                let max = test_notification("a".repeat(256), "b".repeat(4096));
+                assert!(matches!(imp.notify(max).await.unwrap(), WitResult::Ok(())));
+                assert_eq!(rx.try_recv().unwrap().summary.len(), 4096);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn notify_rate_limit_is_per_storage_origin_and_name() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        let (store, secrets, _tx, _rx, bridge, _tmp) = make_bridge(ws_dir.path());
+        let imp = HostApiImpl {
+            api_ctx: Arc::new(HostApiContext::new(store, secrets, bridge)),
+        };
+        let caller = test_notify_caller();
+        let send = |caller| {
+            CURRENT_CALLER.scope(
+                caller,
+                imp.notify(test_notification("通知".into(), String::new())),
+            )
+        };
+        for _ in 0..30 {
+            assert!(matches!(
+                send(caller.clone()).await.unwrap(),
+                WitResult::Ok(())
+            ));
+        }
+        assert!(matches!(
+            send(caller.clone()).await.unwrap(),
+            WitResult::Err(msg) if msg.contains("限流")
+        ));
+        let mut other = caller.clone();
+        other.storage_origin = "local:b".into();
+        assert!(matches!(send(other).await.unwrap(), WitResult::Ok(())));
+        let mut renamed = caller;
+        renamed.name = "other".into();
+        assert!(matches!(send(renamed).await.unwrap(), WitResult::Ok(())));
     }
 
     #[tokio::test]

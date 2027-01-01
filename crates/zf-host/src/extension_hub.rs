@@ -52,6 +52,9 @@ pub const MAX_WORKFLOW_NODES_PER_PLUGIN: usize = 32;
 /// 单个插件配置 JSON Schema 允许的最大字节长度（128 KiB）。
 pub const MAX_SETTINGS_SCHEMA_BYTES: usize = 128 * 1024;
 
+/// L2 插槽注册、资产解析及桌面协议共用的插件 slug 字节上限。
+pub const MAX_PLUGIN_SLUG_LEN: usize = 256;
+
 /// 单个插件允许注册的最大桌面端 UI 插槽数量。
 pub const MAX_UI_SLOTS_PER_PLUGIN: usize = 16;
 
@@ -590,7 +593,7 @@ impl ExtensionIndex {
     }
 }
 
-/// 宿主 5 大动态扩展点内存索引（仅使用短临界区同步 `RwLock`，严禁持锁跨 `.await`）。
+/// 宿主 6 大动态扩展点内存索引（仅使用短临界区同步 `RwLock`，严禁持锁跨 `.await`）。
 #[derive(Default)]
 pub struct ExtensionHub {
     index: RwLock<ExtensionIndex>,
@@ -999,6 +1002,12 @@ impl ExtensionHub {
                     None
                 }
                 UiLayer::Iframe => {
+                    if slug.len() > MAX_PLUGIN_SLUG_LEN {
+                        push_warning(format!(
+                            "插件 `{plugin_name}` 拒收 L2 iframe 插槽 `{slot_id}`，slug 超过 {MAX_PLUGIN_SLUG_LEN} 字节"
+                        ));
+                        continue;
+                    }
                     if !is_iframe_allowed_slot_kind(slot.kind) {
                         push_warning(format!(
                             "插件 `{plugin_name}` 拒收 L2 iframe 插槽 `{slot_id}`：插槽位 `{kind_str}` 仅支持 L1 声明式组件（L2 仅限 sidebar / drawer-tab / node-inspector）"
@@ -1053,6 +1062,10 @@ impl ExtensionHub {
             idx.slug_owners.insert(slug, plugin_name.to_string());
             if let Some(dir) = plugin_dir {
                 idx.ui_plugin_dirs.insert(plugin_name.to_string(), dir);
+            } else {
+                push_warning(format!(
+                    "插件 `{plugin_name}` 未提供插件目录，无法定位物理 `ui/` 目录，L2 iframe 资产不可用"
+                ));
             }
         } else {
             idx.refresh_slug_owner(plugin_name);
@@ -2404,6 +2417,26 @@ mod tests {
             hub.resolve_ui_plugin_dir_by_slug("foo_bar"),
             Some(("foo_bar".to_string(), dir_b))
         );
+    }
+
+    #[test]
+    fn ui_slots_warn_on_missing_directory_and_reject_unaddressable_slugs() {
+        let hub = ExtensionHub::new();
+        let panel = || UiSlotDescriptor {
+            slot_id: "panel".into(),
+            kind: UiSlotKind::Sidebar,
+            layer: UiLayer::Iframe,
+            title: "面板".into(),
+            icon: None,
+            entry_rel_path: Some("ui/index.html".into()),
+            order: 0,
+        };
+        let warnings = hub.register_ui_slots("static", vec![panel()], None);
+        assert!(warnings.iter().any(|w| w.contains("无法定位") && w.contains("ui/")));
+        let long = "a".repeat(257);
+        let warnings = hub.register_ui_slots(&long, vec![panel()], Some("plugin".into()));
+        assert!(warnings.iter().any(|w| w.contains("slug")));
+        assert!(hub.get_ui_slot(&long, "panel").is_none());
     }
 
     #[test]
