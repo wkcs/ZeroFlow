@@ -29,8 +29,30 @@ permissions:
   contents: write
 
 jobs:
+  verify-version:
+    name: Verify Version Consistency
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify managed version files and CHANGELOG
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            node scripts/version.mjs check --tag "${GITHUB_REF_NAME}" --strict-changelog
+          else
+            node scripts/version.mjs check
+          fi
+
   build-installers:
     name: Build (${{ matrix.label }})
+    needs: verify-version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -155,6 +177,14 @@ jobs:
     needs: build-installers
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
@@ -188,8 +218,41 @@ jobs:
             exit 1
           fi
 
-      - name: Publish GitHub Release
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
         if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        shell: bash
+        run: |
+          VERSION=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+          fi
+
+          if [[ -n "${VERSION}" ]] && node scripts/version.mjs notes "${VERSION}" > release-notes.md; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+            echo "已从 CHANGELOG.md 提取 v${VERSION} 发布说明。"
+          else
+            rm -f release-notes.md
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+            echo "未在 CHANGELOG.md 中命中 v${VERSION}，将回退使用 GitHub 自动生成发布说明。"
+          fi
+
+      - name: Publish GitHub Release (with CHANGELOG notes)
+        if: (startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true) && steps.notes.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', inputs.version) }}
+          name: ZeroFlow ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', inputs.version) }}
+          draft: ${{ startsWith(github.ref, 'refs/tags/v') && true || inputs.draft }}
+          body_path: release-notes.md
+          generate_release_notes: false
+          files: release-upload/*
+
+      - name: Publish GitHub Release (auto-generated notes fallback)
+        if: (startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true) && steps.notes.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', inputs.version) }}
