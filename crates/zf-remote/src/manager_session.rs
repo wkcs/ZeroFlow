@@ -674,6 +674,32 @@ pub(super) fn restore_status_after_upgrade_failure(
     }
 }
 
+/// 远端 `zf` 二进制部署结果（标记是否已在同次源码编译中一并部署并缓存自带插件）。
+#[derive(Debug, Clone)]
+pub(super) struct BinaryDeployOutcome {
+    pub binary_path: String,
+    pub plugins_deployed: bool,
+}
+
+/// 在远端首次部署或升级 `zf` 后，若 `probe.zf_target` 尚未确定，尝试按目标平台回检最新 `zf_target` 供自带插件精准匹配。
+async fn refresh_probe_target_after_binary_deploy(
+    host: &HostRecord,
+    data_dir: &Path,
+    probe: &mut ProbeOutcome,
+) {
+    if let Ok(fresh) = probe_remote(host, data_dir).await {
+        if fresh.zf_target.is_some() {
+            probe.zf_target = fresh.zf_target;
+        }
+        if fresh.zf_version.is_some() {
+            probe.zf_version = fresh.zf_version;
+        }
+        if fresh.zf_binary.is_some() {
+            probe.zf_binary = fresh.zf_binary;
+        }
+    }
+}
+
 /// 统一四级远端 `zf` 部署/升级流水线（供首次自动部署与「一键升级」共同复用）：
 /// 1. 本机预编译候选二进制（若自动缓存目录中的产物是旧版 v1，则自动清理并继续后续层级）；
 /// 2. `ZEROFLOW_REMOTE_DOWNLOAD_URL` HTTPS 下载并缓存；
@@ -687,7 +713,7 @@ pub(super) async fn deploy_remote_binary_pipeline(
     mode: RemoteDeployMode,
     update_deploying_phase: bool,
     log_cb: &LogCallback,
-) -> std::result::Result<String, ConnectFailure> {
+) -> std::result::Result<BinaryDeployOutcome, ConnectFailure> {
     let expected_cache = expected_local_binary_path(&mgr.data_dir, &probe.os, &probe.arch);
     let local_sources = resolve_local_source_roots();
     let action_label = match mode {
@@ -717,7 +743,15 @@ pub(super) async fn deploy_remote_binary_pipeline(
         ));
         match deployer::upgrade_remote_binary_atomic(host, &mgr.data_dir, &cand.path, log_cb).await
         {
-            Ok(deployed) => return Ok(deployed),
+            Ok(deployed) => {
+                if probe.zf_target.is_none() {
+                    refresh_probe_target_after_binary_deploy(host, &mgr.data_dir, probe).await;
+                }
+                return Ok(BinaryDeployOutcome {
+                    binary_path: deployed,
+                    plugins_deployed: false,
+                });
+            }
             Err(err) => {
                 let err_text = err.to_string();
                 if cand.explicit {
@@ -781,7 +815,13 @@ pub(super) async fn deploy_remote_binary_pipeline(
             log_cb,
         )
         .await;
-        return Ok(installed);
+        if probe.zf_target.is_none() {
+            refresh_probe_target_after_binary_deploy(host, &mgr.data_dir, probe).await;
+        }
+        return Ok(BinaryDeployOutcome {
+            binary_path: installed,
+            plugins_deployed: false,
+        });
     }
 
     // 第 3 级：主机自定义初始化/安装命令
@@ -829,28 +869,31 @@ pub(super) async fn deploy_remote_binary_pipeline(
                 ),
             ));
         }
-        return Ok(bin);
+        return Ok(BinaryDeployOutcome {
+            binary_path: bin,
+            plugins_deployed: false,
+        });
     }
 
-    // 第 4 级：本机源码树无头打包并在远端（或本机 WSL）编译升级
-    if let Some((ref zf_root, ref zpf_root)) = local_sources {
+    // 第 4 级：本机源码树无头打包并在远端（或本机 WSL）编译升级（一并编译自带动态插件并回传缓存）
+    if let Some(ref sources) = local_sources {
         let allow_rustup = slot.allow_rustup_install.load(Ordering::SeqCst);
         if probe.has_tar && (probe.has_cargo || (allow_rustup && probe.has_curl)) {
             let msg = match (mode, probe.has_cargo) {
                 (RemoteDeployMode::Upgrade, true) => format!(
-                    "正在同步源码并在远端 ({}/{}) 编译升级 zf…",
+                    "正在同步源码并在远端 ({}/{}) 编译升级 zf 与自带插件…",
                     probe.os, probe.arch
                 ),
                 (RemoteDeployMode::Upgrade, false) => format!(
-                    "正在为远端 ({}/{}) 自动安装 Rust 工具链并编译升级 zf…",
+                    "正在为远端 ({}/{}) 自动安装 Rust 工具链并编译升级 zf 与自带插件…",
                     probe.os, probe.arch
                 ),
                 (RemoteDeployMode::InitialInstall, true) => format!(
-                    "远端 ({}/{}) 未安装 zf，正在自动同步源码并编译安装…",
+                    "远端 ({}/{}) 未安装 zf，正在自动同步源码并编译安装服务端与自带插件…",
                     probe.os, probe.arch
                 ),
                 (RemoteDeployMode::InitialInstall, false) => format!(
-                    "正在为远端 ({}/{}) 自动安装 Rust 工具链并编译部署 zf…",
+                    "正在为远端 ({}/{}) 自动安装 Rust 工具链并编译部署 zf 与自带插件…",
                     probe.os, probe.arch
                 ),
             };
@@ -858,8 +901,7 @@ pub(super) async fn deploy_remote_binary_pipeline(
             let installed = deployer::sync_and_build_on_remote(
                 host,
                 &mgr.data_dir,
-                zf_root,
-                zpf_root,
+                sources,
                 allow_rustup && !probe.has_cargo,
                 log_cb,
             )
@@ -879,7 +921,20 @@ pub(super) async fn deploy_remote_binary_pipeline(
                 log_cb,
             )
             .await;
-            return Ok(installed);
+            let expected_target = crate::plugins_deployer::resolve_remote_target_triple(probe);
+            let _ = crate::plugins_deployer::pull_plugins_to_local_cache(
+                host,
+                &mgr.data_dir,
+                &probe.os,
+                &probe.arch,
+                expected_target.as_deref(),
+                log_cb,
+            )
+            .await;
+            return Ok(BinaryDeployOutcome {
+                binary_path: installed,
+                plugins_deployed: true,
+            });
         }
         if host.kind == HostKind::Ssh && probe.os == "linux" && cfg!(windows) {
             set_deploying(format!(
@@ -890,13 +945,12 @@ pub(super) async fn deploy_remote_binary_pipeline(
                 &mgr.data_dir,
                 &probe.os,
                 &probe.arch,
-                zf_root,
-                zpf_root,
+                sources,
                 log_cb,
             )
             .await
             {
-                return deployer::upgrade_remote_binary_atomic(
+                let deployed = deployer::upgrade_remote_binary_atomic(
                     host,
                     &mgr.data_dir,
                     &cached_bin,
@@ -908,6 +962,10 @@ pub(super) async fn deploy_remote_binary_pipeline(
                         ERR_DEPLOY_FAILED,
                         format!("上传 WSL 构建的 zf 失败：{e}"),
                     )
+                })?;
+                return Ok(BinaryDeployOutcome {
+                    binary_path: deployed,
+                    plugins_deployed: false,
                 });
             }
             return Err(ConnectFailure::fatal(
@@ -951,128 +1009,121 @@ pub(super) async fn deploy_remote_binary_pipeline(
     ))
 }
 
-/// 建立 SSH / WSL 远端会话（探活 → 四级自动部署 → `zf serve --attach` 附着 → Ready 握手）。
-pub(super) async fn establish_ssh_wsl_session(
+/// 已完成 `WireMessage::Ready` 握手、尚未装配后台读写循环的临时附着通道。
+struct AttachedStdioChannel {
+    child: tokio::process::Child,
+    child_stdin: tokio::process::ChildStdin,
+    stdout_reader: BufReader<tokio::process::ChildStdout>,
+    stderr_task: AbortOnDropHandle,
+    protocol: u32,
+    host_info: HostInfoDto,
+}
+
+impl AttachedStdioChannel {
+    async fn kill_and_cleanup(mut self) {
+        let _ = self.child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        drop(self.stderr_task);
+    }
+
+    /// 在正式装配读写协程前，直接沿当前 stdio 管道发起单次同步 RPC（跳过穿插的 Event/Pong 帧）。
+    async fn send_inline_rpc(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        let frame = encode_wire_frame(&WireMessage::Request {
+            id,
+            method: method.to_string(),
+            params,
+        })
+        .map_err(|e| format!("编码 `{method}` 请求失败：{e}"))?;
+        self.child_stdin
+            .write_all(&frame)
+            .await
+            .map_err(|e| format!("写入 `{method}` 请求失败：{e}"))?;
+        self.child_stdin
+            .flush()
+            .await
+            .map_err(|e| format!("刷新 `{method}` 请求失败：{e}"))?;
+
+        let read_res = tokio::time::timeout(timeout, async {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = self
+                    .stdout_reader
+                    .read_line(&mut line)
+                    .await
+                    .map_err(|e| format!("读取 `{method}` 响应失败：{e}"))?;
+                if n == 0 {
+                    return Err(format!("等待 `{method}` 响应期间连接已断开（EOF）"));
+                }
+                let Some(Ok(msg)) = decode_wire_frame(&line) else {
+                    continue;
+                };
+                match msg {
+                    WireMessage::Response {
+                        id: resp_id,
+                        ok,
+                        result,
+                        error,
+                    } if resp_id == id => {
+                        return if ok {
+                            Ok(result.unwrap_or(serde_json::Value::Null))
+                        } else {
+                            Err(error.unwrap_or_else(|| format!("远端 `{method}` 执行失败")))
+                        };
+                    }
+                    WireMessage::Ping { id: ping_id } => {
+                        if let Ok(pong) = encode_wire_frame(&WireMessage::Pong { id: ping_id }) {
+                            let _ = self.child_stdin.write_all(&pong).await;
+                            let _ = self.child_stdin.flush().await;
+                        }
+                    }
+                    _ => continue,
+                }
+            }
+        })
+        .await;
+
+        match read_res {
+            Ok(inner) => inner,
+            Err(_) => Err(format!("等待远端 `{method}` 响应超时（{}s）", timeout.as_secs())),
+        }
+    }
+
+    /// 等待旧 daemon 优雅关闭导致附着流自然 EOF（避免过早重连撞上正在退出的旧进程）。
+    async fn wait_for_eof_and_cleanup(mut self, timeout: Duration) {
+        let _ = tokio::time::timeout(timeout, async {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match self.stdout_reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await;
+        self.kill_and_cleanup().await;
+    }
+}
+
+/// 拉起远端 `zf serve --attach` 并完成 `WireMessage::Ready` 握手。
+async fn attach_and_wait_ready(
     mgr: &Arc<HostManager>,
     slot: &Arc<ManagedHostSlot>,
     host: &HostRecord,
+    remote_zf_bin: &str,
     epoch: u64,
-) -> std::result::Result<EstablishedSession, ConnectFailure> {
-    let _ = slot.update_status(&mgr.event_tx, |st| {
-        st.phase = HostConnectionPhase::Probing;
-        st.message = format!("正在探测远端环境（{}）…", host.display_address());
-        st.error_code = None;
-        st.next_retry_ms = None;
-    });
-    slot.push_log(
-        &mgr.event_tx,
-        format!(
-            "[Remote] 开始连接 {:?} 主机：{}",
-            host.kind,
-            host.display_address()
-        ),
-    );
-
-    // 1. 探测远端 OS/Arch 与已安装的 `zf`
-    let mut probe = match probe_remote(host, &mgr.data_dir).await {
-        Ok(p) => p,
-        Err(e) => {
-            let text = e.to_string();
-            let (code, fatal) = classify_error_code(&text);
-            return Err(ConnectFailure {
-                code,
-                message: text,
-                fatal,
-            });
-        }
-    };
-
-    if slot.epoch.load(Ordering::SeqCst) != epoch {
-        return Err(ConnectFailure::retryable(ERR_CONNECTION_CLOSED, "连接已取消"));
-    }
-
-    for line in &probe.raw_logs {
-        slot.push_log(&mgr.event_tx, line.clone());
-    }
-    slot.push_log(
-        &mgr.event_tx,
-        format!(
-            "[Probe] 远端主机：{}@{} ({}/{}) HOME={}",
-            probe.username, probe.hostname, probe.os, probe.arch, probe.home_dir
-        ),
-    );
-
-    let expected_cache = expected_local_binary_path(&mgr.data_dir, &probe.os, &probe.arch);
-    let local_sources = resolve_local_source_roots();
-
-    let _ = slot.update_status(&mgr.event_tx, |st| {
-        apply_probe_metadata_to_status(
-            st,
-            host.kind,
-            &probe,
-            &expected_cache,
-            local_sources.is_some(),
-        );
-    });
-
-    let log_cb = mgr.make_slot_log_callback(slot);
-
-    // 2. 定位或四级自动部署远端 `zf`
-    let remote_zf_bin = if let Some(bin) = probe.zf_binary.clone() {
-        slot.push_log(
-            &mgr.event_tx,
-            format!(
-                "[Probe] 发现远端 zf：{bin}（version={}, protocol={}, attach={}）",
-                probe.zf_version.as_deref().unwrap_or("未知"),
-                probe.zf_protocol.unwrap_or(0),
-                probe.supports_attach
-            ),
-        );
-        if !is_probe_protocol_compatible(&probe) {
-            return Err(ConnectFailure::fatal(
-                ERR_PROTOCOL_MISMATCH,
-                format!(
-                    "{ERR_PROTOCOL_MISMATCH}: 远端 zf（version={}, protocol={}, supports_attach={}）不支持常驻附着协议 v{}，请点击「一键升级」更新远端 zf",
-                    probe.zf_version.as_deref().unwrap_or("未知"),
-                    probe.zf_protocol.unwrap_or(0),
-                    probe.supports_attach,
-                    PROTOCOL_VERSION
-                ),
-            ));
-        }
-        bin
-    } else {
-        deploy_remote_binary_pipeline(
-            mgr,
-            slot,
-            host,
-            &mut probe,
-            RemoteDeployMode::InitialInstall,
-            true,
-            &log_cb,
-        )
-        .await?
-    };
-
-    if slot.epoch.load(Ordering::SeqCst) != epoch {
-        return Err(ConnectFailure::retryable(ERR_CONNECTION_CLOSED, "连接已取消"));
-    }
-
-    // 3. 拉起远端 `zf serve --attach`（仅附着至常驻守护进程，断连不终止远端服务）
-    let _ = slot.update_status(&mgr.event_tx, |st| {
-        st.phase = HostConnectionPhase::Attaching;
-        st.remote_binary_used = Some(remote_zf_bin.clone());
-        st.message = format!("正在附着远端 ZeroFlow 守护进程（{remote_zf_bin}）…");
-    });
-    slot.push_log(
-        &mgr.event_tx,
-        format!("[Attach] 启动附着通道：{remote_zf_bin} serve --attach"),
-    );
-
-    let mut child = spawn_remote_attach(host, &mgr.data_dir, &remote_zf_bin)
+) -> std::result::Result<AttachedStdioChannel, ConnectFailure> {
+    let mut child = spawn_remote_attach(host, &mgr.data_dir, remote_zf_bin)
         .map_err(|e| ConnectFailure::retryable(ERR_UNREACHABLE, e.to_string()))?;
 
-    let mut child_stdin = child
+    let child_stdin = child
         .stdin
         .take()
         .ok_or_else(|| ConnectFailure::retryable(ERR_HANDSHAKE_FAILED, "无法获取远端进程 stdin"))?;
@@ -1106,7 +1157,6 @@ pub(super) async fn establish_ssh_wsl_session(
         }
     }));
 
-    // 4. 等待 `WireMessage::Ready` 握手帧（自动忽略 shell banner / MOTD 非协议行）
     let mut stdout_reader = BufReader::new(child_stdout);
     let ready_res = tokio::time::timeout(Duration::from_secs(ATTACH_READY_TIMEOUT_SECS), async {
         let mut line = String::new();
@@ -1153,7 +1203,328 @@ pub(super) async fn establish_ssh_wsl_session(
         }
     };
 
+    Ok(AttachedStdioChannel {
+        child,
+        child_stdin,
+        stdout_reader,
+        stderr_task,
+        protocol,
+        host_info,
+    })
+}
+
+/// 当本轮为已运行中的远端 `zf daemon` 刚同步了新自带插件时：
+/// - 若存在活跃工作流或终端，绝不打断运行中任务，仅记录提示日志保留原连接；
+/// - 若守护进程空闲，执行一次平滑重启并重新附着，使新安装/更新的自带插件立即可见可用。
+async fn maybe_reload_idle_daemon_for_plugins(
+    mgr: &Arc<HostManager>,
+    slot: &Arc<ManagedHostSlot>,
+    host: &HostRecord,
+    remote_zf_bin: &str,
+    epoch: u64,
+    mut attached: AttachedStdioChannel,
+) -> std::result::Result<AttachedStdioChannel, ConnectFailure> {
+    let status_id = mgr.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+    let daemon_status = match attached
+        .send_inline_rpc(
+            status_id,
+            "daemon_status",
+            serde_json::json!({}),
+            Duration::from_secs(4),
+        )
+        .await
+        .and_then(|v| serde_json::from_value::<DaemonStatusDto>(v).map_err(|e| e.to_string()))
+    {
+        Ok(st) => st,
+        Err(err) => {
+            slot.push_log(
+                &mgr.event_tx,
+                format!("[Plugins] 已同步最新自带插件，但查询守护进程状态失败（{err}），将在下次重启守护进程后生效"),
+            );
+            return Ok(attached);
+        }
+    };
+
+    if daemon_status.active_flows > 0 || daemon_status.active_ptys > 0 {
+        slot.push_log(
+            &mgr.event_tx,
+            format!(
+                "[Plugins] 已同步最新自带插件；远端当前有 {} 个活跃工作流、{} 个活跃终端，为避免中断任务未自动重启，将在下次重启守护进程后生效",
+                daemon_status.active_flows, daemon_status.active_ptys
+            ),
+        );
+        return Ok(attached);
+    }
+
+    let old_pid = daemon_status.pid;
+    let _ = slot.update_status_if_epoch(&mgr.event_tx, epoch, |st| {
+        st.phase = HostConnectionPhase::Attaching;
+        st.message = "自带插件已同步，正在平滑重启远端守护进程以加载插件…".to_string();
+    });
+    slot.push_log(
+        &mgr.event_tx,
+        "[Plugins] 远端守护进程空闲，正在平滑重启以加载最新自带插件…",
+    );
+
+    // 默认路径 `~/.zeroflow-server/bin/zf` 通过相对 `../zf-plugins` 自动发现，可直接走 RPC 重启；
+    // 自定义二进制路径优先经由 SSH 重启脚本确保导出 `ZEROFLOW_BUNDLED_PLUGINS_DIR`。
+    let is_default_server_bin = remote_zf_bin.ends_with("/.zeroflow-server/bin/zf")
+        || remote_zf_bin == "$HOME/.zeroflow-server/bin/zf";
+    let rpc_restarted = if is_default_server_bin {
+        let restart_id = mgr.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        attached
+            .send_inline_rpc(
+                restart_id,
+                "daemon_restart",
+                serde_json::json!({ "binary_path": remote_zf_bin }),
+                Duration::from_secs(5),
+            )
+            .await
+            .is_ok()
+    } else {
+        false
+    };
+
+    if rpc_restarted {
+        attached.wait_for_eof_and_cleanup(Duration::from_secs(5)).await;
+    } else {
+        attached.kill_and_cleanup().await;
+        if let Ok(script) = build_remote_daemon_restart_script(host, remote_zf_bin) {
+            if let Ok(mut cmd) = build_remote_shell_command(host, &mgr.data_dir, &script) {
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(REMOTE_SHELL_RESTART_TIMEOUT_SECS),
+                    cmd.status(),
+                )
+                .await;
+            }
+        }
+    }
+
+    if slot.epoch.load(Ordering::SeqCst) != epoch {
+        return Err(ConnectFailure::retryable(ERR_CONNECTION_CLOSED, "连接已取消"));
+    }
+
+    // 重新附着到重启后的新守护进程（最多短暂等待旧 PID 退出，避免连回旧实例）
+    for attempt in 0..4 {
+        let mut fresh = attach_and_wait_ready(mgr, slot, host, remote_zf_bin, epoch).await?;
+        let Some(prev_pid) = old_pid else {
+            slot.push_log(&mgr.event_tx, "[Plugins] 远端守护进程已重启，最新自带插件已生效");
+            return Ok(fresh);
+        };
+        let check_id = mgr.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let new_pid = fresh
+            .send_inline_rpc(
+                check_id,
+                "daemon_status",
+                serde_json::json!({}),
+                Duration::from_secs(4),
+            )
+            .await
+            .ok()
+            .and_then(|v| serde_json::from_value::<DaemonStatusDto>(v).ok())
+            .and_then(|d| d.pid);
+        if new_pid != Some(prev_pid) || attempt == 3 {
+            slot.push_log(&mgr.event_tx, "[Plugins] 远端守护进程已重启，最新自带插件已生效");
+            return Ok(fresh);
+        }
+        fresh.kill_and_cleanup().await;
+        tokio::time::sleep(STALE_PID_RETRY_SLEEP).await;
+    }
+
+    attach_and_wait_ready(mgr, slot, host, remote_zf_bin, epoch).await
+}
+
+/// 建立 SSH / WSL 远端会话（探活 → 四级自动部署 → 自带插件同步 → `zf serve --attach` 附着 → Ready 握手）。
+pub(super) async fn establish_ssh_wsl_session(
+    mgr: &Arc<HostManager>,
+    slot: &Arc<ManagedHostSlot>,
+    host: &HostRecord,
+    epoch: u64,
+) -> std::result::Result<EstablishedSession, ConnectFailure> {
+    let _ = slot.update_status(&mgr.event_tx, |st| {
+        st.phase = HostConnectionPhase::Probing;
+        st.message = format!("正在探测远端环境（{}）…", host.display_address());
+        st.error_code = None;
+        st.next_retry_ms = None;
+    });
+    slot.push_log(
+        &mgr.event_tx,
+        format!(
+            "[Remote] 开始连接 {:?} 主机：{}",
+            host.kind,
+            host.display_address()
+        ),
+    );
+
+    // 1. 探测远端 OS/Arch、已安装的 `zf` 与自带动态插件状态
+    let mut probe = match probe_remote(host, &mgr.data_dir).await {
+        Ok(p) => p,
+        Err(e) => {
+            let text = e.to_string();
+            let (code, fatal) = classify_error_code(&text);
+            return Err(ConnectFailure {
+                code,
+                message: text,
+                fatal,
+            });
+        }
+    };
+
+    if slot.epoch.load(Ordering::SeqCst) != epoch {
+        return Err(ConnectFailure::retryable(ERR_CONNECTION_CLOSED, "连接已取消"));
+    }
+
+    for line in &probe.raw_logs {
+        slot.push_log(&mgr.event_tx, line.clone());
+    }
+    slot.push_log(
+        &mgr.event_tx,
+        format!(
+            "[Probe] 远端主机：{}@{} ({}/{}) HOME={}",
+            probe.username, probe.hostname, probe.os, probe.arch, probe.home_dir
+        ),
+    );
+
+    let expected_cache = expected_local_binary_path(&mgr.data_dir, &probe.os, &probe.arch);
+    let local_sources = resolve_local_source_roots();
+
+    let _ = slot.update_status(&mgr.event_tx, |st| {
+        apply_probe_metadata_to_status(
+            st,
+            host.kind,
+            &probe,
+            &expected_cache,
+            local_sources.is_some(),
+        );
+    });
+
+    let log_cb = mgr.make_slot_log_callback(slot);
+
+    // 2. 定位或四级自动部署远端 `zf`
+    let mut plugins_synced_in_build = false;
+    let mut plugins_updated = false;
+    let remote_zf_bin = if let Some(bin) = probe.zf_binary.clone() {
+        slot.push_log(
+            &mgr.event_tx,
+            format!(
+                "[Probe] 发现远端 zf：{bin}（version={}, protocol={}, attach={}）",
+                probe.zf_version.as_deref().unwrap_or("未知"),
+                probe.zf_protocol.unwrap_or(0),
+                probe.supports_attach
+            ),
+        );
+        if !is_probe_protocol_compatible(&probe) {
+            return Err(ConnectFailure::fatal(
+                ERR_PROTOCOL_MISMATCH,
+                format!(
+                    "{ERR_PROTOCOL_MISMATCH}: 远端 zf（version={}, protocol={}, supports_attach={}）不支持常驻附着协议 v{}，请点击「一键升级」更新远端 zf",
+                    probe.zf_version.as_deref().unwrap_or("未知"),
+                    probe.zf_protocol.unwrap_or(0),
+                    probe.supports_attach,
+                    PROTOCOL_VERSION
+                ),
+            ));
+        }
+        bin
+    } else {
+        let deployed = deploy_remote_binary_pipeline(
+            mgr,
+            slot,
+            host,
+            &mut probe,
+            RemoteDeployMode::InitialInstall,
+            true,
+            &log_cb,
+        )
+        .await?;
+        plugins_synced_in_build = deployed.plugins_deployed;
+        if deployed.plugins_deployed {
+            plugins_updated = true;
+        }
+        deployed.binary_path
+    };
+
+    if slot.epoch.load(Ordering::SeqCst) != epoch {
+        return Err(ConnectFailure::retryable(ERR_CONNECTION_CLOSED, "连接已取消"));
+    }
+
+    // 2.5 检查并自动安装/更新远端自带普通动态插件（缺失、版本落后或本机指纹变化时自动同步）
+    if !plugins_synced_in_build {
+        let allow_rustup = slot.allow_rustup_install.load(Ordering::SeqCst);
+        match crate::plugins_deployer::ensure_remote_bundled_plugins(
+            host,
+            &mgr.data_dir,
+            &probe,
+            false,
+            allow_rustup,
+            |msg| {
+                let _ = slot.update_status_if_epoch(&mgr.event_tx, epoch, |st| {
+                    st.phase = HostConnectionPhase::Deploying;
+                    st.message = msg;
+                });
+            },
+            &log_cb,
+        )
+        .await
+        {
+            crate::plugins_deployer::PluginsSyncOutcome::UpToDate => {}
+            crate::plugins_deployer::PluginsSyncOutcome::Updated { summary } => {
+                plugins_updated = true;
+                slot.push_log(&mgr.event_tx, format!("[Plugins] {summary}"));
+            }
+            crate::plugins_deployer::PluginsSyncOutcome::SkippedWarning { reason } => {
+                slot.push_log(&mgr.event_tx, format!("[WARN][Plugins] {reason}"));
+            }
+        }
+    }
+
+    if slot.epoch.load(Ordering::SeqCst) != epoch {
+        return Err(ConnectFailure::retryable(ERR_CONNECTION_CLOSED, "连接已取消"));
+    }
+
+    // 3 & 4. 拉起远端 `zf serve --attach`（仅附着至常驻守护进程，断连不终止远端服务）并等待 `Ready` 握手
+    let _ = slot.update_status(&mgr.event_tx, |st| {
+        st.phase = HostConnectionPhase::Attaching;
+        st.remote_binary_used = Some(remote_zf_bin.clone());
+        st.message = format!("正在附着远端 ZeroFlow 守护进程（{remote_zf_bin}）…");
+    });
+    slot.push_log(
+        &mgr.event_tx,
+        format!("[Attach] 启动附着通道：{remote_zf_bin} serve --attach"),
+    );
+
+    let mut attached = attach_and_wait_ready(mgr, slot, host, &remote_zf_bin, epoch).await?;
+
+    // 4.5 若本轮刚刚为运行中的远端守护进程同步了新自带插件，空闲时平滑重启使其立即生效
+    if plugins_updated && probe.daemon_running {
+        if slot.epoch.load(Ordering::SeqCst) != epoch {
+            attached.kill_and_cleanup().await;
+            return Err(ConnectFailure::retryable(ERR_CONNECTION_CLOSED, "连接已取消"));
+        }
+        attached = maybe_reload_idle_daemon_for_plugins(
+            mgr,
+            slot,
+            host,
+            &remote_zf_bin,
+            epoch,
+            attached,
+        )
+        .await?;
+    }
+
     // 5. 启动读写与心跳协程
+    let AttachedStdioChannel {
+        child,
+        mut child_stdin,
+        mut stdout_reader,
+        stderr_task,
+        protocol,
+        host_info,
+    } = attached;
     let stderr_handle = stderr_task.into_inner();
     let (stdio_tx, mut stdio_rx) = mpsc::channel::<WireMessage>(256);
     let out_tx = OutboundChannel::Stdio(stdio_tx);

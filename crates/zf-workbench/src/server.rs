@@ -31,6 +31,7 @@ pub fn server_info_json_for(data_dir: Option<&Path>) -> serde_json::Value {
         "version": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
+        "target": zf_host::host_target_triple(),
         "supports_attach": true,
         "binary_path": binary_path,
         "has_prev_backup": has_prev_backup,

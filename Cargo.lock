@@ -7209,8 +7209,10 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "toml 0.8.23",
  "uuid",
  "webpki-roots 1.0.12",
+ "zf-host",
  "zf-vault",
  "zf-workbench",
 ]

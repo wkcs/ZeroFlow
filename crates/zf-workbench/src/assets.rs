@@ -27,19 +27,31 @@ pub fn embedded_assets_fingerprint() -> String {
 }
 
 /// 将内嵌的 `builtins/` 与 `official-plugins/` 释放到 `target_root`（若指纹一致则跳过写入）。
+///
+/// 指纹变化时先清理旧的 `builtins/` 与 `official-plugins/` 再重新写入，杜绝已下线官方插件或旧文件残留。
 pub fn materialize_embedded_assets(target_root: &Path) -> Result<PathBuf> {
     let stamp = embedded_assets_fingerprint();
     let stamp_file = target_root.join(".bundle-fingerprint");
+    let has_embedded_official = EMBEDDED_ASSET_FILES
+        .iter()
+        .any(|(rel, _)| rel.starts_with("official-plugins/"));
     let already_synced = fs::read_to_string(&stamp_file)
         .map(|s| s.trim() == stamp)
         .unwrap_or(false)
-        && target_root.join("builtins").is_dir();
+        && target_root.join("builtins").is_dir()
+        && (!has_embedded_official || target_root.join("official-plugins").is_dir());
 
     if already_synced {
         return Ok(target_root.to_path_buf());
     }
 
     fs::create_dir_all(target_root)?;
+    for sub in ["builtins", "official-plugins"] {
+        let dir = target_root.join(sub);
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
     for (rel, bytes) in EMBEDDED_ASSET_FILES {
         let dst = target_root.join(rel);
         if let Some(parent) = dst.parent() {
@@ -114,4 +126,38 @@ pub fn resolve_zeroflow_home_dir(legacy_app_data: Option<&Path>) -> PathBuf {
         }
     }
     target
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn materialize_embedded_assets_refreshes_and_prunes_stale_official_plugins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("bundled_assets");
+
+        // 模拟旧版本遗留的已下线官方插件与旧指纹
+        let stale_plugin = root.join("official-plugins").join("deprecated-demo");
+        fs::create_dir_all(&stale_plugin).unwrap();
+        fs::write(stale_plugin.join("zfw.toml"), "id = \"deprecated-demo\"\n").unwrap();
+        fs::write(root.join(".bundle-fingerprint"), "stale-fingerprint\n").unwrap();
+
+        let materialized = materialize_embedded_assets(&root).unwrap();
+        assert_eq!(materialized, root);
+        assert!(root.join("builtins").is_dir());
+        assert!(root.join("official-plugins").is_dir());
+        assert!(
+            !stale_plugin.exists(),
+            "指纹刷新释放内嵌资产时必须清理旧版残留官方插件目录"
+        );
+
+        // 指纹一致且目录完整时二次调用保持幂等
+        let stamp_before = fs::read_to_string(root.join(".bundle-fingerprint")).unwrap();
+        materialize_embedded_assets(&root).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join(".bundle-fingerprint")).unwrap(),
+            stamp_before
+        );
+    }
 }

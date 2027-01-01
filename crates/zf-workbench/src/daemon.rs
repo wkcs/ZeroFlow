@@ -375,6 +375,29 @@ fn cleanup_daemon_files(data_dir: &Path, endpoint: &str) {
     }
 }
 
+/// 决定 `daemon_restart` 拉起新进程时是否透传 `--builtins-root`：
+/// - 若当前 `builtins_root` 正是 `<data_dir>/bundled_assets`（内嵌资产自动释放目录），返回 `None`，
+///   确保升级后的新版 `zf` 启动时按新指纹重新释放内嵌的 `builtins/` 与 `official-plugins/`；
+/// - 仅当 `builtins_root` 指向外部显式目录且存在时才透传。
+fn resolve_restart_builtins_override<'a>(
+    data_dir: &Path,
+    builtins_root: &'a Path,
+) -> Option<&'a Path> {
+    if !builtins_root.is_dir() {
+        return None;
+    }
+    let bundled_dir = data_dir.join("bundled_assets");
+    let is_bundled = match (fs::canonicalize(builtins_root), fs::canonicalize(&bundled_dir)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => builtins_root == bundled_dir,
+    };
+    if is_bundled {
+        None
+    } else {
+        Some(builtins_root)
+    }
+}
+
 /// 延迟极短时间再广播关停信号，确保 RPC 响应帧先刷新回客户端后再退出 accept_loop。
 fn schedule_deferred_shutdown(shutdown_tx: watch::Sender<bool>) {
     tokio::spawn(async move {
@@ -589,7 +612,7 @@ impl WorkbenchBackend {
             None => resolve_daemon_binary().map_err(|e| e.to_string())?,
         };
 
-        let builtins_opt = self.builtins_root.is_dir().then_some(self.builtins_root.as_path());
+        let builtins_opt = resolve_restart_builtins_override(&self.data_dir, &self.builtins_root);
         spawn_daemon_restart_helper(old_pid, &target_bin, &self.data_dir, builtins_opt)
             .map_err(|e| e.to_string())?;
 
@@ -1849,6 +1872,7 @@ fi\n\
         // 无 daemon.pid 时判定为未运行
         let cold = crate::server::server_info_json_for(Some(&data_dir));
         assert_eq!(cold["protocol"], serde_json::json!(2));
+        assert_eq!(cold["target"], serde_json::json!(zf_host::host_target_triple()));
         assert_eq!(cold["supports_attach"], serde_json::json!(true));
         assert_eq!(cold["daemon_running"], serde_json::json!(false));
         assert!(cold["daemon_pid"].is_null());
@@ -1877,5 +1901,30 @@ fi\n\
         {
             let _ = endpoint;
         }
+    }
+
+    #[test]
+    fn resolve_restart_builtins_override_skips_auto_bundled_assets_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("home");
+        let bundled = data_dir.join("bundled_assets");
+        let custom = dir.path().join("custom_builtins");
+        fs::create_dir_all(&bundled).unwrap();
+        fs::create_dir_all(&custom).unwrap();
+
+        assert_eq!(
+            resolve_restart_builtins_override(&data_dir, &bundled),
+            None,
+            "自动释放目录 bundled_assets 不得跨升级透传，否则新版 zf 不会刷新内嵌官方插件"
+        );
+        assert_eq!(
+            resolve_restart_builtins_override(&data_dir, &custom),
+            Some(custom.as_path()),
+            "外部显式 builtins 目录应正常透传"
+        );
+        assert_eq!(
+            resolve_restart_builtins_override(&data_dir, &dir.path().join("missing")),
+            None
+        );
     }
 }

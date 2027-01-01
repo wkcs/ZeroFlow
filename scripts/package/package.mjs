@@ -18,6 +18,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 
 import { buildPlugins } from "../build-plugins.mjs";
 
@@ -370,7 +371,107 @@ function formatBytes(bytes) {
   return `${bytes} B`;
 }
 
-function collectInstallers({ bundleDir, platform, target, version, outDir, cliBinaryPath }) {
+function buildUstarHeader(entryPath, size, mode, mtimeSec) {
+  const header = Buffer.alloc(512, 0);
+  const nameBytes = Buffer.from(entryPath, "utf8");
+  if (nameBytes.length <= 100) {
+    nameBytes.copy(header, 0);
+  } else {
+    const splitIdx = entryPath.lastIndexOf("/");
+    const prefix = splitIdx > 0 ? entryPath.slice(0, splitIdx) : "";
+    const base = splitIdx > 0 ? entryPath.slice(splitIdx + 1) : entryPath;
+    if (Buffer.byteLength(prefix, "utf8") > 155 || Buffer.byteLength(base, "utf8") > 100) {
+      throw new Error(`tar 路径过长，超出 POSIX ustar 限制: ${entryPath}`);
+    }
+    header.write(base, 0, 100, "utf8");
+    header.write(prefix, 345, 155, "utf8");
+  }
+  header.write(`${mode.toString(8).padStart(7, "0")}\0`, 100, 8, "ascii");
+  header.write("0000000\0", 108, 8, "ascii");
+  header.write("0000000\0", 116, 8, "ascii");
+  header.write(`${size.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+  header.write(`${Math.floor(mtimeSec).toString(8).padStart(11, "0")}\0`, 136, 12, "ascii");
+  header.fill(0x20, 148, 156);
+  header.write("0", 156, 1, "ascii");
+  header.write("ustar\0", 257, 6, "ascii");
+  header.write("00", 263, 2, "ascii");
+  let sum = 0;
+  for (let i = 0; i < 512; i += 1) {
+    sum += header[i];
+  }
+  header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+  return header;
+}
+
+function appendUstarFile(chunks, relPosixPath, dataBuf, mode, mtimeSec) {
+  chunks.push(buildUstarHeader(relPosixPath, dataBuf.length, mode, mtimeSec));
+  chunks.push(dataBuf);
+  const rem = dataBuf.length % 512;
+  if (rem !== 0) {
+    chunks.push(Buffer.alloc(512 - rem, 0));
+  }
+}
+
+/**
+ * 将已暂存的普通动态插件目录（`zf-plugins/`）打包为跨平台确定性 POSIX `.tar.gz`，
+ * 并在归档根目录附加 `.bundle-meta`，供桌面端连接 SSH/WSL 远端时免编译自动下载安装与更新。
+ */
+export function packPluginsTarGz({ stageDir, outFile, version, target }) {
+  const pluginDirs = fs
+    .readdirSync(stageDir, { withFileTypes: true })
+    .filter((ent) => ent.isDirectory() && !ent.name.startsWith("."))
+    .map((ent) => ent.name)
+    .sort((a, b) => a.localeCompare(b));
+
+  const chunks = [];
+  const nowSec = Math.floor(Date.now() / 1000);
+  const metaContent = `version=${version}\ntarget=${target}\nplugins=${pluginDirs.join(",")}\n`;
+  appendUstarFile(chunks, ".bundle-meta", Buffer.from(metaContent, "utf8"), 0o644, nowSec);
+
+  const walk = (dir, prefix) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+    for (const ent of entries) {
+      if (ent.name.startsWith(".") || ent.isSymbolicLink()) continue;
+      const full = path.join(dir, ent.name);
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        walk(full, rel);
+      } else if (ent.isFile()) {
+        const data = fs.readFileSync(full);
+        const mode =
+          rel.includes("/lib/") ||
+          rel.endsWith(".so") ||
+          rel.endsWith(".dylib") ||
+          rel.endsWith(".dll")
+            ? 0o755
+            : 0o644;
+        appendUstarFile(chunks, rel, data, mode, nowSec);
+      }
+    }
+  };
+
+  for (const pname of pluginDirs) {
+    walk(path.join(stageDir, pname), pname);
+  }
+
+  chunks.push(Buffer.alloc(1024, 0));
+  const gz = gzipSync(Buffer.concat(chunks), { level: 9 });
+  fs.mkdirSync(path.dirname(outFile), { recursive: true });
+  fs.writeFileSync(outFile, gz);
+  return outFile;
+}
+
+function collectInstallers({
+  bundleDir,
+  platform,
+  target,
+  version,
+  outDir,
+  cliBinaryPath,
+  pluginsStageDir,
+}) {
   const platformOutDir = path.join(outDir, `${platform}-${target}`);
   fs.rmSync(platformOutDir, { recursive: true, force: true });
   fs.mkdirSync(platformOutDir, { recursive: true });
@@ -400,6 +501,19 @@ function collectInstallers({ bundleDir, platform, target, version, outDir, cliBi
     copyFileOverwrite(cliBinaryPath, cliDst);
     ensureExecutable(cliDst);
     collected.push(cliDst);
+  }
+
+  // 同步归集同架构预编译自带动态插件包（.tar.gz），供连接 SSH/WSL 远端时自动下载安装与更新
+  if (pluginsStageDir && fs.existsSync(pluginsStageDir)) {
+    const pluginsArchiveName = `zf-plugins-${version}-${target}.tar.gz`;
+    const pluginsArchiveDst = path.join(platformOutDir, pluginsArchiveName);
+    packPluginsTarGz({
+      stageDir: pluginsStageDir,
+      outFile: pluginsArchiveDst,
+      version,
+      target,
+    });
+    collected.push(pluginsArchiveDst);
   }
 
   if (collected.length === 0) {
@@ -550,6 +664,7 @@ function main() {
     version,
     outDir: opts.outDir,
     cliBinaryPath,
+    pluginsStageDir: opts.includePlugins ? PLUGINS_STAGE_DIR : null,
   });
 
   console.log("\n=== 打包完成 ===");
@@ -564,9 +679,11 @@ function main() {
   }
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(`\n[打包失败] ${err.message}`);
-  process.exit(1);
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    main();
+  } catch (err) {
+    console.error(`\n[打包失败] ${err.message}`);
+    process.exit(1);
+  }
 }

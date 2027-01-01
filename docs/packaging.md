@@ -8,11 +8,11 @@
 
 打包流程会自动内嵌已构建前端（`apps/desktop/dist`）、官方内置资产（`builtins/` 与 `official-plugins/`，运行时自动释放至 `$ZEROFLOW_HOME/bundled_assets/`）、同版本 `zf` CLI sidecar（随安装包释放到应用可执行文件同级目录，无需额外配置即可供 MCP、Hook 与远端连接调用），以及同目标架构的全部普通动态插件（`plugins/` 下的运行时适配器、市场源、通知器等 cdylib，随安装包释放到 `zf-plugins/` 目录，首次启动时由宿主自动同步到 `$ZEROFLOW_HOME/plugins/`，无需再手工执行 `build-plugins.mjs --sync-home`）。
 
-| 平台 | 支持架构 | 默认安装包格式 | 独立 CLI 产物 |
+| 平台 | 支持架构 | 默认安装包格式 | 独立 CLI 与远端插件包 |
 | --- | --- | --- | --- |
-| **macOS** | Apple Silicon (`aarch64-apple-darwin`) / Intel (`x86_64-apple-darwin`) / Universal (`universal-apple-darwin`) | `.dmg`、`.app` | `zf-<version>-<target>` |
-| **Windows** | x64 (`x86_64-pc-windows-msvc`) / ARM64 (`aarch64-pc-windows-msvc`) | NSIS (`-setup.exe`，默认当前用户免 UAC 安装，内置简中/英文)、WiX (`.msi`) | `zf-<version>-<target>.exe` |
-| **Linux** | x64 (`x86_64-unknown-linux-gnu`) / ARM64 (`aarch64-unknown-linux-gnu`) | `.deb`、`.rpm`、`.AppImage` | `zf-<version>-<target>` |
+| **macOS** | Apple Silicon (`aarch64-apple-darwin`) / Intel (`x86_64-apple-darwin`) / Universal (`universal-apple-darwin`) | `.dmg`、`.app` | `zf-<version>-<target>`、`zf-plugins-<version>-<target>.tar.gz` |
+| **Windows** | x64 (`x86_64-pc-windows-msvc`) / ARM64 (`aarch64-pc-windows-msvc`) | NSIS (`-setup.exe`，默认当前用户免 UAC 安装，内置简中/英文)、WiX (`.msi`) | `zf-<version>-<target>.exe`、`zf-plugins-<version>-<target>.tar.gz` |
+| **Linux** | x64 (`x86_64-unknown-linux-gnu`) / ARM64 (`aarch64-unknown-linux-gnu`) | `.deb`、`.rpm`、`.AppImage` | `zf-<version>-<target>`、`zf-plugins-<version>-<target>.tar.gz` |
 
 所有产物统一归集到 `release-artifacts/<platform>-<target>/`，并自动生成 `SHA256SUMS.txt` 校验文件。
 

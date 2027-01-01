@@ -8,6 +8,7 @@ pub mod deployer;
 pub mod discovery;
 pub mod manager;
 pub mod model;
+pub mod plugins_deployer;
 pub mod ssh_wsl;
 pub mod store;
 pub mod tunnel;

@@ -24,7 +24,7 @@ const MAX_CTL_SOCKET_PATH_BYTES: usize = 86;
 const MAX_CTL_SOCKET_PATH_BYTES: usize = 90;
 
 /// 远端执行前统一清理的本地 ZeroFlow 环境变量列表，避免本地配置污染远端。
-const LOCAL_ZF_ENV_VARS: &str = "USERPROFILE ZEROFLOW_HOME ZEROFLOW_BUILTINS_ROOT ZEROFLOW_AGENTS_SKILLS_DIR ZEROFLOW_CONTRACTS_DIR ZF_BIN ZF_SOCKET ZF_RUN_TOKEN";
+pub(crate) const LOCAL_ZF_ENV_VARS: &str = "USERPROFILE ZEROFLOW_HOME ZEROFLOW_BUILTINS_ROOT ZEROFLOW_AGENTS_SKILLS_DIR ZEROFLOW_CONTRACTS_DIR ZEROFLOW_BUNDLED_PLUGINS_DIR ZEROFLOW_PLUGINS_DIR ZEROFLOW_PLUGIN_SDK_ENTRY ZF_BIN ZF_SOCKET ZF_RUN_TOKEN";
 
 /// `zf serve --info` 扩展探针 JSON 的解析结果（所有新增字段均可缺省以兼容旧版远端二进制）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,6 +32,7 @@ pub struct ParsedProbeInfo {
     pub protocol: Option<u32>,
     pub version: Option<String>,
     pub build_id: Option<String>,
+    pub target: Option<String>,
     pub supports_attach: bool,
     pub daemon_running: bool,
     pub daemon_pid: Option<u32>,
@@ -39,7 +40,7 @@ pub struct ParsedProbeInfo {
     pub has_prev_backup: bool,
 }
 
-/// 远端探活完整输出（包含工具链检查与 `zf serve --info` 元数据）。
+/// 远端探活完整输出（包含工具链检查、`zf serve --info` 元数据及自带动态插件状态）。
 #[derive(Debug, Clone)]
 pub struct ProbeOutcome {
     pub os: String,
@@ -51,11 +52,17 @@ pub struct ProbeOutcome {
     pub zf_version: Option<String>,
     pub zf_protocol: Option<u32>,
     pub zf_build_id: Option<String>,
+    pub zf_target: Option<String>,
     pub supports_attach: bool,
     pub daemon_running: bool,
     pub daemon_pid: Option<u32>,
     pub binary_path: Option<String>,
     pub has_prev_backup: bool,
+    pub remote_plugins_dir: Option<String>,
+    pub remote_plugins_version: Option<String>,
+    pub remote_plugins_fingerprint: Option<String>,
+    pub remote_plugins_target: Option<String>,
+    pub remote_plugins_names: Vec<String>,
     pub has_cargo: bool,
     pub has_tar: bool,
     pub has_curl: bool,
@@ -460,6 +467,12 @@ pub fn parse_probe_info_json(raw_info: &str) -> ParsedProbeInfo {
             .get("build_id")
             .and_then(|v| v.as_str())
             .map(ToString::to_string),
+        target: val
+            .get("target")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
         supports_attach: val
             .get("supports_attach")
             .and_then(|v| v.as_bool())
@@ -618,13 +631,13 @@ pub(crate) fn merge_has_prev_backup(info_has_prev: bool, probe_has_prev_fallback
     info_has_prev || probe_has_prev_fallback
 }
 
-/// 探测远端主机环境并按优先级定位可用的 `zf` 二进制及守护进程状态。
-pub async fn probe_remote(host: &HostRecord, data_dir: &Path) -> Result<ProbeOutcome> {
-    let explicit_bin = validate_remote_binary_path(host.remote_binary_path.as_deref())?
+/// 构造远端环境探活 POSIX Shell 脚本（同时探测 `zf` 二进制与自带动态插件状态）。
+pub fn build_probe_remote_script(remote_binary_path: Option<&str>) -> Result<String> {
+    let explicit_bin = validate_remote_binary_path(remote_binary_path)?
         .map(posix_shell_quote)
         .unwrap_or_else(|| "''".to_string());
 
-    let probe_script = format!(
+    Ok(format!(
         r#"
 unset {LOCAL_ZF_ENV_VARS}
 export PATH="$HOME/.zeroflow-server/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
@@ -672,16 +685,61 @@ if [ -z "$FOUND" ]; then
 fi
 HAS_PREV=0
 if [ -n "$FOUND" ] && [ -f "$FOUND.prev" ]; then HAS_PREV=1; fi
+PDIR=""
+if [ -n "$FOUND" ]; then
+  FDIR=$(dirname -- "$FOUND")
+  if [ -d "$FDIR/zf-plugins" ]; then
+    PDIR="$FDIR/zf-plugins"
+  elif [ -d "$FDIR/../zf-plugins" ]; then
+    PDIR="$FDIR/../zf-plugins"
+  fi
+fi
+if [ -z "$PDIR" ] && [ -d "$HOME/.zeroflow-server/zf-plugins" ]; then
+  PDIR="$HOME/.zeroflow-server/zf-plugins"
+fi
+PVER=""
+PFP=""
+PTGT=""
+PNAMES=""
+if [ -n "$PDIR" ] && [ -d "$PDIR" ]; then
+  if [ -f "$PDIR/.bundle-meta" ]; then
+    PVER=$(awk -F= '$1=="version"{{print $2; exit}}' "$PDIR/.bundle-meta" 2>/dev/null | tr -d '\r' || true)
+    PFP=$(awk -F= '$1=="fingerprint"{{print $2; exit}}' "$PDIR/.bundle-meta" 2>/dev/null | tr -d '\r' || true)
+    PTGT=$(awk -F= '$1=="target"{{print $2; exit}}' "$PDIR/.bundle-meta" 2>/dev/null | tr -d '\r' || true)
+  fi
+  for d in "$PDIR"/*; do
+    [ -d "$d" ] || continue
+    [ -f "$d/zpf.toml" ] || continue
+    bname=$(basename -- "$d")
+    has_lib=0
+    for f in "$d/lib/"*.so "$d/lib/"*.dylib "$d/lib/"*.dll; do
+      if [ -f "$f" ]; then has_lib=1; break; fi
+    done
+    if [ "$has_lib" -eq 1 ]; then
+      if [ -z "$PNAMES" ]; then PNAMES="$bname"; else PNAMES="$PNAMES,$bname"; fi
+    fi
+  done
+fi
 echo "{PROBE_PREFIX}CHECKED=$CHECKED"
 echo "{PROBE_PREFIX}ZF_BIN=$FOUND"
 echo "{PROBE_PREFIX}ZF_INFO=$INFO"
 echo "{PROBE_PREFIX}HAS_PREV=$HAS_PREV"
+echo "{PROBE_PREFIX}PLUGINS_DIR=$PDIR"
+echo "{PROBE_PREFIX}PLUGINS_VERSION=$PVER"
+echo "{PROBE_PREFIX}PLUGINS_FINGERPRINT=$PFP"
+echo "{PROBE_PREFIX}PLUGINS_TARGET=$PTGT"
+echo "{PROBE_PREFIX}PLUGINS_NAMES=$PNAMES"
 echo "{PROBE_PREFIX}HAS_CARGO=$(command -v cargo >/dev/null 2>&1 && echo 1 || echo 0)"
 echo "{PROBE_PREFIX}HAS_TAR=$(command -v tar >/dev/null 2>&1 && echo 1 || echo 0)"
 echo "{PROBE_PREFIX}HAS_CURL=$((command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1) && echo 1 || echo 0)"
 echo "{PROBE_PREFIX}HAS_CC=$((command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1) && echo 1 || echo 0)"
 "#
-    );
+    ))
+}
+
+/// 探测远端主机环境并按优先级定位可用的 `zf` 二进制及守护进程状态。
+pub async fn probe_remote(host: &HostRecord, data_dir: &Path) -> Result<ProbeOutcome> {
+    let probe_script = build_probe_remote_script(host.remote_binary_path.as_deref())?;
 
     let mut cmd = build_remote_shell_command(host, data_dir, &probe_script)?;
     cmd.stdin(Stdio::null())
@@ -713,6 +771,11 @@ echo "{PROBE_PREFIX}HAS_CC=$((command -v cc >/dev/null 2>&1 || command -v gcc >/
     let mut zf_binary: Option<String> = None;
     let mut zf_info_raw: Option<String> = None;
     let mut has_prev_fallback = false;
+    let mut remote_plugins_dir: Option<String> = None;
+    let mut remote_plugins_version: Option<String> = None;
+    let mut remote_plugins_fingerprint: Option<String> = None;
+    let mut remote_plugins_target: Option<String> = None;
+    let mut remote_plugins_names: Vec<String> = Vec::new();
     let mut has_cargo = false;
     let mut has_tar = false;
     let mut has_curl = false;
@@ -733,6 +796,26 @@ echo "{PROBE_PREFIX}HAS_CC=$((command -v cc >/dev/null 2>&1 || command -v gcc >/
                     "ZF_BIN" if !val.is_empty() => zf_binary = Some(val.to_string()),
                     "ZF_INFO" if !val.is_empty() => zf_info_raw = Some(val.to_string()),
                     "HAS_PREV" => has_prev_fallback = val == "1",
+                    "PLUGINS_DIR" if !val.is_empty() => remote_plugins_dir = Some(val.to_string()),
+                    "PLUGINS_VERSION" if !val.is_empty() => {
+                        remote_plugins_version = Some(val.to_string())
+                    }
+                    "PLUGINS_FINGERPRINT" if !val.is_empty() => {
+                        remote_plugins_fingerprint = Some(val.to_string())
+                    }
+                    "PLUGINS_TARGET" if !val.is_empty() => {
+                        remote_plugins_target = Some(val.to_string())
+                    }
+                    "PLUGINS_NAMES" if !val.is_empty() => {
+                        remote_plugins_names = val
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect();
+                        remote_plugins_names.sort();
+                        remote_plugins_names.dedup();
+                    }
                     "HAS_CARGO" => has_cargo = val == "1",
                     "HAS_TAR" => has_tar = val == "1",
                     "HAS_CURL" => has_curl = val == "1",
@@ -781,11 +864,17 @@ echo "{PROBE_PREFIX}HAS_CC=$((command -v cc >/dev/null 2>&1 || command -v gcc >/
         zf_version: parsed_info.version,
         zf_protocol: parsed_info.protocol,
         zf_build_id: parsed_info.build_id,
+        zf_target: parsed_info.target,
         supports_attach: parsed_info.supports_attach,
         daemon_running: parsed_info.daemon_running,
         daemon_pid: parsed_info.daemon_pid,
         binary_path: parsed_info.binary_path,
         has_prev_backup: merge_has_prev_backup(parsed_info.has_prev_backup, has_prev_fallback),
+        remote_plugins_dir,
+        remote_plugins_version,
+        remote_plugins_fingerprint,
+        remote_plugins_target,
+        remote_plugins_names,
         has_cargo,
         has_tar,
         has_curl,
@@ -809,6 +898,10 @@ pub fn build_remote_attach_script(host: &HostRecord, remote_zf_bin: &str) -> Str
     format!(
         r#"unset {LOCAL_ZF_ENV_VARS}
 export PATH="$HOME/.zeroflow-server/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+BIN_DIR=$(dirname -- {quoted_bin})
+if [ ! -d "$BIN_DIR/zf-plugins" ] && [ ! -d "$BIN_DIR/../zf-plugins" ] && [ -d "$HOME/.zeroflow-server/zf-plugins" ]; then
+  export ZEROFLOW_BUNDLED_PLUGINS_DIR="$HOME/.zeroflow-server/zf-plugins"
+fi
 exec {quoted_bin} serve --attach{data_dir_arg}"#
     )
 }
@@ -994,6 +1087,7 @@ mod tests {
             "protocol": 2,
             "version": "0.5.0",
             "build_id": "abc123",
+            "target": "x86_64-unknown-linux-gnu",
             "supports_attach": true,
             "daemon_running": true,
             "daemon_pid": 4242,
@@ -1004,6 +1098,10 @@ mod tests {
         assert_eq!(parsed_v2.protocol, Some(2));
         assert_eq!(parsed_v2.version.as_deref(), Some("0.5.0"));
         assert_eq!(parsed_v2.build_id.as_deref(), Some("abc123"));
+        assert_eq!(
+            parsed_v2.target.as_deref(),
+            Some("x86_64-unknown-linux-gnu")
+        );
         assert!(parsed_v2.supports_attach);
         assert!(parsed_v2.daemon_running);
         assert_eq!(parsed_v2.daemon_pid, Some(4242));
@@ -1036,12 +1134,16 @@ mod tests {
             "ZEROFLOW_BUILTINS_ROOT",
             "ZEROFLOW_AGENTS_SKILLS_DIR",
             "ZEROFLOW_CONTRACTS_DIR",
+            "ZEROFLOW_BUNDLED_PLUGINS_DIR",
+            "ZEROFLOW_PLUGINS_DIR",
+            "ZEROFLOW_PLUGIN_SDK_ENTRY",
             "ZF_BIN",
             "ZF_SOCKET",
             "ZF_RUN_TOKEN",
         ] {
             assert!(script.contains(var), "attach 脚本必须清除环境变量 {var}");
         }
+        assert!(script.contains(r#"export ZEROFLOW_BUNDLED_PLUGINS_DIR="$HOME/.zeroflow-server/zf-plugins""#));
         assert!(script.contains("exec '/opt/zf bin/zf' serve --attach --data-dir '/data/zf remote'"));
         assert!(!script.contains("--stdio"));
     }

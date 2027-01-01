@@ -19,17 +19,15 @@ use zf_workbench::protocol::PROTOCOL_VERSION;
 
 use crate::discovery::discover_wsl_distros;
 use crate::model::{HostKind, HostRecord};
+use crate::plugins_deployer;
 pub use crate::ssh_wsl::validate_remote_binary_path;
 use crate::ssh_wsl::{
     build_remote_shell_command, build_remote_shell_command_compressed, posix_shell_quote,
-    probe_remote, ProbeOutcome,
+    probe_remote, ProbeOutcome, LOCAL_ZF_ENV_VARS,
 };
 
 /// 部署/编译进度实时日志回调。
 pub type LogCallback = Arc<dyn Fn(String) + Send + Sync>;
-
-/// 远端执行校验前统一清理的本地 ZeroFlow 环境变量列表。
-const LOCAL_ZF_ENV_VARS: &str = "USERPROFILE ZEROFLOW_HOME ZEROFLOW_BUILTINS_ROOT ZEROFLOW_AGENTS_SKILLS_DIR ZEROFLOW_CONTRACTS_DIR ZF_BIN ZF_SOCKET ZF_RUN_TOKEN";
 
 /// 返回本机缓存预编译远端 `zf` 二进制的期望路径。
 pub fn expected_local_binary_path(data_dir: &Path, os: &str, arch: &str) -> PathBuf {
@@ -149,8 +147,28 @@ pub fn find_local_server_binary(
         .map(|c| c.path)
 }
 
-/// 自动定位本机 ZeroFlow 与同级 ZeroPluginFW 源码根目录（完整支持 git worktree 场景）。
-pub fn resolve_local_source_roots() -> Option<(PathBuf, PathBuf)> {
+/// 本机可供远端无头编译的源码根目录定位结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSourceRoots {
+    pub zeroflow_root: PathBuf,
+    /// 仅当 `ZeroFlow/Cargo.toml` 使用本地路径引用 `ZeroPluginFW/crates/` 时非空；
+    /// 当 `Cargo.toml` 使用 GitHub `git = ...` 依赖时为 `None`，无需本机存在同级 `ZeroPluginFW` 目录。
+    pub zpf_root: Option<PathBuf>,
+}
+
+/// 判断 `ZeroFlow/Cargo.toml` 是否引用了本地 `ZeroPluginFW/crates/` 路径依赖。
+pub fn cargo_toml_requires_local_zpf(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        if let Some((lhs, rhs)) = line.split_once('=') {
+            lhs.trim().starts_with("zpf-") && rhs.contains("ZeroPluginFW/crates/")
+        } else {
+            false
+        }
+    })
+}
+
+/// 自动定位本机 ZeroFlow（及按需定位同级 ZeroPluginFW）源码根目录（完整支持 git worktree 与 GitHub git 依赖场景）。
+pub fn resolve_local_source_roots() -> Option<LocalSourceRoots> {
     let zf_candidates: Vec<PathBuf> = [
         std::env::var_os("ZEROFLOW_SOURCE_DIR")
             .filter(|v| !v.is_empty())
@@ -168,6 +186,14 @@ pub fn resolve_local_source_roots() -> Option<(PathBuf, PathBuf)> {
     let zf_root = zf_candidates
         .into_iter()
         .find(|p| p.join("Cargo.toml").is_file() && p.join("crates/zf-cli/Cargo.toml").is_file())?;
+
+    let raw_cargo = fs::read_to_string(zf_root.join("Cargo.toml")).ok()?;
+    if !cargo_toml_requires_local_zpf(&raw_cargo) {
+        return Some(LocalSourceRoots {
+            zeroflow_root: zf_root,
+            zpf_root: None,
+        });
+    }
 
     let mut zpf_candidates: Vec<PathBuf> = Vec::new();
     if let Some(env_zpf) = std::env::var_os("ZPF_ROOT").filter(|v| !v.is_empty()) {
@@ -199,7 +225,10 @@ pub fn resolve_local_source_roots() -> Option<(PathBuf, PathBuf)> {
         .into_iter()
         .find(|p| p.join("crates/zpf-kernel/Cargo.toml").is_file())?;
 
-    Some((zf_root, zpf_root))
+    Some(LocalSourceRoots {
+        zeroflow_root: zf_root,
+        zpf_root: Some(zpf_root),
+    })
 }
 
 /// 生成供远端无头编译使用的精简 `ZeroFlow/Cargo.toml`：
@@ -233,11 +262,11 @@ pub fn rewrite_headless_workspace_cargo_toml(raw: &str) -> String {
     joined
 }
 
-/// 将无头服务端所需源码（`ZeroFlow/` + `ZeroPluginFW/`）打包为纯内存 POSIX tar 流（跳过 target / node_modules / .git / desktop GUI）。
-pub fn pack_headless_source_tar(zeroflow_root: &Path, zpf_root: &Path) -> Result<Vec<u8>> {
+/// 将无头服务端所需源码（`ZeroFlow/` + 可选 `ZeroPluginFW/`）打包为纯内存 POSIX tar 流（跳过 target / node_modules / .git / desktop GUI）。
+pub fn pack_headless_source_tar(zeroflow_root: &Path, zpf_root: Option<&Path>) -> Result<Vec<u8>> {
     let mut builder = tar::Builder::new(Vec::new());
 
-    // 1. ZeroFlow 根 Cargo.toml（剔除 desktop 成员）与 Cargo.lock
+    // 1. ZeroFlow 根 Cargo.toml（剔除 desktop 成员）、Cargo.lock 与 LICENSE
     let raw_cargo = fs::read_to_string(zeroflow_root.join("Cargo.toml"))
         .context("读取 ZeroFlow/Cargo.toml 失败")?;
     let headless_cargo = rewrite_headless_workspace_cargo_toml(&raw_cargo);
@@ -246,6 +275,11 @@ pub fn pack_headless_source_tar(zeroflow_root: &Path, zpf_root: &Path) -> Result
     let lock_path = zeroflow_root.join("Cargo.lock");
     if lock_path.is_file() {
         append_file(&mut builder, "ZeroFlow/Cargo.lock", &lock_path)?;
+    }
+
+    let license_path = zeroflow_root.join("LICENSE");
+    if license_path.is_file() {
+        append_file(&mut builder, "ZeroFlow/LICENSE", &license_path)?;
     }
 
     // 2. ZeroFlow 核心目录（contracts / builtins / official-plugins / crates / plugins）
@@ -262,14 +296,16 @@ pub fn pack_headless_source_tar(zeroflow_root: &Path, zpf_root: &Path) -> Result
         }
     }
 
-    // 3. 同级 ZeroPluginFW 核心 crates
-    let zpf_cargo = zpf_root.join("Cargo.toml");
-    if zpf_cargo.is_file() {
-        append_file(&mut builder, "ZeroPluginFW/Cargo.toml", &zpf_cargo)?;
-    }
-    let zpf_crates = zpf_root.join("crates");
-    if zpf_crates.is_dir() {
-        append_dir_filtered(&mut builder, &zpf_crates, "ZeroPluginFW/crates")?;
+    // 3. 可选同级 ZeroPluginFW 核心 crates（仅在使用本地路径依赖时打包）
+    if let Some(zpf_root) = zpf_root {
+        let zpf_cargo = zpf_root.join("Cargo.toml");
+        if zpf_cargo.is_file() {
+            append_file(&mut builder, "ZeroPluginFW/Cargo.toml", &zpf_cargo)?;
+        }
+        let zpf_crates = zpf_root.join("crates");
+        if zpf_crates.is_dir() {
+            append_dir_filtered(&mut builder, &zpf_crates, "ZeroPluginFW/crates")?;
+        }
     }
 
     let bytes = builder.into_inner().context("封装源码 tar 流失败")?;
@@ -768,29 +804,18 @@ pub async fn download_binary_from_url_on_remote(
     .await
 }
 
-/// 将轻量服务端源码流式同步到远端 `~/.zeroflow-server/src/` 并实时直播编译安装。
-pub async fn sync_and_build_on_remote(
+/// 将内存中的无头源码 tar 流式上传并解压至远端 `~/.zeroflow-server/src/`（供服务端与插件编译共用）。
+pub(crate) async fn upload_source_tar_to_remote(
     host: &HostRecord,
     data_dir: &Path,
-    zeroflow_root: &Path,
-    zpf_root: &Path,
-    install_rustup_first: bool,
+    tar_bytes: &[u8],
     log: &LogCallback,
-) -> Result<String> {
-    let validated_remote = validate_remote_binary_path(host.remote_binary_path.as_deref())?;
-    log("[AutoInstall] 正在打包轻量 ZeroFlow 无头服务端源码（自动跳过桌面 GUI/Tauri）…".into());
-    let zf_r = zeroflow_root.to_path_buf();
-    let zpf_r = zpf_root.to_path_buf();
-    let tar_bytes = tokio::task::spawn_blocking(move || pack_headless_source_tar(&zf_r, &zpf_r))
-        .await
-        .map_err(|e| anyhow::anyhow!("打包源码任务异常: {e}"))??;
-
+) -> Result<()> {
     let mb = tar_bytes.len() as f64 / (1024.0 * 1024.0);
     log(format!(
         "[AutoInstall] 源码包准备完成（{mb:.2} MB），正在传输至远端 ~/.zeroflow-server/src/ …"
     ));
 
-    // 1. 流式上传并解压源码包到远端（stdin 写入与 stdout/stderr 排空及 wait 整体受单一超时约束）
     let extract_script = r#"
 set -e
 rm -rf -- "$HOME/.zeroflow-server/src"
@@ -822,7 +847,7 @@ tar -xf - -C "$HOME/.zeroflow-server/src"
     let upload_res = tokio::time::timeout(Duration::from_secs(120), async {
         let write_fut = async {
             let mut err: Option<std::io::Error> = None;
-            if let Err(e) = stdin.write_all(&tar_bytes).await {
+            if let Err(e) = stdin.write_all(tar_bytes).await {
                 err = Some(e);
             } else if let Err(e) = stdin.shutdown().await {
                 err = Some(e);
@@ -869,9 +894,31 @@ tar -xf - -C "$HOME/.zeroflow-server/src"
     if let Some(e) = upload_write_err {
         bail!("上传源码包写入中断：{e}");
     }
-    log("[AutoInstall] 源码同步完成，开始在远端编译安装 `zf` 服务端（首次编译约需 1-3 分钟，后续同架构机器将自动复用缓存秒装）…".into());
+    Ok(())
+}
 
-    // 2. 可选自动安装 minimal rustup + 编译 release 版 `zf` 并经校验与备份后原子替换
+/// 将轻量服务端源码流式同步到远端 `~/.zeroflow-server/src/` 并实时直播编译安装 `zf` 与全部自带动态插件。
+pub async fn sync_and_build_on_remote(
+    host: &HostRecord,
+    data_dir: &Path,
+    sources: &LocalSourceRoots,
+    install_rustup_first: bool,
+    log: &LogCallback,
+) -> Result<String> {
+    let validated_remote = validate_remote_binary_path(host.remote_binary_path.as_deref())?;
+    log("[AutoInstall] 正在打包轻量 ZeroFlow 无头服务端源码（自动跳过桌面 GUI/Tauri）…".into());
+    let zf_r = sources.zeroflow_root.clone();
+    let zpf_r = sources.zpf_root.clone();
+    let tar_bytes =
+        tokio::task::spawn_blocking(move || pack_headless_source_tar(&zf_r, zpf_r.as_deref()))
+            .await
+            .map_err(|e| anyhow::anyhow!("打包源码任务异常: {e}"))??;
+
+    // 1. 流式上传并解压源码包到远端
+    upload_source_tar_to_remote(host, data_dir, &tar_bytes, log).await?;
+    log("[AutoInstall] 源码同步完成，开始在远端编译安装 `zf` 服务端与自带动态插件（首次编译约需 2-4 分钟，后续同架构机器将自动复用缓存秒装）…".into());
+
+    // 2. 可选自动安装 minimal rustup + 编译 release 版 `zf` + 编译全部自带普通动态插件并原子替换
     let rustup_step = if install_rustup_first {
         r#"
 if ! command -v cargo >/dev/null 2>&1; then
@@ -885,6 +932,7 @@ fi
     };
     let vars = remote_bin_tmp_vars_block(validated_remote);
     let swap = verify_and_atomic_swap_block(validated_remote);
+    let plugins_build = plugins_deployer::build_plugins_build_steps_shell_snippet();
 
     let build_script = format!(
         r#"
@@ -917,6 +965,7 @@ mkdir -p -- "$BIN_DIR"
 trap 'rm -f -- "$TMP" ${{PREV:+"$PREV.new.$$"}}' EXIT HUP INT TERM
 cp -f -- "$CARGO_TARGET_DIR/release/zf" "$TMP"
 {swap}
+{plugins_build}
 echo "$INFO"
 echo "@@ZF_INSTALLED@@$BIN"
 "#
@@ -926,7 +975,7 @@ echo "@@ZF_INSTALLED@@$BIN"
         host,
         data_dir,
         &build_script,
-        Duration::from_secs(900),
+        Duration::from_secs(1200),
         "[Build]",
         log,
     )
@@ -1070,13 +1119,12 @@ pub async fn pull_binary_to_local_cache(
     None
 }
 
-/// Windows 宿主机连接无 `cargo` 的 Linux SSH 远端时，尝试自动借用本机已装有 `cargo` 的 WSL 发行版编译同架构 `zf` 并缓存。
+/// Windows 宿主机连接无 `cargo` 的 Linux SSH 远端时，尝试自动借用本机已装有 `cargo` 的 WSL 发行版编译同架构 `zf` 与自带插件并缓存。
 pub async fn try_build_via_local_wsl_for_linux_ssh(
     data_dir: &Path,
     target_os: &str,
     target_arch: &str,
-    zeroflow_root: &Path,
-    zpf_root: &Path,
+    sources: &LocalSourceRoots,
     log: &LogCallback,
 ) -> Option<PathBuf> {
     if target_os != "linux" || !cfg!(windows) {
@@ -1148,17 +1196,25 @@ pub async fn try_build_via_local_wsl_for_linux_ssh(
             )
             .await
             {
+                let _ = plugins_deployer::sync_wsl_plugins_to_local_cache_if_needed(
+                    &wsl_host,
+                    &wsl_probe,
+                    data_dir,
+                    target_os,
+                    target_arch,
+                    log,
+                )
+                .await;
                 return Some(cached);
             }
         }
         if wsl_probe.has_cargo && wsl_probe.has_tar {
             log(format!(
-                "[AutoInstall] 远端 SSH 缺少 cargo，自动借用本机 WSL ({}) 编译 {target_os}/{target_arch} 版 zf 后上传…",
+                "[AutoInstall] 远端 SSH 缺少 cargo，自动借用本机 WSL ({}) 编译 {target_os}/{target_arch} 版 zf 与自带插件后上传…",
                 distro.name
             ));
             if let Ok(built_bin) =
-                sync_and_build_on_remote(&wsl_host, data_dir, zeroflow_root, zpf_root, false, log)
-                    .await
+                sync_and_build_on_remote(&wsl_host, data_dir, sources, false, log).await
             {
                 if let Some(cached) = pull_binary_to_local_cache(
                     &wsl_host,
@@ -1170,6 +1226,15 @@ pub async fn try_build_via_local_wsl_for_linux_ssh(
                 )
                 .await
                 {
+                    let _ = plugins_deployer::sync_wsl_plugins_to_local_cache_if_needed(
+                        &wsl_host,
+                        &wsl_probe,
+                        data_dir,
+                        target_os,
+                        target_arch,
+                        log,
+                    )
+                    .await;
                     return Some(cached);
                 }
             }
@@ -1179,7 +1244,7 @@ pub async fn try_build_via_local_wsl_for_linux_ssh(
     None
 }
 
-async fn run_streaming_remote_script(
+pub(crate) async fn run_streaming_remote_script(
     host: &HostRecord,
     data_dir: &Path,
     script: &str,
@@ -1360,11 +1425,17 @@ mod tests {
             zf_version: Some("0.1.0".into()),
             zf_protocol: protocol,
             zf_build_id: None,
+            zf_target: None,
             supports_attach: attach,
             daemon_running: false,
             daemon_pid: None,
             binary_path: None,
             has_prev_backup: false,
+            remote_plugins_dir: None,
+            remote_plugins_version: None,
+            remote_plugins_fingerprint: None,
+            remote_plugins_target: None,
+            remote_plugins_names: Vec::new(),
             has_cargo: true,
             has_tar: true,
             has_curl: true,
@@ -1445,7 +1516,7 @@ mod tests {
         // 制造指向自身父目录的循环符号链接
         symlink(&zf_root, zf_root.join("crates/demo/loop-link")).unwrap();
 
-        let bytes = pack_headless_source_tar(&zf_root, &zpf_root).unwrap();
+        let bytes = pack_headless_source_tar(&zf_root, Some(&zpf_root)).unwrap();
         let mut archive = tar::Archive::new(bytes.as_slice());
         let entries: Vec<String> = archive
             .entries()
@@ -1568,17 +1639,31 @@ zpf-ext = { version = "0.1.0", path = "/Users/dev/ZeroPluginFW/crates/zpf-ext" }
     }
 
     #[test]
+    fn cargo_toml_requires_local_zpf_distinguishes_git_vs_local_path() {
+        let git_cargo = r#"[workspace.dependencies]
+zpf-kernel = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
+"#;
+        assert!(!cargo_toml_requires_local_zpf(git_cargo));
+
+        let local_cargo = r#"[workspace.dependencies]
+zpf-kernel = { path = "../ZeroPluginFW/crates/zpf-kernel" }
+"#;
+        assert!(cargo_toml_requires_local_zpf(local_cargo));
+    }
+
+    #[test]
     fn packs_headless_source_tar_successfully() {
-        if let Some((zf_root, zpf_root)) = resolve_local_source_roots() {
-            let tar_bytes = pack_headless_source_tar(&zf_root, &zpf_root).unwrap();
-            assert!(
-                tar_bytes.len() > 100_000,
-                "tar bundle should contain workspace source"
-            );
-            assert!(
-                tar_bytes.len() < 25 * 1024 * 1024,
-                "tar bundle should skip target/ and node_modules/"
-            );
-        }
+        let sources = resolve_local_source_roots()
+            .expect("当前仓库（含 GitHub git 依赖的 ZeroPluginFW）必须能定位本地源码根");
+        let tar_bytes =
+            pack_headless_source_tar(&sources.zeroflow_root, sources.zpf_root.as_deref()).unwrap();
+        assert!(
+            tar_bytes.len() > 100_000,
+            "tar bundle should contain workspace source"
+        );
+        assert!(
+            tar_bytes.len() < 25 * 1024 * 1024,
+            "tar bundle should skip target/ and node_modules/"
+        );
     }
 }

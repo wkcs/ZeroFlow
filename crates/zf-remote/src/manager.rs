@@ -44,7 +44,7 @@ use crate::model::{
 };
 use crate::ssh_wsl::{
     build_remote_shell_command, close_control_master, posix_shell_quote, probe_remote,
-    spawn_remote_attach, validate_remote_binary_path, ProbeOutcome,
+    spawn_remote_attach, validate_remote_binary_path, ProbeOutcome, LOCAL_ZF_ENV_VARS,
 };
 use crate::store::HostConfigStore;
 use crate::tunnel::{validate_forward_target, ActiveForwardDto, TunnelManager, TunnelTarget};
@@ -103,8 +103,6 @@ const REMOTE_SHELL_RESTART_TIMEOUT_SECS: u64 = 20;
 /// 升级重启检测到仍为旧 PID 时的重连退避间隔与剩余窗口安全余量。
 const STALE_PID_RETRY_SLEEP: Duration = Duration::from_millis(350);
 const STALE_PID_RETRY_MARGIN: Duration = Duration::from_millis(400);
-/// 远端执行重启脚本前需清理的本地 ZeroFlow 环境变量列表（与 `ssh_wsl` 保持一致）。
-const LOCAL_ZF_ENV_VARS: &str = "USERPROFILE ZEROFLOW_HOME ZEROFLOW_BUILTINS_ROOT ZEROFLOW_AGENTS_SKILLS_DIR ZEROFLOW_CONTRACTS_DIR ZF_BIN ZF_SOCKET ZF_RUN_TOKEN";
 /// 广播事件总线默认缓冲容量。
 const EVENT_BUS_CAPACITY: usize = 512;
 
@@ -1155,7 +1153,8 @@ impl HostManager {
         let log_cb = self.make_slot_log_callback(&slot);
 
         // 2 & 3. 部署并原子替换远端 `zf`（显式 `local_bin` 直接上传；未指定时走统一四级部署/源码编译管线并自动清理过期 v1 缓存）
-        let deploy_res: Result<String, String> = match local_bin {
+        let mut upgrade_probe: Option<ProbeOutcome> = None;
+        let deploy_res: Result<BinaryDeployOutcome, String> = match local_bin {
             Some(p) => {
                 if !p.is_file() {
                     Err(format!("指定的本地二进制文件不存在：{}", p.display()))
@@ -1171,6 +1170,10 @@ impl HostManager {
                     }
                     deployer::upgrade_remote_binary_atomic(&host, &self.data_dir, p, &log_cb)
                         .await
+                        .map(|binary_path| BinaryDeployOutcome {
+                            binary_path,
+                            plugins_deployed: false,
+                        })
                         .map_err(|e| format!("{ERR_DEPLOY_FAILED}: {e}"))
                 }
             }
@@ -1195,7 +1198,7 @@ impl HostManager {
                                 has_sources,
                             );
                         });
-                        deploy_remote_binary_pipeline(
+                        let res = deploy_remote_binary_pipeline(
                             self,
                             &slot,
                             &host,
@@ -1205,15 +1208,17 @@ impl HostManager {
                             &log_cb,
                         )
                         .await
-                        .map_err(|f| format!("{}: {}", f.code, f.message))
+                        .map_err(|f| format!("{}: {}", f.code, f.message));
+                        upgrade_probe = Some(probe);
+                        res
                     }
                     Err(e) => Err(format!("升级前探测远端平台失败：{e}")),
                 }
             }
         };
 
-        let deployed_path = match deploy_res {
-            Ok(path) => path,
+        let deployed = match deploy_res {
+            Ok(outcome) => outcome,
             Err(err_msg) => {
                 log_cb(format!("[Upgrade] {err_msg}"));
                 let still_connected = slot.active.lock().await.is_some();
@@ -1223,6 +1228,44 @@ impl HostManager {
                 return Err(err_msg);
             }
         };
+        let deployed_path = deployed.binary_path;
+
+        // 3.5 若本轮升级尚未随源码编译一并更新自带动态插件，则同步刷新远端自带插件后再重启守护进程
+        if !deployed.plugins_deployed {
+            let probe_for_plugins = match upgrade_probe {
+                Some(p) => Some(p),
+                None => probe_remote(&host, &self.data_dir).await.ok(),
+            };
+            if let Some(ref p) = probe_for_plugins {
+                let allow_rustup = slot.allow_rustup_install.load(Ordering::SeqCst);
+                match crate::plugins_deployer::ensure_remote_bundled_plugins(
+                    &host,
+                    &self.data_dir,
+                    p,
+                    true,
+                    allow_rustup,
+                    |msg| {
+                        if show_deploying_phase {
+                            let _ = slot.update_status(&self.event_tx, |st| {
+                                st.phase = HostConnectionPhase::Deploying;
+                                st.message = msg;
+                            });
+                        }
+                    },
+                    &log_cb,
+                )
+                .await
+                {
+                    crate::plugins_deployer::PluginsSyncOutcome::UpToDate => {}
+                    crate::plugins_deployer::PluginsSyncOutcome::Updated { summary } => {
+                        log_cb(format!("[Upgrade][Plugins] {summary}"));
+                    }
+                    crate::plugins_deployer::PluginsSyncOutcome::SkippedWarning { reason } => {
+                        log_cb(format!("[Upgrade][WARN][Plugins] {reason}"));
+                    }
+                }
+            }
+        }
 
         // 4. 触发远端以新二进制重启（在线优先走 daemon_restart RPC，离线/RPC 失败时走 SSH/WSL 重启脚本兜底）
         let old_pid = self
@@ -2156,6 +2199,10 @@ export PATH="$HOME/.zeroflow-server/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/l
 case "$BIN" in
   "~/"*) BIN="$HOME/${{BIN#~/}}" ;;
 esac
+BIN_DIR=$(dirname -- "$BIN")
+if [ ! -d "$BIN_DIR/zf-plugins" ] && [ ! -d "$BIN_DIR/../zf-plugins" ] && [ -d "$HOME/.zeroflow-server/zf-plugins" ]; then
+  export ZEROFLOW_BUNDLED_PLUGINS_DIR="$HOME/.zeroflow-server/zf-plugins"
+fi
 {data_dir_setup}
 if ! "$BIN" daemon restart{data_dir_flag}; then
   "$BIN" daemon stop{data_dir_flag} || true

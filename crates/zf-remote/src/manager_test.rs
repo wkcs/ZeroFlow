@@ -203,6 +203,8 @@ fn remote_daemon_restart_script_quotes_args_passes_data_dir_and_validates_paths(
     let default_script =
         build_remote_daemon_restart_script(&host, "$HOME/.zeroflow-server/bin/zf").unwrap();
     assert!(default_script.contains("unset USERPROFILE ZEROFLOW_HOME"));
+    assert!(default_script.contains("ZEROFLOW_BUNDLED_PLUGINS_DIR"));
+    assert!(default_script.contains(r#"export ZEROFLOW_BUNDLED_PLUGINS_DIR="$HOME/.zeroflow-server/zf-plugins""#));
     assert!(default_script.contains(r#"BIN="$HOME/.zeroflow-server/bin/zf""#));
     assert!(default_script.contains(r#""$BIN" daemon restart"#));
     assert!(default_script.contains(r#""$BIN" daemon stop"#));
@@ -526,11 +528,17 @@ async fn protocol_mismatch_probe_sets_upgrade_metadata_for_ssh_and_wsl() {
         zf_version: Some("0.1.0".into()),
         zf_protocol: Some(1),
         zf_build_id: None,
+        zf_target: None,
         supports_attach: false,
         daemon_running: false,
         daemon_pid: None,
         binary_path: None,
         has_prev_backup: false,
+        remote_plugins_dir: None,
+        remote_plugins_version: None,
+        remote_plugins_fingerprint: None,
+        remote_plugins_target: None,
+        remote_plugins_names: Vec::new(),
         has_cargo: true,
         has_tar: true,
         has_curl: true,
