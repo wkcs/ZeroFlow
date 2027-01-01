@@ -49,7 +49,7 @@ fn probe_daemon_running_fast(data_dir: &Path) -> (bool, Option<u32>) {
         return (false, None);
     };
     let endpoint = zf_host::daemon_socket_endpoint(data_dir);
-    let endpoint_ready = Path::new(&endpoint).exists();
+    let endpoint_ready = crate::daemon::is_ipc_endpoint_present(&endpoint);
     let running = endpoint_ready && crate::daemon::is_pid_alive(pid);
     (running, if running { Some(pid) } else { None })
 }
