@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use zf_contracts::agent::{normalize_agent_id, parse_agent_markdown, AgentHookKind};
 use zf_contracts::zeroflow_runtime::types::{
-    EnvPair, ExecRequest, HookCapabilities, HookEventKind, HookSpec, McpServerSpec, McpTransport,
-    SkillDeliveryMode, SkillRootSpec, ToolPolicySpec,
+    EnvPair, HookCapabilities, HookEventKind, HookSpec, InteractionMode, McpServerSpec,
+    McpTransport, SessionOpenSpec, SkillDeliveryMode, SkillRootSpec, ToolPolicySpec, TurnRequest,
 };
 
 use super::context_assembler::{assemble_context, ContextAssembleInput, ContextLayerBytes};
@@ -215,16 +215,17 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         &zf_bin,
     );
 
-    let request = ExecRequest {
+    let open_spec = SessionOpenSpec {
         cwd: spec.workspace_root.display().to_string(),
         stage_dir: stage_dir.display().to_string(),
         model: spec.eff.model.clone().unwrap_or_default(),
         reasoning_effort: spec.eff.reasoning_effort.clone(),
+        permission_mode: None,
+        interaction_mode: InteractionMode::Default,
+        extra_options: Vec::new(),
         binary_path: spec.eff.binary_path.clone(),
         extra_args: spec.eff.extra_args.clone(),
         system_prompt: assembled.system_prompt,
-        prompt: final_prompt,
-        attachments: spec.attachments,
         env,
         mcp_servers: mcp_server_specs,
         hooks: hook_specs,
@@ -233,12 +234,23 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         resume_session_id: spec.resume_session_id,
     };
 
+    let turn_request = TurnRequest {
+        prompt: final_prompt,
+        attachments: spec.attachments,
+        model_override: None,
+        reasoning_effort_override: None,
+        permission_mode_override: None,
+        interaction_mode_override: None,
+        system_note: None,
+    };
+
     Ok(PreparedExecEnv {
         root_dir,
         stage_dir,
         manifest_path,
         manifest,
-        request,
+        open_spec,
+        turn_request,
     })
 }
 

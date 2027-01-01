@@ -4,8 +4,10 @@ pub mod execenv;
 pub mod handoff_briefing;
 pub mod ipc_handler;
 pub mod orchestrator;
+pub(crate) mod runtime_v3_bridge;
 pub mod session_binding;
 pub mod session_handoff;
+pub mod session_pool;
 pub mod session_title;
 pub mod watchdog;
 
@@ -24,4 +26,12 @@ pub use orchestrator::{
     UsageRecordedEvent,
 };
 pub use session_binding::HandoffStrategy;
-pub use watchdog::{drain_events_with_watchdog, WatchdogError};
+pub use session_pool::{
+    compute_stage_fingerprint, AppliedSessionOptions, IdleReaperGuard, PoolEventSubscription,
+    PoolSessionEvent, PooledSessionHandle, SessionOpenAttachments, SessionPoolKey, WarmSessionPool,
+    DEFAULT_IDLE_TTL, DEFAULT_MAX_IDLE, DEFAULT_REAP_INTERVAL,
+};
+pub use watchdog::{
+    drain_events_with_watchdog, drain_events_with_watchdog_cancelable,
+    drain_pooled_events_with_watchdog_cancelable, WatchdogError,
+};

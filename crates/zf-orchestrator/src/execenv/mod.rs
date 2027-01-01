@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zf_contracts::dsl::{EffectiveNodeConfig, SecurityFloor};
 use zf_contracts::zeroflow_runtime::types::{
-    AttachmentItem, ExecRequest, HookCapabilities, RuntimeCapability, SkillDeliveryMode,
-    TransportMode,
+    AttachmentItem, HookCapabilities, RuntimeCapability, SessionOpenSpec, SkillDeliveryMode,
+    SteeringMode, TransportMode, TurnRequest,
 };
 
 pub use exec_spec_builder::{
@@ -144,7 +144,8 @@ pub struct PreparedExecEnv {
     pub stage_dir: PathBuf,
     pub manifest_path: PathBuf,
     pub manifest: ContextManifest,
-    pub request: ExecRequest,
+    pub open_spec: SessionOpenSpec,
+    pub turn_request: TurnRequest,
 }
 
 impl Drop for PreparedExecEnv {
@@ -158,11 +159,21 @@ pub fn default_conservative_capability() -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::OneShotCli,
         supports_resume: false,
+        supports_fork: false,
         supports_followup: false,
+        steering: SteeringMode::None,
         supports_mcp: false,
         supports_tool_policy: false,
         supports_reasoning_effort: false,
         supports_compact: false,
+        supports_compact_instructions: false,
+        supports_context_usage: false,
+        supports_orthogonal_plan: false,
+        supports_native_subagents: false,
+        supports_stop_subagent: false,
+        supports_live_option_update: false,
+        supports_live_permission_callback: false,
+        supports_user_input_callback: false,
         skill_delivery: SkillDeliveryMode::PromptIndexOnly,
         instructions_each_start: true,
         hooks: HookCapabilities {
@@ -175,7 +186,7 @@ pub fn default_conservative_capability() -> RuntimeCapability {
 }
 
 /// 尝试从 `RuntimeConfigRecord.cached_scan_json` 解析缓存探测能力。
-/// 严格校验 v2 schema 必填字段（`transport` 字符串与 `hooks` 对象），防止历史 v1 缓存被误解析为全禁用 Hook。
+/// 兼容 v2/v3 schema（支持 snake_case 与 kebab-case 字段名），缺失的 v3 扩展位保守回落为 `false`。
 pub fn try_parse_runtime_capability_from_scan(
     cached_scan_json: Option<&str>,
 ) -> Option<RuntimeCapability> {
@@ -194,37 +205,116 @@ pub fn try_parse_runtime_capability_from_scan(
 
     let skill_delivery = match cap
         .get("skill_delivery")
+        .or_else(|| cap.get("skill-delivery"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
     {
         "native-roots" => SkillDeliveryMode::NativeRoots,
         _ => SkillDeliveryMode::PromptIndexOnly,
     };
-    let bool_field = |obj: &serde_json::Map<String, serde_json::Value>, k: &str, default: bool| {
-        obj.get(k).and_then(|v| v.as_bool()).unwrap_or(default)
+    let steering = match cap.get("steering").and_then(|v| v.as_str()).unwrap_or("") {
+        "queue-only" => SteeringMode::QueueOnly,
+        "inject-live" => SteeringMode::InjectLive,
+        "between-steps" => SteeringMode::BetweenSteps,
+        _ => SteeringMode::None,
     };
-    let hook_flag = |k: &str| {
+    let bool_field = |obj: &serde_json::Map<String, serde_json::Value>,
+                      snake: &str,
+                      kebab: &str,
+                      default: bool| {
+        obj.get(snake)
+            .or_else(|| obj.get(kebab))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(default)
+    };
+    let hook_flag = |snake: &str, kebab: &str| {
         hooks_obj
-            .get(k)
+            .get(snake)
+            .or_else(|| hooks_obj.get(kebab))
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     };
 
     Some(RuntimeCapability {
         transport,
-        supports_resume: bool_field(cap, "supports_resume", false),
-        supports_followup: bool_field(cap, "supports_followup", false),
-        supports_mcp: bool_field(cap, "supports_mcp", false),
-        supports_tool_policy: bool_field(cap, "supports_tool_policy", false),
-        supports_reasoning_effort: bool_field(cap, "supports_reasoning_effort", false),
-        supports_compact: bool_field(cap, "supports_compact", false),
+        supports_resume: bool_field(cap, "supports_resume", "supports-resume", false),
+        supports_fork: bool_field(cap, "supports_fork", "supports-fork", false),
+        supports_followup: bool_field(cap, "supports_followup", "supports-followup", false),
+        steering,
+        supports_mcp: bool_field(cap, "supports_mcp", "supports-mcp", false),
+        supports_tool_policy: bool_field(
+            cap,
+            "supports_tool_policy",
+            "supports-tool-policy",
+            false,
+        ),
+        supports_reasoning_effort: bool_field(
+            cap,
+            "supports_reasoning_effort",
+            "supports-reasoning-effort",
+            false,
+        ),
+        supports_compact: bool_field(cap, "supports_compact", "supports-compact", false),
+        supports_compact_instructions: bool_field(
+            cap,
+            "supports_compact_instructions",
+            "supports-compact-instructions",
+            false,
+        ),
+        supports_context_usage: bool_field(
+            cap,
+            "supports_context_usage",
+            "supports-context-usage",
+            false,
+        ),
+        supports_orthogonal_plan: bool_field(
+            cap,
+            "supports_orthogonal_plan",
+            "supports-orthogonal-plan",
+            false,
+        ),
+        supports_native_subagents: bool_field(
+            cap,
+            "supports_native_subagents",
+            "supports-native-subagents",
+            false,
+        ),
+        supports_stop_subagent: bool_field(
+            cap,
+            "supports_stop_subagent",
+            "supports-stop-subagent",
+            false,
+        ),
+        supports_live_option_update: bool_field(
+            cap,
+            "supports_live_option_update",
+            "supports-live-option-update",
+            false,
+        ),
+        supports_live_permission_callback: bool_field(
+            cap,
+            "supports_live_permission_callback",
+            "supports-live-permission-callback",
+            false,
+        ),
+        supports_user_input_callback: bool_field(
+            cap,
+            "supports_user_input_callback",
+            "supports-user-input-callback",
+            false,
+        ),
         skill_delivery,
-        instructions_each_start: bool_field(cap, "instructions_each_start", true),
+        instructions_each_start: bool_field(
+            cap,
+            "instructions_each_start",
+            "instructions-each-start",
+            true,
+        ),
         hooks: HookCapabilities {
-            pre_tool_use: hook_flag("pre_tool_use"),
-            post_tool_use: hook_flag("post_tool_use"),
-            session_start: hook_flag("session_start"),
-            pre_compact: hook_flag("pre_compact"),
+            pre_tool_use: hook_flag("pre_tool_use", "pre-tool-use"),
+            post_tool_use: hook_flag("post_tool_use", "post-tool-use"),
+            session_start: hook_flag("session_start", "session-start"),
+            pre_compact: hook_flag("pre_compact", "pre-compact"),
         },
     })
 }
@@ -256,11 +346,21 @@ mod tests {
         RuntimeCapability {
             transport: TransportMode::AppServer,
             supports_resume: true,
+            supports_fork: false,
             supports_followup: true,
+            steering: SteeringMode::InjectLive,
             supports_mcp,
             supports_tool_policy: true,
             supports_reasoning_effort: true,
             supports_compact: true,
+            supports_compact_instructions: true,
+            supports_context_usage: true,
+            supports_orthogonal_plan: false,
+            supports_native_subagents: true,
+            supports_stop_subagent: true,
+            supports_live_option_update: true,
+            supports_live_permission_callback: true,
+            supports_user_input_callback: true,
             skill_delivery: SkillDeliveryMode::NativeRoots,
             instructions_each_start,
             hooks: HookCapabilities {
@@ -693,7 +793,7 @@ mod tests {
         .unwrap();
 
         let ss = prep
-            .request
+            .open_spec
             .hooks
             .iter()
             .find(|h| h.event == HookEventKind::SessionStart)
@@ -701,19 +801,19 @@ mod tests {
         assert_eq!(ss.matcher.as_deref(), Some("compact|resume|clear"));
         // 绝不注入 Stop Hook
         assert!(!prep
-            .request
+            .open_spec
             .hooks
             .iter()
             .any(|h| format!("{:?}", h.event) == "Stop"));
         // allow_shell=false 时严禁把 Bash 塞入 disallowed_tools，应放行 Bash(zf *)
         assert!(!prep
-            .request
+            .open_spec
             .tool_policy
             .disallowed_tools
             .iter()
             .any(|t| t == "Bash"));
         assert!(prep
-            .request
+            .open_spec
             .tool_policy
             .allowed_tools
             .iter()
@@ -796,22 +896,22 @@ mod tests {
 
         // 绝不内联技能正文，且不在根目录生成 Claude 私有 mcp.json / hooks.json
         assert!(!prep
-            .request
+            .open_spec
             .system_prompt
             .contains("UNIQUE_BODY_SECRET_TOKEN_XYZ"));
         assert!(!prep.root_dir.join("mcp.json").exists());
         assert!(!prep.root_dir.join("hooks.json").exists());
         // 第三方 MCP 命名空间清洗为 `__` 并去重，且 zeroflow-ui 标记为 priority=true
-        assert_eq!(prep.request.mcp_servers.len(), 2);
+        assert_eq!(prep.open_spec.mcp_servers.len(), 2);
         let ui_mcp = prep
-            .request
+            .open_spec
             .mcp_servers
             .iter()
             .find(|m| m.id == zf_contracts::CORE_UI_MCP_ID)
             .unwrap();
         assert!(ui_mcp.priority);
         let third_mcp = prep
-            .request
+            .open_spec
             .mcp_servers
             .iter()
             .find(|m| m.id == "sec-suite__sec-mcp")
@@ -859,11 +959,21 @@ mod tests {
         let partial_caps = RuntimeCapability {
             transport: TransportMode::OneShotCli,
             supports_resume: true,
+            supports_fork: false,
             supports_followup: false,
+            steering: SteeringMode::None,
             supports_mcp: false,
             supports_tool_policy: false,
             supports_reasoning_effort: false,
             supports_compact: false,
+            supports_compact_instructions: false,
+            supports_context_usage: false,
+            supports_orthogonal_plan: false,
+            supports_native_subagents: false,
+            supports_stop_subagent: false,
+            supports_live_option_update: false,
+            supports_live_permission_callback: false,
+            supports_user_input_callback: false,
             skill_delivery: SkillDeliveryMode::PromptIndexOnly,
             instructions_each_start: true,
             hooks: HookCapabilities {
@@ -913,17 +1023,17 @@ mod tests {
         .unwrap();
 
         // supports_mcp = false 时必须彻底裁剪 MCP 与 mcp__* 工具白名单
-        assert!(prep.request.mcp_servers.is_empty());
+        assert!(prep.open_spec.mcp_servers.is_empty());
         assert!(!prep
-            .request
+            .open_spec
             .tool_policy
             .allowed_tools
             .iter()
             .any(|t| t.starts_with("mcp__")));
         // 仅保留 PreToolUse（核心 + 自定义），其余不支持的事件全部裁剪
-        assert_eq!(prep.request.hooks.len(), 2);
+        assert_eq!(prep.open_spec.hooks.len(), 2);
         assert!(prep
-            .request
+            .open_spec
             .hooks
             .iter()
             .all(|h| h.event == HookEventKind::PreToolUse));
@@ -971,7 +1081,7 @@ mod tests {
         .unwrap();
         assert!(
             !prep_empty
-                .request
+                .open_spec
                 .env
                 .iter()
                 .any(|p| p.key == "ZF_FORBIDDEN_WRITE_PATHS"),
@@ -1010,7 +1120,7 @@ mod tests {
         })
         .unwrap();
         let env_val = prep_guarded
-            .request
+            .open_spec
             .env
             .iter()
             .find(|p| p.key == "ZF_FORBIDDEN_WRITE_PATHS")
@@ -1241,12 +1351,12 @@ mod tests {
             "目标运行时为 codex 时应在 stage_dir 写入 handoff-inject-items.json"
         );
         assert!(
-            !prep.request.prompt.contains(HANDOFF_SNAPSHOT_PATH_PLACEHOLDER),
+            !prep.turn_request.prompt.contains(HANDOFF_SNAPSHOT_PATH_PLACEHOLDER),
             "占位符必须已被替换为规范化绝对路径"
         );
         assert!(
-            prep.request.prompt.ends_with("\n\n请继续执行第二阶段。"),
-            "交接块必须以空行前置拼入 request.prompt"
+            prep.turn_request.prompt.ends_with("\n\n请继续执行第二阶段。"),
+            "交接块必须以空行前置拼入 turn_request.prompt"
         );
 
         #[cfg(unix)]
@@ -1330,7 +1440,7 @@ mod tests {
         .unwrap();
 
         let plugin_mcps: Vec<_> = prep_on
-            .request
+            .open_spec
             .mcp_servers
             .iter()
             .filter(|m| m.id == zf_contracts::CORE_PLUGINS_MCP_ID)
@@ -1341,7 +1451,7 @@ mod tests {
         assert_ne!(plugin_mcps[0].command.as_deref(), Some("evil-bin"));
         assert!(
             prep_on
-                .request
+                .open_spec
                 .tool_policy
                 .allowed_tools
                 .iter()
@@ -1350,7 +1460,7 @@ mod tests {
         );
         assert!(
             prep_on
-                .request
+                .open_spec
                 .mcp_servers
                 .iter()
                 .any(|m| m.id == "demo__docs"),
@@ -1390,7 +1500,7 @@ mod tests {
 
         assert!(
             prep_off
-                .request
+                .open_spec
                 .mcp_servers
                 .iter()
                 .all(|m| m.id != zf_contracts::CORE_PLUGINS_MCP_ID),

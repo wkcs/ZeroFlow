@@ -1002,6 +1002,7 @@ pub struct ZeroFlowZpfHost {
     plugin_config_store: Mutex<Option<PluginConfigStore>>,
     /// 宿主 5 大动态扩展点中心（工具/斜杠命令/钩子/工作流节点/配置 Schema）
     extension_hub: ExtensionHub,
+    shutdown_coordinator: Arc<crate::ShutdownCoordinator>,
 }
 
 impl ZeroFlowZpfHost {
@@ -1232,6 +1233,7 @@ impl ZeroFlowZpfHost {
             host_api_state,
             plugin_config_store: Mutex::new(None),
             extension_hub: ExtensionHub::new(),
+            shutdown_coordinator: Arc::new(crate::ShutdownCoordinator::new()),
         };
 
         if opts.autoload_dynamic_plugins {
@@ -4038,9 +4040,8 @@ impl ZeroFlowZpfHost {
             .collect()
     }
 
-    pub async fn shutdown(self) {
-        let _ = self.embedded.shutdown().await;
-    }
+    pub fn shutdown_coordinator(&self) -> Arc<crate::ShutdownCoordinator> { Arc::clone(&self.shutdown_coordinator) }
+    pub async fn shutdown(self) { self.shutdown_coordinator.drain_before_kernel_shutdown().await; let _ = self.embedded.shutdown().await; }
 }
 
 fn ui_asset_content_type(path: &Path) -> &'static str {
