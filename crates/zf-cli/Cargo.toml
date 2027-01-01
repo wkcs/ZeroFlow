@@ -20,11 +20,13 @@ zf-contracts.workspace = true
 zf-bot.workspace = true
 zf-host.workspace = true
 zf-market.workspace = true
+zf-remote.workspace = true
 zf-store.workspace = true
 zf-vault.workspace = true
 zf-workbench.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 chrono.workspace = true
 tempfile.workspace = true
 zf-engine.workspace = true

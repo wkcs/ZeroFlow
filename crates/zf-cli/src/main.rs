@@ -440,24 +440,46 @@ enum TopCmd {
     },
     /// 高内聚正交控制面命令（供 Bot 与人类统一操纵 ZeroFlow 全量能力）
     Ctl {
+        /// 目标主机 ID（缺省或 `local` 操作本机；指定远端主机时经 HostManager 路由，绝不回退本机）
+        #[arg(long, global = true)]
+        host: Option<String>,
         /// 以指定 Bot 身份执行并强制经过 `BotPolicyGuard` 风险校验与审计；
         /// 缺省自动读取 `ZF_BOT_ID` 环境变量，确保 Bot 运行时内调用 `zf ctl` 自动过护栏与审计
-        #[arg(long)]
+        #[arg(long, global = true)]
         as_bot: Option<String>,
-        #[arg(long)]
+        #[arg(long, global = true)]
         data_dir: Option<PathBuf>,
         #[command(subcommand)]
         sub: zf_cli::bot_cli::CtlCmd,
     },
-    /// 启动 ZeroFlow 远端无头工作台服务（供桌面端 SSH / WSL 远程窗口直连，零开放端口）
+    /// 管理远程主机（SSH / WSL / 配对 WSS）、运维与前台端口转发
+    Host {
+        #[command(subcommand)]
+        sub: zf_cli::remote_cmd::HostCmd,
+    },
+    /// 管理被控端远程 WSS 配对链接、已配对设备与本机身份
+    Pair(zf_cli::remote_cmd::PairArgs),
+    /// 启动 ZeroFlow 远端无头工作台服务（供桌面端 SSH / WSL 远程窗口直连，或 `--listen` 开启 TLS 1.3 配对监听）
     #[command(hide = true)]
     Serve {
         /// 以标准输入输出多路复用 JSON-RPC + 事件流模式运行（默认模式）
         #[arg(long, default_value_t = true)]
         stdio: bool,
         /// 附着到本机常驻 `zf daemon`（若未启动则自动后台拉起），供远端复用常驻 Bot 与 IM 连接
-        #[arg(long)]
+        #[arg(long, conflicts_with = "listen")]
         attach: bool,
+        /// 在无头服务端模式直接启用 TLS 1.3 WSS 远程配对监听器（示例：`0.0.0.0:17860`）
+        #[arg(long, conflicts_with = "attach")]
+        listen: Option<String>,
+        /// 允许任意公网来源接入 `--listen`（仍强制 TLS 1.3 + 配对码/令牌认证）
+        #[arg(long, conflicts_with = "refuse_public")]
+        allow_public: bool,
+        /// 拒绝公网来源接入 `--listen`，仅允许环回、私网与 Tailscale（默认策略）
+        #[arg(long, conflicts_with = "allow_public")]
+        refuse_public: bool,
+        /// 配置反代公开访问地址（必须以 `wss://` 开头，写入初始配对链接）
+        #[arg(long)]
+        pairing_address: Option<String>,
         /// 覆盖远端 ZEROFLOW_HOME 数据目录（缺省 ~/.zeroflow）
         #[arg(long)]
         data_dir: Option<PathBuf>,
@@ -3480,7 +3502,18 @@ async fn main() -> Result<()> {
             .await;
     }
 
+    if let TopCmd::Host { sub } = &cli.cmd {
+        return zf_cli::remote_cmd::run_host_command(sub, output_format == CliOutputFormat::Json)
+            .await;
+    }
+
+    if let TopCmd::Pair(args) = &cli.cmd {
+        return zf_cli::remote_cmd::run_pair_command(args, output_format == CliOutputFormat::Json)
+            .await;
+    }
+
     if let TopCmd::Ctl {
+        host,
         as_bot,
         data_dir,
         sub,
@@ -3495,6 +3528,18 @@ async fn main() -> Result<()> {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             });
+        // 当 --host 非空且不等于 "local" 时路由至目标远端主机，严禁回退本机
+        if let Some(remote_host_id) = zf_cli::remote_cmd::resolve_remote_host_target(host.as_deref())
+        {
+            return zf_cli::remote_cmd::run_ctl_remote_command(
+                remote_host_id,
+                sub,
+                resolved_bot.as_deref(),
+                data_dir.as_ref(),
+                output_format == CliOutputFormat::Json,
+            )
+            .await;
+        }
         return zf_cli::bot_cli::run_ctl_command(
             sub,
             resolved_bot.as_deref(),
@@ -3507,14 +3552,37 @@ async fn main() -> Result<()> {
     if let TopCmd::Serve {
         stdio: _,
         attach,
+        listen,
+        allow_public,
+        refuse_public,
+        pairing_address,
         data_dir,
         builtins_root,
         info,
     } = &cli.cmd
     {
         if *info {
-            println!("{}", zf_workbench::server::server_info_json());
+            // 透传 --data-dir，确保远端探针准确反映目标目录的 daemon_running / daemon_pid / has_prev_backup
+            println!(
+                "{}",
+                zf_workbench::server::server_info_json_for(data_dir.as_deref())
+            );
             return Ok(());
+        }
+        if let Some(listen_args) = zf_cli::remote_cmd::validate_serve_listen_args(
+            listen.as_deref(),
+            *attach,
+            *allow_public,
+            *refuse_public,
+            pairing_address.as_deref(),
+        )? {
+            return zf_cli::remote_cmd::run_serve_listen(
+                listen_args,
+                data_dir.clone(),
+                builtins_root.clone(),
+                output_format == CliOutputFormat::Json,
+            )
+            .await;
         }
         if *attach {
             let dir = data_dir
@@ -4500,6 +4568,8 @@ async fn main() -> Result<()> {
         | TopCmd::Channel { .. }
         | TopCmd::Room { .. }
         | TopCmd::Ctl { .. }
+        | TopCmd::Host { .. }
+        | TopCmd::Pair(_)
         | TopCmd::Market { .. }
         | TopCmd::UiMcp { .. }
         | TopCmd::PluginMcp
@@ -4839,6 +4909,148 @@ mod v7_cli_tests {
                     ..
                 }
             }
+        ));
+    }
+
+    #[test]
+    fn parse_remote_host_pair_serve_and_ctl_commands() {
+        use zf_cli::remote_cmd::{HostCmd, PairSubCmd};
+
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "host", "list"]).unwrap().cmd,
+            TopCmd::Host {
+                sub: HostCmd::List { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "host", "add-ssh", "alice@devbox:2222"])
+                .unwrap()
+                .cmd,
+            TopCmd::Host {
+                sub: HostCmd::AddSsh { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "host", "stop", "ssh:devbox", "--force"])
+                .unwrap()
+                .cmd,
+            TopCmd::Host {
+                sub: HostCmd::Stop { force: true, .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "host", "update", "ssh:devbox", "--force"])
+                .unwrap()
+                .cmd,
+            TopCmd::Host {
+                sub: HostCmd::Update { force: true, .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "host", "forward", "ssh:devbox", "8080:3000"])
+                .unwrap()
+                .cmd,
+            TopCmd::Host {
+                sub: HostCmd::Forward { .. }
+            }
+        ));
+
+        // zf pair 参数与子命令解析（含 global --data-dir 位置兼容性）
+        assert!(matches!(
+            Cli::try_parse_from([
+                "zf",
+                "pair",
+                "--enable",
+                "--ttl",
+                "300",
+                "--allow-public",
+                "--url",
+                "wss://dev.example.com",
+                "--data-dir",
+                "/tmp/zf-home",
+            ])
+            .unwrap()
+            .cmd,
+            TopCmd::Pair(ref args)
+                if args.enable
+                    && args.allow_public
+                    && args.ttl == Some(300)
+                    && args.sub.is_none()
+                    && args.data_dir.is_some()
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "pair", "list", "--data-dir", "/tmp/zf-home"])
+                .unwrap()
+                .cmd,
+            TopCmd::Pair(ref args)
+                if matches!(args.sub, Some(PairSubCmd::List)) && args.data_dir.is_some()
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "pair", "revoke", "dev-abc123"])
+                .unwrap()
+                .cmd,
+            TopCmd::Pair(ref args)
+                if matches!(args.sub, Some(PairSubCmd::Revoke { ref id }) if id == "dev-abc123")
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "pair", "reset-identity"])
+                .unwrap()
+                .cmd,
+            TopCmd::Pair(ref args) if matches!(args.sub, Some(PairSubCmd::ResetIdentity))
+        ));
+        // --allow-public 与 --refuse-public 必须互斥
+        assert!(Cli::try_parse_from(["zf", "pair", "--allow-public", "--refuse-public"]).is_err());
+
+        // zf serve --listen 参数解析与互斥校验
+        assert!(matches!(
+            Cli::try_parse_from([
+                "zf",
+                "serve",
+                "--listen",
+                "0.0.0.0:17860",
+                "--allow-public",
+                "--pairing-address",
+                "wss://dev.example.com",
+            ])
+            .unwrap()
+            .cmd,
+            TopCmd::Serve {
+                listen: Some(_),
+                allow_public: true,
+                refuse_public: false,
+                pairing_address: Some(_),
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["zf", "serve", "--attach", "--listen", "127.0.0.1:0"]).is_err());
+        assert!(Cli::try_parse_from([
+            "zf",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--allow-public",
+            "--refuse-public",
+        ])
+        .is_err());
+
+        // zf ctl --host 支持子命令前与子命令后两种书写顺序
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "ctl", "--host", "ssh:devbox", "overview"])
+                .unwrap()
+                .cmd,
+            TopCmd::Ctl {
+                host: Some(ref h),
+                ..
+            } if h == "ssh:devbox"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "ctl", "overview", "--host", "pair:inst-1"])
+                .unwrap()
+                .cmd,
+            TopCmd::Ctl {
+                host: Some(ref h),
+                ..
+            } if h == "pair:inst-1"
         ));
     }
 }
