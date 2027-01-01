@@ -1,5 +1,5 @@
 /// ZeroFlow 核心插件契约集（基于 ZeroPluginFW WIT 规范）。
-package zeroflow:runtime@3.0.0;
+package zeroflow:runtime@3.1.0;
 
 interface types {
   /// 运行时底层会话传输协议形态。
@@ -131,12 +131,29 @@ interface types {
     hooks: hook-capabilities,
   }
 
+  /// 运行时认证状态三态枚举，区分已认证、未认证与无法探测的未知态。
+  enum auth-state {
+    authenticated,
+    unauthenticated,
+    unknown,
+  }
+
+  /// 运行时认证详情（含账号标签、认证方式与登录引导命令）。
+  record auth-status {
+    state: auth-state,
+    account-label: option<string>,
+    auth-method: option<string>,
+    login-hint: option<string>,
+  }
+
   record slash-command-descriptor {
     name: string,
     description: option<string>,
     argument-hint: option<string>,
     kind: string,
     source: option<string>,
+    aliases: list<string>,
+    insert-only: bool,
   }
 
   record model-descriptor {
@@ -233,8 +250,7 @@ interface types {
     cli-version: option<string>,
     binary-path: option<string>,
     online: bool,
-    authenticated: bool,
-    account-label: option<string>,
+    auth: auth-status,
     status-message: option<string>,
     capabilities: runtime-capability,
     permission-modes: list<permission-mode-descriptor>,
@@ -279,11 +295,12 @@ interface types {
   record turn-request {
     prompt: string,
     attachments: list<attachment-item>,
-    /// 允许支持单轮生效的运行时（如 Codex）在轮次级覆写模型/思考/权限/Plan。
+    /// 允许支持单轮生效的运行时（如 Codex）在轮次级覆写模型/思考/权限/Plan/扩展选项。
     model-override: option<string>,
     reasoning-effort-override: option<string>,
     permission-mode-override: option<string>,
     interaction-mode-override: option<interaction-mode>,
+    extra-options-override: list<option-value>,
     /// 若本轮需附加增量系统提醒（如恢复态），随本轮送达。
     system-note: option<string>,
   }
@@ -291,6 +308,7 @@ interface types {
   record option-patch {
     model: option<string>,
     reasoning-effort: option<string>,
+    clear-reasoning-effort: bool,
     permission-mode: option<string>,
     interaction-mode: option<interaction-mode>,
     extra-options: list<option-value>,

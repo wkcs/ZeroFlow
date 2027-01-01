@@ -19,6 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
+    AuthState, AuthStatus,
     AttachmentItem, EnvPair, HookCapabilities, ModelDescriptor, RuntimeCapability, RuntimeInfo,
     SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode, TransportMode,
 };
@@ -379,6 +380,8 @@ async fn probe_pi_rpc_catalog(
                                             .and_then(Value::as_str)
                                             .unwrap_or("command")
                                             .to_string(),
+                                        aliases: Vec::new(),
+                                        insert_only: false,
                                         source: item
                                             .get("location")
                                             .and_then(Value::as_str)
@@ -638,8 +641,12 @@ impl Adapter for PiRuntimeImpl {
             cli_version,
             binary_path: bin.map(|p| p.display().to_string()),
             online,
-            authenticated: online,
-            account_label: None,
+            auth: AuthStatus {
+                state: if online { AuthState::Authenticated } else { AuthState::Unauthenticated },
+                account_label: None,
+                auth_method: None,
+                login_hint: None,
+            },
             status_message: Some(if online {
                 let mcp_note = if supports_mcp {
                     "含内置 MCP"

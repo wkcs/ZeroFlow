@@ -161,6 +161,7 @@ impl AppliedSessionOptions {
         OptionSyncPlan::Patch(OptionPatch {
             model,
             reasoning_effort,
+            clear_reasoning_effort: false,
             permission_mode,
             interaction_mode,
             extra_options,

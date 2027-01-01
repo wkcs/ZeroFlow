@@ -177,6 +177,7 @@ impl OrchestratorService {
                         .reasoning_effort
                         .as_ref()
                         .and_then(|inner| clean_opt_str(inner.as_deref())),
+                    clear_reasoning_effort: false,
                     permission_mode: patch
                         .permission_mode
                         .as_ref()

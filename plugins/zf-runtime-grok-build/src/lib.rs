@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
+    AuthState, AuthStatus,
     EnvPair, HookCapabilities, ModelDescriptor, PermissionEnforcement, PermissionModeDescriptor,
     RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor,
     SteeringMode, TransportMode,
@@ -398,8 +399,12 @@ impl Adapter for GrokBuildRuntimeImpl {
             cli_version,
             binary_path: bin.map(|p| p.display().to_string()),
             online,
-            authenticated: online,
-            account_label: None,
+            auth: AuthStatus {
+                state: if online { AuthState::Authenticated } else { AuthState::Unauthenticated },
+                account_label: None,
+                auth_method: None,
+                login_hint: None,
+            },
             status_message: Some(if online {
                 format!("在线就绪（ACP）· 已发现 {} 个模型", models.len())
             } else {
@@ -701,6 +706,7 @@ for line in sys.stdin:
             reasoning_effort_override: None,
             permission_mode_override: None,
             interaction_mode_override: None,
+            extra_options_override: Vec::new(),
             system_note: None,
         };
         let mut fixture = ContractFixture::new(
@@ -710,6 +716,7 @@ for line in sys.stdin:
             OptionPatch {
                 model: None,
                 reasoning_effort: None,
+                clear_reasoning_effort: false,
                 permission_mode: Some(GROK_ALWAYS_APPROVE_MODE.into()),
                 interaction_mode: None,
                 extra_options: vec![],
@@ -802,6 +809,7 @@ for line in sys.stdin:
                 OptionPatch {
                     model: None,
                     reasoning_effort: Some("high".into()),
+                    clear_reasoning_effort: false,
                     permission_mode: None,
                     interaction_mode: None,
                     extra_options: vec![],
@@ -817,6 +825,7 @@ for line in sys.stdin:
                 OptionPatch {
                     model: None,
                     reasoning_effort: Some("low".into()),
+                    clear_reasoning_effort: false,
                     permission_mode: None,
                     interaction_mode: None,
                     extra_options: vec![],

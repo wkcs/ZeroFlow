@@ -68,6 +68,7 @@ fn plain_turn(prompt: &str) -> TurnRequest {
         reasoning_effort_override: None,
         permission_mode_override: None,
         interaction_mode_override: None,
+        extra_options_override: Vec::new(),
         system_note: None,
     }
 }
@@ -612,6 +613,7 @@ async fn codex_passes_full_v3_adapter_contract_suite() {
         OptionPatch {
             model: Some("gpt-5".into()),
             reasoning_effort: Some("high".into()),
+            clear_reasoning_effort: false,
             permission_mode: Some(CODEX_MODE_FULL_ACCESS.into()),
             interaction_mode: Some(InteractionMode::Plan),
             extra_options: vec![],
@@ -776,6 +778,7 @@ async fn codex_bridges_request_user_input_and_apply_on_next_turn_options() {
             OptionPatch {
                 model: Some("gpt-5".into()),
                 reasoning_effort: Some("high".into()),
+                clear_reasoning_effort: false,
                 permission_mode: Some(CODEX_MODE_FULL_ACCESS.into()),
                 interaction_mode: Some(InteractionMode::Plan),
                 extra_options: vec![],

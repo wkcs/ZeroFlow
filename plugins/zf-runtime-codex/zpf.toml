@@ -10,8 +10,8 @@ description = "提供 OpenAI Codex App-Server JSON-RPC 适配能力（需本机�
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^3.0"
+"zeroflow.runtime" = "^3.1"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@3.0.0"
+interface = "zeroflow.runtime/adapter@3.1.0"
 attributes = { runtime = "codex", display_name = "OpenAI Codex CLI" }

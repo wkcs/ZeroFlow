@@ -114,6 +114,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use zf_contracts::zeroflow_runtime::types::{
+    AuthState, AuthStatus,
         HookCapabilities, ModelDescriptor, OptionChoice, OptionConflict, OptionDescriptor,
         OptionKind, OptionRole, PermissionEnforcement, PermissionModeDescriptor,
         PermissionReplyDecision, PermissionRequestEvent, RuntimeCapability, RuntimeInfo,
@@ -211,8 +212,12 @@ mod tests {
             cli_version: Some("0.99.0".into()),
             binary_path: Some("/usr/local/bin/codex".into()),
             online: true,
-            authenticated: true,
-            account_label: Some("team".into()),
+            auth: AuthStatus {
+                state: AuthState::Authenticated,
+                account_label: Some("team".into()),
+                auth_method: None,
+                login_hint: None,
+            },
             status_message: None,
             capabilities: RuntimeCapability {
                 transport: TransportMode::AppServer,

@@ -3746,7 +3746,7 @@ impl OrchestratorService {
                 reasoning_effort_override: None,
                 permission_mode_override: None,
                 interaction_mode_override: None,
-                system_note: None,
+                extra_options_override: Vec::new(), system_note: None,
             };
             (open_spec, turn_req)
         };

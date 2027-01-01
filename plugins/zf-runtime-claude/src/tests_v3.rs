@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use tokio::sync::oneshot;
 use zf_contracts::zeroflow_runtime::adapter::{Adapter, AgentSession, AgentSessionResource};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, HookEventKind, HookSpec, InteractionMode, McpServerSpec,
+    AgentEvent, AttachmentItem, AuthState, EnvPair, HookEventKind, HookSpec, InteractionMode,
+    McpServerSpec,
     McpTransport, OptionPatch, OptionUpdateOutcome, PermissionReply, PermissionReplyDecision,
     RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SkillRootSpec, SlashCommandDescriptor,
     SubagentStatus, ToolPolicySpec, TransportMode, TurnRequest,
@@ -86,6 +87,7 @@ fn plain_turn(prompt: &str) -> TurnRequest {
         reasoning_effort_override: None,
         permission_mode_override: None,
         interaction_mode_override: None,
+        extra_options_override: Vec::new(),
         system_note: None,
     }
 }
@@ -1062,6 +1064,7 @@ async fn claude_passes_full_v3_adapter_contract_suite_with_nested_and_provisiona
         OptionPatch {
             model: Some("claude-sonnet-4-5".into()),
             reasoning_effort: Some("medium".into()),
+            clear_reasoning_effort: false,
             permission_mode: Some("acceptEdits".into()),
             interaction_mode: None,
             extra_options: vec![],
@@ -1152,6 +1155,7 @@ async fn claude_exit_plan_deny_feedback_ask_user_stop_subagent_compact_and_stepp
             OptionPatch {
                 model: None,
                 reasoning_effort: None,
+                clear_reasoning_effort: false,
                 permission_mode: Some("auto".into()),
                 interaction_mode: None,
                 extra_options: vec![],
@@ -1425,6 +1429,7 @@ async fn claude_old_cli_version_effort_returns_requires_restart_and_force_interr
             OptionPatch {
                 model: None,
                 reasoning_effort: Some("low".into()),
+                clear_reasoning_effort: false,
                 permission_mode: None,
                 interaction_mode: None,
                 extra_options: vec![],
@@ -1471,7 +1476,7 @@ async fn claude_old_cli_version_effort_returns_requires_restart_and_force_interr
 async fn probe_with_missing_override_never_fabricates_models() {
     let info = probe_claude_runtime(Some("Z:/definitely/missing/claude.exe"), &[]).await;
     if !info.online {
-        assert!(!info.authenticated);
+        assert_eq!(info.auth.state, AuthState::Unauthenticated);
         assert!(info.models.is_empty());
         assert_eq!(info.default_permission_mode.as_deref(), Some("default"));
     } else {

@@ -22,6 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
+    AuthState, AuthStatus,
     AttachmentItem, EnvPair, HookCapabilities, ModelDescriptor, RuntimeCapability, RuntimeInfo,
     SessionOpenSpec, SkillDeliveryMode, SkillRootSpec, SlashCommandDescriptor, SteeringMode,
     TransportMode,
@@ -373,6 +374,8 @@ fn default_codex_slash_commands() -> Vec<SlashCommandDescriptor> {
             description: Some("压缩当前 Codex 会话上下文（thread/compact/start）".into()),
             argument_hint: None,
             kind: "command".into(),
+            aliases: Vec::new(),
+            insert_only: false,
             source: Some("builtin".into()),
         },
         SlashCommandDescriptor {
@@ -380,6 +383,8 @@ fn default_codex_slash_commands() -> Vec<SlashCommandDescriptor> {
             description: Some("发起 Codex 原生代码审查（review/start）".into()),
             argument_hint: Some("[自定义审查要求，留空则审查未提交变更]".into()),
             kind: "command".into(),
+            aliases: Vec::new(),
+            insert_only: false,
             source: Some("builtin".into()),
         },
     ]
@@ -429,6 +434,8 @@ pub fn parse_codex_skills_list(val: &Value) -> Vec<SlashCommandDescriptor> {
                 description: desc,
                 argument_hint: None,
                 kind: "skill".to_string(),
+                aliases: Vec::new(),
+                insert_only: false,
                 source: scope,
             });
         }
@@ -492,8 +499,12 @@ pub async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) ->
             cli_version: None,
             binary_path: None,
             online: false,
-            authenticated: false,
-            account_label: None,
+            auth: AuthStatus {
+                state: AuthState::Unauthenticated,
+                account_label: None,
+                auth_method: None,
+                login_hint: None,
+            },
             status_message: Some(
                 "未检测到 codex CLI，请安装 OpenAI Codex CLI 或在配置中指定可执行路径".into(),
             ),
@@ -560,8 +571,12 @@ pub async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) ->
         cli_version,
         binary_path: Some(bin_path),
         online,
-        authenticated,
-        account_label,
+        auth: AuthStatus {
+            state: if authenticated { AuthState::Authenticated } else { AuthState::Unauthenticated },
+            account_label,
+            auth_method: None,
+            login_hint: None,
+        },
         status_message,
         capabilities: codex_capabilities(
             models.is_empty()

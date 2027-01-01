@@ -10,6 +10,7 @@ use tokio::process::Command;
 use tokio::sync::Notify;
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
+    AuthState, AuthStatus,
     EnvPair, HookCapabilities, ModelDescriptor, PermissionEnforcement, PermissionModeDescriptor,
     RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor,
     SteeringMode, TransportMode,
@@ -1060,8 +1061,12 @@ impl Adapter for OpenCodeRuntimeImpl {
             cli_version: cli_version_raw,
             binary_path: bin.map(|p| p.display().to_string()),
             online,
-            authenticated: online,
-            account_label: None,
+            auth: AuthStatus {
+                state: if online { AuthState::Authenticated } else { AuthState::Unauthenticated },
+                account_label: None,
+                auth_method: None,
+                login_hint: None,
+            },
             status_message: Some(if online {
                 format!("在线就绪（{mode_label}）· 已发现 {} 个模型", models.len())
             } else {
@@ -1138,6 +1143,8 @@ fn scan_markdown_command_dirs(dirs: &[(PathBuf, &'static str)]) -> Vec<SlashComm
                 description: desc,
                 argument_hint: hint,
                 kind: "command".to_string(),
+                aliases: Vec::new(),
+                insert_only: false,
                 source: Some((*source).to_string()),
             });
         }
@@ -1275,6 +1282,7 @@ mod tests {
             reasoning_effort_override: None,
             permission_mode_override: None,
             interaction_mode_override: None,
+            extra_options_override: Vec::new(),
             system_note: None,
         }
     }
@@ -1732,6 +1740,7 @@ if args and args[0] == "acp":
             OptionPatch {
                 model: Some("magpie/aws-quick/balanced".into()),
                 reasoning_effort: None,
+                clear_reasoning_effort: false,
                 permission_mode: Some("plan".into()),
                 interaction_mode: None,
                 extra_options: vec![],

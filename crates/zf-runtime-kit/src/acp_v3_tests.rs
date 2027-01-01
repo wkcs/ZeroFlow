@@ -407,6 +407,7 @@ async fn acp_v3_warm_session_reuses_pid_across_turns() {
             reasoning_effort_override: None,
             permission_mode_override: None,
             interaction_mode_override: None,
+            extra_options_override: Vec::new(),
             system_note: None,
         };
 
@@ -530,6 +531,7 @@ async fn acp_v3_live_permission_zero_pollution_never_sends_allow_always() {
                     reasoning_effort_override: None,
                     permission_mode_override: None,
                     interaction_mode_override: None,
+                    extra_options_override: Vec::new(),
                     system_note: None,
                 },
                 InvokeOpts::default(),
@@ -673,6 +675,7 @@ async fn acp_v3_subagent_update_parked_nested_provisional_and_commands_update() 
                     reasoning_effort_override: None,
                     permission_mode_override: None,
                     interaction_mode_override: None,
+                    extra_options_override: Vec::new(),
                     system_note: None,
                 },
                 InvokeOpts::default(),
@@ -825,6 +828,7 @@ async fn acp_v3_native_modes_fallback_and_update_options_contract() {
                 OptionPatch {
                     model: Some("acp/model-b".into()),
                     reasoning_effort: Some("high".into()),
+                    clear_reasoning_effort: false,
                     permission_mode: Some("accept-edits".into()),
                     interaction_mode: None,
                     extra_options: vec![],
@@ -847,6 +851,7 @@ async fn acp_v3_native_modes_fallback_and_update_options_contract() {
                     reasoning_effort_override: None,
                     permission_mode_override: None,
                     interaction_mode_override: None,
+                    extra_options_override: Vec::new(),
                     system_note: None,
                 },
                 InvokeOpts::default(),
@@ -878,6 +883,7 @@ async fn acp_v3_native_modes_fallback_and_update_options_contract() {
                 OptionPatch {
                     model: None,
                     reasoning_effort: None,
+                    clear_reasoning_effort: false,
                     permission_mode: Some("plan".into()),
                     interaction_mode: None,
                     extra_options: vec![],
@@ -899,6 +905,7 @@ async fn acp_v3_native_modes_fallback_and_update_options_contract() {
                     reasoning_effort_override: None,
                     permission_mode_override: None,
                     interaction_mode_override: None,
+                    extra_options_override: Vec::new(),
                     system_note: None,
                 },
                 InvokeOpts::default(),
@@ -930,6 +937,7 @@ async fn acp_v3_native_modes_fallback_and_update_options_contract() {
                 OptionPatch {
                     model: None,
                     reasoning_effort: None,
+                    clear_reasoning_effort: false,
                     permission_mode: Some("dangerously-skip-permissions".into()),
                     interaction_mode: None,
                     extra_options: vec![],
@@ -993,7 +1001,7 @@ async fn acp_v3_two_stage_interrupt_and_full_contract_suite() {
         use crate::acp_v3::{AcpWarmConfig, AcpWarmSession};
         use crate::contract_test::{run_adapter_contract_suite, ContractFixture};
         use zf_contracts::zeroflow_runtime::adapter::{Adapter, AgentSession};
-        use zf_contracts::zeroflow_runtime::types::{
+        use zf_contracts::zeroflow_runtime::types::{AuthState, AuthStatus, 
             HookCapabilities, InteractionMode, OptionPatch, OptionUpdateOutcome,
             PermissionReplyDecision, RuntimeCapability, RuntimeInfo, SessionOpenSpec,
             SkillDeliveryMode, SlashCommandDescriptor, SteeringMode, TransportMode, TurnRequest,
@@ -1037,8 +1045,12 @@ async fn acp_v3_two_stage_interrupt_and_full_contract_suite() {
                     cli_version: cat.agent_version,
                     binary_path: Some(bin.display().to_string()),
                     online: true,
-                    authenticated: true,
-                    account_label: None,
+                    auth: AuthStatus {
+                        state: AuthState::Authenticated,
+                        account_label: None,
+                        auth_method: None,
+                        login_hint: None,
+                    },
                     status_message: None,
                     capabilities: RuntimeCapability {
                         transport: TransportMode::Acp,
@@ -1153,6 +1165,7 @@ async fn acp_v3_two_stage_interrupt_and_full_contract_suite() {
             reasoning_effort_override: None,
             permission_mode_override: None,
             interaction_mode_override: None,
+            extra_options_override: Vec::new(),
             system_note: None,
         };
 
@@ -1163,6 +1176,7 @@ async fn acp_v3_two_stage_interrupt_and_full_contract_suite() {
             OptionPatch {
                 model: Some("acp/model-b".into()),
                 reasoning_effort: Some("high".into()),
+                clear_reasoning_effort: false,
                 permission_mode: Some("accept-edits".into()),
                 interaction_mode: None,
                 extra_options: vec![],
@@ -1231,6 +1245,7 @@ async fn acp_v3_force_interrupt_and_descendant_background_work_detection() {
             reasoning_effort_override: None,
             permission_mode_override: None,
             interaction_mode_override: None,
+            extra_options_override: Vec::new(),
             system_note: None,
         };
 
@@ -1419,6 +1434,7 @@ for line in sys.stdin:
                     reasoning_effort_override: None,
                     permission_mode_override: None,
                     interaction_mode_override: None,
+                    extra_options_override: Vec::new(),
                     system_note: None,
                 },
                 InvokeOpts::default(),
@@ -1596,6 +1612,7 @@ for line in sys.stdin:
                     reasoning_effort_override: None,
                     permission_mode_override: None,
                     interaction_mode_override: None,
+                    extra_options_override: Vec::new(),
                     system_note: None,
                 },
                 InvokeOpts::default(),
@@ -1777,6 +1794,7 @@ for line in sys.stdin:
                     reasoning_effort_override: None,
                     permission_mode_override: Some("yolo".into()),
                     interaction_mode_override: None,
+                    extra_options_override: Vec::new(),
                     system_note: None,
                 },
                 InvokeOpts::default(),
@@ -1804,6 +1822,7 @@ for line in sys.stdin:
                         reasoning_effort_override: None,
                         permission_mode_override: None,
                         interaction_mode_override: Some(InteractionMode::Plan),
+                        extra_options_override: Vec::new(),
                         system_note: None,
                     },
                     InvokeOpts::default(),

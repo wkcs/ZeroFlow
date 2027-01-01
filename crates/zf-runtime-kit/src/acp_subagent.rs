@@ -490,6 +490,8 @@ pub fn parse_available_commands_update(update: &Value) -> Vec<SlashCommandDescri
             argument_hint,
             kind: "command".to_string(),
             source: Some("acp".to_string()),
+            aliases: Vec::new(),
+            insert_only: false,
         });
     }
     out

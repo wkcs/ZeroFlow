@@ -15,6 +15,7 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
+    AuthState, AuthStatus,
     AgentEvent, AttachmentItem, EnvPair, HookCapabilities, ModelDescriptor, OptionPatch,
     OptionUpdateOutcome, PermissionEnforcement, PermissionModeDescriptor, PermissionReply,
     RuntimeCapability, RuntimeInfo, SessionHealth, SessionOpenSpec, SkillDeliveryMode,
@@ -42,10 +43,10 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^3.0"
+"zeroflow.runtime" = "^3.1"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@3.0.0"
+interface = "zeroflow.runtime/adapter@3.1.0"
 attributes = { runtime = "stub-a" }
 "#;
 
@@ -61,10 +62,10 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^3.0"
+"zeroflow.runtime" = "^3.1"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@3.0.0"
+interface = "zeroflow.runtime/adapter@3.1.0"
 attributes = { runtime = "stub-b" }
 "#;
 
@@ -80,10 +81,10 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^3.0"
+"zeroflow.runtime" = "^3.1"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@3.0.0"
+interface = "zeroflow.runtime/adapter@3.1.0"
 attributes = { runtime = "stub-c" }
 "#;
 
@@ -578,8 +579,12 @@ impl Adapter for RecordingStubAdapter {
             cli_version: Some("0.1.0".into()),
             binary_path: Some(format!("stub://{}", self.runtime_id)),
             online: true,
-            authenticated: true,
-            account_label: Some("E2E Stub".into()),
+            auth: AuthStatus {
+                state: AuthState::Authenticated,
+                account_label: Some("E2E Stub".into()),
+                auth_method: None,
+                login_hint: None,
+            },
             status_message: Some("就绪".into()),
             capabilities: RuntimeCapability {
                 transport: TransportMode::NativeStream,

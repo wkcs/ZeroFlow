@@ -7,6 +7,7 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
+    AuthState, AuthStatus,
     AgentEvent, AttachmentItem, EnvPair, HookCapabilities, InteractionMode, OptionPatch,
     OptionUpdateOutcome, PermissionEnforcement, PermissionModeDescriptor, PermissionReply,
     PermissionReplyDecision, PermissionRequestEvent, RuntimeCapability, RuntimeInfo,
@@ -36,10 +37,10 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^3.0"
+"zeroflow.runtime" = "^3.1"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@3.0.0"
+interface = "zeroflow.runtime/adapter@3.1.0"
 attributes = { runtime = "scripted-v3" }
 "#;
 
@@ -269,8 +270,12 @@ impl Adapter for ScriptedRuntimeImpl {
             cli_version: Some("1.0.0".into()),
             binary_path: None,
             online: true,
-            authenticated: true,
-            account_label: None,
+            auth: AuthStatus {
+                state: AuthState::Authenticated,
+                account_label: None,
+                auth_method: None,
+                login_hint: None,
+            },
             status_message: None,
             capabilities: RuntimeCapability {
                 transport: TransportMode::NativeStream,
@@ -1625,6 +1630,7 @@ async fn run_ephemeral_single_turn_fast_fail_closed_on_permission_and_user_input
         reasoning_effort_override: None,
         permission_mode_override: None,
         interaction_mode_override: None,
+        extra_options_override: Vec::new(),
         system_note: None,
     };
 

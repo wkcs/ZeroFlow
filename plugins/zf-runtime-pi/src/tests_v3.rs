@@ -61,6 +61,7 @@ fn plain_turn(prompt: &str) -> TurnRequest {
         reasoning_effort_override: None,
         permission_mode_override: None,
         interaction_mode_override: None,
+        extra_options_override: Vec::new(),
         system_note: None,
     }
 }
@@ -443,6 +444,7 @@ async fn pi_passes_full_v3_adapter_contract_suite_and_reuses_single_rpc_process(
         OptionPatch {
             model: Some("magpie/gpt-5".into()),
             reasoning_effort: Some("high".into()),
+            clear_reasoning_effort: false,
             permission_mode: Some(PI_MODE_ACCEPT_EDITS.into()),
             interaction_mode: None,
             extra_options: vec![],
@@ -896,6 +898,7 @@ done
         reasoning_effort_override: None,
         permission_mode_override: Some(PI_MODE_FULL_ACCESS.into()),
         interaction_mode_override: None,
+        extra_options_override: Vec::new(),
         system_note: None,
     };
     let fail_res = session.start_turn(fail_turn, InvokeOpts::default()).await.unwrap();
@@ -931,6 +934,7 @@ done
         reasoning_effort_override: Some("xhigh".into()),
         permission_mode_override: Some(PI_MODE_FULL_ACCESS.into()),
         interaction_mode_override: None,
+        extra_options_override: Vec::new(),
         system_note: None,
     };
     let busy_res = session.start_turn(concurrent, InvokeOpts::default()).await.unwrap();

@@ -20,6 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
+    AuthState, AuthStatus,
     AgentEvent, AttachmentItem, EnvPair, HookCapabilities, HookSpec, InteractionMode,
     ModelDescriptor, RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode,
     SlashCommandDescriptor, SteeringMode, TextChunkEvent, ToolFinishedEvent, ToolPolicySpec,
@@ -619,8 +620,12 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
             cli_version: None,
             binary_path: None,
             online: false,
-            authenticated: false,
-            account_label: None,
+            auth: AuthStatus {
+                state: AuthState::Unauthenticated,
+                account_label: None,
+                auth_method: None,
+                login_hint: None,
+            },
             status_message: Some(
                 "未检测到 claude CLI，请安装 Claude Code 或在配置中指定可执行路径".into(),
             ),
@@ -729,8 +734,12 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
         cli_version: version_str,
         binary_path: Some(bin_path),
         online,
-        authenticated,
-        account_label,
+        auth: AuthStatus {
+            state: if authenticated { AuthState::Authenticated } else { AuthState::Unauthenticated },
+            account_label,
+            auth_method: None,
+            login_hint: None,
+        },
         status_message,
         capabilities: claude_capabilities(supports_reasoning),
         permission_modes,
@@ -1268,6 +1277,8 @@ fn default_claude_slash_commands() -> Vec<SlashCommandDescriptor> {
         description: Some("压缩当前 Claude Code 会话上下文，释放 Token 空间".into()),
         argument_hint: Some("[可选压缩聚焦说明]".into()),
         kind: "command".into(),
+        aliases: Vec::new(),
+        insert_only: false,
         source: Some("builtin".into()),
     }]
 }
@@ -1345,6 +1356,8 @@ pub fn parse_claude_initialize_commands(
                 description,
                 argument_hint,
                 kind: "command".to_string(),
+                aliases: Vec::new(),
+                insert_only: false,
                 source,
             };
 

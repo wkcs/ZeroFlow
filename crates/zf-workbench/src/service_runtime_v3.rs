@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zf_contracts::zeroflow_runtime::types::{
-    ModelDescriptor, OptionChoice, OptionConflict, OptionDescriptor, OptionKind, OptionRole,
-    OptionUpdateOutcome, OptionValue, PermissionEnforcement, PermissionModeDescriptor,
+    AuthState, ModelDescriptor, OptionChoice, OptionConflict, OptionDescriptor, OptionKind,
+    OptionRole, OptionUpdateOutcome, OptionValue, PermissionEnforcement, PermissionModeDescriptor,
     PermissionReplyDecision, RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SteeringMode,
     TransportMode,
 };
@@ -336,8 +336,8 @@ impl From<RuntimeInfo> for RuntimeInfoDto {
             cli_version: r.cli_version,
             binary_path: r.binary_path,
             online: r.online,
-            authenticated: r.authenticated,
-            account_label: r.account_label,
+            authenticated: r.auth.state == AuthState::Authenticated,
+            account_label: r.auth.account_label,
             status_message: r.status_message,
             capabilities: r.capabilities.into(),
             permission_modes: r.permission_modes.into_iter().map(Into::into).collect(),

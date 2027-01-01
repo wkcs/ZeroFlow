@@ -1,8 +1,10 @@
 //! 运行时 v3 能力强校验与权限模式“只窄不宽”收敛策略。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use zf_contracts::zeroflow_runtime::types::{PermissionModeDescriptor, RuntimeInfo};
+use zf_contracts::zeroflow_runtime::types::{
+    ModelDescriptor, OptionKind, PermissionModeDescriptor, RuntimeInfo, SlashCommandDescriptor,
+};
 
 /// 校验运行时上报的 `RuntimeInfo`，防止虚标能力、重复权限模式 ID 或非法安全秩。
 pub fn validate_runtime_info(info: &RuntimeInfo) -> Result<(), Vec<String>> {
@@ -51,10 +53,135 @@ pub fn validate_runtime_info(info: &RuntimeInfo) -> Result<(), Vec<String>> {
         );
     }
 
+    validate_models(&info.models, &mut errs);
+    validate_slash_commands(&info.slash_commands, &mut errs);
+
     if errs.is_empty() {
         Ok(())
     } else {
         Err(errs)
+    }
+}
+
+/// 判断选项值是否处于该选项的合法取值集合内（Boolean 允许 `"true"` / `"false"` 或显式 choice 值）。
+fn is_valid_option_value(kind: OptionKind, choices: &BTreeSet<&str>, value: &str) -> bool {
+    match kind {
+        OptionKind::Select => choices.contains(value),
+        OptionKind::Boolean => matches!(value, "true" | "false") || choices.contains(value),
+    }
+}
+
+/// 校验模型列表、默认思考等级以及同模型动态选项和冲突引用完整性。
+fn validate_models(models: &[ModelDescriptor], errs: &mut Vec<String>) {
+    let mut seen_model_ids = BTreeSet::new();
+    for model in models {
+        let model_id = model.id.as_str();
+        if model_id.trim().is_empty() {
+            errs.push("models 存在空模型 ID".to_string());
+        } else if model_id != model_id.trim() {
+            errs.push(format!("models 存在含首尾空白的模型 ID: {:?}", model_id));
+        } else if !seen_model_ids.insert(model_id) {
+            errs.push(format!("models 存在重复模型 ID: {model_id}"));
+        }
+
+        if let Some(raw_effort) = model.default_reasoning_effort.as_deref() {
+            if raw_effort.trim().is_empty() {
+                errs.push(format!(
+                    "models[{model_id}] 的 default_reasoning_effort 不得为空"
+                ));
+            } else if raw_effort != raw_effort.trim() {
+                errs.push(format!(
+                    "models[{model_id}] 的 default_reasoning_effort `{raw_effort}` 不得包含首尾空白"
+                ));
+            } else if model.supported_reasoning_efforts.is_empty() {
+                errs.push(format!(
+                    "models[{model_id}] 的 supported_reasoning_efforts 为空时，default_reasoning_effort `{raw_effort}` 必须为 None"
+                ));
+            } else if !model
+                .supported_reasoning_efforts
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(raw_effort))
+            {
+                errs.push(format!(
+                    "models[{model_id}] 的 default_reasoning_effort `{raw_effort}` 未在 supported_reasoning_efforts 中声明"
+                ));
+            }
+        }
+
+        // 第一遍收集同模型合法选项 ID 与值集合，支持 conflicts_with 前向引用后置选项。
+        let mut declared_options: BTreeMap<&str, (OptionKind, BTreeSet<&str>)> = BTreeMap::new();
+        for opt in &model.options {
+            let opt_id = opt.id.as_str();
+            if opt_id.trim().is_empty() {
+                errs.push(format!("models[{model_id}].options 存在空选项 ID"));
+                continue;
+            }
+            if opt_id != opt_id.trim() {
+                errs.push(format!(
+                    "models[{model_id}].options 存在含首尾空白的选项 ID: {:?}",
+                    opt_id
+                ));
+            }
+            if opt.kind == OptionKind::Select && opt.choices.is_empty() {
+                errs.push(format!(
+                    "models[{model_id}].options[{opt_id}] 为 select 类型但 choices 为空"
+                ));
+            }
+            if declared_options.contains_key(opt_id) {
+                errs.push(format!(
+                    "models[{model_id}].options 存在重复选项 ID: {opt_id}"
+                ));
+                continue;
+            }
+            let choice_values: BTreeSet<&str> =
+                opt.choices.iter().map(|c| c.value.as_str()).collect();
+            declared_options.insert(opt_id, (opt.kind, choice_values));
+        }
+
+        // 第二遍校验 current_value 与 conflicts_with 引用的选项 ID 和取值合法性。
+        for opt in &model.options {
+            let opt_id = opt.id.as_str();
+            let opt_choices: BTreeSet<&str> =
+                opt.choices.iter().map(|c| c.value.as_str()).collect();
+            if let Some(cur) = opt.current_value.as_deref() {
+                if !is_valid_option_value(opt.kind, &opt_choices, cur) {
+                    errs.push(format!(
+                        "models[{model_id}].options[{opt_id}] 的 current_value `{cur}` 不在合法值集合内"
+                    ));
+                }
+            }
+            for choice in &opt.choices {
+                for conflict in &choice.conflicts_with {
+                    let target_id = conflict.option_id.as_str();
+                    match declared_options.get(target_id) {
+                        None => errs.push(format!(
+                            "models[{model_id}].options[{opt_id}].conflicts_with 引用了未声明的选项 `{target_id}`"
+                        )),
+                        Some((target_kind, target_choices)) => {
+                            if !is_valid_option_value(
+                                *target_kind,
+                                target_choices,
+                                conflict.value.as_str(),
+                            ) {
+                                errs.push(format!(
+                                    "models[{model_id}].options[{opt_id}].conflicts_with 引用了 `{target_id}` 的非法值 `{}`",
+                                    conflict.value
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 校验斜杠命令名去除前导 `/` 与空白后非空。
+fn validate_slash_commands(commands: &[SlashCommandDescriptor], errs: &mut Vec<String>) {
+    for cmd in commands {
+        if cmd.name.trim_start_matches('/').trim().is_empty() {
+            errs.push(format!("slash_commands 存在空命令名: {:?}", cmd.name));
+        }
     }
 }
 
@@ -66,6 +193,29 @@ pub fn validate_runtime_info_message(runtime_id: &str, info: &RuntimeInfo) -> Re
             errs.join("; ")
         )
     })
+}
+
+/// 为运行时插件安装失败错误追加契约版本不匹配重编提示，方便定位未重建的动态库。
+pub fn decorate_runtime_plugin_install_err(
+    plugin_name: &str,
+    interfaces: &[String],
+    err: impl std::fmt::Display,
+) -> String {
+    let msg = err.to_string();
+    let is_runtime_plugin = interfaces.iter().any(|i| i.starts_with("zeroflow.runtime/"));
+    let maybe_version_mismatch = msg.contains("zeroflow.runtime")
+        || msg.contains("contract")
+        || msg.contains("version")
+        || msg.contains("incompatible")
+        || msg.contains("mismatch")
+        || msg.contains("不兼容")
+        || msg.contains("版本");
+    let hint = if is_runtime_plugin && maybe_version_mismatch {
+        "（可能是插件契约版本与宿主不一致，请重新运行 `node scripts/build-plugins.mjs`）"
+    } else {
+        ""
+    };
+    format!("向 ZPF 内核安装插件 `{plugin_name}` 失败: {msg}{hint}")
 }
 
 /// 跨运行时切换或父→子代理继承时，按安全秩选择“只窄不宽”的目标原生权限模式 ID。
@@ -137,8 +287,9 @@ pub fn select_narrowest_permission_mode(
 mod tests {
     use super::*;
     use zf_contracts::zeroflow_runtime::types::{
-        HookCapabilities, PermissionEnforcement, RuntimeCapability, SkillDeliveryMode,
-        SteeringMode, TransportMode,
+        AuthState, AuthStatus, HookCapabilities, OptionChoice, OptionConflict, OptionDescriptor,
+        OptionRole, PermissionEnforcement, RuntimeCapability, SkillDeliveryMode, SteeringMode,
+        TransportMode,
     };
 
     fn mode(id: &str, rank: u8, is_plan: bool) -> PermissionModeDescriptor {
@@ -160,8 +311,12 @@ mod tests {
             cli_version: Some("1.0.0".into()),
             binary_path: Some("/usr/local/bin/claude".into()),
             online: true,
-            authenticated: true,
-            account_label: None,
+            auth: AuthStatus {
+                state: AuthState::Authenticated,
+                account_label: None,
+                auth_method: None,
+                login_hint: None,
+            },
             status_message: None,
             capabilities: RuntimeCapability {
                 transport: TransportMode::NativeStream,
@@ -318,5 +473,123 @@ mod tests {
             select_narrowest_permission_mode(&high_only, 1, false, None).as_deref(),
             Some("edits")
         );
+    }
+
+    fn sample_model(id: &str) -> ModelDescriptor {
+        ModelDescriptor {
+            id: id.into(),
+            display_name: id.into(),
+            context_window: 200_000,
+            description: None,
+            is_default: false,
+            default_reasoning_effort: None,
+            supported_reasoning_efforts: vec![],
+            options: vec![],
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_model_ids_and_invalid_default_effort() {
+        let mut info = sample_runtime_info();
+        let mut m1 = sample_model("model-a");
+        m1.supported_reasoning_efforts = vec!["low".into(), "high".into()];
+        m1.default_reasoning_effort = Some("extreme".into());
+        let mut m2 = sample_model("model-a");
+        m2.default_reasoning_effort = Some("low".into()); // 无支持列表时不允许非 None 默认思考等级
+        info.models = vec![m1, m2, sample_model("   ")];
+
+        let errs = validate_runtime_info(&info).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("model-a") && e.contains("重复")));
+        assert!(errs.iter().any(|e| e.contains("models") && e.contains("空")));
+        assert!(errs
+            .iter()
+            .any(|e| e.contains("default_reasoning_effort") && e.contains("extreme")));
+        assert!(errs
+            .iter()
+            .any(|e| e.contains("default_reasoning_effort") && e.contains("supported_reasoning_efforts")));
+    }
+
+    #[test]
+    fn accepts_case_insensitive_default_effort_match() {
+        let mut info = sample_runtime_info();
+        let mut m = sample_model("model-ci");
+        m.supported_reasoning_efforts = vec!["Low".into(), "High".into()];
+        m.default_reasoning_effort = Some("high".into());
+        info.models = vec![m];
+        assert!(validate_runtime_info(&info).is_ok());
+    }
+
+    #[test]
+    fn rejects_duplicate_option_ids_empty_select_and_dangling_conflict_ref() {
+        let mut info = sample_runtime_info();
+        let mut m = sample_model("model-opt");
+        m.options = vec![
+            OptionDescriptor {
+                id: "speed".into(),
+                label: "Speed".into(),
+                kind: OptionKind::Select,
+                role: OptionRole::Speed,
+                choices: vec![OptionChoice {
+                    value: "fast".into(),
+                    label: "Fast".into(),
+                    description: None,
+                    conflicts_with: vec![
+                        OptionConflict {
+                            option_id: "missing_opt".into(),
+                            value: "x".into(),
+                        },
+                        OptionConflict {
+                            option_id: "thinking".into(),
+                            value: "maybe".into(),
+                        },
+                    ],
+                }],
+                current_value: Some("turbo".into()),
+                idle_only: false,
+            },
+            OptionDescriptor {
+                id: "speed".into(),
+                label: "Speed Dup".into(),
+                kind: OptionKind::Select,
+                role: OptionRole::Speed,
+                choices: vec![],
+                current_value: None,
+                idle_only: false,
+            },
+            OptionDescriptor {
+                id: "thinking".into(),
+                label: "Thinking".into(),
+                kind: OptionKind::Boolean,
+                role: OptionRole::Reasoning,
+                choices: vec![],
+                current_value: Some("yes".into()),
+                idle_only: false,
+            },
+        ];
+        info.models = vec![m];
+
+        let errs = validate_runtime_info(&info).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("speed") && e.contains("重复")));
+        assert!(errs.iter().any(|e| e.contains("speed") && e.contains("choices")));
+        assert!(errs.iter().any(|e| e.contains("turbo") && e.contains("current_value")));
+        assert!(errs.iter().any(|e| e.contains("missing_opt") && e.contains("conflicts_with")));
+        assert!(errs.iter().any(|e| e.contains("thinking") && e.contains("maybe")));
+        assert!(errs.iter().any(|e| e.contains("thinking") && e.contains("yes")));
+    }
+
+    #[test]
+    fn rejects_empty_slash_command_name() {
+        let mut info = sample_runtime_info();
+        info.slash_commands = vec![SlashCommandDescriptor {
+            name: "///  ".into(),
+            description: None,
+            argument_hint: None,
+            kind: "command".into(),
+            source: Some("builtin".into()),
+            aliases: vec![],
+            insert_only: false,
+        }];
+        let errs = validate_runtime_info(&info).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("slash_commands") && e.contains("空")));
     }
 }

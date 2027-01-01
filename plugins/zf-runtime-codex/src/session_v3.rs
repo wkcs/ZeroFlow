@@ -1634,6 +1634,7 @@ impl AgentSessionResource for CodexWarmSession {
             reasoning_effort_override: None,
             permission_mode_override: None,
             interaction_mode_override: None,
+            extra_options_override: Vec::new(),
             system_note: None,
         };
         if let Err(err) = self.start_turn_internal(req, Some(tx), true).await {
