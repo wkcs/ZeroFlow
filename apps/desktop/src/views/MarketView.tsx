@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import yaml from "js-yaml";
 import {
   AlertTriangle,
@@ -46,7 +46,6 @@ import {
   Checkbox,
   CodeBlock,
   EmptyState,
-  HorizontalScrollStrip,
   ListItem,
   Modal,
   NoticeBanner,
@@ -54,9 +53,11 @@ import {
   PanelBody,
   PanelHeader,
   SegmentedControl,
+  Sheet,
+  SheetHeader,
   Tabs,
-  TitlebarPortal,
   toast,
+  useWindowDragHandlers,
 } from "../components/ui";
 import { useI18n } from "../i18n";
 import { getSessionDisplayTitle } from "../utils/sessionTitle";
@@ -81,6 +82,7 @@ export type AssetsSection = "workflows" | "agents" | "skills" | "mcps" | "templa
 
 interface Props {
   initialSection?: AssetsSection;
+  leadingSlot?: ReactNode;
   catalog: AssetMarketCatalog;
   agents: AgentProfile[];
   runtimeConfigs: RuntimeView[];
@@ -295,6 +297,7 @@ function sourceBadgeLabel(sourceKind: string, pluginId: string | null): string {
  */
 export function MarketView({
   initialSection = "workflows",
+  leadingSlot,
   catalog,
   agents,
   runtimeConfigs,
@@ -311,6 +314,7 @@ export function MarketView({
   onSharedMcpsUpdated,
 }: Props) {
   const { t } = useI18n();
+  const dragHandlers = useWindowDragHandlers();
   const [section, setSection] = useState<AssetsSection>(initialSection);
 
   // 跨页签联动跳转筛选上下文（如从「资产包」点进某包的智能体/模板，或从只读项跳回所属资产包）
@@ -669,27 +673,41 @@ export function MarketView({
     },
   ];
 
-  return (
-    <div className="zf-settings-shell">
-      <TitlebarPortal>
-        <div className="zf-titlebar-page-bar zf-titlebar-settings-bar" data-tauri-drag-region>
-          <HorizontalScrollStrip fitContent className="zf-settings-tabs-strip" ariaLabel="资产中心导航">
-            <Tabs<AssetsSection>
-              variant="pill"
-              ariaLabel="资产中心分类"
-              className="zf-settings-tabs-bar"
-              value={section}
-              onChange={(next) => {
-                setSection(next);
-                if (next !== "packages") setHighlightPluginId(null);
-              }}
-              items={navItems}
-            />
-          </HorizontalScrollStrip>
-        </div>
-      </TitlebarPortal>
+  const activeNavItem = navItems.find((item) => item.value === section) ?? navItems[0];
 
-      <div className="zf-settings-body">
+  return (
+    <Sheet className="zf-rail-sheet" ariaLabel={t("nav.market")}>
+      <aside className="zf-view-rail" aria-label="资产中心分类">
+        <div
+          className="zf-view-rail-head"
+          data-tauri-drag-region
+          onMouseDown={dragHandlers.onMouseDown}
+        >
+          {leadingSlot}
+          <span className="zf-view-rail-title">{t("nav.market")}</span>
+        </div>
+        <div className="zf-view-rail-body">
+          <Tabs<AssetsSection>
+            orientation="vertical"
+            ariaLabel="资产中心分类"
+            value={section}
+            onChange={(next) => {
+              setSection(next);
+              if (next !== "packages") setHighlightPluginId(null);
+            }}
+            items={navItems}
+          />
+        </div>
+      </aside>
+
+      <div className="zf-rail-main">
+        <SheetHeader
+          reserveWindowControls
+          title={activeNavItem.label}
+          subtitle={activeNavItem.count ? `${activeNavItem.count} 项` : undefined}
+        />
+
+        <div className="zf-rail-content">
         {section === "workflows" && (
           <div className={`zf-market-split ${resizingSplit ? "is-resizing" : ""}`.trim()}>
             <AssetListPane
@@ -1088,6 +1106,7 @@ export function MarketView({
           );
         })()}
       </Modal>
-    </div>
+      </div>
+    </Sheet>
   );
 }
