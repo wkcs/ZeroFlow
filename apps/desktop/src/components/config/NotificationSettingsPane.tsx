@@ -430,7 +430,7 @@ export function NotificationSettingsPane({
             )}
 
             <div className="zf-form-grid-2">
-              <Field label="目标会话 / 用户 ID" hint="oc_... / ou_...">
+              <Field label="目标会话 ID" hint="oc_... / ou_...">
                 <Input
                   value={chTargetId}
                   onChange={(e) => setChTargetId(e.target.value)}

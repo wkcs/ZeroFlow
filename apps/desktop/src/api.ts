@@ -58,6 +58,7 @@ import type {
   EvalCaseRecord,
   EvalSuiteReport,
   ExportCustomAssetPluginInput,
+  ExportFormat,
   ExportPluginBundleInput,
   ExportPluginBundleResult,
   FleetAuditBundle,
@@ -135,6 +136,10 @@ import type {
   TimeTravelForkRequest,
   TranscriptItemRecord,
   UiSlotKind,
+  UsageSettings,
+  UsageStatusPayload,
+  UsageSummaryPayload,
+  UsageSummaryQuery,
   WatchdogHealthItem,
   WindowContext,
   WorktreeInfo,
@@ -805,6 +810,34 @@ export const api = {
     isTauriEnv()
       ? call<FlowMetricsSummary>("get_metrics_summary", { flowId: flowId ?? null })
       : mockBackend.getMetricsSummary(flowId ?? null),
+
+  getUsageSummary: (query: UsageSummaryQuery) =>
+    isTauriEnv()
+      ? call<UsageSummaryPayload>("get_usage_summary", { query })
+      : mockBackend.getUsageSummary(query),
+
+  getUsageStatus: () =>
+    isTauriEnv()
+      ? call<UsageStatusPayload>("get_usage_status")
+      : mockBackend.getUsageStatus(),
+
+  triggerUsageScan: (runtimeId?: string | null, fullRebuild = false) =>
+    isTauriEnv()
+      ? call<UsageStatusPayload>("trigger_usage_scan", {
+          runtimeId: runtimeId ?? null,
+          fullRebuild,
+        })
+      : mockBackend.triggerUsageScan(runtimeId ?? null, fullRebuild),
+
+  saveUsageSettings: (settings: UsageSettings) =>
+    isTauriEnv()
+      ? call<UsageStatusPayload>("save_usage_settings", { settings })
+      : mockBackend.saveUsageSettings(settings),
+
+  exportUsageData: (format: ExportFormat, query: UsageSummaryQuery) =>
+    isTauriEnv()
+      ? call<string>("export_usage_data", { format, query })
+      : mockBackend.exportUsageData(format, query),
 
   getFleetAudit: (params?: {
     workspaceId?: string | null;

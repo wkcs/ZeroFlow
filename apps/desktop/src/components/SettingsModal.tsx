@@ -17,10 +17,9 @@ import { api } from "../api";
 import { ChannelSettingsPane } from "./config/ChannelSettingsPane";
 import { NotificationSettingsPane } from "./config/NotificationSettingsPane";
 import { PromptOverridesPane } from "./config/PromptOverridesPane";
+import { UsageSettingsPane } from "./config/UsageSettingsPane";
 import {
   Button,
-  Card,
-  EmptyState,
   Input,
   Tabs,
   isTopModal,
@@ -332,13 +331,7 @@ export function SettingsModal({
             )}
 
             {section === "usage" && (
-              <Card variant="well" padding="lg">
-                <EmptyState
-                  icon={<BarChart3 size={20} strokeWidth={1.5} />}
-                  title="用量统计日志源配置即将接入"
-                  description="后续将在此支持开启本机 CLI 日志增量扫描、查看各运行时日志发现状态与配置自定义日志目录。"
-                />
-              </Card>
+              <UsageSettingsPane runtimeConfigs={runtimeConfigs} />
             )}
 
             {section === "runtimes" && (

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { OpsAuditEvolutionPane } from "../components/ops/OpsAuditEvolutionPane";
+import { UsageDashboardPane } from "../components/ops/UsageDashboardPane";
 import { resolveRuntimeDisplayName } from "../utils/runtimeDisplay";
 import {
   Activity,
@@ -7,13 +8,11 @@ import {
   ArrowUpRight,
   BarChart3,
   CheckCircle2,
-  Clock,
   GitBranch,
   GitMerge,
   HeartPulse,
   RefreshCw,
   RotateCcw,
-  Settings,
   Shield,
   ShieldAlert,
   Square,
@@ -34,7 +33,6 @@ import {
   toast,
 } from "../components/ui";
 import type {
-  FlowMetricsSummary,
   FlowOverview,
   RuntimeView,
   WatchdogHealthItem,
@@ -64,26 +62,11 @@ const AUTONOMY_LABELS: Record<string, { label: string; variant: "neutral" | "inf
   unattended_overnight: { label: "无人值守过夜", variant: "dynamic" },
 };
 
-function formatDurationMs(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  const sec = Math.round(ms / 1000);
-  if (sec < 60) return `${sec}s`;
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m ${sec % 60}s`;
-  return `${Math.floor(min / 60)}h ${min % 60}m`;
-}
-
 function formatDurationSec(sec: number): string {
   if (sec < 60) return `${sec}s`;
   const min = Math.floor(sec / 60);
   if (min < 60) return `${min}m ${sec % 60}s`;
   return `${Math.floor(min / 60)}h ${min % 60}m`;
-}
-
-function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(n);
 }
 
 export function OpsConsoleView({
@@ -103,12 +86,7 @@ export function OpsConsoleView({
   const [healthItems, setHealthItems] = useState<WatchdogHealthItem[]>([]);
   const [loadingHealth, setLoadingHealth] = useState(false);
 
-  // 2. 用量数据状态（暂留原度量摘要，待后续替换为 UsageDashboardPane）
-  const [metricsFlowId, setMetricsFlowId] = useState<string>("all");
-  const [metrics, setMetrics] = useState<FlowMetricsSummary | null>(null);
-  const [loadingMetrics, setLoadingMetrics] = useState(false);
-
-  // 3. Worktree 状态
+  // 2. Worktree 状态
   const [wtWsId, setWtWsId] = useState<string>(activeWorkspaceId ?? workspaces[0]?.id ?? "");
   const [worktrees, setWorktrees] = useState<WorktreeInfo[]>([]);
   const [loadingWt, setLoadingWt] = useState(false);
@@ -158,18 +136,6 @@ export function OpsConsoleView({
     }
   }, []);
 
-  const loadMetrics = useCallback(async (fid: string) => {
-    setLoadingMetrics(true);
-    try {
-      const res = await api.getMetricsSummary(fid === "all" ? null : fid);
-      setMetrics(res);
-    } catch (e) {
-      toast.err(`加载用量数据失败：${String(e)}`);
-    } finally {
-      setLoadingMetrics(false);
-    }
-  }, []);
-
   useEffect(() => {
     if (section === "health") {
       void loadHealth();
@@ -185,13 +151,10 @@ export function OpsConsoleView({
         unlisten?.();
       };
     }
-    if (section === "usage") {
-      void loadMetrics(metricsFlowId);
-    }
     if (section === "worktrees" && wtWsId) {
       void loadWorktrees(wtWsId);
     }
-  }, [section, wtWsId, metricsFlowId, loadHealth, loadWorktrees, loadMetrics]);
+  }, [section, wtWsId, loadHealth, loadWorktrees]);
 
   const handleMergeWorktree = async (wt: WorktreeInfo) => {
     if (!wtWsId) return;
@@ -226,27 +189,6 @@ export function OpsConsoleView({
       setBusyWtPath(null);
     }
   };
-
-  const maxRuntimeRuns = useMemo(
-    () => Math.max(1, ...(metrics?.by_runtime.map((r) => r.runs) ?? [1])),
-    [metrics]
-  );
-
-  // 识别最近记录中是否存在按文本长度粗略估算的 Token 用量
-  const hasEstimatedTokens = useMemo(
-    () => Boolean(metrics?.recent.some((r) => r.tokens_estimated)),
-    [metrics]
-  );
-
-  const estimatedRuntimeKeys = useMemo(() => {
-    const set = new Set<string>();
-    for (const r of metrics?.recent ?? []) {
-      if (r.tokens_estimated) {
-        set.add(`${r.runtime_id}::${r.model_id ?? "default"}`);
-      }
-    }
-    return set;
-  }, [metrics]);
 
   // 将 runtime_id + model_id 映射到探测缓存中的友好展示名（如 DeepSeek-Flash · Qoder）
   const modelDisplayNameMap = useMemo(() => {
@@ -310,46 +252,6 @@ export function OpsConsoleView({
         >
           <RefreshCw size={14} strokeWidth={1.5} className={loadingHealth ? "zf-spin" : ""} />
         </Button>
-      )}
-
-      {section === "usage" && (
-        <>
-          <Select
-            size="sm"
-            variant="quiet"
-            value={metricsFlowId}
-            aria-label="筛选用量范围"
-            onChange={(e) => setMetricsFlowId(e.target.value)}
-          >
-            <option value="all">全部项目聚合</option>
-            {flowOverviews.map((o) => (
-              <option key={o.flow.flow_id} value={o.flow.flow_id}>
-                {o.workspace_name} · {o.flow.workflow_name}
-              </option>
-            ))}
-          </Select>
-          {onOpenUsageSettings && (
-            <Button
-              variant="ghost"
-              size="icon"
-              title="用量统计设置"
-              aria-label="用量统计设置"
-              onClick={onOpenUsageSettings}
-            >
-              <Settings size={14} strokeWidth={1.5} />
-            </Button>
-          )}
-          <Button
-            variant="ghost"
-            size="icon"
-            disabled={loadingMetrics}
-            title="刷新用量"
-            aria-label="刷新用量"
-            onClick={() => void loadMetrics(metricsFlowId)}
-          >
-            <RefreshCw size={14} strokeWidth={1.5} className={loadingMetrics ? "zf-spin" : ""} />
-          </Button>
-        </>
       )}
 
       {section === "worktrees" && (
@@ -418,7 +320,11 @@ export function OpsConsoleView({
       </div>
 
       <div className="zf-ops-root is-centered">
-        <div className="zf-page-container zf-ops-container">
+        <div
+          className={`zf-page-container zf-ops-container ${
+            section === "usage" ? "zf-usage-container" : ""
+          }`.trim()}
+        >
 
       {/* Tab 1: 运行健康 */}
       {section === "health" && (
@@ -597,156 +503,13 @@ export function OpsConsoleView({
         </div>
       )}
 
-      {/* Tab 2: 用量（暂留原度量摘要渲染体，后续由 UsageDashboardPane 替换） */}
+      {/* Tab 2: 用量 */}
       {section === "usage" && (
-        <div className="zf-ops-metrics-stack">
-          {metrics && (
-            <>
-              <div className="zf-telemetry-grid">
-                <div className="zf-telemetry-card is-static">
-                  <span className="zf-tower-kpi-head">
-                    <CheckCircle2 size={13} strokeWidth={1.5} />
-                    <span>一次通过率</span>
-                  </span>
-                  <strong className="zf-tower-kpi-val zf-tabular" style={{ color: "var(--zf-ok-fg)" }}>
-                    {metrics.first_pass_rate.toFixed(1)}%
-                  </strong>
-                  <span className="zf-tower-kpi-sub zf-tabular">
-                    {metrics.total_runs} 次执行 · {metrics.failed_runs} 失败
-                  </span>
-                </div>
-
-                <div className="zf-telemetry-card is-static">
-                  <span className="zf-tower-kpi-head">
-                    <Clock size={13} strokeWidth={1.5} />
-                    <span>平均节点耗时</span>
-                  </span>
-                  <strong className="zf-tower-kpi-val zf-tabular">
-                    {formatDurationMs(metrics.avg_node_duration_ms)}
-                  </strong>
-                  <span className="zf-tower-kpi-sub zf-tabular">
-                    总耗时 {formatDurationMs(metrics.total_duration_ms)}
-                  </span>
-                </div>
-
-                <div className="zf-telemetry-card is-static">
-                  <span className="zf-tower-kpi-head">
-                    <RotateCcw size={13} strokeWidth={1.5} />
-                    <span>重试 / 返工</span>
-                  </span>
-                  <strong className="zf-tower-kpi-val zf-tabular">
-                    {metrics.total_retries} / {metrics.total_reworks}
-                  </strong>
-                  <span className="zf-tower-kpi-sub zf-tabular">
-                    降级 {metrics.total_fallbacks} 次
-                  </span>
-                </div>
-
-                <div className="zf-telemetry-card is-static">
-                  <span className="zf-tower-kpi-head">
-                    <BarChart3 size={13} strokeWidth={1.5} />
-                    <span>估算成本</span>
-                  </span>
-                  <strong className="zf-tower-kpi-val zf-tabular">
-                    ${metrics.total_estimated_cost_usd.toFixed(3)}
-                  </strong>
-                  <span className="zf-tower-kpi-sub zf-tabular">
-                    输入 {formatTokens(metrics.total_input_tokens)} · 输出 {formatTokens(metrics.total_output_tokens)}
-                    {hasEstimatedTokens && (
-                      <span
-                        style={{ color: "var(--zf-text-muted)", marginLeft: 4 }}
-                        title="部分或全部运行时未上报真实 Token 用量，当前数值按文本长度粗略估算"
-                      >
-                        （含估算）
-                      </span>
-                    )}
-                  </span>
-                </div>
-              </div>
-
-              <div className="zf-ops-metrics-grid">
-                <Card variant="well" padding="lg" className="zf-ops-well-card">
-                  <div className="zf-ops-well-head">
-                    <BarChart3 size={14} strokeWidth={1.5} />
-                    <h3>运行时与模型分布</h3>
-                  </div>
-                  <div className="zf-ops-well-body">
-                    {metrics.by_runtime.length === 0 ? (
-                      <div className="zf-text-xs zf-text-muted">暂无记录</div>
-                    ) : (
-                      metrics.by_runtime.map((b, idx) => {
-                        const pct = Math.max(8, Math.round((b.runs / maxRuntimeRuns) * 100));
-                        const isLead = idx === 0 || b.runs === maxRuntimeRuns;
-                        const rtLabel = resolveRuntimeLabel(b.runtime_id);
-                        const modelLabel = resolveModelLabel(b.runtime_id, b.model_id);
-                        const rtIsFallback = rtLabel === b.runtime_id;
-                        const modelIsFallback = modelLabel === b.model_id;
-                        return (
-                          <div key={`${b.runtime_id}:${b.model_id}`} className="zf-ops-dist-row">
-                            <div className="zf-ops-dist-head">
-                              <span
-                                className="zf-text-xs"
-                                title={
-                                  !rtIsFallback || !modelIsFallback
-                                    ? `${rtLabel} (${b.runtime_id}) · ${modelLabel} (${b.model_id})`
-                                    : undefined
-                                }
-                              >
-                                <span className={rtIsFallback ? "zf-mono" : ""}>{rtLabel}</span> ·{" "}
-                                <strong className={modelIsFallback ? "zf-mono" : ""}>{modelLabel}</strong>
-                              </span>
-                              <span className="zf-mono zf-text-2xs zf-text-muted zf-tabular">
-                                {b.runs} 次 · {formatTokens(b.total_tokens)} tok · ${b.estimated_cost_usd.toFixed(3)}
-                                {estimatedRuntimeKeys.has(`${b.runtime_id}::${b.model_id}`) && (
-                                  <span
-                                    style={{ color: "var(--zf-text-muted)" }}
-                                    title="该运行时未上报真实 Token 用量，当前数值按文本长度粗略估算"
-                                  >
-                                    {" "}
-                                    · 估算
-                                  </span>
-                                )}
-                              </span>
-                            </div>
-                            <div className="zf-ops-bar-track">
-                              <div
-                                className={`zf-ops-bar-fill ${isLead ? "is-accent" : "is-muted-bar"}`}
-                                style={{ width: `${pct}%` }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                </Card>
-
-                <Card variant="well" padding="lg" className="zf-ops-well-card">
-                  <div className="zf-ops-well-head">
-                    <Clock size={14} strokeWidth={1.5} />
-                    <h3>节点耗时排行</h3>
-                  </div>
-                  <div className="zf-ops-well-body">
-                    {metrics.by_node.length === 0 ? (
-                      <div className="zf-text-xs zf-text-muted">暂无记录</div>
-                    ) : (
-                      metrics.by_node.slice(0, 8).map((n) => (
-                        <div key={n.node_key} className="zf-ops-node-row">
-                          <code className="zf-inline-code">{n.node_key}</code>
-                          <span className="zf-mono zf-text-2xs zf-text-muted zf-tabular">
-                            均耗 {formatDurationMs(n.avg_duration_ms)} · {n.runs} 次
-                            {n.total_retries > 0 ? ` · 重试 ${n.total_retries}` : ""}
-                            {n.failures > 0 ? ` · 失败 ${n.failures}` : ""}
-                          </span>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </Card>
-              </div>
-            </>
-          )}
-        </div>
+        <UsageDashboardPane
+          flowOverviews={flowOverviews}
+          runtimeConfigs={runtimeConfigs ?? []}
+          onOpenUsageSettings={onOpenUsageSettings}
+        />
       )}
 
       {/* Tab 4: 审计与演化（v7.0） */}
