@@ -593,6 +593,7 @@ export const en = {
   "subagent.emptyTranscript": "No subagent entries",
   "subagent.loadingTranscript": "Loading details…",
   "subagent.toolCallsCount": "{count} tool calls",
+  "subagent.thinking": "Thought",
   "subagent.status.running": "Running",
   "subagent.status.waiting": "Waiting",
   "subagent.status.parked": "Parked",

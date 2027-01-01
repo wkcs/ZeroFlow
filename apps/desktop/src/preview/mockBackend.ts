@@ -66,6 +66,7 @@ import type {
   FsSearchHit,
   GraphPatchOutcome,
   GraphPatchTx,
+  HostEventEnvelope,
   HostInfo,
   IndexedCommand,
   IndexedUiSlot,
@@ -161,6 +162,7 @@ import type {
   WorkspaceRecord,
   WorkspaceWorktreeConfig,
 } from "../types";
+import { LOCAL_HOST_ID } from "../types";
 
 let mockPromptTemplatesState: PromptTemplateItem[] | null = null;
 let mockRsiProposalsState: RsiProposalRecord[] | null = null;
@@ -3171,7 +3173,18 @@ const MOCK_DEFAULT_WT_ROOT = `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow${SAMPLE_SEP}w
 
 function emitMockBackendEvent(event: string, payload: unknown): void {
   if (typeof window === "undefined") return;
-  window.dispatchEvent(new CustomEvent("zf:mock-event", { detail: { event, payload } }));
+  window.dispatchEvent(
+    new CustomEvent("zf:mock-event", {
+      detail: {
+        event: "zeroflow://host-event",
+        payload: {
+          host_id: LOCAL_HOST_ID,
+          event,
+          payload,
+        } satisfies HostEventEnvelope,
+      },
+    })
+  );
 }
 
 function defaultWorkspaceWorktreeConfig(): WorkspaceWorktreeConfig {
@@ -4414,6 +4427,17 @@ export const mockBackend = {
     input: UpdateFlowRuntimeOptionsInput
   ): Promise<FlowRuntimeOptionsResult> => {
     const flow = state.flows.find((f) => f.flow_id === input.flow_id);
+    const workspace = state.workspaces.find(
+      (w) => w.id === (input.workspace_id || flow?.workspace_id)
+    );
+    const targetRuntimeId =
+      input.runtime_id?.trim() ||
+      [...state.transcripts]
+        .reverse()
+        .find((t) => t.flow_id === input.flow_id && t.runtime_id)?.runtime_id ||
+      workspace?.default_runtime ||
+      "";
+    const targetRuntime = state.runtimes.find((r) => r.id === targetRuntimeId);
     const nextPermission =
       input.clear_permission_mode || input.permission_mode === null
         ? null
@@ -4434,13 +4458,19 @@ export const mockBackend = {
       flow.reasoning_effort = nextEffort;
       flow.updated_at = new Date().toISOString();
     }
-    return {
+    const selectedMode = nextPermission
+      ? targetRuntime?.permission_modes?.find((m) => m.id === nextPermission)
+      : undefined;
+    const outcome = selectedMode?.requires_restart ? "requires_restart" : "applied_live";
+    const result: FlowRuntimeOptionsResult = {
       flow_id: input.flow_id,
       permission_mode: nextPermission,
       interaction_mode: nextInteraction,
       reasoning_effort: nextEffort,
-      outcome: "applied_live",
+      outcome,
     };
+    emitMockBackendEvent("zeroflow://runtime-options-updated", result);
+    return result;
   },
 
   respondRuntimePermission: async (

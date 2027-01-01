@@ -118,24 +118,25 @@ export const SubagentElapsed = memo(function SubagentElapsed({
   className?: string;
 }) {
   const active = isSubagentActive(status);
+  const startMs = startedAt ? Date.parse(startedAt) : Number.NaN;
+  const parsedStartMs = Number.isFinite(startMs) ? startMs : null;
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || parsedStartMs == null) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [active, startedAt]);
+  }, [active, parsedStartMs]);
 
-  const startMs = startedAt ? Date.parse(startedAt) : Number.NaN;
-  if (!Number.isFinite(startMs)) return null;
+  if (parsedStartMs == null) return null;
 
   const endMs = !active && finishedAt ? Date.parse(finishedAt) : nowMs;
   if (!Number.isFinite(endMs)) return null;
 
-  const elapsed = formatSubagentElapsed(Math.max(0, endMs - startMs));
+  const elapsed = formatSubagentElapsed(Math.max(0, endMs - parsedStartMs));
   return (
     <span className={`zf-subagent-elapsed zf-tabular ${className}`.trim()}>
       {elapsed}

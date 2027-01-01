@@ -594,6 +594,7 @@ export const zhHans = {
   "subagent.emptyTranscript": "暂无子代理明细",
   "subagent.loadingTranscript": "加载明细…",
   "subagent.toolCallsCount": "{count} 次工具调用",
+  "subagent.thinking": "已思考",
   "subagent.status.running": "运行中",
   "subagent.status.waiting": "待审批",
   "subagent.status.parked": "待命",

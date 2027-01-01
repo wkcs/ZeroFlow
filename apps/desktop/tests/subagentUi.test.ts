@@ -8,6 +8,7 @@ import { mergeSubagentEntries } from "../src/components/chat/SubagentDetailDrawe
 import { formatWorkSummaryZh } from "../src/components/chat/timelineLogic";
 import type { LiveStreamingTurn, WorkEntryItem } from "../src/components/chat/chatTypes";
 import type { RuntimeInfo, SubagentRunRecord, TranscriptItemRecord } from "../src/types";
+import { mockBackend } from "../src/preview/mockBackend";
 import {
   createV3DemoApprovals,
   createV3DemoOrchestratorTranscripts,
@@ -132,6 +133,7 @@ describe("Subagent UI 纯逻辑与工作摘要", () => {
                 target: "a.ts",
                 status: "done",
                 output: "file content",
+                duration_ms: 420,
               },
             },
             {
@@ -158,6 +160,8 @@ describe("Subagent UI 纯逻辑与工作摘要", () => {
           title: "Read",
           target: "a.ts",
           status: "running",
+          output: "running 14 tests...",
+          duration_ms: 120,
         },
         {
           id: "tc-new",
@@ -178,6 +182,8 @@ describe("Subagent UI 纯逻辑与工作摘要", () => {
             title: "Read",
             target: "a.ts",
             status: "running",
+            output: "running 14 tests...",
+            duration_ms: 120,
           },
         },
         {
@@ -203,6 +209,7 @@ describe("Subagent UI 纯逻辑与工作摘要", () => {
     const doneTool = merged.find((e) => e.kind === "tool" && e.tool.id === "tc-done");
     expect(doneTool && doneTool.kind === "tool" ? doneTool.tool.status : null).toBe("done");
     expect(doneTool && doneTool.kind === "tool" ? doneTool.tool.output : null).toBe("file content");
+    expect(doneTool && doneTool.kind === "tool" ? doneTool.tool.duration_ms : null).toBe(420);
     expect(merged.some((e) => e.kind === "tool" && e.tool.id === "tc-new")).toBe(true);
     expect(merged.filter((e) => e.kind === "text").length).toBe(2);
     expect(merged.some((e) => e.kind === "thinking" && e.content === "补充推演")).toBe(true);
@@ -289,5 +296,80 @@ describe("mockRuntimeV3Fixtures 差异化能力与子代理闭环", () => {
     );
     expect(after?.status).toBe("running");
     expect(after?.current_action).toContain("改用 npm run clean");
+  });
+
+  test("mockBackend updateFlowRuntimeOptions 按目标运行时区分 requires_restart 并派发 host-event 信封", async () => {
+    const dispatched: Array<{ event?: string; payload?: unknown }> = [];
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      dispatchEvent: (ev: Event) => {
+        dispatched.push((ev as CustomEvent<{ event?: string; payload?: unknown }>).detail);
+        return true;
+      },
+    };
+    try {
+      const resRestart = await mockBackend.updateFlowRuntimeOptions({
+        flow_id: V3_DEMO_PLAIN_FLOW_ID,
+        runtime_id: "agy",
+        permission_mode: "dangerously-skip-permissions",
+      });
+      expect(resRestart.outcome).toBe("requires_restart");
+
+      const resLive = await mockBackend.updateFlowRuntimeOptions({
+        flow_id: V3_DEMO_PLAIN_FLOW_ID,
+        runtime_id: "claude-code",
+        permission_mode: "acceptEdits",
+      });
+      expect(resLive.outcome).toBe("applied_live");
+
+      const lastDetail = dispatched[dispatched.length - 1];
+      expect(lastDetail?.event).toBe("zeroflow://host-event");
+      expect(lastDetail?.payload).toMatchObject({
+        host_id: "local",
+        event: "zeroflow://runtime-options-updated",
+        payload: {
+          flow_id: V3_DEMO_PLAIN_FLOW_ID,
+          permission_mode: "acceptEdits",
+          outcome: "applied_live",
+        },
+      });
+
+      // 恢复演示流初始权限模式
+      await mockBackend.updateFlowRuntimeOptions({
+        flow_id: V3_DEMO_PLAIN_FLOW_ID,
+        runtime_id: "claude-code",
+        permission_mode: "default",
+      });
+
+      const beforePermCount = dispatched.length;
+      await mockBackend.respondRuntimePermission(
+        V3_DEMO_PLAIN_FLOW_ID,
+        "apr-probe-host-event",
+        "allow_once"
+      );
+      const permEnvelopes = dispatched.slice(beforePermCount);
+      expect(
+        permEnvelopes.some(
+          (d) =>
+            d.event === "zeroflow://host-event" &&
+            (d.payload as { host_id?: string; event?: string })?.host_id === "local" &&
+            (d.payload as { event?: string })?.event === "zeroflow://permission-event"
+        )
+      ).toBe(true);
+      expect(
+        permEnvelopes.some(
+          (d) =>
+            d.event === "zeroflow://host-event" &&
+            (d.payload as { host_id?: string; event?: string })?.host_id === "local" &&
+            (d.payload as { event?: string })?.event === "zeroflow://approval-updated"
+        )
+      ).toBe(true);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
   });
 });

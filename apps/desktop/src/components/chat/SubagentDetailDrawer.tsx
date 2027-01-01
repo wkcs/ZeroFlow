@@ -134,13 +134,22 @@ export function mergeSubagentEntries(
             entry.tool.status === "running";
           merged[existingIdx] = {
             ...cur,
-            tool: {
-              ...cur.tool,
-              ...entry.tool,
-              status: keepPersistedTerminal ? cur.tool.status : entry.tool.status,
-              input: entry.tool.input ?? cur.tool.input,
-              output: entry.tool.output || cur.tool.output,
-            },
+            tool: keepPersistedTerminal
+              ? {
+                  ...entry.tool,
+                  ...cur.tool,
+                  status: cur.tool.status,
+                  input: cur.tool.input ?? entry.tool.input,
+                  output: cur.tool.output || entry.tool.output,
+                  duration_ms: cur.tool.duration_ms ?? entry.tool.duration_ms,
+                }
+              : {
+                  ...cur.tool,
+                  ...entry.tool,
+                  status: entry.tool.status,
+                  input: entry.tool.input ?? cur.tool.input,
+                  output: entry.tool.output || cur.tool.output,
+                },
           };
         }
         continue;
@@ -199,6 +208,7 @@ const DrawerThinkingRow = memo(function DrawerThinkingRow({
   content: string;
   streaming?: boolean;
 }) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(Boolean(streaming));
   const preview = useMemo(() => extractThinkingPreview(content), [content]);
   const normalizedMd = useMemo(() => normalizeThinkingMarkdown(content), [content]);
@@ -218,7 +228,7 @@ const DrawerThinkingRow = memo(function DrawerThinkingRow({
           )}
         </span>
         <span className="zf-tl-entry-text">
-          {expanded ? "已思考" : preview || "已思考"}
+          {expanded ? t("subagent.thinking") : preview || t("subagent.thinking")}
         </span>
         <span className="zf-tl-entry-chevron">
           {expanded ? (
@@ -317,7 +327,10 @@ export function SubagentDetailDrawer({
   onClose,
 }: SubagentDetailDrawerProps) {
   const { t } = useI18n();
-  const modalIdRef = useRef<symbol>(Symbol("subagent-detail-drawer"));
+  const modalIdRef = useRef<symbol | null>(null);
+  if (modalIdRef.current === null) {
+    modalIdRef.current = Symbol("subagent-detail-drawer");
+  }
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -325,9 +338,22 @@ export function SubagentDetailDrawer({
   const sessionSnap = useFlowSession(sessionKey);
   const liveStream = useNativeSubagentStream(sessionKey, subagentId);
 
-  const [persistedItems, setPersistedItems] = useState<TranscriptItemRecord[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const currentKey = `${hostId}::${flowId}::${subagentId ?? ""}`;
+  const [persistedState, setPersistedState] = useState<{
+    key: string;
+    items: TranscriptItemRecord[];
+    loading: boolean;
+    error: string | null;
+  }>({
+    key: currentKey,
+    items: [],
+    loading: true,
+    error: null,
+  });
+  const isCurrentKey = persistedState.key === currentKey;
+  const persistedItems = isCurrentKey ? persistedState.items : [];
+  const loading = isCurrentKey ? persistedState.loading : true;
+  const loadError = isCurrentKey ? persistedState.error : null;
   const [stopping, setStopping] = useState(false);
 
   const activeRun = useMemo(
@@ -362,7 +388,7 @@ export function SubagentDetailDrawer({
 
   // 注册 modalStack，协调 Esc 仅关闭顶层浮层
   useEffect(() => {
-    const id = modalIdRef.current;
+    const id = modalIdRef.current!;
     const unregister = registerModal(id);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && isTopModal(id)) {
@@ -378,34 +404,41 @@ export function SubagentDetailDrawer({
     };
   }, []);
 
-  // 按需拉取当前子代理落盘明细（切换 subagentId/hostId 时自动取消旧请求）
+  // 按需拉取当前子代理落盘明细（按复合键隔离避免切换首帧串读；状态流转时静默刷新不闪骨架）
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    setLoadError(null);
-    setPersistedItems([]);
+    setPersistedState((prev) =>
+      prev.key === currentKey
+        ? { ...prev, error: null }
+        : { key: currentKey, items: [], loading: true, error: null }
+    );
     void api
       .forHost(hostId)
       .getSubagentTranscript(flowId, subagentId)
       .then((items) => {
         if (!cancelled) {
-          setPersistedItems(items);
+          setPersistedState({
+            key: currentKey,
+            items,
+            loading: false,
+            error: null,
+          });
         }
       })
       .catch((err) => {
         if (!cancelled) {
-          setLoadError(String(err));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
+          setPersistedState((prev) => ({
+            key: currentKey,
+            items: prev.key === currentKey ? prev.items : [],
+            loading: false,
+            error: String(err),
+          }));
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [hostId, flowId, subagentId]);
+  }, [hostId, flowId, subagentId, currentKey, activeRun?.status]);
 
   // 切换子代理时重置滚动位置
   useEffect(() => {
