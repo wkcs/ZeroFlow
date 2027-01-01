@@ -13,11 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use zf_vault::VAULT_SECRET_PREFIX;
 
-use crate::installer_bridge::{
-    normalize_install_spec, InstallPluginOutcome, InstallPluginRequest,
-};
+use crate::installer_bridge::{normalize_install_spec, InstallPluginOutcome, InstallPluginRequest};
 use crate::plugin_config::{extract_secret_fields, SECRET_MASK};
-use crate::zpf_host::{is_core_plugin, ZeroFlowZpfHost};
+use crate::zpf_host::{
+    discover_dynamic_plugins, is_core_plugin, PluginDescriptor, ZeroFlowZpfHost,
+};
 
 /// `zf.bundle` 清单格式版本号。
 pub const BUNDLE_SCHEMA_VERSION: u32 = 1;
@@ -37,6 +37,7 @@ const RESERVED_PROTECTED_PLUGINS: &[&str] = &[
     "zpf.loader.js",
     "zpf.loader.exec",
     "zpf.loader.proc",
+    "zpf.loader.wasm",
 ];
 
 fn default_true() -> bool {
@@ -433,6 +434,17 @@ pub fn sanitize_config_for_bundle_export(
     out
 }
 
+/// 仅成功登记且未声明配置模式时返回 Ok(None)，登记失败与模式损坏一律拒绝。
+fn checked_bundle_schema(host: &ZeroFlowZpfHost, name: &str) -> Result<Option<Value>> {
+    let raw = host
+        .extension_hub()
+        .checked_settings_schema(name)
+        .map_err(anyhow::Error::msg)?;
+    raw.map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .context("插件配置模式解析失败")
+}
+
 /// 将当前宿主已安装的普通插件与脱敏非敏感配置导出为可安全分享的 TOML 组合包配方。
 pub fn export_current_bundle(
     host: &ZeroFlowZpfHost,
@@ -479,11 +491,10 @@ pub fn export_current_bundle(
 
         let mut config_overlay = Map::new();
         if let Some(ref cfg_store) = cfg_store_opt {
-            if let Ok(storage_origin) = host.resolve_plugin_storage_origin(&p.name) {
-                let schema_opt = host
-                    .extension_hub()
-                    .get_settings_schema(&p.name)
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            if let (Ok(storage_origin), Ok(schema_opt)) = (
+                host.resolve_plugin_storage_origin(&p.name),
+                checked_bundle_schema(host, &p.name),
+            ) {
                 let mut secret_fields = schema_opt
                     .as_ref()
                     .map(extract_secret_fields)
@@ -523,6 +534,16 @@ pub fn export_current_bundle(
     let toml_content =
         toml::to_string_pretty(&manifest).context("将组合包清单序列化为 TOML 失败")?;
     Ok((manifest, toml_content))
+}
+
+/// 本地保存成功应用的真实插件名及规范化来源，不从外部配方或 Profile 推断成员。
+/// 旧记录可能混有安装失败的占位条目，缺少此表时必须重新应用才能取得成员资格。
+#[derive(Serialize, Deserialize)]
+struct StoredBundle<T> {
+    #[serde(flatten)]
+    record: T,
+    #[serde(default)]
+    resolved_members: BTreeMap<String, String>,
 }
 
 /// `$ZEROFLOW_HOME/bundles/` 目录的原子防软链持久化存储。
@@ -655,16 +676,9 @@ impl BundleStore {
             if !is_valid_bundle_id(stem) {
                 continue;
             }
-            let Ok(Some(raw)) = Self::read_bounded_record_file(&entry.path()) else {
-                continue;
-            };
-            let Ok(rec) = serde_json::from_str::<SavedBundleRecord>(&raw) else {
-                continue;
-            };
-            if rec.manifest.id != stem || validate_bundle_manifest(&rec.manifest).is_err() {
-                continue;
+            if let Ok(Some(stored)) = self.get_stored(stem) {
+                records.push(stored.record);
             }
-            records.push(rec);
         }
         records.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
         Ok(records)
@@ -672,6 +686,10 @@ impl BundleStore {
 
     /// 按组合包 ID 读取单条记录（只读，不创建目录，严格拒绝符号链接与超大文件）。
     pub fn get(&self, bundle_id: &str) -> Result<Option<SavedBundleRecord>> {
+        Ok(self.get_stored(bundle_id)?.map(|stored| stored.record))
+    }
+
+    fn get_stored(&self, bundle_id: &str) -> Result<Option<StoredBundle<SavedBundleRecord>>> {
         let path = self.record_path(bundle_id)?;
         if !self.check_dir_safe_if_exists()? {
             return Ok(None);
@@ -679,8 +697,9 @@ impl BundleStore {
         let Some(raw) = Self::read_bounded_record_file(&path)? else {
             return Ok(None);
         };
-        let rec: SavedBundleRecord = serde_json::from_str(&raw)
+        let mut stored: StoredBundle<SavedBundleRecord> = serde_json::from_str(&raw)
             .with_context(|| format!("解析组合包记录 `{}` 失败", path.display()))?;
+        let rec = &stored.record;
         validate_bundle_manifest(&rec.manifest)?;
         if rec.manifest.id != bundle_id {
             bail!(
@@ -689,11 +708,54 @@ impl BundleStore {
                 rec.manifest.id
             );
         }
-        Ok(Some(rec))
+        // 旧版记录缺少成功成员表，配置可能包含未过滤的密钥。只清理读出的副本。
+        let manifest = &mut stored.record.manifest;
+        Self::retain_matching_members(manifest, &mut stored.resolved_members);
+        for entry in &mut manifest.plugins {
+            if !entry
+                .name
+                .as_ref()
+                .is_some_and(|name| stored.resolved_members.contains_key(name))
+            {
+                entry.config_overlay.clear();
+            }
+        }
+        for profile in manifest.profiles.values_mut() {
+            profile
+                .config_overrides
+                .retain(|name, _| stored.resolved_members.contains_key(name));
+        }
+        Ok(Some(stored))
     }
 
     /// 原子保存组合包记录（写同目录随机 `.tmp` 后 `fs::rename` 替换，拦截符号链接）。
     pub fn save(&self, record: &SavedBundleRecord) -> Result<()> {
+        // 普通编辑只能保留原有成员，新增或修改来源必须通过 apply_bundle 重新核验。
+        let mut resolved_members = self
+            .get_stored(&record.manifest.id)?
+            .map(|stored| stored.resolved_members)
+            .unwrap_or_default();
+        Self::retain_matching_members(&record.manifest, &mut resolved_members);
+        self.save_stored(record, resolved_members)
+    }
+
+    fn retain_matching_members(
+        manifest: &ZfBundleManifest,
+        members: &mut BTreeMap<String, String>,
+    ) {
+        members.retain(|name, spec| {
+            manifest
+                .plugins
+                .iter()
+                .any(|entry| entry.name.as_ref() == Some(name) && entry.spec == *spec)
+        });
+    }
+
+    fn save_stored(
+        &self,
+        record: &SavedBundleRecord,
+        resolved_members: BTreeMap<String, String>,
+    ) -> Result<()> {
         validate_bundle_manifest(&record.manifest)?;
         if let Some(ref prof) = record.active_profile {
             if !record.manifest.profiles.contains_key(prof) {
@@ -712,8 +774,14 @@ impl BundleStore {
         let target = self.record_path(&record.manifest.id)?;
         let _ = Self::check_file_not_symlink(&target)?;
 
-        let json_bytes =
-            serde_json::to_vec_pretty(record).context("序列化组合包持久化记录失败")?;
+        let json_bytes = serde_json::to_vec_pretty(&StoredBundle {
+            record,
+            resolved_members,
+        })
+        .context("序列化组合包持久化记录失败")?;
+        if json_bytes.len() > MAX_BUNDLE_CONTENT_BYTES {
+            bail!("组合包持久化记录超过上限（最大 {MAX_BUNDLE_CONTENT_BYTES} 字节）");
+        }
         let tmp_path = self.dir.join(format!(
             ".bundle-{}-{}.tmp",
             record.manifest.id,
@@ -762,13 +830,7 @@ fn collect_verified_secret_fields_if_active(
     if !desc_healthy {
         return None;
     }
-    let schema_opt = match host.extension_hub().get_settings_schema(plugin_name) {
-        Some(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(val) => Some(val),
-            Err(_) => return None,
-        },
-        None => None,
-    };
+    let schema_opt = checked_bundle_schema(host, plugin_name).ok()?;
     let mut secret_fields = schema_opt
         .as_ref()
         .map(extract_secret_fields)
@@ -785,28 +847,6 @@ fn collect_verified_secret_fields_if_active(
         }
     }
     Some((schema_opt, secret_fields))
-}
-
-/// 在执行任何 `unload_plugin` 之前，预采集宿主中所有已活跃健康普通插件的已核验敏感字段表。
-fn precollect_active_verified_secret_fields(
-    host: &ZeroFlowZpfHost,
-) -> BTreeMap<String, BTreeSet<String>> {
-    let mut out = BTreeMap::new();
-    for p in host.list_plugins() {
-        if p.tier == "core"
-            || is_reserved_or_core_plugin(&p.name)
-            || host.is_protected_plugin(&p.name)
-        {
-            continue;
-        }
-        if p.loaded && p.state == "Active" && p.error.is_none() {
-            if let Some((_, secret_fields)) = collect_verified_secret_fields_if_active(host, &p.name)
-            {
-                out.insert(p.name, secret_fields);
-            }
-        }
-    }
-    out
 }
 
 /// 安全写入非敏感配置叠加层（fail-closed）：
@@ -828,7 +868,7 @@ async fn apply_safe_config_overlay(
         collect_verified_secret_fields_if_active(host, plugin_name)
     else {
         warnings.push(format!(
-            "插件 `{plugin_name}` 当前未处于活跃加载状态，无法核验 settings_schema 中的 x-secret 敏感字段；出于安全合规要求已跳过配置叠加层写入，请先启用插件后再配置"
+            "插件 `{plugin_name}` 当前未处于活跃加载状态或配置模式校验失败，无法核验 settings_schema 中的 x-secret 敏感字段；出于安全合规要求已跳过配置叠加层写入，请先启用插件后再配置"
         ));
         return Ok(false);
     };
@@ -884,45 +924,96 @@ async fn apply_safe_config_overlay(
     Ok(true)
 }
 
-/// 落盘前强清洗组合包清单：
-/// - 对位于 `verified_secret_fields`（已通过活跃宿主核验过 schema）的插件执行精准 `x-secret` 剥离并保留非敏感字段；
-/// - 当 `clear_unverified == true`（外部不可信配方导入 `apply_bundle`）时，直接清空所有未经 schema 核验插件的
-///   `config_overlay` / `config_overrides`，从根源杜绝潜在明文密钥落盘；
-/// - 当 `clear_unverified == false`（已清洗入库记录的 `switch_bundle_profile`）时，对当前未加载插件保留已保存的
-///   合法非敏感配置，仅过滤 `SECRET_MASK`、`vault:` 引用与 `null` 值。
+/// 仅保留已核验配置。切换时可保留此前已清洗、当前仍未加载的合法成员的非敏感配置，
+/// 活跃插件的配置模式被拒绝时则清空，不能将错误当作插件未声明模式。
 fn sanitize_manifest_for_persistence(
     manifest: &mut ZfBundleManifest,
     verified_secret_fields: &BTreeMap<String, BTreeSet<String>>,
-    clear_unverified: bool,
+    preserve_unloaded: &BTreeSet<String>,
 ) {
     let empty_secrets = BTreeSet::new();
-    for entry in &mut manifest.plugins {
-        if let Some(secret_fields) = entry
-            .name
-            .as_deref()
-            .and_then(|name| verified_secret_fields.get(name))
-        {
-            entry.config_overlay =
-                sanitize_config_for_bundle_export(&entry.config_overlay, secret_fields);
-        } else if clear_unverified {
-            entry.config_overlay.clear();
+    let sanitize = |name: Option<&String>, values: &mut Map<String, Value>| {
+        let secrets = name.and_then(|n| {
+            verified_secret_fields
+                .get(n)
+                .or_else(|| preserve_unloaded.contains(n).then_some(&empty_secrets))
+        });
+        if let Some(fields) = secrets {
+            *values = sanitize_config_for_bundle_export(values, fields);
         } else {
-            entry.config_overlay =
-                sanitize_config_for_bundle_export(&entry.config_overlay, &empty_secrets);
+            values.clear();
         }
+    };
+    for entry in &mut manifest.plugins {
+        sanitize(entry.name.as_ref(), &mut entry.config_overlay);
     }
     for prof in manifest.profiles.values_mut() {
-        for (target_name, overrides) in &mut prof.config_overrides {
-            if let Some(secret_fields) = verified_secret_fields.get(target_name) {
-                *overrides = sanitize_config_for_bundle_export(overrides, secret_fields);
-            } else if clear_unverified {
-                overrides.clear();
-            } else {
-                *overrides = sanitize_config_for_bundle_export(overrides, &empty_secrets);
-            }
-        }
-        prof.config_overrides.retain(|_, map| !map.is_empty());
+        prof.config_overrides.retain(|name, values| {
+            sanitize(Some(name), values);
+            !values.is_empty()
+        });
     }
+}
+
+/// 在安装器替换目录、写锁和热加载之前核验真实名称。允许同来源原位升级。
+fn check_bundle_install(
+    host: &ZeroFlowZpfHost,
+    resolved_names: &BTreeSet<String>,
+    candidate: zpf_installer::InstallCandidate<'_>,
+) -> zpf_installer::Result<()> {
+    use zpf_installer::InstallError::SecurityDenied;
+
+    let name = candidate.name;
+    if is_reserved_or_core_plugin(name) || host.is_protected_plugin(name) {
+        return Err(SecurityDenied(format!(
+            "受保护或核心插件 `{name}` 禁止通过组合包覆盖"
+        )));
+    }
+    if resolved_names.contains(name) {
+        return Err(SecurityDenied(format!(
+            "组合包重复解析到插件 `{name}`，已拒绝重复安装"
+        )));
+    }
+
+    let target = host.plugins_dir().join(candidate.install_dir_rel);
+    let same_install = candidate
+        .lock
+        .plugins
+        .get(candidate.origin)
+        .is_some_and(|old| old.name == name && old.install_dir_rel == candidate.install_dir_rel);
+    let conflicting_lock = candidate
+        .lock
+        .plugins
+        .iter()
+        .any(|(origin, old)| old.name == name && (origin != candidate.origin || !same_install));
+    let discovered = discover_dynamic_plugins(host.plugins_dir())
+        .map_err(|e| SecurityDenied(format!("无法核验插件 `{name}` 的安装来源：{e}")))?;
+    let conflicting_dir = discovered.iter().any(|p| p.name == name && p.dir != target);
+    let target_available = match fs::symlink_metadata(&target) {
+        Ok(meta) => same_install && meta.is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if conflicting_lock
+        || conflicting_dir
+        || !target_available
+        || (!same_install && host.is_plugin_active_in_kernel(name))
+    {
+        return Err(SecurityDenied(format!(
+            "插件 `{name}` 已有其他来源或安装目录被占用，已拒绝覆盖"
+        )));
+    }
+    Ok(())
+}
+
+/// 宿主列表会合并同名磁盘条目。只有唯一来源的普通插件才能按名称启停和配置。
+fn matches_installed_source(host: &ZeroFlowZpfHost, plugin: &PluginDescriptor, spec: &str) -> bool {
+    plugin.tier == "normal"
+        && !is_reserved_or_core_plugin(&plugin.name)
+        && !host.is_protected_plugin(&plugin.name)
+        && plugin.error.is_none()
+        && plugin.spec.as_deref() == Some(spec)
+        && discover_dynamic_plugins(host.plugins_dir())
+            .is_ok_and(|plugins| plugins.iter().filter(|p| p.name == plugin.name).count() == 1)
 }
 
 /// 按安全门禁应用组合包（逐插件走 `install_plugin_spec`，绝不绕过 `SecurityPolicy`，拦截明文密钥）。
@@ -947,12 +1038,12 @@ pub async fn apply_bundle(
         None => None,
     };
 
-    // 在执行任何插件加载/卸载之前，预采集所有当前活跃插件的已核验敏感字段表
-    let mut verified_secret_fields = precollect_active_verified_secret_fields(host);
+    // 仅收集已解析成员在卸载前核验的字段，避免借用无关同名插件的配置模式。
+    let mut verified_secret_fields = BTreeMap::new();
 
     let mut saved_manifest = manifest.clone();
     let mut kept_plugins: Vec<BundlePluginEntry> = Vec::with_capacity(manifest.plugins.len());
-    let mut kept_plugin_names: BTreeSet<String> = BTreeSet::new();
+    let mut resolved_members = BTreeMap::new();
     let mut resolved_names: BTreeSet<String> = BTreeSet::new();
     let mut plugin_results = Vec::with_capacity(manifest.plugins.len());
     let mut requires_confirmation = false;
@@ -986,26 +1077,14 @@ pub async fn apply_bundle(
             }
         }
 
-        // 检查目标插件是否已通过同一来源 Spec 健康安装在宿主中
-        // （仅按 spec / source_dir 精确匹配，防止错误声明的 entry.name 别名错绑到其他插件）
-        let current_plugins = host.list_plugins();
-        let existing_healthy = current_plugins.iter().find(|p| {
-            if p.tier == "core" || is_reserved_or_core_plugin(&p.name) || p.error.is_some() {
-                return false;
-            }
-            if p.spec.as_deref() == Some(normalized_spec.as_str()) {
-                return true;
-            }
-            if let Some(ref src_dir) = p.source_dir {
-                if format!("dir:{src_dir}") == normalized_spec {
-                    return true;
-                }
-            }
-            false
-        });
+        // 锁定的安装来源优先于安装目录，目录只是宿主存放已安装副本的位置。
+        let existing_healthy = host
+            .list_plugins()
+            .into_iter()
+            .find(|p| p.error.is_none() && p.spec.as_deref() == Some(normalized_spec.as_str()));
 
-        let (resolved_name, mut currently_loaded) = if let Some(found) = existing_healthy {
-            (found.name.clone(), found.loaded)
+        let plugin = if let Some(found) = existing_healthy {
+            found
         } else {
             let req = InstallPluginRequest {
                 spec: normalized_spec.clone(),
@@ -1013,8 +1092,15 @@ pub async fn apply_bundle(
                 confirm_cargo_build: opts.confirm_cargo_build,
                 trust_store_path: opts.trust_store_path.clone(),
             };
-            match host.install_plugin_spec(&req).await {
-                Ok(InstallPluginOutcome::Installed { plugin, .. }) => (plugin.name, plugin.loaded),
+            let mut candidate_name = None;
+            let install = host
+                .install_plugin_spec_checked(&req, |candidate| {
+                    candidate_name = Some(candidate.name.to_owned());
+                    check_bundle_install(host, &resolved_names, candidate)
+                })
+                .await;
+            match install {
+                Ok(InstallPluginOutcome::Installed { plugin, .. }) => plugin,
                 Ok(InstallPluginOutcome::PermissionApprovalRequired {
                     plugin_name,
                     origin,
@@ -1043,28 +1129,30 @@ pub async fn apply_bundle(
                 }
                 Err(err) => {
                     any_failed = true;
-                    if entry
-                        .name
-                        .as_deref()
-                        .is_none_or(|n| !kept_plugin_names.contains(n))
-                    {
-                        if let Some(ref n) = entry.name {
-                            kept_plugin_names.insert(n.clone());
-                        }
-                        let mut failed_entry = entry.clone();
-                        failed_entry.spec = normalized_spec.clone();
-                        failed_entry.config_overlay.clear();
-                        kept_plugins.push(failed_entry);
-                    }
                     plugin_results.push(BundlePluginApplyStatus::Failed {
                         spec: normalized_spec,
-                        plugin_name: entry.name.clone(),
+                        plugin_name: candidate_name.or_else(|| entry.name.clone()),
                         error: err.to_string(),
                     });
                     continue;
                 }
             }
         };
+
+        if !matches_installed_source(host, &plugin, &normalized_spec) {
+            any_failed = true;
+            plugin_results.push(BundlePluginApplyStatus::Failed {
+                spec: normalized_spec,
+                error: format!(
+                    "插件 `{}` 受保护或无法唯一核验安装来源，已跳过",
+                    plugin.name
+                ),
+                plugin_name: Some(plugin.name),
+            });
+            continue;
+        }
+        let resolved_name = plugin.name;
+        let mut currently_loaded = plugin.loaded;
 
         // 尽早去重：拦截多条 [[plugins]]（含省略 name）解析为同一真实插件名的冲突，避免落盘阶段才报错
         if !resolved_names.insert(resolved_name.clone()) {
@@ -1112,11 +1200,8 @@ pub async fn apply_bundle(
             }
         }
 
-        let is_protected =
-            is_reserved_or_core_plugin(&resolved_name) || host.is_protected_plugin(&resolved_name);
-
         // 若目标需要启用且当前未加载，先热加载以注册并核验 settings_schema，再写入并推送配置
-        if target_enabled && !currently_loaded && !is_protected {
+        if target_enabled && !currently_loaded {
             if let Err(err) = host.load_plugin(&resolved_name).await {
                 any_failed = true;
                 plugin_results.push(BundlePluginApplyStatus::Failed {
@@ -1156,11 +1241,7 @@ pub async fn apply_bundle(
             if let Some((_, sf)) = collect_verified_secret_fields_if_active(host, &resolved_name) {
                 verified_secret_fields.insert(resolved_name.clone(), sf);
             }
-            if is_protected {
-                warnings.push(format!(
-                    "已跳过核心/受保护插件 `{resolved_name}` 的卸载请求（禁止卸载）"
-                ));
-            } else if let Err(err) = host.unload_plugin(&resolved_name).await {
+            if let Err(err) = host.unload_plugin(&resolved_name).await {
                 any_failed = true;
                 plugin_results.push(BundlePluginApplyStatus::Failed {
                     spec: normalized_spec,
@@ -1171,13 +1252,11 @@ pub async fn apply_bundle(
             }
         }
 
-        // 强修正待落盘条目中的 spec 与真实 resolved_name（绝不允许伪造别名落盘），
-        // 同时移除同批先前声明了同名但安装失败的占位条目，避免落盘校验报重复声明
+        // 失败条目只进入执行结果。落盘成员只能来自成功应用的真实插件名和安装来源。
         let mut normalized_entry = entry.clone();
         normalized_entry.spec = normalized_spec.clone();
         normalized_entry.name = Some(resolved_name.clone());
-        kept_plugins.retain(|p| p.name.as_deref() != Some(resolved_name.as_str()));
-        kept_plugin_names.insert(resolved_name.clone());
+        resolved_members.insert(resolved_name.clone(), normalized_spec.clone());
         kept_plugins.push(normalized_entry);
 
         any_applied = true;
@@ -1212,13 +1291,18 @@ pub async fn apply_bundle(
     // 落盘前使用卸载前预采集的 verified_secret_fields 彻底清洗并清空所有未经 schema 核验的配置叠加层
     if !requires_confirmation && (all_succeeded || any_applied || manifest.plugins.is_empty()) {
         saved_manifest.plugins = kept_plugins;
-        sanitize_manifest_for_persistence(&mut saved_manifest, &verified_secret_fields, true);
+        verified_secret_fields.retain(|name, _| resolved_members.contains_key(name));
+        sanitize_manifest_for_persistence(
+            &mut saved_manifest,
+            &verified_secret_fields,
+            &BTreeSet::new(),
+        );
         let record = SavedBundleRecord {
             manifest: saved_manifest,
             active_profile: active_profile.clone(),
             updated_at: Utc::now().to_rfc3339(),
         };
-        bundle_store.save(&record)?;
+        bundle_store.save_stored(&record, resolved_members)?;
     }
 
     Ok(BundleApplyOutcome {
@@ -1238,86 +1322,91 @@ pub async fn switch_bundle_profile(
     bundle_id: &str,
     profile_name: Option<&str>,
 ) -> Result<BundleSwitchOutcome> {
-    let mut record = bundle_store
-        .get(bundle_id)?
+    let StoredBundle {
+        mut record,
+        resolved_members,
+    } = bundle_store
+        .get_stored(bundle_id)?
         .with_context(|| format!("未找到已保存的组合包 `{bundle_id}`"))?;
+
+    if !record.manifest.plugins.is_empty() && resolved_members.is_empty() {
+        bail!("组合包 `{bundle_id}` 缺少成功应用的成员记录，请重新应用组合包后再切换 Profile");
+    }
 
     let target_profile = match profile_name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(prof_key) => {
             let Some(prof) = record.manifest.profiles.get(prof_key) else {
-                bail!(
-                    "组合包 `{bundle_id}` 中不存在名为 `{prof_key}` 的 Profile"
-                );
+                bail!("组合包 `{bundle_id}` 中不存在名为 `{prof_key}` 的 Profile");
             };
             Some((prof_key.to_string(), prof.clone()))
         }
         None => None,
     };
 
-    // 在执行任何 unload_plugin 之前，预采集全部已活跃插件的已核验敏感字段表
-    let mut verified_secret_fields = precollect_active_verified_secret_fields(host);
-
-    let current_plugins = host.list_plugins();
-    let loaded_map: BTreeMap<String, bool> = current_plugins
-        .iter()
-        .map(|p| (p.name.clone(), p.loaded))
-        .collect();
-
-    // 收集该组合包内各插件的基础状态与基础配置叠加层
-    let mut base_entries: BTreeMap<String, (bool, Map<String, Value>)> = BTreeMap::new();
-    for entry in &record.manifest.plugins {
-        let resolved_name = entry.name.clone().or_else(|| {
-            let norm_spec = normalize_install_spec(&entry.spec).ok()?;
-            current_plugins
-                .iter()
-                .find(|p| {
-                    p.spec.as_deref() == Some(norm_spec.as_str())
-                        || p.source_dir
-                            .as_deref()
-                            .is_some_and(|d| format!("dir:{d}") == norm_spec)
-                })
-                .map(|p| p.name.clone())
-        });
-        if let Some(name) = resolved_name {
-            base_entries.insert(name, (entry.enabled, entry.config_overlay.clone()));
-        }
-    }
-
-    // 汇总目标插件集合（bundle 内插件 + profile 显式引用的插件）
-    let mut target_names: BTreeSet<String> = base_entries.keys().cloned().collect();
-    if let Some((_, ref prof)) = target_profile {
-        for n in &prof.enable_plugins {
-            target_names.insert(n.clone());
-        }
-        for n in &prof.disable_plugins {
-            target_names.insert(n.clone());
-        }
-        for n in prof.config_overrides.keys() {
-            target_names.insert(n.clone());
-        }
-    }
-
+    let mut verified_secret_fields = BTreeMap::new();
+    let mut preserve_unloaded = BTreeSet::new();
     let mut loaded_plugins = Vec::new();
     let mut unloaded_plugins = Vec::new();
     let mut skipped_core_plugins = Vec::new();
     let mut warnings = Vec::new();
 
-    for name in target_names {
+    // Profile 只覆盖成员的目标状态。额外引用仅用于告警，不能扩大操作范围。
+    if let Some((_, ref prof)) = target_profile {
+        let references: BTreeSet<_> = prof
+            .enable_plugins
+            .iter()
+            .chain(&prof.disable_plugins)
+            .chain(prof.config_overrides.keys())
+            .collect();
+        for name in references {
+            if is_reserved_or_core_plugin(name) || host.is_protected_plugin(name) {
+                skipped_core_plugins.push(name.clone());
+                warnings.push(format!("已跳过核心/受保护插件 `{name}` 的 Profile 覆盖"));
+            } else if !record
+                .manifest
+                .plugins
+                .iter()
+                .any(|p| p.name.as_ref() == Some(name))
+            {
+                warnings.push(format!("插件 `{name}` 不属于该组合包，已跳过 Profile 覆盖"));
+            }
+        }
+    }
+
+    for entry in &record.manifest.plugins {
+        let Some(name) = entry.name.clone() else {
+            warnings.push("组合包条目缺少已解析插件名，已跳过，请重新应用组合包".into());
+            continue;
+        };
         if is_reserved_or_core_plugin(&name) || host.is_protected_plugin(&name) {
-            skipped_core_plugins.push(name.clone());
+            if !skipped_core_plugins.contains(&name) {
+                skipped_core_plugins.push(name.clone());
+                warnings.push(format!("已跳过核心/受保护插件 `{name}` 的 Profile 覆盖"));
+            }
+            continue;
+        }
+        if resolved_members.get(&name) != Some(&entry.spec) {
             warnings.push(format!(
-                "已硬性跳过核心/受保护插件 `{name}`：核心静态插件禁止通过 Profile 卸载或覆盖"
+                "插件 `{name}` 缺少匹配的成功应用记录，已跳过，请重新应用组合包"
             ));
             continue;
         }
-
-        let (base_enabled, base_overlay) = base_entries
-            .get(&name)
-            .cloned()
-            .unwrap_or_else(|| (loaded_map.get(&name).copied().unwrap_or(false), Map::new()));
-
-        let mut target_enabled = base_enabled;
-        let mut effective_overlay = base_overlay;
+        let installed = host.list_plugins();
+        let Some(plugin) = installed.iter().find(|p| p.name == name) else {
+            warnings.push(format!(
+                "插件 `{name}` 尚未安装于本机，已跳过 Profile 切换操作"
+            ));
+            continue;
+        };
+        if !matches_installed_source(host, plugin, &entry.spec) {
+            warnings.push(format!(
+                "插件 `{name}` 的安装来源已变化或无法唯一核验，已跳过 Profile 切换操作"
+            ));
+            continue;
+        }
+        let currently_loaded = plugin.loaded;
+        let mut target_enabled = entry.enabled;
+        let mut effective_overlay = entry.config_overlay.clone();
         if let Some((_, ref prof)) = target_profile {
             if prof.enable_plugins.iter().any(|n| n == &name) {
                 target_enabled = true;
@@ -1332,14 +1421,8 @@ pub async fn switch_bundle_profile(
             }
         }
 
-        let currently_loaded = loaded_map.get(&name).copied().unwrap_or(false);
-        let is_installed = loaded_map.contains_key(&name);
-
-        if !is_installed {
-            warnings.push(format!(
-                "插件 `{name}` 尚未安装于本机，已跳过 Profile 切换操作"
-            ));
-            continue;
+        if !currently_loaded {
+            preserve_unloaded.insert(name.clone());
         }
 
         // 目标启用且当前未加载：先加载并核验 settings_schema，再应用配置覆盖并热推送
@@ -1347,9 +1430,7 @@ pub async fn switch_bundle_profile(
             match host.load_plugin(&name).await {
                 Ok(_) => {
                     loaded_plugins.push(name.clone());
-                    if let Some((_, sf)) = collect_verified_secret_fields_if_active(host, &name) {
-                        verified_secret_fields.insert(name.clone(), sf);
-                    }
+                    preserve_unloaded.remove(&name);
                 }
                 Err(err) => {
                     warnings.push(format!("热加载插件 `{name}` 失败：{err}"));
@@ -1372,11 +1453,13 @@ pub async fn switch_bundle_profile(
             }
         }
 
-        // 目标禁用且当前已加载：卸载前确保已采集 verified_secret_fields，再热卸载
-        if !target_enabled && currently_loaded {
+        // 即使本次没有写配置，也需在卸载前核验其它 Profile 中保存的配置。
+        if (currently_loaded || target_enabled) && !verified_secret_fields.contains_key(&name) {
             if let Some((_, sf)) = collect_verified_secret_fields_if_active(host, &name) {
                 verified_secret_fields.insert(name.clone(), sf);
             }
+        }
+        if !target_enabled && currently_loaded {
             match host.unload_plugin(&name).await {
                 Ok(()) => unloaded_plugins.push(name.clone()),
                 Err(err) => {
@@ -1389,8 +1472,12 @@ pub async fn switch_bundle_profile(
     let next_profile = target_profile.map(|(k, _)| k);
     record.active_profile = next_profile.clone();
     record.updated_at = Utc::now().to_rfc3339();
-    sanitize_manifest_for_persistence(&mut record.manifest, &verified_secret_fields, false);
-    bundle_store.save(&record)?;
+    sanitize_manifest_for_persistence(
+        &mut record.manifest,
+        &verified_secret_fields,
+        &preserve_unloaded,
+    );
+    bundle_store.save_stored(&record, resolved_members)?;
 
     Ok(BundleSwitchOutcome {
         bundle_id: record.manifest.id,
@@ -1593,8 +1680,8 @@ disable_plugins = ["@demo/plugin"]
         }"#;
         assert!(parse_bundle_manifest(conflicting_profile).is_err());
 
-        // 试图在 plugins 中覆盖核心静态插件拒收
-        for core_name in CORE_PLUGIN_NAMES {
+        // 试图在 plugins 中覆盖核心静态插件或内置加载器时拒收
+        for core_name in CORE_PLUGIN_NAMES.iter().copied().chain(["zpf.loader.wasm"]) {
             let core_override = json!({
                 "schema": 1,
                 "id": "core-override",
@@ -2522,6 +2609,11 @@ disable_plugins = ["@demo/plugin"]
             1,
             "重复解析条目不得重复落盘"
         );
+        assert_eq!(
+            saved.manifest.plugins.len(),
+            1,
+            "安装失败条目不得成为组合包成员"
+        );
         let disk_raw = fs::read_to_string(bundles_dir.join("dedup-unverified.json")).unwrap();
         assert!(
             !disk_raw.contains(failed_secret),
@@ -2558,9 +2650,409 @@ disable_plugins = ["@demo/plugin"]
         );
     }
 
+    async fn install_test_member(host: &ZeroFlowZpfHost, dir: &Path, name: &str) -> String {
+        write_test_js_ext_plugin(dir, name, None);
+        let spec = format!("dir:{}", dir.display());
+        let outcome = host
+            .install_plugin_spec(&InstallPluginRequest {
+                spec: spec.clone(),
+                approve_permissions: true,
+                confirm_cargo_build: false,
+                trust_store_path: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, InstallPluginOutcome::Installed { .. }));
+        spec
+    }
+
     #[tokio::test]
-    async fn switch_bundle_profile_preserves_saved_non_secret_configs_across_repeated_unloaded_switches()
-    {
+    async fn rejected_schema_blocks_bundle_export_apply_and_profile_storage() {
+        use zf_contracts::zeroflow_extension::extension::ExtensionManifest;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let host = boot_host_with_mode(
+            &root.join("rt"),
+            &root.join("plugins"),
+            SecurityMode::Permissive,
+        )
+        .await;
+        let store = BundleStore::new(root.join("bundles"));
+        let name = "@demo/rejected-schema";
+        let spec = install_test_member(&host, &root.join("source"), name).await;
+        let origin = host.resolve_plugin_storage_origin(name).unwrap();
+        let cfg = host.plugin_config_store().unwrap();
+        let old_config = r#"{"endpoint":"historical-value"}"#;
+        cfg.store()
+            .plugin_config_set(&origin, name, old_config)
+            .unwrap();
+        let warnings = host.extension_hub().register_manifest(
+            name,
+            ExtensionManifest {
+                tools: Vec::new(),
+                commands: Vec::new(),
+                hooks: Vec::new(),
+                workflow_nodes: Vec::new(),
+                settings_schema_json: Some("{broken".into()),
+            },
+        );
+        assert!(!warnings.is_empty());
+        let (exported, toml) =
+            export_current_bundle(&host, "blocked", "非法配置模式", "1", "", None, vec![]).unwrap();
+        assert!(
+            exported.plugins[0].config_overlay.is_empty() && !toml.contains("historical-value")
+        );
+        assert!(collect_verified_secret_fields_if_active(&host, name).is_none());
+        let manifest = serde_json::from_value(json!({
+            "schema":1, "id":"blocked", "name":"非法配置模式", "version":"1",
+            "plugins":[{"spec":spec, "config_overlay":{"endpoint":"blocked-overlay"}}],
+            "profiles":{"alt":{"config_overrides":{(name):{"endpoint":"blocked-override"}}}}
+        }))
+        .unwrap();
+        let result = apply_bundle(
+            &host,
+            &store,
+            manifest,
+            &BundleApplyOptions::default(),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(&result.plugin_results[0], BundlePluginApplyStatus::Applied { config_applied:false, warnings, .. } if !warnings.is_empty())
+        );
+        let mut saved = store.get("blocked").unwrap().unwrap();
+        assert!(saved.manifest.plugins[0].config_overlay.is_empty());
+        assert!(saved.manifest.profiles["alt"].config_overrides.is_empty());
+        // 模拟之前合法的配置在插件更新后无法再核验，切换时不能保存或推送。
+        saved.manifest.plugins[0]
+            .config_overlay
+            .insert("endpoint".into(), json!("stale-value"));
+        store.save(&saved).unwrap();
+        switch_bundle_profile(&host, &store, "blocked", Some("alt"))
+            .await
+            .unwrap();
+        assert!(store.get("blocked").unwrap().unwrap().manifest.plugins[0]
+            .config_overlay
+            .is_empty());
+        assert_eq!(
+            cfg.store()
+                .plugin_config_get(&origin, name)
+                .unwrap()
+                .as_deref(),
+            Some(old_config)
+        );
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn empty_bundle_profile_cannot_control_unrelated_plugins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let host = boot_host_with_mode(
+            &root.join("rt"),
+            &root.join("plugins"),
+            SecurityMode::Permissive,
+        )
+        .await;
+        let store = BundleStore::new(root.join("bundles"));
+        install_test_member(&host, &root.join("on"), "@demo/on").await;
+        install_test_member(&host, &root.join("off"), "@demo/off").await;
+        host.unload_plugin("@demo/off").await.unwrap();
+        let origin = host.resolve_plugin_storage_origin("@demo/on").unwrap();
+        let manifest = parse_bundle_manifest(
+            r#"{
+            "schema":1, "id":"empty", "name":"空配方", "version":"1",
+            "profiles":{"outside":{
+                "enable_plugins":["@demo/off"],
+                "disable_plugins":["@demo/on", "zpf.loader.wasm"],
+                "config_overrides":{"@demo/on":{"retries":99}}
+            }}
+        }"#,
+        )
+        .unwrap();
+        apply_bundle(
+            &host,
+            &store,
+            manifest,
+            &BundleApplyOptions::default(),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        let outcome = switch_bundle_profile(&host, &store, "empty", Some("outside"))
+            .await
+            .unwrap();
+        assert!(
+            outcome.loaded_plugins.is_empty() && outcome.unloaded_plugins.is_empty(),
+            "{outcome:?}"
+        );
+        assert!(host.is_plugin_active_in_kernel("@demo/on"));
+        assert!(!host.is_plugin_active_in_kernel("@demo/off"));
+        assert!(host
+            .plugin_config_store()
+            .unwrap()
+            .store()
+            .plugin_config_get(&origin, "@demo/on")
+            .unwrap()
+            .is_none());
+        assert_eq!(outcome.skipped_core_plugins, ["zpf.loader.wasm"]);
+        for name in ["@demo/on", "@demo/off"] {
+            assert!(outcome.warnings.iter().any(|w| w.contains(name)));
+        }
+        let saved = store.get("empty").unwrap().unwrap();
+        assert!(saved.manifest.profiles["outside"]
+            .config_overrides
+            .is_empty());
+        // 真正的旧版空配方没有待核验成员，仍可切换回基础配置。
+        fs::write(
+            store.dir().join("empty.json"),
+            serde_json::to_vec(&saved).unwrap(),
+        )
+        .unwrap();
+        let base = switch_bundle_profile(&host, &store, "empty", None)
+            .await
+            .unwrap();
+        assert!(base.active_profile.is_none());
+        assert!(host.is_plugin_active_in_kernel("@demo/on"));
+        assert!(!host.is_plugin_active_in_kernel("@demo/off"));
+        host.shutdown().await;
+    }
+
+    #[test]
+    fn legacy_bundle_first_read_hides_unverified_configuration_without_rewriting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = BundleStore::new(tmp.path().to_path_buf());
+        let record = json!({
+            "manifest":{
+                "schema":1, "id":"legacy", "name":"旧版配置", "version":"1",
+                "plugins":[{"name":"@demo/legacy", "spec":"npm:@demo/legacy",
+                    "config_overlay":{"api_key":"legacy-value"}}],
+                "profiles":{"prod":{"config_overrides":{"@demo/legacy":{"api_key":"legacy-override"}}}}
+            },
+            "active_profile":"prod", "updated_at":"2026-12-31T00:00:00Z"
+        });
+        let path = store.dir().join("legacy.json");
+        let bytes = serde_json::to_vec(&record).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let listed = store.list().unwrap();
+        let fetched = store.get("legacy").unwrap().unwrap();
+        assert_eq!(listed.as_slice(), std::slice::from_ref(&fetched));
+        assert!(fetched.manifest.plugins[0].config_overlay.is_empty());
+        assert!(fetched.manifest.profiles["prod"]
+            .config_overrides
+            .is_empty());
+        assert_eq!(fetched.active_profile.as_deref(), Some("prod"));
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn duplicate_resolved_name_never_commits_the_conflicting_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let plugins = root.join("plugins");
+        let host = boot_host_with_mode(&root.join("rt"), &plugins, SecurityMode::Permissive).await;
+        let store = BundleStore::new(root.join("bundles"));
+        let name = "@demo/duplicate";
+        let first = root.join("first");
+        let second = root.join("second");
+        write_test_js_ext_plugin(&first, name, None);
+        write_test_js_ext_plugin(&second, name, None);
+        let spec = format!("dir:{}", first.display());
+        let other = format!("dir:{}", second.display());
+        let manifest = serde_json::from_value(json!({
+            "schema":1, "id":"duplicate", "name":"同名条目", "version":"1",
+            "plugins":[{"spec":spec, "enabled":false}, {"spec":other, "name":"@demo/alias"}],
+            "profiles":{"on":{"enable_plugins":[name]}}
+        }))
+        .unwrap();
+        let opts = BundleApplyOptions::default();
+        let applied = apply_bundle(&host, &store, manifest, &opts, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert!(matches!(
+            &applied.plugin_results[1],
+            BundlePluginApplyStatus::Failed { plugin_name: Some(actual), error, .. }
+                if actual == name && error.contains("重复")
+        ));
+        let lock_path = plugins.join("plugins.lock.json");
+        let lock = zpf_installer::PluginsLockFile::load_or_default(&lock_path).unwrap();
+        assert_eq!(lock.plugins.len(), 1, "失败条目不能提交新来源到锁文件");
+        assert_eq!(lock.plugins.values().next().unwrap().spec, spec);
+        assert_eq!(discover_dynamic_plugins(&plugins).unwrap().len(), 1);
+        assert!(!host.is_plugin_active_in_kernel(name));
+        let switched = switch_bundle_profile(&host, &store, "duplicate", Some("on"))
+            .await
+            .unwrap();
+        assert_eq!(switched.loaded_plugins, [name]);
+        // 新组合包同样不能借同名安装替换已经由其他组合包管理的成员。
+        let before = fs::read(&lock_path).unwrap();
+        let state = fs::read(plugins.join("plugins-state.json")).unwrap();
+        let origin = host.resolve_plugin_storage_origin(name).unwrap();
+        let manifest = serde_json::from_value(json!({
+            "schema":1, "id":"another", "name":"另一个组合包", "version":"1",
+            "plugins":[{"spec":other, "enabled":false}]
+        }))
+        .unwrap();
+        let rejected = apply_bundle(&host, &store, manifest, &opts, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert!(!rejected.all_succeeded);
+        assert_eq!(fs::read(lock_path).unwrap(), before);
+        assert_eq!(fs::read(plugins.join("plugins-state.json")).unwrap(), state);
+        assert_eq!(discover_dynamic_plugins(&plugins).unwrap().len(), 1);
+        assert_eq!(host.resolve_plugin_storage_origin(name).unwrap(), origin);
+        assert!(host.is_plugin_active_in_kernel(name));
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_failed_entry_cannot_gain_membership_after_separate_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let host = boot_host_with_mode(
+            &root.join("rt"),
+            &root.join("plugins"),
+            SecurityMode::Permissive,
+        )
+        .await;
+        let store = BundleStore::new(root.join("bundles"));
+        let name = "@demo/legacy";
+        let dir = root.join("later");
+        // 旧版局部失败时保留了声明名和来源。之后用户独立安装同一来源，仍不能自动取得成员资格。
+        let record = json!({
+            "manifest":{
+                "schema":1, "id":"legacy", "name":"历史占位条目", "version":"1",
+                "plugins":[{"name":name, "spec":format!("dir:{}", dir.display()), "enabled":false}],
+                "profiles":{"prod":{"disable_plugins":[name]}}
+            },
+            "active_profile":"prod", "updated_at":"2026-12-31T00:00:00Z"
+        });
+        fs::create_dir_all(store.dir()).unwrap();
+        fs::write(
+            store.dir().join("legacy.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        install_test_member(&host, &dir, name).await;
+        let path = store.dir().join("legacy.json");
+        let before = fs::read(&path).unwrap();
+        for profile in [None, Some("prod")] {
+            let err = switch_bundle_profile(&host, &store, "legacy", profile)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("重新应用"));
+            assert!(host.is_plugin_active_in_kernel(name));
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        let manifest = store.get("legacy").unwrap().unwrap().manifest;
+        let applied = apply_bundle(
+            &host,
+            &store,
+            manifest,
+            &BundleApplyOptions::default(),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        assert!(applied.all_succeeded);
+        host.load_plugin(name).await.unwrap();
+        let outcome = switch_bundle_profile(&host, &store, "legacy", None)
+            .await
+            .unwrap();
+        assert_eq!(outcome.unloaded_plugins, [name]);
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ambiguous_bundle_member_is_skipped_on_apply_and_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let plugins = root.join("plugins");
+        let host = boot_host_with_mode(&root.join("rt"), &plugins, SecurityMode::Permissive).await;
+        let store = BundleStore::new(root.join("bundles"));
+        let name = "@demo/ambiguous";
+        let spec = install_test_member(&host, &root.join("source"), name).await;
+        let manifest: ZfBundleManifest = serde_json::from_value(json!({
+            "schema":1, "id":"ambiguous", "name":"同名多来源", "version":"1",
+            "plugins":[{"spec":spec, "enabled":false}]
+        }))
+        .unwrap();
+        let opts = BundleApplyOptions::default();
+        let applied = apply_bundle(&host, &store, manifest.clone(), &opts, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert!(applied.all_succeeded);
+        host.load_plugin(name).await.unwrap();
+        write_test_js_ext_plugin(&plugins.join("other"), name, None);
+        let outcome = switch_bundle_profile(&host, &store, "ambiguous", None)
+            .await
+            .unwrap();
+        assert!(host.is_plugin_active_in_kernel(name), "{outcome:?}");
+        assert!(outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains(name) && w.contains("来源")));
+        let result = apply_bundle(&host, &store, manifest, &opts, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert!(!result.all_succeeded, "{result:?}");
+        assert!(host.is_plugin_active_in_kernel(name));
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn switch_bundle_rejects_same_name_from_a_different_install_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let host = boot_host_with_mode(
+            &root.join("rt"),
+            &root.join("plugins"),
+            SecurityMode::Permissive,
+        )
+        .await;
+        let store = BundleStore::new(root.join("bundles"));
+        let name = "@demo/replaced";
+        let spec = install_test_member(&host, &root.join("first"), name).await;
+        let manifest = serde_json::from_value(json!({
+            "schema":1, "id":"replace", "name":"安装来源变更", "version":"1",
+            "plugins":[{"spec":spec, "enabled":false, "config_overlay":{"retries":8}}]
+        }))
+        .unwrap();
+        let applied = apply_bundle(
+            &host,
+            &store,
+            manifest,
+            &BundleApplyOptions::default(),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        assert!(applied.all_succeeded);
+        host.uninstall_plugin(name).await.unwrap();
+        install_test_member(&host, &root.join("second"), name).await;
+        let origin = host.resolve_plugin_storage_origin(name).unwrap();
+        let cfg = host.plugin_config_store().unwrap();
+        let before = cfg.get_masked_config(&origin, name, None).unwrap().values;
+        let outcome = switch_bundle_profile(&host, &store, "replace", None)
+            .await
+            .unwrap();
+        assert!(host.is_plugin_active_in_kernel(name), "{outcome:?}");
+        assert_eq!(
+            cfg.get_masked_config(&origin, name, None).unwrap().values,
+            before
+        );
+        assert!(outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains(name) && w.contains("来源")));
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn switch_bundle_profile_preserves_saved_non_secret_configs_across_repeated_unloaded_switches(
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let src_dir = tmp.path().join("preserve-cfg-js");
         write_test_js_ext_plugin(&src_dir, "@demo/preserve-cfg", None);

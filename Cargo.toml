@@ -70,6 +70,7 @@ zpf-kernel = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/
 zpf-loader-exec = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-loader-exec" }
 zpf-loader-js = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-loader-js" }
 zpf-loader-proc = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-loader-proc" }
+zpf-loader-wasm = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-loader-wasm" }
 zpf-pack = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-pack" }
 zpf-sdk = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-sdk" }
 

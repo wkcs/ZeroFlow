@@ -545,7 +545,6 @@ fn render_l2_ui_index_html(plugin_name: &str) -> String {
       const CHANNEL = "zeroflow-plugin-ui";
       let hostSource = null;
       let sessionNonce = "";
-      let readyAckSent = false;
       let reqSeq = 0;
       const pending = new Map();
 
@@ -604,27 +603,24 @@ fn render_l2_ui_index_html(plugin_name: &str) -> String {
         if (!msg || typeof msg !== "object" || msg.channel !== CHANNEL) return;
 
         if (msg.type === "zf:init" && typeof msg.nonce === "string" && msg.nonce.length > 0) {{
-          if (hostSource && ev.source !== hostSource) return;
+          if (hostSource || ev.source !== window.parent) return;
           hostSource = ev.source;
           sessionNonce = msg.nonce;
           if (typeof msg.pluginName === "string") {{
             titleEl.textContent = msg.pluginName;
           }}
           applyTheme(msg.theme);
-          if (!readyAckSent) {{
-            readyAckSent = true;
-            outputEl.textContent = JSON.stringify(
-              {{
-                status: "connected",
-                pluginName: msg.pluginName,
-                slotId: msg.slotId,
-                context: msg.context ?? {{}},
-              }},
-              null,
-              2,
-            );
-            sendToHost({{ type: "zf:ready" }});
-          }}
+          outputEl.textContent = JSON.stringify(
+            {{
+              status: "connected",
+              pluginName: msg.pluginName,
+              slotId: msg.slotId,
+              context: msg.context ?? {{}},
+            }},
+            null,
+            2,
+          );
+          sendToHost({{ type: "zf:ready" }});
           return;
         }}
 
@@ -1753,9 +1749,12 @@ mod tests {
         assert!(idx.contains("x-secret"));
         assert!(idx.contains("ui/dist/index.html"));
         let html = std::fs::read_to_string(js_dir.join("ui/dist/index.html")).unwrap();
-        assert!(!html.contains("window.parent"));
+        assert!(html.contains("ev.source !== window.parent"));
+        assert!(!html.contains("window.parent."));
         assert!(!html.contains("__TAURI_INTERNALS__"));
-        assert!(html.contains("zf:ready") && html.contains("zf:init") && html.contains("zf:action"));
+        assert!(
+            html.contains("zf:ready") && html.contains("zf:init") && html.contains("zf:action")
+        );
 
         // 2. 拒绝覆盖已存在非空目录
         let overwrite_err =

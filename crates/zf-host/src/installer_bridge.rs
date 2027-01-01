@@ -182,8 +182,12 @@ pub(crate) fn is_safe_rel_subpath(rel: &str) -> bool {
     !rel.is_empty()
         && !rel.contains('\0')
         && !rel.contains('\\')
-        && !rel.starts_with('/')
-        && !rel.ends_with('/')
+        // 先检查原始分段，避免 components 折叠空段或点段。所有平台都拒绝盘符。
+        && rel.split('/').all(|part| {
+            let bytes = part.as_bytes();
+            !matches!(part, "" | "." | "..")
+                && !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        })
         && Path::new(rel)
             .components()
             .all(|c| matches!(c, Component::Normal(_)))
@@ -444,6 +448,15 @@ pub(crate) fn find_locked_key_for_uninstall(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_rel_subpath_rejects_ambiguous_lock_components() {
+        for rel in ["a//b", "a/./b", "a/.", "a/C:/b", "c:bin", "..", "a/../b"] {
+            assert!(!is_safe_rel_subpath(rel), "不应接受 `{rel}`");
+        }
+        assert!(is_safe_rel_subpath("@demo/plugin"));
+        assert!(is_safe_rel_subpath("demo.wasm"));
+    }
 
     #[test]
     fn toml_table_to_json_maps_all_value_variants_losslessly() {

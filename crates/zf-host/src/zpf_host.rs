@@ -1,5 +1,5 @@
 //! ZeroPluginFW v2 嵌入式微内核宿主：
-//! - 通过 `EmbeddedKernel` 静态嵌入 `zpf.loader.{js,exec,proc}` 与 3 个核心必须插件
+//! - 通过 `EmbeddedKernel` 静态嵌入 `zpf.loader.{js,exec,proc,wasm}` 与 3 个核心必须插件
 //!   （`zf.hook.builtin` / `zf.vcs.git` / `zf.checker.builtin`，不可卸载）；
 //! - 零假 `zpf.app.toml` / 假契约包磁盘 Hack；
 //! - 其余普通插件通过三轨清单（`zpf.toml` / `package.json` / `Cargo.toml`）与
@@ -261,23 +261,24 @@ pub fn detect_zeroflow_plugin_sdk_entry() -> Option<PathBuf> {
     None
 }
 
-/// 构造注入给 `zpf.loader.js` 的实例级 TOML 配置（剥离 Windows `\\?\` verbatim 前缀并用 `toml::Table` 序列化）。
-fn build_js_loader_config_toml() -> Option<String> {
-    let entry = detect_zeroflow_plugin_sdk_entry()?;
-    let canon = zpf_loader_js::options::strip_windows_verbatim_prefix(
-        &fs::canonicalize(&entry).unwrap_or(entry),
-    );
-    let mut extra_modules = toml::Table::new();
-    extra_modules.insert(
-        "@zeroflow/plugin-sdk".to_string(),
-        toml::Value::String(canon.to_string_lossy().into_owned()),
-    );
-    let mut root = toml::Table::new();
-    root.insert(
-        "extra_modules".to_string(),
-        toml::Value::Table(extra_modules),
-    );
-    toml::to_string(&root).ok()
+/// SDK 可选，引擎策略始终传给加载器。配置编码失败时必须中止启动。
+fn build_js_loader_config_toml(
+    approved_js_engines: &[PathBuf],
+    sdk_entry: Option<PathBuf>,
+) -> Result<String> {
+    let mut config = zpf_loader_js::options::JsLoaderConfig {
+        approved_js_engines: approved_js_engines.to_vec(),
+        ..Default::default()
+    };
+    if let Some(entry) = sdk_entry {
+        let canon = zpf_loader_js::options::strip_windows_verbatim_prefix(
+            &fs::canonicalize(&entry).unwrap_or(entry),
+        );
+        config
+            .extra_modules
+            .insert("@zeroflow/plugin-sdk".into(), canon);
+    }
+    toml::to_string(&config).context("序列化 JS 加载器配置失败")
 }
 
 const HOST_DRIVER_STATIC_MANIFEST: &str = r#"
@@ -639,6 +640,102 @@ fn sanitize_unverified_origin(plugin_dir: &Path, manifest: &mut Manifest) {
     manifest.plugin.origin = Some(derive_local_origin(plugin_dir));
 }
 
+/// 卸载前逐级拒绝软链和非目录，再用实际路径识别大小写别名及相互包含的锁目录。
+/// 只有目录确实不存在时，才允许跳过清单归属检查并清理残留数据。
+fn checked_uninstall_dir(
+    root: &Path,
+    dir: &Path,
+    lock: &zpf_installer::PluginsLockFile,
+    owner: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    // 目录缺失时仍可能有多个锁共用同一份 WASI 数据，必须在访问磁盘前校验。
+    let rel = dir.strip_prefix(root)?;
+    for (key, entry) in &lock.plugins {
+        if Some(key.as_str()) != owner && Path::new(&entry.install_dir_rel) == rel {
+            bail!("拒绝卸载：目录 `{}` 也属于锁记录 `{key}`", dir.display());
+        }
+    }
+    // 去掉末尾分隔符，避免系统跟随形如 `plugins/` 的根目录软链。
+    let mut path: PathBuf = root.components().collect();
+    let mut parts = rel.iter();
+    loop {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => bail!("拒绝卸载：安装路径必须为真实目录 `{}`", path.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+        let Some(part) = parts.next() else { break };
+        path.push(part);
+    }
+    let target = dir.canonicalize()?;
+    for (key, entry) in &lock.plugins {
+        if Some(key.as_str()) == owner || !is_safe_rel_subpath(&entry.install_dir_rel) {
+            continue;
+        }
+        let other = match root.join(&entry.install_dir_rel).canonicalize() {
+            Ok(other) => other,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if other.starts_with(&target) || target.starts_with(&other) {
+            bail!(
+                "拒绝卸载：目录 `{}` 与锁记录 `{key}` 的安装目录冲突",
+                dir.display()
+            );
+        }
+    }
+    Ok(Some(target))
+}
+
+/// WASI 私有目录只绑定安装目录与插件名。Host API 身份可能因重启重新判定信任而变化。
+/// 授权和彻底卸载均逐层检查真实目录，不创建缺失的目录。
+fn wasm_plugin_data_dir(runtime: &Path, install_dir: &Path, name: &str) -> Result<PathBuf> {
+    fn check_dir(path: &Path) -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(()),
+            Ok(_) => bail!("Wasm 数据路径必须为真实目录: {}", path.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+    check_dir(runtime)?;
+    let namespace = crate::plugin_config::plugin_namespace(&derive_local_origin(install_dir), name);
+    let mut data = runtime.canonicalize()?;
+    for part in ["wasm", "plugins", &namespace] {
+        data.push(part);
+        check_dir(&data)?;
+    }
+    Ok(data)
+}
+
+/// 仅删除指定存储来源的私有目录，不触碰相邻插件、编译缓存或公共父目录。
+fn delete_wasm_plugin_data(runtime: &Path, install_dir: &Path, name: &str) -> Result<()> {
+    let dir = wasm_plugin_data_dir(runtime, install_dir, name)?;
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("清理插件 `{name}` 的 Wasm 数据目录失败")),
+    }
+}
+
+/// 嵌入模式没有独立内核的数据目录展开步骤。仅给 WASI 预打开当前插件的私有目录，
+/// 避免按入口文件名回落到工作目录，且保持编译缓存位于访客写权限之外。
+fn loader_permissions(
+    loader: LoaderKind,
+    runtime: &Path,
+    install_dir: &Path,
+    name: &str,
+) -> Result<Bytes> {
+    if loader != LoaderKind::Wasm {
+        return Ok(Bytes::new());
+    }
+    let data = wasm_plugin_data_dir(runtime, install_dir, name)?;
+    let path = data.to_str().context("Wasm 数据目录必须为 UTF-8")?;
+    let perms = BTreeMap::from([("fs.read", [path]), ("fs.write", [path])]);
+    Ok(toml::to_string(&perms)?.into())
+}
+
 fn parse_dynamic_plugin_dir(plugin_dir: &Path) -> Result<DiscoveredDynamicPlugin> {
     let loaded = load_manifest_from_dir(plugin_dir, &ManifestLoadOptions::default())
         .map_err(|e| anyhow::anyhow!("解析插件目录 `{}` 清单失败: {e}", plugin_dir.display()))?;
@@ -956,7 +1053,7 @@ impl ZeroFlowZpfHost {
     }
 
     /// 显式携带生效安全策略的完整启动入口：
-    /// 1. 静态装载 `zpf.loader.{js,exec,proc}`、`zf.host.driver` 与 3 个核心必须插件；
+    /// 1. 静态装载 `zpf.loader.{js,exec,proc,wasm}`、`zf.host.driver` 与 3 个核心必须插件；
     /// 2. 声明 5 大扩展点与 8 个 Hook 点；
     /// 3. 按需同步预置动态普通插件目录到 `plugins_dir`；
     /// 4. 自动动态加载 `plugins_dir` 中所有未被禁用（非 `disabled`）的普通插件。
@@ -1067,14 +1164,15 @@ impl ZeroFlowZpfHost {
                 "zeroflow.extension",
                 "zeroflow.ui",
             ]);
-        ek_builder = if let Some(js_cfg_toml) = build_js_loader_config_toml() {
-            ek_builder.with_loader_plugin_config(&zpf_loader_js::PLUGIN, js_cfg_toml)
-        } else {
-            ek_builder.with_loader_plugin(&zpf_loader_js::PLUGIN)
-        };
+        let js_cfg_toml = build_js_loader_config_toml(
+            &policy_resolution.policy.approved_js_engines,
+            detect_zeroflow_plugin_sdk_entry(),
+        )?;
         ek_builder = ek_builder
+            .with_loader_plugin_config(&zpf_loader_js::PLUGIN, js_cfg_toml)
             .with_loader_plugin(&zpf_loader_exec::PLUGIN)
             .with_loader_plugin(&zpf_loader_proc::PLUGIN)
+            .with_loader_plugin(&zpf_loader_wasm::PLUGIN)
             .with_loader_plugin(&HOST_DRIVER_STATIC)
             .with_loader_plugin(&host_api::HOST_API_STATIC)
             .static_core_plugin(&zf_hook_builtin::PLUGIN)
@@ -1246,11 +1344,12 @@ impl ZeroFlowZpfHost {
         let client = match self.extension_client_for_plugin(plugin_name) {
             Ok(Some(c)) => c,
             Ok(None) => {
-                self.extension_hub.unregister_manifest_extensions(plugin_name);
+                self.extension_hub.register_without_extension(plugin_name);
                 return Ok(Vec::new());
             }
             Err(err) => {
-                self.extension_hub.unregister_manifest_extensions(plugin_name);
+                self.extension_hub
+                    .unregister_manifest_extensions(plugin_name);
                 return Err(err);
             }
         };
@@ -2405,7 +2504,12 @@ impl ZeroFlowZpfHost {
             &discovered.dir,
             &manifest,
             trust,
-            Bytes::new(),
+            loader_permissions(
+                manifest.runtime.loader,
+                &self.runtime_dir,
+                &discovered.dir,
+                &discovered.name,
+            )?,
             self.policy(),
             cfg_bytes.clone(),
         )
@@ -2670,6 +2774,15 @@ impl ZeroFlowZpfHost {
         &self,
         req: &InstallPluginRequest,
     ) -> Result<InstallPluginOutcome> {
+        self.install_plugin_spec_checked(req, |_| Ok(())).await
+    }
+
+    /// 复用独立安装的安全策略与回滚逻辑，允许组合包在安装目录和锁文件提交前核验成员。
+    pub(crate) async fn install_plugin_spec_checked(
+        &self,
+        req: &InstallPluginRequest,
+        before_commit: impl FnOnce(zpf_installer::InstallCandidate<'_>) -> zpf_installer::Result<()>,
+    ) -> Result<InstallPluginOutcome> {
         let normalized_spec = normalize_install_spec(&req.spec)?;
         let trust_store = load_optional_trust_store(req.trust_store_path.as_deref())?;
         let installer = self.plugin_installer();
@@ -2727,7 +2840,10 @@ impl ZeroFlowZpfHost {
             trust_store,
         };
 
-        let entry = match installer.install(&normalized_spec, &opts).await {
+        let entry = match installer
+            .install_checked(&normalized_spec, &opts, before_commit)
+            .await
+        {
             Ok(entry) => entry,
             Err(InstallError::PermissionApprovalRequired {
                 plugin_name,
@@ -3149,6 +3265,27 @@ impl ZeroFlowZpfHost {
                 .plugins
                 .iter()
                 .any(|(k, v)| k != &locked_key && v.name == entry_name);
+            if !is_safe_rel_subpath(&entry.install_dir_rel) || locked_key != entry.origin {
+                bail!("拒绝卸载：锁记录 `{locked_key}` 的来源或安装路径无效");
+            }
+            let entry_dir = self.plugins_dir.join(&entry.install_dir_rel);
+            let entry_local_origin = derive_local_origin(&entry_dir);
+            let existing =
+                checked_uninstall_dir(&self.plugins_dir, &entry_dir, &lock, Some(&locked_key))?;
+            // 确认目录归属即可。即使入口文件已变更，用户也能卸载该插件。
+            let installed = existing
+                .map(|_| parse_dynamic_plugin_dir(&entry_dir))
+                .transpose()?;
+            if let Some(item) = &installed {
+                if item.name != entry_name || item.manifest.runtime.loader.as_str() != entry.loader
+                {
+                    bail!("拒绝卸载：锁记录 `{locked_key}` 与安装目录内的插件清单不符");
+                }
+            }
+            let is_wasm = entry.loader == LoaderKind::Wasm.as_str();
+            if is_wasm {
+                wasm_plugin_data_dir(&self.runtime_dir, &entry_dir, &entry_name)?;
+            }
             if self.is_plugin_active_in_kernel(&entry_name) {
                 if !has_other_same_name {
                     self.embedded
@@ -3171,19 +3308,13 @@ impl ZeroFlowZpfHost {
             }
             let entry_version = entry.version.clone();
             let entry_trust = entry.trust_level;
-            let entry_dir_opt = is_safe_rel_subpath(&entry.install_dir_rel)
-                .then(|| self.plugins_dir.join(&entry.install_dir_rel));
-            let entry_local_origin = entry_dir_opt.as_deref().map(derive_local_origin);
             // 在 installer.remove 删除目录之前识别官方预置 Verified 插件的 ed25519 发布者命名空间，
             // 确保已 unload 的官方预置插件在 uninstall 时一并清理其 SQLite 配置与 SecretVault 密钥
             let mut official_publisher_origins: Vec<String> = Vec::new();
             if !has_other_same_name {
-                if let Some(ref entry_dir) = entry_dir_opt {
-                    if let Ok(discovered) = parse_dynamic_plugin_dir(entry_dir) {
-                        if is_official_publisher_manifest(&discovered.manifest) {
-                            official_publisher_origins
-                                .push(discovered.manifest.plugin.publisher.clone());
-                        }
+                if let Some(item) = &installed {
+                    if is_official_publisher_manifest(&item.manifest) {
+                        official_publisher_origins.push(item.manifest.plugin.publisher.clone());
                     }
                 }
                 if entry_trust == TrustLevel::Verified && entry_name.starts_with("zf.") {
@@ -3197,9 +3328,7 @@ impl ZeroFlowZpfHost {
 
             let mut origins_to_purge = BTreeSet::new();
             origins_to_purge.insert(locked_key.clone());
-            if let Some(ref local_orig) = entry_local_origin {
-                origins_to_purge.insert(local_orig.clone());
-            }
+            origins_to_purge.insert(entry_local_origin.clone());
             for pub_origin in official_publisher_origins {
                 origins_to_purge.insert(pub_origin);
             }
@@ -3215,15 +3344,15 @@ impl ZeroFlowZpfHost {
                 st.user_managed.remove(&entry_name);
                 self.save_state_file(&st)?;
             } else {
-                let match_storage = entry_local_origin
-                    .as_deref()
-                    .unwrap_or(locked_key.as_str());
-                for removed in self.host_api_state.unregister_caller_matching_origin_or_storage(
-                    &entry_name,
-                    &entry_version,
-                    &locked_key,
-                    match_storage,
-                ) {
+                for removed in self
+                    .host_api_state
+                    .unregister_caller_matching_origin_or_storage(
+                        &entry_name,
+                        &entry_version,
+                        &locked_key,
+                        &entry_local_origin,
+                    )
+                {
                     origins_to_purge.insert(removed.origin);
                     origins_to_purge.insert(removed.storage_origin);
                 }
@@ -3254,6 +3383,9 @@ impl ZeroFlowZpfHost {
                     }
                 }
             }
+            if is_wasm {
+                delete_wasm_plugin_data(&self.runtime_dir, &entry_dir, &entry_name)?;
+            }
             if let Some(cfg_store) = self.plugin_config_store() {
                 for origin in origins_to_purge {
                     cfg_store.delete_plugin_data(&origin, &entry_name)?;
@@ -3269,6 +3401,36 @@ impl ZeroFlowZpfHost {
         }
 
         let direct_dir = safe_plugin_target_dir(&self.plugins_dir, trimmed)?;
+        let direct_origin = derive_local_origin(&direct_dir);
+        // 清单名不一定等于目录名。先确定全部真实安装目录，再预检每个 WASI 路径，
+        // 以免某个目录含软链时，前面的插件或调用方已被移除。
+        let mut installed = discover_dynamic_plugins(&self.plugins_dir)?;
+        installed.retain(|item| item.name == trimmed);
+        let direct = checked_uninstall_dir(&self.plugins_dir, &direct_dir, &lock, None)?;
+        let mut direct_owned = false;
+        for item in &installed {
+            let actual = checked_uninstall_dir(&self.plugins_dir, &item.dir, &lock, None)?
+                .context("插件目录在卸载检查期间消失")?;
+            direct_owned |= direct.as_ref() == Some(&actual);
+        }
+        if direct.is_some() && !direct_owned {
+            bail!(
+                "拒绝卸载：无法确认目录 `{}` 属于插件 `{trimmed}`",
+                direct_dir.display()
+            );
+        }
+        let mut wasm_dirs: Vec<&Path> = installed
+            .iter()
+            .filter(|item| item.manifest.runtime.loader == LoaderKind::Wasm)
+            .map(|item| item.dir.as_path())
+            .collect();
+        // 没有安装目录时只清理孤立的 WASI 数据，绝不按名称递归删除猜测的目录。
+        if installed.is_empty() {
+            wasm_dirs.push(&direct_dir);
+        }
+        for dir in &wasm_dirs {
+            wasm_plugin_data_dir(&self.runtime_dir, dir, trimmed)?;
+        }
         if self.is_plugin_active_in_kernel(trimmed) {
             self.embedded
                 .unload_plugin(trimmed)
@@ -3282,22 +3444,18 @@ impl ZeroFlowZpfHost {
         }
         self.extension_hub.unregister_plugin(trimmed);
 
-        if let Ok(discovered) = discover_dynamic_plugins(&self.plugins_dir) {
-            for item in discovered {
-                if item.name == trimmed {
-                    origins_to_purge.insert(derive_local_origin(&item.dir));
-                    if is_official_publisher_manifest(&item.manifest) {
-                        origins_to_purge.insert(item.manifest.plugin.publisher.clone());
-                    }
-                    if item.dir.exists() {
-                        let _ = fs::remove_dir_all(&item.dir);
-                    }
-                }
+        for item in &installed {
+            origins_to_purge.insert(derive_local_origin(&item.dir));
+            if is_official_publisher_manifest(&item.manifest) {
+                origins_to_purge.insert(item.manifest.plugin.publisher.clone());
+            }
+            if item.dir.exists() {
+                fs::remove_dir_all(&item.dir)?;
             }
         }
-        origins_to_purge.insert(derive_local_origin(&direct_dir));
-        if direct_dir.exists() {
-            let _ = fs::remove_dir_all(&direct_dir);
+        origins_to_purge.insert(direct_origin);
+        for dir in wasm_dirs {
+            delete_wasm_plugin_data(&self.runtime_dir, dir, trimmed)?;
         }
         if let Some(cfg_store) = self.plugin_config_store() {
             for origin in origins_to_purge {
@@ -4179,14 +4337,478 @@ mod tests {
         assert_detected(&bare_exe, None);
     }
 
+    #[test]
+    fn wasm_permissions_isolate_data_by_runtime_origin_and_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |runtime: &Path, install_dir: &Path, name: &str| {
+            let perms = loader_permissions(LoaderKind::Wasm, runtime, install_dir, name).unwrap();
+            let table: toml::Table = toml::from_str(std::str::from_utf8(&perms).unwrap()).unwrap();
+            assert_eq!(table.len(), 2);
+            assert_eq!(table["fs.read"], table["fs.write"]);
+            let writes = table["fs.write"].as_array().unwrap();
+            assert_eq!(writes.len(), 1);
+            let dir = PathBuf::from(writes[0].as_str().unwrap());
+            assert!(dir.is_absolute());
+            assert_eq!(
+                dir.parent().unwrap(),
+                runtime.canonicalize().unwrap().join("wasm/plugins")
+            );
+            dir
+        };
+        let root = tmp.path();
+        let install = root.join("a");
+        let first = path(root, &install, "@demo/index");
+        assert_eq!(first, path(root, &install, "@demo/index"));
+        assert_ne!(first, path(root, &root.join("b"), "@demo/index"));
+        assert_ne!(first, path(root, &install, "@other/index"));
+        let other = tempfile::tempdir().unwrap();
+        assert_ne!(first, path(other.path(), &install, "@demo/index"));
+        assert!(
+            loader_permissions(LoaderKind::Js, root, &install, "@demo/index")
+                .unwrap()
+                .is_empty()
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(other.path(), root.join("wasm")).unwrap();
+            assert!(loader_permissions(LoaderKind::Wasm, root, &install, "@demo/index").is_err());
+        }
+    }
+
+    fn write_test_wasm(dir: &Path, name: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("zpf.toml"),
+            format!(
+                r#"schema = 1
+[plugin]
+name = "{name}"
+version = "0.1.0"
+publisher = "{ZF_PUBLISHER}"
+[runtime]
+loader = "wasm"
+entry = "index.wasm"
+"#
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("index.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    }
+
+    #[tokio::test]
+    async fn wasm_verified_install_keeps_data_after_trust_clamp_until_uninstall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let plugins = root.join("plugins");
+        let name = "demo.wasm";
+        let dir = plugins.join("special");
+        write_test_wasm(&dir, name);
+        let discovered = parse_dynamic_plugin_dir(&dir).unwrap();
+        let opts = HostBootOptions {
+            plugins_dir: Some(plugins.clone()),
+            autoload_dynamic_plugins: false,
+            ..Default::default()
+        };
+        let host = ZeroFlowZpfHost::boot_with_options(root, root, opts.clone(), &[])
+            .await
+            .unwrap();
+        // 模拟安装器验签成功后的实时记录，重启时必须重新钳制磁盘上的信任声明。
+        let entry = zpf_installer::LockedPluginEntry {
+            origin: ZF_PUBLISHER.into(),
+            name: name.into(),
+            version: discovered.version.clone(),
+            spec: "zpk:demo.zpk".into(),
+            resolved: "demo.zpk".into(),
+            integrity: None,
+            content_hash: zpf_installer::staging::compute_dir_blake3(&dir).unwrap(),
+            loader: "wasm".into(),
+            trust_level: TrustLevel::Verified,
+            install_dir_rel: "special".into(),
+            granted_permissions: toml::Table::new(),
+        };
+        let install_origin = compute_plugin_storage_origin(
+            entry.trust_level,
+            &entry.origin,
+            &discovered.manifest,
+            &dir,
+        );
+        assert_eq!(install_origin, ZF_PUBLISHER);
+        zpf_installer::PluginsLockFile {
+            lock_version: zpf_installer::LOCK_VERSION,
+            plugins: BTreeMap::from([(entry.origin.clone(), entry)]),
+        }
+        .save(&plugins.join("plugins.lock.json"))
+        .unwrap();
+        let wasi = |plugin: &DiscoveredDynamicPlugin| {
+            let perms = loader_permissions(
+                plugin.manifest.runtime.loader,
+                root,
+                &plugin.dir,
+                &plugin.name,
+            )
+            .unwrap();
+            let table: toml::Table = toml::from_str(std::str::from_utf8(&perms).unwrap()).unwrap();
+            PathBuf::from(table["fs.write"][0].as_str().unwrap())
+        };
+        let data = wasi(&discovered);
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("state"), b"persist").unwrap();
+        host.unload_plugin(name).await.unwrap();
+        host.shutdown().await;
+
+        let host = ZeroFlowZpfHost::boot_with_options(root, root, opts, &[])
+            .await
+            .unwrap();
+        let lock = load_plugins_lock(&plugins).unwrap();
+        let clamped = validate_and_clamp_locked_entry(
+            ZF_PUBLISHER,
+            &lock.plugins[ZF_PUBLISHER],
+            &discovered,
+            host.policy(),
+            &host.bundled_official_hashes,
+        )
+        .unwrap();
+        let restart_origin = compute_plugin_storage_origin(
+            clamped.trust_level,
+            &clamped.origin,
+            &discovered.manifest,
+            &dir,
+        );
+        assert_eq!(restart_origin, derive_local_origin(&dir));
+        assert_ne!(install_origin, restart_origin);
+        let reloaded =
+            parse_dynamic_plugin_dir(&plugins.join(&lock.plugins[ZF_PUBLISHER].install_dir_rel))
+                .unwrap();
+        assert_eq!(data, wasi(&reloaded));
+        assert_eq!(
+            data.file_name().unwrap().to_str().unwrap(),
+            plugin_namespace(&restart_origin, name)
+        );
+        assert_eq!(fs::read(data.join("state")).unwrap(), b"persist");
+        let other = root
+            .join("wasm/plugins")
+            .join(plugin_namespace(ZF_PUBLISHER, name));
+        fs::create_dir_all(&other).unwrap();
+        #[cfg(unix)]
+        {
+            let backup = root.join("wasm/backup");
+            fs::rename(&data, &backup).unwrap();
+            std::os::unix::fs::symlink(&other, &data).unwrap();
+            assert!(host.uninstall_plugin(name).await.is_err());
+            assert!(dir.exists());
+            assert!(load_plugins_lock(&plugins)
+                .unwrap()
+                .plugins
+                .contains_key(ZF_PUBLISHER));
+            fs::remove_file(&data).unwrap();
+            fs::rename(backup, &data).unwrap();
+        }
+        host.uninstall_plugin(name).await.unwrap();
+        assert!(!data.exists());
+        assert!(!dir.exists());
+        assert!(other.is_dir());
+        host.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wasm_uninstall_preflights_nonstandard_install_dir_before_removing_any_plugin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let host = ZeroFlowZpfHost::boot(root, root).await.unwrap();
+        let dir = host.plugins_dir().join("special");
+        let direct = host.plugins_dir().join("demo");
+        write_test_wasm(&dir, "demo");
+        write_test_wasm(&direct, "demo");
+        let data = root
+            .join("wasm/plugins")
+            .join(plugin_namespace(&derive_local_origin(&dir), "demo"));
+        fs::create_dir_all(data.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), &data).unwrap();
+        assert!(host.uninstall_plugin("demo").await.is_err());
+        assert!(dir.is_dir() && direct.is_dir());
+        fs::remove_file(&data).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        host.uninstall_plugin("demo").await.unwrap();
+        assert!(!dir.exists() && !direct.exists() && !data.exists());
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wasm_uninstall_does_not_remove_another_plugins_nonstandard_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let host = ZeroFlowZpfHost::boot(root, root).await.unwrap();
+        let dir = host.plugins_dir().join("Special");
+        write_test_wasm(&dir, "demo");
+        // 由文件系统判断是否存在大小写别名，兼容区分大小写的卷。
+        if host.plugins_dir().join("special").try_exists().unwrap() {
+            assert!(host.uninstall_plugin("special").await.is_err());
+            assert!(dir.join("zpf.toml").is_file());
+        }
+        assert!(host.uninstall_plugin("Special").await.is_err());
+        assert!(dir.join("zpf.toml").is_file());
+        host.shutdown().await;
+    }
+
+    fn write_uninstall_test_lock(dir: &Path, keys: &[&str], name: &str) {
+        let mut lock = zpf_installer::PluginsLockFile::default();
+        for key in keys {
+            lock.plugins.insert(
+                (*key).into(),
+                zpf_installer::LockedPluginEntry {
+                    origin: (*key).into(),
+                    name: name.into(),
+                    version: "0.1.0".into(),
+                    spec: (*key).into(),
+                    resolved: (*key).into(),
+                    integrity: None,
+                    content_hash: zpf_installer::staging::compute_dir_blake3(dir).unwrap(),
+                    loader: "wasm".into(),
+                    trust_level: TrustLevel::Community,
+                    install_dir_rel: dir.file_name().unwrap().to_str().unwrap().into(),
+                    granted_permissions: toml::Table::new(),
+                },
+            );
+        }
+        lock.save(&dir.parent().unwrap().join("plugins.lock.json"))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn uninstall_rejects_unowned_directory_before_removing_caller_or_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = ZeroFlowZpfHost::boot(tmp.path(), tmp.path()).await.unwrap();
+        let dir = host.plugins_dir().join("special");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("zpf.toml"), "[broken").unwrap();
+        fs::write(dir.join("keep"), b"other").unwrap();
+        write_uninstall_test_lock(&dir, &["local:other"], "demo");
+        let lock = host.plugins_dir().join("plugins.lock.json");
+        let before = fs::read(&lock).unwrap();
+        for name in ["special", "demo"] {
+            host.register_host_api_caller(AuthenticatedCaller {
+                origin: "local:other".into(),
+                storage_origin: derive_local_origin(&dir),
+                name: name.into(),
+                version: "0.1.0".into(),
+                tag: compute_caller_tag("local:other"),
+                permissions: toml::Table::new(),
+            });
+            assert!(host.uninstall_plugin(name).await.is_err());
+            assert_eq!(host.unregister_host_api_caller(name).len(), 1);
+            assert_eq!(fs::read(&lock).unwrap(), before);
+            assert_eq!(fs::read(dir.join("keep")).unwrap(), b"other");
+            assert!(!host.load_state_file().uninstalled.contains(name));
+        }
+        fs::remove_file(lock).unwrap();
+        assert!(host.uninstall_plugin("special").await.is_err());
+        assert!(dir.is_dir());
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn uninstall_rejects_lock_and_manifest_name_conflict_in_both_directions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = ZeroFlowZpfHost::boot(tmp.path(), tmp.path()).await.unwrap();
+        let dir = host.plugins_dir().join("special");
+        write_test_wasm(&dir, "demo");
+        write_uninstall_test_lock(&dir, &["local:other"], "other");
+        for name in ["other", "demo"] {
+            assert!(host.uninstall_plugin(name).await.is_err());
+            assert!(dir.is_dir());
+            assert_eq!(
+                load_plugins_lock(host.plugins_dir()).unwrap().plugins.len(),
+                1
+            );
+        }
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn uninstall_rejects_two_origins_sharing_one_install_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = ZeroFlowZpfHost::boot(tmp.path(), tmp.path()).await.unwrap();
+        let dir = host.plugins_dir().join("special");
+        write_test_wasm(&dir, "demo");
+        write_uninstall_test_lock(&dir, &["local:first", "local:second"], "demo");
+        let lock_path = host.plugins_dir().join("plugins.lock.json");
+        let before = fs::read(&lock_path).unwrap();
+        let data = wasm_plugin_data_dir(tmp.path(), &dir, "demo").unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("state"), b"shared").unwrap();
+        for missing in [false, true] {
+            if missing {
+                fs::remove_dir_all(&dir).unwrap();
+            }
+            assert!(host.uninstall_plugin("local:first").await.is_err());
+            assert_eq!(dir.is_dir(), !missing);
+            assert_eq!(fs::read(&lock_path).unwrap(), before);
+            assert_eq!(fs::read(data.join("state")).unwrap(), b"shared");
+        }
+        host.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uninstall_rejects_symlinked_install_root_before_removing_locked_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = ZeroFlowZpfHost::boot(tmp.path(), tmp.path()).await.unwrap();
+        let dir = host.plugins_dir().join("special");
+        write_test_wasm(&dir, "demo");
+        write_uninstall_test_lock(&dir, &["local:demo"], "demo");
+        let outside = tmp.path().join("outside");
+        fs::rename(host.plugins_dir(), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, host.plugins_dir()).unwrap();
+        assert!(host.uninstall_plugin("demo").await.is_err());
+        assert!(outside.join("special/zpf.toml").is_file());
+        assert_eq!(load_plugins_lock(&outside).unwrap().plugins.len(), 1);
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn uninstall_allows_changed_artifacts_if_lock_and_manifest_agree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = ZeroFlowZpfHost::boot(tmp.path(), tmp.path()).await.unwrap();
+        let dir = host.plugins_dir().join("special");
+        write_test_wasm(&dir, "demo");
+        write_uninstall_test_lock(&dir, &["local:demo"], "demo");
+        fs::write(dir.join("index.wasm"), b"changed").unwrap();
+        host.uninstall_plugin("demo").await.unwrap();
+        assert!(!dir.exists());
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn uninstall_missing_install_only_cleans_orphan_wasi_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = ZeroFlowZpfHost::boot(tmp.path(), tmp.path()).await.unwrap();
+        for name in ["direct", "locked"] {
+            let dir = host.plugins_dir().join(name);
+            if name == "locked" {
+                write_test_wasm(&dir, name);
+                write_uninstall_test_lock(&dir, &["local:missing"], name);
+                fs::remove_dir_all(&dir).unwrap();
+            }
+            let data = wasm_plugin_data_dir(tmp.path(), &dir, name).unwrap();
+            fs::create_dir_all(&data).unwrap();
+            host.uninstall_plugin(name).await.unwrap();
+            assert!(!dir.exists() && !data.exists());
+            assert!(load_plugins_lock(host.plugins_dir())
+                .unwrap()
+                .plugins
+                .is_empty());
+        }
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wasm_root_corruption_does_not_block_native_uninstall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let host = ZeroFlowZpfHost::boot(root, root).await.unwrap();
+        fs::write(root.join("wasm"), b"broken").unwrap();
+        let dir = write_test_dynamic_plugin(host.plugins_dir(), "demo", Some(b"test"));
+        host.uninstall_plugin("demo").await.unwrap();
+        assert!(!dir.exists());
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wasm_uninstall_only_removes_local_data_without_config_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let host = ZeroFlowZpfHost::boot(root, root).await.unwrap();
+        assert!(host.plugin_config_store().is_none());
+        host.uninstall_plugin("missing.wasm").await.unwrap();
+        assert!(!root.join("wasm/plugins").exists());
+        let name = "demo.wasm";
+        let dir = host.plugins_dir().join(name);
+        write_test_wasm(&dir, name);
+        let origin = derive_local_origin(&dir);
+        let data = root.join("wasm/plugins");
+        let own = data.join(plugin_namespace(&origin, name));
+        let other = data.join(plugin_namespace(ZF_PUBLISHER, name));
+        let neighbor = data.join(plugin_namespace(&origin, "other"));
+        let cache = root.join("wasm/cache");
+        for path in [&own, &other, &neighbor, &cache] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join("state"), b"kept").unwrap();
+        }
+        host.unload_plugin(name).await.unwrap();
+        assert!(own.join("state").is_file());
+        host.register_host_api_caller(AuthenticatedCaller {
+            origin: ZF_PUBLISHER.into(),
+            storage_origin: ZF_PUBLISHER.into(),
+            name: name.into(),
+            version: "0.1.0".into(),
+            tag: compute_caller_tag(ZF_PUBLISHER),
+            permissions: toml::Table::new(),
+        });
+        host.uninstall_plugin(name).await.unwrap();
+        assert!(!own.exists());
+        for path in [&other, &neighbor, &cache] {
+            assert_eq!(fs::read(path.join("state")).unwrap(), b"kept");
+        }
+        host.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wasm_uninstall_rejects_symlinked_paths_without_touching_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let host = ZeroFlowZpfHost::boot(root, root).await.unwrap();
+        let name = "demo.wasm";
+        let origin = derive_local_origin(&host.plugins_dir().join(name));
+        let namespace = plugin_namespace(&origin, name);
+        let outside = tempfile::tempdir().unwrap();
+        for (link, suffix) in [
+            (root.join("wasm"), PathBuf::from("plugins").join(&namespace)),
+            (root.join("wasm/plugins"), PathBuf::from(&namespace)),
+            (root.join("wasm/plugins").join(&namespace), PathBuf::new()),
+        ] {
+            let target = outside.path().join(suffix);
+            fs::create_dir_all(&target).unwrap();
+            fs::write(target.join("state"), b"external").unwrap();
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+            assert!(host.uninstall_plugin(name).await.is_err());
+            assert_eq!(fs::read(target.join("state")).unwrap(), b"external");
+            fs::remove_file(link).unwrap();
+        }
+        host.shutdown().await;
+    }
+
     #[tokio::test]
     async fn zpf_host_boots_minimal_three_core_plugins_and_protects_from_unload() {
         let dir = tempfile::tempdir().unwrap();
         let host = ZeroFlowZpfHost::boot(dir.path(), dir.path()).await.unwrap();
 
+        // 所有隔离加载器必须随宿主启动并受到保护，不能只识别清单而遗漏注册。
+        for name in [
+            "zpf.loader.js",
+            "zpf.loader.exec",
+            "zpf.loader.proc",
+            "zpf.loader.wasm",
+        ] {
+            assert!(
+                host.is_protected_plugin(name),
+                "宿主未注册受保护加载器 {name}"
+            );
+            assert_eq!(
+                host.embedded.kernel().state(name),
+                Some(zpf_kernel::state::PluginState::Active)
+            );
+        }
+
         // 核心启动态仅含 3 个核心必须插件，不预加载任何具体运行时插件
         let plugins = host.list_plugins();
-        assert_eq!(plugins.len(), 3, "未安装动态插件时应仅含 3 个核心必须插件: {plugins:?}");
+        assert_eq!(
+            plugins.len(),
+            3,
+            "未安装动态插件时应仅含 3 个核心必须插件: {plugins:?}"
+        );
         for p in &plugins {
             assert_eq!(p.tier, "core");
             assert!(!p.removable);
@@ -4439,7 +5061,7 @@ loader = "native"
                     spec: locked_origin.to_string(),
                     resolved: locked_origin.to_string(),
                     integrity: None,
-                    content_hash: compute_plugin_dir_fingerprint(&plugin_dir).unwrap(),
+                    content_hash: zpf_installer::staging::compute_dir_blake3(&plugin_dir).unwrap(),
                     loader: "js".to_string(),
                     trust_level: TrustLevel::Community,
                     install_dir_rel: install_rel.to_string(),
@@ -4532,6 +5154,8 @@ loader = "native"
         // 再写入一条 KV 后执行 uninstall_plugin
         store.plugin_kv_set(&ns_2, "cursor2", r#"{"page":2}"#).unwrap();
         let legacy_ns = plugin_namespace(locked_origin, plugin_name);
+        // JS 插件的卸载不依赖 Wasm 存储是否完好。
+        fs::write(runtime_dir.join("wasm"), b"broken").unwrap();
         host2.uninstall_plugin(plugin_name).await.unwrap();
 
         // 3. 断言 SQLite（plugin_kv、plugin_configs）与 SecretVault 对 storage_origin 与 locked_origin 全部零残留
@@ -5699,6 +6323,71 @@ entry = "index.js"
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approved_js_engines_are_injected_into_the_embedded_loader() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let node = root.join("node");
+        fs::write(
+            &node,
+            "#!/bin/sh\nprintf '%s' \"$1\" > \"$0.probe\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&node, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut resolution = resolve_effective_security_policy(root, None).unwrap();
+        resolution.policy.approved_js_engines = vec![node];
+        let host = ZeroFlowZpfHost::boot_with_policy(
+            root,
+            root,
+            HostBootOptions::default(),
+            resolution,
+            &[],
+        )
+        .await
+        .unwrap();
+        let src = root.join("source");
+        write_runnable_js_plugin(&src, "demo.js-policy", "0.1.0");
+        let result = host.install_plugin_from_dir(&src).await;
+        host.shutdown().await;
+        assert!(result.is_err(), "已批准引擎失败时不得回退到 PATH");
+        assert_eq!(fs::read(root.join("node.probe")).unwrap(), b"--version");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approved_js_engines_serialization_error_rejects_boot() {
+        use std::os::unix::ffi::OsStringExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut resolution = resolve_effective_security_policy(root, None).unwrap();
+        let bad = std::ffi::OsString::from_vec(vec![0xff]);
+        resolution.policy.approved_js_engines = vec![root.join(bad).join("node")];
+        let result = ZeroFlowZpfHost::boot_with_policy(
+            root,
+            root,
+            HostBootOptions::default(),
+            resolution,
+            &[],
+        )
+        .await;
+        if let Ok(host) = result {
+            host.shutdown().await;
+            panic!("引擎路径无法序列化时必须拒绝启动");
+        }
+    }
+
+    #[test]
+    fn approved_js_engines_survive_missing_sdk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let approved = [tmp.path().join("node"), tmp.path().join("deno")];
+        let cfg_toml = build_js_loader_config_toml(&approved, None).unwrap();
+        let parsed = zpf_loader_js::options::JsLoaderConfig::parse(cfg_toml.as_bytes()).unwrap();
+        assert_eq!(parsed.approved_js_engines, approved);
+        assert!(parsed.extra_modules.is_empty());
+    }
+
     #[test]
     fn detect_zeroflow_plugin_sdk_and_builds_valid_loader_toml() {
         let entry = detect_zeroflow_plugin_sdk_entry()
@@ -5706,7 +6395,8 @@ entry = "index.js"
         assert!(entry.is_file());
         assert!(entry.ends_with("packages/zeroflow-plugin-sdk/src/index.mjs"));
 
-        let cfg_toml = build_js_loader_config_toml().expect("应构造合法的 zpf.loader.js TOML");
+        let cfg_toml = build_js_loader_config_toml(&[], Some(entry.clone()))
+            .expect("应构造合法的 zpf.loader.js TOML");
         let parsed = zpf_loader_js::options::JsLoaderConfig::parse(cfg_toml.as_bytes())
             .expect("生成的 TOML 必须能被 zpf-loader-js 正常解析");
         let canon = zpf_loader_js::options::strip_windows_verbatim_prefix(

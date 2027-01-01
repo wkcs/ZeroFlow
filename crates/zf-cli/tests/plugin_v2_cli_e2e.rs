@@ -1102,12 +1102,12 @@ fn plugin_init_and_dev_once_smoke_e2e_and_strict_mode_rejection() {
     assert!(plugin_dir.join("ui/dist/index.html").is_file());
     assert!(plugin_dir.join("README.md").is_file());
 
-    // 校验生成的 L2 ui/dist/index.html 严格遵循安全桥契约，绝不访问 window.parent / __TAURI_INTERNALS__
-    let ui_html =
-        fs::read_to_string(plugin_dir.join("ui/dist/index.html")).expect("读取 ui/dist/index.html 失败");
+    // 校验生成的 L2 ui/dist/index.html 严格遵循安全桥契约，仅允许比对父窗口身份
+    let ui_html = fs::read_to_string(plugin_dir.join("ui/dist/index.html"))
+        .expect("读取 ui/dist/index.html 失败");
     assert!(
-        !ui_html.contains("window.parent"),
-        "L2 ui/dist/index.html 严禁访问 window.parent"
+        ui_html.contains("ev.source !== window.parent") && !ui_html.contains("window.parent."),
+        "首次授权必须核对父窗口身份，禁止直接访问父窗口 API"
     );
     assert!(
         !ui_html.contains("__TAURI_INTERNALS__"),

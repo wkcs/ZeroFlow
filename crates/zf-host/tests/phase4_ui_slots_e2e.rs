@@ -90,8 +90,8 @@ export default defineZeroFlowPlugin((ctx) => {
           ticket_count: ticketCount,
           last_action: lastAction,
           blocks: [
-            { type: "stat", label: "待办工单", value: String(ticketCount) },
-            { type: "action", actionId: "refresh", label: "刷新" },
+            { type: "metrics", items: [{ label: "待办工单", value: String(ticketCount) }] },
+            { type: "actions", items: [{ action_id: "add_ticket", label: "添加工单", payload: { delta: 3 } }] },
           ],
         };
       },
@@ -279,6 +279,14 @@ async fn zero_build_js_ui_plugin_e2e_covers_l1_l2_actions_assets_security_and_un
     let l1_doc: Value = serde_json::from_str(&l1_raw).expect("解析 L1 声明式 JSON 失败");
     assert_eq!(l1_doc["workspace_id"], json!("ws-9"));
     assert_eq!(l1_doc["ticket_count"], json!(2));
+    assert_eq!(l1_doc["blocks"][0]["type"], "metrics");
+    assert_eq!(l1_doc["blocks"][0]["items"][0]["label"], "待办工单");
+    assert_eq!(l1_doc["blocks"][0]["items"][0]["value"], "2");
+    assert_eq!(l1_doc["blocks"][1]["type"], "actions");
+    let action = &l1_doc["blocks"][1]["items"][0];
+    assert_eq!(action["label"], "添加工单");
+    assert_eq!(action["action_id"], "add_ticket");
+    assert_eq!(action["payload"], json!({"delta": 3}));
 
     let pure_raw = host
         .render_plugin_declarative_ui(PURE_UI_PLUGIN_NAME, "status-badge", r#"{"scope":"desk"}"#)
@@ -300,8 +308,8 @@ async fn zero_build_js_ui_plugin_e2e_covers_l1_l2_actions_assets_security_and_un
         .invoke_plugin_ui_action(
             UI_PLUGIN_NAME,
             "jira-board",
-            "add_ticket",
-            r#"{"delta":3}"#,
+            action["action_id"].as_str().unwrap(),
+            &serde_json::to_string(&action["payload"]).unwrap(),
             r#"{"flow_id":"flow-ui-1"}"#,
         )
         .await
@@ -318,6 +326,7 @@ async fn zero_build_js_ui_plugin_e2e_covers_l1_l2_actions_assets_security_and_un
         .expect("再次渲染 L1 失败");
     let l1_updated: Value = serde_json::from_str(&l1_updated_raw).unwrap();
     assert_eq!(l1_updated["ticket_count"], json!(5));
+    assert_eq!(l1_updated["blocks"][0]["items"][0]["value"], "5");
     assert_eq!(l1_updated["last_action"], json!("add_ticket:3"));
 
     let act2_raw = host

@@ -72,7 +72,7 @@ export default defineZeroFlowPlugin(async (ctx) => {
     title: "启动记录",
     render: () => ({
       version: 1,
-      blocks: [{ type: "stat", label: "启动次数", value: String(next) }],
+      blocks: [{ type: "metrics", items: [{ label: "启动次数", value: String(next) }] }],
     }),
   });
 });
@@ -200,7 +200,7 @@ async fn init_storage_and_autoload_restore_plugin_state_after_restart() {
     let ui: Value = serde_json::from_str(&rendered).expect("解析侧栏内容失败");
     assert_eq!(
         ui["blocks"][0],
-        json!({"type": "stat", "label": "启动次数", "value": "2"})
+        json!({"type": "metrics", "items": [{"label": "启动次数", "value": "2"}]})
     );
     host2.shutdown().await;
 }

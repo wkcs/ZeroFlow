@@ -442,7 +442,7 @@ fn validate_json_object_schema(
     raw: &str,
     max_bytes: Option<usize>,
     label: &str,
-) -> std::result::Result<(), String> {
+) -> Result<serde_json::Value, String> {
     if let Some(limit) = max_bytes {
         if raw.len() > limit {
             return Err(format!(
@@ -459,7 +459,7 @@ fn validate_json_object_schema(
     if !parsed.is_object() {
         return Err(format!("{label} 必须是 JSON 对象"));
     }
-    Ok(())
+    Ok(parsed)
 }
 
 #[derive(Default)]
@@ -474,8 +474,8 @@ struct ExtensionIndex {
     hooks_by_point: BTreeMap<String, Vec<IndexedHook>>,
     /// `node_type -> IndexedWorkflowNode`
     workflow_nodes_by_type: BTreeMap<String, IndexedWorkflowNode>,
-    /// `plugin_name -> settings_schema_json`
-    settings_schemas: BTreeMap<String, String>,
+    /// 仅成功探测清单后登记。`Ok(None)` 表示确认无声明，缺项或错误均禁止读写配置。
+    settings_schemas: BTreeMap<String, Result<Option<String>, String>>,
     /// `(plugin_name, normalized_slot_id) -> IndexedUiSlot`
     ui_slots_by_key: BTreeMap<(String, String), IndexedUiSlot>,
     /// `plugin_name -> plugin_dir`（仅当该插件当前注册了至少 1 个 L2 `iframe` 插槽且具备物理目录时登记）
@@ -558,7 +558,12 @@ impl ExtensionIndex {
             .filter(|n| n.plugin_name == plugin_name)
             .cloned()
             .collect();
-        let settings_schema_json = self.settings_schemas.get(plugin_name).cloned();
+        let settings_schema_json = self
+            .settings_schemas
+            .get(plugin_name)
+            .and_then(|schema| schema.as_ref().ok())
+            .cloned()
+            .flatten();
         let mut ui_slots: Vec<IndexedUiSlot> = self
             .ui_slots_by_key
             .values()
@@ -853,24 +858,29 @@ impl ExtensionHub {
             accepted_nodes += 1;
         }
 
-        // 5. 注册 Settings Schema（<= 128 KiB 且必须是合法 JSON 对象）
-        if let Some(raw_schema) = manifest.settings_schema_json {
-            match validate_json_object_schema(
-                &raw_schema,
-                Some(MAX_SETTINGS_SCHEMA_BYTES),
-                "settings_schema_json",
-            ) {
-                Ok(()) => {
-                    idx.settings_schemas
-                        .insert(plugin_name.to_string(), raw_schema);
-                }
-                Err(reason) => {
-                    push_warning(format!(
-                        "插件 `{plugin_name}` 忽略非法配置 Schema: {reason}"
-                    ));
-                }
-            }
+        // 5. 记录此次声明的核验结果，避免被拒收的 Schema 退化为“无声明”。
+        let schema = manifest
+            .settings_schema_json
+            .map(|raw| {
+                validate_json_object_schema(
+                    &raw,
+                    Some(MAX_SETTINGS_SCHEMA_BYTES),
+                    "settings_schema_json",
+                )
+                .and_then(|schema| {
+                    crate::plugin_config::checked_secret_fields(&schema)
+                        .map_err(|err| format!("{err}"))
+                })
+                .map(|_| raw)
+                .map_err(|reason| {
+                    format!("插件 `{plugin_name}` 配置 Schema 无效，禁止读写配置：{reason}")
+                })
+            })
+            .transpose();
+        if let Err(reason) = &schema {
+            push_warning(reason.clone());
         }
+        idx.settings_schemas.insert(plugin_name.into(), schema);
 
         if suppressed_warnings > 0 {
             warnings.push(format!(
@@ -879,6 +889,13 @@ impl ExtensionHub {
         }
 
         warnings
+    }
+
+    /// 宿主确认插件未提供扩展接口时，清除旧索引并明确登记无配置声明。
+    pub(crate) fn register_without_extension(&self, plugin_name: &str) {
+        let mut idx = self.index.write().unwrap_or_else(|p| p.into_inner());
+        idx.clear_manifest_extensions(plugin_name);
+        idx.settings_schemas.insert(plugin_name.into(), Ok(None));
     }
 
     /// 仅清除指定插件的 5 类 `zeroflow:extension` 索引（保留同一插件的 UI 插槽）。
@@ -1216,14 +1233,24 @@ impl ExtensionHub {
             .cloned()
     }
 
-    /// 获取单个插件已通过校验的配置 JSON Schema 原文。
+    /// 仅供展示已通过校验的配置 Schema，配置读写和导出必须使用 `checked_settings_schema`。
     pub fn get_settings_schema(&self, plugin_name: &str) -> Option<String> {
+        self.checked_settings_schema(plugin_name).ok().flatten()
+    }
+
+    /// 仅在确认插件确实没有配置声明时返回 `Ok(None)`，拒收、同步失败或未加载均返回错误。
+    pub fn checked_settings_schema(&self, plugin_name: &str) -> Result<Option<String>, String> {
         self.index
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .settings_schemas
             .get(plugin_name)
             .cloned()
+            .unwrap_or_else(|| {
+                Err(format!(
+                    "插件 `{plugin_name}` 配置 Schema 尚未核验，请先加载插件"
+                ))
+            })
     }
 
     /// 返回指定插件的扩展快照（存在任意已注册条目或 Schema 时返回 `Some`，否则 `None`）。
@@ -1772,6 +1799,18 @@ mod tests {
     }
 
     #[test]
+    fn unsafe_settings_schema_rejects_nested_secret_markers() {
+        let hub = ExtensionHub::new();
+        let mut manifest = empty_manifest();
+        manifest.settings_schema_json =
+            Some(r#"{"properties":{"keys":{"items":{"x-secret":true}}}}"#.into());
+        let warnings = hub.register_manifest("demo", manifest);
+        assert!(warnings.iter().any(|msg| msg.contains("x-secret")));
+        assert!(hub.get_settings_schema("demo").is_none());
+        assert!(hub.checked_settings_schema("demo").is_err());
+    }
+
+    #[test]
     fn settings_schema_validation_object_and_size_limit() {
         let hub = ExtensionHub::new();
 
@@ -1805,6 +1844,32 @@ mod tests {
         m_big.settings_schema_json = Some(oversized);
         assert_eq!(hub.register_manifest("p-big", m_big).len(), 1);
         assert!(hub.get_settings_schema("p-big").is_none());
+        for name in ["p-bad-json", "p-arr", "p-big"] {
+            assert!(hub.checked_settings_schema(name).is_err());
+        }
+        assert!(hub.checked_settings_schema("p-ok").unwrap().is_some());
+    }
+
+    #[test]
+    fn checked_settings_schema_requires_successful_registration_and_clears_stale_results() {
+        let hub = ExtensionHub::new();
+        let name = "demo";
+        assert!(hub.checked_settings_schema(name).is_err());
+        hub.register_manifest(name, empty_manifest());
+        assert_eq!(hub.checked_settings_schema(name), Ok(None));
+        let mut bad = empty_manifest();
+        bad.settings_schema_json = Some("[1]".into());
+        hub.register_manifest(name, bad);
+        assert!(hub.checked_settings_schema(name).is_err());
+        hub.register_without_extension(name);
+        assert_eq!(hub.checked_settings_schema(name), Ok(None));
+        hub.unregister_manifest_extensions(name);
+        assert!(hub.checked_settings_schema(name).is_err());
+        hub.register_manifest(name, empty_manifest());
+        assert_eq!(hub.checked_settings_schema(name), Ok(None));
+        hub.unregister_plugin(name);
+        assert!(hub.checked_settings_schema(name).is_err());
+        assert!(hub.list_snapshots().is_empty());
     }
 
     #[test]

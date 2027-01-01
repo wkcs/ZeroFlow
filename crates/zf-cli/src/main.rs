@@ -1724,6 +1724,46 @@ fn is_readonly_plugin_subcmd(sub: &PluginCmd) -> bool {
     )
 }
 
+fn open_plugin_cli_storage(
+    sub: &PluginCmd,
+    plugins_dir: &Path,
+    rt_tmp: &Path,
+) -> Result<(zf_store::Store, PathBuf)> {
+    // 组合包配置必须跨进程生效，桌面端首次启动前也要打开同一持久库。
+    if matches!(sub, PluginCmd::Bundle { .. }) {
+        let home = plugins_dir
+            .parent()
+            .context("无法确定插件目录的上级数据目录")?;
+        let mut db = home.join("desktop.db");
+        let mut secrets_dir = home.join("secrets");
+        if is_readonly_plugin_subcmd(sub) {
+            // 仅确实缺库时允许空快照。损坏库、目录、断链或权限错误均不能静默导出空配置。
+            match std::fs::symlink_metadata(&db) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    db = rt_tmp.join("cli-plugin.db");
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| format!("无法检查数据库 `{}`", db.display()));
+                }
+                Ok(_) if !db.is_file() => bail!("数据库 `{}` 不是普通文件", db.display()),
+                Ok(_) => {}
+            }
+            if !secrets_dir.is_dir() {
+                secrets_dir = rt_tmp.join("secrets");
+            }
+        }
+        let store = zf_store::Store::open(&db)
+            .with_context(|| format!("无法打开组合包数据库 `{}`", db.display()))?;
+        return Ok((store, secrets_dir));
+    }
+
+    let paths =
+        resolve_plugin_cli_storage_paths(plugins_dir, rt_tmp, is_readonly_plugin_subcmd(sub));
+    let store = zf_store::Store::open(&paths.db_path)
+        .or_else(|_| zf_store::Store::open(&rt_tmp.join("cli-plugin.db")))?;
+    Ok((store, paths.secrets_dir))
+}
+
 fn resolve_bundles_dir(plugins_dir: &Path, explicit: Option<&PathBuf>) -> PathBuf {
     if let Some(dir) = explicit {
         return dir.clone();
@@ -2086,6 +2126,12 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
             .clone()
             .unwrap_or_else(zf_host::default_plugins_dir),
     };
+    // 统一相对路径的父目录，确保 `--plugins-dir plugins` 下读写命令使用同一库与组合包目录。
+    let plugins_dir = if matches!(sub, PluginCmd::Bundle { .. }) && plugins_dir.is_relative() {
+        std::env::current_dir()?.join(plugins_dir)
+    } else {
+        plugins_dir
+    };
     // 仅监听模式接管 Ctrl-C，在创建临时目录前注册，覆盖宿主启动和已有插件自动装载。
     let dev_interrupt = if matches!(sub, PluginCmd::Dev { once: false, .. }) {
         #[cfg(unix)]
@@ -2104,12 +2150,21 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
     let _ = std::fs::create_dir_all(&rt_tmp);
     let cwd = std::env::current_dir().unwrap_or_else(|_| rt_tmp.clone());
 
+    // 宿主会创建传入的插件目录。首次只读查询使用运行目录，避免初始化用户数据。
+    let host_plugins_dir = if matches!(sub, PluginCmd::Bundle { .. })
+        && is_readonly_plugin_subcmd(sub)
+        && matches!(plugins_dir.try_exists(), Ok(false))
+    {
+        None
+    } else {
+        Some(plugins_dir.clone())
+    };
     let host = match zf_host::ZeroFlowZpfHost::boot_with_options(
         &rt_tmp,
         &cwd,
         zf_host::HostBootOptions {
             market_dir: None,
-            plugins_dir: Some(plugins_dir.clone()),
+            plugins_dir: host_plugins_dir,
             bundled_plugins_dir: zf_host::detect_bundled_plugins_dir(),
             autoload_dynamic_plugins: false,
         },
@@ -2125,31 +2180,13 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
         }
     };
 
-    // 在自动加载动态插件之前挂载 Store 与 SecretVault（只读子命令绝不在上层目录创建 secrets/ 副作用）
-    let storage_paths = resolve_plugin_cli_storage_paths(
-        &plugins_dir,
-        &rt_tmp,
-        is_readonly_plugin_subcmd(sub),
-    );
-    let store = match zf_store::Store::open(&storage_paths.db_path) {
-        Ok(s) => std::sync::Arc::new(s),
-        Err(_) => match zf_store::Store::open(&rt_tmp.join("cli-plugin.db")) {
-            Ok(s) => std::sync::Arc::new(s),
-            Err(err) => {
-                host.shutdown().await;
-                let _ = std::fs::remove_dir_all(&rt_tmp);
-                return Err(err.into());
-            }
-        },
-    };
-    host.attach_host_services(
-        store.clone(),
-        zf_vault::SecretVault::new(storage_paths.secrets_dir),
-        None,
-    );
-    host.autoload_enabled_dynamic_plugins().await;
-
     let result: Result<()> = async {
+        // 存储初始化失败也要走统一的宿主关闭与临时目录清理流程。
+        let (store, secrets_dir) = open_plugin_cli_storage(sub, &plugins_dir, &rt_tmp)?;
+        let store = std::sync::Arc::new(store);
+        host.attach_host_services(store.clone(), zf_vault::SecretVault::new(secrets_dir), None);
+        host.autoload_enabled_dynamic_plugins().await;
+
         match sub {
             PluginCmd::List { .. } => {
                 let list = host.list_plugins();

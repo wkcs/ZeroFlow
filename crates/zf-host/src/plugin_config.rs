@@ -43,7 +43,7 @@ pub(crate) fn secret_vault_key(namespace: &str, field: &str) -> String {
     format!("plugin:{namespace}:{field}")
 }
 
-/// 从 JSON Schema 的 `properties` 中提取全部标记了 `"x-secret": true` 的字段名。
+/// 从已核验的 JSON Schema 顶层 `properties` 中提取 `x-secret: true` 字段名。
 pub fn extract_secret_fields(schema: &Value) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let Some(props) = schema.get("properties").and_then(Value::as_object) else {
@@ -55,6 +55,63 @@ pub fn extract_secret_fields(schema: &Value) -> BTreeSet<String> {
         }
     }
     out
+}
+
+/// 当前密钥库以顶层字段名寻址，无法安全表示子路径和数组索引。对不支持的声明整份拒收。
+pub(crate) fn checked_secret_fields(schema: &Value) -> Result<BTreeSet<String>> {
+    use crate::extension_hub::MAX_SETTINGS_SCHEMA_BYTES;
+
+    // 直接调用配置存储时也要校验，防止跳过扩展索引的原始文本检查。
+    if !schema.is_object() {
+        bail!("配置 Schema 必须是 JSON 对象");
+    }
+    if serde_json::to_vec(schema)?.len() > MAX_SETTINGS_SCHEMA_BYTES {
+        bail!("配置 Schema 超过最大 {MAX_SETTINGS_SCHEMA_BYTES} 字节");
+    }
+
+    enum Position {
+        Root,
+        Field,
+        Nested,
+    }
+    fn check(value: &Value, position: Position) -> Result<()> {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    match key.as_str() {
+                        "properties" if matches!(position, Position::Root) => {
+                            let fields = child
+                                .as_object()
+                                .context("配置 Schema 的 properties 必须是对象")?;
+                            for def in fields.values() {
+                                check(def, Position::Field)?;
+                            }
+                        }
+                        "x-secret" => match child.as_bool() {
+                            Some(false) => (),
+                            Some(true) if matches!(position, Position::Field) => (),
+                            Some(true) => bail!("仅支持顶层 properties 字段声明 x-secret: true"),
+                            None => bail!("x-secret 必须是布尔值"),
+                        },
+                        _ => check(child, Position::Nested)?,
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    check(item, Position::Nested)?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    check(schema, Position::Root)?;
+    let fields = extract_secret_fields(schema);
+    for field in &fields {
+        validate_secret_field_name(field)?;
+    }
+    Ok(fields)
 }
 
 /// 校验插件密钥字段名：禁止空串、空白首尾、`:`（防命名空间前缀逃逸）及控制字符。
@@ -147,7 +204,10 @@ impl PluginConfigStore {
         let vault_ref_prefix = format!("{VAULT_SECRET_PREFIX}{vault_prefix}");
 
         let existing_map = self.load_config_map(origin, name)?;
-        let mut secret_fields = schema_opt.map(extract_secret_fields).unwrap_or_default();
+        let mut secret_fields = schema_opt
+            .map(checked_secret_fields)
+            .transpose()?
+            .unwrap_or_default();
 
         // 若调用方暂未传入 schema，仍自动识别既有配置中已加密的 vault:plugin:<ns>: 字段，避免误将密文引用降级为明文
         for (k, v) in &existing_map {
@@ -234,7 +294,10 @@ impl PluginConfigStore {
         let ns = plugin_namespace(origin, name);
         let vault_ref_prefix = format!("{VAULT_SECRET_PREFIX}{}", secret_vault_prefix(&ns));
         let db_map = self.load_config_map(origin, name)?;
-        let secret_fields = schema_opt.map(extract_secret_fields).unwrap_or_default();
+        let secret_fields = schema_opt
+            .map(checked_secret_fields)
+            .transpose()?
+            .unwrap_or_default();
 
         let mut values = Map::new();
         let mut secret_fields_set = Vec::new();
@@ -344,6 +407,54 @@ mod tests {
             BTreeSet::from(["api_key".to_string(), "webhook_token".to_string()])
         );
         assert!(extract_secret_fields(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn ordinary_nested_settings_and_missing_schema_remain_writable() {
+        let (_tmp, cfg) = setup();
+        let schema = json!({"properties":{"profiles":{"type":"array","items":{
+            "properties":{"name":{"type":"string","x-secret":false}}
+        }}}});
+        let input = json!({"profiles":[{"name":"demo"}]});
+        for declaration in [Some(&schema), None] {
+            let saved = cfg
+                .save_config("local", "demo", declaration, input.as_object().unwrap())
+                .unwrap();
+            assert_eq!(saved.masked.values["profiles"], input["profiles"]);
+        }
+    }
+
+    #[test]
+    fn unsafe_settings_schema_blocks_reads_and_writes_before_mutation() {
+        let (_tmp, cfg) = setup();
+        let input = json!({"api_key":"new", "auth":{"token":"private"}, "keys":["private"]});
+        let fields = input.as_object().unwrap();
+        for schema in [
+            json!({"properties":{"api_key":{"x-secret":true},"auth":{"properties":{"token":{"x-secret":true}}}}}),
+            json!({"properties":{"keys":{"items":{"x-secret":true}}}}),
+            json!({"allOf":[{"properties":{"api_key":{"x-secret":true}}}]}),
+            json!({"$defs":{"key":{"x-secret":true}},"properties":{"api_key":{"$ref":"#/$defs/key"}}}),
+            json!({"properties":{"api_key":{"x-secret":"true"}}}),
+            json!({"x-secret":true}),
+            json!({"description":"x".repeat(crate::extension_hub::MAX_SETTINGS_SCHEMA_BYTES)}),
+        ] {
+            assert!(cfg
+                .save_config("local", "demo", Some(&schema), fields)
+                .is_err());
+            assert!(cfg
+                .get_masked_config("local", "demo", Some(&schema))
+                .is_err());
+            assert!(cfg
+                .store()
+                .plugin_config_get("local", "demo")
+                .unwrap()
+                .is_none());
+            assert!(cfg
+                .secrets()
+                .list_keys_with_prefix("plugin:")
+                .unwrap()
+                .is_empty());
+        }
     }
 
     #[test]

@@ -35,6 +35,7 @@ zpf-kernel.workspace = true
 zpf-loader-exec.workspace = true
 zpf-loader-js.workspace = true
 zpf-loader-proc.workspace = true
+zpf-loader-wasm.workspace = true
 zpf-pack.workspace = true
 zpf-sdk.workspace = true
 

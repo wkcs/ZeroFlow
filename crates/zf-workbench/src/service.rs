@@ -6090,16 +6090,14 @@ impl WorkbenchBackend {
         let settings_schema = self
             .zpf_host
             .extension_hub()
-            .get_settings_schema(trimmed)
+            .checked_settings_schema(trimmed)?
             .map(|raw| {
                 serde_json::from_str::<serde_json::Value>(&raw)
                     .map_err(|e| format!("解析插件 `{trimmed}` 配置 Schema 失败: {e}"))
             })
             .transpose()?;
-        let empty_schema = serde_json::json!({});
-        let schema_val = settings_schema.as_ref().unwrap_or(&empty_schema);
         let masked = cfg_store
-            .get_masked_config(&storage_origin, trimmed, Some(schema_val))
+            .get_masked_config(&storage_origin, trimmed, settings_schema.as_ref())
             .map_err(|e| e.to_string())?;
         Ok(PluginConfigViewDto {
             plugin_name: trimmed.to_string(),
@@ -6130,7 +6128,7 @@ impl WorkbenchBackend {
         let settings_schema = self
             .zpf_host
             .extension_hub()
-            .get_settings_schema(trimmed)
+            .checked_settings_schema(trimmed)?
             .map(|raw| {
                 serde_json::from_str::<serde_json::Value>(&raw)
                     .map_err(|e| format!("解析插件 `{trimmed}` 配置 Schema 失败: {e}"))
@@ -6191,10 +6189,13 @@ impl WorkbenchBackend {
             }
         }
 
-        let empty_schema = serde_json::json!({});
-        let schema_val = settings_schema.as_ref().unwrap_or(&empty_schema);
         let saved = cfg_store
-            .save_config(&storage_origin, trimmed, Some(schema_val), &input.values)
+            .save_config(
+                &storage_origin,
+                trimmed,
+                settings_schema.as_ref(),
+                &input.values,
+            )
             .map_err(|e| e.to_string())?;
         let warning = match self
             .zpf_host
@@ -10320,6 +10321,78 @@ interface = "zeroflow.extension/extension@1.0.0"
             );
         }
 
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unsafe_settings_schema_never_falls_back_to_plaintext() {
+        use zf_contracts::zeroflow_extension::extension::ExtensionManifest;
+        let tmp = tempfile::tempdir().unwrap();
+        let builtins = tmp.path().join("builtins");
+        std::fs::create_dir_all(&builtins).unwrap();
+        let name = "zf.test.workbench.ext";
+        let extra = [(name, &TEST_WORKBENCH_EXT_STATIC)];
+        let backend =
+            WorkbenchBackend::boot_with_extra_plugins(tmp.path().join("data"), builtins, &extra)
+                .await
+                .unwrap();
+        let host = &backend.zpf_host;
+        let origin = "local:zf-test-workbench-ext";
+        host.register_host_api_caller(zf_host::AuthenticatedCaller {
+            origin: origin.into(),
+            storage_origin: origin.into(),
+            name: name.into(),
+            version: "0.1.0".into(),
+            tag: zf_host::compute_caller_tag(ZF_PUBLISHER),
+            permissions: toml::Table::new(),
+        });
+        let manifest = |settings_schema_json| ExtensionManifest {
+            tools: vec![],
+            commands: vec![],
+            hooks: vec![],
+            workflow_nodes: vec![],
+            settings_schema_json,
+        };
+        let cfg = host.plugin_config_store().unwrap();
+        for raw in [
+            serde_json::json!({"properties":{"auth":{"properties":{"token":{"x-secret":true}}}}}),
+            serde_json::json!({"description":"x".repeat(128 * 1024), "properties":{"key":{"x-secret":true}}}),
+        ] {
+            host.extension_hub()
+                .register_manifest(name, manifest(Some(raw.to_string())));
+            let values = serde_json::json!({"auth":{"token":"private"}, "key":"private"});
+            let err = backend
+                .svc_save_plugin_config(SavePluginConfigInput {
+                    plugin_name: name.into(),
+                    values: values.as_object().unwrap().clone(),
+                })
+                .await
+                .unwrap_err();
+            assert!(err.contains("Schema") && !err.contains("private"));
+            assert!(backend.svc_get_plugin_config(name).is_err());
+            assert!(cfg
+                .store()
+                .plugin_config_get(origin, name)
+                .unwrap()
+                .is_none());
+        }
+        host.extension_hub().register_manifest(name, manifest(None));
+        let saved = backend
+            .svc_save_plugin_config(SavePluginConfigInput {
+                plugin_name: name.into(),
+                values: serde_json::json!({"retries":3})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved.values["retries"], 3);
+        assert!(backend
+            .svc_get_plugin_config(name)
+            .unwrap()
+            .settings_schema
+            .is_none());
         backend.shutdown().await;
     }
 
