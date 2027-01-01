@@ -1,9 +1,9 @@
-# ZeroFlow 桌面端 Kettu 圆角风 UI 重构设计规格
+# ZeroFlow 桌面端圆角风 UI 重构设计规格
 
 - **日期**：2027-01-01
 - **状态**：待审阅
 - **关联分支**：`redesign_zeroflow_rounded_ui`
-- **参考基准**：Kettu 桌面端界面语言（`kettu.sh` / `KettuAI/Kettu`）+ `unslop` 视觉规范
+- **参考基准**：现代桌面端圆角纸页界面语言 + `unslop` 视觉规范
 
 ---
 
@@ -25,19 +25,19 @@
 - **Character**：沉静、温润、精确（calm, tactile, exact）。
 - **World**：精密桌面乐器与现代活页工作簿——低饱和中性石墨/暖纸底座之上，托起一张张边界柔顺、留白克制的圆角工作纸页（Sheet），外壳始终安静，让视觉注意力停留在工作流、对话与代码本身。
 - **Moments**：① 工作流画布中柔和流畅的曲线连接与活跃节点聚焦环；② 会话流中的代码 Diff 审批卡片与运行态节点进度。
-- **Signature**：Kettu 式「底座托浮圆角纸页（Inset Rounded Sheet，`16px` 圆角 + `8px` 柔和间隙）」与「带 3px 柔环的 6px 圆形状态点」，贯穿侧栏会话、节点状态与 Sheet 标题。
+- **Signature**：「底座托浮圆角纸页（Inset Rounded Sheet，`16px` 圆角 + `8px` 柔和间隙）」与「带 3px 柔环的 6px 圆形状态点」，贯穿侧栏会话、节点状态与 Sheet 标题。
 
 ### 1.3 核心交付目标
 
 1. 彻底移除顶部菜单栏（`TitlebarMenuBar`）与全平台横贯顶栏（`WindowTitleBar` + `<TitlebarPortal>`）。
-2. 全站升级为 Kettu 式「底座 + 独立圆角 Sheet」与统一的嵌套圆角风视觉体系（保留亮/暗双模式与全部 5 套主题预设）。
+2. 全站升级为「底座 + 独立圆角 Sheet」与统一的嵌套圆角风视觉体系（保留亮/暗双模式与全部 5 套主题预设）。
 3. 去掉直来直去的 90° 折线与 16×16 实心尖三角箭头，改为平滑有机曲线 + 轻盈圆角微弧开放端头，同时清理界面其余冗余箭头。
 4. 将「设置」改为独立的居中大圆角弹窗（`SettingsModal`），内部左侧纵向排列分类标签页，不打断背景页面上下文。
 5. 资产中心（`MarketView`）与运维与度量（`OpsConsoleView`）同步采用清晰的左侧纵向分类导航栏，抽象统一的纵向 `<Tabs orientation="vertical" />` 原语。
 
 ---
 
-## 二、窗口外壳与 Kettu 式圆角 Sheet 体系
+## 二、窗口外壳与圆角 Sheet 体系
 
 ### 2.1 窗口顶层壳层结构
 
@@ -72,7 +72,7 @@
     - `useWindowDragHandlers()`：封装非交互区域单击 `startDragging()`、双击 `toggleMaximize()` 的 Tauri 拖拽兜底逻辑（保留交互元素过滤白名单）。
     - `<WindowControls />`：仅在非 macOS（Windows / Linux）渲染的极简最小化/最大化/关闭三键组（固定圆角微按钮，宽 `108px`，高 `32px`），由窗口壳层固定悬置于右上角安全位（`position: absolute; top: 14px; right: 14px; z-index: 50`）。
   - `apps/desktop/src/components/ui/Sheet.tsx`：
-    - `<Sheet>`：Kettu 式圆角纸页容器（`border-radius: var(--zf-radius-sheet)`、`background: var(--zf-bg-surface)`、`border: 1px solid var(--zf-border-subtle)`、`overflow: hidden`、`display: flex; flex-direction: column`）。
+    - `<Sheet>`：圆角纸页容器（`border-radius: var(--zf-radius-sheet)`、`background: var(--zf-bg-surface)`、`border: 1px solid var(--zf-border-subtle)`、`overflow: hidden`、`display: flex; flex-direction: column`）。
     - `<SheetHeader>`：统一 `44px`（紧凑模式 `40px`）高的圆角 Sheet 顶部栏，自带 `data-tauri-drag-region` 与 `useWindowDragHandlers()`，左右槽位清晰，底部极细 `1px solid var(--zf-border-subtle)` 分隔线（可选 `borderless`）；提供 `reserveWindowControls?: boolean` 属性（单 Sheet 页面传 `true`，双 Sheet 页面仅当前处于最右侧的 Sheet 传 `true`，如会话页右侧浏览器收起时自动回落到左侧对话 Sheet），在 `[data-os="windows"]` / `[data-os="linux"]` 下自动附加 `padding-right: 120px` 预留右上角三键空间，绝不遮挡按钮也不额外增加顶栏行数。
     - `<SheetSplitResizer>`：双 Sheet 并排工作台的 `8px` 拖拽缝隙组件（透明基底，悬停/拖拽时居中显现 `3px × 32px` 圆角胶囊握把指示条，替代原 0px 贴边发丝线 `.zf-split-resizer`）。
 
@@ -177,7 +177,7 @@
 
 ### 4.3 画布节点、视野与界面其余箭头清理
 
-- **节点卡片**：`.zf-topo-node`、`.zf-flow-node`、`.zf-studio-control-node` 统一 `--zf-radius-lg: 14px`；运行中与选中节点采用 Kettu 工作流图风格的清晰柔角聚焦环（`1.5px–2px` 语义色边框 + `0 0 0 3px` 轻晕）。
+- **节点卡片**：`.zf-topo-node`、`.zf-flow-node`、`.zf-studio-control-node` 统一 `--zf-radius-lg: 14px`；运行中与选中节点采用清晰柔角聚焦环（`1.5px–2px` 语义色边框 + `0 0 0 3px` 轻晕）。
 - **初始视野与浮动缩放栏**：优化画布 `fitView` 参数（`padding: 0.16`, `maxZoom: 1.05`, `minZoom: 0.6` 用于初始适配，手动仍可缩至 `0.25`），避免默认 43% 过小难以阅读；左下角控制条整合为紧凑圆角浮动胶囊工具条（`border-radius: var(--zf-radius-md)`）。
 - **其余界面箭头清理**：
   - 随 `SheetHeader` 重构消除顶栏溢出，大幅减少 `[<]` / `[>]` 横向滚动箭头的出现（仅在极窄窗口兜底）；
@@ -240,7 +240,7 @@
 
 ### 6.1 仓库规范同步
 
-- 同步更新 `AGENTS.md` 第五、六、八节：将原「独立卡片页 vs 全贴边无缝工作台 + `<TitlebarPortal>` 顶栏融合」的旧约束更新为新的「Kettu 式底座 + 独立圆角 Sheet + 无顶部菜单栏 + 独立设置弹窗」规范，保持仓库规范文档为唯一真相源。
+- 同步更新 `AGENTS.md` 第五、六、八节：将原「独立卡片页 vs 全贴边无缝工作台 + `<TitlebarPortal>` 顶栏融合」的旧约束更新为新的「底座 + 独立圆角 Sheet + 无顶部菜单栏 + 独立设置弹窗」规范，保持仓库规范文档为唯一真相源。
 
 ### 6.2 静态检查与构建验收
 

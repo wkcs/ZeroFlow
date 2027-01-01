@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   CheckCircle2,
+  CheckSquare,
   FastForward,
   GitBranch,
   MessageSquare,
@@ -354,30 +355,30 @@ export function ApprovalCenterView({
         leadingSlot={leadingSlot}
         reserveWindowControls
         left={
-          <>
+          <div className="zf-head-identity" data-tauri-drag-region>
             {onBack && (
               <Button variant="ghost" size="sm" onClick={onBack}>
                 <ArrowLeft size={14} strokeWidth={1.5} /> {backLabel}
               </Button>
             )}
+            <CheckSquare size={15} strokeWidth={1.5} className="zf-head-identity-icon" />
             <span className="zf-sheet-header-title">决策收件箱</span>
             {pendingTotal > 0 && (
               <Badge variant="warn" className="zf-tabular">
                 {pendingTotal} 待处理
               </Badge>
             )}
-          </>
+          </div>
         }
       />
       <div className="zf-approval-grid zf-approval-sheet-body">
       <Panel>
         <div
           style={{
-            padding: "12px 16px",
-            borderBottom: "1px solid var(--zf-border-subtle)",
+            padding: "14px 16px 10px",
             display: "flex",
             flexDirection: "column",
-            gap: 8,
+            gap: 10,
             flexShrink: 0,
           }}
         >

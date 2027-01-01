@@ -55,7 +55,6 @@ import {
   SheetHeader,
   Textarea,
   toast,
-  useWindowDragHandlers,
 } from "../components/ui";
 import type {
   ActionItemRecord,
@@ -117,7 +116,6 @@ export function AssistantsView({
   runtimeConfigs,
   onOpenChannelSettings,
 }: Props) {
-  const dragHandlers = useWindowDragHandlers();
   const botChat = useBotChatStore();
   const [bots, setBots] = useState<BotSummaryRecord[]>([]);
   const [rooms, setRooms] = useState<CollaborationRoomRecord[]>([]);
@@ -899,32 +897,27 @@ export function AssistantsView({
             </>
           ) : (
             <>
-              <header
-                className="zf-asst-stage-head is-reserve-win-controls"
-                data-tauri-drag-region
-                onMouseDown={dragHandlers.onMouseDown}
-              >
-                <div className="zf-asst-stage-identity">
-                  <RoomAvatar
-                    roomId={roomDetail.room.id}
-                    avatar={roomDetail.room.avatar}
-                    size={32}
-                    title={roomDetail.room.name}
-                  />
-                  <div className="zf-asst-stage-titles">
-                    <div className="zf-asst-stage-name">{roomDetail.room.name}</div>
-                    <div className="zf-asst-stage-meta">
-                      <span className="zf-tabular">
-                        {buildDirectoryFromRoomDetail(roomDetail, bots).length} 名成员
-                      </span>
-                      {roomDetail.room.external_chat_id && <span>· 已桥接飞书</span>}
-                      {roomDetail.room.blackboard.goal && (
-                        <span>· {roomDetail.room.blackboard.goal}</span>
-                      )}
-                    </div>
+              <SheetHeader
+                reserveWindowControls
+                left={
+                  <div className="zf-asst-stage-identity" data-tauri-drag-region>
+                    <RoomAvatar
+                      roomId={roomDetail.room.id}
+                      avatar={roomDetail.room.avatar}
+                      size={24}
+                      title={roomDetail.room.name}
+                    />
+                    <span className="zf-sheet-header-title">{roomDetail.room.name}</span>
+                    <span className="zf-sheet-header-subtitle zf-tabular">
+                      {buildDirectoryFromRoomDetail(roomDetail, bots).length} 名成员
+                      {roomDetail.room.external_chat_id ? " · 已桥接飞书" : ""}
+                      {roomDetail.room.blackboard.goal
+                        ? ` · ${roomDetail.room.blackboard.goal}`
+                        : ""}
+                    </span>
                   </div>
-                </div>
-                <div className="zf-asst-stage-actions">
+                }
+                right={
                   <Button
                     variant="ghost"
                     size="icon"
@@ -934,8 +927,8 @@ export function AssistantsView({
                   >
                     <Settings2 size={15} strokeWidth={1.5} />
                   </Button>
-                </div>
-              </header>
+                }
+              />
               <RoomChatStage
                 roomDetail={roomDetail}
                 bots={bots}
@@ -965,53 +958,53 @@ export function AssistantsView({
           </>
         ) : (
           <>
-            <header
-              className="zf-asst-stage-head is-reserve-win-controls"
-              data-tauri-drag-region
-              onMouseDown={dragHandlers.onMouseDown}
-            >
-              <div className="zf-asst-stage-identity">
-                <BotAvatar
-                  botId={detail.config.id}
-                  avatar={detail.config.avatar}
-                  size={34}
-                  online={boundAccountConnected}
-                  title={detail.config.name}
-                />
-                <div className="zf-asst-stage-titles">
-                  <div className="zf-asst-stage-name">{detail.config.name}</div>
-                  <div className="zf-asst-stage-meta">
-                    <span>{activeRuntimeLabel || "自动运行时"}</span>
-                    {activeModelInfo && (
-                      <span title={activeModelInfo.tooltip}>· {activeModelInfo.label}</span>
-                    )}
-                    {effectiveEffort && <span>· {effectiveEffort}</span>}
-                    {boundAccountConnected && <span>· IM 在线</span>}
-                  </div>
+            <SheetHeader
+              reserveWindowControls
+              left={
+                <div className="zf-asst-stage-identity" data-tauri-drag-region>
+                  <BotAvatar
+                    botId={detail.config.id}
+                    avatar={detail.config.avatar}
+                    size={24}
+                    online={boundAccountConnected}
+                    title={detail.config.name}
+                  />
+                  <span className="zf-sheet-header-title">{detail.config.name}</span>
+                  <span
+                    className="zf-sheet-header-subtitle"
+                    title={activeModelInfo?.tooltip}
+                  >
+                    {activeRuntimeLabel || "自动运行时"}
+                    {activeModelInfo ? ` · ${activeModelInfo.label}` : ""}
+                    {effectiveEffort ? ` · ${effectiveEffort}` : ""}
+                    {boundAccountConnected ? " · IM 在线" : ""}
+                  </span>
                 </div>
-              </div>
-              <div className="zf-asst-stage-actions">
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  title="执行一次周期自检"
-                  aria-label="执行一次周期自检"
-                  disabled={activeBotSending}
-                  onClick={() => void handleRunHeartbeat()}
-                >
-                  <HeartPulse size={15} strokeWidth={1.5} />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  title="助手设置"
-                  aria-label="助手设置"
-                  onClick={() => setDrawerOpen(true)}
-                >
-                  <Settings2 size={15} strokeWidth={1.5} />
-                </Button>
-              </div>
-            </header>
+              }
+              right={
+                <>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title="执行一次周期自检"
+                    aria-label="执行一次周期自检"
+                    disabled={activeBotSending}
+                    onClick={() => void handleRunHeartbeat()}
+                  >
+                    <HeartPulse size={15} strokeWidth={1.5} />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title="助手设置"
+                    aria-label="助手设置"
+                    onClick={() => setDrawerOpen(true)}
+                  >
+                    <Settings2 size={15} strokeWidth={1.5} />
+                  </Button>
+                </>
+              }
+            />
 
             <div className="zf-asst-stage-body">
               {/* 舞台内嵌可折叠独立会话线程栏：展开/收起按钮直接位于线程栏自身头部 */}

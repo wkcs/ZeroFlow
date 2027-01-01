@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { OpsAuditEvolutionPane } from "../components/ops/OpsAuditEvolutionPane";
+import { resolveRuntimeDisplayName } from "../utils/runtimeDisplay";
 import {
   Activity,
   AlertTriangle,
@@ -10,6 +11,7 @@ import {
   Clock,
   GitBranch,
   GitMerge,
+  HeartPulse,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -41,7 +43,6 @@ import {
   StatusBadge,
   Tabs,
   toast,
-  useWindowDragHandlers,
 } from "../components/ui";
 import type {
   ChannelAccountRecord,
@@ -117,7 +118,6 @@ export function OpsConsoleView({
   onOpenChannelSettings,
 }: Props) {
   const [section, setSection] = useState<OpsSection>(initialSection);
-  const dragHandlers = useWindowDragHandlers();
 
   // 1. Watchdog Health state
   const [healthItems, setHealthItems] = useState<WatchdogHealthItem[]>([]);
@@ -464,6 +464,11 @@ export function OpsConsoleView({
     [modelDisplayNameMap]
   );
 
+  const resolveRuntimeLabel = useCallback(
+    (runtimeId: string) => resolveRuntimeDisplayName(runtimeConfigs ?? [], runtimeId),
+    [runtimeConfigs]
+  );
+
   const enabledChannelsCount = channels.filter((c) => c.enabled).length;
 
   const opsNavItems = [
@@ -495,7 +500,6 @@ export function OpsConsoleView({
       count: enabledChannelsCount > 0 ? String(enabledChannelsCount) : undefined,
     },
   ];
-  const activeOpsItem = opsNavItems.find((item) => item.value === section) ?? opsNavItems[0];
 
   const headerRightActions = (
     <>
@@ -514,15 +518,19 @@ export function OpsConsoleView({
 
       {section === "worktrees" && (
         <>
-          <div style={{ width: 156 }}>
-            <Select size="sm" value={wtWsId} onChange={(e) => setWtWsId(e.target.value)}>
-              {workspaces.map((w) => (
-                <option key={w.id} value={w.id}>
-                  {w.name}
-                </option>
-              ))}
-            </Select>
-          </div>
+          <Select
+            size="sm"
+            variant="quiet"
+            value={wtWsId}
+            aria-label="选择项目"
+            onChange={(e) => setWtWsId(e.target.value)}
+          >
+            {workspaces.map((w) => (
+              <option key={w.id} value={w.id}>
+                {w.name}
+              </option>
+            ))}
+          </Select>
           <div style={{ width: 112 }}>
             <Input
               value={mergeTargetBranch}
@@ -546,16 +554,20 @@ export function OpsConsoleView({
 
       {section === "metrics" && (
         <>
-          <div style={{ width: 220 }}>
-            <Select size="sm" value={metricsFlowId} onChange={(e) => setMetricsFlowId(e.target.value)}>
-              <option value="all">全部项目聚合</option>
-              {flowOverviews.map((o) => (
-                <option key={o.flow.flow_id} value={o.flow.flow_id}>
-                  {o.workspace_name} · {o.flow.workflow_name}
-                </option>
-              ))}
-            </Select>
-          </div>
+          <Select
+            size="sm"
+            variant="quiet"
+            value={metricsFlowId}
+            aria-label="筛选度量范围"
+            onChange={(e) => setMetricsFlowId(e.target.value)}
+          >
+            <option value="all">全部项目聚合</option>
+            {flowOverviews.map((o) => (
+              <option key={o.flow.flow_id} value={o.flow.flow_id}>
+                {o.workspace_name} · {o.flow.workflow_name}
+              </option>
+            ))}
+          </Select>
           <Button
             variant="ghost"
             size="icon"
@@ -570,53 +582,52 @@ export function OpsConsoleView({
       )}
 
       {section === "notifications" && selectedChId !== null && (
-        <Button variant="secondary" size="sm" onClick={() => selectChannelForEdit(null)}>
+        <Button variant="primary" size="sm" onClick={() => selectChannelForEdit(null)}>
           <Plus size={13} strokeWidth={1.5} /> 新建告警规则
         </Button>
       )}
     </>
   );
 
+  const isSplitSection = section === "notifications";
+
   return (
-    <Sheet className="zf-rail-sheet" ariaLabel="运维与度量">
-      <aside className="zf-view-rail" aria-label="运维与度量分类">
-        <div
-          className="zf-view-rail-head"
-          data-tauri-drag-region
-          onMouseDown={dragHandlers.onMouseDown}
-        >
-          {leadingSlot}
-          <span className="zf-view-rail-title">运维与度量</span>
-        </div>
-        <div className="zf-view-rail-body">
+    <Sheet className="zf-ops-sheet" ariaLabel="运维与度量">
+      <SheetHeader
+        leadingSlot={leadingSlot}
+        reserveWindowControls
+        left={
+          <div className="zf-head-identity" data-tauri-drag-region>
+            <HeartPulse size={15} strokeWidth={1.5} className="zf-head-identity-icon" />
+            <span className="zf-sheet-header-title">运维与度量</span>
+          </div>
+        }
+        right={headerRightActions}
+      />
+
+      {/* 纸页顶部的无边框分段导航条：彻底消灭纸内竖轨十字交叉线 */}
+      <div className={`zf-subnav-bar ${isSplitSection ? "is-full" : ""}`.trim()}>
+        <div className={isSplitSection ? "zf-subnav-inner-full" : "zf-subnav-inner"}>
           <Tabs<OpsSection>
-            orientation="vertical"
+            variant="quiet"
             ariaLabel="运维与度量分类"
             value={section}
             onChange={setSection}
             items={opsNavItems}
           />
         </div>
-      </aside>
+      </div>
 
-      <div className="zf-rail-main">
-        <SheetHeader
-          reserveWindowControls
-          title={activeOpsItem.label}
-          right={headerRightActions}
-        />
-
-        <div
-          className={`zf-rail-content zf-ops-root ${
-            section === "notifications" ? "is-full-bleed" : ""
-          }`.trim()}
-        >
+      <div
+        className={`zf-ops-root ${isSplitSection ? "is-full-bleed" : "is-centered"}`.trim()}
+      >
+        <div className={isSplitSection ? "zf-ops-full-wrap" : "zf-page-container zf-ops-container"}>
 
       {/* Tab 1: 运行健康 */}
       {section === "health" && (
         <div className="zf-ops-list-stream">
           {healthItems.length === 0 ? (
-            <Card padding="md" style={{ maxWidth: 420, margin: "24px auto" }}>
+            <Card variant="well" padding="lg" className="zf-tower-empty-well">
               <EmptyState
                 icon={<CheckCircle2 size={20} strokeWidth={1.5} />}
                 title="暂无异常节点"
@@ -640,11 +651,11 @@ export function OpsConsoleView({
                         variant="neutral"
                         title={
                           item.model_id
-                            ? `${item.runtime_id} · ${item.model_id}`
-                            : item.runtime_id
+                            ? `${resolveRuntimeLabel(item.runtime_id)} (${item.runtime_id}) · ${resolveModelLabel(item.runtime_id, item.model_id)} (${item.model_id})`
+                            : `${resolveRuntimeLabel(item.runtime_id)} (${item.runtime_id})`
                         }
                       >
-                        <span className="zf-mono">{item.runtime_id}</span>
+                        <span>{resolveRuntimeLabel(item.runtime_id)}</span>
                         {item.model_id
                           ? ` · ${resolveModelLabel(item.runtime_id, item.model_id)}`
                           : ""}
@@ -789,93 +800,103 @@ export function OpsConsoleView({
         </div>
       )}
 
-      {/* Tab 3: 工程度量与成本 */}
+      {/* Tab 3: 工程度量与成本（四张发丝线摘要砖 + 无边框静谧浅灰凹槽图表） */}
       {section === "metrics" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0, overflowY: "auto" }}>
+        <div className="zf-ops-metrics-stack">
           {metrics && (
             <>
-              <Card padding="none" radius="lg" className="zf-telemetry-strip">
-                <div className="zf-telemetry-cell">
-                  <span className="zf-tower-kpi-label">一次通过率</span>
-                  <div className="zf-tower-kpi-row">
-                    <strong className="zf-tower-kpi-val zf-tabular" style={{ color: "var(--zf-ok-fg)" }}>
-                      {metrics.first_pass_rate.toFixed(1)}%
-                    </strong>
-                    <span className="zf-tower-kpi-sub zf-tabular">
-                      {metrics.total_runs} 次执行 · {metrics.failed_runs} 失败
-                    </span>
-                  </div>
+              <div className="zf-telemetry-grid">
+                <div className="zf-telemetry-card is-static">
+                  <span className="zf-tower-kpi-head">
+                    <CheckCircle2 size={13} strokeWidth={1.5} />
+                    <span>一次通过率</span>
+                  </span>
+                  <strong className="zf-tower-kpi-val zf-tabular" style={{ color: "var(--zf-ok-fg)" }}>
+                    {metrics.first_pass_rate.toFixed(1)}%
+                  </strong>
+                  <span className="zf-tower-kpi-sub zf-tabular">
+                    {metrics.total_runs} 次执行 · {metrics.failed_runs} 失败
+                  </span>
                 </div>
 
-                <div className="zf-telemetry-cell">
-                  <span className="zf-tower-kpi-label">平均节点耗时</span>
-                  <div className="zf-tower-kpi-row">
-                    <strong className="zf-tower-kpi-val zf-tabular">
-                      {formatDurationMs(metrics.avg_node_duration_ms)}
-                    </strong>
-                    <span className="zf-tower-kpi-sub zf-tabular">
-                      总耗时 {formatDurationMs(metrics.total_duration_ms)}
-                    </span>
-                  </div>
+                <div className="zf-telemetry-card is-static">
+                  <span className="zf-tower-kpi-head">
+                    <Clock size={13} strokeWidth={1.5} />
+                    <span>平均节点耗时</span>
+                  </span>
+                  <strong className="zf-tower-kpi-val zf-tabular">
+                    {formatDurationMs(metrics.avg_node_duration_ms)}
+                  </strong>
+                  <span className="zf-tower-kpi-sub zf-tabular">
+                    总耗时 {formatDurationMs(metrics.total_duration_ms)}
+                  </span>
                 </div>
 
-                <div className="zf-telemetry-cell">
-                  <span className="zf-tower-kpi-label">重试 / 返工</span>
-                  <div className="zf-tower-kpi-row">
-                    <strong className="zf-tower-kpi-val zf-tabular">
-                      {metrics.total_retries} / {metrics.total_reworks}
-                    </strong>
-                    <span className="zf-tower-kpi-sub zf-tabular">
-                      降级 {metrics.total_fallbacks} 次
-                    </span>
-                  </div>
+                <div className="zf-telemetry-card is-static">
+                  <span className="zf-tower-kpi-head">
+                    <RotateCcw size={13} strokeWidth={1.5} />
+                    <span>重试 / 返工</span>
+                  </span>
+                  <strong className="zf-tower-kpi-val zf-tabular">
+                    {metrics.total_retries} / {metrics.total_reworks}
+                  </strong>
+                  <span className="zf-tower-kpi-sub zf-tabular">
+                    降级 {metrics.total_fallbacks} 次
+                  </span>
                 </div>
 
-                <div className="zf-telemetry-cell">
-                  <span className="zf-tower-kpi-label">估算成本</span>
-                  <div className="zf-tower-kpi-row">
-                    <strong className="zf-tower-kpi-val zf-tabular">
-                      ${metrics.total_estimated_cost_usd.toFixed(3)}
-                    </strong>
-                    <span className="zf-tower-kpi-sub zf-tabular">
-                      输入 {formatTokens(metrics.total_input_tokens)} · 输出 {formatTokens(metrics.total_output_tokens)}
-                      {hasEstimatedTokens && (
-                        <span
-                          style={{ color: "var(--zf-text-muted)", marginLeft: 4 }}
-                          title="部分或全部运行时未上报真实 Token 用量，当前数值按文本长度粗略估算"
-                        >
-                          （含估算）
-                        </span>
-                      )}
-                    </span>
-                  </div>
+                <div className="zf-telemetry-card is-static">
+                  <span className="zf-tower-kpi-head">
+                    <BarChart3 size={13} strokeWidth={1.5} />
+                    <span>估算成本</span>
+                  </span>
+                  <strong className="zf-tower-kpi-val zf-tabular">
+                    ${metrics.total_estimated_cost_usd.toFixed(3)}
+                  </strong>
+                  <span className="zf-tower-kpi-sub zf-tabular">
+                    输入 {formatTokens(metrics.total_input_tokens)} · 输出 {formatTokens(metrics.total_output_tokens)}
+                    {hasEstimatedTokens && (
+                      <span
+                        style={{ color: "var(--zf-text-muted)", marginLeft: 4 }}
+                        title="部分或全部运行时未上报真实 Token 用量，当前数值按文本长度粗略估算"
+                      >
+                        （含估算）
+                      </span>
+                    )}
+                  </span>
                 </div>
-              </Card>
+              </div>
 
               <div className="zf-ops-metrics-grid">
-                <Panel>
-                  <PanelHeader title="运行时与模型分布" icon={<BarChart3 size={14} strokeWidth={1.5} />} />
-                  <PanelBody style={{ gap: 8 }}>
+                <Card variant="well" padding="lg" className="zf-ops-well-card">
+                  <div className="zf-ops-well-head">
+                    <BarChart3 size={14} strokeWidth={1.5} />
+                    <h3>运行时与模型分布</h3>
+                  </div>
+                  <div className="zf-ops-well-body">
                     {metrics.by_runtime.length === 0 ? (
                       <div className="zf-text-xs zf-text-muted">暂无记录</div>
                     ) : (
                       metrics.by_runtime.map((b, idx) => {
                         const pct = Math.max(8, Math.round((b.runs / maxRuntimeRuns) * 100));
                         const isLead = idx === 0 || b.runs === maxRuntimeRuns;
+                        const rtLabel = resolveRuntimeLabel(b.runtime_id);
                         const modelLabel = resolveModelLabel(b.runtime_id, b.model_id);
+                        const rtIsFallback = rtLabel === b.runtime_id;
+                        const modelIsFallback = modelLabel === b.model_id;
                         return (
                           <div key={`${b.runtime_id}:${b.model_id}`} className="zf-ops-dist-row">
                             <div className="zf-ops-dist-head">
                               <span
                                 className="zf-text-xs"
                                 title={
-                                  modelLabel !== b.model_id
-                                    ? `${b.runtime_id} · ${b.model_id}`
+                                  !rtIsFallback || !modelIsFallback
+                                    ? `${rtLabel} (${b.runtime_id}) · ${modelLabel} (${b.model_id})`
                                     : undefined
                                 }
                               >
-                                <span className="zf-mono">{b.runtime_id}</span> ·{" "}
-                                <strong>{modelLabel}</strong>
+                                <span className={rtIsFallback ? "zf-mono" : ""}>{rtLabel}</span> ·{" "}
+                                <strong className={modelIsFallback ? "zf-mono" : ""}>{modelLabel}</strong>
                               </span>
                               <span className="zf-mono zf-text-2xs zf-text-muted zf-tabular">
                                 {b.runs} 次 · {formatTokens(b.total_tokens)} tok · ${b.estimated_cost_usd.toFixed(3)}
@@ -900,12 +921,15 @@ export function OpsConsoleView({
                         );
                       })
                     )}
-                  </PanelBody>
-                </Panel>
+                  </div>
+                </Card>
 
-                <Panel>
-                  <PanelHeader title="节点耗时排行" icon={<Clock size={14} strokeWidth={1.5} />} />
-                  <PanelBody style={{ gap: 6 }}>
+                <Card variant="well" padding="lg" className="zf-ops-well-card">
+                  <div className="zf-ops-well-head">
+                    <Clock size={14} strokeWidth={1.5} />
+                    <h3>节点耗时排行</h3>
+                  </div>
+                  <div className="zf-ops-well-body">
                     {metrics.by_node.length === 0 ? (
                       <div className="zf-text-xs zf-text-muted">暂无记录</div>
                     ) : (
@@ -920,8 +944,8 @@ export function OpsConsoleView({
                         </div>
                       ))
                     )}
-                  </PanelBody>
-                </Panel>
+                  </div>
+                </Card>
               </div>
             </>
           )}

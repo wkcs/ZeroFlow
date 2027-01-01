@@ -12,7 +12,6 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
-  Command,
   Copy,
   Folder,
   FolderOpen,
@@ -88,14 +87,12 @@ import { RemoteConnectionOverlay } from "./components/remote/RemoteConnectionOve
 import { RemotePathPickerModal } from "./components/remote/RemotePathPickerModal";
 import {
   Badge,
-  BrandMark,
   Button,
   Card,
   Checkbox,
   EmptyState,
   Field,
   Input,
-  Kbd,
   Modal,
   NoticeBanner,
   SegmentedControl,
@@ -1657,17 +1654,12 @@ export function App() {
     sidebarCollapsed ? t("nav.expandSidebar") : t("nav.collapseSidebar")
   } (${formatShortcut("toggleSidebar")})`;
 
-  // 侧栏收起态时，在右侧首张 Sheet 顶部左侧呈现展开侧栏按钮，避免与 macOS 红绿灯冲突
+  // 侧栏收起态时，在右侧首张 Sheet 的外置标题行左侧注入精准避让占位，让位于固定驻留的左上角控制带
   const collapsedSidebarExpandBtn = sidebarCollapsed ? (
-    <Button
-      variant="ghost"
-      size="icon"
-      title={sidebarToggleHint}
-      aria-label={t("nav.expandSidebar")}
-      onClick={toggleSidebar}
-    >
-      <PanelLeftOpen size={15} strokeWidth={1.5} />
-    </Button>
+    <span
+      className={`zf-corner-clearance ${reserveMacTrafficLights ? "is-mac-overlay" : ""}`.trim()}
+      aria-hidden="true"
+    />
   ) : undefined;
 
   return (
@@ -1719,60 +1711,55 @@ export function App() {
           }}
         />
       ) : (
-      <div className={`zf-app-shell ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
-        <aside className={`zf-sidebar ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
-          {/* Kettu 式一体化侧栏顶行：集成原生红绿灯安全区、品牌标识与侧栏折叠按钮 */}
-          <div
-            className={`zf-sidebar-topbar ${reserveMacTrafficLights ? "is-mac-overlay" : ""}`.trim()}
-            data-tauri-drag-region
-            onMouseDown={windowDragHandlers.onMouseDown}
+      <div
+        className={`zf-app-shell ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}
+        data-mac-lights={reserveMacTrafficLights ? "true" : "false"}
+      >
+        {/* 左上角极简无 Logo 控制带：原地驻留，不随侧栏收起跳动 */}
+        <div
+          className={`zf-corner-controls ${reserveMacTrafficLights ? "is-mac-overlay" : ""}`.trim()}
+          data-tauri-drag-region
+          onMouseDown={windowDragHandlers.onMouseDown}
+        >
+          <Button
+            variant="ghost"
+            size="icon"
+            className="zf-corner-icon-btn"
+            title={sidebarToggleHint}
+            aria-label={sidebarCollapsed ? t("nav.expandSidebar") : t("nav.collapseSidebar")}
+            onClick={toggleSidebar}
           >
             {sidebarCollapsed ? (
-              <div
-                className="zf-sidebar-rail-brand"
-                role="img"
-                aria-label="ZeroFlow"
-                title="ZeroFlow"
-                data-tauri-drag-region
-              >
-                <BrandMark size={20} />
-              </div>
+              <PanelLeftOpen size={15} strokeWidth={1.5} />
             ) : (
-              <>
-                <div className="zf-sidebar-brand" data-tauri-drag-region>
-                  <BrandMark size={18} />
-                  <span className="zf-sidebar-brand-name">ZeroFlow</span>
-                </div>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="zf-sidebar-collapse-btn"
-                  title={sidebarToggleHint}
-                  aria-label={t("nav.collapseSidebar")}
-                  onClick={toggleSidebar}
-                >
-                  <PanelLeftClose size={15} strokeWidth={1.5} />
-                </Button>
-              </>
+              <PanelLeftClose size={15} strokeWidth={1.5} />
             )}
-          </div>
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="zf-corner-icon-btn"
+            title={`${t("nav.searchCommands")} (${formatShortcut("commandPalette")})`}
+            aria-label={t("nav.searchCommands")}
+            onClick={() => setCmdPaletteOpen(true)}
+          >
+            <Search size={15} strokeWidth={1.5} />
+          </Button>
+        </div>
+
+        <aside
+          className={`zf-sidebar ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}
+          aria-hidden={sidebarCollapsed || undefined}
+        >
+          {/* 顶部 44px 底座拖拽安全区（左上角极简控制带覆盖于此行，绝不堆砌 Logo） */}
+          <div
+            className="zf-sidebar-topbar"
+            data-tauri-drag-region
+            onMouseDown={windowDragHandlers.onMouseDown}
+          />
           <div className="zf-sidebar-scroll">
-          {/* 工作台核心顶层导航 + Cmd+K 命令面板入口 */}
+          {/* 工作台核心顶层导航 */}
           <div className="zf-nav-group">
-            {!sidebarCollapsed && (
-              <button
-                type="button"
-                className="zf-sidebar-cmdk-btn"
-                title={`${t("nav.searchCommands")} (${formatShortcut("commandPalette")})`}
-                onClick={() => setCmdPaletteOpen(true)}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <Command size={12} />
-                  <span>{t("nav.searchCommands")}</span>
-                </span>
-                <Kbd shortcut="commandPalette" />
-              </button>
-            )}
 
             <button
               type="button"

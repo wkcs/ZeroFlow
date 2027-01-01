@@ -1,8 +1,8 @@
-# ZeroFlow 桌面端 Kettu 圆角风 UI 重构实施计划
+# ZeroFlow 桌面端圆角风 UI 重构实施计划
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 参考 Kettu 桌面端设计语言并遵循 `unslop` 规范，将 ZeroFlow 重构为无顶部菜单栏、无全局横贯顶栏的「底座 + 独立圆角 Sheet」架构，工作流连线升级为平滑曲线与轻盈圆角端头，设置改为独立居中弹窗且设置/资产中心/运维与度量全面采用纵向分类标签页。
+**Goal:** 遵循 `unslop` 桌面端视觉规范，将 ZeroFlow 重构为无顶部菜单栏、无全局横贯顶栏的「底座 + 独立圆角 Sheet」架构，工作流连线升级为平滑曲线与轻盈圆角端头，设置改为独立居中弹窗且设置/资产中心/运维与度量全面采用纵向分类标签页。
 
 **Architecture:** 先建立新一代嵌套圆角设计令牌、Portal 弹窗栈、跨平台窗口控制原语与 `<Sheet>`/`<SheetHeader>`/`<SheetSplitResizer>` 容器，以及全局共享的工作流平滑曲线路由与 SVG 端头标记；随后独立交付 `SettingsModal`、资产中心与运维与度量的纵向导航改造，并将所有剩余视图从 `<TitlebarPortal>` 迁移至独立 `<Sheet>`；最后在 `App.tsx` 中一次性切换新外壳、下线旧顶栏与菜单栏组件，完成类型检查、单测、Rust 编译检查及亮/暗双模式浏览器实景验收。
 
@@ -16,7 +16,7 @@
 - 强调按钮必须配对 `background: var(--zf-accent)` 与 `color: var(--zf-accent-fg)`；纯图标按钮必须同时提供 `title` 与 `aria-label`。
 - 严格遵循 `4px` 间距栅格（控件内部允许 `2px` 微调）与嵌套圆角阶梯（`xs: 6px` / `sm: 8px` / `md: 10px` / `lg: 14px` / `sheet: 16px` / `modal: 18px`）。
 - 禁止主动执行 `git push`；每个任务结束前均运行 `bun test`（如有）与 `cd apps/desktop && npx tsc --noEmit` 验证，再做独立小步提交。
-- 设计规格真相源：`docs/superpowers/specs/2027-01-01-zeroflow-kettu-rounded-ui-design.md`。
+- 设计规格真相源：`docs/superpowers/specs/2027-01-01-zeroflow-rounded-ui-design.md`。
 
 ---
 
@@ -199,7 +199,7 @@ Expected: 单测 100% PASS，TypeScript 0 errors。
 
 ```bash
 git add apps/desktop/src/components/ui/modalStack.ts apps/desktop/src/components/ui/WindowChrome.tsx apps/desktop/src/components/ui/Sheet.tsx apps/desktop/src/components/ui/Modal.tsx apps/desktop/src/components/ui/Tabs.tsx apps/desktop/src/components/ui/index.ts apps/desktop/src/styles/tokens.css apps/desktop/src/styles/primitives.css apps/desktop/tests/modalStack.test.ts
-git commit -m "feat(ui): 升级 Kettu 圆角令牌体系并新增 Sheet、纵向 Tabs 与 Portal 弹窗栈原语"
+git commit -m "feat(ui): 升级圆角令牌体系并新增 Sheet、纵向 Tabs 与 Portal 弹窗栈原语"
 ```
 
 ---
@@ -552,7 +552,7 @@ Expected: 0 errors。
 
 ```bash
 git add apps/desktop/src/views/ControlTowerView.tsx apps/desktop/src/views/ApprovalCenterView.tsx apps/desktop/src/views/FlowDetailView.tsx apps/desktop/src/views/PlainChatView.tsx apps/desktop/src/views/WorkflowStudioView.tsx apps/desktop/src/views/AssistantsView.tsx apps/desktop/src/styles/layout.css apps/desktop/src/styles/assistants.css
-git commit -m "feat(views): 将全部主工作区视图迁移至 Kettu 式单/双圆角 Sheet 布局"
+git commit -m "feat(views): 将全部主工作区视图迁移至单/双圆角 Sheet 布局"
 ```
 
 ---
@@ -571,7 +571,7 @@ git commit -m "feat(views): 将全部主工作区视图迁移至 Kettu 式单/�
 
 **Interfaces:**
 - Consumes: `SettingsModal`, `FlowEdgeMarkerDefs`, `WindowControls`, `useWindowDragHandlers`, `Sheet`, `SheetHeader`
-- Produces: 完整的无顶栏、无顶部菜单栏 Kettu 桌面窗口壳层与独立设置弹窗状态流。
+- Produces: 完整的无顶栏、无顶部菜单栏桌面窗口壳层与独立设置弹窗状态流。
 
 - [ ] **Step 1: 删除废弃顶栏/菜单栏文件并清理 `ui/index.ts` 导出**
 
@@ -637,7 +637,7 @@ git commit -m "feat(shell): 下线顶部菜单栏与全局顶栏，接入独立�
 - [ ] **Step 1: 更新 `AGENTS.md` 中的 UI 布局与组件规范**
 
 更新 `AGENTS.md` 第五、六、八节：
-- 同步最新圆角阶梯、Kettu 式「底座 + 独立圆角 Sheet + 无顶部菜单栏/无全局横贯顶栏」架构、`SheetHeader` 拖拽双保险、独立设置弹窗（纵向分类栏）、平滑曲线工作流连线与验收清单。
+- 同步最新圆角阶梯、「底座 + 独立圆角 Sheet + 无顶部菜单栏/无全局横贯顶栏」架构、`SheetHeader` 拖拽双保险、独立设置弹窗（纵向分类栏）、平滑曲线工作流连线与验收清单。
 
 - [ ] **Step 2: 卫生自查（无 `< 11px` 字号、无 `transition: all`、无新增硬编码色值）**
 
@@ -664,5 +664,5 @@ Expected: `CLEAN`（或仅剩已有历史非改动项，所有旧顶栏/实心�
 
 ```bash
 git add AGENTS.md
-git commit -m "docs(agents): 同步 ZeroFlow Kettu 圆角风 UI 规范与验收清单"
+git commit -m "docs(agents): 同步 ZeroFlow 圆角风 UI 规范与验收清单"
 ```
