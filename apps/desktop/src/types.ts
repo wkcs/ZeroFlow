@@ -11,6 +11,8 @@ export interface WorkspaceRecord {
   hooks: string[];
   cli_tools: string[];
   env: Record<string, string>;
+  /** 项目级 Worktree 托管配置（默认基线、模板、共享目录、拷贝路径与 Setup 脚本） */
+  worktree_config?: WorkspaceWorktreeConfig;
   created_at: string;
 }
 
@@ -40,6 +42,14 @@ export interface FlowRecord {
   active_node_key: string | null;
   total_reworks: number;
   total_human_turns: number;
+  /** 会话绑定的工作树规范路径；空值表示在项目主目录中运行 */
+  worktree_path?: string | null;
+  /** 会话绑定的工作树分支名 */
+  worktree_branch?: string | null;
+  /** 创建工作树时的基准分支或 ref */
+  worktree_base?: string | null;
+  /** 会话工作树生命周期状态 */
+  worktree_state?: WorktreeState | null;
   created_at: string;
   updated_at: string;
 }
@@ -1449,10 +1459,83 @@ export interface FlowMetricsSummary {
   recent: NodeMetricRecord[];
 }
 
+/** 工作树生命周期状态 */
+export type WorktreeState = "ready" | "preparing" | "setup_failed" | "missing" | "removed";
+
+/** 移除工作树时的分支处理策略 */
+export type WorktreeBranchAction = "keep" | "delete_if_merged" | "force_delete";
+
+/** 外部误删目录后的恢复方式 */
+export type WorktreeRecreateMode = "recreate" | "fallback_main";
+
+/** 新建会话时的工作树启动模式 */
+export type SessionWorktreeLaunchMode = "main" | "new" | "existing";
+
+/** 后台 Setup 初始化任务状态 */
+export type WorktreeSetupStatus = "idle" | "preparing" | "ready" | "setup_failed";
+
+/** 新建会话工作树启动选项 */
+export interface SessionWorktreeLaunchOption {
+  mode: SessionWorktreeLaunchMode;
+  base_ref?: string | null;
+  branch_name?: string | null;
+  existing_path?: string | null;
+  hint_text?: string | null;
+}
+
+/** 项目级 Worktree 配置 */
+export interface WorkspaceWorktreeConfig {
+  default_base_branch: string | null;
+  branch_template: string;
+  shared_directories: string[];
+  copy_paths: string[];
+  setup_command: string | null;
+  setup_timeout_secs: number;
+}
+
+/** 全局 Worktree 设置 */
+export interface WorktreeGlobalSettings {
+  root_dir: string | null;
+  effective_root_dir: string;
+  show_external_worktrees: boolean;
+}
+
+/** 仓库分支信息 */
+export interface WorktreeBranchInfo {
+  name: string;
+  is_remote: boolean;
+  is_current: boolean;
+  checked_out_in_worktree: string | null;
+  oid: string;
+}
+
+/** 项目分支快照 */
+export interface WorkspaceBranchSnapshot {
+  is_git_repo: boolean;
+  current_branch: string | null;
+  head_oid: string;
+  is_detached: boolean;
+  default_base: string;
+  local_branches: WorktreeBranchInfo[];
+  remote_branches: WorktreeBranchInfo[];
+}
+
+/** 绑定到同一工作树的会话摘要 */
+export interface WorktreeBoundSession {
+  flow_id: string;
+  workspace_id: string;
+  title: string;
+  status: string;
+  is_running: boolean;
+  is_plain_chat: boolean;
+}
+
 export interface WorktreeInfo {
   workspace_id: string;
+  workspace_name?: string;
   path: string;
   branch: string;
+  base_branch?: string;
   head_oid: string;
   is_main: boolean;
   is_zeroflow: boolean;
@@ -1461,7 +1544,88 @@ export interface WorktreeInfo {
   dirty_files_count: number;
   dirty_preview: string[];
   ahead_commits: number;
+  unpushed_commits?: number;
+  merged_into_base?: boolean;
   has_conflict: boolean;
+  bound_sessions?: WorktreeBoundSession[];
+  setup_state?: WorktreeState | null;
+}
+
+/** 创建 Worktree 请求规格 */
+export interface WorktreeCreateSpec {
+  base_ref?: string | null;
+  branch_name?: string | null;
+  hint_text?: string | null;
+  run_setup?: boolean;
+}
+
+/** 创建 Worktree 执行结果 */
+export interface WorktreeCreateResult {
+  worktree: WorktreeInfo;
+  copied_files: string[];
+  shared_dirs: string[];
+  warnings: string[];
+  setup_started: boolean;
+}
+
+/** Worktree 异步 Setup 状态与日志快照 */
+export interface WorktreeSetupState {
+  worktree_path: string;
+  state: WorktreeSetupStatus;
+  command: string | null;
+  log_tail: string;
+  error: string | null;
+  started_at_ms: number | null;
+  finished_at_ms: number | null;
+}
+
+/** Worktree 删除前状态体检报告 */
+export interface WorktreeInspection {
+  workspace_id: string;
+  path: string;
+  branch: string;
+  base_branch: string;
+  head_oid: string;
+  exists: boolean;
+  branch_exists: boolean;
+  is_main: boolean;
+  is_zeroflow: boolean;
+  uncommitted_count: number;
+  uncommitted_preview: string[];
+  ahead_commits: number;
+  unpushed_commits: number;
+  merged_into_base: boolean;
+  has_conflict: boolean;
+  bound_sessions: WorktreeBoundSession[];
+  open_terminals_count: number;
+  at_stake: boolean;
+}
+
+/** 安全移除 Worktree 返回结果 */
+export interface WorktreeRemoveResult {
+  removed_dir: boolean;
+  deleted_branch: boolean;
+  branch_preserved: boolean;
+  closed_terminals: number;
+  saved_ref: string | null;
+  recover_command: string | null;
+  message: string;
+}
+
+/** 批量移除 Worktree 单项参数 */
+export interface BatchWorktreeRemoveItem {
+  workspace_id: string;
+  worktree_path: string;
+  branch_action: WorktreeBranchAction;
+  force_remove_dir: boolean;
+}
+
+/** 批量移除 Worktree 汇总结果 */
+export interface BatchWorktreeRemoveResult {
+  succeeded: number;
+  failed: Array<{ workspace_id: string; worktree_path: string; error: string }>;
+  preserved_branches: Array<{ workspace_id: string; branch: string; worktree_path: string }>;
+  saved_refs: Array<{ branch: string; saved_ref: string; recover_command: string }>;
 }
 
 export interface WorktreeMergeOutcome {

@@ -123,13 +123,29 @@ import type {
   UsageStatusPayload,
   UsageSummaryPayload,
   UsageSummaryQuery,
+  BatchWorktreeRemoveItem,
+  BatchWorktreeRemoveResult,
+  SessionWorktreeLaunchOption,
   WatchdogHealthItem,
   WindowContext,
   WorkflowValidationResult,
+  WorkspaceBranchSnapshot,
   WorkspaceConfigInput,
+  WorktreeBoundSession,
+  WorktreeBranchAction,
+  WorktreeBranchInfo,
+  WorktreeCreateResult,
+  WorktreeCreateSpec,
+  WorktreeGlobalSettings,
   WorktreeInfo,
+  WorktreeInspection,
   WorktreeMergeOutcome,
+  WorktreeRecreateMode,
+  WorktreeRemoveResult,
+  WorktreeSetupState,
+  WorktreeState,
   WorkspaceRecord,
+  WorkspaceWorktreeConfig,
 } from "../types";
 
 let mockPromptTemplatesState: PromptTemplateItem[] | null = null;
@@ -686,6 +702,14 @@ const state: {
       hooks: [],
       cli_tools: ["zf", "cargo"],
       env: {},
+      worktree_config: {
+        default_base_branch: "main",
+        branch_template: "zf/{slug}",
+        shared_directories: ["apps/desktop/node_modules", ".cache"],
+        copy_paths: [".env.local"],
+        setup_command: "pnpm --dir apps/desktop install --frozen-lockfile",
+        setup_timeout_secs: 300,
+      },
       created_at: "2026-12-04T09:12:00Z",
     },
     {
@@ -701,6 +725,14 @@ const state: {
       hooks: [],
       cli_tools: ["zf"],
       env: {},
+      worktree_config: {
+        default_base_branch: "main",
+        branch_template: "zf/{type}/{slug}",
+        shared_directories: ["target-cache"],
+        copy_paths: [".env"],
+        setup_command: null,
+        setup_timeout_secs: 300,
+      },
       created_at: "2026-12-03T16:40:00Z",
     },
   ],
@@ -719,6 +751,10 @@ const state: {
       active_node_key: "dev-tasks/auth-token",
       total_reworks: 1,
       total_human_turns: 2,
+      worktree_path: `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow${SAMPLE_SEP}worktrees${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}refactor-theme-ui`,
+      worktree_branch: "zf/refactor-theme-ui",
+      worktree_base: "main",
+      worktree_state: "ready",
       created_at: "2026-12-05T10:15:00Z",
       updated_at: "2026-12-05T15:40:00Z",
     },
@@ -736,6 +772,10 @@ const state: {
       active_node_key: "patch",
       total_reworks: 0,
       total_human_turns: 1,
+      worktree_path: `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow${SAMPLE_SEP}worktrees${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}fix-win-pipe-timeout`,
+      worktree_branch: "zf/fix-win-pipe-timeout",
+      worktree_base: "main",
+      worktree_state: "ready",
       created_at: "2026-12-05T11:30:00Z",
       updated_at: "2026-12-05T15:25:00Z",
     },
@@ -753,6 +793,10 @@ const state: {
       active_node_key: "static-scan",
       total_reworks: 0,
       total_human_turns: 0,
+      worktree_path: null,
+      worktree_branch: null,
+      worktree_base: null,
+      worktree_state: null,
       created_at: "2026-12-05T14:20:00Z",
       updated_at: "2026-12-05T14:20:00Z",
     },
@@ -770,6 +814,10 @@ const state: {
       active_node_key: "dev-tasks",
       total_reworks: 2,
       total_human_turns: 3,
+      worktree_path: `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow${SAMPLE_SEP}worktrees${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}gerrit-split-diff`,
+      worktree_branch: "zf/gerrit-split-diff",
+      worktree_base: "main",
+      worktree_state: "missing",
       created_at: "2026-12-04T15:00:00Z",
       updated_at: "2026-12-05T09:10:00Z",
     },
@@ -787,6 +835,10 @@ const state: {
       active_node_key: null,
       total_reworks: 0,
       total_human_turns: 1,
+      worktree_path: `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow${SAMPLE_SEP}worktrees${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}delta-coalescer-120hz`,
+      worktree_branch: "zf/delta-coalescer-120hz",
+      worktree_base: "main",
+      worktree_state: "ready",
       created_at: "2026-12-03T09:30:00Z",
       updated_at: "2026-12-03T18:45:00Z",
     },
@@ -3094,6 +3146,589 @@ const mockNotificationChannels: NotificationChannel[] = [
   },
 ];
 
+// ============================================================================
+// 高仿真 Worktree 生命周期模拟引擎（支持多项目、分支切换、体检、安全删除与异步 Setup）
+// ============================================================================
+
+const MOCK_DEFAULT_WT_ROOT = `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow${SAMPLE_SEP}worktrees`;
+
+function emitMockBackendEvent(event: string, payload: unknown): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("zf:mock-event", { detail: { event, payload } }));
+}
+
+function defaultWorkspaceWorktreeConfig(): WorkspaceWorktreeConfig {
+  return {
+    default_base_branch: "main",
+    branch_template: "zf/{slug}",
+    shared_directories: [],
+    copy_paths: [],
+    setup_command: null,
+    setup_timeout_secs: 300,
+  };
+}
+
+function slugifyMockSegment(raw: string, fallback = "task"): string {
+  const ascii = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9/_-]+/g, "-")
+    .replace(/\/+/g, "/")
+    .replace(/-+/g, "-")
+    .replace(/^[-/]+|[-/]+$/g, "");
+  return ascii || fallback;
+}
+
+function mockShortOid(): string {
+  return Math.random().toString(16).slice(2, 10).padEnd(8, "0");
+}
+
+function renderMockBranchTemplate(template: string, hintText?: string | null): string {
+  const cleanTemplate = (template || "zf/{slug}").trim() || "zf/{slug}";
+  const rawHint = (hintText || "").trim();
+  const slug = slugifyMockSegment(rawHint, `task-${Date.now().toString(36).slice(-4)}`);
+  return cleanTemplate
+    .replace(/\{slug\}/g, slug.replace(/\//g, "-").slice(0, 36))
+    .replace(/\{type\}/g, rawHint.toLowerCase().includes("fix") ? "fix" : "feat")
+    .replace(/\{issue\}/g, "0101");
+}
+
+interface MockWorktreeEntry {
+  workspace_id: string;
+  path: string;
+  branch: string;
+  base_branch: string;
+  head_oid: string;
+  exists: boolean;
+  is_main: boolean;
+  is_zeroflow: boolean;
+  flow_id: string | null;
+  task_key: string | null;
+  dirty_files_count: number;
+  dirty_preview: string[];
+  ahead_commits: number;
+  unpushed_commits: number;
+  merged_into_base: boolean;
+  has_conflict: boolean;
+  open_terminals_count: number;
+  setup_state: WorktreeState | null;
+}
+
+let mockWorktreeGlobalSettings: WorktreeGlobalSettings = {
+  root_dir: null,
+  effective_root_dir: MOCK_DEFAULT_WT_ROOT,
+  show_external_worktrees: true,
+};
+
+const mockBranchesByWorkspace: Record<
+  string,
+  {
+    is_git_repo: boolean;
+    current_branch: string | null;
+    default_base: string;
+    local: Array<{ name: string; oid: string }>;
+    remote: Array<{ name: string; oid: string }>;
+  }
+> = {
+  "ws-zeroflow": {
+    is_git_repo: true,
+    current_branch: "main",
+    default_base: "main",
+    local: [
+      { name: "main", oid: "9f8e7d6c" },
+      { name: "develop", oid: "8c7b6a5d" },
+      { name: "release/v2.4", oid: "51a4e90c" },
+      { name: "zf/refactor-theme-ui", oid: "4b21a9e3" },
+      { name: "zf/fix-win-pipe-timeout", oid: "7c40d21f" },
+      { name: "zf/delta-coalescer-120hz", oid: "3a91c08b" },
+      { name: "perf/sqlite-wal-bench", oid: "e61b5a02" },
+    ],
+    remote: [
+      { name: "origin/main", oid: "9f8e7d6c" },
+      { name: "origin/develop", oid: "8c7b6a5d" },
+      { name: "origin/release/v2.4", oid: "51a4e90c" },
+    ],
+  },
+  "ws-zpf": {
+    is_git_repo: true,
+    current_branch: "main",
+    default_base: "main",
+    local: [
+      { name: "main", oid: "2d4f8a10" },
+      { name: "feat/host-bridge", oid: "6b910e4a" },
+      { name: "zf/feat/wasm-abi-v2", oid: "88f12c9a" },
+    ],
+    remote: [
+      { name: "origin/main", oid: "2d4f8a10" },
+      { name: "origin/feat/host-bridge", oid: "6b910e4a" },
+    ],
+  },
+};
+
+let mockWorktreeEntries: MockWorktreeEntry[] = [
+  {
+    workspace_id: "ws-zeroflow",
+    path: `${SAMPLE_ROOT}${SAMPLE_SEP}Zero${SAMPLE_SEP}ZeroFlow`,
+    branch: "main",
+    base_branch: "main",
+    head_oid: "9f8e7d6c",
+    exists: true,
+    is_main: true,
+    is_zeroflow: false,
+    flow_id: null,
+    task_key: null,
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 0,
+    unpushed_commits: 0,
+    merged_into_base: true,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "ready",
+  },
+  {
+    workspace_id: "ws-zeroflow",
+    path: `${MOCK_DEFAULT_WT_ROOT}${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}refactor-theme-ui`,
+    branch: "zf/refactor-theme-ui",
+    base_branch: "main",
+    head_oid: "4b21a9e3",
+    exists: true,
+    is_main: false,
+    is_zeroflow: true,
+    flow_id: "20261205-001",
+    task_key: "dev-tasks/auth-token",
+    dirty_files_count: 3,
+    dirty_preview: [
+      " M apps/desktop/src/styles/tokens.css",
+      " M apps/desktop/src/components/ui/Card.tsx",
+      "?? apps/desktop/src/components/worktree/RemoveWorktreeDialog.tsx",
+    ],
+    ahead_commits: 4,
+    unpushed_commits: 2,
+    merged_into_base: false,
+    has_conflict: false,
+    open_terminals_count: 1,
+    setup_state: "ready",
+  },
+  {
+    workspace_id: "ws-zeroflow",
+    path: `${MOCK_DEFAULT_WT_ROOT}${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}fix-win-pipe-timeout`,
+    branch: "zf/fix-win-pipe-timeout",
+    base_branch: "main",
+    head_oid: "7c40d21f",
+    exists: true,
+    is_main: false,
+    is_zeroflow: true,
+    flow_id: "20261205-002",
+    task_key: "patch",
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 1,
+    unpushed_commits: 1,
+    merged_into_base: false,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "ready",
+  },
+  {
+    workspace_id: "ws-zeroflow",
+    path: `${MOCK_DEFAULT_WT_ROOT}${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}delta-coalescer-120hz`,
+    branch: "zf/delta-coalescer-120hz",
+    base_branch: "main",
+    head_oid: "3a91c08b",
+    exists: true,
+    is_main: false,
+    is_zeroflow: true,
+    flow_id: "20261203-012",
+    task_key: null,
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 0,
+    unpushed_commits: 0,
+    merged_into_base: true,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "ready",
+  },
+  {
+    workspace_id: "ws-zeroflow",
+    path: `${MOCK_DEFAULT_WT_ROOT}${SAMPLE_SEP}zeroflow-core${SAMPLE_SEP}gerrit-split-diff`,
+    branch: "zf/gerrit-split-diff",
+    base_branch: "main",
+    head_oid: "c05e12aa",
+    exists: false,
+    is_main: false,
+    is_zeroflow: true,
+    flow_id: "20261204-008",
+    task_key: "dev-tasks",
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 2,
+    unpushed_commits: 2,
+    merged_into_base: false,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "missing",
+  },
+  {
+    workspace_id: "ws-zeroflow",
+    path: `${SAMPLE_ROOT}${SAMPLE_SEP}Zero${SAMPLE_SEP}ZeroFlow-bench`,
+    branch: "perf/sqlite-wal-bench",
+    base_branch: "main",
+    head_oid: "e61b5a02",
+    exists: true,
+    is_main: false,
+    is_zeroflow: false,
+    flow_id: null,
+    task_key: null,
+    dirty_files_count: 1,
+    dirty_preview: [" M crates/zf-store/benches/wal.rs"],
+    ahead_commits: 2,
+    unpushed_commits: 2,
+    merged_into_base: false,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "ready",
+  },
+  {
+    workspace_id: "ws-zpf",
+    path: `${SAMPLE_ROOT}${SAMPLE_SEP}Zero${SAMPLE_SEP}ZeroPluginFW`,
+    branch: "main",
+    base_branch: "main",
+    head_oid: "2d4f8a10",
+    exists: true,
+    is_main: true,
+    is_zeroflow: false,
+    flow_id: null,
+    task_key: null,
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 0,
+    unpushed_commits: 0,
+    merged_into_base: true,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "ready",
+  },
+  {
+    workspace_id: "ws-zpf",
+    path: `${MOCK_DEFAULT_WT_ROOT}${SAMPLE_SEP}zeropluginfw${SAMPLE_SEP}feat-wasm-abi-v2`,
+    branch: "zf/feat/wasm-abi-v2",
+    base_branch: "main",
+    head_oid: "88f12c9a",
+    exists: true,
+    is_main: false,
+    is_zeroflow: true,
+    flow_id: null,
+    task_key: null,
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 0,
+    unpushed_commits: 0,
+    merged_into_base: true,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: "ready",
+  },
+];
+
+const mockSetupStates = new Map<string, WorktreeSetupState>();
+
+function ensureMockBranchRepo(workspaceId: string) {
+  let repo = mockBranchesByWorkspace[workspaceId];
+  if (!repo) {
+    repo = {
+      is_git_repo: true,
+      current_branch: "main",
+      default_base: "main",
+      local: [{ name: "main", oid: mockShortOid() }],
+      remote: [{ name: "origin/main", oid: mockShortOid() }],
+    };
+    mockBranchesByWorkspace[workspaceId] = repo;
+  }
+  return repo;
+}
+
+function getBoundSessionsForPath(worktreePath: string): WorktreeBoundSession[] {
+  return state.flows
+    .filter((f) => f.worktree_path === worktreePath && f.worktree_state !== "removed")
+    .map((f) => ({
+      flow_id: f.flow_id,
+      workspace_id: f.workspace_id,
+      title: f.session_title?.trim() || f.workflow_name || f.flow_id,
+      status: f.status,
+      is_running: ["running", "reworking", "waiting_approval", "waiting_for_approval"].includes(
+        f.status
+      ),
+      is_plain_chat: isPlainChatFlow(f),
+    }));
+}
+
+function toWorktreeInfo(entry: MockWorktreeEntry): WorktreeInfo {
+  const ws = state.workspaces.find((w) => w.id === entry.workspace_id);
+  const bound = getBoundSessionsForPath(entry.path);
+  return {
+    workspace_id: entry.workspace_id,
+    workspace_name: ws?.name ?? entry.workspace_id,
+    path: entry.path,
+    branch: entry.branch,
+    base_branch: entry.base_branch,
+    head_oid: entry.head_oid,
+    is_main: entry.is_main,
+    is_zeroflow: entry.is_zeroflow,
+    flow_id: bound[0]?.flow_id ?? entry.flow_id,
+    task_key: entry.task_key,
+    dirty_files_count: entry.dirty_files_count,
+    dirty_preview: [...entry.dirty_preview],
+    ahead_commits: entry.ahead_commits,
+    unpushed_commits: entry.unpushed_commits,
+    merged_into_base: entry.merged_into_base,
+    has_conflict: entry.has_conflict,
+    bound_sessions: bound,
+    setup_state: entry.setup_state,
+  };
+}
+
+function runMockWorktreeSetupAsync(
+  workspaceId: string,
+  worktreePath: string,
+  command: string,
+  shouldFail = false
+): WorktreeSetupState {
+  const startedAt = Date.now();
+  const initial: WorktreeSetupState = {
+    worktree_path: worktreePath,
+    state: "preparing",
+    command,
+    log_tail: `$ ${command}\n[zeroflow] 正在初始化工作树依赖环境...\n`,
+    error: null,
+    started_at_ms: startedAt,
+    finished_at_ms: null,
+  };
+  mockSetupStates.set(worktreePath, initial);
+
+  const entry = mockWorktreeEntries.find((e) => e.path === worktreePath);
+  if (entry) entry.setup_state = "preparing";
+  for (const f of state.flows) {
+    if (f.worktree_path === worktreePath) {
+      f.worktree_state = "preparing";
+      f.updated_at = new Date().toISOString();
+    }
+  }
+  emitMockBackendEvent("zeroflow://worktree-setup-updated", { ...initial });
+
+  if (typeof window !== "undefined") {
+    window.setTimeout(() => {
+      const cur = mockSetupStates.get(worktreePath);
+      if (!cur || cur.started_at_ms !== startedAt) return;
+      const mid: WorktreeSetupState = {
+        ...cur,
+        log_tail: `${cur.log_tail}[zeroflow] 已复用共享目录并校验本地配置...\n`,
+      };
+      mockSetupStates.set(worktreePath, mid);
+      emitMockBackendEvent("zeroflow://worktree-setup-updated", { ...mid });
+    }, 550);
+
+    window.setTimeout(() => {
+      const cur = mockSetupStates.get(worktreePath);
+      if (!cur || cur.started_at_ms !== startedAt) return;
+      const nextState: WorktreeState = shouldFail ? "setup_failed" : "ready";
+      const finished: WorktreeSetupState = shouldFail
+        ? {
+            ...cur,
+            state: "setup_failed",
+            log_tail: `${cur.log_tail}ERR! 初始化命令退出码 1（预览模式模拟失败，可点击重试恢复）\n`,
+            error: "初始化脚本退出码 1",
+            finished_at_ms: Date.now(),
+          }
+        : {
+            ...cur,
+            state: "ready",
+            log_tail: `${cur.log_tail}[zeroflow] Setup 执行完成，工作树已就绪。\n`,
+            error: null,
+            finished_at_ms: Date.now(),
+          };
+      mockSetupStates.set(worktreePath, finished);
+      const targetEntry = mockWorktreeEntries.find((e) => e.path === worktreePath);
+      if (targetEntry) targetEntry.setup_state = nextState;
+      for (const f of state.flows) {
+        if (f.worktree_path === worktreePath) {
+          f.worktree_state = nextState;
+          f.updated_at = new Date().toISOString();
+        }
+      }
+      emitMockBackendEvent("zeroflow://worktree-setup-updated", { ...finished });
+      emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+      emitMockBackendEvent("zeroflow://flow-updated", { workspace_id: workspaceId });
+    }, 1250);
+  }
+
+  return { ...initial };
+}
+
+function createMockWorktreeSync(
+  workspaceId: string,
+  spec: WorktreeCreateSpec
+): WorktreeCreateResult {
+  const ws = state.workspaces.find((w) => w.id === workspaceId);
+  const cfg = ws?.worktree_config ?? defaultWorkspaceWorktreeConfig();
+  const repo = ensureMockBranchRepo(workspaceId);
+  const baseRef = (spec.base_ref || cfg.default_base_branch || repo.default_base || "main").trim();
+
+  // 生成不与现有本地分支碰撞的分支名
+  const candidateBase = spec.branch_name?.trim()
+    ? spec.branch_name.trim()
+    : renderMockBranchTemplate(cfg.branch_template, spec.hint_text);
+  let branchName = candidateBase;
+  let suffix = 2;
+  const existingBranches = new Set([
+    ...repo.local.map((b) => b.name),
+    ...mockWorktreeEntries.filter((e) => e.workspace_id === workspaceId).map((e) => e.branch),
+  ]);
+  while (existingBranches.has(branchName)) {
+    branchName = `${candidateBase}-${suffix++}`;
+  }
+
+  const wsSlug = slugifyMockSegment(ws?.name ?? workspaceId, "project");
+  const dirSlug = slugifyMockSegment(branchName.replace(/^zf\//, ""), "wt").replace(/\//g, "-");
+  const rootBase = mockWorktreeGlobalSettings.effective_root_dir || MOCK_DEFAULT_WT_ROOT;
+  const wtPath = `${rootBase}${SAMPLE_SEP}${wsSlug}${SAMPLE_SEP}${dirSlug}`;
+  const oid = mockShortOid();
+
+  repo.local.push({ name: branchName, oid });
+
+  const willRunSetup = Boolean(spec.run_setup !== false && cfg.setup_command?.trim());
+  const entry: MockWorktreeEntry = {
+    workspace_id: workspaceId,
+    path: wtPath,
+    branch: branchName,
+    base_branch: baseRef.replace(/^origin\//, ""),
+    head_oid: oid,
+    exists: true,
+    is_main: false,
+    is_zeroflow: true,
+    flow_id: null,
+    task_key: null,
+    dirty_files_count: 0,
+    dirty_preview: [],
+    ahead_commits: 0,
+    unpushed_commits: 0,
+    merged_into_base: true,
+    has_conflict: false,
+    open_terminals_count: 0,
+    setup_state: willRunSetup ? "preparing" : "ready",
+  };
+  mockWorktreeEntries = [entry, ...mockWorktreeEntries];
+
+  if (willRunSetup && cfg.setup_command) {
+    runMockWorktreeSetupAsync(
+      workspaceId,
+      wtPath,
+      cfg.setup_command,
+      branchName.includes("fail-setup")
+    );
+  }
+
+  emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+  return {
+    worktree: toWorktreeInfo(entry),
+    copied_files: cfg.copy_paths.length > 0 ? [...cfg.copy_paths] : [".env.local"],
+    shared_dirs: [...cfg.shared_directories],
+    warnings: [],
+    setup_started: willRunSetup,
+  };
+}
+
+function removeMockWorktreeSync(
+  workspaceId: string,
+  worktreePath: string,
+  branchAction: WorktreeBranchAction,
+  forceRemoveDir: boolean
+): WorktreeRemoveResult {
+  const idx = mockWorktreeEntries.findIndex(
+    (e) => e.workspace_id === workspaceId && e.path === worktreePath
+  );
+  const entry = idx >= 0 ? mockWorktreeEntries[idx] : null;
+  if (entry?.is_main) {
+    throw new Error("主工作区不可移除");
+  }
+  if (entry && entry.exists && (entry.dirty_files_count > 0 || entry.has_conflict) && !forceRemoveDir) {
+    throw new Error("该工作树存在未提交改动或冲突，请勾选强制移除或先处理本地改动");
+  }
+
+  const branch = entry?.branch ?? "";
+  const headOid = entry?.head_oid ?? "00000000";
+  const merged = entry ? entry.merged_into_base && entry.ahead_commits === 0 : true;
+  const closedTerminals = entry?.open_terminals_count ?? 0;
+  const ws = state.workspaces.find((w) => w.id === workspaceId);
+  const repo = ensureMockBranchRepo(workspaceId);
+
+  let deletedBranch = false;
+  let branchPreserved = false;
+  let savedRef: string | null = null;
+  let recoverCommand: string | null = null;
+
+  if (branchAction === "keep") {
+    deletedBranch = false;
+    branchPreserved = Boolean(branch);
+  } else if (branchAction === "delete_if_merged") {
+    if (merged && branch) {
+      deletedBranch = true;
+      branchPreserved = false;
+      repo.local = repo.local.filter((b) => b.name !== branch);
+    } else {
+      deletedBranch = false;
+      branchPreserved = Boolean(branch);
+    }
+  } else if (branchAction === "force_delete") {
+    if (branch) {
+      deletedBranch = true;
+      branchPreserved = false;
+      repo.local = repo.local.filter((b) => b.name !== branch);
+      if (!merged) {
+        const safeSlug = slugifyMockSegment(branch, "branch").replace(/\//g, "-");
+        const ts = Math.floor(Date.now() / 1000);
+        savedRef = `refs/zeroflow/saved/${ts}-${safeSlug}`;
+        const repoPath = ws?.root_path ?? ".";
+        recoverCommand = `git -C "${repoPath}" branch recovered-${safeSlug} ${headOid}`;
+      }
+    }
+  }
+
+  if (idx >= 0) {
+    mockWorktreeEntries.splice(idx, 1);
+  }
+  mockSetupStates.delete(worktreePath);
+
+  for (const f of state.flows) {
+    if (f.worktree_path === worktreePath) {
+      f.worktree_state = "removed";
+      f.updated_at = new Date().toISOString();
+    }
+  }
+
+  emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+  emitMockBackendEvent("zeroflow://flow-updated", { workspace_id: workspaceId });
+
+  const branchNote = deletedBranch
+    ? savedRef
+      ? `已删除未合并分支 ${branch}（已保存恢复快照）`
+      : `已删除分支 ${branch}`
+    : branchPreserved
+    ? `已保留分支 ${branch}`
+    : "";
+  const termNote = closedTerminals > 0 ? `，已关闭 ${closedTerminals} 个占用终端` : "";
+
+  return {
+    removed_dir: true,
+    deleted_branch: deletedBranch,
+    branch_preserved: branchPreserved,
+    closed_terminals: closedTerminals,
+    saved_ref: savedRef,
+    recover_command: recoverCommand,
+    message: `已移除 Worktree${branchNote ? `，${branchNote}` : ""}${termNote}`,
+  };
+}
+
 export const mockBackend = {
   listWorkspaces: async (): Promise<WorkspaceRecord[]> => [...state.workspaces],
 
@@ -3111,9 +3746,31 @@ export const mockBackend = {
       hooks: [],
       cli_tools: ["zf"],
       env: {},
+      worktree_config: defaultWorkspaceWorktreeConfig(),
       created_at: new Date().toISOString(),
     };
     state.workspaces = [ws, ...state.workspaces];
+    ensureMockBranchRepo(ws.id);
+    mockWorktreeEntries.push({
+      workspace_id: ws.id,
+      path: rootPath,
+      branch: "main",
+      base_branch: "main",
+      head_oid: mockShortOid(),
+      exists: true,
+      is_main: true,
+      is_zeroflow: false,
+      flow_id: null,
+      task_key: null,
+      dirty_files_count: 0,
+      dirty_preview: [],
+      ahead_commits: 0,
+      unpushed_commits: 0,
+      merged_into_base: true,
+      has_conflict: false,
+      open_terminals_count: 0,
+      setup_state: "ready",
+    });
     return ws;
   },
 
@@ -3140,9 +3797,34 @@ export const mockBackend = {
     workspaceId: string,
     workflowYaml: string,
     inputs: Record<string, unknown>,
-    flowId?: string
+    flowId?: string,
+    worktree?: SessionWorktreeLaunchOption | null
   ): Promise<FlowRecord> => {
     const newId = flowId || `20261205-${String(state.flows.length + 10).padStart(3, "0")}`;
+    let wtPath: string | null = null;
+    let wtBranch: string | null = null;
+    let wtBase: string | null = null;
+    let wtState: WorktreeState | null = null;
+
+    if (worktree?.mode === "new") {
+      const createdWt = createMockWorktreeSync(workspaceId, {
+        base_ref: worktree.base_ref ?? null,
+        branch_name: worktree.branch_name ?? null,
+        hint_text: worktree.hint_text ?? (typeof inputs.user_request === "string" ? inputs.user_request : null),
+        run_setup: true,
+      });
+      wtPath = createdWt.worktree.path;
+      wtBranch = createdWt.worktree.branch;
+      wtBase = createdWt.worktree.base_branch ?? worktree.base_ref ?? "main";
+      wtState = createdWt.setup_started ? "preparing" : "ready";
+    } else if (worktree?.mode === "existing" && worktree.existing_path) {
+      const hit = mockWorktreeEntries.find((e) => e.path === worktree.existing_path);
+      wtPath = hit?.path ?? worktree.existing_path;
+      wtBranch = hit?.branch ?? worktree.branch_name ?? "main";
+      wtBase = hit?.base_branch ?? worktree.base_ref ?? "main";
+      wtState = hit?.setup_state ?? "ready";
+    }
+
     const created: FlowRecord = {
       flow_id: newId,
       workspace_id: workspaceId,
@@ -3157,23 +3839,56 @@ export const mockBackend = {
       active_node_key: "stage-1",
       total_reworks: 0,
       total_human_turns: 0,
+      worktree_path: wtPath,
+      worktree_branch: wtBranch,
+      worktree_base: wtBase,
+      worktree_state: wtState,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
     state.flows = [created, ...state.flows];
+    if (wtPath) {
+      emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+    }
     return created;
   },
 
   startPlainChat: async (
     workspaceId: string,
     runtimeId?: string,
-    modelId?: string
+    modelId?: string,
+    worktree?: SessionWorktreeLaunchOption | null
   ): Promise<FlowRecord> => {
     const newId = `20261205-${String(state.flows.length + 10).padStart(3, "0")}`;
     const now = new Date().toISOString();
     const inputs: Record<string, unknown> = {};
     if (runtimeId) inputs.runtime_id = runtimeId;
     if (modelId) inputs.model_id = modelId;
+
+    let wtPath: string | null = null;
+    let wtBranch: string | null = null;
+    let wtBase: string | null = null;
+    let wtState: WorktreeState | null = null;
+
+    if (worktree?.mode === "new") {
+      const createdWt = createMockWorktreeSync(workspaceId, {
+        base_ref: worktree.base_ref ?? null,
+        branch_name: worktree.branch_name ?? null,
+        hint_text: worktree.hint_text ?? "chat",
+        run_setup: true,
+      });
+      wtPath = createdWt.worktree.path;
+      wtBranch = createdWt.worktree.branch;
+      wtBase = createdWt.worktree.base_branch ?? worktree.base_ref ?? "main";
+      wtState = createdWt.setup_started ? "preparing" : "ready";
+    } else if (worktree?.mode === "existing" && worktree.existing_path) {
+      const hit = mockWorktreeEntries.find((e) => e.path === worktree.existing_path);
+      wtPath = hit?.path ?? worktree.existing_path;
+      wtBranch = hit?.branch ?? worktree.branch_name ?? "main";
+      wtBase = hit?.base_branch ?? worktree.base_ref ?? "main";
+      wtState = hit?.setup_state ?? "ready";
+    }
+
     const created: FlowRecord = {
       flow_id: newId,
       workspace_id: workspaceId,
@@ -3188,10 +3903,17 @@ export const mockBackend = {
       active_node_key: null,
       total_reworks: 0,
       total_human_turns: 0,
+      worktree_path: wtPath,
+      worktree_branch: wtBranch,
+      worktree_base: wtBase,
+      worktree_state: wtState,
       created_at: now,
       updated_at: now,
     };
     state.flows = [created, ...state.flows];
+    if (wtPath) {
+      emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+    }
     return created;
   },
 
@@ -6168,40 +6890,368 @@ export const mockBackend = {
     return { ...cleaned };
   },
 
-  listWorkspaceWorktrees: async (workspaceId: string): Promise<WorktreeInfo[]> => [
-    {
-      workspace_id: workspaceId,
-      path: "/workspace/zeroflow",
-      branch: "main",
-      head_oid: "a1b2c3d4",
-      is_main: true,
-      is_zeroflow: false,
-      flow_id: null,
-      task_key: null,
-      dirty_files_count: 0,
-      dirty_preview: [],
-      ahead_commits: 0,
-      has_conflict: false,
-    },
-  ],
+  listWorkspaceWorktrees: async (workspaceId: string): Promise<WorktreeInfo[]> =>
+    mockWorktreeEntries.filter((e) => e.workspace_id === workspaceId).map(toWorktreeInfo),
 
-  mergeWorktree: async (
-    _workspaceId: string,
-    _worktreePath: string,
-    targetBranch: string
-  ): Promise<WorktreeMergeOutcome> => ({
-    merged: true,
-    target_branch: targetBranch,
-    source_branch: "zf/demo/slice-a",
-    conflict_files: [],
-    message: `预览模式：已模拟合入 ${targetBranch}`,
+  listAllWorktrees: async (
+    workspaceId?: string | null,
+    includeExternal = true
+  ): Promise<WorktreeInfo[]> =>
+    mockWorktreeEntries
+      .filter((e) => {
+        if (workspaceId && e.workspace_id !== workspaceId) return false;
+        if (!includeExternal && !e.is_main && !e.is_zeroflow) return false;
+        return true;
+      })
+      .map(toWorktreeInfo),
+
+  listWorkspaceBranches: async (workspaceId: string): Promise<WorkspaceBranchSnapshot> => {
+    const repo = ensureMockBranchRepo(workspaceId);
+    const checkedOutMap = new Map<string, string>();
+    for (const wt of mockWorktreeEntries) {
+      if (wt.workspace_id === workspaceId && wt.exists && wt.branch) {
+        checkedOutMap.set(wt.branch, wt.path);
+      }
+    }
+    const localBranches: WorktreeBranchInfo[] = repo.local.map((b) => ({
+      name: b.name,
+      is_remote: false,
+      is_current: b.name === repo.current_branch,
+      checked_out_in_worktree: checkedOutMap.get(b.name) ?? null,
+      oid: b.oid,
+    }));
+    const remoteBranches: WorktreeBranchInfo[] = repo.remote.map((b) => ({
+      name: b.name,
+      is_remote: true,
+      is_current: false,
+      checked_out_in_worktree: null,
+      oid: b.oid,
+    }));
+    const currentHit = repo.local.find((b) => b.name === repo.current_branch);
+    return {
+      is_git_repo: repo.is_git_repo,
+      current_branch: repo.current_branch,
+      head_oid: currentHit?.oid ?? repo.local[0]?.oid ?? "00000000",
+      is_detached: !repo.current_branch,
+      default_base: repo.default_base,
+      local_branches: localBranches,
+      remote_branches: remoteBranches,
+    };
+  },
+
+  switchWorkspaceBranch: async (
+    workspaceId: string,
+    branch: string,
+    createNew = false
+  ): Promise<{ branch: string }> => {
+    const trimmed = branch.trim();
+    if (!trimmed) throw new Error("分支名称不能为空");
+    const repo = ensureMockBranchRepo(workspaceId);
+    const usedElsewhere = mockWorktreeEntries.find(
+      (e) => e.workspace_id === workspaceId && !e.is_main && e.exists && e.branch === trimmed
+    );
+    if (usedElsewhere) {
+      throw new Error(`分支 ${trimmed} 已在工作树 ${usedElsewhere.path} 中检出`);
+    }
+    if (createNew) {
+      if (repo.local.some((b) => b.name === trimmed)) {
+        throw new Error(`本地分支 ${trimmed} 已存在`);
+      }
+      repo.local.push({ name: trimmed, oid: mockShortOid() });
+    } else if (!repo.local.some((b) => b.name === trimmed)) {
+      throw new Error(`本地分支 ${trimmed} 不存在`);
+    }
+    repo.current_branch = trimmed;
+    const mainWt = mockWorktreeEntries.find((e) => e.workspace_id === workspaceId && e.is_main);
+    if (mainWt) {
+      mainWt.branch = trimmed;
+    }
+    emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+    return { branch: trimmed };
+  },
+
+  createWorktree: async (
+    workspaceId: string,
+    spec: WorktreeCreateSpec
+  ): Promise<WorktreeCreateResult> => createMockWorktreeSync(workspaceId, spec),
+
+  inspectWorktree: async (
+    workspaceId: string,
+    worktreePath: string
+  ): Promise<WorktreeInspection> => {
+    const entry = mockWorktreeEntries.find(
+      (e) => e.workspace_id === workspaceId && e.path === worktreePath
+    );
+    const repo = ensureMockBranchRepo(workspaceId);
+    const boundSessions = getBoundSessionsForPath(worktreePath);
+    if (!entry) {
+      // 回退从会话记录读取（目录可能已被外部移除）
+      const flowHit = state.flows.find((f) => f.worktree_path === worktreePath);
+      const branch = flowHit?.worktree_branch ?? "";
+      return {
+        workspace_id: workspaceId,
+        path: worktreePath,
+        branch,
+        base_branch: flowHit?.worktree_base ?? repo.default_base,
+        head_oid: "00000000",
+        exists: false,
+        branch_exists: Boolean(branch && repo.local.some((b) => b.name === branch)),
+        is_main: false,
+        is_zeroflow: true,
+        uncommitted_count: 0,
+        uncommitted_preview: [],
+        ahead_commits: 0,
+        unpushed_commits: 0,
+        merged_into_base: true,
+        has_conflict: false,
+        bound_sessions: boundSessions,
+        open_terminals_count: 0,
+        at_stake: false,
+      };
+    }
+    const atStake =
+      entry.dirty_files_count > 0 ||
+      (entry.ahead_commits > 0 && !entry.merged_into_base) ||
+      entry.has_conflict;
+    return {
+      workspace_id: entry.workspace_id,
+      path: entry.path,
+      branch: entry.branch,
+      base_branch: entry.base_branch,
+      head_oid: entry.head_oid,
+      exists: entry.exists,
+      branch_exists: repo.local.some((b) => b.name === entry.branch),
+      is_main: entry.is_main,
+      is_zeroflow: entry.is_zeroflow,
+      uncommitted_count: entry.dirty_files_count,
+      uncommitted_preview: [...entry.dirty_preview],
+      ahead_commits: entry.ahead_commits,
+      unpushed_commits: entry.unpushed_commits,
+      merged_into_base: entry.merged_into_base,
+      has_conflict: entry.has_conflict,
+      bound_sessions: boundSessions,
+      open_terminals_count: entry.open_terminals_count,
+      at_stake: atStake,
+    };
+  },
+
+  removeWorktreeSafe: async (
+    workspaceId: string,
+    worktreePath: string,
+    branchAction: WorktreeBranchAction,
+    forceRemoveDir = false
+  ): Promise<WorktreeRemoveResult> =>
+    removeMockWorktreeSync(workspaceId, worktreePath, branchAction, forceRemoveDir),
+
+  batchRemoveWorktrees: async (
+    items: BatchWorktreeRemoveItem[]
+  ): Promise<BatchWorktreeRemoveResult> => {
+    let succeeded = 0;
+    const failed: BatchWorktreeRemoveResult["failed"] = [];
+    const preserved_branches: BatchWorktreeRemoveResult["preserved_branches"] = [];
+    const saved_refs: BatchWorktreeRemoveResult["saved_refs"] = [];
+
+    for (const item of items) {
+      const hit = mockWorktreeEntries.find(
+        (e) => e.workspace_id === item.workspace_id && e.path === item.worktree_path
+      );
+      const branchBefore = hit?.branch ?? "";
+      try {
+        const res = removeMockWorktreeSync(
+          item.workspace_id,
+          item.worktree_path,
+          item.branch_action,
+          item.force_remove_dir
+        );
+        succeeded += 1;
+        if (res.branch_preserved && branchBefore) {
+          preserved_branches.push({
+            workspace_id: item.workspace_id,
+            branch: branchBefore,
+            worktree_path: item.worktree_path,
+          });
+        }
+        if (res.saved_ref && res.recover_command && branchBefore) {
+          saved_refs.push({
+            branch: branchBefore,
+            saved_ref: res.saved_ref,
+            recover_command: res.recover_command,
+          });
+        }
+      } catch (e) {
+        failed.push({
+          workspace_id: item.workspace_id,
+          worktree_path: item.worktree_path,
+          error: e instanceof Error ? e.message : String(e),
+        });
+      }
+    }
+
+    return { succeeded, failed, preserved_branches, saved_refs };
+  },
+
+  recreateSessionWorktree: async (
+    workspaceId: string,
+    flowId: string,
+    mode: WorktreeRecreateMode
+  ): Promise<FlowRecord> => {
+    const flow = state.flows.find((f) => f.flow_id === flowId);
+    if (!flow) throw new Error(`未找到会话：${flowId}`);
+
+    if (mode === "fallback_main") {
+      flow.worktree_path = null;
+      flow.worktree_branch = null;
+      flow.worktree_base = null;
+      flow.worktree_state = null;
+      flow.updated_at = new Date().toISOString();
+      emitMockBackendEvent("zeroflow://flow-updated", { workspace_id: workspaceId, flow_id: flowId });
+      emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+      return { ...flow };
+    }
+
+    // 移除旧的缺失占位条目
+    if (flow.worktree_path) {
+      mockWorktreeEntries = mockWorktreeEntries.filter((e) => e.path !== flow.worktree_path);
+    }
+    const created = createMockWorktreeSync(workspaceId, {
+      base_ref: flow.worktree_base ?? null,
+      branch_name: flow.worktree_branch ? `${flow.worktree_branch}-rebuilt` : null,
+      hint_text: flow.session_title ?? flow.workflow_name,
+      run_setup: true,
+    });
+    flow.worktree_path = created.worktree.path;
+    flow.worktree_branch = created.worktree.branch;
+    flow.worktree_base = created.worktree.base_branch ?? "main";
+    flow.worktree_state = created.setup_started ? "preparing" : "ready";
+    flow.updated_at = new Date().toISOString();
+    emitMockBackendEvent("zeroflow://flow-updated", { workspace_id: workspaceId, flow_id: flowId });
+    return { ...flow };
+  },
+
+  retryWorktreeSetup: async (
+    workspaceId: string,
+    worktreePath: string
+  ): Promise<WorktreeSetupState> => {
+    const ws = state.workspaces.find((w) => w.id === workspaceId);
+    const cmd = ws?.worktree_config?.setup_command?.trim() || "pnpm install --frozen-lockfile";
+    return runMockWorktreeSetupAsync(workspaceId, worktreePath, cmd, false);
+  },
+
+  getWorktreeSetupLog: async (worktreePath: string): Promise<WorktreeSetupState> => {
+    const hit = mockSetupStates.get(worktreePath);
+    if (hit) return { ...hit };
+    const entry = mockWorktreeEntries.find((e) => e.path === worktreePath);
+    const stateVal =
+      entry?.setup_state === "preparing" ||
+      entry?.setup_state === "ready" ||
+      entry?.setup_state === "setup_failed"
+        ? entry.setup_state
+        : "idle";
+    return {
+      worktree_path: worktreePath,
+      state: stateVal,
+      command: null,
+      log_tail: "",
+      error: null,
+      started_at_ms: null,
+      finished_at_ms: null,
+    };
+  },
+
+  getWorkspaceWorktreeConfig: async (workspaceId: string): Promise<WorkspaceWorktreeConfig> => {
+    const ws = state.workspaces.find((w) => w.id === workspaceId);
+    const cfg = ws?.worktree_config ?? defaultWorkspaceWorktreeConfig();
+    return {
+      ...cfg,
+      shared_directories: [...cfg.shared_directories],
+      copy_paths: [...cfg.copy_paths],
+    };
+  },
+
+  saveWorkspaceWorktreeConfig: async (
+    workspaceId: string,
+    config: WorkspaceWorktreeConfig
+  ): Promise<WorkspaceWorktreeConfig> => {
+    const normalized: WorkspaceWorktreeConfig = {
+      default_base_branch: config.default_base_branch?.trim() || null,
+      branch_template: config.branch_template?.trim() || "zf/{slug}",
+      shared_directories: config.shared_directories.map((s) => s.trim()).filter(Boolean),
+      copy_paths: config.copy_paths.map((s) => s.trim()).filter(Boolean),
+      setup_command: config.setup_command?.trim() || null,
+      setup_timeout_secs: Math.max(30, Number(config.setup_timeout_secs) || 300),
+    };
+    const ws = state.workspaces.find((w) => w.id === workspaceId);
+    if (ws) {
+      ws.worktree_config = normalized;
+    }
+    return {
+      ...normalized,
+      shared_directories: [...normalized.shared_directories],
+      copy_paths: [...normalized.copy_paths],
+    };
+  },
+
+  getWorktreeGlobalSettings: async (): Promise<WorktreeGlobalSettings> => ({
+    ...mockWorktreeGlobalSettings,
   }),
 
+  saveWorktreeGlobalSettings: async (
+    settings: WorktreeGlobalSettings
+  ): Promise<WorktreeGlobalSettings> => {
+    const cleanedRoot = settings.root_dir?.trim() || null;
+    mockWorktreeGlobalSettings = {
+      root_dir: cleanedRoot,
+      effective_root_dir: cleanedRoot || MOCK_DEFAULT_WT_ROOT,
+      show_external_worktrees: Boolean(settings.show_external_worktrees),
+    };
+    return { ...mockWorktreeGlobalSettings };
+  },
+
+  openPathInFileManager: async (_path: string): Promise<void> => {
+    // 浏览器预览模式下无法直接拉起本地 Finder/资源管理器，返回成功供交互演示
+  },
+
+  mergeWorktree: async (
+    workspaceId: string,
+    worktreePath: string,
+    targetBranch: string
+  ): Promise<WorktreeMergeOutcome> => {
+    const entry = mockWorktreeEntries.find(
+      (e) => e.workspace_id === workspaceId && e.path === worktreePath
+    );
+    const sourceBranch = entry?.branch ?? "zf/demo";
+    if (entry && entry.has_conflict) {
+      return {
+        merged: false,
+        target_branch: targetBranch,
+        source_branch: sourceBranch,
+        conflict_files: ["apps/desktop/src/App.tsx"],
+        message: `合并存在冲突，已安全回滚未修改 ${targetBranch}`,
+      };
+    }
+    if (entry) {
+      entry.merged_into_base = true;
+      entry.ahead_commits = 0;
+      entry.unpushed_commits = 0;
+      entry.base_branch = targetBranch;
+    }
+    emitMockBackendEvent("zeroflow://worktree-updated", { workspace_id: workspaceId });
+    return {
+      merged: true,
+      target_branch: targetBranch,
+      source_branch: sourceBranch,
+      conflict_files: [],
+      message: `已将 ${sourceBranch} 合入 ${targetBranch}`,
+    };
+  },
+
   removeWorktree: async (
-    _workspaceId: string,
-    _worktreePath: string,
-    _force = false
-  ): Promise<void> => {},
+    workspaceId: string,
+    worktreePath: string,
+    force = false
+  ): Promise<void> => {
+    removeMockWorktreeSync(workspaceId, worktreePath, "delete_if_merged", force);
+  },
 
   listNotificationChannels: async (): Promise<NotificationChannel[]> =>
     mockNotificationChannels.map((c) => ({ ...c })),
