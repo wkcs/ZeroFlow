@@ -2,8 +2,8 @@
  * 跨机推送智能体与工作流 YAML 时的前端凭据脱敏与明文密钥检测工具。
  *
  * 与 Rust 端 `apps/desktop/src-tauri/src/commands.rs` 的敏感键名、敏感头、
- * JWT、含口令连接串、Bearer/Basic、令牌前缀及 PEM/PGP 私钥块检测规则保持 1:1 对齐，
- * 并强化对 YAML 多行块标量、折行值、引号键、flow mapping/JSON 内嵌键与 `${VAR:-default}` 穿透的防护。
+ * JWT、含口令连接串、Bearer/Basic、令牌前缀及 PEM/PGP 私钥块检测规则保持 1:1 对齐；
+ * 严格兼容 macOS 11 WKWebView（全文件禁用正则后行断言语法）。
  */
 import type { AgentHookConfig, AgentProfileInput } from "../types";
 
@@ -130,8 +130,6 @@ const TOKEN_PATTERNS = [
   "aiza",
 ];
 
-const SECRET_STRING_PREFIXES = [...TOKEN_PATTERNS, "bearer ", "basic "];
-
 const PLACEHOLDER_TOKENS = new Set([
   "xxx",
   "xxxx",
@@ -179,6 +177,99 @@ function stripSurroundingQuotes(raw: string): string {
   return trimmed;
 }
 
+/** 安全剥离未包裹在引号内的 YAML 行尾注释 ` # ...`。 */
+function stripYamlInlineComment(raw: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inDouble) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === "\"" && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (ch === "#" && !inSingle && !inDouble) {
+      if (i === 0 || /\s/.test(raw[i - 1])) {
+        return raw.slice(0, i).trim();
+      }
+    }
+  }
+  return raw.trim();
+}
+
+/**
+ * 基于配对花括号计数器提取所有顶层 `${...}` 表达式，兼容任意深度嵌套（无 lookbehind）。
+ */
+function extractDollarBracedExpressions(
+  raw: string
+): Array<{ full: string; start: number; end: number; inner: string }> {
+  const results: Array<{ full: string; start: number; end: number; inner: string }> = [];
+  let i = 0;
+  while (i < raw.length - 1) {
+    if (raw[i] === "$" && raw[i + 1] === "{") {
+      const start = i;
+      let depth = 1;
+      let j = i + 2;
+      while (j < raw.length && depth > 0) {
+        if (raw[j] === "{" && j > 0 && raw[j - 1] === "$") {
+          depth += 1;
+        } else if (raw[j] === "{") {
+          depth += 1;
+        } else if (raw[j] === "}") {
+          depth -= 1;
+        }
+        j += 1;
+      }
+      if (depth === 0) {
+        results.push({
+          full: raw.slice(start, j),
+          start,
+          end: j,
+          inner: raw.slice(start + 2, j - 1),
+        });
+        i = j;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return results;
+}
+
+/** 解析 POSIX 参数展开 `${VAR:-default}` / `${VAR-default}` / `${VAR:=default}` / `${VAR=default}`。 */
+function parsePosixEnvExpansion(
+  inner: string
+): { varName: string; op: string; defaultValue: string } | null {
+  const m = inner.match(/^([A-Za-z_][A-Za-z0-9_]*)(:-|:=|-|=)([\s\S]*)$/);
+  if (!m) return null;
+  return { varName: m[1], op: m[2], defaultValue: m[3] };
+}
+
+/** 从文本起始位置完整读取 `${...}`（支持嵌套花括号）或普通空白分隔令牌。 */
+function readTokenOrBracedRef(tail: string): string {
+  const trimmed = tail.trimStart();
+  if (trimmed.startsWith("${")) {
+    const exprs = extractDollarBracedExpressions(trimmed);
+    if (exprs.length > 0 && exprs[0].start === 0) {
+      return exprs[0].full;
+    }
+  }
+  const match = trimmed.match(/^[^\s"'`,;}\]]+/);
+  return match?.[0] ?? "";
+}
+
 /** 判断配置键名是否属于敏感凭据字段（含非敏感配置键白名单豁免）。 */
 export function isSecretKey(rawKey: string): boolean {
   const lower = stripSurroundingQuotes(rawKey).toLowerCase();
@@ -190,14 +281,16 @@ export function isSecretKey(rawKey: string): boolean {
   return lower.split(/[_.\-]/).some((seg) => SECRET_KEY_SEGMENTS.has(seg));
 }
 
-/** 判断字符串是否为纯数字或布尔字面量（防止误拦如 `token_count: 100`、`webhook_enabled: true`）。 */
-function isScalarLiteral(raw: string): boolean {
+/** 判断字符串是否为布尔/空值字面量（口令/令牌等敏感键不得放行纯数字如 `password: 123456`）。 */
+function isNullOrBoolLiteral(raw: string): boolean {
   const unquoted = stripSurroundingQuotes(raw).toLowerCase();
-  if (!unquoted) return true;
-  if (unquoted === "true" || unquoted === "false" || unquoted === "null" || unquoted === "~") {
-    return true;
-  }
-  return /^-?\d+(?:\.\d+)?$/.test(unquoted);
+  return (
+    unquoted === "" ||
+    unquoted === "true" ||
+    unquoted === "false" ||
+    unquoted === "null" ||
+    unquoted === "~"
+  );
 }
 
 /** 判断字符串是否为三段 base64url JWT（首段以 `eyJ` 开头）。 */
@@ -215,38 +308,87 @@ export function isJwtToken(raw: string): boolean {
 
 /**
  * 判断值是否为安全的环境变量引用、`vault:` 占位引用或显式占位符。
- * 严格防穿透：对于 `${VAR:-default}` 或 `${VAR-default}`，仅当 `default` 为空或本身满足安全引用时放行。
+ * 支持任意嵌套配对花括号（如 `${API_KEY:-${BACKUP_KEY}}`），
+ * 并严格拦截带明文默认值的 `${VAR:-RealPass}` / `${VAR-RealPass}` / `${VAR:=RealPass}` / `${VAR=RealPass}`。
  */
 export function isSafeReferenceValue(raw: string, depth = 0): boolean {
-  if (depth > 3) return false;
+  if (depth > 5) return false;
   const trimmed = stripSurroundingQuotes(raw);
   if (!trimmed) return true;
   if (trimmed.toLowerCase().startsWith(VAULT_SECRET_PREFIX)) return true;
-  // 纯 `${VAR}` 或 `$VAR` 或 `env:VAR`
-  if (/^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(trimmed)) return true;
   if (/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed)) return true;
   if (/^env:[A-Za-z_][A-Za-z0-9_]*$/i.test(trimmed)) return true;
-  // `${VAR:-default}` / `${VAR-default}`：递归校验默认值是否安全
-  const defaultMatch = trimmed.match(/^\$\{[A-Za-z_][A-Za-z0-9_]*:-?(.*)\}$/);
-  if (defaultMatch) {
-    const defVal = defaultMatch[1].trim();
-    return defVal === "" || isSafeReferenceValue(defVal, depth + 1);
+
+  // 完整匹配单个 `${...}`（兼容嵌套花括号）
+  if (trimmed.startsWith("${") && trimmed.endsWith("}")) {
+    const exprs = extractDollarBracedExpressions(trimmed);
+    if (exprs.length === 1 && exprs[0].start === 0 && exprs[0].end === trimmed.length) {
+      const inner = exprs[0].inner;
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(inner)) {
+        return true;
+      }
+      const parsed = parsePosixEnvExpansion(inner);
+      if (parsed) {
+        const defVal = parsed.defaultValue.trim();
+        return defVal === "" || isSafeReferenceValue(defVal, depth + 1);
+      }
+      return false;
+    }
   }
+
   const lower = trimmed.toLowerCase();
   if (PLACEHOLDER_TOKENS.has(lower)) return true;
   if (/^<[^>]+>$/.test(trimmed)) return true;
   return false;
 }
 
-/** 判断敏感键的值是否安全（安全引用、带 Bearer/Basic 前缀的安全引用或纯数字/布尔标量）。 */
+/** 判断敏感键的值是否安全（安全引用、带 Bearer/Basic 前缀的安全引用或空/布尔字面量；绝不豁免纯数字口令）。 */
 function isSafeSecretFieldValue(raw: string): boolean {
-  if (isScalarLiteral(raw) || isSafeReferenceValue(raw)) return true;
+  if (isNullOrBoolLiteral(raw) || isSafeReferenceValue(raw)) return true;
   const unquoted = stripSurroundingQuotes(raw);
-  const schemeMatch = unquoted.match(/^(?:bearer|basic)\s+(.+)$/i);
+  const schemeMatch = unquoted.match(/^(?:bearer|basic)\s+([\s\S]+)$/i);
   if (schemeMatch) {
-    return isSafeReferenceValue(schemeMatch[1].trim());
+    const token = readTokenOrBracedRef(schemeMatch[1]);
+    return token === schemeMatch[1].trim() && isSafeReferenceValue(token);
   }
   return false;
+}
+
+/**
+ * 递归检查 `${...}` 展开中是否携带不安全的明文默认值：
+ * 只要某层变量名命中 `isSecretKey` 或其父层涉及敏感引用且默认值非安全引用，即判定为穿透风险。
+ */
+function hasUnsafeEnvDefaultInternal(raw: string, forceCheck: boolean, depth: number): boolean {
+  if (depth > 5) return false;
+  const exprs = extractDollarBracedExpressions(raw);
+  for (const expr of exprs) {
+    const parsed = parsePosixEnvExpansion(expr.inner);
+    if (!parsed) continue;
+    const defVal = parsed.defaultValue.trim();
+    const isSensitiveVar = forceCheck || isSecretKey(parsed.varName);
+    if (!defVal) continue;
+    // 若默认值本身是纯变量引用（如 `${BACKUP_KEY}`），安全
+    if (isSafeReferenceValue(defVal, depth + 1)) continue;
+    // 若默认值包含嵌套 `${...}`，递归检查其内部
+    if (defVal.includes("${")) {
+      if (hasUnsafeEnvDefaultInternal(defVal, isSensitiveVar, depth + 1)) {
+        return true;
+      }
+      // 剥离内部嵌套表达式后若仍残留非空白明文字符且处于敏感变量上下文，拦截
+      if (isSensitiveVar) {
+        return true;
+      }
+      continue;
+    }
+    if (isSensitiveVar) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUnsafeEnvDefault(raw: string): boolean {
+  return hasUnsafeEnvDefaultInternal(raw, false, 0);
 }
 
 /** 检测文本中是否嵌入含 userinfo 口令的连接串或 URL（如 `postgres://user:pass@host`）。 */
@@ -272,8 +414,38 @@ export function containsUserinfoPassword(raw: string): boolean {
   }
 }
 
+/** 判断 token 是否符合真实 Base64 Basic 凭据特征（避免误拦 "Basic workflow" / "basic summary"）。 */
+function looksLikeBase64BasicCred(token: string): boolean {
+  if (token.length < 12) return false;
+  if (!/^[A-Za-z0-9+/=]+$/.test(token)) return false;
+  if (token.includes("=")) return true;
+  let classes = 0;
+  if (/[a-z]/.test(token)) classes += 1;
+  if (/[A-Z]/.test(token)) classes += 1;
+  if (/[0-9]/.test(token)) classes += 1;
+  if (/[+/]/.test(token)) classes += 1;
+  if (classes >= 3) return true;
+  // 兼容纯浏览器/Node 环境安全解码检查是否形如 `user:pass`
+  if (token.length % 4 === 0 && typeof atob === "function") {
+    try {
+      const decoded = atob(token);
+      if (decoded.includes(":") && /^[\x20-\x7e]+$/.test(decoded)) {
+        return true;
+      }
+    } catch {
+      // 非合法 base64，忽略
+    }
+  }
+  return false;
+}
+
 /** 边界安全检查文本中任意位置的 `Bearer <token>` 或 `Basic <token>` 凭据。 */
-function hasAuthSchemeSecret(raw: string, scheme: "bearer" | "basic", allowEnvRef = false): boolean {
+function hasAuthSchemeSecret(
+  raw: string,
+  scheme: "bearer" | "basic",
+  allowEnvRef = false,
+  requireBase64ForBasic = false
+): boolean {
   const lower = raw.toLowerCase();
   const mark = `${scheme} `;
   let from = 0;
@@ -283,12 +455,13 @@ function hasAuthSchemeSecret(raw: string, scheme: "bearer" | "basic", allowEnvRe
     from = pos + 1;
     const prevOk = pos === 0 || (!isAsciiAlnum(lower[pos - 1]) && lower[pos - 1] !== "_");
     if (!prevOk) continue;
-    const tail = raw.slice(pos + mark.length).trimStart();
-    // 优先完整捕获 `${VAR}` / `${VAR:-default}`，避免 `}` 被截断导致安全引用误判
-    const tokenMatch = tail.match(/^(\$\{[^}]+\}|[^\s"'`,;}\]]+)/);
-    const token = tokenMatch?.[1] ?? "";
+    const tail = raw.slice(pos + mark.length);
+    const token = readTokenOrBracedRef(tail);
     if (token.length < 4) continue;
     if (allowEnvRef && isSafeReferenceValue(token)) continue;
+    if (scheme === "basic" && requireBase64ForBasic && !looksLikeBase64BasicCred(token)) {
+      continue;
+    }
     return true;
   }
 }
@@ -313,7 +486,7 @@ function hasTokenPrefix(lower: string): boolean {
   return false;
 }
 
-/** 边界安全检查文本中是否嵌入敏感 HTTP 头（如 `Authorization: xxx`），可选放行引用值。 */
+/** 边界安全检查文本中是否嵌入敏感 HTTP 头（完整捕获 `Authorization: Bearer ${...}` 等嵌套引用）。 */
 function hasEmbeddedSecretHeader(raw: string, allowEnvRef = false): boolean {
   const lower = raw.toLowerCase();
   for (const name of SECRET_HEADER_MARKS) {
@@ -326,13 +499,28 @@ function hasEmbeddedSecretHeader(raw: string, allowEnvRef = false): boolean {
       const prevOk = pos === 0 || !isAsciiAlnum(lower[pos - 1]);
       if (!prevOk) continue;
       if (!allowEnvRef) return true;
-      const tail = raw.slice(pos + mark.length).trim();
-      const valMatch = tail.match(/^("[^"]*"|'[^']*'|[^\s,;}\]]+)/);
-      const headerVal = stripSurroundingQuotes(valMatch?.[1] ?? "");
+      const tail = raw.slice(pos + mark.length).trimStart();
+      if (!tail) continue;
+      // 若为引号包裹头值，剥离引号后检查内部完整值；否则按方案或单令牌配对提取
+      let headerVal = "";
+      if (tail.startsWith("\"") || tail.startsWith("'")) {
+        const quote = tail[0];
+        const endIdx = tail.indexOf(quote, 1);
+        headerVal = endIdx > 0 ? tail.slice(1, endIdx).trim() : tail.slice(1).trim();
+      } else {
+        const schemeMatch = tail.match(/^(bearer|basic|token)\s+([\s\S]+)$/i);
+        if (schemeMatch) {
+          const schemeToken = readTokenOrBracedRef(schemeMatch[2]);
+          if (schemeToken && !isSafeReferenceValue(schemeToken)) {
+            return true;
+          }
+          continue;
+        }
+        headerVal = readTokenOrBracedRef(tail);
+      }
       if (!headerVal) continue;
-      // 若是 `Bearer xxx` / `Basic xxx`，提取方案后的凭据部分校验
-      const schemeMatch = headerVal.match(/^(?:bearer|basic)\s+(.+)$/i);
-      const checkVal = schemeMatch ? schemeMatch[1].trim() : headerVal;
+      const innerScheme = headerVal.match(/^(?:bearer|basic|token)\s+([\s\S]+)$/i);
+      const checkVal = innerScheme ? readTokenOrBracedRef(innerScheme[1]) : headerVal;
       if (!isSafeReferenceValue(checkVal)) {
         return true;
       }
@@ -348,10 +536,13 @@ function hasEmbeddedJwt(value: string): boolean {
 
 /** 扫描行内 flow mapping / JSON 片段中的 `"key": "val"` / `'key': 'val'` / `key: val` 敏感项。 */
 function scanInlineKeyValues(line: string, lineNo: number, findings: Set<string>): void {
-  // 1. 匹配 YAML flow mapping / JSON 对象 `{ ... }`，排除 `${VAR:-default}` 环境变量展开语法
-  const flowBlockRe = /(?<!\$)\{([^{}]*)\}/g;
+  // 1. 匹配 YAML flow mapping / JSON 对象 `{ ... }`；显式排除 `${VAR:-default}`（禁用 lookbehind 兼容 macOS 11）
+  const flowBlockRe = /\{([^{}]*)\}/g;
   let blockMatch: RegExpExecArray | null;
   while ((blockMatch = flowBlockRe.exec(line)) !== null) {
+    if (blockMatch.index > 0 && line[blockMatch.index - 1] === "$") {
+      continue;
+    }
     const inner = blockMatch[1];
     const pairRe = /(?:"([^"]+)"|'([^']+)'|([A-Za-z_][A-Za-z0-9_.\-]*))\s*:\s*("[^"]*"|'[^']*'|[^,}]+)/g;
     let pm: RegExpExecArray | null;
@@ -377,25 +568,8 @@ function scanInlineKeyValues(line: string, lineNo: number, findings: Set<string>
 }
 
 /**
- * 检测字符串内是否含有 `${VAR:-<明文默认值>}` 或 `${VAR-<明文默认值>}` 穿透：
- * 仅当变量名自身命中敏感键规则且默认值非安全引用/占位符时判定为风险，避免误拦 `${LOG_LEVEL:-info}`。
- */
-function hasUnsafeEnvDefault(raw: string): boolean {
-  const re = /\$\{([A-Za-z_][A-Za-z0-9_]*):-?([^}]*)\}/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw)) !== null) {
-    const varName = m[1];
-    const defVal = m[2].trim();
-    if (isSecretKey(varName) && defVal && !isSafeReferenceValue(defVal)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
  * 判断字符串值是否包含 `vault:` 引用、密钥掩码、PEM/PGP 私钥、JWT、含口令连接串、
- * 敏感头、明文令牌前缀或 `${VAR:-<明文>}` 穿透。
+ * 敏感头、明文令牌前缀、真实 Base64 Basic 凭据或 `${VAR:-<明文>}` 穿透。
  * （用于智能体 `env` / `hooks` 严苛剥离——即使 `vault:` 引用也不得跨机推送。）
  */
 export function isSecretString(raw: string): boolean {
@@ -411,19 +585,104 @@ export function isSecretString(raw: string): boolean {
     containsUserinfoPassword(trimmed) ||
     hasEmbeddedSecretHeader(trimmed, false) ||
     hasAuthSchemeSecret(trimmed, "bearer", false) ||
-    hasAuthSchemeSecret(trimmed, "basic", false) ||
+    hasAuthSchemeSecret(trimmed, "basic", false, true) ||
     hasTokenPrefix(lower) ||
     hasEmbeddedJwt(trimmed)
   ) {
     return true;
   }
-  return SECRET_STRING_PREFIXES.some((p) => lower.startsWith(p));
+  return TOKEN_PATTERNS.some((p) => lower.startsWith(p));
 }
 
-/** 判断单条 Hook 命令是否包含敏感凭据、短选项口令、引号键值或环境变量赋值。 */
+/** 仅在明确凭据类 CLI 命令上下文中校验短选项口令（防误杀 `mkdir -p` / `find -print` / `cp -a` / `ssh -p 2222` / `pytest -k`）。 */
+function segmentHasCliSecretShortFlag(segment: string): boolean {
+  const trimmed = segment.trim();
+  if (!trimmed) return false;
+  // 提取命令名（跳过前置 env 赋值如 `FOO=1 mysql ...` 或路径 `/usr/bin/mysql`）
+  const tokens = trimmed.match(/(?:"[^"]*"|'[^']*'|[^\s]+)/g) ?? [];
+  let cmdIdx = 0;
+  while (cmdIdx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[cmdIdx])) {
+    cmdIdx += 1;
+  }
+  const rawCmd = tokens[cmdIdx] ?? "";
+  const binName = rawCmd.split("/").pop()?.toLowerCase() ?? "";
+  const args = tokens.slice(cmdIdx + 1);
+
+  if (
+    binName === "mysql" ||
+    binName === "mysqldump" ||
+    binName === "mariadb" ||
+    binName === "mysqladmin"
+  ) {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === "-p" && i + 1 < args.length) {
+        const nextVal = stripSurroundingQuotes(args[i + 1]);
+        if (nextVal && !isSafeReferenceValue(nextVal)) return true;
+      } else if (a.startsWith("-p") && a.length > 2) {
+        const inlineVal = stripSurroundingQuotes(a.slice(2));
+        if (inlineVal && !isSafeReferenceValue(inlineVal)) return true;
+      }
+    }
+  }
+
+  if (binName === "redis-cli") {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === "-a" && i + 1 < args.length) {
+        const nextVal = stripSurroundingQuotes(args[i + 1]);
+        if (nextVal && !isSafeReferenceValue(nextVal)) return true;
+      } else if (a.startsWith("-a") && a.length > 2) {
+        const inlineVal = stripSurroundingQuotes(a.slice(2));
+        if (inlineVal && !isSafeReferenceValue(inlineVal)) return true;
+      }
+    }
+  }
+
+  if (binName === "curl" || binName === "wget") {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === "-u" && i + 1 < args.length) {
+        const userPass = stripSurroundingQuotes(args[i + 1]);
+        if (userPass.includes(":")) {
+          const passPart = userPass.slice(userPass.indexOf(":") + 1);
+          if (passPart && !isSafeReferenceValue(passPart)) return true;
+        }
+      } else if (a.startsWith("-u") && a.length > 2) {
+        const userPass = stripSurroundingQuotes(a.slice(2));
+        if (userPass.includes(":")) {
+          const passPart = userPass.slice(userPass.indexOf(":") + 1);
+          if (passPart && !isSafeReferenceValue(passPart)) return true;
+        }
+      } else if ((a === "-H" || a === "--header") && i + 1 < args.length) {
+        const headerText = stripSurroundingQuotes(args[i + 1]);
+        if (hasEmbeddedSecretHeader(headerText, true)) return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/** 判断单条 Hook 命令是否包含敏感凭据、命令级短选项口令、引号键值或环境变量赋值（放行 `Bearer ${API_TOKEN}` 安全引用）。 */
 function hookContainsSecret(hook: AgentHookConfig): boolean {
   const cmd = hook.command ?? "";
-  if (isSecretString(cmd)) return true;
+  const lower = cmd.toLowerCase();
+  if (
+    lower.includes(VAULT_SECRET_PREFIX) ||
+    cmd.includes(SECRET_MASK) ||
+    PEM_BEGIN_RE.test(cmd) ||
+    cmd.includes("-----BEGIN ") ||
+    hasUnsafeEnvDefault(cmd) ||
+    containsUserinfoPassword(cmd) ||
+    hasEmbeddedSecretHeader(cmd, true) ||
+    hasAuthSchemeSecret(cmd, "bearer", true, false) ||
+    hasAuthSchemeSecret(cmd, "basic", true, true) ||
+    hasTokenPrefix(lower) ||
+    hasEmbeddedJwt(cmd)
+  ) {
+    return true;
+  }
 
   // 1. 环境变量/内联赋值（放宽边界至引号、括号、分隔符）
   const assignRe = /(?:^|[\s;&|"'(\[])(?:export\s+|set\s+)?([A-Za-z_][A-Za-z0-9_.\-]*)\s*=\s*("[^"]*"|'[^']*'|[^\s;&|)\]]+)/g;
@@ -449,25 +708,10 @@ function hookContainsSecret(hook: AgentHookConfig): boolean {
     }
   }
 
-  // 3. 常见敏感短选项：`-p<val>` / `-p <val>` / `-k <val>` / `-a <val>` / `-u <user:pass>`
-  const shortUserRe = /(?:^|[\s;&|"'(\[])-u(?:\s+|=)?("[^"]*"|'[^']*'|[^\s;&|)\]]+)/g;
-  while ((m = shortUserRe.exec(cmd)) !== null) {
-    const val = stripSurroundingQuotes(m[1]);
-    if (val.includes(":")) {
-      const passPart = val.slice(val.indexOf(":") + 1);
-      if (passPart && !isSafeReferenceValue(passPart)) {
-        return true;
-      }
-    }
-  }
-  const shortPassRe = /(?:^|[\s;&|"'(\[])-(?:p|k|a)(?:\s+|=|(?=\S))("[^"]*"|'[^']*'|[^\s;&|)\]]+)/g;
-  while ((m = shortPassRe.exec(cmd)) !== null) {
-    const val = stripSurroundingQuotes(m[1]);
-    // 跳过仅作为无值布尔开关使用的情况（如 `-k` 后紧跟另一个 `-flag` 或 URL/路径）
-    if (!val || val.startsWith("-") || val.startsWith("http://") || val.startsWith("https://")) {
-      continue;
-    }
-    if (!isSafeReferenceValue(val)) {
+  // 3. 按命令段精确检查凭据命令的短选项口令（杜绝误杀 mkdir -p / find -print / ssh -p 2222 / pytest -k）
+  const segments = cmd.split(/&&|\|\||[;|]/);
+  for (const seg of segments) {
+    if (segmentHasCliSecretShortFlag(seg)) {
       return true;
     }
   }
@@ -523,18 +767,49 @@ export function sanitizeAgentForRemotePush(agent: AgentProfileInput): SanitizedA
   };
 }
 
-/** 判断 YAML 值是否为块标量指示符（`|`, `|-`, `|+`, `>`, `>-`, `>+`, `|2-` 等）。 */
+/** 判断 YAML 值是否为块标量指示符（支持 `|`/`|-`/`|+`/`|2-`/`|+2`/`>`/`>-`/`>+`/`>-2` 等）。 */
 function isYamlBlockScalarIndicator(val: string): boolean {
-  return /^[|>][0-9]*[+-]?$/.test(val.trim());
+  return /^[|>](?:[0-9]+[+-]?|[+-][0-9]*)?$/.test(val.trim());
+}
+
+/** 检测单行文本本身是否包含直接明文凭据特征（不涉及键名判断）。 */
+function checkDirectLineSecretFeatures(
+  trimmed: string,
+  lineNo: number,
+  findings: Set<string>
+): void {
+  const lower = trimmed.toLowerCase();
+  if (hasTokenPrefix(lower)) {
+    findings.add(`第 ${lineNo} 行：疑似明文令牌前缀`);
+  }
+  if (hasEmbeddedJwt(trimmed)) {
+    findings.add(`第 ${lineNo} 行：疑似明文 JWT 令牌`);
+  }
+  if (containsUserinfoPassword(trimmed)) {
+    findings.add(`第 ${lineNo} 行：连接串含明文口令`);
+  }
+  if (hasAuthSchemeSecret(trimmed, "bearer", true, false)) {
+    findings.add(`第 ${lineNo} 行：疑似明文 Bearer 凭据`);
+  }
+  if (hasAuthSchemeSecret(trimmed, "basic", true, true)) {
+    findings.add(`第 ${lineNo} 行：疑似明文 Basic 凭据`);
+  }
+  if (hasEmbeddedSecretHeader(trimmed, true)) {
+    findings.add(`第 ${lineNo} 行：疑似嵌入明文敏感 HTTP 头`);
+  }
+  if (hasUnsafeEnvDefault(trimmed)) {
+    findings.add(`第 ${lineNo} 行：环境变量引用含疑似明文默认值`);
+  }
 }
 
 /**
  * 扫描工作流 YAML 是否包含明文凭据：
- * - 检测多行/单行 PEM 与 PGP 私钥块、三段 JWT、含口令连接串、非占位符 Bearer / Basic / 令牌前缀；
- * - 检测嵌入敏感 HTTP 头（如 `Authorization:` / `X-Api-Key:` / `Cookie:` 等）；
- * - 检测 YAML 敏感键直接赋值（含引号键、flow mapping / JSON 内嵌键、多行块标量及折行敏感值）；
- * - 自动放行 `${ENV_VAR}`、`$ENV_VAR`、`env:VAR`、`vault:` 与安全默认值的 `${VAR:-placeholder}`，
- *   但拦截 `${VAR:-RealSecret}` 穿透；
+ * - 检测多行/单行 PEM 与 PGP 私钥块、三段 JWT、含口令连接串、非占位符 Bearer / Base64 Basic / 令牌前缀；
+ * - 检测嵌入敏感 HTTP 头（完整放行 `Authorization: Bearer ${API_TOKEN}`）；
+ * - 检测 YAML 敏感键直接赋值（含引号键、flow mapping / JSON 内嵌键、多行块标量及嵌套子块）；
+ * - 放行结构化配置子块（如 `auth:\n  mode: oauth2`、`webhook:\n  events:\n    - flow.completed`）
+ *   及非敏感预算/键名字段；
+ * - 严格拦截 `${VAR:-RealPass}` / `${VAR-RealPass}` / 嵌套 `${LOG:-${API_KEY:-Real}}` 穿透；
  * - 返回命中的敏感项描述列表（不含原始明文密钥值，防二次泄露）。
  */
 export function detectPlaintextSecretsInYaml(yamlText: string): string[] {
@@ -580,68 +855,64 @@ export function detectPlaintextSecretsInYaml(yamlText: string): string[] {
       continue;
     }
 
-    // 若当前处于敏感键对应的多行块标量或折行值内部，检查缩进内容是否含明文
+    const strippedLine = stripYamlInlineComment(trimmed);
+
+    // 处于敏感键多行块标量或空值缩进子块内
     if (pendingSecretBlock && indent > pendingSecretBlock.baseIndent) {
-      const subKv = pendingSecretBlock.allowSubKeys
-        ? trimmed.match(/^(?:-\s+)?(?:"([^"]+)"|'([^']+)'|([A-Za-z_][A-Za-z0-9_.\-]*))\s*:\s*(.*)$/)
-        : null;
+      if (!pendingSecretBlock.allowSubKeys) {
+        // 明确为 `|` / `>` 块标量：整行按敏感值严格校验
+        if (strippedLine && !isSafeSecretFieldValue(strippedLine)) {
+          findings.add(`第 ${lineNo} 行：${pendingSecretBlock.key} 多行值包含疑似明文内容`);
+        }
+        continue;
+      }
+
+      // 空值后缩进子块：按结构化对象/列表规则校验（放行 mode/events/- flow.completed 等）
+      if (strippedLine.startsWith("- ")) {
+        const listVal = stripYamlInlineComment(strippedLine.slice(2)).trim();
+        checkDirectLineSecretFeatures(listVal, lineNo, findings);
+        scanInlineKeyValues(listVal, lineNo, findings);
+        continue;
+      }
+      const subKv = strippedLine.match(
+        /^(?:"([^"]+)"|'([^']+)'|([A-Za-z_][A-Za-z0-9_.\-]*))\s*:\s*(.*)$/
+      );
       if (subKv) {
         const subKey = subKv[1] ?? subKv[2] ?? subKv[3] ?? "";
-        const subVal = subKv[4].trim();
-        if (subVal && !isYamlBlockScalarIndicator(subVal) && !isSafeSecretFieldValue(subVal)) {
+        const subVal = stripYamlInlineComment(subKv[4] ?? "");
+        checkDirectLineSecretFeatures(strippedLine, lineNo, findings);
+        scanInlineKeyValues(strippedLine, lineNo, findings);
+        if (
+          isSecretKey(subKey) &&
+          subVal &&
+          !isYamlBlockScalarIndicator(subVal) &&
+          !(subVal.startsWith("{") && subVal.endsWith("}")) &&
+          !isSafeSecretFieldValue(subVal)
+        ) {
           findings.add(`第 ${lineNo} 行：${pendingSecretBlock.key}.${subKey} 包含明文值`);
         }
-      } else if (!isSafeSecretFieldValue(trimmed)) {
+        continue;
+      }
+      // 既非子键也非列表项的折行纯值（如 `api_key:\n  ${MY_KEY} # from env` 或 `api_key:\n  raw_secret`）
+      if (strippedLine && !isSafeSecretFieldValue(strippedLine)) {
         findings.add(`第 ${lineNo} 行：${pendingSecretBlock.key} 多行值包含疑似明文内容`);
       }
       continue;
     }
 
-    // 1. 直接令牌形态与认证头检查（允许 `${ENV}` / `vault:` 出现在 Bearer/Basic 或敏感头后）
-    if (hasTokenPrefix(lower)) {
-      findings.add(`第 ${lineNo} 行：疑似明文令牌前缀`);
-    }
-    if (hasEmbeddedJwt(trimmed)) {
-      findings.add(`第 ${lineNo} 行：疑似明文 JWT 令牌`);
-    }
-    if (containsUserinfoPassword(trimmed)) {
-      findings.add(`第 ${lineNo} 行：连接串含明文口令`);
-    }
-    if (hasAuthSchemeSecret(trimmed, "bearer", true)) {
-      findings.add(`第 ${lineNo} 行：疑似明文 Bearer 凭据`);
-    }
-    if (hasAuthSchemeSecret(trimmed, "basic", true)) {
-      findings.add(`第 ${lineNo} 行：疑似明文 Basic 凭据`);
-    }
-    if (hasEmbeddedSecretHeader(trimmed, true)) {
-      findings.add(`第 ${lineNo} 行：疑似嵌入明文敏感 HTTP 头`);
-    }
-    if (hasUnsafeEnvDefault(trimmed)) {
-      findings.add(`第 ${lineNo} 行：环境变量引用含疑似明文默认值`);
-    }
+    // 1. 直接令牌形态与认证头检查
+    checkDirectLineSecretFeatures(strippedLine, lineNo, findings);
 
     // 2. 扫描 flow mapping `{ ... }` 与引号内嵌 JSON 键值对
-    scanInlineKeyValues(trimmed, lineNo, findings);
+    scanInlineKeyValues(strippedLine, lineNo, findings);
 
     // 3. 检查 YAML 键值映射（支持裸键、单双引号键、块标量、空值接缩进子块）
-    const kvMatch = trimmed.match(
+    const kvMatch = strippedLine.match(
       /^(?:-\s+)?(?:"([^"]+)"|'([^']+)'|([A-Za-z_][A-Za-z0-9_.\-]*))\s*:\s*(.*)$/
     );
     if (kvMatch) {
       const key = kvMatch[1] ?? kvMatch[2] ?? kvMatch[3] ?? "";
-      let val = (kvMatch[4] ?? "").trim();
-
-      // 去掉未包裹在引号内的行尾注释
-      if (
-        val &&
-        !(
-          (val.startsWith("\"") && val.endsWith("\"")) ||
-          (val.startsWith("'") && val.endsWith("'"))
-        )
-      ) {
-        const hashIdx = val.indexOf(" #");
-        if (hashIdx >= 0) val = val.slice(0, hashIdx).trim();
-      }
+      const val = stripYamlInlineComment(kvMatch[4] ?? "");
 
       if (isSecretKey(key)) {
         if (!val || isYamlBlockScalarIndicator(val)) {
@@ -652,7 +923,6 @@ export function detectPlaintextSecretsInYaml(yamlText: string): string[] {
           };
           continue;
         }
-        // 已由 flow mapping / JSON 检查覆盖的 `{...}` 不再重复报错
         if (val.startsWith("{") && val.endsWith("}")) {
           continue;
         }
@@ -665,7 +935,7 @@ export function detectPlaintextSecretsInYaml(yamlText: string): string[] {
     // 4. 检查内联环境变量赋值（如 `export OPENAI_API_KEY=xxx` 或 `TOKEN=xxx`）
     const assignRe = /(?:^|[\s;&|"'(\[])(?:export\s+|set\s+)?([A-Za-z_][A-Za-z0-9_.\-]*)\s*=\s*("[^"]*"|'[^']*'|[^\s;&|)\]]+)/g;
     let m: RegExpExecArray | null;
-    while ((m = assignRe.exec(trimmed)) !== null) {
+    while ((m = assignRe.exec(strippedLine)) !== null) {
       const key = m[1];
       const val = stripSurroundingQuotes(m[2]);
       if (isSecretKey(key) && val && !isSafeSecretFieldValue(val)) {
