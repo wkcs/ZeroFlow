@@ -1,17 +1,19 @@
 //! 统一主机配置持久化（`~/.zeroflow/hosts.json`）、旧 `remotes.json` 幂等迁移与 `SecretVault` 凭据管理。
 //!
 //! 安全与可靠性约束：
-//! - `hosts.json` 采用同目录随机临时文件 + `sync_all` + 原子 `rename` 写盘（Unix 权限 `0600`）；
+//! - 进程内按规范化 `data_dir` 键控互斥锁 + 跨进程 `.hosts.lock` 文件锁保护读改写，避免多实例丢失更新；
+//! - 严格区分 `hosts.json` 不存在（`ErrorKind::NotFound`）与损坏/符号链接/权限错误：写入路径 fail-closed，
+//!   绝不用空列表静默覆盖损坏配置；仅在 `hosts.json` 确实不存在时触发旧 `remotes.json` 幂等迁移；
+//! - `hosts.json` 采用同目录随机临时文件 + `sync_all` + 原子 `rename` 写盘（Unix 权限 `0600`），
+//!   Windows 遇到临时共享冲突仅有限重试 `rename`，绝不预先删除原 `hosts.json`；
 //! - 已配对主机的 `device_token` 统一经 `SecretVault` AES-256-GCM 加密存放于 `<data_dir>/secrets/`，
-//!   `hosts.json` 仅保存不透明引用 `vault:remote:pair:<host_id>:token`，严禁任何明文令牌落盘；
-//! - 删除主机时同步清理其保险箱密钥；
-//! - 首次加载若 `hosts.json` 不存在且旧 `remotes.json` 存在，自动幂等迁移并保留旧文件作为只读备份。
+//!   `hosts.json` 仅保存 `vault:remote:pair:<host_id>:token` 引用，读写与删除均严格限定在 `remote:pair:` 命名空间。
 
-use std::collections::HashSet;
-use std::fs;
-use std::io::Write;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -19,11 +21,25 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zf_vault::{SecretVault, VAULT_SECRET_PREFIX};
 
-use crate::model::{HostConfigInput, HostKind, HostRecord, LOCAL_HOST_ID};
+use crate::model::{HostConfigInput, HostKind, HostRecord, PortForwardRule, LOCAL_HOST_ID};
 
 const HOSTS_FILE_SCHEMA: u32 = 2;
 const HOSTS_FILE_NAME: &str = "hosts.json";
+const HOSTS_LOCK_FILE: &str = ".hosts.lock";
 const LEGACY_REMOTES_FILE_NAME: &str = "remotes.json";
+const PAIRED_TOKEN_VAULT_PREFIX: &str = "remote:pair:";
+
+/// 进程内按规范化数据目录键控的互斥锁，防止多个 `HostConfigStore` 实例并发丢失更新。
+static HOSTS_LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+/// 常驻锁文件句柄；始终先持有进程内目录锁，再持有跨进程文件锁。
+struct HostsFileLock(fs::File);
+
+impl Drop for HostsFileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HostsFile {
@@ -139,26 +155,40 @@ impl From<LegacyRemoteProfile> for HostRecord {
 
 /// 生成已配对主机设备令牌在 `SecretVault` 中的标准键名。
 pub fn paired_token_vault_key(host_id: &str) -> String {
-    format!("remote:pair:{host_id}:token")
+    format!("{PAIRED_TOKEN_VAULT_PREFIX}{host_id}:token")
+}
+
+/// 严格解析属于 `vault:remote:pair:` 命名空间的保险箱键名。
+fn extract_paired_vault_key(credential_ref: &str) -> Option<&str> {
+    let vault_key = credential_ref.trim().strip_prefix(VAULT_SECRET_PREFIX)?;
+    if vault_key.starts_with(PAIRED_TOKEN_VAULT_PREFIX)
+        && vault_key.len() > PAIRED_TOKEN_VAULT_PREFIX.len()
+    {
+        Some(vault_key)
+    } else {
+        None
+    }
 }
 
 /// 统一主机配置与加密凭据存储。
 #[derive(Clone)]
 pub struct HostConfigStore {
+    data_dir: PathBuf,
     hosts_path: PathBuf,
     legacy_path: PathBuf,
+    lock_path: PathBuf,
     vault: SecretVault,
-    lock: Arc<Mutex<()>>,
 }
 
 impl HostConfigStore {
     /// 在指定 ZeroFlow 数据目录下创建配置存储实例（默认 `~/.zeroflow`）。
     pub fn new(data_dir: &Path) -> Self {
         Self {
+            data_dir: data_dir.to_path_buf(),
             hosts_path: data_dir.join(HOSTS_FILE_NAME),
             legacy_path: data_dir.join(LEGACY_REMOTES_FILE_NAME),
+            lock_path: data_dir.join(HOSTS_LOCK_FILE),
             vault: SecretVault::new(data_dir.join("secrets")),
-            lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -172,19 +202,139 @@ impl HostConfigStore {
         &self.legacy_path
     }
 
+    fn dir_lock(&self) -> Arc<Mutex<()>> {
+        let key = fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
+        let map = HOSTS_LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// 检查末级数据目录（不创建目录，仅拒绝末级为符号链接或非目录）。
+    fn inspect_existing_data_dir(&self) -> Result<bool> {
+        match fs::symlink_metadata(&self.data_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(anyhow!(
+                        "拒绝使用符号链接作为主机配置目录 `{}`",
+                        self.data_dir.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(anyhow!(
+                        "主机配置路径 `{}` 不是目录",
+                        self.data_dir.display()
+                    ));
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow!(
+                "检查主机配置目录 `{}` 失败: {e}",
+                self.data_dir.display()
+            )),
+        }
+    }
+
+    fn ensure_data_dir(&self) -> Result<()> {
+        if !self.inspect_existing_data_dir()? {
+            fs::create_dir_all(&self.data_dir)
+                .map_err(|e| anyhow!("创建主机配置目录 `{}` 失败: {e}", self.data_dir.display()))?;
+        }
+        Ok(())
+    }
+
+    fn inspect_regular_file(path: &Path, label: &str) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(anyhow!("拒绝访问符号链接{label} `{}`", path.display()));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(anyhow!("拒绝访问非普通文件{label} `{}`", path.display()));
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow!("检查{label} `{}` 失败: {e}", path.display())),
+        }
+    }
+
+    fn lock_for_write(&self) -> Result<HostsFileLock> {
+        self.ensure_data_dir()?;
+        Self::inspect_regular_file(&self.lock_path, "主机配置锁文件")?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&self.lock_path)
+            .map_err(|e| anyhow!("打开主机配置锁文件 `{}` 失败: {e}", self.lock_path.display()))?;
+        file.lock()
+            .map_err(|e| anyhow!("获取主机配置独占锁 `{}` 失败: {e}", self.lock_path.display()))?;
+        Ok(HostsFileLock(file))
+    }
+
+    /// 读取路径不补建锁文件或数据目录，仅在锁文件已存在时加共享锁。
+    fn lock_for_read(&self) -> Result<Option<HostsFileLock>> {
+        if !self.inspect_existing_data_dir()? {
+            return Ok(None);
+        }
+        if !Self::inspect_regular_file(&self.lock_path, "主机配置锁文件")? {
+            return Ok(None);
+        }
+        let file = fs::File::open(&self.lock_path).map_err(|e| {
+            anyhow!(
+                "只读打开主机配置锁文件 `{}` 失败: {e}",
+                self.lock_path.display()
+            )
+        })?;
+        file.lock_shared().map_err(|e| {
+            anyhow!(
+                "获取主机配置共享锁 `{}` 失败: {e}",
+                self.lock_path.display()
+            )
+        })?;
+        Ok(Some(HostsFileLock(file)))
+    }
+
     /// 列出全部已保存的远程主机记录（首次加载时自动幂等迁移旧 `remotes.json`）。
     pub fn list(&self) -> Vec<HostRecord> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.load_or_migrate_locked().hosts
+        self.read_for_query().map(|f| f.hosts).unwrap_or_default()
     }
 
     /// 按主机 ID 查询单条记录。
     pub fn get(&self, id: &str) -> Option<HostRecord> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.load_or_migrate_locked()
-            .hosts
-            .into_iter()
-            .find(|h| h.id == id)
+        self.read_for_query()
+            .ok()
+            .and_then(|f| f.hosts.into_iter().find(|h| h.id == id))
+    }
+
+    fn read_for_query(&self) -> Result<HostsFile> {
+        let lock = self.dir_lock();
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.inspect_existing_data_dir()? {
+            return Ok(HostsFile::default());
+        }
+
+        // 先尝试共享锁读取已有 hosts.json；若缺失且存在旧 remotes.json，再切独占锁执行一次性迁移
+        let file_lock = self.lock_for_read()?;
+        if Self::inspect_regular_file(&self.hosts_path, "主机配置文件")? {
+            return self.read_hosts_file_strict();
+        }
+        let has_legacy = Self::inspect_regular_file(&self.legacy_path, "旧版远程配置文件")?;
+        if !has_legacy {
+            return Ok(HostsFile::default());
+        }
+        drop(file_lock);
+
+        let _write_lock = self.lock_for_write()?;
+        self.load_or_migrate_locked(true)
     }
 
     /// 保存或更新 SSH / WSL 主机配置（拒绝 `local` 与 `paired` 类型覆盖）。
@@ -193,8 +343,10 @@ impl HostConfigStore {
             return Err(anyhow!("仅支持通过本接口保存 SSH 或 WSL 主机配置"));
         }
 
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut data = self.load_or_migrate_locked();
+        let lock = self.dir_lock();
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = self.lock_for_write()?;
+        let mut data = self.load_or_migrate_locked(true)?;
         let now = Utc::now().to_rfc3339();
 
         let id = input
@@ -226,7 +378,9 @@ impl HostConfigStore {
             });
 
         if id == LOCAL_HOST_ID || id.ends_with(':') {
-            return Err(anyhow!("主机地址或标识不能为空，且不能使用保留 ID `{LOCAL_HOST_ID}`"));
+            return Err(anyhow!(
+                "主机地址或标识不能为空，且不能使用保留 ID `{LOCAL_HOST_ID}`"
+            ));
         }
 
         let existing = data.hosts.iter().find(|h| h.id == id).cloned();
@@ -317,8 +471,10 @@ impl HostConfigStore {
             return Err(anyhow!("配对设备令牌不能为空"));
         }
 
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut data = self.load_or_migrate_locked();
+        let lock = self.dir_lock();
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = self.lock_for_write()?;
+        let mut data = self.load_or_migrate_locked(true)?;
         let now = Utc::now().to_rfc3339();
 
         let id = if record.id.trim().is_empty() {
@@ -339,9 +495,7 @@ impl HostConfigStore {
         let existing = data.hosts.iter().find(|h| h.id == id).cloned();
         if let Some(ref prev) = existing {
             if prev.kind != HostKind::Paired {
-                return Err(anyhow!(
-                    "主机 `{id}` 已存在且不是配对主机，拒绝覆盖"
-                ));
+                return Err(anyhow!("主机 `{id}` 已存在且不是配对主机，拒绝覆盖"));
             }
         }
 
@@ -362,7 +516,8 @@ impl HostConfigStore {
             record.name.trim().to_string()
         };
         record.pair_instance_id = clean_opt(record.pair_instance_id);
-        record.pair_spki_sha256 = clean_opt(record.pair_spki_sha256).map(|s| s.to_ascii_lowercase());
+        record.pair_spki_sha256 =
+            clean_opt(record.pair_spki_sha256).map(|s| s.to_ascii_lowercase());
         record.pair_device_id = clean_opt(record.pair_device_id);
         record.pair_addrs = record
             .pair_addrs
@@ -405,19 +560,18 @@ impl HostConfigStore {
         Ok(record)
     }
 
-    /// 读取并解密指定配对主机的设备令牌；主机不存在或未绑定保险箱密钥时返回 `Ok(None)`。
+    /// 读取并解密指定配对主机的设备令牌（仅允许 `vault:remote:pair:` 命名空间引用）。
     pub fn get_paired_token(&self, host_id: &str) -> Result<Option<String>> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let data = self.load_or_migrate_locked();
+        let data = self.read_for_query()?;
         let Some(host) = data.hosts.into_iter().find(|h| h.id == host_id) else {
             return Ok(None);
         };
         let Some(ref_str) = host.credential_ref else {
             return Ok(None);
         };
-        let Some(vault_key) = ref_str.trim().strip_prefix(VAULT_SECRET_PREFIX) else {
+        let Some(vault_key) = extract_paired_vault_key(&ref_str) else {
             return Err(anyhow!(
-                "主机 `{host_id}` 的凭据引用不是受支持的保险箱引用，已拒绝读取"
+                "主机 `{host_id}` 的凭据引用不在受允许的 `vault:{PAIRED_TOKEN_VAULT_PREFIX}` 命名空间内，已拒绝读取"
             ));
         };
         self.vault
@@ -425,54 +579,62 @@ impl HostConfigStore {
             .map_err(|e| anyhow!("从密钥保险箱解密主机 `{host_id}` 令牌失败: {e}"))
     }
 
-    /// 删除指定主机记录，并同步清理其在 `SecretVault` 中的设备令牌密钥。
+    /// 删除指定主机记录；仅在删除配对主机或携带 `remote:pair:` 引用时清理对应保险箱密钥。
     pub fn delete(&self, id: &str) -> Result<()> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut data = self.load_or_migrate_locked();
-        let removed_creds: Vec<String> = data
-            .hosts
-            .iter()
-            .filter(|h| h.id == id)
-            .filter_map(|h| h.credential_ref.clone())
-            .collect();
-        let had_record = !removed_creds.is_empty() || data.hosts.iter().any(|h| h.id == id);
+        let lock = self.dir_lock();
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = self.lock_for_write()?;
+        let mut data = self.load_or_migrate_locked(true)?;
 
-        if had_record {
-            data.hosts.retain(|h| h.id != id);
-            // 先提交 hosts.json 移除记录，再删除保险箱密钥，避免半途失败产生悬空引用
-            self.write_file_locked(&data)?;
-        }
-
+        let mut should_clean_vault = false;
         let mut keys_to_delete: HashSet<String> = HashSet::new();
-        for ref_str in removed_creds {
-            if let Some(key) = ref_str.trim().strip_prefix(VAULT_SECRET_PREFIX) {
-                if !key.trim().is_empty() {
-                    keys_to_delete.insert(key.trim().to_string());
+        let mut had_record = false;
+
+        for host in &data.hosts {
+            if host.id == id {
+                had_record = true;
+                if host.kind == HostKind::Paired {
+                    should_clean_vault = true;
+                }
+                if let Some(ref ref_str) = host.credential_ref {
+                    if let Some(key) = extract_paired_vault_key(ref_str) {
+                        should_clean_vault = true;
+                        keys_to_delete.insert(key.to_string());
+                    }
                 }
             }
         }
-        if self.vault.dir().exists() {
-            keys_to_delete.insert(paired_token_vault_key(id));
+
+        if had_record {
+            data.hosts.retain(|h| h.id != id);
+            // 先原子提交 hosts.json 移除记录，再删除保险箱密钥，避免半途失败产生悬空引用
+            self.write_file_locked(&data)?;
         }
 
-        for key in keys_to_delete {
-            self.vault
-                .delete(&key)
-                .map_err(|e| anyhow!("清理主机 `{id}` 的保险箱密钥 `{key}` 失败: {e}"))?;
+        if should_clean_vault && self.vault.dir().exists() {
+            keys_to_delete.insert(paired_token_vault_key(id));
+            for key in keys_to_delete {
+                self.vault
+                    .delete(&key)
+                    .map_err(|e| anyhow!("清理主机 `{id}` 的保险箱密钥 `{key}` 失败: {e}"))?;
+            }
         }
         Ok(())
     }
 
-    /// 更新主机最近一次成功连接时间戳。
-    pub fn mark_connected(&self, id: &str) {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut data = self.load_or_migrate_locked();
+    /// 更新主机最近一次成功连接时间戳（配置文件损坏或异常时 fail-closed 返回错误）。
+    pub fn mark_connected(&self, id: &str) -> Result<()> {
+        let lock = self.dir_lock();
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = self.lock_for_write()?;
+        let mut data = self.load_or_migrate_locked(true)?;
         if let Some(host) = data.hosts.iter_mut().find(|h| h.id == id) {
             let now = Utc::now().to_rfc3339();
             host.last_connected_at = Some(now.clone());
             host.updated_at = now;
-            let _ = self.write_file_locked(&data);
+            self.write_file_locked(&data)?;
         }
+        Ok(())
     }
 
     /// 更新配对主机最近一次成功连通的地址，供后续重连优先尝试。
@@ -481,8 +643,10 @@ impl HostConfigStore {
         if trimmed.is_empty() {
             return Err(anyhow!("可达地址不能为空"));
         }
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut data = self.load_or_migrate_locked();
+        let lock = self.dir_lock();
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = self.lock_for_write()?;
+        let mut data = self.load_or_migrate_locked(true)?;
         let Some(host) = data.hosts.iter_mut().find(|h| h.id == id) else {
             return Err(anyhow!("未找到主机 `{id}`"));
         };
@@ -494,43 +658,95 @@ impl HostConfigStore {
         self.write_file_locked(&data)
     }
 
-    fn load_or_migrate_locked(&self) -> HostsFile {
-        if self.hosts_path.is_file() {
-            return fs::read_to_string(&self.hosts_path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<HostsFile>(&raw).ok())
-                .unwrap_or_default();
+    /// 整体替换指定主机的端口转发规则列表（传空 Vec 可清空全部规则）。
+    pub fn update_port_forwards(
+        &self,
+        host_id: &str,
+        forwards: Vec<PortForwardRule>,
+    ) -> Result<HostRecord, String> {
+        let lock = self.dir_lock();
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = self.lock_for_write().map_err(|e| e.to_string())?;
+        let mut data = self.load_or_migrate_locked(true).map_err(|e| e.to_string())?;
+        let Some(host) = data.hosts.iter_mut().find(|h| h.id == host_id) else {
+            return Err(format!("未找到主机 `{host_id}`"));
+        };
+        host.port_forwards = forwards;
+        host.updated_at = Utc::now().to_rfc3339();
+        let updated = host.clone();
+        self.write_file_locked(&data).map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
+    fn read_hosts_file_strict(&self) -> Result<HostsFile> {
+        let raw = fs::read_to_string(&self.hosts_path).map_err(|e| {
+            anyhow!(
+                "读取主机配置文件 `{}` 失败: {e}",
+                self.hosts_path.display()
+            )
+        })?;
+        serde_json::from_str::<HostsFile>(&raw).map_err(|e| {
+            anyhow!(
+                "解析主机配置文件 `{}` 失败（拒绝覆盖损坏文件）: {e}",
+                self.hosts_path.display()
+            )
+        })
+    }
+
+    /// 严格加载 `hosts.json`；仅在其确实不存在（`NotFound`）时尝试幂等迁移旧 `remotes.json`。
+    fn load_or_migrate_locked(&self, persist_migration: bool) -> Result<HostsFile> {
+        if Self::inspect_regular_file(&self.hosts_path, "主机配置文件")? {
+            return self.read_hosts_file_strict();
         }
-        if self.legacy_path.is_file() {
-            if let Ok(raw) = fs::read_to_string(&self.legacy_path) {
-                if let Ok(legacy) = serde_json::from_str::<LegacyRemotesFile>(&raw) {
-                    let mut seen = HashSet::new();
-                    let mut hosts = Vec::with_capacity(legacy.profiles.len());
-                    for profile in legacy.profiles {
-                        if seen.insert(profile.id.clone()) {
-                            hosts.push(HostRecord::from(profile));
-                        }
-                    }
-                    let migrated = HostsFile {
-                        schema: HOSTS_FILE_SCHEMA,
-                        hosts,
-                    };
-                    // 原子写入 hosts.json 并保留原 remotes.json 作为只读降级备份
-                    let _ = self.write_file_locked(&migrated);
-                    return migrated;
-                }
+        if !Self::inspect_regular_file(&self.legacy_path, "旧版远程配置文件")? {
+            return Ok(HostsFile::default());
+        }
+
+        let raw = fs::read_to_string(&self.legacy_path).map_err(|e| {
+            anyhow!(
+                "读取旧版远程配置文件 `{}` 失败: {e}",
+                self.legacy_path.display()
+            )
+        })?;
+        let legacy = serde_json::from_str::<LegacyRemotesFile>(&raw).map_err(|e| {
+            anyhow!(
+                "解析旧版远程配置文件 `{}` 失败: {e}",
+                self.legacy_path.display()
+            )
+        })?;
+
+        let mut seen = HashSet::new();
+        let mut hosts = Vec::with_capacity(legacy.profiles.len());
+        for profile in legacy.profiles {
+            if seen.insert(profile.id.clone()) {
+                hosts.push(HostRecord::from(profile));
             }
         }
-        HostsFile::default()
+        let migrated = HostsFile {
+            schema: HOSTS_FILE_SCHEMA,
+            hosts,
+        };
+        if persist_migration {
+            // 原子写入 hosts.json 并保留原 remotes.json 作为只读降级备份
+            self.write_file_locked(&migrated)?;
+        }
+        Ok(migrated)
     }
 
     fn write_file_locked(&self, data: &HostsFile) -> Result<()> {
+        let _ = Self::inspect_regular_file(&self.hosts_path, "主机配置文件")?;
         let body = serde_json::to_vec_pretty(data)?;
         write_file_atomic(&self.hosts_path, &body)
     }
 }
 
-/// 原子写盘（Unix 创建临时文件时即限定 `0600` 权限，避免权限竞态窗口）。
+/// 判断 Windows `fs::rename` 错误是否属于短暂共享/锁定冲突。
+#[cfg(windows)]
+fn is_transient_windows_rename_error(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// 原子写盘（Unix 创建临时文件时即限定 `0600` 权限；Windows 有限重试 `rename`，绝不先删除原文件）。
 fn write_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -545,7 +761,7 @@ fn write_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
         Uuid::new_v4().simple()
     ));
 
-    let mut opts = fs::OpenOptions::new();
+    let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
     {
@@ -571,18 +787,37 @@ fn write_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
     }
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        #[cfg(windows)]
-        {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-                if fs::rename(&tmp_path, path).is_ok() {
-                    return Ok(());
+    #[cfg(windows)]
+    {
+        // Rust 在 Windows 上已使用 MoveFileExW(MOVEFILE_REPLACE_EXISTING) 原子替换；
+        // 遇到杀软/索引短暂占用时最多重试 5 次，耗尽仅清理临时文件，严禁删除原 hosts.json。
+        const RETRY_DELAYS_MS: [u64; 5] = [10, 15, 20, 25, 30];
+        let mut rename_result = fs::rename(&tmp_path, path);
+        if let Err(ref first_err) = rename_result {
+            if is_transient_windows_rename_error(first_err) {
+                for delay_ms in RETRY_DELAYS_MS {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    rename_result = fs::rename(&tmp_path, path);
+                    match &rename_result {
+                        Ok(()) => break,
+                        Err(e) if is_transient_windows_rename_error(e) => continue,
+                        Err(_) => break,
+                    }
                 }
             }
         }
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
+        if let Err(err) = rename_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
     }
 
     #[cfg(unix)]
@@ -603,6 +838,28 @@ fn clean_opt(v: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_ssh_input(host: &str) -> HostConfigInput {
+        HostConfigInput {
+            id: None,
+            kind: HostKind::Ssh,
+            name: host.to_string(),
+            ssh_host: Some(host.to_string()),
+            ssh_user: Some("nick".to_string()),
+            ssh_port: Some(22),
+            ssh_identity_file: None,
+            ssh_proxy_jump: None,
+            ssh_extra_args: Vec::new(),
+            wsl_distro: None,
+            wsl_user: None,
+            remote_binary_path: None,
+            local_server_binary: None,
+            remote_data_dir: None,
+            default_workspace_path: None,
+            bootstrap_command: None,
+            port_forwards: None,
+        }
+    }
 
     #[test]
     fn migrates_legacy_remotes_json_idempotently_and_keeps_backup() {
@@ -740,7 +997,7 @@ mod tests {
         store
             .update_last_reachable_addr(&saved.id, "100.64.0.5:17860")
             .unwrap();
-        store.mark_connected(&saved.id);
+        store.mark_connected(&saved.id).unwrap();
         let refreshed = store.get(&saved.id).unwrap();
         assert_eq!(
             refreshed.last_reachable_addr.as_deref(),
@@ -764,23 +1021,8 @@ mod tests {
         let store = HostConfigStore::new(dir.path());
 
         let rejected_local = HostConfigInput {
-            id: None,
             kind: HostKind::Local,
-            name: "local".into(),
-            ssh_host: None,
-            ssh_user: None,
-            ssh_port: None,
-            ssh_identity_file: None,
-            ssh_proxy_jump: None,
-            ssh_extra_args: Vec::new(),
-            wsl_distro: None,
-            wsl_user: None,
-            remote_binary_path: None,
-            local_server_binary: None,
-            remote_data_dir: None,
-            default_workspace_path: None,
-            bootstrap_command: None,
-            port_forwards: None,
+            ..sample_ssh_input("local")
         };
         assert!(store.save_ssh_or_wsl(rejected_local).is_err());
 
@@ -802,7 +1044,7 @@ mod tests {
                 remote_data_dir: None,
                 default_workspace_path: None,
                 bootstrap_command: None,
-                port_forwards: Some(vec![crate::model::PortForwardRule {
+                port_forwards: Some(vec![PortForwardRule {
                     id: "fwd-1".into(),
                     remote_port: 3000,
                     local_port: 13000,
@@ -841,24 +1083,154 @@ mod tests {
         assert_eq!(updated.port_forwards.len(), 1);
         assert_eq!(updated.port_forwards[0].id, "fwd-1");
         assert_eq!(updated.created_at, first.created_at);
+
+        // 通过 update_port_forwards 更新并清空全部规则
+        let with_new = store
+            .update_port_forwards(
+                &first.id,
+                vec![PortForwardRule {
+                    id: "fwd-2".into(),
+                    remote_port: 8080,
+                    local_port: 0,
+                    label: None,
+                    auto_restore: false,
+                    created_at: None,
+                }],
+            )
+            .unwrap();
+        assert_eq!(with_new.port_forwards.len(), 1);
+        assert_eq!(with_new.port_forwards[0].id, "fwd-2");
+
+        let cleared = store.update_port_forwards(&first.id, Vec::new()).unwrap();
+        assert!(cleared.port_forwards.is_empty());
+        assert!(store.get(&first.id).unwrap().port_forwards.is_empty());
+        assert!(store.update_port_forwards("ssh:missing", Vec::new()).is_err());
+
+        // 删除 SSH 主机不应创建 secrets/ 目录
+        store.delete(&first.id).unwrap();
+        assert!(!dir.path().join("secrets").exists());
     }
 
     #[test]
-    fn get_paired_token_rejects_non_vault_credential_ref() {
+    fn corrupted_hosts_json_fails_closed_without_overwriting() {
         let dir = tempfile::tempdir().unwrap();
+        let store = HostConfigStore::new(dir.path());
+        let corrupted = "{ invalid json !!!";
+        fs::write(store.hosts_path(), corrupted).unwrap();
+        // 即使存在旧 remotes.json，也绝不能在 hosts.json 损坏时回退迁移覆盖
+        fs::write(
+            store.legacy_path(),
+            r#"{"schema":1,"profiles":[]}"#,
+        )
+        .unwrap();
+
+        assert!(store.save_ssh_or_wsl(sample_ssh_input("10.0.0.5")).is_err());
+        assert!(store.delete("ssh:10.0.0.5").is_err());
+        assert!(store.mark_connected("ssh:10.0.0.5").is_err());
+        assert!(store
+            .update_last_reachable_addr("ssh:10.0.0.5", "10.0.0.5:17860")
+            .is_err());
+        assert!(store.update_port_forwards("ssh:10.0.0.5", Vec::new()).is_err());
+
+        // 原损坏文件必须原封不动保留
+        assert_eq!(fs::read_to_string(store.hosts_path()).unwrap(), corrupted);
+    }
+
+    #[test]
+    fn credential_ref_is_restricted_to_remote_pair_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SecretVault::new(dir.path().join("secrets"));
+        vault
+            .set("channel:feishu:app_secret", "feishu_secret_must_survive")
+            .unwrap();
+
         let store = HostConfigStore::new(dir.path());
         let forged = serde_json::json!({
             "schema": 2,
-            "hosts": [{
-                "id": "pair:bad",
-                "kind": "paired",
-                "name": "Bad",
-                "credential_ref": "plaintext_token_smuggled",
-                "created_at": "2027-01-01T00:00:00Z",
-                "updated_at": "2027-01-01T00:00:00Z"
-            }]
+            "hosts": [
+                {
+                    "id": "pair:plain",
+                    "kind": "paired",
+                    "name": "Plain",
+                    "credential_ref": "plaintext_token_smuggled",
+                    "created_at": "2027-01-01T00:00:00Z",
+                    "updated_at": "2027-01-01T00:00:00Z"
+                },
+                {
+                    "id": "pair:cross-ns",
+                    "kind": "paired",
+                    "name": "CrossNs",
+                    "credential_ref": "vault:channel:feishu:app_secret",
+                    "created_at": "2027-01-01T00:00:00Z",
+                    "updated_at": "2027-01-01T00:00:00Z"
+                }
+            ]
         });
         fs::write(store.hosts_path(), serde_json::to_string(&forged).unwrap()).unwrap();
-        assert!(store.get_paired_token("pair:bad").is_err());
+
+        // 非 vault: 与越权命名空间引用都必须被拒绝读取
+        assert!(store.get_paired_token("pair:plain").is_err());
+        assert!(store.get_paired_token("pair:cross-ns").is_err());
+
+        // 删除篡改的主机记录绝不能误删无关的飞书密钥
+        store.delete("pair:cross-ns").unwrap();
+        assert_eq!(
+            vault.get("channel:feishu:app_secret").unwrap().as_deref(),
+            Some("feishu_secret_must_survive")
+        );
+    }
+
+    #[test]
+    fn separate_store_instances_preserve_all_concurrent_updates() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let dir = tempfile::tempdir().unwrap();
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let handles: Vec<_> = (0..threads)
+            .map(|i| {
+                let b = barrier.clone();
+                let path = dir.path().to_path_buf();
+                thread::spawn(move || {
+                    // 每个线程独立构造 HostConfigStore 实例，验证按路径键控锁 + 文件锁生效
+                    let store = HostConfigStore::new(&path);
+                    b.wait();
+                    let host = format!("node-{i}.internal");
+                    store.save_ssh_or_wsl(sample_ssh_input(&host)).unwrap();
+                    format!("ssh:{host}")
+                })
+            })
+            .collect();
+
+        let expected: HashSet<String> = handles
+            .into_iter()
+            .map(|h| h.join().expect("并发保存线程不应 panic"))
+            .collect();
+
+        let store = HostConfigStore::new(dir.path());
+        let actual: HashSet<String> = store.list().into_iter().map(|h| h.id).collect();
+        assert_eq!(actual, expected, "检测到并发写入丢失更新");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_hosts_file_and_lock_file() {
+        use std::os::unix::fs::symlink;
+
+        let dir1 = tempfile::tempdir().unwrap();
+        let real = dir1.path().join("real.json");
+        fs::write(&real, r#"{"schema":2,"hosts":[]}"#).unwrap();
+        symlink(&real, dir1.path().join("hosts.json")).unwrap();
+        let store1 = HostConfigStore::new(dir1.path());
+        assert!(store1.save_ssh_or_wsl(sample_ssh_input("10.0.0.1")).is_err());
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let lock_target = dir2.path().join("external.lock");
+        fs::write(&lock_target, b"decoy").unwrap();
+        symlink(&lock_target, dir2.path().join(".hosts.lock")).unwrap();
+        let store2 = HostConfigStore::new(dir2.path());
+        assert!(store2.save_ssh_or_wsl(sample_ssh_input("10.0.0.2")).is_err());
     }
 }

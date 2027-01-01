@@ -1,7 +1,8 @@
 //! 统一远程主机模型、配对链接编解码、连接状态机与端口转发 DTO。
 
+use std::collections::HashSet;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::str::FromStr;
 
 use chrono::Utc;
@@ -280,7 +281,11 @@ impl PairingUri {
         let rest = trimmed
             .strip_prefix("zf://pair?")
             .ok_or_else(|| "配对链接协议非法，必须以 zf://pair? 开头".to_string())?;
+        if rest.contains('#') {
+            return Err("配对链接不能包含未编码的片段标识符（#）".to_string());
+        }
 
+        let mut seen_keys = HashSet::new();
         let mut version: Option<u32> = None;
         let mut instance_id: Option<String> = None;
         let mut name: Option<String> = None;
@@ -297,6 +302,9 @@ impl PairingUri {
                 .split_once('=')
                 .ok_or_else(|| format!("配对链接参数格式不合法: `{pair}`"))?;
             let key = percent_decode_query_value(k_raw)?;
+            if !seen_keys.insert(key.clone()) {
+                return Err(format!("配对链接存在重复参数: `{key}`"));
+            }
             let val = percent_decode_query_value(v_raw)?;
             match key.as_str() {
                 "v" => {
@@ -312,6 +320,10 @@ impl PairingUri {
                 "code" => code = Some(val),
                 "addrs" => addrs_raw = Some(val),
                 "url" => {
+                    // 先检查控制字符再 trim，防止 %0A / %0D 等被静默剥离
+                    if val.chars().any(char::is_control) {
+                        return Err("配对链接中的反代地址（url）不能包含控制字符".to_string());
+                    }
                     let u = val.trim().to_string();
                     if !u.is_empty() {
                         url = Some(u);
@@ -328,10 +340,14 @@ impl PairingUri {
             return Err(format!("不支持的配对链接协议版本: v={version}"));
         }
 
-        let instance_id = instance_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "配对链接缺少实例 ID（id）".to_string())?;
+        let raw_instance_id = instance_id.ok_or_else(|| "配对链接缺少实例 ID（id）".to_string())?;
+        if raw_instance_id.chars().any(char::is_control) {
+            return Err("配对链接中的实例 ID（id）不能包含控制字符".to_string());
+        }
+        let instance_id = raw_instance_id.trim().to_string();
+        if instance_id.is_empty() {
+            return Err("配对链接缺少实例 ID（id）".to_string());
+        }
 
         let fp = spki_sha256
             .map(|s| s.trim().to_ascii_lowercase())
@@ -341,10 +357,14 @@ impl PairingUri {
             return Err("配对链接中的证书 SPKI 指纹（fp）必须是 64 位十六进制 SHA-256".to_string());
         }
 
-        let code = code
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "配对链接缺少一次性配对码（code）".to_string())?;
+        let raw_code = code.ok_or_else(|| "配对链接缺少一次性配对码（code）".to_string())?;
+        if raw_code.chars().any(char::is_control) {
+            return Err("配对链接中的配对码（code）不能包含控制字符".to_string());
+        }
+        let code = raw_code.trim().to_string();
+        if code.is_empty() {
+            return Err("配对链接缺少一次性配对码（code）".to_string());
+        }
 
         let name = name
             .map(|s| s.trim().to_string())
@@ -367,8 +387,16 @@ impl PairingUri {
             if !u.starts_with("wss://") {
                 return Err("配对链接中的反代地址（url）必须以 wss:// 开头".to_string());
             }
-            if u.chars().any(char::is_whitespace) || u.len() <= "wss://".len() {
-                return Err("配对链接中的反代地址（url）格式不合法".to_string());
+            if u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err("配对链接中的反代地址（url）不能包含空白或控制字符".to_string());
+            }
+            let after_scheme = &u["wss://".len()..];
+            let authority = after_scheme
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default();
+            if authority.is_empty() {
+                return Err("配对链接中的反代地址（url）缺少主机名".to_string());
             }
         }
 
@@ -464,28 +492,57 @@ fn from_hex_digit(b: u8) -> Option<u8> {
     }
 }
 
-/// 校验单个 `addrs` 条目：支持 `IPv4:port`、方括号 `[IPv6]:port` 与 `host:port`（端口需在 `1..=65535`）。
+/// 严格校验端口号字符串：必须为无前导零纯 ASCII 数字且位于 `1..=65535`。
+fn parse_strict_port(port_str: &str, addr: &str) -> Result<u16, String> {
+    if port_str.is_empty()
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+        || port_str.starts_with('0')
+    {
+        return Err(format!("配对地址端口格式不合法: `{addr}`"));
+    }
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|_| format!("配对地址端口超出范围: `{addr}`"))?;
+    if port == 0 {
+        return Err(format!("配对地址端口不能为 0: `{addr}`"));
+    }
+    Ok(port)
+}
+
+/// 严格校验 ASCII 主机名（RFC 1123 子集，拒绝任何 URL/查询分隔符与非法标签）。
+fn is_valid_ascii_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.iter().all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit())) {
+        // 纯数字点分地址必须通过 IPv4 解析，拦截 999.999.999.999 等伪地址
+        return Ipv4Addr::from_str(host).is_ok();
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// 校验单个 `addrs` 条目：严格支持 `IPv4:port`、`[IPv6]:port` 与 ASCII `hostname:port`。
 fn validate_pair_addr(addr: &str) -> Result<(), String> {
-    if let Ok(sock) = SocketAddr::from_str(addr) {
+    if addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("配对地址不能包含空白或控制字符: `{addr}`"));
+    }
+    if addr.starts_with('[') {
+        let Some((_host_part, port_str)) = addr.rsplit_once("]:") else {
+            return Err(format!("IPv6 配对地址格式不合法（应为 [addr]:port）: `{addr}`"));
+        };
+        parse_strict_port(port_str, addr)?;
+        let sock = SocketAddrV6::from_str(addr)
+            .map_err(|_| format!("IPv6 配对地址字面量不合法: `{addr}`"))?;
         if sock.port() == 0 {
-            return Err(format!("配对地址端口不能为 0: `{addr}`"));
-        }
-        return Ok(());
-    }
-    if addr.chars().any(char::is_whitespace) {
-        return Err(format!("配对地址不能包含空白字符: `{addr}`"));
-    }
-    if let Some(rest) = addr.strip_prefix('[') {
-        let (host, port_str) = rest
-            .split_once("]:")
-            .ok_or_else(|| format!("IPv6 配对地址格式不合法（应为 [addr]:port）: `{addr}`"))?;
-        if host.is_empty() {
-            return Err(format!("配对地址主机部分不能为空: `{addr}`"));
-        }
-        let port = port_str
-            .parse::<u16>()
-            .map_err(|_| format!("配对地址端口不合法: `{addr}`"))?;
-        if port == 0 {
             return Err(format!("配对地址端口不能为 0: `{addr}`"));
         }
         return Ok(());
@@ -496,13 +553,15 @@ fn validate_pair_addr(addr: &str) -> Result<(), String> {
     if host.is_empty() || host.contains(':') {
         return Err(format!("配对地址格式不合法（IPv6 请使用 [addr]:port）: `{addr}`"));
     }
-    let port = port_str
-        .parse::<u16>()
-        .map_err(|_| format!("配对地址端口不合法: `{addr}`"))?;
-    if port == 0 {
-        return Err(format!("配对地址端口不能为 0: `{addr}`"));
+    parse_strict_port(port_str, addr)?;
+    if Ipv4Addr::from_str(host).is_ok() || is_valid_ascii_hostname(host) {
+        return Ok(());
     }
-    Ok(())
+    // 兜底保留标准 SocketAddr 检查以兼容极端合法格式
+    if let Ok(SocketAddr::V4(_)) = SocketAddr::from_str(addr) {
+        return Ok(());
+    }
+    Err(format!("配对地址主机名不合法: `{addr}`"))
 }
 
 /// 远程主机连接状态机阶段。
@@ -751,6 +810,24 @@ mod tests {
             format!("zf://pair?v=1&id=1&name=a&fp={SAMPLE_FP}&code=x&addrs=10.0.0.1:0"),
             // 截断的百分号编码
             format!("zf://pair?v=1&id=1&name=%2&fp={SAMPLE_FP}&code=x&addrs=10.0.0.1:17860"),
+            // 注入型或非法主机名/IPv6 字面量
+            format!("zf://pair?v=1&id=1&name=a&fp={SAMPLE_FP}&code=x&addrs=[foo&url=wss://evil.example]:17860"),
+            format!("zf://pair?v=1&id=1&name=a&fp={SAMPLE_FP}&code=x&addrs=%5Bfoo%26url%3Dwss%3A%2F%2Fevil.example%5D%3A17860"),
+            format!("zf://pair?v=1&id=1&name=a&fp={SAMPLE_FP}&code=x&addrs=evil.com%26x%3D1:17860"),
+            format!("zf://pair?v=1&id=1&name=a&fp={SAMPLE_FP}&code=x&addrs=999.999.999.999:17860"),
+            // 非法端口格式（前导 + 或前导零）
+            format!("zf://pair?v=1&id=1&name=a&fp={SAMPLE_FP}&code=x&addrs=127.0.0.1:+80"),
+            format!("zf://pair?v=1&id=1&name=a&fp={SAMPLE_FP}&code=x&addrs=[::1]:00080"),
+            // 重复参数
+            format!("zf://pair?v=1&id=1&name=a&fp={SAMPLE_FP}&fp={SAMPLE_FP}&code=x&addrs=10.0.0.1:17860"),
+            // 未编码 #fragment
+            format!("zf://pair?v=1&id=1&name=a&fp={SAMPLE_FP}&code=x&addrs=10.0.0.1:17860#frag"),
+            // 控制字符
+            format!("zf://pair?v=1&id=1%0A&name=a&fp={SAMPLE_FP}&code=x&addrs=10.0.0.1:17860"),
+            format!("zf://pair?v=1&id=1&name=a&fp={SAMPLE_FP}&code=x%0D&addrs=10.0.0.1:17860"),
+            format!("zf://pair?v=1&id=1&name=a&fp={SAMPLE_FP}&code=x&url=wss%3A%2F%2Fdev.example.com%0A"),
+            // 空主机名 wss://
+            format!("zf://pair?v=1&id=1&name=a&fp={SAMPLE_FP}&code=x&url=wss%3A%2F%2F%2Fpath"),
         ];
 
         for bad in cases {
@@ -759,6 +836,15 @@ mod tests {
                 "应当拒绝非法配对链接: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn pairing_uri_accepts_hostname_addr() {
+        let uri = format!(
+            "zf://pair?v=1&id=inst-host&name=Dev&fp={SAMPLE_FP}&code=tok&addrs=dev-box.internal:17860"
+        );
+        let parsed = PairingUri::parse(&uri).unwrap();
+        assert_eq!(parsed.addrs, vec!["dev-box.internal:17860"]);
     }
 
     #[test]
