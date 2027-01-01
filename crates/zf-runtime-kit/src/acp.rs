@@ -15,8 +15,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, McpServerSpec, McpTransport, ModelDescriptor, TokenUsage,
-    ToolPolicySpec,
+    AgentEvent, AttachmentItem, McpServerSpec, McpTransport, ModelDescriptor, TextChunkEvent,
+    TokenUsage, ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent, TurnTerminalEvent,
 };
 
 use crate::proc::{configure_isolated_command, kill_process_tree};
@@ -756,15 +756,9 @@ impl AcpSessionHandle {
             let result = rx.await;
             active_prompts.fetch_sub(1, Ordering::SeqCst);
             match result {
-                Ok(Ok(_)) => {
-                    let _ = ev_tx.send(AgentEvent::Completed(None));
-                }
-                Ok(Err(err)) => {
-                    let _ = ev_tx.send(AgentEvent::Failed(err.into_message()));
-                }
-                Err(_) => {
-                    let _ = ev_tx.send(AgentEvent::Failed("ACP 通道意外关闭".into()));
-                }
+                Ok(Ok(_)) => { let _ = ev_tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent { turn_id: String::new(), summary: None, error: None, interrupted: false })); }
+                Ok(Err(err)) => { let _ = ev_tx.send(AgentEvent::TurnFailed(TurnTerminalEvent { turn_id: String::new(), summary: None, error: Some(err.into_message()), interrupted: false })); }
+                Err(_) => { let _ = ev_tx.send(AgentEvent::TurnFailed(TurnTerminalEvent { turn_id: String::new(), summary: None, error: Some("ACP 通道意外关闭".into()), interrupted: false })); }
             }
         });
         Ok(())
@@ -1431,12 +1425,12 @@ fn handle_session_update(
     match kind {
         "agent_message_chunk" => {
             if let Some(t) = update.pointer("/content/text").and_then(|v| v.as_str()) {
-                let _ = tx.send(AgentEvent::TextDelta(t.to_string()));
+                let _ = tx.send(AgentEvent::TextDelta(TextChunkEvent { turn_id: String::new(), subagent_id: None, delta: t.to_string() }));
             }
         }
         "agent_thought_chunk" => {
             if let Some(t) = update.pointer("/content/text").and_then(|v| v.as_str()) {
-                let _ = tx.send(AgentEvent::ThinkingDelta(t.to_string()));
+                let _ = tx.send(AgentEvent::ThinkingDelta(TextChunkEvent { turn_id: String::new(), subagent_id: None, delta: t.to_string() }));
             }
         }
         "tool_call" | "tool_call_update" => {
@@ -1461,14 +1455,14 @@ fn handle_session_update(
 
             if !entry.started_emitted && ready_to_start {
                 let spec = entry.format_tool_spec();
-                let _ = tx.send(AgentEvent::ToolStarted((cid.clone(), spec)));
+                let _ = tx.send(AgentEvent::ToolStarted(ToolStartedEvent { turn_id: String::new(), subagent_id: None, call_id: cid.clone(), spec_json: spec }));
                 entry.started_emitted = true;
             }
 
             if is_terminal && !entry.finished_emitted {
                 let is_err = status == "failed";
                 let out = entry.format_tool_output(is_err);
-                let _ = tx.send(AgentEvent::ToolFinished((cid.clone(), is_err, out)));
+                let _ = tx.send(AgentEvent::ToolFinished(ToolFinishedEvent { turn_id: String::new(), subagent_id: None, call_id: cid.clone(), is_error: is_err, output: out }));
                 entry.finished_emitted = true;
                 tool_states.remove(&cid);
             }
@@ -1819,8 +1813,7 @@ fn collect_acp_config_model_options(
             context_window: 0,
             description,
             is_default: current_value == Some(id),
-            default_reasoning_effort: default_effort.map(ToString::to_string),
-            supported_reasoning_efforts: supported_efforts.to_vec(),
+            default_reasoning_effort: default_effort.map(ToString::to_string), supported_reasoning_efforts: supported_efforts.to_vec(), options: Vec::new(),
         });
     }
 }
@@ -1904,8 +1897,7 @@ fn parse_acp_available_models_block(block: &Value) -> Vec<ModelDescriptor> {
             context_window,
             description,
             is_default: current_id == Some(id),
-            default_reasoning_effort,
-            supported_reasoning_efforts,
+            default_reasoning_effort, supported_reasoning_efforts, options: Vec::new(),
         });
     }
     out
@@ -2323,27 +2315,13 @@ for line in sys.stdin:
                         assert!(marker_seen_flag.is_file(), "session/new 期间临时规则必须可见");
                         assert!(!marker.exists(), "session/new 返回后临时规则必须已被删除");
                     }
-                    AgentEvent::ThinkingDelta(t) if t == "thinking..." => {
-                        saw_thinking = true;
-                    }
-                    AgentEvent::ToolStarted((cid, title)) if cid == "t1" && title == "Read" => {
-                        saw_tool_started = true;
-                    }
-                    AgentEvent::ToolFinished((cid, is_err, _)) if cid == "t1" && !is_err => {
-                        saw_tool_finished = true;
-                    }
-                    AgentEvent::Usage(TokenUsage {
-                        input_tokens: 12,
-                        output_tokens: 34,
-                        cache_read_tokens: 5,
-                    }) => {
-                        saw_usage = true;
-                    }
-                    AgentEvent::TextDelta(t) if t.contains("perm=reject_once") => {
-                        saw_perm_reject = true;
-                    }
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::ThinkingDelta(TextChunkEvent { delta: t, .. }) if t == "thinking..." => { saw_thinking = true; }
+                    AgentEvent::ToolStarted(ToolStartedEvent { call_id: cid, spec_json: title, .. }) if cid == "t1" && title == "Read" => { saw_tool_started = true; }
+                    AgentEvent::ToolFinished(ToolFinishedEvent { call_id: cid, is_error: is_err, .. }) if cid == "t1" && !is_err => { saw_tool_finished = true; }
+                    AgentEvent::Usage(TokenUsage { input_tokens: 12, output_tokens: 34, cache_read_tokens: 5 }) => { saw_usage = true; }
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) if t.contains("perm=reject_once") => { saw_perm_reject = true; }
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -2361,11 +2339,9 @@ for line in sys.stdin:
             let mut saw_followup = false;
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    AgentEvent::TextDelta(t) if t.contains("followup:second") => {
-                        saw_followup = true;
-                    }
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("续话失败: {e}"),
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) if t.contains("followup:second") => { saw_followup = true; }
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("续话失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -2456,9 +2432,9 @@ for line in sys.stdin:
             let mut result_text = String::new();
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    AgentEvent::TextDelta(t) => result_text.push_str(&t),
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) => result_text.push_str(&t),
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -2605,8 +2581,8 @@ for line in sys.stdin:
 
             let failed = tokio::time::timeout(Duration::from_secs(3), async {
                 while let Some(ev) = rx.recv().await {
-                    if let AgentEvent::Failed(msg) = ev {
-                        return Some(msg);
+                    if let AgentEvent::TurnFailed(ev) = ev {
+                        return ev.error;
                     }
                 }
                 None
@@ -2766,7 +2742,7 @@ for line in sys.stdin:
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(matches!(completed, AgentEvent::Completed(_)));
+            assert!(matches!(completed, AgentEvent::TurnCompleted(_)));
             assert!(cancel_flag.is_file(), "服务端应收到 session/cancel 通知");
             handle.shutdown().await;
         }
@@ -2845,27 +2821,16 @@ for line in sys.stdin:
                         assert_eq!(sid, "loaded-sess");
                         saw_bound = true;
                     }
-                    AgentEvent::TextDelta(t) => {
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) => {
                         assert_eq!(t, "NEW_REPLY", "重放的历史 agent 文本不得下发: {t}");
                         saw_new_reply = true;
                     }
-                    AgentEvent::ThinkingDelta(t) => {
-                        panic!("重放的历史思考不得下发: {t}");
-                    }
-                    AgentEvent::ToolStarted((cid, title)) => {
-                        panic!("重放的历史工具调用不得下发: {cid} {title}");
-                    }
-                    AgentEvent::ToolFinished((cid, _, _)) => {
-                        panic!("重放的历史工具结果不得下发: {cid}");
-                    }
-                    AgentEvent::Usage(u) => {
-                        panic!("重放的历史 usage 不得下发: {u:?}");
-                    }
-                    AgentEvent::Completed(_) => {
-                        completed = true;
-                        break;
-                    }
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::ThinkingDelta(TextChunkEvent { delta: t, .. }) => panic!("重放的历史思考不得下发: {t}"),
+                    AgentEvent::ToolStarted(ToolStartedEvent { call_id: cid, spec_json: title, .. }) => panic!("重放的历史工具调用不得下发: {cid} {title}"),
+                    AgentEvent::ToolFinished(ToolFinishedEvent { call_id: cid, .. }) => panic!("重放的历史工具结果不得下发: {cid}"),
+                    AgentEvent::Usage(u) => panic!("重放的历史 usage 不得下发: {u:?}"),
+                    AgentEvent::TurnCompleted(_) => { completed = true; break; }
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -2948,12 +2913,12 @@ for line in sys.stdin:
                 .unwrap()
             {
                 match ev {
-                    AgentEvent::TextDelta(t) if t == "AFTER_STEER" => saw_after = true,
-                    AgentEvent::Completed(_) => {
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) if t == "AFTER_STEER" => saw_after = true,
+                    AgentEvent::TurnCompleted(_) => {
                         completed_count += 1;
                         break;
                     }
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -3020,7 +2985,7 @@ for line in sys.stdin:
                 .await
                 .unwrap()
             {
-                if matches!(ev, AgentEvent::Completed(_)) {
+                if matches!(ev, AgentEvent::TurnCompleted(_)) {
                     completed = true;
                     break;
                 }
@@ -3249,9 +3214,9 @@ for line in sys.stdin:
             {
                 match ev {
                     AgentEvent::SessionBound(sid) if sid == "sess-null-err" => saw_bound = true,
-                    AgentEvent::TextDelta(t) if t == "unknown_rpc=-32601" => saw_text = true,
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) if t == "unknown_rpc=-32601" => saw_text = true,
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -3458,10 +3423,7 @@ echo '{{}}'
             &tx,
             &mut states,
         );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolStarted(("call_1".into(), "shell:echo zf_acp_probe_ok".into()))
-        );
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolStarted(ToolStartedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_1".into(), spec_json: "shell:echo zf_acp_probe_ok".into() }));
 
         // 重复的 in_progress 不得重复发射 ToolStarted
         handle_session_update(
@@ -3499,10 +3461,7 @@ echo '{{}}'
             &tx,
             &mut states,
         );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolFinished(("call_1".into(), false, "zf_acp_probe_ok".into()))
-        );
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolFinished(ToolFinishedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_1".into(), is_error: false, output: "zf_acp_probe_ok".into() }));
         assert!(states.is_empty(), "终态完成后应清理状态缓存");
 
         // 4. truncated + 非零退出码时追加可读徽标
@@ -3521,18 +3480,8 @@ echo '{{}}'
             &tx,
             &mut states,
         );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolStarted(("call_2".into(), "shell:false".into()))
-        );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolFinished((
-                "call_2".into(),
-                false,
-                "partial\n[exit=1 · 输出已截断]".into()
-            ))
-        );
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolStarted(ToolStartedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_2".into(), spec_json: "shell:false".into() }));
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolFinished(ToolFinishedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_2".into(), is_error: false, output: "partial\n[exit=1 · 输出已截断]".into() }));
 
         // 5. 无 content 仅有 metadata 时输出简洁中文摘要，不暴露裸 metadata JSON
         handle_session_update(
@@ -3550,14 +3499,7 @@ echo '{{}}'
             &mut states,
         );
         let _ = rx.try_recv().unwrap();
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolFinished((
-                "call_3".into(),
-                false,
-                "已完成（exit=0，输出已截断）".into()
-            ))
-        );
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolFinished(ToolFinishedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_3".into(), is_error: false, output: "已完成（exit=0，输出已截断）".into() }));
 
         // 6. read 工具 camelCase filePath 与 diff 内容块解析
         handle_session_update(
@@ -3574,10 +3516,7 @@ echo '{{}}'
             &tx,
             &mut states,
         );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolStarted(("call_4".into(), "edit:/repo/src/main.rs".into()))
-        );
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolStarted(ToolStartedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_4".into(), spec_json: "edit:/repo/src/main.rs".into() }));
         handle_session_update(
             &json!({
                 "update": {
@@ -3590,14 +3529,7 @@ echo '{{}}'
             &tx,
             &mut states,
         );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            AgentEvent::ToolFinished((
-                "call_4".into(),
-                false,
-                "[diff] /repo/src/main.rs\n- a\n+ b".into()
-            ))
-        );
+        assert_eq!(rx.try_recv().unwrap(), AgentEvent::ToolFinished(ToolFinishedEvent { turn_id: String::new(), subagent_id: None, call_id: "call_4".into(), is_error: false, output: "[diff] /repo/src/main.rs\n- a\n+ b".into() }));
 
         // 7. edit 工具携带 oldString/newString 时保留完整 JSON；25 行 diff 不得被 20 行截断
         handle_session_update(
@@ -3619,7 +3551,7 @@ echo '{{}}'
             &mut states,
         );
         match rx.try_recv().unwrap() {
-            AgentEvent::ToolStarted((cid, spec)) => {
+            AgentEvent::ToolStarted(ToolStartedEvent { call_id: cid, spec_json: spec, .. }) => {
                 assert_eq!(cid, "call_5");
                 let (name, rest) = spec.split_once(':').unwrap();
                 assert_eq!(name, "edit");
@@ -3652,7 +3584,7 @@ echo '{{}}'
             &mut states,
         );
         match rx.try_recv().unwrap() {
-            AgentEvent::ToolFinished((cid, is_err, out)) => {
+            AgentEvent::ToolFinished(ToolFinishedEvent { call_id: cid, is_error: is_err, output: out, .. }) => {
                 assert_eq!(cid, "call_5");
                 assert!(!is_err);
                 assert!(out.contains("- line 25"), "25 行 oldText 不应被 20 行截断");
@@ -3677,7 +3609,7 @@ echo '{{}}'
             &mut states,
         );
         match rx.try_recv().unwrap() {
-            AgentEvent::ToolStarted((cid, spec)) => {
+            AgentEvent::ToolStarted(ToolStartedEvent { call_id: cid, spec_json: spec, .. }) => {
                 assert_eq!(cid, "call_6");
                 let (name, rest) = spec.split_once(':').unwrap();
                 assert_eq!(name, "read");
@@ -3704,7 +3636,7 @@ echo '{{}}'
             &mut states,
         );
         match rx.try_recv().unwrap() {
-            AgentEvent::ToolStarted((cid, spec)) => {
+            AgentEvent::ToolStarted(ToolStartedEvent { call_id: cid, spec_json: spec, .. }) => {
                 assert_eq!(cid, "call_7");
                 let (name, rest) = spec.split_once(':').unwrap();
                 assert_eq!(name, "grep");
@@ -3823,9 +3755,9 @@ for line in sys.stdin:
             let mut got = String::new();
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    AgentEvent::TextDelta(t) => got.push_str(&t),
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) => got.push_str(&t),
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -3924,9 +3856,9 @@ for line in sys.stdin:
             let mut got = String::new();
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    AgentEvent::TextDelta(t) => got.push_str(&t),
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) => got.push_str(&t),
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -4035,9 +3967,9 @@ for line in sys.stdin:
             let mut got = String::new();
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    AgentEvent::TextDelta(t) => got.push_str(&t),
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TextDelta(TextChunkEvent { delta: t, .. }) => got.push_str(&t),
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }
@@ -4099,8 +4031,8 @@ for line in sys.stdin:
                     AgentEvent::CapabilityDegraded(r) if r.contains("acp_effort_unsupported") => {
                         saw_degraded = true;
                     }
-                    AgentEvent::Completed(_) => break,
-                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    AgentEvent::TurnCompleted(_) => break,
+                    AgentEvent::TurnFailed(ev) => panic!("意外失败: {:?}", ev.error),
                     _ => {}
                 }
             }

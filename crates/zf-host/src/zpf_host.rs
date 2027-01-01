@@ -295,7 +295,7 @@ loader = "native"
 [contracts]
 "zeroflow.hook" = "^2.0"
 "zeroflow.vcs" = "^1.0"
-"zeroflow.runtime" = "^2.0"
+"zeroflow.runtime" = "^3.0"
 "zeroflow.market" = "^1.0"
 "zeroflow.checker" = "^1.0"
 "zeroflow.notifier" = "^1.0"
@@ -310,7 +310,7 @@ interface = "zeroflow.hook/interceptor@^2.0"
 interface = "zeroflow.vcs/vcs@^1.0"
 
 [[requires]]
-interface = "zeroflow.runtime/adapter@^2.0"
+interface = "zeroflow.runtime/adapter@^3.0"
 cardinality = "many"
 when = "lazy"
 
@@ -3615,17 +3615,10 @@ impl ZeroFlowZpfHost {
             .collect()
     }
 
-    pub async fn probe_runtime_with_config(
-        &self,
-        runtime_id: &str,
-        binary_path: Option<String>,
-        env: Vec<EnvPair>,
-    ) -> Result<RuntimeInfo> {
-        let client = self.runtime_adapter(runtime_id)?;
-        client
-            .probe_with_config(binary_path, env, InvokeOpts::default())
-            .await
-            .map_err(|e| anyhow::anyhow!("探测 Runtime `{runtime_id}` 失败: {e}"))
+    pub async fn probe_runtime_with_config(&self, runtime_id: &str, binary_path: Option<String>, env: Vec<EnvPair>) -> Result<RuntimeInfo> {
+        let info = self.runtime_adapter(runtime_id)?.probe_with_config(binary_path, env, InvokeOpts::default()).await.map_err(|e| anyhow::anyhow!("探测 Runtime `{runtime_id}` 失败: {e}"))?;
+        crate::runtime_v3_validation::validate_runtime_info_message(runtime_id, &info).map_err(anyhow::Error::msg)?;
+        Ok(info)
     }
 
     pub async fn probe_runtime_commands(
@@ -3651,7 +3644,10 @@ impl ZeroFlowZpfHost {
         for svc in svcs {
             let client = AdapterClient::with_service(&self.ctx, svc);
             if let Ok(info) = client.probe(InvokeOpts::default()).await {
-                out.push(info);
+                match crate::runtime_v3_validation::validate_runtime_info_message(&info.id, &info) {
+                    Ok(()) => out.push(info),
+                    Err(msg) => self.ctx.log(LogLevel::Warn, &msg),
+                }
             }
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));

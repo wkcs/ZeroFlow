@@ -7,6 +7,7 @@ pub mod installer_bridge;
 pub mod ipc;
 pub mod plugin_config;
 pub mod policy;
+pub mod runtime_v3_validation;
 pub mod token;
 pub mod zpf_host;
 

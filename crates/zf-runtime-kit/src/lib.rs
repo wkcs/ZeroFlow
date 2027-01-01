@@ -2,6 +2,7 @@
 //! 严禁依赖 zf-engine / zf-orchestrator / zf-store / zf-workbench / zf-host。
 
 pub mod acp;
+pub mod contract_test;
 pub mod materialize;
 pub mod overlay;
 pub mod proc;
