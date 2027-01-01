@@ -2,7 +2,7 @@ schema = 1
 
 [plugin]
 name = "zf.runtime.dsh"
-version = "0.5.5"
+version = "0.5.6"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 description = "提供 DeepSeek Harness (dsh) ACP 适配能力（需本机安装 dsh CLI）"
 

@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [0.5.6] - 2027-01-01
+
+### 修复
+- **桌面端**：补齐小米 MiMo、腾讯混元 HY 缩写与 Claude Fable / Mythos 系列的模型品牌识别规则及官方矢量 Logo，并将 GLM / Z.ai 模型图标更新为官方 Z 品牌标识（亮暗主题自适应）。
+
 ## [0.5.5] - 2027-01-01
 
 ### 修复
@@ -106,7 +111,8 @@
 - **桌面端 Modern UI 与三平台打包体系**：提供沉静纸页架构、多主题与亮/暗双模式支持，以及 Windows / macOS / Linux 三平台一键打包与 GitHub Actions 自动发布流水线。
 - **统一版本号管理与发版闭环**：建立以根 `Cargo.toml` 为单一真相源的全仓版本同步/校验脚本 `scripts/version.mjs`、`CHANGELOG.md`、CI 版本一致性前置门禁与项目级发版 Skill（`version-release`）。
 
-[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.5.5...HEAD
+[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.5.6...HEAD
+[0.5.6]: https://github.com/wkcs/ZeroFlow/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/wkcs/ZeroFlow/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/wkcs/ZeroFlow/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/wkcs/ZeroFlow/compare/v0.5.2...v0.5.3
