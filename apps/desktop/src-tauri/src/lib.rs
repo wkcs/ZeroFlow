@@ -184,6 +184,46 @@ pub fn run() {
 
             let hub = HostHub::new(Arc::clone(&local_backend));
 
+            // 将基于 HostHub 的跨机助手调用器注入本机群聊管理器，支撑跨机 Bot 协同发言（绝不静默回退 local）
+            struct HostHubRemoteBotInvoker {
+                remote: Arc<zf_remote::HostManager>,
+            }
+            #[async_trait::async_trait]
+            impl zf_bot::RemoteBotInvoker for HostHubRemoteBotInvoker {
+                async fn invoke_remote_bot(
+                    &self,
+                    host_id: &str,
+                    bot_id: &str,
+                    scope: &str,
+                    prompt: &str,
+                ) -> Result<String, String> {
+                    let resp = self
+                        .remote
+                        .call(
+                            host_id,
+                            "bot_chat",
+                            serde_json::json!({
+                                "bot_id": bot_id,
+                                "message": prompt,
+                                "session_scope": scope,
+                                "profile": "group_triage",
+                            }),
+                        )
+                        .await?;
+                    resp.get("reply")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                        .ok_or_else(|| {
+                            format!("远端主机 `{host_id}` 的助手 `{bot_id}` 未返回有效回复文本")
+                        })
+                }
+            }
+            tauri::async_runtime::block_on(local_backend.rooms.set_remote_bot_invoker(Arc::new(
+                HostHubRemoteBotInvoker {
+                    remote: Arc::clone(&hub.remote),
+                },
+            )));
+
             // 统一事件桥 1：将本地后端事件包装为 HostEventEnvelope 发射至 zeroflow://host-event，并保留原事件名兼容存量监听
             let local_ev_handle = app.handle().clone();
             let mut local_rx = local_backend.subscribe_events();

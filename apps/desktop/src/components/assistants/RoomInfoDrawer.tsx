@@ -12,8 +12,10 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../../api";
+import { useHostStore } from "../../stores/hostStore";
+import { resolveHostDisplayName } from "../remote/HostSourceBadge";
 import type { BotSummaryRecord, RoomDetailView } from "../../types";
-import { Button, Field, Input, Select, Textarea, toast } from "../ui";
+import { Badge, Button, Field, Input, Select, Textarea, toast } from "../ui";
 import { BotAvatar, HumanSelfAvatar } from "./BotAvatar";
 import { BotAvatarEditor } from "./BotAvatarEditor";
 import { RoomAvatar } from "./roomAvatar";
@@ -92,6 +94,7 @@ export function RoomInfoDrawer({
   const [delegating, setDelegating] = useState(false);
   const avatarSaveSeq = useRef(0);
   const confirmedRoomRef = useRef(roomDetail);
+  const { hosts: savedHosts } = useHostStore();
 
   useEffect(() => {
     if (avatarSaveSeq.current === 0) confirmedRoomRef.current = roomDetail;
@@ -142,9 +145,16 @@ export function RoomInfoDrawer({
       { value: "", label: "选择要邀请的助手" },
       ...bots
         .filter((b) => !joined.has(b.id))
-        .map((b) => ({ value: b.id, label: b.name })),
+        .map((b) => {
+          const sep = b.id.indexOf("::");
+          const label =
+            sep > 0
+              ? `${b.name} · ${resolveHostDisplayName(b.id.slice(0, sep), savedHosts)}`
+              : b.name;
+          return { value: b.id, label };
+        }),
     ];
-  }, [roomDetail, bots]);
+  }, [roomDetail, bots, savedHosts]);
 
   useEffect(() => {
     if (roomBotOptions.length >= 1 && !delegateFrom) {
@@ -357,7 +367,13 @@ export function RoomInfoDrawer({
                           <span className="zf-room-member-name" title={tooltip}>
                             {member.displayName}
                           </span>
-                          <span className="zf-room-member-role">{member.roleLabel}</span>
+                          {member.hostId ? (
+                            <Badge variant="info" title={`远端主机：${member.hostId}`}>
+                              {resolveHostDisplayName(member.hostId, savedHosts)}
+                            </Badge>
+                          ) : (
+                            <span className="zf-room-member-role">{member.roleLabel}</span>
+                          )}
                         </div>
                       );
                     })}

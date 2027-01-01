@@ -283,6 +283,7 @@ impl BotScheduler {
                         session_scope: format!("routine:{}", routine.id),
                         profile: routine.profile.clone().or_else(|| Some("background".into())),
                         display_message: None,
+                        target_host_id: None,
                     },
                 )
                 .await;

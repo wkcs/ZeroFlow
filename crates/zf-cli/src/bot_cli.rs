@@ -968,6 +968,7 @@ pub async fn run_bot_command(sub: &BotCmd, as_json: bool) -> Result<()> {
                 tags: tags.clone(),
                 runtime_id: runtime.clone(),
                 model: model.clone(),
+                remote: None,
                 bot_toml_override,
             };
             let val = if let Some(res) =
@@ -1397,6 +1398,7 @@ pub async fn run_bot_command(sub: &BotCmd, as_json: bool) -> Result<()> {
                 session_scope: session.clone(),
                 profile: profile.clone(),
                 display_message: None,
+                target_host_id: None,
             };
             let val = if let Some(res) =
                 try_daemon_call(&dir, "bot_chat", serde_json::to_value(&req)?).await
@@ -2122,6 +2124,7 @@ pub async fn run_room_command(sub: &RoomCmd, as_json: bool) -> Result<()> {
                 external_account_id: external_account.clone(),
                 max_bot_hops: *max_hops,
                 avatar: None,
+                bot_display_names: Default::default(),
             };
             let val = if let Some(res) =
                 try_daemon_call(&dir, "room_create", serde_json::to_value(&input)?).await

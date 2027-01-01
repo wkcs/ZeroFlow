@@ -25,16 +25,17 @@ pub use event_triggers::{
     event_name_matches, should_fire_with_cooldown, EventTriggerDispatcher,
 };
 pub use room::{
-    select_target_bots, CreateRoomInput, RoomDelegateResult, RoomDetailView, RoomManager,
-    RoomSendResult,
+    format_room_bot_member_id, is_remote_bot_member_id, parse_room_bot_member_id,
+    select_target_bots, CreateRoomInput, RemoteBotInvoker, RoomDelegateResult, RoomDetailView,
+    RoomManager, RoomSendResult,
 };
 pub use scheduler::{cron_matches, is_in_quiet_hours, BotScheduler};
 pub use secrets::{SecretVault, VAULT_SECRET_PREFIX};
 
 pub use executor::{
-    build_bot_exec_env, resolve_runtime_candidate, resolve_zf_cli_binary, run_bot_turn,
-    run_bot_turn_with_delta, run_heartbeat, BotDeltaCallback, BotTurnRequest, BotTurnResponse,
-    HeartbeatRunResult,
+    append_remote_host_context, build_bot_exec_env, resolve_and_authorize_target_host,
+    resolve_runtime_candidate, resolve_zf_cli_binary, run_bot_turn, run_bot_turn_with_delta,
+    run_heartbeat, BotDeltaCallback, BotTurnRequest, BotTurnResponse, HeartbeatRunResult,
 };
 pub use memory::{
     append_daily_log, assemble_system_prompt, init_bot_home_files, list_memory_files,

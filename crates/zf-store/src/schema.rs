@@ -637,6 +637,7 @@ CREATE TABLE IF NOT EXISTS room_members (
     room_id TEXT NOT NULL,
     member_kind TEXT NOT NULL,
     member_id TEXT NOT NULL,
+    display_name TEXT,
     external_id TEXT,
     bound_account_id TEXT,
     joined_at TEXT NOT NULL,

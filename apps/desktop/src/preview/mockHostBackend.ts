@@ -38,7 +38,15 @@ import {
   type WorkspaceRecord,
   type FlowOverview,
   type ApprovalRecord,
+  type ActionItemRecord,
+  type BotAuditLogRecord,
+  type BotConfig,
+  type BotDetailView,
+  type BotMessageRecord,
+  type BotSessionScopeSummary,
   type BotSummaryRecord,
+  type BotTurnResponse,
+  type CreateBotInput,
   type WorktreeInfo,
   type WatchdogHealthItem,
 } from "../types";
@@ -80,6 +88,128 @@ interface MockRemoteFixture {
   daemonLogs: string[];
   remoteAccess: RemoteAccessStatus;
   devices: PairedDevice[];
+  bots: BotConfig[];
+  botMessages: Record<string, BotMessageRecord[]>;
+  botMemory: Record<string, Record<string, string>>;
+  botAuditLogs: BotAuditLogRecord[];
+  actions: ActionItemRecord[];
+}
+
+let nextRemoteBotMsgId = 1000;
+
+function makeMockRemoteBot(overrides: {
+  id: string;
+  name: string;
+  description: string;
+  avatar: string;
+  tags: string[];
+  runtime_id: string;
+  model: string;
+  allowed_hosts?: string[];
+}): BotConfig {
+  return {
+    schema: "zeroflow-bot/v1",
+    id: overrides.id,
+    name: overrides.name,
+    description: overrides.description,
+    avatar: overrides.avatar,
+    enabled: true,
+    tags: overrides.tags,
+    execution: {
+      runtime_id: overrides.runtime_id,
+      model: overrides.model,
+      reasoning_effort: "medium",
+      fallback_runtimes: [],
+      working_dir_mode: "bot_home",
+      max_concurrent_runs: 2,
+      profiles: {},
+    },
+    work_mode: {
+      reactive: true,
+      quiet_hours: [],
+      response_style: "简洁直接、先给结论",
+      memory_write_policy: "trusted_only",
+      heartbeat: {
+        enabled: false,
+        interval_secs: 900,
+        checklist_file: "HEARTBEAT.md",
+        silence_token: "HEARTBEAT_OK",
+        max_daily_nudges: 12,
+      },
+      event_triggers: [],
+      routines: [],
+    },
+    scopes: {
+      workspaces: ["*"],
+      workflows: ["*"],
+      allow_shell_in_bot_home: false,
+      extra_skills: [],
+      extra_mcps: [],
+    },
+    autonomy: {
+      read_state: "allow",
+      write_memory: "allow",
+      manage_action_items: "allow",
+      start_plain_chat: "allow",
+      start_workflow: "confirm",
+      steer_workflow: "confirm",
+      submit_approval: "confirm",
+      propose_workflow_edit: "allow",
+      publish_workflow_edit: "confirm",
+      create_room: "allow",
+      create_external_group: "confirm",
+      send_external_message: "confirm",
+      invite_external_member: "confirm",
+      delegate_to_bot: "allow",
+      delete_resources: "deny",
+      custom: {},
+    },
+    group_policy: {
+      respond_when: "mention_or_delegate",
+      topics: [],
+      allow_delegate_out: true,
+      allow_delegate_in: true,
+      max_bot_hops: 3,
+      allow_create_group: true,
+    },
+    remote: {
+      default_target_host: "local",
+      allowed_hosts: overrides.allowed_hosts ?? ["local"],
+    },
+    workflow_bindings: [],
+    channel_bindings: [],
+  };
+}
+
+function remoteBotToSummary(hostId: HostId, cfg: BotConfig): BotSummaryRecord {
+  return {
+    id: cfg.id,
+    name: cfg.name,
+    description: cfg.description,
+    avatar: cfg.avatar ?? null,
+    enabled: cfg.enabled,
+    tags: [...cfg.tags],
+    runtime_id: cfg.execution.runtime_id ?? null,
+    model: cfg.execution.model ?? null,
+    config_path: `~/.zeroflow/bots/${cfg.id}/bot.toml`,
+    config_hash: `preview-${hostId}`,
+    created_at: INITIAL_TIME,
+    updated_at: nowIso(),
+  };
+}
+
+function remoteBotToDetail(fixture: MockRemoteFixture, cfg: BotConfig): BotDetailView {
+  const mem = fixture.botMemory[cfg.id] ?? {
+    "SOUL.md": `# ${cfg.name}\n`,
+    "MEMORY.md": "",
+    "HEARTBEAT.md": "",
+  };
+  return {
+    config: structuredClone(cfg),
+    bot_dir: `~/.zeroflow/bots/${cfg.id}`,
+    config_path: `~/.zeroflow/bots/${cfg.id}/bot.toml`,
+    memory_files: Object.keys(mem),
+  };
 }
 
 function makeMockHostInfo(
@@ -457,6 +587,74 @@ const remoteFixtures: Record<HostId, MockRemoteFixture> = {
       paired_device_count: 0,
     },
     devices: [],
+    bots: [
+      makeMockRemoteBot({
+        id: "prod-ops-bot",
+        name: "生产运维助手",
+        description: "常驻 prod-dev，负责巡检 API 服务日志、端口转发与发布验证",
+        avatar: "preset:glasses",
+        tags: ["ops", "prod"],
+        runtime_id: "codex",
+        model: "gpt-5-codex",
+        allowed_hosts: ["local", "ssh:prod-dev"],
+      }),
+    ],
+    botMessages: {
+      "prod-ops-bot": [
+        {
+          id: nextRemoteBotMsgId++,
+          bot_id: "prod-ops-bot",
+          session_scope: "desktop:main",
+          role: "assistant",
+          runtime_id: "codex",
+          model_id: "gpt-5-codex",
+          content: "prod-dev 在线：API 服务（8080）与 Vite 预览（5173）均健康运行，随时可协同巡检。",
+          metadata_json: "{}",
+          created_at: new Date(Date.now() - 4 * 60_000).toISOString(),
+        },
+      ],
+    },
+    botMemory: {
+      "prod-ops-bot": {
+        "SOUL.md": "# 生产运维助手\n\n常驻 prod-dev 主机，优先关注服务可用性、慢查询与端口健康。",
+        "MEMORY.md": "- 8080 为 api-server，5173 为前端预览服务。\n",
+        "HEARTBEAT.md": "- 核查 daemon 存活状态与异常日志。\n",
+      },
+    },
+    botAuditLogs: [
+      {
+        id: "aud-prod-1",
+        bot_id: "prod-ops-bot",
+        action: "read_state",
+        risk_level: "l0",
+        decision: "allow",
+        target_ref: "ports",
+        payload_summary: "巡检远端监听端口 5173 / 8080 / 5432",
+        created_at: INITIAL_TIME,
+      },
+    ],
+    actions: [
+      {
+        id: "act-prod-1",
+        title: "核查 prod-dev 二进制版本升级计划",
+        description: "当前为 0.1.0-rc.1，可原子升级至最新稳定版",
+        priority: "p2",
+        status: "open",
+        owner_kind: "bot",
+        owner_ref: "prod-ops-bot",
+        creator_bot_id: "prod-ops-bot",
+        source: "desktop",
+        linked_workspace_id: "ws-prod-api",
+        linked_flow_id: null,
+        linked_room_id: null,
+        linked_external_chat_id: null,
+        due_at: null,
+        next_followup_at: null,
+        last_nudged_at: null,
+        created_at: INITIAL_TIME,
+        updated_at: nowIso(),
+      },
+    ],
   },
   "pair:gpu-lab-01": {
     hostInfo: makeMockHostInfo("gpu-lab-01", "ml", "linux", "x86_64", "0.1.0"),
@@ -523,6 +721,42 @@ const remoteFixtures: Record<HostId, MockRemoteFixture> = {
         revoked_at: null,
       },
     ],
+    bots: [
+      makeMockRemoteBot({
+        id: "gpu-trainer-bot",
+        name: "算力训练助手",
+        description: "常驻 gpu-lab-01，监控推理服务与显存队列",
+        avatar: "preset:visor",
+        tags: ["gpu", "ml"],
+        runtime_id: "claude-code",
+        model: "claude-sonnet-4-5",
+        allowed_hosts: ["local"],
+      }),
+    ],
+    botMessages: {
+      "gpu-trainer-bot": [
+        {
+          id: nextRemoteBotMsgId++,
+          bot_id: "gpu-trainer-bot",
+          session_scope: "desktop:main",
+          role: "assistant",
+          runtime_id: "claude-code",
+          model_id: "claude-sonnet-4-5",
+          content: "GPU 算力节点 01 已就绪：uvicorn 推理服务（8000）正常监听。",
+          metadata_json: "{}",
+          created_at: new Date(Date.now() - 12 * 60_000).toISOString(),
+        },
+      ],
+    },
+    botMemory: {
+      "gpu-trainer-bot": {
+        "SOUL.md": "# 算力训练助手\n\n聚焦推理服务吞吐与显存占用告警。",
+        "MEMORY.md": "- 默认项目目录：/data/projects/inference\n",
+        "HEARTBEAT.md": "- 检查 8000 端口健康状态。\n",
+      },
+    },
+    botAuditLogs: [],
+    actions: [],
   },
 };
 
@@ -596,6 +830,11 @@ function getOrCreateFixture(host: HostRecord): MockRemoteFixture {
       paired_device_count: 0,
     },
     devices: [],
+    bots: [],
+    botMessages: {},
+    botMemory: {},
+    botAuditLogs: [],
+    actions: [],
   };
   remoteFixtures[host.id] = created;
   return created;
@@ -754,11 +993,270 @@ function handleRemoteRpc(
     case "list_shared_skills":
     case "list_shared_mcps":
     case "list_plugins":
-    case "bot_list":
     case "room_list":
     case "list_workspace_worktrees":
     case "list_watchdog_health":
       return [];
+    case "bot_list": {
+      const tag = typeof params.tag === "string" ? params.tag : "";
+      const enabledOnly = Boolean(params.enabled_only);
+      return fixture.bots
+        .filter((b) => (!enabledOnly || b.enabled) && (!tag || b.tags.includes(tag)))
+        .map((b) => remoteBotToSummary(hostId, b));
+    }
+    case "bot_show": {
+      const botId = String(params.bot_id ?? "");
+      const bot = fixture.bots.find((b) => b.id === botId);
+      if (!bot) throw new Error(`主机 \`${host.name}\` 未找到助手 \`${botId}\``);
+      return remoteBotToDetail(fixture, bot);
+    }
+    case "bot_create": {
+      const input = params as unknown as CreateBotInput;
+      const id = String(input.id ?? "").trim();
+      if (!id) throw new Error("助手 ID 不能为空");
+      if (fixture.bots.some((b) => b.id === id)) throw new Error(`助手 \`${id}\` 已存在`);
+      const created = makeMockRemoteBot({
+        id,
+        name: input.name?.trim() || id,
+        description: input.description ?? "",
+        avatar: input.avatar ?? "preset:hoodie",
+        tags: input.tags ?? [],
+        runtime_id: input.runtime_id ?? fixture.runtimes[0]?.runtime_id ?? "codex",
+        model: input.model ?? fixture.runtimes[0]?.default_model ?? "default",
+        allowed_hosts: input.remote?.allowed_hosts ?? ["local"],
+      });
+      if (input.remote) {
+        created.remote = structuredClone(input.remote);
+      }
+      fixture.bots.push(created);
+      fixture.botMemory[id] = {
+        "SOUL.md": `# ${created.name}\n`,
+        "MEMORY.md": "",
+        "HEARTBEAT.md": "",
+      };
+      return remoteBotToDetail(fixture, created);
+    }
+    case "bot_update": {
+      const cfg = params.config as BotConfig;
+      const idx = fixture.bots.findIndex((b) => b.id === cfg.id);
+      if (idx < 0) throw new Error(`主机 \`${host.name}\` 未找到助手 \`${cfg.id}\``);
+      fixture.bots[idx] = structuredClone(cfg);
+      return remoteBotToDetail(fixture, fixture.bots[idx]);
+    }
+    case "bot_set_enabled": {
+      const botId = String(params.bot_id ?? "");
+      const bot = fixture.bots.find((b) => b.id === botId);
+      if (!bot) throw new Error(`未找到助手 \`${botId}\``);
+      bot.enabled = Boolean(params.enabled);
+      return remoteBotToDetail(fixture, bot);
+    }
+    case "bot_delete": {
+      const botId = String(params.bot_id ?? "");
+      fixture.bots = fixture.bots.filter((b) => b.id !== botId);
+      delete fixture.botMemory[botId];
+      delete fixture.botMessages[botId];
+      return null;
+    }
+    case "bot_clone": {
+      const srcId = String(params.src_bot_id ?? "");
+      const newId = String(params.new_bot_id ?? "").trim();
+      const src = fixture.bots.find((b) => b.id === srcId);
+      if (!src) throw new Error(`未找到源助手 \`${srcId}\``);
+      const cloned = structuredClone(src);
+      cloned.id = newId;
+      cloned.name = typeof params.new_name === "string" && params.new_name.trim()
+        ? params.new_name.trim()
+        : `${src.name} 副本`;
+      fixture.bots.push(cloned);
+      fixture.botMemory[newId] = { ...(fixture.botMemory[srcId] ?? {}) };
+      return remoteBotToDetail(fixture, cloned);
+    }
+    case "bot_mode_set": {
+      const botId = String(params.bot_id ?? "");
+      const bot = fixture.bots.find((b) => b.id === botId);
+      if (!bot) throw new Error(`未找到助手 \`${botId}\``);
+      if (typeof params.reactive === "boolean") bot.work_mode.reactive = params.reactive;
+      if (typeof params.heartbeat_enabled === "boolean") {
+        bot.work_mode.heartbeat.enabled = params.heartbeat_enabled;
+      }
+      if (typeof params.heartbeat_interval_secs === "number") {
+        bot.work_mode.heartbeat.interval_secs = params.heartbeat_interval_secs;
+      }
+      return remoteBotToDetail(fixture, bot);
+    }
+    case "bot_get_toml": {
+      const botId = String(params.bot_id ?? "");
+      const bot = fixture.bots.find((b) => b.id === botId);
+      if (!bot) throw new Error(`未找到助手 \`${botId}\``);
+      const allowed = (bot.remote?.allowed_hosts ?? ["local"]).map((h) => `"${h}"`).join(", ");
+      return {
+        bot_id: botId,
+        path: `~/.zeroflow/bots/${botId}/bot.toml`,
+        content: `schema = "zeroflow-bot/v1"\nid = "${bot.id}"\nname = "${bot.name}"\ndescription = "${bot.description}"\n\n[remote]\ndefault_target_host = "${bot.remote?.default_target_host ?? "local"}"\nallowed_hosts = [${allowed}]\n`,
+      };
+    }
+    case "bot_update_toml": {
+      const botId = String(params.bot_id ?? "");
+      const bot = fixture.bots.find((b) => b.id === botId);
+      if (!bot) throw new Error(`未找到助手 \`${botId}\``);
+      const content = String(params.content ?? "");
+      const nameMatch = content.match(/^\s*name\s*=\s*"([^"]*)"/m);
+      if (nameMatch) bot.name = nameMatch[1];
+      return remoteBotToDetail(fixture, bot);
+    }
+    case "bot_memory_list": {
+      const botId = String(params.bot_id ?? "");
+      return Object.keys(
+        fixture.botMemory[botId] ?? { "SOUL.md": "", "MEMORY.md": "", "HEARTBEAT.md": "" }
+      );
+    }
+    case "bot_memory_read": {
+      const botId = String(params.bot_id ?? "");
+      const file = String(params.file ?? "");
+      return {
+        bot_id: botId,
+        file,
+        content: fixture.botMemory[botId]?.[file] ?? "",
+      };
+    }
+    case "bot_memory_write": {
+      const botId = String(params.bot_id ?? "");
+      const file = String(params.file ?? "");
+      fixture.botMemory[botId] = fixture.botMemory[botId] ?? {};
+      fixture.botMemory[botId][file] = String(params.content ?? "");
+      return null;
+    }
+    case "bot_messages": {
+      const botId = String(params.bot_id ?? "");
+      const scope = String(params.session_scope ?? "desktop:main").trim() || "desktop:main";
+      const limit = typeof params.limit === "number" ? params.limit : 200;
+      return (fixture.botMessages[botId] ?? [])
+        .filter((m) => m.session_scope === scope)
+        .slice(-Math.max(1, limit));
+    }
+    case "bot_session_scopes": {
+      const botId = String(params.bot_id ?? "");
+      const list = fixture.botMessages[botId] ?? [];
+      const map = new Map<string, BotSessionScopeSummary>();
+      for (const m of list) {
+        const cur = map.get(m.session_scope);
+        if (cur) {
+          cur.message_count += 1;
+          if (m.created_at > cur.last_message_at) cur.last_message_at = m.created_at;
+        } else {
+          map.set(m.session_scope, {
+            session_scope: m.session_scope,
+            scope_kind: m.session_scope.startsWith("room:") ? "room" : "desktop",
+            message_count: 1,
+            last_message_at: m.created_at,
+            display_name: null,
+          });
+        }
+      }
+      return Array.from(map.values());
+    }
+    case "bot_chat": {
+      const botId = String(params.bot_id ?? "");
+      const message = String(params.message ?? "");
+      const scope = String(params.session_scope ?? "desktop:main").trim() || "desktop:main";
+      const requestedHost =
+        typeof params.target_host_id === "string" ? params.target_host_id.trim() : "";
+      const bot = fixture.bots.find((b) => b.id === botId);
+      if (!bot) throw new Error(`主机 \`${host.name}\` 未找到助手 \`${botId}\``);
+      const remoteCfg = bot.remote ?? { default_target_host: "local", allowed_hosts: ["local"] };
+      const effectiveTarget = requestedHost || remoteCfg.default_target_host || "local";
+      const allowed = remoteCfg.allowed_hosts.some((p) => p.trim() === "*" || p.trim() === effectiveTarget);
+      if (!allowed) {
+        const errMsg = `权限拒绝：远端助手「${bot.name}」（${bot.id}）未授权调度目标主机 \`${effectiveTarget}\``;
+        throw new Error(errMsg);
+      }
+      const list = fixture.botMessages[botId] ?? [];
+      list.push({
+        id: nextRemoteBotMsgId++,
+        bot_id: botId,
+        session_scope: scope,
+        role: "human",
+        runtime_id: null,
+        model_id: null,
+        content: message,
+        metadata_json: "{}",
+        created_at: nowIso(),
+      });
+      const reply = `（来自远端 ${host.name} · ${bot.name}）已收到「${message}」。${
+        effectiveTarget !== "local" ? `目标执行主机：${effectiveTarget}。` : ""
+      }服务状态正常。`;
+      const rt = bot.execution.runtime_id ?? fixture.runtimes[0]?.runtime_id ?? "codex";
+      const model = bot.execution.model ?? fixture.runtimes[0]?.default_model ?? "default";
+      list.push({
+        id: nextRemoteBotMsgId++,
+        bot_id: botId,
+        session_scope: scope,
+        role: "assistant",
+        runtime_id: rt,
+        model_id: model,
+        content: reply,
+        metadata_json: JSON.stringify(
+          effectiveTarget !== "local" ? { target_host_id: effectiveTarget } : {}
+        ),
+        created_at: nowIso(),
+      });
+      fixture.botMessages[botId] = list;
+      return {
+        bot_id: botId,
+        session_scope: scope,
+        runtime_id: rt,
+        model,
+        reply,
+        runtime_session_id: `mock-remote-${hostId}`,
+      } satisfies BotTurnResponse;
+    }
+    case "bot_run_heartbeat": {
+      const botId = String(params.bot_id ?? "");
+      const bot = fixture.bots.find((b) => b.id === botId);
+      if (!bot) throw new Error(`未找到助手 \`${botId}\``);
+      return {
+        bot_id: botId,
+        silent: true,
+        silence_token: "HEARTBEAT_OK",
+        output: "HEARTBEAT_OK",
+        runtime_id: bot.execution.runtime_id ?? "codex",
+        model: bot.execution.model ?? "default",
+      };
+    }
+    case "bot_audit_list":
+      return fixture.botAuditLogs.filter((l) => !params.bot_id || l.bot_id === params.bot_id);
+    case "action_list":
+      return fixture.actions.map((a) => ({ ...a }));
+    case "action_add": {
+      const act: ActionItemRecord = {
+        id: `act-${Date.now().toString(36).slice(-5)}`,
+        title: String(params.title ?? "未命名行动项"),
+        description: String(params.description ?? ""),
+        priority: "p2",
+        status: "open",
+        owner_kind: String(params.owner_kind ?? "bot"),
+        owner_ref: String(params.owner_ref ?? ""),
+        creator_bot_id: typeof params.creator_bot_id === "string" ? params.creator_bot_id : null,
+        source: "desktop",
+        linked_workspace_id: null,
+        linked_flow_id: null,
+        linked_room_id: null,
+        linked_external_chat_id: null,
+        due_at: null,
+        next_followup_at: null,
+        last_nudged_at: null,
+        created_at: nowIso(),
+        updated_at: nowIso(),
+      };
+      fixture.actions.push(act);
+      return { ...act };
+    }
+    case "action_done": {
+      const id = String(params.id ?? "");
+      const act = fixture.actions.find((a) => a.id === id);
+      if (act) act.status = "done";
+      return act ? { ...act } : null;
+    }
     case "list_runtime_configs":
       return fixture.runtimes.map((r) => ({ ...r }));
     case "scan_local_runtimes":
@@ -1495,13 +1993,23 @@ export const mockHostBackend = {
     host_errors: [],
   }),
 
-  /** 联邦聚合助手列表。 */
+  /** 联邦聚合助手列表（本机 + 全部已连接远端主机）。 */
   federatedListAssistants: async (
     localBots: BotSummaryRecord[]
-  ): Promise<FederatedResult<BotSummaryRecord>> => ({
-    items: localBots.map((item) => ({ host_id: LOCAL_HOST_ID, item })),
-    host_errors: [],
-  }),
+  ): Promise<FederatedResult<BotSummaryRecord>> => {
+    const items: FederatedResult<BotSummaryRecord>["items"] = localBots.map((item) => ({
+      host_id: LOCAL_HOST_ID,
+      item,
+    }));
+    for (const host of mockHosts) {
+      if (mockStatuses.get(host.id)?.phase !== "connected") continue;
+      const fixture = getOrCreateFixture(host);
+      for (const bot of fixture.bots) {
+        items.push({ host_id: host.id, item: remoteBotToSummary(host.id, bot) });
+      }
+    }
+    return { items, host_errors: [] };
+  },
 
   /** 联邦聚合工作树列表。 */
   federatedListWorktrees: async (

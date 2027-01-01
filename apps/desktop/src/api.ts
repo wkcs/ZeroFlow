@@ -479,6 +479,91 @@ const localPreviewRpcDelegate: LocalRpcDelegate = async (method, params) => {
       return mockBotBackend.setBotEnabled(String(params.bot_id ?? ""), Boolean(params.enabled));
     case "bot_delete":
       return mockBotBackend.deleteBot(String(params.bot_id ?? ""));
+    case "bot_clone":
+      return mockBotBackend.cloneBot(
+        String(params.src_bot_id ?? ""),
+        String(params.new_bot_id ?? ""),
+        typeof params.new_name === "string" ? params.new_name : undefined
+      );
+    case "bot_get_toml":
+      return mockBotBackend.getBotToml(String(params.bot_id ?? ""));
+    case "bot_update_toml":
+      return mockBotBackend.updateBotToml(
+        String(params.bot_id ?? ""),
+        String(params.content ?? "")
+      );
+    case "bot_patch":
+      return mockBotBackend.patchBot(
+        String(params.bot_id ?? ""),
+        String(params.key ?? ""),
+        String(params.value ?? "")
+      );
+    case "bot_mode_set":
+      return mockBotBackend.setBotMode(
+        String(params.bot_id ?? ""),
+        params as unknown as UpdateBotModeInput
+      );
+    case "bot_bind_workflow":
+      return mockBotBackend.bindBotWorkflow(
+        String(params.bot_id ?? ""),
+        params.binding as BotWorkflowBindingConfig
+      );
+    case "bot_unbind_workflow":
+      return mockBotBackend.unbindBotWorkflow(
+        String(params.bot_id ?? ""),
+        String(params.binding_id ?? "")
+      );
+    case "bot_bind_channel":
+      return mockBotBackend.bindBotChannel(
+        String(params.bot_id ?? ""),
+        String(params.account_id ?? ""),
+        (params.dm_policy as DmPolicy) ?? "pairing",
+        (params.group_policy as GroupAccessPolicy) ?? "allowlist",
+        Boolean(params.is_primary)
+      );
+    case "bot_unbind_channel":
+      return mockBotBackend.unbindBotChannel(
+        String(params.bot_id ?? ""),
+        String(params.account_id ?? "")
+      );
+    case "bot_memory_list":
+      return mockBotBackend.listBotMemoryFiles(String(params.bot_id ?? ""));
+    case "bot_memory_read": {
+      const content = await mockBotBackend.readBotMemoryFile(
+        String(params.bot_id ?? ""),
+        String(params.file ?? "")
+      );
+      return {
+        bot_id: String(params.bot_id ?? ""),
+        file: String(params.file ?? ""),
+        content,
+      };
+    }
+    case "bot_memory_write":
+      return mockBotBackend.writeBotMemoryFile(
+        String(params.bot_id ?? ""),
+        String(params.file ?? ""),
+        String(params.content ?? "")
+      );
+    case "bot_run_heartbeat":
+      return mockBotBackend.runBotHeartbeat(String(params.bot_id ?? ""));
+    case "bot_audit_list":
+      return mockBotBackend.listBotAuditLogs(
+        String(params.bot_id ?? ""),
+        typeof params.limit === "number" ? params.limit : 50
+      );
+    case "bot_optimize_workflow":
+      return mockBotBackend.optimizeWorkflowWithBot({
+        botId: String(params.bot_id ?? ""),
+        workflowId: String(params.workflow_id ?? ""),
+        instruction: typeof params.instruction === "string" ? params.instruction : null,
+      });
+    case "action_list":
+      return mockBotBackend.listActionItems(params as Record<string, unknown>);
+    case "action_add":
+      return mockBotBackend.addActionItem(params as unknown as CreateActionItemInput);
+    case "action_done":
+      return mockBotBackend.doneActionItem(String(params.id ?? ""));
     case "bot_chat":
       return mockBotBackend.chatWithBot(
         params as unknown as {
@@ -486,6 +571,7 @@ const localPreviewRpcDelegate: LocalRpcDelegate = async (method, params) => {
           message: string;
           session_scope?: string;
           profile?: string | null;
+          target_host_id?: string | null;
         }
       );
     case "bot_messages":
@@ -1082,11 +1168,84 @@ export function createHostApi(hostId: HostId) {
       session_scope?: string;
       profile?: string | null;
       display_message?: string | null;
+      target_host_id?: string | null;
     }) =>
       rpc<BotTurnResponse>("bot_chat", {
         ...req,
         session_scope: req.session_scope ?? "desktop:main",
       } as Record<string, unknown>),
+    getBotToml: (botId: string) => rpc<BotTomlView>("bot_get_toml", { bot_id: botId }),
+    updateBotToml: (botId: string, content: string) =>
+      rpc<BotDetailView>("bot_update_toml", { bot_id: botId, content }),
+    patchBot: (botId: string, key: string, value: string) =>
+      rpc<BotDetailView>("bot_patch", { bot_id: botId, key, value }),
+    setBotMode: (botId: string, input: UpdateBotModeInput) =>
+      rpc<BotDetailView>("bot_mode_set", { bot_id: botId, ...input }),
+    cloneBot: (srcBotId: string, newBotId: string, newName?: string) =>
+      rpc<BotDetailView>("bot_clone", {
+        src_bot_id: srcBotId,
+        new_bot_id: newBotId,
+        new_name: newName ?? null,
+      }),
+    bindBotWorkflow: (botId: string, binding: BotWorkflowBindingConfig) =>
+      rpc<BotDetailView>("bot_bind_workflow", { bot_id: botId, binding }),
+    unbindBotWorkflow: (botId: string, bindingId: string) =>
+      rpc<BotDetailView>("bot_unbind_workflow", { bot_id: botId, binding_id: bindingId }),
+    bindBotChannel: (
+      botId: string,
+      accountId: string,
+      dmPolicy: DmPolicy = "pairing",
+      groupPolicy: GroupAccessPolicy = "allowlist",
+      isPrimary = false
+    ) =>
+      rpc<BotDetailView>("bot_bind_channel", {
+        bot_id: botId,
+        account_id: accountId,
+        dm_policy: dmPolicy,
+        group_policy: groupPolicy,
+        is_primary: isPrimary,
+      }),
+    unbindBotChannel: (botId: string, accountId: string) =>
+      rpc<BotDetailView>("bot_unbind_channel", { bot_id: botId, account_id: accountId }),
+    listBotMemoryFiles: (botId: string) => rpc<string[]>("bot_memory_list", { bot_id: botId }),
+    readBotMemoryFile: async (botId: string, file: string): Promise<string> => {
+      const res = await rpc<{ bot_id: string; file: string; content: string }>("bot_memory_read", {
+        bot_id: botId,
+        file,
+      });
+      return res?.content ?? "";
+    },
+    writeBotMemoryFile: (botId: string, file: string, content: string) =>
+      rpc<void>("bot_memory_write", { bot_id: botId, file, content }),
+    runBotHeartbeat: (botId: string) =>
+      rpc<HeartbeatRunResult>("bot_run_heartbeat", { bot_id: botId }),
+    listBotAuditLogs: (botId: string, limit = 50) =>
+      rpc<BotAuditLogRecord[]>("bot_audit_list", { bot_id: botId, limit }),
+    optimizeWorkflowWithBot: (params: {
+      botId: string;
+      workflowId: string;
+      instruction?: string | null;
+      currentYamlOverride?: string | null;
+      runtimeIdOverride?: string | null;
+    }) =>
+      rpc<WorkflowOptimizationReportDto>("bot_optimize_workflow", {
+        bot_id: params.botId,
+        workflow_id: params.workflowId,
+        instruction: params.instruction ?? null,
+        current_yaml_override: params.currentYamlOverride ?? null,
+        runtime_id_override: params.runtimeIdOverride ?? null,
+      }),
+    listActionItems: (filter?: {
+      status?: ActionItemStatus | null;
+      owner_ref?: string | null;
+      flow_id?: string | null;
+      room_id?: string | null;
+      active_only?: boolean;
+    }) => rpc<ActionItemRecord[]>("action_list", (filter ?? {}) as Record<string, unknown>),
+    addActionItem: (input: CreateActionItemInput) =>
+      rpc<ActionItemRecord>("action_add", input as unknown as Record<string, unknown>),
+    doneActionItem: (id: string, note?: string) =>
+      rpc<ActionItemRecord>("action_done", { id, note: note ?? null }),
     listBotMessages: (botId: string, sessionScope = "desktop:main", limit = 200) =>
       rpc<BotMessageRecord[]>("bot_messages", {
         bot_id: botId,
@@ -2426,6 +2585,7 @@ export const api = {
     message: string;
     session_scope?: string;
     profile?: string | null;
+    target_host_id?: string | null;
   }) =>
     isTauriEnv() ? call<BotTurnResponse>("bot_chat", { req }) : mockBotBackend.chatWithBot(req),
 

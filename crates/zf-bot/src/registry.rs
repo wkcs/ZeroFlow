@@ -9,7 +9,7 @@ use uuid::Uuid;
 use zf_contracts::bot::{
     parse_bot_toml, serialize_bot_toml, validate_bot_config, validate_bot_id, ActionItemRecord,
     ActionItemStatus, ActionPriority, BotAuditLogRecord, BotChannelBindingConfig, BotConfig,
-    BotWorkflowBindingConfig, DmPolicy, GroupAccessPolicy,
+    BotRemoteConfig, BotWorkflowBindingConfig, DmPolicy, GroupAccessPolicy,
 };
 use zf_store::{ActionItemFilter, BotSummaryRecord, Store};
 
@@ -30,6 +30,8 @@ pub struct CreateBotInput {
     pub runtime_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub remote: Option<BotRemoteConfig>,
     #[serde(default)]
     pub bot_toml_override: Option<String>,
 }
@@ -273,6 +275,26 @@ impl BotManager {
         if let Some(m) = input.model.filter(|s| !s.trim().is_empty()) {
             cfg.execution.model = Some(m.trim().to_string());
         }
+        if let Some(remote) = input.remote {
+            let default_target_host = {
+                let d = remote.default_target_host.trim();
+                if d.is_empty() {
+                    "local".to_string()
+                } else {
+                    d.to_string()
+                }
+            };
+            let allowed_hosts = remote
+                .allowed_hosts
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            cfg.remote = BotRemoteConfig {
+                default_target_host,
+                allowed_hosts,
+            };
+        }
 
         self.persist_config(&cfg)?;
         init_bot_home_files(&dir, &cfg)?;
@@ -385,6 +407,21 @@ impl BotManager {
                 cfg.group_policy.max_bot_hops = v
                     .parse::<u32>()
                     .map_err(|_| format!("`{k}` 必须为正整数，收到 `{v}`"))?;
+            }
+            "remote.default_target_host" => {
+                cfg.remote.default_target_host = if v.is_empty() {
+                    "local".to_string()
+                } else {
+                    v.to_string()
+                };
+            }
+            "remote.allowed_hosts" => {
+                cfg.remote.allowed_hosts = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
             }
             _ => {
                 // 通用兜底：交由 TOML Value 路径解析（仅支持二级内常规键提示清晰错误）
@@ -705,6 +742,7 @@ mod tests {
                 tags: vec!["personal".into()],
                 runtime_id: Some("codex".into()),
                 model: Some("default".into()),
+                remote: None,
                 bot_toml_override: None,
             })
             .unwrap();

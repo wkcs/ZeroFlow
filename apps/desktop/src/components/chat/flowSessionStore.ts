@@ -655,7 +655,7 @@ export function useFlowRuntimeSelection(params: {
   };
 }
 
-/** 拆分并归一化草稿键，使裸键与 `local::` 复合键（含 `plain:` / `flow:` 前缀）映射到同一键名。 */
+/** 拆分并归一化草稿键，使裸键与 `local::` 复合键（含 `plain:` / `flow:` / `bot:` 前缀）映射到同一键名。 */
 function resolveDraftKey(draftKey: string): {
   normalized: string;
   legacyBare: string | null;
@@ -669,6 +669,9 @@ function resolveDraftKey(draftKey: string): {
   } else if (draftKey.startsWith("flow:")) {
     prefix = "flow:";
     body = draftKey.slice("flow:".length);
+  } else if (draftKey.startsWith("bot:")) {
+    prefix = "bot:";
+    body = draftKey.slice("bot:".length);
   }
   if (!body) return { normalized: "", legacyBare: null };
   const normalizedBody = normalizeSessionKey(body);

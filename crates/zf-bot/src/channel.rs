@@ -844,6 +844,7 @@ impl ChannelGateway {
                 session_scope: session_scope.clone(),
                 profile: Some("interactive".into()),
                 display_message: None,
+                target_host_id: None,
             },
             delta_cb,
         )

@@ -15,11 +15,14 @@ import {
   ChevronRight,
   ChevronUp,
   Image as ImageIcon,
+  Laptop,
   Pencil,
   Plus,
   RefreshCw,
   Search,
+  Server,
   Settings2,
+  ShieldCheck,
   Square,
   SquareCode,
   SquareTerminal,
@@ -32,6 +35,7 @@ import { formatModCombo, formatShortcut, matchesModKey, matchesShortcut } from "
 import { useImeCompositionGuard } from "../../utils/ime";
 import type {
   HandoffStrategy,
+  HostKind,
   IndexedCommand,
   ModelDescriptor,
   RuntimeStatus,
@@ -78,6 +82,13 @@ export interface ActiveRunningNodeItem {
   kind?: string;
 }
 
+export interface HostMentionOption {
+  id: string;
+  name: string;
+  kind: HostKind;
+  online: boolean;
+}
+
 interface Props {
   runtimeConfigs: RuntimeView[];
   selectedRuntimeId: string;
@@ -120,6 +131,12 @@ interface Props {
   handoffMode?: HandoffStrategy;
   /** 切换交接模式回调 */
   onSelectHandoffMode?: (mode: HandoffStrategy) => void;
+  /** 可选目标执行主机列表（传入时在 1v1 助手对话中开启 `@主机名` 补全与底部主机选择器） */
+  hostMentions?: HostMentionOption[];
+  /** 当前选定的本轮执行目标主机 ID（默认 `"local"`） */
+  selectedTargetHostId?: string;
+  /** 切换本轮执行目标主机回调 */
+  onSelectTargetHost?: (hostId: string) => void;
   disabled?: boolean;
 }
 
@@ -365,6 +382,9 @@ export function ChatComposer({
   showHandoffPicker = false,
   handoffMode = "auto",
   onSelectHandoffMode,
+  hostMentions = [],
+  selectedTargetHostId,
+  onSelectTargetHost,
   disabled = false,
 }: Props) {
   const [text, setText] = useState(() => (draftKey ? getDraft(draftKey).text : ""));
@@ -380,6 +400,9 @@ export function ChatComposer({
   const [modelSearch, setModelSearch] = useState("");
   const [hoveredModelKey, setHoveredModelKey] = useState<string | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [hostMentionIndex, setHostMentionIndex] = useState(0);
+  const [dismissedHostMentionKey, setDismissedHostMentionKey] = useState<string | null>(null);
+  const [hostPickerOpen, setHostPickerOpen] = useState(false);
   const [selectedCommand, setSelectedCommand] = useState<SlashMenuItem | null>(null);
   const [dismissedSlashKey, setDismissedSlashKey] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -392,6 +415,7 @@ export function ChatComposer({
   const composerRef = useRef<HTMLDivElement | null>(null);
   const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
   const handoffTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const hostPickerTriggerRef = useRef<HTMLButtonElement | null>(null);
   const modelSearchRef = useRef<HTMLInputElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
@@ -533,6 +557,75 @@ export function ChatComposer({
     currentSlashKey !== dismissedSlashKey &&
     (filteredCommands.length > 0 || providerCommandsLoading);
 
+  // 检测 1v1 助手输入框中的 @主机名 触发词（仅在传入 hostMentions 且不与邮箱/斜杠冲突时激活）
+  const hostMentionTrigger = useMemo(() => {
+    if (!hostMentions.length || slashOpen) return null;
+    const clamped = Math.max(0, Math.min(cursorPos, text.length));
+    const before = text.slice(0, clamped);
+    for (let i = before.length - 1; i >= 0; i -= 1) {
+      const ch = before[i];
+      if (/\s/.test(ch)) return null;
+      if (ch === "@") {
+        const prev = i > 0 ? before[i - 1] : undefined;
+        if (prev && /[a-zA-Z0-9_.]/.test(prev)) return null;
+        const query = before.slice(i + 1);
+        if (query.includes("@")) return null;
+        return { start: i, end: clamped, query };
+      }
+    }
+    return null;
+  }, [hostMentions.length, slashOpen, cursorPos, text]);
+
+  const filteredHostMentions = useMemo(() => {
+    if (!hostMentionTrigger) return [];
+    const q = hostMentionTrigger.query.trim().toLowerCase();
+    const candidates = hostMentions.filter((h) => h.online || h.id === "local");
+    if (!q) return candidates;
+    return candidates.filter(
+      (h) => h.name.toLowerCase().includes(q) || h.id.toLowerCase().includes(q)
+    );
+  }, [hostMentionTrigger, hostMentions]);
+
+  const currentHostMentionKey = hostMentionTrigger
+    ? `${hostMentionTrigger.start}:${hostMentionTrigger.query}`
+    : null;
+  const hostMentionOpen =
+    hostMentionTrigger !== null &&
+    currentHostMentionKey !== dismissedHostMentionKey &&
+    filteredHostMentions.length > 0;
+
+  useEffect(() => {
+    setHostMentionIndex(0);
+  }, [hostMentionTrigger?.start, hostMentionTrigger?.query]);
+
+  const selectHostMention = (host: HostMentionOption) => {
+    if (!hostMentionTrigger) return;
+    onSelectTargetHost?.(host.id);
+    const before = text.slice(0, hostMentionTrigger.start);
+    const after = text.slice(hostMentionTrigger.end);
+    const insertion = `@${host.name} `;
+    const nextText = `${before}${insertion}${after}`;
+    const nextCursor = before.length + insertion.length;
+    setText(nextText);
+    setCursorPos(nextCursor);
+    setDismissedHostMentionKey(null);
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.selectionStart = nextCursor;
+        el.selectionEnd = nextCursor;
+      }
+    });
+  };
+
+  const activeTargetHostObj = useMemo(() => {
+    const id = selectedTargetHostId?.trim() || "local";
+    return hostMentions.find((h) => h.id === id) ?? null;
+  }, [hostMentions, selectedTargetHostId]);
+
+  const showTargetHostPicker = Boolean(hostMentions.length > 1 && onSelectTargetHost);
+
   useEffect(() => {
     setSlashIndex(0);
   }, [slashTrigger?.query, slashTrigger?.rangeStart]);
@@ -591,6 +684,7 @@ export function ChatComposer({
     const saved = draftKey ? getDraft(draftKey) : { text: "", attachments: [] };
     setSelectedCommand(null);
     setDismissedSlashKey(null);
+    setDismissedHostMentionKey(null);
     setText(saved.text);
     setAttachments(saved.attachments);
   }, [draftKey]);
@@ -918,6 +1012,7 @@ export function ChatComposer({
     setText("");
     setCursorPos(0);
     setDismissedSlashKey(null);
+    setDismissedHostMentionKey(null);
     const currentAtts = [...attachments];
     setAttachments([]);
     setSending(true);
@@ -930,6 +1025,34 @@ export function ChatComposer({
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (ime.isImeEvent(e)) return;
+
+    if (hostMentionOpen && filteredHostMentions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setHostMentionIndex((i) => (i + 1) % filteredHostMentions.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setHostMentionIndex(
+          (i) => (i - 1 + filteredHostMentions.length) % filteredHostMentions.length
+        );
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        const chosen = filteredHostMentions[hostMentionIndex] ?? filteredHostMentions[0];
+        if (chosen) selectHostMention(chosen);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (currentHostMentionKey) {
+          setDismissedHostMentionKey(currentHostMentionKey);
+        }
+        return;
+      }
+    }
 
     if (slashOpen && filteredCommands.length > 0) {
       if (e.key === "ArrowDown") {
@@ -1233,6 +1356,48 @@ export function ChatComposer({
           </div>
         )}
 
+        {hostMentionOpen && (
+          <div
+            className="zf-composer-popover zf-host-mention-popover"
+            role="listbox"
+            aria-label="选择目标执行主机"
+          >
+            <div className="zf-room-mention-popover-head">
+              <span>执行目标主机</span>
+              <span className="zf-tabular">{filteredHostMentions.length}</span>
+            </div>
+            {filteredHostMentions.map((host, idx) => {
+              const active = idx === hostMentionIndex;
+              const isSelected = (selectedTargetHostId || "local") === host.id;
+              return (
+                <button
+                  key={host.id}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  className={`zf-room-mention-option ${active ? "is-active" : ""}`.trim()}
+                  title={`${host.name} (${host.id})`}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onMouseEnter={() => setHostMentionIndex(idx)}
+                  onClick={() => selectHostMention(host)}
+                >
+                  {host.kind === "local" ? (
+                    <Laptop size={14} strokeWidth={1.5} aria-hidden="true" />
+                  ) : host.kind === "paired" ? (
+                    <ShieldCheck size={14} strokeWidth={1.5} aria-hidden="true" />
+                  ) : (
+                    <Server size={14} strokeWidth={1.5} aria-hidden="true" />
+                  )}
+                  <span className="zf-room-mention-option-name">{host.name}</span>
+                  <span className="zf-room-mention-option-role">
+                    {isSelected ? "当前" : host.kind === "local" ? "本机" : "远端"}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {slashOpen && (
           <div ref={slashMenuRef} className="zf-composer-popover zf-slash-menu" role="listbox">
             {slashGroups.length === 0 ? (
@@ -1429,6 +1594,7 @@ export function ChatComposer({
               setText(e.target.value);
               setCursorPos(e.target.selectionStart ?? e.target.value.length);
               setDismissedSlashKey(null);
+              setDismissedHostMentionKey(null);
             }}
             onSelect={(e) => {
               setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
@@ -1747,6 +1913,77 @@ export function ChatComposer({
                     )}
                   </div>
             </Popover>
+              </>
+            )}
+
+            {showTargetHostPicker && onSelectTargetHost && (
+              <>
+                <button
+                  ref={hostPickerTriggerRef}
+                  type="button"
+                  className={`zf-composer-handoff-trigger ${hostPickerOpen ? "is-active" : ""} ${
+                    (selectedTargetHostId || "local") !== "local" ? "is-custom" : ""
+                  }`.trim()}
+                  title={`本轮执行目标主机：${activeTargetHostObj?.name ?? selectedTargetHostId ?? "本机"}（也可在输入框键入 @ 选择）`}
+                  aria-label="选择本轮执行目标主机"
+                  aria-expanded={hostPickerOpen}
+                  onClick={() => setHostPickerOpen((prev) => !prev)}
+                >
+                  {(activeTargetHostObj?.kind ?? "local") === "local" ? (
+                    <Laptop size={13} strokeWidth={1.5} aria-hidden="true" />
+                  ) : activeTargetHostObj?.kind === "paired" ? (
+                    <ShieldCheck size={13} strokeWidth={1.5} aria-hidden="true" />
+                  ) : (
+                    <Server size={13} strokeWidth={1.5} aria-hidden="true" />
+                  )}
+                  <span>{activeTargetHostObj?.name ?? (selectedTargetHostId === "local" || !selectedTargetHostId ? "本机" : selectedTargetHostId)}</span>
+                  <ChevronDown size={11} strokeWidth={1.5} aria-hidden="true" />
+                </button>
+                <Popover
+                  open={hostPickerOpen}
+                  onOpenChange={setHostPickerOpen}
+                  triggerRef={hostPickerTriggerRef}
+                  placement="top"
+                  align="start"
+                  sideOffset={8}
+                  maxWidth={260}
+                  role="menu"
+                  ariaLabel="选择执行目标主机"
+                  className="zf-composer-handoff-menu"
+                >
+                  <div className="zf-composer-handoff-list">
+                    {hostMentions.map((host) => {
+                      const active = (selectedTargetHostId || "local") === host.id;
+                      const isAvailable = host.online || host.id === "local";
+                      return (
+                        <button
+                          key={host.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={active}
+                          disabled={!isAvailable}
+                          className={`zf-composer-handoff-option ${active ? "is-active" : ""}`.trim()}
+                          onClick={() => {
+                            onSelectTargetHost(host.id);
+                            setHostPickerOpen(false);
+                          }}
+                        >
+                          <div className="zf-composer-handoff-option-head">
+                            <span className="zf-composer-handoff-option-label">{host.name}</span>
+                            {active && <Check size={13} strokeWidth={1.5} aria-hidden="true" />}
+                          </div>
+                          <span className="zf-composer-handoff-option-desc">
+                            {host.id === "local"
+                              ? "在本机执行"
+                              : isAvailable
+                                ? `${host.id} · 在线`
+                                : `${host.id} · 离线`}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </Popover>
               </>
             )}
 

@@ -4913,7 +4913,7 @@ fn ensure_flow_columns(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// 幂等迁移 `collaboration_rooms` 表群聊头像列。
+/// 幂等迁移 `collaboration_rooms` 与 `room_members` 增量列。
 fn ensure_room_columns(conn: &Connection) -> Result<(), StoreError> {
     let mut stmt = conn.prepare("PRAGMA table_info(collaboration_rooms)")?;
     let cols: Vec<String> = stmt
@@ -4922,6 +4922,18 @@ fn ensure_room_columns(conn: &Connection) -> Result<(), StoreError> {
     if !cols.iter().any(|c| c == "avatar") {
         conn.execute(
             "ALTER TABLE collaboration_rooms ADD COLUMN avatar TEXT",
+            [],
+        )?;
+    }
+
+    // 幂等补齐 room_members.display_name，用于持久化跨机远端 Bot 成员的友好显示名
+    let mut member_stmt = conn.prepare("PRAGMA table_info(room_members)")?;
+    let member_cols: Vec<String> = member_stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !member_cols.iter().any(|c| c == "display_name") {
+        conn.execute(
+            "ALTER TABLE room_members ADD COLUMN display_name TEXT",
             [],
         )?;
     }

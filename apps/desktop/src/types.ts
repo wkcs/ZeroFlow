@@ -2077,6 +2077,11 @@ export interface BotTomlView {
   content: string;
 }
 
+export interface BotRemoteConfig {
+  default_target_host: string;
+  allowed_hosts: string[];
+}
+
 export interface BotConfig {
   schema: string;
   id: string;
@@ -2103,6 +2108,8 @@ export interface BotConfig {
     max_bot_hops: number;
     allow_create_group: boolean;
   };
+  /** 跨机远程调度权限配置（缺省默认仅允许本机 local）。 */
+  remote?: BotRemoteConfig;
   workflow_bindings: BotWorkflowBindingConfig[];
   channel_bindings: BotChannelBindingConfig[];
 }
@@ -2122,6 +2129,7 @@ export interface CreateBotInput {
   tags?: string[];
   runtime_id?: string | null;
   model?: string | null;
+  remote?: BotRemoteConfig;
   bot_toml_override?: string | null;
 }
 
@@ -2376,6 +2384,8 @@ export interface CreateRoomInput {
   external_account_id?: string | null;
   max_bot_hops?: number | null;
   avatar?: string | null;
+  /** 可选 Bot 成员显示名映射（用于远端主机成员首次入群时保留友好名）。 */
+  bot_display_names?: Record<string, string>;
 }
 
 export interface RoomSendResult {

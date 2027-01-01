@@ -560,6 +560,63 @@ pub struct BotChannelBindingConfig {
     pub is_primary: bool,
 }
 
+fn default_local_host() -> String {
+    "local".to_string()
+}
+
+fn default_allowed_hosts() -> Vec<String> {
+    vec!["local".to_string()]
+}
+
+/// Bot 跨机远程调度权限配置（默认仅允许本机 `"local"`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotRemoteConfig {
+    #[serde(default = "default_local_host")]
+    pub default_target_host: String,
+    #[serde(default = "default_allowed_hosts")]
+    pub allowed_hosts: Vec<String>,
+}
+
+impl Default for BotRemoteConfig {
+    fn default() -> Self {
+        Self {
+            default_target_host: default_local_host(),
+            allowed_hosts: default_allowed_hosts(),
+        }
+    }
+}
+
+impl BotRemoteConfig {
+    /// 判断目标主机 ID 是否处于允许调度范围内（支持精确匹配与 `"*"` 通配；空串始终拒绝）。
+    pub fn is_host_allowed(&self, host_id: &str) -> bool {
+        let target = host_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        self.allowed_hosts.iter().any(|entry| {
+            let pattern = entry.trim();
+            pattern == "*" || pattern == target
+        })
+    }
+
+    /// 解析本轮生效的目标主机 ID：优先采用请求显式指定值，否则回退 `default_target_host`，均空时取 `"local"`。
+    pub fn resolve_target_host(&self, requested: Option<&str>) -> String {
+        requested
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let d = self.default_target_host.trim();
+                if d.is_empty() {
+                    None
+                } else {
+                    Some(d)
+                }
+            })
+            .unwrap_or("local")
+            .to_string()
+    }
+}
+
 fn default_schema() -> String {
     BOT_SCHEMA_VERSION.to_string()
 }
@@ -591,6 +648,8 @@ pub struct BotConfig {
     #[serde(default)]
     pub group_policy: BotGroupPolicyConfig,
     #[serde(default)]
+    pub remote: BotRemoteConfig,
+    #[serde(default)]
     pub workflow_bindings: Vec<BotWorkflowBindingConfig>,
     #[serde(default)]
     pub channel_bindings: Vec<BotChannelBindingConfig>,
@@ -612,6 +671,7 @@ impl BotConfig {
             scopes: BotScopesConfig::default(),
             autonomy: BotAutonomyConfig::default(),
             group_policy: BotGroupPolicyConfig::default(),
+            remote: BotRemoteConfig::default(),
             workflow_bindings: Vec::new(),
             channel_bindings: Vec::new(),
         }
@@ -958,5 +1018,52 @@ mod tests {
         cfg.work_mode.heartbeat.interval_secs = 60;
         cfg.schema = "unknown/v9".into();
         assert!(validate_bot_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn legacy_bot_toml_defaults_remote_to_local_and_checks_permissions() {
+        // 旧版 bot.toml 不含 [remote] 段时必须 100% 兼容并自动填充 local
+        let legacy_toml = r#"
+schema = "zeroflow-bot/v1"
+id = "legacy-helper"
+name = "旧版助手"
+"#;
+        let parsed = parse_bot_toml(legacy_toml).unwrap();
+        assert_eq!(parsed.remote.default_target_host, "local");
+        assert_eq!(parsed.remote.allowed_hosts, vec!["local".to_string()]);
+        assert!(parsed.remote.is_host_allowed("local"));
+        assert!(parsed.remote.is_host_allowed(" local "));
+        assert!(!parsed.remote.is_host_allowed("ssh:prod-dev"));
+        assert!(!parsed.remote.is_host_allowed(""));
+        assert!(!parsed.remote.is_host_allowed("   "));
+
+        // 带 [remote] 段时应支持 TOML 往返序列化
+        let mut custom = parsed;
+        custom.remote = BotRemoteConfig {
+            default_target_host: "ssh:prod-dev".into(),
+            allowed_hosts: vec!["local".into(), " ssh:prod-dev ".into()],
+        };
+        let toml_text = serialize_bot_toml(&custom).unwrap();
+        assert!(toml_text.contains("[remote]"));
+        let roundtrip = parse_bot_toml(&toml_text).unwrap();
+        assert_eq!(roundtrip.remote, custom.remote);
+        assert!(roundtrip.remote.is_host_allowed("ssh:prod-dev"));
+        assert!(!roundtrip.remote.is_host_allowed("pair:gpu-lab-01"));
+        assert_eq!(roundtrip.remote.resolve_target_host(None), "ssh:prod-dev");
+        assert_eq!(
+            roundtrip.remote.resolve_target_host(Some("pair:gpu-lab-01")),
+            "pair:gpu-lab-01"
+        );
+
+        // "*" 通配符应放行任意非空主机 ID，但仍拒绝空串
+        let wildcard = BotRemoteConfig {
+            default_target_host: "local".into(),
+            allowed_hosts: vec!["*".into()],
+        };
+        assert!(wildcard.is_host_allowed("local"));
+        assert!(wildcard.is_host_allowed("ssh:any-host"));
+        assert!(wildcard.is_host_allowed("pair:mac-mini"));
+        assert!(!wildcard.is_host_allowed(""));
+        assert!(!wildcard.is_host_allowed("   "));
     }
 }

@@ -1221,9 +1221,10 @@ impl Store {
         conn.execute(
             r#"
             INSERT INTO room_members
-                (room_id, member_kind, member_id, external_id, bound_account_id, joined_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                (room_id, member_kind, member_id, display_name, external_id, bound_account_id, joined_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
             ON CONFLICT(room_id, member_kind, member_id) DO UPDATE SET
+                display_name = COALESCE(excluded.display_name, room_members.display_name),
                 external_id = excluded.external_id,
                 bound_account_id = excluded.bound_account_id
             "#,
@@ -1231,6 +1232,7 @@ impl Store {
                 m.room_id,
                 m.member_kind,
                 m.member_id,
+                m.display_name,
                 m.external_id,
                 m.bound_account_id,
                 m.joined_at,
@@ -1257,7 +1259,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             r#"
-            SELECT room_id, member_kind, member_id, external_id, bound_account_id, joined_at
+            SELECT room_id, member_kind, member_id, display_name, external_id, bound_account_id, joined_at
             FROM room_members WHERE room_id = ?1 ORDER BY member_kind ASC, joined_at ASC
             "#,
         )?;
@@ -1266,10 +1268,10 @@ impl Store {
                 room_id: r.get(0)?,
                 member_kind: r.get(1)?,
                 member_id: r.get(2)?,
-                display_name: None,
-                external_id: r.get(3)?,
-                bound_account_id: r.get(4)?,
-                joined_at: r.get(5)?,
+                display_name: r.get(3)?,
+                external_id: r.get(4)?,
+                bound_account_id: r.get(5)?,
+                joined_at: r.get(6)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)

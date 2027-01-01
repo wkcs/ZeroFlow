@@ -7,6 +7,7 @@ import {
   FileCode2,
   FileText,
   GitBranch,
+  Globe,
   HeartPulse,
   Link2,
   MessageSquare,
@@ -36,6 +37,7 @@ import type {
   RuntimeView,
   WorkflowOptimizationReportDto,
 } from "../../types";
+import { LOCAL_HOST_ID, useHostStore } from "../../stores/hostStore";
 import {
   resolveModelDisplayInfo,
   resolveRuntimeDisplayName,
@@ -47,6 +49,7 @@ import { BotAvatarEditor } from "./BotAvatarEditor";
 type ConfigTabId =
   | "general"
   | "model"
+  | "remote"
   | "memory"
   | "work_mode"
   | "workflows"
@@ -66,6 +69,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: "general", label: "常规与头像", desc: "名称、简介、自定义头像与生命周期操作", icon: Bot },
   { id: "model", label: "模型与执行", desc: "运行时、默认模型、推理强度与并发", icon: Cpu },
+  { id: "remote", label: "远程与主机", desc: "默认执行目标主机与允许调度的主机白名单范围", icon: Globe },
   { id: "memory", label: "人设与记忆", desc: "SOUL.md、长期记忆与自检清单", icon: FileText },
   { id: "work_mode", label: "工作模式", desc: "被动响应、Heartbeat、定时例程与事件触发", icon: SlidersHorizontal },
   { id: "workflows", label: "工作流与优化", desc: "绑定工作流并运行体检优化闭环", icon: GitBranch },
@@ -102,6 +106,8 @@ interface Props {
   open: boolean;
   onClose: () => void;
   initialTab?: ConfigTabId;
+  hostId?: string;
+  hostName?: string;
   detail: BotDetailView | null;
   runtimeConfigs: RuntimeView[];
   channelPlugins: ChannelPluginInfo[];
@@ -129,6 +135,8 @@ export function AssistantConfigModal({
   open,
   onClose,
   initialTab = "general",
+  hostId = LOCAL_HOST_ID,
+  hostName,
   detail,
   runtimeConfigs,
   channelPlugins,
@@ -186,6 +194,11 @@ export function AssistantConfigModal({
   // 头像保存序号。换头像不走整页 saving，避免按钮禁用和文案切换把设置页闪一下。
   const avatarSaveSeq = useRef(0);
   const confirmedDetailRef = useRef(detail);
+  const hostClient = useMemo(() => api.forHost(hostId), [hostId]);
+  const { hosts: savedHosts } = useHostStore();
+  const isRemoteBot = hostId !== LOCAL_HOST_ID;
+  const resolvedHostLabel =
+    hostName || (hostId === LOCAL_HOST_ID ? "本机" : savedHosts.find((h) => h.id === hostId)?.name ?? hostId);
 
   useEffect(() => {
     if (avatarSaveSeq.current === 0) confirmedDetailRef.current = detail;
@@ -214,7 +227,7 @@ export function AssistantConfigModal({
   useEffect(() => {
     if (!open || !detail || activeTab !== "memory") return;
     let alive = true;
-    api
+    hostClient
       .readBotMemoryFile(detail.config.id, selectedMemFile)
       .then((content) => {
         if (alive) setMemContent(content);
@@ -225,7 +238,7 @@ export function AssistantConfigModal({
     return () => {
       alive = false;
     };
-  }, [open, activeTab, detail?.config.id, selectedMemFile]);
+  }, [open, activeTab, detail?.config.id, selectedMemFile, hostClient]);
 
   // 同步当前已绑定账号的私聊/群聊访问策略
   useEffect(() => {
@@ -309,14 +322,42 @@ export function AssistantConfigModal({
     ];
   }, [detail, channelAccounts, channelPlugins]);
 
+  const knownHostOptions = useMemo(() => {
+    const out: Array<{ value: string; label: string }> = [
+      { value: LOCAL_HOST_ID, label: "本机（local）" },
+    ];
+    const seen = new Set<string>([LOCAL_HOST_ID]);
+    for (const h of savedHosts) {
+      if (!seen.has(h.id)) {
+        seen.add(h.id);
+        out.push({ value: h.id, label: `${h.name}（${h.id}）` });
+      }
+    }
+    const curDefault = detail?.config.remote?.default_target_host?.trim();
+    if (curDefault && !seen.has(curDefault)) {
+      seen.add(curDefault);
+      out.push({ value: curDefault, label: `${curDefault}（当前配置）` });
+    }
+    return out;
+  }, [savedHosts, detail?.config.remote?.default_target_host]);
+
   if (!open || !detail) return null;
 
   const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0];
+  const remoteConfig = detail.config.remote ?? {
+    default_target_host: LOCAL_HOST_ID,
+    allowed_hosts: [LOCAL_HOST_ID],
+  };
+  const remoteScopeMode: "local_only" | "all_hosts" | "custom" = remoteConfig.allowed_hosts.includes("*")
+    ? "all_hosts"
+    : remoteConfig.allowed_hosts.length === 1 && remoteConfig.allowed_hosts[0] === LOCAL_HOST_ID
+      ? "local_only"
+      : "custom";
 
   const persistConfig = async (next: BotConfig, okMsg?: string) => {
     setSaving(true);
     try {
-      const updated = await api.updateBotConfig(next);
+      const updated = await hostClient.updateBotConfig(next);
       onDetailChange(updated);
       await onRefreshList();
       if (okMsg) toast.ok(okMsg);
@@ -331,7 +372,7 @@ export function AssistantConfigModal({
     const seq = ++avatarSaveSeq.current;
     const nextConfig = { ...detail.config, avatar };
     onDetailChange({ ...detail, config: nextConfig });
-    void api
+    void hostClient
       .updateBotConfig(nextConfig)
       .then((updated) => {
         if (seq !== avatarSaveSeq.current) return;
@@ -367,7 +408,7 @@ export function AssistantConfigModal({
     if (!bindExistingAccId) return;
     setChBusy(true);
     try {
-      const updated = await api.bindBotChannel(
+      const updated = await hostClient.bindBotChannel(
         detail.config.id,
         bindExistingAccId,
         chDmPolicy,
@@ -392,7 +433,7 @@ export function AssistantConfigModal({
   ) => {
     setChBusy(true);
     try {
-      const updated = await api.bindBotChannel(
+      const updated = await hostClient.bindBotChannel(
         detail.config.id,
         accountId,
         nextDm,
@@ -415,7 +456,7 @@ export function AssistantConfigModal({
   const handleSaveMemory = async () => {
     setMemSaving(true);
     try {
-      await api.writeBotMemoryFile(detail.config.id, selectedMemFile, memContent);
+      await hostClient.writeBotMemoryFile(detail.config.id, selectedMemFile, memContent);
       toast.ok(`已保存 ${selectedMemFile}`);
     } catch (e) {
       toast.err(`保存失败：${String(e)}`);
@@ -427,7 +468,7 @@ export function AssistantConfigModal({
   const handleBindWf = async () => {
     if (!bindWfId.trim()) return;
     try {
-      const updated = await api.bindBotWorkflow(detail.config.id, {
+      const updated = await hostClient.bindBotWorkflow(detail.config.id, {
         id: `wb-${Date.now().toString(36).slice(-6)}`,
         workflow_id: bindWfId.trim(),
         mode: bindWfMode,
@@ -451,7 +492,7 @@ export function AssistantConfigModal({
     if (!optWfId.trim()) return;
     setOptBusy(true);
     try {
-      const rep = await api.optimizeWorkflowWithBot({
+      const rep = await hostClient.optimizeWorkflowWithBot({
         botId: detail.config.id,
         workflowId: optWfId.trim(),
         instruction: optInstruction.trim() || null,
@@ -468,7 +509,7 @@ export function AssistantConfigModal({
   const handleAddAction = async () => {
     if (!newActionTitle.trim()) return;
     try {
-      await api.addActionItem({
+      await hostClient.addActionItem({
         title: newActionTitle.trim(),
         priority: "p2",
         owner_kind: "bot",
@@ -503,7 +544,10 @@ export function AssistantConfigModal({
             />
             <div className="zf-bot-modal-nav-titles">
               <span className="zf-bot-modal-nav-name">{detail.config.name}</span>
-              <span className="zf-bot-modal-nav-id">{detail.config.id}</span>
+              <span className="zf-bot-modal-nav-id">
+                {detail.config.id}
+                {isRemoteBot ? ` · ${resolvedHostLabel}` : ""}
+              </span>
             </div>
           </div>
 
@@ -585,7 +629,7 @@ export function AssistantConfigModal({
                         variant="secondary"
                         size="sm"
                         onClick={() => {
-                          void api
+                          void hostClient
                             .setBotEnabled(detail.config.id, !detail.config.enabled)
                             .then(onDetailChange)
                             .then(onRefreshList);
@@ -707,6 +751,128 @@ export function AssistantConfigModal({
               </div>
             )}
 
+            {activeTab === "remote" && (
+              <>
+                <div className="zf-bot-modal-card">
+                  <div className="zf-asst-section-title">
+                    <span>所属宿主主机</span>
+                    <Badge variant={isRemoteBot ? "info" : "neutral"}>
+                      {resolvedHostLabel}
+                    </Badge>
+                  </div>
+                  <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+                    此助手的配置文件（bot.toml）、长期记忆与会话记录持久化存储在{" "}
+                    <span className="zf-mono">{hostId}</span> 上；修改将直接写入该主机。
+                  </div>
+                </div>
+
+                <div className="zf-bot-modal-card">
+                  <Field
+                    label="默认执行目标主机"
+                    hint="当对话未显式通过 @主机名 或选择器指定目标时，默认注入该主机的执行上下文与 zf ctl --host 指令"
+                  >
+                    <Select
+                      value={remoteConfig.default_target_host}
+                      disabled={saving}
+                      onValueChange={(nextDefault) => {
+                        const nextAllowed = remoteConfig.allowed_hosts.includes("*") ||
+                          remoteConfig.allowed_hosts.includes(nextDefault)
+                          ? remoteConfig.allowed_hosts
+                          : [...remoteConfig.allowed_hosts, nextDefault];
+                        void persistConfig(
+                          {
+                            ...detail.config,
+                            remote: {
+                              default_target_host: nextDefault,
+                              allowed_hosts: nextAllowed,
+                            },
+                          },
+                          "已更新默认执行主机"
+                        );
+                      }}
+                      options={knownHostOptions}
+                    />
+                  </Field>
+
+                  <Field
+                    label="允许调度的主机范围"
+                    hint="请求目标主机不在白名单内时将被后端硬拦截，绝不静默回退至本机"
+                  >
+                    <Select
+                      value={remoteScopeMode}
+                      disabled={saving}
+                      onValueChange={(mode) => {
+                        const nextAllowed =
+                          mode === "local_only"
+                            ? [LOCAL_HOST_ID]
+                            : mode === "all_hosts"
+                              ? ["*"]
+                              : Array.from(
+                                  new Set([
+                                    LOCAL_HOST_ID,
+                                    ...savedHosts.map((h) => h.id),
+                                  ])
+                                );
+                        const nextDefault =
+                          nextAllowed.includes("*") ||
+                          nextAllowed.includes(remoteConfig.default_target_host)
+                            ? remoteConfig.default_target_host
+                            : LOCAL_HOST_ID;
+                        void persistConfig(
+                          {
+                            ...detail.config,
+                            remote: {
+                              default_target_host: nextDefault,
+                              allowed_hosts: nextAllowed,
+                            },
+                          },
+                          "已更新允许调度的主机范围"
+                        );
+                      }}
+                      options={[
+                        { value: "local_only", label: "仅本机（local）" },
+                        { value: "all_hosts", label: "全部在线与已保存主机（*）" },
+                        { value: "custom", label: "自定义勾选主机" },
+                      ]}
+                    />
+                  </Field>
+
+                  {remoteScopeMode === "custom" && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {knownHostOptions.map((opt) => {
+                        const checked = remoteConfig.allowed_hosts.includes(opt.value);
+                        return (
+                          <Button
+                            key={opt.value}
+                            variant={checked ? "primary" : "secondary"}
+                            size="sm"
+                            disabled={saving}
+                            onClick={() => {
+                              const nextAllowed = checked
+                                ? remoteConfig.allowed_hosts.filter((h) => h !== opt.value)
+                                : [...remoteConfig.allowed_hosts, opt.value];
+                              void persistConfig(
+                                {
+                                  ...detail.config,
+                                  remote: {
+                                    ...remoteConfig,
+                                    allowed_hosts: nextAllowed,
+                                  },
+                                },
+                                "已更新主机白名单"
+                              );
+                            }}
+                          >
+                            {opt.label}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
             {activeTab === "memory" && (
               <div className="zf-bot-modal-card" style={{ flex: 1 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -742,7 +908,7 @@ export function AssistantConfigModal({
                       variant={detail.config.work_mode.reactive ? "primary" : "secondary"}
                       size="sm"
                       onClick={() => {
-                        void api
+                        void hostClient
                           .setBotMode(detail.config.id, { reactive: !detail.config.work_mode.reactive })
                           .then(onDetailChange);
                       }}
@@ -756,7 +922,7 @@ export function AssistantConfigModal({
                       variant={detail.config.work_mode.heartbeat.enabled ? "primary" : "secondary"}
                       size="sm"
                       onClick={() => {
-                        void api
+                        void hostClient
                           .setBotMode(detail.config.id, {
                             heartbeat_enabled: !detail.config.work_mode.heartbeat.enabled,
                             heartbeat_interval_secs: detail.config.work_mode.heartbeat.interval_secs || 900,
@@ -965,7 +1131,7 @@ export function AssistantConfigModal({
                         title="解绑工作流"
                         aria-label="解绑工作流"
                         onClick={() => {
-                          void api.unbindBotWorkflow(detail.config.id, wb.id).then(onDetailChange);
+                          void hostClient.unbindBotWorkflow(detail.config.id, wb.id).then(onDetailChange);
                         }}
                       >
                         <Trash2 size={13} strokeWidth={1.5} />
@@ -1139,7 +1305,7 @@ export function AssistantConfigModal({
                                 aria-label="解绑此账号"
                                 disabled={chBusy}
                                 onClick={() => {
-                                  void api
+                                  void hostClient
                                     .unbindBotChannel(detail.config.id, cb.account_id)
                                     .then(onDetailChange)
                                     .then(onRefreshList)
@@ -1360,7 +1526,7 @@ export function AssistantConfigModal({
                           title="标记完成"
                           aria-label="标记完成"
                           onClick={() => {
-                            void api.doneActionItem(a.id).then(onRefreshActions);
+                            void hostClient.doneActionItem(a.id).then(onRefreshActions);
                           }}
                         >
                           <Check size={12} strokeWidth={1.5} />

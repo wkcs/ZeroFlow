@@ -116,6 +116,10 @@ function makeBotConfig(overrides: Partial<BotConfig> & { id: string; name: strin
       max_bot_hops: 3,
       allow_create_group: true,
     },
+    remote: {
+      default_target_host: "local",
+      allowed_hosts: ["local"],
+    },
     workflow_bindings: [],
     channel_bindings: [],
     ...overrides,
@@ -132,6 +136,10 @@ const mockBots = new Map<string, BotConfig>([
       description: "协助跟踪运行中工作流、审批进度与每周回顾例程",
       avatar: "preset:hoodie",
       tags: ["ops", "release"],
+      remote: {
+        default_target_host: "local",
+        allowed_hosts: ["local", "ssh:prod-dev", "pair:gpu-lab-01"],
+      },
       work_mode: {
         reactive: true,
         quiet_hours: ["23:00-08:00"],
@@ -541,6 +549,10 @@ function serializeSimpleToml(cfg: BotConfig): string {
     `delegate_to_bot = "${cfg.autonomy.delegate_to_bot}"`,
     `delete_resources = "${cfg.autonomy.delete_resources}"`,
     "",
+    "[remote]",
+    `default_target_host = "${cfg.remote?.default_target_host ?? "local"}"`,
+    `allowed_hosts = [${(cfg.remote?.allowed_hosts ?? ["local"]).map((h) => `"${h}"`).join(", ")}]`,
+    "",
   ].join("\n");
 }
 
@@ -760,6 +772,14 @@ export const mockBotBackend = {
     });
     if (input.runtime_id) cfg.execution.runtime_id = input.runtime_id;
     if (input.model) cfg.execution.model = input.model;
+    if (input.remote) {
+      cfg.remote = {
+        default_target_host: input.remote.default_target_host?.trim() || "local",
+        allowed_hosts: (input.remote.allowed_hosts ?? ["local"])
+          .map((s) => s.trim())
+          .filter(Boolean),
+      };
+    }
     mockBots.set(id, cfg);
     mockMemory.set(id, { "SOUL.md": `# ${cfg.name}\n`, "MEMORY.md": "", "HEARTBEAT.md": "" });
     return toDetail(cfg);
@@ -913,11 +933,43 @@ export const mockBotBackend = {
     message: string;
     session_scope?: string;
     profile?: string | null;
+    target_host_id?: string | null;
   }): Promise<BotTurnResponse> => {
     const cfg = requireBot(req.bot_id);
     const scope = req.session_scope ?? "desktop:main";
     const rt = cfg.execution.runtime_id ?? "claude-code";
     const model = cfg.execution.model ?? "sonnet";
+    const remoteCfg = cfg.remote ?? { default_target_host: "local", allowed_hosts: ["local"] };
+    const targetHost =
+      req.target_host_id?.trim() || remoteCfg.default_target_host?.trim() || "local";
+    const allowed = remoteCfg.allowed_hosts.some((pat) => {
+      const p = pat.trim();
+      return p === "*" || p === targetHost;
+    });
+    if (!allowed) {
+      const errMsg = `权限拒绝：助手「${cfg.name}」（${cfg.id}）未被授权调度目标主机 \`${targetHost}\`（当前允许范围：${remoteCfg.allowed_hosts.join(", ") || "无"}）`;
+      if (scope !== "heartbeat") {
+        appendMockBotMessage({
+          bot_id: cfg.id,
+          session_scope: scope,
+          role: "human",
+          runtime_id: null,
+          model_id: null,
+          content: req.message,
+          metadata_json: "{}",
+        });
+        appendMockBotMessage({
+          bot_id: cfg.id,
+          session_scope: scope,
+          role: "system",
+          runtime_id: null,
+          model_id: null,
+          content: `调用失败：${errMsg}`,
+          metadata_json: JSON.stringify({ is_error: true }),
+        });
+      }
+      throw new Error(errMsg);
+    }
     if (scope !== "heartbeat") {
       appendMockBotMessage({
         bot_id: cfg.id,
@@ -931,7 +983,11 @@ export const mockBotBackend = {
     }
     // 模拟异步思考延迟，便于在预览环境下真实复现跨助手切换与切页隔离
     await new Promise((resolve) => setTimeout(resolve, 650));
-    const reply = `（预览模式模拟回复）已收到「${req.message}」。当前启用 ${mockActions.filter((a) => a.status !== "done").length} 条待办行动项，可通过右上角设置弹窗调整自主权、例程与触发器。`;
+    const hostNote =
+      targetHost !== "local"
+        ? `（本轮已注入目标执行主机 \`${targetHost}\` 与 \`zf ctl --host ${targetHost}\` 上下文）`
+        : "";
+    const reply = `（预览模式模拟回复）已收到「${req.message}」。${hostNote}当前启用 ${mockActions.filter((a) => a.status !== "done").length} 条待办行动项，可通过右上角设置弹窗调整远程主机权限、自主权与例程。`;
     if (scope !== "heartbeat") {
       const mockMeta = JSON.stringify({
         duration_ms: 650,
@@ -1306,15 +1362,21 @@ export const mockBotBackend = {
     };
     mockRooms.set(id, room);
     mockRoomMembers.set(id, [
-      { room_id: id, member_kind: "human", member_id: "owner", external_id: null, bound_account_id: null, joined_at: nowIso() },
-      ...input.bot_ids.map((b) => ({
-        room_id: id,
-        member_kind: "bot",
-        member_id: b,
-        external_id: null,
-        bound_account_id: null,
-        joined_at: nowIso(),
-      })),
+      { room_id: id, member_kind: "human", member_id: "owner", display_name: "我", external_id: null, bound_account_id: null, joined_at: nowIso() },
+      ...input.bot_ids.map((b) => {
+        const localCfg = mockBots.get(b);
+        const sep = b.indexOf("::");
+        const fallbackName = sep > 0 ? `${b.slice(sep + 2)}@${b.slice(0, sep)}` : b;
+        return {
+          room_id: id,
+          member_kind: "bot",
+          member_id: b,
+          display_name: input.bot_display_names?.[b] ?? localCfg?.name ?? fallbackName,
+          external_id: null,
+          bound_account_id: null,
+          joined_at: nowIso(),
+        };
+      }),
     ]);
     mockRoomMessages.set(id, []);
     return mockBotBackend.showRoom(id);
@@ -1324,7 +1386,18 @@ export const mockBotBackend = {
     const list = mockRoomMembers.get(roomId) ?? [];
     for (const b of botIds) {
       if (!list.some((m) => m.member_kind === "bot" && m.member_id === b)) {
-        list.push({ room_id: roomId, member_kind: "bot", member_id: b, external_id: null, bound_account_id: null, joined_at: nowIso() });
+        const localCfg = mockBots.get(b);
+        const sep = b.indexOf("::");
+        const fallbackName = sep > 0 ? `${b.slice(sep + 2)}@${b.slice(0, sep)}` : b;
+        list.push({
+          room_id: roomId,
+          member_kind: "bot",
+          member_id: b,
+          display_name: localCfg?.name ?? fallbackName,
+          external_id: null,
+          bound_account_id: null,
+          joined_at: nowIso(),
+        });
       }
     }
     for (const h of memberIds) {
@@ -1425,13 +1498,22 @@ export const mockBotBackend = {
       return { posted, bot_replies: [] };
     }
 
+    const targetIsRemote = Boolean(targetBot && targetBot.member_id.includes("::"));
     const roomName = mockRooms.get(roomId)?.name ?? "协作群聊";
-    const fullReplyText = `@主人 已收到你的消息：「${text}」。我正在核对相关状态与待办事项，如有需要你确认的细节会第一时间同步。`;
-    const chunks = [
-      `@主人 已收到你的消息：「${text}」。`,
-      "我正在核对相关状态与待办事项，",
-      "如有需要你确认的细节会第一时间同步。",
-    ];
+    const remoteHostLabel = targetIsRemote && targetBot ? targetBot.member_id.split("::")[0] : "";
+    const fullReplyText = targetIsRemote
+      ? `@主人 （经由 ${remoteHostLabel} 远端模拟回复）已收到你的消息：「${text}」。远端服务状态正常。`
+      : `@主人 已收到你的消息：「${text}」。我正在核对相关状态与待办事项，如有需要你确认的细节会第一时间同步。`;
+    const chunks = targetIsRemote
+      ? [
+          `@主人 （经由 ${remoteHostLabel} 远端模拟回复）`,
+          `已收到你的消息：「${text}」。远端服务状态正常。`,
+        ]
+      : [
+          `@主人 已收到你的消息：「${text}」。`,
+          "我正在核对相关状态与待办事项，",
+          "如有需要你确认的细节会第一时间同步。",
+        ];
     const finalizeBotReply = (): RoomMessageRecord => {
       const currentMsgs = mockRoomMessages.get(roomId) ?? [];
       const targetPosted = currentMsgs.find((m) => m.id === posted.id);
@@ -1462,29 +1544,33 @@ export const mockBotBackend = {
       };
       currentMsgs.push(reply);
       mockRoomMessages.set(roomId, currentMsgs);
-      appendMockBotMessage({
-        bot_id: targetBot.member_id,
-        session_scope: `room:${roomId}`,
-        role: "assistant",
-        runtime_id: "claude-code",
-        model_id: "sonnet",
-        content: fullReplyText,
-        metadata_json: "{}",
-      });
+      if (!targetIsRemote) {
+        appendMockBotMessage({
+          bot_id: targetBot.member_id,
+          session_scope: `room:${roomId}`,
+          role: "assistant",
+          runtime_id: "claude-code",
+          model_id: "sonnet",
+          content: fullReplyText,
+          metadata_json: "{}",
+        });
+      }
       return reply;
     };
 
     if (options?.asyncBots) {
       // 模拟群聊异步流式输出与成员会话线程实时同步（👀 -> 思考 -> 分段流式输出 -> ✅）
-      appendMockBotMessage({
-        bot_id: targetBot.member_id,
-        session_scope: `room:${roomId}`,
-        role: "human",
-        runtime_id: null,
-        model_id: null,
-        content: `[群聊 · ${roomName}] ${text}`,
-        metadata_json: "{}",
-      });
+      if (!targetIsRemote) {
+        appendMockBotMessage({
+          bot_id: targetBot.member_id,
+          session_scope: `room:${roomId}`,
+          role: "human",
+          runtime_id: null,
+          model_id: null,
+          content: `[群聊 · ${roomName}] ${text}`,
+          metadata_json: "{}",
+        });
+      }
       // 支持通过 __test_error__ 在浏览器预览模式下验证超时出错同步与红色警告框
       if (text.includes("__test_error__")) {
         window.setTimeout(() => {

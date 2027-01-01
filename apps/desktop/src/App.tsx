@@ -1238,17 +1238,13 @@ export function App() {
             pendingDeltasByHost.clear();
             for (const [entryHostId, batch] of snapshotEntries) {
               if (batch.length === 0) continue;
-              if (entryHostId === LOCAL_HOST_ID) {
-                const botBatch = batch.filter((d) => d.flow_id?.startsWith("bot:"));
-                const flowBatch = batch.filter((d) => !d.flow_id?.startsWith("bot:"));
-                if (botBatch.length > 0) {
-                  ingestBotDeltaBatch(botBatch);
-                }
-                if (flowBatch.length > 0) {
-                  ingestAgentDeltaBatch(flowBatch, entryHostId);
-                }
-              } else {
-                ingestAgentDeltaBatch(batch, entryHostId);
+              const botBatch = batch.filter((d) => d.flow_id?.startsWith("bot:"));
+              const flowBatch = batch.filter((d) => !d.flow_id?.startsWith("bot:"));
+              if (botBatch.length > 0) {
+                ingestBotDeltaBatch(botBatch, entryHostId);
+              }
+              if (flowBatch.length > 0) {
+                ingestAgentDeltaBatch(flowBatch, entryHostId);
               }
             }
           });
@@ -1297,48 +1293,45 @@ export function App() {
       })
     );
 
-    void subscribeTauriEvent<{ bot_id?: string; session_scope?: string }>(
-      "zeroflow://bot-messages-updated",
-      (payload) => {
-        if (!active || !payload?.bot_id) return;
-        void hydrateBotMessages(payload.bot_id, true, payload.session_scope);
-        void hydrateBotScopes(payload.bot_id);
-      }
-    ).then((fn) => {
-      if (!active) {
-        fn();
-        return;
-      }
-      cleanups.push(fn);
-    });
+    cleanups.push(
+      subscribeHostEvent<{ bot_id?: string; session_scope?: string }>(
+        "zeroflow://bot-messages-updated",
+        (envelope) => {
+          if (!active || !envelope.payload?.bot_id) return;
+          const hostId = envelope.host_id?.trim();
+          if (!hostId) return;
+          void hydrateBotMessages(
+            envelope.payload.bot_id,
+            true,
+            envelope.payload.session_scope,
+            hostId
+          );
+          void hydrateBotScopes(envelope.payload.bot_id, hostId);
+        }
+      )
+    );
 
-    void subscribeTauriEvent<RoomUpdatedEventPayload>(
-      "zeroflow://room-messages-updated",
-      (payload) => {
-        if (!active) return;
-        ingestRoomUpdatedEvent(payload ?? {});
-      }
-    ).then((fn) => {
-      if (!active) {
-        fn();
-        return;
-      }
-      cleanups.push(fn);
-    });
+    cleanups.push(
+      subscribeHostEvent<RoomUpdatedEventPayload>(
+        "zeroflow://room-messages-updated",
+        (envelope) => {
+          if (!active) return;
+          if (envelope.host_id && envelope.host_id !== LOCAL_HOST_ID) return;
+          ingestRoomUpdatedEvent(envelope.payload ?? {});
+        }
+      )
+    );
 
-    void subscribeTauriEvent<RoomStreamDeltaPayload>(
-      "zeroflow://room-stream-delta",
-      (payload) => {
-        if (!active || !payload?.room_id || !payload?.bot_id) return;
-        ingestRoomStreamDelta(payload);
-      }
-    ).then((fn) => {
-      if (!active) {
-        fn();
-        return;
-      }
-      cleanups.push(fn);
-    });
+    cleanups.push(
+      subscribeHostEvent<RoomStreamDeltaPayload>(
+        "zeroflow://room-stream-delta",
+        (envelope) => {
+          if (!active || !envelope.payload?.room_id || !envelope.payload?.bot_id) return;
+          if (envelope.host_id && envelope.host_id !== LOCAL_HOST_ID) return;
+          ingestRoomStreamDelta(envelope.payload);
+        }
+      )
+    );
     void hydrateAssistantSummaries();
 
     // 顶层全局订阅编排工坊助手流式增量与独立审批通道，并恢复上次或仍在运行中的会话
