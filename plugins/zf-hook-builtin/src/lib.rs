@@ -15,8 +15,11 @@ struct BuiltinHookImpl {
     ctx: HostContext,
 }
 
-/// 严格依据宿主传入的 `HookContext` 构造内置安全规则选项，禁止硬编码覆盖策略开关。
-pub(crate) fn pre_tool_options_from_context(hctx: &HookContext) -> PreToolRuleOptions {
+/// 严格依据宿主传入的 `HookContext` 与可选 `zf_bin` 构造内置安全规则选项，禁止硬编码覆盖策略开关。
+pub(crate) fn pre_tool_options_from_context(
+    hctx: &HookContext,
+    zf_bin: Option<String>,
+) -> PreToolRuleOptions {
     let workspace_root = if hctx.workspace_root.trim().is_empty() {
         None
     } else {
@@ -29,7 +32,7 @@ pub(crate) fn pre_tool_options_from_context(hctx: &HookContext) -> PreToolRuleOp
         readonly_zeroflow: hctx.readonly_zeroflow,
         protect_secrets: hctx.protect_secrets,
         allow_shell: hctx.allow_shell,
-        zf_bin: None,
+        zf_bin,
         forbidden_write_paths: hctx.forbidden_write_paths.clone(),
         ..Default::default()
     }
@@ -38,7 +41,11 @@ pub(crate) fn pre_tool_options_from_context(hctx: &HookContext) -> PreToolRuleOp
 #[zpf_sdk::async_trait]
 impl Interceptor for BuiltinHookImpl {
     async fn before_tool(&self, hctx: HookContext, call: ToolInvocation) -> Result<HookDecision> {
-        let opts = pre_tool_options_from_context(&hctx);
+        let zf_bin = std::env::var("ZF_BIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let opts = pre_tool_options_from_context(&hctx, zf_bin);
         match evaluate_pre_tool(&call.tool_name, &call.arguments_json, &opts) {
             PreToolVerdict::Allow => Ok(HookDecision::Allow),
             PreToolVerdict::Deny(reason) => Ok(HookDecision::Deny(reason)),
@@ -132,20 +139,23 @@ mod tests {
 
     #[test]
     fn plain_chat_allows_native_subagent_while_workflow_respects_policy() {
-        let opts_plain = pre_tool_options_from_context(&HookContext {
-            flow_id: "f-plain".into(),
-            node_id: "_orchestrator".into(),
-            step_id: None,
-            agent_id: "orchestrator".into(),
-            runtime_id: "claude-code".into(),
-            workspace_root: "/tmp/ws".into(),
-            session_kind: SessionKind::PlainChat,
-            allow_native_subagent: true,
-            readonly_zeroflow: false,
-            protect_secrets: false,
-            allow_shell: true,
-            forbidden_write_paths: Vec::new(),
-        });
+        let opts_plain = pre_tool_options_from_context(
+            &HookContext {
+                flow_id: "f-plain".into(),
+                node_id: "_orchestrator".into(),
+                step_id: None,
+                agent_id: "orchestrator".into(),
+                runtime_id: "claude-code".into(),
+                workspace_root: "/tmp/ws".into(),
+                session_kind: SessionKind::PlainChat,
+                allow_native_subagent: true,
+                readonly_zeroflow: false,
+                protect_secrets: false,
+                allow_shell: true,
+                forbidden_write_paths: Vec::new(),
+            },
+            None,
+        );
         assert_eq!(
             evaluate_pre_tool("Agent", r#"{"prompt":"search codebase"}"#, &opts_plain),
             PreToolVerdict::Allow
@@ -165,20 +175,23 @@ mod tests {
         ));
 
         // Workflow 默认关闭原生 Subagent 且锁死 .zeroflow/、敏感凭证与禁写目录
-        let opts_wf_strict = pre_tool_options_from_context(&HookContext {
-            flow_id: "f-wf".into(),
-            node_id: "dev".into(),
-            step_id: None,
-            agent_id: "dev".into(),
-            runtime_id: "claude-code".into(),
-            workspace_root: "/tmp/ws".into(),
-            session_kind: SessionKind::WorkflowNode,
-            allow_native_subagent: false,
-            readonly_zeroflow: true,
-            protect_secrets: true,
-            allow_shell: false,
-            forbidden_write_paths: vec!["docs/frozen".into()],
-        });
+        let opts_wf_strict = pre_tool_options_from_context(
+            &HookContext {
+                flow_id: "f-wf".into(),
+                node_id: "dev".into(),
+                step_id: None,
+                agent_id: "dev".into(),
+                runtime_id: "claude-code".into(),
+                workspace_root: "/tmp/ws".into(),
+                session_kind: SessionKind::WorkflowNode,
+                allow_native_subagent: false,
+                readonly_zeroflow: true,
+                protect_secrets: true,
+                allow_shell: false,
+                forbidden_write_paths: vec!["docs/frozen".into()],
+            },
+            None,
+        );
         assert!(matches!(
             evaluate_pre_tool("Agent", r#"{"prompt":"sub"}"#, &opts_wf_strict),
             PreToolVerdict::Deny(_)
@@ -209,20 +222,23 @@ mod tests {
         ));
 
         // Workflow 显式放开原生 Subagent 后放行 Agent，但 .zeroflow/ 与禁写目录物理锁依然有效
-        let opts_wf_open = pre_tool_options_from_context(&HookContext {
-            flow_id: "f-wf".into(),
-            node_id: "dev".into(),
-            step_id: None,
-            agent_id: "dev".into(),
-            runtime_id: "claude-code".into(),
-            workspace_root: "/tmp/ws".into(),
-            session_kind: SessionKind::WorkflowNode,
-            allow_native_subagent: true,
-            readonly_zeroflow: true,
-            protect_secrets: true,
-            allow_shell: true,
-            forbidden_write_paths: vec!["docs/frozen".into()],
-        });
+        let opts_wf_open = pre_tool_options_from_context(
+            &HookContext {
+                flow_id: "f-wf".into(),
+                node_id: "dev".into(),
+                step_id: None,
+                agent_id: "dev".into(),
+                runtime_id: "claude-code".into(),
+                workspace_root: "/tmp/ws".into(),
+                session_kind: SessionKind::WorkflowNode,
+                allow_native_subagent: true,
+                readonly_zeroflow: true,
+                protect_secrets: true,
+                allow_shell: true,
+                forbidden_write_paths: vec!["docs/frozen".into()],
+            },
+            None,
+        );
         assert_eq!(
             evaluate_pre_tool("Agent", r#"{"prompt":"sub"}"#, &opts_wf_open),
             PreToolVerdict::Allow
@@ -247,5 +263,38 @@ mod tests {
             evaluate_pre_tool("Bash", r#"{"command":"ls -la"}"#, &opts_wf_open),
             PreToolVerdict::Allow
         );
+    }
+
+    #[test]
+    fn allow_shell_false_permits_explicit_zf_bin_and_denies_other_shell() {
+        let opts = pre_tool_options_from_context(
+            &HookContext {
+                flow_id: "f-wf".into(),
+                node_id: "_orchestrator".into(),
+                step_id: None,
+                agent_id: "orchestrator".into(),
+                runtime_id: "claude-code".into(),
+                workspace_root: "/tmp/ws".into(),
+                session_kind: SessionKind::WorkflowNode,
+                allow_native_subagent: false,
+                readonly_zeroflow: true,
+                protect_secrets: true,
+                allow_shell: false,
+                forbidden_write_paths: Vec::new(),
+            },
+            Some("/opt/zeroflow/bin/zf".into()),
+        );
+        assert_eq!(
+            evaluate_pre_tool(
+                "Bash",
+                r#"{"command":"\"/opt/zeroflow/bin/zf\" status"}"#,
+                &opts
+            ),
+            PreToolVerdict::Allow
+        );
+        assert!(matches!(
+            evaluate_pre_tool("Bash", r#"{"command":"echo ok"}"#, &opts),
+            PreToolVerdict::Deny(_)
+        ));
     }
 }
