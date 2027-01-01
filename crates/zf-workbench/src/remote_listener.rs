@@ -30,7 +30,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
@@ -1748,8 +1748,9 @@ impl RemoteListenerController {
         Ok(self.shared.status_snapshot())
     }
 
-    /// 签发一次性短时配对码与 `zf://pair?...` 配对链接（同时自动作废旧码）。
+    /// 签发一次性短时配对码与 `zf://pair?...` 配对链接（全程持有 `runtime` 锁，与 `configure`/`reset_identity` 严格串行）。
     pub async fn create_pairing(&self, ttl_secs: Option<u64>) -> Result<PairingSessionDto, String> {
+        let _rt = self.runtime.lock().await;
         let cfg = self.shared.config.read().unwrap().clone();
         if !cfg.enabled {
             return Err("尚未启用远程被控访问，请先启用后再生成配对码".to_string());
@@ -2117,6 +2118,16 @@ struct PairRequestPayload {
     client_arch: String,
 }
 
+async fn ws_send_text_and_close_bounded<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    text: String,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let _ = ws_send_bounded(ws, Message::Text(text.into())).await;
+    let _ = tokio::time::timeout(Duration::from_secs(WS_WRITE_TIMEOUT_SECS), ws.close(None)).await;
+}
+
 async fn handle_pair_endpoint<S>(
     mut ws: tokio_tungstenite::WebSocketStream<S>,
     backend: Arc<WorkbenchBackend>,
@@ -2133,7 +2144,9 @@ async fn handle_pair_endpoint<S>(
     let text = match first_msg {
         Ok(Some(Ok(Message::Text(t)))) => t.to_string(),
         _ => {
-            let _ = ws.close(None).await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(WS_WRITE_TIMEOUT_SECS), ws.close(None))
+                    .await;
             return;
         }
     };
@@ -2145,8 +2158,7 @@ async fn handle_pair_endpoint<S>(
                 "ok": false,
                 "error": format!("配对请求 JSON 格式无效: {e}"),
             });
-            let _ = ws.send(Message::Text(resp.to_string().into())).await;
-            let _ = ws.close(None).await;
+            ws_send_text_and_close_bounded(&mut ws, resp.to_string()).await;
             return;
         }
     };
@@ -2158,8 +2170,7 @@ async fn handle_pair_endpoint<S>(
             "ok": false,
             "error": err,
         });
-        let _ = ws.send(Message::Text(resp.to_string().into())).await;
-        let _ = ws.close(None).await;
+        ws_send_text_and_close_bounded(&mut ws, resp.to_string()).await;
         shared.emit_updated_event();
         return;
     }
@@ -2173,8 +2184,7 @@ async fn handle_pair_endpoint<S>(
                 "ok": false,
                 "error": e,
             });
-            let _ = ws.send(Message::Text(resp.to_string().into())).await;
-            let _ = ws.close(None).await;
+            ws_send_text_and_close_bounded(&mut ws, resp.to_string()).await;
             return;
         }
     };
@@ -2216,8 +2226,7 @@ async fn handle_pair_endpoint<S>(
             "ok": false,
             "error": format!("保存已配对设备失败: {e}"),
         });
-        let _ = ws.send(Message::Text(resp.to_string().into())).await;
-        let _ = ws.close(None).await;
+        ws_send_text_and_close_bounded(&mut ws, resp.to_string()).await;
         return;
     }
 
@@ -2235,8 +2244,7 @@ async fn handle_pair_endpoint<S>(
         "host_info": host_info,
     });
 
-    let _ = ws.send(Message::Text(resp.to_string().into())).await;
-    let _ = ws.close(None).await;
+    ws_send_text_and_close_bounded(&mut ws, resp.to_string()).await;
     shared.emit_updated_event();
 }
 
@@ -2321,15 +2329,26 @@ fn close_frame_for_kick(reason: KickReason) -> CloseFrame {
     }
 }
 
-/// 非阻塞向二进制发送通道投递控制帧（`OpenErr` / `Close`），防止主 WS 读取循环因发送队列满而死锁。
-fn send_bin_control_nonblocking(bin_tx: &mpsc::Sender<Vec<u8>>, payload: Vec<u8>) {
-    match bin_tx.try_send(payload) {
-        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-        Err(mpsc::error::TrySendError::Full(p)) => {
-            let tx = bin_tx.clone();
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(1), tx.send(p)).await;
-            });
+enum BinDataOutMsg {
+    /// 隧道原始 TCP 数据帧。
+    Data(Vec<u8>),
+    /// 队列冲刷栅栏：通知流读任务此前排入的所有 `Data` 帧已发送完毕，确保正常 EOF 的 `Close` 不会反超尾块数据。
+    Barrier(oneshot::Sender<()>),
+}
+
+/// 通过唯一有界 FIFO 控制通道投递隧道控制帧（`OpenOk` / `OpenErr` / `Close`）：
+/// - 保证跨 generation 复用 `stream_id` 时控制帧严格 FIFO 有序、绝不派生无界任务；
+/// - 若连控制通道都已完全写满（说明对端长期停滞不消费），直接触发 `conn_cancel_tx` 干净断开僵死连接。
+fn send_bin_control_or_cancel(
+    ctrl_tx: &mpsc::Sender<Vec<u8>>,
+    conn_cancel_tx: &watch::Sender<bool>,
+    payload: Vec<u8>,
+) -> bool {
+    match ctrl_tx.try_send(payload) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) | Err(mpsc::error::TrySendError::Closed(_)) => {
+            let _ = conn_cancel_tx.send(true);
+            false
         }
     }
 }
@@ -2402,9 +2421,10 @@ async fn handle_ws_session<S>(
     shared.emit_updated_event();
 
     let (mut ws_sink, mut ws_stream) = ws.split();
-    // 文本 RPC/事件/控制帧高优先级通道与二进制隧道帧低优先级通道分离，保证高负载下载绝不饿死 RPC 与心跳
+    // 三级有界队列：高优先文本 RPC/事件/Pong > 严格 FIFO 隧道控制帧（OpenOk/OpenErr/Close）> 受背压限制的隧道数据帧（Data）
     let (high_tx, mut high_rx) = mpsc::channel::<HighPriorityWsMsg>(512);
-    let (bin_tx, mut bin_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (bin_tx, mut bin_rx) = mpsc::channel::<BinDataOutMsg>(64);
     let (conn_cancel_tx, conn_cancel_rx) = watch::channel(false);
 
     // 1. 桥接 serve_io 文本 RPC 与实时事件流
@@ -2503,13 +2523,27 @@ async fn handle_ws_session<S>(
                         None => break,
                     }
                 }
+                maybe_ctrl = ctrl_rx.recv() => {
+                    match maybe_ctrl {
+                        Some(ctrl_frame) => {
+                            if !ws_send_bounded(&mut ws_sink, Message::Binary(ctrl_frame.into())).await {
+                                let _ = writer_cancel_tx.send(true);
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
                 maybe_bin = bin_rx.recv() => {
                     match maybe_bin {
-                        Some(bin) => {
+                        Some(BinDataOutMsg::Data(bin)) => {
                             if !ws_send_bounded(&mut ws_sink, Message::Binary(bin.into())).await {
                                 let _ = writer_cancel_tx.send(true);
                                 break;
                             }
+                        }
+                        Some(BinDataOutMsg::Barrier(ack_tx)) => {
+                            let _ = ack_tx.send(());
                         }
                         None => break,
                     }
@@ -2595,7 +2629,13 @@ async fn handle_ws_session<S>(
                                     "安全策略拒绝转发目标 `{host}:{port}`：仅允许回环地址 127.0.0.1 / ::1 / localhost"
                                 ),
                             };
-                            send_bin_control_nonblocking(&bin_tx, err_frame.encode());
+                            if !send_bin_control_or_cancel(
+                                &ctrl_tx,
+                                &conn_cancel_tx,
+                                err_frame.encode(),
+                            ) {
+                                break;
+                            }
                             continue;
                         }
 
@@ -2608,7 +2648,13 @@ async fn handle_ws_session<S>(
                                     message: format!("隧道流 ID `{stream_id}` 已存在"),
                                 };
                                 drop(guard);
-                                send_bin_control_nonblocking(&bin_tx, err_frame.encode());
+                                if !send_bin_control_or_cancel(
+                                    &ctrl_tx,
+                                    &conn_cancel_tx,
+                                    err_frame.encode(),
+                                ) {
+                                    break;
+                                }
                                 continue;
                             }
                             if guard.len() >= MAX_TUNNEL_STREAMS_PER_CONN {
@@ -2617,7 +2663,13 @@ async fn handle_ws_session<S>(
                                     message: "当前连接并发端口转发流数量已达上限".to_string(),
                                 };
                                 drop(guard);
-                                send_bin_control_nonblocking(&bin_tx, err_frame.encode());
+                                if !send_bin_control_or_cancel(
+                                    &ctrl_tx,
+                                    &conn_cancel_tx,
+                                    err_frame.encode(),
+                                ) {
+                                    break;
+                                }
                                 continue;
                             }
                             let gen = next_stream_gen;
@@ -2636,7 +2688,9 @@ async fn handle_ws_session<S>(
 
                         // 异步建立回环 TCP 连接并双向泵送数据，全程受 conn_cancel_rx 与单流 stream_cancel_rx 双重取消保护
                         let streams_map = Arc::clone(&tunnel_streams);
+                        let ctrl_out = ctrl_tx.clone();
                         let bin_out = bin_tx.clone();
+                        let task_conn_cancel_tx = conn_cancel_tx.clone();
                         let mut conn_cancel = conn_cancel_rx.clone();
                         tokio::spawn(async move {
                             let connect_outcome = tokio::select! {
@@ -2665,8 +2719,9 @@ async fn handle_ws_session<S>(
                                     )
                                     .await;
                                     if removed {
-                                        send_bin_control_nonblocking(
-                                            &bin_out,
+                                        send_bin_control_or_cancel(
+                                            &ctrl_out,
+                                            &task_conn_cancel_tx,
                                             TunnelFrame::OpenErr {
                                                 stream_id,
                                                 message: msg,
@@ -2701,14 +2756,12 @@ async fn handle_ws_session<S>(
                                 }
                             }
 
-                            // 必须先发出 OpenOk，再开始向 WS 推送远端 TCP 回读字节，避免帧序错乱
-                            let open_ok_sent = tokio::select! {
-                                biased;
-                                _ = conn_cancel.changed() => false,
-                                _ = stream_cancel_rx.changed() => false,
-                                r = bin_out.send(TunnelFrame::OpenOk { stream_id }.encode()) => r.is_ok(),
-                            };
-                            if !open_ok_sent {
+                            // 通过唯一 FIFO 控制通道发出 OpenOk（优先级高于 Data），严格保证 OpenOk 先于 Data 且与 Close 顺序一致
+                            if !send_bin_control_or_cancel(
+                                &ctrl_out,
+                                &task_conn_cancel_tx,
+                                TunnelFrame::OpenOk { stream_id }.encode(),
+                            ) {
                                 let _ = remove_tunnel_slot_if_gen(
                                     &streams_map,
                                     stream_id,
@@ -2760,6 +2813,7 @@ async fn handle_ws_session<S>(
                             });
 
                             let mut buf = vec![0u8; TUNNEL_MAX_CHUNK_BYTES];
+                            let mut had_data_sent = false;
                             loop {
                                 if *conn_cancel.borrow() || *stream_cancel_rx.borrow() {
                                     break;
@@ -2789,11 +2843,12 @@ async fn handle_ws_session<S>(
                                                     biased;
                                                     _ = conn_cancel.changed() => false,
                                                     _ = stream_cancel_rx.changed() => false,
-                                                    r = bin_out.send(encoded) => r.is_ok(),
+                                                    r = bin_out.send(BinDataOutMsg::Data(encoded)) => r.is_ok(),
                                                 };
                                                 if !sent {
                                                     break;
                                                 }
+                                                had_data_sent = true;
                                             }
                                         }
                                     }
@@ -2802,17 +2857,42 @@ async fn handle_ws_session<S>(
 
                             write_task.abort();
                             drop(tcp_read);
-                            // 仅当本流 generation 仍占据槽位时移除并通知对端 Close，防止误删/误关已复用的同 ID 新流
+
+                            // 若本次正常读到 EOF 且曾发送过 Data，先通过 Barrier 等待数据队列冲刷完毕再发控制通道 Close，避免 Close 反超尾块 Data
+                            if had_data_sent
+                                && !*conn_cancel.borrow()
+                                && !*stream_cancel_rx.borrow()
+                            {
+                                let (ack_tx, ack_rx) = oneshot::channel();
+                                let queued = tokio::select! {
+                                    biased;
+                                    _ = conn_cancel.changed() => false,
+                                    _ = stream_cancel_rx.changed() => false,
+                                    r = bin_out.send(BinDataOutMsg::Barrier(ack_tx)) => r.is_ok(),
+                                };
+                                if queued {
+                                    let _ = tokio::select! {
+                                        biased;
+                                        _ = conn_cancel.changed() => (),
+                                        _ = stream_cancel_rx.changed() => (),
+                                        _ = ack_rx => (),
+                                    };
+                                }
+                            }
+
+                            // 仅当本流正常结束（未被连接或客户端主动取消）且 generation 仍占据槽位时移除并通知对端 Close，防止误删/误关已复用的同 ID 新流
+                            let was_cancelled =
+                                *conn_cancel.borrow() || *stream_cancel_rx.borrow();
                             let removed_self = remove_tunnel_slot_if_gen(
                                 &streams_map,
                                 stream_id,
                                 stream_gen,
                             )
                             .await;
-                            if removed_self && !*conn_cancel.borrow() && !*stream_cancel_rx.borrow()
-                            {
-                                send_bin_control_nonblocking(
-                                    &bin_out,
+                            if removed_self && !was_cancelled {
+                                send_bin_control_or_cancel(
+                                    &ctrl_out,
+                                    &task_conn_cancel_tx,
                                     TunnelFrame::Close { stream_id }.encode(),
                                 );
                             }
@@ -2851,11 +2931,14 @@ async fn handle_ws_session<S>(
                                             stream_gen,
                                         )
                                         .await;
-                                        if removed {
-                                            send_bin_control_nonblocking(
-                                                &bin_tx,
+                                        if removed
+                                            && !send_bin_control_or_cancel(
+                                                &ctrl_tx,
+                                                &conn_cancel_tx,
                                                 TunnelFrame::Close { stream_id }.encode(),
-                                            );
+                                            )
+                                        {
+                                            break;
                                         }
                                     }
                                 }
@@ -2903,6 +2986,7 @@ async fn handle_ws_session<S>(
     rpc_out_task.abort();
     drop(bridge_w);
     drop(high_tx);
+    drop(ctrl_tx);
     drop(bin_tx);
 
     if tokio::time::timeout(
@@ -4043,6 +4127,261 @@ mod tests {
         .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), eof_rx.recv()).await;
         ka_task.abort();
+        let _ = ws.close(None).await;
+        backend.shutdown_shared().await;
+    }
+
+    #[tokio::test]
+    async fn send_bin_control_or_cancel_is_fifo_and_cancels_when_full() {
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(2);
+        let (conn_cancel_tx, conn_cancel_rx) = watch::channel(false);
+
+        let f1 = TunnelFrame::Close { stream_id: 7 }.encode();
+        let f2 = TunnelFrame::OpenOk { stream_id: 7 }.encode();
+        let f3 = TunnelFrame::OpenErr {
+            stream_id: 8,
+            message: "overflow".into(),
+        }
+        .encode();
+
+        assert!(send_bin_control_or_cancel(
+            &ctrl_tx,
+            &conn_cancel_tx,
+            f1.clone()
+        ));
+        assert!(send_bin_control_or_cancel(
+            &ctrl_tx,
+            &conn_cancel_tx,
+            f2.clone()
+        ));
+        assert!(!*conn_cancel_rx.borrow());
+
+        // 控制队列满时绝不派生后台任务，而是立即触发连接取消以干净断开僵死对端
+        assert!(!send_bin_control_or_cancel(&ctrl_tx, &conn_cancel_tx, f3));
+        assert!(*conn_cancel_rx.borrow());
+
+        // 已入队控制帧严格按 FIFO 顺序出队（Close(gen1) 必先于 OpenOk(gen2)）
+        assert_eq!(ctrl_rx.recv().await.unwrap(), f1);
+        assert_eq!(ctrl_rx.recv().await.unwrap(), f2);
+    }
+
+    #[tokio::test]
+    async fn create_pairing_serializes_with_configure_disable_and_reset_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("zf_home");
+        let empty_builtins = dir.path().join("builtins");
+        fs::create_dir_all(&empty_builtins).unwrap();
+
+        let backend = Arc::new(
+            WorkbenchBackend::boot(data_dir.clone(), empty_builtins)
+                .await
+                .unwrap(),
+        );
+        backend.bind_remote_listener_backend();
+
+        let started = backend
+            .remote_listener
+            .configure(RemoteAccessConfigureInput {
+                enabled: Some(true),
+                bind_addr: Some("127.0.0.1".into()),
+                port: Some(0),
+                access_scope: Some(AccessScope::LoopbackOnly),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(started.listening);
+
+        // 并发发起 create_pairing 与 reset_identity，验证由 runtime 锁严格串行，磁盘与内存 instance_id 绝不回退或不一致
+        let ctrl_a = Arc::clone(&backend.remote_listener);
+        let ctrl_b = Arc::clone(&backend.remote_listener);
+        let (pair_res, reset_res) = tokio::join!(
+            ctrl_a.create_pairing(Some(300)),
+            ctrl_b.reset_identity(),
+        );
+        let reset_status = reset_res.unwrap();
+        let disk_cfg = load_remote_access_config(&data_dir);
+        assert_eq!(disk_cfg.instance_id, reset_status.instance_id);
+        assert_ne!(disk_cfg.instance_id, started.instance_id);
+        // 若 create_pairing 排在 reset 之后执行，其 SPKI 必须与新身份一致；若排在 reset 之前，其旧码已被 reset 清空
+        if let Ok(session) = pair_res {
+            if session.spki_sha256 != reset_status.spki_sha256.clone().unwrap() {
+                assert!(
+                    backend
+                        .remote_listener
+                        .status()
+                        .await
+                        .active_pairing_expires_at
+                        .is_none(),
+                    "reset_identity 之后不得残留旧身份签发的活跃配对码"
+                );
+            }
+        }
+
+        // 并发发起 create_pairing 与禁用监听，磁盘最终必须严格保持 enabled == false
+        let ctrl_c = Arc::clone(&backend.remote_listener);
+        let ctrl_d = Arc::clone(&backend.remote_listener);
+        let (_p2, disable_res) = tokio::join!(
+            ctrl_c.create_pairing(Some(300)),
+            ctrl_d.configure(RemoteAccessConfigureInput {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+        );
+        assert!(!disable_res.unwrap().enabled);
+        let final_disk_cfg = load_remote_access_config(&data_dir);
+        assert!(
+            !final_disk_cfg.enabled,
+            "create_pairing 与 disable 并发时绝不可将 remote_access.json 覆写回 enabled=true"
+        );
+
+        backend.shutdown_shared().await;
+    }
+
+    #[tokio::test]
+    async fn tunnel_short_lived_eof_delivers_all_data_before_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("zf_home");
+        let empty_builtins = dir.path().join("builtins");
+        fs::create_dir_all(&empty_builtins).unwrap();
+
+        let backend = Arc::new(
+            WorkbenchBackend::boot(data_dir, empty_builtins)
+                .await
+                .unwrap(),
+        );
+        backend.bind_remote_listener_backend();
+
+        let status = backend
+            .remote_listener
+            .configure(RemoteAccessConfigureInput {
+                enabled: Some(true),
+                bind_addr: Some("127.0.0.1".into()),
+                port: Some(0),
+                access_scope: Some(AccessScope::LoopbackOnly),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let listen_port = status.active_port.unwrap();
+        let spki = status.spki_sha256.unwrap();
+        let pairing = backend
+            .remote_listener
+            .create_pairing(Some(300))
+            .await
+            .unwrap();
+        let pair_code = extract_query_param(&pairing.uri, "code").unwrap();
+
+        let connector = build_test_tls_connector(&spki);
+        let p_tcp = TcpStream::connect(("127.0.0.1", listen_port)).await.unwrap();
+        let p_tls = connector
+            .connect(
+                rustls_pki_types::ServerName::try_from("localhost").unwrap(),
+                p_tcp,
+            )
+            .await
+            .unwrap();
+        let (mut pair_ws, _) =
+            tokio_tungstenite::client_async(format!("wss://127.0.0.1:{listen_port}/zf/v1/pair"), p_tls)
+                .await
+                .unwrap();
+        pair_ws
+            .send(Message::Text(
+                serde_json::json!({ "code": pair_code, "client_name": "Short-EOF" })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let pair_reply: serde_json::Value = match pair_ws.next().await.unwrap().unwrap() {
+            Message::Text(t) => serde_json::from_str(t.as_str()).unwrap(),
+            other => panic!("unexpected pair reply: {other:?}"),
+        };
+        let device_id = pair_reply["device_id"].as_str().unwrap().to_string();
+        let device_token = pair_reply["device_token"].as_str().unwrap().to_string();
+
+        let ws_tcp = TcpStream::connect(("127.0.0.1", listen_port)).await.unwrap();
+        let ws_tls = connector
+            .connect(
+                rustls_pki_types::ServerName::try_from("localhost").unwrap(),
+                ws_tcp,
+            )
+            .await
+            .unwrap();
+        let ws_req = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!("wss://127.0.0.1:{listen_port}/zf/v1/ws"))
+            .header("Host", format!("127.0.0.1:{listen_port}"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Authorization", format!("Bearer {device_token}"))
+            .header("X-ZF-Device-Id", &device_id)
+            .body(())
+            .unwrap();
+        let (mut ws, _) = tokio_tungstenite::client_async(ws_req, ws_tls).await.unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+
+        // 模拟短连接回环服务：连接建立后连续写入 96 KiB 字节并立刻 shutdown/关闭，验证尾块数据绝不被控制通道 Close 反超
+        let expected_body: Vec<u8> = (0..(96 * 1024usize)).map(|i| (i % 251) as u8).collect();
+        let body_for_srv = expected_body.clone();
+        let srv = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let srv_port = srv.local_addr().unwrap().port();
+        let srv_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = srv.accept().await {
+                let _ = sock.write_all(&body_for_srv).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        ws.send(Message::Binary(
+            TunnelFrame::Open {
+                stream_id: 21,
+                host: "127.0.0.1".into(),
+                port: srv_port,
+            }
+            .encode()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut saw_open_ok = false;
+        let mut received = Vec::new();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("等待隧道帧不应超时")
+                .unwrap()
+                .unwrap();
+            let Message::Binary(b) = msg else {
+                continue;
+            };
+            match TunnelFrame::decode(b.as_ref()).unwrap() {
+                TunnelFrame::OpenOk { stream_id: 21 } => {
+                    assert!(received.is_empty(), "OpenOk 必须先于所有 Data 帧");
+                    saw_open_ok = true;
+                }
+                TunnelFrame::Data {
+                    stream_id: 21,
+                    payload,
+                } => {
+                    assert!(saw_open_ok, "收到 Data 前必须已收到 OpenOk");
+                    received.extend_from_slice(&payload);
+                }
+                TunnelFrame::Close { stream_id: 21 } => {
+                    break;
+                }
+                other => panic!("收到非预期隧道帧: {other:?}"),
+            }
+        }
+        assert!(saw_open_ok);
+        assert_eq!(
+            received, expected_body,
+            "短连接回环 EOF 场景下 Close 绝不可反超任何尾块 Data 字节"
+        );
+
+        let _ = srv_task.await;
         let _ = ws.close(None).await;
         backend.shutdown_shared().await;
     }
