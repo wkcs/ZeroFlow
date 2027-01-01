@@ -922,16 +922,21 @@ impl SubagentTracker {
                 }
             }
         };
-        // 终态单调性守卫：已处于 completed / failed / stopped 的记录不得被迟到的 SubagentFinished 覆写或复活
+        // 终态单调性守卫：已处于 completed / failed / stopped 的记录不得被迟到的 SubagentFinished 覆写状态、摘要/错误或重复发出完成事件
         if !already_terminal {
             rec.status = final_status.to_string();
-        }
-        rec.current_action = None;
-        if let Some(s) = non_empty_opt(ev.summary.as_deref()) {
-            rec.summary = Some(s);
-        }
-        if let Some(e) = non_empty_opt(ev.error.as_deref()) {
-            rec.error = Some(e);
+            rec.current_action = None;
+            if let Some(s) = non_empty_opt(ev.summary.as_deref()) {
+                rec.summary = Some(s);
+            }
+            if let Some(e) = non_empty_opt(ev.error.as_deref()) {
+                rec.error = Some(e);
+            }
+            if final_status == "parked" {
+                rec.finished_at = None;
+            } else if rec.finished_at.is_none() {
+                rec.finished_at = Some(now.clone());
+            }
         }
         if let Some(inp) = ev.input_tokens {
             rec.input_tokens = rec.input_tokens.max(inp);
@@ -942,16 +947,13 @@ impl SubagentTracker {
         if let Some(cnt) = ev.tool_calls_count {
             rec.tool_calls_count = rec.tool_calls_count.max(cnt);
         }
-        rec.updated_at = now.clone();
-        if !already_terminal {
-            if final_status == "parked" {
-                rec.finished_at = None;
-            } else if rec.finished_at.is_none() {
-                rec.finished_at = Some(now);
-            }
-        }
+        rec.updated_at = now;
         let snapshot = rec.clone();
         self.store.upsert_subagent_run(&snapshot)?;
+
+        if already_terminal {
+            return Ok(Vec::new());
+        }
 
         let delta = build_lifecycle_delta(
             ctx.flow_id,
@@ -2005,16 +2007,33 @@ mod tests {
             .clone()
             .expect("stopped 终态必须记录 finished_at");
 
-        // 2. 迟到的 SubagentFinished(Completed) 与 SubagentFinished(Parked) 均不得覆写 status 或重置 finished_at
+        // 2. 迟到的 SubagentFinished(Completed) 与 SubagentFinished(Parked) 均不得覆写 status / summary / finished_at，也不得重复发出 finished 增量
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<AgentStreamDelta>::new()));
+        let captured_clone = captured.clone();
+        let on_delta_cb: std::sync::Arc<dyn Fn(AgentStreamDelta) + Send + Sync> =
+            std::sync::Arc::new(move |d: AgentStreamDelta| {
+                captured_clone.lock().unwrap().push(d);
+            });
+        let ctx = SubagentEventContext {
+            flow_id: &flow_id,
+            channel: "orchestrator",
+            node_key: "_orchestrator",
+            turn_id: "turn-mono",
+            runtime_id: "claude-code",
+            model_id: None,
+            session_generation: None,
+            on_delta: Some(&on_delta_cb),
+        };
         tracker
-            .handle_event(
-                &flow_id,
+            .handle_event_with_context(
+                &ctx,
+                "turn-mono",
                 &AgentEvent::SubagentFinished(SubagentFinishedEvent {
                     subagent_id: "sub-mono".into(),
                     turn_id: "turn-mono".into(),
                     status: SubagentStatus::Completed,
                     summary: Some("迟到完成摘要".into()),
-                    error: None,
+                    error: Some("迟到错误".into()),
                     input_tokens: Some(20),
                     output_tokens: Some(10),
                     tool_calls_count: Some(3),
@@ -2022,8 +2041,9 @@ mod tests {
             )
             .unwrap();
         tracker
-            .handle_event(
-                &flow_id,
+            .handle_event_with_context(
+                &ctx,
+                "turn-mono",
                 &AgentEvent::SubagentFinished(SubagentFinishedEvent {
                     subagent_id: "sub-mono".into(),
                     turn_id: "turn-mono".into(),
@@ -2036,6 +2056,10 @@ mod tests {
                 }),
             )
             .unwrap();
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "终态记录收到迟到 SubagentFinished 不得重复发射 finished delta"
+        );
 
         let after_rec = store
             .list_subagent_runs(&flow_id)
@@ -2051,6 +2075,10 @@ mod tests {
             after_rec.finished_at.as_deref(),
             Some(original_finished_at.as_str()),
             "终态 finished_at 必须保持单调不可重置"
+        );
+        assert!(
+            after_rec.summary.is_none() && after_rec.error.is_none(),
+            "终态记录不得被迟到帧覆写 summary 或 error"
         );
     }
 }

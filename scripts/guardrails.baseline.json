@@ -33,7 +33,7 @@
     "crates/zf-host/src/bundle.rs": 3259,
     "crates/zf-host/src/extension_hub.rs": 2545,
     "crates/zf-host/src/zpf_host.rs": 6790,
-    "crates/zf-orchestrator/src/orchestrator.rs": 15066,
+    "crates/zf-orchestrator/src/orchestrator.rs": 15057,
     "crates/zf-orchestrator/src/session_handoff.rs": 2853,
     "crates/zf-runtime-kit/src/acp.rs": 4084,
     "crates/zf-store/src/store.rs": 5313,

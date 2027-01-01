@@ -817,6 +817,44 @@ pub fn reconcile_flow_permission_mode_on_switch(
     Ok(narrowed)
 }
 
+/// 供普通对话入口在跨运行时切换时收敛权限模式；若 DB 回写失败则记录金库审计事件并
+/// 返回 `(None, true)` 指示调用方按 fail-closed 钳位本地权限覆盖。
+pub fn reconcile_plain_permission_mode_or_clamp(
+    store: &Store,
+    vault: &zf_vault::ArtifactVault,
+    flow_id: &str,
+    switched_runtime: bool,
+    prev_runtime_id: Option<&str>,
+    target_runtime_id: &str,
+    fallback_flow_mode: Option<String>,
+) -> (Option<String>, bool) {
+    if !switched_runtime {
+        return (fallback_flow_mode, false);
+    }
+    match reconcile_flow_permission_mode_on_switch(
+        store,
+        flow_id,
+        prev_runtime_id,
+        target_runtime_id,
+        None,
+    ) {
+        Ok(mode) => (mode, false),
+        Err(err) => {
+            let _ = vault.append_event_only(
+                flow_id,
+                "permission_reconcile_failed",
+                "orchestrator",
+                Some("_orchestrator"),
+                &serde_json::json!({
+                    "target_runtime": target_runtime_id,
+                    "error": err.to_string(),
+                }),
+            );
+            (None, true)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -257,7 +257,8 @@ function runZfHook(subcmd, payload, timeoutMs = 5000) {{
     return parsed;
   }} catch (err) {{
     // 若 Hook 进程返回非零退出码但仍在 stdout 输出了结构化决策响应，保留有效拦截决策；
-    // 对 pre-tool 而言，超时（ETIMEDOUT）或无合法决策的任何失败一律 Fail-Closed 拦截，绝不放行。
+    // 若因超时或被信号强杀（killed / ETIMEDOUT / signal），绝不采信 stdout 中可能残留的 allow，一律 Fail-Closed 拦截。
+    const timedOutOrKilled = Boolean(err?.killed || err?.code === 'ETIMEDOUT' || err?.signal);
     const rawStdout = Buffer.isBuffer(err?.stdout)
       ? err.stdout.toString('utf8')
       : typeof err?.stdout === 'string'
@@ -267,14 +268,12 @@ function runZfHook(subcmd, payload, timeoutMs = 5000) {{
     if (stdout) {{
       try {{
         const parsed = JSON.parse(stdout);
-        if (
-          parsed &&
-          typeof parsed === 'object' &&
-          (!isPreTool ||
-            parsed.decision === 'deny' ||
-            parsed.decision === 'require_approval' ||
-            parsed.decision === 'allow')
-        ) {{
+        const decisionAllowed =
+          !isPreTool ||
+          parsed.decision === 'deny' ||
+          parsed.decision === 'require_approval' ||
+          (!timedOutOrKilled && parsed.decision === 'allow');
+        if (parsed && typeof parsed === 'object' && decisionAllowed) {{
           return parsed;
         }}
       }} catch {{}}
@@ -340,8 +339,12 @@ export default function ZeroFlowPiHookExtension(pi) {{
     let approvedByHook = false;
     {pre_tool_hook_block}
 
-    // HookEnforced 真实权限门控：物理锁与 pre-tool 放行后，按当前权限模式触发双向审批确认
-    if (!approvedByHook && needsPermissionConfirm(activeMode, toolName) && ctx?.ui?.confirm) {{
+    // HookEnforced 真实权限门控：物理锁与 pre-tool 放行后，按当前权限模式触发双向审批确认；
+    // 若当前环境缺失审批确认通道（!ctx?.ui?.confirm），严格按 fail-closed 拦截而非静默放行。
+    if (!approvedByHook && needsPermissionConfirm(activeMode, toolName)) {{
+      if (!ctx?.ui?.confirm) {{
+        return {{ block: true, reason: 'ZeroFlow 权限审批通道不可用，已按 fail-closed 拦截' }};
+      }}
       const payload = JSON.stringify({{
         tool: rawToolName,
         args: input,

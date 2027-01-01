@@ -3434,25 +3434,16 @@ impl OrchestratorService {
         let switched_runtime = prev_active_rt
             .as_deref()
             .is_some_and(|active_rt| active_rt != rt_id);
-        let mut reconcile_failed = false;
-        let effective_flow_permission_mode = if switched_runtime {
-            match reconcile_flow_permission_mode_on_switch(
+        let (effective_flow_permission_mode, reconcile_failed) =
+            crate::session_binding::reconcile_plain_permission_mode_or_clamp(
                 store,
+                self.engine.vault(),
                 flow_id,
+                switched_runtime,
                 prev_active_rt.as_deref(),
                 &rt_id,
-                None,
-            ) {
-                Ok(mode) => mode,
-                Err(_) => {
-                    // DB 回写失败时标记局部收敛覆盖，防止 LiveInteractionBridge 回落读取旧的高权限 flows.permission_mode
-                    reconcile_failed = true;
-                    None
-                }
-            }
-        } else {
-            flow.permission_mode.clone()
-        };
+                flow.permission_mode.clone(),
+            );
         let (model, effort) = sanitize_cross_runtime_options(
             switched_runtime,
             model_override,

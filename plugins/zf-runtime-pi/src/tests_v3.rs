@@ -197,6 +197,7 @@ console.log('ALL_PI_HOOK_GUARDS_OK');
         .arg(&runner)
         .current_dir(&ws)
         .env("ZF_WORKSPACE_ROOT", &ws)
+        .env("ZF_PI_PERMISSION_MODE", "full-access")
         .env("ZF_BIN", "")
         .output()
         .await
@@ -754,7 +755,8 @@ const handlers = {};
 ext({ on(name, fn) { handlers[name] = fn; } });
 const toolCall = handlers['tool_call'];
 
-const allowed = await toolCall({ toolName: 'bash', input: { command: 'zf status' } });
+const allowCtx = { ui: { async confirm() { return true; } } };
+const allowed = await toolCall({ toolName: 'bash', input: { command: 'zf status' } }, allowCtx);
 if (allowed?.block) throw new Error('expected plain zf status allowed');
 
 for (const cmd of [
@@ -966,10 +968,18 @@ async fn pi_hook_extension_pre_tool_timeout_and_failure_fail_closed() {
     let ws = tmp.path().join("ws");
     std::fs::create_dir_all(&ws).unwrap();
 
-    // 1. 构造超时（1s 门限下睡眠 3s）、非零无输出退出、结构化 deny 非零退出、以及非法 JSON 输出四类假 zf 脚本
+    // 1. 构造超时（1s 门限下睡眠 3s）、超时前先输出 allow 的伪装脚本、非零无输出退出、结构化 deny 非零退出、以及非法 JSON 输出五类假 zf 脚本
     let slow_zf = tmp.path().join("zf-slow.sh");
     std::fs::write(&slow_zf, "#!/bin/sh\nsleep 3\nprintf '{}'\n").unwrap();
     std::fs::set_permissions(&slow_zf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let slow_allow_zf = tmp.path().join("zf-slow-allow.sh");
+    std::fs::write(
+        &slow_allow_zf,
+        "#!/bin/sh\nprintf '{\"decision\":\"allow\"}'\nsleep 3\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow_allow_zf, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let crash_zf = tmp.path().join("zf-crash.sh");
     std::fs::write(&crash_zf, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").unwrap();
@@ -1019,6 +1029,7 @@ const runCase = async (zfBin, expectedSubstring) => {
 };
 
 await runCase(process.env.CASE_SLOW, 'fail-closed');
+await runCase(process.env.CASE_SLOW_ALLOW, 'fail-closed');
 await runCase(process.env.CASE_CRASH, 'fail-closed');
 await runCase(process.env.CASE_BAD_JSON, 'fail-closed');
 await runCase(process.env.CASE_DENY, '自定义安全拒绝');
@@ -1034,6 +1045,7 @@ console.log('ALL_PI_FAIL_CLOSED_OK');
         .current_dir(&ws)
         .env("ZF_WORKSPACE_ROOT", &ws)
         .env("CASE_SLOW", &slow_zf)
+        .env("CASE_SLOW_ALLOW", &slow_allow_zf)
         .env("CASE_CRASH", &crash_zf)
         .env("CASE_BAD_JSON", &bad_json_zf)
         .env("CASE_DENY", &deny_zf)
@@ -1101,8 +1113,20 @@ if (calls[0].title !== '__zf_permission__' || calls[0].message.tool !== 'write' 
 const bDeny = await toolCall({ toolName: 'bash', input: { command: 'cargo test' } }, makeCtx(false));
 if (!bDeny?.block || calls.length !== 2) throw new Error('default 模式拒绝 bash 必须拦截');
 
+// 1b. default / accept-edits 模式下缺失 ctx.ui.confirm 时，需要确认的工具必须按 fail-closed 拦截而非静默放行
+const noUiDefault = await toolCall({ toolName: 'write', input: { path: 'src/no-ui.rs' } }, {});
+if (!noUiDefault?.block || !String(noUiDefault.reason || '').includes('fail-closed')) {
+  throw new Error('default 模式缺失 ctx.ui.confirm 时 write 必须 fail-closed 拦截: ' + JSON.stringify(noUiDefault));
+}
+const noUiRead = await toolCall({ toolName: 'read', input: { path: 'src/no-ui.rs' } }, undefined);
+if (noUiRead?.block) throw new Error('default 模式只读工具即使缺失 ctx.ui.confirm 也应放行');
+
 // 2. accept-edits 模式：write / edit 免弹窗，bash 与未知工具必须弹窗
 fs.writeFileSync(process.env.ZF_PI_MODE_FILE, JSON.stringify({ mode: 'accept-edits' }));
+const noUiAcceptBash = await toolCall({ toolName: 'bash', input: { command: 'echo hi' } }, undefined);
+if (!noUiAcceptBash?.block || !String(noUiAcceptBash.reason || '').includes('fail-closed')) {
+  throw new Error('accept-edits 模式缺失 ctx.ui.confirm 时 bash 必须 fail-closed 拦截: ' + JSON.stringify(noUiAcceptBash));
+}
 const wAccept = await toolCall({ toolName: 'write', input: { path: 'src/b.rs' } }, makeCtx(false));
 if (wAccept?.block || calls.length !== 2) throw new Error('accept-edits 模式 write 应免弹窗放行');
 
