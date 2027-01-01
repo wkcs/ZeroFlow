@@ -59,7 +59,6 @@ export interface SettingsModalProps {
 }
 
 interface SettingsNavItem extends SettingsSectionMeta {
-  description: string;
   icon: ReactNode;
   badge?: string;
 }
@@ -143,42 +142,37 @@ export function SettingsModal({
       {
         id: "appearance",
         label: t("settings.tabAppearance"),
-        group: "常规",
-        description: "明暗模式、界面语言、信息密度与主题配色预设",
+        group: t("settings.groupGeneral"),
         keywords: "appearance theme dark light language density 外观 主题 明暗 语言 密度 快捷键",
         icon: <Palette size={15} strokeWidth={1.5} />,
       },
       {
-        id: "remote",
-        label: t("settings.tabRemote"),
-        group: "连接",
-        description: "SSH / WSL 远端主机、TLS 1.3 配对电脑与本机被控监听中心",
-        keywords: "remote host ssh wsl pair pairing daemon tls wss 远程 主机 配对 被控 守护进程 电脑",
-        icon: <Server size={15} strokeWidth={1.5} />,
-        badge:
-          hosts.length > 0 ? `${connectedHostsCount}/${hosts.length}` : undefined,
-      },
-      {
         id: "usage",
         label: t("settings.tabUsage"),
-        group: "常规",
-        description: "配置本机 CLI 日志增量扫描、各运行时日志源开关与自定义目录",
+        group: t("settings.groupGeneral"),
         keywords: "usage token cost log scan cache 用量 统计 日志 扫描 缓存 价格",
         icon: <BarChart3 size={15} strokeWidth={1.5} />,
       },
       {
         id: "worktree",
         label: t("settings.tabWorktree"),
-        group: "常规",
-        description: "配置全局 Worktree 存放根目录与外部工作树显示偏好",
+        group: t("settings.groupGeneral"),
         keywords: "worktree git branch root external 工作树 分支 根目录 外部",
         icon: <GitBranch size={15} strokeWidth={1.5} />,
       },
       {
+        id: "remote",
+        label: t("settings.tabRemote"),
+        group: t("settings.groupConnections"),
+        keywords: "remote host ssh wsl pair pairing daemon tls wss 远程 主机 配对 被控 守护进程 电脑",
+        icon: <Server size={15} strokeWidth={1.5} />,
+        badge:
+          hosts.length > 0 ? `${connectedHostsCount}/${hosts.length}` : undefined,
+      },
+      {
         id: "runtimes",
         label: t("settings.tabRuntimes"),
-        group: "引擎",
-        description: "本地与远端 CLI 智能体运行时路径、默认模型与环境变量",
+        group: t("settings.groupEngine"),
         keywords: "runtime cli codex claude gemini model scan env 运行时 模型 扫描 环境变量",
         icon: <Cpu size={15} strokeWidth={1.5} />,
         badge:
@@ -189,24 +183,21 @@ export function SettingsModal({
       {
         id: "prompts",
         label: t("settings.tabPrompts"),
-        group: "引擎",
-        description: "编排与执行阶段的系统级提示词覆写配置",
+        group: t("settings.groupEngine"),
         keywords: "prompt system override template 提示词 模板 覆写",
         icon: <FileCode2 size={15} strokeWidth={1.5} />,
       },
       {
         id: "channels",
-        label: "IM 通道与配对",
-        group: "集成",
-        description: "飞书、钉钉、Slack 等外部消息通道账号与配对管理",
+        label: t("settings.tabChannels"),
+        group: t("settings.groupIntegrations"),
         keywords: "channel im feishu dingtalk slack pairing bot 通道 配对 飞书 钉钉",
         icon: <Link2 size={15} strokeWidth={1.5} />,
       },
       {
         id: "notifications",
         label: t("settings.tabNotifications"),
-        group: "集成",
-        description: "通过已配置的全局 IM 账号直发工作流待审批、失败与完成等告警通知",
+        group: t("settings.groupIntegrations"),
         keywords: "alert notification webhook im push 告警 通知 推送 飞书 钉钉",
         icon: <Bell size={15} strokeWidth={1.5} />,
         badge: enabledNotifCount > 0 ? String(enabledNotifCount) : undefined,
@@ -214,8 +205,7 @@ export function SettingsModal({
       {
         id: "extensions",
         label: t("settings.tabExtensions"),
-        group: "集成",
-        description: "系统扩展插件、安全策略与组合包配置管理",
+        group: t("settings.groupIntegrations"),
         keywords: "extension plugin wasm bundle profile security 插件 扩展 组合包 安全",
         icon: <Puzzle size={15} strokeWidth={1.5} />,
         badge: systemExtensionsCount > 0 ? String(systemExtensionsCount) : undefined,
@@ -267,8 +257,8 @@ export function SettingsModal({
             <h2 className="zf-settings-modal-title">{t("nav.settings")}</h2>
             <Input
               leftIcon={<Search size={13} strokeWidth={1.5} />}
-              placeholder="搜索设置"
-              aria-label="搜索设置分类"
+              placeholder={t("settings.searchPlaceholder")}
+              aria-label={t("settings.searchPlaceholder")}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -276,7 +266,7 @@ export function SettingsModal({
 
           <div className="zf-settings-modal-nav-list">
             {filteredItems.length === 0 ? (
-              <div className="zf-settings-modal-nav-empty">无匹配设置项</div>
+              <div className="zf-settings-modal-nav-empty">{t("settings.searchEmpty")}</div>
             ) : (
               <Tabs<SettingsSection>
                 orientation="vertical"
@@ -326,16 +316,13 @@ export function SettingsModal({
         {/* 右侧独立滚动内容区 */}
         <section className="zf-settings-modal-main" aria-label={activeItem.label}>
           <header className="zf-settings-modal-header">
-            <div className="zf-settings-modal-header-text">
-              <h3 className="zf-settings-modal-section-title">{activeItem.label}</h3>
-              <p className="zf-settings-modal-section-desc">{activeItem.description}</p>
-            </div>
+            <h3 className="zf-settings-modal-section-title">{activeItem.label}</h3>
             <Button
               variant="ghost"
               size="icon"
               className="zf-settings-modal-close"
-              title="关闭设置"
-              aria-label="关闭设置"
+              title={t("settings.close")}
+              aria-label={t("settings.close")}
               onClick={onClose}
             >
               <X size={15} strokeWidth={1.5} />
@@ -343,18 +330,7 @@ export function SettingsModal({
           </header>
 
           <div className="zf-settings-modal-scroll">
-            {section === "appearance" && (
-              <AppearanceSettingsPane
-                onOpenOnboarding={
-                  onOpenOnboarding
-                    ? () => {
-                        onClose();
-                        onOpenOnboarding();
-                      }
-                    : undefined
-                }
-              />
-            )}
+            {section === "appearance" && <AppearanceSettingsPane />}
 
             {section === "remote" && <RemoteSettingsPane />}
 

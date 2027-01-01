@@ -985,7 +985,7 @@ export function RemoteSettingsPane() {
           <div className="zf-remote-toolbar">
             <Input
               leftIcon={<Search size={13} strokeWidth={1.5} />}
-              placeholder="筛选主机名称、地址或发行版"
+              placeholder="筛选主机"
               aria-label="筛选远程主机"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -1001,11 +1001,11 @@ export function RemoteSettingsPane() {
           {filteredHosts.length === 0 ? (
             <EmptyState
               icon={<Server size={18} strokeWidth={1.5} />}
-              title={hosts.length === 0 ? "尚未添加远程主机" : "没有匹配的远程主机"}
+              title={hosts.length === 0 ? "暂无远程主机" : "无匹配主机"}
               description={
                 hosts.length === 0
-                  ? "可通过 SSH / WSL 添加开发服务器，或粘贴另一台电脑的配对码安全直连。"
-                  : "尝试更换筛选关键词，或清空搜索框查看全部主机。"
+                  ? "添加 SSH/WSL 主机或粘贴配对码直连"
+                  : "尝试更换搜索关键词"
               }
             />
           ) : (
@@ -1291,8 +1291,8 @@ export function RemoteSettingsPane() {
 
         <PanelBody className="zf-remote-card-body">
           <SwitchRow
-            label="允许其他 ZeroFlow 客户端配对连接此电脑"
-            description="默认关闭；开启后将启动 TLS 1.3 WSS 监听并通过 SPKI 指纹绑定控制端设备"
+            label="允许远程配对连接"
+            description="开启 TLS WSS 监听以接受其他客户端配对"
             checked={Boolean(remoteAccess?.enabled)}
             disabled={raLoading || raSaving || resettingIdentity}
             tone="ok"
@@ -1349,14 +1349,11 @@ export function RemoteSettingsPane() {
                   tone="warn"
                   icon={<ShieldAlert size={14} strokeWidth={1.5} />}
                 >
-                  已允许公网来源访问此电脑。请务必确认防火墙策略、TLS 反向代理配置，并在不需要时及时吊销未知设备。
+                  已允许公网访问，请确认防火墙与代理策略。
                 </NoticeBanner>
               )}
 
-              <Field
-                label="自定义反代地址（可选）"
-                hint="通过反向代理或域名访问时填写，例如 wss://zf.example.com"
-              >
+              <Field label="自定义反代地址" hint="可选，如 wss://zf.example.com">
                 <Input
                   className="zf-mono"
                   value={raAdvertisedUrl}
@@ -1512,7 +1509,7 @@ export function RemoteSettingsPane() {
           {/* 重置 TLS 身份危险操作 */}
           <div className="zf-remote-danger-row">
             <span className="zf-remote-muted-line">
-              重置 TLS 身份会重新生成证书与 SPKI 指纹，所有已配对设备将立即失效
+              重置后证书与指纹将更新，所有已配对设备失效
             </span>
             <Button
               variant="danger"
@@ -1531,8 +1528,7 @@ export function RemoteSettingsPane() {
         open={sshModalOpen}
         onClose={closeSshModal}
         size="lg"
-        title={sshDraft.id ? `编辑主机：${sshDraft.name}` : "添加 SSH / WSL 主机"}
-        subtitle="支持复用 ~/.ssh/config 别名、私钥路径与跳板机；保存后自动尝试连接。"
+        title={sshDraft.id ? `编辑主机 · ${sshDraft.name}` : "添加 SSH / WSL 主机"}
         footer={
           <>
             <Button
@@ -1735,7 +1731,6 @@ export function RemoteSettingsPane() {
         open={pairModalOpen}
         onClose={closePairModal}
         title="粘贴配对码连接电脑"
-        subtitle="在目标电脑的「本机远程被控与配对中心」生成并复制配对链接。"
         footer={
           <>
             <Button

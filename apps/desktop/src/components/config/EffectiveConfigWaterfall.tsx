@@ -65,9 +65,9 @@ export function EffectiveConfigWaterfall({
       >
         <span className="zf-waterfall-toggle-left">
           {open ? (
-            <ChevronDown size={14} strokeWidth={1.6} />
+            <ChevronDown size={14} strokeWidth={1.5} />
           ) : (
-            <ChevronRight size={14} strokeWidth={1.6} />
+            <ChevronRight size={14} strokeWidth={1.5} />
           )}
           <span>生效来源</span>
         </span>

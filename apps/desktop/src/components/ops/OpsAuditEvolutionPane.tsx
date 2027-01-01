@@ -1,18 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
-  AlertTriangle,
   CheckCircle2,
   FlaskConical,
+  GitPullRequest,
   History,
   Layers,
   Play,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
-  Sparkles,
+  X,
 } from "lucide-react";
 import { api } from "../../api";
+import { useI18n } from "../../i18n";
 import { LOCAL_HOST_ID } from "../../stores/hostStore";
 import {
   Badge,
@@ -49,12 +50,12 @@ interface Props {
 }
 
 const CATEGORY_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: "", label: "全部问题类别" },
-  { value: "human_correction", label: "人工纠偏 (human_correction)" },
-  { value: "harness_violation", label: "物理锁拦截 (harness_violation)" },
-  { value: "protocol_mistake", label: "协议失误 (protocol_mistake)" },
-  { value: "loop_pathology", label: "循环病灶 (loop_pathology)" },
-  { value: "env_or_runtime", label: "环境/运行时 (env_or_runtime)" },
+  { value: "", label: "全部问题" },
+  { value: "human_correction", label: "人工纠偏" },
+  { value: "harness_violation", label: "护栏拦截" },
+  { value: "protocol_mistake", label: "协议失误" },
+  { value: "loop_pathology", label: "循环病灶" },
+  { value: "env_or_runtime", label: "环境故障" },
 ];
 
 const CATEGORY_META: Record<
@@ -67,6 +68,19 @@ const CATEGORY_META: Record<
   loop_pathology: { label: "循环病灶", variant: "dynamic" },
   env_or_runtime: { label: "环境故障", variant: "neutral" },
 };
+
+const INCIDENT_CODE_LABELS: Record<string, string> = {
+  finish_gate_failed: "完成门禁未通过",
+  review_blocker: "评审阻塞",
+  shell_mode_denied: "命令权限受限",
+  write_scope_denied: "写入作用域受限",
+  tool_timeout: "工具执行超时",
+  loop_detected: "循环停滞",
+};
+
+function formatIncidentCode(code: string): string {
+  return INCIDENT_CODE_LABELS[code] ?? code;
+}
 
 const OVERLAY_STATUS_META: Record<
   OverlayStatus,
@@ -102,6 +116,7 @@ export function OpsAuditEvolutionPane({
   flowOverviews = [],
   runtimeConfigs = [],
 }: Props) {
+  const { t } = useI18n();
   const [wsId, setWsId] = useState<string>(activeWorkspaceId ?? workspaces[0]?.id ?? "");
   const [category, setCategory] = useState<string>("");
   const [bundle, setBundle] = useState<FleetAuditBundle | null>(null);
@@ -125,7 +140,6 @@ export function OpsAuditEvolutionPane({
 
   activeHostIdRef.current = hostId;
 
-  // 切换目标主机时立即递增代际并清空旧主机状态
   useEffect(() => {
     if (prevHostIdRef.current === hostId) return;
     prevHostIdRef.current = hostId;
@@ -164,7 +178,6 @@ export function OpsAuditEvolutionPane({
     }
   }, [flowOverviews, replayFlowId]);
 
-  // 同步派生当前主机有效的 workspaceId：切换主机首帧绝不携带旧主机 wsId 发起请求
   const isHostTransitioning = prevHostIdRef.current !== hostId;
   const effectiveWsId = isHostTransitioning
     ? ""
@@ -205,7 +218,7 @@ export function OpsAuditEvolutionPane({
       ) {
         return;
       }
-      toast.err(`加载审计与演化数据失败：${String(e)}`);
+      toast.err(`加载审计数据失败：${String(e)}`);
     } finally {
       if (
         activeHostIdRef.current === targetHostId &&
@@ -239,7 +252,7 @@ export function OpsAuditEvolutionPane({
       );
     } catch (e) {
       if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
-        toast.err(`运行评测套件失败：${String(e)}`);
+        toast.err(`运行评测失败：${String(e)}`);
       }
     } finally {
       if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
@@ -262,7 +275,7 @@ export function OpsAuditEvolutionPane({
       }
       setReplayReport(rep);
       if (rep.passed) {
-        toast.ok(`离线重放通过：${rep.events_replayed} 条事件 · ${rep.verified_blobs} 个 Blob 完整`);
+        toast.ok(`重放一致：${rep.events_replayed} 条事件 · ${rep.verified_blobs} 个 Blob 完整`);
       } else {
         toast.warn(`离线重放发现 ${rep.divergences.length} 项偏差`);
       }
@@ -326,11 +339,11 @@ export function OpsAuditEvolutionPane({
         if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) {
           return;
         }
-        toast.ok(`提案 ${proposalId} 已执行 ${action}`);
+        toast.ok(`提案 ${proposalId} 已更新`);
         await loadAll();
       } catch (e) {
         if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
-          toast.err(`提案流转失败：${String(e)}`);
+          toast.err(`提案操作失败：${String(e)}`);
         }
       } finally {
         if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
@@ -343,7 +356,7 @@ export function OpsAuditEvolutionPane({
 
   const workspaceOptions = useMemo(
     () => [
-      { value: "", label: "默认工作空间" },
+      { value: "", label: "全部项目" },
       ...workspaces.map((w) => ({ value: w.id, label: w.name })),
     ],
     [workspaces]
@@ -351,10 +364,12 @@ export function OpsAuditEvolutionPane({
 
   const flowOptions = useMemo(
     () => [
-      { value: "", label: "选择工作流以离线重放…" },
+      { value: "", label: "选择重放会话" },
       ...flowOverviews.map((item) => ({
         value: item.flow.flow_id,
-        label: `${item.flow.workflow_name} (${item.flow.flow_id})`,
+        label: item.flow.workflow_name,
+        textLabel: `${item.flow.workflow_name} ${item.flow.flow_id}`,
+        meta: item.flow.flow_id,
       })),
     ],
     [flowOverviews]
@@ -363,10 +378,12 @@ export function OpsAuditEvolutionPane({
   const overlayOptions = useMemo(() => {
     const items = bundle?.overlays ?? [];
     return [
-      { value: "", label: "不叠加候选覆写（仅基线）" },
+      { value: "", label: "仅基线（无候选覆写）" },
       ...items.map((ov) => ({
         value: ov.overlay_id,
-        label: `${ov.target_kind} · ${ov.target_ref} (v${ov.version})`,
+        label: `${ov.target_kind} · ${ov.target_ref}`,
+        textLabel: `${ov.target_kind} ${ov.target_ref} v${ov.version}`,
+        meta: `v${ov.version}`,
       })),
     ];
   }, [bundle?.overlays]);
@@ -376,108 +393,97 @@ export function OpsAuditEvolutionPane({
   const overlays = bundle?.overlays ?? [];
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)" }}>
-      {/* 顶部筛选、离线重放与刷新栏 */}
-      <Panel>
-        <PanelBody
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            padding: "8px 12px",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <div style={{ width: 180 }}>
-              <Select
-                aria-label="筛选工作空间"
-                value={wsId}
-                onValueChange={setWsId}
-                options={workspaceOptions}
-              />
-            </div>
-            <div style={{ width: 220 }}>
-              <Select
-                aria-label="筛选问题类别"
-                value={category}
-                onValueChange={setCategory}
-                options={CATEGORY_OPTIONS}
-              />
-            </div>
-            <div style={{ width: 220 }}>
-              <Select
-                aria-label="选择离线重放工作流"
-                value={replayFlowId}
-                onValueChange={setReplayFlowId}
-                options={flowOptions}
-              />
-            </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={!replayFlowId || runningReplay}
-              onClick={() => void handleReplay()}
-            >
-              <History size={13} strokeWidth={1.5} />
-              {runningReplay ? "重放中…" : "零 Token 重放"}
-            </Button>
-          </div>
+    <div className="zf-audit-root">
+      {/* 顶部无框静默筛选与离线重放工具条 */}
+      <div className="zf-audit-toolbar">
+        <div className="zf-audit-toolbar-filters">
+          <Select
+            size="sm"
+            variant="quiet"
+            aria-label="筛选项目"
+            value={wsId}
+            onValueChange={setWsId}
+            options={workspaceOptions}
+          />
+          <Select
+            size="sm"
+            variant="quiet"
+            aria-label="筛选问题类别"
+            value={category}
+            onValueChange={setCategory}
+            options={CATEGORY_OPTIONS}
+          />
+        </div>
+
+        <div className="zf-audit-toolbar-actions">
+          <Select
+            size="sm"
+            variant="quiet"
+            align="end"
+            className="zf-audit-replay-select"
+            aria-label="选择离线重放工作流"
+            value={replayFlowId}
+            onValueChange={setReplayFlowId}
+            options={flowOptions}
+          />
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={!replayFlowId || runningReplay}
+            onClick={() => void handleReplay()}
+          >
+            <History size={13} strokeWidth={1.5} />
+            {runningReplay ? "重放中…" : "离线重放"}
+          </Button>
+          <span className="zf-audit-toolbar-sep" aria-hidden="true" />
           <Button
             variant="ghost"
-            size="sm"
+            size="icon"
+            title="刷新审计数据"
+            aria-label="刷新审计数据"
             onClick={() => void loadAll()}
             disabled={loading}
           >
             <RefreshCw size={14} strokeWidth={1.5} className={loading ? "zf-spin" : ""} />
-            {loading ? "刷新中…" : "刷新审计数据"}
           </Button>
-        </PanelBody>
-      </Panel>
+        </div>
+      </div>
 
+      {/* 离线重放结果回执 */}
       {replayReport && (
-        <Panel>
-          <PanelBody
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              padding: "6px 12px",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <Badge variant={replayReport.passed ? "ok" : "err"}>
-                {replayReport.passed ? "重放一致" : "发现偏差"}
-              </Badge>
-              <span
-                className="zf-tabular"
-                style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-primary)" }}
-              >
-                {replayReport.flow_id} · 事件 {replayReport.events_replayed} · Blob 完整{" "}
-                {replayReport.verified_blobs} · 缺失 {replayReport.missing_blobs.length} · Incidents{" "}
-                {replayReport.incidents_count}
+        <div className="zf-audit-replay-bar">
+          <div className="zf-audit-replay-main">
+            <Badge variant={replayReport.passed ? "ok" : "err"}>
+              {replayReport.passed ? "重放一致" : "发现偏差"}
+            </Badge>
+            <span className="zf-tabular">
+              {replayReport.flow_id} · 事件 {replayReport.events_replayed} · Blob{" "}
+              {replayReport.verified_blobs} · 缺失 {replayReport.missing_blobs.length} · 错因{" "}
+              {replayReport.incidents_count}
+            </span>
+            {replayReport.divergences.length > 0 && (
+              <span style={{ color: "var(--zf-err-fg)" }}>
+                {replayReport.divergences.join("；")}
               </span>
-              {replayReport.divergences.length > 0 && (
-                <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-err-fg)" }}>
-                  {replayReport.divergences.join("；")}
-                </span>
-              )}
-            </div>
-            <Button variant="ghost" size="xs" onClick={() => setReplayReport(null)}>
-              收起
-            </Button>
-          </PanelBody>
-        </Panel>
+            )}
+          </div>
+          <Button
+            variant="ghost"
+            size="icon"
+            title="关闭重放结果"
+            aria-label="关闭重放结果"
+            onClick={() => setReplayReport(null)}
+          >
+            <X size={13} strokeWidth={1.5} />
+          </Button>
+        </div>
       )}
 
-      {/* 4 项核心 KPI（升级为三段式发丝线摘要砖，告别直角硬切条） */}
+      {/* 4 项核心 KPI 发丝线摘要砖 */}
       <div className="zf-telemetry-grid">
         <div className="zf-telemetry-card is-static">
           <span className="zf-tower-kpi-head">
-            <span>审计工作流数</span>
+            <span>{t("ops.audit.kpiFlows")}</span>
           </span>
           <strong className="zf-tower-kpi-val zf-tabular">
             {report?.flows_count ?? 0}
@@ -488,7 +494,7 @@ export function OpsAuditEvolutionPane({
         </div>
         <div className="zf-telemetry-card is-static">
           <span className="zf-tower-kpi-head">
-            <span>交付件首次通过率</span>
+            <span>交付首次通过率</span>
           </span>
           <strong className="zf-tower-kpi-val zf-tabular">
             {fmtPct(report?.artifact_first_pass_rate ?? 1)}
@@ -499,18 +505,18 @@ export function OpsAuditEvolutionPane({
         </div>
         <div className="zf-telemetry-card is-static">
           <span className="zf-tower-kpi-head">
-            <span>平均修订版本数</span>
+            <span>平均修订版次</span>
           </span>
           <strong className="zf-tower-kpi-val zf-tabular">
             {(report?.avg_artifact_versions ?? 0).toFixed(2)}
           </strong>
           <span className="zf-tower-kpi-sub zf-tabular">
-            交付件键总数 {report?.artifacts_total ?? 0}
+            交付件 {report?.artifacts_total ?? 0}
           </span>
         </div>
         <div className="zf-telemetry-card is-static">
           <span className="zf-tower-kpi-head">
-            <span>累计 Incidents</span>
+            <span>错因记录</span>
           </span>
           <strong className="zf-tower-kpi-val zf-tabular">
             {report?.total_incidents ?? 0}
@@ -522,30 +528,20 @@ export function OpsAuditEvolutionPane({
         </div>
       </div>
 
-      {/* 主体双栏 */}
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(380px, 1fr))",
-          gap: "var(--zf-gap)",
-        }}
-      >
+      {/* 第一行：错因账本（左主） ↔ 回归评测（右辅） */}
+      <div className="zf-audit-grid">
         <Panel>
           <PanelHeader
-            title="统一错因账本（Incidents）"
+            title={t("ops.audit.panelIncidents")}
             icon={<ShieldAlert size={14} strokeWidth={1.5} />}
-            actions={
-              <Badge variant="neutral">
-                <span className="zf-tabular">{incidents.length} 条</span>
-              </Badge>
-            }
+            actions={<span className="zf-audit-count zf-tabular">{incidents.length}</span>}
           />
-          <PanelBody style={{ gap: 8 }}>
+          <PanelBody>
             {(report?.top_incidents?.length ?? 0) > 0 && (
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              <div className="zf-audit-tags-row">
                 {report!.top_incidents.map((item) => (
-                  <Badge key={`${item.category}:${item.code}`} variant="warn">
-                    <span>{item.code}</span>
+                  <Badge key={`${item.category}:${item.code}`} variant="warn" title={item.code}>
+                    <span>{formatIncidentCode(item.code)}</span>
                     <span className="zf-tabular" style={{ marginLeft: 4 }}>
                       {item.count}
                     </span>
@@ -553,23 +549,15 @@ export function OpsAuditEvolutionPane({
                 ))}
               </div>
             )}
+
             {incidents.length === 0 ? (
               <EmptyState
-                icon={<CheckCircle2 size={20} strokeWidth={1.5} />}
-                title="暂无问题记录"
-                description="运行中的人工 Blocker、物理锁拦截、协议失误与循环熔断会自动沉淀于此"
+                className="zf-audit-empty"
+                icon={<CheckCircle2 size={18} strokeWidth={1.5} />}
+                title={t("ops.audit.emptyIncidents")}
               />
             ) : (
-              <div
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 6,
-                  maxHeight: 460,
-                  overflowY: "auto",
-                  overscrollBehavior: "contain",
-                }}
-              >
+              <div className="zf-audit-list">
                 {incidents.map((inc) => {
                   const meta = CATEGORY_META[inc.category] ?? {
                     label: inc.category,
@@ -583,51 +571,27 @@ export function OpsAuditEvolutionPane({
                       key={inc.incident_id}
                       bordered
                       leading={<Badge variant={meta.variant}>{meta.label}</Badge>}
-                      title={
-                        <span
-                          style={{
-                            fontFamily: "var(--zf-font-mono)",
-                            fontSize: "var(--zf-text-xs)",
-                          }}
-                        >
-                          {inc.code}
-                        </span>
-                      }
+                      title={<span title={inc.code}>{formatIncidentCode(inc.code)}</span>}
                       subtitle={inc.summary}
-                      meta={
-                        <span style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
-                          <span>流程：{inc.workflow_id}</span>
+                      tags={
+                        <span className="zf-audit-meta-row">
+                          <span>{inc.workflow_id}</span>
                           {modelInfo && (
                             <span
                               title={modelInfo.tooltip}
-                              style={{
-                                fontFamily: modelInfo.isFriendly
-                                  ? "var(--zf-font-sans)"
-                                  : "var(--zf-font-mono)",
-                              }}
+                              className={modelInfo.isFriendly ? undefined : "zf-mono"}
                             >
-                              模型：{modelInfo.label}
+                              · {modelInfo.label}
                             </span>
                           )}
                           {inc.template_version && (
-                            <span
-                              className="zf-tabular"
-                              style={{ fontFamily: "var(--zf-font-mono)" }}
-                            >
-                              模板：{inc.template_version}
-                            </span>
+                            <span className="zf-mono zf-tabular">· {inc.template_version}</span>
                           )}
                         </span>
                       }
                       trailing={
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span
-                            className="zf-tabular"
-                            style={{
-                              fontSize: "var(--zf-text-2xs)",
-                              color: "var(--zf-text-muted)",
-                            }}
-                          >
+                        <div className="zf-audit-trailing">
+                          <span className="zf-audit-node-label zf-tabular">
                             {inc.node_key ?? "_orchestrator"}
                           </span>
                           <Button
@@ -635,9 +599,9 @@ export function OpsAuditEvolutionPane({
                             size="xs"
                             disabled={exportingIncidentId === inc.incident_id}
                             onClick={() => void handleExportIncident(inc.incident_id)}
-                            title="将此 Incident 导出为回归 Eval 用例"
+                            title="导出为回归评测用例"
                           >
-                            {exportingIncidentId === inc.incident_id ? "导出中…" : "转 Eval"}
+                            {exportingIncidentId === inc.incident_id ? "导出中…" : "转评测"}
                           </Button>
                         </div>
                       }
@@ -649,122 +613,213 @@ export function OpsAuditEvolutionPane({
           </PanelBody>
         </Panel>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)" }}>
-          <Panel>
-            <PanelHeader
-              title="Eval 回归对比评测"
-              icon={<FlaskConical size={14} strokeWidth={1.5} />}
-              actions={
-                <Badge variant="neutral">
-                  <span className="zf-tabular">{evalCases.length} 用例</span>
-                </Badge>
-              }
-            />
-            <PanelBody style={{ gap: 8 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <div style={{ flex: 1, minWidth: 200 }}>
-                  <Select
-                    aria-label="选择候选演化覆写"
-                    value={selectedOverlayId}
-                    onValueChange={setSelectedOverlayId}
-                    options={overlayOptions}
-                  />
-                </div>
-                <Button
-                  variant="primary"
+        <Panel>
+          <PanelHeader
+            title="回归评测"
+            icon={<FlaskConical size={14} strokeWidth={1.5} />}
+            actions={<span className="zf-audit-count zf-tabular">{evalCases.length}</span>}
+          />
+          <PanelBody>
+            <div className="zf-audit-eval-controls">
+              <div className="zf-audit-eval-select">
+                <Select
                   size="sm"
-                  onClick={() => void handleRunEval()}
-                  disabled={runningEval || evalCases.length === 0}
-                >
-                  <Play size={13} strokeWidth={1.5} />
-                  {runningEval ? "评测中…" : "运行对比评测"}
-                </Button>
-              </div>
-
-              {evalReport ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                    <Badge variant="neutral">
-                      <span className="zf-tabular">
-                        基线 {evalReport.baseline_passed}/{evalReport.total_cases}
-                      </span>
-                    </Badge>
-                    <Badge variant={evalReport.regressed_cases.length > 0 ? "err" : "ok"}>
-                      <span className="zf-tabular">
-                        候选 {evalReport.candidate_passed}/{evalReport.total_cases}
-                      </span>
-                    </Badge>
-                    {evalReport.fixed_cases.length > 0 && (
-                      <Badge variant="ok">
-                        <span className="zf-tabular">修复 +{evalReport.fixed_cases.length}</span>
-                      </Badge>
-                    )}
-                    {evalReport.regressed_cases.length > 0 && (
-                      <Badge variant="err">
-                        <span className="zf-tabular">回归 -{evalReport.regressed_cases.length}</span>
-                      </Badge>
-                    )}
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {evalReport.cases.map((c) => (
-                      <ListItem
-                        key={c.case_id}
-                        bordered
-                        title={c.title}
-                        trailing={
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <Badge variant={c.baseline_passed ? "ok" : "err"}>
-                              {c.baseline_passed ? "基线通过" : "基线失败"}
-                            </Badge>
-                            <Badge variant={c.candidate_passed ? "ok" : "err"}>
-                              {c.candidate_passed ? "候选通过" : "候选失败"}
-                            </Badge>
-                          </div>
-                        }
-                      />
-                    ))}
-                  </div>
-                </div>
-              ) : evalCases.length === 0 ? (
-                <EmptyState
-                  icon={<Activity size={20} strokeWidth={1.5} />}
-                  title="暂无评测用例"
-                  description="可在左侧 Incidents 点击「转 Eval」，或执行 zf eval export 沉淀用例"
+                  aria-label="选择候选演化覆写"
+                  value={selectedOverlayId}
+                  onValueChange={setSelectedOverlayId}
+                  options={overlayOptions}
                 />
-              ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {evalCases.slice(0, 6).map((ec) => (
+              </div>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => void handleRunEval()}
+                disabled={runningEval || evalCases.length === 0}
+              >
+                <Play size={13} strokeWidth={1.5} />
+                {runningEval ? "评测中…" : "运行评测"}
+              </Button>
+            </div>
+
+            {evalReport ? (
+              <>
+                <div className="zf-audit-eval-summary">
+                  <Badge variant="neutral">
+                    <span className="zf-tabular">
+                      基线 {evalReport.baseline_passed}/{evalReport.total_cases}
+                    </span>
+                  </Badge>
+                  <Badge variant={evalReport.regressed_cases.length > 0 ? "err" : "ok"}>
+                    <span className="zf-tabular">
+                      候选 {evalReport.candidate_passed}/{evalReport.total_cases}
+                    </span>
+                  </Badge>
+                  {evalReport.fixed_cases.length > 0 && (
+                    <Badge variant="ok">
+                      <span className="zf-tabular">修复 +{evalReport.fixed_cases.length}</span>
+                    </Badge>
+                  )}
+                  {evalReport.regressed_cases.length > 0 && (
+                    <Badge variant="err">
+                      <span className="zf-tabular">回归 -{evalReport.regressed_cases.length}</span>
+                    </Badge>
+                  )}
+                </div>
+                <div className="zf-audit-list">
+                  {evalReport.cases.map((c) => (
                     <ListItem
-                      key={ec.case_id}
+                      key={c.case_id}
                       bordered
-                      title={ec.title}
-                      trailing={<Badge variant="neutral">{ec.node_id}</Badge>}
+                      title={c.title}
+                      trailing={
+                        <div className="zf-audit-trailing">
+                          <Badge variant={c.baseline_passed ? "ok" : "err"}>
+                            {c.baseline_passed ? "基线通过" : "基线失败"}
+                          </Badge>
+                          <Badge variant={c.candidate_passed ? "ok" : "err"}>
+                            {c.candidate_passed ? "候选通过" : "候选失败"}
+                          </Badge>
+                        </div>
+                      }
                     />
                   ))}
                 </div>
-              )}
-            </PanelBody>
-          </Panel>
+              </>
+            ) : evalCases.length === 0 ? (
+              <EmptyState
+                className="zf-audit-empty"
+                icon={<Activity size={18} strokeWidth={1.5} />}
+                title="暂无评测用例"
+                description="从左侧错因账本点击「转评测」添加"
+              />
+            ) : (
+              <div className="zf-audit-list">
+                {evalCases.slice(0, 6).map((ec) => (
+                  <ListItem
+                    key={ec.case_id}
+                    bordered
+                    title={ec.title}
+                    trailing={<Badge variant="neutral">{ec.node_id}</Badge>}
+                  />
+                ))}
+              </div>
+            )}
+          </PanelBody>
+        </Panel>
+      </div>
 
-          <Panel>
-            <PanelHeader
-              title="演化覆写状态（Evolution Overlays）"
-              icon={<Layers size={14} strokeWidth={1.5} />}
-              actions={
-                <Badge variant="neutral">
-                  <span className="zf-tabular">{overlays.length} 项</span>
-                </Badge>
-              }
-            />
-            <PanelBody style={{ gap: 6 }}>
-              {overlays.length === 0 ? (
-                <EmptyState
-                  icon={<AlertTriangle size={20} strokeWidth={1.5} />}
-                  title="暂无已应用覆写"
-                  description="经人工批准并应用的 RSI 提案会在此展示生效靶点、版本与自然选择注入计数"
-                />
-              ) : (
-                overlays.map((ov) => {
+      {/* 第二行：改进提案（左主） ↔ 生效覆写（右辅） */}
+      <div className="zf-audit-grid">
+        <Panel>
+          <PanelHeader
+            title="改进提案"
+            icon={<GitPullRequest size={14} strokeWidth={1.5} />}
+            actions={<span className="zf-audit-count zf-tabular">{proposals.length}</span>}
+          />
+          <PanelBody>
+            {proposals.length === 0 ? (
+              <EmptyState
+                className="zf-audit-empty"
+                icon={<GitPullRequest size={18} strokeWidth={1.5} />}
+                title="暂无改进提案"
+              />
+            ) : (
+              <div className="zf-audit-list">
+                {proposals.map((prop) => {
+                  const st = PROPOSAL_STATUS_META[prop.status] ?? {
+                    label: prop.status,
+                    variant: "neutral" as const,
+                  };
+                  const busy = busyProposalId === prop.proposal_id;
+                  return (
+                    <ListItem
+                      key={prop.proposal_id}
+                      bordered
+                      leading={<Badge variant={st.variant}>{st.label}</Badge>}
+                      title={prop.title}
+                      subtitle={
+                        <span className="zf-mono zf-tabular">
+                          {prop.patch_target} · {prop.target_ref} · 证据{" "}
+                          {prop.evidence_citations.length}
+                        </span>
+                      }
+                      trailing={
+                        <div className="zf-audit-trailing">
+                          {(prop.status === "proposed" || prop.status === "verified") && (
+                            <>
+                              <Button
+                                variant="primary"
+                                size="xs"
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleTransitionProposal(prop.proposal_id, "approve")
+                                }
+                              >
+                                批准
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleTransitionProposal(prop.proposal_id, "reject")
+                                }
+                              >
+                                拒绝
+                              </Button>
+                            </>
+                          )}
+                          {prop.status === "approved" && (
+                            <Button
+                              variant="primary"
+                              size="xs"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleTransitionProposal(prop.proposal_id, "apply")
+                              }
+                            >
+                              应用
+                            </Button>
+                          )}
+                          {prop.status === "applied" && (
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleTransitionProposal(prop.proposal_id, "rollback")
+                              }
+                            >
+                              <RotateCcw size={12} strokeWidth={1.5} />
+                              回滚
+                            </Button>
+                          )}
+                        </div>
+                      }
+                    />
+                  );
+                })}
+              </div>
+            )}
+          </PanelBody>
+        </Panel>
+
+        <Panel>
+          <PanelHeader
+            title="生效覆写"
+            icon={<Layers size={14} strokeWidth={1.5} />}
+            actions={<span className="zf-audit-count zf-tabular">{overlays.length}</span>}
+          />
+          <PanelBody>
+            {overlays.length === 0 ? (
+              <EmptyState
+                className="zf-audit-empty"
+                icon={<Layers size={18} strokeWidth={1.5} />}
+                title="暂无生效覆写"
+              />
+            ) : (
+              <div className="zf-audit-list">
+                {overlays.map((ov) => {
                   const st = OVERLAY_STATUS_META[ov.status] ?? {
                     label: ov.status,
                     variant: "neutral" as const,
@@ -775,119 +830,20 @@ export function OpsAuditEvolutionPane({
                       bordered
                       leading={<Badge variant={st.variant}>{st.label}</Badge>}
                       title={`${ov.target_kind} · v${ov.version}`}
-                      subtitle={
-                        <span
-                          style={{
-                            fontFamily: "var(--zf-font-mono)",
-                            fontSize: "var(--zf-text-2xs)",
-                          }}
-                        >
-                          {ov.target_ref}
-                        </span>
-                      }
+                      subtitle={<span className="zf-mono">{ov.target_ref}</span>}
                       trailing={
-                        <span
-                          className="zf-tabular"
-                          style={{
-                            fontSize: "var(--zf-text-2xs)",
-                            color: "var(--zf-text-muted)",
-                          }}
-                        >
+                        <span className="zf-audit-node-label zf-tabular">
                           注入 {ov.injected_count} 次
                         </span>
                       }
                     />
                   );
-                })
-              )}
-            </PanelBody>
-          </Panel>
-        </div>
+                })}
+              </div>
+            )}
+          </PanelBody>
+        </Panel>
       </div>
-
-      {/* RSI 改进提案审阅闭环 */}
-      <Panel>
-        <PanelHeader
-          title="RSI 改进提案审阅（Human-Gated）"
-          icon={<Sparkles size={14} strokeWidth={1.5} />}
-          actions={
-            <Badge variant="neutral">
-              <span className="zf-tabular">{proposals.length} 条</span>
-            </Badge>
-          }
-        />
-        <PanelBody style={{ gap: 6 }}>
-          {proposals.length === 0 ? (
-            <EmptyState
-              icon={<Sparkles size={20} strokeWidth={1.5} />}
-              title="暂无改进提案"
-              description="运行复盘节点或 CLI `zf rsi propose` 生成的提案会在此等待人类批准、应用或一键回滚"
-            />
-          ) : (
-            proposals.map((prop) => {
-              const st = PROPOSAL_STATUS_META[prop.status] ?? {
-                label: prop.status,
-                variant: "neutral" as const,
-              };
-              const busy = busyProposalId === prop.proposal_id;
-              return (
-                <ListItem
-                  key={prop.proposal_id}
-                  bordered
-                  leading={<Badge variant={st.variant}>{st.label}</Badge>}
-                  title={prop.title}
-                  subtitle={`${prop.patch_target} · ${prop.target_ref} · 证据 ${prop.evidence_citations.length} 条`}
-                  trailing={
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                      {(prop.status === "proposed" || prop.status === "verified") && (
-                        <>
-                          <Button
-                            variant="primary"
-                            size="xs"
-                            disabled={busy}
-                            onClick={() => void handleTransitionProposal(prop.proposal_id, "approve")}
-                          >
-                            批准
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            disabled={busy}
-                            onClick={() => void handleTransitionProposal(prop.proposal_id, "reject")}
-                          >
-                            拒绝
-                          </Button>
-                        </>
-                      )}
-                      {prop.status === "approved" && (
-                        <Button
-                          variant="primary"
-                          size="xs"
-                          disabled={busy}
-                          onClick={() => void handleTransitionProposal(prop.proposal_id, "apply")}
-                        >
-                          应用生效
-                        </Button>
-                      )}
-                      {prop.status === "applied" && (
-                        <Button
-                          variant="secondary"
-                          size="xs"
-                          disabled={busy}
-                          onClick={() => void handleTransitionProposal(prop.proposal_id, "rollback")}
-                        >
-                          <RotateCcw size={12} strokeWidth={1.5} />
-                          回滚
-                        </Button>
-                      )}
-                    </div>
-                  }
-                />
-              );
-            })
-          )}
-        </PanelBody>
-      </Panel>
     </div>
   );
 }

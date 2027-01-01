@@ -246,7 +246,7 @@ export function InlineAgentDrawer({
       >
         <div className="zf-drawer-header">
           <div className="zf-drawer-title-group">
-            <Bot size={16} strokeWidth={1.6} />
+            <Bot size={16} strokeWidth={1.5} />
             <strong>
               {isReadonlyView
                 ? sourceAgent?.name ?? "查看 Agent"
@@ -258,13 +258,13 @@ export function InlineAgentDrawer({
             </strong>
             {isReadonlyView && (
               <Badge variant="neutral">
-                <Lock size={12} strokeWidth={1.6} />{" "}
+                <Lock size={12} strokeWidth={1.5} />{" "}
                 {sourceAgent?.plugin_id ?? (sourceAgent?.source === "builtin" ? "核心内置" : "只读")}
               </Badge>
             )}
           </div>
           <Button variant="ghost" size="icon" aria-label="关闭抽屉" onClick={onClose}>
-            <X size={16} strokeWidth={1.6} />
+            <X size={16} strokeWidth={1.5} />
           </Button>
         </div>
 
@@ -272,10 +272,10 @@ export function InlineAgentDrawer({
           {isReadonlyView && sourceAgent && (
             <NoticeBanner
               tone="neutral"
-              icon={<Lock size={14} strokeWidth={1.6} />}
+              icon={<Lock size={14} strokeWidth={1.5} />}
               action={
                 <Button variant="secondary" size="xs" onClick={() => setActiveMode("clone")}>
-                  <Copy size={14} strokeWidth={1.6} /> 派生副本
+                  <Copy size={14} strokeWidth={1.5} /> 派生副本
                 </Button>
               }
             >
@@ -491,7 +491,7 @@ export function InlineAgentDrawer({
           </Button>
           {isReadonlyView ? (
             <Button variant="primary" size="sm" onClick={() => setActiveMode("clone")}>
-              <Copy size={14} strokeWidth={1.6} /> 派生副本
+              <Copy size={14} strokeWidth={1.5} /> 派生副本
             </Button>
           ) : (
             <Button
@@ -501,9 +501,9 @@ export function InlineAgentDrawer({
               onClick={() => void handleSave()}
             >
               {activeMode === "clone" ? (
-                <Copy size={14} strokeWidth={1.6} />
+                <Copy size={14} strokeWidth={1.5} />
               ) : (
-                <Save size={14} strokeWidth={1.6} />
+                <Save size={14} strokeWidth={1.5} />
               )}
               {saving ? "保存中…" : activeMode === "clone" ? "保存并绑定" : "保存"}
             </Button>

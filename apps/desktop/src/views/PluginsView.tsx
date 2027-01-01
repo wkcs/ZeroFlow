@@ -19,6 +19,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, isTauriEnv } from "../api";
+import { isImeKeyEvent } from "../utils/ime";
 import { PluginBundleModal } from "../components/plugins/PluginBundleModal";
 import {
   HostScopeBar,
@@ -1216,70 +1217,48 @@ export function PluginsView({
         </Panel>
       ) : (
         <>
-      <NoticeBanner
-        tone={policyMeta.tone}
-        icon={<PolicyIcon size={14} strokeWidth={1.5} />}
-        action={
-          <div style={{ display: "flex", alignItems: "center", gap: "var(--zf-gap)" }}>
-            <Button
-              variant="secondary"
-              size="xs"
-              disabled={verifyingLock}
-              onClick={() => void handleVerifyLock()}
-            >
-              <ShieldCheck size={12} strokeWidth={1.5} />
-              {verifyingLock ? "校验中…" : "校验锁文件"}
-            </Button>
-            {onOpenAssetPackages && (
-              <Button variant="secondary" size="xs" onClick={onOpenAssetPackages}>
-                {t("assets.goToPackages")} <ArrowUpRight size={12} strokeWidth={1.5} />
-              </Button>
-            )}
-          </div>
-        }
-      >
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            gap: 8,
-          }}
-        >
-          <Badge variant={policyMeta.badge}>
-            {policyMeta.label}
-          </Badge>
+      <div className="zf-settings-strip">
+        <div className="zf-settings-strip-main">
+          <PolicyIcon size={14} strokeWidth={1.5} />
+          <Badge variant={policyMeta.badge}>{policyMeta.label}</Badge>
           {policyStatus?.locked_by_policy && (
             <Badge
               variant="warn"
-              title={policyStatus.lock_reason || "当前安全模式由系统或组织策略锁定"}
+              title={policyStatus.lock_reason || "当前安全模式由策略锁定"}
             >
               <Lock size={11} strokeWidth={1.5} />
-              策略已锁定
+              已锁定
             </Badge>
           )}
           {allowedSources.length > 0 && (
-            <Badge
-              variant="neutral"
-              title={allowedSources.join("\n")}
-            >
-              来源白名单 <span className="zf-tabular">{allowedSources.length}</span> 项
+            <Badge variant="neutral" title={allowedSources.join("\n")}>
+              白名单 <span className="zf-tabular">{allowedSources.length}</span>
             </Badge>
           )}
-          <span>
-            核心插件 <span className="zf-tabular">{coreCount}</span> 项不可卸载；普通插件{" "}
-            <span className="zf-tabular">
-              {normalLoadedCount}/{normalTotalCount}
-            </span>{" "}
-            已加载，支持运行期热加载与热卸载
+          <span className="zf-tabular">
+            核心 {coreCount} · 扩展 {normalLoadedCount}/{normalTotalCount}
           </span>
           {policyStatus?.locked_by_policy && policyStatus.lock_reason && (
-            <span style={{ color: "var(--zf-text-muted)" }}>
-              （{policyStatus.lock_reason}）
-            </span>
+            <span className="zf-text-muted">· {policyStatus.lock_reason}</span>
           )}
         </div>
-      </NoticeBanner>
+        <div className="zf-settings-strip-actions">
+          <Button
+            variant="secondary"
+            size="xs"
+            disabled={verifyingLock}
+            onClick={() => void handleVerifyLock()}
+          >
+            <ShieldCheck size={12} strokeWidth={1.5} />
+            {verifyingLock ? "校验中…" : "校验锁文件"}
+          </Button>
+          {onOpenAssetPackages && (
+            <Button variant="secondary" size="xs" onClick={onOpenAssetPackages}>
+              {t("assets.goToPackages")} <ArrowUpRight size={12} strokeWidth={1.5} />
+            </Button>
+          )}
+        </div>
+      </div>
 
       {policyWarnings.length > 0 && (
         <NoticeBanner
@@ -1335,7 +1314,7 @@ export function PluginsView({
         <EmptyState
           icon={<Puzzle size={18} strokeWidth={1.5} />}
           title={t("plugins.empty")}
-          description="可通过右上角「安装插件」按统一 Spec 安装（支持 npm / cargo / github / zpk / 本地目录）。"
+          description="点击右上角「安装插件」添加扩展"
         />
       ) : (
         <div className="zf-card-grid">
@@ -1474,7 +1453,7 @@ export function PluginsView({
                       }}
                     >
                       <Lock size={13} strokeWidth={1.5} />
-                      系统核心底线插件，不可卸载
+                      核心插件
                     </span>
                   ) : (
                     <div
@@ -1571,8 +1550,8 @@ export function PluginsView({
         }
       >
         <Field
-          label="插件安装 Spec"
-          hint="支持 npm:@scope/pkg、cargo:crate-name、github:owner/repo、zpk:https://… 或本地目录路径；涉及权限声明或源码编译时将弹出二次确认"
+          label="插件来源"
+          hint="npm / cargo / github / zpk 或本地目录"
           hintPlacement="below"
         >
           <div style={{ display: "flex", alignItems: "center", gap: "var(--zf-gap)" }}>
@@ -1581,6 +1560,7 @@ export function PluginsView({
               value={installSpecInput}
               onChange={(e) => setInstallSpecInput(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeKeyEvent(e)) return;
                 if (e.key === "Enter" && installSpecInput.trim() && !installing) {
                   void submitInstallSpec(installSpecInput, {
                     approvePermissions: false,
@@ -1588,7 +1568,7 @@ export function PluginsView({
                   });
                 }
               }}
-              placeholder="npm:@scope/pkg、cargo:crate-name、github:owner/repo、zpk:https://… 或本地目录路径"
+              placeholder="包名或目录"
               autoFocus
             />
             {isTauriEnv() && !isRemoteScope && (
@@ -1885,7 +1865,7 @@ export function PluginsView({
                       color: "var(--zf-text-muted)",
                     }}
                   >
-                    <span>工具 (Tools)</span>
+                    <span>工具</span>
                     <Badge variant="neutral">
                       <span className="zf-tabular">{detailExtSnap.tools.length}</span>
                     </Badge>
@@ -1940,7 +1920,7 @@ export function PluginsView({
                       color: "var(--zf-text-muted)",
                     }}
                   >
-                    <span>斜杠命令 (Commands)</span>
+                    <span>斜杠命令</span>
                     <Badge variant="neutral">
                       <span className="zf-tabular">{detailExtSnap.commands.length}</span>
                     </Badge>
@@ -2005,7 +1985,7 @@ export function PluginsView({
                       color: "var(--zf-text-muted)",
                     }}
                   >
-                    <span>生命周期钩子 (Hooks)</span>
+                    <span>生命周期钩子</span>
                     <Badge variant="neutral">
                       <span className="zf-tabular">{detailExtSnap.hooks.length}</span>
                     </Badge>
@@ -2043,7 +2023,7 @@ export function PluginsView({
                       color: "var(--zf-text-muted)",
                     }}
                   >
-                    <span>工作流节点 (Workflow Nodes)</span>
+                    <span>工作流节点</span>
                     <Badge variant="neutral">
                       <span className="zf-tabular">{detailExtSnap.workflow_nodes.length}</span>
                     </Badge>
@@ -2100,7 +2080,7 @@ export function PluginsView({
                       color: "var(--zf-text-muted)",
                     }}
                   >
-                    <span>UI 插槽 (UI Slots)</span>
+                    <span>UI 插槽</span>
                     <Badge variant="neutral">
                       <span className="zf-tabular">{detailExtSnap.ui_slots?.length ?? 0}</span>
                     </Badge>
@@ -2373,8 +2353,7 @@ export function PluginsView({
           ) : !hasDetailExtensions ? (
             <EmptyState
               icon={<Puzzle size={18} strokeWidth={1.5} />}
-              title="暂无扩展能力与可配置项"
-              description="该插件未声明自定义工具、斜杠命令、钩子、工作流节点或设置 Schema。"
+              title="暂无可扩展项"
             />
           ) : (
             <div

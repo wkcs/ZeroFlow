@@ -19,7 +19,6 @@ import {
   Minus,
   Pencil,
   Plus,
-  Sparkles,
   Trash2,
   Wrench,
   X,
@@ -30,6 +29,7 @@ import type {
   SharedSkill,
   StudioCopilotSessionSummary,
 } from "../../types";
+import { isImeKeyEvent } from "../../utils/ime";
 import { ChatComposer } from "../chat/ChatComposer";
 import { InlineApprovalDock } from "../chat/InlineApprovalDock";
 import { MessagesTimeline } from "../chat/MessagesTimeline";
@@ -459,7 +459,7 @@ export function StudioCopilotDrawer({
           <div className="zf-studio-copilot-header">
             <div className="zf-studio-copilot-header-left">
               <span className="zf-studio-copilot-avatar">
-                <Bot size={14} strokeWidth={1.7} />
+                <Bot size={14} strokeWidth={1.5} />
               </span>
               <strong>编排助手</strong>
               <Badge
@@ -495,7 +495,7 @@ export function StudioCopilotDrawer({
                 onClick={handleOpenHistoryToggle}
               >
                 <span className="zf-studio-copilot-icon-wrap">
-                  <History size={13} strokeWidth={1.6} />
+                  <History size={13} strokeWidth={1.5} />
                   {otherBusyCount > 0 && (
                     <span className="zf-studio-copilot-mini-dot" aria-hidden="true" />
                   )}
@@ -508,7 +508,7 @@ export function StudioCopilotDrawer({
                 aria-label="新对话"
                 onClick={handleNewSession}
               >
-                <Plus size={14} strokeWidth={1.6} />
+                <Plus size={14} strokeWidth={1.5} />
               </Button>
               <Button
                 variant="ghost"
@@ -623,6 +623,7 @@ export function StudioCopilotDrawer({
                                 disabled={savingRename}
                                 onChange={(e) => setRenamingTitle(e.target.value)}
                                 onKeyDown={(e) => {
+                                  if (isImeKeyEvent(e)) return;
                                   if (e.key === "Enter") {
                                     e.preventDefault();
                                     void handleCommitRename();
@@ -694,7 +695,7 @@ export function StudioCopilotDrawer({
                                 aria-label="重命名会话"
                                 onClick={() => handleStartRename(item)}
                               >
-                                <Pencil size={12} strokeWidth={1.6} />
+                                <Pencil size={12} strokeWidth={1.5} />
                               </Button>
                               <Button
                                 variant="ghost"
@@ -703,7 +704,7 @@ export function StudioCopilotDrawer({
                                 aria-label="删除会话"
                                 onClick={() => setDeleteTarget(item)}
                               >
-                                <Trash2 size={12} strokeWidth={1.6} />
+                                <Trash2 size={12} strokeWidth={1.5} />
                               </Button>
                             </div>
                           ) : undefined
@@ -721,7 +722,7 @@ export function StudioCopilotDrawer({
                 <div className="zf-studio-copilot-notice-wrap">
                   <NoticeBanner
                     tone="info"
-                    icon={<GitCompare size={13} strokeWidth={1.6} />}
+                    icon={<GitCompare size={13} strokeWidth={1.5} />}
                     action={
                       <Button
                         variant="secondary"
@@ -743,12 +744,11 @@ export function StudioCopilotDrawer({
             {messages.length === 0 && !liveTurn ? (
               <div className="zf-studio-copilot-empty">
                 <div className="zf-studio-copilot-empty-icon">
-                  <Sparkles size={18} strokeWidth={1.6} />
+                  <Bot size={18} strokeWidth={1.5} />
                 </div>
-                <div className="zf-studio-copilot-empty-title">在内置编排工作区中编辑画布</div>
+                <div className="zf-studio-copilot-empty-title">用对话编排当前画布</div>
                 <div className="zf-studio-copilot-empty-desc">
-                  助手持有 <code>zf-workflow-studio</code> 技能与当前环境资产清单，可直接读取并修改{" "}
-                  <code>draft.workflow.yaml</code>。
+                  描述目标或调整需求，直接生成可预览的变更提案。
                 </div>
                 <div className="zf-studio-copilot-quick-grid">
                   {QUICK_PROMPTS.map((q) => (
@@ -1010,11 +1010,11 @@ export function StudioCopilotDrawer({
         onClick={handleToggleBubble}
       >
         {isBusy ? (
-          <Loader2 size={20} strokeWidth={1.8} className="zf-spin" />
+          <Loader2 size={20} strokeWidth={1.5} className="zf-spin" />
         ) : open ? (
-          <ChevronDown size={20} strokeWidth={1.8} />
+          <ChevronDown size={20} strokeWidth={1.5} />
         ) : (
-          <Bot size={20} strokeWidth={1.8} />
+          <Bot size={20} strokeWidth={1.5} />
         )}
         {(anyUnreadProposal || anyPendingApprovals || otherBusyCount > 0) && !open && (
           <span className="zf-studio-copilot-fab-dot" aria-hidden="true" />

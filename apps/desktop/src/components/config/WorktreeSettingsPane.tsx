@@ -5,19 +5,18 @@ import {
   Copy,
   FolderOpen,
   GitBranch,
-  Info,
   RotateCcw,
   Save,
 } from "lucide-react";
 import { api, isTauriEnv } from "../../api";
+import { isImeKeyEvent } from "../../utils/ime";
 import type { WorktreeGlobalSettings } from "../../types";
 import {
   Button,
   Card,
-  Checkbox,
   Field,
   Input,
-  NoticeBanner,
+  SwitchRow,
   toast,
 } from "../ui";
 
@@ -28,8 +27,7 @@ export interface WorktreeSettingsPaneProps {
 /**
  * 全局设置「常规 → Worktree」配置面板：
  * - 配置全局 Worktree 存放根目录（留空回落 `$ZEROFLOW_HOME/worktrees`）
- * - 清晰展示当前生效路径，支持原生目录选择与恢复默认
- * - 控制是否在「运维与度量 → Worktree」总池中默认展示外部手动创建的工作树
+ * - 控制是否在 Worktree 总池中默认展示外部手动创建的工作树
  */
 export function WorktreeSettingsPane({ isRemote = false }: WorktreeSettingsPaneProps) {
   const [settings, setSettings] = useState<WorktreeGlobalSettings | null>(null);
@@ -47,7 +45,7 @@ export function WorktreeSettingsPane({ isRemote = false }: WorktreeSettingsPaneP
       setRootDirDraft(data.root_dir ?? "");
       setShowExternal(data.show_external_worktrees);
     } catch (e) {
-      toast.err(`加载全局 Worktree 设置失败：${e instanceof Error ? e.message : String(e)}`);
+      toast.err(`加载 Worktree 设置失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setLoading(false);
     }
@@ -72,7 +70,7 @@ export function WorktreeSettingsPane({ isRemote = false }: WorktreeSettingsPaneP
         setShowExternal(saved.show_external_worktrees);
         toast.ok(successMsg);
       } catch (e) {
-        toast.err(`保存 Worktree 设置失败：${e instanceof Error ? e.message : String(e)}`);
+        toast.err(`保存失败：${e instanceof Error ? e.message : String(e)}`);
       } finally {
         setSaving(false);
       }
@@ -97,15 +95,13 @@ export function WorktreeSettingsPane({ isRemote = false }: WorktreeSettingsPaneP
     void persist(
       clean.length > 0 ? clean : null,
       showExternal,
-      clean.length > 0
-        ? "已更新全局 Worktree 存放根目录"
-        : "已恢复默认 Worktree 存放根目录"
+      clean.length > 0 ? "已保存存放根目录" : "已恢复默认根目录"
     );
   }, [rootDirDraft, showExternal, persist]);
 
   const handleResetDefaultRoot = useCallback(() => {
     setRootDirDraft("");
-    void persist(null, showExternal, "已恢复默认 Worktree 存放根目录");
+    void persist(null, showExternal, "已恢复默认根目录");
   }, [showExternal, persist]);
 
   const handleToggleExternal = useCallback(
@@ -115,9 +111,7 @@ export function WorktreeSettingsPane({ isRemote = false }: WorktreeSettingsPaneP
       void persist(
         savedRoot,
         checked,
-        checked
-          ? "已开启在 Worktree 总池默认显示外部工作树"
-          : "已关闭在 Worktree 总池默认显示外部工作树"
+        checked ? "已开启显示外部工作树" : "已隐藏外部工作树"
       );
     },
     [persist, settings?.root_dir]
@@ -129,10 +123,10 @@ export function WorktreeSettingsPane({ isRemote = false }: WorktreeSettingsPaneP
     try {
       await navigator.clipboard.writeText(target);
       setCopiedEffective(true);
-      toast.ok("已复制生效目录路径", 1800);
+      toast.ok("已复制路径", 1800);
       window.setTimeout(() => setCopiedEffective(false), 1600);
     } catch {
-      toast.err("复制路径失败", 2200);
+      toast.err("复制失败", 2200);
     }
   }, [settings?.effective_root_dir]);
 
@@ -145,59 +139,53 @@ export function WorktreeSettingsPane({ isRemote = false }: WorktreeSettingsPaneP
   if (loading && !settings) {
     return (
       <Card variant="well" padding="lg">
-        <div className="zf-wt-settings-loading">正在加载 Worktree 全局设置…</div>
+        <div className="zf-wt-settings-loading">正在加载设置…</div>
       </Card>
     );
   }
 
   return (
     <div className="zf-wt-settings-pane">
-      <Card padding="md" className="zf-wt-settings-card">
-        <Field
-          label="全局 Worktree 存放根目录"
-          hint="留空则默认使用 $ZEROFLOW_HOME/worktrees，新建的托管工作树将按 <项目名>/<工作树名> 集中存放。"
-        >
+      <Card padding="md" className="zf-settings-group-card">
+        <Field label="存放根目录" hint="仅作用于新建工作树，不迁移已有目录">
           <div className="zf-wt-settings-root-row">
             <Input
               className="zf-mono"
               value={rootDirDraft}
               disabled={saving}
-              placeholder="$ZEROFLOW_HOME/worktrees（默认）"
+              placeholder="$ZEROFLOW_HOME/worktrees"
               aria-label="全局 Worktree 存放根目录"
               onChange={(e) => setRootDirDraft(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeKeyEvent(e)) return;
                 if (e.key === "Enter" && rootDirty && !saving) {
                   e.preventDefault();
                   handleSaveRootDir();
                 }
               }}
             />
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={saving || !canBrowseLocal}
-              title={
-                isRemote
-                  ? "远端模式下请直接输入远端主机绝对路径"
-                  : !isTauriEnv()
-                  ? "浏览器预览模式暂不支持系统目录选择器，可直接输入路径"
-                  : "选择本地根目录"
-              }
-              onClick={() => void handleBrowseRootDir()}
-            >
-              <FolderOpen size={13} strokeWidth={1.5} />
-              <span>浏览选择</span>
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={saving || !hasCustomRoot}
-              title="恢复为默认的 $ZEROFLOW_HOME/worktrees"
-              onClick={handleResetDefaultRoot}
-            >
-              <RotateCcw size={13} strokeWidth={1.5} />
-              <span>恢复默认</span>
-            </Button>
+            {canBrowseLocal && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={saving}
+                onClick={() => void handleBrowseRootDir()}
+              >
+                <FolderOpen size={13} strokeWidth={1.5} />
+                <span>浏览</span>
+              </Button>
+            )}
+            {hasCustomRoot && (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={saving}
+                onClick={handleResetDefaultRoot}
+              >
+                <RotateCcw size={13} strokeWidth={1.5} />
+                <span>恢复默认</span>
+              </Button>
+            )}
             <Button
               variant={rootDirty ? "primary" : "secondary"}
               size="sm"
@@ -213,7 +201,7 @@ export function WorktreeSettingsPane({ isRemote = false }: WorktreeSettingsPaneP
         <div className="zf-wt-settings-effective">
           <div className="zf-wt-settings-effective-label">
             <GitBranch size={13} strokeWidth={1.5} aria-hidden="true" />
-            <span>当前生效根目录</span>
+            <span>生效路径</span>
           </div>
           <div className="zf-wt-settings-effective-value">
             <code
@@ -226,34 +214,29 @@ export function WorktreeSettingsPane({ isRemote = false }: WorktreeSettingsPaneP
               variant="ghost"
               size="icon"
               disabled={!settings?.effective_root_dir}
-              title="复制生效目录路径"
-              aria-label="复制生效目录路径"
+              title="复制生效路径"
+              aria-label="复制生效路径"
               onClick={() => void handleCopyEffectiveDir()}
             >
               {copiedEffective ? (
-                <Check size={12} strokeWidth={1.75} />
+                <Check size={12} strokeWidth={1.5} />
               ) : (
                 <Copy size={12} strokeWidth={1.5} />
               )}
             </Button>
           </div>
         </div>
-      </Card>
 
-      <Card padding="md" className="zf-wt-settings-card">
-        <Checkbox
+        <div className="zf-settings-divider" />
+
+        <SwitchRow
+          label="显示外部 Worktree"
+          description="纳入命令行或 IDE 手动创建的工作树"
           checked={showExternal}
           disabled={saving}
           onChange={handleToggleExternal}
-          label="在 Worktree 总池中默认显示外部手动创建的工作树"
-          description="开启后，「运维与度量 → Worktree」将自动纳入任意路径下通过命令行或 IDE 手动创建的 git worktree，方便统一查看状态、复用会话与安全清理。"
         />
       </Card>
-
-      <NoticeBanner tone="neutral" icon={<Info size={14} strokeWidth={1.5} />}>
-        ZeroFlow 会自动兼容识别历史嵌套目录（<code className="zf-inline-code">.zeroflow/worktrees</code>）与外部任意路径下的{" "}
-        <code className="zf-inline-code">git worktree</code>；修改全局存放根目录仅作用于后续新建的托管工作树，不会移动或删除已有目录。
-      </NoticeBanner>
     </div>
   );
 }

@@ -55,22 +55,22 @@ interface PaneProps {
 function TabIcon({ kind }: { kind: ContentBrowserTab["kind"] }) {
   switch (kind) {
     case "canvas":
-      return <Layers size={13} strokeWidth={1.6} />;
+      return <Layers size={13} strokeWidth={1.5} />;
     case "trace":
-      return <Activity size={13} strokeWidth={1.6} />;
+      return <Activity size={13} strokeWidth={1.5} />;
     case "artifacts":
     case "artifact":
-      return <FileCode2 size={13} strokeWidth={1.6} />;
+      return <FileCode2 size={13} strokeWidth={1.5} />;
     case "files":
-      return <FolderTree size={13} strokeWidth={1.6} />;
+      return <FolderTree size={13} strokeWidth={1.5} />;
     case "file":
-      return <FileText size={13} strokeWidth={1.6} />;
+      return <FileText size={13} strokeWidth={1.5} />;
     case "terminal":
-      return <Terminal size={13} strokeWidth={1.6} />;
+      return <Terminal size={13} strokeWidth={1.5} />;
     case "plugin":
       return <Puzzle size={13} strokeWidth={1.5} />;
     default:
-      return <Plus size={13} strokeWidth={1.6} />;
+      return <Plus size={13} strokeWidth={1.5} />;
   }
 }
 
@@ -158,7 +158,7 @@ export function ContentBrowserTabBar({
           title="向左滚动"
           onClick={() => scrollBy(-180)}
         >
-          <ChevronLeft size={13} strokeWidth={1.8} />
+          <ChevronLeft size={13} strokeWidth={1.5} />
         </button>
       )}
 
@@ -262,7 +262,7 @@ export function ContentBrowserTabBar({
                   onCloseTab(tab.id);
                 }}
               >
-                <X size={11} strokeWidth={1.8} />
+                <X size={11} strokeWidth={1.5} />
               </button>
             </div>
           );
@@ -277,7 +277,7 @@ export function ContentBrowserTabBar({
           title="向右滚动"
           onClick={() => scrollBy(180)}
         >
-          <ChevronRight size={13} strokeWidth={1.8} />
+          <ChevronRight size={13} strokeWidth={1.5} />
         </button>
       )}
 
@@ -288,7 +288,7 @@ export function ContentBrowserTabBar({
         title="新建标签页"
         onClick={onAddNewTab}
       >
-        <Plus size={14} strokeWidth={1.6} />
+        <Plus size={14} strokeWidth={1.5} />
       </button>
 
       <div className="zf-browser-window-actions" data-tauri-drag-region>
@@ -301,9 +301,9 @@ export function ContentBrowserTabBar({
           onClick={onToggleMaximize}
         >
           {maximized ? (
-            <Minimize2 size={13} strokeWidth={1.6} />
+            <Minimize2 size={13} strokeWidth={1.5} />
           ) : (
-            <Maximize2 size={13} strokeWidth={1.6} />
+            <Maximize2 size={13} strokeWidth={1.5} />
           )}
         </Button>
         <Button
@@ -313,7 +313,7 @@ export function ContentBrowserTabBar({
           aria-label="收起右侧内容浏览器"
           onClick={onCollapse}
         >
-          <PanelRightClose size={14} strokeWidth={1.6} />
+          <PanelRightClose size={14} strokeWidth={1.5} />
         </Button>
       </div>
     </div>

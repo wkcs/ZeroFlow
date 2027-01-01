@@ -357,8 +357,8 @@ export function WorkspaceConfigModal({
             </div>
 
             <Field
-              label="项目专属挂载 MCP"
-              hint="zeroflow-ui 强 UI 交互 MCP 内核必启；编排/交付走 zf CLI；此处可追加数据库/仓库等第三方 MCP"
+              label="项目挂载 MCP"
+              hint="zeroflow-ui 必启，可追加第三方 MCP"
             >
               <div className="zf-picker-grid">
                 {sharedMcps.map((mcp) => {
@@ -535,7 +535,7 @@ export function WorkspaceConfigModal({
               ))}
               {checkPairs.length === 0 && (
                 <span style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
-                  留空则工作流中的 `slot` 门禁默认自动跳过（可随时在此按需绑定）。
+                  留空时自动跳过项目验证槽位
                 </span>
               )}
             </div>
@@ -543,10 +543,10 @@ export function WorkspaceConfigModal({
         ) : (
           <div className="zf-wt-project-form">
             <div className="zf-form-grid-2">
-              <Field label="默认基准分支" hint="新建 Worktree 时的默认切出基线">
+              <Field label="默认基准分支">
                 <Select
                   searchable
-                  searchPlaceholder="搜索本地或远端分支…"
+                  searchPlaceholder="搜索分支"
                   disabled={loadingWtConfig}
                   value={wtDefaultBase}
                   options={baseBranchOptions}
@@ -555,7 +555,7 @@ export function WorkspaceConfigModal({
                 />
               </Field>
 
-              <Field label="Setup 超时时长" hint="后台初始化脚本最长执行时间">
+              <Field label="Setup 超时">
                 <Select
                   value={String(wtSetupTimeoutSecs)}
                   options={timeoutOptions}
@@ -596,8 +596,8 @@ export function WorkspaceConfigModal({
             </Field>
 
             <Field
-              label="共享大目录（shared_directories）"
-              hint="每行一个相对路径（需位于 .gitignore 中）；macOS 优先 APFS 写时复制克隆，失败自动回落符号链接。"
+              label="共享目录"
+              hint="每行一个相对路径（须在 .gitignore 中）"
             >
               <Textarea
                 rows={3}
@@ -609,8 +609,8 @@ export function WorkspaceConfigModal({
             </Field>
 
             <Field
-              label="额外拷贝文件（copy_paths）"
-              hint="每行一个相对路径；自动合并仓库根目录 .worktreeinclude，且不会覆盖已跟踪文件。"
+              label="拷贝文件"
+              hint="每行一个相对路径，不覆盖已跟踪文件"
             >
               <Textarea
                 rows={3}
@@ -621,10 +621,7 @@ export function WorkspaceConfigModal({
               />
             </Field>
 
-            <Field
-              label="Setup 初始化命令"
-              hint="新建 Worktree 后在后台异步执行（如依赖安装或代码生成），执行日志实时展示于会话顶部。"
-            >
+            <Field label="初始化命令" hint="新建 Worktree 后后台异步执行">
               <Textarea
                 rows={3}
                 className="zf-mono"

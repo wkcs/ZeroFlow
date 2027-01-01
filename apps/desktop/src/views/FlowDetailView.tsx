@@ -2526,7 +2526,7 @@ export function FlowDetailView({
                   />
                   <strong
                     className="zf-truncate zf-flow-chat-title"
-                    title={`${detail.flow.workflow_name} (${detail.flow.flow_id})`}
+                    title={`${detail.flow.workflow_name} (${detail.flow.flow_id}) · ${getOrchestrationModeLabel(extractWorkflowOrchestrationMode(detail.flow.workflow_yaml))}`}
                   >
                     {detail.flow.workflow_name}
                   </strong>
@@ -2539,24 +2539,6 @@ export function FlowDetailView({
                     }}
                   />
                   <StatusBadge status={flowDisplayStatus} />
-                  {(() => {
-                    const orchMode = extractWorkflowOrchestrationMode(detail.flow.workflow_yaml);
-                    const label = getOrchestrationModeLabel(orchMode);
-                    const variant =
-                      orchMode === "deterministic"
-                        ? "ok"
-                        : orchMode === "supervised"
-                        ? "info"
-                        : "neutral";
-                    return (
-                      <Badge
-                        variant={variant}
-                        title={`当前执行模式：${label} (${orchMode ?? "autonomous"})`}
-                      >
-                        {label}
-                      </Badge>
-                    );
-                  })()}
                   {workflowNodes.length > 0 && (
                     <div className="zf-flow-orch-select">
                       <Select

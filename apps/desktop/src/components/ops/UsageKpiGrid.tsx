@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { useI18n } from "../../i18n";
 import type { UsageSummaryPayload } from "../../types";
 import {
   formatCompactTokens,
@@ -70,6 +71,7 @@ function KpiMiniSpark({
  * 4. 来自缓存（语义绿节省金额 + 占比 + 四色图例与四色分段条 + 读写汇总）
  */
 export function UsageKpiGrid({ summary }: UsageKpiGridProps) {
+  const { t } = useI18n();
   const { totals, range, spark } = summary;
 
   const sinceLabel = useMemo(() => {
@@ -136,7 +138,7 @@ export function UsageKpiGrid({ summary }: UsageKpiGridProps) {
       {/* 1. Token */}
       <article className="zf-usage-card zf-usage-kpi-card">
         <div className="zf-usage-kpi-head">
-          <span className="zf-usage-kpi-title">Token</span>
+          <span className="zf-usage-kpi-title">{t("ops.usage.kpiTokens")}</span>
           <span className="zf-usage-kpi-meta zf-tabular">{sinceLabel}</span>
         </div>
 
@@ -158,7 +160,7 @@ export function UsageKpiGrid({ summary }: UsageKpiGridProps) {
       {/* 2. 请求数 */}
       <article className="zf-usage-card zf-usage-kpi-card">
         <div className="zf-usage-kpi-head">
-          <span className="zf-usage-kpi-title">请求数</span>
+          <span className="zf-usage-kpi-title">{t("ops.usage.kpiRequests")}</span>
           <span className="zf-usage-kpi-meta zf-tabular">{sinceLabel}</span>
         </div>
 
@@ -191,7 +193,7 @@ export function UsageKpiGrid({ summary }: UsageKpiGridProps) {
       {/* 3. 估算费用 */}
       <article className="zf-usage-card zf-usage-kpi-card">
         <div className="zf-usage-kpi-head">
-          <span className="zf-usage-kpi-title">估算费用</span>
+          <span className="zf-usage-kpi-title">{t("ops.usage.kpiCost")}</span>
           {range.prices_as_of && (
             <span
               className="zf-usage-kpi-meta zf-tabular"
@@ -235,7 +237,7 @@ export function UsageKpiGrid({ summary }: UsageKpiGridProps) {
       {/* 4. 来自缓存（四色构成条） */}
       <article className="zf-usage-card zf-usage-kpi-card">
         <div className="zf-usage-kpi-head">
-          <span className="zf-usage-kpi-title">来自缓存</span>
+          <span className="zf-usage-kpi-title">{t("ops.usage.kpiCache")}</span>
           <span
             className="zf-usage-kpi-saved zf-tabular"
             title={`命中提示词缓存估算节省费用：${formatUsd(totals.cache_saved_usd, false)}`}

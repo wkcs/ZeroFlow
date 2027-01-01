@@ -264,24 +264,15 @@ export function PackageAssetsPane({
   if (!parsedEntry) {
     return (
       <EmptyState
-        icon={<Package size={18} />}
-        title="未绑定已发布的 .zfw 工作流包"
-        description="请先点击右上角「发布」将当前草稿打包为 .zfw 后，即可在此直接编辑包内配套 Agent、Skill 与交付模板文件。"
+        icon={<Package size={18} strokeWidth={1.5} />}
+        title="未绑定已发布的工作流包"
+        description="发布后即可编辑包内配套资产"
       />
     );
   }
 
   return (
     <div className="zf-pkg-studio">
-      <div
-        style={{
-          fontSize: "var(--zf-text-xs)",
-          color: "var(--zf-text-muted)",
-          padding: "0 2px",
-        }}
-      >
-        仅随当前工作流打包生效；跨流程复用的智能体与技能请前往「资产中心」统一管理。
-      </div>
       <div className="zf-pkg-header">
         <div className="zf-pkg-meta">
           <Package size={14} style={{ color: "var(--zf-accent)" }} />
@@ -411,7 +402,7 @@ export function PackageAssetsPane({
           </div>
         </Field>
         <Field
-          label="标识名称 (slug)"
+          label="标识名称"
           hint={
             createSlug.trim()
               ? `将生成：${buildStarterAssetContent(createKind, createSlug).relPath}`
@@ -421,7 +412,7 @@ export function PackageAssetsPane({
           <Input
             value={createSlug}
             onChange={(e) => setCreateSlug(e.target.value)}
-            placeholder="例如：security-reviewer"
+            placeholder="资产标识"
           />
         </Field>
       </Modal>

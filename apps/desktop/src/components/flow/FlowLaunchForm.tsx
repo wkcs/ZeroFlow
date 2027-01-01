@@ -221,8 +221,8 @@ export function FlowLaunchForm({
                   value={val === true ? "true" : "false"}
                   onChange={(e) => setField(key, e.target.value === "true")}
                 >
-                  <option value="true">开启 (true)</option>
-                  <option value="false">关闭 (false)</option>
+                  <option value="true">开启</option>
+                  <option value="false">关闭</option>
                 </Select>
               </Field>
             );
@@ -293,9 +293,9 @@ export function FlowLaunchForm({
             <option value="">
               跟随工作流定义（{getOrchestrationModeLabel(defaultMode)}）
             </option>
-            <option value="supervised">波次监督（supervised · 推荐）</option>
-            <option value="deterministic">确定性直推（deterministic）</option>
-            <option value="autonomous">全自主编排（autonomous）</option>
+            <option value="supervised">波次监督</option>
+            <option value="deterministic">确定性直推</option>
+            <option value="autonomous">全自主编排</option>
           </Select>
         </Field>
       )}
@@ -315,7 +315,7 @@ export function FlowLaunchForm({
             <Field label="会话 ID（可选）" hint="留空由引擎自动生成语义化 ID">
               <Input
                 className="zf-mono"
-                placeholder="例如：feat-payment-idempotency"
+                placeholder="会话 ID"
                 value={customFlowId}
                 onChange={(e) => onChangeCustomFlowId(e.target.value)}
               />

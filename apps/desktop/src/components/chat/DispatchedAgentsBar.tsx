@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import type { AgentSessionRecord } from "../../types";
 import { useImeCompositionGuard } from "../../utils/ime";
+import { resolveRuntimeDisplayName } from "../../utils/runtimeDisplay";
 
 interface Props {
   sessions: AgentSessionRecord[];
@@ -196,8 +197,8 @@ export function DispatchedAgentsBar({
 
                   <code className="zf-dispatched-chip-id">{shortId(s.run_id, 12)}</code>
 
-                  <span className="zf-dispatched-chip-meta">
-                    {s.runtime_id} · by {dispatcherLabel(s)}
+                  <span className="zf-dispatched-chip-meta" title={s.runtime_id}>
+                    {resolveRuntimeDisplayName(undefined, s.runtime_id)} · {dispatcherLabel(s)}
                   </span>
                 </button>
 
@@ -241,7 +242,7 @@ export function DispatchedAgentsBar({
           <input
             type="text"
             className="zf-dispatched-quick-input"
-            placeholder="输入要发给该 Agent 会话的消息，回车发送..."
+            placeholder="输入消息，回车发送"
             value={replyText}
             onChange={(e) => setReplyText(e.target.value)}
             onCompositionStart={ime.onCompositionStart}

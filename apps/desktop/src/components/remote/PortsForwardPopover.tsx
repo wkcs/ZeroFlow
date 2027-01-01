@@ -8,6 +8,7 @@ import {
   Square,
 } from "lucide-react";
 import { api } from "../../api";
+import { isImeKeyEvent } from "../../utils/ime";
 import {
   LOCAL_HOST_ID,
   makeDisconnectedHostStatus,
@@ -358,7 +359,7 @@ export function PortsForwardPopover({ hostId, className = "" }: PortsForwardPopo
           <div className="zf-ports-manual-row">
             <Input
               className="zf-mono zf-tabular"
-              placeholder="输入远端端口（如 3000）"
+              placeholder="端口号，如 3000"
               value={manualPort}
               disabled={!isOnline || submittingManual}
               onChange={(e) => {
@@ -366,6 +367,7 @@ export function PortsForwardPopover({ hostId, className = "" }: PortsForwardPopo
                 if (manualError) setManualError(null);
               }}
               onKeyDown={(e) => {
+                if (isImeKeyEvent(e)) return;
                 if (e.key === "Enter") {
                   e.preventDefault();
                   void handleSubmitManual();

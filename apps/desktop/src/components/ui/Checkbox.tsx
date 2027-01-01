@@ -41,7 +41,7 @@ export function Checkbox({
         }}
       />
       <span className="zf-checkbox-box" aria-hidden="true">
-        {checked && <Check size={11} strokeWidth={2.5} />}
+        {checked && <Check size={11} strokeWidth={1.5} />}
       </span>
       {(label || description) && (
         <span className="zf-checkbox-text">

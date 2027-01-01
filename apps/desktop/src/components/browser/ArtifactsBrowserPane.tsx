@@ -160,7 +160,7 @@ export function ArtifactsBrowserPane({
         <EmptyState
           icon={<FileCode2 size={18} strokeWidth={1.5} />}
           title="暂无交付件"
-          description="工作流节点产出并登记交付件后，会按所属节点自动分类显示在这里。"
+          description="节点产出后自动显示在此"
         />
       </div>
     );
@@ -173,8 +173,8 @@ export function ArtifactsBrowserPane({
         <div className="zf-ab-toolbar-row">
           <div className="zf-ab-search-wrap">
             <Input
-              leftIcon={<Search size={13} strokeWidth={1.6} />}
-              placeholder="搜索交付件、路径或节点..."
+              leftIcon={<Search size={13} strokeWidth={1.5} />}
+              placeholder="搜索交付件…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -233,18 +233,18 @@ export function ArtifactsBrowserPane({
                   >
                     <span className="zf-ab-group-chevron">
                       {collapsed ? (
-                        <ChevronRight size={13} strokeWidth={1.7} />
+                        <ChevronRight size={13} strokeWidth={1.5} />
                       ) : (
-                        <ChevronDown size={13} strokeWidth={1.7} />
+                        <ChevronDown size={13} strokeWidth={1.5} />
                       )}
                     </span>
                     <span className="zf-ab-group-icon">
                       {group.kind === "workflow" ? (
-                        <Workflow size={13} strokeWidth={1.6} />
+                        <Workflow size={13} strokeWidth={1.5} />
                       ) : group.kind === "orchestrator" ? (
-                        <Bot size={13} strokeWidth={1.6} />
+                        <Bot size={13} strokeWidth={1.5} />
                       ) : (
-                        <Layers size={13} strokeWidth={1.6} />
+                        <Layers size={13} strokeWidth={1.5} />
                       )}
                     </span>
                     <span className="zf-ab-group-title-wrap">

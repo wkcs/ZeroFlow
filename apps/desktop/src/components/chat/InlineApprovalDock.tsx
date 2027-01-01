@@ -603,7 +603,7 @@ export function InlineApprovalDock({
                 }}
               >
                 <Input
-                  placeholder="评审总结意见（可选，提交后将固化至人工审核交付件）"
+                  placeholder="评审意见（可选）"
                   value={reviewComment}
                   onChange={(e) => setReviewComment(e.target.value)}
                 />

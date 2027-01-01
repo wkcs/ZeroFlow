@@ -54,6 +54,8 @@ export interface SelectProps {
   emptyText?: string;
   align?: "start" | "end";
   placement?: "bottom" | "top";
+  menuMinWidth?: number;
+  menuMaxWidth?: number;
   menuMaxHeight?: number;
   className?: string;
   style?: CSSProperties;
@@ -160,6 +162,8 @@ export function Select({
   emptyText = "无匹配项",
   align = "start",
   placement = "bottom",
+  menuMinWidth,
+  menuMaxWidth = 420,
   menuMaxHeight = 280,
   className = "",
   style,
@@ -401,7 +405,7 @@ export function Select({
         <span className="zf-dropdown-option-label">{opt.label}</span>
         {opt.meta && <span className="zf-dropdown-option-meta">{opt.meta}</span>}
         <span className="zf-dropdown-option-check" aria-hidden="true">
-          {isSelected && <Check size={13} strokeWidth={2} />}
+          {isSelected && <Check size={13} strokeWidth={1.5} />}
         </span>
       </button>
     );
@@ -433,7 +437,7 @@ export function Select({
         <span className="zf-select-value">
           {selectedOption ? selectedOption.label : placeholder}
         </span>
-        <ChevronDown size={13} strokeWidth={1.75} className="zf-select-caret" aria-hidden="true" />
+        <ChevronDown size={13} strokeWidth={1.5} className="zf-select-caret" aria-hidden="true" />
       </button>
 
       <Popover
@@ -444,7 +448,8 @@ export function Select({
         align={align}
         sideOffset={4}
         matchTriggerWidth
-        maxWidth={420}
+        minWidth={menuMinWidth ?? (searchable ? 220 : undefined)}
+        maxWidth={menuMaxWidth}
         maxHeight={menuMaxHeight}
         className="zf-dropdown-panel"
         role="listbox"
@@ -452,7 +457,7 @@ export function Select({
       >
         {searchable && (
           <div className="zf-dropdown-search">
-            <Search size={13} strokeWidth={1.75} className="zf-dropdown-search-icon" />
+            <Search size={13} strokeWidth={1.5} className="zf-dropdown-search-icon" />
             <input
               ref={searchRef}
               type="text"

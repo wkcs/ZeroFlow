@@ -2436,7 +2436,7 @@ export function App() {
                     </span>
                   )}
                 </span>
-                {!sidebarCollapsed && <span className="zf-nav-label">助手</span>}
+                {!sidebarCollapsed && <span className="zf-nav-label">{t("nav.assistants")}</span>}
               </span>
               {!sidebarCollapsed && botChat.totalUnread > 0 && (
                 <span
@@ -2560,7 +2560,7 @@ export function App() {
             <div className="zf-nav-group">
               {!sidebarCollapsed && (
                 <div className="zf-nav-group-header">
-                  <span>扩展</span>
+                  <span>{t("nav.extensions")}</span>
                 </div>
               )}
               {sidebarPluginSlots.map((slot) => {
@@ -2914,7 +2914,7 @@ export function App() {
                     <EmptyState
                       icon={<FolderPlus size={20} strokeWidth={1.5} />}
                       title="添加项目"
-                      description="绑定本机或已连接远端主机的代码仓库目录后即可发起工作流会话。"
+                      description="绑定代码仓库后即可发起会话"
                       action={
                         <Button
                           variant="primary"
@@ -2931,7 +2931,7 @@ export function App() {
                     <EmptyState
                       icon={<MessageSquarePlus size={20} strokeWidth={1.5} />}
                       title={activeWs ? `「${activeWs.name}」暂无会话` : "选择或新建会话"}
-                      description="选择左侧已有会话，新建工作流会话，或直接与运行时发起普通对话。"
+                      description="从左侧选择或新建工作流与对话"
                       action={
                         activeWs ? (
                           <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>

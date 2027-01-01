@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { ChevronDown, ChevronRight, Plug, Plus, RefreshCw } from "lucide-react";
+import { useI18n } from "../../i18n";
 import { makeDisconnectedHostStatus } from "../../stores/hostStore";
 import {
   LOCAL_HOST_ID,
@@ -43,6 +44,7 @@ export function SidebarHostGroups({
   onConnectHost,
   renderProjectBlock,
 }: SidebarHostGroupsProps) {
+  const { t } = useI18n();
   return (
     <div className="zf-sidebar-host-groups">
       {/* 本机主机分组 */}
@@ -68,7 +70,7 @@ export function SidebarHostGroups({
             </span>
             <span className="zf-host-scope-dot is-ok" aria-hidden="true" />
             <HostKindIcon kind="local" size={12} />
-            <span className="zf-host-group-name">本机</span>
+            <span className="zf-host-group-name">{t("host.local")}</span>
           </button>
           <div className="zf-host-group-actions">
             <button
@@ -88,7 +90,7 @@ export function SidebarHostGroups({
         {!collapsedHosts[LOCAL_HOST_ID] &&
           (localWorkspaces.length === 0 ? (
             <div className="zf-host-group-empty">
-              <span>暂无本机项目</span>
+              <span>{t("nav.noProjects")}</span>
             </div>
           ) : (
             <div className="zf-projects-list">
@@ -186,18 +188,22 @@ export function SidebarHostGroups({
                     disabled={isHostBusy}
                     onClick={() => onConnectHost(host.id, host.name)}
                   >
-                    {isHostBusy ? "连接中…" : st.phase === "error" ? "重连" : "连接"}
+                    {isHostBusy
+                      ? t("host.connecting")
+                      : st.phase === "error"
+                        ? t("host.reconnect")
+                        : t("host.connect")}
                   </Button>
                 </div>
               ) : hostWs.length === 0 ? (
                 <div className="zf-host-group-empty">
-                  <span>暂无项目</span>
+                  <span>{t("nav.noProjects")}</span>
                   <Button
                     variant="ghost"
                     size="xs"
                     onClick={() => openAddProjectModal(host.id)}
                   >
-                    <Plus size={11} strokeWidth={1.5} /> 添加
+                    <Plus size={11} strokeWidth={1.5} /> {t("common.add")}
                   </Button>
                 </div>
               ) : (

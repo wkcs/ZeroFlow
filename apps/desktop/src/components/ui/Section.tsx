@@ -38,9 +38,9 @@ export function Section({
           >
             <span className="zf-section-chevron">
               {expanded ? (
-                <ChevronDown size={14} strokeWidth={1.6} />
+                <ChevronDown size={14} strokeWidth={1.5} />
               ) : (
-                <ChevronRight size={14} strokeWidth={1.6} />
+                <ChevronRight size={14} strokeWidth={1.5} />
               )}
             </span>
             {icon && <span className="zf-section-icon">{icon}</span>}

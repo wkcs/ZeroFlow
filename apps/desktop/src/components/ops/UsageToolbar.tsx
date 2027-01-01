@@ -432,7 +432,7 @@ export function UsageToolbar({
                   aria-label={`清除${chip.prefix}筛选`}
                   onClick={() => onRemoveDrilldownKey(chip.key)}
                 >
-                  <X size={11} strokeWidth={1.75} />
+                  <X size={11} strokeWidth={1.5} />
                 </button>
               </span>
             ))}

@@ -114,7 +114,6 @@ export function OnboardingWizardModal({
       open={open}
       onClose={onClose}
       title="初始化环境"
-      subtitle="探测运行时、同步技能并绑定首个仓库"
       size="md"
       footer={
         <div style={{ display: "flex", justifyContent: "space-between", width: "100%", alignItems: "center" }}>

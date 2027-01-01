@@ -13,19 +13,19 @@ import {
   GitFork,
   Layers,
   Maximize2,
-  PlayCircle,
   Square,
-  StopCircle,
   UnfoldVertical,
 } from "lucide-react";
 import type { NodeRecord, OutputPortSpec } from "../../types";
 import type { LayoutDirection } from "../studio/canvas/types";
 import { computeNodeCardWidth } from "../studio/studioLayout";
-import { Badge, Card, StatusBadge, resolveNodeDisplayStatus } from "../ui";
+import { normalizeOutputKind } from "../studio/studioModel";
+import { shouldShowPortFooter } from "../studio/StudioFlowNode";
+import { Card, resolveNodeDisplayStatus } from "../ui";
 
 export const TOPO_NODE_BASE_WIDTH = 280;
-export const TOPO_NODE_HEIGHT = 136;
-export const TOPO_CONTROL_SIZE = { width: 152, height: 34 } as const;
+export const TOPO_NODE_HEIGHT = 112;
+export const TOPO_CONTROL_SIZE = { width: 140, height: 34 } as const;
 
 export interface FlowTopologyNodeData extends Record<string, unknown> {
   node: NodeRecord;
@@ -57,11 +57,30 @@ export interface FlowTopologyNodeData extends Record<string, unknown> {
 
 export type FlowTopologyNodeType = Node<FlowTopologyNodeData, "flowNode">;
 
-import { normalizeOutputKind } from "../studio/studioModel";
-
 const PORT_TONE_CLASS: Record<"next" | "error", string> = {
   next: "is-next",
   error: "is-error",
+};
+
+const NODE_STATUS_META: Record<
+  string,
+  { label: string; dot: "idle" | "info" | "warn" | "ok" | "err" | "dynamic"; live?: boolean }
+> = {
+  running: { label: "运行中", dot: "info", live: true },
+  expanding: { label: "裂化中", dot: "dynamic", live: true },
+  verifying: { label: "验证中", dot: "info", live: true },
+  waiting_children: { label: "等待子任务", dot: "info" },
+  waiting_approval: { label: "待审批", dot: "warn" },
+  waiting_for_approval: { label: "待审批", dot: "warn" },
+  waiting_review: { label: "待评审", dot: "warn" },
+  waiting_plan_approval: { label: "待确认计划", dot: "warn" },
+  completed: { label: "已完成", dot: "ok" },
+  failed: { label: "失败", dot: "err" },
+  interrupted: { label: "已中断", dot: "warn" },
+  paused: { label: "已暂停", dot: "warn" },
+  skipped: { label: "已跳过", dot: "idle" },
+  blocked: { label: "阻塞", dot: "err" },
+  pending: { label: "待执行", dot: "idle" },
 };
 
 function isWaitingStatus(status: string): boolean {
@@ -126,6 +145,10 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
         hasRunningDescendant,
         latestSessionStatus
       );
+  const statusMeta = NODE_STATUS_META[displayStatus] ?? {
+    label: displayStatus,
+    dot: "idle" as const,
+  };
   const isRunning = isControl
     ? controlDisplayStatus === "running"
     : Boolean(isLiveActive) ||
@@ -151,7 +174,10 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     ? node.outputs
     : [{ id: "next", kind: "next", label: "下一步" }];
 
-  const outputsSignature = outputs.map((p) => `${p.id}:${p.label}`).join("|");
+  const showPortFooter = !isControl && shouldShowPortFooter(outputs);
+  const outputsSignature = `${showPortFooter ? "1" : "0"}|${outputs
+    .map((p) => `${p.id}:${p.label}`)
+    .join("|")}`;
 
   // 方向切换或端口变化后立即通知 React Flow 重算 Handle 边界
   useEffect(() => {
@@ -161,7 +187,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
   if (isControl) {
     return (
       <Card
-        variant="elevated"
+        variant="default"
         padding="none"
         radius="pill"
         overflow="visible"
@@ -180,15 +206,13 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
           <Handle id="in" type="target" position={inPos} className="zf-port-handle is-in" />
         )}
         <div className="zf-topo-control-inner">
-          {controlDisplayStatus === "running" ? (
-            <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
-          ) : isStart ? (
-            <PlayCircle size={13} className="zf-control-icon is-start" />
-          ) : (
-            <StopCircle size={13} className="zf-control-icon is-end" />
-          )}
+          <span
+            className={`zf-node-status-dot is-${statusMeta.dot} ${
+              statusMeta.live ? "is-live" : ""
+            }`.trim()}
+            aria-hidden="true"
+          />
           <span>{node.title || (isStart ? "开始" : "结束")}</span>
-          <StatusBadge status={controlDisplayStatus} />
         </div>
         {!isEnd && (
           <Handle
@@ -207,9 +231,9 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     (node.agent_id
       ? node.agent_id.split("/").pop()?.replace(/\.md$/i, "") ?? node.agent_id
       : isWorkflow
-      ? "统一编排 Agent"
-      : "默认执行 Agent");
-  const effectiveRuntime = runtimeDisplay || node.runtime_id || "default";
+      ? "编排 Agent"
+      : "默认 Agent");
+  const effectiveRuntime = runtimeDisplay || node.runtime_id || "";
   const elapsedLabel = (() => {
     if (!node.started_at) return null;
     const startTs = Date.parse(node.started_at);
@@ -225,25 +249,32 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     ? childCount > 0
       ? `${doneChildCount}/${childCount} 子任务`
       : (templateChildCount ?? 0) > 0
-      ? `模板 · ${templateChildCount} 节点`
+      ? `${templateChildCount} 节点`
       : effectiveRuntime
     : node.is_dynamic
     ? childCount > 0
       ? `${doneChildCount}/${childCount} 子任务`
-      : "待动态裂化"
+      : "待裂化"
     : isContainer && childCount > 0
     ? `${doneChildCount}/${childCount} 节点`
-    : `${node.model_id || effectiveRuntime}${elapsedLabel ? ` · ${elapsedLabel}` : ""}${
-        node.rework_count > 0 ? ` · R${node.rework_count}` : ""
-      }`;
-  const cardWidth = computeNodeCardWidth(outputs.length, TOPO_NODE_BASE_WIDTH, dir);
-  const cardTooltip = node.last_summary
-    ? `${node.title}\n${node.last_summary}`
-    : node.title;
+    : [
+        node.model_id || effectiveRuntime,
+        elapsedLabel,
+        node.rework_count > 0 ? `R${node.rework_count}` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+
+  const cardWidth = computeNodeCardWidth(
+    showPortFooter ? outputs.length : 1,
+    TOPO_NODE_BASE_WIDTH,
+    dir
+  );
+  const cardTooltip = node.last_summary ? `${node.title}\n${node.last_summary}` : node.title;
 
   return (
     <Card
-      variant="floating"
+      variant="default"
       padding="none"
       overflow="visible"
       style={{ width: cardWidth }}
@@ -270,26 +301,40 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
       <div className="zf-flow-node-body">
         <div className="zf-flow-node-top">
           <div className="zf-flow-node-top-left">
-            <span className="zf-flow-node-order">#{String(order).padStart(2, "0")}</span>
-            {isWorkflow && (
-              <Badge variant="info">
-                <FolderTree size={10} /> 工作流
-              </Badge>
-            )}
-            {node.is_dynamic && (
-              <Badge variant="dynamic">
-                <Layers size={10} /> 动态
-              </Badge>
-            )}
+            <span className="zf-flow-node-order zf-tabular">
+              {String(order).padStart(2, "0")}
+            </span>
+            {isWorkflow && node.is_dynamic ? (
+              <span className="zf-node-kind-cue is-dynamic">
+                <FolderTree size={11} strokeWidth={1.5} /> 动态子流
+              </span>
+            ) : isWorkflow ? (
+              <span className="zf-node-kind-cue is-workflow">
+                <FolderTree size={11} strokeWidth={1.5} /> 子流程
+              </span>
+            ) : node.is_dynamic ? (
+              <span className="zf-node-kind-cue is-dynamic">
+                <Layers size={11} strokeWidth={1.5} /> 动态
+              </span>
+            ) : null}
           </div>
 
           <div className="zf-topo-node-top-right">
-            <StatusBadge status={displayStatus} />
+            <span className={`zf-topo-status-inline is-${statusMeta.dot}`}>
+              <span
+                className={`zf-node-status-dot is-${statusMeta.dot} ${
+                  statusMeta.live ? "is-live" : ""
+                }`.trim()}
+                aria-hidden="true"
+              />
+              <span>{statusMeta.label}</span>
+            </span>
+
             {canStop && (
               <button
                 type="button"
                 className="zf-topo-stop-btn nodrag nopan"
-                title={isWorkflow ? "停止该编排节点及其内部所有 Agent" : "停止该节点"}
+                title={isWorkflow ? "停止该子流程" : "停止该节点"}
                 aria-label={`停止节点 ${node.title}`}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -305,62 +350,42 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
                 className={`zf-studio-subflow-icon-btn zf-topo-orch-btn nodrag nopan ${
                   selected ? "is-active" : ""
                 }`.trim()}
-                title="查看该工作流节点的编排 Agent 会话轨迹"
+                title="查看编排轨迹"
                 aria-label={`查看 ${node.title} 编排轨迹`}
                 onClick={(e) => {
                   e.stopPropagation();
                   onViewOrchestratorTrace(node.node_key);
                 }}
               >
-                {isLiveActive ? (
-                  <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
-                ) : (
-                  <Bot size={11} />
-                )}
+                <Bot size={12} strokeWidth={1.5} />
               </button>
             )}
             {canInlineExpand && onToggleInlineExpand && (
               <button
                 type="button"
-                className={`zf-studio-subflow-icon-btn ${
-                  node.is_dynamic && !isWorkflow ? "is-dynamic" : ""
-                } nodrag nopan`.trim()}
-                title="原地展开复合子图"
+                className="zf-studio-subflow-icon-btn nodrag nopan"
+                title="原地展开子图"
                 aria-label={`原地展开 ${node.title} 子图`}
                 onClick={(e) => {
                   e.stopPropagation();
                   onToggleInlineExpand(node.node_key);
                 }}
               >
-                <UnfoldVertical size={11} />
+                <UnfoldVertical size={12} strokeWidth={1.5} />
               </button>
             )}
             {canEnter && onEnterSubworkflow && (
               <button
                 type="button"
-                className={`zf-studio-subflow-icon-btn ${
-                  node.is_dynamic && !isWorkflow ? "is-dynamic" : ""
-                } nodrag nopan`.trim()}
-                title={
-                  childCount > 0
-                    ? "进入内部拓扑"
-                    : (templateChildCount ?? 0) > 0
-                    ? "查看内部模板拓扑（待动态展开）"
-                    : "展开查看动态节点"
-                }
-                aria-label={
-                  childCount > 0
-                    ? "进入内部拓扑"
-                    : (templateChildCount ?? 0) > 0
-                    ? "查看内部模板拓扑"
-                    : "展开查看动态节点"
-                }
+                className="zf-studio-subflow-icon-btn nodrag nopan"
+                title={childCount > 0 ? "进入内部拓扑" : "查看子图"}
+                aria-label={childCount > 0 ? "进入内部拓扑" : "查看子图"}
                 onClick={(e) => {
                   e.stopPropagation();
                   onEnterSubworkflow(node.node_key);
                 }}
               >
-                <Maximize2 size={11} />
+                <Maximize2 size={12} strokeWidth={1.5} />
               </button>
             )}
           </div>
@@ -375,13 +400,13 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
             type="button"
             className="zf-ghost-trigger-pill nodrag nopan"
             style={{ alignSelf: "flex-start" }}
-            title="打开动态展开计划编辑，调整任务、依赖、模型与并发后启动子图"
+            title="打开展开计划审批"
             onClick={(e) => {
               e.stopPropagation();
               onOpenGhostPlanGate(node.node_key);
             }}
           >
-            <GitFork size={12} /> 展开计划 · 待确认
+            <GitFork size={12} strokeWidth={1.5} /> 展开计划 · 待确认
           </button>
         )}
 
@@ -392,53 +417,63 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
               className={`zf-topo-agent-btn nodrag nopan ${
                 isAgentConfigOpen ? "is-active" : ""
               }`.trim()}
-              title={
-                isWorkflow
-                  ? `点击指定子工作流编排 Agent（当前：${agentShort}）`
-                  : `点击指定节点执行 Agent（当前：${agentShort}）`
-              }
+              title={`当前 Agent：${agentShort}`}
               aria-label={`为节点 ${node.title} 指定 Agent`}
               onClick={(e) => {
                 e.stopPropagation();
                 onConfigureAgent(node.node_key);
               }}
             >
-              <Bot size={11} className="zf-topo-agent-btn-icon" />
+              <Bot size={12} strokeWidth={1.5} className="zf-topo-agent-btn-icon" />
               <span className="zf-topo-agent-btn-label">{agentShort}</span>
-              <ChevronDown size={10} className="zf-topo-agent-btn-caret" />
+              <ChevronDown size={10} strokeWidth={1.5} className="zf-topo-agent-btn-caret" />
             </button>
           ) : (
             <span className="zf-studio-node-agent-chip" title={agentShort}>
-              <Bot size={11} />
+              <Bot size={12} strokeWidth={1.5} />
               <span>{agentShort}</span>
             </span>
           )}
-          <span className="zf-flow-node-meta-right" title={`${effectiveRuntime} · ${rightMetaText}`}>
+          <span
+            className="zf-flow-node-meta-right zf-tabular"
+            title={rightMetaText}
+          >
             {rightMetaText}
           </span>
         </div>
       </div>
 
-      <div className="zf-studio-ports-row">
-        {outputs.map((port) => {
-          const tone = PORT_TONE_CLASS[normalizeOutputKind(port.kind)];
-          return (
-            <div
-              key={port.id}
-              className="zf-studio-port-item"
-              title={`${port.label || port.id} (${port.id})`}
-            >
-              <span className={`zf-studio-port-chip ${tone}`}>{port.label || port.id}</span>
-              <Handle
-                id={port.id}
-                type="source"
-                position={outPos}
-                className={`zf-port-handle ${tone}`}
-              />
-            </div>
-          );
-        })}
-      </div>
+      {showPortFooter ? (
+        <div className="zf-studio-ports-row">
+          {outputs.map((port) => {
+            const tone = PORT_TONE_CLASS[normalizeOutputKind(port.kind)];
+            return (
+              <div
+                key={port.id}
+                className="zf-studio-port-item"
+                title={`${port.label || port.id} (${port.id})`}
+              >
+                <span className={`zf-studio-port-chip ${tone}`}>{port.label || port.id}</span>
+                <Handle
+                  id={port.id}
+                  type="source"
+                  position={outPos}
+                  className={`zf-port-handle ${tone}`}
+                />
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        outputs[0] && (
+          <Handle
+            id={outputs[0].id}
+            type="source"
+            position={outPos}
+            className="zf-port-handle is-next"
+          />
+        )
+      )}
     </Card>
   );
 });

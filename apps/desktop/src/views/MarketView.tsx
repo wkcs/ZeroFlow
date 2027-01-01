@@ -848,8 +848,6 @@ export function MarketView({
     },
   ];
 
-  const activeNavItem = navItems.find((item) => item.value === section) ?? navItems[0];
-
   return (
     <Sheet className="zf-market-sheet" ariaLabel={t("nav.market")}>
       <SheetHeader
@@ -859,11 +857,6 @@ export function MarketView({
           <div className="zf-head-identity" data-tauri-drag-region>
             <Layers size={15} strokeWidth={1.5} className="zf-head-identity-icon" />
             <span className="zf-sheet-header-title">{t("nav.market")}</span>
-            {activeNavItem.count && (
-              <span className="zf-sheet-header-subtitle zf-tabular">
-                {activeNavItem.label} · {activeNavItem.count} 项
-              </span>
-            )}
           </div>
         }
       />
@@ -938,10 +931,10 @@ export function MarketView({
                           }
                           onClick={() => handleRequestLaunch(w)}
                         >
-                          <Play size={11} strokeWidth={1.5} /> 启动
+                          <Play size={11} strokeWidth={1.5} /> {t("market.start")}
                         </Button>
                         {readonly ? (
-                          <Lock size={12} strokeWidth={1.6} style={{ color: "var(--zf-text-faint)" }} />
+                          <Lock size={12} strokeWidth={1.5} style={{ color: "var(--zf-text-faint)" }} />
                         ) : (
                           <Button
                             variant="ghost"
@@ -1029,7 +1022,7 @@ export function MarketView({
                           size="sm"
                           onClick={() => setPushWfTarget(previewWf)}
                         >
-                          <Send size={13} strokeWidth={1.5} /> 推送到主机
+                          <Send size={13} strokeWidth={1.5} /> {t("assets.pushToHost")}
                         </Button>
                       )}
                       {onOpenInStudio && (
@@ -1039,7 +1032,9 @@ export function MarketView({
                           onClick={() => onOpenInStudio(previewWf.entry_key)}
                         >
                           <Workflow size={13} strokeWidth={1.5} />
-                          {previewWf.readonly ? "在工坊查看" : "在工坊编辑"}
+                          {previewWf.readonly
+                            ? t("market.openInStudioView")
+                            : t("market.openInStudioEdit")}
                         </Button>
                       )}
                     </div>
@@ -1307,7 +1302,7 @@ export function MarketView({
           onClose={() => setPushWfTarget(null)}
           title="推送工作流到主机"
           assetLabel={`${pushWfTarget.name} (${pushWfTarget.id}@${pushWfTarget.version})`}
-          description="将当前工作流定义与画布布局并发推送到所选在线主机（若存在同 ID 与版本将覆盖）。若 YAML 含明文凭据将自动拦截，请改用 ${ENV} 或 vault: 引用。"
+          description="推送工作流与画布布局到所选主机（同版本覆盖，含明文凭据自动拦截）。"
           onPushToHost={handlePushWorkflowToHost}
           onAnySucceeded={(succeededIds) => {
             if (succeededIds.includes(LOCAL_HOST_ID)) {
@@ -1390,7 +1385,9 @@ export function MarketView({
                   ? [{ value: "", label: "暂无可用项目" }]
                   : launchWsList.map((ws) => ({
                       value: ws.id,
-                      label: `${ws.name} (${ws.root_path})`,
+                      label: ws.name,
+                      textLabel: `${ws.name} ${ws.root_path}`,
+                      meta: ws.root_path,
                     }))
               }
             />

@@ -797,7 +797,7 @@ export function AgentsView({
                 }
                 trailing={
                   isReadonlyOrigin(origin) ? (
-                    <Lock size={12} strokeWidth={1.6} style={{ color: "var(--zf-text-faint)" }} />
+                    <Lock size={12} strokeWidth={1.5} style={{ color: "var(--zf-text-faint)" }} />
                   ) : undefined
                 }
               />
@@ -809,7 +809,7 @@ export function AgentsView({
         <Panel>
           {!isNew && !selected ? (
             <PanelBody>
-              <EmptyState icon={<Bot size={16} strokeWidth={1.6} />} title={t("agents.selectHint")} />
+              <EmptyState icon={<Bot size={16} strokeWidth={1.5} />} title={t("agents.selectHint")} />
             </PanelBody>
           ) : (
             <>
@@ -830,7 +830,7 @@ export function AgentsView({
                 actions={
                   !isNew && selected ? (
                     <Badge variant={getOriginBadgeVariant(selectedOrigin)}>
-                      {isReadonly && <Lock size={11} strokeWidth={1.6} />}
+                      {isReadonly && <Lock size={11} strokeWidth={1.5} />}
                       {selectedOrigin === "plugin" && selectedPluginId
                         ? `${originLabels.plugin} · ${selectedPluginId}`
                         : originLabels[selectedOrigin]}
@@ -1045,19 +1045,19 @@ export function AgentsView({
                           [
                             {
                               id: "readonly" as const,
-                              icon: <Eye size={14} strokeWidth={1.6} />,
+                              icon: <Eye size={14} strokeWidth={1.5} />,
                               title: t("agents.presetReadonly"),
                               desc: t("agents.presetReadonlyDesc"),
                             },
                             {
                               id: "standard" as const,
-                              icon: <Terminal size={14} strokeWidth={1.6} />,
+                              icon: <Terminal size={14} strokeWidth={1.5} />,
                               title: t("agents.presetStandard"),
                               desc: t("agents.presetStandardDesc"),
                             },
                             {
                               id: "isolated" as const,
-                              icon: <ShieldCheck size={14} strokeWidth={1.6} />,
+                              icon: <ShieldCheck size={14} strokeWidth={1.5} />,
                               title: t("agents.presetIsolated"),
                               desc: t("agents.presetIsolatedDesc"),
                             },
@@ -1162,12 +1162,12 @@ export function AgentsView({
                             disabled={isReadonly}
                             onChange={(e) => setShellMode(e.target.value)}
                           >
-                            <option value="">自动推导（兼容旧开关）</option>
-                            <option value="none">禁用（none）</option>
-                            <option value="zf_only">仅 zf CLI（zf_only）</option>
-                            <option value="readonly">只读命令（readonly）</option>
-                            <option value="isolated">隔离目录（isolated）</option>
-                            <option value="full">完整 Shell（full）</option>
+                            <option value="">自动推导</option>
+                            <option value="none">禁用</option>
+                            <option value="zf_only">仅 zf CLI</option>
+                            <option value="readonly">只读命令</option>
+                            <option value="isolated">隔离目录</option>
+                            <option value="full">完整 Shell</option>
                           </Select>
                         </Field>
                         <Field label="写入作用域">
@@ -1177,12 +1177,12 @@ export function AgentsView({
                             disabled={isReadonly}
                             onChange={(e) => setWriteScope(e.target.value)}
                           >
-                            <option value="">自动推导（兼容旧开关）</option>
-                            <option value="none">禁止写入（none）</option>
-                            <option value="stage_only">仅暂存区（stage_only）</option>
-                            <option value="scoped_paths">限定路径（scoped_paths）</option>
-                            <option value="isolated">隔离工作区（isolated）</option>
-                            <option value="workspace">全工作区（workspace）</option>
+                            <option value="">自动推导</option>
+                            <option value="none">禁止写入</option>
+                            <option value="stage_only">仅暂存区</option>
+                            <option value="scoped_paths">限定路径</option>
+                            <option value="isolated">隔离工作区</option>
+                            <option value="workspace">全工作区</option>
                           </Select>
                         </Field>
                       </div>
@@ -1196,17 +1196,17 @@ export function AgentsView({
                             onChange={(e) => setIsolationMode(e.target.value)}
                           >
                             <option value="">自动推导</option>
-                            <option value="none">无隔离（none）</option>
-                            <option value="stage_dir">暂存目录（stage_dir）</option>
-                            <option value="git_worktree">Git 工作树（git_worktree）</option>
-                            <option value="sandbox">沙箱（sandbox）</option>
+                            <option value="none">无隔离</option>
+                            <option value="stage_dir">暂存目录</option>
+                            <option value="git_worktree">Git 工作树</option>
+                            <option value="sandbox">沙箱</option>
                           </Select>
                         </Field>
-                        <Field label="唯一职责（role_contract.mission）">
+                        <Field label="唯一职责">
                           <Input
                             value={roleMission}
                             disabled={isReadonly}
-                            placeholder="一句话定义本角色唯一产出边界"
+                            placeholder="职责边界"
                             onChange={(e) => setRoleMission(e.target.value)}
                           />
                         </Field>
@@ -1253,7 +1253,7 @@ export function AgentsView({
                               ])
                             }
                           >
-                            <Plus size={14} strokeWidth={1.6} /> 添加
+                            <Plus size={14} strokeWidth={1.5} /> 添加
                           </Button>
                         )}
                       </div>
@@ -1318,7 +1318,7 @@ export function AgentsView({
                                     setCustomHooks((prev) => prev.filter((_, i) => i !== idx))
                                   }
                                 >
-                                  <Trash2 size={14} strokeWidth={1.6} />
+                                  <Trash2 size={14} strokeWidth={1.5} />
                                 </Button>
                               ) : (
                                 <span />
@@ -1340,7 +1340,7 @@ export function AgentsView({
                               setEnvPairs((prev) => [...prev, { key: "", value: "" }])
                             }
                           >
-                            <Plus size={14} strokeWidth={1.6} /> 添加
+                            <Plus size={14} strokeWidth={1.5} /> 添加
                           </Button>
                         )}
                       </div>
@@ -1386,7 +1386,7 @@ export function AgentsView({
                                     setEnvPairs((prev) => prev.filter((_, i) => i !== idx))
                                   }
                                 >
-                                  <Trash2 size={14} strokeWidth={1.6} />
+                                  <Trash2 size={14} strokeWidth={1.5} />
                                 </Button>
                               ) : (
                                 <span />
@@ -1475,7 +1475,7 @@ export function AgentsView({
           onClose={() => setPushModalOpen(false)}
           title="推送智能体到主机"
           assetLabel={`${selected.name} (${selected.id})`}
-          description="将当前已保存的智能体定义同步到所选在线主机（若存在同 ID 将覆盖）。跨机推送将自动剥离敏感环境变量、vault 引用与含凭据的 Hook 命令。"
+          description="推送智能体定义到所选主机（同 ID 覆盖，自动剥离敏感环境变量与凭据）。"
           onPushToHost={handlePushAgentToHost}
           onAnySucceeded={(succeededIds) => {
             if (succeededIds.includes(LOCAL_HOST_ID)) {

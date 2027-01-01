@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { api, isTauriEnv } from "../../api";
 import { useI18n } from "../../i18n";
-import { formatModCombo } from "../../platform";
+import { formatModCombo, matchesModKey } from "../../platform";
 import { subscribeHostEvent, useHostStore } from "../../stores/hostStore";
 import { useTheme } from "../../theme/ThemeProvider";
 import { LOCAL_HOST_ID, type HostId, type PtyOutputEvent } from "../../types";
@@ -192,15 +192,15 @@ export function WorkspaceTerminalPane({
       }
     };
 
-    // macOS 快捷键支持：Cmd+K 清屏、Cmd+C 复制选中文本
+    // 跨平台清屏与复制快捷键（遵循 platform/shortcuts.ts 修饰键约定）
     term.attachCustomKeyEventHandler((ev) => {
       if (ev.type !== "keydown") return true;
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k" && !ev.shiftKey) {
+      if (matchesModKey(ev) && ev.key.toLowerCase() === "k" && !ev.shiftKey) {
         ev.preventDefault();
         term.clear();
         return false;
       }
-      if (ev.metaKey && ev.key.toLowerCase() === "c" && term.hasSelection()) {
+      if (matchesModKey(ev) && ev.key.toLowerCase() === "c" && term.hasSelection()) {
         void navigator.clipboard.writeText(term.getSelection()).catch(() => {});
         return false;
       }
@@ -439,7 +439,7 @@ export function WorkspaceTerminalPane({
     <div className="zf-xterm-shell">
       <div className="zf-xterm-bar">
         <div className="zf-xterm-bar-meta">
-          <TerminalIcon size={12} strokeWidth={1.6} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
+          <TerminalIcon size={12} strokeWidth={1.5} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
           <span className="zf-xterm-shell-name zf-mono">{shellName}</span>
           <span className="zf-xterm-cwd zf-mono" title={cwd}>
             {shortCwd}
@@ -465,7 +465,7 @@ export function WorkspaceTerminalPane({
           <Button
             variant="ghost"
             size="icon"
-            title="清屏 (Cmd+K)"
+            title={`清屏 (${formatModCombo("K")})`}
             aria-label="清屏"
             onClick={() => termRef.current?.clear()}
           >

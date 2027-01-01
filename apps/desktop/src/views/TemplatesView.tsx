@@ -483,7 +483,7 @@ export function TemplatesView({
                 }
                 trailing={
                   readonly ? (
-                    <Lock size={12} strokeWidth={1.6} style={{ color: "var(--zf-text-faint)" }} />
+                    <Lock size={12} strokeWidth={1.5} style={{ color: "var(--zf-text-faint)" }} />
                   ) : undefined
                 }
               />
@@ -496,8 +496,7 @@ export function TemplatesView({
             <PanelBody>
               <EmptyState
                 icon={<FileText size={18} strokeWidth={1.5} />}
-                title="选择、导入或新建交付模板"
-                description="支持在 YAML Frontmatter 中声明 category 与 zf_template 校验规则，并在节点产物登记时自动结构校验。"
+                title="选择或新建交付模板"
                 action={
                   <div style={{ display: "inline-flex", gap: 8 }}>
                     <Button variant="secondary" size="md" onClick={() => setImportModalOpen(true)}>
@@ -595,10 +594,7 @@ export function TemplatesView({
                         onChange={(e) => setDraftId(e.target.value)}
                       />
                     </Field>
-                    <Field
-                      label="模板类型"
-                      hint="自动同步至 YAML Frontmatter 的 category 字段用于分类筛选"
-                    >
+                    <Field label="模板类型">
                       <Select
                         value={draftCategory}
                         onChange={(e) =>
@@ -607,7 +603,7 @@ export function TemplatesView({
                       >
                         {TEMPLATE_CATEGORY_ORDER.map((cat) => (
                           <option key={cat} value={cat}>
-                            {TEMPLATE_CATEGORY_META[cat].label} ({cat})
+                            {TEMPLATE_CATEGORY_META[cat].label}
                           </option>
                         ))}
                       </Select>
@@ -768,7 +764,6 @@ export function TemplatesView({
         open={importModalOpen}
         onClose={() => !busy && setImportModalOpen(false)}
         title="导入交付模板"
-        subtitle="支持导入单个 Markdown 模板文件 (.md) 或整个模板目录（递归导入全部 .md 文件到自定义模板库）"
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <Button

@@ -192,7 +192,7 @@ function WorkflowPreviewCanvasInner({
         rafRef.current = null;
         const el = containerRef.current;
         if (!el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
-        void fitView({ padding: 0.24, maxZoom: 1.05, duration });
+        void fitView({ padding: 0.12, maxZoom: 1.05, duration });
       });
     },
     [fitView]

@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { Activity, BarChart3 } from "lucide-react";
+import { useI18n } from "../../i18n";
 import type {
   FlowMetricsSummary,
   FlowOverview,
@@ -43,6 +44,7 @@ export function UsageHeroCards({
   metricsFlowId,
   onChangeMetricsFlowId,
 }: UsageHeroCardsProps) {
+  const { t } = useI18n();
   const [hoveredDayIdx, setHoveredDayIdx] = useState<number | null>(null);
 
   const daily30d = hero?.daily_30d ?? [];
@@ -96,7 +98,7 @@ export function UsageHeroCards({
         <div className="zf-usage-hero-head">
           <div className="zf-usage-card-title">
             <BarChart3 size={14} strokeWidth={1.5} className="zf-usage-card-icon" />
-            <span>用量统计</span>
+            <span>{t("ops.usage.summary")}</span>
           </div>
           <span className="zf-usage-hero-hint zf-tabular">
             {hoveredDay
@@ -122,7 +124,7 @@ export function UsageHeroCards({
               >
                 {hero ? formatCompactTokens(hero.today_tokens) : "—"}
               </strong>
-              <span className="zf-usage-hero-unit">今天的 token</span>
+              <span className="zf-usage-hero-unit">{t("ops.usage.todayTokens")}</span>
             </div>
             <div className="zf-usage-hero-sub zf-tabular">
               {hero ? (
@@ -197,7 +199,7 @@ export function UsageHeroCards({
         <div className="zf-usage-hero-head">
           <div className="zf-usage-card-title">
             <Activity size={14} strokeWidth={1.5} className="zf-usage-card-icon" />
-            <span>工作流效率</span>
+            <span>{t("ops.usage.efficiency")}</span>
           </div>
           <Select
             size="sm"
@@ -224,7 +226,7 @@ export function UsageHeroCards({
               >
                 {hasRuns ? `${passRate.toFixed(1)}%` : "—"}
               </strong>
-              <span className="zf-usage-hero-unit">一次通过率</span>
+              <span className="zf-usage-hero-unit">{t("ops.usage.firstPassRate")}</span>
             </div>
             <div className="zf-usage-hero-sub zf-tabular">
               {hasRuns && metrics ? (

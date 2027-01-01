@@ -207,13 +207,13 @@
 }
 
 .zf-win-btn.is-close:hover {
-  background: #e81123;
-  color: #ffffff;
+  background: var(--zf-win-close-bg);
+  color: var(--zf-on-solid);
 }
 
 .zf-win-btn.is-close:active {
-  background: #c50f1f;
-  color: #ffffff;
+  background: var(--zf-win-close-active-bg);
+  color: var(--zf-on-solid);
 }
 
 .zf-app-shell {
@@ -658,8 +658,11 @@
 }
 
 .zf-session-title {
+  display: block;
   flex: 1 1 0;
   min-width: 0;
+  max-width: 100%;
+  text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2727,14 +2730,19 @@
 }
 
 .zf-studio-header-left {
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-width: 0;
   gap: 4px;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
 }
 
 .zf-studio-header-left .zf-studio-switcher-trigger {
   height: 28px;
-  max-width: 158px;
+  flex: 0 1 136px;
+  min-width: 80px;
+  max-width: 148px;
   padding: 0 8px;
 }
 
@@ -2967,7 +2975,7 @@
   border: 1px solid var(--zf-info-border);
   background: var(--zf-info-soft);
   color: var(--zf-info-fg);
-  font-size: 9.5px;
+  font-size: var(--zf-text-2xs);
   font-weight: 600;
   line-height: 1;
   flex-shrink: 0;
@@ -4944,7 +4952,7 @@
   align-items: center;
   justify-content: center;
   background: rgba(15, 23, 42, 0.36);
-  color: #ffffff;
+  color: var(--zf-on-solid);
   opacity: 0;
   transition: opacity var(--zf-duration-fast) var(--zf-ease);
 }
@@ -7102,7 +7110,7 @@
   justify-content: space-between;
   gap: 12px;
   padding: 6px 4px 12px;
-  color: #f1f5f9;
+  color: var(--zf-lightbox-fg-muted);
   flex-shrink: 0;
 }
 
@@ -7143,7 +7151,7 @@
   border-radius: 50%;
   border: 1px solid rgba(255, 255, 255, 0.18);
   background: rgba(255, 255, 255, 0.08);
-  color: #f8fafc;
+  color: var(--zf-lightbox-fg);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -7194,8 +7202,8 @@
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.8);
   border: 1px solid rgba(255, 255, 255, 0.15);
-  color: #f8fafc;
-  font-size: 11.5px;
+  color: var(--zf-lightbox-fg);
+  font-size: var(--zf-text-2xs);
 }
 
 .zf-att-preview-code-wrap {
@@ -7209,7 +7217,7 @@
   height: 64vh;
   border: 1px solid var(--zf-border-subtle);
   border-radius: var(--zf-radius-md);
-  background: #ffffff;
+  background: var(--zf-doc-paper-bg);
 }
 
 .zf-att-preview-placeholder {
@@ -7271,7 +7279,7 @@
 }
 
 .zf-rt-brand-icon.is-claude {
-  color: #d97757;
+  color: var(--zf-brand-claude);
 }
 
 .zf-rt-brand-icon.is-codex,
@@ -10767,7 +10775,6 @@
 .zf-ops-bar-fill {
   height: 100%;
   border-radius: var(--zf-radius-pill);
-  transition: width 220ms var(--zf-ease);
 }
 
 .zf-ops-bar-fill.is-ok {
@@ -11253,7 +11260,7 @@
 
 .zf-studio-copilot-fab:hover {
   background: var(--zf-accent-hover);
-  transform: translateY(-2px) scale(1.03);
+  transform: translateY(-1px);
   box-shadow: var(--zf-shadow-lg);
 }
 
@@ -11398,7 +11405,6 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  transition: width 160ms var(--zf-ease), height 160ms var(--zf-ease);
 }
 
 .zf-studio-copilot-popover.is-expanded {
@@ -13199,6 +13205,7 @@
 
 .zf-xterm-canvas .xterm-viewport {
   overscroll-behavior: contain;
+  background-color: var(--zf-bg-inset) !important;
 }
 
 /* 新标签页启动器 */
@@ -13895,7 +13902,6 @@
   min-width: 3px;
   height: 100%;
   border-radius: 2px;
-  transition: width 200ms var(--zf-ease);
 }
 
 /* --- 核心双栏与底部双栏 --- */
@@ -14661,9 +14667,13 @@
 .zf-session-main-text {
   flex: 1 1 0;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   justify-content: center;
+  text-align: left;
   gap: 2px;
 }
 
@@ -14824,26 +14834,7 @@
   outline-offset: 1px;
 }
 
-/* --- 安全删除体检弹窗 --- */
-.zf-wt-remove-dialog {
-  overscroll-behavior: contain;
-}
-
-.zf-wt-dialog-footer {
-  min-height: 32px;
-}
-
-.zf-wt-recover-box,
-.zf-wt-inspect-summary,
-.zf-wt-bound-warning {
-  width: 100%;
-}
-
-.zf-wt-dirty-preview {
-  max-height: 152px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
+/* --- 安全删除体检弹窗（主样式位于 styles/worktree-ops.css） --- */
 
 @keyframes zf-wt-skeleton-pulse {
   0%,

@@ -562,7 +562,7 @@ export function SkillsView({
                 }
                 trailing={
                   isReadonlyOrigin(origin) ? (
-                    <Lock size={12} strokeWidth={1.6} style={{ color: "var(--zf-text-faint)" }} />
+                    <Lock size={12} strokeWidth={1.5} style={{ color: "var(--zf-text-faint)" }} />
                   ) : undefined
                 }
               />

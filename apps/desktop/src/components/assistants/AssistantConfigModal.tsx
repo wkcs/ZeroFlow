@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   Bot,
   Check,
   Copy,
@@ -16,12 +17,12 @@ import {
   Power,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Trash2,
   Unplug,
   X,
 } from "lucide-react";
 import { api } from "../../api";
+import { useI18n, type MessageKey } from "../../i18n";
 import type {
   ActionItemRecord,
   AutonomyDecision,
@@ -63,18 +64,17 @@ type EditableAutonomyKey = Exclude<
 
 const NAV_ITEMS: Array<{
   id: ConfigTabId;
-  label: string;
-  desc: string;
+  labelKey: MessageKey;
   icon: typeof Bot;
 }> = [
-  { id: "general", label: "常规与头像", desc: "名称、简介、自定义头像与生命周期操作", icon: Bot },
-  { id: "model", label: "模型与执行", desc: "运行时、默认模型、推理强度与并发", icon: Cpu },
-  { id: "remote", label: "远程与主机", desc: "默认执行目标主机与允许调度的主机白名单范围", icon: Globe },
-  { id: "memory", label: "人设与记忆", desc: "SOUL.md、长期记忆与自检清单", icon: FileText },
-  { id: "work_mode", label: "工作模式", desc: "被动响应、Heartbeat、定时例程与事件触发", icon: SlidersHorizontal },
-  { id: "workflows", label: "工作流与优化", desc: "绑定工作流并运行体检优化闭环", icon: GitBranch },
-  { id: "channels", label: "IM 通道", desc: "从全局 IM 账号中选择绑定一个专属账号（单账号仅限一个助手独占）", icon: MessageSquare },
-  { id: "security", label: "安全与审计", desc: "自主权策略、行动项、审计日志与配置源码", icon: ShieldCheck },
+  { id: "general", labelKey: "assistants.config.general", icon: Bot },
+  { id: "model", labelKey: "assistants.config.model", icon: Cpu },
+  { id: "remote", labelKey: "assistants.config.remote", icon: Globe },
+  { id: "memory", labelKey: "assistants.config.memory", icon: FileText },
+  { id: "work_mode", labelKey: "assistants.config.workMode", icon: SlidersHorizontal },
+  { id: "workflows", labelKey: "assistants.config.workflows", icon: GitBranch },
+  { id: "channels", labelKey: "assistants.config.channels", icon: MessageSquare },
+  { id: "security", labelKey: "assistants.config.security", icon: ShieldCheck },
 ];
 
 const AUTONOMY_ACTION_ROWS: Array<{ key: EditableAutonomyKey; label: string }> = [
@@ -95,11 +95,11 @@ const AUTONOMY_DECISION_OPTIONS: Array<{ value: AutonomyDecision; label: string 
 ];
 
 const EFFORT_LABELS: Record<string, string> = {
-  minimal: "极简（minimal）",
-  low: "轻量（low）",
-  medium: "均衡（medium）",
-  high: "深入（high）",
-  xhigh: "极致（xhigh）",
+  minimal: "极简",
+  low: "轻量",
+  medium: "均衡",
+  high: "深入",
+  xhigh: "极深",
 };
 
 interface Props {
@@ -154,6 +154,7 @@ export function AssistantConfigModal({
   onOpenChannelSettings,
 }: Props) {
   // 所有 Hooks 置顶
+  const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<ConfigTabId>(initialTab);
   const [saving, setSaving] = useState(false);
 
@@ -330,7 +331,7 @@ export function AssistantConfigModal({
 
   const knownHostOptions = useMemo(() => {
     const out: Array<{ value: string; label: string }> = [
-      { value: LOCAL_HOST_ID, label: "本机（local）" },
+      { value: LOCAL_HOST_ID, label: "本机" },
     ];
     const seen = new Set<string>([LOCAL_HOST_ID]);
     for (const h of savedHosts) {
@@ -572,7 +573,7 @@ export function AssistantConfigModal({
                   onClick={() => setActiveTab(item.id)}
                 >
                   <Icon size={14} strokeWidth={1.5} />
-                  <span>{item.label}</span>
+                  <span>{t(item.labelKey)}</span>
                 </button>
               );
             })}
@@ -583,8 +584,7 @@ export function AssistantConfigModal({
         <section className="zf-bot-modal-main">
           <header className="zf-bot-modal-head">
             <div className="zf-bot-modal-title-group">
-              <span className="zf-bot-modal-title">{currentNav.label}</span>
-              <span className="zf-bot-modal-sub">{currentNav.desc}</span>
+              <span className="zf-bot-modal-title">{t(currentNav.labelKey)}</span>
             </div>
             <Button
               variant="ghost"
@@ -626,7 +626,7 @@ export function AssistantConfigModal({
                       rows={2}
                       value={descDraft}
                       onChange={(e) => setDescDraft(e.target.value)}
-                      placeholder="一句话描述该助手的定位与职责"
+                      placeholder="简述职责"
                     />
                   </Field>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -733,7 +733,7 @@ export function AssistantConfigModal({
                         );
                       }}
                       options={[
-                        { value: "bot_home", label: "助手专属目录（bot_home）" },
+                        { value: "bot_home", label: "助手专属目录" },
                         { value: "workspace", label: "关联项目工作区" },
                       ]}
                     />
@@ -778,7 +778,7 @@ export function AssistantConfigModal({
                 <div className="zf-bot-modal-card">
                   <Field
                     label="默认执行目标主机"
-                    hint="当对话未显式通过 @主机名 或选择器指定目标时，默认注入该主机的执行上下文与 zf ctl --host 指令"
+                    hint="未显式指定目标时默认调度此主机"
                   >
                     <Select
                       value={remoteConfig.default_target_host}
@@ -812,7 +812,7 @@ export function AssistantConfigModal({
 
                   <Field
                     label="允许调度的主机范围"
-                    hint="请求目标主机不在白名单内时将被后端硬拦截，绝不静默回退至本机"
+                    hint="超出白名单的调度将被拦截，不回退本机"
                   >
                     <Select
                       value={remoteScopeMode}
@@ -867,7 +867,7 @@ export function AssistantConfigModal({
                         );
                       }}
                       options={[
-                        { value: "local_only", label: "仅本机（local）" },
+                        { value: "local_only", label: "仅本机" },
                         { value: "all_hosts", label: "全部在线与已保存主机（*）" },
                         { value: "custom", label: "自定义勾选主机" },
                       ]}
@@ -1218,9 +1218,9 @@ export function AssistantConfigModal({
                       value={bindWfMode}
                       onValueChange={(v) => setBindWfMode(v as BotWorkflowBindingMode)}
                       options={[
-                        { value: "trigger", label: "trigger（触发执行）" },
-                        { value: "supervisor", label: "supervisor（监护与推送审批）" },
-                        { value: "optimizer", label: "optimizer（定期优化）" },
+                        { value: "trigger", label: "触发执行" },
+                        { value: "supervisor", label: "监护审批" },
+                        { value: "optimizer", label: "定期优化" },
                       ]}
                     />
                   </div>
@@ -1228,7 +1228,7 @@ export function AssistantConfigModal({
                     <Input
                       value={bindNotifyTarget}
                       onChange={(e) => setBindNotifyTarget(e.target.value)}
-                      placeholder="通知目标（可选，如通道账号 ID）"
+                      placeholder="通知目标（可选）"
                     />
                     <Button variant="secondary" size="sm" onClick={() => void handleBindWf()}>
                       <Link2 size={13} strokeWidth={1.5} /> 绑定
@@ -1250,7 +1250,7 @@ export function AssistantConfigModal({
                   </div>
                   <div>
                     <Button variant="secondary" size="sm" disabled={optBusy} onClick={() => void handleRunOptimize()}>
-                      <Sparkles size={13} strokeWidth={1.5} /> {optBusy ? "体检中…" : "运行优化体检"}
+                      <Activity size={13} strokeWidth={1.5} /> {optBusy ? "体检中…" : "运行优化体检"}
                     </Button>
                   </div>
                   {optReport && (

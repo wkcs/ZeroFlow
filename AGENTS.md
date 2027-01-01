@@ -60,7 +60,7 @@
 - **Desk + Below-Titlebar Sheet 架构**：无顶部菜单栏，左上角无应用 Logo 与品牌文字；`<SheetHeader>`（`44px` / 紧凑 `40px`）坐落底座 `--zf-bg-app` 上无底边线，圆角白纸 `.zf-sheet-paper` 从其正下方浮起；侧栏收起即全隐藏；全站零十字分割线、零纸内 `.zf-view-rail` 竖轨、零内容容器 `padding: 0` 贴边拉扁。
 - **反 AI 味与反话痨文案铁律（硬约束）**：
   - **默认零解释**：控件名与上下文能说明白的，零副标题、零说明行、零引导横幅。表单/开关确需说明最多 **1 句 ≤ 24 个汉字（单行）**直写后果或格式；弹窗 ≤ 2 句；空状态 ≤ 1 句（≤ 16 字）+ 1 按钮；占位符 `2–6` 字；已有文字按钮禁复读 Tooltip。
-  - 禁用紫蓝渐变、渐变字、彩色发光、毛玻璃光球、霓虹边框、`✨` 闪星表征 AI、迎宾与营销吹捧词、`PRO`/`New`/`Beta` 闪烁徽标、统计卡装饰火花图与彩虹柱图。
+  - 禁用紫蓝渐变、渐变字、彩色发光、毛玻璃光球、霓虹边框、`✨` 闪星表征 AI、迎宾与营销吹捧词、`PRO`/`New`/`Beta` 闪烁徽标、常规概览卡纯装饰火花图与霓虹发光柱图（用量分析页允许真实数据驱动的趋势微柱、效率环与 `tokens.css` 低饱和多系列色板）。
 - **主题、排版与交互**：严禁借用无关语义色 Token；主按钮柔和信号蓝且亮暗对比度 ≥ `4.5:1`；字重仅 `400`/`500`/`600`，禁斜体与全大写大字距；数字统一 `.zf-tabular`，短文案无句号，加载态用 `…`；浮层走 Portal 并接入 `modalStack`；画布走平滑曲线与开放 V 尖；图标统一 `lucide-react`（`13–16px`、`strokeWidth={1.5}`）；运行时与模型名一律经 [`apps/desktop/src/utils/runtimeDisplay.ts`](apps/desktop/src/utils/runtimeDisplay.ts) 映射友好名；保留 `prefers-reduced-motion`、`:focus-visible` 与 `overscroll-behavior: contain`。
 
 ---

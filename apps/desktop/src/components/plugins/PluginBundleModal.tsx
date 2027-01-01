@@ -124,8 +124,7 @@ export function PluginBundleModal(props: PluginBundleModalProps) {
     <Modal
       open={open}
       onClose={onClose}
-      title="环境组合包（zf.bundle）"
-      subtitle="将多语言代码插件、非敏感默认配置叠加层与关联 .zfw 资产包打包导出、应用或热切换 Profile"
+      title="环境组合包"
       size="lg"
       footer={
         <Button
@@ -175,8 +174,8 @@ export function PluginBundleModal(props: PluginBundleModalProps) {
             ) : savedBundles.length === 0 ? (
               <EmptyState
                 icon={<Layers size={18} strokeWidth={1.5} />}
-                title="暂无已保存的环境组合包"
-                description="可切换到「导入 / 应用配方」粘贴团队配方，或先在「导出当前环境」生成一份可分享的 TOML 配方。"
+                title="暂无已保存组合包"
+                description="可导入团队配方或导出当前环境"
               />
             ) : (
               savedBundles.map((rec) => {
@@ -661,8 +660,8 @@ export function PluginBundleModal(props: PluginBundleModalProps) {
               }}
             >
               <SwitchRow
-                label="包含已安装的 .zfw 业务资产包引用"
-                description="导出本机资产集市中已安装的资产包 ID 与版本列表，便于团队对齐工作流资产"
+                label="包含已安装的 .zfw 资产包引用"
+                description="随配方导出已安装资产包与版本"
                 checked={exportIncludeAssets}
                 disabled={exportingBundle}
                 onChange={onChangeExportIncludeAssets}

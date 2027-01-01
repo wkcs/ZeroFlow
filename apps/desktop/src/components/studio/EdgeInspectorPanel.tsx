@@ -43,7 +43,7 @@ export function EdgeInspectorPanel({
           <Badge variant="neutral">连线</Badge>
           <span className="zf-studio-edge-route">
             <span>{sourceNode?.name || edge.source}</span>
-            <ArrowRight size={14} strokeWidth={1.6} style={{ color: "var(--zf-text-faint)", flexShrink: 0 }} />
+            <ArrowRight size={14} strokeWidth={1.5} style={{ color: "var(--zf-text-faint)", flexShrink: 0 }} />
             <span>{targetNode?.name || edge.target}</span>
           </span>
         </div>
@@ -112,7 +112,7 @@ export function EdgeInspectorPanel({
       {!readOnly && (
         <div className="zf-studio-danger-bar">
           <Button variant="danger" size="sm" onClick={() => onDeleteEdge(edge.id)}>
-            <Trash2 size={14} strokeWidth={1.6} /> 删除连线
+            <Trash2 size={14} strokeWidth={1.5} /> 删除连线
           </Button>
         </div>
       )}

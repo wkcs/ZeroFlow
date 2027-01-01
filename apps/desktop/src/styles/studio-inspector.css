@@ -1,0 +1,132 @@
+/* ==========================================================================
+   编排工坊属性面板（NodeInspector / WorkflowInspector）布局与层次精修
+   ========================================================================== */
+
+/* 防止编排工坊左侧工具栏按钮在窄分栏下被压缩或与右侧操作区重叠 */
+.zf-studio-header-left > * {
+  flex-shrink: 0;
+}
+
+.zf-studio-header-left::-webkit-scrollbar {
+  display: none;
+}
+
+.zf-studio-header-bar .zf-studio-toolbar-sep {
+  margin: 0 1px;
+}
+
+.zf-studio-header-right {
+  gap: 4px;
+}
+
+.zf-studio-inspector-col .zf-panel-body {
+  padding: 12px 16px 24px;
+}
+
+.zf-inspector .zf-studio-inspector-head {
+  min-height: 32px;
+  padding-bottom: 10px;
+  margin-bottom: 8px;
+}
+
+.zf-inspector-tabs {
+  margin-bottom: 6px;
+}
+
+/* 静谧浅灰凹槽：承载次级覆写组、开启后的评审/策略表单，替代套框边框 */
+.zf-inspector-well {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-well);
+}
+
+.zf-inspector-well.is-overridden {
+  box-shadow: inset 2px 0 0 var(--zf-accent);
+}
+
+/* 带头部开关的渐进披露块（动态裂化、失败返工、人工评审） */
+.zf-inspector-toggle-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 0;
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-inspector-toggle-block:first-child {
+  border-top: none;
+  padding-top: 8px;
+}
+
+.zf-inspector-toggle-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+}
+
+.zf-inspector-toggle-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--zf-text-xs);
+  font-weight: 600;
+  color: var(--zf-text-secondary);
+}
+
+.zf-inspector-toggle-sub {
+  font-size: var(--zf-text-2xs);
+  font-weight: 400;
+  color: var(--zf-text-muted);
+}
+
+/* 检查器内 Section 间距统一到 4px 栅格 */
+.zf-inspector .zf-section {
+  padding: 12px 0;
+}
+
+.zf-inspector .zf-section:first-child {
+  padding-top: 6px;
+}
+
+.zf-inspector .zf-section-body {
+  padding-top: 10px;
+  gap: 10px;
+}
+
+/* 紧凑可折叠行状态徽标与元信息对齐 */
+.zf-inspector .zf-compact-item-name {
+  max-width: 136px;
+}
+
+.zf-inspector-subhead {
+  font-size: var(--zf-text-2xs);
+  font-weight: 600;
+  color: var(--zf-text-muted);
+  padding-top: 2px;
+}
+
+.zf-inspector-divider {
+  height: 1px;
+  background: var(--zf-border-subtle);
+  margin: 2px 0;
+}
+
+.zf-inspector-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* 编排工坊顶栏工作流切换器放宽可视宽度，减少标题过早截断 */
+.zf-studio-header-left .zf-studio-switcher-trigger {
+  max-width: 216px;
+}
+
+.zf-studio-header-left .zf-studio-switcher-name {
+  max-width: 156px;
+}

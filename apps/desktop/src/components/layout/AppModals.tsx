@@ -352,29 +352,28 @@ export function AppModals(p: AppModalsProps) {
 
           {p.newSessionMode === "chat" ? (
             <NoticeBanner tone="info" icon={<MessageSquare size={14} strokeWidth={1.5} />}>
-              普通对话不编排工作流，直接使用运行时的开发能力在选定工作目录中工作，并自动接入 ZeroFlow 统一提问与权限审批（禁用原生提问，内置 `zeroflow-ui` MCP 与 `zf` 工具）；运行时与模型在对话输入框中按需选择，创建后即可直接开始对话。
+              直接与运行时对话，不启用工作流编排；运行时与模型可在输入框按需切换。
             </NoticeBanner>
           ) : (
             <>
               <Field label="工作流资产">
                 <Select
                   value={p.selectedMarketKey}
-                  onChange={(e) => p.setSelectedMarketKey(e.target.value)}
-                >
-                  {p.sortedMarketEntries.map((m) => {
+                  onValueChange={p.setSelectedMarketKey}
+                  options={p.sortedMarketEntries.map((m) => {
                     const matchedWf = p.assetCatalog.workflows.find(
                       (w) =>
                         w.entry_key === p.marketOptionKey(m) ||
                         (w.plugin_id === m.id && w.version === m.version)
                     );
                     const labelId = matchedWf?.id ?? m.id;
-                    return (
-                      <option key={p.marketOptionKey(m)} value={p.marketOptionKey(m)}>
-                        {m.name} ({labelId}@{m.version})
-                      </option>
-                    );
+                    return {
+                      value: p.marketOptionKey(m),
+                      label: m.name,
+                      meta: `${labelId}@${m.version}`,
+                    };
                   })}
-                </Select>
+                />
               </Field>
               <FlowLaunchForm
                 workflowYaml={p.newSessionYaml}

@@ -54,6 +54,7 @@ import {
   Plus,
   Redo2,
   RotateCcw,
+  Server,
   SlidersHorizontal,
   Trash2,
   Undo2,
@@ -676,7 +677,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
     const scheduleFitView = useCallback((duration = 0) => {
       window.requestAnimationFrame(() => {
-        void rfInstanceRef.current?.fitView({ padding: 0.14, maxZoom: 1.05, duration });
+        void rfInstanceRef.current?.fitView({ padding: 0.24, maxZoom: 0.98, duration });
       });
     }, []);
 
@@ -3313,26 +3314,26 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     variant="secondary"
                     size="xs"
                     disabled={isCurrentBuiltin}
-                    title="添加任务节点"
+                    title={t("ctx.addTaskNode")}
                     onClick={() => addNode("task")}
                   >
-                    <Plus size={12} strokeWidth={1.5} /> 节点
+                    <Plus size={12} strokeWidth={1.5} /> {t("studio.node")}
                   </Button>
                   <Button
                     variant="secondary"
                     size="xs"
                     disabled={isCurrentBuiltin}
-                    title="添加子流程容器节点"
+                    title={t("ctx.addSubworkflow")}
                     onClick={() => addNode("workflow")}
                   >
-                    <FolderTree size={12} strokeWidth={1.5} /> 子流程
+                    <FolderTree size={12} strokeWidth={1.5} /> {t("studio.subflow")}
                   </Button>
                   <Button
                     variant="ghost"
                     size="icon"
                     disabled={isCurrentBuiltin}
-                    title="自动拓扑布局"
-                    aria-label="自动拓扑布局"
+                    title={t("ctx.autoLayout")}
+                    aria-label={t("ctx.autoLayout")}
                     onClick={autoTopologicalLayout}
                   >
                     <LayoutGrid size={14} strokeWidth={1.5} />
@@ -3344,17 +3345,17 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     <Button
                       variant="ghost"
                       size="xs"
-                      title="还原未发布修改"
+                      title={t("studio.revert")}
                       onClick={handleRevertChanges}
                     >
-                      <RotateCcw size={12} strokeWidth={1.5} /> 还原
+                      <RotateCcw size={12} strokeWidth={1.5} /> {t("studio.revert")}
                     </Button>
                   )}
                   <Button
                     variant="ghost"
                     size="icon"
-                    title="校验工作流结构"
-                    aria-label="校验工作流结构"
+                    title={t("studio.validate")}
+                    aria-label={t("studio.validate")}
                     onClick={() => void handleValidate()}
                   >
                     <Check size={14} strokeWidth={1.5} />
@@ -3363,10 +3364,10 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     <Button
                       variant="success"
                       size="sm"
-                      title="试跑当前草稿"
+                      title={t("studio.run")}
                       onClick={handleOpenQuickRun}
                     >
-                      <Play size={13} strokeWidth={1.5} /> 试跑
+                      <Play size={13} strokeWidth={1.5} /> {t("studio.run")}
                     </Button>
                   )}
                   <Button
@@ -3376,30 +3377,24 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     className={!isCurrentBuiltin && isDirty ? "zf-studio-publish-dirty-btn" : undefined}
                     title={
                       isCurrentBuiltin
-                        ? "只读模板，点击派生为可编辑副本"
-                        : `发布到资产中心 (${formatShortcut("studioSave")})`
+                        ? t("studio.forkCopy")
+                        : `${t("studio.publish")} (${formatShortcut("studioSave")})`
                     }
                     onClick={() => void handlePublish()}
                   >
                     <Upload size={13} strokeWidth={1.5} />
                     {publishing
-                      ? "发布中..."
+                      ? t("common.saving")
                       : isCurrentBuiltin
-                      ? "派生副本"
+                      ? t("studio.forkCopy")
                       : isDirty
-                      ? "发布更改"
-                      : "发布"}
+                      ? t("studio.publishChanges")
+                      : t("studio.publish")}
                     {!isCurrentBuiltin && isDirty && !publishing && <span className="zf-studio-btn-dot" aria-hidden="true" />}
                   </Button>
                   {hasRemoteHosts && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={publishing}
-                      title="选择目标主机发布"
-                      onClick={handleOpenPublishToHost}
-                    >
-                      发布到…
+                    <Button variant="ghost" size="icon" disabled={publishing} title={t("studio.publishTo")} aria-label={t("studio.publishTo")} onClick={handleOpenPublishToHost}>
+                      <Server size={14} strokeWidth={1.5} />
                     </Button>
                   )}
                 </div>
@@ -3886,10 +3881,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   </ControlButton>
                 </Controls>
                 <MiniMap
-                  position="top-right"
+                  position="bottom-right"
+                  className="zf-studio-minimap"
                   pannable
                   zoomable
-                  style={{ width: 136, height: 86 }}
+                  style={{ width: 132, height: 82 }}
                   nodeColor={(n) =>
                     n.data?.dynamic
                       ? "var(--zf-dynamic)"
@@ -3912,7 +3908,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   void rfInstanceRef.current?.zoomTo(1, { duration: 180 });
                 }}
                 onFitView={() => {
-                  rfInstanceRef.current?.fitView({ padding: 0.14, maxZoom: 1.05, duration: 220 });
+                  rfInstanceRef.current?.fitView({ padding: 0.24, maxZoom: 0.98, duration: 220 });
                 }}
                 selectedCount={selectedNodeIds.length}
                 readOnly={isCurrentBuiltin}
@@ -4079,7 +4075,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   options={[
                     {
                       value: "props",
-                      label: activeEdge ? "连线" : activeNode ? "节点" : "属性",
+                      label: activeNode ? t("studio.node") : t("studio.tabProps"),
                       icon: activeEdge ? (
                         <GitBranch size={12} strokeWidth={1.5} />
                       ) : (
@@ -4088,17 +4084,17 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     },
                     {
                       value: "workflow",
-                      label: "流程",
+                      label: t("studio.tabWorkflow"),
                       icon: <Layers size={12} strokeWidth={1.5} />,
                     },
                     {
                       value: "package",
-                      label: "内嵌文件",
+                      label: t("studio.tabPackage"),
                       icon: <Package size={12} strokeWidth={1.5} />,
                     },
                     {
                       value: "yaml",
-                      label: "YAML",
+                      label: t("studio.tabYaml"),
                       icon: <Code2 size={12} strokeWidth={1.5} />,
                     },
                   ]}
@@ -4143,7 +4139,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   />
                 ) : (
                   <EmptyState
-                    icon={<SlidersHorizontal size={16} strokeWidth={1.6} />}
+                    icon={<SlidersHorizontal size={16} strokeWidth={1.5} />}
                     title="未选中节点或连线"
                     description="在画布中点选节点或连线以编辑属性"
                     action={
@@ -4152,7 +4148,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                         size="xs"
                         onClick={() => setInspectorTab("workflow")}
                       >
-                        <Layers size={14} strokeWidth={1.6} /> 流程属性
+                        <Layers size={14} strokeWidth={1.5} /> 流程属性
                       </Button>
                     }
                   />
@@ -4199,8 +4195,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   <div className="zf-studio-yaml-hint-bar">
                     <span>
                       {isCurrentBuiltin
-                        ? "当前为资产插件只读工作流，YAML 不可直接修改；请派生为自定义副本后编辑。"
-                        : "支持节点级 prompt_brief / model / skills 就地覆写，与画布双向无损同步。"}
+                        ? "只读插件工作流，派生后可编辑"
+                        : "与画布双向同步"}
                     </span>
                     <Button
                       variant="ghost"

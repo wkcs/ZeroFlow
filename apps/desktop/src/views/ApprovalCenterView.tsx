@@ -387,17 +387,17 @@ export function ApprovalCenterView({
 
   const hostFilterOptions = useMemo(
     () => [
-      { value: "all", label: `全部主机 (${hosts.length + 1})` },
-      { value: LOCAL_HOST_ID, label: "本机" },
+      { value: "all", label: t("host.allHostsCount", { count: hosts.length + 1 }) },
+      { value: LOCAL_HOST_ID, label: t("host.local") },
       ...hosts.map((h) => {
         const st = statuses[h.id] ?? makeDisconnectedHostStatus(h.id);
         return {
           value: h.id,
-          label: `${h.name}${st.phase === "connected" ? "" : "（离线）"}`,
+          label: `${h.name}${st.phase === "connected" ? "" : ` (${t("host.offline")})`}`,
         };
       }),
     ],
-    [hosts, statuses]
+    [hosts, statuses, t]
   );
 
   useEffect(() => {
@@ -688,8 +688,7 @@ export function ApprovalCenterView({
         <Panel>
           <div
             style={{
-              padding: "12px 16px",
-              borderBottom: "1px solid var(--zf-border-subtle)",
+              padding: "12px 16px 8px",
               display: "flex",
               flexDirection: "column",
               gap: 8,
@@ -701,27 +700,27 @@ export function ApprovalCenterView({
               value={filter}
               onChange={setFilter}
               options={[
-                { value: "pending", label: "待处理", count: pendingTotal },
-                { value: "all", label: "全部", count: scopedApprovals.length },
+                { value: "pending", label: t("approvals.pending"), count: pendingTotal },
+                { value: "all", label: t("approvals.all"), count: scopedApprovals.length },
                 {
                   value: "resolved",
-                  label: "已处理",
+                  label: t("approvals.resolved"),
                   count: scopedApprovals.length - pendingTotal,
                 },
               ]}
             />
             <div className="zf-form-grid-2">
               <Select value={kindFilter} onChange={(e) => setKindFilter(e.target.value)}>
-                <option value="all">全部类型</option>
-                <option value="plan_gate">展开计划</option>
-                <option value="graph_patch">热改图</option>
-                <option value="artifact_review">产物评审</option>
-                <option value="permission">权限审批</option>
-                <option value="question">AI 提问</option>
+                <option value="all">{t("approvals.allTypes")}</option>
+                <option value="plan_gate">{t("approvals.kindPlanGate")}</option>
+                <option value="graph_patch">{t("approvals.kindGraphPatch")}</option>
+                <option value="artifact_review">{t("approvals.kindArtifactReview")}</option>
+                <option value="permission">{t("approvals.kindPermission")}</option>
+                <option value="question">{t("approvals.kindQuestion")}</option>
               </Select>
               {scopedWorkspaces.length > 1 ? (
                 <Select value={wsFilter} onChange={(e) => setWsFilter(e.target.value)}>
-                  <option value="all">全部项目</option>
+                  <option value="all">{t("approvals.allProjects")}</option>
                   {scopedWorkspaces.map((entry) => {
                     const key = makeWsKey(entry.host_id, entry.item.id);
                     const suffix =
@@ -749,7 +748,7 @@ export function ApprovalCenterView({
                 >
                   <kbd className="zf-kbd">J</kbd>
                   <kbd className="zf-kbd">K</kbd>
-                  <span>切换</span>
+                  <span>{t("approvals.switchHint")}</span>
                 </span>
               )}
             </div>
@@ -757,7 +756,7 @@ export function ApprovalCenterView({
 
           <PanelBody>
             {filteredApprovals.length === 0 ? (
-              <EmptyState icon={<CheckCircle2 size={18} strokeWidth={1.5} />} title="暂无审批" />
+              <EmptyState icon={<CheckCircle2 size={18} strokeWidth={1.5} />} title={t("approvals.empty")} />
             ) : (
               filteredApprovals.map((entry) => {
                 const a = entry.item;
@@ -799,22 +798,22 @@ export function ApprovalCenterView({
         <Panel>
           {!selected || !selectedHostId ? (
             <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
-              <EmptyState icon={<ShieldCheck size={20} strokeWidth={1.5} />} title="选择左侧审批项" />
+              <EmptyState icon={<ShieldCheck size={20} strokeWidth={1.5} />} title={t("approvals.selectHint")} />
             </div>
           ) : (
             <>
               <PanelHeader
                 title={
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                  <span
+                    style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}
+                    title={selected.approval_id}
+                  >
                     <span className="zf-truncate">
                       {selected.payload.kind === "question"
                         ? getQuestionDisplayTitle(selected.payload)
                         : selected.payload.title}
                     </span>
                     <HostSourceBadge hostId={selectedHostId} />
-                    <Badge variant="neutral" mono>
-                      {selected.approval_id}
-                    </Badge>
                   </span>
                 }
                 actions={
@@ -832,7 +831,7 @@ export function ApprovalCenterView({
                           )
                         }
                       >
-                        <ArrowUpRight size={13} strokeWidth={1.5} /> 定位节点
+                        <ArrowUpRight size={13} strokeWidth={1.5} /> {t("approvals.locateNode")}
                       </Button>
                     )}
                     <ApprovalStatusBadge status={selected.status} verdict={selected.verdict} />
@@ -1270,7 +1269,7 @@ export function ApprovalCenterView({
                   {selected.payload.kind === "artifact_review" && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                       <Input
-                        placeholder="评审总结意见（可选，将与行级批注一同写入评审交付件）"
+                        placeholder={t("approvals.reviewCommentPlaceholder")}
                         value={summary}
                         onChange={(e) => setSummary(e.target.value)}
                       />
@@ -1284,19 +1283,17 @@ export function ApprovalCenterView({
                         }}
                       >
                         <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                          {drafts.length > 0 ? (
+                          {drafts.length > 0 && (
                             <span>
-                              待提交草稿批注 <strong className="zf-tabular">{drafts.length}</strong> 条
+                              草稿批注 <strong className="zf-tabular">{drafts.length}</strong> 条
                             </span>
-                          ) : (
-                            <span>点击行号或段落右上角「+」可在原文位置添加批注</span>
                           )}
                           {openBlockerCount > 0 && (
                             <span
                               className="zf-tabular"
-                              style={{ color: "var(--zf-warn)", marginLeft: 8 }}
+                              style={{ color: "var(--zf-warn)", marginLeft: drafts.length > 0 ? 8 : 0 }}
                             >
-                              · 尚有 {openBlockerCount} 条未核销 Blocker 批注
+                              {drafts.length > 0 ? "· " : ""}未解决阻塞 {openBlockerCount} 条
                             </span>
                           )}
                         </div>

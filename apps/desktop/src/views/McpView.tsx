@@ -855,7 +855,7 @@ export function McpView({
                 }
                 trailing={
                   locked ? (
-                    <Lock size={12} strokeWidth={1.6} style={{ color: "var(--zf-text-faint)" }} />
+                    <Lock size={12} strokeWidth={1.5} style={{ color: "var(--zf-text-faint)" }} />
                   ) : (
                     <Switch
                       checked={m.enabled}
@@ -1016,22 +1016,20 @@ export function McpView({
                       </Field>
                     </div>
 
-                    <div className="zf-form-grid-2">
-                      <Field label={t("mcp.transport")}>
-                        <Select
-                          value={mcpTransport}
-                          disabled={isCore}
-                          onChange={(e) => setMcpTransport(e.target.value)}
-                        >
-                          <option value="stdio">stdio</option>
-                          <option value="http">http (Streamable HTTP)</option>
-                          <option value="sse">sse</option>
-                        </Select>
-                      </Field>
-                      <Field label={t("mcp.desc")}>
-                        <Input value={mcpDesc} onChange={(e) => setMcpDesc(e.target.value)} />
-                      </Field>
-                    </div>
+                    <Field label={t("mcp.transport")}>
+                      <Select
+                        value={mcpTransport}
+                        disabled={isCore}
+                        onChange={(e) => setMcpTransport(e.target.value)}
+                      >
+                        <option value="stdio">stdio</option>
+                        <option value="http">http (Streamable HTTP)</option>
+                        <option value="sse">sse</option>
+                      </Select>
+                    </Field>
+                    <Field label={t("mcp.desc")}>
+                      <Input value={mcpDesc} onChange={(e) => setMcpDesc(e.target.value)} />
+                    </Field>
 
                     {mcpTransport === "stdio" ? (
                       <div className="zf-form-grid-2">

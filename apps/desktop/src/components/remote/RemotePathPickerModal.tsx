@@ -11,6 +11,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { api } from "../../api";
+import { isImeKeyEvent } from "../../utils/ime";
 import type { FsDirListing, FsEntry, HostId } from "../../types";
 import { Badge, Button, EmptyState, Input, Modal } from "../ui";
 
@@ -184,9 +185,10 @@ export function RemotePathPickerModal({
           <Input
             className="zf-mono"
             value={pathInput}
-            placeholder="输入远端路径并按 Enter 跳转..."
+            placeholder="输入远端路径"
             onChange={(e) => setPathInput(e.target.value)}
             onKeyDown={(e) => {
+              if (isImeKeyEvent(e)) return;
               if (e.key === "Enter") {
                 e.preventDefault();
                 void loadDir(pathInput);

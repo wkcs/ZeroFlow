@@ -115,19 +115,16 @@ export function NotificationSettingsPane({
     [imPlugins]
   );
 
-  // 允许复用全部全局 IM 账号（包含已被助手绑定的账号），均正常可选
   const imAccountOptions = useMemo(
     () => [
-      { value: "", label: "选择全局 IM 账号" },
+      { value: "", label: "选择 IM 账号" },
       ...imAccounts.map((acc) => {
         const pluginLabel = resolveImPluginLabel(acc.kind);
-        const ownerSuffix = acc.bound_bot_id
-          ? ` · 已绑定助手：${acc.bound_bot_name || acc.bound_bot_id}（告警可共用）`
-          : " · 未绑定助手";
         return {
           value: acc.id,
-          label: `${acc.display_name}（${pluginLabel}）${ownerSuffix}`,
+          label: `${acc.display_name}（${pluginLabel}）`,
           textLabel: `${acc.display_name} ${pluginLabel} ${acc.bound_bot_name || ""}`,
+          meta: acc.bound_bot_id ? acc.bound_bot_name || acc.bound_bot_id : undefined,
         };
       }),
     ],
@@ -255,43 +252,32 @@ export function NotificationSettingsPane({
         style={{
           display: "flex",
           alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
+          justifyContent: "flex-end",
+          gap: 8,
           flexWrap: "wrap",
-          padding: "10px 14px",
-          borderRadius: "var(--zf-radius-lg)",
-          border: "1px solid var(--zf-border-subtle)",
-          background: "var(--zf-bg-surface)",
-          fontSize: "var(--zf-text-xs)",
-          color: "var(--zf-text-secondary)",
         }}
       >
-        <span style={{ flex: "1 1 280px", minWidth: 0 }}>
-          通过已配置的全局 IM 渠道账号直发工作流告警与运行通知（不经过 AI 推理，零 Token 消耗）；支持直接复用已被助手绑定的 IM 账号。
-        </span>
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-          {selectedChId !== null && (
-            <Button variant="primary" size="sm" onClick={() => selectChannelForEdit(null)}>
-              <Plus size={13} strokeWidth={1.5} /> 新建告警规则
-            </Button>
-          )}
-          {onJumpToChannels && (
-            <Button variant="secondary" size="sm" onClick={onJumpToChannels}>
-              管理全局 IM 账号
-            </Button>
-          )}
-        </div>
+        {selectedChId !== null && (
+          <Button variant="primary" size="sm" onClick={() => selectChannelForEdit(null)}>
+            <Plus size={13} strokeWidth={1.5} /> 新建规则
+          </Button>
+        )}
+        {onJumpToChannels && (
+          <Button variant="secondary" size="sm" onClick={onJumpToChannels}>
+            管理 IM 账号
+          </Button>
+        )}
       </div>
 
       <div className="zf-config-split" style={{ minHeight: 420 }}>
         <Panel>
-          <PanelHeader title="已配置 IM 告警" icon={<Bell size={14} strokeWidth={1.5} />} />
+          <PanelHeader title="告警规则" icon={<Bell size={14} strokeWidth={1.5} />} />
           <PanelBody className="zf-market-list-body">
             {channels.length === 0 ? (
               <EmptyState
                 icon={<Bell size={18} strokeWidth={1.5} />}
-                title="暂未配置 IM 告警规则"
-                description="选择全局 IM 账号与目标群聊/用户后，工作流待审批、失败、完成等事件将直接推送到对应会话，不经 AI。"
+                title="暂无告警规则"
+                description="在右侧选择账号与目标会话添加"
               />
             ) : (
               channels.map((ch) => {
@@ -370,10 +356,7 @@ export function NotificationSettingsPane({
               />
             </Field>
 
-            <Field
-              label="全局 IM 账号"
-              hint="支持直接复用已被助手绑定的全局 IM 账号；发送告警消息不经 AI 处理"
-            >
+            <Field label="IM 账号">
               {imAccounts.length === 0 ? (
                 <div
                   style={{
@@ -389,10 +372,10 @@ export function NotificationSettingsPane({
                     color: "var(--zf-text-muted)",
                   }}
                 >
-                  <span>尚未配置任何全局 IM 账号</span>
+                  <span>暂无可用 IM 账号</span>
                   {onJumpToChannels && (
                     <Button variant="secondary" size="sm" onClick={onJumpToChannels}>
-                      前往设置添加
+                      去添加
                     </Button>
                   )}
                 </div>
@@ -408,7 +391,7 @@ export function NotificationSettingsPane({
             </Field>
 
             {knownTargetOptions.length > 0 && (
-              <Field label="选择已知会话（快捷填充）">
+              <Field label="快捷填充会话">
                 <Select
                   value={knownTargetOptions.some((o) => o.value === chTargetId) ? chTargetId : ""}
                   onValueChange={(val) => {
@@ -419,7 +402,7 @@ export function NotificationSettingsPane({
                     }
                   }}
                   options={[
-                    { value: "", label: "从已知群聊或联系人中快捷选择…" },
+                    { value: "", label: "选择群聊或联系人" },
                     ...knownTargetOptions.map((o) => ({
                       value: o.value,
                       label: o.label,
@@ -448,7 +431,7 @@ export function NotificationSettingsPane({
 
             <Field
               label="订阅事件"
-              hint="若同一飞书群已由助手推送交互审批卡片，可取消勾选“待审批”避免重复提醒"
+              hint="助手已推审批卡时可取消「待审批」"
             >
               <div className="zf-studio-toggle-chips">
                 {NOTIF_EVENT_OPTIONS.map((ev) => {

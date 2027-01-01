@@ -11,6 +11,7 @@ import {
   Unplug,
 } from "lucide-react";
 import { api } from "../../api";
+import { useI18n } from "../../i18n";
 import {
   LOCAL_HOST_ID,
   connectHost,
@@ -69,6 +70,7 @@ export function HostQuickPopover({
   onAddHost,
   onManageHosts,
 }: HostQuickPopoverProps) {
+  const { t } = useI18n();
   const { hosts, statuses, activeForwards, loading } = useHostStore();
   const [open, setOpen] = useState(false);
   const [busyHostId, setBusyHostId] = useState<HostId | null>(null);
@@ -77,7 +79,7 @@ export function HostQuickPopover({
 
   const hostNameById = useMemo(() => {
     const map = new Map<HostId, string>();
-    map.set(LOCAL_HOST_ID, "本机");
+    map.set(LOCAL_HOST_ID, t("host.local"));
     for (const host of hosts) {
       map.set(host.id, host.name);
     }
@@ -213,7 +215,7 @@ export function HostQuickPopover({
               />
             )}
           </span>
-          {!collapsed && <span className="zf-nav-label">主机与远程</span>}
+          {!collapsed && <span className="zf-nav-label">{t("nav.hostsAndRemote")}</span>}
         </span>
 
         {!collapsed && hosts.length > 0 && (
@@ -244,7 +246,7 @@ export function HostQuickPopover({
         ariaLabel="主机与远程管理"
       >
         <div className="zf-host-hub-head">
-          <span className="zf-host-hub-title">主机与远程</span>
+          <span className="zf-host-hub-title">{t("nav.hostsAndRemote")}</span>
           <Button
             variant="ghost"
             size="icon"

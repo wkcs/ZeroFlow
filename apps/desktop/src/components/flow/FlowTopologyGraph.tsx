@@ -2300,7 +2300,7 @@ export function FlowTopologyGraph({
               setZoomPercent(Math.round(viewport.zoom * 100));
             }}
             fitView
-            fitViewOptions={{ padding: 0.18 }}
+            fitViewOptions={{ padding: 0.26 }}
             minZoom={0.22}
             maxZoom={1.5}
           >
@@ -2544,7 +2544,7 @@ export function FlowTopologyGraph({
 
                 {!isLocked && !isConfigTemplate && Boolean(configNode.resume_session_id) && (
                   <div className="zf-topo-agent-notice">
-                    <span>切换 Agent 后，下次派发该节点将自动携带历史上下文，无缝平滑切换至新 Agent。</span>
+                    <span>切换后下次派发自动延续历史上下文</span>
                   </div>
                 )}
 
@@ -2735,10 +2735,10 @@ export function FlowTopologyGraph({
                   configNode.kind !== "end" && (
                     <div className="zf-timetravel-box">
                       <div className="zf-timetravel-title">
-                        <History size={11} /> 时光机节点分叉（Time-Travel Fork）
+                        <History size={11} strokeWidth={1.5} /> 时光机节点分叉
                       </div>
                       <p className="zf-timetravel-desc">
-                        完整保留本节点上游已完成状态与金库交付件，从本节点起换模型或改指令开启独立分支。
+                        保留上游状态与交付件，从此节点开启独立分支。
                       </p>
                       <Button
                         variant="secondary"
@@ -2957,12 +2957,12 @@ export function FlowTopologyGraph({
             </Field>
           )}
 
-          <Field label="任务执行简报（Prompt Brief）">
+          <Field label="任务执行简报">
             <Textarea
               rows={3}
               value={hotInsertBrief}
               onChange={(e) => setHotInsertBrief(e.target.value)}
-              placeholder="告诉执行 Agent 这个热插节点需要完成什么具体工程交付..."
+              placeholder="描述交付目标"
             />
           </Field>
         </div>
@@ -3065,12 +3065,12 @@ export function FlowTopologyGraph({
             </Select>
           </Field>
 
-          <Field label="分叉点专属指令覆写（可选）">
+          <Field label="分叉点指令覆写（可选）">
             <Textarea
               rows={3}
               value={forkBrief}
               onChange={(e) => setForkBrief(e.target.value)}
-              placeholder="例如：改用更保守的并发锁方案，或补充边界集成测试..."
+              placeholder="可选调整说明"
             />
           </Field>
         </div>

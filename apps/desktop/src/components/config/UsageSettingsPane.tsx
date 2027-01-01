@@ -11,6 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, subscribeTauriEvent } from "../../api";
+import { isImeKeyEvent } from "../../utils/ime";
 import type {
   LogDiscoveryStatus,
   RuntimeView,
@@ -221,8 +222,7 @@ export function UsageSettingsPane({ runtimeConfigs }: UsageSettingsPaneProps) {
       <Card variant="well" padding="lg">
         <EmptyState
           icon={<HardDrive size={18} strokeWidth={1.5} />}
-          title="未能读取用量统计状态"
-          description="请检查本地服务状态后重试。"
+          title="未能读取用量状态"
           action={
             <Button variant="secondary" size="sm" onClick={() => void loadStatus(false)}>
               重新加载
@@ -251,7 +251,7 @@ export function UsageSettingsPane({ runtimeConfigs }: UsageSettingsPaneProps) {
       <Card padding="md" className="zf-usage-settings-hero">
         <SwitchRow
           label="扫描本机 CLI 日志"
-          description="开启后以只读增量游标自动汇总本机支持的各运行时会话日志；在「日志 + ZeroFlow」模式下按运行时自动去重防双计，关闭后仅统计 ZeroFlow 自身记录。"
+          description="关闭后仅统计 ZeroFlow 自身记录"
           checked={status.settings.scan_local_logs}
           disabled={saving}
           onChange={handleToggleScanAll}
@@ -271,17 +271,17 @@ export function UsageSettingsPane({ runtimeConfigs }: UsageSettingsPaneProps) {
                 strokeWidth={1.5}
                 className={status.scanning || scanningTarget === "__all__" ? "zf-spin" : ""}
               />
-              <span>立即增量扫描</span>
+              <span>立即扫描</span>
             </Button>
             <Button
               variant="ghost"
               size="sm"
               disabled={!status.settings.scan_local_logs || status.scanning || rebuilding}
-              title="清空已记录的日志文件游标并从头重算外部日志索引，不影响 ZeroFlow 自身记录"
+              title="清空日志游标并重算索引"
               onClick={() => void handleTriggerScan(null, true)}
             >
               <RotateCcw size={13} strokeWidth={1.5} className={rebuilding ? "zf-spin" : ""} />
-              <span>强制重建日志索引</span>
+              <span>重建索引</span>
             </Button>
           </div>
         </div>
@@ -441,7 +441,7 @@ export function UsageSettingsPane({ runtimeConfigs }: UsageSettingsPaneProps) {
                     <div className="zf-usage-path-add-row">
                       <Input
                         leftIcon={<FolderPlus size={13} strokeWidth={1.5} />}
-                        placeholder="输入额外日志目录或绝对文件路径"
+                        placeholder="日志目录或文件路径"
                         aria-label={`为 ${displayName} 添加自定义日志路径`}
                         value={pathDrafts[src.runtime_id] ?? ""}
                         disabled={saving}
@@ -452,6 +452,7 @@ export function UsageSettingsPane({ runtimeConfigs }: UsageSettingsPaneProps) {
                           }))
                         }
                         onKeyDown={(e) => {
+                          if (isImeKeyEvent(e)) return;
                           if (e.key === "Enter") {
                             e.preventDefault();
                             handleAddCustomPath(src.runtime_id);

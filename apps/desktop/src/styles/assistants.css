@@ -452,144 +452,64 @@
   min-width: 0;
   min-height: 0;
   display: flex;
+  flex-direction: column;
   overflow: hidden;
 }
 
-/* 舞台内嵌可折叠独立会话线程栏（仅存在外部 IM / 例程会话时按需展示） */
-.zf-asst-scope-rail {
-  width: 212px;
+/* 顶部无框水平线程条：仅存在外部 IM / 例程会话时按需展示，彻底消除纸内竖轨 */
+.zf-asst-scope-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 14px 4px;
   flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  border-right: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-canvas);
-  transition: width 160ms var(--zf-ease);
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
-.zf-asst-scope-rail.is-collapsed {
-  width: 44px;
-  align-items: center;
+.zf-asst-scope-strip::-webkit-scrollbar {
+  display: none;
 }
 
-.zf-asst-scope-rail-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 8px 8px 12px;
-  font-size: var(--zf-text-2xs);
-  font-weight: 600;
-  color: var(--zf-text-muted);
-}
-
-.zf-asst-scope-rail.is-collapsed .zf-asst-scope-rail-head {
-  width: 100%;
-  justify-content: center;
-  padding: 8px 0;
-}
-
-.zf-asst-scope-rail-title {
+.zf-asst-scope-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
-}
-
-.zf-asst-scope-rail-count {
-  color: var(--zf-text-faint);
-  font-weight: 500;
-}
-
-.zf-asst-scope-toggle-btn {
-  width: 24px;
-  height: 24px;
+  height: 28px;
+  padding: 0 10px;
   flex-shrink: 0;
   border-radius: var(--zf-radius-sm);
   border: 1px solid transparent;
   background: transparent;
-  color: var(--zf-text-muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  touch-action: manipulation;
-  transition: background-color 140ms var(--zf-ease), color 140ms var(--zf-ease);
-}
-
-.zf-asst-scope-toggle-btn:hover {
-  background: var(--zf-bg-hover);
-  color: var(--zf-text-primary);
-}
-
-.zf-asst-scope-toggle-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--zf-focus-ring);
-}
-
-.zf-asst-scope-collapsed-list {
-  flex: 1;
-  min-height: 0;
-  width: 100%;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 4px 0 12px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-}
-
-.zf-asst-scope-icon-btn {
-  position: relative;
-  width: 30px;
-  height: 30px;
-  flex-shrink: 0;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid transparent;
-  background: transparent;
   color: var(--zf-text-secondary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
   cursor: pointer;
   touch-action: manipulation;
-  transition: background-color 140ms var(--zf-ease), border-color 140ms var(--zf-ease), color 140ms var(--zf-ease);
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
 }
 
-.zf-asst-scope-icon-btn:hover {
+.zf-asst-scope-pill:hover {
   background: var(--zf-bg-hover);
   color: var(--zf-text-primary);
 }
 
-.zf-asst-scope-icon-btn.is-active {
-  background: var(--zf-bg-elevated);
-  border-color: var(--zf-border-subtle);
+.zf-asst-scope-pill.is-active {
+  background: var(--zf-bg-active);
   color: var(--zf-text-primary);
 }
 
-.zf-asst-scope-icon-btn:focus-visible {
+.zf-asst-scope-pill:focus-visible {
   outline: none;
   box-shadow: var(--zf-focus-ring);
 }
 
-.zf-unread-badge.is-scope-collapsed {
-  top: -4px;
-  right: -4px;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
-  border-color: var(--zf-bg-canvas);
-}
-
-.zf-asst-scope-icon-btn.is-active .zf-unread-badge.is-scope-collapsed {
-  border-color: var(--zf-bg-elevated);
-}
-
-.zf-asst-scope-working-dot.is-collapsed {
-  position: absolute;
-  top: 4px;
-  right: 4px;
+.zf-asst-scope-pill-label {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .zf-asst-scope-list {

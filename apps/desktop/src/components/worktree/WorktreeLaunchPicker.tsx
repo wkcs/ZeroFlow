@@ -8,6 +8,7 @@ import {
   Settings2,
 } from "lucide-react";
 import { api } from "../../api";
+import { isImeKeyEvent } from "../../utils/ime";
 import type {
   SessionWorktreeLaunchMode,
   SessionWorktreeLaunchOption,
@@ -472,9 +473,10 @@ export function WorktreeLaunchPicker({
                   <Input
                     value={newMainBranchName}
                     onChange={(e) => setNewMainBranchName(e.target.value)}
-                    placeholder="输入新分支名，例如 feat/quick-fix"
+                    placeholder="新分支名"
                     disabled={switchingBranch}
                     onKeyDown={(e) => {
+                      if (isImeKeyEvent(e)) return;
                       if (e.key === "Enter" && newMainBranchName.trim()) {
                         e.preventDefault();
                         void handleSwitchMainBranch(newMainBranchName, true);

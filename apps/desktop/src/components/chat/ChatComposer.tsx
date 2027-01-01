@@ -31,6 +31,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { useI18n } from "../../i18n";
 import { formatModCombo, formatShortcut, matchesModKey, matchesShortcut } from "../../platform";
 import { useImeCompositionGuard } from "../../utils/ime";
 import type {
@@ -184,31 +185,34 @@ const STATUS_TEXT: Record<RuntimeStatus, string> = {
   disabled: "禁用",
 };
 
-function formatEffortDisplay(effort: string): string {
+function formatEffortDisplay(
+  effort: string,
+  t: ReturnType<typeof useI18n>["t"]
+): string {
   const lower = effort.trim().toLowerCase();
   switch (lower) {
     case "":
-      return "Default";
+      return t("effort.default");
     case "minimal":
     case "none":
-      return "Minimal";
+      return t("effort.minimal");
     case "low":
-      return "Low";
+      return t("effort.low");
     case "medium":
     case "med":
-      return "Medium";
+      return t("effort.medium");
     case "high":
-      return "High";
+      return t("effort.high");
     case "xhigh":
     case "extra_high":
     case "extra-high":
-      return "Extra High";
+      return t("effort.xhigh");
     case "max":
-      return "Max";
+      return t("effort.max");
     case "ultra":
-      return "Ultra";
+      return t("effort.ultra");
     default:
-      return effort[0].toUpperCase() + effort.slice(1);
+      return effort;
   }
 }
 
@@ -387,6 +391,7 @@ export function ChatComposer({
   onSelectTargetHost,
   disabled = false,
 }: Props) {
+  const { t } = useI18n();
   const [text, setText] = useState(() => (draftKey ? getDraft(draftKey).text : ""));
   const [cursorPos, setCursorPos] = useState(0);
   const [attachments, setAttachments] = useState<ChatAttachment[]>(() =>
@@ -530,7 +535,7 @@ export function ChatComposer({
       builtin: "ZeroFlow 控制指令",
       provider: `运行时原生指令 · ${activeRuntime?.display_name ?? (selectedRuntimeId || "Runtime")}`,
       plugin: "插件扩展指令",
-      skill: "技能 (Skills)",
+      skill: "技能",
     };
     const grouped: Array<{
       category: SlashMenuCategory;
@@ -1163,7 +1168,7 @@ export function ChatComposer({
   const hasDraft = Boolean(selectedCommand || text.trim() || attachments.length > 0);
   const activeEffortDisplay =
     activeSupportedEfforts.length > 0
-      ? formatEffortDisplay(selectedEffort || "")
+      ? formatEffortDisplay(selectedEffort || "", t)
       : "";
   const modelButtonLabel =
     activeModelObj?.display_name ||
@@ -1556,9 +1561,9 @@ export function ChatComposer({
           {selectedCommand && (
             <span className="zf-composer-slash-token" title={selectedCommand.command}>
               {selectedCommand.category === "skill" ? (
-                <SquareCode size={15} strokeWidth={1.8} className="zf-composer-slash-token-icon" aria-hidden="true" />
+                <SquareCode size={15} strokeWidth={1.5} className="zf-composer-slash-token-icon" aria-hidden="true" />
               ) : (
-                <SquareTerminal size={15} strokeWidth={1.8} className="zf-composer-slash-token-icon" aria-hidden="true" />
+                <SquareTerminal size={15} strokeWidth={1.5} className="zf-composer-slash-token-icon" aria-hidden="true" />
               )}
               <span className="zf-composer-slash-token-label">
                 {selectedCommand.category === "skill" ? selectedCommand.name : selectedCommand.command}
@@ -1733,7 +1738,7 @@ export function ChatComposer({
                           ref={modelSearchRef}
                           type="text"
                           className="zf-mp3-search-input"
-                          placeholder="搜索模型..."
+                          placeholder={t("composer.searchModels")}
                           value={modelSearch}
                           onChange={(e) => setModelSearch(e.target.value)}
                         />
@@ -1821,7 +1826,7 @@ export function ChatComposer({
                     {/* Right Column: Reasoning / Thinking Effort List */}
                     <div className="zf-mp3-reasoning">
                       <div className="zf-mp3-reasoning-head">
-                        <span className="zf-mp3-reasoning-label">Reasoning</span>
+                        <span className="zf-mp3-reasoning-label">{t("composer.reasoning")}</span>
                         {inspectedEntry && (
                           <span
                             className="zf-mp3-reasoning-model"
@@ -1848,7 +1853,7 @@ export function ChatComposer({
                               }`.trim()}
                               onClick={() => handlePickReasoning("")}
                             >
-                              <span>Default</span>
+                              <span>{t("effort.default")}</span>
                               {isInspectedSelected && !selectedEffort && (
                                 <Check size={14} className="zf-mp3-effort-check" />
                               )}
@@ -1868,7 +1873,7 @@ export function ChatComposer({
                                   }`.trim()}
                                   onClick={() => handlePickReasoning(eff)}
                                 >
-                                  <span>{formatEffortDisplay(eff)}</span>
+                                  <span>{formatEffortDisplay(eff, t)}</span>
                                   {effSelected && (
                                     <Check size={14} className="zf-mp3-effort-check" />
                                   )}
@@ -1911,7 +1916,7 @@ export function ChatComposer({
                         }}
                       >
                         <Settings2 size={13} />
-                        <span>管理运行时</span>
+                        <span>{t("composer.manageRuntimes")}</span>
                         <ChevronRight size={13} />
                       </button>
                     )}

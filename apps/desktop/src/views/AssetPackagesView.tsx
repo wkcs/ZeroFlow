@@ -733,7 +733,6 @@ export function AssetPackagesView({
         open={importModalOpen}
         onClose={() => setImportModalOpen(false)}
         title={t("assets.packagesImport")}
-        subtitle="支持 .zfw 资产包文件或包含 zfw.toml 的本地目录"
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <Button
@@ -810,7 +809,6 @@ export function AssetPackagesView({
         open={exportModalOpen}
         onClose={() => !busy && setExportModalOpen(false)}
         title="打包导出"
-        subtitle="导出为自包含的 .zfw 文件，可在任意 ZeroFlow 实例离线导入"
         size="lg"
         footer={
           <>

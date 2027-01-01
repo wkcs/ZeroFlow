@@ -59,6 +59,20 @@ interface Props {
   onHostChange?: (hostId: HostId) => void;
 }
 
+const EFFORT_LABELS: Record<string, string> = {
+  minimal: "极简",
+  low: "轻量",
+  medium: "均衡",
+  high: "深入",
+  xhigh: "极深",
+  max: "最高",
+  ultra: "超深",
+};
+
+function formatEffortLabel(level: string): string {
+  return EFFORT_LABELS[level.trim().toLowerCase()] ?? level;
+}
+
 const STATUS_META: Record<
   RuntimeStatus,
   { label: string; variant: "ok" | "warn" | "err" | "neutral" }
@@ -437,7 +451,7 @@ export function RuntimesView({
               <EmptyState
                 icon={<Cpu size={18} strokeWidth={1.5} />}
                 title={remoteLoading ? "正在读取远端运行时…" : "未检测到可用运行时"}
-                description="支持 Claude Code、Codex、OpenCode、Antigravity、Qoder、CodeBuddy、Pi、Grok Build 与 DeepSeek Harness (dsh)。"
+                description="点击扫描检测已安装的 CLI 运行时"
                 action={
                   <Button
                     variant="primary"
@@ -472,8 +486,8 @@ export function RuntimesView({
                     leading={<RuntimeBrandIcon runtimeId={rt.runtime_id} size={15} />}
                     title={rt.display_name}
                     subtitle={
-                      <span className="zf-mono">
-                        {rt.runtime_id} · {rt.scan?.cli_version ?? "-"} · {modelCount} 模型
+                      <span className="zf-mono" title={rt.runtime_id}>
+                        {rt.scan?.cli_version ?? "-"} · {modelCount} 模型
                       </span>
                     }
                     trailing={
@@ -529,8 +543,8 @@ export function RuntimesView({
                             {defaultModelLabel}
                           </Badge>
                           {rt.default_reasoning_effort && (
-                            <Badge variant="neutral" mono>
-                              {rt.default_reasoning_effort}
+                            <Badge variant="neutral" title={rt.default_reasoning_effort}>
+                              {formatEffortLabel(rt.default_reasoning_effort)}
                             </Badge>
                           )}
                         </>
@@ -548,7 +562,7 @@ export function RuntimesView({
             <>
               <PanelHeader
                 icon={<RuntimeBrandIcon runtimeId={selected.runtime_id} size={15} />}
-                title={`${selected.display_name} (${selected.runtime_id})`}
+                title={selected.display_name}
                 actions={
                   <Badge variant={STATUS_META[selected.status].variant} dot>
                     {STATUS_META[selected.status].label}
@@ -715,7 +729,7 @@ export function RuntimesView({
                         <option value="">未指定</option>
                         {realModels.map((m) => (
                           <option key={m.id} value={m.id}>
-                            {m.display_name} ({m.id})
+                            {m.display_name}
                           </option>
                         ))}
                       </Select>
@@ -733,7 +747,7 @@ export function RuntimesView({
                         <option value="">默认</option>
                         {effortChoices.map((lvl) => (
                           <option key={lvl} value={lvl}>
-                            {lvl}
+                            {formatEffortLabel(lvl)}
                           </option>
                         ))}
                       </Select>

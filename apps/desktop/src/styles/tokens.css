@@ -207,6 +207,16 @@
   --zf-unread-bg: #d94136;
   --zf-unread-fg: #ffffff;
 
+  /* 实心语义底前景、窗口关闭态、灯箱与品牌专属令牌（集中于 tokens.css，避免散落硬编码 #hex） */
+  --zf-on-solid: #ffffff;
+  --zf-switch-thumb-on: #ffffff;
+  --zf-win-close-bg: #e81123;
+  --zf-win-close-active-bg: #c50f1f;
+  --zf-lightbox-fg: #f8fafc;
+  --zf-lightbox-fg-muted: #f1f5f9;
+  --zf-doc-paper-bg: #ffffff;
+  --zf-brand-claude: #d97757;
+
   /* 用量图表语义令牌（暗色：低饱和高辨识，适配全部 5 套主题） */
   --zf-chart-series-1: #6398e8;
   --zf-chart-series-2: #9d89d6;
@@ -320,6 +330,16 @@
   --zf-chat-mention-me-fg: #a82c24;
   --zf-unread-bg: #dc3f3a;
   --zf-unread-fg: #ffffff;
+
+  /* 实心语义底前景、窗口关闭态、灯箱与品牌专属令牌（集中于 tokens.css，避免散落硬编码 #hex） */
+  --zf-on-solid: #ffffff;
+  --zf-switch-thumb-on: #ffffff;
+  --zf-win-close-bg: #e81123;
+  --zf-win-close-active-bg: #c50f1f;
+  --zf-lightbox-fg: #f8fafc;
+  --zf-lightbox-fg-muted: #f1f5f9;
+  --zf-doc-paper-bg: #ffffff;
+  --zf-brand-claude: #d97757;
 
   /* 用量图表语义令牌（亮色：低饱和高辨识，适配全部 5 套主题） */
   --zf-chart-series-1: #3b73c4;

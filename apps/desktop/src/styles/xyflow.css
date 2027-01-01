@@ -54,7 +54,7 @@
 .zf-topo-scope-orch-btn:hover {
   border-color: var(--zf-info);
   background: var(--zf-info);
-  color: #ffffff;
+  color: var(--zf-on-solid);
 }
 
 .zf-topo-scope-orch-btn.is-active {
@@ -64,9 +64,9 @@
 }
 
 .zf-topo-orch-btn.is-active {
-  border-color: var(--zf-accent);
-  background: var(--zf-accent);
-  color: var(--zf-accent-fg);
+  border-color: var(--zf-border-default);
+  background: var(--zf-bg-active);
+  color: var(--zf-text-primary);
 }
 
 .zf-topo-canvas-host {
@@ -195,20 +195,29 @@
 }
 
 .zf-studio-canvas .react-flow__handle {
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
   background: var(--zf-bg-surface);
-  border: 2px solid var(--zf-accent);
+  border: 1.5px solid var(--zf-border-strong);
   transition: box-shadow var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
     background-color var(--zf-duration-fast) var(--zf-ease);
 }
 
+.zf-studio-canvas .zf-flow-node:hover .react-flow__handle,
+.zf-studio-canvas .zf-flow-node.is-selected .react-flow__handle,
+.zf-studio-canvas .zf-studio-control-node:hover .react-flow__handle,
+.zf-studio-canvas .zf-studio-control-node.is-selected .react-flow__handle {
+  border-color: var(--zf-accent);
+}
+
 .zf-studio-canvas .react-flow__handle:hover {
+  border-color: var(--zf-accent);
   box-shadow: 0 0 0 3px var(--zf-accent-soft);
 }
 
 .zf-studio-canvas .react-flow__handle.is-in {
-  border-color: var(--zf-edge-idle);
+  border-color: var(--zf-border-strong);
 }
 
 .zf-studio-canvas .zf-flow-node.is-selected > .react-flow__handle.is-in,
@@ -223,8 +232,10 @@
   top: -1px;
 }
 
+.zf-studio-canvas .zf-flow-node > .react-flow__handle-bottom,
 .zf-studio-canvas .zf-studio-control-node > .react-flow__handle-bottom,
 .zf-studio-canvas .zf-studio-port-item > .react-flow__handle-bottom,
+.zf-topo-canvas .zf-flow-node > .react-flow__handle-bottom,
 .zf-topo-canvas .zf-topo-control-node > .react-flow__handle-bottom,
 .zf-topo-canvas .zf-studio-port-item > .react-flow__handle-bottom {
   bottom: -1px;
@@ -361,16 +372,20 @@
   overflow: hidden;
 }
 
+.zf-studio-canvas .react-flow__minimap.zf-studio-minimap {
+  margin: 0 14px 66px 0;
+}
+
 .zf-topo-canvas .react-flow__handle {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   background: var(--zf-bg-surface);
-  border: 2px solid var(--zf-edge-idle);
-  opacity: 0.95;
+  border: 1.5px solid var(--zf-border-strong);
+  opacity: 0.9;
 }
 
 .zf-topo-canvas .react-flow__handle.is-next {
-  border-color: var(--zf-accent);
+  border-color: var(--zf-border-strong);
 }
 
 /* Flowing Animated Arrow Edges */
@@ -662,26 +677,27 @@
   padding-top: 2px;
 }
 
-/* Custom Studio Node Card：视觉由统一 Card 控件提供，此处只保留布局与状态覆盖 */
+/* Custom Studio Node Card：沉静建筑制图纸感，克制发丝线 + 留白层次 */
 .zf-flow-node {
   position: relative;
-  min-width: 228px;
+  min-width: 240px;
   max-width: 420px;
   display: flex;
   flex-direction: column;
+  border-radius: var(--zf-radius-lg);
+  box-shadow: var(--zf-shadow-card);
 }
 
 .zf-flow-node-body {
-  padding: 10px 12px 8px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .zf-flow-node.is-dynamic {
   border-style: dashed;
   border-color: var(--zf-dynamic-border);
-  background: var(--zf-bg-elevated);
 }
 
 .zf-flow-node.is-selected {
@@ -695,32 +711,47 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 18px;
 }
 
 .zf-flow-node-top-left {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
   min-width: 0;
-  flex-wrap: wrap;
 }
 
 .zf-flow-node-order {
   font-family: var(--zf-font-mono);
   font-size: var(--zf-text-2xs);
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: var(--zf-radius-xs);
-  background: var(--zf-bg-inset);
-  border: 1px solid var(--zf-border-subtle);
-  color: var(--zf-text-muted);
+  font-weight: 500;
+  color: var(--zf-text-faint);
+  line-height: 1;
+}
+
+.zf-node-kind-cue {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.zf-node-kind-cue.is-workflow {
+  color: var(--zf-info-fg);
+}
+
+.zf-node-kind-cue.is-dynamic {
+  color: var(--zf-dynamic-fg);
 }
 
 .zf-flow-node-title {
-  font-size: var(--zf-text-base);
+  font-size: var(--zf-text-sm);
   font-weight: 600;
   color: var(--zf-text-primary);
-  line-height: 1.3;
+  line-height: 1.35;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -731,7 +762,6 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-family: var(--zf-font-mono);
   font-size: var(--zf-text-2xs);
   color: var(--zf-text-muted);
 }
@@ -740,6 +770,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--zf-text-faint);
 }
 
 .zf-flow-node-badges {
@@ -759,60 +790,131 @@
 .zf-studio-node-agent-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--zf-text-secondary);
   font-family: var(--zf-font-sans);
-  font-size: 11px;
-  font-weight: 500;
+  font-size: var(--zf-text-xs);
+  font-weight: 400;
 }
 
-.zf-studio-node-indicators {
+.zf-studio-node-agent-chip > svg {
+  color: var(--zf-text-faint);
+  flex-shrink: 0;
+}
+
+/* 轻声配置信号行：替代满卡片小胶囊 */
+.zf-node-cue-line {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 4px;
-  padding-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--zf-border-subtle);
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.zf-studio-node-ind {
+.zf-node-cue {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: var(--zf-radius-xs);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-inset);
-  color: var(--zf-text-muted);
-  font-size: var(--zf-text-2xs);
+  gap: 4px;
   font-weight: 500;
-  line-height: 1;
 }
 
-.zf-studio-node-ind.is-warn {
-  border-color: var(--zf-warn-border);
-  background: var(--zf-warn-soft);
+.zf-node-cue-sep {
+  color: var(--zf-text-faint);
+}
+
+.zf-node-cue.is-muted {
+  color: var(--zf-text-muted);
+}
+
+.zf-node-cue.is-warn {
   color: var(--zf-warn-fg);
 }
 
-.zf-studio-node-ind.is-info {
-  border-color: var(--zf-info-border);
-  background: var(--zf-info-soft);
+.zf-node-cue.is-info {
   color: var(--zf-info-fg);
 }
 
-.zf-studio-node-ind.is-err {
-  border-color: var(--zf-err-border);
-  background: var(--zf-err-soft);
+.zf-node-cue.is-err {
   color: var(--zf-err-fg);
 }
 
 .zf-flow-node.is-workflow {
-  border-color: var(--zf-info-border);
+  border-color: var(--zf-border-default);
+}
+
+/* 运行态节点状态内联指标（标志细节：6px 柔和外环实时状态点） */
+.zf-topo-status-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  color: var(--zf-text-muted);
+  white-space: nowrap;
+}
+
+.zf-topo-status-inline.is-info {
+  color: var(--zf-info-fg);
+}
+
+.zf-topo-status-inline.is-warn {
+  color: var(--zf-warn-fg);
+}
+
+.zf-topo-status-inline.is-err {
+  color: var(--zf-err-fg);
+}
+
+.zf-topo-status-inline.is-dynamic {
+  color: var(--zf-dynamic-fg);
+}
+
+.zf-node-status-dot,
+.zf-node-control-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--zf-text-faint);
+}
+
+.zf-node-status-dot.is-info,
+.zf-node-control-dot.is-start {
+  background: var(--zf-info);
+  box-shadow: 0 0 0 2px var(--zf-info-soft);
+}
+
+.zf-node-status-dot.is-warn {
+  background: var(--zf-warn);
+  box-shadow: 0 0 0 2px var(--zf-warn-soft);
+}
+
+.zf-node-status-dot.is-ok,
+.zf-node-control-dot.is-end {
+  background: var(--zf-ok);
+}
+
+.zf-node-status-dot.is-err {
+  background: var(--zf-err);
+  box-shadow: 0 0 0 2px var(--zf-err-soft);
+}
+
+.zf-node-status-dot.is-dynamic {
+  background: var(--zf-dynamic);
+  box-shadow: 0 0 0 2px var(--zf-dynamic-soft);
+}
+
+.zf-node-status-dot.is-live {
+  animation: zf-pulse 1.6s ease-in-out infinite;
 }
 
 /* Topology Live Status Overrides on Editor-Style Node Cards */
@@ -824,16 +926,16 @@
 }
 
 .zf-flow-node.zf-topo-studio-node .zf-flow-node-top {
-  flex-wrap: wrap;
-  row-gap: 4px;
-  min-height: 22px;
-  gap: 6px;
+  flex-wrap: nowrap;
+  min-height: 20px;
+  gap: 4px;
 }
 
 .zf-flow-node.zf-topo-studio-node .zf-flow-node-top-left {
   flex-wrap: nowrap;
   overflow: hidden;
   min-width: 0;
+  gap: 6px;
 }
 
 .zf-flow-node.zf-topo-studio-node .zf-flow-node-meta {
@@ -856,7 +958,7 @@
 }
 
 .zf-flow-node.zf-topo-studio-node.is-completed {
-  border-color: var(--zf-ok-border);
+  border-color: var(--zf-border-default);
 }
 
 .zf-flow-node.zf-topo-studio-node.is-failed {
@@ -876,7 +978,7 @@
 .zf-topo-node-top-right {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   margin-left: auto;
   flex-shrink: 0;
 }
@@ -899,36 +1001,36 @@
 
 .zf-topo-stop-btn:hover {
   background: var(--zf-err);
-  color: #ffffff;
+  color: var(--zf-on-solid);
 }
 
-/* Studio Control Nodes (start / end)：视觉由统一 Card 控件提供，此处只保留布局 */
+/* Studio Control Nodes (start / end)：轻盈胶囊 + 6px 状态点 */
 .zf-studio-control-node {
   position: relative;
   min-width: 88px;
-  height: 34px;
-  padding: 0 20px;
+  height: 32px;
+  padding: 0 16px;
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 7px;
   cursor: pointer;
 }
 
 .zf-studio-control-node:hover {
-  border-color: var(--zf-accent-border);
+  border-color: var(--zf-border-strong);
 }
 
 .zf-studio-control-title {
   font-size: var(--zf-text-xs);
-  font-weight: 600;
-  letter-spacing: 0.02em;
+  font-weight: 500;
   line-height: 1;
 }
 
 .zf-topo-control-node {
-  width: 168px;
-  height: 36px;
-  padding: 0 12px;
+  width: 140px;
+  height: 34px;
+  padding: 0 14px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -942,17 +1044,14 @@
 }
 
 .zf-studio-control-node.is-start,
-.zf-topo-control-node.is-start {
-  border-color: var(--zf-info-border);
-}
-
+.zf-topo-control-node.is-start,
 .zf-studio-control-node.is-end,
 .zf-topo-control-node.is-end {
-  border-color: var(--zf-ok-border);
+  border-color: var(--zf-border-default);
 }
 
 .zf-topo-control-node.is-completed {
-  background: var(--zf-ok-soft);
+  background: var(--zf-bg-surface);
 }
 
 .zf-topo-control-node.is-running {
@@ -964,9 +1063,9 @@
 .zf-topo-control-inner {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   font-size: var(--zf-text-xs);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .zf-control-icon.is-start {
@@ -985,9 +1084,9 @@
   align-items: center;
   justify-content: center;
   border-radius: var(--zf-radius-xs);
-  border: 1px solid var(--zf-info-border);
-  background: var(--zf-info-soft);
-  color: var(--zf-info-fg);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-muted);
   cursor: pointer;
   flex-shrink: 0;
   transition: border-color var(--zf-duration-fast) var(--zf-ease),
@@ -996,16 +1095,16 @@
 }
 
 .zf-studio-subflow-icon-btn:hover {
-  border-color: var(--zf-info);
-  background: var(--zf-info);
-  color: #ffffff;
+  border-color: var(--zf-border-subtle);
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
 }
 
 .zf-studio-ports-row {
   display: flex;
   align-items: stretch;
   padding: 0 6px;
-  border-top: 1px dashed var(--zf-border-subtle);
+  border-top: 1px solid var(--zf-border-subtle);
 }
 
 .zf-studio-port-item {
@@ -1015,19 +1114,19 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 7px 6px 12px;
+  padding: 6px 6px 10px;
 }
 
 .zf-studio-port-chip {
   font-size: var(--zf-text-2xs);
   font-family: var(--zf-font-sans);
   font-weight: 500;
-  line-height: 1.2;
-  padding: 2px 7px;
+  line-height: 1.25;
+  padding: 1px 4px;
   border-radius: var(--zf-radius-xs);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-inset);
-  color: var(--zf-text-secondary);
+  border: none;
+  background: transparent;
+  color: var(--zf-text-muted);
   white-space: nowrap;
   max-width: 100%;
   overflow: hidden;
@@ -1035,8 +1134,6 @@
 }
 
 .zf-studio-port-chip.is-error {
-  border-color: var(--zf-err-border);
-  background: var(--zf-err-soft);
   color: var(--zf-err-fg);
 }
 
@@ -1281,7 +1378,7 @@
 .zf-studio-subflow-icon-btn.is-dynamic:hover {
   border-color: var(--zf-dynamic);
   background: var(--zf-dynamic);
-  color: #ffffff;
+  color: var(--zf-on-solid);
 }
 
 .zf-flow-node.zf-topo-studio-node.is-template-preview {
@@ -1350,22 +1447,23 @@
   flex-wrap: wrap;
 }
 
-/* Topology Node Interactive Agent Chip */
+/* Topology Node Interactive Agent Chip：静默无框，悬停浮现柔底 */
 .zf-topo-agent-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  max-width: 62%;
+  gap: 5px;
+  max-width: 64%;
   min-width: 0;
-  height: 20px;
+  height: 22px;
   padding: 0 6px;
+  margin-left: -6px;
   border-radius: var(--zf-radius-xs);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-inset);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--zf-text-secondary);
   font-family: var(--zf-font-sans);
-  font-size: var(--zf-text-2xs);
-  font-weight: 500;
+  font-size: var(--zf-text-xs);
+  font-weight: 400;
   line-height: 1;
   cursor: pointer;
   transition: border-color var(--zf-duration-fast) var(--zf-ease),
@@ -1374,14 +1472,12 @@
 }
 
 .zf-topo-agent-btn:hover {
-  border-color: var(--zf-accent-border, var(--zf-accent));
-  background: var(--zf-accent-soft);
+  background: var(--zf-bg-hover);
   color: var(--zf-text-primary);
 }
 
 .zf-topo-agent-btn.is-active {
-  border-color: var(--zf-accent);
-  background: var(--zf-accent-soft);
+  background: var(--zf-bg-active);
   color: var(--zf-text-primary);
 }
 
@@ -1644,7 +1740,7 @@
 
 .zf-ghost-trigger-pill:hover {
   background: var(--zf-dynamic);
-  color: #ffffff;
+  color: var(--zf-on-solid);
 }
 
 /* 展开计划审批编辑器 (PlanGate Editor) */
@@ -1713,6 +1809,8 @@
 
 .zf-ghost-canvas-wrap {
   position: relative;
+  display: flex;
+  flex-direction: column;
   min-height: 380px;
   border-radius: var(--zf-radius-lg);
   border: 1px dashed var(--zf-dynamic-border);
@@ -1720,23 +1818,24 @@
   overflow: hidden;
 }
 
+.zf-ghost-canvas-inner {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 344px;
+}
+
 .zf-ghost-canvas-wrap .react-flow__attribution {
   display: none;
 }
 
 .zf-ghost-canvas-hint {
-  position: absolute;
-  left: 10px;
-  bottom: 10px;
-  z-index: 5;
-  padding: 4px 10px;
-  border-radius: var(--zf-radius-pill);
-  border: 1px solid var(--zf-border-subtle);
+  flex-shrink: 0;
+  padding: 6px 12px;
+  border-top: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-surface);
   color: var(--zf-text-muted);
-  font-size: 11px;
-  pointer-events: none;
-  box-shadow: var(--zf-shadow-sm);
+  font-size: var(--zf-text-2xs);
+  line-height: 1.4;
 }
 
 .zf-ghost-node {
@@ -1917,8 +2016,14 @@
   gap: 2px;
   padding: 6px 0 6px 6px;
   border-top: none;
-  border-left: 1px dashed var(--zf-border-subtle);
+  border-left: 1px solid var(--zf-border-subtle);
   flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zf-node-status-dot.is-live {
+    animation: none;
+  }
 }
 
 .zf-flow-node.is-dir-lr .zf-studio-port-item {
@@ -1934,6 +2039,8 @@
   top: 50%;
 }
 
+.zf-studio-canvas .zf-flow-node.is-dir-lr > .react-flow__handle-right,
+.zf-topo-canvas .zf-flow-node.is-dir-lr > .react-flow__handle-right,
 .zf-studio-canvas .zf-studio-control-node.is-dir-lr > .react-flow__handle-right,
 .zf-topo-canvas .zf-topo-control-node.is-dir-lr > .react-flow__handle-right,
 .zf-studio-canvas .zf-flow-node.is-dir-lr .zf-studio-port-item > .react-flow__handle-right,

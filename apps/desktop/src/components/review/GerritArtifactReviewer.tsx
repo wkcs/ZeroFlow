@@ -15,6 +15,7 @@ import {
   RotateCcw,
   Trash2,
 } from "lucide-react";
+import { formatModCombo, matchesModKey } from "../../platform";
 import type { DraftInlineComment, InlineCommentThread } from "../../types";
 import { highlightLineToHtml, inferHighlightLanguage } from "../../utils/highlight";
 import { isImeKeyEvent } from "../../utils/ime";
@@ -558,22 +559,22 @@ export function GerritArtifactReviewer({
                 setComposerSeverity(e.target.value as "blocker" | "suggestion" | "info")
               }
             >
-              <option value="blocker">Blocker（阻塞）</option>
-              <option value="suggestion">Suggestion（建议）</option>
-              <option value="info">Info（备注）</option>
+              <option value="blocker">阻塞</option>
+              <option value="suggestion">建议</option>
+              <option value="info">备注</option>
             </Select>
           </div>
-          <span className="zf-gerrit-kbd-tip">⌘ Enter 暂存 · Esc 取消</span>
+          <span className="zf-gerrit-kbd-tip">{formatModCombo("Enter")} 暂存 · Esc 取消</span>
         </div>
         <Textarea
           autoFocus
           rows={3}
-          placeholder="输入针对此处原文的审阅批注或修改建议…"
+          placeholder="输入审阅批注…"
           value={composerBody}
           onChange={(e) => setComposerBody(e.target.value)}
           onKeyDown={(e) => {
             if (isImeKeyEvent(e)) return;
-            if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+            if (matchesModKey(e) && e.key === "Enter") {
               e.preventDefault();
               submitDraft();
             } else if (e.key === "Escape") {
@@ -685,13 +686,13 @@ export function GerritArtifactReviewer({
             <Textarea
               autoFocus
               rows={2}
-              placeholder="输入行内回复（⌘ Enter 发送，Esc 取消）…"
+              placeholder={`输入回复（${formatModCombo("Enter")} 发送）`}
               value={replyBody}
               disabled={replySubmitting}
               onChange={(e) => setReplyBody(e.target.value)}
               onKeyDown={(e) => {
                 if (isImeKeyEvent(e)) return;
-                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                if (matchesModKey(e) && e.key === "Enter") {
                   e.preventDefault();
                   void submitReply(t.thread_id);
                 } else if (e.key === "Escape") {
@@ -798,7 +799,7 @@ export function GerritArtifactReviewer({
               onChange={(e) => setEditingDraftBody(e.target.value)}
               onKeyDown={(e) => {
                 if (isImeKeyEvent(e)) return;
-                if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && editingDraftBody.trim()) {
+                if (matchesModKey(e) && e.key === "Enter" && editingDraftBody.trim()) {
                   e.preventDefault();
                   onEditDraft(draftIdx, {
                     ...d,
@@ -932,7 +933,7 @@ export function GerritArtifactReviewer({
                   aria-label={`在 ${lineTitle} 添加批注`}
                   onClick={() => openComposer(meta.lineStart, meta.lineEnd, "new", meta.rawText)}
                 >
-                  <Plus size={12} strokeWidth={1.75} />
+                  <Plus size={12} strokeWidth={1.5} />
                 </button>
               )}
               {count > 0 && (

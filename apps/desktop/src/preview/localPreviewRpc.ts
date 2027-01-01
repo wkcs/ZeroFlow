@@ -125,6 +125,22 @@ export const localPreviewRpcDelegate: LocalRpcDelegate = async (method, params) 
       );
     case "list_artifacts":
       return mockBackend.listArtifacts(String(params.flow_id ?? ""));
+    case "get_artifact_diff":
+      return mockBackend.getArtifactDiff();
+    case "get_artifact_content":
+      return mockBackend.getArtifactContent(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? ""),
+        String(params.artifact_key ?? ""),
+        typeof params.version === "number" ? params.version : undefined
+      );
+    case "get_artifact_preview":
+      return mockBackend.getArtifactPreview(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? ""),
+        String(params.artifact_key ?? ""),
+        typeof params.version === "number" ? params.version : undefined
+      );
     case "list_approvals":
       return mockBackend.listApprovals(
         typeof params.flow_id === "string" ? params.flow_id : undefined
@@ -134,6 +150,31 @@ export const localPreviewRpcDelegate: LocalRpcDelegate = async (method, params) 
         String(params.workspace_id ?? ""),
         String(params.approval_id ?? ""),
         params.verdict as ApprovalVerdict
+      );
+    case "list_review_threads":
+      return mockBackend.listReviewThreads(
+        String(params.flow_id ?? ""),
+        typeof params.artifact_key === "string" ? params.artifact_key : undefined
+      );
+    case "resolve_review_thread":
+      return mockBackend.resolveReviewThread(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? ""),
+        String(params.thread_id ?? "")
+      );
+    case "reopen_review_thread":
+      return mockBackend.reopenReviewThread(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? ""),
+        String(params.thread_id ?? "")
+      );
+    case "reply_review_thread":
+      return mockBackend.replyReviewThread(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? ""),
+        String(params.thread_id ?? ""),
+        String(params.body ?? ""),
+        typeof params.author === "string" ? params.author : "human"
       );
     case "fs_list_dir":
       return mockBackend.fsListDir(

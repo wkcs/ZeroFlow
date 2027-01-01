@@ -178,7 +178,7 @@ export function WorktreeSessionBadge({
         }}
       >
         {worktreeState === "preparing" ? (
-          <Loader2 size={12} strokeWidth={1.75} className="zf-spin" aria-hidden="true" />
+          <Loader2 size={12} strokeWidth={1.5} className="zf-spin" aria-hidden="true" />
         ) : (
           <GitBranch size={12} strokeWidth={1.5} aria-hidden="true" />
         )}
@@ -324,7 +324,7 @@ export function WorktreeSessionBadge({
                 aria-label="复制路径"
                 onClick={() => void handleCopyPath()}
               >
-                {copied ? <Check size={12} strokeWidth={1.75} /> : <Copy size={12} strokeWidth={1.5} />}
+                {copied ? <Check size={12} strokeWidth={1.5} /> : <Copy size={12} strokeWidth={1.5} />}
               </Button>
               <Button
                 variant="ghost"
@@ -544,7 +544,7 @@ export function WorktreeSessionBanner({
       >
         <NoticeBanner
           tone="info"
-          icon={<Loader2 size={14} strokeWidth={1.75} className="zf-spin" />}
+          icon={<Loader2 size={14} strokeWidth={1.5} className="zf-spin" />}
           action={
             <Button
               variant="ghost"

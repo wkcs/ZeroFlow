@@ -102,7 +102,7 @@ export function HorizontalScrollStrip({
           title="向左滚动"
           onClick={() => scrollBy(-scrollStep)}
         >
-          <ChevronLeft size={13} strokeWidth={1.8} />
+          <ChevronLeft size={13} strokeWidth={1.5} />
         </button>
       )}
 
@@ -122,7 +122,7 @@ export function HorizontalScrollStrip({
           title="向右滚动"
           onClick={() => scrollBy(scrollStep)}
         >
-          <ChevronRight size={13} strokeWidth={1.8} />
+          <ChevronRight size={13} strokeWidth={1.5} />
         </button>
       )}
     </div>

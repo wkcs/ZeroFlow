@@ -108,7 +108,7 @@ export function AssetPickerList({
             onClick={() => setOpen((prev) => !prev)}
             aria-expanded={open}
           >
-            <Plus size={14} strokeWidth={1.6} /> {resolvedAddLabel}
+            <Plus size={14} strokeWidth={1.5} /> {resolvedAddLabel}
           </Button>
         )}
       </div>
@@ -128,7 +128,7 @@ export function AssetPickerList({
         className="zf-dropdown-panel"
       >
         <div className="zf-dropdown-search">
-          <Search size={13} strokeWidth={1.6} className="zf-dropdown-search-icon" />
+          <Search size={13} strokeWidth={1.5} className="zf-dropdown-search-icon" />
           <input
             ref={searchRef}
             type="text"
@@ -156,9 +156,9 @@ export function AssetPickerList({
                 >
                   <span className="zf-asset-picker-check">
                     {item.locked ? (
-                      <Lock size={12} strokeWidth={1.6} />
+                      <Lock size={12} strokeWidth={1.5} />
                     ) : checked ? (
-                      <Check size={14} strokeWidth={1.6} />
+                      <Check size={14} strokeWidth={1.5} />
                     ) : null}
                   </span>
                   <span className="zf-asset-picker-option-main">
@@ -196,7 +196,7 @@ export function AssetPickerList({
               </div>
               {item.locked ? (
                 <span className="zf-asset-picker-lock" title="Locked">
-                  <Lock size={12} strokeWidth={1.6} />
+                  <Lock size={12} strokeWidth={1.5} />
                 </span>
               ) : (
                 !disabled && (
@@ -206,7 +206,7 @@ export function AssetPickerList({
                     aria-label={`Remove ${item.name}`}
                     onClick={() => removeItem(item)}
                   >
-                    <X size={14} strokeWidth={1.6} />
+                    <X size={14} strokeWidth={1.5} />
                   </button>
                 )
               )}

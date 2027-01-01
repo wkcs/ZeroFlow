@@ -1,0 +1,456 @@
+/* ==========================================================================
+   Worktree 弹窗、审计与演化视图、全局弹窗防挤压与下拉宽度精修
+   ========================================================================== */
+
+/* 下拉面板随内容自然展开（下限由 Popover minWidth = triggerWidth 保证） */
+.zf-dropdown-panel {
+  width: max-content;
+}
+
+.zf-dropdown-option-meta {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 弹窗滚动区直接子项禁止 flex 压缩，溢出时正常滚动而非裁切为半行 */
+.zf-modal-body > * {
+  flex-shrink: 0;
+}
+
+/* --- Worktree 移除弹窗 (.zf-wt-remove-*) --- */
+.zf-wt-remove-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overscroll-behavior: contain;
+}
+
+.zf-wt-remove-dialog > * {
+  flex-shrink: 0;
+}
+
+.zf-wt-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+}
+
+.zf-wt-dialog-footer.is-end {
+  justify-content: flex-end;
+}
+
+.zf-wt-dialog-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.zf-wt-recover-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-well);
+}
+
+.zf-wt-recover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.zf-wt-recover-cmd {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.zf-wt-remove-target {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-well);
+}
+
+.zf-wt-remove-target-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.zf-wt-remove-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-primary);
+}
+
+.zf-wt-remove-base {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zf-wt-remove-path-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.zf-wt-remove-path {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.zf-wt-remove-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+  overflow: hidden;
+}
+
+.zf-wt-remove-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.zf-wt-remove-stat + .zf-wt-remove-stat {
+  border-left: 1px solid var(--zf-border-subtle);
+}
+
+.zf-wt-remove-stat-label {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-wt-remove-stat-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+  white-space: nowrap;
+}
+
+.zf-wt-remove-stat-val.is-warn {
+  color: var(--zf-warn-fg);
+}
+
+.zf-wt-remove-dirty-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.zf-wt-remove-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-wt-dirty-preview {
+  min-height: 44px;
+  max-height: 140px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.zf-wt-bound-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-warn-border);
+  background: var(--zf-warn-soft);
+}
+
+.zf-wt-bound-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  color: var(--zf-warn-fg);
+}
+
+.zf-wt-bound-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 120px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.zf-wt-bound-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--zf-radius-xs);
+  background: var(--zf-bg-surface);
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-primary);
+}
+
+.zf-wt-bound-row-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zf-wt-skeleton-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 0;
+}
+
+.zf-wt-skeleton-lg {
+  height: 60px;
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-well);
+}
+
+.zf-wt-skeleton-md {
+  height: 52px;
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-well);
+}
+
+/* --- 运维与度量 → 审计与演化 (.zf-audit-*) --- */
+.zf-audit-root {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.zf-audit-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-height: 32px;
+}
+
+.zf-audit-toolbar-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.zf-audit-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.zf-audit-replay-select {
+  max-width: 240px;
+}
+
+.zf-audit-toolbar-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--zf-border-subtle);
+  flex-shrink: 0;
+}
+
+.zf-audit-replay-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-well);
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-primary);
+}
+
+.zf-audit-replay-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.zf-audit-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: stretch;
+}
+
+.zf-audit-count {
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-audit-tags-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.zf-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.zf-audit-eval-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.zf-audit-eval-select {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.zf-audit-eval-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.zf-audit-empty {
+  padding: 20px 12px;
+}
+
+.zf-audit-meta-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-audit-trailing {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zf-audit-node-label {
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+}
+
+/* --- 设置弹窗精简布局补充 (.zf-settings-*) --- */
+.zf-settings-modal-header {
+  align-items: center;
+  padding: 16px 24px 12px;
+}
+
+.zf-settings-modal-scroll {
+  padding: 8px 24px 24px;
+}
+
+.zf-settings-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-well);
+}
+
+.zf-settings-strip-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-secondary);
+}
+
+.zf-settings-strip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.zf-settings-group-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.zf-settings-divider {
+  height: 1px;
+  background: var(--zf-border-subtle);
+}
+
+@media (max-width: 960px) {
+  .zf-audit-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .zf-wt-remove-stats {
+    grid-template-columns: 1fr;
+  }
+
+  .zf-wt-remove-stat + .zf-wt-remove-stat {
+    border-left: none;
+    border-top: 1px solid var(--zf-border-subtle);
+  }
+}

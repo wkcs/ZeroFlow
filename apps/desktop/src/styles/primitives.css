@@ -1963,7 +1963,7 @@ a.zf-card:focus-visible {
 }
 
 .zf-switch.is-tone-ok.is-checked .zf-switch-thumb {
-  background: #ffffff;
+  background: var(--zf-switch-thumb-on);
 }
 
 .zf-switch-row {
@@ -2926,7 +2926,7 @@ a.zf-card:focus-visible {
 
 .zf-win-ctrl-btn.is-close:hover {
   background: var(--zf-err);
-  color: #ffffff;
+  color: var(--zf-on-solid);
 }
 
 .zf-win-ctrl-btn:focus-visible {

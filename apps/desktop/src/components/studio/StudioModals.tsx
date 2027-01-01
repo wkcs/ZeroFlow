@@ -1,6 +1,7 @@
 import type { MutableRefObject } from "react";
 import { AlertTriangle, Lock, Play, Upload } from "lucide-react";
 import { LOCAL_HOST_ID, type HostId, type WorkspaceRecord } from "../../types";
+import { isImeKeyEvent } from "../../utils/ime";
 import { FlowLaunchForm } from "../flow/FlowLaunchForm";
 import {
   Button,
@@ -186,6 +187,7 @@ export function StudioModals(props: StudioModalsProps) {
             placeholder="新建工作流"
             onChange={(e) => onChangeNewWfName(e.target.value)}
             onKeyDown={(e) => {
+              if (isImeKeyEvent(e)) return;
               if (e.key === "Enter" && newWfIdValid) onCreateNewCanvas();
             }}
           />
@@ -207,6 +209,7 @@ export function StudioModals(props: StudioModalsProps) {
               placeholder="new-workflow"
               onChange={(e) => onChangeNewWfId(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeKeyEvent(e)) return;
                 if (e.key === "Enter" && newWfIdValid) onCreateNewCanvas();
               }}
             />
@@ -218,6 +221,7 @@ export function StudioModals(props: StudioModalsProps) {
               placeholder="1.0.0"
               onChange={(e) => onChangeNewWfVersion(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeKeyEvent(e)) return;
                 if (e.key === "Enter" && newWfIdValid) onCreateNewCanvas();
               }}
             />
@@ -281,9 +285,10 @@ export function StudioModals(props: StudioModalsProps) {
           <Input
             autoFocus
             value={renameWfName}
-            placeholder="例如：标准工程研发交付流 (自定义)"
+            placeholder="工作流名称"
             onChange={(e) => onChangeRenameWfName(e.target.value)}
             onKeyDown={(e) => {
+              if (isImeKeyEvent(e)) return;
               if (e.key === "Enter" && renameWfIdValid && isRenameTargetOnline && !publishing) {
                 onConfirmRenamePublish();
               }
@@ -310,6 +315,7 @@ export function StudioModals(props: StudioModalsProps) {
               placeholder="my-custom-workflow"
               onChange={(e) => onChangeRenameWfId(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeKeyEvent(e)) return;
                 if (e.key === "Enter" && renameWfIdValid && isRenameTargetOnline && !publishing) {
                   onConfirmRenamePublish();
                 }
@@ -323,6 +329,7 @@ export function StudioModals(props: StudioModalsProps) {
               placeholder="1.0.0"
               onChange={(e) => onChangeRenameWfVersion(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeKeyEvent(e)) return;
                 if (e.key === "Enter" && renameWfIdValid && isRenameTargetOnline && !publishing) {
                   onConfirmRenamePublish();
                 }
@@ -357,7 +364,6 @@ export function StudioModals(props: StudioModalsProps) {
           if (!publishing) onClosePublishTargetModal();
         }}
         title={`发布工作流 · ${docName || docId || "当前工作流"}`}
-        subtitle="将当前工作流与画布布局校验后发布至所选主机"
         size="md"
         footer={
           <>
@@ -465,7 +471,6 @@ export function StudioModals(props: StudioModalsProps) {
           if (!runningDraft) onCloseRunModal();
         }}
         title={`试跑草稿 · ${docName || docId || "当前工作流"}`}
-        subtitle="直接以当前画布草稿启动工作流实例，无需先发布到市场"
         size="md"
         footer={
           <>
@@ -512,18 +517,18 @@ export function StudioModals(props: StudioModalsProps) {
             <Select
               value={runWorkspaceId}
               disabled={runWsLoading || runTargetWorkspaces.length === 0}
-              onChange={(e) => onChangeRunWorkspaceId(e.target.value)}
-            >
-              {runTargetWorkspaces.length === 0 ? (
-                <option value="">暂无可用项目</option>
-              ) : (
-                runTargetWorkspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>
-                    {ws.name} ({ws.root_path})
-                  </option>
-                ))
-              )}
-            </Select>
+              onValueChange={onChangeRunWorkspaceId}
+              options={
+                runTargetWorkspaces.length === 0
+                  ? [{ value: "", label: "暂无可用项目" }]
+                  : runTargetWorkspaces.map((ws) => ({
+                      value: ws.id,
+                      label: ws.name,
+                      textLabel: `${ws.name} ${ws.root_path}`,
+                      meta: ws.root_path,
+                    }))
+              }
+            />
           </Field>
           <FlowLaunchForm
             workflowYaml={yamlText}

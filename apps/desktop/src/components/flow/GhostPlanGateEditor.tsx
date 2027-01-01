@@ -39,6 +39,10 @@ import { computeElkLayout } from "../studio/canvas/elkLayout";
 import type { Point } from "../studio/canvas/types";
 import { computeStudioLayout } from "../studio/studioLayout";
 import {
+  resolveModelDisplayInfo,
+  resolveRuntimeDisplayName,
+} from "../../utils/runtimeDisplay";
+import {
   Badge,
   Button,
   Card,
@@ -55,6 +59,9 @@ interface GhostTaskNodeData extends Record<string, unknown> {
   wave: number;
   selected: boolean;
   readOnly: boolean;
+  modelDisplayLabel: string | null;
+  modelDisplayTooltip: string | null;
+  modelDisplayMono: boolean;
   onSelect: (taskId: string) => void;
   onDelete: (taskId: string) => void;
 }
@@ -64,7 +71,18 @@ type GhostTaskNodeType = Node<GhostTaskNodeData, "ghostTask">;
 const GhostTaskNode = memo(function GhostTaskNode({
   data,
 }: NodeProps<GhostTaskNodeType>) {
-  const { task, index, wave, selected, readOnly, onSelect, onDelete } = data;
+  const {
+    task,
+    index,
+    wave,
+    selected,
+    readOnly,
+    modelDisplayLabel,
+    modelDisplayTooltip,
+    modelDisplayMono,
+    onSelect,
+    onDelete,
+  } = data;
   return (
     <Card
       variant="dashed"
@@ -111,9 +129,12 @@ const GhostTaskNode = memo(function GhostTaskNode({
         <span className="zf-ghost-meta-chip">
           <Bot size={10} /> {task.agent || "继承容器 Agent"}
         </span>
-        {(task.model || task.runtime) && (
-          <span className="zf-ghost-meta-chip is-accent zf-mono">
-            {task.model || task.runtime}
+        {modelDisplayLabel && (
+          <span
+            className={`zf-ghost-meta-chip is-accent ${modelDisplayMono ? "zf-mono" : ""}`.trim()}
+            title={modelDisplayTooltip ?? undefined}
+          >
+            {modelDisplayLabel}
           </span>
         )}
       </div>
@@ -368,15 +389,34 @@ function GhostPlanGateEditorInner({
             },
           selected: t.id === selectedTaskId,
           ...(old?.measured ? { measured: old.measured } : {}),
-          data: {
-            task: t,
-            index: idx,
-            wave: analysis.waves.get(t.id) ?? 0,
-            selected: t.id === selectedTaskId,
-            readOnly,
-            onSelect: setSelectedTaskId,
-            onDelete: handleDeleteTask,
-          },
+          data: (() => {
+            let modelDisplayLabel: string | null = null;
+            let modelDisplayTooltip: string | null = null;
+            let modelDisplayMono = false;
+            if (t.model) {
+              const info = resolveModelDisplayInfo(runtimeConfigs, t.runtime, t.model);
+              modelDisplayLabel = info.label;
+              modelDisplayTooltip = info.tooltip;
+              modelDisplayMono = !info.isFriendly;
+            } else if (t.runtime) {
+              const rtLabel = resolveRuntimeDisplayName(runtimeConfigs, t.runtime);
+              modelDisplayLabel = rtLabel;
+              modelDisplayTooltip = rtLabel !== t.runtime ? `${rtLabel} (${t.runtime})` : t.runtime;
+              modelDisplayMono = rtLabel === t.runtime;
+            }
+            return {
+              task: t,
+              index: idx,
+              wave: analysis.waves.get(t.id) ?? 0,
+              selected: t.id === selectedTaskId,
+              readOnly,
+              modelDisplayLabel,
+              modelDisplayTooltip,
+              modelDisplayMono,
+              onSelect: setSelectedTaskId,
+              onDelete: handleDeleteTask,
+            };
+          })(),
         };
       });
     });
@@ -597,32 +637,34 @@ function GhostPlanGateEditorInner({
       {/* 中部主体：左展开计划画布 + 右单任务配置器 */}
       <div className="zf-ghost-split">
         <div className="zf-ghost-canvas-wrap">
-          <ReactFlow
-            id="zf-ghost-plan-gate-flow"
-            nodes={rfNodes}
-            edges={rfEdges}
-            nodeTypes={GHOST_NODE_TYPES}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
-            onConnect={handleConnect}
-            onEdgeClick={handleEdgeClick}
-            fitView
-            fitViewOptions={{ padding: 0.2 }}
-            colorMode={resolvedMode}
-            minZoom={0.35}
-            maxZoom={1.5}
-          >
-            <Background
-              variant={BackgroundVariant.Dots}
-              gap={18}
-              size={1.2}
-              color="var(--zf-dynamic-border)"
-            />
-            <Controls showInteractive={false} />
-          </ReactFlow>
+          <div className="zf-ghost-canvas-inner">
+            <ReactFlow
+              id="zf-ghost-plan-gate-flow"
+              nodes={rfNodes}
+              edges={rfEdges}
+              nodeTypes={GHOST_NODE_TYPES}
+              onNodesChange={onNodesChange}
+              onEdgesChange={onEdgesChange}
+              onConnect={handleConnect}
+              onEdgeClick={handleEdgeClick}
+              fitView
+              fitViewOptions={{ padding: 0.28 }}
+              colorMode={resolvedMode}
+              minZoom={0.35}
+              maxZoom={1.5}
+            >
+              <Background
+                variant={BackgroundVariant.Dots}
+                gap={18}
+                size={1.2}
+                color="var(--zf-dynamic-border)"
+              />
+              <Controls showInteractive={false} />
+            </ReactFlow>
+          </div>
           {!readOnly && (
             <div className="zf-ghost-canvas-hint">
-              拖拽节点底端 → 顶端连线添加依赖 · 点击虚线边断开依赖 · 点击节点微调专属模型与指令
+              拖线加依赖 · 点边断依赖 · 点节点微调配置
             </div>
           )}
         </div>
@@ -635,7 +677,7 @@ function GhostPlanGateEditorInner({
                 <code className="zf-mono zf-text-2xs zf-text-muted">{selectedTask.id}</code>
               </div>
 
-              <Field label="子任务 ID（小写 slug）">
+              <Field label="子任务 ID">
                 <Input
                   value={selectedTask.id}
                   disabled={readOnly}
@@ -758,12 +800,12 @@ function GhostPlanGateEditorInner({
                 </div>
               </Field>
 
-              <Field label="任务补充简报 / 边界范围（可选）">
+              <Field label="任务补充简报（可选）">
                 <Textarea
                   rows={3}
                   disabled={readOnly}
                   value={selectedTask.brief ?? ""}
-                  placeholder="例如：只修改 crates/auth/**，需附带单测..."
+                  placeholder="补充范围或约束"
                   onChange={(e) =>
                     mutateSelectedTask((t) => ({
                       ...t,
@@ -775,7 +817,7 @@ function GhostPlanGateEditorInner({
             </>
           ) : (
             <div className="zf-text-xs zf-text-muted" style={{ padding: 12 }}>
-              点击左侧画布中的任意子任务节点，可调整其 ID、标题、依赖与专属模型。
+              选择左侧子任务节点进行配置
             </div>
           )}
         </Card>
@@ -786,7 +828,7 @@ function GhostPlanGateEditorInner({
         <div className="zf-ghost-footer">
           <Input
             value={decisionNote}
-            placeholder="可选备注（批准说明或打回重拆理由）..."
+            placeholder="评审备注（可选）"
             onChange={(e) => setDecisionNote(e.target.value)}
             style={{ flex: 1 }}
           />

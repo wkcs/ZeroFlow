@@ -21,6 +21,7 @@ import {
   Square,
 } from "lucide-react";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import {
   Badge,
   Button,
@@ -105,6 +106,7 @@ export function OpsConsoleView({
   onStartSessionInWorktree,
   onOpenProjectWorktreeConfig,
 }: Props) {
+  const { t } = useI18n();
   const { hosts, statuses, runtimeConfigsByHost, loaded: hostsLoaded } = useHostStore();
   const hasRemoteHosts = hosts.length > 0;
 
@@ -240,31 +242,31 @@ export function OpsConsoleView({
 
   const fedHostFilterOptions = useMemo(
     () => [
-      { value: "all", label: "全部主机" },
-      { value: LOCAL_HOST_ID, label: "本机" },
+      { value: "all", label: t("host.allHosts") },
+      { value: LOCAL_HOST_ID, label: t("host.local") },
       ...hosts.map((h) => {
         const st = statuses[h.id] ?? makeDisconnectedHostStatus(h.id);
         return {
           value: h.id,
-          label: st.phase === "connected" ? h.name : `${h.name}（离线）`,
+          label: st.phase === "connected" ? h.name : `${h.name} (${t("host.offline")})`,
         };
       }),
     ],
-    [hosts, statuses]
+    [hosts, statuses, t]
   );
 
   const scopeHostOptions = useMemo(
     () => [
-      { value: LOCAL_HOST_ID, label: "本机" },
+      { value: LOCAL_HOST_ID, label: t("host.local") },
       ...hosts.map((h) => {
         const st = statuses[h.id] ?? makeDisconnectedHostStatus(h.id);
         return {
           value: h.id,
-          label: st.phase === "connected" ? h.name : `${h.name}（离线）`,
+          label: st.phase === "connected" ? h.name : `${h.name} (${t("host.offline")})`,
         };
       }),
     ],
-    [hosts, statuses]
+    [hosts, statuses, t]
   );
 
   const filteredHealthEntries = useMemo(() => {
@@ -302,24 +304,24 @@ export function OpsConsoleView({
   const opsNavItems = [
     {
       value: "health" as const,
-      label: "运行健康",
+      label: t("ops.tabHealth"),
       icon: <Activity size={14} strokeWidth={1.5} />,
       count:
         filteredHealthEntries.length > 0 ? String(filteredHealthEntries.length) : undefined,
     },
     {
       value: "usage" as const,
-      label: "用量",
+      label: t("ops.tabMetrics"),
       icon: <BarChart3 size={14} strokeWidth={1.5} />,
     },
     {
       value: "worktrees" as const,
-      label: "Worktree",
+      label: t("ops.tabWorktrees"),
       icon: <GitBranch size={14} strokeWidth={1.5} />,
     },
     {
       value: "audit" as const,
-      label: "审计与演化",
+      label: t("ops.tabAudit"),
       icon: <ShieldAlert size={14} strokeWidth={1.5} />,
     },
   ];
@@ -357,8 +359,8 @@ export function OpsConsoleView({
           variant="ghost"
           size="icon"
           disabled={loadingHealth}
-          title="刷新（每 5 秒自动同步）"
-          aria-label="刷新"
+          title={t("ops.refreshAutoHint")}
+          aria-label={t("common.refresh")}
           onClick={() => void loadHealth()}
         >
           <RefreshCw size={14} strokeWidth={1.5} className={loadingHealth ? "zf-spin" : ""} />
@@ -368,14 +370,14 @@ export function OpsConsoleView({
   );
 
   return (
-    <Sheet className="zf-ops-sheet" ariaLabel="运维与度量">
+    <Sheet className="zf-ops-sheet" ariaLabel={t("nav.ops")}>
       <SheetHeader
         leadingSlot={leadingSlot}
         reserveWindowControls
         left={
           <div className="zf-head-identity" data-tauri-drag-region>
             <HeartPulse size={15} strokeWidth={1.5} className="zf-head-identity-icon" />
-            <span className="zf-sheet-header-title">运维与度量</span>
+            <span className="zf-sheet-header-title">{t("nav.ops")}</span>
           </div>
         }
         right={headerRightActions}
@@ -386,7 +388,7 @@ export function OpsConsoleView({
         <div className="zf-subnav-inner">
           <Tabs<OpsSection>
             variant="quiet"
-            ariaLabel="运维与度量分类"
+            ariaLabel={t("nav.ops")}
             value={section}
             onChange={setSection}
             items={opsNavItems}
@@ -412,8 +414,8 @@ export function OpsConsoleView({
                 <Card variant="well" padding="lg" className="zf-tower-empty-well">
                   <EmptyState
                     icon={<CheckCircle2 size={20} strokeWidth={1.5} />}
-                    title="暂无异常节点"
-                    description="所有运行中的工作流状态正常。"
+                    title={t("ops.emptyHealth")}
+                    description={t("ops.emptyHealthDesc")}
                   />
                 </Card>
               ) : (

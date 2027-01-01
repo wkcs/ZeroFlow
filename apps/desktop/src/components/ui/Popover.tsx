@@ -21,7 +21,7 @@ export interface PopoverProps {
   align?: "start" | "end";
   /** 浮层与触发器之间的间距（px） */
   sideOffset?: number;
-  /** 是否与触发器等宽（下拉选择框场景） */
+  /** 浮层至少与触发器等宽，选项更长时可在 maxWidth 内自然展开（下拉选择框场景） */
   matchTriggerWidth?: boolean;
   minWidth?: number;
   maxWidth?: number;
@@ -138,20 +138,20 @@ export function Popover({
         ? Math.max(rect.width, minWidth ?? 0)
         : minWidth ?? 0;
 
-      // 优先使用实际测量宽度做水平防溢出钳制，避免首次渲染闪烁
+      // 优先使用实际测量宽度做水平防溢出钳制；matchTriggerWidth 仅作为最小宽度下限，允许长选项在 maxWidth 内自然展开
       const measuredWidth = contentRef.current?.offsetWidth ?? 0;
-      const estimatedWidth = matchTriggerWidth
-        ? Math.min(Math.max(rect.width, desiredMinWidth), effectiveMaxWidth)
-        : Math.min(
-            Math.max(measuredWidth || desiredMinWidth || rect.width, desiredMinWidth),
-            effectiveMaxWidth
-          );
+      const estimatedWidth = Math.min(
+        Math.max(measuredWidth || desiredMinWidth || rect.width, desiredMinWidth),
+        effectiveMaxWidth
+      );
 
       let left = align === "end" ? rect.right - estimatedWidth : rect.left;
       left = Math.max(margin, Math.min(left, window.innerWidth - estimatedWidth - margin));
 
       const availableHeight = resolvedPlacement === "bottom" ? spaceBelow : spaceAbove;
       const resolvedMaxHeight = Math.max(120, Math.min(maxHeight, availableHeight));
+      const resolvedMinWidth =
+        desiredMinWidth > 0 ? Math.round(Math.min(desiredMinWidth, effectiveMaxWidth)) : undefined;
 
       if (resolvedPlacement === "bottom") {
         return {
@@ -159,12 +159,8 @@ export function Popover({
           top: Math.round(rect.bottom + sideOffset),
           bottom: undefined,
           left: Math.round(left),
-          width: matchTriggerWidth ? Math.round(Math.min(rect.width, effectiveMaxWidth)) : undefined,
-          minWidth: matchTriggerWidth
-            ? undefined
-            : desiredMinWidth > 0
-            ? Math.round(Math.min(desiredMinWidth, effectiveMaxWidth))
-            : undefined,
+          width: undefined,
+          minWidth: resolvedMinWidth,
           maxWidth: Math.round(effectiveMaxWidth),
           maxHeight: Math.round(resolvedMaxHeight),
         };
@@ -175,12 +171,8 @@ export function Popover({
         top: undefined,
         bottom: Math.round(window.innerHeight - rect.top + sideOffset),
         left: Math.round(left),
-        width: matchTriggerWidth ? Math.round(Math.min(rect.width, effectiveMaxWidth)) : undefined,
-        minWidth: matchTriggerWidth
-          ? undefined
-          : desiredMinWidth > 0
-          ? Math.round(Math.min(desiredMinWidth, effectiveMaxWidth))
-          : undefined,
+        width: undefined,
+        minWidth: resolvedMinWidth,
         maxWidth: Math.round(effectiveMaxWidth),
         maxHeight: Math.round(resolvedMaxHeight),
       };
@@ -250,6 +242,7 @@ export function Popover({
             prev.bottom === next.bottom &&
             prev.left === next.left &&
             prev.width === next.width &&
+            prev.minWidth === next.minWidth &&
             prev.maxHeight === next.maxHeight
           ) {
             return prev;

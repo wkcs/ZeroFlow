@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, CheckCircle2, ChevronLeft, ChevronRight, MessageSquarePlus, PenLine } from "lucide-react";
+import { matchesModKey } from "../../platform";
 import type { ApprovalPayload, AskOption, QuestionField } from "../../types";
 import { Card } from "../ui";
 import { useImeCompositionGuard } from "../../utils/ime";
@@ -388,7 +389,7 @@ export function AskQuestionPanel({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (ime.isImeEvent(e)) return;
     if (readOnly || !current) return;
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && onSubmit && answeredCount > 0) {
+    if (matchesModKey(e) && e.key === "Enter" && onSubmit && answeredCount > 0) {
       e.preventDefault();
       void onSubmit(answers, hasNotes ? notes : undefined);
       return;
@@ -478,7 +479,7 @@ export function AskQuestionPanel({
               >
                 <span className="zf-ask-tab-idx zf-tabular">{idx + 1}</span>
                 <span className="zf-ask-tab-label">{q.header}</span>
-                {done && <Check size={12} strokeWidth={2} className="zf-ask-tab-check" />}
+                {done && <Check size={12} strokeWidth={1.5} className="zf-ask-tab-check" />}
               </button>
             );
           })}
@@ -536,7 +537,7 @@ export function AskQuestionPanel({
                   )}
                 </span>
                 <span className={`zf-ask-option-indicator ${current.multiSelect ? "is-multi" : ""}`}>
-                  {selected && <Check size={12} strokeWidth={2} />}
+                  {selected && <Check size={12} strokeWidth={1.5} />}
                 </span>
               </Card>
             );
@@ -588,7 +589,7 @@ export function AskQuestionPanel({
                 type="text"
                 className="zf-ask-note-input"
                 disabled={readOnly}
-                placeholder="补充说明或约束条件（可选），随选项一并回传…"
+                placeholder="补充说明（可选）"
                 value={currentDraft.note}
                 onCompositionStart={ime.onCompositionStart}
                 onCompositionEnd={ime.onCompositionEnd}

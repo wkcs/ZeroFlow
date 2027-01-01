@@ -187,7 +187,7 @@ export function AppearanceSettingsPane({ onOpenOnboarding }: AppearanceSettingsP
                   </div>
                   {active ? (
                     <Badge variant="accent">
-                      <Check size={11} strokeWidth={1.8} />
+                      <Check size={11} strokeWidth={1.5} />
                     </Badge>
                   ) : (
                     <span style={{ width: 20, height: 20, flexShrink: 0 }} aria-hidden="true" />

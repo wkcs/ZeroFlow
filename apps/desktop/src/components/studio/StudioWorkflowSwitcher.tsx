@@ -116,7 +116,6 @@ export function StudioWorkflowSwitcher({
       >
         <Workflow size={14} strokeWidth={1.5} className="zf-studio-switcher-icon" />
         <span className="zf-studio-switcher-name">{displayName}</span>
-        <span className="zf-studio-switcher-ver zf-mono">v{displayVer}</span>
         {isBuiltinCurrent && (
           <Lock size={12} strokeWidth={1.5} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
         )}

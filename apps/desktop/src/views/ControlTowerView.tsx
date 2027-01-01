@@ -111,26 +111,27 @@ function makeWsFilterKey(hostId: HostId, wsId: string): string {
   return `${hostId}::${wsId}`;
 }
 
-function statusMeta(status: string): { label: string; dotClass: string } {
+function statusMeta(
+  status: string,
+  t: ReturnType<typeof useI18n>["t"]
+): { label: string; dotClass: string } {
   switch (status) {
     case "running":
-      return { label: "运行中", dotClass: "is-running" };
+      return { label: t("tower.statusRunning"), dotClass: "is-running" };
     case "waiting_approval":
-      return { label: "待审批", dotClass: "is-warn" };
+      return { label: t("tower.statusPending"), dotClass: "is-warn" };
     case "failed":
-      return { label: "失败", dotClass: "is-err" };
+      return { label: t("tower.statusFailed"), dotClass: "is-err" };
     case "interrupted":
-      return { label: "已中断", dotClass: "is-err" };
+      return { label: t("tower.statusInterrupted"), dotClass: "is-err" };
     case "reworking":
-      return { label: "返工中", dotClass: "is-dynamic" };
+      return { label: t("tower.rework"), dotClass: "is-dynamic" };
     case "completed":
-      return { label: "已完成", dotClass: "is-ok" };
-    case "paused":
-      return { label: "已暂停", dotClass: "is-idle" };
-    case "idle":
-      return { label: "待推进", dotClass: "is-idle" };
+      return { label: t("tower.statusCompleted"), dotClass: "is-ok" };
+    case "archived":
+      return { label: t("tower.statusArchived"), dotClass: "is-idle" };
     default:
-      return { label: "待推进", dotClass: "is-idle" };
+      return { label: t("tower.statusRunning"), dotClass: "is-idle" };
   }
 }
 
@@ -262,8 +263,8 @@ export function ControlTowerView({
 
   const hostFilterOptions = useMemo(() => {
     return [
-      { value: "all", label: `全部主机 (${hosts.length + 1})` },
-      { value: LOCAL_HOST_ID, label: "本机" },
+      { value: "all", label: t("host.allHostsCount", { count: hosts.length + 1 }) },
+      { value: LOCAL_HOST_ID, label: t("host.local") },
       ...hosts.map((h) => {
         const st = statuses[h.id] ?? makeDisconnectedHostStatus(h.id);
         return {
@@ -591,16 +592,6 @@ export function ControlTowerView({
           <div className="zf-head-identity" data-tauri-drag-region>
             <Activity size={15} strokeWidth={1.5} className="zf-head-identity-icon" />
             <span className="zf-sheet-header-title">{t("nav.tower")}</span>
-            <span
-              className="zf-head-status-quiet zf-tabular"
-              title={`${stats.readyRuntimes} 个运行时处于就绪状态`}
-            >
-              <span
-                className={`zf-head-status-dot ${stats.readyRuntimes > 0 ? "is-ok" : "is-warn"}`}
-                aria-hidden="true"
-              />
-              <span>{stats.readyRuntimes} 运行时就绪</span>
-            </span>
           </div>
         }
         right={
@@ -609,8 +600,8 @@ export function ControlTowerView({
               variant="ghost"
               size="icon"
               disabled={isRefreshing}
-              title="刷新"
-              aria-label="刷新"
+              title={t("common.refresh")}
+              aria-label={t("common.refresh")}
               onClick={() => void handleRefreshAll()}
             >
               <RefreshCw size={14} strokeWidth={1.5} className={isRefreshing ? "zf-spin" : ""} />
@@ -621,11 +612,11 @@ export function ControlTowerView({
                 size="sm"
                 onClick={() => setLaunchOpen((prev) => !prev)}
               >
-                <Play size={13} strokeWidth={1.5} /> 启动工作流
+                <Play size={13} strokeWidth={1.5} /> {t("tower.startWorkflow")}
               </Button>
             ) : (
               <Button variant="primary" size="sm" onClick={onAddWorkspace}>
-                <FolderPlus size={13} strokeWidth={1.5} /> 添加项目
+                <FolderPlus size={13} strokeWidth={1.5} /> {t("nav.addProject")}
               </Button>
             )}
           </>
@@ -651,11 +642,11 @@ export function ControlTowerView({
             >
               <span className="zf-tower-kpi-head">
                 <Activity size={13} strokeWidth={1.5} />
-                <span>运行中</span>
+                <span>{t("tower.kpiRunning")}</span>
               </span>
               <strong className="zf-tower-kpi-val zf-tabular">{stats.runningFlows}</strong>
               <span className="zf-tower-kpi-sub zf-tabular">
-                {filter === "active" ? "已筛选进行中 · 点击重置" : `${stats.activeAgents} 个活跃节点`}
+                {t("tower.kpiActiveNodes", { count: stats.activeAgents })}
               </span>
             </button>
 
@@ -667,7 +658,7 @@ export function ControlTowerView({
             >
               <span className="zf-tower-kpi-head">
                 <AlertTriangle size={13} strokeWidth={1.5} />
-                <span>待审批</span>
+                <span>{t("tower.kpiPending")}</span>
               </span>
               <strong
                 className="zf-tower-kpi-val zf-tabular"
@@ -676,7 +667,7 @@ export function ControlTowerView({
                 {stats.pendingApprovals}
               </strong>
               <span className="zf-tower-kpi-sub">
-                {stats.pendingApprovals > 0 ? "点击前往收件箱处理" : "暂无待审批决策"}
+                {stats.pendingApprovals > 0 ? t("tower.kpiGoInbox") : t("approvals.empty")}
               </span>
             </button>
 
@@ -684,12 +675,11 @@ export function ControlTowerView({
               type="button"
               className={`zf-telemetry-card${filter === "attention" ? " is-active" : ""}`}
               aria-pressed={filter === "attention"}
-              title={filter === "attention" ? "再次点击显示全部工作流" : "筛选待处理与异常中断的工作流"}
               onClick={() => setFilter((prev) => (prev === "attention" ? "all" : "attention"))}
             >
               <span className="zf-tower-kpi-head">
                 <ShieldAlert size={13} strokeWidth={1.5} />
-                <span>异常中断</span>
+                <span>{t("tower.kpiInterrupted")}</span>
               </span>
               <strong
                 className="zf-tower-kpi-val zf-tabular"
@@ -698,18 +688,13 @@ export function ControlTowerView({
                 {stats.interruptedFlows}
               </strong>
               <span className="zf-tower-kpi-sub">
-                {filter === "attention"
-                  ? "已筛选异常 · 点击重置"
-                  : stats.interruptedFlows > 0
-                    ? "点击筛选异常流程"
-                    : "全部运行链路健康"}
+                {t("tower.kpiClickFilter")}
               </span>
             </button>
 
             <button
               type="button"
               className="zf-telemetry-card"
-              title="重置筛选并显示全部项目的活跃流程"
               onClick={() => {
                 setFilter("all");
                 setHostFilter("all");
@@ -718,13 +703,11 @@ export function ControlTowerView({
             >
               <span className="zf-tower-kpi-head">
                 <Folder size={13} strokeWidth={1.5} />
-                <span>托管项目</span>
+                <span>{t("tower.kpiProjects")}</span>
               </span>
               <strong className="zf-tower-kpi-val zf-tabular">{scopedWorkspaces.length}</strong>
               <span className="zf-tower-kpi-sub zf-tabular">
-                {filter !== "all" || wsFilter !== "all" || hostFilter !== "all"
-                  ? "点击重置全部筛选"
-                  : `${nonArchived.length} 条活跃流程`}
+                {t("tower.kpiActiveFlows", { count: nonArchived.length })}
               </span>
             </button>
           </div>
@@ -736,10 +719,10 @@ export function ControlTowerView({
               value={filter}
               onChange={setFilter}
               options={[
-                { value: "all", label: "全部", count: nonArchived.length },
-                { value: "active", label: "进行中", count: activeCount },
-                { value: "attention", label: "待处理", count: attentionItems.length },
-                { value: "completed", label: "已完成", count: completedCount },
+                { value: "all", label: t("tower.filterAll"), count: nonArchived.length },
+                { value: "active", label: t("tower.filterActive"), count: activeCount },
+                { value: "attention", label: t("tower.filterAttention"), count: attentionItems.length },
+                { value: "completed", label: t("tower.filterCompleted"), count: completedCount },
               ]}
             />
 
@@ -758,11 +741,12 @@ export function ControlTowerView({
                 <Select
                   size="sm"
                   variant="quiet"
+                  align="end"
                   value={wsFilter}
                   aria-label="按项目筛选"
                   onChange={(e) => setWsFilter(e.target.value)}
                 >
-                  <option value="all">全部项目 ({scopedWorkspaces.length})</option>
+                  <option value="all">{t("tower.allProjects", { count: scopedWorkspaces.length })}</option>
                   {scopedWorkspaces.map((entry) => {
                     const key = makeWsFilterKey(entry.host_id, entry.item.id);
                     const hostLabel =
@@ -779,7 +763,7 @@ export function ControlTowerView({
                 </Select>
               )}
               <span className="zf-tower-toolbar-meta zf-tabular">
-                共 {filteredFlows.length} 项
+                {t("tower.itemCount", { count: filteredFlows.length })}
               </span>
             </div>
           </div>
@@ -790,10 +774,10 @@ export function ControlTowerView({
               <div className="zf-tower-launch-head">
                 <div className="zf-tower-launch-title">
                   <Play size={14} strokeWidth={1.5} />
-                  <span>启动工作流</span>
+                  <span>{t("tower.startWorkflow")}</span>
                 </div>
                 <Button variant="ghost" size="sm" onClick={() => setLaunchOpen(false)}>
-                  收起
+                  {t("tower.collapse")}
                 </Button>
               </div>
 
@@ -828,18 +812,18 @@ export function ControlTowerView({
                   <Select
                     value={launchWsId}
                     disabled={launchHostWorkspaces.length === 0}
-                    onChange={(e) => setLaunchWsId(e.target.value)}
-                  >
-                    {launchHostWorkspaces.length === 0 ? (
-                      <option value="">该主机暂无项目</option>
-                    ) : (
-                      launchHostWorkspaces.map((ws) => (
-                        <option key={ws.id} value={ws.id}>
-                          {ws.name} ({ws.root_path})
-                        </option>
-                      ))
-                    )}
-                  </Select>
+                    onValueChange={setLaunchWsId}
+                    options={
+                      launchHostWorkspaces.length === 0
+                        ? [{ value: "", label: "该主机暂无项目" }]
+                        : launchHostWorkspaces.map((ws) => ({
+                            value: ws.id,
+                            label: ws.name,
+                            textLabel: `${ws.name} ${ws.root_path}`,
+                            meta: ws.root_path,
+                          }))
+                    }
+                  />
                 </Field>
                 <Field label="工作流模板">
                   <Select
@@ -880,7 +864,7 @@ export function ControlTowerView({
                   disabled={launching || !launchHostOnline || !launchWsId || !launchMarketKey}
                   onClick={() => void handleQuickLaunch()}
                 >
-                  <Play size={13} strokeWidth={1.5} /> {launching ? "启动中…" : "启动"}
+                  <Play size={13} strokeWidth={1.5} /> {launching ? t("tower.starting") : t("tower.start")}
                 </Button>
               </div>
             </Card>
@@ -956,7 +940,7 @@ export function ControlTowerView({
                           const itemKey = `${entry.host_id}::${o.flow.flow_id}`;
                           const title = getFlowTitle(o);
                           const displayStatus = getOverviewDisplayStatus(o);
-                          const stMeta = statusMeta(displayStatus);
+                          const stMeta = statusMeta(displayStatus, t);
                           const pct =
                             o.total_nodes > 0
                               ? Math.round((o.completed_nodes / o.total_nodes) * 100)
@@ -997,7 +981,7 @@ export function ControlTowerView({
                                 </span>
                                 {o.pending_approvals > 0 && (
                                   <Badge variant="warn" className="zf-tabular">
-                                    {o.pending_approvals} 待审
+                                    {t("tower.pendingCount", { count: o.pending_approvals })}
                                   </Badge>
                                 )}
                                 <span className="zf-ov-row-workflow">
@@ -1015,12 +999,12 @@ export function ControlTowerView({
                                       disabled={recoveringKey === itemKey}
                                       onClick={() => void handleRecover(entry)}
                                     >
-                                      <RotateCcw size={11} strokeWidth={1.5} /> 恢复断点
+                                      <RotateCcw size={11} strokeWidth={1.5} /> {t("tower.recover")}
                                     </Button>
                                   )}
                                   {o.flow.total_reworks > 0 && (
                                     <span className="zf-ov-row-rework zf-tabular">
-                                      返工 {o.flow.total_reworks}
+                                      {t("tower.rework")} {o.flow.total_reworks}
                                     </span>
                                   )}
                                   {o.total_nodes > 0 && (

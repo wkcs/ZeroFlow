@@ -177,7 +177,6 @@ export function RemoteConnectModal({
       onClose={onClose}
       size="md"
       title="添加远端主机"
-      subtitle="快速连接 SSH 主机，或粘贴配对码接入另一台运行 ZeroFlow 的电脑"
       footer={
         <div className="zf-modal-footer-split">
           {onManageHosts ? (
@@ -246,7 +245,7 @@ export function RemoteConnectModal({
             <Field label="SSH 主机或别名" hint="支持 ~/.ssh/config 中的 Host 别名">
               <Input
                 className="zf-mono"
-                placeholder="prod-dev 或 10.0.0.42"
+                placeholder="主机名或 IP"
                 value={sshHost}
                 onChange={(e) => {
                   setSshHost(e.target.value);

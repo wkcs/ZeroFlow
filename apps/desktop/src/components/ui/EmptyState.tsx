@@ -5,14 +5,16 @@ export function EmptyState({
   title,
   description,
   action,
+  className = "",
 }: {
   icon?: ReactNode;
   title: ReactNode;
   description?: ReactNode;
   action?: ReactNode;
+  className?: string;
 }) {
   return (
-    <div className="zf-empty">
+    <div className={`zf-empty ${className}`.trim()}>
       {icon && <div className="zf-empty-icon">{icon}</div>}
       <div className="zf-empty-title">{title}</div>
       {description && <div className="zf-empty-desc">{description}</div>}

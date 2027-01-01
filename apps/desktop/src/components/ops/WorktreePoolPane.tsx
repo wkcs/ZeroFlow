@@ -12,7 +12,6 @@ import {
   Plus,
   RefreshCw,
   Settings2,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import { api, subscribeTauriEvent } from "../../api";
@@ -499,7 +498,7 @@ export function WorktreePoolPane({
             disabled={allRemovableWorktrees.length === 0}
             onClick={handleOpenBatchModal}
           >
-            <Sparkles size={13} strokeWidth={1.5} />
+            <CheckCircle2 size={13} strokeWidth={1.5} />
             批量清理已合并
             {cleanMergedCandidates.length > 0 && (
               <span className="zf-tabular">（{cleanMergedCandidates.length}）</span>
@@ -741,7 +740,7 @@ export function WorktreePoolPane({
                       onClick={() => void handleCopyPath(wt.path)}
                     >
                       {copiedPath === wt.path ? (
-                        <Check size={12} strokeWidth={1.75} />
+                        <Check size={12} strokeWidth={1.5} />
                       ) : (
                         <Copy size={12} strokeWidth={1.5} />
                       )}
@@ -829,7 +828,6 @@ export function WorktreePoolPane({
         open={createOpen}
         onClose={creating ? () => {} : () => setCreateOpen(false)}
         title="新建 Worktree"
-        subtitle="在统一托管目录中检出隔离分支，自动执行项目配置的共享目录与拷贝规则"
         size="md"
         footer={
           <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 8, width: "100%" }}>

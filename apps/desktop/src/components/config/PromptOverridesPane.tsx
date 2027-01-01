@@ -403,12 +403,7 @@ export function PromptOverridesPane({
                   bordered
                   selected={item.rel_path === selectedRel}
                   onClick={() => handleSelect(item)}
-                  title={resolveTemplateTitle(item.key)}
-                  subtitle={
-                    <span style={{ fontFamily: "var(--zf-font-mono)", fontSize: "var(--zf-text-2xs)" }}>
-                      {item.rel_path}
-                    </span>
-                  }
+                  title={<span title={item.rel_path}>{resolveTemplateTitle(item.key)}</span>}
                   meta={
                     <span
                       className="zf-tabular"

@@ -574,75 +574,52 @@ export function ChannelSettingsPane({
         </Panel>
       ) : (
         <>
-      {/* 已发现的 IM 通道插件清单 */}
-      <Panel>
-        <PanelHeader
-          title="已接入的 IM 通道插件"
-          actions={
-            <Button variant="ghost" size="sm" onClick={() => void loadAll()} disabled={loading}>
-              <RefreshCw size={13} strokeWidth={1.5} /> 刷新
-            </Button>
-          }
-        />
-        <PanelBody style={{ gap: 8 }}>
-          <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-            IM 通道能力完全通过 zeroflow:channel 插件接入；安装新的通道插件（如钉钉、企业微信、Slack、Telegram）后，将自动出现在此处与各助手的「IM 通道」配置中。
-          </div>
+      {/* 已接入通道插件状态条 */}
+      <div className="zf-settings-strip">
+        <div className="zf-settings-strip-main">
+          <span style={{ fontWeight: 500, color: "var(--zf-text-primary)" }}>已接入通道</span>
           {plugins.length === 0 ? (
-            <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-              暂未发现已加载的 IM 通道插件，请先在「系统扩展」中安装并启用通道插件。
-            </div>
+            <span className="zf-text-muted">暂未安装通道插件</span>
           ) : (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-              {plugins.map((p) => (
-                <div
-                  key={p.plugin_id}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 8,
-                    padding: "8px 12px",
-                    borderRadius: "var(--zf-radius-md)",
-                    border: "1px solid var(--zf-border-subtle)",
-                    background: "var(--zf-bg-canvas)",
-                    fontSize: "var(--zf-text-xs)",
-                  }}
-                >
-                  <span style={{ fontWeight: 500, color: "var(--zf-text-primary)" }}>
-                    {p.display_name}
-                  </span>
-                  <Badge variant={p.loaded ? "ok" : "neutral"}>
-                    {p.loaded ? "已加载" : "未加载"}
-                  </Badge>
-                </div>
-              ))}
-            </div>
+            plugins.map((p) => (
+              <Badge key={p.plugin_id} variant={p.loaded ? "ok" : "neutral"} dot={p.loaded}>
+                {p.display_name}
+              </Badge>
+            ))
           )}
-        </PanelBody>
-      </Panel>
+        </div>
+        <div className="zf-settings-strip-actions">
+          <Button
+            variant="ghost"
+            size="icon"
+            title="刷新"
+            aria-label="刷新"
+            onClick={() => void loadAll()}
+            disabled={loading}
+          >
+            <RefreshCw size={13} strokeWidth={1.5} className={loading ? "zf-spin" : ""} />
+          </Button>
+        </div>
+      </div>
 
       {/* IM 通道账号总览 */}
       <Panel>
         <PanelHeader
-          title="IM 通道账号"
+          title="通道账号"
           actions={
             <Button variant="primary" size="sm" onClick={openCreateModal}>
-              <Plus size={13} strokeWidth={1.5} /> 添加通道账号
+              <Plus size={13} strokeWidth={1.5} /> 添加账号
             </Button>
           }
         />
         <PanelBody style={{ gap: 8 }}>
-          <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-            在此统一管理全局 IM 通道账号（密钥由 ZeroFlow 内置保险箱加密托管）；每个全局账号最多绑定一个助手用于双向对话，同时可被「设置 → 告警通知」直接复用发送通知。
-          </div>
           {accounts.length === 0 ? (
             <EmptyState
-              icon={<Link2 size={20} strokeWidth={1.5} />}
-              title="尚未配置 IM 通道账号"
-              description="选择已加载的通道插件并填写凭据后，即可绑定到任意助手并启用双向对话。"
+              icon={<Link2 size={18} strokeWidth={1.5} />}
+              title="暂无 IM 通道账号"
               action={
                 <Button variant="secondary" size="sm" onClick={openCreateModal}>
-                  <Plus size={13} strokeWidth={1.5} /> 添加第一个账号
+                  <Plus size={13} strokeWidth={1.5} /> 添加账号
                 </Button>
               }
             />
@@ -655,7 +632,7 @@ export function ChannelSettingsPane({
                   alignItems: "center",
                   justifyContent: "space-between",
                   gap: 12,
-                  padding: "12px 16px",
+                  padding: "12px 14px",
                   borderRadius: "var(--zf-radius-md)",
                   border: "1px solid var(--zf-border-subtle)",
                   background: "var(--zf-bg-canvas)",
@@ -672,30 +649,24 @@ export function ChannelSettingsPane({
                     >
                       {acc.display_name}
                     </span>
-                    <Badge variant={statusVariant(acc.status)}>{statusLabel(acc.status)}</Badge>
-                    <Badge variant="info">{resolvePluginLabel(acc.kind)}</Badge>
-                    <Badge variant="neutral">{resolveRegionLabel(acc.kind, acc.region)}</Badge>
-                    <Badge variant={acc.secret_ref.startsWith("vault:") ? "ok" : "neutral"}>
-                      {acc.secret_ref.startsWith("vault:") ? "ZeroFlow 加密托管" : "环境变量引用"}
+                    <Badge variant={statusVariant(acc.status)} dot>
+                      {statusLabel(acc.status)}
                     </Badge>
-                    {acc.bound_bot_id ? (
-                      <Badge variant="accent">
-                        已绑定助手：{acc.bound_bot_name || acc.bound_bot_id}
-                      </Badge>
-                    ) : (
-                      <Badge variant="neutral">未绑定助手</Badge>
-                    )}
+                    <span className="zf-text-2xs zf-text-muted">
+                      {resolvePluginLabel(acc.kind)} · {resolveRegionLabel(acc.kind, acc.region)}
+                      {acc.bound_bot_id ? ` · 绑定 ${acc.bound_bot_name || acc.bound_bot_id}` : ""}
+                    </span>
                   </div>
                   <div
                     className="zf-tabular"
                     style={{
-                      fontSize: "var(--zf-text-xs)",
+                      fontSize: "var(--zf-text-2xs)",
                       color: "var(--zf-text-muted)",
                       fontFamily: "var(--zf-font-mono)",
                     }}
                   >
-                    {acc.id} · app_id={acc.app_id}
-                    {acc.bot_external_id ? ` · open_id=${acc.bot_external_id}` : ""}
+                    {acc.id} · {acc.app_id}
+                    {acc.bot_external_id ? ` · ${acc.bot_external_id}` : ""}
                   </div>
                   {acc.last_error && (
                     <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-err)" }}>
@@ -760,12 +731,9 @@ export function ChannelSettingsPane({
       <Panel>
         <PanelHeader title="私聊配对审批" />
         <PanelBody style={{ gap: 8 }}>
-          <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-            陌生用户首次私聊启用配对策略的助手时会生成 6 位配对码，经批准后方可建立信任。
-          </div>
           {pairings.length === 0 ? (
-            <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)", padding: "8px 0" }}>
-              暂无配对审批记录
+            <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)", padding: "4px 0" }}>
+              暂无待审批配对
             </div>
           ) : (
             pairings.map((p) => (
@@ -825,44 +793,36 @@ export function ChannelSettingsPane({
         </PanelBody>
       </Panel>
 
-      {/* 后台常驻服务（可选）：桌面端打开期间已自动运行 */}
-      <Panel>
-        <PanelHeader title="后台常驻服务（可选）" />
-        <PanelBody style={{ gap: 10 }}>
-          <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)", lineHeight: 1.6 }}>
-            桌面端打开期间，所有已连接的飞书 / IM 机器人与定时巡检均会自动在后台运行，无需任何手动启动操作。仅当你希望在关闭桌面窗口后仍保持机器人 24 小时在线时，才需要开启开机后台常驻服务。
-          </div>
-          {bgServiceMessage && (
-            <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
-              {bgServiceMessage}
-            </div>
-          )}
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={bgServiceBusy}
-              onClick={() => void handleToggleBackgroundService(true)}
-            >
-              {bgServiceBusy ? "处理中…" : "开启关闭窗口后保持在线"}
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={bgServiceBusy}
-              onClick={() => void handleToggleBackgroundService(false)}
-            >
-              移除后台常驻服务
-            </Button>
-          </div>
-        </PanelBody>
-      </Panel>
+      {/* 后台常驻服务（可选） */}
+      <div className="zf-settings-strip">
+        <div className="zf-settings-strip-main">
+          <span style={{ fontWeight: 500, color: "var(--zf-text-primary)" }}>后台常驻</span>
+          <span>{bgServiceMessage || "关闭窗口后保持 IM 机器人在线"}</span>
+        </div>
+        <div className="zf-settings-strip-actions">
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={bgServiceBusy}
+            onClick={() => void handleToggleBackgroundService(true)}
+          >
+            {bgServiceBusy ? "处理中…" : "开启常驻"}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={bgServiceBusy}
+            onClick={() => void handleToggleBackgroundService(false)}
+          >
+            移除
+          </Button>
+        </div>
+      </div>
 
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editingAccount ? `编辑通道账号：${editingAccount.display_name}` : "添加 IM 通道账号"}
-        subtitle="密钥由 ZeroFlow 内置保险箱以 AES-256-GCM 加密保存，绝不明文落库。"
+        title={editingAccount ? `编辑账号 · ${editingAccount.display_name}` : "添加 IM 通道账号"}
         footer={
           <>
             <Button variant="ghost" size="sm" onClick={() => setModalOpen(false)}>
@@ -921,7 +881,7 @@ export function ChannelSettingsPane({
           </Field>
           <Field
             label={activePlugin?.secret_label ?? "App Secret / Token"}
-            hint={editingAccount ? "留空保持当前已加密密钥不变" : "直接粘贴密钥，ZeroFlow 自动加密托管"}
+            hint={editingAccount ? "留空保持不变" : "加密保存"}
           >
             <Input
               type="password"
@@ -929,8 +889,8 @@ export function ChannelSettingsPane({
               onChange={(e) => setFormAppSecret(e.target.value)}
               placeholder={
                 editingAccount
-                  ? "已加密保存（留空保持不变）"
-                  : activePlugin?.secret_placeholder ?? "粘贴通道密钥"
+                  ? "已加密保存"
+                  : activePlugin?.secret_placeholder ?? "粘贴密钥"
               }
             />
           </Field>
@@ -939,7 +899,7 @@ export function ChannelSettingsPane({
               高级选项：使用外部环境变量引用
             </summary>
             <div style={{ marginTop: 8 }}>
-              <Field label="密钥引用（可选）" hint="仅在未填写密钥明文时生效，如 env:IM_BOT_SECRET">
+              <Field label="密钥引用（可选）" hint="未填明文时生效，如 env:IM_BOT_SECRET">
                 <Input
                   value={formSecretRef}
                   onChange={(e) => setFormSecretRef(e.target.value)}

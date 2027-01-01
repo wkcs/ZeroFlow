@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Lock, Plus, Trash2 } from "lucide-react";
+import { isImeKeyEvent } from "../../utils/ime";
 import type {
   AgentHookConfig,
   AgentProfile,
@@ -18,6 +19,7 @@ import {
   Select,
   Switch,
   SwitchRow,
+  Tabs,
   Textarea,
 } from "../ui";
 import { AgentInheritanceSummary } from "./AgentInheritanceSummary";
@@ -249,9 +251,9 @@ function WorkflowInputRow({
           onClick={onToggle}
         >
           {expanded ? (
-            <ChevronDown size={14} strokeWidth={1.6} />
+            <ChevronDown size={14} strokeWidth={1.5} />
           ) : (
-            <ChevronRight size={14} strokeWidth={1.6} />
+            <ChevronRight size={14} strokeWidth={1.5} />
           )}
           <span className="zf-compact-item-name zf-mono">{paramKey}</span>
           <span className="zf-compact-item-meta zf-mono">{spec.type || "string"}</span>
@@ -291,6 +293,7 @@ function WorkflowInputRow({
                 onChange={(e) => setKeyDraft(e.target.value)}
                 onBlur={commitKey}
                 onKeyDown={(e) => {
+                  if (isImeKeyEvent(e)) return;
                   if (e.key === "Enter") {
                     e.currentTarget.blur();
                   }
@@ -890,6 +893,7 @@ export function WorkflowInspectorPanel({
 
   const forbiddenPathsJoined = forbiddenPathsList.join("\n");
 
+  const [wfTab, setWfTab] = useState<"basic" | "policy">("basic");
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [expandedReminderIdx, setExpandedReminderIdx] = useState<number | null>(null);
   const [reminderOpenEpoch, setReminderOpenEpoch] = useState(0);
@@ -903,6 +907,7 @@ export function WorkflowInspectorPanel({
     const sessionChanged = prevSessionKeyRef.current !== sessionKey;
     prevSessionKeyRef.current = sessionKey;
     if (sessionChanged) {
+      setWfTab("basic");
       setExpandedKey(null);
       setExpandedReminderIdx(null);
       setReminderOpenEpoch(0);
@@ -1175,417 +1180,414 @@ export function WorkflowInspectorPanel({
   };
 
   const showReadonlyBanner = isBuiltinWorkflow || readOnly;
+  const wfPolicyBadgeCount =
+    sharedTotalCount + reminderEntries.length + forbiddenPathsList.length;
 
   return (
     <div className="zf-studio-inspector-stack zf-inspector">
       {showReadonlyBanner && (
         <NoticeBanner tone="neutral" icon={<Lock size={14} strokeWidth={1.5} />}>
-          来自插件 <code className="zf-mono">{pluginLabel || doc.id}</code>（只读，点顶栏「派生副本」编辑）
+          插件只读工作流 <code className="zf-mono">{pluginLabel || doc.id}</code>（点击顶栏「派生副本」编辑）
         </NoticeBanner>
       )}
 
-      <StudioSection title="基本信息" collapsible={false}>
-        <Field label="名称">
-          <Input
-            value={doc.name ?? ""}
-            disabled={readOnly}
-            placeholder="例如：标准交付流"
-            onChange={(e) => {
-              const val = e.target.value;
-              applyDocUpdate((d) => {
-                d.name = val;
-              });
-            }}
-          />
-        </Field>
-
-        <div className="zf-form-grid-2">
-          <Field
-            label="ID"
-            hint={!idValid ? "小写字母开头" : undefined}
-          >
-            <Input
-              className="zf-mono"
-              value={doc.id ?? ""}
-              disabled={readOnly}
-              placeholder="my-workflow"
-              onChange={(e) => {
-                const val = e.target.value.trim();
-                applyDocUpdate((d) => {
-                  d.id = val;
-                });
-              }}
-            />
-          </Field>
-
-          <Field label="版本">
-            <Input
-              className="zf-mono"
-              value={doc.version ?? ""}
-              disabled={readOnly}
-              placeholder="1.0.0"
-              onChange={(e) => {
-                const val = e.target.value.trim();
-                applyDocUpdate((d) => {
-                  d.version = val;
-                });
-              }}
-            />
-          </Field>
-        </div>
-
-        <Field label="简介">
-          <Textarea
-            rows={2}
-            value={doc.description ?? ""}
-            disabled={readOnly}
-            placeholder="适用场景与背景说明（可选）"
-            onChange={(e) => {
-              const val = e.target.value;
-              applyDocUpdate((d) => {
-                d.description = val.trim() ? val : undefined;
-              });
-            }}
-          />
-        </Field>
-      </StudioSection>
-
-      <StudioSection title="总编排角色" collapsible={false}>
-        <Field
-          label="执行模式"
-          hint={
-            doc.orchestration_mode === "deterministic"
-              ? "常规流转由引擎自动直推，仅异常/刹车唤醒编排"
-              : doc.orchestration_mode === "supervised"
-              ? "常规步骤自动推进，波次屏障与关键节点唤醒编排审视"
-              : "由编排 Agent 自主调度每一步（兼容老工作流默认）"
-          }
-        >
-          <Select
-            aria-label="工作流执行模式"
-            value={doc.orchestration_mode ?? ""}
-            disabled={readOnly}
-            onChange={(e) => {
-              const val = e.target.value as OrchestrationMode | "";
-              applyDocUpdate((d) => {
-                if (val) d.orchestration_mode = val;
-                else delete d.orchestration_mode;
-              });
-            }}
-          >
-            <option value="">默认（全自主编排）</option>
-            <option value="supervised">波次监督（supervised · 推荐）</option>
-            <option value="deterministic">确定性直推（deterministic）</option>
-            <option value="autonomous">全自主编排（autonomous）</option>
-          </Select>
-        </Field>
-
-        <Field label="编排 Agent">
-          <Select
-            value={orchAgentNorm}
-            disabled={readOnly}
-            onChange={(e) => {
-              const val = e.target.value;
-              applyDocUpdate((d) => {
-                d.orchestrator = { ...d.orchestrator, agent: val || "orchestrator" };
-              });
-            }}
-          >
-            {orchAgentNorm && !agents.some((a) => a.id === orchAgentNorm) && (
-              <option value={orchAgentNorm}>{orchAgentNorm}（未定义）</option>
-            )}
-            {sortedAgents.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name} · {a.id}
-              </option>
-            ))}
-          </Select>
-        </Field>
-
-        <AgentInheritanceSummary
-          agentRef={orchAgentNorm}
-          agents={agents}
-          runtimeConfigs={runtimeConfigs}
+      <div className="zf-inspector-tabs">
+        <Tabs<"basic" | "policy">
+          value={wfTab}
+          onChange={setWfTab}
+          ariaLabel="工作流属性分类"
+          items={[
+            { value: "basic", label: "基础" },
+            {
+              value: "policy",
+              label: "共享与安全",
+              count: wfPolicyBadgeCount > 0 ? wfPolicyBadgeCount : undefined,
+            },
+          ]}
         />
-      </StudioSection>
+      </div>
 
-      <StudioSection
-        key={`shared-${sessionKey}`}
-        title="工作流共享配置"
-        badge={
-          sharedTotalCount > 0 ? (
-            <span className="zf-subtab-count zf-tabular">{sharedTotalCount}</span>
-          ) : undefined
-        }
-        defaultOpen={sharedTotalCount > 0}
-      >
-        <Field
-          label={<span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>共享 Skills</span>}
-          hint="全流程所有节点与编排角色自动继承"
-        >
-          <AssetPickerList
-            compact
-            label="已选 Skills"
-            items={skillPickerItems}
-            selectedIds={sharedSkillsList}
-            disabled={readOnly}
-            searchPlaceholder="搜索 Skill"
-            emptyText="暂未配置共享 Skill"
-            onChange={(next) => {
-              updateShared((cur) => ({
-                ...cur,
-                skills: next.length > 0 ? next : undefined,
-              }));
-            }}
-          />
-        </Field>
+      {wfTab === "basic" ? (
+        <>
+          <StudioSection title="基本信息" collapsible={false}>
+            <Field label="名称">
+              <Input
+                value={doc.name ?? ""}
+                disabled={readOnly}
+                placeholder="标准交付流"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  applyDocUpdate((d) => {
+                    d.name = val;
+                  });
+                }}
+              />
+            </Field>
 
-        <Field
-          label={<span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>共享 MCP 服务</span>}
-          hint="全流程统一挂载的外部 MCP 工具"
-        >
-          <AssetPickerList
-            compact
-            label="已选 MCP"
-            items={mcpPickerItems}
-            selectedIds={sharedMcpsList}
-            disabled={readOnly}
-            searchPlaceholder="搜索 MCP 服务"
-            emptyText="暂未配置共享 MCP"
-            onChange={(next) => {
-              updateShared((cur) => ({
-                ...cur,
-                mcp: next.length > 0 ? next : undefined,
-              }));
-            }}
-          />
-        </Field>
-
-        <div className="zf-asset-picker is-compact">
-          <div className="zf-asset-picker-head">
-            <div className="zf-asset-picker-title-group">
-              <span className="zf-asset-picker-label">工作流级 Hooks</span>
-              <span className="zf-asset-picker-count zf-mono zf-tabular">
-                {sharedCustomHookEntries.length}
-              </span>
-            </div>
-            {!readOnly && (
-              <Button variant="ghost" size="xs" onClick={handleAddSharedHook}>
-                <Plus size={14} strokeWidth={1.5} /> 添加
-              </Button>
-            )}
-          </div>
-
-          <div className="zf-studio-empty-hint">
-            内核安全与恢复 Hook 由运行时自动启用
-          </div>
-
-          {sharedCustomHookEntries.length === 0 ? (
-            <div className="zf-asset-picker-empty-inline">暂无自定义 Hook</div>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {sharedCustomHookEntries.map(({ item: hook, rawIdx }, displayIdx) => (
-                <WorkflowCustomHookCard
-                  key={`${sessionKey}-hook-${hookListEpoch}-${rawIdx}`}
-                  sessionKey={sessionKey}
-                  index={displayIdx}
-                  hook={hook}
-                  readOnly={readOnly}
-                  onUpdate={(nextHook) => handleUpdateSharedHook(rawIdx, nextHook)}
-                  onDelete={() => handleDeleteSharedHook(rawIdx)}
+            <div className="zf-form-grid-2">
+              <Field label="ID" hint={!idValid ? "小写字母开头" : undefined}>
+                <Input
+                  className="zf-mono"
+                  value={doc.id ?? ""}
+                  disabled={readOnly}
+                  placeholder="my-workflow"
+                  onChange={(e) => {
+                    const val = e.target.value.trim();
+                    applyDocUpdate((d) => {
+                      d.id = val;
+                    });
+                  }}
                 />
-              ))}
+              </Field>
+
+              <Field label="版本">
+                <Input
+                  className="zf-mono"
+                  value={doc.version ?? ""}
+                  disabled={readOnly}
+                  placeholder="1.0.0"
+                  onChange={(e) => {
+                    const val = e.target.value.trim();
+                    applyDocUpdate((d) => {
+                      d.version = val;
+                    });
+                  }}
+                />
+              </Field>
             </div>
-          )}
-        </div>
-      </StudioSection>
 
-      <StudioSection
-        title="输入参数"
-        badge={
-          inputEntries.length > 0 ? (
-            <span className="zf-subtab-count zf-tabular">{inputEntries.length}</span>
-          ) : undefined
-        }
-        action={
-          !readOnly ? (
-            <Button variant="ghost" size="xs" onClick={handleAddInput}>
-              <Plus size={14} strokeWidth={1.5} /> 添加
-            </Button>
-          ) : undefined
-        }
-        defaultOpen={inputEntries.length > 0}
-      >
-        {inputEntries.length === 0 ? (
-          <div className="zf-studio-empty-hint">暂无输入参数</div>
-        ) : (
-          <div className="zf-compact-list">
-            {inputEntries.map(([key, spec]) => (
-              <WorkflowInputRow
-                key={key}
-                paramKey={key}
-                spec={spec}
-                existingKeys={existingInputKeys}
-                expanded={expandedKey === key}
-                readOnly={readOnly}
-                onToggle={() => setExpandedKey((prev) => (prev === key ? null : key))}
-                onRenameKey={(oldKey, newKey) => {
+            <Field label="简介">
+              <Textarea
+                rows={2}
+                value={doc.description ?? ""}
+                disabled={readOnly}
+                placeholder="适用场景（可选）"
+                onChange={(e) => {
+                  const val = e.target.value;
                   applyDocUpdate((d) => {
-                    if (!d.inputs || !d.inputs[oldKey] || d.inputs[newKey]) return;
-                    const nextInputs: Record<string, StudioInputSpec> = {};
-                    for (const [k, v] of Object.entries(d.inputs)) {
-                      nextInputs[k === oldKey ? newKey : k] = v;
-                    }
-                    d.inputs = nextInputs;
-                  });
-                  setExpandedKey(newKey);
-                }}
-                onUpdate={(nextSpec) => {
-                  applyDocUpdate((d) => {
-                    d.inputs = d.inputs ?? {};
-                    d.inputs[key] = nextSpec;
-                  });
-                }}
-                onDelete={() => {
-                  if (expandedKey === key) setExpandedKey(null);
-                  applyDocUpdate((d) => {
-                    if (!d.inputs) return;
-                    delete d.inputs[key];
-                    if (Object.keys(d.inputs).length === 0) {
-                      delete d.inputs;
-                    }
+                    d.description = val.trim() ? val : undefined;
                   });
                 }}
               />
-            ))}
-          </div>
-        )}
-      </StudioSection>
+            </Field>
+          </StudioSection>
 
-      <StudioSection
-        key={`reminders-${sessionKey}-${reminderOpenEpoch}`}
-        title="会话恢复提醒"
-        badge={
-          reminderEntries.length > 0 ? (
-            <span className="zf-subtab-count zf-tabular">{reminderEntries.length}</span>
-          ) : undefined
-        }
-        action={
-          !readOnly ? (
-            <Button variant="ghost" size="xs" onClick={handleAddReminder}>
-              <Plus size={14} strokeWidth={1.5} /> 添加
-            </Button>
-          ) : undefined
-        }
-        defaultOpen={reminderEntries.length > 0 || reminderOpenEpoch > 0}
-      >
-        {reminderEntries.length === 0 ? (
-          <div className="zf-studio-empty-hint">暂无会话恢复提醒</div>
-        ) : (
-          <div className="zf-compact-list">
-            {reminderEntries.map(({ item: rem, rawIdx }) => (
-              <WorkflowReminderRow
-                key={`${sessionKey}-rem-${reminderListEpoch}-${rawIdx}`}
-                sessionKey={sessionKey}
-                reminder={rem}
-                expanded={expandedReminderIdx === rawIdx}
-                readOnly={readOnly}
-                onToggle={() =>
-                  setExpandedReminderIdx((prev) => (prev === rawIdx ? null : rawIdx))
-                }
-                onUpdate={(nextReminder) => handleUpdateReminder(rawIdx, nextReminder)}
-                onDelete={() => handleDeleteReminder(rawIdx)}
+          <StudioSection title="编排策略" collapsible={false}>
+            <Field label="调度模式">
+              <Select
+                aria-label="工作流调度模式"
+                value={doc.orchestration_mode ?? ""}
+                disabled={readOnly}
+                onChange={(e) => {
+                  const val = e.target.value as OrchestrationMode | "";
+                  applyDocUpdate((d) => {
+                    if (val) d.orchestration_mode = val;
+                    else delete d.orchestration_mode;
+                  });
+                }}
+              >
+                <option value="">默认（全自主编排）</option>
+                <option value="supervised">波次监督（推荐）</option>
+                <option value="deterministic">确定性直推</option>
+                <option value="autonomous">全自主编排</option>
+              </Select>
+            </Field>
+
+            <Field label="编排 Agent">
+              <Select
+                value={orchAgentNorm}
+                disabled={readOnly}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  applyDocUpdate((d) => {
+                    d.orchestrator = { ...d.orchestrator, agent: val || "orchestrator" };
+                  });
+                }}
+              >
+                {orchAgentNorm && !agents.some((a) => a.id === orchAgentNorm) && (
+                  <option value={orchAgentNorm}>{orchAgentNorm}（未定义）</option>
+                )}
+                {sortedAgents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} · {a.id}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+
+            <AgentInheritanceSummary
+              agentRef={orchAgentNorm}
+              agents={agents}
+              runtimeConfigs={runtimeConfigs}
+            />
+          </StudioSection>
+
+          <StudioSection
+            title="输入参数"
+            badge={
+              inputEntries.length > 0 ? (
+                <span className="zf-subtab-count zf-tabular">{inputEntries.length}</span>
+              ) : undefined
+            }
+            action={
+              !readOnly ? (
+                <Button variant="ghost" size="xs" onClick={handleAddInput}>
+                  <Plus size={14} strokeWidth={1.5} /> 添加
+                </Button>
+              ) : undefined
+            }
+            defaultOpen={inputEntries.length > 0}
+          >
+            {inputEntries.length === 0 ? (
+              <div className="zf-studio-empty-hint">暂无输入参数</div>
+            ) : (
+              <div className="zf-compact-list">
+                {inputEntries.map(([key, spec]) => (
+                  <WorkflowInputRow
+                    key={key}
+                    paramKey={key}
+                    spec={spec}
+                    existingKeys={existingInputKeys}
+                    expanded={expandedKey === key}
+                    readOnly={readOnly}
+                    onToggle={() => setExpandedKey((prev) => (prev === key ? null : key))}
+                    onRenameKey={(oldKey, newKey) => {
+                      applyDocUpdate((d) => {
+                        if (!d.inputs || !d.inputs[oldKey] || d.inputs[newKey]) return;
+                        const nextInputs: Record<string, StudioInputSpec> = {};
+                        for (const [k, v] of Object.entries(d.inputs)) {
+                          nextInputs[k === oldKey ? newKey : k] = v;
+                        }
+                        d.inputs = nextInputs;
+                      });
+                      setExpandedKey(newKey);
+                    }}
+                    onUpdate={(nextSpec) => {
+                      applyDocUpdate((d) => {
+                        d.inputs = d.inputs ?? {};
+                        d.inputs[key] = nextSpec;
+                      });
+                    }}
+                    onDelete={() => {
+                      if (expandedKey === key) setExpandedKey(null);
+                      applyDocUpdate((d) => {
+                        if (!d.inputs) return;
+                        delete d.inputs[key];
+                        if (Object.keys(d.inputs).length === 0) {
+                          delete d.inputs;
+                        }
+                      });
+                    }}
+                  />
+                ))}
+              </div>
+            )}
+          </StudioSection>
+        </>
+      ) : (
+        <>
+          <StudioSection
+            key={`shared-${sessionKey}`}
+            title="共享能力"
+            badge={
+              sharedTotalCount > 0 ? (
+                <span className="zf-subtab-count zf-tabular">{sharedTotalCount}</span>
+              ) : undefined
+            }
+            collapsible={false}
+          >
+            <AssetPickerList
+              compact
+              label="共享 Skills"
+              items={skillPickerItems}
+              selectedIds={sharedSkillsList}
+              disabled={readOnly}
+              searchPlaceholder="搜索 Skill"
+              emptyText="未配置"
+              onChange={(next) => {
+                updateShared((cur) => ({
+                  ...cur,
+                  skills: next.length > 0 ? next : undefined,
+                }));
+              }}
+            />
+
+            <div className="zf-inspector-divider" />
+
+            <AssetPickerList
+              compact
+              label="共享 MCP"
+              items={mcpPickerItems}
+              selectedIds={sharedMcpsList}
+              disabled={readOnly}
+              searchPlaceholder="搜索 MCP"
+              emptyText="未配置"
+              onChange={(next) => {
+                updateShared((cur) => ({
+                  ...cur,
+                  mcp: next.length > 0 ? next : undefined,
+                }));
+              }}
+            />
+
+            <div className="zf-inspector-divider" />
+
+            <div className="zf-asset-picker is-compact">
+              <div className="zf-asset-picker-head">
+                <div className="zf-asset-picker-title-group">
+                  <span className="zf-asset-picker-label">自定义 Hooks</span>
+                  <span className="zf-asset-picker-count zf-mono zf-tabular">
+                    {sharedCustomHookEntries.length}
+                  </span>
+                </div>
+                {!readOnly && (
+                  <Button variant="ghost" size="xs" onClick={handleAddSharedHook}>
+                    <Plus size={14} strokeWidth={1.5} /> 添加
+                  </Button>
+                )}
+              </div>
+
+              {sharedCustomHookEntries.length === 0 ? (
+                <div className="zf-asset-picker-empty-inline">未配置</div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {sharedCustomHookEntries.map(({ item: hook, rawIdx }, displayIdx) => (
+                    <WorkflowCustomHookCard
+                      key={`${sessionKey}-hook-${hookListEpoch}-${rawIdx}`}
+                      sessionKey={sessionKey}
+                      index={displayIdx}
+                      hook={hook}
+                      readOnly={readOnly}
+                      onUpdate={(nextHook) => handleUpdateSharedHook(rawIdx, nextHook)}
+                      onDelete={() => handleDeleteSharedHook(rawIdx)}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          </StudioSection>
+
+          <StudioSection
+            key={`reminders-${sessionKey}-${reminderOpenEpoch}`}
+            title="会话提醒"
+            badge={
+              reminderEntries.length > 0 ? (
+                <span className="zf-subtab-count zf-tabular">{reminderEntries.length}</span>
+              ) : undefined
+            }
+            action={
+              !readOnly ? (
+                <Button variant="ghost" size="xs" onClick={handleAddReminder}>
+                  <Plus size={14} strokeWidth={1.5} /> 添加
+                </Button>
+              ) : undefined
+            }
+            defaultOpen={reminderEntries.length > 0 || reminderOpenEpoch > 0}
+          >
+            {reminderEntries.length === 0 ? (
+              <div className="zf-studio-empty-hint">暂无提醒</div>
+            ) : (
+              <div className="zf-compact-list">
+                {reminderEntries.map(({ item: rem, rawIdx }) => (
+                  <WorkflowReminderRow
+                    key={`${sessionKey}-rem-${reminderListEpoch}-${rawIdx}`}
+                    sessionKey={sessionKey}
+                    reminder={rem}
+                    expanded={expandedReminderIdx === rawIdx}
+                    readOnly={readOnly}
+                    onToggle={() =>
+                      setExpandedReminderIdx((prev) => (prev === rawIdx ? null : rawIdx))
+                    }
+                    onUpdate={(nextReminder) => handleUpdateReminder(rawIdx, nextReminder)}
+                    onDelete={() => handleDeleteReminder(rawIdx)}
+                  />
+                ))}
+              </div>
+            )}
+          </StudioSection>
+
+          <StudioSection title="安全底线" defaultOpen={true}>
+            <div className="zf-studio-security-list">
+              <SwitchRow
+                label="敏感凭证保护"
+                description="禁止读取 .env 与私钥"
+                checked={securityFloor.protect_secrets}
+                disabled={readOnly}
+                onChange={(checked) => {
+                  updateSecurityFloor({ protect_secrets: checked });
+                }}
               />
-            ))}
-          </div>
-        )}
-      </StudioSection>
 
-      <StudioSection title="安全策略" defaultOpen={false}>
-        <div className="zf-studio-empty-hint">
-          金库只读与原生提问拦截由内核强制启用
-        </div>
+              <SwitchRow
+                label="禁止原生子代理"
+                checked={securityFloor.disallow_native_subagent}
+                disabled={readOnly}
+                onChange={(checked) => {
+                  updateSecurityFloor({ disallow_native_subagent: checked });
+                }}
+              />
 
-        <div className="zf-studio-security-list">
-          <SwitchRow
-            label="敏感凭证保护（禁止读取 .env / 私钥）"
-            checked={securityFloor.protect_secrets}
-            disabled={readOnly}
-            onChange={(checked) => {
-              updateSecurityFloor({ protect_secrets: checked });
-            }}
-          />
+              <SwitchRow
+                label="允许活图修改"
+                description="仅限未执行节点"
+                checked={Boolean(doc.orchestrator?.allow_live_patch)}
+                disabled={readOnly}
+                onChange={(checked) => {
+                  applyDocUpdate((d) => {
+                    d.orchestrator = {
+                      ...d.orchestrator,
+                      agent: d.orchestrator?.agent || "orchestrator",
+                      allow_live_patch: checked || undefined,
+                    };
+                  });
+                }}
+              />
 
-          <SwitchRow
-            label="禁止原生子代理"
-            checked={securityFloor.disallow_native_subagent}
-            disabled={readOnly}
-            onChange={(checked) => {
-              updateSecurityFloor({ disallow_native_subagent: checked });
-            }}
-          />
+              <SwitchRow
+                label="允许编排改图"
+                checked={securityFloor.allow_orchestrator_patch}
+                disabled={readOnly}
+                onChange={(checked) => {
+                  updateSecurityFloor({ allow_orchestrator_patch: checked });
+                }}
+              />
 
-          <SwitchRow
-            label="允许受控活图（仅限未执行节点）"
-            checked={Boolean(doc.orchestrator?.allow_live_patch)}
-            disabled={readOnly}
-            onChange={(checked) => {
-              applyDocUpdate((d) => {
-                d.orchestrator = {
-                  ...d.orchestrator,
-                  agent: d.orchestrator?.agent || "orchestrator",
-                  allow_live_patch: checked || undefined,
-                };
-              });
-            }}
-          />
+              <SwitchRow
+                label="改图前审批"
+                checked={securityFloor.require_approval_for_patch}
+                disabled={readOnly || !securityFloor.allow_orchestrator_patch}
+                onChange={(checked) => {
+                  updateSecurityFloor({ require_approval_for_patch: checked });
+                }}
+              />
+            </div>
 
-          <SwitchRow
-            label="允许编排者动态改图"
-            checked={securityFloor.allow_orchestrator_patch}
-            disabled={readOnly}
-            onChange={(checked) => {
-              updateSecurityFloor({ allow_orchestrator_patch: checked });
-            }}
-          />
-
-          <SwitchRow
-            label="改图前人工审批"
-            checked={securityFloor.require_approval_for_patch}
-            disabled={readOnly || !securityFloor.allow_orchestrator_patch}
-            onChange={(checked) => {
-              updateSecurityFloor({ require_approval_for_patch: checked });
-            }}
-          />
-        </div>
-
-        <Field
-          label={<span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>禁止写入路径</span>}
-          hint="每行一个相对工作区的路径前缀，由 PreToolUse Hook 自动拦截写入"
-        >
-          <Textarea
-            rows={2}
-            className="zf-mono"
-            value={forbiddenPathsDraft}
-            disabled={readOnly}
-            placeholder={"例如：\ndocs/tmp-drafts\n.scratch"}
-            onChange={(e) => {
-              if (readOnly) return;
-              const val = e.target.value;
-              setForbiddenPathsDraft(val);
-              const lines = parseLines(val);
-              updateSecurityFloor({
-                forbidden_write_paths: lines.length > 0 ? lines : undefined,
-              });
-            }}
-          />
-        </Field>
-        {invalidForbiddenPaths.length > 0 && (
-          <div className="zf-studio-empty-hint" style={{ color: "var(--zf-err-fg)" }}>
-            路径前缀不合法：{invalidForbiddenPaths.join("、")}（须为相对路径，禁止绝对路径、. 或 ..）
-          </div>
-        )}
-      </StudioSection>
+            <Field label="禁止写入路径" hint="每行一个相对路径前缀">
+              <Textarea
+                rows={2}
+                className="zf-mono"
+                value={forbiddenPathsDraft}
+                disabled={readOnly}
+                placeholder={"docs/tmp-drafts\n.scratch"}
+                onChange={(e) => {
+                  if (readOnly) return;
+                  const val = e.target.value;
+                  setForbiddenPathsDraft(val);
+                  const lines = parseLines(val);
+                  updateSecurityFloor({
+                    forbidden_write_paths: lines.length > 0 ? lines : undefined,
+                  });
+                }}
+              />
+            </Field>
+            {invalidForbiddenPaths.length > 0 && (
+              <div className="zf-studio-empty-hint" style={{ color: "var(--zf-err-fg)" }}>
+                路径不合法：{invalidForbiddenPaths.join("、")}（须为相对路径）
+              </div>
+            )}
+          </StudioSection>
+        </>
+      )}
     </div>
   );
 }
