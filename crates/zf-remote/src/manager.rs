@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
@@ -40,7 +41,10 @@ use crate::model::{
     HostConfigInput, HostConnectionPhase, HostInventoryDto, HostKind, HostRecord,
     HostStatusSnapshot, PairingUri, PortForwardRule, RemoteProbeResult, LOCAL_HOST_ID,
 };
-use crate::ssh_wsl::{close_control_master, probe_remote, spawn_remote_attach};
+use crate::ssh_wsl::{
+    build_remote_shell_command, close_control_master, posix_shell_quote, probe_remote,
+    spawn_remote_attach, validate_remote_binary_path,
+};
 use crate::store::HostConfigStore;
 use crate::tunnel::{validate_forward_target, ActiveForwardDto, TunnelManager, TunnelTarget};
 use crate::wss_client::{
@@ -93,6 +97,13 @@ const MAX_LOG_LINES: usize = 200;
 const ATTACH_READY_TIMEOUT_SECS: u64 = 30;
 /// 升级重启后等待新版本重新握手就绪的健康检查窗口（秒）。
 const UPGRADE_HEALTH_TIMEOUT_SECS: u64 = 15;
+/// 远端经 SSH/WSL 兜底重启 `zf daemon` 命令超时（秒）。
+const REMOTE_SHELL_RESTART_TIMEOUT_SECS: u64 = 20;
+/// 升级重启检测到仍为旧 PID 时的重连退避间隔与剩余窗口安全余量。
+const STALE_PID_RETRY_SLEEP: Duration = Duration::from_millis(350);
+const STALE_PID_RETRY_MARGIN: Duration = Duration::from_millis(400);
+/// 远端执行重启脚本前需清理的本地 ZeroFlow 环境变量列表（与 `ssh_wsl` 保持一致）。
+const LOCAL_ZF_ENV_VARS: &str = "USERPROFILE ZEROFLOW_HOME ZEROFLOW_BUILTINS_ROOT ZEROFLOW_AGENTS_SKILLS_DIR ZEROFLOW_CONTRACTS_DIR ZF_BIN ZF_SOCKET ZF_RUN_TOKEN";
 /// 广播事件总线默认缓冲容量。
 const EVENT_BUS_CAPACITY: usize = 512;
 
@@ -397,14 +408,19 @@ impl ActiveHostConnection {
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             }
         }
-        // 唤醒所有挂起中的 RPC 调用，避免调用方无限等待
-        let mut pend = self.pending.lock().await;
-        for (_, tx) in pend.drain() {
-            let _ = tx.send(Err(reason.to_string()));
-        }
-        drop(pend);
-        self.pongs.lock().await.clear();
+        // 唤醒所有挂起中的 RPC 调用并清空心跳等待，避免调用方无限等待
+        fail_all_pending(&self.pending, &self.pongs, reason).await;
     }
+}
+
+/// 立即唤醒并失败所有挂起中的 RPC 请求并清空心跳等待（用于 `reader_task` 退出或本地拆链）。
+async fn fail_all_pending(pending: &PendingMap, pongs: &PongMap, reason: &str) {
+    let mut pend = pending.lock().await;
+    for (_, tx) in pend.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    drop(pend);
+    pongs.lock().await.clear();
 }
 
 impl Drop for ActiveHostConnection {
@@ -479,7 +495,8 @@ struct ManagedHostSlot {
     epoch: AtomicU64,
     allow_rustup_install: AtomicBool,
     active: AsyncMutex<Option<ActiveHostConnection>>,
-    supervisor_task: AsyncMutex<Option<JoinHandle<()>>>,
+    /// 当前后台连接/重连监督协程及其所属纪元 `(epoch, handle)`。
+    supervisor_task: AsyncMutex<Option<(u64, JoinHandle<()>)>>,
     lifecycle_op_lock: AsyncMutex<()>,
 }
 
@@ -522,6 +539,31 @@ impl ManagedHostSlot {
             .status_emit_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let snapshot = {
+            let mut guard = self.status.write().unwrap_or_else(|p| p.into_inner());
+            f(&mut guard);
+            guard.updated_at = Some(Utc::now().to_rfc3339());
+            guard.clone()
+        };
+        let _ = self.status_watch.send(snapshot.clone());
+        let _ = event_tx.send(HostStatusEvent::new(snapshot.clone()).into_envelope());
+        snapshot
+    }
+
+    /// 仅当当前 `epoch == expected_epoch` 时原子更新状态并广播事件，防止旧纪元回调覆写新连接状态。
+    fn update_status_if_epoch(
+        &self,
+        event_tx: &broadcast::Sender<HostEventEnvelope>,
+        expected_epoch: u64,
+        f: impl FnOnce(&mut HostStatusSnapshot),
+    ) -> HostStatusSnapshot {
+        let _emit_guard = self
+            .status_emit_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.epoch.load(Ordering::SeqCst) != expected_epoch {
+            return self.snapshot();
+        }
         let snapshot = {
             let mut guard = self.status.write().unwrap_or_else(|p| p.into_inner());
             f(&mut guard);
@@ -824,8 +866,11 @@ impl HostManager {
         slot.set_record(host.clone());
 
         let mut sup_guard = slot.supervisor_task.lock().await;
+        let current_epoch = slot.epoch.load(Ordering::SeqCst);
         let current = slot.snapshot();
-        let sup_alive = sup_guard.as_ref().is_some_and(|h| !h.is_finished());
+        let sup_alive = sup_guard
+            .as_ref()
+            .is_some_and(|(sup_ep, h)| *sup_ep == current_epoch && !h.is_finished());
         if sup_alive
             && matches!(
                 current.phase,
@@ -841,7 +886,7 @@ impl HostManager {
 
         // 递增纪元、中止旧监督任务并等待其完全退出后，再释放残留本地连接（绝不发送 shutdown RPC）
         let epoch = slot.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Some(old_sup) = sup_guard.take() {
+        if let Some((_, old_sup)) = sup_guard.take() {
             old_sup.abort();
             let _ = tokio::time::timeout(Duration::from_secs(2), old_sup).await;
         }
@@ -851,7 +896,7 @@ impl HostManager {
                 .await;
         }
 
-        let initial_snap = slot.update_status(&self.event_tx, |st| {
+        let initial_snap = slot.update_status_if_epoch(&self.event_tx, epoch, |st| {
             st.phase = HostConnectionPhase::Connecting;
             st.message = format!("正在连接 {}…", host.display_address());
             st.error_code = None;
@@ -866,7 +911,7 @@ impl HostManager {
         let handle = tokio::spawn(async move {
             run_host_supervisor(mgr, slot_c, epoch).await;
         });
-        *sup_guard = Some(handle);
+        *sup_guard = Some((epoch, handle));
 
         Ok(initial_snap)
     }
@@ -1149,37 +1194,17 @@ impl HostManager {
         .await
         .map_err(|e| format!("{ERR_DEPLOY_FAILED}: {e}"))?;
 
-        // 4. 若当前在线，触发 `daemon_restart` 使用新二进制平滑重启
-        let mut old_pid = previous_pid;
-        if slot.active.lock().await.is_some() {
-            match tokio::time::timeout(
-                Duration::from_secs(6),
-                self.call(
-                    host_id,
-                    "daemon_restart",
-                    serde_json::json!({ "binary_path": deployed_path }),
-                ),
+        // 4. 触发远端以新二进制重启（在线优先走 daemon_restart RPC，离线/RPC 失败时走 SSH/WSL 重启脚本兜底）
+        let old_pid = self
+            .trigger_remote_daemon_restart(
+                &host,
+                &slot,
+                &deployed_path,
+                previous_pid,
+                "Upgrade",
+                &log_cb,
             )
-            .await
-            {
-                Ok(Ok(val)) => {
-                    if let Some(pid) = val.get("old_pid").and_then(|v| v.as_u64()) {
-                        old_pid = Some(pid as u32);
-                    }
-                    log_cb("[Upgrade] 已下发 daemon_restart，等待新版本守护进程拉起并重新握手…".into());
-                    // 等待远端 60ms 延迟退出生效，避免过早附着到正在退出的旧进程
-                    tokio::time::sleep(Duration::from_millis(260)).await;
-                }
-                Ok(Err(e)) => {
-                    log_cb(format!(
-                        "[Upgrade] 调用 daemon_restart 未命中独立守护进程（{e}），将直接重连并拉起新版本…"
-                    ));
-                }
-                Err(_) => {
-                    log_cb("[Upgrade] daemon_restart 响应超时，正在尝试重连校验新版本…".into());
-                }
-            }
-        }
+            .await;
 
         // 5. 在 15 秒健康检查窗口内等待新连接完成 `Ready` 握手
         match self
@@ -1200,7 +1225,7 @@ impl HostManager {
                 "rolled_back": false,
             })),
             Err(health_err) => {
-                // 6. 健康检查失败：自动原子回滚 `zf.prev` 并恢复旧服务
+                // 6. 健康检查失败：自动原子回滚 `zf.prev` 并强制重启恢复旧服务（即使 slot.active 为空也通过 SSH/WSL 替换异常进程）
                 log_cb(format!(
                     "[Upgrade] 新版本在 {}s 健康检查窗口内未就绪（{health_err}），正在自动回滚至 zf.prev…",
                     UPGRADE_HEALTH_TIMEOUT_SECS
@@ -1208,22 +1233,20 @@ impl HostManager {
                 match deployer::rollback_remote_binary_atomic(&host, &self.data_dir, &log_cb).await
                 {
                     Ok(restored_path) => {
-                        if slot.active.lock().await.is_some() {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(5),
-                                self.call(
-                                    host_id,
-                                    "daemon_restart",
-                                    serde_json::json!({ "binary_path": restored_path }),
-                                ),
+                        let rb_old_pid = self
+                            .trigger_remote_daemon_restart(
+                                &host,
+                                &slot,
+                                &restored_path,
+                                None,
+                                "Rollback",
+                                &log_cb,
                             )
                             .await;
-                            tokio::time::sleep(Duration::from_millis(260)).await;
-                        }
                         let recovery_note = match self
                             .wait_for_fresh_handshake_after_restart(
                                 host_id,
-                                None,
+                                rb_old_pid,
                                 Duration::from_secs(10),
                             )
                             .await
@@ -1265,27 +1288,26 @@ impl HostManager {
         let _op_guard = slot.lifecycle_op_lock.lock().await;
         let log_cb = self.make_slot_log_callback(&slot);
 
+        let previous_pid = self
+            .query_daemon_status_best_effort(host_id)
+            .await
+            .and_then(|d| d.pid);
+
         let restored_path =
             deployer::rollback_remote_binary_atomic(&host, &self.data_dir, &log_cb)
                 .await
                 .map_err(|e| format!("远端原子回滚失败：{e}"))?;
 
-        let mut old_pid: Option<u32> = None;
-        if slot.active.lock().await.is_some() {
-            if let Ok(Ok(val)) = tokio::time::timeout(
-                Duration::from_secs(6),
-                self.call(
-                    host_id,
-                    "daemon_restart",
-                    serde_json::json!({ "binary_path": restored_path }),
-                ),
+        let old_pid = self
+            .trigger_remote_daemon_restart(
+                &host,
+                &slot,
+                &restored_path,
+                previous_pid,
+                "Rollback",
+                &log_cb,
             )
-            .await
-            {
-                old_pid = val.get("old_pid").and_then(|v| v.as_u64()).map(|n| n as u32);
-                tokio::time::sleep(Duration::from_millis(260)).await;
-            }
-        }
+            .await;
 
         let new_snap = self
             .wait_for_fresh_handshake_after_restart(
@@ -1398,14 +1420,15 @@ impl HostManager {
         };
 
         let host = slot.record_snapshot();
-        let target = {
+        let (conn_epoch, target) = {
             let guard = slot.active.lock().await;
             let Some(active) = guard.as_ref() else {
                 return Err(format!(
                     "{ERR_HOST_OFFLINE}: 远端主机 `{trimmed_id}` 未连接，无法建立端口转发"
                 ));
             };
-            match host.kind {
+            let conn_epoch = active.epoch;
+            let target = match host.kind {
                 HostKind::Paired => {
                     let bridge = active.wss_bridge.clone().ok_or_else(|| {
                         format!(
@@ -1427,7 +1450,8 @@ impl HostManager {
                 HostKind::Local => {
                     return Err("本机不支持建立远程端口转发".to_string());
                 }
-            }
+            };
+            (conn_epoch, target)
         };
 
         let rule_id = format!("pf-{}", &Uuid::new_v4().simple().to_string()[..8]);
@@ -1445,6 +1469,15 @@ impl HostManager {
             .start_forward(trimmed_id, rule.clone(), remote_host, target)
             .await
             .map_err(|e| e.to_string())?;
+
+        // 复核启动转发期间连接是否仍然存活且属于同一纪元，防止与 disconnect/delete_host 并发造成隧道与规则泄漏
+        if !self.is_same_active_connection_epoch(&slot, conn_epoch).await {
+            let _ = self.tunnels.stop_forward(trimmed_id, &rule.id).await;
+            self.emit_port_forwards_updated(trimmed_id).await;
+            return Err(format!(
+                "{ERR_HOST_OFFLINE}: 启动端口转发期间主机 `{trimmed_id}` 已断开连接或被移除，已取消本次转发"
+            ));
+        }
 
         // 将 `auto_restore == true` 的规则回写实际分配的本地端口并持久化到 hosts.json，便于断线重连后自动恢复
         if auto_restore {
@@ -1658,34 +1691,71 @@ impl HostManager {
         Err(format!("{ERR_HOST_OFFLINE}: 未找到远程主机 `{trimmed}`，请先添加或配对该主机"))
     }
 
+    /// 校验槽位仍注册于连接池且当前活跃连接仍属于预期 `conn_epoch`。
+    async fn is_same_active_connection_epoch(
+        &self,
+        slot: &Arc<ManagedHostSlot>,
+        conn_epoch: u64,
+    ) -> bool {
+        let slot_registered = self
+            .get_slot(&slot.host_id)
+            .is_some_and(|s| Arc::ptr_eq(&s, slot));
+        if !slot_registered || slot.epoch.load(Ordering::SeqCst) != conn_epoch {
+            return false;
+        }
+        slot.active
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|a| a.epoch == conn_epoch)
+    }
+
     async fn disconnect_slot(
         &self,
         slot: &Arc<ManagedHostSlot>,
         mark_disconnected: bool,
         reason: &str,
     ) -> HostStatusSnapshot {
-        // 先递增 epoch，并中止等待旧监督协程彻底退出，杜绝断连与建连竞态残留僵尸连接
-        slot.epoch.fetch_add(1, Ordering::SeqCst);
+        // 先递增 epoch 并捕获本轮断开纪元；若随后有新 connect/reconnect_now 接管，严禁拆新连接或覆写状态
+        let target_epoch = slot.epoch.fetch_add(1, Ordering::SeqCst) + 1;
 
         {
             let mut sup_guard = slot.supervisor_task.lock().await;
-            if let Some(sup) = sup_guard.take() {
+            if slot.epoch.load(Ordering::SeqCst) != target_epoch {
+                return slot.snapshot();
+            }
+            if let Some((_, sup)) = sup_guard.take() {
                 sup.abort();
                 let _ = tokio::time::timeout(Duration::from_secs(2), sup).await;
             }
         }
 
-        if let Some(active) = slot.active.lock().await.take() {
+        // 仅拆除 epoch <= target_epoch 的旧连接，绝不误拆新纪元已建立的活跃连接
+        let stale_active = {
+            let mut guard = slot.active.lock().await;
+            if guard.as_ref().is_some_and(|a| a.epoch <= target_epoch) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(active) = stale_active {
             active
                 .teardown_local(&format!("{ERR_HOST_OFFLINE}: {reason}"))
                 .await;
         }
 
+        if slot.epoch.load(Ordering::SeqCst) != target_epoch {
+            return slot.snapshot();
+        }
         self.tunnels.stop_for_host(&slot.host_id).await;
+        if slot.epoch.load(Ordering::SeqCst) != target_epoch {
+            return slot.snapshot();
+        }
         self.emit_port_forwards_updated(&slot.host_id).await;
 
         if mark_disconnected {
-            slot.update_status(&self.event_tx, |st| {
+            slot.update_status_if_epoch(&self.event_tx, target_epoch, |st| {
                 st.phase = HostConnectionPhase::Disconnected;
                 st.message = reason.to_string();
                 st.error_code = None;
@@ -1697,6 +1767,110 @@ impl HostManager {
         } else {
             slot.snapshot()
         }
+    }
+
+    /// 触发远端以指定二进制重启 `zf daemon`：在线优先走 `daemon_restart` RPC；
+    /// 当 `slot.active` 为空或 RPC 失败且主机为 SSH/WSL 时，通过 `ssh_wsl::build_remote_shell_command`
+    /// 直接在远端执行 `<binary_path> daemon restart`（含 `stop` 与 `daemon.pid` 兜底清理），确保异常旧进程被替换。
+    async fn trigger_remote_daemon_restart(
+        &self,
+        host: &HostRecord,
+        slot: &Arc<ManagedHostSlot>,
+        binary_path: &str,
+        fallback_old_pid: Option<u32>,
+        log_prefix: &str,
+        log_cb: &LogCallback,
+    ) -> Option<u32> {
+        let mut old_pid = fallback_old_pid;
+        let mut rpc_succeeded = false;
+
+        if slot.active.lock().await.is_some() {
+            match tokio::time::timeout(
+                Duration::from_secs(6),
+                self.call(
+                    &host.id,
+                    "daemon_restart",
+                    serde_json::json!({ "binary_path": binary_path }),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(val)) => {
+                    if let Some(pid) = val.get("old_pid").and_then(|v| v.as_u64()) {
+                        old_pid = Some(pid as u32);
+                    }
+                    log_cb(format!(
+                        "[{log_prefix}] 已下发 daemon_restart，等待新版本守护进程拉起并重新握手…"
+                    ));
+                    // 等待远端 60ms 延迟退出生效，避免过早附着到正在退出的旧进程
+                    tokio::time::sleep(Duration::from_millis(260)).await;
+                    rpc_succeeded = true;
+                }
+                Ok(Err(e)) => {
+                    log_cb(format!(
+                        "[{log_prefix}] RPC daemon_restart 未成功（{e}），将通过 SSH/WSL 通道直接重启远端守护进程…"
+                    ));
+                }
+                Err(_) => {
+                    log_cb(format!(
+                        "[{log_prefix}] RPC daemon_restart 超时，将通过 SSH/WSL 通道直接重启远端守护进程…"
+                    ));
+                }
+            }
+        }
+
+        if !rpc_succeeded && matches!(host.kind, HostKind::Ssh | HostKind::Wsl) {
+            log_cb(format!(
+                "[{log_prefix}] 正在经由 SSH/WSL 通道执行远端守护进程重启（{binary_path}）…"
+            ));
+            match build_remote_daemon_restart_script(host, binary_path)
+                .and_then(|script| build_remote_shell_command(host, &self.data_dir, &script))
+            {
+                Ok(mut cmd) => {
+                    cmd.stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true);
+                    match tokio::time::timeout(
+                        Duration::from_secs(REMOTE_SHELL_RESTART_TIMEOUT_SECS),
+                        cmd.output(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(out)) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            if out.status.success() {
+                                log_cb(format!(
+                                    "[{log_prefix}] 远端守护进程已通过 SSH/WSL 通道重启完成"
+                                ));
+                            } else {
+                                log_cb(format!(
+                                    "[{log_prefix}] 远端 SSH/WSL 重启命令返回 {:?}（{stderr}），将继续重连校验",
+                                    out.status.code()
+                                ));
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            log_cb(format!(
+                                "[{log_prefix}] 执行远端 SSH/WSL 重启命令失败：{e}"
+                            ));
+                        }
+                        Err(_) => {
+                            log_cb(format!(
+                                "[{log_prefix}] 远端 SSH/WSL 重启命令超时（{REMOTE_SHELL_RESTART_TIMEOUT_SECS}s）"
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    log_cb(format!(
+                        "[{log_prefix}] 构造远端 SSH/WSL 重启命令失败：{e}"
+                    ));
+                }
+            }
+        }
+
+        old_pid
     }
 
     async fn send_rpc_on_channel(
@@ -1767,16 +1941,29 @@ impl HostManager {
             match snap.phase {
                 HostConnectionPhase::Connected => {
                     let current_pid = snap.daemon_status.as_ref().and_then(|d| d.pid);
-                    if old_pid.is_some() && current_pid == old_pid {
-                        // 若极快重连恰好附着到尚未退出完毕的旧 daemon PID，稍等后再重新附着新进程
-                        if tokio::time::Instant::now() + Duration::from_millis(400) < deadline {
-                            tokio::time::sleep(Duration::from_millis(350)).await;
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    match evaluate_fresh_handshake_pid(
+                        old_pid,
+                        current_pid,
+                        remaining,
+                        STALE_PID_RETRY_MARGIN,
+                    ) {
+                        FreshHandshakeCheck::Ready => return Ok(snap),
+                        FreshHandshakeCheck::WaitAndRetry => {
+                            // 若极快重连恰好附着到尚未退出完毕的旧 daemon PID，稍等后再重新附着新进程
+                            tokio::time::sleep(STALE_PID_RETRY_SLEEP).await;
                             let _ = self.reconnect_now(host_id).await;
                             watch_rx = slot.status_watch.subscribe();
                             continue;
                         }
+                        FreshHandshakeCheck::StalePidTimeout => {
+                            return Err(format!(
+                                "等待远端服务重启切换进程超时（{}s）：远端 daemon PID 仍为旧进程 {:?}，新版本未接管服务",
+                                timeout.as_secs(),
+                                old_pid
+                            ));
+                        }
                     }
-                    return Ok(snap);
                 }
                 HostConnectionPhase::Error => {
                     return Err(format_status_error(&snap));
@@ -1833,6 +2020,98 @@ impl HostManager {
             });
         }
     }
+}
+
+/// 重启后握手就绪判定结果（确保旧 PID 持续未退出直至超时窗口耗尽时绝不误判成功）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FreshHandshakeCheck {
+    Ready,
+    WaitAndRetry,
+    StalePidTimeout,
+}
+
+/// 判定已连接状态快照是否完成了重启后的进程切换。
+pub(crate) fn evaluate_fresh_handshake_pid(
+    old_pid: Option<u32>,
+    current_pid: Option<u32>,
+    remaining: Duration,
+    min_retry_margin: Duration,
+) -> FreshHandshakeCheck {
+    match old_pid {
+        Some(prev) if current_pid == Some(prev) => {
+            if remaining > min_retry_margin {
+                FreshHandshakeCheck::WaitAndRetry
+            } else {
+                FreshHandshakeCheck::StalePidTimeout
+            }
+        }
+        _ => FreshHandshakeCheck::Ready,
+    }
+}
+
+/// 构造通过 SSH/WSL 通道在远端离线或无活跃 RPC 会话时重启 `zf daemon` 的 POSIX Shell 脚本。
+///
+/// 严格清理本地 ZeroFlow 环境变量、校验并安全转义二进制路径与 `--data-dir`；
+/// 优先执行 `<bin> daemon restart`，若异常旧进程无法响应 IPC，则降级执行 `daemon stop` 并向 `daemon.pid` 发送 `SIGTERM` 释放 IPC 套接字。
+pub fn build_remote_daemon_restart_script(
+    host: &HostRecord,
+    remote_zf_bin: &str,
+) -> Result<String> {
+    let trimmed_bin = remote_zf_bin.trim();
+    let bin_line = if trimmed_bin == "$HOME/.zeroflow-server/bin/zf" {
+        r#"BIN="$HOME/.zeroflow-server/bin/zf""#.to_string()
+    } else {
+        let validated = validate_remote_binary_path(Some(trimmed_bin))?
+            .ok_or_else(|| anyhow!("远端二进制路径不能为空"))?;
+        format!("BIN={}", posix_shell_quote(validated))
+    };
+
+    let (data_dir_setup, data_dir_flag) = match host
+        .remote_data_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(dir) => {
+            if dir.chars().any(char::is_control) {
+                bail!("远端数据目录 (remote_data_dir) 不能包含控制字符");
+            }
+            if dir.starts_with('-') {
+                bail!("远端数据目录 (remote_data_dir) 不能以 '-' 开头：{dir}");
+            }
+            let quoted = posix_shell_quote(dir);
+            (
+                format!(
+                    r#"DATA_DIR={quoted}
+case "$DATA_DIR" in
+  "~/"*) DATA_DIR="$HOME/${{DATA_DIR#~/}}" ;;
+esac"#
+                ),
+                r#" --data-dir "$DATA_DIR""#,
+            )
+        }
+        None => (r#"DATA_DIR="$HOME/.zeroflow""#.to_string(), ""),
+    };
+
+    Ok(format!(
+        r#"unset {LOCAL_ZF_ENV_VARS}
+export PATH="$HOME/.zeroflow-server/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+{bin_line}
+case "$BIN" in
+  "~/"*) BIN="$HOME/${{BIN#~/}}" ;;
+esac
+{data_dir_setup}
+if ! "$BIN" daemon restart{data_dir_flag}; then
+  "$BIN" daemon stop{data_dir_flag} || true
+  if [ -f "$DATA_DIR/daemon.pid" ]; then
+    OLD_PID=$(tr -dc '0-9' < "$DATA_DIR/daemon.pid" 2>/dev/null || true)
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+      kill -TERM "$OLD_PID" 2>/dev/null || true
+      sleep 1
+    fi
+  fi
+fi"#
+    ))
 }
 
 /// 校验远端存在活跃工作流时是否需要二次确认（未传 `force = true` 时返回含 `CONFIRM_ACTIVE_FLOWS` 的错误）。
@@ -2026,59 +2305,87 @@ async fn run_host_supervisor(
                     }
                 }
 
-                // Ready 后现场恢复：记录连通时间/可达地址、查 daemon_status、注册默认工作区、恢复 auto_restore 端口转发
-                let _ = mgr.store.mark_connected(&host.id);
-                if let Some(ref addr) = established.connected_addr {
-                    let _ = mgr.store.update_last_reachable_addr(&host.id, addr);
-                }
+                // Ready 后现场恢复：并发监听 drop_rx，一旦提前断线或收到 4401 TOKEN_REVOKED 立即中止初始化并不拉起端口转发
+                let mut early_drop: Option<SessionDropEvent> = None;
 
-                let daemon_status: Option<DaemonStatusDto> = match tokio::time::timeout(
-                    Duration::from_secs(4),
-                    mgr.send_rpc_on_channel(
-                        &host.id,
-                        &out_tx,
-                        &pending,
-                        "daemon_status",
-                        serde_json::json!({}),
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(val)) => serde_json::from_value::<DaemonStatusDto>(val).ok(),
-                    _ => None,
-                };
-
-                if let Some(default_ws) = host
-                    .default_workspace_path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let ws_name = default_ws
-                        .trim_end_matches(['/', '\\'])
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("remote-project");
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(5),
+                let daemon_status: Option<DaemonStatusDto> = tokio::select! {
+                    biased;
+                    maybe_drop = established.drop_rx.recv() => {
+                        early_drop = Some(maybe_drop.unwrap_or_else(|| {
+                            SessionDropEvent::retryable(
+                                ERR_CONNECTION_CLOSED,
+                                "初始化期间与远端主机的连接已断开",
+                            )
+                        }));
+                        None
+                    }
+                    res = tokio::time::timeout(
+                        Duration::from_secs(4),
                         mgr.send_rpc_on_channel(
                             &host.id,
                             &out_tx,
                             &pending,
-                            "register_workspace",
-                            serde_json::json!({
-                                "name": ws_name,
-                                "root_path": default_ws,
-                            }),
+                            "daemon_status",
+                            serde_json::json!({}),
                         ),
-                    )
-                    .await;
+                    ) => match res {
+                        Ok(Ok(val)) => serde_json::from_value::<DaemonStatusDto>(val).ok(),
+                        _ => None,
+                    }
+                };
+
+                if early_drop.is_none() && slot.epoch.load(Ordering::SeqCst) == epoch {
+                    if let Some(default_ws) = host
+                        .default_workspace_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let ws_name = default_ws
+                            .trim_end_matches(['/', '\\'])
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("remote-project");
+                        tokio::select! {
+                            biased;
+                            maybe_drop = established.drop_rx.recv() => {
+                                early_drop = Some(maybe_drop.unwrap_or_else(|| {
+                                    SessionDropEvent::retryable(
+                                        ERR_CONNECTION_CLOSED,
+                                        "初始化期间与远端主机的连接已断开",
+                                    )
+                                }));
+                            }
+                            _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                mgr.send_rpc_on_channel(
+                                    &host.id,
+                                    &out_tx,
+                                    &pending,
+                                    "register_workspace",
+                                    serde_json::json!({
+                                        "name": ws_name,
+                                        "root_path": default_ws,
+                                    }),
+                                ),
+                            ) => {}
+                        }
+                    }
                 }
 
-                // 自动恢复标记 `auto_restore == true` 的端口转发规则
+                if early_drop.is_none() {
+                    if let Ok(ev) = established.drop_rx.try_recv() {
+                        early_drop = Some(ev);
+                    }
+                }
+
+                // 仅在会话仍存活且纪元有效时恢复标记 `auto_restore == true` 的端口转发规则
                 let has_auto_restore = host.port_forwards.iter().any(|r| r.auto_restore);
-                if has_auto_restore && slot.epoch.load(Ordering::SeqCst) == epoch {
+                if early_drop.is_none()
+                    && has_auto_restore
+                    && slot.epoch.load(Ordering::SeqCst) == epoch
+                {
                     let target_opt = match host.kind {
                         HostKind::Paired => wss_bridge
                             .clone()
@@ -2090,11 +2397,26 @@ async fn run_host_supervisor(
                         HostKind::Wsl | HostKind::Local => None,
                     };
                     if let Some(target) = target_opt {
-                        let restored = mgr
-                            .tunnels
-                            .restore_for_host(&host.id, &host.port_forwards, target)
-                            .await;
-                        if !restored.is_empty() {
+                        let restored = tokio::select! {
+                            biased;
+                            maybe_drop = established.drop_rx.recv() => {
+                                early_drop = Some(maybe_drop.unwrap_or_else(|| {
+                                    SessionDropEvent::retryable(
+                                        ERR_CONNECTION_CLOSED,
+                                        "恢复端口转发期间与远端主机的连接已断开",
+                                    )
+                                }));
+                                if slot.epoch.load(Ordering::SeqCst) == epoch {
+                                    mgr.tunnels.stop_for_host(&host.id).await;
+                                }
+                                Vec::new()
+                            }
+                            list = mgr.tunnels.restore_for_host(&host.id, &host.port_forwards, target) => list,
+                        };
+                        if early_drop.is_none()
+                            && slot.epoch.load(Ordering::SeqCst) == epoch
+                            && !restored.is_empty()
+                        {
                             slot.push_log(
                                 &mgr.event_tx,
                                 format!("[Tunnel] 已自动恢复 {} 条端口转发规则", restored.len()),
@@ -2109,10 +2431,20 @@ async fn run_host_supervisor(
                     break;
                 }
 
-                // 若在 Ready 后初始化阶段连接已立即中断，则不虚报 Connected，直接处理断线事件
-                let drop_event = if let Ok(early_drop) = established.drop_rx.try_recv() {
-                    early_drop
+                if early_drop.is_none() {
+                    if let Ok(ev) = established.drop_rx.try_recv() {
+                        early_drop = Some(ev);
+                    }
+                }
+
+                // 仅在确认会话存活后才写入 mark_connected / last_reachable_addr 并广播 Connected，避免虚报在线
+                let drop_event = if let Some(early) = early_drop {
+                    early
                 } else {
+                    let _ = mgr.store.mark_connected(&host.id);
+                    if let Some(ref addr) = established.connected_addr {
+                        let _ = mgr.store.update_last_reachable_addr(&host.id, addr);
+                    }
                     backoff_attempt = 0;
                     let host_info = established.host_info;
                     let upgrade_available = is_upgrade_available(
@@ -2131,7 +2463,7 @@ async fn run_host_supervisor(
                             established.protocol
                         ),
                     );
-                    let _ = slot.update_status(&mgr.event_tx, |st| {
+                    let _ = slot.update_status_if_epoch(&mgr.event_tx, epoch, |st| {
                         st.phase = HostConnectionPhase::Connected;
                         st.message = format!("已连接 {}", host_info.hostname);
                         st.error_code = None;
@@ -2224,7 +2556,7 @@ async fn run_host_supervisor(
         backoff_attempt = backoff_attempt.saturating_add(1);
         let delay_ms = compute_backoff_ms(backoff_attempt);
         let retry_secs = (delay_ms as f64) / 1000.0;
-        let _ = slot.update_status(&mgr.event_tx, |st| {
+        let _ = slot.update_status_if_epoch(&mgr.event_tx, epoch, |st| {
             st.phase = HostConnectionPhase::Reconnecting;
             st.error_code = Some(failure_for_retry.code.to_string());
             st.recoverable = true;
@@ -2248,12 +2580,16 @@ async fn transition_slot_to_fatal_error(
     code: &str,
     message: String,
 ) {
-    mgr.tunnels.stop_for_host(&slot.host_id).await;
-    mgr.emit_port_forwards_updated(&slot.host_id).await;
+    // 必须先校验 epoch 再停止端口转发，防止旧纪元致命回调误清已被新连接重建的隧道
     if slot.epoch.load(Ordering::SeqCst) != epoch {
         return;
     }
-    let _ = slot.update_status(&mgr.event_tx, |st| {
+    mgr.tunnels.stop_for_host(&slot.host_id).await;
+    if slot.epoch.load(Ordering::SeqCst) != epoch {
+        return;
+    }
+    mgr.emit_port_forwards_updated(&slot.host_id).await;
+    let _ = slot.update_status_if_epoch(&mgr.event_tx, epoch, |st| {
         st.phase = HostConnectionPhase::Error;
         st.error_code = Some(code.to_string());
         st.recoverable = false;
@@ -2370,29 +2706,33 @@ async fn establish_wss_session(
                     .await;
                 }
                 Ok(None) => {
-                    match reader_control.disconnect_reason() {
-                        Some(WssDisconnectReason::ClientClosed) => {}
-                        Some(WssDisconnectReason::TokenRevoked(m)) => {
-                            let _ = reader_drop_tx
-                                .send(SessionDropEvent::fatal(ERR_TOKEN_REVOKED, m))
-                                .await;
-                        }
+                    let (fail_msg, drop_ev) = match reader_control.disconnect_reason() {
+                        Some(WssDisconnectReason::ClientClosed) => (
+                            format!("{ERR_HOST_OFFLINE}: 本地已主动关闭 WSS 连接"),
+                            None,
+                        ),
+                        Some(WssDisconnectReason::TokenRevoked(m)) => (
+                            format!("{ERR_HOST_OFFLINE}: {m}"),
+                            Some(SessionDropEvent::fatal(ERR_TOKEN_REVOKED, m)),
+                        ),
                         Some(other) => {
-                            let _ = reader_drop_tx
-                                .send(SessionDropEvent::retryable(
-                                    ERR_CONNECTION_CLOSED,
-                                    other.to_string(),
-                                ))
-                                .await;
+                            let text = other.to_string();
+                            (
+                                format!("{ERR_HOST_OFFLINE}: {text}"),
+                                Some(SessionDropEvent::retryable(ERR_CONNECTION_CLOSED, text)),
+                            )
                         }
-                        None => {
-                            let _ = reader_drop_tx
-                                .send(SessionDropEvent::retryable(
-                                    ERR_CONNECTION_CLOSED,
-                                    "远端 WSS 会话已关闭",
-                                ))
-                                .await;
-                        }
+                        None => (
+                            format!("{ERR_HOST_OFFLINE}: 远端 WSS 会话已关闭"),
+                            Some(SessionDropEvent::retryable(
+                                ERR_CONNECTION_CLOSED,
+                                "远端 WSS 会话已关闭",
+                            )),
+                        ),
+                    };
+                    fail_all_pending(&reader_pending, &reader_pongs, &fail_msg).await;
+                    if let Some(ev) = drop_ev {
+                        let _ = reader_drop_tx.send(ev).await;
                     }
                     break;
                 }
@@ -2411,6 +2751,8 @@ async fn establish_wss_session(
                             }
                         }
                     };
+                    let fail_msg = format!("{ERR_HOST_OFFLINE}: {}", ev.message);
+                    fail_all_pending(&reader_pending, &reader_pongs, &fail_msg).await;
                     let _ = reader_drop_tx.send(ev).await;
                     break;
                 }
@@ -2856,20 +3198,28 @@ async fn establish_ssh_wsl_session(
             line.clear();
             match stdout_reader.read_line(&mut line).await {
                 Ok(0) => {
+                    let reason = "与远端 SSH/WSL 主机的附着连接已断开（EOF）";
+                    fail_all_pending(
+                        &reader_pending,
+                        &reader_pongs,
+                        &format!("{ERR_HOST_OFFLINE}: {reason}"),
+                    )
+                    .await;
                     let _ = reader_drop_tx
-                        .send(SessionDropEvent::retryable(
-                            ERR_CONNECTION_CLOSED,
-                            "与远端 SSH/WSL 主机的附着连接已断开（EOF）",
-                        ))
+                        .send(SessionDropEvent::retryable(ERR_CONNECTION_CLOSED, reason))
                         .await;
                     break;
                 }
                 Err(e) => {
+                    let reason = format!("读取远端 SSH/WSL 附着流失败：{e}");
+                    fail_all_pending(
+                        &reader_pending,
+                        &reader_pongs,
+                        &format!("{ERR_HOST_OFFLINE}: {reason}"),
+                    )
+                    .await;
                     let _ = reader_drop_tx
-                        .send(SessionDropEvent::retryable(
-                            ERR_CONNECTION_CLOSED,
-                            format!("读取远端 SSH/WSL 附着流失败：{e}"),
-                        ))
+                        .send(SessionDropEvent::retryable(ERR_CONNECTION_CLOSED, reason))
                         .await;
                     break;
                 }
@@ -3190,6 +3540,206 @@ mod tests {
         let as_event: HostStatusEvent =
             serde_json::from_value(envelope.payload).expect("应可直接反序列化为 HostStatusEvent");
         assert_eq!(as_event.status.host_id, "pair:inst-1");
+    }
+
+    #[test]
+    fn fresh_handshake_pid_check_rejects_stale_pid_when_timeout_exhausted() {
+        // 旧 PID 仍存活且剩余窗口充足 -> 继续等待重连
+        assert_eq!(
+            evaluate_fresh_handshake_pid(
+                Some(4242),
+                Some(4242),
+                Duration::from_millis(1200),
+                STALE_PID_RETRY_MARGIN,
+            ),
+            FreshHandshakeCheck::WaitAndRetry
+        );
+
+        // 旧 PID 仍存活但剩余窗口不足（<= 400ms 或归零）-> 必须判为 StalePidTimeout，绝不能误判 Ready
+        for rem_ms in [400, 200, 50, 0] {
+            assert_eq!(
+                evaluate_fresh_handshake_pid(
+                    Some(4242),
+                    Some(4242),
+                    Duration::from_millis(rem_ms),
+                    STALE_PID_RETRY_MARGIN,
+                ),
+                FreshHandshakeCheck::StalePidTimeout,
+                "remaining={rem_ms}ms 时旧 PID 未退出绝不能误判成功"
+            );
+        }
+
+        // PID 已切换或无需比对旧 PID -> Ready
+        assert_eq!(
+            evaluate_fresh_handshake_pid(
+                Some(4242),
+                Some(9999),
+                Duration::from_millis(0),
+                STALE_PID_RETRY_MARGIN,
+            ),
+            FreshHandshakeCheck::Ready
+        );
+        assert_eq!(
+            evaluate_fresh_handshake_pid(
+                None,
+                Some(4242),
+                Duration::from_millis(0),
+                STALE_PID_RETRY_MARGIN,
+            ),
+            FreshHandshakeCheck::Ready
+        );
+    }
+
+    #[test]
+    fn remote_daemon_restart_script_quotes_args_passes_data_dir_and_validates_paths() {
+        let mut host = HostRecord::sample_ssh("prod", "10.0.0.5");
+        let default_script =
+            build_remote_daemon_restart_script(&host, "$HOME/.zeroflow-server/bin/zf").unwrap();
+        assert!(default_script.contains("unset USERPROFILE ZEROFLOW_HOME"));
+        assert!(default_script.contains(r#"BIN="$HOME/.zeroflow-server/bin/zf""#));
+        assert!(default_script.contains(r#""$BIN" daemon restart"#));
+        assert!(default_script.contains(r#""$BIN" daemon stop"#));
+        assert!(default_script.contains(r#"DATA_DIR="$HOME/.zeroflow""#));
+        assert!(!default_script.contains("--data-dir"));
+
+        // 自定义带空格/引号路径与 --data-dir 必须经过 POSIX 单引号安全转义
+        host.remote_data_dir = Some("~/zf data/node's".to_string());
+        let custom_script =
+            build_remote_daemon_restart_script(&host, "~/bin dir/zf").unwrap();
+        assert!(custom_script.contains("BIN='~/bin dir/zf'"));
+        assert!(custom_script.contains("DATA_DIR='~/zf data/node'\"'\"'s'"));
+        assert!(custom_script.contains(r#""$BIN" daemon restart --data-dir "$DATA_DIR""#));
+        assert!(custom_script.contains(r#""$BIN" daemon stop --data-dir "$DATA_DIR""#));
+
+        // 非法远端二进制路径或带前导 '-' 的 data_dir 必须被拦截
+        assert!(build_remote_daemon_restart_script(&host, "zf").is_err());
+        assert!(build_remote_daemon_restart_script(&host, "-rf").is_err());
+        host.remote_data_dir = Some("-oEvil".to_string());
+        assert!(build_remote_daemon_restart_script(&host, "/usr/local/bin/zf").is_err());
+    }
+
+    #[tokio::test]
+    async fn cross_epoch_fatal_error_and_disconnect_never_clobber_newer_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = HostManager::new(dir.path().to_path_buf());
+        let host = HostRecord::sample_ssh("epoch-guard", "10.0.0.8");
+        let slot = mgr.get_or_create_slot(host.clone());
+
+        // 模拟新连接已在 epoch=2 建立在线会话
+        slot.epoch.store(2, Ordering::SeqCst);
+        let (tx, _rx) = mpsc::channel::<WireMessage>(8);
+        let pending: PendingMap = Arc::new(AsyncMutex::new(HashMap::new()));
+        let pongs: PongMap = Arc::new(AsyncMutex::new(HashMap::new()));
+        *slot.active.lock().await = Some(ActiveHostConnection {
+            epoch: 2,
+            out_tx: OutboundChannel::Stdio(tx),
+            pending: Arc::clone(&pending),
+            pongs: Arc::clone(&pongs),
+            wss_bridge: None,
+            wss_control: None,
+            ssh_child: None,
+            tasks: Vec::new(),
+        });
+        let _ = slot.update_status_if_epoch(&mgr.event_tx, 2, |st| {
+            st.phase = HostConnectionPhase::Connected;
+            st.message = "已连接 epoch=2".to_string();
+        });
+
+        // 1. 旧 epoch=1 触发致命错误或拆链，绝不能破坏 epoch=2 的活跃连接或覆盖 Connected 状态
+        transition_slot_to_fatal_error(
+            &mgr,
+            &slot,
+            1,
+            ERR_TOKEN_REVOKED,
+            "旧纪元错误不应生效".to_string(),
+        )
+        .await;
+        teardown_slot_active_for_epoch(&slot, 1, "旧纪元拆链不应生效").await;
+        assert_eq!(slot.snapshot().phase, HostConnectionPhase::Connected);
+        assert!(slot.active.lock().await.is_some());
+        assert!(mgr.is_same_active_connection_epoch(&slot, 2).await);
+        assert!(!mgr.is_same_active_connection_epoch(&slot, 1).await);
+
+        // 2. 真实测试 disconnect_slot 在等待 supervisor_task 锁期间被更高 epoch 接管：
+        //    先持有 supervisor_task 锁，令 disconnect_slot 递增 epoch(2->3) 后阻塞在锁上；
+        //    随后模拟新连接推进 epoch=4 并安装新连接与 Connected 状态，释放锁后验证 disconnect_slot 绝不误拆新连接与状态
+        let held_sup = slot.supervisor_task.lock().await;
+        let mgr_c = Arc::clone(&mgr);
+        let slot_c = Arc::clone(&slot);
+        let disc_task = tokio::spawn(async move {
+            mgr_c
+                .disconnect_slot(&slot_c, true, "过时断开不应覆写新连接")
+                .await
+        });
+        // 等待 disconnect_slot 完成 fetch_add (epoch 变为 3) 并阻塞于 supervisor_task 锁
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while slot.epoch.load(Ordering::SeqCst) != 3 {
+            assert!(tokio::time::Instant::now() < wait_deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // 新连接接管 epoch=4
+        slot.epoch.store(4, Ordering::SeqCst);
+        let (tx4, _rx4) = mpsc::channel::<WireMessage>(8);
+        *slot.active.lock().await = Some(ActiveHostConnection {
+            epoch: 4,
+            out_tx: OutboundChannel::Stdio(tx4),
+            pending: Arc::new(AsyncMutex::new(HashMap::new())),
+            pongs: Arc::new(AsyncMutex::new(HashMap::new())),
+            wss_bridge: None,
+            wss_control: None,
+            ssh_child: None,
+            tasks: Vec::new(),
+        });
+        let _ = slot.update_status_if_epoch(&mgr.event_tx, 4, |st| {
+            st.phase = HostConnectionPhase::Connected;
+            st.message = "已连接 epoch=4".to_string();
+        });
+        drop(held_sup);
+        let _ = disc_task.await.unwrap();
+
+        assert_eq!(slot.snapshot().phase, HostConnectionPhase::Connected);
+        assert!(mgr.is_same_active_connection_epoch(&slot, 4).await);
+        assert!(!mgr.is_same_active_connection_epoch(&slot, 2).await);
+
+        // 3. 匹配当前 epoch=4 时，致命错误才应正常落盘为 Error
+        transition_slot_to_fatal_error(
+            &mgr,
+            &slot,
+            4,
+            ERR_TOKEN_REVOKED,
+            "当前纪元吊销生效".to_string(),
+        )
+        .await;
+        let final_snap = slot.snapshot();
+        assert_eq!(final_snap.phase, HostConnectionPhase::Error);
+        assert_eq!(final_snap.error_code.as_deref(), Some(ERR_TOKEN_REVOKED));
+        assert!(!final_snap.recoverable);
+    }
+
+    #[tokio::test]
+    async fn fail_all_pending_wakes_inflight_rpcs_and_clears_pongs_immediately() {
+        let pending: PendingMap = Arc::new(AsyncMutex::new(HashMap::new()));
+        let pongs: PongMap = Arc::new(AsyncMutex::new(HashMap::new()));
+
+        let (rpc_tx1, rpc_rx1) = oneshot::channel();
+        let (rpc_tx2, rpc_rx2) = oneshot::channel();
+        let (pong_tx, pong_rx) = oneshot::channel();
+        {
+            let mut p = pending.lock().await;
+            p.insert(1, rpc_tx1);
+            p.insert(2, rpc_tx2);
+        }
+        pongs.lock().await.insert(99, pong_tx);
+
+        fail_all_pending(&pending, &pongs, "HOST_OFFLINE: reader 提前 EOF").await;
+
+        let err1 = rpc_rx1.await.unwrap().unwrap_err();
+        let err2 = rpc_rx2.await.unwrap().unwrap_err();
+        assert!(err1.contains(ERR_HOST_OFFLINE));
+        assert!(err2.contains(ERR_HOST_OFFLINE));
+        assert!(pong_rx.await.is_err(), "心跳等待应在连接退出时立即唤醒退出");
+        assert!(pending.lock().await.is_empty());
+        assert!(pongs.lock().await.is_empty());
     }
 
     #[tokio::test]
