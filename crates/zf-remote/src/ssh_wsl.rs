@@ -17,8 +17,11 @@ use crate::model::{HostKind, HostRecord, RemoteProbeResult};
 
 const PROBE_PREFIX: &str = "@@ZF_PROBE@@";
 
-/// macOS `sockaddr_un.sun_path` 上限为 104 字节（含末尾 `\0`），预留 OpenSSH 临时后缀空间。
-const MAX_CTL_SOCKET_PATH_BYTES: usize = 92;
+/// OpenSSH 创建控制套接字时会追加 `.<16 随机字符>`（17 字节），须按平台预留 `sun_path` 余量。
+#[cfg(target_os = "macos")]
+const MAX_CTL_SOCKET_PATH_BYTES: usize = 86;
+#[cfg(not(target_os = "macos"))]
+const MAX_CTL_SOCKET_PATH_BYTES: usize = 90;
 
 /// 远端执行前统一清理的本地 ZeroFlow 环境变量列表，避免本地配置污染远端。
 const LOCAL_ZF_ENV_VARS: &str = "USERPROFILE ZEROFLOW_HOME ZEROFLOW_BUILTINS_ROOT ZEROFLOW_AGENTS_SKILLS_DIR ZEROFLOW_CONTRACTS_DIR ZF_BIN ZF_SOCKET ZF_RUN_TOKEN";
@@ -134,6 +137,7 @@ pub fn normalize_arch(raw: &str) -> String {
 /// 计算指定宿主与数据目录对应的 `ControlMaster` Unix Domain Socket 路径。
 ///
 /// 哈希中同时混入 `data_dir` 与 `host_id`，避免不同数据目录回退到同一临时目录时发生冲突。
+/// 当主路径超过平台安全字节数或包含空白、`'`、`"`、`\`、`%`、控制字符时，回退至按真实 UID 隔离的 `/tmp/zf-{euid}/{hash}.sock`。
 pub fn control_socket_path(data_dir: &Path, host_id: &str) -> PathBuf {
     let digest = blake3::hash(format!("{}\0{}", data_dir.display(), host_id).as_bytes());
     let hex_str = digest.to_hex();
@@ -141,69 +145,58 @@ pub fn control_socket_path(data_dir: &Path, host_id: &str) -> PathBuf {
     let file_name = format!("{short_hash}.sock");
 
     let primary = data_dir.join("ssh-ctl").join(&file_name);
-    if path_byte_len(&primary) <= MAX_CTL_SOCKET_PATH_BYTES {
+    if path_byte_len(&primary) <= MAX_CTL_SOCKET_PATH_BYTES
+        && !has_unsafe_control_path_chars(&primary)
+    {
         return primary;
-    }
-
-    let user_tag = current_user_socket_tag(data_dir);
-    let temp_dir_candidate = std::env::temp_dir()
-        .join(format!("zf-ssh-{user_tag}"))
-        .join(&file_name);
-    if path_byte_len(&temp_dir_candidate) <= MAX_CTL_SOCKET_PATH_BYTES {
-        return temp_dir_candidate;
     }
 
     #[cfg(unix)]
     {
-        let tmp_candidate = Path::new("/tmp")
-            .join(format!("zf-ssh-{user_tag}"))
-            .join(&file_name);
-        if path_byte_len(&tmp_candidate) <= MAX_CTL_SOCKET_PATH_BYTES {
-            return tmp_candidate;
-        }
-        return Path::new("/tmp").join("zf-s").join(&file_name);
+        let euid = current_euid();
+        PathBuf::from(format!("/tmp/zf-{euid}")).join(&file_name)
     }
 
     #[cfg(not(unix))]
-    temp_dir_candidate
+    std::env::temp_dir().join("zf-ssh").join(&file_name)
 }
 
 fn path_byte_len(path: &Path) -> usize {
     path.as_os_str().as_encoded_bytes().len()
 }
 
-fn current_user_socket_tag(data_dir: &Path) -> String {
-    for key in ["UID", "USER", "LOGNAME"] {
-        if let Ok(raw) = std::env::var(key) {
-            let cleaned: String = raw
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .take(16)
-                .collect();
-            if !cleaned.is_empty() {
-                return cleaned;
-            }
-        }
-    }
-    let dir_hash = blake3::hash(data_dir.as_os_str().as_encoded_bytes());
-    let hex_str = dir_hash.to_hex();
-    format!("u{}", &hex_str[..8])
+fn has_unsafe_control_path_chars(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().iter().any(|&b| {
+        b <= 0x20 || b == 0x7f || matches!(b, b'\'' | b'"' | b'\\' | b'%')
+    })
 }
 
-/// 在 Unix 上创建并严格加固 `ControlMaster` 套接字目录（`0700` 且拒绝符号链接）。
+/// 获取当前进程真实有效 UID（不使用可伪造的 `UID` / `USER` 环境变量）。
 #[cfg(unix)]
-pub(crate) fn ensure_control_socket_dir(sock_path: &Path) -> Result<()> {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+pub(crate) fn current_euid() -> u32 {
+    unsafe { libc::geteuid() }
+}
 
-    if let Ok(meta) = fs::symlink_metadata(sock_path) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "拒绝使用符号链接作为 SSH ControlMaster 套接字: {}",
-                sock_path.display()
-            );
+#[cfg(unix)]
+struct OwnedFd(libc::c_int);
+
+#[cfg(unix)]
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
         }
     }
+}
+
+/// 在 Unix 上创建并严格加固 `ControlMaster` 套接字目录：
+/// 使用 `mode(0o700)` 创建 → `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` 打开 → `fstat` 校验归属 `euid` → `fchmod(fd, 0o700)`。
+#[cfg(unix)]
+pub(crate) fn ensure_control_socket_dir(sock_path: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 
     let Some(parent) = sock_path.parent() else {
         bail!(
@@ -212,48 +205,109 @@ pub(crate) fn ensure_control_socket_dir(sock_path: &Path) -> Result<()> {
         );
     };
 
-    if let Ok(meta) = fs::symlink_metadata(parent) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "拒绝使用符号链接作为 SSH ControlMaster 套接字目录: {}",
-                parent.display()
-            );
-        }
-        if !meta.is_dir() {
-            bail!(
-                "SSH ControlMaster 套接字父路径不是目录: {}",
-                parent.display()
-            );
-        }
-    } else {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "创建 SSH ControlMaster 套接字目录失败: {}",
-                parent.display()
-            )
-        })?;
-        let meta = fs::symlink_metadata(parent).with_context(|| {
-            format!(
-                "校验 SSH ControlMaster 套接字目录失败: {}",
-                parent.display()
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            bail!(
-                "SSH ControlMaster 套接字目录类型异常: {}",
-                parent.display()
-            );
+    if let Err(err) = DirBuilder::new().recursive(true).mode(0o700).create(parent) {
+        if err.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(err).with_context(|| {
+                format!(
+                    "创建 SSH ControlMaster 套接字目录失败: {}",
+                    parent.display()
+                )
+            });
         }
     }
 
-    // 显式收敛为 0700；若目录已被其他用户占用，set_permissions 将失败并拒绝使用
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).with_context(|| {
-        format!(
-            "无法将 SSH ControlMaster 套接字目录权限设为 0700（请检查目录归属）: {}",
+    let c_parent = CString::new(parent.as_os_str().as_bytes()).map_err(|_| {
+        anyhow::anyhow!(
+            "SSH ControlMaster 套接字目录路径包含非法 NUL 字节: {}",
             parent.display()
         )
     })?;
+    let raw_fd = unsafe {
+        libc::open(
+            c_parent.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let io_err = std::io::Error::last_os_error();
+        bail!(
+            "拒绝打开 SSH ControlMaster 套接字目录（可能为符号链接或非目录）{}: {io_err}",
+            parent.display()
+        );
+    }
+    let dir_fd = OwnedFd(raw_fd);
+
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd.0, &mut stat) } != 0 {
+        let io_err = std::io::Error::last_os_error();
+        bail!(
+            "校验 SSH ControlMaster 套接字目录元数据失败 {}: {io_err}",
+            parent.display()
+        );
+    }
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        bail!(
+            "SSH ControlMaster 套接字父路径不是目录: {}",
+            parent.display()
+        );
+    }
+    let euid = current_euid();
+    if stat.st_uid != euid {
+        bail!(
+            "SSH ControlMaster 套接字目录归属用户不匹配（预期 uid={euid}，实际 uid={}）: {}",
+            stat.st_uid,
+            parent.display()
+        );
+    }
+    if unsafe { libc::fchmod(dir_fd.0, 0o700) } != 0 {
+        let io_err = std::io::Error::last_os_error();
+        bail!(
+            "无法将 SSH ControlMaster 套接字目录权限收敛为 0700 {}: {io_err}",
+            parent.display()
+        );
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(sock_path) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "拒绝使用符号链接作为 SSH ControlMaster 套接字: {}",
+                sock_path.display()
+            );
+        }
+        if !meta.file_type().is_socket() {
+            bail!(
+                "拒绝使用非套接字文件作为 SSH ControlMaster 路径: {}",
+                sock_path.display()
+            );
+        }
+        if meta.uid() != euid {
+            bail!(
+                "SSH ControlMaster 套接字归属用户不匹配（预期 uid={euid}，实际 uid={}）: {}",
+                meta.uid(),
+                sock_path.display()
+            );
+        }
+    }
     Ok(())
+}
+
+/// 校验远端自定义 `zf` 二进制路径：必须为绝对路径（`/…`）或家目录相对路径（`~/…`），
+/// 禁止控制字符、前导 `-`、裸相对路径或以 `/` 结尾的目录路径。
+pub fn validate_remote_binary_path(remote_binary_path: Option<&str>) -> Result<Option<&str>> {
+    let Some(trimmed) = remote_binary_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    validate_no_control_chars(trimmed, "远端二进制路径 (remote_binary_path)")?;
+    if trimmed.starts_with('-') {
+        bail!("远端二进制路径不能以 '-' 开头：{trimmed}");
+    }
+    if !(trimmed.starts_with('/') || trimmed.starts_with("~/")) {
+        bail!("远端二进制路径必须是绝对路径（/...）或家目录路径（~/...）：{trimmed}");
+    }
+    if trimmed.ends_with('/') {
+        bail!("远端二进制路径必须指向文件而非目录：{trimmed}");
+    }
+    Ok(Some(trimmed))
 }
 
 fn validate_no_control_chars(value: &str, label: &str) -> Result<()> {
@@ -521,6 +575,7 @@ fn build_remote_shell_command_opts(
 pub async fn close_control_master(host: &HostRecord, data_dir: &Path) {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
         if host.kind != HostKind::Ssh {
             return;
         }
@@ -528,7 +583,10 @@ pub async fn close_control_master(host: &HostRecord, data_dir: &Path) {
         let Ok(meta) = std::fs::symlink_metadata(&sock) else {
             return;
         };
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_socket()
+            || meta.uid() != current_euid()
+        {
             return;
         }
         let Ok(destination) = ssh_destination(host) else {
@@ -552,13 +610,15 @@ pub async fn close_control_master(host: &HostRecord, data_dir: &Path) {
     }
 }
 
+/// 合并 `zf serve --info` 的 `has_prev_backup` 与文件系统探测回退结果，
+/// 确保自定义 `remote_binary_path` 对应的 `$FOUND.prev` 不会被服务端 JSON 的 `false` 覆盖。
+pub(crate) fn merge_has_prev_backup(info_has_prev: bool, probe_has_prev_fallback: bool) -> bool {
+    info_has_prev || probe_has_prev_fallback
+}
+
 /// 探测远端主机环境并按优先级定位可用的 `zf` 二进制及守护进程状态。
 pub async fn probe_remote(host: &HostRecord, data_dir: &Path) -> Result<ProbeOutcome> {
-    let explicit_bin = host
-        .remote_binary_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let explicit_bin = validate_remote_binary_path(host.remote_binary_path.as_deref())?
         .map(posix_shell_quote)
         .unwrap_or_else(|| "''".to_string());
 
@@ -700,11 +760,6 @@ echo "{PROBE_PREFIX}HAS_CC=$((command -v cc >/dev/null 2>&1 || command -v gcc >/
         bail!("连接远端主机失败：{err_tail}");
     }
 
-    let info_has_prev_field = zf_info_raw
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.trim()).ok())
-        .map(|val| val.get("has_prev_backup").is_some())
-        .unwrap_or(false);
     let parsed_info = zf_info_raw
         .as_deref()
         .map(parse_probe_info_json)
@@ -728,11 +783,7 @@ echo "{PROBE_PREFIX}HAS_CC=$((command -v cc >/dev/null 2>&1 || command -v gcc >/
         daemon_running: parsed_info.daemon_running,
         daemon_pid: parsed_info.daemon_pid,
         binary_path: parsed_info.binary_path,
-        has_prev_backup: if info_has_prev_field {
-            parsed_info.has_prev_backup
-        } else {
-            has_prev_fallback
-        },
+        has_prev_backup: merge_has_prev_backup(parsed_info.has_prev_backup, has_prev_fallback),
         has_cargo,
         has_tar,
         has_curl,
@@ -798,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn control_socket_path_falls_back_under_100_bytes_for_long_data_dir() {
+    fn control_socket_path_falls_back_under_platform_limit_for_long_data_dir() {
         let root = tempfile::tempdir().unwrap();
         let long_dir = root
             .path()
@@ -809,16 +860,36 @@ mod tests {
         let sock = control_socket_path(&long_dir, "ssh:production-cluster-node-01");
         let sock_bytes = sock.as_os_str().as_encoded_bytes().len();
         assert!(
-            sock_bytes <= 100,
-            "回退后的 ControlMaster 套接字路径必须 <= 100 字节，实际 {sock_bytes}: {}",
+            sock_bytes <= MAX_CTL_SOCKET_PATH_BYTES,
+            "回退后的 ControlMaster 套接字路径必须 <= {MAX_CTL_SOCKET_PATH_BYTES} 字节，实际 {sock_bytes}: {}",
             sock.display()
         );
         assert!(sock.to_string_lossy().ends_with(".sock"));
+        #[cfg(unix)]
+        {
+            let expected_prefix = format!("/tmp/zf-{}/", current_euid());
+            assert!(
+                sock.to_string_lossy().starts_with(&expected_prefix),
+                "回退路径必须按真实 EUID 隔离，实际: {}",
+                sock.display()
+            );
+        }
+    }
+
+    #[test]
+    fn control_socket_path_falls_back_for_spaces_and_percent_chars() {
+        let weird_dir = Path::new("/tmp/zf data 100%");
+        let sock = control_socket_path(weird_dir, "ssh:node");
+        let sock_str = sock.to_string_lossy();
+        assert!(!sock_str.contains('%'), "ControlPath 不得含 %: {sock_str}");
+        assert!(!sock_str.contains(' '), "ControlPath 不得含空格: {sock_str}");
+        #[cfg(unix)]
+        assert!(sock_str.starts_with(&format!("/tmp/zf-{}/", current_euid())));
     }
 
     #[cfg(unix)]
     #[test]
-    fn ensure_control_socket_dir_rejects_symlink_and_sets_0700() {
+    fn ensure_control_socket_dir_rejects_symlink_regular_file_and_sets_0700() {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
         let root = tempfile::tempdir().unwrap();
@@ -838,6 +909,49 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700);
+
+        // 已有普通文件占据 sock 路径时必须拒绝
+        std::fs::write(&ok_sock, b"not-a-socket").unwrap();
+        assert!(
+            ensure_control_socket_dir(&ok_sock).is_err(),
+            "必须拒绝非套接字普通文件"
+        );
+    }
+
+    #[test]
+    fn validate_remote_binary_path_enforces_absolute_or_tilde() {
+        assert_eq!(validate_remote_binary_path(None).unwrap(), None);
+        assert_eq!(validate_remote_binary_path(Some("   ")).unwrap(), None);
+        assert_eq!(
+            validate_remote_binary_path(Some("/opt/zf/bin/zf")).unwrap(),
+            Some("/opt/zf/bin/zf")
+        );
+        assert_eq!(
+            validate_remote_binary_path(Some("~/bin/zf")).unwrap(),
+            Some("~/bin/zf")
+        );
+        for bad in [
+            "zf",
+            "bin/zf",
+            "-rf",
+            "-/bin/zf",
+            "~other/bin/zf",
+            "/opt/zf/",
+            "/opt/zf\nrm",
+        ] {
+            assert!(
+                validate_remote_binary_path(Some(bad)).is_err(),
+                "非法远端路径应被拒绝: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_has_prev_backup_preserves_custom_path_fallback() {
+        assert!(merge_has_prev_backup(false, true));
+        assert!(merge_has_prev_backup(true, false));
+        assert!(merge_has_prev_backup(true, true));
+        assert!(!merge_has_prev_backup(false, false));
     }
 
     #[test]

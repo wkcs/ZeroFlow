@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::discovery::discover_wsl_distros;
 use crate::model::{HostKind, HostRecord};
+pub use crate::ssh_wsl::validate_remote_binary_path;
 use crate::ssh_wsl::{
     build_remote_shell_command, build_remote_shell_command_compressed, posix_shell_quote,
     probe_remote,
@@ -274,26 +275,45 @@ fn append_dir_filtered(
             continue;
         }
         let next_tar = format!("{tar_prefix}/{name}");
-        if path.is_dir() {
+        // 使用 symlink_metadata 跳过符号链接，避免循环链接造成无限递归或打包越界文件
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             append_dir_filtered(builder, &path, &next_tar)?;
-        } else if path.is_file() {
+        } else if meta.is_file() {
             append_file(builder, &next_tar, &path)?;
         }
     }
     Ok(())
 }
 
-fn validate_remote_binary_path(remote_binary_path: Option<&str>) -> Result<Option<&str>> {
-    let Some(trimmed) = remote_binary_path.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
+/// 校验远端下载 URL：仅允许 `https://`，拒绝 `http://`、`file://`、前导 `-`、空白与控制字符。
+pub fn validate_remote_download_url(raw_url: &str) -> Result<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        bail!("远端二进制下载地址不能为空");
+    }
+    if trimmed.starts_with('-') {
+        bail!("远端二进制下载地址不能以 '-' 开头：{trimmed}");
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("远端二进制下载地址不能包含空白或控制字符：{trimmed}");
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        bail!("远端二进制下载地址必须使用 https:// 协议：{trimmed}");
     };
-    if trimmed.chars().any(char::is_control) {
-        bail!("远端二进制路径不能包含控制字符");
+    if !scheme.eq_ignore_ascii_case("https") {
+        bail!("仅允许通过 https:// 下载远端二进制，拒绝协议：{scheme}://");
     }
-    if trimmed.ends_with('/') {
-        bail!("远端二进制路径必须指向文件而非目录：{trimmed}");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        bail!("远端二进制下载地址缺少主机名：{trimmed}");
     }
-    Ok(Some(trimmed))
+    Ok(trimmed.to_string())
 }
 
 fn remote_bin_tmp_vars_block(remote_binary_path: Option<&str>) -> String {
@@ -326,7 +346,7 @@ fn remote_prev_var_line(remote_binary_path: Option<&str>) -> &'static str {
 fn verify_and_atomic_swap_block(remote_binary_path: Option<&str>) -> String {
     let prev_line = remote_prev_var_line(remote_binary_path);
     format!(
-        r#"chmod 700 "$TMP"
+        r#"chmod -- 700 "$TMP"
 INFO=$("$TMP" serve --info 2>&1) || {{ echo "新二进制执行 serve --info 失败：$INFO" >&2; exit 1; }}
 case "$INFO" in
   *'"protocol"'*) ;;
@@ -334,11 +354,12 @@ case "$INFO" in
 esac
 {prev_line}
 if [ -f "$BIN" ]; then
-  cp -f "$BIN" "$PREV"
-  chmod 700 "$PREV" || true
+  cp -f -- "$BIN" "$PREV.new.$$"
+  chmod -- 700 "$PREV.new.$$"
+  mv -f -- "$PREV.new.$$" "$PREV"
 fi
-mv -f "$TMP" "$BIN"
-trap - EXIT"#
+mv -f -- "$TMP" "$BIN"
+trap - EXIT HUP INT TERM"#
     )
 }
 
@@ -356,9 +377,9 @@ pub fn build_atomic_upgrade_script_for(remote_binary_path: Option<&str>) -> Stri
 set -e
 unset {LOCAL_ZF_ENV_VARS}
 {vars}
-BIN_DIR=$(dirname "$BIN")
-mkdir -p "$BIN_DIR"
-trap 'rm -f "$TMP"' EXIT
+BIN_DIR=$(dirname -- "$BIN")
+mkdir -p -- "$BIN_DIR"
+trap 'rm -f -- "$TMP" ${{PREV:+"$PREV.new.$$"}}' EXIT HUP INT TERM
 cat > "$TMP"
 {swap}
 echo "@@ZF_PROBE@@DEPLOYED=$BIN"
@@ -401,14 +422,14 @@ if [ ! -f "$PREV" ]; then
   exit 1
 fi
 if [ ! -x "$PREV" ]; then
-  chmod 700 "$PREV" || true
+  chmod -- 700 "$PREV" || true
 fi
 INFO=$("$PREV" serve --info 2>&1) || {{ echo "历史备份执行 serve --info 失败：$INFO" >&2; exit 1; }}
 case "$INFO" in
   *'"protocol"'*) ;;
   *) echo "历史备份 serve --info 缺少 protocol 字段：$INFO" >&2; exit 1 ;;
 esac
-mv -f "$PREV" "$BIN"
+mv -f -- "$PREV" "$BIN"
 echo "@@ZF_PROBE@@ROLLED_BACK=$BIN"
 echo "$INFO"
 "#
@@ -458,34 +479,71 @@ pub async fn upgrade_remote_binary_atomic(
         .stdin
         .take()
         .ok_or_else(|| anyhow::anyhow!("无法获取上传通道 stdin"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("无法获取上传通道 stdout"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("无法获取上传通道 stderr"))?;
 
     let mut file = tokio::fs::File::open(local_bin).await?;
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut write_err: Option<std::io::Error> = None;
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        if let Err(e) = stdin.write_all(&buf[..n]).await {
-            write_err = Some(e);
-            break;
-        }
-    }
-    if write_err.is_none() {
-        if let Err(e) = stdin.shutdown().await {
-            write_err = Some(e);
-        }
-    }
-    drop(stdin);
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
 
-    let output = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output())
-        .await
-        .map_err(|_| anyhow::anyhow!("上传并校验远端 `zf` 二进制超时（120s）"))??;
+    // 将 stdin 流式写入、stdout/stderr 并发排空与 child.wait() 整体置于单一超时内，防止管道阻塞挂死
+    let transfer_res = tokio::time::timeout(Duration::from_secs(120), async {
+        let write_fut = async {
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut err: Option<std::io::Error> = None;
+            loop {
+                match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Err(e) = stdin.write_all(&buf[..n]).await {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if err.is_none() {
+                if let Err(e) = stdin.shutdown().await {
+                    err = Some(e);
+                }
+            }
+            drop(stdin);
+            err
+        };
+        let out_fut = stdout.read_to_end(&mut stdout_buf);
+        let err_fut = stderr.read_to_end(&mut stderr_buf);
+        let (write_err, _out_res, _err_res) = tokio::join!(write_fut, out_fut, err_fut);
+        let status = child.wait().await?;
+        Ok::<(std::process::ExitStatus, Option<std::io::Error>), std::io::Error>((
+            status,
+            write_err,
+        ))
+    })
+    .await;
 
-    let stdout_str = String::from_utf8_lossy(&output.stdout);
-    let stderr_str = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
+    let (status, write_err) = match transfer_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => return Err(e).context("等待远端二进制上传进程失败"),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            bail!("上传并校验远端 `zf` 二进制超时（120s）");
+        }
+    };
+
+    let stdout_str = String::from_utf8_lossy(&stdout_buf);
+    let stderr_str = String::from_utf8_lossy(&stderr_buf);
+    if !status.success() {
         let err_detail = if !stderr_str.trim().is_empty() {
             stderr_str.trim().to_string()
         } else if let Some(e) = write_err {
@@ -495,7 +553,7 @@ pub async fn upgrade_remote_binary_atomic(
         };
         bail!(
             "远端二进制原子升级失败（exit {:?}）：{err_detail}",
-            output.status.code()
+            status.code()
         );
     }
     if let Some(e) = write_err {
@@ -607,7 +665,35 @@ pub async fn run_remote_bootstrap_command(
     Ok(logs)
 }
 
-/// 若配置了下载 URL 模板（支持 `{version}` / `{os}` / `{arch}`），在远端直接下载并原子安装。
+/// 生成仅允许 `https://` 且使用 `--` 分隔 URL 的远端下载安装脚本。
+pub fn build_download_binary_script(remote_binary_path: Option<&str>, url: &str) -> String {
+    let quoted_url = posix_shell_quote(url);
+    let vars = remote_bin_tmp_vars_block(remote_binary_path);
+    let swap = verify_and_atomic_swap_block(remote_binary_path);
+    format!(
+        r#"
+set -e
+unset {LOCAL_ZF_ENV_VARS}
+{vars}
+BIN_DIR=$(dirname -- "$BIN")
+mkdir -p -- "$BIN_DIR"
+trap 'rm -f -- "$TMP" ${{PREV:+"$PREV.new.$$"}}' EXIT HUP INT TERM
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSL -o "$TMP" -- {quoted_url}
+elif command -v wget >/dev/null 2>&1; then
+  wget -qO "$TMP" -- {quoted_url}
+else
+  echo "远端缺少 curl 与 wget" >&2
+  exit 1
+fi
+{swap}
+echo "$INFO"
+echo "@@ZF_INSTALLED@@$BIN"
+"#
+    )
+}
+
+/// 若配置了下载 URL 模板（支持 `{version}` / `{os}` / `{arch}`，仅限 `https://`），在远端直接下载并原子安装。
 pub async fn download_binary_from_url_on_remote(
     host: &HostRecord,
     data_dir: &Path,
@@ -617,39 +703,14 @@ pub async fn download_binary_from_url_on_remote(
     log: &LogCallback,
 ) -> Result<String> {
     let validated_remote = validate_remote_binary_path(host.remote_binary_path.as_deref())?;
-    let url = url_template
+    let expanded = url_template
         .replace("{version}", env!("CARGO_PKG_VERSION"))
         .replace("{os}", os)
         .replace("{arch}", arch);
-    if url.trim().is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        bail!("远端二进制下载地址非法：{url}");
-    }
+    let url = validate_remote_download_url(&expanded)?;
     log(format!("[AutoInstall] 尝试从下载地址拉取远端 zf: {url}"));
 
-    let quoted_url = posix_shell_quote(&url);
-    let vars = remote_bin_tmp_vars_block(validated_remote);
-    let swap = verify_and_atomic_swap_block(validated_remote);
-    let script = format!(
-        r#"
-set -e
-unset {LOCAL_ZF_ENV_VARS}
-{vars}
-BIN_DIR=$(dirname "$BIN")
-mkdir -p "$BIN_DIR"
-trap 'rm -f "$TMP"' EXIT
-if command -v curl >/dev/null 2>&1; then
-  curl -fsSL {quoted_url} -o "$TMP"
-elif command -v wget >/dev/null 2>&1; then
-  wget -qO "$TMP" {quoted_url}
-else
-  echo "远端缺少 curl 与 wget" >&2
-  exit 1
-fi
-{swap}
-echo "$INFO"
-echo "@@ZF_INSTALLED@@$BIN"
-"#
-    );
+    let script = build_download_binary_script(validated_remote, &url);
 
     run_streaming_remote_script(
         host,
@@ -684,11 +745,11 @@ pub async fn sync_and_build_on_remote(
         "[AutoInstall] 源码包准备完成（{mb:.2} MB），正在传输至远端 ~/.zeroflow-server/src/ …"
     ));
 
-    // 1. 流式上传并解压源码包到远端
+    // 1. 流式上传并解压源码包到远端（stdin 写入与 stdout/stderr 排空及 wait 整体受单一超时约束）
     let extract_script = r#"
 set -e
-rm -rf "$HOME/.zeroflow-server/src"
-mkdir -p "$HOME/.zeroflow-server/src" "$HOME/.zeroflow-server/bin"
+rm -rf -- "$HOME/.zeroflow-server/src"
+mkdir -p -- "$HOME/.zeroflow-server/src" "$HOME/.zeroflow-server/bin"
 tar -xf - -C "$HOME/.zeroflow-server/src"
 "#;
     let mut upload_cmd = build_remote_shell_command_compressed(host, data_dir, extract_script)?;
@@ -698,24 +759,70 @@ tar -xf - -C "$HOME/.zeroflow-server/src"
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut upload_child = upload_cmd.spawn().context("启动远端源码同步通道失败")?;
-    {
-        let mut stdin = upload_child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("无法获取源码上传 stdin"))?;
-        stdin.write_all(&tar_bytes).await?;
-        stdin.shutdown().await?;
-    }
-    let upload_out = tokio::time::timeout(Duration::from_secs(120), upload_child.wait_with_output())
-        .await
-        .map_err(|_| anyhow::anyhow!("上传源码包至远端超时（120s）"))??;
-    if !upload_out.status.success() {
-        let stderr = String::from_utf8_lossy(&upload_out.stderr);
-        bail!(
-            "远端解压源码包失败（exit {:?}）：{}",
-            upload_out.status.code(),
-            stderr.trim()
+    let mut stdin = upload_child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("无法获取源码上传 stdin"))?;
+    let mut stdout = upload_child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("无法获取源码上传 stdout"))?;
+    let mut stderr = upload_child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("无法获取源码上传 stderr"))?;
+
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let upload_res = tokio::time::timeout(Duration::from_secs(120), async {
+        let write_fut = async {
+            let mut err: Option<std::io::Error> = None;
+            if let Err(e) = stdin.write_all(&tar_bytes).await {
+                err = Some(e);
+            } else if let Err(e) = stdin.shutdown().await {
+                err = Some(e);
+            }
+            drop(stdin);
+            err
+        };
+        let (write_err, _out_res, _err_res) = tokio::join!(
+            write_fut,
+            stdout.read_to_end(&mut out_buf),
+            stderr.read_to_end(&mut err_buf)
         );
+        let status = upload_child.wait().await?;
+        Ok::<(std::process::ExitStatus, Option<std::io::Error>), std::io::Error>((
+            status,
+            write_err,
+        ))
+    })
+    .await;
+
+    let (upload_status, upload_write_err) = match upload_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => return Err(e).context("等待远端源码同步进程失败"),
+        Err(_) => {
+            let _ = upload_child.kill().await;
+            let _ = upload_child.wait().await;
+            bail!("上传源码包至远端超时（120s）");
+        }
+    };
+    if !upload_status.success() {
+        let stderr_str = String::from_utf8_lossy(&err_buf);
+        let detail = if !stderr_str.trim().is_empty() {
+            stderr_str.trim().to_string()
+        } else if let Some(e) = upload_write_err {
+            e.to_string()
+        } else {
+            "未知错误".to_string()
+        };
+        bail!(
+            "远端解压源码包失败（exit {:?}）：{detail}",
+            upload_status.code()
+        );
+    }
+    if let Some(e) = upload_write_err {
+        bail!("上传源码包写入中断：{e}");
     }
     log("[AutoInstall] 源码同步完成，开始在远端编译安装 `zf` 服务端（首次编译约需 1-3 分钟，后续同架构机器将自动复用缓存秒装）…".into());
 
@@ -760,10 +867,10 @@ cd "$HOME/.zeroflow-server/src/ZeroFlow"
 export CARGO_TARGET_DIR="$HOME/.zeroflow-server/build-target"
 cargo build --release -p zf-cli --bin zf
 {vars}
-BIN_DIR=$(dirname "$BIN")
-mkdir -p "$BIN_DIR"
-trap 'rm -f "$TMP"' EXIT
-cp -f "$CARGO_TARGET_DIR/release/zf" "$TMP"
+BIN_DIR=$(dirname -- "$BIN")
+mkdir -p -- "$BIN_DIR"
+trap 'rm -f -- "$TMP" ${{PREV:+"$PREV.new.$$"}}' EXIT HUP INT TERM
+cp -f -- "$CARGO_TARGET_DIR/release/zf" "$TMP"
 {swap}
 echo "$INFO"
 echo "@@ZF_INSTALLED@@$BIN"
@@ -795,8 +902,21 @@ pub async fn pull_binary_to_local_cache(
     if let Some(parent) = cache_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp_path = cache_path.with_extension("downloading");
-    let script = format!("cat {}", posix_shell_quote(remote_zf_bin));
+    let tmp_path = cache_path.with_extension(format!(
+        "downloading.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let script = if remote_zf_bin == "$HOME/.zeroflow-server/bin/zf" {
+        r#"cat -- "$HOME/.zeroflow-server/bin/zf""#.to_string()
+    } else if let Ok(Some(validated)) = validate_remote_binary_path(Some(remote_zf_bin)) {
+        format!(
+            "SRC={}\ncase \"$SRC\" in\n  \"~/\"*) SRC=\"$HOME/${{SRC#~/}}\" ;;\nesac\ncat -- \"$SRC\"",
+            posix_shell_quote(validated)
+        )
+    } else {
+        return None;
+    };
     let Ok(mut cmd) = build_remote_shell_command_compressed(host, data_dir, &script) else {
         return None;
     };
@@ -826,15 +946,12 @@ pub async fn pull_binary_to_local_cache(
             total += n as u64;
         }
         file.flush().await?;
-        Ok::<u64, std::io::Error>(total)
+        let status = child.wait().await?;
+        Ok::<(std::process::ExitStatus, u64), std::io::Error>((status, total))
     })
     .await;
 
-    let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
-        .await
-        .ok()?
-        .ok()?;
-    if let Ok(Ok(total)) = copy_res {
+    if let Ok(Ok((status, total))) = copy_res {
         if status.success() && total > 1024 * 100 && fs::rename(&tmp_path, &cache_path).is_ok() {
             #[cfg(unix)]
             {
@@ -848,6 +965,9 @@ pub async fn pull_binary_to_local_cache(
             ));
             return Some(cache_path);
         }
+    } else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
     let _ = fs::remove_file(&tmp_path);
     None
@@ -1074,10 +1194,15 @@ mod tests {
         let script = build_atomic_upgrade_script();
         let verify_idx = script.find("serve --info").unwrap();
         let cp_idx = script.find("zf.prev").unwrap();
-        let mv_idx = script.find("mv -f \"$TMP\" \"$BIN\"").unwrap();
+        let atomic_prev_mv_idx = script.find("mv -f -- \"$PREV.new.$$\" \"$PREV\"").unwrap();
+        let mv_idx = script.find("mv -f -- \"$TMP\" \"$BIN\"").unwrap();
         assert!(verify_idx < cp_idx, "升级脚本必须先校验新二进制再备份 zf.prev");
-        assert!(cp_idx < mv_idx, "升级脚本必须先备份 zf.prev 再原子覆盖 zf");
-        assert!(script.contains("chmod 700 \"$TMP\""));
+        assert!(
+            cp_idx < atomic_prev_mv_idx && atomic_prev_mv_idx < mv_idx,
+            "升级脚本必须原子生成 zf.prev 后再原子覆盖 zf"
+        );
+        assert!(script.contains("chmod -- 700 \"$TMP\""));
+        assert!(script.contains("EXIT HUP INT TERM"));
     }
 
     #[test]
@@ -1085,9 +1210,60 @@ mod tests {
         let script = build_rollback_script();
         let check_exists_idx = script.find("[ ! -f \"$PREV\" ]").unwrap();
         let verify_idx = script.find("serve --info").unwrap();
-        let mv_idx = script.find("mv -f \"$PREV\" \"$BIN\"").unwrap();
+        let mv_idx = script.find("mv -f -- \"$PREV\" \"$BIN\"").unwrap();
         assert!(check_exists_idx < verify_idx, "回滚脚本必须先检查备份存在");
         assert!(verify_idx < mv_idx, "回滚脚本必须先校验备份可执行再原子切换");
+    }
+
+    #[test]
+    fn validate_remote_download_url_requires_https_and_script_uses_double_dash() {
+        assert!(validate_remote_download_url("https://example.com/zf").is_ok());
+        assert!(validate_remote_download_url("HTTPS://example.com/releases/zf").is_ok());
+        for bad in [
+            "",
+            "http://example.com/zf",
+            "file:///etc/passwd",
+            "ftp://example.com/zf",
+            "-o/tmp/pwn",
+            "https://example.com/zf bad",
+            "https://example.com/zf\nrm",
+            "https:///no-host",
+        ] {
+            assert!(
+                validate_remote_download_url(bad).is_err(),
+                "非法下载 URL 必须被拒绝: {bad}"
+            );
+        }
+        let script = build_download_binary_script(None, "https://example.com/zf");
+        assert!(script.contains("curl -fsSL -o \"$TMP\" -- 'https://example.com/zf'"));
+        assert!(script.contains("wget -qO \"$TMP\" -- 'https://example.com/zf'"));
+        assert!(script.contains("mv -f -- \"$PREV.new.$$\" \"$PREV\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_headless_source_tar_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let zf_root = root.path().join("ZeroFlow");
+        let zpf_root = root.path().join("ZeroPluginFW");
+        fs::create_dir_all(zf_root.join("crates/demo")).unwrap();
+        fs::create_dir_all(zpf_root.join("crates")).unwrap();
+        fs::write(zf_root.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        fs::write(zf_root.join("crates/demo/lib.rs"), "pub fn ok() {}\n").unwrap();
+        // 制造指向自身父目录的循环符号链接
+        symlink(&zf_root, zf_root.join("crates/demo/loop-link")).unwrap();
+
+        let bytes = pack_headless_source_tar(&zf_root, &zpf_root).unwrap();
+        let mut archive = tar::Archive::new(bytes.as_slice());
+        let entries: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert!(entries.iter().any(|p| p == "ZeroFlow/crates/demo/lib.rs"));
+        assert!(!entries.iter().any(|p| p.contains("loop-link")));
     }
 
     #[cfg(unix)]
