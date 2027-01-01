@@ -20,7 +20,6 @@ export {
   buildPluginAssetUrl,
   collectZfCssTokensSnapshot,
   generatePluginSessionNonce,
-  isPluginIframeReadyHandshake,
   isSafeExternalHttpUrl,
   normalizeDeclarativeUiDocument,
   parsePluginIframeMessage,

@@ -331,7 +331,8 @@ export default defineZeroFlowPlugin(async (ctx) => {
 安全与主题红线：
 - 运行于 `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" />`（无 `allow-same-origin`）；
 - 静态资源经 `zf-plugin://` 协议严格限制在插件 `ui/` 目录内，CSP 默认 `connect-src 'none'`；
-- **严禁直接访问宿主全局对象或任何未授权内部 API**；统一监听宿主 `zf:init` 获取 `ev.source`、`nonce` 与 `--zf-*` CSS 令牌，监听 `zf:theme` 实时切换亮/暗双模式，再经 `ev.source.postMessage` 发送 `zf:ready`、`zf:action`、`zf:get-config`、`zf:toast`、`zf:open-external`。
+- **严禁直接访问宿主全局对象或任何未授权内部 API**；仅当 `ev.source === window.parent` 时接受首次 `zf:init`，锁定 `ev.source`、`nonce` 与 `--zf-*` CSS 令牌，监听 `zf:theme` 实时切换亮/暗双模式，再经 `ev.source.postMessage` 发送 `zf:ready`、`zf:action`、`zf:get-config`、`zf:toast`、`zf:open-external`。
+- 请在页面加载完成前注册 `message` 监听器，收到初始化后用携带 `nonce` 的 `zf:ready` 确认连接。若旧插件延迟注册监听器并错过首条初始化，可发送同频道、不含 `nonce` 字段的 `zf:ready`。宿主仅在原入口文档端口已绑定、页面加载完成且尚未收到任何有效带凭据消息时，沿原端口补发一次 `zf:init`。页面导航或自行重载后需要通过宿主刷新面板重新授权。
 
 ```html
 <!doctype html>
@@ -449,7 +450,6 @@ export default defineZeroFlowPlugin(async (ctx) => {
       const CHANNEL = "zeroflow-plugin-ui";
       let hostSource = null;
       let sessionNonce = "";
-      let readySent = false;
       let reqSeq = 0;
       const pending = new Map();
 
@@ -508,22 +508,19 @@ export default defineZeroFlowPlugin(async (ctx) => {
         if (!msg || typeof msg !== "object" || msg.channel !== CHANNEL) return;
 
         if (msg.type === "zf:init" && typeof msg.nonce === "string" && msg.nonce.length > 0) {
-          if (hostSource && ev.source !== hostSource) return;
+          if (hostSource || ev.source !== window.parent) return;
           hostSource = ev.source;
           sessionNonce = msg.nonce;
           if (typeof msg.pluginName === "string") {
             titleEl.textContent = msg.pluginName;
           }
           applyTheme(msg.theme);
-          if (!readySent) {
-            readySent = true;
-            outputEl.textContent = JSON.stringify(
-              { status: "connected", pluginName: msg.pluginName, slotId: msg.slotId, context: msg.context ?? {} },
-              null,
-              2,
-            );
-            postToHost({ type: "zf:ready" });
-          }
+          outputEl.textContent = JSON.stringify(
+            { status: "connected", pluginName: msg.pluginName, slotId: msg.slotId, context: msg.context ?? {} },
+            null,
+            2,
+          );
+          postToHost({ type: "zf:ready" });
           return;
         }
 

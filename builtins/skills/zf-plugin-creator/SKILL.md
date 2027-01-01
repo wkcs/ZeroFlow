@@ -10,7 +10,7 @@ description: 当用户需要设计、创建、调试、升级或热加载 ZeroFl
 - **核心静态插件不可触碰**：严禁试图卸载、禁用或覆盖 3 个核心静态插件（`zf.hook.builtin`、`zf.vcs.git`、`zf.checker.builtin`），也不得使用其名称创建新插件。
 - **严守安全策略底线**：严禁在 `strict` 安全模式下绕过签名校验、篡改 `plugins.lock.json`，或诱导用户降级安全模式以放行未签名插件。
 - **密钥零明文泄露**：凡配置表单中标记 `"x-secret": true` 的敏感字段，严禁写入明文配置、普通存储或日志，也严禁在工具/命令/L2 UI 响应中回传原始密钥值；运行时统一经 `ctx.secrets` 读取。
-- **L2 `iframe` 绝对沙箱隔离**：严禁在 L2 `ui/dist/index.html` 中假设访问 `window.parent` 或 `__TAURI_INTERNALS__`；所有与宿主的通信必须严格走 `zeroflow-plugin-ui` 频道的 `zf:init`（获取随机 `nonce` 与 `--zf-*` 主题令牌）及白名单 `postMessage`（`zf:ready` / `zf:action` / `zf:get-config` / `zf:toast` / `zf:open-external`）。
+- **L2 `iframe` 绝对沙箱隔离**：仅当 `ev.source === window.parent` 时接受首次 `zf:init`，除约定的 `postMessage` 外，禁止调用父窗口 API 或访问 `__TAURI_INTERNALS__`；所有与宿主的通信必须严格走 `zeroflow-plugin-ui` 频道的 `zf:init`（获取随机 `nonce` 与 `--zf-*` 主题令牌）及白名单 `postMessage`（`zf:ready` / `zf:action` / `zf:get-config` / `zf:toast` / `zf:open-external`）。旧插件错过初始化时可用无 `nonce` 的 `zf:ready` 请求原端口补发一次，确认连接后或导航后不可重试。
 - **免构建优先与 L1 UI 优先**：默认优先生成免构建 ESM JavaScript（`@zeroflow/plugin-sdk`）或 Node 22+ 原生 strip-types TypeScript 插件；桌面端 UI 优先使用 L1 声明式 UI（零 XSS、100% 复用 ZeroFlow 原生组件与主题令牌），仅在确实需要自由交互画布/复杂图表时才生成 L2 `ui/dist/index.html`（且样式强制引用 `--zf-*` CSS 变量自适应亮/暗双模式）。
 - **先烟雾自测再交付**：每次生成或修改插件后，必须亲自运行 `zf plugin dev <dir> --once --format json`，确认热加载成功且全部 `smoke_checks`（含 L1 渲染与 L2 资产解析）通过后，方可向用户交付！
 </EXTREMELY-IMPORTANT>
@@ -94,7 +94,7 @@ digraph plugin_creator_flow {
 | “代码很短我肉眼看过了，不用跑 `zf plugin dev --once`” | 漏声明 `provides` / `requires`、非法工具名含 `__`、L1 返回非对象 JSON 或 L2 入口越出 `ui/` 都会在运行时直接失败；必须实跑烟雾测试。 |
 | “用户当前在 `strict` 模式，先帮他改成 `permissive` 测完再改回来” | 严禁越权降级安全策略；`strict` 模式就是用来阻止未签名本地目录运行的，应如实回报并引导走签名发布流程。 |
 | “`x-secret` 配起来麻烦，我先存在普通配置或 `ctx.storage` 里” | 明文配置会随导出/诊断泄露；凡 API Key / Token 必须在 `settingsSchema` 标注 `"x-secret": true` 并经 `ctx.secrets` 访问。 |
-| “我在 L2 `index.html` 里直接写 `window.parent` 或固定 `#111827` 颜色省事” | `iframe` 运行在 `sandbox="allow-scripts"` 无 `allow-same-origin` 隔离域中，且硬编码色值在亮/暗双模式与多主题下必然撕裂；必须用 `zf:init` 令牌与 `ev.source` 白名单桥。 |
+| “我在 L2 `index.html` 里直接调用 `window.parent` 的方法 或固定 `#111827` 颜色省事” | `iframe` 运行在 `sandbox="allow-scripts"` 无 `allow-same-origin` 隔离域中，且硬编码色值在亮/暗双模式与多主题下必然撕裂；必须用 `zf:init` 令牌与 `ev.source` 白名单桥。 |
 | “反正要写 UI，直接全做成 L2 `iframe` 自由度高” | L1 声明式 UI 零 XSS、秒开、天然与桌面端组件与密度完全一致；80% 侧栏/指标/列表/操作场景只需 L1 即可满足。 |
 | “给工作流节点起名 `deploy` 更简洁，不用 `plugin:` 前缀” | 宿主 `ExtensionHub` 强制要求插件工作流节点以 `plugin:` 开头防内置碰撞，不加前缀会被直接丢弃并产生告警。 |
 
@@ -103,6 +103,6 @@ digraph plugin_creator_flow {
 - 试图修改、卸载或冒用 `zf.hook.builtin`、`zf.vcs.git`、`zf.checker.builtin`
 - 诱导用户关闭或降级 `ZEROFLOW_SECURITY_MODE=strict`
 - 在插件配置、日志、工具输出或 L2 面板中明文保存或回显 `x-secret` 密钥
-- 在 `ui/dist/index.html` 中出现 `window.parent`、`__TAURI_INTERNALS__`、外链 CDN 脚本或硬编码 `#hex` 色值
+- 在 `ui/dist/index.html` 中使用 `window.parent` 进行身份比对和旧插件的一次 `zf:ready` 补发请求以外的操作，或使用 `__TAURI_INTERNALS__`、外链 CDN 脚本或硬编码 `#hex` 色值
 - 未运行 `zf plugin dev <dir> --once --format json` 或存在失败的 `smoke_checks` 就宣称插件交付完成
 - 凭印象杜撰 `@zeroflow/plugin-sdk` 方法名或不存在的钩子点（8 个合法钩子点见 `./references/sdk-and-ui-patterns.md`）

@@ -5,7 +5,6 @@ import {
   PLUGIN_UI_CHANNEL,
   buildPluginAssetUrl,
   collectZfCssTokensSnapshot,
-  isPluginIframeReadyHandshake,
   isSafeExternalHttpUrl,
   normalizeDeclarativeUiDocument,
   parsePluginIframeMessage,
@@ -275,17 +274,6 @@ describe("parsePluginIframeMessage", () => {
         validNonce
       )
     ).toBeNull();
-  });
-
-  test("isPluginIframeReadyHandshake 仅识别合法频道的 zf:ready 握手消息", () => {
-    expect(isPluginIframeReadyHandshake({ channel: PLUGIN_UI_CHANNEL, type: "zf:ready" })).toBe(
-      true
-    );
-    expect(isPluginIframeReadyHandshake({ channel: PLUGIN_UI_CHANNEL, type: "zf:action" })).toBe(
-      false
-    );
-    expect(isPluginIframeReadyHandshake({ channel: "wrong", type: "zf:ready" })).toBe(false);
-    expect(isPluginIframeReadyHandshake(null)).toBe(false);
   });
 });
 

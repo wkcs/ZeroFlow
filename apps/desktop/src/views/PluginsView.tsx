@@ -44,6 +44,7 @@ import {
 import { useI18n } from "../i18n";
 import type {
   BundleApplyOutcome,
+  BundlePluginApplyStatus,
   ExportPluginBundleResult,
   InstallPluginResponse,
   PluginConfigView,
@@ -88,6 +89,17 @@ const PLUGIN_SECRET_MASK = "********";
 const BUNDLE_DEFAULT_PROFILE_VALUE = "__default__";
 
 type BundleModalTab = "saved" | "apply" | "export";
+
+export function shouldRefreshBundlePlugins(outcome: {
+  requires_confirmation: boolean;
+  plugin_results: Pick<BundlePluginApplyStatus, "status">[];
+}) {
+  // 安装后加载或配置也可能失败，关闭审批弹窗不会回滚已经发生的变更。
+  return (
+    !outcome.requires_confirmation ||
+    outcome.plugin_results.some((item) => item.status === "applied" || item.status === "failed")
+  );
+}
 
 function extractSchemaProperties(
   schema: Record<string, unknown> | null | undefined
@@ -596,11 +608,13 @@ export function PluginsView({
         confirm_cargo_build: flags.confirmCargoBuild,
       });
       setApplyOutcome(outcome);
-      if (!outcome.requires_confirmation) {
+      if (shouldRefreshBundlePlugins(outcome)) {
         const nextPlugins = await api.listPlugins();
         onUpdated(nextPlugins);
         await loadExtensions();
         await syncRuntimesAfterChange();
+      }
+      if (!outcome.requires_confirmation) {
         await loadSavedBundles();
         if (outcome.all_succeeded) {
           toast.ok(`组合包「${outcome.bundle_id}」应用完成`);

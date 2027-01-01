@@ -130,6 +130,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(plugin_protocol::PluginUiEntries::default())
         .register_asynchronous_uri_scheme_protocol(
             "zf-plugin",
             plugin_protocol::handle_zf_plugin_protocol,
@@ -259,6 +260,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            plugin_protocol::prepare_plugin_ui_entry,
+            plugin_protocol::cancel_plugin_ui_entry,
             commands::get_window_context,
             commands::host_info,
             commands::set_app_locale,

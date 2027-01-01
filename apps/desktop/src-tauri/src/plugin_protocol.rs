@@ -1,7 +1,10 @@
 //! 受控 `zf-plugin://` 自定义协议处理器：为 L2 隔离 `iframe` 插件微前端面板提供安全的 `ui/` 静态资源与严格 CSP 服务。
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use uuid::Uuid;
 
 use tauri::http::header::{self, HeaderValue};
 use tauri::http::{Method, Request, Response, StatusCode};
@@ -417,18 +420,153 @@ pub fn classify_asset_error(err: &str) -> (StatusCode, String) {
     (status, fallback_error_message(status).to_string())
 }
 
+// 只保留尚未发起加载的入口。请求编号可见于 URL，真正的凭据只经 IPC 和受控响应交付。
+const ENTRY_TTL: Duration = Duration::from_secs(30);
+const MAX_PENDING_ENTRIES: usize = 256;
+
+struct PendingEntry {
+    webview: String,
+    slug: String,
+    path: String,
+    proof: Uuid,
+    created: Instant,
+}
+
+#[derive(Default)]
+pub struct PluginUiEntries(Mutex<HashMap<Uuid, PendingEntry>>);
+
+impl PluginUiEntries {
+    fn register(&self, webview: &str, url: &str) -> Result<(Uuid, Uuid), String> {
+        if url.len() > 8192 || url.contains(['?', '#']) {
+            return Err("插件入口 URL 非法".into());
+        }
+        let (slug, path) = parse_zf_plugin_uri(url)?;
+        let mut pending = self.0.lock().map_err(|_| "插件入口登记失败")?;
+        pending.retain(|_, entry| entry.created.elapsed() < ENTRY_TTL);
+        if pending.len() >= MAX_PENDING_ENTRIES {
+            return Err("等待加载的插件面板过多".into());
+        }
+        let id = Uuid::new_v4();
+        let proof = Uuid::new_v4();
+        pending.insert(
+            id,
+            PendingEntry {
+                webview: webview.to_owned(),
+                slug,
+                path,
+                proof,
+                created: Instant::now(),
+            },
+        );
+        Ok((id, proof))
+    }
+
+    fn take(&self, query: &str, webview: &str, slug: &str, path: &str) -> Option<Uuid> {
+        let id = Uuid::parse_str(query.strip_prefix("zf_l2=")?).ok()?;
+        let mut pending = self.0.lock().ok()?;
+        let entry = pending.get(&id)?;
+        if entry.webview != webview || entry.slug != slug || entry.path != path {
+            return None;
+        }
+        let entry = pending.remove(&id)?;
+        (entry.created.elapsed() < ENTRY_TTL).then_some(entry.proof)
+    }
+
+    fn cancel(&self, webview: &str, id: Uuid) {
+        if let Ok(mut pending) = self.0.lock() {
+            if pending
+                .get(&id)
+                .is_some_and(|entry| entry.webview == webview)
+            {
+                pending.remove(&id);
+            }
+        }
+    }
+}
+
+fn is_workbench_url(url: &tauri::Url) -> bool {
+    matches!(url.path(), "/" | "/index.html")
+        && match (url.scheme(), url.host_str(), url.port()) {
+            ("tauri", Some("localhost"), None) => !cfg!(windows),
+            ("http", Some("tauri.localhost"), None) => cfg!(windows),
+            ("http", Some("localhost"), Some(1420)) => cfg!(dev),
+            _ => false,
+        }
+}
+
+#[tauri::command]
+pub async fn prepare_plugin_ui_entry(
+    webview: tauri::Webview,
+    router: tauri::State<'_, AppRouter>,
+    entries: tauri::State<'_, PluginUiEntries>,
+    asset_url: String,
+) -> Result<(Uuid, Uuid), String> {
+    // 仅允许已登记的本地或远端工作台主 Webview，不能采用未知标签的本地回退。
+    if webview.label() != webview.window().label()
+        || router.registered_backend(webview.label()).is_none()
+        || !webview.url().is_ok_and(|url| is_workbench_url(&url))
+    {
+        return Err("当前窗口未获插件面板授权".into());
+    }
+    entries.register(webview.label(), &asset_url)
+}
+
+#[tauri::command]
+pub fn cancel_plugin_ui_entry(
+    webview: tauri::Webview,
+    entries: tauri::State<'_, PluginUiEntries>,
+    id: Uuid,
+) {
+    entries.cancel(webview.label(), id);
+}
+
+/// 在插件脚本之前绑定当前文档的消息端口。保留 UTF-8 BOM 与文档类型，避免触发怪异模式。
+fn inject_document_bridge(mut html: Vec<u8>, proof: Uuid) -> Vec<u8> {
+    // 只插入本地生成的 UUID，不将 URI、插件元数据或远端内容拼入脚本。
+    let bridge = format!(
+        r#"<script data-proof="{proof}">{}</script>"#,
+        include_str!("plugin_document_bridge.js")
+    );
+    let content = html
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(&html)
+        .trim_ascii_start();
+    let mut offset = html.len() - content.len();
+    if content
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype"))
+    {
+        if let Some(end) = content.iter().position(|&b| b == b'>') {
+            offset += end + 1;
+        }
+    }
+    html.splice(offset..offset, bridge.bytes());
+    html
+}
+
 /// 构造正常 `200 OK` 插件静态资产 HTTP 响应（附加严格安全头，支持 `HEAD` 返回空响应体）。
 pub fn build_asset_response(
     content_type: &str,
     csp: &str,
     body: Vec<u8>,
     is_head: bool,
+    proof: Option<Uuid>,
 ) -> Response<Vec<u8>> {
     let ct_val = HeaderValue::from_str(content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     let csp_val = HeaderValue::from_str(csp)
         .unwrap_or_else(|_| HeaderValue::from_static("default-src 'none'"));
-    let resp_body = if is_head { Vec::new() } else { body };
+    let is_html = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("text/html");
+    let resp_body = match (is_head, is_html, proof) {
+        (true, _, _) => Vec::new(),
+        (false, true, Some(proof)) => inject_document_bridge(body, proof),
+        _ => body,
+    };
 
     Response::builder()
         .status(StatusCode::OK)
@@ -526,9 +664,9 @@ pub fn handle_zf_plugin_protocol<R: tauri::Runtime>(
         return;
     };
 
-    let backend = match router.resolve_backend(&webview_label) {
-        Ok(b) => b,
-        Err(_) => {
+    let backend = match router.registered_backend(&webview_label) {
+        Some(b) => b,
+        None => {
             responder.respond(build_error_response_for_method(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "当前窗口后端会话未就绪或已关闭",
@@ -538,6 +676,18 @@ pub fn handle_zf_plugin_protocol<R: tauri::Runtime>(
         }
     };
 
+    let proof = request
+        .uri()
+        .query()
+        .filter(|_| !is_head)
+        .and_then(|query| {
+            ctx.app_handle().try_state::<PluginUiEntries>()?.take(
+                query,
+                &webview_label,
+                &slug,
+                &rel_path,
+            )
+        });
     match backend {
         WindowBackend::Local => {
             let local = Arc::clone(&router.local);
@@ -554,6 +704,7 @@ pub fn handle_zf_plugin_protocol<R: tauri::Runtime>(
                             &csp,
                             asset.bytes,
                             is_head,
+                            proof,
                         ));
                     }
                     Ok(Err(err)) => {
@@ -597,6 +748,7 @@ pub fn handle_zf_plugin_protocol<R: tauri::Runtime>(
                                 &csp,
                                 bytes,
                                 is_head,
+                                proof,
                             ));
                         }
                         Err(err) => {
@@ -848,6 +1000,85 @@ mod tests {
     }
 
     #[test]
+    fn entry_proof_is_private_single_use_and_bound_to_window_slug_and_path() {
+        let entries = PluginUiEntries::default();
+        let (id, proof) = entries
+            .register("main", "zf-plugin://localhost/a/ui/index.html")
+            .unwrap();
+        assert_ne!(id, proof);
+        let query = format!("zf_l2={id}");
+        let take = |window, slug, path| entries.take(&query, window, slug, path);
+        assert_eq!(take("other", "a", "ui/index.html"), None);
+        assert_eq!(take("main", "b", "ui/index.html"), None);
+        assert_eq!(take("main", "a", "ui/other.html"), None);
+        assert_eq!(take("main", "a", "ui/index.html"), Some(proof));
+        assert_eq!(take("main", "a", "ui/index.html"), None);
+    }
+
+    #[test]
+    fn entry_registry_limits_expires_and_cancels_pending_requests() {
+        let entries = PluginUiEntries::default();
+        let url = "http://zf-plugin.localhost/a/ui/index.html";
+        assert!(entries
+            .register("main", &format!("{url}?zf_l2=other"))
+            .is_err());
+        let (id, _) = entries.register("remote-ssh-1", url).unwrap();
+        entries.cancel("main", id);
+        assert!(entries.0.lock().unwrap().contains_key(&id));
+        entries.cancel("remote-ssh-1", id);
+        assert!(entries.0.lock().unwrap().is_empty());
+        let (expired, _) = entries.register("main", url).unwrap();
+        entries.0.lock().unwrap().get_mut(&expired).unwrap().created -= ENTRY_TTL;
+        assert!(entries
+            .take(&format!("zf_l2={expired}"), "main", "a", "ui/index.html")
+            .is_none());
+        for _ in 0..MAX_PENDING_ENTRIES {
+            entries.register("main", url).unwrap();
+        }
+        assert!(entries.register("main", url).is_err());
+        for entry in entries.0.lock().unwrap().values_mut() {
+            entry.created -= ENTRY_TTL;
+        }
+        assert!(entries.register("main", url).is_ok());
+        assert_eq!(entries.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn only_workbench_url_can_prepare_entries() {
+        let accepts = |value| is_workbench_url(&tauri::Url::parse(value).unwrap());
+        assert_eq!(accepts("http://localhost:1420/"), cfg!(dev));
+        assert_eq!(accepts("tauri://localhost/index.html"), !cfg!(windows));
+        assert_eq!(accepts("http://tauri.localhost/index.html"), cfg!(windows));
+        assert!(!accepts("zf-plugin://localhost/a/ui/index.html"));
+        assert!(!accepts("http://zf-plugin.localhost/index.html"));
+        assert!(!accepts("https://example.org/"));
+    }
+
+    #[test]
+    fn only_html_entry_gets_document_bridge_before_plugin_scripts() {
+        let html = "\u{feff} \n<!DOCTYPE html><html><script>plugin()</script></html>";
+        let bytes = html.as_bytes().to_vec();
+        let proof = Uuid::new_v4();
+        let entry = build_asset_response(
+            "text/html; charset=utf-8",
+            "",
+            bytes.clone(),
+            false,
+            Some(proof),
+        );
+        let body = std::str::from_utf8(entry.body()).unwrap();
+        assert!(body.starts_with("\u{feff} \n<!DOCTYPE html>"));
+        assert!(body.contains(&format!(r#"data-proof="{proof}""#)));
+        assert!(body.find("new MessageChannel()").unwrap() < body.find("plugin()").unwrap());
+        for (mime, proof) in [("text/html", None), ("text/javascript", Some(proof))] {
+            let res = build_asset_response(mime, "", bytes.clone(), false, proof);
+            assert_eq!(res.body(), &bytes);
+        }
+        let head = build_asset_response("text/html", "", bytes, true, Some(proof));
+        assert!(head.body().is_empty());
+    }
+
+    #[test]
     fn response_builders_and_error_sanitizer_enforce_security_headers_and_hide_host_paths() {
         let csp = build_plugin_csp_header(&[]);
         let ok_resp = build_asset_response(
@@ -855,6 +1086,7 @@ mod tests {
             &csp,
             b"<html></html>".to_vec(),
             false,
+            None,
         );
         assert_eq!(ok_resp.status(), StatusCode::OK);
         assert_eq!(
@@ -890,6 +1122,7 @@ mod tests {
             &csp,
             b"<html></html>".to_vec(),
             true,
+            None,
         );
         assert_eq!(head_resp.status(), StatusCode::OK);
         assert!(head_resp.body().is_empty(), "HEAD 响应必须返回空 body");

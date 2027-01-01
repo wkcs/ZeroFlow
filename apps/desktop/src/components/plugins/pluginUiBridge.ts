@@ -436,14 +436,84 @@ export function isSafeExternalHttpUrl(raw: string): boolean {
 }
 
 /**
- * 仅用于 `PluginIframeHost` 首次握手阶段识别 `zf:ready`（仍必须先验证 `ev.source === iframe.contentWindow`）。
+ * 一个 iframe 挂载只允许绑定一个入口文档。WindowProxy 会跨导航复用，故只用于
+ * 校验上行来源。所有下行消息（包括延迟的 RPC 回包）均走原文档交付的专属端口。
  */
-export function isPluginIframeReadyHandshake(raw: unknown): boolean {
-  return (
-    isPlainRecord(raw) &&
-    raw.channel === PLUGIN_UI_CHANNEL &&
-    raw.type === "zf:ready"
-  );
+export function createPluginIframeSession(
+  frame: Window,
+  proof: string,
+  nonce: string,
+  initialPayload: () => Record<string, unknown>
+) {
+  let port: MessagePort | null = null;
+  let loaded = false;
+  let closed = false;
+  let canRetryInit = true;
+
+  function close() {
+    closed = true;
+    if (port) {
+      port.onmessage = null;
+      port.close();
+      port = null;
+    }
+  }
+
+  function post(payload: Record<string, unknown>) {
+    if (loaded && port) port.postMessage({ ...payload, channel: PLUGIN_UI_CHANNEL, nonce });
+  }
+
+  // 页面 load 和跨窗口消息入队的先后不确定，必须两者到齐才允许下发凭据。
+  function initialize() {
+    if (loaded && port) post({ ...initialPayload(), type: "zf:init" });
+  }
+
+  function load() {
+    if (loaded) return close();
+    loaded = true;
+    initialize();
+  }
+
+  function receive(event: MessageEvent): PluginIframeRpcMessage | null {
+    if (closed || event.source !== frame) return null;
+    const data = event.data;
+    if (!port) {
+      if (
+        !isPlainRecord(data) ||
+        data.channel !== PLUGIN_UI_CHANNEL ||
+        data.type !== "zf:connect" ||
+        data.proof !== proof ||
+        event.ports.length !== 1
+      ) {
+        return null;
+      }
+      port = event.ports[0];
+      port.onmessage = (ev) => {
+        if (ev.data?.type === "zf:disconnect") close();
+      };
+      initialize();
+      return null;
+    }
+    if (!loaded) return null;
+    const rpc = parsePluginIframeMessage(data, nonce);
+    if (rpc) {
+      // 首条有效的带凭据消息（含 ready）说明插件已收到初始化。
+      canRetryInit = false;
+    } else if (
+      canRetryInit &&
+      isPlainRecord(data) &&
+      data.channel === PLUGIN_UI_CHANNEL &&
+      data.type === "zf:ready" &&
+      !("nonce" in data)
+    ) {
+      // 兼容异步注册监听器的旧插件。只沿原文档端口补发一次，不重新绑定窗口。
+      canRetryInit = false;
+      initialize();
+    }
+    return rpc;
+  }
+
+  return { load, receive, post, close };
 }
 
 /**
@@ -564,18 +634,14 @@ export function parsePluginIframeMessage(
 }
 
 /** 生成每次 L2 iframe 挂载专属的高熵随机 `sessionNonce`。 */
-export function generatePluginSessionNonce(): string {
-  if (typeof crypto !== "undefined") {
-    if (typeof crypto.randomUUID === "function") {
-      return crypto.randomUUID();
-    }
-    if (typeof crypto.getRandomValues === "function") {
-      const buf = new Uint8Array(16);
-      crypto.getRandomValues(buf);
-      return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
-    }
+export function generatePluginSessionNonce(source: Crypto | null = globalThis.crypto): string | null {
+  if (typeof source?.getRandomValues !== "function") return null;
+  try {
+    const bytes = source.getRandomValues(new Uint8Array(16));
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return null;
   }
-  return `zf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 14)}`;
 }
 
 function normalizeBlock(raw: unknown): DeclarativeBlock | null {

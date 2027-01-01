@@ -661,6 +661,9 @@ export const api = {
     isTauriEnv()
       ? call<Record<string, unknown>>("render_plugin_declarative_ui", { input })
       : mockBackend.renderPluginDeclarativeUi(input),
+  preparePluginUiEntry: (assetUrl: string) =>
+    call<[id: string, proof: string]>("prepare_plugin_ui_entry", { assetUrl }),
+  cancelPluginUiEntry: (id: string) => call<void>("cancel_plugin_ui_entry", { id }),
   invokePluginUiAction: (input: InvokePluginUiActionInput) =>
     isTauriEnv()
       ? call<InvokePluginUiActionResult>("invoke_plugin_ui_action", { input })
