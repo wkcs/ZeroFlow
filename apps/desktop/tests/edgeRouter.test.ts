@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
+  resolveFlowEdgeMarkerId,
+  resolveFlowEdgeMarkerToneFromColor,
+} from "../src/components/studio/FlowEdgeMarkerDefs";
+import {
   assignBackEdgeLanes,
   buildFallbackEdgeRoute,
   buildRoundedOrthogonalPath,
@@ -284,5 +288,20 @@ describe("edgeRouter", () => {
     const mid = sampleCubicBezierPoint(p0, c1, c2, p3, 0.5);
     expect(mid.x).toBeCloseTo(50, 2);
     expect(mid.y).toBeCloseTo(50, 2);
+  });
+
+  test("resolveFlowEdgeMarkerId 返回裸 SVG marker ID（避免被 React Flow 重复包裹 url()）", () => {
+    const id = resolveFlowEdgeMarkerId("idle");
+    expect(id).toBe("zf-edge-marker-idle");
+    expect(id.includes("url(")).toBe(false);
+    expect(id.startsWith("#")).toBe(false);
+
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-err)")).toBe("err");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-ok)")).toBe("done");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-warn)")).toBe("warn");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-info)")).toBe("active");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-dynamic)")).toBe("dynamic");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-accent)")).toBe("accent");
+    expect(resolveFlowEdgeMarkerToneFromColor("var(--zf-border-strong)")).toBe("idle");
   });
 });

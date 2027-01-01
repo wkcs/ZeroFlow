@@ -33,8 +33,8 @@ import { exportFlowCanvasImage } from "../../utils/canvasImageExport";
 import type { AgentProfile } from "../../types";
 import { Badge, Button, toast } from "../ui";
 import {
+  resolveFlowEdgeMarkerId,
   resolveFlowEdgeMarkerToneFromColor,
-  resolveFlowEdgeMarkerUrl,
 } from "./FlowEdgeMarkerDefs";
 import { StudioFlowEdge, type StudioFlowEdgeData } from "./StudioFlowEdge";
 import { CanvasFloatingControls } from "./canvas/CanvasFloatingControls";
@@ -545,7 +545,7 @@ function WorkflowPreviewCanvasInner({
           focused: isFocused,
           obstacles,
         },
-        markerEnd: resolveFlowEdgeMarkerUrl(
+        markerEnd: resolveFlowEdgeMarkerId(
           resolveFlowEdgeMarkerToneFromColor(markerColor)
         ),
       };

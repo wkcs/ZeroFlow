@@ -85,8 +85,8 @@ import {
   useStudioCopilot,
 } from "../components/studio/studioCopilotStore";
 import {
+  resolveFlowEdgeMarkerId,
   resolveFlowEdgeMarkerToneFromColor,
-  resolveFlowEdgeMarkerUrl,
 } from "../components/studio/FlowEdgeMarkerDefs";
 import {
   StudioFlowEdge,
@@ -1072,7 +1072,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   ? undefined
                   : insertNodeOnEdgeRef.current ?? undefined,
               },
-              markerEnd: resolveFlowEdgeMarkerUrl(
+              markerEnd: resolveFlowEdgeMarkerId(
                 resolveFlowEdgeMarkerToneFromColor(markerColor)
               ),
             };
@@ -1453,7 +1453,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           return {
             ...e,
             selected: isSel,
-            markerEnd: resolveFlowEdgeMarkerUrl(
+            markerEnd: resolveFlowEdgeMarkerId(
               resolveFlowEdgeMarkerToneFromColor(markerColor)
             ),
           };

@@ -55,8 +55,8 @@ import type {
   RuntimeView,
 } from "../../types";
 import {
+  resolveFlowEdgeMarkerId,
   resolveFlowEdgeMarkerToneFromColor,
-  resolveFlowEdgeMarkerUrl,
 } from "../studio/FlowEdgeMarkerDefs";
 import { EffectiveConfigWaterfall } from "../config/EffectiveConfigWaterfall";
 import {
@@ -1763,7 +1763,7 @@ export function FlowTopologyGraph({
           focused: isFocused,
           obstacles: obs,
         },
-        markerEnd: resolveFlowEdgeMarkerUrl(
+        markerEnd: resolveFlowEdgeMarkerId(
           resolveFlowEdgeMarkerToneFromColor(markerColor)
         ),
       };

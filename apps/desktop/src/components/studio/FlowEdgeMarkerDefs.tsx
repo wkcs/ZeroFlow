@@ -25,9 +25,13 @@ const MARKER_TONES: ReadonlyArray<{ tone: FlowEdgeMarkerTone; stroke: string }> 
   { tone: "accent", stroke: "var(--zf-accent)" },
 ];
 
-/** 获取指定语义色调对应的 SVG markerEnd URL 引用。 */
-export function resolveFlowEdgeMarkerUrl(tone: FlowEdgeMarkerTone): string {
-  return `url(#zf-edge-marker-${tone})`;
+/**
+ * 获取指定语义色调对应的 SVG marker ID：
+ * React Flow 的 `Edge.markerEnd` 接收字符串时会自动包装为 `url('#<id>')`，
+ * 因此这里必须返回裸 ID，切勿再套一层 `url(#...)`。
+ */
+export function resolveFlowEdgeMarkerId(tone: FlowEdgeMarkerTone): string {
+  return `zf-edge-marker-${tone}`;
 }
 
 /** 将历史 CSS 变量颜色字符串映射为标准端头语义色调。 */
@@ -46,6 +50,7 @@ export function FlowEdgeMarkerDefs() {
     <svg
       aria-hidden="true"
       focusable="false"
+      data-zf-edge-markers="true"
       style={{
         position: "absolute",
         width: 0,
