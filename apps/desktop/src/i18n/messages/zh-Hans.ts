@@ -648,6 +648,11 @@ export const zhHans = {
   "composer.manageRuntimes": "管理运行时",
   "tower.itemCount": "共 {count} 项",
   "assistants.searchPlaceholder": "搜索助手或群聊",
+  "assistants.threads": "会话线程",
+  "assistants.searchThreads": "筛选线程",
+  "assistants.collapseThreads": "收起会话线程",
+  "assistants.expandThreads": "展开会话线程",
+  "assistants.imOnline": "IM 在线",
 } as const;
 
 export type MessageKey = keyof typeof zhHans;

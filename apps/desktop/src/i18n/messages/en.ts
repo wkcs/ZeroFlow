@@ -647,4 +647,9 @@ export const en = {
   "composer.manageRuntimes": "Manage Runtimes",
   "tower.itemCount": "{count} items",
   "assistants.searchPlaceholder": "Search assistants or rooms",
+  "assistants.threads": "Threads",
+  "assistants.searchThreads": "Filter threads",
+  "assistants.collapseThreads": "Hide threads",
+  "assistants.expandThreads": "Show threads",
+  "assistants.imOnline": "IM online",
 } as const satisfies Record<MessageKey, string>;

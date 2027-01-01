@@ -6,7 +6,10 @@ import {
   MessageCircle,
   MessageSquareText,
   Monitor,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
+  Search,
   Settings2,
   Users,
   WifiOff,
@@ -56,6 +59,7 @@ import {
   Field,
   Input,
   Modal,
+  RuntimeBrandIcon,
   Select,
   Sheet,
   SheetHeader,
@@ -193,6 +197,8 @@ export function AssistantsView({
   const [searchQuery, setSearchQuery] = useState("");
   const [listFilter, setListFilter] = useState<ListFilterKind>("all");
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [scopePaneOpen, setScopePaneOpen] = useState(true);
+  const [scopeSearch, setScopeSearch] = useState("");
 
   // 群聊输入草稿
   const [roomDraft, setRoomDraft] = useState("");
@@ -576,13 +582,49 @@ export function AssistantsView({
     );
   }, [detail?.config.execution.reasoning_effort, effectiveRuntimeObj, effectiveModelId]);
 
-  // 顶栏副标题友好展示信息（禁止裸露原始 ID）
+  const formatEffortLabel = useCallback(
+    (raw: string): string => {
+      switch (raw.trim().toLowerCase()) {
+        case "":
+          return "";
+        case "minimal":
+        case "none":
+          return t("effort.minimal");
+        case "low":
+          return t("effort.low");
+        case "medium":
+        case "med":
+          return t("effort.medium");
+        case "high":
+          return t("effort.high");
+        case "xhigh":
+        case "extra_high":
+        case "extra-high":
+          return t("effort.xhigh");
+        case "max":
+          return t("effort.max");
+        case "ultra":
+          return t("effort.ultra");
+        default:
+          return raw;
+      }
+    },
+    [t]
+  );
+
+  // 顶栏副标题友好展示信息（运行时以官方 Logo 呈现，禁止裸露原始 ID）
   const activeRuntimeLabel = effectiveRuntimeId
     ? resolveRuntimeDisplayName(activeRuntimeConfigs, effectiveRuntimeId)
     : "";
   const activeModelInfo = effectiveModelId
     ? resolveModelDisplayInfo(activeRuntimeConfigs, effectiveRuntimeId, effectiveModelId)
     : null;
+  const effectiveEffortLabel = effectiveEffort ? formatEffortLabel(effectiveEffort) : "";
+
+  // 切换助手时清空会话线程搜索词，避免残留过滤条件隐藏新助手线程
+  useEffect(() => {
+    setScopeSearch("");
+  }, [selectedBotHostId, selectedBotId]);
 
   // 新建助手弹窗内的联动选项
   const createRtObj = useMemo(
@@ -608,9 +650,9 @@ export function AssistantsView({
         : EFFORT_OPTIONS_FALLBACK;
     return [
       { value: "", label: "跟随默认推理强度" },
-      ...list.map((eff) => ({ value: eff, label: eff })),
+      ...list.map((eff) => ({ value: eff, label: formatEffortLabel(eff) || eff })),
     ];
-  }, [createRtObj, newModel]);
+  }, [createRtObj, newModel, formatEffortLabel]);
 
   const activeBotKey = detail ? makeBotKey(selectedBotHostId, detail.config.id) : "";
   const activeBotScope = activeBotKey
@@ -1245,6 +1287,38 @@ export function AssistantsView({
               reserveWindowControls
               left={
                 <div className="zf-asst-stage-identity" data-tauri-drag-region>
+                  {hasExtraScopes && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className={`zf-asst-scope-header-toggle ${scopePaneOpen ? "is-active" : ""}`.trim()}
+                      title={
+                        scopePaneOpen
+                          ? `${t("assistants.collapseThreads")} (${extraBotScopes.length + 1})`
+                          : `${t("assistants.expandThreads")} (${extraBotScopes.length + 1})`
+                      }
+                      aria-label={
+                        scopePaneOpen
+                          ? t("assistants.collapseThreads")
+                          : t("assistants.expandThreads")
+                      }
+                      aria-expanded={scopePaneOpen}
+                      onClick={() => setScopePaneOpen((v) => !v)}
+                    >
+                      {scopePaneOpen ? (
+                        <PanelLeftClose size={16} strokeWidth={1.5} />
+                      ) : (
+                        <PanelLeftOpen size={16} strokeWidth={1.5} />
+                      )}
+                      {!scopePaneOpen &&
+                        extraBotScopes.some(
+                          (s) =>
+                            (botChat.botUnreadByScope[
+                              makeBotScopeKey(detail.config.id, s.session_scope, selectedBotHostId)
+                            ] ?? 0) > 0
+                        ) && <span className="zf-asst-scope-reopen-dot" aria-hidden="true" />}
+                    </Button>
+                  )}
                   <BotAvatar
                     botId={activeBotKey || detail.config.id}
                     avatar={detail.config.avatar}
@@ -1257,13 +1331,29 @@ export function AssistantsView({
                     <HostSourceBadge hostId={selectedBotHostId} alwaysShow />
                   )}
                   <span
-                    className="zf-sheet-header-subtitle"
-                    title={activeModelInfo?.tooltip}
+                    className="zf-asst-header-runtime"
+                    title={[
+                      activeRuntimeLabel || undefined,
+                      activeModelInfo?.tooltip,
+                      effectiveEffortLabel || undefined,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
                   >
-                    {activeRuntimeLabel || "自动运行时"}
-                    {activeModelInfo ? ` · ${activeModelInfo.label}` : ""}
-                    {effectiveEffort ? ` · ${effectiveEffort}` : ""}
-                    {boundAccountConnected ? " · IM 在线" : ""}
+                    {effectiveRuntimeId && (
+                      <RuntimeBrandIcon
+                        runtimeId={effectiveRuntimeId}
+                        size={13}
+                        className="zf-asst-header-runtime-icon"
+                      />
+                    )}
+                    {activeModelInfo && <span>{activeModelInfo.label}</span>}
+                    {effectiveEffortLabel && (
+                      <span>
+                        {activeModelInfo ? `· ${effectiveEffortLabel}` : effectiveEffortLabel}
+                      </span>
+                    )}
+                    {boundAccountConnected && <span>· {t("assistants.imOnline")}</span>}
                   </span>
                 </div>
               }
@@ -1292,65 +1382,127 @@ export function AssistantsView({
               }
             />
 
-            <div className="zf-asst-stage-body">
-              {/* 顶部无框水平线程条：仅存在外部 IM / 例程会话时按需展示，遵循反十字线规范 */}
-              {hasExtraScopes && (
-                <nav
-                  className="zf-asst-scope-strip"
-                  aria-label="独立会话线程"
-                >
-                  {[desktopScopeSummary, ...extraBotScopes].map((s) => {
-                    const isActive = activeBotScope === s.session_scope;
-                    const isWorking = isBotScopeWorking(
-                      botChat,
-                      detail.config.id,
-                      s.session_scope,
-                      selectedBotHostId
-                    );
-                    const scopeUnread =
-                      botChat.botUnreadByScope[
-                        makeBotScopeKey(detail.config.id, s.session_scope, selectedBotHostId)
-                      ] ?? 0;
-                    const label = formatBotScopeLabel(s, channelPlugins);
-                    const subLabel = formatBotScopeSubtitle(s, channelPlugins);
-                    const subText =
-                      s.message_count > 0 ? `${subLabel} · ${s.message_count} 条` : subLabel;
-                    return (
-                      <button
-                        key={s.session_scope}
-                        type="button"
-                        className={`zf-asst-scope-pill ${isActive ? "is-active" : ""}`.trim()}
-                        aria-current={isActive ? "true" : undefined}
-                        title={`${label} — ${subText}`}
-                        onClick={() =>
-                          setBotActiveScope(
-                            detail.config.id,
-                            s.session_scope,
-                            selectedBotHostId
-                          )
-                        }
-                      >
-                        <span className="zf-asst-scope-icon">{renderScopeIcon(s.scope_kind)}</span>
-                        <span className="zf-asst-scope-pill-label">{label}</span>
-                        {scopeUnread > 0 ? (
-                          <span
-                            className="zf-unread-badge is-inline is-sm zf-tabular"
-                            aria-label={`${scopeUnread} 条未读`}
-                          >
-                            {formatUnreadCount(scopeUnread)}
+            <div
+              className={`zf-asst-stage-body ${
+                !hasExtraScopes
+                  ? "is-no-scopes"
+                  : !scopePaneOpen
+                    ? "is-scope-collapsed"
+                    : ""
+              }`.trim()}
+            >
+              {/* 可收起纵向会话线程面板：与主侧栏同源网格滑入滑出动效，收起时内容不挤压 */}
+              {hasExtraScopes && (() => {
+                const allScopes = [desktopScopeSummary, ...extraBotScopes];
+                const needle = scopeSearch.trim().toLowerCase();
+                const visibleScopes = needle
+                  ? allScopes.filter((s) => {
+                      const label = formatBotScopeLabel(s, channelPlugins).toLowerCase();
+                      const sub = formatBotScopeSubtitle(s, channelPlugins).toLowerCase();
+                      return (
+                        label.includes(needle) ||
+                        sub.includes(needle) ||
+                        s.session_scope.toLowerCase().includes(needle)
+                      );
+                    })
+                  : allScopes;
+                return (
+                  <nav
+                    className={`zf-asst-scope-pane ${scopePaneOpen ? "" : "is-collapsed"}`.trim()}
+                    aria-label={t("assistants.threads")}
+                    aria-hidden={!scopePaneOpen || undefined}
+                  >
+                    <div className="zf-asst-scope-pane-inner">
+                      <div className="zf-asst-scope-pane-head">
+                        <span className="zf-asst-scope-pane-title">
+                          <span>{t("assistants.threads")}</span>
+                          <span className="zf-tabular zf-asst-scope-pane-count">
+                            {allScopes.length}
                           </span>
-                        ) : isWorking ? (
-                          <span
-                            className="zf-asst-scope-working-dot"
-                            aria-label="思考中"
-                            title="思考中…"
+                        </span>
+                      </div>
+
+                      {allScopes.length >= 6 && (
+                        <div className="zf-asst-scope-search">
+                          <Input
+                            leftIcon={<Search size={12} strokeWidth={1.5} />}
+                            value={scopeSearch}
+                            tabIndex={scopePaneOpen ? undefined : -1}
+                            onChange={(e) => setScopeSearch(e.target.value)}
+                            placeholder={t("assistants.searchThreads")}
+                            aria-label={t("assistants.searchThreads")}
                           />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </nav>
-              )}
+                        </div>
+                      )}
+
+                      <div className="zf-asst-scope-list">
+                        {visibleScopes.length === 0 ? (
+                          <div className="zf-asst-scope-empty">{t("nav.noMatchingSessions")}</div>
+                        ) : (
+                          visibleScopes.map((s) => {
+                            const isActive = activeBotScope === s.session_scope;
+                            const isWorking = isBotScopeWorking(
+                              botChat,
+                              detail.config.id,
+                              s.session_scope,
+                              selectedBotHostId
+                            );
+                            const scopeUnread =
+                              botChat.botUnreadByScope[
+                                makeBotScopeKey(detail.config.id, s.session_scope, selectedBotHostId)
+                              ] ?? 0;
+                            const label = formatBotScopeLabel(s, channelPlugins);
+                            const subLabel = formatBotScopeSubtitle(s, channelPlugins);
+                            const subText =
+                              s.message_count > 0 ? `${subLabel} · ${s.message_count} 条` : subLabel;
+                            return (
+                              <button
+                                key={s.session_scope}
+                                type="button"
+                                tabIndex={scopePaneOpen ? undefined : -1}
+                                className={`zf-asst-scope-item ${isActive ? "is-active" : ""}`.trim()}
+                                aria-current={isActive ? "true" : undefined}
+                                title={`${label} — ${subText}`}
+                                onClick={() =>
+                                  setBotActiveScope(
+                                    detail.config.id,
+                                    s.session_scope,
+                                    selectedBotHostId
+                                  )
+                                }
+                              >
+                                <span className="zf-asst-scope-icon">
+                                  {renderScopeIcon(s.scope_kind)}
+                                </span>
+                                <div className="zf-asst-scope-main">
+                                  <div className="zf-asst-scope-title-row">
+                                    <span className="zf-asst-scope-title">{label}</span>
+                                    {scopeUnread > 0 ? (
+                                      <span
+                                        className="zf-unread-badge is-inline is-sm zf-tabular"
+                                        aria-label={`${scopeUnread} 条未读`}
+                                      >
+                                        {formatUnreadCount(scopeUnread)}
+                                      </span>
+                                    ) : isWorking ? (
+                                      <span
+                                        className="zf-asst-scope-working-dot"
+                                        aria-label="思考中"
+                                        title="思考中…"
+                                      />
+                                    ) : null}
+                                  </div>
+                                  <span className="zf-asst-scope-sub zf-tabular">{subText}</span>
+                                </div>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  </nav>
+                );
+              })()}
 
               <div className="zf-asst-stage-chat">
                 {/* 1v1 时间线直接复用 ZeroFlow 原生 MessagesTimeline */}

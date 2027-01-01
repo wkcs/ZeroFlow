@@ -446,70 +446,152 @@
   flex-shrink: 0;
 }
 
-/* 1v1 助手对话：保持与 ZeroFlow 普通会话（FlowDetailView）完全一致的居中时间线与底部输入区 */
+/* 助手顶栏运行时 Logo + 模型/思考等级精简信息 */
+.zf-asst-header-runtime {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.zf-asst-header-runtime-icon {
+  flex-shrink: 0;
+}
+
+.zf-asst-scope-header-toggle {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  color: var(--zf-text-muted);
+}
+
+.zf-asst-scope-header-toggle.is-active {
+  color: var(--zf-text-primary);
+}
+
+.zf-asst-scope-reopen-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--zf-radius-pill);
+  background: var(--zf-unread-bg);
+}
+
+/* 1v1 助手对话：采用与主侧栏一致的网格列过渡，实现流畅无挤压的线程栏展开/收起动效 */
 .zf-asst-stage-body {
   flex: 1;
   min-width: 0;
   min-height: 0;
+  display: grid;
+  grid-template-columns: 212px minmax(0, 1fr);
+  overflow: hidden;
+  transition: grid-template-columns 200ms var(--zf-ease);
+}
+
+.zf-asst-stage-body.is-scope-collapsed {
+  grid-template-columns: 0px minmax(0, 1fr);
+}
+
+.zf-asst-stage-body.is-no-scopes {
+  grid-template-columns: minmax(0, 1fr);
+  transition: none;
+}
+
+/* 可收起纵向会话线程面板（固定内层 212px 宽度防过渡期间文字挤压换行；收起时延迟 visibility 保留完整退出动效） */
+.zf-asst-scope-pane {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--zf-bg-well);
+  border-right: 1px solid var(--zf-border-subtle);
+  opacity: 1;
+  visibility: visible;
+  transition:
+    opacity 160ms var(--zf-ease),
+    border-color 160ms var(--zf-ease),
+    visibility 0s linear 0s;
+}
+
+.zf-asst-scope-pane.is-collapsed {
+  opacity: 0;
+  border-right-color: transparent;
+  pointer-events: none;
+  visibility: hidden;
+  transition:
+    opacity 150ms var(--zf-ease),
+    border-color 150ms var(--zf-ease),
+    visibility 0s linear 200ms;
+}
+
+.zf-asst-scope-pane-inner {
+  width: 212px;
+  height: 100%;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  min-height: 0;
+  transform: translateX(0);
+  transition: transform 200ms var(--zf-ease);
 }
 
-/* 顶部无框水平线程条：仅存在外部 IM / 例程会话时按需展示，彻底消除纸内竖轨 */
-.zf-asst-scope-strip {
+.zf-asst-scope-pane.is-collapsed .zf-asst-scope-pane-inner {
+  transform: translateX(-12px);
+}
+
+.zf-asst-scope-pane-head {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 8px 14px 4px;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px 6px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  color: var(--zf-text-muted);
   flex-shrink: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 
-.zf-asst-scope-strip::-webkit-scrollbar {
-  display: none;
-}
-
-.zf-asst-scope-pill {
+.zf-asst-scope-pane-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
-  padding: 0 10px;
+  min-width: 0;
+}
+
+.zf-asst-scope-pane-count {
+  color: var(--zf-text-faint);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zf-asst-stage-body,
+  .zf-asst-scope-pane,
+  .zf-asst-scope-pane-inner {
+    transition: none;
+  }
+}
+
+.zf-asst-scope-search {
+  padding: 0 8px 8px;
   flex-shrink: 0;
-  border-radius: var(--zf-radius-sm);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--zf-text-secondary);
+}
+
+.zf-asst-scope-search .zf-input {
+  height: 28px;
   font-size: var(--zf-text-xs);
-  font-weight: 500;
-  cursor: pointer;
-  touch-action: manipulation;
-  transition: background-color var(--zf-duration-fast) var(--zf-ease),
-    color var(--zf-duration-fast) var(--zf-ease);
+  background: var(--zf-bg-surface);
 }
 
-.zf-asst-scope-pill:hover {
-  background: var(--zf-bg-hover);
-  color: var(--zf-text-primary);
-}
-
-.zf-asst-scope-pill.is-active {
-  background: var(--zf-bg-active);
-  color: var(--zf-text-primary);
-}
-
-.zf-asst-scope-pill:focus-visible {
-  outline: none;
-  box-shadow: var(--zf-focus-ring);
-}
-
-.zf-asst-scope-pill-label {
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.zf-asst-scope-empty {
+  padding: 16px 8px;
+  text-align: center;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-faint);
 }
 
 .zf-asst-scope-list {
