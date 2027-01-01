@@ -336,6 +336,16 @@ pub fn build_agy_acp_args(spec: &SessionOpenSpec, gemini_dir: &Path) -> Vec<Stri
         "--gemini_dir",
         "--dangerously-skip-permissions",
     ];
+    let blocked_eq_prefixes = [
+        "-p=",
+        "--print=",
+        "--prompt=",
+        "-i=",
+        "--prompt-interactive=",
+        "--gemini-dir=",
+        "--gemini_dir=",
+        "--dangerously-skip-permissions=",
+    ];
     let mut skip_next = false;
     for arg in &spec.extra_args {
         if skip_next {
@@ -353,6 +363,9 @@ pub fn build_agy_acp_args(spec: &SessionOpenSpec, gemini_dir: &Path) -> Vec<Stri
             ) {
                 skip_next = true;
             }
+            continue;
+        }
+        if blocked_eq_prefixes.iter().any(|p| trimmed.starts_with(p)) {
             continue;
         }
         args.push(trimmed.to_string());
@@ -611,7 +624,9 @@ mod tests {
             extra_args: vec![
                 "--gemini-dir".into(),
                 "/bad".into(),
+                "--gemini-dir=/bad-eq".into(),
                 "--dangerously-skip-permissions".into(),
+                "--dangerously-skip-permissions=true".into(),
                 "--disable-telemetry".into(),
             ],
             system_prompt: String::new(),
@@ -655,8 +670,11 @@ mod tests {
         assert!(default_args.contains(&"--gemini-dir".to_string()));
         assert!(default_args.contains(&"/tmp/stage/overlay-agy".to_string()));
         assert!(!default_args.contains(&"/bad".to_string()));
+        assert!(!default_args.iter().any(|a| a.contains("/bad-eq")));
         assert!(
-            !default_args.contains(&"--dangerously-skip-permissions".to_string()),
+            !default_args
+                .iter()
+                .any(|a| a.starts_with("--dangerously-skip-permissions")),
             "默认启动严禁裸传 --dangerously-skip-permissions: {default_args:?}"
         );
         assert!(default_args.contains(&"/tmp/stage/plugin".to_string()));

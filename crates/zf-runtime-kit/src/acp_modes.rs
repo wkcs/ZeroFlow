@@ -6,12 +6,14 @@ use serde_json::{json, Value};
 use zf_contracts::zeroflow_runtime::types::{
     OptionChoice, OptionDescriptor, OptionKind, OptionRole, PermissionEnforcement,
     PermissionModeDescriptor, PermissionReply, PermissionReplyDecision, PermissionRequestEvent,
+    ToolPolicySpec,
 };
 
-use crate::acp::extract_acp_shell_command;
+use crate::acp::{extract_acp_shell_command, is_file_write_tool_call, is_shell_tool_call};
 
-/// 当 ACP 服务端未返回原生权限模式列表时，仅声明 ZeroFlow 网关在 `session/request_permission` 层
-/// 能够真实强制的 3 档兜底模式（绝不虚标无能力支撑的 `auto` 或 `plan`）。
+/// 当 ACP 服务端未返回原生权限模式列表时，仅声明由 ZeroFlow 统一 `PermissionGateway`
+/// 在 `PermissionRequested` 回调层强制执行的 3 档兜底模式（硬性 `tool_policy` 拒绝在适配器层立即 fail-closed 拦截，
+/// 绝不虚标无能力支撑的 `auto` 或 `plan`）。
 pub fn acp_gateway_fallback_permission_modes() -> Vec<PermissionModeDescriptor> {
     vec![
         PermissionModeDescriptor {
@@ -50,8 +52,68 @@ fn normalize_mode_token(raw: &str) -> String {
         .replace(['_', ' '], "-")
 }
 
+/// 判定 ACP `session/request_permission` 是否命中硬性 `tool_policy` 拒绝规则（fail-closed，零自动放行）。
+/// 命中时返回拒绝原因；未命中时返回 `None`，交由后续 Hook 或 ZeroFlow `PermissionGateway` 裁决。
+pub fn check_acp_tool_policy_hard_deny(params: &Value, policy: &ToolPolicySpec) -> Option<String> {
+    let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+    let tool_name = tool_call
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let tool_title = tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let tool_kind = tool_call
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_input = tool_call
+        .get("rawInput")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let zf_bin_trimmed = policy.zf_bin_path.trim();
+    let zf_bin_opt = (!zf_bin_trimmed.is_empty()).then_some(zf_bin_trimmed);
+
+    let is_shell =
+        is_shell_tool_call(tool_title, tool_kind) || is_shell_tool_call(tool_name, tool_kind);
+    if !policy.allow_shell && is_shell {
+        let fallback_title = if !tool_title.is_empty() {
+            tool_title
+        } else {
+            tool_name
+        };
+        let is_valid_zf_only = extract_acp_shell_command(&raw_input, fallback_title)
+            .is_some_and(|cmd| zf_contracts::hook_rules::shell_is_zf_only_command(&cmd, zf_bin_opt));
+        if !is_valid_zf_only {
+            return Some("工具策略禁止执行非 zf Shell 命令".to_string());
+        }
+    }
+
+    let is_write = is_file_write_tool_call(tool_title, tool_kind)
+        || is_file_write_tool_call(tool_name, tool_kind);
+    if !policy.allow_file_write && is_write {
+        return Some("工具策略禁止文件写入或修改".to_string());
+    }
+
+    if policy.disallowed_tools.iter().any(|d| {
+        (!tool_name.is_empty() && d.eq_ignore_ascii_case(tool_name))
+            || (!tool_title.is_empty() && d.eq_ignore_ascii_case(tool_title))
+            || (!tool_kind.is_empty() && d.eq_ignore_ascii_case(tool_kind))
+    }) {
+        return Some("工具已被 tool_policy 显式禁用".to_string());
+    }
+
+    None
+}
+
 /// 根据原生模式 ID/标签推断内部安全秩（1..=4）与是否代表 Plan 模式。
-/// 无法识别的新模式按 fail-closed 原则收敛至 `rank = 1`。
+/// 严格遵循 fail-closed 原则：先识别保守 / rank 1 信号，再匹配显式 rank 4/2/3；
+/// 无法识别的新模式一律收敛至 `rank = 1`。
 pub fn infer_permission_mode_rank(id: &str, label: &str) -> (u8, bool) {
     let norm_id = normalize_mode_token(id);
     let norm_label = normalize_mode_token(label);
@@ -66,6 +128,27 @@ pub fn infer_permission_mode_rank(id: &str, label: &str) -> (u8, bool) {
         return (1, true);
     }
 
+    // 先检查保守 / rank 1 指示词，避免 `ask-before-edit`、`Read-only Code Review`、`Ask Agent` 等被误判升权
+    let is_conservative = [
+        "plan",
+        "spec",
+        "ask",
+        "read-only",
+        "readonly",
+        "review",
+        "default",
+        "dontask",
+        "dont-ask",
+        "safe",
+        "strict",
+        "normal",
+    ]
+    .iter()
+    .any(|kw| norm_id.contains(kw) || norm_label.contains(kw));
+    if is_conservative {
+        return (1, false);
+    }
+
     let is_rank4 = [
         "bypass",
         "dangerously-skip",
@@ -74,8 +157,6 @@ pub fn infer_permission_mode_rank(id: &str, label: &str) -> (u8, bool) {
         "yolo",
         "always-approve",
         "unrestricted",
-        "dontask",
-        "dont-ask",
         "allow-all",
         "trust-all",
     ]
@@ -85,16 +166,17 @@ pub fn infer_permission_mode_rank(id: &str, label: &str) -> (u8, bool) {
         return (4, false);
     }
 
+    // 仅匹配显式 accept-edits / workspace-write 局部编辑放行标识，严禁宽泛匹配 edit/code/build/agent；
     // 必须先于 rank 3 检查，避免 `auto-edit` 被误判为智能审校 `auto`
     let is_rank2 = [
-        "accept-edit",
+        "accept-edits",
         "acceptedits",
         "auto-edit",
+        "autoedit",
         "workspace-write",
-        "edit",
-        "code",
-        "build",
-        "agent",
+        "workspacewrite",
+        "auto-low",
+        "auto-medium",
     ]
     .iter()
     .any(|kw| norm_id.contains(kw) || norm_label.contains(kw));
@@ -699,7 +781,28 @@ mod tests {
             (2, false)
         );
         assert_eq!(
+            infer_permission_mode_rank("accept_edits", "accept_edits"),
+            (2, false)
+        );
+        assert_eq!(
             infer_permission_mode_rank("auto-edit", "Auto Edit"),
+            (2, false)
+        );
+        assert_eq!(
+            infer_permission_mode_rank("auto_edit", "autoedit"),
+            (2, false)
+        );
+        assert_eq!(
+            infer_permission_mode_rank("workspace_write", "Workspace Write"),
+            (2, false)
+        );
+        assert_eq!(
+            infer_permission_mode_rank("workspacewrite", "workspacewrite"),
+            (2, false)
+        );
+        assert_eq!(infer_permission_mode_rank("auto-low", "Auto Low"), (2, false));
+        assert_eq!(
+            infer_permission_mode_rank("auto-medium", "Auto Medium"),
             (2, false)
         );
         assert_eq!(infer_permission_mode_rank("auto", "Auto"), (3, false));
@@ -708,5 +811,30 @@ mod tests {
             (4, false)
         );
         assert_eq!(infer_permission_mode_rank("unknown-custom", "Custom"), (1, false));
+    }
+
+    #[test]
+    fn infer_rank_is_fail_closed_for_conservative_and_broad_labels() {
+        for (id, label) in [
+            ("ask-before-edit", "Ask Before Edit"),
+            ("review-code", "Read-only Code Review"),
+            ("ask-agent", "Ask Agent"),
+            ("dontAsk", "Don't Ask"),
+            ("dont-ask", "Dont Ask"),
+            ("spec", "Spec Mode"),
+            ("safe", "Safe"),
+            ("strict", "Strict"),
+            ("normal", "Normal"),
+            ("edit", "Edit"),
+            ("code", "Code"),
+            ("build", "Build"),
+            ("agent", "Agent"),
+        ] {
+            assert_eq!(
+                infer_permission_mode_rank(id, label),
+                (1, false),
+                "模式 `{id}` ({label}) 必须按 fail-closed 收敛为 rank=1"
+            );
+        }
     }
 }

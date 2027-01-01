@@ -238,9 +238,15 @@ pub fn build_qoder_acp_args(permission_mode: Option<&str>, extra_args: &[String]
     if permission_mode.map(str::trim) == Some(QODER_YOLO_MODE) {
         args.push("--yolo".to_string());
     }
+    let blocked_eq_prefixes = ["--acp=", "--yolo="];
     for arg in extra_args {
         let trimmed = arg.trim();
-        if trimmed.is_empty() || trimmed == "--acp" || trimmed == "acp" || trimmed == "--yolo" {
+        if trimmed.is_empty()
+            || trimmed == "--acp"
+            || trimmed == "acp"
+            || trimmed == "--yolo"
+            || blocked_eq_prefixes.iter().any(|p| trimmed.starts_with(p))
+        {
             continue;
         }
         args.push(trimmed.to_string());
@@ -433,8 +439,10 @@ mod tests {
             None,
             &[
                 "--acp".into(),
+                "--acp=true".into(),
                 "acp".into(),
                 "--yolo".into(),
+                "--yolo=true".into(),
                 "--verbose".into(),
             ],
         );

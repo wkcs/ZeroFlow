@@ -15,8 +15,8 @@ use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
 use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, ContextUsageSnapshot, InteractionMode, McpServerSpec, McpTransport,
     OptionPatch, OptionUpdateOutcome, OptionValue, PermissionEnforcement, PermissionModeDescriptor,
-    PermissionReply, SessionHealth, TextChunkEvent, TokenUsage, ToolFinishedEvent, ToolPolicySpec,
-    ToolStartedEvent, TurnRequest, TurnTerminalEvent,
+    PermissionReply, PermissionReplyDecision, SessionHealth, TextChunkEvent, TokenUsage,
+    ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent, TurnRequest, TurnTerminalEvent,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -28,9 +28,9 @@ use crate::acp::{
     ScopeCleanup,
 };
 use crate::acp_modes::{
-    build_acp_permission_result, extract_acp_options_from_config, extract_acp_permission_modes,
-    extract_acp_permission_request, find_mode_config_option, has_native_modes_block,
-    resolve_acp_permission_modes_with_fallback,
+    build_acp_permission_result, check_acp_tool_policy_hard_deny, extract_acp_options_from_config,
+    extract_acp_permission_modes, extract_acp_permission_request, find_mode_config_option,
+    has_native_modes_block, resolve_acp_permission_modes_with_fallback,
 };
 use crate::acp_subagent::{parse_available_commands_update, AcpSubagentTracker};
 use crate::proc::{configure_isolated_command, kill_process_tree, process_group_has_descendants};
@@ -188,6 +188,7 @@ fn merge_open_payload(dst: &mut Value, incoming: &Value) {
 /// 进程与协议状态共享内核（供后台 stdout 读循环、轮次监听任务与 `AgentSessionResource` 方法安全共用）。
 struct AcpWarmCore {
     runtime_name: String,
+    tool_policy: ToolPolicySpec,
     session_id: Mutex<Option<String>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Mutex<Option<Child>>,
@@ -508,6 +509,9 @@ impl AcpWarmCore {
         let config_payload = self.open_payload.lock().await.clone();
         let Some((config_id, current_val)) = find_effort_config_option(&config_payload) else {
             if self.effort_requires_restart_if_unsupported_live {
+                if self.current_effort.lock().await.as_deref() == Some(effort) {
+                    return Ok(true);
+                }
                 return Ok(false);
             }
             self.hub.emit(AgentEvent::CapabilityDegraded(format!(
@@ -581,7 +585,8 @@ impl AcpWarmCore {
         }
 
         if !self.has_native_modes.load(Ordering::SeqCst) {
-            // 网关兜底模式（ask / accept-edits / full-access）由回调层即时生效
+            // 网关兜底模式（ask / accept-edits / full-access）由 ZeroFlow 的 PermissionGateway
+            // 在 PermissionRequested 回调层强制执行；硬性 tool_policy 拒绝则在适配器层立即 fail-closed 拦截。
             *self.current_mode.lock().await = Some(target_mode.to_string());
             return Ok(OptionUpdateOutcome::AppliedLive);
         }
@@ -1033,6 +1038,7 @@ impl AcpWarmSession {
         let (hub, event_rx) = EventHub::new();
         let core = Arc::new(AcpWarmCore {
             runtime_name: cfg.runtime_name.clone(),
+            tool_policy: cfg.tool_policy.clone(),
             session_id: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin))),
             child: Mutex::new(Some(child)),
@@ -1056,7 +1062,13 @@ impl AcpWarmSession {
             permission_modes: Mutex::new(Vec::new()),
             current_mode: Mutex::new(cfg.launched_with_restart_only_mode.clone()),
             current_model: Mutex::new(None),
-            current_effort: Mutex::new(None),
+            current_effort: Mutex::new(
+                cfg.reasoning_effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
+                    .map(ToString::to_string),
+            ),
             launch_only_modes: cfg.launch_only_modes.clone(),
             launched_with_restart_only_mode: cfg.launched_with_restart_only_mode.clone(),
             effort_requires_restart_if_unsupported_live: cfg
@@ -1128,6 +1140,35 @@ impl AcpWarmSession {
                     }
                 } else if method == "session/request_permission" {
                     if let Some(rpc_req_id) = req_id_opt {
+                        let options = params
+                            .get("options")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        // 先在适配器层执行硬性 tool_policy fail-closed 拦截，命中时直接拒绝且不上报 PermissionRequested
+                        if let Some(deny_reason) =
+                            check_acp_tool_policy_hard_deny(&params, &reader_core.tool_policy)
+                        {
+                            let result_val = build_acp_permission_result(
+                                &PermissionReply {
+                                    decision: PermissionReplyDecision::Deny,
+                                    feedback: Some(deny_reason),
+                                    updated_input_json: None,
+                                },
+                                &options,
+                            );
+                            let stdin_for_perm = Arc::clone(&reader_core.stdin);
+                            tokio::spawn(async move {
+                                let reply_frame = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_req_id,
+                                    "result": result_val,
+                                });
+                                let _ = write_json_line(&stdin_for_perm, &reply_frame).await;
+                            });
+                            continue;
+                        }
+
                         let turn_id = reader_core.current_turn_id();
                         let (subagent_id, pre_ev) = {
                             let mut tracker = reader_core
@@ -1151,11 +1192,6 @@ impl AcpWarmSession {
                             subagent_id,
                             &params,
                         );
-                        let options = params
-                            .get("options")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
 
                         let (ptx, prx) = oneshot::channel::<PermissionReply>();
                         {
@@ -1399,9 +1435,30 @@ impl AcpWarmSession {
             native_current.clone(),
             &self.core.launch_only_modes,
         );
+        let native_current_is_rank4 = native_current
+            .as_deref()
+            .and_then(|cur| modes.iter().find(|m| m.id == cur))
+            .is_some_and(|m| m.rank == 4);
+        let explicit_permission_mode = cfg
+            .permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        let safe_convergence_mode = if explicit_permission_mode.is_none()
+            && cfg.interaction_mode != InteractionMode::Plan
+            && native_current_is_rank4
+        {
+            default_mode
+                .as_deref()
+                .filter(|def_id| Some(*def_id) != native_current.as_deref())
+                .map(ToString::to_string)
+        } else {
+            None
+        };
         *self.core.permission_modes.lock().await = modes.clone();
         if self.core.launched_with_restart_only_mode.is_none() {
-            *self.core.current_mode.lock().await = native_current.or(default_mode);
+            *self.core.current_mode.lock().await =
+                native_current.clone().or_else(|| default_mode.clone());
         }
 
         self.core
@@ -1438,30 +1495,33 @@ impl AcpWarmSession {
                 .await?;
         }
 
-        let initial_mode = match cfg
-            .permission_mode
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-        {
+        let initial_mode = match explicit_permission_mode {
             Some(m) => Some(m.to_string()),
             None if cfg.interaction_mode == InteractionMode::Plan => {
                 self.core.resolve_plan_mode_id().await
             }
-            None => None,
+            None => safe_convergence_mode,
         };
         if let Some(mode_id) = initial_mode {
             if self.core.launched_with_restart_only_mode.as_deref() != Some(mode_id.as_str())
                 && !self.core.is_restart_only_mode(&mode_id)
             {
-                if let Err(err) = self
+                match self
                     .core
                     .apply_session_mode(&bound_session_id, &mode_id)
                     .await
                 {
-                    self.core.hub.emit(AgentEvent::CapabilityDegraded(format!(
-                        "acp_initial_mode_failed:{mode_id}:{err}"
-                    )));
+                    Ok(OptionUpdateOutcome::RequiresRestart) => {
+                        self.core.hub.emit(AgentEvent::CapabilityDegraded(format!(
+                            "acp_initial_mode_requires_restart:{mode_id}"
+                        )));
+                    }
+                    Err(err) => {
+                        self.core.hub.emit(AgentEvent::CapabilityDegraded(format!(
+                            "acp_initial_mode_failed:{mode_id}:{err}"
+                        )));
+                    }
+                    Ok(OptionUpdateOutcome::AppliedLive | OptionUpdateOutcome::ApplyOnNextTurn) => {}
                 }
             }
         }
@@ -1549,6 +1609,18 @@ impl AgentSessionResource for AcpWarmSession {
             self.core.busy.store(true, Ordering::SeqCst);
         }
 
+        let rollback_turn = || {
+            let mut active = self
+                .core
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active.as_ref().is_some_and(|cur| cur.turn_id == turn_id) {
+                *active = None;
+                self.core.busy.store(false, Ordering::SeqCst);
+            }
+        };
+
         // 若本轮提供单轮覆写项，在发送 prompt 前尝试即时应用
         if let Some(model) = turn
             .model_override
@@ -1557,12 +1629,7 @@ impl AgentSessionResource for AcpWarmSession {
             .filter(|m| !m.is_empty() && *m != "default")
         {
             if let Err(err) = self.core.apply_session_model(&sid, model).await {
-                *self
-                    .core
-                    .active_turn
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                self.core.busy.store(false, Ordering::SeqCst);
+                rollback_turn();
                 return Ok(WitResult::Err(err));
             }
         }
@@ -1573,29 +1640,20 @@ impl AgentSessionResource for AcpWarmSession {
             .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
         {
             if let Err(err) = self.core.apply_session_effort(&sid, effort).await {
-                *self
-                    .core
-                    .active_turn
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                self.core.busy.store(false, Ordering::SeqCst);
+                rollback_turn();
                 return Ok(WitResult::Err(err));
             }
         }
-        if let Some(mode) = turn
+        let target_mode_override = if let Some(mode) = turn
             .permission_mode_override
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty())
         {
-            let _ = self.core.apply_session_mode(&sid, mode).await;
+            Some(mode.to_string())
         } else if let Some(imode) = turn.interaction_mode_override {
             match imode {
-                InteractionMode::Plan => {
-                    if let Some(plan_id) = self.core.resolve_plan_mode_id().await {
-                        let _ = self.core.apply_session_mode(&sid, &plan_id).await;
-                    }
-                }
+                InteractionMode::Plan => self.core.resolve_plan_mode_id().await,
                 InteractionMode::Default => {
                     let cur_is_plan = {
                         let cur = self.core.current_mode.lock().await.clone();
@@ -1605,12 +1663,51 @@ impl AgentSessionResource for AcpWarmSession {
                             .is_some_and(|m| m.is_plan)
                     };
                     if cur_is_plan {
-                        if let Some(def_id) = self.core.resolve_default_non_plan_mode_id().await {
-                            let _ = self.core.apply_session_mode(&sid, &def_id).await;
-                        }
+                        self.core.resolve_default_non_plan_mode_id().await
+                    } else {
+                        None
                     }
                 }
             }
+        } else {
+            None
+        };
+        if let Some(mode_id) = target_mode_override {
+            match self.core.apply_session_mode(&sid, &mode_id).await {
+                Ok(OptionUpdateOutcome::RequiresRestart) => {
+                    rollback_turn();
+                    return Ok(WitResult::Err(format!(
+                        "切换权限模式 `{mode_id}` 需要重启会话（启动参数独占模式）"
+                    )));
+                }
+                Err(err) => {
+                    rollback_turn();
+                    return Ok(WitResult::Err(err));
+                }
+                Ok(OptionUpdateOutcome::AppliedLive | OptionUpdateOutcome::ApplyOnNextTurn) => {}
+            }
+        }
+
+        // 若在等待 apply_session_* 期间已收到中断/关闭信号，直接收口并不再发送 session/prompt
+        let pre_interrupted = {
+            let active = self
+                .core
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match active.as_ref() {
+                Some(cur) if cur.turn_id == turn_id => cur.interrupted || cur.force_killed,
+                _ => true,
+            }
+        };
+        if pre_interrupted {
+            self.core
+                .finish_active_turn(
+                    Some(&turn_id),
+                    TurnOutcome::Completed { interrupted: true },
+                )
+                .await;
+            return Ok(WitResult::Ok(turn_id));
         }
 
         {
@@ -1639,12 +1736,7 @@ impl AgentSessionResource for AcpWarmSession {
         let (rpc_id, rx) = match self.core.register_rpc_waiter().await {
             Ok(pair) => pair,
             Err(err) => {
-                *self
-                    .core
-                    .active_turn
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                self.core.busy.store(false, Ordering::SeqCst);
+                rollback_turn();
                 return Ok(WitResult::Err(err));
             }
         };
@@ -1753,12 +1845,21 @@ impl AgentSessionResource for AcpWarmSession {
                 .active_turn
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(cur) = active.as_mut() {
-                if turn_id.is_empty() || cur.turn_id == turn_id {
-                    cur.interrupted = true;
-                    if force {
-                        cur.force_killed = true;
+            if !turn_id.is_empty() {
+                match active.as_mut() {
+                    Some(cur) if cur.turn_id == turn_id => {
+                        cur.interrupted = true;
+                        if force {
+                            cur.force_killed = true;
+                        }
                     }
+                    // 陈旧或不匹配的 turn_id 必须直接忽略，避免误撤回/误杀新轮次或空闲热会话
+                    _ => return Ok(WitResult::Ok(())),
+                }
+            } else if let Some(cur) = active.as_mut() {
+                cur.interrupted = true;
+                if force {
+                    cur.force_killed = true;
                 }
             }
         }

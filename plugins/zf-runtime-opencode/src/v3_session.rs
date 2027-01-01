@@ -188,7 +188,14 @@ impl OpenCodeCliWarmSession {
         let _turn_done = self.turn_gate.lock().await;
         self.alive.store(false, Ordering::SeqCst);
         self.busy.store(false, Ordering::SeqCst);
-        *self.active_turn_id.lock().await = None;
+        if let Some(tid) = self.active_turn_id.lock().await.take() {
+            self.hub.emit(AgentEvent::TurnCompleted(TurnTerminalEvent {
+                turn_id: tid,
+                summary: None,
+                error: None,
+                interrupted: true,
+            }));
+        }
         self.hub.end_session(reason);
 
         let guard = self
@@ -333,6 +340,29 @@ impl AgentSessionResource for OpenCodeV3Session {
                 let tid = turn_id.clone();
                 tokio::spawn(async move {
                     let turn_lock = sess.turn_gate.lock().await;
+                    if sess.cancel_flag.load(Ordering::SeqCst) || sess.closing.load(Ordering::SeqCst)
+                    {
+                        let should_emit = {
+                            let mut active = sess.active_turn_id.lock().await;
+                            if active.as_deref() == Some(tid.as_str()) {
+                                *active = None;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_emit {
+                            sess.busy.store(false, Ordering::SeqCst);
+                            sess.hub.emit(AgentEvent::TurnCompleted(TurnTerminalEvent {
+                                turn_id: tid,
+                                summary: None,
+                                error: None,
+                                interrupted: true,
+                            }));
+                        }
+                        drop(turn_lock);
+                        return;
+                    }
                     let model = match turn
                         .model_override
                         .as_deref()
@@ -550,8 +580,7 @@ impl AgentSessionResource for OpenCodeV3Session {
                         None => String::new(),
                     };
 
-                    // 此时单轮 CLI 子进程树已完全退出，安全释放 turn_gate 并清 busy 标志后再发终态事件
-                    drop(turn_lock);
+                    // 必须在释放 turn_gate 之前清活跃轮次并发射终态事件，防止 force=true 的 shutdown_cleanly 提前关闭 EventHub 吞没终态事件
                     *sess.active_turn_id.lock().await = None;
                     sess.busy.store(false, Ordering::SeqCst);
 
@@ -586,6 +615,7 @@ impl AgentSessionResource for OpenCodeV3Session {
                             interrupted: false,
                         }));
                     }
+                    drop(turn_lock);
                 });
 
                 Ok(WitResult::Ok(turn_id))
@@ -611,6 +641,12 @@ impl AgentSessionResource for OpenCodeV3Session {
         match &self.inner {
             OpenCodeTransport::Acp(s) => s.interrupt_turn(turn_id, force).await,
             OpenCodeTransport::OneShotCli(s) => {
+                if !turn_id.is_empty() {
+                    let active = s.active_turn_id.lock().await;
+                    if active.as_deref() != Some(turn_id.as_str()) {
+                        return Ok(WitResult::Ok(()));
+                    }
+                }
                 s.cancel_flag.store(true, Ordering::SeqCst);
                 s.cancel_notify.notify_waiters();
                 if force {
@@ -665,7 +701,8 @@ impl AgentSessionResource for OpenCodeV3Session {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    *s.reasoning_effort.lock().await = Some(e.to_string());
+                    *s.reasoning_effort.lock().await =
+                        (!e.eq_ignore_ascii_case("default")).then(|| e.to_string());
                 }
                 Ok(WitResult::Ok(OptionUpdateOutcome::ApplyOnNextTurn))
             }
@@ -719,5 +756,290 @@ impl AgentSessionResource for OpenCodeV3Session {
                 s.shutdown_cleanly(Some("released".into())).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zf_contracts::zeroflow_runtime::types::{InteractionMode, ToolPolicySpec};
+    use zpf_sdk::InvokeOpts;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oneshot_cli_force_interrupt_still_emits_interrupted_turn_completed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_oc = tmp.path().join("opencode");
+        std::fs::write(
+            &fake_oc,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("opencode 0.1.0")
+    sys.exit(0)
+if args == ["acp", "--help"]:
+    sys.exit(1)
+if args and args[0] == "run":
+    print(json.dumps({"sessionID": "oc-cli-int-1", "type": "ready"}), flush=True)
+    time.sleep(30)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_oc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let spec = SessionOpenSpec {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: tmp.path().join("stage").display().to_string(),
+            model: "test-model".into(),
+            reasoning_effort: None,
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            binary_path: Some(fake_oc.display().to_string()),
+            extra_args: vec![],
+            system_prompt: String::new(),
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+        };
+
+        let sess = open_opencode_session(spec, fake_oc).await.unwrap();
+        let mut rx = sess.events(InvokeOpts::default()).await.unwrap();
+        let tid = match sess
+            .start_turn(
+                TurnRequest {
+                    prompt: "hang".into(),
+                    attachments: vec![],
+                    model_override: None,
+                    reasoning_effort_override: None,
+                    permission_mode_override: None,
+                    interaction_mode_override: None,
+                    system_note: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+
+        // 等待子进程输出 ready 行并触发 SessionBound，确保进程已启动且无固定 sleep
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(ev, AgentEvent::SessionBound(ref s) if s == "oc-cli-int-1") {
+                break;
+            }
+        }
+
+        // 陈旧 turn_id 的 force 中断不得影响当前活跃轮次
+        let _ = sess
+            .interrupt_turn("stale-turn-999".into(), true, InvokeOpts::default())
+            .await
+            .unwrap();
+        let health_mid = sess.health_check(InvokeOpts::default()).await.unwrap();
+        assert!(
+            health_mid.alive && health_mid.busy,
+            "OneShotCli 陈旧 turn_id 的强制中断不得杀死当前活跃轮次"
+        );
+
+        let _ = sess
+            .interrupt_turn(tid.clone(), true, InvokeOpts::default())
+            .await
+            .unwrap();
+
+        let mut saw_interrupted = false;
+        let mut saw_ended = false;
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            match ev {
+                AgentEvent::TurnCompleted(done) if done.turn_id == tid && done.interrupted => {
+                    assert!(!saw_ended, "TurnCompleted(interrupted=true) 必须先于 SessionEnded");
+                    saw_interrupted = true;
+                }
+                AgentEvent::SessionEnded(_) => {
+                    saw_ended = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_interrupted,
+            "OneShotCli interrupt_turn(force=true) 绝不得吞没 TurnCompleted(interrupted=true)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oneshot_cli_update_options_filters_default_reasoning_effort() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let args_log = tmp.path().join("oc-args.log");
+        let fake_oc = tmp.path().join("opencode");
+        std::fs::write(
+            &fake_oc,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("opencode 0.1.0")
+    sys.exit(0)
+if args == ["acp", "--help"]:
+    sys.exit(1)
+if args and args[0] == "run":
+    with open({log:?}, "a") as f:
+        f.write(json.dumps(args) + "\n")
+    print(json.dumps({{"sessionID": "oc-cli-eff-1", "type": "ready"}}), flush=True)
+"#,
+                log = args_log.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_oc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let spec = SessionOpenSpec {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: tmp.path().join("stage").display().to_string(),
+            model: "test-model".into(),
+            reasoning_effort: None,
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            binary_path: Some(fake_oc.display().to_string()),
+            extra_args: vec![],
+            system_prompt: String::new(),
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+        };
+        let sess = open_opencode_session(spec, fake_oc).await.unwrap();
+        let mut rx = sess.events(InvokeOpts::default()).await.unwrap();
+
+        let _ = sess
+            .update_options(
+                OptionPatch {
+                    model: None,
+                    reasoning_effort: Some("high".into()),
+                    permission_mode: None,
+                    interaction_mode: None,
+                    extra_options: vec![],
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        let tid1 = match sess
+            .start_turn(
+                TurnRequest {
+                    prompt: "t1".into(),
+                    attachments: vec![],
+                    model_override: None,
+                    reasoning_effort_override: None,
+                    permission_mode_override: None,
+                    interaction_mode_override: None,
+                    system_note: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == tid1) {
+                break;
+            }
+        }
+
+        let _ = sess
+            .update_options(
+                OptionPatch {
+                    model: None,
+                    reasoning_effort: Some("default".into()),
+                    permission_mode: None,
+                    interaction_mode: None,
+                    extra_options: vec![],
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        let tid2 = match sess
+            .start_turn(
+                TurnRequest {
+                    prompt: "t2".into(),
+                    attachments: vec![],
+                    model_override: None,
+                    reasoning_effort_override: None,
+                    permission_mode_override: None,
+                    interaction_mode_override: None,
+                    system_note: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == tid2) {
+                break;
+            }
+        }
+        let _ = sess.close(InvokeOpts::default()).await.unwrap();
+
+        let lines: Vec<Vec<String>> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains(&"test-model#high".to_string()));
+        assert!(
+            lines[1].contains(&"test-model".to_string())
+                && !lines[1].iter().any(|a| a.contains('#')),
+            "update_options 传入 default 后不得拼接 #default 或残留旧 effort: {:?}",
+            lines[1]
+        );
     }
 }

@@ -260,9 +260,13 @@ pub fn build_grok_acp_args(
         "--always-approve",
         "--no-auto-update",
     ];
+    let blocked_eq_prefixes = ["--always-approve=", "--no-auto-update="];
     for arg in extra_args {
         let trimmed = arg.trim();
-        if trimmed.is_empty() || blocked.contains(&trimmed) {
+        if trimmed.is_empty()
+            || blocked.contains(&trimmed)
+            || blocked_eq_prefixes.iter().any(|p| trimmed.starts_with(p))
+        {
             continue;
         }
         args.push(trimmed.to_string());
@@ -466,8 +470,8 @@ impl Adapter for GrokBuildRuntimeImpl {
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string),
             model,
-            // 思考等级已通过 CLI `--effort` 传入进程级参数，若运行期需切换且 ACP 不支持热切则返回 RequiresRestart
-            reasoning_effort: None,
+            // 记录启动时的 CLI `--effort`，运行期传相同值可 no-op，切换不同值且 ACP 不支持热切时返回 RequiresRestart
+            reasoning_effort: effort,
             permission_mode: spec.permission_mode,
             interaction_mode: spec.interaction_mode,
             extra_options: spec.extra_options,
@@ -528,6 +532,8 @@ mod tests {
             Some("high"),
             &[
                 "--always-approve".into(),
+                "--always-approve=true".into(),
+                "--no-auto-update=false".into(),
                 "--no-leader".into(),
                 "stdio".into(),
             ],
@@ -730,5 +736,100 @@ for line in sys.stdin:
             !logged.contains("--always-approve"),
             "探测与默认会话绝不得传递 --always-approve: {logged}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_same_effort_update_options_does_not_require_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_grok = tmp.path().join("grok");
+        std::fs::write(
+            &fake_grok,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"grok-eff-1"}}), flush=True)
+    elif method in ("session/set_model", "session/set_config_option", "session/close"):
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let spec = SessionOpenSpec {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: tmp.path().join("stage").display().to_string(),
+            model: "grok-4.6".into(),
+            reasoning_effort: Some("high".into()),
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            binary_path: Some(fake_grok.display().to_string()),
+            extra_args: vec![],
+            system_prompt: String::new(),
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+        };
+
+        let sess = match GrokBuildRuntimeImpl.open_session(spec).await.unwrap() {
+            WitResult::Ok(s) => s,
+            WitResult::Err(e) => panic!("{e}"),
+        };
+
+        let same = sess
+            .update_options(
+                OptionPatch {
+                    model: None,
+                    reasoning_effort: Some("high".into()),
+                    permission_mode: None,
+                    interaction_mode: None,
+                    extra_options: vec![],
+                },
+                zpf_sdk::InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(same, WitResult::Ok(OptionUpdateOutcome::AppliedLive)));
+
+        let changed = sess
+            .update_options(
+                OptionPatch {
+                    model: None,
+                    reasoning_effort: Some("low".into()),
+                    permission_mode: None,
+                    interaction_mode: None,
+                    extra_options: vec![],
+                },
+                zpf_sdk::InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            changed,
+            WitResult::Ok(OptionUpdateOutcome::RequiresRestart)
+        ));
+
+        let _ = sess.close(zpf_sdk::InvokeOpts::default()).await.unwrap();
     }
 }

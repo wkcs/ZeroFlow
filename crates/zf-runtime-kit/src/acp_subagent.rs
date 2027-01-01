@@ -362,6 +362,9 @@ impl AcpSubagentTracker {
         }
 
         if let Some(entry) = self.entries.get_mut(subagent_id) {
+            if !is_terminal(status) && !turn_id.is_empty() {
+                entry.turn_id = turn_id.to_string();
+            }
             entry.status = status;
         }
 
@@ -546,6 +549,46 @@ mod tests {
             &orphans[0],
             AgentEvent::SubagentFinished(f)
                 if f.subagent_id == "sub-real" && f.status == SubagentStatus::Stopped
+        ));
+    }
+
+    #[test]
+    fn reactivated_parked_subagent_updates_turn_id_for_orphan_finalization() {
+        let mut tracker = AcpSubagentTracker::new();
+        let _ = tracker.handle_subagent_update(
+            &json!({
+                "subagentId": "sub-watch",
+                "title": "Watcher",
+                "status": "parked"
+            }),
+            "t1",
+        );
+        assert!(tracker.finalize_turn_orphans("t1", false, false).is_empty());
+
+        let reactivated = tracker.handle_subagent_update(
+            &json!({
+                "subagentId": "sub-watch",
+                "status": "running"
+            }),
+            "t2",
+        );
+        assert!(reactivated.iter().any(|e| matches!(
+            e,
+            AgentEvent::SubagentUpdated(u)
+                if u.subagent_id == "sub-watch"
+                    && u.turn_id == "t2"
+                    && u.status == SubagentStatus::Running
+        )));
+
+        assert!(tracker.finalize_turn_orphans("t1", false, true).is_empty());
+        let orphans_t2 = tracker.finalize_turn_orphans("t2", false, true);
+        assert_eq!(orphans_t2.len(), 1);
+        assert!(matches!(
+            &orphans_t2[0],
+            AgentEvent::SubagentFinished(f)
+                if f.subagent_id == "sub-watch"
+                    && f.turn_id == "t2"
+                    && f.status == SubagentStatus::Failed
         ));
     }
 

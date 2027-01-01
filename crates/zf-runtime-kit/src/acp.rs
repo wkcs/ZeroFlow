@@ -1496,7 +1496,7 @@ fn matches_any_ci(value: &str, candidates: &[&str]) -> bool {
 }
 
 /// 判定 ACP 工具调用是否属于 Shell/终端命令执行类工具。
-fn is_shell_tool_call(tool_title: &str, tool_kind: &str) -> bool {
+pub(crate) fn is_shell_tool_call(tool_title: &str, tool_kind: &str) -> bool {
     tool_kind.eq_ignore_ascii_case("execute")
         || matches_any_ci(
             tool_title,
@@ -1513,7 +1513,7 @@ fn is_shell_tool_call(tool_title: &str, tool_kind: &str) -> bool {
 }
 
 /// 判定 ACP 工具调用是否属于文件写入/修改/删除类工具。
-fn is_file_write_tool_call(tool_title: &str, tool_kind: &str) -> bool {
+pub(crate) fn is_file_write_tool_call(tool_title: &str, tool_kind: &str) -> bool {
     matches_any_ci(tool_kind, &["edit", "delete", "move"])
         || matches_any_ci(
             tool_title,
@@ -1609,25 +1609,9 @@ async fn evaluate_acp_permission(
         .unwrap_or_else(|| json!({}));
 
     let zf_bin_trimmed = policy.zf_bin_path.trim();
-    let zf_bin_opt = (!zf_bin_trimmed.is_empty()).then_some(zf_bin_trimmed);
 
-    // 1. 强策略门禁：allow_shell == false 遵循 ZeroFlow 全链路 zf-only 语义（允许单条 zf CLI，拒绝其余与链式拼接）
-    if !policy.allow_shell && is_shell_tool_call(tool_title, tool_kind) {
-        let is_valid_zf_only = extract_acp_shell_command(&raw_input, tool_title)
-            .is_some_and(|cmd| zf_contracts::hook_rules::shell_is_zf_only_command(&cmd, zf_bin_opt));
-        if !is_valid_zf_only {
-            return pick_option(false);
-        }
-    }
-    if !policy.allow_file_write && is_file_write_tool_call(tool_title, tool_kind) {
-        return pick_option(false);
-    }
-
-    // 2. 显式禁用工具列表（同时匹配 title 与 kind，零子进程开销）
-    if policy.disallowed_tools.iter().any(|d| {
-        (!tool_title.is_empty() && d.eq_ignore_ascii_case(tool_title))
-            || (!tool_kind.is_empty() && d.eq_ignore_ascii_case(tool_kind))
-    }) {
+    // 1. 强策略门禁与显式禁用工具列表（与 ACP v3 共用 fail-closed 硬拒规则）
+    if crate::acp_modes::check_acp_tool_policy_hard_deny(params, policy).is_some() {
         return pick_option(false);
     }
 

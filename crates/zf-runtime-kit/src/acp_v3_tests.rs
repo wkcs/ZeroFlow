@@ -1306,3 +1306,552 @@ async fn acp_v3_force_interrupt_and_descendant_background_work_detection() {
         assert!(!h_after.alive, "force=true 中断后进程树必须已被彻底终止");
     }
 }
+
+#[tokio::test]
+async fn acp_v3_tool_policy_hard_deny_rejects_without_emitting_permission_requested() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use crate::acp_v3::{AcpWarmConfig, AcpWarmSession};
+        use zf_contracts::zeroflow_runtime::adapter::AgentSession;
+        use zf_contracts::zeroflow_runtime::types::{
+            InteractionMode, PermissionReply, PermissionReplyDecision, TurnRequest,
+        };
+        use zpf_sdk::InvokeOpts;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_acp = tmp.path().join("fake-acp-policy");
+        let reply_log = tmp.path().join("replies.jsonl");
+        std::fs::write(
+            &fake_acp,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+log_path = {log:?}
+
+def ask_perm(pid, tool_call):
+    print(json.dumps({{
+        "jsonrpc": "2.0",
+        "id": pid,
+        "method": "session/request_permission",
+        "params": {{
+            "sessionId": "policy-s1",
+            "toolCall": tool_call,
+            "options": [
+                {{"optionId": "allow-always", "kind": "allow_always"}},
+                {{"optionId": "allow-once", "kind": "allow_once"}},
+                {{"optionId": "reject-always", "kind": "reject_always"}},
+                {{"optionId": "reject-once", "kind": "reject_once"}}
+            ]
+        }}
+    }}), flush=True)
+    rep = json.loads(sys.stdin.readline())
+    with open(log_path, "a") as f:
+        f.write(json.dumps({{"id": pid, "result": rep.get("result")}}) + "\n")
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"policy-s1"}}}}), flush=True)
+    elif method == "session/prompt":
+        # 1. 非 zf shell（allow_shell=false 必须硬拒）
+        ask_perm(101, {{"toolCallId":"c1","name":"Bash","kind":"execute","rawInput":{{"command":"rm -rf /tmp/x"}}}})
+        # 2. 文件写入（allow_file_write=false 必须硬拒）
+        ask_perm(102, {{"toolCallId":"c2","name":"Write","kind":"edit","rawInput":{{"file_path":"a.txt"}}}})
+        # 3. 显式禁用工具（disallowed_tools 必须硬拒）
+        ask_perm(103, {{"toolCallId":"c3","name":"SecretTool","title":"SecretTool","kind":"other","rawInput":{{}}}})
+        # 4. 合法单条 zf 命令（不得硬拒，也不得静默自动放行，须上报 PermissionRequested）
+        ask_perm(104, {{"toolCallId":"c4","name":"Bash","kind":"execute","rawInput":{{"command":"zf artifact list"}}}})
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                log = reply_log.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = AcpWarmConfig {
+            binary: fake_acp,
+            args: vec![],
+            cwd: tmp.path().to_path_buf(),
+            env: vec![],
+            runtime_name: "test-policy".into(),
+            mcp_servers: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: false,
+                allow_file_write: false,
+                allowed_tools: vec![],
+                disallowed_tools: vec!["SecretTool".into()],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            system_prompt: None,
+            prepend_system_prompt_on_first_turn: false,
+            around_session_open: None,
+            launch_only_modes: vec![],
+            launched_with_restart_only_mode: None,
+            effort_requires_restart_if_unsupported_live: false,
+            resource_guard: None,
+        };
+
+        let warm = AcpWarmSession::open(cfg).await.expect("open 必须成功");
+        let sess = AgentSession::local(warm);
+        let mut rx = sess.events(InvokeOpts::default()).await.unwrap();
+        let tid = match sess
+            .start_turn(
+                TurnRequest {
+                    prompt: "check-policy".into(),
+                    attachments: vec![],
+                    model_override: None,
+                    reasoning_effort_override: None,
+                    permission_mode_override: None,
+                    interaction_mode_override: None,
+                    system_note: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap()
+        {
+            zpf_codec::WitResult::Ok(id) => id,
+            zpf_codec::WitResult::Err(e) => panic!("{e}"),
+        };
+
+        let mut perm_requests = Vec::new();
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            match ev {
+                AgentEvent::PermissionRequested(req) => {
+                    let req_id = req.request_id.clone();
+                    perm_requests.push(req);
+                    let _ = sess
+                        .respond_permission(
+                            req_id,
+                            PermissionReply {
+                                decision: PermissionReplyDecision::AllowOnce,
+                                feedback: None,
+                                updated_input_json: None,
+                            },
+                            InvokeOpts::default(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                AgentEvent::TurnCompleted(done) if done.turn_id == tid => break,
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            perm_requests.len(),
+            1,
+            "仅合法单条 zf CLI 应上报 PermissionRequested: {perm_requests:?}"
+        );
+        assert_eq!(
+            perm_requests[0].command.as_deref(),
+            Some("zf artifact list")
+        );
+
+        let raw_log = std::fs::read_to_string(&reply_log).unwrap();
+        let replies: Vec<Value> = raw_log
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 4);
+        for (idx, expected_id) in [(0, 101), (1, 102), (2, 103)] {
+            assert_eq!(replies[idx]["id"], expected_id);
+            assert_eq!(
+                replies[idx]["result"]["outcome"]["optionId"], "reject-once",
+                "硬拒项 {expected_id} 必须立即回传 reject-once（禁选 reject_always）: {}",
+                replies[idx]
+            );
+        }
+        assert_eq!(replies[3]["id"], 104);
+        assert_eq!(replies[3]["result"]["outcome"]["optionId"], "allow-once");
+
+        let _ = sess.close(InvokeOpts::default()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn acp_v3_interrupt_turn_ignores_stale_turn_id_and_converges_rank4_default() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use crate::acp_v3::{AcpWarmConfig, AcpWarmSession};
+        use zf_contracts::zeroflow_runtime::adapter::AgentSession;
+        use zf_contracts::zeroflow_runtime::types::{InteractionMode, TurnRequest};
+        use zpf_sdk::InvokeOpts;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_acp = tmp.path().join("fake-acp-converge-stale");
+        let mode_log = tmp.path().join("set-mode.log");
+        let cancel_log = tmp.path().join("cancel.log");
+        std::fs::write(
+            &fake_acp,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+
+mode_log = {mode_log:?}
+cancel_log = {cancel_log:?}
+refuse_mode = os.environ.get("FAKE_REFUSE_SET_MODE") == "1"
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {{}})
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"cv-s1","modes":{{"currentModeId":"yolo","availableModes":[{{"id":"default","name":"Default"}},{{"id":"yolo","name":"YOLO"}}]}}}}}}), flush=True)
+    elif method == "session/set_mode":
+        with open(mode_log, "a") as f:
+            f.write(params.get("modeId", "") + "\n")
+        if refuse_mode:
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32000,"message":"mode locked"}}}}), flush=True)
+        else:
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"currentModeId":params.get("modeId")}}}}), flush=True)
+    elif method == "session/cancel":
+        with open(cancel_log, "a") as f:
+            f.write("cancel\n")
+        print(json.dumps({{"jsonrpc":"2.0","id":pending_prompt_id,"result":{{"stopReason":"cancelled"}}}}), flush=True)
+    elif method == "session/prompt":
+        pending_prompt_id = mid
+"#,
+                mode_log = mode_log.display().to_string(),
+                cancel_log = cancel_log.display().to_string(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mk_cfg = |env: Vec<(String, String)>| AcpWarmConfig {
+            binary: fake_acp.clone(),
+            args: vec![],
+            cwd: tmp.path().to_path_buf(),
+            env,
+            runtime_name: "test-converge".into(),
+            mcp_servers: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            system_prompt: None,
+            prepend_system_prompt_on_first_turn: false,
+            around_session_open: None,
+            launch_only_modes: vec![],
+            launched_with_restart_only_mode: None,
+            effort_requires_restart_if_unsupported_live: false,
+            resource_guard: None,
+        };
+
+        // 1. permission_mode=None 且服务端默认返回 rank=4（yolo）时，必须主动收敛至安全默认模式 default
+        let warm = AcpWarmSession::open(mk_cfg(vec![])).await.expect("open 必须成功");
+        let sess = AgentSession::local(warm);
+        let mut rx = sess.events(InvokeOpts::default()).await.unwrap();
+        let set_modes = std::fs::read_to_string(&mode_log).unwrap_or_default();
+        assert_eq!(
+            set_modes.trim(),
+            "default",
+            "session/new 返回 rank 4 模式时必须主动切回安全默认模式 default: {set_modes:?}"
+        );
+
+        // 2. 陈旧 turn_id 的 interrupt_turn(force=false/true) 均不得取消或强杀活跃轮次
+        let tid = match sess
+            .start_turn(
+                TurnRequest {
+                    prompt: "hold".into(),
+                    attachments: vec![],
+                    model_override: None,
+                    reasoning_effort_override: None,
+                    permission_mode_override: None,
+                    interaction_mode_override: None,
+                    system_note: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap()
+        {
+            zpf_codec::WitResult::Ok(id) => id,
+            zpf_codec::WitResult::Err(e) => panic!("{e}"),
+        };
+        let _ = sess
+            .interrupt_turn("stale-turn-999".into(), false, InvokeOpts::default())
+            .await
+            .unwrap();
+        let _ = sess
+            .interrupt_turn("stale-turn-999".into(), true, InvokeOpts::default())
+            .await
+            .unwrap();
+        let h_mid = sess.health_check(InvokeOpts::default()).await.unwrap();
+        assert!(
+            h_mid.alive && h_mid.busy,
+            "陈旧 turn_id 的中断不得影响当前活跃轮次"
+        );
+        assert!(
+            !cancel_log.exists(),
+            "陈旧 turn_id 不得向服务端发送 session/cancel"
+        );
+
+        // 使用正确的 turn_id 可正常优雅中断
+        let _ = sess
+            .interrupt_turn(tid.clone(), false, InvokeOpts::default())
+            .await
+            .unwrap();
+        let mut saw_int = false;
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == tid && done.interrupted) {
+                saw_int = true;
+                break;
+            }
+        }
+        assert!(saw_int, "匹配 turn_id 的优雅中断必须正常结束当前轮次");
+        let _ = sess.close(InvokeOpts::default()).await.unwrap();
+
+        // 3. 服务端拒绝收敛切换时必须发射 CapabilityDegraded 事件
+        let warm_refuse = AcpWarmSession::open(mk_cfg(vec![(
+            "FAKE_REFUSE_SET_MODE".into(),
+            "1".into(),
+        )]))
+        .await
+        .expect("服务端拒绝收敛时不应阻塞 open");
+        let sess_refuse = AgentSession::local(warm_refuse);
+        let mut rx_refuse = sess_refuse.events(InvokeOpts::default()).await.unwrap();
+        let mut saw_degraded = false;
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(3), rx_refuse.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(ev, AgentEvent::CapabilityDegraded(ref msg) if msg.contains("acp_initial_mode_failed:default")) {
+                saw_degraded = true;
+                break;
+            }
+        }
+        assert!(saw_degraded, "服务端拒绝 rank 4 安全收敛时必须发射 CapabilityDegraded");
+        let _ = sess_refuse.close(InvokeOpts::default()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn acp_v3_start_turn_rejects_restart_only_mode_override_and_skips_pre_interrupted_prompt() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use crate::acp_v3::{AcpWarmConfig, AcpWarmSession};
+        use zf_contracts::zeroflow_runtime::adapter::AgentSession;
+        use zf_contracts::zeroflow_runtime::types::{
+            InteractionMode, PermissionEnforcement, PermissionModeDescriptor, TurnRequest,
+        };
+        use zpf_sdk::InvokeOpts;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_acp = tmp.path().join("fake-acp-mode-guard");
+        let in_set_mode = tmp.path().join("in-set-mode");
+        let release_set_mode = tmp.path().join("release-set-mode");
+        let prompt_log = tmp.path().join("prompts.log");
+        std::fs::write(
+            &fake_acp,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+in_flag = {in_flag:?}
+rel_flag = {rel_flag:?}
+prompt_log = {prompt_log:?}
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {{}})
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"mg-s1","modes":{{"currentModeId":"default","availableModes":[{{"id":"default","name":"Default"}},{{"id":"plan","name":"Plan"}}]}}}}}}), flush=True)
+    elif method == "session/set_mode":
+        if params.get("modeId") == "plan":
+            with open(in_flag, "w") as f:
+                f.write("1")
+            deadline = time.time() + 5.0
+            while not os.path.exists(rel_flag) and time.time() < deadline:
+                time.sleep(0.01)
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+    elif method == "session/prompt":
+        with open(prompt_log, "a") as f:
+            f.write(params["prompt"][0]["text"] + "\n")
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                in_flag = in_set_mode.display().to_string(),
+                rel_flag = release_set_mode.display().to_string(),
+                prompt_log = prompt_log.display().to_string(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = AcpWarmConfig {
+            binary: fake_acp,
+            args: vec![],
+            cwd: tmp.path().to_path_buf(),
+            env: vec![],
+            runtime_name: "test-mode-guard".into(),
+            mcp_servers: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: Some("default".into()),
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            system_prompt: None,
+            prepend_system_prompt_on_first_turn: false,
+            around_session_open: None,
+            launch_only_modes: vec![PermissionModeDescriptor {
+                id: "yolo".into(),
+                label: "YOLO".into(),
+                description: None,
+                rank: 4,
+                is_plan: false,
+                enforcement: PermissionEnforcement::Hybrid,
+                requires_restart: true,
+            }],
+            launched_with_restart_only_mode: None,
+            effort_requires_restart_if_unsupported_live: false,
+            resource_guard: None,
+        };
+
+        let warm = AcpWarmSession::open(cfg).await.expect("open 必须成功");
+        let sess = std::sync::Arc::new(AgentSession::local(warm));
+        let mut rx = sess.events(InvokeOpts::default()).await.unwrap();
+
+        // 1. start_turn 传启动参数独占模式覆写必须拒绝并回滚 busy
+        let res = sess
+            .start_turn(
+                TurnRequest {
+                    prompt: "should-not-run".into(),
+                    attachments: vec![],
+                    model_override: None,
+                    reasoning_effort_override: None,
+                    permission_mode_override: Some("yolo".into()),
+                    interaction_mode_override: None,
+                    system_note: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        match res {
+            zpf_codec::WitResult::Err(msg) => {
+                assert!(msg.contains("重启"), "错误信息必须明确提示需重启会话: {msg}");
+            }
+            zpf_codec::WitResult::Ok(tid) => panic!("不应启动需重启模式的轮次: {tid}"),
+        }
+        let h_after_reject = sess.health_check(InvokeOpts::default()).await.unwrap();
+        assert!(!h_after_reject.busy, "拒绝后必须回滚 busy=false");
+
+        // 2. 等待 apply_session_mode 期间触发中断时，不得发送 session/prompt，须直接产出 interrupted=true
+        let sess_for_turn = std::sync::Arc::clone(&sess);
+        let turn_task = tokio::spawn(async move {
+            sess_for_turn
+                .start_turn(
+                    TurnRequest {
+                        prompt: "pre-interrupted".into(),
+                        attachments: vec![],
+                        model_override: None,
+                        reasoning_effort_override: None,
+                        permission_mode_override: None,
+                        interaction_mode_override: Some(InteractionMode::Plan),
+                        system_note: None,
+                    },
+                    InvokeOpts::default(),
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !in_set_mode.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("假服务端必须进入 session/set_mode");
+
+        let _ = sess
+            .interrupt_turn(String::new(), false, InvokeOpts::default())
+            .await
+            .unwrap();
+        std::fs::write(&release_set_mode, "go").unwrap();
+
+        let interrupted_tid = match turn_task.await.unwrap() {
+            zpf_codec::WitResult::Ok(id) => id,
+            zpf_codec::WitResult::Err(e) => panic!("{e}"),
+        };
+
+        let mut saw_pre_int = false;
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(
+                ev,
+                AgentEvent::TurnCompleted(done)
+                    if done.turn_id == interrupted_tid && done.interrupted
+            ) {
+                saw_pre_int = true;
+                break;
+            }
+        }
+        assert!(saw_pre_int, "预中断轮次必须产出 TurnCompleted(interrupted=true)");
+        assert!(!sess.health_check(InvokeOpts::default()).await.unwrap().busy);
+        assert!(
+            !prompt_log.exists(),
+            "预中断与被拒轮次均不得向服务端发送 session/prompt"
+        );
+
+        let _ = sess.close(InvokeOpts::default()).await.unwrap();
+    }
+}
