@@ -12,7 +12,6 @@ import {
   BackgroundVariant,
   ControlButton,
   Controls,
-  MarkerType,
   MiniMap,
   ReactFlow,
   SelectionMode,
@@ -84,6 +83,10 @@ import {
   setStudioCopilotOpen,
   useStudioCopilot,
 } from "../components/studio/studioCopilotStore";
+import {
+  resolveFlowEdgeMarkerToneFromColor,
+  resolveFlowEdgeMarkerUrl,
+} from "../components/studio/FlowEdgeMarkerDefs";
 import {
   StudioFlowEdge,
   type StudioFlowEdgeData,
@@ -657,7 +660,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
     const scheduleFitView = useCallback((duration = 0) => {
       window.requestAnimationFrame(() => {
-        void rfInstanceRef.current?.fitView({ padding: 0.2, duration });
+        void rfInstanceRef.current?.fitView({ padding: 0.14, maxZoom: 1.05, duration });
       });
     }, []);
 
@@ -1064,12 +1067,9 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   ? undefined
                   : insertNodeOnEdgeRef.current ?? undefined,
               },
-              markerEnd: {
-                type: MarkerType.ArrowClosed,
-                color: markerColor,
-                width: 16,
-                height: 16,
-              },
+              markerEnd: resolveFlowEdgeMarkerUrl(
+                resolveFlowEdgeMarkerToneFromColor(markerColor)
+              ),
             };
           });
 
@@ -1448,12 +1448,9 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           return {
             ...e,
             selected: isSel,
-            markerEnd: {
-              type: MarkerType.ArrowClosed,
-              color: markerColor,
-              width: 16,
-              height: 16,
-            },
+            markerEnd: resolveFlowEdgeMarkerUrl(
+              resolveFlowEdgeMarkerToneFromColor(markerColor)
+            ),
           };
         })
       );
@@ -3648,7 +3645,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                             label: t("ctx.fitView"),
                             icon: <Maximize2 size={13} strokeWidth={1.5} />,
                             onSelect: () => {
-                              rfInstanceRef.current?.fitView({ padding: 0.2, duration: 220 });
+                              rfInstanceRef.current?.fitView({ padding: 0.14, maxZoom: 1.05, duration: 220 });
                             },
                           },
                         ],
@@ -3765,7 +3762,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   void rfInstanceRef.current?.zoomTo(1, { duration: 180 });
                 }}
                 onFitView={() => {
-                  rfInstanceRef.current?.fitView({ padding: 0.2, duration: 220 });
+                  rfInstanceRef.current?.fitView({ padding: 0.14, maxZoom: 1.05, duration: 220 });
                 }}
                 selectedCount={selectedNodeIds.length}
                 readOnly={isCurrentBuiltin}

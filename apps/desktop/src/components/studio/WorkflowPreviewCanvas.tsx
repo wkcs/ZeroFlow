@@ -4,7 +4,6 @@ import {
   BackgroundVariant,
   ControlButton,
   Controls,
-  MarkerType,
   ReactFlow,
   ReactFlowProvider,
   useEdgesState,
@@ -33,6 +32,10 @@ import { useTheme } from "../../theme/ThemeProvider";
 import { exportFlowCanvasImage } from "../../utils/canvasImageExport";
 import type { AgentProfile } from "../../types";
 import { Badge, Button, toast } from "../ui";
+import {
+  resolveFlowEdgeMarkerToneFromColor,
+  resolveFlowEdgeMarkerUrl,
+} from "./FlowEdgeMarkerDefs";
 import { StudioFlowEdge, type StudioFlowEdgeData } from "./StudioFlowEdge";
 import { CanvasFloatingControls } from "./canvas/CanvasFloatingControls";
 import {
@@ -197,7 +200,7 @@ function WorkflowPreviewCanvasInner({
         rafRef.current = null;
         const el = containerRef.current;
         if (!el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
-        void fitView({ padding: 0.2, duration });
+        void fitView({ padding: 0.14, maxZoom: 1.05, duration });
       });
     },
     [fitView]
@@ -542,12 +545,9 @@ function WorkflowPreviewCanvasInner({
           focused: isFocused,
           obstacles,
         },
-        markerEnd: {
-          type: MarkerType.ArrowClosed,
-          color: markerColor,
-          width: 16,
-          height: 16,
-        },
+        markerEnd: resolveFlowEdgeMarkerUrl(
+          resolveFlowEdgeMarkerToneFromColor(markerColor)
+        ),
       };
     });
 
@@ -868,7 +868,7 @@ function WorkflowPreviewCanvasInner({
           void zoomTo(1, { duration: 180 });
         }}
         onFitView={() => {
-          void fitView({ padding: 0.2, duration: 220 });
+          void fitView({ padding: 0.14, maxZoom: 1.05, duration: 220 });
         }}
       />
 
