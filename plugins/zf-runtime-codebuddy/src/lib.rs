@@ -385,9 +385,10 @@ impl Adapter for CodeBuddyRuntimeImpl {
     ) -> Result<RuntimeInfo> {
         let env_pairs = dedup_env_pairs(&env);
         let bin = find_binary(binary_path.as_deref(), CODEBUDDY_BIN_CANDIDATES, &env_pairs);
+        let probe_started = std::time::Instant::now();
         let cli_version = match bin.as_deref() {
             Some(b) => {
-                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
+                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(2)).await
             }
             None => None,
         };
@@ -395,10 +396,19 @@ impl Adapter for CodeBuddyRuntimeImpl {
 
         let ((permission_modes, default_permission_mode), (models, supports_effort)) = if online {
             let b = bin.as_deref().unwrap();
+            let acp_timeout = Duration::from_secs(6)
+                .saturating_sub(probe_started.elapsed())
+                .max(Duration::from_secs(1))
+                .min(Duration::from_secs(4));
             // 并行执行 `--help` 权限模式探测与 `--acp` 模型探测并控时，防止超出 WIT probe `@timeout(10s)`
             let (help_res, acp_res) = tokio::join!(
-                run_isolated_probe_command(b, &["--help"], &env_pairs, Duration::from_secs(3)),
-                probe_acp_catalog(b, &["--acp"], &env_pairs, Duration::from_secs(6)),
+                run_isolated_probe_command(
+                    b,
+                    &["--help"],
+                    &env_pairs,
+                    acp_timeout.min(Duration::from_secs(3)),
+                ),
+                probe_acp_catalog(b, &["--acp"], &env_pairs, acp_timeout),
             );
             let modes = match help_res {
                 Some((st, stdout, _)) if st.success() || !stdout.trim().is_empty() => {

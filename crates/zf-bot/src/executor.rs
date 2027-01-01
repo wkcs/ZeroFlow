@@ -1419,8 +1419,8 @@ pub async fn run_bot_turn_with_delta(
         })
         .await;
 
-        // 无论正常完成、出错或超时，立即关闭临时会话进程防止孤儿子进程残留
-        if outcome.is_err() {
+        // 无论正常完成、出错或超时，立即中断并关闭临时会话进程防止孤儿子进程残留
+        if !matches!(outcome, Ok(Ok(_))) {
             let _ = tokio::time::timeout(
                 Duration::from_secs(3),
                 session.interrupt_turn(active_turn_id.clone(), true, InvokeOpts::default()),

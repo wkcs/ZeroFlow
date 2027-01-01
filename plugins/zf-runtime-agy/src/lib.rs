@@ -438,9 +438,10 @@ impl Adapter for AgyRuntimeImpl {
             &env_pairs,
             &agy_extra_bin_dirs(),
         );
+        let probe_started = std::time::Instant::now();
         let cli_version = match bin.as_deref() {
             Some(b) => {
-                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
+                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(2)).await
             }
             None => None,
         };
@@ -449,11 +450,15 @@ impl Adapter for AgyRuntimeImpl {
 
         let (models, native_modes, native_default, supports_steering, slash_commands) = if online {
             let b = bin.as_deref().unwrap();
+            let acp_timeout = Duration::from_secs(6)
+                .saturating_sub(probe_started.elapsed())
+                .max(Duration::from_secs(1))
+                .min(Duration::from_secs(4));
             // 并行执行模型列表与 ACP 目录被动探测并严控单次超时，避免叠加超出 WIT probe `@timeout(10s)`；
             // 被动探测严禁附加 `--dangerously-skip-permissions`
             let (cli_models_res, acp_cat) = tokio::join!(
-                run_isolated_probe_command(b, &["models"], &env_pairs, Duration::from_secs(6)),
-                probe_acp_catalog(b, &["acp"], &env_pairs, Duration::from_secs(6)),
+                run_isolated_probe_command(b, &["models"], &env_pairs, acp_timeout),
+                probe_acp_catalog(b, &["acp"], &env_pairs, acp_timeout),
             );
             let cli_models = match cli_models_res {
                 Some((st, stdout, _)) if st.success() || !stdout.trim().is_empty() => {

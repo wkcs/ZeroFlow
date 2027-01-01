@@ -534,10 +534,15 @@ impl WorkbenchBackend {
         if fid.is_empty() {
             return Err("flow_id 不能为空".to_string());
         }
-        if let Some(ws) = workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
-            return Ok(ws.to_string());
-        }
         let flow = self.store.get_flow(fid).map_err(|e| e.to_string())?;
+        if let Some(ws) = workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if ws != flow.workspace_id {
+                return Err(format!(
+                    "flow `{fid}` 属于工作区 `{}`，与传入的 workspace_id `{ws}` 不匹配",
+                    flow.workspace_id
+                ));
+            }
+        }
         Ok(flow.workspace_id)
     }
 
@@ -745,5 +750,61 @@ impl WorkbenchBackend {
         self.emit_event("zeroflow://flow-updated", flow_id.to_string());
         self.emit_event("zeroflow://approval-updated", flow_id.to_string());
         Ok(interrupted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::resolve_or_materialize_builtins_root;
+
+    #[tokio::test]
+    async fn resolve_flow_workspace_id_rejects_mismatched_explicit_workspace_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("zf_home");
+        let ws_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let builtins = resolve_or_materialize_builtins_root(&data_dir).unwrap();
+        let backend = WorkbenchBackend::boot(data_dir, builtins).await.unwrap();
+
+        let ws = backend
+            .svc_register_workspace("ws-real", &ws_dir.display().to_string())
+            .unwrap();
+        let flow = backend
+            .svc_start_plain_chat(&ws.id, None, None, None)
+            .await
+            .unwrap();
+
+        // 省略或传入真实 workspace_id 均应解析到真实工作区
+        assert_eq!(
+            backend.resolve_flow_workspace_id(&flow.flow_id, None).unwrap(),
+            ws.id
+        );
+        assert_eq!(
+            backend
+                .resolve_flow_workspace_id(&flow.flow_id, Some(&ws.id))
+                .unwrap(),
+            ws.id
+        );
+
+        // 显式传入不匹配的 workspace_id 必须报错拒绝，防止误路由
+        let err = backend
+            .resolve_flow_workspace_id(&flow.flow_id, Some("ws-other"))
+            .expect_err("不匹配的显式 workspace_id 必须被拒绝");
+        assert!(err.contains(&ws.id), "错误信息应包含真实 workspace_id: {err}");
+        assert!(err.contains("ws-other"), "错误信息应包含传入的 workspace_id: {err}");
+
+        // 经由公开服务方法 svc_update_flow_runtime_options 同样拒绝不匹配的 workspace_id
+        let svc_err = backend
+            .svc_update_flow_runtime_options(UpdateFlowRuntimeOptionsInput {
+                flow_id: flow.flow_id.clone(),
+                workspace_id: Some("ws-other".into()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("svc_update_flow_runtime_options 必须拒绝不匹配的 workspace_id");
+        assert!(svc_err.contains("不匹配"));
+
+        backend.shutdown_shared().await;
     }
 }

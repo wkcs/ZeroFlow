@@ -157,6 +157,13 @@ pub async fn try_llm_copilot_generate(
     })
     .await;
 
+    if collected.is_err() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            session.interrupt_turn(turn_id.clone(), true, InvokeOpts::default()),
+        )
+        .await;
+    }
     let _ = tokio::time::timeout(Duration::from_secs(3), session.close(InvokeOpts::default())).await;
     let _ = std::fs::remove_dir_all(&stage_dir);
     let (stdout, in_tok, out_tok, cache_read_tok) = match collected {
@@ -4279,11 +4286,18 @@ async fn execute_copilot_runtime_once(
                 output_tokens = output_tokens.saturating_add(u.output_tokens);
                 cache_read_tokens = cache_read_tokens.saturating_add(u.cache_read_tokens);
             }
-            AgentEvent::TurnCompleted(term) => {
+            AgentEvent::TurnCompleted(term)
+                if turn_id.is_empty() || term.turn_id.is_empty() || term.turn_id == turn_id =>
+            {
                 final_summary = term.summary.clone();
             }
-            AgentEvent::TurnFailed(term) => {
+            AgentEvent::TurnFailed(term)
+                if turn_id.is_empty() || term.turn_id.is_empty() || term.turn_id == turn_id =>
+            {
                 runtime_failure = Some(term.error.clone().unwrap_or_else(|| "未知运行时错误".into()));
+            }
+            AgentEvent::SessionEnded(Some(err)) if !err.trim().is_empty() => {
+                runtime_failure.get_or_insert_with(|| format!("Runtime 会话意外终止: {err}"));
             }
             _ => {}
         },

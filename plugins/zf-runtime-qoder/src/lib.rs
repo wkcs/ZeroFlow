@@ -274,9 +274,10 @@ impl Adapter for QoderRuntimeImpl {
             &env_pairs,
             &qoder_extra_bin_dirs(),
         );
+        let probe_started = std::time::Instant::now();
         let cli_version = match bin.as_deref() {
             Some(b) => {
-                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
+                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(2)).await
             }
             None => None,
         };
@@ -286,8 +287,12 @@ impl Adapter for QoderRuntimeImpl {
         let (models, supports_effort, native_modes, native_default, supports_steering, slash_commands) =
             if online {
                 let b = bin.as_deref().unwrap();
+                let acp_timeout = Duration::from_secs(6)
+                    .saturating_sub(probe_started.elapsed())
+                    .max(Duration::from_secs(1))
+                    .min(Duration::from_secs(4));
                 // 被动探测严禁附加 `--yolo`，且超时严控在 WIT probe `@timeout(10s)` 预算内
-                match probe_acp_catalog(b, &["--acp"], &env_pairs, Duration::from_secs(6)).await {
+                match probe_acp_catalog(b, &["--acp"], &env_pairs, acp_timeout).await {
                     Some(cat) => (
                         cat.models,
                         cat.supports_reasoning_effort,
