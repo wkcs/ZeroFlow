@@ -11,8 +11,8 @@ interface AboutModalProps {
   onClose: () => void;
 }
 
-/** 构建配置兜底版本号（与 apps/desktop/package.json、tauri.conf.json 保持一致） */
-const FALLBACK_VERSION = "0.1.0";
+/** 构建期从 apps/desktop/package.json 注入的兜底版本号（桌面运行时优先读取 Tauri getVersion） */
+const FALLBACK_VERSION = __ZF_APP_VERSION__;
 const REPOSITORY_URL = "https://github.com/wkcs/ZeroFlow";
 const CORE_STACK = "Rust · Tauri 2 · React 19 · SQLite WAL";
 

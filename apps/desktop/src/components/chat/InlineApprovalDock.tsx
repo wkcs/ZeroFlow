@@ -302,8 +302,8 @@ export function InlineApprovalDock({
                 type="button"
                 className="zf-inline-pager-btn"
                 onClick={onOpenApprovalCenter}
-                title="打开决策收件箱"
-                aria-label="打开决策收件箱"
+                title="打开收件箱"
+                aria-label="打开收件箱"
               >
                 <ExternalLink size={12} />
               </button>

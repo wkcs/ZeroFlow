@@ -277,6 +277,7 @@ impl ActiveTunnelBackend {
                 destination,
                 forward_spec,
             } => {
+                // 仅非 Windows 平台编译执行（cfg(not(windows)) / #[cfg(unix)]）
                 let mut cmd = Command::new("ssh");
                 cmd.args(build_ssh_control_cmd_args(
                     &sock_path,

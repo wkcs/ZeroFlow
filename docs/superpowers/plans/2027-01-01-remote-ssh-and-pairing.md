@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 借鉴 Orca 与 Kettu 的多机远程架构，将 ZeroFlow 从「一主机一独立窗口 + 临时 stdio」彻底重构为「单窗口统一多机工作台 + 远端常驻 `zf daemon` 附着 + WSS 远程电脑配对直连 + 双通道端口转发 + 跨机助手与分层设置」。
+**Goal:** 借鉴 Orca 等成熟桌面端多机远程架构，将 ZeroFlow 从「一主机一独立窗口 + 临时 stdio」彻底重构为「单窗口统一多机工作台 + 远端常驻 `zf daemon` 附着 + WSS 远程电脑配对直连 + 双通道端口转发 + 跨机助手与分层设置」。
 
 **Architecture:** 新增零 Tauri 依赖的共享库 `crates/zf-remote` 统一封装主机配置（`hosts.json` + `zf-vault`）、SSH/WSL 复用与 `zf serve --attach` 传输、WSS 配对客户端（TLS 1.3 + SPKI Pinning）、二进制部署/原子升级回滚、双通道端口转发与 `HostManager` 连接池；在 `crates/zf-workbench` 扩展守护进程脱离、运维 RPC、跨平台端口探测与默认关闭的 WSS 被控监听器；桌面端用单窗口 `HostHub` + 统一 `host_rpc` + 联邦聚合命令取代多窗口 `AppRouter`，前端以 `HostStore` + `api.forHost(hostId)` + 复合键 `${hostId}::${flowId}` 支撑多机项目树、跨机助手与分层设置。
 
@@ -946,7 +946,7 @@ git commit -m "feat(desktop-ui): 实现设置远程与主机中心、页内 Host
 - Consumes: `useHostStore`, `api.forHost(hostId)`, `makeFlowSessionKey`, `RemotePathPickerModal`
 - Produces:
   - 单窗口多机项目分组树（每个会话携带 `{ hostId, workspaceId, flowId }`）
-  - 侧栏底部统一「主机与远程」快捷 `<Popover>`（借鉴 Kettu 单入口）
+  - 侧栏底部统一「主机与远程」快捷 `<Popover>`（合并单入口）
   - 远端会话非阻塞 `HostConnectionBanner` 与 `PortsForwardPopover`（借鉴 Orca Ports）
 
 - [ ] **Step 1: 实现 `HostQuickPopover.tsx`、`HostConnectionBanner.tsx`、`PortsForwardPopover.tsx`**

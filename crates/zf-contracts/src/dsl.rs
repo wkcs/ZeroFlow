@@ -1,6 +1,6 @@
 //! `.zf.yaml`（`schema: zeroflow/v1`）DSL 定义、静态校验与多层配置继承解析。
 //! 采用纯粹的「工作流 / 节点」递归嵌套模型：无 Step 概念，支持普通节点（`task`）与工作流节点（`workflow`），
-//! 二者均支持 `dynamic: true` 裂化，单输入端口、多输出端口（`next` / `error` / `end` / `branch`），
+//! 二者均支持 `dynamic: true` 裂化，单输入端口、多输出端口（仅常规流转 `next` 与异常回退 `error` 两类），
 //! 且每个工作流及子工作流均包含由编排 Agent 管控的 `start` 与 `end` 节点。
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -411,14 +411,15 @@ pub enum NodeKind {
     Workflow,
 }
 
+/// 节点输出端口类型（仅保留常规流转 `next` 与异常回退 `error` 两类；
+/// 为向后兼容历史 `.zf.yaml`，反序列化时自动将旧 `branch` / `end` 归并为 `Next`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputKind {
     #[default]
+    #[serde(alias = "branch", alias = "end")]
     Next,
     Error,
-    End,
-    Branch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2666,5 +2667,73 @@ nodes:
             parse_workflow_yaml(bad_workflow),
             Err(DslError::InvalidWorkflowStructure { .. })
         ));
+    }
+
+    #[test]
+    fn output_kind_only_two_variants_and_compat_aliases_map_to_next() {
+        let yaml = r#"
+schema: zeroflow/v1
+id: output-kind-compat
+name: 出口类型精简兼容测试
+version: 1.0.0
+nodes:
+  - id: intake
+    order: 1
+    name: 分诊
+    kind: task
+    outputs:
+      - id: feature
+        label: 特性分支
+        kind: branch
+      - id: fast-exit
+        label: 直通结束
+        kind: end
+      - id: next
+        label: 默认流转
+        kind: next
+      - id: error
+        label: 异常打回
+        kind: error
+  - id: impl
+    order: 2
+    name: 实现
+    kind: task
+edges:
+  - id: e1
+    source: intake
+    source_output: feature
+    target: impl
+  - id: e2
+    source: intake
+    source_output: fast-exit
+    target: end
+  - id: e3
+    source: impl
+    source_output: next
+    target: end
+"#;
+        let wf = parse_workflow_yaml(yaml).expect("历史 branch / end 出口类型应兼容解析");
+        let intake = wf
+            .nodes
+            .iter()
+            .find(|n| n.id == "intake")
+            .expect("应存在 intake 节点");
+        let kind_of = |id: &str| {
+            intake
+                .outputs
+                .iter()
+                .find(|o| o.id == id)
+                .map(|o| o.kind)
+                .unwrap()
+        };
+        assert_eq!(kind_of("feature"), OutputKind::Next);
+        assert_eq!(kind_of("fast-exit"), OutputKind::Next);
+        assert_eq!(kind_of("next"), OutputKind::Next);
+        assert_eq!(kind_of("error"), OutputKind::Error);
+
+        // 序列化输出仅产生 next / error
+        let dumped = serialize_workflow_yaml(&wf).expect("序列化成功");
+        assert!(!dumped.contains("kind: branch"));
+        assert!(!dumped.contains("kind: end\n        "));
     }
 }

@@ -12,6 +12,7 @@ pub mod server;
 pub mod service;
 pub mod state;
 pub mod terminal;
+pub mod worktree;
 
 pub use assets::{
     embedded_assets_fingerprint, materialize_embedded_assets,

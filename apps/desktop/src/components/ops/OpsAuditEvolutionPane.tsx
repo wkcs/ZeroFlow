@@ -17,7 +17,6 @@ import { LOCAL_HOST_ID } from "../../stores/hostStore";
 import {
   Badge,
   Button,
-  Card,
   EmptyState,
   ListItem,
   Panel,
@@ -474,54 +473,54 @@ export function OpsAuditEvolutionPane({
         </Panel>
       )}
 
-      {/* 4 项核心 KPI（复用紧凑一体式遥测指标带） */}
-      <Card padding="none" radius="lg" className="zf-telemetry-strip">
-        <div className="zf-telemetry-cell">
-          <span className="zf-tower-kpi-label">审计工作流数</span>
-          <div className="zf-tower-kpi-row">
-            <strong className="zf-tower-kpi-val zf-tabular">
-              {report?.flows_count ?? 0}
-            </strong>
-            <span className="zf-tower-kpi-sub zf-tabular">
-              已完成节点 {report?.nodes_total ?? 0}
-            </span>
-          </div>
+      {/* 4 项核心 KPI（升级为三段式发丝线摘要砖，告别直角硬切条） */}
+      <div className="zf-telemetry-grid">
+        <div className="zf-telemetry-card is-static">
+          <span className="zf-tower-kpi-head">
+            <span>审计工作流数</span>
+          </span>
+          <strong className="zf-tower-kpi-val zf-tabular">
+            {report?.flows_count ?? 0}
+          </strong>
+          <span className="zf-tower-kpi-sub zf-tabular">
+            已完成节点 {report?.nodes_total ?? 0}
+          </span>
         </div>
-        <div className="zf-telemetry-cell">
-          <span className="zf-tower-kpi-label">交付件首次通过率</span>
-          <div className="zf-tower-kpi-row">
-            <strong className="zf-tower-kpi-val zf-tabular">
-              {fmtPct(report?.artifact_first_pass_rate ?? 1)}
-            </strong>
-            <span className="zf-tower-kpi-sub zf-tabular">
-              节点直过率 {fmtPct(report?.node_first_pass_rate ?? 1)}
-            </span>
-          </div>
+        <div className="zf-telemetry-card is-static">
+          <span className="zf-tower-kpi-head">
+            <span>交付件首次通过率</span>
+          </span>
+          <strong className="zf-tower-kpi-val zf-tabular">
+            {fmtPct(report?.artifact_first_pass_rate ?? 1)}
+          </strong>
+          <span className="zf-tower-kpi-sub zf-tabular">
+            节点直过率 {fmtPct(report?.node_first_pass_rate ?? 1)}
+          </span>
         </div>
-        <div className="zf-telemetry-cell">
-          <span className="zf-tower-kpi-label">平均修订版本数</span>
-          <div className="zf-tower-kpi-row">
-            <strong className="zf-tower-kpi-val zf-tabular">
-              {(report?.avg_artifact_versions ?? 0).toFixed(2)}
-            </strong>
-            <span className="zf-tower-kpi-sub zf-tabular">
-              交付件键总数 {report?.artifacts_total ?? 0}
-            </span>
-          </div>
+        <div className="zf-telemetry-card is-static">
+          <span className="zf-tower-kpi-head">
+            <span>平均修订版本数</span>
+          </span>
+          <strong className="zf-tower-kpi-val zf-tabular">
+            {(report?.avg_artifact_versions ?? 0).toFixed(2)}
+          </strong>
+          <span className="zf-tower-kpi-sub zf-tabular">
+            交付件键总数 {report?.artifacts_total ?? 0}
+          </span>
         </div>
-        <div className="zf-telemetry-cell">
-          <span className="zf-tower-kpi-label">累计 Incidents</span>
-          <div className="zf-tower-kpi-row">
-            <strong className="zf-tower-kpi-val zf-tabular">
-              {report?.total_incidents ?? 0}
-            </strong>
-            <span className="zf-tower-kpi-sub zf-tabular">
-              生效覆写 {report?.active_overlays_count ?? 0} · 待淘汰{" "}
-              {report?.ineffective_overlays_count ?? 0}
-            </span>
-          </div>
+        <div className="zf-telemetry-card is-static">
+          <span className="zf-tower-kpi-head">
+            <span>累计 Incidents</span>
+          </span>
+          <strong className="zf-tower-kpi-val zf-tabular">
+            {report?.total_incidents ?? 0}
+          </strong>
+          <span className="zf-tower-kpi-sub zf-tabular">
+            生效覆写 {report?.active_overlays_count ?? 0} · 待淘汰{" "}
+            {report?.ineffective_overlays_count ?? 0}
+          </span>
         </div>
-      </Card>
+      </div>
 
       {/* 主体双栏 */}
       <div

@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "fileLineLimit": 2500,
+  "cssHex": {
+    "apps/desktop/src/styles/layout.css": 10,
+    "apps/desktop/src/styles/primitives.css": 2,
+    "apps/desktop/src/styles/xyflow.css": 5
+  },
+  "cssFontLt11": {
+    "apps/desktop/src/styles/layout.css": 1
+  },
+  "rustRawCommand": {
+    "apps/desktop/src-tauri/src/remote/transport.rs": 2,
+    "crates/zf-orchestrator/src/orchestrator.rs": 2,
+    "plugins/zf-market-git/src/lib.rs": 1,
+    "plugins/zf-runtime-claude/src/lib.rs": 1
+  },
+  "fileSize": {
+    "apps/desktop/src-tauri/src/commands.rs": 5308,
+    "apps/desktop/src/App.tsx": 3458,
+    "apps/desktop/src/components/flow/FlowTopologyGraph.tsx": 3080,
+    "apps/desktop/src/components/studio/NodeInspectorPanel.tsx": 2575,
+    "apps/desktop/src/preview/mockBackend.ts": 9169,
+    "apps/desktop/src/styles/layout.css": 15045,
+    "apps/desktop/src/styles/primitives.css": 2935,
+    "apps/desktop/src/types.ts": 2796,
+    "apps/desktop/src/views/FlowDetailView.tsx": 3027,
+    "apps/desktop/src/views/PluginsView.tsx": 2752,
+    "apps/desktop/src/views/WorkflowStudioView.tsx": 4345,
+    "crates/zf-bot/src/room.rs": 2519,
+    "crates/zf-cli/src/bot_cli.rs": 2879,
+    "crates/zf-cli/src/main.rs": 4844,
+    "crates/zf-contracts/src/dsl.rs": 2739,
+    "crates/zf-contracts/src/hook_rules.rs": 3826,
+    "crates/zf-engine/src/engine.rs": 6681,
+    "crates/zf-engine/src/ipc_handler.rs": 3376,
+    "crates/zf-host/src/bundle.rs": 3259,
+    "crates/zf-host/src/extension_hub.rs": 2545,
+    "crates/zf-host/src/zpf_host.rs": 6793,
+    "crates/zf-orchestrator/src/orchestrator.rs": 15072,
+    "crates/zf-orchestrator/src/session_handoff.rs": 2853,
+    "crates/zf-runtime-kit/src/acp.rs": 4111,
+    "crates/zf-store/src/store.rs": 6528,
+    "crates/zf-vault/src/vault.rs": 3721,
+    "crates/zf-workbench/src/copilot.rs": 5171,
+    "crates/zf-workbench/src/protocol.rs": 2573,
+    "crates/zf-workbench/src/service.rs": 13084,
+    "crates/zf-workbench/src/state.rs": 2652,
+    "crates/zf-workbench/src/worktree.rs": 3737,
+    "plugins/zf-runtime-claude/src/lib.rs": 2978,
+    "plugins/zf-runtime-codex/src/lib.rs": 3428,
+    "plugins/zf-runtime-opencode/src/lib.rs": 3022
+  }
+}

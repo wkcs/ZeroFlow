@@ -16,10 +16,14 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::task::JoinSet;
 use zf_contracts::dsl::{AutonomyProfile, ResiliencePolicy};
 use zf_contracts::model::{
-    ApprovalVerdict, FlowMetricsSummary, GraphPatchOutcome, GraphPatchTx, InlineCommentThread,
-    NotificationChannelRecord, NotificationTestResult, PackageFileContent, PackageFileEntry,
-    PlaybookExportRequest, PlaybookExportResult, StudioCopilotRequest, StudioCopilotResult,
-    TimeTravelForkRequest, WatchdogHealthItem, WorktreeInfo, WorktreeMergeOutcome,
+    ApprovalVerdict, BatchWorktreeRemoveItem, BatchWorktreeRemoveResult, FlowMetricsSummary,
+    GraphPatchOutcome, GraphPatchTx, InlineCommentThread, NotificationChannelRecord,
+    NotificationTestResult, PackageFileContent, PackageFileEntry, PlaybookExportRequest,
+    PlaybookExportResult, SessionWorktreeLaunchOption, StudioCopilotRequest, StudioCopilotResult,
+    TimeTravelForkRequest, WatchdogHealthItem, WorkspaceBranchSnapshot, WorkspaceWorktreeConfig,
+    WorktreeBranchAction, WorktreeCreateResult, WorktreeCreateSpec, WorktreeGlobalSettings,
+    WorktreeInfo, WorktreeInspection, WorktreeMergeOutcome, WorktreeRecreateMode,
+    WorktreeRemoveResult, WorktreeSetupState,
 };
 use zf_host::{extract_secret_fields, PluginDescriptor, SECRET_MASK};
 use zf_market::CatalogEntry;
@@ -49,8 +53,8 @@ pub use zf_workbench::service::{
     PluginUiAssetDto, PromptTemplateItemDto, RecoveryDto, RenderPluginUiInput,
     RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
     RuntimeViewDto, SavePluginConfigInput, SaveSharedSkillInput, SharedMcpInput,
-    SlashCommandDescriptorDto, SwitchBundleProfileInput, TimeTravelForkOutcome,
-    WorkflowValidationDto, WorkspaceConfigInput,
+    SlashCommandDescriptorDto, SwitchBundleProfileInput, SwitchWorkspaceBranchResultDto,
+    TimeTravelForkOutcome, WorkflowValidationDto, WorkspaceConfigInput,
 };
 pub use zf_workbench::terminal::{PtyOpenResultDto, PtyOutputEventDto};
 
@@ -1829,10 +1833,10 @@ pub async fn start_flow(
     workflow_yaml: String,
     inputs: serde_json::Value,
     flow_id: Option<String>,
+    worktree: Option<SessionWorktreeLaunchOption>,
 ) -> Result<FlowRecord, String> {
-    hub
-        .local
-        .svc_start_flow(&workspace_id, &workflow_yaml, inputs, flow_id)
+    hub.local
+        .svc_start_flow(&workspace_id, &workflow_yaml, inputs, flow_id, worktree)
         .await
 }
 
@@ -1843,10 +1847,15 @@ pub async fn start_plain_chat(
     workspace_id: String,
     runtime_id: Option<String>,
     model_id: Option<String>,
+    worktree: Option<SessionWorktreeLaunchOption>,
 ) -> Result<FlowRecord, String> {
-    hub
-        .local
-        .svc_start_plain_chat(&workspace_id, runtime_id.as_deref(), model_id.as_deref())
+    hub.local
+        .svc_start_plain_chat(
+            &workspace_id,
+            runtime_id.as_deref(),
+            model_id.as_deref(),
+            worktree,
+        )
         .await
 }
 
@@ -2769,6 +2778,48 @@ pub async fn get_metrics_summary(
 }
 
 #[tauri::command]
+pub async fn get_usage_summary(
+    hub: State<'_, HostHub>,
+    query: zf_usage::UsageSummaryQuery,
+) -> Result<zf_usage::UsageSummaryPayload, String> {
+    hub.local.svc_get_usage_summary(query)
+}
+
+#[tauri::command]
+pub async fn get_usage_status(
+    hub: State<'_, HostHub>,
+) -> Result<zf_usage::UsageStatusPayload, String> {
+    Ok(hub.local.svc_get_usage_status())
+}
+
+#[tauri::command]
+pub async fn trigger_usage_scan(
+    hub: State<'_, HostHub>,
+    runtime_id: Option<String>,
+    full_rebuild: Option<bool>,
+) -> Result<zf_usage::UsageStatusPayload, String> {
+    let rebuild = full_rebuild.unwrap_or(false);
+    hub.local.svc_trigger_usage_scan(runtime_id, rebuild).await
+}
+
+#[tauri::command]
+pub async fn save_usage_settings(
+    hub: State<'_, HostHub>,
+    settings: zf_usage::UsageSettings,
+) -> Result<zf_usage::UsageStatusPayload, String> {
+    hub.local.svc_save_usage_settings(settings)
+}
+
+#[tauri::command]
+pub async fn export_usage_data(
+    hub: State<'_, HostHub>,
+    format: zf_usage::ExportFormat,
+    query: zf_usage::UsageSummaryQuery,
+) -> Result<String, String> {
+    hub.local.svc_export_usage_data(format, query)
+}
+
+#[tauri::command]
 pub async fn get_fleet_audit(
     hub: State<'_, HostHub>,
     workspace_id: Option<String>,
@@ -2920,6 +2971,150 @@ pub async fn list_workspace_worktrees(
     workspace_id: String,
 ) -> Result<Vec<WorktreeInfo>, String> {
     hub.local.svc_list_workspace_worktrees(&workspace_id)
+}
+
+#[tauri::command]
+pub async fn list_all_worktrees(
+    hub: State<'_, HostHub>,
+    workspace_id: Option<String>,
+    include_external: Option<bool>,
+) -> Result<Vec<WorktreeInfo>, String> {
+    let include_ext = include_external.unwrap_or(true);
+    hub.local
+        .svc_list_all_worktrees(workspace_id.as_deref(), include_ext)
+}
+
+#[tauri::command]
+pub async fn list_workspace_branches(
+    hub: State<'_, HostHub>,
+    workspace_id: String,
+) -> Result<WorkspaceBranchSnapshot, String> {
+    hub.local.svc_list_workspace_branches(&workspace_id)
+}
+
+#[tauri::command]
+pub async fn switch_workspace_branch(
+    hub: State<'_, HostHub>,
+    workspace_id: String,
+    branch: String,
+    create_new: Option<bool>,
+) -> Result<SwitchWorkspaceBranchResultDto, String> {
+    let create = create_new.unwrap_or(false);
+    hub.local
+        .svc_switch_workspace_branch(&workspace_id, &branch, create)
+}
+
+#[tauri::command]
+pub async fn create_worktree(
+    hub: State<'_, HostHub>,
+    workspace_id: String,
+    spec: WorktreeCreateSpec,
+) -> Result<WorktreeCreateResult, String> {
+    hub.local.svc_create_worktree(&workspace_id, spec)
+}
+
+#[tauri::command]
+pub async fn inspect_worktree(
+    hub: State<'_, HostHub>,
+    workspace_id: String,
+    worktree_path: String,
+) -> Result<WorktreeInspection, String> {
+    hub.local
+        .svc_inspect_worktree(&workspace_id, &worktree_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn remove_worktree_safe(
+    hub: State<'_, HostHub>,
+    workspace_id: String,
+    worktree_path: String,
+    branch_action: WorktreeBranchAction,
+    force_remove_dir: Option<bool>,
+) -> Result<WorktreeRemoveResult, String> {
+    let force_dir = force_remove_dir.unwrap_or(false);
+    hub.local
+        .svc_remove_worktree_safe(&workspace_id, &worktree_path, branch_action, force_dir)
+        .await
+}
+
+#[tauri::command]
+pub async fn batch_remove_worktrees(
+    hub: State<'_, HostHub>,
+    items: Vec<BatchWorktreeRemoveItem>,
+) -> Result<BatchWorktreeRemoveResult, String> {
+    hub.local.svc_batch_remove_worktrees(items).await
+}
+
+#[tauri::command]
+pub async fn recreate_session_worktree(
+    hub: State<'_, HostHub>,
+    workspace_id: String,
+    flow_id: String,
+    mode: WorktreeRecreateMode,
+) -> Result<FlowRecord, String> {
+    hub.local
+        .svc_recreate_session_worktree(&workspace_id, &flow_id, mode)
+        .await
+}
+
+#[tauri::command]
+pub async fn retry_worktree_setup(
+    hub: State<'_, HostHub>,
+    workspace_id: String,
+    worktree_path: String,
+) -> Result<WorktreeSetupState, String> {
+    hub.local
+        .svc_retry_worktree_setup(&workspace_id, &worktree_path)
+}
+
+#[tauri::command]
+pub async fn get_worktree_setup_log(
+    hub: State<'_, HostHub>,
+    worktree_path: String,
+) -> Result<WorktreeSetupState, String> {
+    hub.local.svc_get_worktree_setup_log(&worktree_path)
+}
+
+#[tauri::command]
+pub async fn get_workspace_worktree_config(
+    hub: State<'_, HostHub>,
+    workspace_id: String,
+) -> Result<WorkspaceWorktreeConfig, String> {
+    hub.local.svc_get_workspace_worktree_config(&workspace_id)
+}
+
+#[tauri::command]
+pub async fn save_workspace_worktree_config(
+    hub: State<'_, HostHub>,
+    workspace_id: String,
+    config: WorkspaceWorktreeConfig,
+) -> Result<WorkspaceWorktreeConfig, String> {
+    hub.local
+        .svc_save_workspace_worktree_config(&workspace_id, config)
+}
+
+#[tauri::command]
+pub async fn get_worktree_global_settings(
+    hub: State<'_, HostHub>,
+) -> Result<WorktreeGlobalSettings, String> {
+    hub.local.svc_get_worktree_global_settings()
+}
+
+#[tauri::command]
+pub async fn save_worktree_global_settings(
+    hub: State<'_, HostHub>,
+    settings: WorktreeGlobalSettings,
+) -> Result<WorktreeGlobalSettings, String> {
+    hub.local.svc_save_worktree_global_settings(settings)
+}
+
+#[tauri::command]
+pub async fn open_path_in_file_manager(
+    hub: State<'_, HostHub>,
+    path: String,
+) -> Result<(), String> {
+    hub.local.svc_open_path_in_file_manager(&path)
 }
 
 #[tauri::command]

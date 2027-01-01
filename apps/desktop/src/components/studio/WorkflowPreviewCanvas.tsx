@@ -33,8 +33,8 @@ import { exportFlowCanvasImage } from "../../utils/canvasImageExport";
 import type { AgentProfile } from "../../types";
 import { Badge, Button, toast } from "../ui";
 import {
+  resolveFlowEdgeMarkerId,
   resolveFlowEdgeMarkerToneFromColor,
-  resolveFlowEdgeMarkerUrl,
 } from "./FlowEdgeMarkerDefs";
 import { StudioFlowEdge, type StudioFlowEdgeData } from "./StudioFlowEdge";
 import { CanvasFloatingControls } from "./canvas/CanvasFloatingControls";
@@ -60,6 +60,7 @@ import {
   getScopeContainer,
   inferNodeKind,
   normalizeAgentId,
+  normalizeOutputKind,
   posKey,
   resolveAgentProfile,
   type StudioEdgeData,
@@ -77,16 +78,7 @@ const EDGE_TYPES = {
 };
 
 function edgeToneClass(kind?: string): string {
-  switch (kind) {
-    case "error":
-      return "zf-edge-error";
-    case "end":
-      return "zf-edge-end";
-    case "branch":
-      return "zf-edge-branch";
-    default:
-      return "";
-  }
+  return normalizeOutputKind(kind) === "error" ? "zf-edge-error" : "";
 }
 
 function toLayoutInputs(scopeNodes: StudioNodeData[]): LayoutNodeInput[] {
@@ -505,16 +497,13 @@ function WorkflowPreviewCanvasInner({
       const outPort = (
         srcNode.outputs ?? defaultOutputsForKind(inferNodeKind(srcNode))
       ).find((p) => p.id === (e.source_output || "next"));
-      const tone =
-        outPort?.kind ?? (e.source_output === "error" ? "error" : "next");
+      const tone = outPort
+        ? normalizeOutputKind(outPort.kind)
+        : e.source_output === "error"
+        ? "error"
+        : "next";
       const markerColor =
-        tone === "error"
-          ? "var(--zf-err)"
-          : tone === "end"
-          ? "var(--zf-ok)"
-          : tone === "branch"
-          ? "var(--zf-warn)"
-          : "var(--zf-border-strong)";
+        tone === "error" ? "var(--zf-edge-error)" : "var(--zf-edge-next-idle)";
       const isFocused = focusSets.hasFocus && focusSets.activeEdges.has(e.id);
       const isDimmed = focusSets.hasFocus && !focusSets.activeEdges.has(e.id);
       const route = routeByEdgeId[e.id];
@@ -545,7 +534,7 @@ function WorkflowPreviewCanvasInner({
           focused: isFocused,
           obstacles,
         },
-        markerEnd: resolveFlowEdgeMarkerUrl(
+        markerEnd: resolveFlowEdgeMarkerId(
           resolveFlowEdgeMarkerToneFromColor(markerColor)
         ),
       };

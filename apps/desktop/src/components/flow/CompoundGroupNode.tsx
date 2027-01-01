@@ -45,11 +45,11 @@ export interface CompoundGroupNodeData extends Record<string, unknown> {
 
 export type CompoundGroupNodeType = Node<CompoundGroupNodeData, "compoundGroup">;
 
-const PORT_TONE_CLASS: Record<string, string> = {
+import { normalizeOutputKind } from "../studio/studioModel";
+
+const PORT_TONE_CLASS: Record<"next" | "error", string> = {
   next: "is-next",
   error: "is-error",
-  end: "is-end",
-  branch: "is-branch",
 };
 
 export const CompoundGroupNode = memo(function CompoundGroupNode({
@@ -237,10 +237,11 @@ export const CompoundGroupNode = memo(function CompoundGroupNode({
       {/* 底部出口句柄（与外部边连接） */}
       <div className="zf-compound-ports-bar">
         {outputs.map((port) => {
-          const tone = PORT_TONE_CLASS[port.kind] ?? "is-next";
+          const kind = normalizeOutputKind(port.kind);
+          const tone = PORT_TONE_CLASS[kind];
           return (
             <div key={port.id} className="zf-studio-port-item">
-              <span className={`zf-studio-port-chip ${tone}`} title={`${port.id} (${port.kind})`}>
+              <span className={`zf-studio-port-chip ${tone}`} title={`${port.id} (${kind})`}>
                 {port.label || port.id}
               </span>
               <Handle

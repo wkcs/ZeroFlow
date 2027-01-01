@@ -430,6 +430,22 @@ export async function exportFlowCanvasImage(
   ].join(";");
 
   // 连线层：通过 viewBox 把逻辑坐标映射到导出区域，保持边与箭头不变形
+  const globalMarkerDefs = document.querySelector<SVGDefsElement>(
+    'svg[data-zf-edge-markers="true"] > defs'
+  );
+  const cloneResolvedMarkerDefs = (): SVGDefsElement | null => {
+    if (!globalMarkerDefs) return null;
+    const clonedDefs = globalMarkerDefs.cloneNode(true) as SVGDefsElement;
+    const srcPaths = globalMarkerDefs.querySelectorAll("path");
+    const dstPaths = clonedDefs.querySelectorAll("path");
+    const count = Math.min(srcPaths.length, dstPaths.length);
+    for (let i = 0; i < count; i += 1) {
+      const computed = getComputedStyle(srcPaths[i]);
+      const stroke = computed.getPropertyValue("stroke");
+      if (stroke) dstPaths[i].setAttribute("stroke", stroke);
+    }
+    return clonedDefs;
+  };
   const edgesRoot = viewport.querySelector<HTMLElement>(".react-flow__edges");
   if (edgesRoot) {
     const clonedEdges = cloneWithInlineStyles(edgesRoot);
@@ -448,6 +464,10 @@ export async function exportFlowCanvasImage(
         svgEl.setAttribute("viewBox", `${offsetX} ${offsetY} ${width} ${height}`);
         svgEl.style.width = `${width}px`;
         svgEl.style.height = `${height}px`;
+        const resolvedDefs = cloneResolvedMarkerDefs();
+        if (resolvedDefs) {
+          svgEl.prepend(resolvedDefs);
+        }
       }
     });
     root.appendChild(clonedEdges);

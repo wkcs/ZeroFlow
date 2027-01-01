@@ -721,6 +721,7 @@ mod tests {
             hooks: vec![],
             cli_tools: vec![],
             env: BTreeMap::new(),
+            worktree_config: Default::default(),
             created_at: "2027-01-01T00:00:00Z".to_string(),
         }
     }

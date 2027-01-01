@@ -2,7 +2,7 @@ schema = 1
 
 [plugin]
 name = "zf.runtime.codex"
-version = "0.1.0"
+version = "0.3.0"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 description = "提供 OpenAI Codex App-Server JSON-RPC 适配能力（需本机安装 codex CLI）"
 

@@ -236,6 +236,7 @@ impl WorkflowEngine {
                 hooks: Vec::new(),
                 cli_tools: vec!["zf".into()],
                 env: BTreeMap::new(),
+                worktree_config: Default::default(),
                 created_at: Utc::now().to_rfc3339(),
             },
         };
@@ -460,6 +461,10 @@ impl WorkflowEngine {
             active_node_key: None,
             total_reworks: 0,
             total_human_turns: 0,
+            worktree_path: None,
+            worktree_branch: None,
+            worktree_base: None,
+            worktree_state: None,
             created_at: now.clone(),
             updated_at: now,
         };

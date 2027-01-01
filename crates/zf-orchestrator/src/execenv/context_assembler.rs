@@ -620,7 +620,7 @@ mod tests {
             outputs: vec![super::super::NodeContractOutput {
                 id: "feature".into(),
                 label: "特性开发".into(),
-                kind: "branch".into(),
+                kind: "next".into(),
             }],
             ..Default::default()
         };
@@ -639,7 +639,7 @@ mod tests {
         assert!(out.contains("- `triage-brief` (markdown, 必填, 免审) -> 路径: `triage/brief.md` — 分诊结论 [模板: `templates/triage.md`]"), "{out}");
         assert!(out.contains("`mcp__zeroflow-ui__zf_review_request`"), "{out}");
         assert!(out.contains("  - 边界是否清晰"), "{out}");
-        assert!(out.contains("- `feature` (特性开发, kind=`branch`)"), "{out}");
+        assert!(out.contains("- `feature` (特性开发, kind=`next`)"), "{out}");
         assert!(out.contains("当前处于受限 `zf-only` 模式"), "{out}");
         assert!(out.contains("禁止直接修改受管工作区业务文件"), "{out}");
         assert!(out.contains("</zeroflow_node_contract>"), "{out}");

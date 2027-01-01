@@ -9,26 +9,79 @@ export interface ResolvedModelDisplayInfo {
   tooltip: string;
 }
 
+/** 运行时 ID 双向别名映射（用于统一本地日志扫描 ID 与运行配置 ID） */
+const RUNTIME_ALIASES: Record<string, readonly string[]> = {
+  antigravity: ["agy"],
+  agy: ["antigravity"],
+};
+
+/** 常见本机 CLI 运行时规范 ID 的友好展示名兜底映射 */
+const CANONICAL_RUNTIME_DISPLAY_NAMES: Record<string, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  agy: "Antigravity",
+  gemini: "Gemini CLI",
+  copilot: "GitHub Copilot",
+  opencode: "OpenCode",
+  pi: "Pi",
+  codebuddy: "CodeBuddy",
+  "grok-build": "Grok Build",
+  dsh: "DeepSeek Harness",
+  qoder: "Qoder",
+};
+
+/** 在运行时配置中按精确 ID 与别名查找匹配项 */
+function findMatchingRuntime(
+  runtimeConfigs: readonly RuntimeView[] | undefined,
+  runtimeId: string
+): RuntimeView | undefined {
+  const raw = runtimeId.trim();
+  if (!raw || !runtimeConfigs || runtimeConfigs.length === 0) {
+    return undefined;
+  }
+  const direct = runtimeConfigs.find((item) => item.runtime_id === raw);
+  if (direct) return direct;
+
+  const lower = raw.toLowerCase();
+  const aliases = RUNTIME_ALIASES[lower];
+  if (aliases && aliases.length > 0) {
+    const byAlias = runtimeConfigs.find((item) => {
+      const idLower = item.runtime_id.toLowerCase();
+      const adapterLower = item.adapter_id?.toLowerCase() ?? "";
+      return aliases.includes(idLower) || aliases.includes(adapterLower);
+    });
+    if (byAlias) return byAlias;
+  }
+
+  return runtimeConfigs.find((item) => item.runtime_id.toLowerCase() === lower);
+}
+
 /**
  * 从运行时配置列表中解析运行时的友好展示名；
- * 若未命中则回退为原始 `runtimeId`。
+ * 1. 优先匹配已配置的 `runtimeConfigs`（兼容 `antigravity` ↔ `agy` 别名）；
+ * 2. 未配置时对常见本机 CLI 规范 ID 回退内置友好展示名；
+ * 3. 仍未命中则回退为原始 `runtimeId`。
  */
 export function resolveRuntimeDisplayName(
   runtimeConfigs: readonly RuntimeView[] | undefined,
   runtimeId: string
 ): string {
   const raw = runtimeId.trim();
-  if (!raw || !runtimeConfigs || runtimeConfigs.length === 0) {
+  if (!raw) {
     return runtimeId;
   }
-  const rt = runtimeConfigs.find((item) => item.runtime_id === raw);
+  const rt = findMatchingRuntime(runtimeConfigs, raw);
   const display = rt?.display_name?.trim() || rt?.scan?.display_name?.trim();
-  return display || runtimeId;
+  if (display) return display;
+
+  const canonical = CANONICAL_RUNTIME_DISPLAY_NAMES[raw.toLowerCase()];
+  return canonical || runtimeId;
 }
 
 /**
  * 从运行时探测缓存（`rt.scan.models`）解析模型的友好展示信息：
- * 1. 优先在 `runtimeId` 对应运行时的扫描模型列表中精确匹配 `m.id === modelId`；
+ * 1. 优先在 `runtimeId` 对应运行时的扫描模型列表中精确匹配 `m.id === modelId`（兼容别名）；
  * 2. 未命中时跨全部运行时扫描模型兜底精确匹配；
  * 3. 仍未命中则回退原始 `modelId` 并标记 `isFriendly = false`。
  */
@@ -42,9 +95,7 @@ export function resolveModelDisplayInfo(
     return { label: modelId, isFriendly: false, tooltip: modelId };
   }
 
-  const targetRt = runtimeId
-    ? runtimeConfigs.find((item) => item.runtime_id === runtimeId.trim())
-    : undefined;
+  const targetRt = runtimeId ? findMatchingRuntime(runtimeConfigs, runtimeId) : undefined;
   const matchedInTarget = targetRt?.scan?.models?.find((m) => m.id === rawModel);
   const targetDisplay = matchedInTarget?.display_name?.trim();
   if (targetDisplay) {

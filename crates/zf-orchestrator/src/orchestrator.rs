@@ -37,8 +37,9 @@ use zf_contracts::zeroflow_vcs::vcs::{WorktreeLease, WorktreeSpec};
 use zf_engine::{render_review_feedback, EngineError, NodeReportOutcome, WorkflowEngine};
 use zf_host::{RunTokenSigner, ZeroFlowZpfHost};
 use zf_store::{
-    AgentMessageRecord, AgentSessionRecord, ApprovalRecord, HandoffReason, NewTranscriptItem,
-    NodeRecord, NodeReportRecord, RuntimeConfigRecord, Store, StoreError, TranscriptItemRecord,
+    AgentMessageRecord, AgentSessionRecord, ApprovalRecord, FlowRecord, HandoffReason,
+    NewTranscriptItem, NodeRecord, NodeReportRecord, RuntimeConfigRecord, Store, StoreError,
+    TranscriptItemRecord,
 };
 use zf_vault::DeliverableCompleteness;
 use zpf_codec::WitResult;
@@ -166,6 +167,7 @@ pub struct RunOutcome {
     pub final_summary: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cache_read_tokens: u64,
     pub thinking: Option<String>,
     pub thinking_duration_s: Option<f64>,
     pub duration_ms: u64,
@@ -190,7 +192,12 @@ struct PlainChatRunOutcome {
     drain_error: Option<String>,
     recorded_tools: Vec<RecordedToolCall>,
     recorded_work: Vec<RecordedWorkEntry>,
+    /// 本轮累计输入 Token（供用量引擎记录总消耗）。
     input_tokens: u64,
+    /// 本轮单步最大输入 Token（保留 `last_input_tokens` 上下文窗口水位语义）。
+    last_input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -248,6 +255,24 @@ pub struct AgentStreamDelta {
 
 pub type AgentDeltaCallback = Arc<dyn Fn(AgentStreamDelta) + Send + Sync>;
 pub type FlowUpdatedCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+/// 单次工作流节点、编排中枢或普通对话执行完成后上报给上层用量引擎的轻量事件。
+#[derive(Debug, Clone)]
+pub struct UsageRecordedEvent {
+    /// 场景类型：`"workflow"`（工作流节点 / 编排中枢）或 `"chat"`（普通对话）。
+    pub kind: &'static str,
+    pub runtime_id: String,
+    pub model_id: Option<String>,
+    pub session_id: Option<String>,
+    pub project_path: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    /// 为 `true` 表示运行时未回传真实 Token，统计引擎将计入 `unknown_requests` 而不污染精确总额。
+    pub usage_unknown: bool,
+}
+
+pub type UsageRecordedCallback = Arc<dyn Fn(UsageRecordedEvent) + Send + Sync>;
 
 /// 异步派发/唤醒节点后立即返回给编排 Agent 的回执（携带完整会话谱系用于追踪与恢复）。
 #[derive(Debug, Clone, Serialize)]
@@ -1127,6 +1152,7 @@ pub struct OrchestratorService {
     socket_endpoint: String,
     workspace_id: String,
     flow_updated_cb: Option<FlowUpdatedCallback>,
+    usage_recorded_cb: Option<UsageRecordedCallback>,
     active_runs: ActiveFlowRuns,
     session_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     worktree_leases: Arc<StdMutex<HashMap<(String, String), ActiveWorktreeLease>>>,
@@ -1660,6 +1686,7 @@ impl OrchestratorService {
             socket_endpoint: socket_endpoint.into(),
             workspace_id: workspace_id.into(),
             flow_updated_cb: None,
+            usage_recorded_cb: None,
             active_runs: ActiveFlowRuns::default(),
             session_locks: Arc::new(StdMutex::new(HashMap::new())),
             worktree_leases: Arc::new(StdMutex::new(HashMap::new())),
@@ -1678,7 +1705,71 @@ impl OrchestratorService {
         *entry
     }
 
+    /// 解析指定会话当前有效的工作目录：
+    /// 若会话绑定了处于活跃态（`ready` / `preparing` / `setup_failed` 或空状态）且磁盘存在的 Worktree，
+    /// 则返回该 Worktree 路径；否则回落项目主仓库根目录（历史无 Worktree 会话 100% 行为不变）。
+    pub fn resolve_flow_workdir(&self, flow_id: &str) -> PathBuf {
+        let fallback = self.engine.workspace_root().to_path_buf();
+        let Ok(flow) = self.engine.store().get_flow(flow_id) else {
+            return fallback;
+        };
+        Self::resolve_flow_workdir_from_record(&fallback, &flow)
+    }
+
+    /// 基于已有 `FlowRecord` 解析当前有效工作目录，避免重复查库。
+    fn resolve_flow_workdir_from_record(workspace_root: &Path, flow: &FlowRecord) -> PathBuf {
+        let Some(raw_wt) = flow
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return workspace_root.to_path_buf();
+        };
+        let state_allows = match flow
+            .worktree_state
+            .as_deref()
+            .and_then(zf_contracts::model::WorktreeState::parse_lossy)
+        {
+            Some(zf_contracts::model::WorktreeState::Removed)
+            | Some(zf_contracts::model::WorktreeState::Missing) => false,
+            Some(zf_contracts::model::WorktreeState::Ready)
+            | Some(zf_contracts::model::WorktreeState::Preparing)
+            | Some(zf_contracts::model::WorktreeState::SetupFailed)
+            | None => true,
+        };
+        if !state_allows {
+            return workspace_root.to_path_buf();
+        }
+        let wt_path = PathBuf::from(raw_wt);
+        if wt_path.is_dir() {
+            wt_path
+        } else {
+            workspace_root.to_path_buf()
+        }
+    }
+
+    /// 判断指定会话是否绑定了不同于主仓库目录的有效会话级 Worktree；
+    /// 若有效，返回 `(worktree_path, worktree_branch)`。
+    fn active_session_worktree(&self, flow: &FlowRecord) -> Option<(PathBuf, Option<String>)> {
+        let main_root = self.engine.workspace_root();
+        let wt_dir = Self::resolve_flow_workdir_from_record(main_root, flow);
+        let main_canon = std::fs::canonicalize(main_root).unwrap_or_else(|_| main_root.to_path_buf());
+        let wt_canon = std::fs::canonicalize(&wt_dir).unwrap_or_else(|_| wt_dir.clone());
+        if wt_canon == main_canon {
+            return None;
+        }
+        let branch = flow
+            .worktree_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "(detached)")
+            .map(ToString::to_string);
+        Some((wt_dir, branch))
+    }
+
     /// 针对声明 `worktree: isolated`（或从父工作流/Agent 策略继承）的节点，按作用域获取或复用真实 Git Worktree 租约。
+    /// 若所属会话已绑定会话级 Worktree，则基于会话 Worktree 与其分支切出，节点完成时合回会话分支而非主仓库。
     /// 恢复场景下内存租约丢失但磁盘 Worktree 仍有效时，由 VCS 插件幂等复用原工作区，绝不清空现场。
     async fn ensure_node_worktree(
         &self,
@@ -1700,7 +1791,12 @@ impl OrchestratorService {
             return Ok(None);
         };
 
-        let repo_root = self.engine.workspace_root();
+        let session_wt = self.active_session_worktree(&flow);
+        let repo_root_buf = session_wt
+            .as_ref()
+            .map(|(p, _)| p.clone())
+            .unwrap_or_else(|| self.engine.workspace_root().to_path_buf());
+        let repo_root = repo_root_buf.as_path();
         if !zf_vault::git_checkpoint::is_git_repo(repo_root) || !git_has_head(repo_root) {
             return Ok(None);
         }
@@ -1737,7 +1833,27 @@ impl OrchestratorService {
         let Ok(vcs) = self.zpf_host.vcs_client() else {
             return Ok(None);
         };
-        let target_branch = git_current_branch(repo_root).unwrap_or_else(|| "main".to_string());
+        let (target_branch, base_ref) = if let Some((_, ref session_branch)) = session_wt {
+            let resolved_branch = session_branch
+                .clone()
+                .or_else(|| git_current_branch(repo_root))
+                .unwrap_or_else(|| "main".to_string());
+            // 若会话分支在仓库中有效则直接作为基线引用，否则回落会话 Worktree 当前 HEAD
+            let base = if session_branch
+                .as_deref()
+                .is_some_and(|b| git_ref_exists(repo_root, b))
+            {
+                resolved_branch.clone()
+            } else {
+                "HEAD".to_string()
+            };
+            (resolved_branch, base)
+        } else {
+            (
+                git_current_branch(repo_root).unwrap_or_else(|| "main".to_string()),
+                "HEAD".to_string(),
+            )
+        };
         let sanitized_scope = scope_key
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -1756,7 +1872,7 @@ impl OrchestratorService {
             repo_root: repo_root.display().to_string(),
             flow_id: flow_id.to_string(),
             task_key: sanitized_scope,
-            base_ref: "HEAD".to_string(),
+            base_ref,
             target_dir: wt_target_dir.display().to_string(),
         };
         match vcs
@@ -2307,6 +2423,7 @@ impl OrchestratorService {
         let target_account_fingerprint =
             Self::resolve_runtime_account_fingerprint(store, target_runtime);
         let display_names = Self::load_runtime_display_name_map(store);
+        let effective_workdir = self.resolve_flow_workdir(flow_id);
 
         let (gap_turn_count, intervening_runtimes) = binding
             .as_ref()
@@ -2390,7 +2507,7 @@ impl OrchestratorService {
                         delta_from_seq: Some(from_seq),
                         intervening_runtimes: &intervening_runtimes,
                         neutral_style,
-                        workspace_root: Some(self.engine.workspace_root()),
+                        workspace_root: Some(&effective_workdir),
                         context_window: target_context_window,
                         runtime_display_names: Some(&display_names),
                     })
@@ -2462,7 +2579,7 @@ impl OrchestratorService {
                         delta_from_seq: None,
                         intervening_runtimes: &[],
                         neutral_style,
-                        workspace_root: Some(self.engine.workspace_root()),
+                        workspace_root: Some(&effective_workdir),
                         context_window: target_context_window,
                         runtime_display_names: Some(&display_names),
                     })
@@ -2598,6 +2715,7 @@ impl OrchestratorService {
             &target_eff.runtime,
             target_eff.model.as_deref(),
         );
+        let effective_workdir = self.resolve_flow_workdir(flow_id);
         let input = BuildHandoffInput {
             mode: if neutral_style {
                 "plain_chat_briefing"
@@ -2613,7 +2731,7 @@ impl OrchestratorService {
             delta_from_seq,
             intervening_runtimes: &intervening_runtimes,
             neutral_style,
-            workspace_root: Some(self.engine.workspace_root()),
+            workspace_root: Some(&effective_workdir),
             context_window: target_context_window,
             runtime_display_names: Some(&display_names),
         };
@@ -2635,7 +2753,7 @@ impl OrchestratorService {
         let _stage_guard = StageDirGuard(stage_dir.clone());
 
         let req = build_briefing_exec_request(
-            &self.engine.workspace_root().display().to_string(),
+            &effective_workdir.display().to_string(),
             &stage_dir.display().to_string(),
             target_eff,
             HANDOFF_BRIEFING_SYSTEM_PROMPT,
@@ -2803,9 +2921,21 @@ impl OrchestratorService {
         self
     }
 
+    /// 注入自身用量记录回调（供上层工作台写入独立 `usage.db` 并同步防抖日志扫描）。
+    pub fn with_usage_recorded_callback(mut self, cb: UsageRecordedCallback) -> Self {
+        self.usage_recorded_cb = Some(cb);
+        self
+    }
+
     fn notify_flow_updated(&self, flow_id: &str) {
         if let Some(cb) = &self.flow_updated_cb {
             cb(flow_id.to_string());
+        }
+    }
+
+    fn notify_usage_recorded(&self, event: UsageRecordedEvent) {
+        if let Some(cb) = &self.usage_recorded_cb {
+            cb(event);
         }
     }
 
@@ -3380,6 +3510,9 @@ impl OrchestratorService {
         let plain_display_names = Self::load_runtime_display_name_map(store);
         let plain_context_window =
             Self::resolve_runtime_model_context_window(store, &rt_id, model.as_deref());
+        // 若普通对话会话绑定了有效会话级 Worktree，全链路自动隔离至 Worktree 工作目录
+        let effective_workdir =
+            Self::resolve_flow_workdir_from_record(self.engine.workspace_root(), &flow);
         let fallback_payload = build_handoff_payload(&BuildHandoffInput {
             mode: "plain_chat_handoff",
             from_runtime: Some(rt_id.as_str()),
@@ -3391,7 +3524,7 @@ impl OrchestratorService {
             delta_from_seq: None,
             intervening_runtimes: &[],
             neutral_style: true,
-            workspace_root: Some(self.engine.workspace_root()),
+            workspace_root: Some(&effective_workdir),
             context_window: plain_context_window,
             runtime_display_names: Some(&plain_display_names),
         });
@@ -3475,7 +3608,7 @@ impl OrchestratorService {
                 &chat_skill_ids,
                 &[],
                 None,
-                self.engine.workspace_root(),
+                &effective_workdir,
                 self.engine.template_root(),
             ) {
                 Ok(bundle) if !bundle.skills.is_empty() => {
@@ -3497,7 +3630,7 @@ impl OrchestratorService {
                 flow_id,
                 "_orchestrator",
                 &stage_dir,
-                self.engine.workspace_root(),
+                &effective_workdir,
                 Some("ask,permission"),
             )];
             if self.zpf_host.extension_hub().tool_count() > 0 {
@@ -3508,7 +3641,7 @@ impl OrchestratorService {
                     flow_id,
                     "_orchestrator",
                     &stage_dir,
-                    self.engine.workspace_root(),
+                    &effective_workdir,
                 ));
             }
             servers
@@ -3525,7 +3658,7 @@ impl OrchestratorService {
             flow_id,
             "_orchestrator",
             &stage_dir,
-            self.engine.workspace_root(),
+            &effective_workdir,
             skills_flat_dir.as_deref(),
         );
         let plain_system_prompt = build_plain_chat_system_prompt(
@@ -3538,7 +3671,7 @@ impl OrchestratorService {
             // 交接块（如有）置于用户消息之前，其余内容均为用户原文与中性附件清单
             let prompt = compose_plain_chat_prompt(&prompt_text, handoff);
             ExecRequest {
-                cwd: self.engine.workspace_root().display().to_string(),
+                cwd: effective_workdir.display().to_string(),
                 stage_dir: stage_dir.display().to_string(),
                 model: model.clone().unwrap_or_default(),
                 reasoning_effort: effort.clone(),
@@ -3795,7 +3928,31 @@ impl OrchestratorService {
                 } else {
                     Some(out.session_id.clone())
                 };
-                let tok = (out.input_tokens > 0).then_some(out.input_tokens);
+                // 普通对话轮次结束：仅在存在真实用量或正常完成时上报至用量引擎（kind = "chat"）
+                let has_real_usage = out.input_tokens > 0
+                    || out.output_tokens > 0
+                    || out.cache_read_tokens > 0;
+                if has_real_usage
+                    || (!out.interrupted
+                        && out.runtime_failure.is_none()
+                        && out.drain_error.is_none())
+                {
+                    self.notify_usage_recorded(UsageRecordedEvent {
+                        kind: "chat",
+                        runtime_id: rt_id.clone(),
+                        model_id: model.clone(),
+                        session_id: out
+                            .session_id
+                            .clone()
+                            .or_else(|| Some(flow_id.to_string())),
+                        project_path: Some(self.engine.workspace_root().display().to_string()),
+                        input_tokens: out.input_tokens,
+                        output_tokens: out.output_tokens,
+                        cache_read_tokens: out.cache_read_tokens,
+                        usage_unknown: !has_real_usage,
+                    });
+                }
+                let tok = (out.last_input_tokens > 0).then_some(out.last_input_tokens);
                 (role, text, serde_json::Value::Object(meta_map), commit, tok)
             }
             Some(Err(err)) => {
@@ -3907,6 +4064,9 @@ impl OrchestratorService {
                 recorded_tools: Vec::new(),
                 recorded_work: Vec::new(),
                 input_tokens: 0,
+                last_input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
             });
         }
         let rx = match session.events(InvokeOpts::default()).await {
@@ -3926,6 +4086,9 @@ impl OrchestratorService {
         let mut new_vendor_sid: Option<String> = None;
         let mut runtime_failure: Option<String> = None;
         let mut input_tokens: u64 = 0;
+        let mut last_input_tokens: u64 = 0;
+        let mut output_tokens: u64 = 0;
+        let mut cache_read_tokens: u64 = 0;
 
         let flow_id_owned = flow_id.to_string();
         let runtime_id_owned = runtime_id.to_string();
@@ -4072,7 +4235,10 @@ impl OrchestratorService {
                     );
                 }
                 AgentEvent::Usage(u) => {
-                    input_tokens = input_tokens.max(u.input_tokens);
+                    last_input_tokens = last_input_tokens.max(u.input_tokens);
+                    input_tokens = input_tokens.saturating_add(u.input_tokens);
+                    output_tokens = output_tokens.saturating_add(u.output_tokens);
+                    cache_read_tokens = cache_read_tokens.saturating_add(u.cache_read_tokens);
                 }
                 AgentEvent::Warning(w) => {
                     let msg = format!("[WARN] {w}");
@@ -4163,6 +4329,9 @@ impl OrchestratorService {
             recorded_tools,
             recorded_work,
             input_tokens,
+            last_input_tokens,
+            output_tokens,
+            cache_read_tokens,
         })
     }
 
@@ -4392,8 +4561,10 @@ impl OrchestratorService {
         })?;
         let _stage_guard = StageDirGuard(stage_dir.clone());
 
+        let title_workdir =
+            Self::resolve_flow_workdir_from_record(self.engine.workspace_root(), &flow);
         let req = crate::session_title::build_title_exec_request(
-            &self.engine.workspace_root().display().to_string(),
+            &title_workdir.display().to_string(),
             &stage_dir.display().to_string(),
             &eff,
             crate::session_title::SESSION_TITLE_SYSTEM_PROMPT,
@@ -4985,6 +5156,28 @@ impl OrchestratorService {
                             turn_commit_sid = Some(out.session_id.clone());
                             turn_commit_input_tokens = (out.input_tokens > 0).then_some(out.input_tokens);
                         }
+                        // 编排中枢对话轮次完成：上报至独立用量引擎（kind = "workflow"）
+                        let has_real_usage = out.input_tokens > 0
+                            || out.output_tokens > 0
+                            || out.cache_read_tokens > 0;
+                        if has_real_usage || !out.interrupted {
+                            self.notify_usage_recorded(UsageRecordedEvent {
+                                kind: "workflow",
+                                runtime_id: orch_rt.clone(),
+                                model_id: orch_model.clone(),
+                                session_id: out
+                                    .session_id
+                                    .clone()
+                                    .or_else(|| Some(flow_id.to_string())),
+                                project_path: Some(
+                                    self.engine.workspace_root().display().to_string(),
+                                ),
+                                input_tokens: out.input_tokens,
+                                output_tokens: out.output_tokens,
+                                cache_read_tokens: out.cache_read_tokens,
+                                usage_unknown: !has_real_usage,
+                            });
+                        }
                         let mut meta_map = serde_json::Map::new();
                         meta_map.insert(
                             "ready_nodes".into(),
@@ -5315,6 +5508,7 @@ impl OrchestratorService {
                             final_summary: Some(format!("动态节点状态已更新为 `{}`", expanded.status)),
                             input_tokens: 0,
                             output_tokens: 0,
+                            cache_read_tokens: 0,
                             thinking: None,
                             thinking_duration_s: None,
                             duration_ms: 0,
@@ -5479,6 +5673,7 @@ impl OrchestratorService {
                 final_summary: Some(format!("控制节点 `{node_key}` 已完成")),
                 input_tokens: 0,
                 output_tokens: 0,
+                cache_read_tokens: 0,
                 thinking: None,
                 thinking_duration_s: None,
                 duration_ms: 0,
@@ -5665,7 +5860,7 @@ impl OrchestratorService {
             let ctx_json = serde_json::json!({
                 "flow_id": flow_id,
                 "node_key": node_key,
-                "workspace_root": self.engine.workspace_root().display().to_string(),
+                "workspace_root": self.resolve_flow_workdir(flow_id).display().to_string(),
                 "agent_run_id": agent_run_id,
             })
             .to_string();
@@ -5779,6 +5974,7 @@ impl OrchestratorService {
                         final_summary: Some(output_str.clone()),
                         input_tokens: 0,
                         output_tokens: 0,
+                        cache_read_tokens: 0,
                         thinking: None,
                         thinking_duration_s: None,
                         duration_ms,
@@ -6378,6 +6574,24 @@ impl OrchestratorService {
                     retry_count: retries_used,
                     fallback_used,
                     created_at: Utc::now().to_rfc3339(),
+                });
+                // 工作流节点执行完成：同步上报至独立用量引擎（不干扰既有 node_metrics 写入）
+                let has_real_usage = out.input_tokens > 0
+                    || out.output_tokens > 0
+                    || out.cache_read_tokens > 0;
+                self.notify_usage_recorded(UsageRecordedEvent {
+                    kind: "workflow",
+                    runtime_id: rt_name.clone(),
+                    model_id: model_name.clone(),
+                    session_id: out
+                        .session_id
+                        .clone()
+                        .or_else(|| Some(flow_id.to_string())),
+                    project_path: Some(self.engine.workspace_root().display().to_string()),
+                    input_tokens: out.input_tokens,
+                    output_tokens: out.output_tokens,
+                    cache_read_tokens: out.cache_read_tokens,
+                    usage_unknown: !has_real_usage,
                 });
                 out
             }
@@ -7362,6 +7576,27 @@ impl OrchestratorService {
 
                     match run_res {
                         Ok(out) => {
+                            let has_real_usage = out.input_tokens > 0
+                                || out.output_tokens > 0
+                                || out.cache_read_tokens > 0;
+                            if has_real_usage || !out.interrupted {
+                                orch.notify_usage_recorded(UsageRecordedEvent {
+                                    kind: "workflow",
+                                    runtime_id: orch_eff.runtime.clone(),
+                                    model_id: orch_eff.model.clone(),
+                                    session_id: out
+                                        .session_id
+                                        .clone()
+                                        .or_else(|| Some(flow_id_owned.clone())),
+                                    project_path: Some(
+                                        orch.engine.workspace_root().display().to_string(),
+                                    ),
+                                    input_tokens: out.input_tokens,
+                                    output_tokens: out.output_tokens,
+                                    cache_read_tokens: out.cache_read_tokens,
+                                    usage_unknown: !has_real_usage,
+                                });
+                            }
                             let mut meta_map = serde_json::Map::new();
                             meta_map.insert("session_id".into(), serde_json::json!(out.session_id));
                             meta_map.insert("model_id".into(), serde_json::json!(orch_eff.model));
@@ -9149,6 +9384,25 @@ impl OrchestratorService {
 
         match run_res {
             Ok(out) => {
+                let has_real_usage = out.input_tokens > 0
+                    || out.output_tokens > 0
+                    || out.cache_read_tokens > 0;
+                if has_real_usage || !out.interrupted {
+                    self.notify_usage_recorded(UsageRecordedEvent {
+                        kind: "workflow",
+                        runtime_id: orch_eff.runtime.clone(),
+                        model_id: orch_eff.model.clone(),
+                        session_id: out
+                            .session_id
+                            .clone()
+                            .or_else(|| Some(flow_id.to_string())),
+                        project_path: Some(self.engine.workspace_root().display().to_string()),
+                        input_tokens: out.input_tokens,
+                        output_tokens: out.output_tokens,
+                        cache_read_tokens: out.cache_read_tokens,
+                        usage_unknown: !has_real_usage,
+                    });
+                }
                 let mut meta_map = serde_json::Map::new();
                 meta_map.insert("session_id".into(), serde_json::json!(out.session_id));
                 meta_map.insert("model_id".into(), serde_json::json!(orch_eff.model));
@@ -10008,6 +10262,10 @@ impl OrchestratorService {
                     &target.eff.runtime,
                     target.eff.model.as_deref(),
                 );
+                let fb_workdir = self
+                    .engine
+                    .get_node_worktree_dir(target.flow_id, target.node_key)
+                    .unwrap_or_else(|| self.resolve_flow_workdir(target.flow_id));
                 target.resume_session_id = None;
                 target.pre_registered = None;
                 target.handoff = build_handoff_payload(&BuildHandoffInput {
@@ -10021,7 +10279,7 @@ impl OrchestratorService {
                     delta_from_seq: None,
                     intervening_runtimes: &[],
                     neutral_style: false,
-                    workspace_root: Some(self.engine.workspace_root()),
+                    workspace_root: Some(&fb_workdir),
                     context_window: fb_context_window,
                     runtime_display_names: Some(&fb_display_names),
                 });
@@ -10118,6 +10376,7 @@ impl OrchestratorService {
                     final_summary: None,
                     input_tokens: 0,
                     output_tokens: 0,
+                    cache_read_tokens: 0,
                     thinking: None,
                     thinking_duration_s: None,
                     duration_ms: elapsed_ms,
@@ -10371,13 +10630,37 @@ impl OrchestratorService {
             }
         });
 
-        // 若当前执行节点声明或继承 `worktree: isolated` 且工作空间为 Git 仓库，自动申请/复用真实隔离 Worktree
+        // 先解析会话级有效工作目录（若会话绑定了有效 Worktree 则为 flow.worktree_path，否则为主项目根）
+        let session_ws_dir = self.resolve_flow_workdir(target.flow_id);
+        let session_uses_worktree = session_ws_dir.as_path() != self.engine.workspace_root().as_path();
+        // 若当前执行节点声明或继承 `worktree: isolated` 且工作空间为 Git 仓库，自动申请/复用真实隔离 Worktree；
+        // 普通节点与编排中枢默认落在会话有效工作目录下，并对会话级 Worktree 同步登记至引擎供校验/快照对齐
         let effective_ws_dir = if target.role == RunRole::Executor && target.channel != "orchestrator" {
-            self.ensure_node_worktree(target.flow_id, target.node_key, &target.eff)
+            match self
+                .ensure_node_worktree(target.flow_id, target.node_key, &target.eff)
                 .await?
-                .unwrap_or_else(|| self.engine.workspace_root().to_path_buf())
+            {
+                Some(node_wt_dir) => node_wt_dir,
+                None => {
+                    if session_uses_worktree {
+                        self.engine.set_node_worktree_dir(
+                            target.flow_id,
+                            target.node_key,
+                            session_ws_dir.clone(),
+                        );
+                    }
+                    session_ws_dir.clone()
+                }
+            }
         } else {
-            self.engine.workspace_root().to_path_buf()
+            if session_uses_worktree {
+                self.engine.set_node_worktree_dir(
+                    target.flow_id,
+                    target.node_key,
+                    session_ws_dir.clone(),
+                );
+            }
+            session_ws_dir.clone()
         };
 
         if *cancel_rx.borrow() {
@@ -10673,6 +10956,7 @@ impl OrchestratorService {
             final_summary: None,
             input_tokens: 0,
             output_tokens: 0,
+            cache_read_tokens: 0,
             thinking: None,
             thinking_duration_s: None,
             duration_ms: 0,
@@ -10862,8 +11146,10 @@ impl OrchestratorService {
                     recorded_events.push(("tool_result".into(), msg));
                 }
                 AgentEvent::Usage(u) => {
-                    outcome.input_tokens += u.input_tokens;
-                    outcome.output_tokens += u.output_tokens;
+                    outcome.input_tokens = outcome.input_tokens.saturating_add(u.input_tokens);
+                    outcome.output_tokens = outcome.output_tokens.saturating_add(u.output_tokens);
+                    outcome.cache_read_tokens =
+                        outcome.cache_read_tokens.saturating_add(u.cache_read_tokens);
                 }
                 AgentEvent::Warning(w) => {
                     let msg = format!("[WARN] {w}");
@@ -13024,6 +13310,15 @@ fn git_current_branch(repo_root: &Path) -> Option<String> {
     }
 }
 
+fn git_ref_exists(repo_root: &Path, rev: &str) -> bool {
+    zf_vault::proc::hidden_command("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn strip_data_url_prefix(s: &str) -> &str {
     if let Some(rest) = s.strip_prefix("data:") {
         if let Some(pos) = rest.find(";base64,") {
@@ -14511,6 +14806,10 @@ interface = "zeroflow.extension/extension@1.0.0"
                     active_node_key: None,
                     total_reworks: 0,
                     total_human_turns: 0,
+                    worktree_path: None,
+                    worktree_branch: None,
+                    worktree_base: None,
+                    worktree_state: None,
                     created_at: Utc::now().to_rfc3339(),
                     updated_at: Utc::now().to_rfc3339(),
                 })

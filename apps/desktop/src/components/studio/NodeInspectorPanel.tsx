@@ -40,6 +40,7 @@ import {
   isReadonlyPluginAgent,
   isValidSafeRelPath,
   isValidSlug,
+  normalizeOutputKind,
   resolveAgentProfile,
   type ArtifactRefOption,
   type ArtifactType,
@@ -2378,7 +2379,7 @@ export function NodeInspectorPanel({
                       const pid = list.some((p) => p.id === "error") ? `branch-${idx}` : "error";
                       list.push({
                         id: pid,
-                        kind: pid === "error" ? "error" : "branch",
+                        kind: pid === "error" ? "error" : "next",
                         label: pid === "error" ? "异常" : `分支 ${idx}`,
                       });
                       t.outputs = list;
@@ -2424,11 +2425,11 @@ export function NodeInspectorPanel({
                     }}
                   />
                   <Select
-                    value={port.kind}
+                    value={normalizeOutputKind(port.kind)}
                     disabled={readOnly}
                     aria-label="出口类型"
                     onChange={(e) => {
-                      const val = e.target.value as OutputKind;
+                      const val = normalizeOutputKind(e.target.value) as OutputKind;
                       onMutateNode((t) => {
                         const list = t.outputs ? [...t.outputs] : defaultOutputsForKind(kind);
                         if (list[idx]) list[idx].kind = val;
@@ -2436,10 +2437,8 @@ export function NodeInspectorPanel({
                       });
                     }}
                   >
-                    <option value="next">next</option>
-                    <option value="error">error</option>
-                    <option value="end">end</option>
-                    <option value="branch">branch</option>
+                    <option value="next">常规</option>
+                    <option value="error">异常</option>
                   </Select>
                   <Input
                     value={port.label}

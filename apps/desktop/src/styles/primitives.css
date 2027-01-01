@@ -75,27 +75,27 @@
 }
 
 .zf-btn-primary {
-  background: var(--zf-accent);
-  border-color: var(--zf-accent);
-  color: var(--zf-accent-fg);
+  background: var(--zf-primary-bg);
+  border-color: var(--zf-primary-border);
+  color: var(--zf-primary-fg);
   font-weight: 500;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  box-shadow: none;
 }
 
 .zf-btn-primary:hover:not(:disabled) {
-  background: var(--zf-accent-hover);
-  border-color: var(--zf-accent-hover);
+  background: var(--zf-primary-bg-hover);
+  border-color: var(--zf-primary-border);
 }
 
 .zf-btn-primary .zf-kbd {
-  background: rgba(0, 0, 0, 0.14);
-  border-color: rgba(0, 0, 0, 0.2);
+  background: rgba(0, 0, 0, 0.08);
+  border-color: transparent;
   color: inherit;
 }
 
-[data-mode="light"] .zf-btn-primary .zf-kbd {
-  background: rgba(255, 255, 255, 0.18);
-  border-color: rgba(255, 255, 255, 0.28);
+[data-mode="dark"] .zf-btn-primary .zf-kbd {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: transparent;
   color: inherit;
 }
 
@@ -263,6 +263,7 @@
   background: var(--zf-card-bg);
   border: 1px solid var(--zf-card-border);
   border-radius: var(--zf-card-radius);
+  box-shadow: var(--zf-card-shadow);
   color: var(--zf-card-fg);
   transition: border-color var(--zf-duration-fast) var(--zf-ease),
     background-color var(--zf-duration-fast) var(--zf-ease),
@@ -285,38 +286,67 @@
   overflow: visible;
 }
 
-/* 视觉变体 */
+/* 视觉变体：四级表面材质（Well 静谧槽 / Tile 发丝砖 / Card 轻浮白卡 / Subtle / Outline） */
+.zf-card-well {
+  background: var(--zf-card-bg-well);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.zf-card-tile {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: inset 0 0 0 1px var(--zf-border-subtle);
+}
+
+.zf-card-tile.zf-card-interactive:hover,
+button.zf-card-tile:hover {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: inset 0 0 0 1px var(--zf-border-default);
+}
+
+.zf-card-tile.is-selected {
+  background: var(--zf-bg-subtle);
+  border-color: transparent;
+  box-shadow: none;
+}
+
 .zf-card-subtle {
   background: var(--zf-card-bg-subtle);
-  border-color: var(--zf-card-border);
+  border-color: transparent;
+  box-shadow: none;
 }
 
 .zf-card-elevated {
   background: var(--zf-card-bg-elevated);
-  border-color: var(--zf-card-border-strong);
+  border-color: var(--zf-card-border);
   box-shadow: var(--zf-card-shadow);
 }
 
 .zf-card-inset {
   background: var(--zf-card-bg-inset);
   border-color: var(--zf-card-border);
+  box-shadow: none;
 }
 
 .zf-card-outline {
   background: transparent;
   border-color: var(--zf-card-border-strong);
+  box-shadow: none;
 }
 
 .zf-card-ghost {
   background: transparent;
   border-color: transparent;
+  box-shadow: none;
 }
 
 .zf-card-dashed {
   background: var(--zf-card-bg);
   border-style: dashed;
-  border-color: var(--zf-card-border-hover);
-  box-shadow: var(--zf-card-shadow-float);
+  border-color: var(--zf-border-default);
+  box-shadow: none;
 }
 
 .zf-card-floating {
@@ -335,11 +365,13 @@
 .zf-card-interactive:hover {
   background: var(--zf-card-bg-hover);
   border-color: var(--zf-card-border-hover);
+  box-shadow: var(--zf-card-shadow-hover);
 }
 
 .zf-card-ghost.zf-card-interactive:hover {
   background: var(--zf-bg-hover);
   border-color: transparent;
+  box-shadow: none;
 }
 
 button.zf-card,
@@ -623,21 +655,21 @@ a.zf-card:focus-visible {
   margin-top: 8px;
 }
 
-/* Panels：复用卡片控制层，此处仅保留面板布局 */
+/* Panels：克制轻浮白卡与静谧透明顶栏，去除厚重灰条与套框感 */
 .zf-panel {
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  box-shadow: var(--zf-shadow-sm);
+  box-shadow: var(--zf-shadow-card);
 }
 
 .zf-panel-header {
-  min-height: 44px;
+  min-height: 40px;
   padding: 8px 16px;
   border-bottom: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-subtle);
+  background: transparent;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -830,10 +862,37 @@ a.zf-card:focus-visible {
 }
 
 .zf-select-trigger-sm {
-  height: 26px;
-  padding: 0 8px;
+  height: 28px;
+  padding: 0 9px;
   font-size: var(--zf-text-xs);
   border-radius: var(--zf-radius-sm);
+}
+
+/* 工具栏无框静默选择器：静默无边框无底色，悬停或展开时显现柔底 */
+.zf-select-trigger-quiet {
+  width: auto;
+  max-width: 100%;
+  border-color: transparent;
+  background: transparent;
+  color: var(--zf-text-secondary);
+  font-weight: 500;
+  gap: 5px;
+  padding: 0 8px;
+}
+
+.zf-select-trigger-quiet:hover:not(:disabled),
+.zf-select-trigger-quiet.is-open {
+  border-color: transparent;
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+  box-shadow: none;
+}
+
+.zf-select-trigger-quiet:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: -1px;
+  border-color: transparent;
+  box-shadow: none;
 }
 
 .zf-select-trigger:hover:not(:disabled) {
@@ -1142,16 +1201,16 @@ a.zf-card:focus-visible {
   white-space: nowrap;
 }
 
-/* Segmented Control */
+/* Segmented Control：低噪浅底槽 + 柔和浮起滑块 */
 .zf-segmented {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  height: 32px;
+  height: 30px;
   padding: 2px;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-inset);
+  border-radius: var(--zf-radius-sm);
+  border: none;
+  background: var(--zf-bg-active);
 }
 
 .zf-segmented-sm {
@@ -1174,7 +1233,7 @@ a.zf-card:focus-visible {
   gap: 5px;
   height: 26px;
   padding: 0 10px;
-  border-radius: calc(var(--zf-radius-md) - 2px);
+  border-radius: calc(var(--zf-radius-sm) - 2px);
   border: none;
   background: transparent;
   color: var(--zf-text-muted);
@@ -1183,7 +1242,8 @@ a.zf-card:focus-visible {
   cursor: pointer;
   white-space: nowrap;
   transition: background-color var(--zf-duration-fast) var(--zf-ease),
-    color var(--zf-duration-fast) var(--zf-ease);
+    color var(--zf-duration-fast) var(--zf-ease),
+    box-shadow var(--zf-duration-fast) var(--zf-ease);
 }
 
 .zf-segmented-full .zf-segmented-item {
@@ -1198,8 +1258,8 @@ a.zf-card:focus-visible {
 }
 
 .zf-segmented-sm .zf-segmented-item {
-  height: 22px;
-  padding: 0 8px;
+  height: 24px;
+  padding: 0 9px;
   border-radius: calc(var(--zf-radius-sm) - 2px);
 }
 
@@ -2093,6 +2153,41 @@ a.zf-card:focus-visible {
   box-shadow: var(--zf-shadow-sm);
 }
 
+/* 无边框顶部二级分段导航：替代纸内竖轨十字线，激活态采用柔和柔灰底 */
+.zf-tabs-quiet {
+  gap: 2px;
+  flex-wrap: wrap;
+}
+
+.zf-tabs-quiet .zf-tab-item {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--zf-radius-sm);
+  border: none;
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-sm);
+  font-weight: 500;
+}
+
+.zf-tabs-quiet .zf-tab-item:hover:not(:disabled) {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-tabs-quiet .zf-tab-item.is-active {
+  background: var(--zf-bg-active);
+  color: var(--zf-text-strong);
+  font-weight: 600;
+}
+
+.zf-tabs-quiet .zf-tab-item .zf-tab-icon {
+  color: var(--zf-text-faint);
+}
+
+.zf-tabs-quiet .zf-tab-item.is-active .zf-tab-icon {
+  color: var(--zf-text-primary);
+}
+
 .zf-tab-main {
   display: inline-flex;
   align-items: center;
@@ -2174,15 +2269,15 @@ a.zf-card:focus-visible {
 }
 
 .zf-tabs-vertical .zf-tab-item.is-active {
-  background: var(--zf-bg-elevated);
-  border-color: var(--zf-border-subtle);
-  color: var(--zf-text-primary);
-  box-shadow: var(--zf-shadow-sm);
+  background: var(--zf-bg-active);
+  border-color: transparent;
+  color: var(--zf-text-strong);
+  box-shadow: none;
 }
 
 [data-mode="light"] .zf-tabs-vertical .zf-tab-item.is-active {
-  background: var(--zf-bg-surface);
-  border-color: var(--zf-border-default);
+  background: var(--zf-bg-active);
+  border-color: transparent;
 }
 
 .zf-tabs-vertical .zf-tab-item.is-active .zf-tab-icon {
@@ -2619,7 +2714,9 @@ a.zf-card:focus-visible {
 }
 
 /* ==========================================================================
-   Kettu 式内嵌圆角纸页（Sheet / SheetHeader / SheetSplitResizer）与窗口控制
+   「底座标题行 + 下浮圆角纸页」（Desk & Below-Titlebar Sheet）
+   - .zf-sheet 透明无边框，顶部 44px .zf-sheet-header 直接坐落于窗口底座 --zf-bg-app
+   - .zf-sheet-paper 为真正的圆角白纸，从标题行正下方开始，彻底消灭顶部横切线与十字线
    ========================================================================== */
 .zf-sheet {
   position: relative;
@@ -2628,11 +2725,11 @@ a.zf-card:focus-visible {
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
-  background: var(--zf-bg-surface);
-  border: 1px solid var(--zf-border-subtle);
-  border-radius: var(--zf-radius-sheet);
-  box-shadow: var(--zf-shadow-sheet);
-  overflow: hidden;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  overflow: visible;
 }
 
 .zf-sheet-header {
@@ -2642,9 +2739,9 @@ a.zf-card:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-surface);
+  padding: 0 8px 0 12px;
+  border-bottom: none;
+  background: transparent;
   user-select: none;
   min-width: 0;
 }
@@ -2655,13 +2752,27 @@ a.zf-card:focus-visible {
 
 [data-os="windows"] .zf-sheet-header.is-reserve-win-controls,
 [data-os="linux"] .zf-sheet-header.is-reserve-win-controls {
-  padding-right: 124px;
+  padding-right: 120px;
+}
+
+.zf-sheet-paper {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-sheet-border);
+  border-radius: var(--zf-radius-sheet);
+  box-shadow: var(--zf-shadow-sheet);
+  overflow: hidden;
 }
 
 .zf-sheet-header-leading {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
@@ -2676,7 +2787,7 @@ a.zf-card:focus-visible {
 .zf-sheet-header-right {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
@@ -2689,7 +2800,7 @@ a.zf-card:focus-visible {
 
 .zf-sheet-header-title {
   font-size: var(--zf-text-sm);
-  font-weight: 600;
+  font-weight: 500;
   color: var(--zf-text-primary);
   white-space: nowrap;
   overflow: hidden;
@@ -2712,11 +2823,26 @@ a.zf-card:focus-visible {
   overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
-  padding: 16px;
-  gap: 12px;
+  padding: 20px var(--zf-page-gutter) 36px;
+  gap: 16px;
 }
 
-/* 双圆角 Sheet 间的 8px 透明缝隙拖拽条 */
+/* 居中呼吸阅读容器：所有态势、度量、资产类单页纸内使用 */
+.zf-page-container {
+  width: 100%;
+  max-width: var(--zf-page-max-w);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+}
+
+.zf-page-container.is-narrow {
+  max-width: var(--zf-list-max-w);
+}
+
+/* 双圆角纸页间的 8px 透明缝隙拖拽条（握把居中对齐下浮圆角纸页） */
 .zf-sheet-resizer {
   flex: 0 0 var(--zf-sheet-gap);
   width: var(--zf-sheet-gap);
@@ -2724,6 +2850,7 @@ a.zf-card:focus-visible {
   display: flex;
   align-items: center;
   justify-content: center;
+  padding-top: var(--zf-sheet-header-h);
   cursor: col-resize;
   touch-action: none;
   user-select: none;
@@ -2733,10 +2860,11 @@ a.zf-card:focus-visible {
 
 .zf-sheet-resizer-pill {
   width: 3px;
-  height: 36px;
+  height: 40px;
   border-radius: var(--zf-radius-pill);
   background: var(--zf-border-strong);
   opacity: 0;
+  transform: scaleY(0.65);
   transition: opacity var(--zf-duration-fast) var(--zf-ease),
     background-color var(--zf-duration-fast) var(--zf-ease),
     transform var(--zf-duration-fast) var(--zf-ease);
@@ -2746,18 +2874,19 @@ a.zf-card:focus-visible {
 .zf-sheet-resizer:focus-visible .zf-sheet-resizer-pill,
 .zf-sheet-resizer.is-active .zf-sheet-resizer-pill {
   opacity: 1;
+  transform: none;
 }
 
 .zf-sheet-resizer.is-active .zf-sheet-resizer-pill {
   background: var(--zf-accent);
-  transform: scaleY(1.2);
+  transform: scaleY(1.15);
 }
 
-/* Windows / Linux 右上角极简悬置窗口控制按钮（不占用顶部独立菜单行） */
+/* Windows / Linux 右上角极简悬置窗口控制按钮（位于 44px 底座标题行右端） */
 .zf-window-controls-overlay {
   position: fixed;
-  top: 14px;
-  right: 14px;
+  top: 6px;
+  right: 8px;
   z-index: 50;
   display: inline-flex;
   align-items: center;

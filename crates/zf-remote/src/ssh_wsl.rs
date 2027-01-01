@@ -514,13 +514,13 @@ fn build_remote_shell_command_opts(
             let base_args = build_ssh_base_args(host, data_dir, compress)?;
             let destination = ssh_destination(host)?;
             let mut cmd = Command::new("ssh");
+            #[cfg(windows)]
+            cmd.creation_flags(zf_vault::proc::CREATE_NO_WINDOW);
             cmd.arg("-T");
             cmd.args(base_args);
             cmd.arg("--");
             cmd.arg(destination);
             cmd.arg(format!("sh -lc {}", posix_shell_quote(&normalized_script)));
-            #[cfg(windows)]
-            cmd.creation_flags(zf_vault::proc::CREATE_NO_WINDOW);
             Ok(cmd)
         }
         HostKind::Wsl => {
@@ -544,6 +544,8 @@ fn build_remote_shell_command_opts(
                 }
 
                 let mut cmd = Command::new("wsl.exe");
+                // 尽早设置 CREATE_NO_WINDOW，防止 Windows Release 下弹出黑框
+                cmd.creation_flags(zf_vault::proc::CREATE_NO_WINDOW);
                 cmd.args(["-d", distro]);
                 if let Some(user) = host
                     .wsl_user
@@ -557,7 +559,6 @@ fn build_remote_shell_command_opts(
                 // 必须使用 `--exec`（而非 `--`），避免 WSL 先经过默认登录 Shell 二次展开 `$VAR`
                 cmd.args(["--exec", "sh", "-lc", &normalized_script]);
                 cmd.env("WSL_UTF8", "1");
-                cmd.creation_flags(zf_vault::proc::CREATE_NO_WINDOW);
                 Ok(cmd)
             }
         }
@@ -592,6 +593,7 @@ pub async fn close_control_master(host: &HostRecord, data_dir: &Path) {
         let Ok(destination) = ssh_destination(host) else {
             return;
         };
+        // 仅非 Windows 平台编译执行（cfg(not(windows)) / #[cfg(unix)]）
         let mut cmd = Command::new("ssh");
         cmd.arg("-S")
             .arg(&sock)

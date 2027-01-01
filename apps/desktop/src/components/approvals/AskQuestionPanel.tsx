@@ -220,7 +220,7 @@ function serializeDrafts(
 }
 
 /**
- * Claude Code 风格结构化提问面板（共享于会话页 InlineApprovalDock 与决策收件箱 ApprovalCenterView）。
+ * 结构化提问面板（共享于会话页 InlineApprovalDock 与收件箱 ApprovalCenterView）。
  * 支持 1-4 题横向切换、1..N 数字键快捷选择、选项说明与可选 ASCII/代码对比预览、以及自动内置“其他”自由输入。
  */
 export function AskQuestionPanel({

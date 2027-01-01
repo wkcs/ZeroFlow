@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     hooks_json TEXT NOT NULL DEFAULT '[]',
     cli_tools_json TEXT NOT NULL DEFAULT '["zf"]',
     env_json TEXT NOT NULL DEFAULT '{}',
+    worktree_config_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
 
@@ -122,6 +123,10 @@ CREATE TABLE IF NOT EXISTS flows (
     active_node_key TEXT,
     total_reworks INTEGER NOT NULL DEFAULT 0,
     total_human_turns INTEGER NOT NULL DEFAULT 0,
+    worktree_path TEXT,
+    worktree_branch TEXT,
+    worktree_base TEXT,
+    worktree_state TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
@@ -786,5 +791,15 @@ CREATE TABLE IF NOT EXISTS plugin_configs (
     config_json TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (plugin_origin, plugin_name)
+);
+
+-- ============================================================
+-- 全局应用级设置 KV 表（例如 worktree_global_settings）
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 "#;

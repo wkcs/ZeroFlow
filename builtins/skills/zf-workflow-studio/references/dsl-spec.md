@@ -30,7 +30,7 @@
 | `kind` | enum | `start` / `end` / `task`（默认） / `workflow`（嵌套子流程） |
 | `dynamic` | bool | 是否启用动态并行裂化 |
 | `depends_on` | string[] | 显式前置依赖节点 ID |
-| `outputs` | array | 输出端口列表：`[{ id, label, kind }]`，`kind` 为 `next` / `error` / `end` / `branch` |
+| `outputs` | array | 输出端口列表：`[{ id, label, kind }]`，`kind` 仅 `next`（常规正向流转/多分支）或 `error`（异常/返工回退） |
 | `workflow` | object | 当 `kind: workflow` 时的子流程定义：`{ orchestrator?, nodes[], edges[] }` |
 | `when` | string | 可选执行条件表达式 |
 | `agent` | string | 绑定的 Agent ID（默认 `zf.core/worker`） |

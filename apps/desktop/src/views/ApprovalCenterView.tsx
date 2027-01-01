@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   CheckCircle2,
+  CheckSquare,
   FastForward,
   GitBranch,
   MessageSquare,
@@ -13,6 +14,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import { GhostPlanGateEditor } from "../components/flow/GhostPlanGateEditor";
 import {
   AskQuestionPanel,
@@ -80,7 +82,7 @@ interface Props {
     nodeKey: string,
     hostId?: HostId
   ) => void;
-  /** 从其他页面（如运行态势）跳转进入时显示返回按钮 */
+  /** 从其他页面（如总览）跳转进入时显示返回按钮 */
   onBack?: () => void;
   backLabel?: string;
 }
@@ -187,8 +189,9 @@ export function ApprovalCenterView({
   onRefresh,
   onJumpToFlowNode,
   onBack,
-  backLabel = "返回运行态势",
+  backLabel = "返回总览",
 }: Props) {
+  const { t } = useI18n();
   const { hosts, statuses, runtimeConfigsByHost, loaded: hostsLoaded } = useHostStore();
   const hasRemoteHosts = hosts.length > 0;
 
@@ -204,7 +207,6 @@ export function ApprovalCenterView({
   const [fedLoading, setFedLoading] = useState(false);
   const fedReqSeqRef = useRef(0);
   const hasLoadedFedRef = useRef(false);
-
   const [filter, setFilter] = useState<"all" | "pending" | "resolved">("pending");
   const [kindFilter, setKindFilter] = useState<string>("all");
   const [hostFilter, setHostFilter] = useState<string>("all");
@@ -625,24 +627,25 @@ export function ApprovalCenterView({
   const pendingTotal = scopedApprovals.filter((e) => e.item.status === "pending").length;
 
   return (
-    <Sheet className="zf-approval-sheet" ariaLabel="决策收件箱">
+    <Sheet className="zf-approval-sheet" ariaLabel={t("nav.approvals")}>
       <SheetHeader
         leadingSlot={leadingSlot}
         reserveWindowControls
         left={
-          <>
+          <div className="zf-head-identity" data-tauri-drag-region>
             {onBack && (
               <Button variant="ghost" size="sm" onClick={onBack}>
                 <ArrowLeft size={14} strokeWidth={1.5} /> {backLabel}
               </Button>
             )}
-            <span className="zf-sheet-header-title">决策收件箱</span>
+            <CheckSquare size={15} strokeWidth={1.5} className="zf-head-identity-icon" />
+            <span className="zf-sheet-header-title">{t("nav.approvals")}</span>
             {pendingTotal > 0 && (
               <Badge variant="warn" className="zf-tabular">
                 {pendingTotal} 待处理
               </Badge>
             )}
-          </>
+          </div>
         }
         right={
           <>

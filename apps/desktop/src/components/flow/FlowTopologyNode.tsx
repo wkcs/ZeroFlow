@@ -57,11 +57,11 @@ export interface FlowTopologyNodeData extends Record<string, unknown> {
 
 export type FlowTopologyNodeType = Node<FlowTopologyNodeData, "flowNode">;
 
-const PORT_TONE_CLASS: Record<string, string> = {
+import { normalizeOutputKind } from "../studio/studioModel";
+
+const PORT_TONE_CLASS: Record<"next" | "error", string> = {
   next: "is-next",
   error: "is-error",
-  end: "is-end",
-  branch: "is-branch",
 };
 
 function isWaitingStatus(status: string): boolean {
@@ -421,7 +421,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
 
       <div className="zf-studio-ports-row">
         {outputs.map((port) => {
-          const tone = PORT_TONE_CLASS[port.kind] ?? "is-next";
+          const tone = PORT_TONE_CLASS[normalizeOutputKind(port.kind)];
           return (
             <div
               key={port.id}

@@ -11,6 +11,7 @@ members = [
     "crates/zf-market",
     "crates/zf-orchestrator",
     "crates/zf-bot",
+    "crates/zf-usage",
     "crates/zf-workbench",
     "crates/zf-remote",
     "apps/desktop/src-tauri",
@@ -33,7 +34,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 # 本项目采用 MITNC-1.0（MIT + NO CLAUDE License），完整条款见根目录 LICENSE
 license-file = "LICENSE"
@@ -95,6 +96,7 @@ zf-engine = { path = "crates/zf-engine" }
 zf-market = { path = "crates/zf-market" }
 zf-orchestrator = { path = "crates/zf-orchestrator" }
 zf-bot = { path = "crates/zf-bot" }
+zf-usage = { path = "crates/zf-usage" }
 zf-workbench = { path = "crates/zf-workbench" }
 zf-remote = { path = "crates/zf-remote" }
 zf-hook-builtin = { path = "plugins/zf-hook-builtin" }

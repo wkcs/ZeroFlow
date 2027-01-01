@@ -66,7 +66,6 @@ import {
   SheetHeader,
   Tabs,
   toast,
-  useWindowDragHandlers,
 } from "../components/ui";
 import { useI18n } from "../i18n";
 import { getSessionDisplayTitle } from "../utils/sessionTitle";
@@ -337,7 +336,6 @@ export function MarketView({
   const { t } = useI18n();
   const { hosts, statuses } = useHostStore();
   const hasRemoteHosts = hosts.length > 0;
-  const dragHandlers = useWindowDragHandlers();
   const [section, setSection] = useState<AssetsSection>(initialSection);
 
   // 工作流跨机推送弹窗状态
@@ -853,19 +851,28 @@ export function MarketView({
   const activeNavItem = navItems.find((item) => item.value === section) ?? navItems[0];
 
   return (
-    <Sheet className="zf-rail-sheet" ariaLabel={t("nav.market")}>
-      <aside className="zf-view-rail" aria-label="资产中心分类">
-        <div
-          className="zf-view-rail-head"
-          data-tauri-drag-region
-          onMouseDown={dragHandlers.onMouseDown}
-        >
-          {leadingSlot}
-          <span className="zf-view-rail-title">{t("nav.market")}</span>
-        </div>
-        <div className="zf-view-rail-body">
+    <Sheet className="zf-market-sheet" ariaLabel={t("nav.market")}>
+      <SheetHeader
+        leadingSlot={leadingSlot}
+        reserveWindowControls
+        left={
+          <div className="zf-head-identity" data-tauri-drag-region>
+            <Layers size={15} strokeWidth={1.5} className="zf-head-identity-icon" />
+            <span className="zf-sheet-header-title">{t("nav.market")}</span>
+            {activeNavItem.count && (
+              <span className="zf-sheet-header-subtitle zf-tabular">
+                {activeNavItem.label} · {activeNavItem.count} 项
+              </span>
+            )}
+          </div>
+        }
+      />
+
+      {/* 纸页顶部的无边框分段导航条：彻底去除纸内左竖轨十字交叉线 */}
+      <div className="zf-subnav-bar is-full">
+        <div className="zf-subnav-inner-full">
           <Tabs<AssetsSection>
-            orientation="vertical"
+            variant="quiet"
             ariaLabel="资产中心分类"
             value={section}
             onChange={(next) => {
@@ -875,16 +882,9 @@ export function MarketView({
             items={navItems}
           />
         </div>
-      </aside>
+      </div>
 
-      <div className="zf-rail-main">
-        <SheetHeader
-          reserveWindowControls
-          title={activeNavItem.label}
-          subtitle={activeNavItem.count ? `${activeNavItem.count} 项` : undefined}
-        />
-
-        <div className="zf-rail-content">
+      <div className="zf-market-content">
         {section === "workflows" && (
           <div className={`zf-market-split ${resizingSplit ? "is-resizing" : ""}`.trim()}>
             <AssetListPane
@@ -1397,8 +1397,6 @@ export function MarketView({
           </Field>
         </div>
       </Modal>
-
-      </div>
     </Sheet>
   );
 }

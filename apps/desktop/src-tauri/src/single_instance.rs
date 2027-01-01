@@ -47,6 +47,7 @@ pub fn desktop_instance_endpoint(data_dir: &Path) -> String {
 
 /// 持有桌面单实例 IPC 监听生命周期；退出时自动清理 Unix socket 文件。
 pub struct SingleInstanceGuard {
+    #[cfg_attr(windows, allow(dead_code))]
     endpoint: String,
     shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
 }

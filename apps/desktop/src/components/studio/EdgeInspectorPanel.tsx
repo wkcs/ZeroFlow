@@ -3,6 +3,7 @@ import { Badge, Button, Field, Input, Select } from "../ui";
 import {
   defaultOutputsForKind,
   inferNodeKind,
+  normalizeOutputKind,
   type StudioEdgeData,
   type StudioNodeData,
 } from "./studioModel";
@@ -66,7 +67,8 @@ export function EdgeInspectorPanel({
             >
               {sourceOutputs.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.label || p.id} · {p.kind}
+                  {p.label || p.id} ·{" "}
+                  {normalizeOutputKind(p.kind) === "error" ? "异常回退" : "常规流转"}
                 </option>
               ))}
             </Select>

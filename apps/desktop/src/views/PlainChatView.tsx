@@ -14,6 +14,10 @@ import { WorkspaceFileTreePane } from "../components/browser/WorkspaceFileTreePa
 import { WorkspaceFileViewerPane } from "../components/browser/WorkspaceFileViewerPane";
 import { WorkspaceTerminalPane } from "../components/browser/WorkspaceTerminalPane";
 import { PluginSlotHost } from "../components/plugins";
+import {
+  WorktreeSessionBadge,
+  WorktreeSessionBanner,
+} from "../components/worktree/WorktreeSessionBadge";
 import { ChatComposer } from "../components/chat/ChatComposer";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
 import {
@@ -87,6 +91,8 @@ interface Props {
   onOpenSettings?: () => void;
   onOpenRemoteSettings?: () => void;
   onOpenApprovals?: () => void;
+  /** 会话绑定的 Worktree 状态或目录发生变更时通知外层刷新侧栏与列表 */
+  onWorktreeChanged?: () => void;
 }
 
 const RIGHT_PANE_WIDTH_STORAGE_KEY = "zeroflow.plainChat.browserWidth.v1";
@@ -116,6 +122,7 @@ export function PlainChatView({
   onOpenSettings,
   onOpenRemoteSettings,
   onOpenApprovals,
+  onWorktreeChanged,
 }: Props) {
   const sessionKey = useMemo(() => makeFlowSessionKey(hostId, flowId), [hostId, flowId]);
   const hostApi = useMemo(() => api.forHost(hostId), [hostId]);
@@ -292,9 +299,15 @@ export function PlainChatView({
       }
     );
 
+    const unlistenWorktree = subscribeHostEvent("zeroflow://worktree-updated", (envelope) => {
+      if (envelope.host_id !== hostId) return;
+      void loadAll();
+    });
+
     return () => {
       unlistenFlow();
       unlistenApproval();
+      unlistenWorktree();
     };
   }, [hostId, flowId, loadAll]);
 
@@ -722,7 +735,17 @@ export function PlainChatView({
     }
   };
 
-  const title = useMemo(() => getSessionDisplayTitle(flow), [flow]);
+  const activeFlowRecord = detail?.flow ?? flow;
+  const effectiveRootPath = useMemo(() => {
+    const wtPath = activeFlowRecord.worktree_path;
+    const wtState = activeFlowRecord.worktree_state;
+    if (wtPath && wtState !== "removed" && wtState !== "missing") {
+      return wtPath;
+    }
+    return activeWorkspace?.root_path ?? "";
+  }, [activeFlowRecord.worktree_path, activeFlowRecord.worktree_state, activeWorkspace?.root_path]);
+
+  const title = useMemo(() => getSessionDisplayTitle(activeFlowRecord), [activeFlowRecord]);
   const runtimeLabel = runtimeChoice
     ? resolveRuntimeDisplayName(runtimeConfigs, runtimeChoice)
     : "";
@@ -750,9 +773,9 @@ export function PlainChatView({
       case "files":
         return (
           <WorkspaceFileTreePane
-            key={`${hostId}::${activeWorkspace?.root_path ?? "empty"}`}
+            key={`${hostId}::${effectiveRootPath || "empty"}`}
             hostId={hostId}
-            rootPath={activeWorkspace?.root_path ?? ""}
+            rootPath={effectiveRootPath}
             workspaceName={activeWorkspace?.name ?? "workspace"}
             activeFilePath={
               browser.browserTabs.find((t) => t.id === browser.activeBrowserTabId)?.filePath ?? null
@@ -763,6 +786,7 @@ export function PlainChatView({
       case "file":
         return (
           <WorkspaceFileViewerPane
+            key={`${hostId}::${tabItem.filePath ?? ""}::${effectiveRootPath}`}
             hostId={hostId}
             filePath={tabItem.filePath ?? ""}
             relPath={tabItem.relPath ?? tabItem.title}
@@ -772,9 +796,10 @@ export function PlainChatView({
       case "terminal":
         return (
           <WorkspaceTerminalPane
+            key={`${tabItem.sessionId ?? `term:${hostId}:${flowId}:1`}::${effectiveRootPath}`}
             hostId={hostId}
             sessionId={tabItem.sessionId ?? `term:${hostId}:${flowId}:1`}
-            initialCwd={activeWorkspace?.root_path ?? ""}
+            initialCwd={effectiveRootPath}
             isActive={isVisible && browser.browserOpen && tabActive}
             onNewTerminal={browser.addTerminalTab}
           />
@@ -811,7 +836,7 @@ export function PlainChatView({
         return (
           <BrowserNewTabPane
             hostId={hostId}
-            rootPath={activeWorkspace?.root_path ?? ""}
+            rootPath={effectiveRootPath}
             artifactCount={0}
             coreTabKinds={["files", "terminal"]}
             pluginDrawerSlots={pluginDrawerSlots}
@@ -864,6 +889,14 @@ export function PlainChatView({
                     {title}
                   </strong>
                   <Badge variant="neutral">普通对话</Badge>
+                  <WorktreeSessionBadge
+                    workspaceId={workspaceId}
+                    flow={activeFlowRecord}
+                    onWorktreeChanged={() => {
+                      void loadAll();
+                      onWorktreeChanged?.();
+                    }}
+                  />
                   {isBusy ? (
                     <StatusBadge status="running" />
                   ) : (
@@ -879,7 +912,7 @@ export function PlainChatView({
                 {activeWorkspace?.name ? (
                   <span
                     className="zf-text-xs zf-text-muted zf-truncate"
-                    title={`工作目录：${activeWorkspace.root_path}`}
+                    title={`工作目录：${effectiveRootPath || activeWorkspace.root_path}`}
                     data-tauri-drag-region
                   >
                     {activeWorkspace.name}
@@ -902,6 +935,15 @@ export function PlainChatView({
           </SheetHeader>
           <HostConnectionBanner hostId={hostId} onOpenRemoteSettings={onOpenRemoteSettings} />
           <div className="zf-flow-chat-body">
+            <WorktreeSessionBanner
+              workspaceId={workspaceId}
+              flow={activeFlowRecord}
+              onFlowUpdated={(updated) => {
+                setDetail((prev) => (prev ? { ...prev, flow: updated } : prev));
+                onWorktreeChanged?.();
+                void loadAll();
+              }}
+            />
             <MessagesTimeline
               items={displayedMessages}
               liveTurn={liveTurn}

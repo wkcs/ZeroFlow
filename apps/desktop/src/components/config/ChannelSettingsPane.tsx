@@ -633,7 +633,7 @@ export function ChannelSettingsPane({
         />
         <PanelBody style={{ gap: 8 }}>
           <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-            在此统一管理全局 IM 通道账号（密钥由 ZeroFlow 内置保险箱加密托管）；每个全局账号最多绑定一个助手用于双向对话，同时可被「运维与度量 → IM 告警通知」直接复用发送通知。
+            在此统一管理全局 IM 通道账号（密钥由 ZeroFlow 内置保险箱加密托管）；每个全局账号最多绑定一个助手用于双向对话，同时可被「设置 → 告警通知」直接复用发送通知。
           </div>
           {accounts.length === 0 ? (
             <EmptyState

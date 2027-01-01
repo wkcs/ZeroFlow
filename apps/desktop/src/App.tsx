@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { exit } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { open } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
-  AlertTriangle,
   Archive,
   ArchiveRestore,
   Blocks,
@@ -12,9 +10,7 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
-  Command,
   Copy,
-  Folder,
   FolderOpen,
   FolderPlus,
   HeartPulse,
@@ -22,8 +18,6 @@ import {
   MessageSquarePlus,
   PanelLeftClose,
   PanelLeftOpen,
-  Play,
-  Plug,
   Plus,
   Puzzle,
   RefreshCw,
@@ -73,19 +67,22 @@ import {
 } from "./components/studio/studioCopilotStore";
 import type { AgentStreamDeltaPayload } from "./components/chat/chatTypes";
 import type { RoomStreamDeltaPayload } from "./types";
-import { AboutModal } from "./components/AboutModal";
-import { CommandPalette } from "./components/CommandPalette";
 import {
   ContextMenuProvider,
   attachContextMenu,
   copyTextWithFeedback,
 } from "./components/context-menu";
-import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
-import { SettingsModal } from "./components/SettingsModal";
 import { FlowEdgeMarkerDefs } from "./components/studio/FlowEdgeMarkerDefs";
-import { WorkspaceConfigModal } from "./components/WorkspaceConfigModal";
+import { AppModals } from "./components/layout/AppModals";
+import { SidebarHostGroups } from "./components/layout/SidebarHostGroups";
+import { SidebarProjectBlock } from "./components/layout/SidebarProjectBlock";
 import {
-  FlowLaunchForm,
+  type WorkspaceConfigTab,
+} from "./components/WorkspaceConfigModal";
+import {
+  type RemoveWorktreeTarget,
+} from "./components/worktree/RemoveWorktreeDialog";
+import {
   applyOrchestrationModeOverride,
   buildDefaultInputValues,
   extractWorkflowInputs,
@@ -95,31 +92,16 @@ import {
 } from "./components/flow/FlowLaunchForm";
 import { HostQuickPopover } from "./components/remote/HostQuickPopover";
 import {
-  HostKindIcon,
-  isHostPhaseBusy,
-  resolveHostPhaseTone,
-} from "./components/remote/HostScopeBar";
-import { RemoteConnectModal } from "./components/remote/RemoteConnectModal";
-import { RemotePathPickerModal } from "./components/remote/RemotePathPickerModal";
-import {
   Badge,
-  BrandMark,
   Button,
   Card,
   Checkbox,
   EmptyState,
-  Field,
   Input,
-  Kbd,
-  Modal,
-  NoticeBanner,
-  SegmentedControl,
-  Select,
   Sheet,
   SheetHeader,
   ToastHost,
   WindowControls,
-  resolveFlowDisplayStatus,
   toast,
   useEllipsisScroll,
   useWindowDragHandlers,
@@ -150,6 +132,7 @@ import {
   type MarketEntry,
   type PluginDescriptor,
   type RuntimeView,
+  type SessionWorktreeLaunchOption,
   type SharedMcpServer,
   type SharedSkill,
   type WindowContext,
@@ -161,7 +144,7 @@ import { ControlTowerView } from "./views/ControlTowerView";
 import { FlowDetailView } from "./views/FlowDetailView";
 import { PlainChatView } from "./views/PlainChatView";
 import { MarketView, type AssetsSection } from "./views/MarketView";
-import { OpsConsoleView } from "./views/OpsConsoleView";
+import { OpsConsoleView, type OpsSection } from "./views/OpsConsoleView";
 import type { SettingsSection } from "./views/SettingsView";
 import {
   WorkflowStudioView,
@@ -283,6 +266,39 @@ function statusDotClass(status: string): string | null {
   }
 }
 
+/** 缩短侧栏会话行中的 Worktree 分支名展示，完整分支与路径通过 tooltip 展示 */
+function shortenWorktreeBranch(branch: string, maxLen = 22): string {
+  const clean = branch.trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+/** 从工作流启动表单输入中提取首个可读描述，用于新建 Worktree 分支模板实时预览 */
+function extractLaunchHintText(inputs: Record<string, unknown>): string {
+  const preferredKeys = [
+    "task",
+    "requirement",
+    "prompt",
+    "goal",
+    "title",
+    "description",
+    "topic",
+    "issue",
+  ];
+  for (const key of preferredKeys) {
+    const val = inputs[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  for (const val of Object.values(inputs)) {
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return "";
+}
+
 export function App() {
   const { t, formatRelativeTime } = useI18n();
   const { resolvedMode, setMode } = useTheme();
@@ -299,9 +315,11 @@ export function App() {
   const [connectingHostId, setConnectingHostId] = useState<HostId | null>(null);
 
   const [tab, setTab] = useState<Tab>("tower");
-  // 记录是否从运行态势卡片跳转至决策收件箱，用于展示返回入口
+  // 记录是否从总览卡片跳转至收件箱，用于展示返回入口
   const [approvalsReturnToTower, setApprovalsReturnToTower] = useState(false);
   const [marketSection, setMarketSection] = useState<AssetsSection>("workflows");
+  const [opsInitialSection, setOpsInitialSection] = useState<OpsSection>("health");
+  const [opsSectionNonce, setOpsSectionNonce] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("appearance");
   const [isMacFullscreen, setIsMacFullscreen] = useState(false);
@@ -387,7 +405,7 @@ export function App() {
   tabRef.current = tab;
   studioDirtyRef.current = studioDirty;
 
-  // 离开决策收件箱时自动清除返回标记，避免从侧栏重新进入后仍残留返回按钮
+  // 离开收件箱时自动清除返回标记，避免从侧栏重新进入后仍残留返回按钮
   useEffect(() => {
     if (tab !== "approvals" && approvalsReturnToTower) {
       setApprovalsReturnToTower(false);
@@ -509,10 +527,14 @@ export function App() {
   const [wsModalOpen, setWsModalOpen] = useState(false);
   const [newWsHostId, setNewWsHostId] = useState<HostId>(LOCAL_HOST_ID);
   const [configWsTarget, setConfigWsTarget] = useState<HostWorkspaceItem | null>(null);
+  const [configWsInitialTab, setConfigWsInitialTab] =
+    useState<WorkspaceConfigTab>("general");
+  // 项目 Worktree 配置保存后递增，促使新建会话选择器实时刷新配置摘要与模板预览
+  const [worktreeConfigRevision, setWorktreeConfigRevision] = useState(0);
   const [newWsName, setNewWsName] = useState("");
   const [newWsPath, setNewWsPath] = useState("");
 
-  // New Session Modal (v4.0 动态解析 inputs Schema)
+  // New Session Modal (v4.0 动态解析 inputs Schema + 会话级 Worktree 选择)
   const [newSessionTarget, setNewSessionTarget] = useState<{
     hostId: HostId;
     workspaceId: string;
@@ -528,6 +550,24 @@ export function App() {
   const [creatingSession, setCreatingSession] = useState(false);
   // 新建会话模式：`workflow` 选择市场工作流资产；`chat` 为非工作流模式的普通对话（直接透传原生 Runtime）
   const [newSessionMode, setNewSessionMode] = useState<"workflow" | "chat">("workflow");
+  const [newSessionWorktree, setNewSessionWorktree] =
+    useState<SessionWorktreeLaunchOption>({ mode: "main" });
+
+  // 全局共享的 Worktree 删除前安全体检弹窗目标（归档/删除会话联动触发）
+  const [removeWorktreeTarget, setRemoveWorktreeTarget] =
+    useState<RemoveWorktreeTarget | null>(null);
+
+  const openWorkspaceConfig = useCallback(
+    (
+      hostId: HostId,
+      ws: WorkspaceRecord,
+      initialTab: WorkspaceConfigTab = "general"
+    ) => {
+      setConfigWsInitialTab(initialTab);
+      setConfigWsTarget({ hostId, workspace: ws });
+    },
+    []
+  );
 
   // Delete Session Confirmation Modal
   const [deleteFlowTarget, setDeleteFlowTarget] = useState<{
@@ -580,7 +620,11 @@ export function App() {
           runWithStudioGuard(() => setTab("approvals"));
           break;
         case "menu:nav-ops":
-          runWithStudioGuard(() => setTab("ops"));
+          runWithStudioGuard(() => {
+            setOpsInitialSection("health");
+            setOpsSectionNonce((prev) => prev + 1);
+            setTab("ops");
+          });
           break;
         case "menu:nav-studio":
           setTab("studio");
@@ -1239,6 +1283,35 @@ export function App() {
       })
     );
 
+    // 订阅 Worktree 变更与 Setup 更新事件（统一走单实例 host-event 信封，实时同步侧栏分支微标）
+    cleanups.push(
+      subscribeHostEvent("zeroflow://worktree-updated", (envelope) => {
+        if (!active) return;
+        const targetHost = envelope.host_id;
+        if (targetHost === "*") {
+          void refreshFederatedWorkspaces();
+          void refreshFlowOverviews();
+          return;
+        }
+        void refreshWorkspacesForHost(targetHost);
+        if (targetHost === LOCAL_HOST_ID) {
+          void refreshFlowOverviews();
+        }
+      })
+    );
+
+    cleanups.push(
+      subscribeHostEvent("zeroflow://worktree-setup-updated", (envelope) => {
+        if (!active) return;
+        const targetHost = envelope.host_id;
+        if (targetHost === "*") {
+          void refreshFederatedWorkspaces();
+          return;
+        }
+        void refreshWorkspacesForHost(targetHost);
+      })
+    );
+
     // 顶层全局订阅流式增量：按 env.host_id 分组批处理，彻底隔离多机同名 flowId 且防止本机双倍追加
     const pendingDeltasByHost = new Map<HostId, AgentStreamDeltaPayload[]>();
     let deltaRafId: number | null = null;
@@ -1546,9 +1619,12 @@ export function App() {
     yamlStr: string,
     inputs: Record<string, unknown>,
     flowId?: string,
-    targetHostId: HostId = LOCAL_HOST_ID
+    targetHostId: HostId = LOCAL_HOST_ID,
+    worktree?: SessionWorktreeLaunchOption | null
   ) => {
-    const created = await api.forHost(targetHostId).startFlow(targetWsId, yamlStr, inputs, flowId);
+    const created = await api
+      .forHost(targetHostId)
+      .startFlow(targetWsId, yamlStr, inputs, flowId, worktree ?? null);
     await refreshProjectFlows(targetHostId, targetWsId);
     if (targetHostId === LOCAL_HOST_ID) {
       void refreshFlowOverviews();
@@ -1568,17 +1644,26 @@ export function App() {
     inputs: Record<string, unknown>,
     flowId?: string,
     orchestrationModeOverride?: string,
-    targetHostId: HostId = LOCAL_HOST_ID
+    targetHostId: HostId = LOCAL_HOST_ID,
+    worktree?: SessionWorktreeLaunchOption | null
   ) => {
     const rawYaml = await api.marketGetYaml(marketId, version);
     const yamlStr = applyOrchestrationModeOverride(rawYaml, orchestrationModeOverride);
-    await handleStartFromYaml(targetWsId, yamlStr, inputs, flowId, targetHostId);
+    await handleStartFromYaml(
+      targetWsId,
+      yamlStr,
+      inputs,
+      flowId,
+      targetHostId,
+      worktree ?? null
+    );
   };
 
   const openNewSessionModal = (
     hostId: HostId,
     wsId: string,
-    mode: "workflow" | "chat" = "workflow"
+    mode: "workflow" | "chat" = "workflow",
+    presetWorktree?: SessionWorktreeLaunchOption
   ) => {
     runWithStudioGuard(() => {
       if (
@@ -1589,6 +1674,7 @@ export function App() {
       }
       setNewSessionInvalidKeys([]);
       setNewSessionMode(mode);
+      setNewSessionWorktree(presetWorktree ?? { mode: "main" });
       setNewSessionTarget({ hostId, workspaceId: wsId });
     });
   };
@@ -1604,6 +1690,10 @@ export function App() {
       toast.warn("工作流配置加载中，请稍候再试");
       return;
     }
+    if (newSessionWorktree.mode === "existing" && !newSessionWorktree.existing_path) {
+      toast.warn("请选择要复用的已有 Worktree，或切换为新建 Worktree");
+      return;
+    }
     const fields = extractWorkflowInputs(newSessionYaml);
     const missing = findMissingRequiredInputs(fields, newSessionInputs);
     if (missing.length > 0) {
@@ -1614,6 +1704,14 @@ export function App() {
     setCreatingSession(true);
     try {
       const inputs = serializeLaunchInputs(fields, newSessionInputs);
+      const launchHint = extractLaunchHintText(newSessionInputs);
+      const worktreeOption: SessionWorktreeLaunchOption =
+        newSessionWorktree.mode === "new"
+          ? {
+              ...newSessionWorktree,
+              hint_text: newSessionWorktree.hint_text || launchHint || null,
+            }
+          : newSessionWorktree;
       await handleStartFromMarket(
         targetWsId,
         chosenEntry.id,
@@ -1621,13 +1719,15 @@ export function App() {
         inputs,
         customFlowId.trim() || undefined,
         newSessionOrchMode || undefined,
-        targetHostId
+        targetHostId,
+        worktreeOption
       );
       setNewSessionTarget(null);
       setNewSessionInputs({});
       setNewSessionInvalidKeys([]);
       setCustomFlowId("");
       setNewSessionOrchMode("");
+      setNewSessionWorktree({ mode: "main" });
       toast.ok("已启动工程工作流");
     } catch (e) {
       toast.err(String(e));
@@ -1636,12 +1736,22 @@ export function App() {
     }
   };
 
-  // 创建非工作流模式的普通对话会话：严格按目标 hostId 创建空会话
-  const handleCreatePlainChat = async (hostId: HostId, wsId: string) => {
+  // 创建非工作流模式的普通对话会话：严格按目标 hostId 创建并支持可选 Worktree 隔离目录
+  const handleCreatePlainChat = async (
+    hostId: HostId,
+    wsId: string,
+    worktreeOption?: SessionWorktreeLaunchOption | null
+  ) => {
     if (!wsId) return;
+    if (worktreeOption?.mode === "existing" && !worktreeOption.existing_path) {
+      toast.warn("请选择要复用的已有 Worktree，或切换为新建 Worktree");
+      return;
+    }
     setCreatingSession(true);
     try {
-      const created = await api.forHost(hostId).startPlainChat(wsId);
+      const created = await api
+        .forHost(hostId)
+        .startPlainChat(wsId, undefined, undefined, worktreeOption ?? null);
       await refreshProjectFlows(hostId, wsId);
       if (hostId === LOCAL_HOST_ID) {
         void refreshFlowOverviews();
@@ -1653,6 +1763,7 @@ export function App() {
       setCollapsedProjects((prev) => ({ ...prev, [makeWsKey(hostId, wsId)]: false }));
       setTab("flow");
       setNewSessionTarget(null);
+      setNewSessionWorktree({ mode: "main" });
       toast.ok("已创建普通对话");
     } catch (e) {
       toast.err(String(e));
@@ -1661,6 +1772,48 @@ export function App() {
     }
   };
 
+  /**
+   * 会话归档或删除后，若其绑定了独立活跃 Worktree：
+   * - 检查同项目是否还有其他会话共用同一路径；有则温和提示自动保留
+   * - 无其他会话共用时，拉起全局安全删除体检弹窗，由用户明确决定是否移除目录与分支
+   */
+  const promptWorktreeCleanupAfterSessionAction = useCallback(
+    (
+      hostId: HostId,
+      wsId: string,
+      flow: FlowRecord,
+      actionLabel: "归档" | "删除",
+      latestProjectFlows: FlowRecord[]
+    ) => {
+      if (hostId !== LOCAL_HOST_ID) return;
+      if (!flow.worktree_path || flow.worktree_state === "removed") return;
+      const otherShared = latestProjectFlows.filter((f) => {
+        if (f.flow_id === flow.flow_id) return false;
+        if (f.worktree_path !== flow.worktree_path) return false;
+        if (f.worktree_state === "removed") return false;
+        // 归档操作仅将未归档的其他会话视为仍在活跃使用该工作树
+        if (actionLabel === "归档" && f.status === "archived") return false;
+        return true;
+      });
+      if (otherShared.length > 0) {
+        toast.info(
+          `该 Worktree 仍被 ${otherShared.length} 个其他会话使用，已自动保留`,
+          3200
+        );
+        return;
+      }
+      setRemoveWorktreeTarget({
+        workspaceId: wsId,
+        worktreePath: flow.worktree_path,
+        branch: flow.worktree_branch ?? undefined,
+        title: `${actionLabel}会话后的 Worktree 清理`,
+        description: `会话「${getSessionDisplayTitle(flow)}」已${actionLabel}，可确认是否一并清理绑定的独立 Worktree`,
+        excludeFlowId: flow.flow_id,
+      });
+    },
+    []
+  );
+
   const handleToggleArchiveSession = async (
     hostId: HostId,
     wsId: string,
@@ -1668,14 +1821,18 @@ export function App() {
   ) => {
     const hostApi = api.forHost(hostId);
     try {
-      if (flow.status === "archived") {
-        await hostApi.unarchiveFlow(wsId, flow.flow_id);
-        toast.ok("已取消归档");
-      } else {
+      const archiving = flow.status !== "archived";
+      if (archiving) {
         await hostApi.archiveFlow(wsId, flow.flow_id);
         toast.ok("已归档会话");
+      } else {
+        await hostApi.unarchiveFlow(wsId, flow.flow_id);
+        toast.ok("已取消归档");
       }
-      await refreshProjectFlows(hostId, wsId);
+      const updated = await refreshProjectFlows(hostId, wsId);
+      if (archiving) {
+        promptWorktreeCleanupAfterSessionAction(hostId, wsId, flow, "归档", updated);
+      }
     } catch (e) {
       toast.err(String(e));
     }
@@ -1696,6 +1853,7 @@ export function App() {
       }
       closeDeleteFlowModal();
       toast.ok("已删除会话");
+      promptWorktreeCleanupAfterSessionAction(hostId, workspaceId, flow, "删除", updated);
     } catch (e) {
       toast.err(String(e));
       closeDeleteFlowModal();
@@ -1862,7 +2020,7 @@ export function App() {
     );
   }, [sidebarPluginSlots, activePluginSlotKey]);
 
-  // 当前选中的插件侧边栏扩展被卸载时平滑回退到运行态势，避免白屏或悬空视图
+  // 当前选中的插件侧边栏扩展被卸载时平滑回退到总览，避免白屏或悬空视图
   useEffect(() => {
     if (tab === "plugin" && !activeSidebarPluginSlot) {
       setActivePluginSlotKey(null);
@@ -1983,7 +2141,7 @@ export function App() {
               id: "project:config",
               label: t("ctx.projectConfig"),
               icon: <Settings2 size={13} strokeWidth={1.5} />,
-              onSelect: () => setConfigWsTarget({ hostId, workspace: ws }),
+              onSelect: () => openWorkspaceConfig(hostId, ws, "general"),
             },
             {
               id: "project:copy-path",
@@ -2109,17 +2267,12 @@ export function App() {
     sidebarCollapsed ? t("nav.expandSidebar") : t("nav.collapseSidebar")
   } (${formatShortcut("toggleSidebar")})`;
 
-  // 侧栏收起态时，在右侧首张 Sheet 顶部左侧呈现展开侧栏按钮，避免与 macOS 红绿灯冲突
+  // 侧栏收起态时，在右侧首张 Sheet 的外置标题行左侧注入精准避让占位，让位于固定驻留的左上角控制带
   const collapsedSidebarExpandBtn = sidebarCollapsed ? (
-    <Button
-      variant="ghost"
-      size="icon"
-      title={sidebarToggleHint}
-      aria-label={t("nav.expandSidebar")}
-      onClick={toggleSidebar}
-    >
-      <PanelLeftOpen size={15} strokeWidth={1.5} />
-    </Button>
+    <span
+      className={`zf-corner-clearance ${reserveMacTrafficLights ? "is-mac-overlay" : ""}`.trim()}
+      aria-hidden="true"
+    />
   ) : undefined;
 
   const hasRemoteHosts = hostStore.hosts.length > 0;
@@ -2131,308 +2284,51 @@ export function App() {
     newWsHostId === LOCAL_HOST_ID ||
     hostStore.statuses[newWsHostId]?.phase === "connected";
 
-  const renderProjectBlock = (hostId: HostId, ws: WorkspaceRecord) => {
-    const wsKey = makeWsKey(hostId, ws.id);
-    const isProjectActive = activeHostId === hostId && activeWsId === ws.id;
-    const isCollapsed = Boolean(collapsedProjects[wsKey]);
-    const allFlows = flowsByWsKey[wsKey] ?? [];
-    const visibleCandidates = allFlows.filter((f) => {
-      if (!showArchived && f.status === "archived") return false;
-      if (!filterNeedle) return true;
-      const title = getSessionDisplayTitle(f).toLowerCase();
-      return (
-        title.includes(filterNeedle) ||
-        f.workflow_name.toLowerCase().includes(filterNeedle) ||
-        f.flow_id.toLowerCase().includes(filterNeedle)
-      );
-    });
-
-    const showAll = Boolean(expandedMoreProjects[wsKey]) || Boolean(filterNeedle);
-    const shownFlows = showAll
-      ? visibleCandidates
-      : visibleCandidates.slice(0, DEFAULT_VISIBLE_SESSIONS);
-    const remainingCount = Math.max(0, visibleCandidates.length - shownFlows.length);
-    const hostLabel =
-      hostId === LOCAL_HOST_ID
-        ? ""
-        : `[${hostStore.hosts.find((h) => h.id === hostId)?.name ?? hostId}] `;
-
-    if (sidebarCollapsed) {
-      return (
-        <button
-          key={wsKey}
-          type="button"
-          title={`${hostLabel}${ws.name}\n${ws.root_path}`}
-          className={`zf-nav-item ${isProjectActive ? "is-active" : ""}`.trim()}
-          onContextMenu={(e) => attachProjectContextMenu(e, hostId, ws, isCollapsed, true)}
-          onClick={() => {
-            runWithStudioGuard(() => {
-              setActiveHostId(hostId);
-              setActiveWsId(ws.id);
-              const firstFlow =
-                allFlows.find((f) => f.status !== "archived") ?? allFlows[0] ?? null;
-              if (firstFlow) {
-                setActiveFlowId(firstFlow.flow_id);
-                setTab("flow");
-              }
-            });
-          }}
-        >
-          <span className="zf-nav-item-main">
-            <Folder size={15} style={{ flexShrink: 0 }} />
-          </span>
-        </button>
-      );
-    }
-
-    return (
-      <div key={wsKey} className="zf-project-block">
-        <div
-          className={`zf-project-row ${isProjectActive ? "is-active" : ""}`.trim()}
-          onContextMenu={(e) => attachProjectContextMenu(e, hostId, ws, isCollapsed, false)}
-        >
-          <button
-            type="button"
-            className="zf-project-row-main"
-            title={`${hostLabel}${ws.name}\n${ws.root_path}`}
-            onClick={() => {
-              if (!activeFlowId) {
-                setActiveHostId(hostId);
-                setActiveWsId(ws.id);
-              }
-              setCollapsedProjects((prev) => ({
-                ...prev,
-                [wsKey]: !prev[wsKey],
-              }));
-            }}
-          >
-            {isCollapsed ? (
-              <Folder size={14} className="zf-project-folder-icon" />
-            ) : (
-              <FolderOpen size={14} className="zf-project-folder-icon" />
-            )}
-            <span className="zf-project-name">{ws.name}</span>
-          </button>
-
-          <div className="zf-project-row-actions">
-            <button
-              type="button"
-              className="zf-sidebar-icon-btn"
-              title={`在「${ws.name}」中新建会话`}
-              aria-label={`在 ${ws.name} 中新建会话`}
-              onClick={(e) => {
-                e.stopPropagation();
-                setActiveHostId(hostId);
-                setActiveWsId(ws.id);
-                openNewSessionModal(hostId, ws.id);
-              }}
-            >
-              <Plus size={13} />
-            </button>
-            <button
-              type="button"
-              className="zf-sidebar-icon-btn"
-              title={`配置项目「${ws.name}」`}
-              aria-label={`配置项目 ${ws.name}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                setConfigWsTarget({ hostId, workspace: ws });
-              }}
-            >
-              <Settings2 size={12} />
-            </button>
-            <button
-              type="button"
-              className="zf-sidebar-icon-btn is-danger"
-              title={`${t("nav.deleteProject")}「${ws.name}」`}
-              aria-label={`${t("nav.deleteProject")} ${ws.name}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                setDeleteWsAcknowledged(false);
-                setDeleteWsTarget({ hostId, workspace: ws });
-              }}
-            >
-              <Trash2 size={12} />
-            </button>
-          </div>
-        </div>
-
-        {!isCollapsed && (
-          <div className="zf-project-sessions">
-            {shownFlows.length === 0 ? (
-              <button
-                type="button"
-                className="zf-session-empty-action"
-                onClick={() => {
-                  setActiveHostId(hostId);
-                  setActiveWsId(ws.id);
-                  openNewSessionModal(hostId, ws.id);
-                }}
-              >
-                {filterNeedle ? t("nav.noMatchingSessions") : t("nav.newSession")}
-              </button>
-            ) : (
-              <>
-                {shownFlows.map((flow) => {
-                  const isSelected =
-                    tab === "flow" &&
-                    activeHostId === hostId &&
-                    activeFlowId === flow.flow_id;
-                  const title = getSessionDisplayTitle(flow);
-                  const ov =
-                    hostId === LOCAL_HOST_ID
-                      ? overviewByFlowId.get(flow.flow_id)
-                      : undefined;
-                  const displayStatus = ov
-                    ? resolveFlowDisplayStatus({
-                        flowStatus: flow.status,
-                        orchestratorBusy: ov.orchestrator_busy,
-                        activeNodeCount: ov.active_nodes.length,
-                        runningNodeCount: ov.running_nodes,
-                        interruptedNodeCount: ov.interrupted_nodes,
-                        pendingApprovalCount: ov.pending_approvals,
-                      })
-                    : flow.status;
-                  const dotCls = statusDotClass(displayStatus);
-                  const relTime = formatRelativeTime(flow.updated_at || flow.created_at);
-                  const isArchived = flow.status === "archived";
-                  const plainChatIdle =
-                    isPlainChatFlow(flow) && displayStatus !== "running";
-
-                  return (
-                    <div
-                      key={`${wsKey}::${flow.flow_id}`}
-                      className={`zf-session-row ${isSelected ? "is-active" : ""} ${isArchived ? "is-archived" : ""}`.trim()}
-                      onContextMenu={(e) =>
-                        attachSessionContextMenu(
-                          e,
-                          hostId,
-                          ws,
-                          flow,
-                          title,
-                          isSelected,
-                          isArchived
-                        )
-                      }
-                    >
-                      <button
-                        type="button"
-                        className="zf-session-row-main"
-                        title={
-                          isPlainChatFlow(flow)
-                            ? `${title} · 普通对话 (${flow.flow_id})${plainChatIdle ? "" : ` · ${displayStatus}`}`
-                            : `${title}\n${flow.workflow_name} (${flow.flow_id}) · ${displayStatus}`
-                        }
-                        onClick={() => {
-                          runWithStudioGuard(() => {
-                            setActiveHostId(hostId);
-                            setActiveWsId(ws.id);
-                            setActiveFlowId(flow.flow_id);
-                            setTab("flow");
-                          });
-                        }}
-                      >
-                        {plainChatIdle ? (
-                          <MessageSquare
-                            size={12}
-                            strokeWidth={1.5}
-                            className="zf-session-kind-icon"
-                            aria-hidden="true"
-                          />
-                        ) : (
-                          dotCls && (
-                            <span
-                              className={`zf-session-dot ${dotCls}`}
-                              aria-hidden="true"
-                            />
-                          )
-                        )}
-                        <span className="zf-session-title">{title}</span>
-                      </button>
-
-                      <span className="zf-session-time zf-tabular">{relTime}</span>
-
-                      <div className="zf-session-row-actions">
-                        <button
-                          type="button"
-                          className="zf-sidebar-icon-btn"
-                          title={
-                            isArchived
-                              ? t("nav.unarchiveSession")
-                              : t("nav.archiveSession")
-                          }
-                          aria-label={
-                            isArchived
-                              ? t("nav.unarchiveSession")
-                              : t("nav.archiveSession")
-                          }
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleToggleArchiveSession(hostId, ws.id, flow);
-                          }}
-                        >
-                          {isArchived ? (
-                            <ArchiveRestore size={12} />
-                          ) : (
-                            <Archive size={12} />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          className="zf-sidebar-icon-btn is-danger"
-                          title={t("nav.deleteSession")}
-                          aria-label={t("nav.deleteSession")}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setDeleteFlowAcknowledged(false);
-                            setDeleteFlowTarget({ hostId, workspaceId: ws.id, flow });
-                          }}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {remainingCount > 0 && (
-                  <button
-                    type="button"
-                    className="zf-session-more-btn"
-                    onClick={() =>
-                      setExpandedMoreProjects((prev) => ({
-                        ...prev,
-                        [wsKey]: true,
-                      }))
-                    }
-                  >
-                    {t("nav.expandMore", { count: remainingCount })}
-                  </button>
-                )}
-
-                {showAll &&
-                  !filterNeedle &&
-                  visibleCandidates.length > DEFAULT_VISIBLE_SESSIONS && (
-                    <button
-                      type="button"
-                      className="zf-session-more-btn"
-                      onClick={() =>
-                        setExpandedMoreProjects((prev) => ({
-                          ...prev,
-                          [wsKey]: false,
-                        }))
-                      }
-                    >
-                      {t("nav.collapse")}
-                    </button>
-                  )}
-              </>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  };
+  const renderProjectBlock = (hostId: HostId, ws: WorkspaceRecord) => (
+    <SidebarProjectBlock
+      key={makeWsKey(hostId, ws.id)}
+      hostId={hostId}
+      workspace={ws}
+      hosts={hostStore.hosts}
+      activeHostId={activeHostId}
+      activeWsId={activeWsId}
+      activeFlowId={activeFlowId}
+      tab={tab}
+      sidebarCollapsed={sidebarCollapsed}
+      collapsedProjects={collapsedProjects}
+      expandedMoreProjects={expandedMoreProjects}
+      flowsByWsKey={flowsByWsKey}
+      overviewByFlowId={overviewByFlowId}
+      showArchived={showArchived}
+      filterNeedle={filterNeedle}
+      defaultVisibleSessions={DEFAULT_VISIBLE_SESSIONS}
+      makeWsKey={makeWsKey}
+      isPlainChatFlow={isPlainChatFlow}
+      statusDotClass={statusDotClass}
+      formatRelativeTime={formatRelativeTime}
+      shortenWorktreeBranch={shortenWorktreeBranch}
+      runWithStudioGuard={runWithStudioGuard}
+      setActiveHostId={setActiveHostId}
+      setActiveWsId={setActiveWsId}
+      setActiveFlowId={setActiveFlowId}
+      setTab={setTab}
+      setCollapsedProjects={setCollapsedProjects}
+      setExpandedMoreProjects={setExpandedMoreProjects}
+      openNewSessionModal={openNewSessionModal}
+      openWorkspaceConfig={openWorkspaceConfig}
+      onRequestDeleteWorkspace={(hid, targetWs) => {
+        setDeleteWsAcknowledged(false);
+        setDeleteWsTarget({ hostId: hid, workspace: targetWs });
+      }}
+      onToggleArchiveSession={(hid, wsId, flow) => void handleToggleArchiveSession(hid, wsId, flow)}
+      onRequestDeleteSession={(hid, wsId, flow) => {
+        setDeleteFlowAcknowledged(false);
+        setDeleteFlowTarget({ hostId: hid, workspaceId: wsId, flow });
+      }}
+      attachProjectContextMenu={attachProjectContextMenu}
+      attachSessionContextMenu={attachSessionContextMenu}
+    />
+  );
 
   return (
     <ContextMenuProvider
@@ -2456,60 +2352,55 @@ export function App() {
 
       <ToastHost />
 
-      <div className={`zf-app-shell ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
-        <aside className={`zf-sidebar ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
-          {/* Kettu 式一体化侧栏顶行：集成原生红绿灯安全区、品牌标识与侧栏折叠按钮 */}
-          <div
-            className={`zf-sidebar-topbar ${reserveMacTrafficLights ? "is-mac-overlay" : ""}`.trim()}
-            data-tauri-drag-region
-            onMouseDown={windowDragHandlers.onMouseDown}
+      <div
+        className={`zf-app-shell ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}
+        data-mac-lights={reserveMacTrafficLights ? "true" : "false"}
+      >
+        {/* 左上角极简无 Logo 控制带：原地驻留，不随侧栏收起跳动 */}
+        <div
+          className={`zf-corner-controls ${reserveMacTrafficLights ? "is-mac-overlay" : ""}`.trim()}
+          data-tauri-drag-region
+          onMouseDown={windowDragHandlers.onMouseDown}
+        >
+          <Button
+            variant="ghost"
+            size="icon"
+            className="zf-corner-icon-btn"
+            title={sidebarToggleHint}
+            aria-label={sidebarCollapsed ? t("nav.expandSidebar") : t("nav.collapseSidebar")}
+            onClick={toggleSidebar}
           >
             {sidebarCollapsed ? (
-              <div
-                className="zf-sidebar-rail-brand"
-                role="img"
-                aria-label="ZeroFlow"
-                title="ZeroFlow"
-                data-tauri-drag-region
-              >
-                <BrandMark size={20} />
-              </div>
+              <PanelLeftOpen size={15} strokeWidth={1.5} />
             ) : (
-              <>
-                <div className="zf-sidebar-brand" data-tauri-drag-region>
-                  <BrandMark size={18} />
-                  <span className="zf-sidebar-brand-name">ZeroFlow</span>
-                </div>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="zf-sidebar-collapse-btn"
-                  title={sidebarToggleHint}
-                  aria-label={t("nav.collapseSidebar")}
-                  onClick={toggleSidebar}
-                >
-                  <PanelLeftClose size={15} strokeWidth={1.5} />
-                </Button>
-              </>
+              <PanelLeftClose size={15} strokeWidth={1.5} />
             )}
-          </div>
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="zf-corner-icon-btn"
+            title={`${t("nav.searchCommands")} (${formatShortcut("commandPalette")})`}
+            aria-label={t("nav.searchCommands")}
+            onClick={() => setCmdPaletteOpen(true)}
+          >
+            <Search size={15} strokeWidth={1.5} />
+          </Button>
+        </div>
+
+        <aside
+          className={`zf-sidebar ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}
+          aria-hidden={sidebarCollapsed || undefined}
+        >
+          {/* 顶部 44px 底座拖拽安全区（左上角极简控制带覆盖于此行，绝不堆砌 Logo） */}
+          <div
+            className="zf-sidebar-topbar"
+            data-tauri-drag-region
+            onMouseDown={windowDragHandlers.onMouseDown}
+          />
           <div className="zf-sidebar-scroll">
-          {/* 工作台核心顶层导航 + Cmd+K 命令面板入口 */}
+          {/* 工作台核心顶层导航 */}
           <div className="zf-nav-group">
-            {!sidebarCollapsed && (
-              <button
-                type="button"
-                className="zf-sidebar-cmdk-btn"
-                title={`${t("nav.searchCommands")} (${formatShortcut("commandPalette")})`}
-                onClick={() => setCmdPaletteOpen(true)}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <Command size={12} />
-                  <span>{t("nav.searchCommands")}</span>
-                </span>
-                <Kbd shortcut="commandPalette" />
-              </button>
-            )}
 
             <button
               type="button"
@@ -2580,7 +2471,13 @@ export function App() {
               type="button"
               title={`${t("nav.ops")} (${formatShortcut("navOps")})`}
               className={`zf-nav-item ${tab === "ops" ? "is-active" : ""}`.trim()}
-              onClick={() => runWithStudioGuard(() => setTab("ops"))}
+              onClick={() =>
+                runWithStudioGuard(() => {
+                  setOpsInitialSection("health");
+                  setOpsSectionNonce((prev) => prev + 1);
+                  setTab("ops");
+                })
+              }
             >
               <span className="zf-nav-item-main">
                 <HeartPulse size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
@@ -2781,185 +2678,18 @@ export function App() {
               </div>
             ) : (
               // 存在远端主机时，按「本机」+ 各远端主机分组展示可折叠主机头
-              <div className="zf-sidebar-host-groups">
-                {/* 本机主机分组 */}
-                <div className="zf-host-group">
-                  <div className="zf-host-group-header">
-                    <button
-                      type="button"
-                      className="zf-host-group-toggle"
-                      aria-expanded={!collapsedHosts[LOCAL_HOST_ID]}
-                      onClick={() =>
-                        setCollapsedHosts((prev) => ({
-                          ...prev,
-                          [LOCAL_HOST_ID]: !prev[LOCAL_HOST_ID],
-                        }))
-                      }
-                    >
-                      <span className="zf-host-group-chevron">
-                        {collapsedHosts[LOCAL_HOST_ID] ? (
-                          <ChevronRight size={12} strokeWidth={1.5} />
-                        ) : (
-                          <ChevronDown size={12} strokeWidth={1.5} />
-                        )}
-                      </span>
-                      <span className="zf-host-scope-dot is-ok" aria-hidden="true" />
-                      <HostKindIcon kind="local" size={12} />
-                      <span className="zf-host-group-name">本机</span>
-                    </button>
-                    <div className="zf-host-group-actions">
-                      <button
-                        type="button"
-                        className="zf-sidebar-icon-btn"
-                        title="在本机添加项目"
-                        aria-label="在本机添加项目"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openAddProjectModal(LOCAL_HOST_ID);
-                        }}
-                      >
-                        <Plus size={12} strokeWidth={1.5} />
-                      </button>
-                    </div>
-                  </div>
-                  {!collapsedHosts[LOCAL_HOST_ID] &&
-                    (localWorkspaces.length === 0 ? (
-                      <div className="zf-host-group-empty">
-                        <span>暂无本机项目</span>
-                      </div>
-                    ) : (
-                      <div className="zf-projects-list">
-                        {localWorkspaces.map((ws) =>
-                          renderProjectBlock(LOCAL_HOST_ID, ws)
-                        )}
-                      </div>
-                    ))}
-                </div>
-
-                {/* 各远端主机分组 */}
-                {hostStore.hosts.map((host) => {
-                  const st =
-                    hostStore.statuses[host.id] ?? makeDisconnectedHostStatus(host.id);
-                  const toneMeta = resolveHostPhaseTone(st.phase);
-                  const isHostOnline = st.phase === "connected";
-                  const isHostBusy =
-                    connectingHostId === host.id || isHostPhaseBusy(st.phase);
-                  const isHostCollapsed = Boolean(collapsedHosts[host.id]);
-                  const hostWs = workspaceItems
-                    .filter((item) => item.hostId === host.id)
-                    .map((item) => item.workspace);
-
-                  return (
-                    <div key={host.id} className="zf-host-group">
-                      <div className="zf-host-group-header">
-                        <button
-                          type="button"
-                          className="zf-host-group-toggle"
-                          title={`${host.name} · ${toneMeta.label}`}
-                          aria-expanded={!isHostCollapsed}
-                          onClick={() =>
-                            setCollapsedHosts((prev) => ({
-                              ...prev,
-                              [host.id]: !prev[host.id],
-                            }))
-                          }
-                        >
-                          <span className="zf-host-group-chevron">
-                            {isHostCollapsed ? (
-                              <ChevronRight size={12} strokeWidth={1.5} />
-                            ) : (
-                              <ChevronDown size={12} strokeWidth={1.5} />
-                            )}
-                          </span>
-                          <span
-                            className={`zf-host-scope-dot is-${toneMeta.tone}`}
-                            aria-hidden="true"
-                          />
-                          <HostKindIcon kind={host.kind} size={12} />
-                          <span className="zf-host-group-name">{host.name}</span>
-                        </button>
-                        <div className="zf-host-group-actions">
-                          {isHostOnline ? (
-                            <button
-                              type="button"
-                              className="zf-sidebar-icon-btn"
-                              title={`在「${host.name}」添加项目`}
-                              aria-label={`在 ${host.name} 添加项目`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                openAddProjectModal(host.id);
-                              }}
-                            >
-                              <Plus size={12} strokeWidth={1.5} />
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="zf-sidebar-icon-btn"
-                              title={
-                                st.phase === "error"
-                                  ? `重新连接「${host.name}」`
-                                  : `连接「${host.name}」`
-                              }
-                              aria-label={`连接 ${host.name}`}
-                              disabled={isHostBusy}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleConnectHostFromSidebar(host.id, host.name);
-                              }}
-                            >
-                              {isHostBusy ? (
-                                <RefreshCw
-                                  size={12}
-                                  strokeWidth={1.5}
-                                  className="zf-spin"
-                                />
-                              ) : (
-                                <Plug size={12} strokeWidth={1.5} />
-                              )}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                      {!isHostCollapsed &&
-                        (!isHostOnline ? (
-                          <div className="zf-host-group-offline">
-                            <span>{toneMeta.label}</span>
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              disabled={isHostBusy}
-                              onClick={() =>
-                                void handleConnectHostFromSidebar(host.id, host.name)
-                              }
-                            >
-                              {isHostBusy
-                                ? "连接中…"
-                                : st.phase === "error"
-                                  ? "重连"
-                                  : "连接"}
-                            </Button>
-                          </div>
-                        ) : hostWs.length === 0 ? (
-                          <div className="zf-host-group-empty">
-                            <span>暂无项目</span>
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              onClick={() => openAddProjectModal(host.id)}
-                            >
-                              <Plus size={11} strokeWidth={1.5} /> 添加
-                            </Button>
-                          </div>
-                        ) : (
-                          <div className="zf-projects-list">
-                            {hostWs.map((ws) => renderProjectBlock(host.id, ws))}
-                          </div>
-                        ))}
-                    </div>
-                  );
-                })}
-              </div>
+              <SidebarHostGroups
+                hosts={hostStore.hosts}
+                statuses={hostStore.statuses}
+                collapsedHosts={collapsedHosts}
+                setCollapsedHosts={setCollapsedHosts}
+                localWorkspaces={localWorkspaces}
+                workspaceItems={workspaceItems}
+                connectingHostId={connectingHostId}
+                openAddProjectModal={openAddProjectModal}
+                onConnectHost={(hid, hname) => void handleConnectHostFromSidebar(hid, hname)}
+                renderProjectBlock={renderProjectBlock}
+              />
             )}
           </div>
         </div>
@@ -3093,6 +2823,12 @@ export function App() {
                 onAgentsUpdated={
                   effectiveFlowHostId === LOCAL_HOST_ID ? setAgents : undefined
                 }
+                onWorktreeChanged={() => {
+                  void refreshProjectFlows(effectiveFlowHostId, effectiveFlowWsId);
+                  if (effectiveFlowHostId === LOCAL_HOST_ID) {
+                    void refreshFlowOverviews();
+                  }
+                }}
                 onFlowForked={(forkedFlow, forkedHostId) => {
                   void (async () => {
                     await refreshProjectFlows(forkedHostId, forkedFlow.workspace_id);
@@ -3155,6 +2891,12 @@ export function App() {
                 }
                 onOpenRemoteSettings={() => openSettings("remote")}
                 onOpenApprovals={() => runWithStudioGuard(() => setTab("approvals"))}
+                onWorktreeChanged={() => {
+                  void refreshProjectFlows(effectiveFlowHostId, effectiveFlowWsId);
+                  if (effectiveFlowHostId === LOCAL_HOST_ID) {
+                    void refreshFlowOverviews();
+                  }
+                }}
               />
             </div>
           )}
@@ -3259,7 +3001,7 @@ export function App() {
                     }
                   : undefined
               }
-              backLabel="返回运行态势"
+              backLabel="返回总览"
             />
             </div>
           )}
@@ -3267,12 +3009,26 @@ export function App() {
           {tab === "ops" && (
             <div key="ops" className="zf-view-enter">
             <OpsConsoleView
+              initialSection={opsInitialSection}
+              initialSectionNonce={opsSectionNonce}
               leadingSlot={collapsedSidebarExpandBtn}
               workspaces={localWorkspaces}
               activeWorkspaceId={activeHostId === LOCAL_HOST_ID ? activeWsId : null}
               flowOverviews={flowOverviews}
               runtimeConfigs={runtimeConfigs}
-              onOpenChannelSettings={() => openSettings("channels")}
+              onOpenUsageSettings={() => openSettings("usage")}
+              onStartSessionInWorktree={(wsId, worktreePath, branch) => {
+                setActiveHostId(LOCAL_HOST_ID);
+                setActiveWsId(wsId);
+                openNewSessionModal(LOCAL_HOST_ID, wsId, "workflow", {
+                  mode: "existing",
+                  existing_path: worktreePath,
+                  branch_name: branch,
+                });
+              }}
+              onOpenProjectWorktreeConfig={(ws) =>
+                openWorkspaceConfig(LOCAL_HOST_ID, ws, "worktree")
+              }
               onJumpToFlowNode={(wsId, flowId, nodeKey, hostId) => {
                 const targetHostId = hostId ?? LOCAL_HOST_ID;
                 setActiveHostId(targetHostId);
@@ -3454,324 +3210,74 @@ export function App() {
         </div>
       </main>
 
-      {/* 添加项目 Modal（支持选择本机或任意在线远端主机） */}
-      <Modal
-        open={wsModalOpen}
-        onClose={() => setWsModalOpen(false)}
-        title={t("nav.addProject")}
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setWsModalOpen(false)}>
-              {t("common.cancel")}
-            </Button>
-            <Button
-              variant="primary"
-              disabled={!newWsName.trim() || !newWsPath.trim() || !newWsTargetOnline}
-              onClick={() => void handleBindProject()}
-            >
-              {t("common.add")}
-            </Button>
-          </>
-        }
-      >
-        {hasRemoteHosts && (
-          <Field label="目标主机">
-            <Select
-              aria-label="选择项目所属目标主机"
-              value={newWsHostId}
-              onChange={(e) => {
-                setNewWsHostId(e.target.value);
-                setNewWsPath("");
-              }}
-            >
-              <option value={LOCAL_HOST_ID}>本机</option>
-              {hostStore.hosts.map((host) => {
-                const st =
-                  hostStore.statuses[host.id] ?? makeDisconnectedHostStatus(host.id);
-                const label = resolveHostPhaseTone(st.phase).label;
-                return (
-                  <option key={host.id} value={host.id}>
-                    {host.name} ({label})
-                  </option>
-                );
-              })}
-            </Select>
-          </Field>
-        )}
-        {newWsHostId !== LOCAL_HOST_ID && !newWsTargetOnline && (
-          <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
-            远端主机「{newWsTargetHost?.name ?? newWsHostId}」当前未连接，请先连接后再浏览目录或添加项目。
-          </NoticeBanner>
-        )}
-        <Field label={t("nav.projectName")}>
-          <Input
-            placeholder="ZeroFlow"
-            value={newWsName}
-            onChange={(e) => setNewWsName(e.target.value)}
-          />
-        </Field>
-        <Field
-          label={
-            newWsHostId !== LOCAL_HOST_ID
-              ? `${t("nav.remotePath")} (${newWsTargetHost?.name ?? newWsHostId})`
-              : t("nav.localPath")
-          }
-        >
-          <div style={{ display: "flex", gap: 8 }}>
-            <Input
-              className="zf-mono"
-              placeholder={
-                newWsHostId !== LOCAL_HOST_ID
-                  ? "/home/user/projects/demo"
-                  : getLocalProjectPathPlaceholder()
-              }
-              value={newWsPath}
-              onChange={(e) => setNewWsPath(e.target.value)}
-            />
-            <Button
-              variant="secondary"
-              disabled={newWsHostId !== LOCAL_HOST_ID && !newWsTargetOnline}
-              onClick={async () => {
-                if (newWsHostId !== LOCAL_HOST_ID) {
-                  setRemoteDirPickerOpen(true);
-                  return;
-                }
-                if (!isTauriEnv()) return;
-                const picked = await open({ directory: true, multiple: false });
-                if (typeof picked === "string") {
-                  setNewWsPath(picked);
-                  if (!newWsName.trim()) {
-                    const seg = picked.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
-                    if (seg) setNewWsName(seg);
-                  }
-                }
-              }}
-            >
-              <FolderOpen size={14} /> 浏览
-            </Button>
-          </div>
-        </Field>
-      </Modal>
-
-      {/* 新建会话 Modal：工作流会话（选择市场工作流资产）或普通对话（直接透传原生 Runtime） */}
-      <Modal
-        open={newSessionTarget !== null}
-        onClose={() => setNewSessionTarget(null)}
-        title={
-          newSessionWs
-            ? `${newSessionMode === "chat" ? "新建普通对话" : "新建会话"} · ${newSessionWs.name}`
-            : "新建会话"
-        }
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setNewSessionTarget(null)}>
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              size="md"
-              disabled={
-                creatingSession ||
-                (newSessionMode === "workflow" && sortedMarketEntries.length === 0)
-              }
-              onClick={() =>
-                void (newSessionMode === "chat"
-                  ? newSessionTarget &&
-                    handleCreatePlainChat(
-                      newSessionTarget.hostId,
-                      newSessionTarget.workspaceId
-                    )
-                  : handleCreateSession())
-              }
-            >
-              <Play size={14} strokeWidth={1.5} /> {creatingSession ? "创建中..." : "创建"}
-            </Button>
-          </>
-        }
-      >
-        <SegmentedControl
-          size="sm"
-          value={newSessionMode}
-          onChange={setNewSessionMode}
-          options={[
-            { value: "workflow", label: "工作流会话" },
-            { value: "chat", label: "普通对话" },
-          ]}
-        />
-        {newSessionMode === "chat" ? (
-          <NoticeBanner tone="info" icon={<MessageSquare size={14} strokeWidth={1.5} />}>
-            普通对话不编排工作流，直接使用运行时的开发能力在当前项目目录中工作，并自动接入 ZeroFlow 统一提问与权限审批（禁用原生提问，内置 `zeroflow-ui` MCP 与 `zf` 工具）；运行时与模型在对话输入框中按需选择，创建后即可直接开始对话。
-          </NoticeBanner>
-        ) : (
-          <>
-            <Field label="工作流资产">
-              <Select
-                value={selectedMarketKey}
-                onChange={(e) => setSelectedMarketKey(e.target.value)}
-              >
-                {sortedMarketEntries.map((m) => {
-                  const matchedWf = assetCatalog.workflows.find(
-                    (w) => w.entry_key === marketOptionKey(m) || (w.plugin_id === m.id && w.version === m.version)
-                  );
-                  const labelId = matchedWf?.id ?? m.id;
-                  return (
-                    <option key={marketOptionKey(m)} value={marketOptionKey(m)}>
-                      {m.name} ({labelId}@{m.version})
-                    </option>
-                  );
-                })}
-              </Select>
-            </Field>
-            <FlowLaunchForm
-              workflowYaml={newSessionYaml}
-              values={newSessionInputs}
-              onChangeValues={(next) => {
-                setNewSessionInputs(next);
-                if (newSessionInvalidKeys.length > 0) setNewSessionInvalidKeys([]);
-              }}
-              invalidKeys={newSessionInvalidKeys}
-              customFlowId={customFlowId}
-              onChangeCustomFlowId={setCustomFlowId}
-              orchestrationMode={newSessionOrchMode}
-              onChangeOrchestrationMode={setNewSessionOrchMode}
-            />
-          </>
-        )}
-      </Modal>
-
-      {/* 删除会话确认 Modal（运行中的工作流需二次确认） */}
-      <Modal
-        open={deleteFlowTarget !== null}
-        onClose={closeDeleteFlowModal}
-        title={deleteFlowRunning ? "删除运行中的工作流" : "删除会话"}
-        footer={
-          <>
-            <Button variant="ghost" onClick={closeDeleteFlowModal}>
-              取消
-            </Button>
-            <Button
-              variant="danger"
-              disabled={deleteFlowNeedsAck && !deleteFlowAcknowledged}
-              onClick={() => void handleConfirmDeleteSession()}
-            >
-              {deleteFlowRunning ? "终止运行并删除" : "确认删除"}
-            </Button>
-          </>
-        }
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
-            删除会话{" "}
-            <strong>
-              {deleteFlowTarget ? getSessionDisplayTitle(deleteFlowTarget.flow) : ""}
-            </strong>{" "}
-            及关联交付记录？此操作不可撤销。
-          </div>
-          {deleteFlowRunning ? (
-            <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
-              该工作流正在运行{deleteFlowActiveSummary}。删除将立即终止正在运行的任务，并永久清除全部节点任务、对话记录、交付物与审批记录。
-            </NoticeBanner>
-          ) : deleteFlowUnfinished ? (
-            <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
-              该工作流尚未结束，删除后全部节点任务、对话记录、交付物与审批记录将被永久清除。
-            </NoticeBanner>
-          ) : null}
-          {deleteFlowNeedsAck && (
-            <Checkbox
-              checked={deleteFlowAcknowledged}
-              onChange={setDeleteFlowAcknowledged}
-              label={
-                deleteFlowRunning
-                  ? "我已知晓：删除将立即终止正在运行的任务并永久清除全部记录"
-                  : "我已知晓：删除后不可恢复"
-              }
-            />
-          )}
-        </div>
-      </Modal>
-
-      {/* 删除项目确认 Modal（含运行中会话风险提示与强制二次确认） */}
-      <Modal
-        open={deleteWsTarget !== null}
-        onClose={() => {
-          if (deletingWorkspace) return;
-          closeDeleteWsModal();
-        }}
-        title={deleteWsRunningCount > 0 ? "删除运行中的项目" : t("nav.deleteProject")}
-        size="md"
-        footer={
-          <>
-            <Button variant="ghost" disabled={deletingWorkspace} onClick={closeDeleteWsModal}>
-              取消
-            </Button>
-            <Button
-              variant="danger"
-              disabled={!deleteWsAcknowledged || deletingWorkspace}
-              onClick={() => void handleConfirmDeleteWorkspace()}
-            >
-              {deletingWorkspace
-                ? "删除中…"
-                : deleteWsRunningCount > 0
-                  ? "终止运行并删除项目"
-                  : "确认删除项目"}
-            </Button>
-          </>
-        }
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
-            删除项目 <strong>{deleteWsTarget?.workspace.name ?? ""}</strong>
-            {deleteWsFlows.length > 0
-              ? ` 及其全部 ${deleteWsFlows.length} 个会话与关联交付记录`
-              : " 及其关联配置"}
-            ？此操作不可撤销。
-          </div>
-          {deleteWsTarget && (
-            <div
-              className="zf-mono"
-              style={{
-                fontSize: "var(--zf-text-2xs)",
-                color: "var(--zf-text-muted)",
-                overflowWrap: "anywhere",
-              }}
-            >
-              {deleteWsTarget.workspace.root_path}
-            </div>
-          )}
-          {deleteWsRunningCount > 0 ? (
-            <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
-              该项目下有 {deleteWsRunningCount} 个正在运行的工作流会话。删除将立即终止正在运行的任务，并永久清除项目下全部节点任务、对话记录、交付物与审批记录。
-            </NoticeBanner>
-          ) : deleteWsUnfinishedCount > 0 ? (
-            <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
-              该项目下有 {deleteWsUnfinishedCount} 个尚未结束的工作流会话。删除后全部节点任务、对话记录、交付物与审批记录将被永久清除。
-            </NoticeBanner>
-          ) : null}
-          <NoticeBanner tone="info">
-            仅解除 ZeroFlow 的项目绑定，并清除受管数据与项目目录下的 .zeroflow 镜像，不会删除项目目录中的源代码文件。
-          </NoticeBanner>
-          <Checkbox
-            checked={deleteWsAcknowledged}
-            onChange={setDeleteWsAcknowledged}
-            label={
-              deleteWsRunningCount > 0
-                ? "我已知晓：删除将立即终止正在运行的任务并永久清除项目下全部记录"
-                : "我已知晓：删除后该项目及其全部会话不可恢复"
-            }
-          />
-        </div>
-      </Modal>
-
-      {/* 项目配置 Modal（严格绑定目标 hostId） */}
-      <WorkspaceConfigModal
-        open={configWsTarget !== null}
-        hostId={configWsTarget?.hostId ?? LOCAL_HOST_ID}
-        workspace={configWsTarget?.workspace ?? null}
-        sharedSkills={sharedSkills}
-        sharedMcps={sharedMcps}
-        onClose={() => setConfigWsTarget(null)}
-        onSaved={(updated) => {
-          const targetHost = configWsTarget?.hostId ?? LOCAL_HOST_ID;
+      <AppModals
+        hasRemoteHosts={hasRemoteHosts}
+        hosts={hostStore.hosts}
+        statuses={hostStore.statuses}
+        wsModalOpen={wsModalOpen}
+        setWsModalOpen={setWsModalOpen}
+        newWsHostId={newWsHostId}
+        setNewWsHostId={setNewWsHostId}
+        newWsName={newWsName}
+        setNewWsName={setNewWsName}
+        newWsPath={newWsPath}
+        setNewWsPath={setNewWsPath}
+        newWsTargetHost={newWsTargetHost}
+        newWsTargetOnline={newWsTargetOnline}
+        getLocalProjectPathPlaceholder={getLocalProjectPathPlaceholder}
+        handleBindProject={() => void handleBindProject()}
+        remoteDirPickerOpen={remoteDirPickerOpen}
+        setRemoteDirPickerOpen={setRemoteDirPickerOpen}
+        newSessionTarget={newSessionTarget}
+        setNewSessionTarget={setNewSessionTarget}
+        newSessionWs={newSessionWs}
+        newSessionWsId={newSessionWsId}
+        newSessionMode={newSessionMode}
+        setNewSessionMode={setNewSessionMode}
+        newSessionWorktree={newSessionWorktree}
+        setNewSessionWorktree={setNewSessionWorktree}
+        worktreeConfigRevision={worktreeConfigRevision}
+        creatingSession={creatingSession}
+        sortedMarketEntries={sortedMarketEntries}
+        assetCatalog={assetCatalog}
+        selectedMarketKey={selectedMarketKey}
+        setSelectedMarketKey={setSelectedMarketKey}
+        marketOptionKey={marketOptionKey}
+        newSessionYaml={newSessionYaml}
+        newSessionInputs={newSessionInputs}
+        setNewSessionInputs={setNewSessionInputs}
+        newSessionInvalidKeys={newSessionInvalidKeys}
+        setNewSessionInvalidKeys={setNewSessionInvalidKeys}
+        customFlowId={customFlowId}
+        setCustomFlowId={setCustomFlowId}
+        newSessionOrchMode={newSessionOrchMode}
+        setNewSessionOrchMode={setNewSessionOrchMode}
+        extractLaunchHintText={extractLaunchHintText}
+        handleCreatePlainChat={(hid, wsId, wt) => void handleCreatePlainChat(hid, wsId, wt)}
+        handleCreateSession={() => void handleCreateSession()}
+        deleteFlowTarget={deleteFlowTarget}
+        closeDeleteFlowModal={closeDeleteFlowModal}
+        deleteFlowRunning={deleteFlowRunning}
+        deleteFlowUnfinished={deleteFlowUnfinished}
+        deleteFlowNeedsAck={deleteFlowNeedsAck}
+        deleteFlowAcknowledged={deleteFlowAcknowledged}
+        setDeleteFlowAcknowledged={setDeleteFlowAcknowledged}
+        deleteFlowActiveSummary={deleteFlowActiveSummary}
+        handleConfirmDeleteSession={() => void handleConfirmDeleteSession()}
+        deleteWsTarget={deleteWsTarget}
+        closeDeleteWsModal={closeDeleteWsModal}
+        deletingWorkspace={deletingWorkspace}
+        deleteWsFlows={deleteWsFlows}
+        deleteWsRunningCount={deleteWsRunningCount}
+        deleteWsUnfinishedCount={deleteWsUnfinishedCount}
+        deleteWsAcknowledged={deleteWsAcknowledged}
+        setDeleteWsAcknowledged={setDeleteWsAcknowledged}
+        handleConfirmDeleteWorkspace={() => void handleConfirmDeleteWorkspace()}
+        configWsTarget={configWsTarget}
+        configWsInitialTab={configWsInitialTab}
+        setConfigWsTarget={setConfigWsTarget}
+        openWorkspaceConfig={openWorkspaceConfig}
+        onWorkspaceConfigSaved={(targetHost, updated) => {
           commitWorkspaceItems((prev) =>
             prev.map((item) =>
               item.hostId === targetHost && item.workspace.id === updated.id
@@ -3779,74 +3285,60 @@ export function App() {
                 : item
             )
           );
-          toast.ok(`已保存项目「${updated.name}」配置`);
+          setWorktreeConfigRevision((prev) => prev + 1);
         }}
-      />
-
-      {/* 远端目录选择器（仅添加项目选择远端主机时弹出，严格浏览目标主机文件系统） */}
-      {newWsHostId !== LOCAL_HOST_ID && (
-        <RemotePathPickerModal
-          open={remoteDirPickerOpen}
-          hostId={newWsHostId}
-          onClose={() => setRemoteDirPickerOpen(false)}
-          mode="directory"
-          title="选择远端项目目录"
-          hostLabel={newWsTargetHost?.name ?? newWsHostId}
-          initialPath={newWsPath || undefined}
-          onSelect={(picked) => {
-            setNewWsPath(picked);
-            if (!newWsName.trim()) {
-              const seg = picked.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
-              if (seg) setNewWsName(seg);
-            }
-          }}
-        />
-      )}
-      </div>
-
-      {/* 单窗口快捷添加 SSH / 粘贴配对码弹窗 */}
-      <RemoteConnectModal
-        open={remoteModalOpen}
-        onClose={() => setRemoteModalOpen(false)}
-        onManageHosts={() => openSettings("remote")}
-        onConnectedHost={(hostId) => {
+        removeWorktreeTarget={removeWorktreeTarget}
+        setRemoveWorktreeTarget={setRemoveWorktreeTarget}
+        onWorktreeRemoved={(wsId) => {
+          void refreshProjectFlows(LOCAL_HOST_ID, wsId);
+          void refreshFlowOverviews();
+        }}
+        remoteModalOpen={remoteModalOpen}
+        setRemoteModalOpen={setRemoteModalOpen}
+        onConnectedRemoteHost={(hostId) => {
           setCollapsedHosts((prev) => ({ ...prev, [hostId]: false }));
           void refreshWorkspacesForHost(hostId);
         }}
-      />
-
-      {/* 独立居中设置弹窗（左侧纵向分类导航，不打断当前背景工作区） */}
-      <SettingsModal
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        initialSection={settingsSection}
+        settingsOpen={settingsOpen}
+        setSettingsOpen={setSettingsOpen}
+        settingsSection={settingsSection}
+        openSettings={openSettings}
         runtimeConfigs={runtimeConfigs}
-        onRuntimeConfigsUpdated={setRuntimeConfigs}
+        setRuntimeConfigs={setRuntimeConfigs}
         plugins={plugins}
-        onPluginsUpdated={setPlugins}
-        onOpenAssetPackages={() => {
-          setMarketSection("packages");
+        setPlugins={setPlugins}
+        sharedSkills={sharedSkills}
+        setSharedSkills={setSharedSkills}
+        sharedMcps={sharedMcps}
+        setSharedMcps={setSharedMcps}
+        onOpenAssetPackages={(sec) => {
+          setMarketSection(sec);
           runWithStudioGuard(() => setTab("market"));
         }}
-        isRemote={false}
-        remoteLabel={null}
-        onOpenOnboarding={() => setOnboardingOpen(true)}
-        onOpenAbout={() => setAboutOpen(true)}
-      />
-
-      {/* 关于 ZeroFlow 弹窗（macOS 系统菜单、设置弹窗与命令面板共用入口） */}
-      <AboutModal open={aboutOpen} onClose={() => setAboutOpen(false)} />
-
-      {/* 全局命令面板 (Ctrl+K / Cmd+K) */}
-      <CommandPalette
-        open={cmdPaletteOpen}
-        onClose={() => setCmdPaletteOpen(false)}
-        overviews={flowOverviews}
-        workspaces={localWorkspaces}
-        pendingApprovals={pendingCount}
-        onNavigateTab={(nextTab) => runWithStudioGuard(() => setTab(nextTab))}
-        onOpenSettings={() => openSettings()}
-        onOpenFlow={(wsId, flowId) =>
+        aboutOpen={aboutOpen}
+        setAboutOpen={setAboutOpen}
+        cmdPaletteOpen={cmdPaletteOpen}
+        setCmdPaletteOpen={setCmdPaletteOpen}
+        flowOverviews={flowOverviews}
+        localWorkspaces={localWorkspaces}
+        pendingCount={pendingCount}
+        onNavigateTab={(nextTab) =>
+          runWithStudioGuard(() => {
+            if (nextTab === "ops") {
+              setOpsInitialSection("health");
+              setOpsSectionNonce((prev) => prev + 1);
+            }
+            setTab(nextTab);
+          })
+        }
+        onOpenOpsSection={(sec) =>
+          runWithStudioGuard(() => {
+            setOpsInitialSection(sec);
+            setOpsSectionNonce((prev) => prev + 1);
+            setTab("ops");
+          })
+        }
+        onOpenFlowLocal={(wsId, flowId) =>
           runWithStudioGuard(() => {
             setActiveHostId(LOCAL_HOST_ID);
             setActiveWsId(wsId);
@@ -3854,17 +3346,12 @@ export function App() {
             setTab("flow");
           })
         }
-        onNewSession={(wsId) => openNewSessionModal(LOCAL_HOST_ID, wsId)}
-        onAddWorkspace={() => openAddProjectModal(LOCAL_HOST_ID)}
-        onOpenRemoteConnect={() => openSettings("remote")}
-        onToggleTheme={handleToggleThemeFromContext}
-        onOpenAbout={() => setAboutOpen(true)}
-      />
-
-      {/* 首启工程环境初始化向导 */}
-      <OnboardingWizardModal
-        open={onboardingOpen}
-        onClose={() => {
+        openNewSessionModal={openNewSessionModal}
+        openAddProjectModal={openAddProjectModal}
+        handleToggleThemeFromContext={handleToggleThemeFromContext}
+        onboardingOpen={onboardingOpen}
+        onOpenOnboarding={() => setOnboardingOpen(true)}
+        onCloseOnboarding={() => {
           setOnboardingOpen(false);
           try {
             window.localStorage.setItem(ONBOARDING_DISMISSED_KEY, "1");
@@ -3872,14 +3359,7 @@ export function App() {
             // ignore
           }
         }}
-        runtimeConfigs={runtimeConfigs}
-        onRuntimeConfigsUpdated={setRuntimeConfigs}
-        sharedSkills={sharedSkills}
-        onSharedSkillsUpdated={setSharedSkills}
-        sharedMcps={sharedMcps}
-        onSharedMcpsUpdated={setSharedMcps}
-        isRemote={false}
-        onWorkspaceCreated={async (ws) => {
+        onOnboardingWorkspaceCreated={async (ws) => {
           commitWorkspaceItems((prev) => [
             { hostId: LOCAL_HOST_ID, workspace: ws },
             ...prev.filter(
@@ -3893,6 +3373,7 @@ export function App() {
           setTab("tower");
         }}
       />
+      </div>
       </div>
     </ContextMenuProvider>
   );

@@ -46,14 +46,14 @@
   background: var(--zf-ok);
 }
 
-/* 左栏：微信 / 飞书式清爽会话列表（独立圆角 Sheet） */
+/* 左栏：微信 / 飞书式清爽会话列表（外置标题行 + 独立圆角纸页） */
 .zf-asst-sidebar {
   flex: 0 0 264px;
   width: 264px;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--zf-bg-surface);
+  background: transparent;
 }
 
 @media (max-width: 860px) {
@@ -72,8 +72,8 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px 12px 8px;
-  border-bottom: 1px solid var(--zf-border-subtle);
+  padding: 12px 12px 6px;
+  border-bottom: none;
 }
 
 .zf-asst-filter-tabs {
@@ -145,8 +145,8 @@
 }
 
 .zf-asst-conv-item.is-active {
-  background: var(--zf-bg-elevated);
-  border-color: var(--zf-border-subtle);
+  background: var(--zf-bg-active);
+  border-color: transparent;
 }
 
 .zf-asst-conv-item:focus-visible {
@@ -382,15 +382,15 @@
   border: 2px solid var(--zf-bg-surface);
 }
 
-/* 主对话舞台 */
+/* 主对话舞台（外置标题行 + 独立圆角纸页） */
 .zf-asst-stage {
   flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--zf-bg-canvas);
-  overflow: hidden;
+  background: transparent;
+  overflow: visible;
 }
 
 .zf-asst-stage-head {
