@@ -9,10 +9,10 @@ use tokio::sync::oneshot;
 use zf_contracts::zeroflow_runtime::adapter::{Adapter, AgentSession, AgentSessionResource};
 use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, AuthState, EnvPair, HookEventKind, HookSpec, InteractionMode,
-    McpServerSpec,
-    McpTransport, OptionPatch, OptionUpdateOutcome, PermissionReply, PermissionReplyDecision,
-    RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SkillRootSpec, SlashCommandDescriptor,
-    SubagentStatus, ToolPolicySpec, TransportMode, TurnRequest,
+    McpServerSpec, McpTransport, OptionKind, OptionPatch, OptionRole, OptionUpdateOutcome,
+    OptionValue, PermissionReply, PermissionReplyDecision, RuntimeInfo, SessionOpenSpec,
+    SkillDeliveryMode, SkillRootSpec, SlashCommandDescriptor, SubagentStatus, ToolPolicySpec,
+    TransportMode, TurnRequest,
 };
 use zf_runtime_kit::contract_test::{run_adapter_contract_suite, ContractFixture};
 use zpf_codec::WitResult;
@@ -1482,4 +1482,485 @@ async fn probe_with_missing_override_never_fabricates_models() {
     } else {
         assert!(info.binary_path.is_some());
     }
+}
+
+#[cfg(unix)]
+fn write_claude_probe_fake(
+    dir: &Path,
+    name: &str,
+    auth_stdout: Option<&str>,
+    auth_exit: i32,
+    init_response_json: &str,
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join(name);
+    let auth_out_py = auth_stdout
+        .map(|s| format!("{s:?}"))
+        .unwrap_or_else(|| "None".to_string());
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("claude 2.2.0")
+    sys.exit(0)
+if args == ["auth", "status"]:
+    out = {auth_out_py}
+    if out is not None:
+        print(out)
+    sys.exit({auth_exit})
+init_resp = json.loads({init_resp:?})
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request" and msg.get("request", {{}}).get("subtype") == "initialize":
+        print(json.dumps({{
+            "type": "control_response",
+            "response": {{
+                "subtype": "success",
+                "request_id": msg.get("request_id", ""),
+                "response": init_resp
+            }}
+        }}), flush=True)
+"#,
+        auth_out_py = auth_out_py,
+        auth_exit = auth_exit,
+        init_resp = init_response_json,
+    );
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_probe_exposes_fast_mode_option_only_when_initialize_declares_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("claude-cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let env = vec![EnvPair {
+        key: "CLAUDE_CONFIG_DIR".into(),
+        value: cfg_dir.display().to_string(),
+    }];
+
+    // 1. initialize 显式声明 fastMode: true 与精确 contextWindow/maxContextTokens。
+    let with_fast_json = json!({
+        "claude_code_version": "2.2.0",
+        "account": {"email": "dev@example.com", "apiProvider": "anthropic"},
+        "fastMode": true,
+        "commands": [{"name": "compact", "builtin": true}],
+        "models": [
+            {
+                "value": "claude-sonnet-4-5",
+                "displayName": "Claude Sonnet 4.5",
+                "contextWindow": 150000,
+                "supportedEffortLevels": ["low", "high"]
+            },
+            {
+                "value": "claude-opus-4-6",
+                "displayName": "Claude Opus 4.6",
+                "maxContextTokens": 500000,
+                "supportedEffortLevels": ["medium"]
+            },
+            {
+                "value": "claude-sonnet-4-5[1m]",
+                "displayName": "Claude Sonnet 4.5 1M",
+                "supportedEffortLevels": ["low"]
+            }
+        ]
+    })
+    .to_string();
+    let bin_with_fast = write_claude_probe_fake(
+        tmp.path(),
+        "fake-claude-fast",
+        Some(r#"{"loggedIn": true, "email": "dev@example.com", "authMethod": "oauth"}"#),
+        0,
+        &with_fast_json,
+    );
+    let info_fast = ClaudeRuntimeImpl
+        .probe_with_config(Some(bin_with_fast.display().to_string()), env.clone())
+        .await
+        .unwrap();
+    let sonnet = info_fast
+        .models
+        .iter()
+        .find(|m| m.id == "claude-sonnet-4-5")
+        .unwrap();
+    assert_eq!(sonnet.context_window, 150_000, "应优先读取模型对象 contextWindow");
+    let fast_opt = sonnet
+        .options
+        .iter()
+        .find(|o| o.id == "fast_mode")
+        .expect("initialize 声明 fastMode 时应暴露 fast_mode 选项");
+    assert_eq!(fast_opt.kind, OptionKind::Boolean);
+    assert_eq!(fast_opt.role, OptionRole::Speed);
+    assert_eq!(fast_opt.current_value.as_deref(), Some("true"));
+
+    let opus = info_fast
+        .models
+        .iter()
+        .find(|m| m.id == "claude-opus-4-6")
+        .unwrap();
+    assert_eq!(opus.context_window, 500_000, "应优先读取模型对象 maxContextTokens");
+
+    let sonnet_1m = info_fast
+        .models
+        .iter()
+        .find(|m| m.id == "claude-sonnet-4-5[1m]")
+        .unwrap();
+    assert_eq!(sonnet_1m.context_window, 1_000_000, "缺少显式窗口字段时应回退到 [1m]");
+
+    // 2. initialize 未声明 fastMode 时绝不虚构 fast_mode 选项。
+    let without_fast_json = json!({
+        "claude_code_version": "2.2.0",
+        "account": {"email": "dev@example.com"},
+        "models": [{"value": "claude-sonnet-4-5", "displayName": "Claude Sonnet 4.5"}]
+    })
+    .to_string();
+    let bin_no_fast = write_claude_probe_fake(
+        tmp.path(),
+        "fake-claude-no-fast",
+        Some(r#"{"loggedIn": true}"#),
+        0,
+        &without_fast_json,
+    );
+    let info_no_fast = ClaudeRuntimeImpl
+        .probe_with_config(Some(bin_no_fast.display().to_string()), env.clone())
+        .await
+        .unwrap();
+    assert!(info_no_fast
+        .models
+        .iter()
+        .all(|m| m.options.iter().all(|o| o.id != "fast_mode")));
+
+    // 3. initialize 显式 fastMode: false 亦不得误暴露。
+    let false_fast_json = json!({
+        "claude_code_version": "2.2.0",
+        "fastMode": false,
+        "models": [{"value": "claude-sonnet-4-5", "displayName": "Claude Sonnet 4.5"}]
+    })
+    .to_string();
+    let bin_false_fast = write_claude_probe_fake(
+        tmp.path(),
+        "fake-claude-false-fast",
+        Some(r#"{"loggedIn": true}"#),
+        0,
+        &false_fast_json,
+    );
+    let info_false_fast = ClaudeRuntimeImpl
+        .probe_with_config(Some(bin_false_fast.display().to_string()), env)
+        .await
+        .unwrap();
+    assert!(info_false_fast
+        .models
+        .iter()
+        .all(|m| m.options.iter().all(|o| o.id != "fast_mode")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_update_options_handles_clear_reasoning_effort_and_fast_mode_live() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("claude-cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let (fake_bin, _args_log, ctrl_log, _pid_log) =
+        write_fake_claude_cli(tmp.path(), "2.2.0", None, false);
+
+    let mut spec = base_open_spec(&tmp.path().join("stage"));
+    spec.cwd = tmp.path().display().to_string();
+    spec.binary_path = Some(fake_bin.display().to_string());
+    spec.env = vec![EnvPair {
+        key: "CLAUDE_CONFIG_DIR".into(),
+        value: cfg_dir.display().to_string(),
+    }];
+    spec.mcp_servers.clear();
+    spec.skill_roots.clear();
+
+    let session = match ClaudeRuntimeImpl.open_session(spec).await.unwrap() {
+        WitResult::Ok(s) => s,
+        WitResult::Err(e) => panic!("open_session 失败: {e}"),
+    };
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    let res = session
+        .update_options(
+            OptionPatch {
+                model: None,
+                reasoning_effort: None,
+                clear_reasoning_effort: true,
+                permission_mode: None,
+                interaction_mode: None,
+                extra_options: vec![
+                    OptionValue {
+                        id: "fast_mode".into(),
+                        value: "true".into(),
+                    },
+                    OptionValue {
+                        id: " __zf_speed".into(),
+                        value: "true".into(),
+                    },
+                ],
+            },
+            InvokeOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(res, WitResult::Ok(OptionUpdateOutcome::AppliedLive)));
+
+    let mut turn = plain_turn("after-options");
+    turn.extra_options_override = vec![OptionValue {
+        id: "fast_mode".into(),
+        value: "false".into(),
+    }];
+    let tid = match session.start_turn(turn, InvokeOpts::default()).await.unwrap() {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("start_turn 失败: {e}"),
+    };
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == tid) {
+            break;
+        }
+    }
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+
+    let raw_ctrl = std::fs::read_to_string(&ctrl_log).unwrap();
+    let msgs: Vec<Value> = raw_ctrl
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    assert!(
+        msgs.iter().any(|m| {
+            m.pointer("/request/subtype").and_then(Value::as_str) == Some("apply_flag_settings")
+                && m.pointer("/request/settings")
+                    .and_then(|s| s.get("effortLevel"))
+                    .is_some_and(Value::is_null)
+        }),
+        "clear_reasoning_effort 必须下发 apply_flag_settings {{ effortLevel: null }}: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| {
+            m.pointer("/request/subtype").and_then(Value::as_str) == Some("apply_flag_settings")
+                && m.pointer("/request/settings/fastMode") == Some(&Value::Bool(true))
+                && m.pointer("/request/settings/__zf_speed").is_none()
+        }),
+        "fast_mode 必须转为布尔 true 且剥离 __zf_* 合成项: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| {
+            m.pointer("/request/subtype").and_then(Value::as_str) == Some("apply_flag_settings")
+                && m.pointer("/request/settings/fastMode") == Some(&Value::Bool(false))
+        }),
+        "start_turn 必须同步 extra_options_override 并转为布尔 false: {msgs:?}"
+    );
+
+    // 验证底层拒绝 apply_flag_settings 时 clear_reasoning_effort 返回 RequiresRestart。
+    let err_bin = tmp.path().join("fake-claude-reject-flag");
+    let err_script = r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request":
+        rid = msg.get("request_id", "")
+        sub = msg.get("request", {}).get("subtype", "")
+        if sub == "initialize":
+            print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"claude_code_version": "2.2.0"}}}), flush=True)
+        else:
+            print(json.dumps({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": "unsupported"}}), flush=True)
+"#;
+    std::fs::write(&err_bin, err_script).unwrap();
+    std::fs::set_permissions(&err_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut err_spec = base_open_spec(&tmp.path().join("stage-err"));
+    err_spec.cwd = tmp.path().display().to_string();
+    err_spec.binary_path = Some(err_bin.display().to_string());
+    err_spec.env = vec![EnvPair {
+        key: "CLAUDE_CONFIG_DIR".into(),
+        value: cfg_dir.display().to_string(),
+    }];
+    err_spec.mcp_servers.clear();
+    err_spec.skill_roots.clear();
+    let err_session = match ClaudeRuntimeImpl.open_session(err_spec).await.unwrap() {
+        WitResult::Ok(s) => s,
+        WitResult::Err(e) => panic!("open_session(err) 失败: {e}"),
+    };
+    let err_res = err_session
+        .update_options(
+            OptionPatch {
+                model: None,
+                reasoning_effort: None,
+                clear_reasoning_effort: true,
+                permission_mode: None,
+                interaction_mode: None,
+                extra_options: vec![],
+            },
+            InvokeOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        err_res,
+        WitResult::Ok(OptionUpdateOutcome::RequiresRestart)
+    ));
+    let _ = err_session.close(InvokeOpts::default()).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_probe_commands_merges_local_dot_claude_commands_and_classifies_mcp_prompts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("claude-cfg");
+    let cwd = tmp.path().join("project");
+    std::fs::create_dir_all(cfg_dir.join("commands")).unwrap();
+    std::fs::create_dir_all(cwd.join(".claude/commands")).unwrap();
+
+    std::fs::write(
+        cfg_dir.join("commands/global.md"),
+        "---\ndescription: Global helper\n---\nRun global task\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cfg_dir.join("commands/review.md"),
+        "---\ndescription: User review\n---\nUser review body\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cwd.join(".claude/commands/review.md"),
+        "---\ndescription: Project review\n---\nReview $ARGUMENTS\n",
+    )
+    .unwrap();
+
+    let init_json = json!({
+        "claude_code_version": "2.2.0",
+        "commands": [
+            {"name": "compact", "menuDescription": "Compact context", "builtin": true},
+            {"name": "mcp__github__pr_summary", "description": "Summarize PR", "builtin": false}
+        ]
+    })
+    .to_string();
+    let bin = write_claude_probe_fake(
+        tmp.path(),
+        "fake-claude-cmds",
+        Some(r#"{"loggedIn": true}"#),
+        0,
+        &init_json,
+    );
+    let env = vec![EnvPair {
+        key: "CLAUDE_CONFIG_DIR".into(),
+        value: cfg_dir.display().to_string(),
+    }];
+
+    let cmds = ClaudeRuntimeImpl
+        .probe_commands(
+            Some(cwd.display().to_string()),
+            Some(bin.display().to_string()),
+            env,
+        )
+        .await
+        .unwrap();
+    assert!(cmds.iter().any(|c| c.name == "compact"));
+    let mcp_cmd = cmds
+        .iter()
+        .find(|c| c.name == "mcp__github__pr_summary")
+        .expect("应保留 initialize 返回的 mcp__* 命令");
+    assert_eq!(
+        mcp_cmd.kind, "mcp_prompt",
+        "mcp__* 命令必须归类为 mcp_prompt"
+    );
+    let review = cmds
+        .iter()
+        .find(|c| c.name == "review")
+        .expect("应合并项目级 .claude/commands/review.md");
+    assert_eq!(review.source.as_deref(), Some("project"));
+    assert_eq!(review.description.as_deref(), Some("Project review"));
+    assert!(review.insert_only);
+    let global = cmds
+        .iter()
+        .find(|c| c.name == "global")
+        .expect("应合并用户级 commands/global.md");
+    assert_eq!(global.source.as_deref(), Some("user"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_auth_status_distinguishes_authenticated_unauthenticated_and_unknown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("claude-cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let base_env = vec![EnvPair {
+        key: "CLAUDE_CONFIG_DIR".into(),
+        value: cfg_dir.display().to_string(),
+    }];
+    let empty_init = json!({"claude_code_version": "2.2.0", "models": []}).to_string();
+
+    // 1. 已登录
+    let bin_ok = write_claude_probe_fake(
+        tmp.path(),
+        "fake-claude-auth-ok",
+        Some(r#"{"loggedIn": true, "email": "alice@example.com", "authMethod": "oauth"}"#),
+        0,
+        &empty_init,
+    );
+    let info_ok = ClaudeRuntimeImpl
+        .probe_with_config(Some(bin_ok.display().to_string()), base_env.clone())
+        .await
+        .unwrap();
+    assert_eq!(info_ok.auth.state, AuthState::Authenticated);
+    assert_eq!(info_ok.auth.auth_method.as_deref(), Some("oauth"));
+    assert!(info_ok.auth.login_hint.is_none());
+
+    // 2. 显式 loggedIn: false 且无 API Key -> Unauthenticated + login_hint
+    let bin_unauth = write_claude_probe_fake(
+        tmp.path(),
+        "fake-claude-auth-no",
+        Some(r#"{"loggedIn": false}"#),
+        0,
+        &empty_init,
+    );
+    let info_unauth = ClaudeRuntimeImpl
+        .probe_with_config(Some(bin_unauth.display().to_string()), base_env.clone())
+        .await
+        .unwrap();
+    assert_eq!(info_unauth.auth.state, AuthState::Unauthenticated);
+    assert_eq!(
+        info_unauth.auth.login_hint.as_deref(),
+        Some("claude login")
+    );
+
+    // 3. 显式 loggedIn: false 但有 ANTHROPIC_API_KEY -> Authenticated
+    let mut env_key = base_env.clone();
+    env_key.push(EnvPair {
+        key: "ANTHROPIC_API_KEY".into(),
+        value: "sk-ant-test".into(),
+    });
+    let info_key = ClaudeRuntimeImpl
+        .probe_with_config(Some(bin_unauth.display().to_string()), env_key)
+        .await
+        .unwrap();
+    assert_eq!(info_key.auth.state, AuthState::Authenticated);
+
+    // 4. auth status 异常退出且无 API Key / account -> Unknown + login_hint
+    let bin_err = write_claude_probe_fake(
+        tmp.path(),
+        "fake-claude-auth-err",
+        Some("not-json"),
+        1,
+        &empty_init,
+    );
+    let info_err = ClaudeRuntimeImpl
+        .probe_with_config(Some(bin_err.display().to_string()), base_env)
+        .await
+        .unwrap();
+    assert_eq!(info_err.auth.state, AuthState::Unknown);
+    assert_eq!(info_err.auth.login_hint.as_deref(), Some("claude login"));
 }

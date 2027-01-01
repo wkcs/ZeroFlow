@@ -1,0 +1,848 @@
+//! Claude Code v3 `stream-json` 协议帧解码、双向审批控制请求分发、上下文用量提取与命令归类。
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+use zf_contracts::zeroflow_runtime::types::{
+    AgentEvent, ContextUsageSnapshot, PermissionReply, SlashCommandDescriptor, TextChunkEvent,
+    TokenUsage, UserInputRequestEvent,
+};
+use zf_runtime_kit::command_scan::classify_slash_command_kind;
+
+use crate::permissions::{
+    build_claude_permission_control_response, build_deny_control_response,
+    build_error_control_response, build_permission_request_event,
+    build_user_input_control_response, check_tool_policy_hard_deny,
+};
+use crate::{parse_claude_initialize_commands, parse_claude_message_events, strip_ansi_codes};
+
+use super::core::{
+    ClaudeWarmCore, PendingPermissionEntry, PendingUserInputEntry, TurnOutcome,
+};
+
+/// 从 `result` 帧的 `modelUsage` 或显式上下文字段提取 `ContextUsageSnapshot`。
+pub(super) fn extract_context_usage(v: &Value) -> Option<ContextUsageSnapshot> {
+    if let Some(mu) = v.get("modelUsage").and_then(Value::as_object) {
+        let mut max_window = 0u64;
+        let mut input_total = 0u64;
+        let mut output_total = 0u64;
+        let mut cache_read = 0u64;
+        let mut cache_write = 0u64;
+        for entry in mu.values() {
+            let win = entry
+                .get("contextWindow")
+                .or_else(|| entry.get("context_window"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if win > max_window {
+                max_window = win;
+            }
+            input_total = input_total.saturating_add(
+                entry
+                    .get("inputTokens")
+                    .or_else(|| entry.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            output_total = output_total.saturating_add(
+                entry
+                    .get("outputTokens")
+                    .or_else(|| entry.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            cache_read = cache_read.saturating_add(
+                entry
+                    .get("cacheReadInputTokens")
+                    .or_else(|| entry.get("cache_read_input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            cache_write = cache_write.saturating_add(
+                entry
+                    .get("cacheCreationInputTokens")
+                    .or_else(|| entry.get("cache_creation_input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+        }
+        if max_window > 0 {
+            let used = input_total
+                .saturating_add(output_total)
+                .saturating_add(cache_read)
+                .saturating_add(cache_write);
+            return Some(ContextUsageSnapshot {
+                used_tokens: used,
+                context_window: max_window,
+                auto_compact_window: None,
+                cache_read_tokens: cache_read,
+                cache_write_tokens: cache_write,
+                breakdown_json: None,
+            });
+        }
+    }
+
+    let ctx_win = v
+        .get("contextWindow")
+        .or_else(|| v.get("context_window"))
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0)?;
+    let usage = v.get("usage");
+    let input = usage
+        .and_then(|u| u.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = usage
+        .and_then(|u| u.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage
+        .and_then(|u| u.get("cache_read_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = usage
+        .and_then(|u| u.get("cache_creation_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let used = v
+        .get("usedTokens")
+        .or_else(|| v.get("used_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            input
+                .saturating_add(output)
+                .saturating_add(cache_read)
+                .saturating_add(cache_write)
+        });
+    Some(ContextUsageSnapshot {
+        used_tokens: used,
+        context_window: ctx_win,
+        auto_compact_window: v
+            .get("autoCompactWindow")
+            .or_else(|| v.get("auto_compact_window"))
+            .and_then(Value::as_u64),
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        breakdown_json: None,
+    })
+}
+
+/// 从 `system/init` 帧中解析命令列表（兼容对象数组与字符串数组），并统一执行 `mcp_prompt` 归类。
+fn parse_system_init_commands(v: &Value) -> Vec<SlashCommandDescriptor> {
+    if let Some(arr) = v.get("commands").and_then(Value::as_array) {
+        if arr.iter().any(Value::is_object) {
+            return parse_claude_initialize_commands(Some(arr.as_slice()));
+        }
+        let mut out = Vec::new();
+        for item in arr {
+            let Some(raw) = item.as_str() else {
+                continue;
+            };
+            let name = raw.trim().trim_start_matches('/').trim();
+            if name.is_empty() || name.starts_with("__") {
+                continue;
+            }
+            out.push(SlashCommandDescriptor {
+                name: name.to_string(),
+                description: None,
+                argument_hint: None,
+                kind: classify_slash_command_kind(name, Some("init"), Some("command")),
+                aliases: Vec::new(),
+                insert_only: false,
+                source: Some("init".to_string()),
+            });
+        }
+        return out;
+    }
+    if let Some(arr) = v.get("slash_commands").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for item in arr {
+            let Some(raw) = item.as_str() else {
+                continue;
+            };
+            let name = raw.trim().trim_start_matches('/').trim();
+            if name.is_empty() || name.starts_with("__") {
+                continue;
+            }
+            out.push(SlashCommandDescriptor {
+                name: name.to_string(),
+                description: None,
+                argument_hint: None,
+                kind: classify_slash_command_kind(name, Some("init"), Some("command")),
+                aliases: Vec::new(),
+                insert_only: false,
+                source: Some("init".to_string()),
+            });
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+pub(super) async fn handle_inbound_control_request(core: &Arc<ClaudeWarmCore>, v: &Value) {
+    let Some(claude_req_id) = v
+        .get("request_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return;
+    };
+    let request = v.get("request").unwrap_or(&Value::Null);
+    let subtype = request
+        .get("subtype")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    if !matches!(subtype, "can_use_tool" | "permission_request") {
+        let err_frame = build_error_control_response(
+            &claude_req_id,
+            &format!("不支持的 control_request subtype: {subtype}"),
+        );
+        let core_clone = Arc::clone(core);
+        tokio::spawn(async move {
+            let _ = core_clone.write_stdin_json(&err_frame).await;
+        });
+        return;
+    }
+
+    let tool_name = request
+        .get("tool_name")
+        .or_else(|| request.get("toolName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    let tool_input = request
+        .get("input")
+        .or_else(|| request.get("tool_input"))
+        .or_else(|| request.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    // 1. 先执行硬性 tool_policy 拦截（fail-closed，命中直接拒绝且不上报交互卡片）
+    if let Some(deny_reason) =
+        check_tool_policy_hard_deny(&tool_name, &tool_input, &core.tool_policy)
+    {
+        let deny_frame = build_deny_control_response(&claude_req_id, &deny_reason, false);
+        let core_clone = Arc::clone(core);
+        tokio::spawn(async move {
+            let _ = core_clone.write_stdin_json(&deny_frame).await;
+        });
+        return;
+    }
+
+    let turn_id = core.current_turn_id();
+    let parent_tool_use_id = v
+        .get("parent_tool_use_id")
+        .or_else(|| request.get("parent_tool_use_id"))
+        .or_else(|| request.get("parentToolUseId"))
+        .and_then(Value::as_str);
+
+    let (subagent_id, pre_events) = {
+        let mut tracker = core
+            .subagent_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tracker.resolve_parent_tool_use_id(parent_tool_use_id, &turn_id)
+    };
+    for ev in pre_events {
+        core.hub.emit(ev);
+    }
+
+    // 2. AskUserQuestion 走 UserInputRequested / respond_user_input 通道
+    if tool_name.eq_ignore_ascii_case("AskUserQuestion") {
+        let input_req_id = format!(
+            "claude-input-{}",
+            core.next_input_seq.fetch_add(1, Ordering::SeqCst)
+        );
+        let (tx, rx) = oneshot::channel::<String>();
+        {
+            let mut map = core.pending_user_inputs.lock().await;
+            map.insert(
+                input_req_id.clone(),
+                PendingUserInputEntry {
+                    turn_id: turn_id.clone(),
+                    tx,
+                },
+            );
+            core.pending_permission_count
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        core.hub
+            .emit(AgentEvent::UserInputRequested(UserInputRequestEvent {
+                request_id: input_req_id,
+                turn_id,
+                subagent_id,
+                payload_json: tool_input.to_string(),
+            }));
+
+        let core_clone = Arc::clone(core);
+        tokio::spawn(async move {
+            let frame = match rx.await {
+                Ok(answers_json) => {
+                    build_user_input_control_response(&claude_req_id, &tool_input, &answers_json)
+                }
+                Err(_) => build_deny_control_response(&claude_req_id, "用户输入请求已取消", false),
+            };
+            let _ = core_clone.write_stdin_json(&frame).await;
+        });
+        return;
+    }
+
+    // 3. 常规工具权限 / ExitPlanMode Plan 审批走 PermissionRequested / respond_permission 通道
+    let suggestions = request
+        .get("permission_suggestions")
+        .or_else(|| request.get("suggestions"))
+        .or_else(|| request.get("updatedPermissions"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let perm_id = format!(
+        "claude-perm-{}",
+        core.next_perm_seq.fetch_add(1, Ordering::SeqCst)
+    );
+    let perm_event = build_permission_request_event(
+        perm_id.clone(),
+        turn_id.clone(),
+        subagent_id,
+        &tool_name,
+        request,
+        &tool_input,
+        &suggestions,
+    );
+
+    let (tx, rx) = oneshot::channel::<PermissionReply>();
+    {
+        let mut map = core.pending_permissions.lock().await;
+        map.insert(perm_id.clone(), PendingPermissionEntry { turn_id, tx });
+        // 必须在发射 PermissionRequested 之前递增计数，防止调用方立刻 health_check 读到 0
+        core.pending_permission_count
+            .fetch_add(1, Ordering::SeqCst);
+    }
+    core.hub.emit(AgentEvent::PermissionRequested(perm_event));
+
+    let core_clone = Arc::clone(core);
+    tokio::spawn(async move {
+        let frame = match rx.await {
+            Ok(reply) => build_claude_permission_control_response(
+                &claude_req_id,
+                &tool_name,
+                &tool_input,
+                &suggestions,
+                &reply,
+            ),
+            Err(_) => build_deny_control_response(&claude_req_id, "权限审批已取消", true),
+        };
+        let _ = core_clone.write_stdin_json(&frame).await;
+    });
+}
+
+pub(super) async fn handle_stdout_json_line(
+    core: &Arc<ClaudeWarmCore>,
+    v: &Value,
+    raw_trimmed: &str,
+) {
+    if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
+        core.bind_session_id_if_changed(sid);
+    }
+
+    let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+    match ev_type {
+        "control_response" => {
+            let req_id = v
+                .pointer("/response/request_id")
+                .or_else(|| v.get("request_id"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            if let Some(rid) = req_id {
+                let waiter = core.pending_control.lock().await.waiters.remove(&rid);
+                if let Some(tx) = waiter {
+                    let subtype = v
+                        .pointer("/response/subtype")
+                        .and_then(Value::as_str)
+                        .unwrap_or("success");
+                    if subtype == "error" {
+                        let msg = v
+                            .pointer("/response/error")
+                            .or_else(|| v.pointer("/response/message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Claude control_request 返回错误")
+                            .to_string();
+                        let _ = tx.send(Err(msg));
+                    } else {
+                        let inner = v
+                            .pointer("/response/response")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let _ = tx.send(Ok(inner));
+                    }
+                }
+            }
+        }
+        "control_request" => {
+            handle_inbound_control_request(core, v).await;
+        }
+        "error" => {
+            let err_msg = v
+                .pointer("/error/message")
+                .or_else(|| v.get("message"))
+                .or_else(|| v.get("error"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| raw_trimmed.to_string());
+            core.finish_active_turn(
+                None,
+                TurnOutcome::Failed {
+                    error: err_msg,
+                    interrupted: false,
+                },
+            )
+            .await;
+        }
+        "system" => {
+            let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("");
+            let turn_id = core.current_turn_id();
+            match subtype {
+                "init" => {
+                    let cmds = parse_system_init_commands(v);
+                    if !cmds.is_empty() {
+                        core.hub.emit(AgentEvent::CommandsUpdated(cmds));
+                    }
+                }
+                "task_started" => {
+                    let evs = {
+                        let mut tracker = core
+                            .subagent_tracker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        tracker.handle_task_started(v, &turn_id)
+                    };
+                    for ev in evs {
+                        core.hub.emit(ev);
+                    }
+                }
+                "task_progress" => {
+                    let evs = {
+                        let mut tracker = core
+                            .subagent_tracker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        tracker.handle_task_progress(v, &turn_id)
+                    };
+                    for ev in evs {
+                        core.hub.emit(ev);
+                    }
+                }
+                "task_notification" | "task_completed" | "task_finished" | "task_stopped"
+                | "task_failed" => {
+                    let evs = {
+                        let mut tracker = core
+                            .subagent_tracker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        tracker.handle_task_notification(v, &turn_id)
+                    };
+                    for ev in evs {
+                        core.hub.emit(ev);
+                    }
+                }
+                "status" => {
+                    if v.get("status").and_then(Value::as_str) == Some("compacting") {
+                        core.hub.emit(AgentEvent::ThinkingDelta(TextChunkEvent {
+                            turn_id,
+                            subagent_id: None,
+                            delta: "正在压缩 Claude Code 会话上下文...\n".to_string(),
+                        }));
+                    }
+                }
+                "compact_boundary" => {
+                    let trigger = v
+                        .pointer("/compact_metadata/trigger")
+                        .and_then(Value::as_str)
+                        .unwrap_or("manual");
+                    let pre_tokens = v
+                        .pointer("/compact_metadata/pre_tokens")
+                        .and_then(Value::as_u64);
+                    let msg = match pre_tokens {
+                        Some(tok) => format!(
+                            "已完成会话上下文压缩（触发方式: {trigger}，压缩前约 {tok} tokens）。\n"
+                        ),
+                        None => format!("已完成会话上下文压缩（触发方式: {trigger}）。\n"),
+                    };
+                    if let Some(cur) = core
+                        .active_turn
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_mut()
+                    {
+                        cur.saw_local_or_compact_output = true;
+                    }
+                    core.hub.emit(AgentEvent::TextDelta(TextChunkEvent {
+                        turn_id,
+                        subagent_id: None,
+                        delta: msg,
+                    }));
+                }
+                "local_command_output" => {
+                    if let Some(raw_content) = v.get("content").and_then(Value::as_str) {
+                        let cleaned = strip_ansi_codes(raw_content).trim().to_string();
+                        if !cleaned.is_empty() {
+                            if let Some(cur) = core
+                                .active_turn
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_mut()
+                            {
+                                cur.saw_local_or_compact_output = true;
+                            }
+                            core.hub.emit(AgentEvent::TextDelta(TextChunkEvent {
+                                turn_id,
+                                subagent_id: None,
+                                delta: format!("{cleaned}\n"),
+                            }));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "stream_event" => {
+            let turn_id = core.current_turn_id();
+            let parent_tool_use_id = v.get("parent_tool_use_id").and_then(Value::as_str);
+            let (subagent_id, pre_events) = {
+                let mut tracker = core
+                    .subagent_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tracker.resolve_parent_tool_use_id(parent_tool_use_id, &turn_id)
+            };
+            for ev in pre_events {
+                core.hub.emit(ev);
+            }
+
+            if let Some(ev) = v.get("event") {
+                let inner_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+                let mut active = core.active_turn.lock().unwrap_or_else(|e| e.into_inner());
+                let scope = subagent_id.clone();
+                if inner_type == "message_start" {
+                    if let Some(cur) = active.as_mut() {
+                        cur.streamed_text_by_scope.insert(scope.clone(), false);
+                        cur.streamed_thinking_by_scope.insert(scope, false);
+                    }
+                } else if inner_type == "content_block_start" {
+                    let already_thinking = active
+                        .as_ref()
+                        .and_then(|c| c.streamed_thinking_by_scope.get(&scope))
+                        .copied()
+                        .unwrap_or(false);
+                    if ev.pointer("/content_block/type").and_then(Value::as_str) == Some("thinking")
+                        && already_thinking
+                    {
+                        drop(active);
+                        core.hub.emit(AgentEvent::ThinkingDelta(TextChunkEvent {
+                            turn_id,
+                            subagent_id,
+                            delta: "\n\n".to_string(),
+                        }));
+                    }
+                } else if inner_type == "content_block_delta" {
+                    if let Some(delta) = ev.get("delta") {
+                        match delta.get("type").and_then(Value::as_str) {
+                            Some("text_delta") => {
+                                if let Some(txt) = delta
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if let Some(cur) = active.as_mut() {
+                                        cur.streamed_text_by_scope.insert(scope, true);
+                                    }
+                                    drop(active);
+                                    core.hub.emit(AgentEvent::TextDelta(TextChunkEvent {
+                                        turn_id,
+                                        subagent_id,
+                                        delta: txt.to_string(),
+                                    }));
+                                }
+                            }
+                            Some("thinking_delta") => {
+                                if let Some(th) = delta
+                                    .get("thinking")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if let Some(cur) = active.as_mut() {
+                                        cur.streamed_thinking_by_scope.insert(scope, true);
+                                    }
+                                    drop(active);
+                                    core.hub.emit(AgentEvent::ThinkingDelta(TextChunkEvent {
+                                        turn_id,
+                                        subagent_id,
+                                        delta: th.to_string(),
+                                    }));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        "user" | "assistant" => {
+            let turn_id = core.current_turn_id();
+            let parent_tool_use_id = v.get("parent_tool_use_id").and_then(Value::as_str);
+            let (subagent_id, pre_events) = {
+                let mut tracker = core
+                    .subagent_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tracker.resolve_parent_tool_use_id(parent_tool_use_id, &turn_id)
+            };
+            for ev in pre_events {
+                core.hub.emit(ev);
+            }
+
+            // 若 assistant 调用了 Agent/Task 等原生子代理工具，先登记元数据与父子链
+            if ev_type == "assistant" {
+                if let Some(arr) = v.pointer("/message/content").and_then(Value::as_array) {
+                    let mut tracker = core
+                        .subagent_tracker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for block in arr {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                            if zf_contracts::hook_rules::NATIVE_SUBAGENT_TOOLS
+                                .iter()
+                                .any(|t| t.eq_ignore_ascii_case(name))
+                            {
+                                if let Some(cid) = block.get("id").and_then(Value::as_str) {
+                                    let inp = block.get("input").unwrap_or(&Value::Null);
+                                    tracker.register_subagent_tool_call(
+                                        cid,
+                                        parent_tool_use_id,
+                                        inp,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (mut streamed_text, mut streamed_thinking) = {
+                let active = core.active_turn.lock().unwrap_or_else(|e| e.into_inner());
+                let scope = subagent_id.clone();
+                (
+                    active
+                        .as_ref()
+                        .and_then(|c| c.streamed_text_by_scope.get(&scope))
+                        .copied()
+                        .unwrap_or(false),
+                    active
+                        .as_ref()
+                        .and_then(|c| c.streamed_thinking_by_scope.get(&scope))
+                        .copied()
+                        .unwrap_or(false),
+                )
+            };
+
+            let (parsed_events, saw_local_out) = parse_claude_message_events(
+                ev_type,
+                v,
+                &turn_id,
+                subagent_id.as_deref(),
+                &mut streamed_text,
+                &mut streamed_thinking,
+            );
+
+            {
+                let mut active = core.active_turn.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cur) = active.as_mut() {
+                    cur.streamed_text_by_scope
+                        .insert(subagent_id.clone(), streamed_text);
+                    cur.streamed_thinking_by_scope
+                        .insert(subagent_id.clone(), streamed_thinking);
+                    if saw_local_out {
+                        cur.saw_local_or_compact_output = true;
+                    }
+                }
+            }
+
+            for ev in parsed_events {
+                let post_subagent = if let AgentEvent::ToolFinished(ref tf) = ev {
+                    let mut tracker = core
+                        .subagent_tracker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    tracker.handle_tool_result(&tf.call_id, tf.is_error, &tf.output, &turn_id)
+                } else {
+                    None
+                };
+                core.hub.emit(ev);
+                if let Some(sub_ev) = post_subagent {
+                    core.hub.emit(sub_ev);
+                }
+            }
+        }
+        "result" => {
+            if let Some(u) = v.get("usage") {
+                core.hub.emit(AgentEvent::Usage(TokenUsage {
+                    input_tokens: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    output_tokens: u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    cache_read_tokens: u
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                }));
+            }
+            if let Some(ctx_snap) = extract_context_usage(v) {
+                core.hub.emit(AgentEvent::ContextUsage(ctx_snap));
+            }
+
+            let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("");
+            let errors_joined: Option<String> = v
+                .get("errors")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|s| !s.trim().is_empty());
+            let result_interrupted = v
+                .get("interrupted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || matches!(
+                    subtype.to_ascii_lowercase().as_str(),
+                    "interrupted" | "cancelled" | "canceled" | "aborted"
+                );
+            let is_error = !result_interrupted
+                && (v.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+                    || subtype.starts_with("error")
+                    || errors_joined.is_some());
+            let summary = v
+                .get("result")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+
+            if result_interrupted {
+                core.finish_active_turn(
+                    None,
+                    TurnOutcome::Completed {
+                        summary,
+                        interrupted: true,
+                    },
+                )
+                .await;
+                return;
+            }
+
+            if is_error {
+                let fail_msg = summary
+                    .filter(|s| !s.trim().is_empty())
+                    .or(errors_joined)
+                    .unwrap_or_else(|| {
+                        if subtype.is_empty() {
+                            "Claude Code 执行返回错误".into()
+                        } else {
+                            format!("Claude Code 执行失败 ({subtype})")
+                        }
+                    });
+                core.finish_active_turn(
+                    None,
+                    TurnOutcome::Failed {
+                        error: fail_msg,
+                        interrupted: false,
+                    },
+                )
+                .await;
+                return;
+            }
+
+            // 判断本轮内通过 steer_turn 追加的消息是否已全部随本 result 回显：
+            // 若仍有未消费的 steer 消息则保持本轮继续等待后续 result，否则结束本轮并保持进程存活。
+            let (has_more_in_turn, need_sep_turn_id) = {
+                let mut active = core.active_turn.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(cur) = active.as_mut() else {
+                    return;
+                };
+                if cur.interrupted {
+                    (false, None)
+                } else {
+                    let result_uuids: Option<Vec<String>> = v
+                        .get("user_message_uuids")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|u| u.as_str().map(ToString::to_string))
+                                .collect()
+                        });
+                    let use_uuid = match cur.use_result_uuid_accounting {
+                        Some(flag) => flag,
+                        None => {
+                            let matched = result_uuids.as_ref().is_some_and(|arr| {
+                                arr.iter().any(|u| cur.outstanding_prompts.contains(u))
+                            });
+                            cur.use_result_uuid_accounting = Some(matched);
+                            matched
+                        }
+                    };
+                    let more = if use_uuid {
+                        if let Some(arr) = result_uuids.as_ref() {
+                            for u in arr {
+                                cur.outstanding_prompts.remove(u);
+                            }
+                        }
+                        !cur.outstanding_prompts.is_empty()
+                    } else {
+                        cur.pending_results = cur.pending_results.saturating_sub(1);
+                        cur.pending_results > 0
+                    };
+                    if more {
+                        let had_text = cur
+                            .streamed_text_by_scope
+                            .get(&None)
+                            .copied()
+                            .unwrap_or(false);
+                        cur.streamed_text_by_scope.clear();
+                        cur.streamed_thinking_by_scope.clear();
+                        (true, had_text.then(|| cur.turn_id.clone()))
+                    } else {
+                        (false, None)
+                    }
+                }
+            };
+
+            if has_more_in_turn {
+                if let Some(tid) = need_sep_turn_id {
+                    core.hub.emit(AgentEvent::TextDelta(TextChunkEvent {
+                        turn_id: tid,
+                        subagent_id: None,
+                        delta: "\n\n".to_string(),
+                    }));
+                }
+                return;
+            }
+
+            // 仅收口当前轮次（发射 TurnCompleted 并置 busy=false），保持子进程与 stdin 存活！
+            core.finish_active_turn(
+                None,
+                TurnOutcome::Completed {
+                    summary,
+                    interrupted: false,
+                },
+            )
+            .await;
+        }
+        _ => {}
+    }
+}

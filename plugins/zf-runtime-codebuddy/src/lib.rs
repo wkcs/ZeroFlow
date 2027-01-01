@@ -1,10 +1,13 @@
-//! Tencent CodeBuddy CLI Runtime v3 适配器（`zeroflow:runtime@3.0.0`）。
+//! Tencent CodeBuddy CLI Runtime v3 适配器（`zeroflow:runtime@3.1.0`）。
 //! 支持长驻 `stream-json` 多轮热会话、真实原生 `--permission-mode` 透传（彻底清除硬编码 `bypassPermissions`
 //! 与盲放 `control_request`）、PlainChat 放开 Plan 工具，以及基于 `parent_tool_use_id` 的嵌套 Subagent 归因。
 
 pub mod permissions;
 pub mod session_v3;
 pub mod subagent;
+
+#[cfg(test)]
+mod tests_v3;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,7 +20,10 @@ use zf_contracts::zeroflow_runtime::types::{
     RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode,
     TextChunkEvent, ToolFinishedEvent, ToolStartedEvent, TransportMode,
 };
-use zf_runtime_kit::acp::probe_acp_catalog;
+use zf_runtime_kit::acp::{probe_acp_catalog, probe_acp_commands};
+use zf_runtime_kit::command_scan::{
+    classify_slash_command_kind, scan_markdown_commands, CommandScanRoot,
+};
 use zf_runtime_kit::materialize::{
     merge_settings_json_with_command_hooks, render_standard_mcp_servers_json,
 };
@@ -79,10 +85,157 @@ fn resolve_user_codebuddy_dir(req_env: &[EnvPair]) -> Option<PathBuf> {
     if let Some(v) = std::env::var_os("CODEBUDDY_CONFIG_DIR").filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(v));
     }
-    std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
-        .map(|h| PathBuf::from(h).join(".codebuddy"))
+    req_env
+        .iter()
+        .rev()
+        .find(|kv| {
+            (kv.key.eq_ignore_ascii_case("USERPROFILE") || kv.key.eq_ignore_ascii_case("HOME"))
+                && !kv.value.trim().is_empty()
+        })
+        .map(|kv| PathBuf::from(kv.value.trim()).join(".codebuddy"))
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+                .map(|h| PathBuf::from(h).join(".codebuddy"))
+        })
+}
+
+/// 只读探测本地 CodeBuddy 凭据文件是否包含非空密钥/令牌字段（绝不记录或返回明文值）。
+fn has_local_codebuddy_credentials(config_dir: &Path) -> bool {
+    const CRED_FILES: &[&str] = &["auth.json", "credentials.json", ".credentials.json"];
+    const CRED_KEYS: &[&str] = &[
+        "apiKey",
+        "api_key",
+        "accessToken",
+        "access_token",
+        "token",
+        "authToken",
+        "auth_token",
+        "refreshToken",
+        "refresh_token",
+    ];
+    for file_name in CRED_FILES {
+        let path = config_dir.join(file_name);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        if CRED_KEYS
+            .iter()
+            .any(|k| obj.get(*k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 诚实解析 CodeBuddy 认证状态：离线无法证实登录态且无 API Key / 本地凭据时返回 `AuthState::Unknown`。
+fn resolve_codebuddy_auth_status(
+    online: bool,
+    env: &[EnvPair],
+    config_dir: Option<&Path>,
+) -> AuthStatus {
+    if !online {
+        return AuthStatus {
+            state: AuthState::Unauthenticated,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some("codebuddy login".into()),
+        };
+    }
+
+    let has_api_key = match env
+        .iter()
+        .rev()
+        .find(|kv| kv.key.eq_ignore_ascii_case("CODEBUDDY_API_KEY"))
+    {
+        Some(kv) => !kv.value.trim().is_empty(),
+        None => std::env::var("CODEBUDDY_API_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty()),
+    };
+    if has_api_key {
+        return AuthStatus {
+            state: AuthState::Authenticated,
+            account_label: None,
+            auth_method: Some("api_key".into()),
+            login_hint: None,
+        };
+    }
+
+    if config_dir.is_some_and(has_local_codebuddy_credentials) {
+        return AuthStatus {
+            state: AuthState::Authenticated,
+            account_label: None,
+            auth_method: Some("local_credentials".into()),
+            login_hint: None,
+        };
+    }
+
+    AuthStatus {
+        state: AuthState::Unknown,
+        account_label: None,
+        auth_method: None,
+        login_hint: Some("codebuddy login".into()),
+    }
+}
+
+/// 规整并合并 ACP 与本地 Markdown 命令，按小写名称去重并统一执行 `mcp_prompt` 归类。
+fn merge_codebuddy_slash_commands(
+    primary: Vec<SlashCommandDescriptor>,
+    local: Vec<SlashCommandDescriptor>,
+) -> Vec<SlashCommandDescriptor> {
+    let mut out: Vec<SlashCommandDescriptor> = Vec::new();
+    let mut index_by_key = std::collections::HashMap::<String, usize>::new();
+
+    for mut cmd in primary.into_iter().chain(local.into_iter()) {
+        let name = cmd.name.trim().trim_start_matches('/').trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        cmd.name = name;
+        cmd.kind = classify_slash_command_kind(
+            &cmd.name,
+            cmd.source.as_deref(),
+            Some(&cmd.kind),
+        );
+        let key = cmd.name.to_ascii_lowercase();
+        if let Some(&idx) = index_by_key.get(&key) {
+            let existing = &mut out[idx];
+            if existing.description.is_none() && cmd.description.is_some() {
+                existing.description = cmd.description;
+            }
+            if existing.argument_hint.is_none() && cmd.argument_hint.is_some() {
+                existing.argument_hint = cmd.argument_hint;
+            }
+            if existing.source.is_none() && cmd.source.is_some() {
+                existing.source = cmd.source;
+            }
+            if cmd.kind == "mcp_prompt" {
+                existing.kind = "mcp_prompt".to_string();
+            }
+            existing.insert_only |= cmd.insert_only;
+            for alias in cmd.aliases {
+                if !alias.eq_ignore_ascii_case(&existing.name)
+                    && !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias))
+                {
+                    existing.aliases.push(alias);
+                }
+            }
+        } else {
+            index_by_key.insert(key, out.len());
+            out.push(cmd);
+        }
+    }
+
+    out
 }
 
 pub(crate) struct FallbackStageGuard(pub(crate) Option<PathBuf>);
@@ -395,36 +548,51 @@ impl Adapter for CodeBuddyRuntimeImpl {
         };
         let online = bin.is_some() && cli_version.is_some();
 
-        let ((permission_modes, default_permission_mode), (models, supports_effort)) = if online {
-            let b = bin.as_deref().unwrap();
-            let acp_timeout = Duration::from_secs(6)
-                .saturating_sub(probe_started.elapsed())
-                .max(Duration::from_secs(1))
-                .min(Duration::from_secs(4));
-            // 并行执行 `--help` 权限模式探测与 `--acp` 模型探测并控时，防止超出 WIT probe `@timeout(10s)`
-            let (help_res, acp_res) = tokio::join!(
-                run_isolated_probe_command(
-                    b,
-                    &["--help"],
-                    &env_pairs,
-                    acp_timeout.min(Duration::from_secs(3)),
-                ),
-                probe_acp_catalog(b, &["--acp"], &env_pairs, acp_timeout),
-            );
-            let modes = match help_res {
-                Some((st, stdout, _)) if st.success() || !stdout.trim().is_empty() => {
-                    parse_codebuddy_permission_modes_from_help(&stdout)
-                }
-                _ => default_codebuddy_permission_modes(),
+        let ((permission_modes, default_permission_mode), (models, supports_effort, slash_commands)) =
+            if online {
+                let b = bin.as_deref().unwrap();
+                let acp_timeout = Duration::from_secs(6)
+                    .saturating_sub(probe_started.elapsed())
+                    .max(Duration::from_secs(1))
+                    .min(Duration::from_secs(4));
+                // 并行执行 `--help` 权限模式探测与 `--acp` 模型/命令探测并控时，防止超出 WIT probe `@timeout(10s)`
+                let (help_res, acp_res) = tokio::join!(
+                    run_isolated_probe_command(
+                        b,
+                        &["--help"],
+                        &env_pairs,
+                        acp_timeout.min(Duration::from_secs(3)),
+                    ),
+                    probe_acp_catalog(b, &["--acp"], &env_pairs, acp_timeout),
+                );
+                let modes = match help_res {
+                    Some((st, stdout, _)) if st.success() || !stdout.trim().is_empty() => {
+                        parse_codebuddy_permission_modes_from_help(&stdout)
+                    }
+                    _ => default_codebuddy_permission_modes(),
+                };
+                let catalog_info = match acp_res {
+                    Some(cat) => {
+                        // 仅当真实模型目录声明了思考等级时才宣称支持，严禁 `|| true` 虚标。
+                        let has_effort = cat
+                            .models
+                            .iter()
+                            .any(|m| !m.supported_reasoning_efforts.is_empty());
+                        let cmds = merge_codebuddy_slash_commands(cat.slash_commands, Vec::new());
+                        (cat.models, has_effort, cmds)
+                    }
+                    None => (Vec::new(), false, Vec::new()),
+                };
+                (modes, catalog_info)
+            } else {
+                (
+                    default_codebuddy_permission_modes(),
+                    (Vec::new(), false, Vec::new()),
+                )
             };
-            let models_info = match acp_res {
-                Some(cat) => (cat.models, cat.supports_reasoning_effort || true),
-                None => (Vec::new(), true),
-            };
-            (modes, models_info)
-        } else {
-            (default_codebuddy_permission_modes(), (Vec::new(), true))
-        };
+
+        let config_dir = resolve_user_codebuddy_dir(&env);
+        let auth = resolve_codebuddy_auth_status(online, &env, config_dir.as_deref());
 
         Ok(RuntimeInfo {
             id: "codebuddy".into(),
@@ -432,12 +600,7 @@ impl Adapter for CodeBuddyRuntimeImpl {
             cli_version,
             binary_path: bin.map(|p| p.display().to_string()),
             online,
-            auth: AuthStatus {
-                state: if online { AuthState::Authenticated } else { AuthState::Unauthenticated },
-                account_label: None,
-                auth_method: None,
-                login_hint: None,
-            },
+            auth,
             status_message: Some(if online {
                 format!("在线就绪（stream-json）· 已发现 {} 个模型", models.len())
             } else {
@@ -447,17 +610,47 @@ impl Adapter for CodeBuddyRuntimeImpl {
             permission_modes,
             default_permission_mode,
             models,
-            slash_commands: Vec::new(),
+            slash_commands,
         })
     }
 
     async fn probe_commands(
         &self,
-        _cwd: Option<String>,
-        _binary_path: Option<String>,
-        _env: Vec<EnvPair>,
+        cwd: Option<String>,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
     ) -> Result<Vec<SlashCommandDescriptor>> {
-        Ok(Vec::new())
+        let env_pairs = dedup_env_pairs(&env);
+        let Some(bin) = find_binary(binary_path.as_deref(), CODEBUDDY_BIN_CANDIDATES, &env_pairs)
+        else {
+            return Ok(Vec::new());
+        };
+        let cwd_buf = cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let acp_cmds = probe_acp_commands(
+            &bin,
+            &["--acp"],
+            cwd_buf.as_deref(),
+            &env_pairs,
+            Duration::from_secs(6),
+        )
+        .await;
+
+        let mut roots = Vec::new();
+        if let Some(ref dir) = cwd_buf {
+            roots.push(CommandScanRoot::project(
+                dir.join(".codebuddy").join("commands"),
+                "project",
+            ));
+        }
+        if let Some(user_dir) = resolve_user_codebuddy_dir(&env) {
+            roots.push(CommandScanRoot::user(user_dir.join("commands"), "user"));
+        }
+        let local_cmds = scan_markdown_commands(&roots);
+        Ok(merge_codebuddy_slash_commands(acp_cmds, local_cmds))
     }
 
     async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
