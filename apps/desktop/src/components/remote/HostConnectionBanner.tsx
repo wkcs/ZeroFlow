@@ -84,9 +84,9 @@ export function HostConnectionBanner({
     setNowMs(Date.now());
   }, [hostId, retryMs, updatedAt, phase]);
 
-  // 仅在存在退避倒计时时每秒刷新一次计时器
+  // 仅在重连退避阶段每秒刷新一次倒计时计时器
   useEffect(() => {
-    if (!isRemote || !retryMs || retryMs <= 0 || phase === "connected") return;
+    if (!isRemote || phase !== "reconnecting" || !retryMs || retryMs <= 0) return;
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
     }, 1000);

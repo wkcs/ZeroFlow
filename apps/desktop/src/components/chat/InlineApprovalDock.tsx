@@ -98,6 +98,8 @@ export function InlineApprovalDock({
   }, [active?.approval_id]);
 
   // 打开增强评审弹窗时并行加载原文、Diff 与评审线程
+  const activeArtifactKey =
+    active?.payload.kind === "artifact_review" ? active.payload.artifact_key : "";
   useEffect(() => {
     if (!reviewModalOpen || !active || active.payload.kind !== "artifact_review") return;
     let cancelled = false;
@@ -124,18 +126,18 @@ export function InlineApprovalDock({
     return () => {
       cancelled = true;
     };
-  }, [reviewModalOpen, active?.approval_id, workspaceId]);
+  }, [hostId, reviewModalOpen, active?.approval_id, active?.flow_id, active?.payload.kind, workspaceId]);
 
   // 快捷审批条与增强评审弹窗共享同一份批注线程，提前加载未核销 Blocker 状态
   useEffect(() => {
-    if (!active || active.payload.kind !== "artifact_review") {
+    if (!active || active.payload.kind !== "artifact_review" || !activeArtifactKey) {
       setModalThreads([]);
       return;
     }
     let cancelled = false;
-    const artifactKey = active.payload.artifact_key;
     void api
-      .listReviewThreads(active.flow_id, artifactKey)
+      .forHost(hostId)
+      .listReviewThreads(active.flow_id, activeArtifactKey)
       .then((threadList) => {
         if (!cancelled) setModalThreads(threadList);
       })
@@ -145,7 +147,7 @@ export function InlineApprovalDock({
     return () => {
       cancelled = true;
     };
-  }, [active?.approval_id, active?.flow_id, active?.payload.kind]);
+  }, [hostId, active?.approval_id, active?.flow_id, active?.payload.kind, activeArtifactKey]);
 
   const openBlockerCount = modalThreads.filter(
     (t) => t.status === "open" && t.severity === "blocker"

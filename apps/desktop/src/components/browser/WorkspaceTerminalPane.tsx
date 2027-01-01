@@ -119,7 +119,10 @@ export function WorkspaceTerminalPane({
   const hostApi = useMemo(() => api.forHost(hostId), [hostId]);
   const hostPhase =
     hostId === LOCAL_HOST_ID ? "connected" : statuses[hostId]?.phase ?? "disconnected";
+  const hostPhaseRef = useRef(hostPhase);
+  hostPhaseRef.current = hostPhase;
   const prevHostPhaseRef = useRef(hostPhase);
+  const attachSeqRef = useRef(0);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -229,42 +232,52 @@ export function WorkspaceTerminalPane({
         void hostApi.ptyWrite(sessionId, data).catch(() => {});
       });
 
-      // 首帧完成布局拟合后再启动 PTY，确保初始 COLUMNS / LINES 精确
-      const raf = window.requestAnimationFrame(() => {
-        if (disposed) return;
-        if (container.clientWidth >= 16 && container.clientHeight >= 16) {
-          try {
-            fitAddon.fit();
-          } catch {
-            // ignore
-          }
-        }
-        const cols = Math.max(20, term.cols || 80);
-        const rows = Math.max(6, term.rows || 24);
-        lastSizeRef.current = { cols, rows };
-
-        if (hostId !== LOCAL_HOST_ID && prevHostPhaseRef.current !== "connected") {
-          term.writeln("\x1b[90m远端主机当前未连接，重连成功后将自动恢复终端会话。\x1b[0m");
-          return;
-        }
-
-        void hostApi
-          .ptyOpen(sessionId, initialCwd, cols, rows)
-          .then((res) => {
-            if (disposed) return;
-            openedRef.current = true;
-            setShellName(res.shell || "shell");
-            if (res.cwd) setCwd(res.cwd);
-            if (res.backlog_b64) {
-              term.write(decodeBase64ToBytes(res.backlog_b64));
+      // 首帧完成布局拟合后再启动 PTY，确保初始 COLUMNS / LINES 精确；
+      // 统一使用 attachSeqRef 与最新 hostPhaseRef 协调首帧与重连状态机，杜绝双重 ptyOpen
+      let raf: number | null = null;
+      if (hostId !== LOCAL_HOST_ID && hostPhaseRef.current !== "connected") {
+        openedRef.current = false;
+        term.writeln("\x1b[90m远端主机当前未连接，重连成功后将自动恢复终端会话。\x1b[0m");
+      } else {
+        const mountSeq = ++attachSeqRef.current;
+        raf = window.requestAnimationFrame(() => {
+          if (disposed || attachSeqRef.current !== mountSeq) return;
+          if (container.clientWidth >= 16 && container.clientHeight >= 16) {
+            try {
+              fitAddon.fit();
+            } catch {
+              // ignore
             }
-            window.requestAnimationFrame(safeFitAndResize);
-          })
-          .catch((err) => {
-            if (disposed) return;
-            term.writeln(`\x1b[31m启动终端失败: ${String(err)}\x1b[0m`);
-          });
-      });
+          }
+          const cols = Math.max(20, term.cols || 80);
+          const rows = Math.max(6, term.rows || 24);
+          lastSizeRef.current = { cols, rows };
+
+          if (hostId !== LOCAL_HOST_ID && hostPhaseRef.current !== "connected") {
+            openedRef.current = false;
+            term.writeln("\x1b[90m远端主机当前未连接，重连成功后将自动恢复终端会话。\x1b[0m");
+            return;
+          }
+
+          const seq = ++attachSeqRef.current;
+          void hostApi
+            .ptyOpen(sessionId, initialCwd, cols, rows)
+            .then((res) => {
+              if (disposed || seq !== attachSeqRef.current || termRef.current !== term) return;
+              openedRef.current = true;
+              setShellName(res.shell || "shell");
+              if (res.cwd) setCwd(res.cwd);
+              if (res.backlog_b64) {
+                term.write(decodeBase64ToBytes(res.backlog_b64));
+              }
+              window.requestAnimationFrame(safeFitAndResize);
+            })
+            .catch((err) => {
+              if (disposed || seq !== attachSeqRef.current || termRef.current !== term) return;
+              term.writeln(`\x1b[31m启动终端失败: ${String(err)}\x1b[0m`);
+            });
+        });
+      }
 
       let resizeRaf: number | null = null;
       const ro = new ResizeObserver(() => {
@@ -278,7 +291,9 @@ export function WorkspaceTerminalPane({
 
       return () => {
         disposed = true;
-        window.cancelAnimationFrame(raf);
+        attachSeqRef.current += 1;
+        openedRef.current = false;
+        if (raf !== null) window.cancelAnimationFrame(raf);
         if (resizeRaf !== null) window.cancelAnimationFrame(resizeRaf);
         ro.disconnect();
         dataDisp.dispose();
@@ -315,17 +330,24 @@ export function WorkspaceTerminalPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hostId, sessionId, initialCwd, restartTick]);
 
-  // 远端主机从非 connected 恢复至 connected 时，自动重新附着 PTY 并无损回放 backlog_b64
+  // 远端主机断开时立即重置附着状态，从非 connected 恢复至 connected 时自动重新附着 PTY 并无损回放 backlog_b64
   useEffect(() => {
     const prevPhase = prevHostPhaseRef.current;
     prevHostPhaseRef.current = hostPhase;
     if (hostId === LOCAL_HOST_ID || !isTauriEnv()) return;
-    if (prevPhase === "connected" || hostPhase !== "connected") return;
+
+    if (hostPhase !== "connected") {
+      openedRef.current = false;
+      attachSeqRef.current += 1;
+      return;
+    }
+
+    if (prevPhase === "connected") return;
 
     const term = termRef.current;
     if (!term) return;
 
-    let cancelled = false;
+    const seq = ++attachSeqRef.current;
     const cols = Math.max(20, term.cols || lastSizeRef.current.cols || 80);
     const rows = Math.max(6, term.rows || lastSizeRef.current.rows || 24);
     lastSizeRef.current = { cols, rows };
@@ -333,15 +355,15 @@ export function WorkspaceTerminalPane({
     void hostApi
       .ptyOpen(sessionId, initialCwd, cols, rows)
       .then((res) => {
-        if (cancelled || termRef.current !== term) return;
+        if (seq !== attachSeqRef.current || termRef.current !== term) return;
         openedRef.current = true;
         setExited(false);
         setExitCode(null);
         setShellName(res.shell || "shell");
         if (res.cwd) setCwd(res.cwd);
-        // 清空旧缓冲再以 UTF-8 字节安全写入服务端回放，避免输出重复叠加或中文截断
+        // 无论 backlog_b64 是否为空都先 reset 清掉断线提示，避免输出叠加
+        term.reset();
         if (res.backlog_b64) {
-          term.reset();
           term.write(decodeBase64ToBytes(res.backlog_b64));
         }
         window.requestAnimationFrame(() => {
@@ -360,12 +382,14 @@ export function WorkspaceTerminalPane({
         });
       })
       .catch((err) => {
-        if (cancelled || termRef.current !== term) return;
+        if (seq !== attachSeqRef.current || termRef.current !== term) return;
         term.writeln(`\r\n\x1b[31m重连恢复终端失败: ${String(err)}\x1b[0m`);
       });
 
     return () => {
-      cancelled = true;
+      if (attachSeqRef.current === seq) {
+        attachSeqRef.current += 1;
+      }
     };
   }, [hostApi, hostId, hostPhase, initialCwd, sessionId]);
 

@@ -426,9 +426,13 @@ export function App() {
   }, []);
 
   const [workspaceItems, setWorkspaceItems] = useState<HostWorkspaceItem[]>([]);
+  const workspaceItemsRef = useRef<HostWorkspaceItem[]>(workspaceItems);
+  workspaceItemsRef.current = workspaceItems;
   const [activeHostId, setActiveHostId] = useState<HostId>(LOCAL_HOST_ID);
   const [activeWsId, setActiveWsId] = useState<string | null>(null);
   const [flowsByWsKey, setFlowsByWsKey] = useState<Record<string, FlowRecord[]>>({});
+  const flowsByWsKeyRef = useRef<Record<string, FlowRecord[]>>(flowsByWsKey);
+  flowsByWsKeyRef.current = flowsByWsKey;
   const [flowOverviews, setFlowOverviews] = useState<FlowOverview[]>([]);
   const [overviewsLoading, setOverviewsLoading] = useState(false);
   const [activeFlowId, setActiveFlowId] = useState<string | null>(null);
@@ -774,16 +778,18 @@ export function App() {
           }
         })
       );
-      let mergedMap: Record<string, FlowRecord[]> = {};
-      setFlowsByWsKey((prev) => {
-        const next: Record<string, FlowRecord[]> = {};
-        for (const [wsKey, list] of entries) {
-          next[wsKey] = list ?? prev[wsKey] ?? [];
+      // 基于 ref 同步增量合并本次查询结果，杜绝 React 19 自动批处理下 updater 副作用导致返回空对象
+      const nextMap: Record<string, FlowRecord[]> = { ...flowsByWsKeyRef.current };
+      for (const [wsKey, list] of entries) {
+        if (list !== null) {
+          nextMap[wsKey] = list;
+        } else if (!(wsKey in nextMap)) {
+          nextMap[wsKey] = [];
         }
-        mergedMap = next;
-        return next;
-      });
-      return mergedMap;
+      }
+      flowsByWsKeyRef.current = nextMap;
+      setFlowsByWsKey(nextMap);
+      return nextMap;
     },
     [sortFlowsByUpdatedDesc]
   );
@@ -803,22 +809,21 @@ export function App() {
       );
       const validKeys = new Set(entries.map(([k]) => k));
       const prefix = `${hostId}::`;
-      setFlowsByWsKey((prev) => {
-        const next: Record<string, FlowRecord[]> = {};
-        for (const [k, v] of Object.entries(prev)) {
-          if (!k.startsWith(prefix) || validKeys.has(k)) {
-            next[k] = v;
-          }
+      const nextMap: Record<string, FlowRecord[]> = {};
+      for (const [k, v] of Object.entries(flowsByWsKeyRef.current)) {
+        if (!k.startsWith(prefix) || validKeys.has(k)) {
+          nextMap[k] = v;
         }
-        for (const [k, list] of entries) {
-          if (list !== null) {
-            next[k] = list;
-          } else if (!next[k]) {
-            next[k] = [];
-          }
+      }
+      for (const [k, list] of entries) {
+        if (list !== null) {
+          nextMap[k] = list;
+        } else if (!nextMap[k]) {
+          nextMap[k] = [];
         }
-        return next;
-      });
+      }
+      flowsByWsKeyRef.current = nextMap;
+      setFlowsByWsKey(nextMap);
     },
     [sortFlowsByUpdatedDesc]
   );
@@ -828,7 +833,9 @@ export function App() {
       const hostApi = api.forHost(hostId);
       const fl = await hostApi.listFlows(wsId);
       const sorted = sortFlowsByUpdatedDesc(fl);
-      setFlowsByWsKey((prev) => ({ ...prev, [makeWsKey(hostId, wsId)]: sorted }));
+      const nextMap = { ...flowsByWsKeyRef.current, [makeWsKey(hostId, wsId)]: sorted };
+      flowsByWsKeyRef.current = nextMap;
+      setFlowsByWsKey(nextMap);
       if (hostId === LOCAL_HOST_ID) {
         const aprs = await api.listApprovals().catch(() => null);
         if (aprs) setApprovals(aprs);
@@ -842,10 +849,10 @@ export function App() {
     async (hostId: HostId) => {
       try {
         const wsList = await api.forHost(hostId).listWorkspaces();
-        setWorkspaceItems((prev) => {
-          const others = prev.filter((item) => item.hostId !== hostId);
-          return [...others, ...wsList.map((workspace) => ({ hostId, workspace }))];
-        });
+        const others = workspaceItemsRef.current.filter((item) => item.hostId !== hostId);
+        const nextItems = [...others, ...wsList.map((workspace) => ({ hostId, workspace }))];
+        workspaceItemsRef.current = nextItems;
+        setWorkspaceItems(nextItems);
         await refreshHostFlows(hostId, wsList);
         return wsList;
       } catch {
@@ -861,14 +868,12 @@ export function App() {
       hostId: tagged.host_id,
       workspace: tagged.item,
     }));
-    // 若某台远端瞬时出错，保留其既有项目列表以免侧栏闪烁清空
+    // 若某台远端瞬时出错，基于 ref 同步保留其既有项目列表以免侧栏闪烁清空
     const failedHosts = new Set(fed.host_errors.map((e) => e.host_id));
-    let merged: HostWorkspaceItem[] = items;
-    setWorkspaceItems((prev) => {
-      const preserved = prev.filter((p) => failedHosts.has(p.hostId));
-      merged = [...items, ...preserved];
-      return merged;
-    });
+    const preserved = workspaceItemsRef.current.filter((p) => failedHosts.has(p.hostId));
+    const merged = [...items, ...preserved];
+    workspaceItemsRef.current = merged;
+    setWorkspaceItems(merged);
     const flowsMap = await refreshAllProjectFlows(merged);
     return { items: merged, flowsMap };
   }, [refreshAllProjectFlows]);
@@ -1179,7 +1184,12 @@ export function App() {
     cleanups.push(
       subscribeHostEvent<AgentStreamDeltaPayload>("zeroflow://agent-delta", (envelope) => {
         if (!active || !envelope.payload) return;
-        const hostId = envelope.host_id || LOCAL_HOST_ID;
+        const hostId = envelope.host_id?.trim();
+        // 严格禁止异常空 host_id 静默回退至 "local"，避免跨机事件混入本机流式缓存
+        if (!hostId) {
+          console.warn("[App] 忽略缺少 host_id 的 zeroflow://agent-delta 事件信封");
+          return;
+        }
         const bucket = pendingDeltasByHost.get(hostId);
         if (bucket) {
           bucket.push(envelope.payload);
@@ -1696,7 +1706,7 @@ export function App() {
   // 选中或切至在线远端主机时，按需拉取该主机的运行时列表缓存（严禁混用本机缓存映射友好名）
   useEffect(() => {
     if (effectiveFlowHostId === LOCAL_HOST_ID || effectiveFlowHostPhase !== "connected") return;
-    if (hostStore.runtimeConfigsByHost[effectiveFlowHostId]?.length) return;
+    if (effectiveFlowHostId in hostStore.runtimeConfigsByHost) return;
     void refreshHostRuntimes(effectiveFlowHostId).catch(() => {});
   }, [effectiveFlowHostId, effectiveFlowHostPhase, hostStore.runtimeConfigsByHost]);
 
