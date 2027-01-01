@@ -45,8 +45,8 @@ pub use installer_bridge::{
 #[cfg(windows)]
 pub use ipc::create_secured_pipe;
 pub use ipc::{
-    daemon_socket_endpoint, default_socket_endpoint, send_ipc_request, start_ipc_server,
-    IpcCommandHandler, IpcServerHandle, VaultIpcHandler,
+    daemon_socket_endpoint, default_socket_endpoint, send_ipc_request, send_ipc_request_unbounded,
+    start_ipc_server, IpcCommandHandler, IpcServerHandle, UnboundedIpcOutcome, VaultIpcHandler,
 };
 pub use plugin_config::{
     extract_secret_fields, plugin_namespace, MaskedPluginConfig, PluginConfigStore,

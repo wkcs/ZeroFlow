@@ -4,6 +4,7 @@ pub mod execenv;
 pub mod handoff_briefing;
 pub mod ipc_handler;
 pub mod orchestrator;
+pub mod permission_gateway;
 pub(crate) mod runtime_v3_bridge;
 pub mod session_binding;
 pub mod session_handoff;
@@ -17,6 +18,12 @@ pub use execenv::{
     ResolvedMcpServer, ResolvedSkillContent,
 };
 pub use ipc_handler::{ApprovalUpdatedCallback, OrchestratorIpcHandler};
+pub use permission_gateway::{
+    infer_permission_rank, AutoApproveSource, GatewayDecision, GatewayPermissionRequest,
+    GatewayPreDecision, GatewaySessionKind, PendingPermissionSummary, PermissionGateway,
+    PermissionGatewayError, PermissionGatewayEvent, PermissionGatewayEventCallback,
+    PermissionGatewayOutcome, PermissionRequestSource, ResolvedBatch, WorkflowPhysicalLock,
+};
 pub use orchestrator::{
     default_mandatory_agent_hooks, preview_merged_agent_config, resolve_scope_orchestration_mode,
     AgentDeltaCallback, AgentExitStatus, AgentMessageSendOutcome, AgentStreamDelta,

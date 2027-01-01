@@ -53,6 +53,7 @@ use crate::handoff_briefing::{
     build_briefing_handoff_payload, build_briefing_prompt, build_briefing_session_request,
     parse_generated_briefing, HANDOFF_BRIEFING_SYSTEM_PROMPT,
 };
+use crate::permission_gateway::PermissionGateway;
 use crate::runtime_v3_bridge::{
     acquire_and_start_pooled_turn, interrupt_active_sessions_concurrently,
     run_ephemeral_single_turn, ActiveSessionRef, TurnStreamAccumulator,
@@ -1150,6 +1151,7 @@ pub struct OrchestratorService {
     usage_recorded_cb: Option<UsageRecordedCallback>,
     active_runs: ActiveFlowRuns,
     warm_pool: Arc<WarmSessionPool>,
+    permission_gateway: Arc<PermissionGateway>,
     _idle_reaper: Option<Arc<IdleReaperGuard>>,
     session_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     worktree_leases: Arc<StdMutex<HashMap<(String, String), ActiveWorktreeLease>>>,
@@ -1678,6 +1680,10 @@ impl OrchestratorService {
     ) -> Self {
         let warm_pool = Arc::new(WarmSessionPool::default());
         warm_pool.attach_shutdown_coordinator(zpf_host.shutdown_coordinator());
+        let permission_gateway = Arc::new(PermissionGateway::new(
+            engine.store().clone(),
+            engine.approvals().clone(),
+        ));
         let idle_reaper = tokio::runtime::Handle::try_current()
             .ok()
             .map(|_| Arc::new(WarmSessionPool::spawn_idle_reaper(Arc::clone(&warm_pool))));
@@ -1691,6 +1697,7 @@ impl OrchestratorService {
             usage_recorded_cb: None,
             active_runs: ActiveFlowRuns::default(),
             warm_pool,
+            permission_gateway,
             _idle_reaper: idle_reaper,
             session_locks: Arc::new(StdMutex::new(HashMap::new())),
             worktree_leases: Arc::new(StdMutex::new(HashMap::new())),
@@ -1700,6 +1707,10 @@ impl OrchestratorService {
 
     pub fn warm_session_pool(&self) -> &Arc<WarmSessionPool> {
         &self.warm_pool
+    }
+
+    pub fn permission_gateway(&self) -> &Arc<PermissionGateway> {
+        &self.permission_gateway
     }
 
     /// 优雅关闭编排服务持有的全部热会话句柄。

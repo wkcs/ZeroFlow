@@ -244,6 +244,89 @@ async fn exchange_line<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(resp)
 }
 
+/// 长等待审批型本地 IPC 请求结果：区分初始建连不可达与等待期间对端断连/EOF。
+#[derive(Debug)]
+pub enum UnboundedIpcOutcome {
+    /// 成功收到宿主响应。
+    Response(IpcResponse),
+    /// 建连超时或端点不可达（例如离线模式或守护进程未启动）。
+    ConnectUnavailable,
+    /// 建连并发送请求后，等待审批期间连接被宿主关闭/重置或解析失败（必须 fail-closed 立即唤醒）。
+    DisconnectedDuringWait(String),
+}
+
+/// 面向实时阻塞审批（如 `HookPreTool`）的本地 IPC 客户端：
+/// 建连阶段使用有界超时 `connect_timeout`，请求发出后的等待读取无短超时上限（对齐 ADR-006），
+/// 并在对端关闭连接（EOF）或 IO 异常时立即返回 `DisconnectedDuringWait`。
+pub async fn send_ipc_request_unbounded(
+    endpoint: &str,
+    env: &IpcEnvelope,
+    connect_timeout: std::time::Duration,
+) -> UnboundedIpcOutcome {
+    let Ok(mut payload) = serde_json::to_vec(env) else {
+        return UnboundedIpcOutcome::DisconnectedDuringWait("IPC 请求序列化失败".into());
+    };
+    payload.push(b'\n');
+
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let connect_res = tokio::time::timeout(connect_timeout, async {
+            loop {
+                match ClientOptions::new().open(endpoint) {
+                    Ok(c) => return Ok(c),
+                    Err(e) if e.raw_os_error() == Some(231) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+        .await;
+        let Ok(Ok(stream)) = connect_res else {
+            return UnboundedIpcOutcome::ConnectUnavailable;
+        };
+        exchange_line_unbounded(stream, &payload).await
+    }
+
+    #[cfg(not(windows))]
+    {
+        let connect_res = tokio::time::timeout(
+            connect_timeout,
+            tokio::net::UnixStream::connect(endpoint),
+        )
+        .await;
+        let Ok(Ok(stream)) = connect_res else {
+            return UnboundedIpcOutcome::ConnectUnavailable;
+        };
+        exchange_line_unbounded(stream, &payload).await
+    }
+}
+
+async fn exchange_line_unbounded<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    payload: &[u8],
+) -> UnboundedIpcOutcome {
+    if let Err(err) = stream.write_all(payload).await {
+        return UnboundedIpcOutcome::DisconnectedDuringWait(format!("写入宿主 IPC 请求失败: {err}"));
+    }
+    if let Err(err) = stream.flush().await {
+        return UnboundedIpcOutcome::DisconnectedDuringWait(format!("刷新宿主 IPC 请求失败: {err}"));
+    }
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    match reader.read_line(&mut resp_line).await {
+        Ok(0) => UnboundedIpcOutcome::DisconnectedDuringWait("宿主已关闭连接（EOF）".into()),
+        Ok(_) => match serde_json::from_str::<IpcResponse>(resp_line.trim()) {
+            Ok(resp) => UnboundedIpcOutcome::Response(resp),
+            Err(err) => {
+                UnboundedIpcOutcome::DisconnectedDuringWait(format!("宿主响应解析失败: {err}"))
+            }
+        },
+        Err(err) => UnboundedIpcOutcome::DisconnectedDuringWait(format!("读取宿主响应失败: {err}")),
+    }
+}
+
 /// 面向 M1 独立金库服务的默认 IPC 处理器（M2 中将由完整 Engine 处理器扩展）。
 pub struct VaultIpcHandler {
     pub store: Store,
@@ -754,5 +837,94 @@ mod win_pipe_security {
         }
 
         opts.create(endpoint)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unbounded_ipc_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn send_ipc_request_unbounded_waits_for_decision_wakes_on_eof_and_handles_missing_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing.sock");
+        let sample_env = IpcEnvelope {
+            token: "tok".into(),
+            command: IpcCommand::HookPreTool {
+                tool_name: "Bash".into(),
+                arguments_json: r#"{"command":"cargo test"}"#.into(),
+                call_id: Some("c1".into()),
+            },
+        };
+        assert!(matches!(
+            send_ipc_request_unbounded(
+                &missing.display().to_string(),
+                &sample_env,
+                Duration::from_secs(2),
+            )
+            .await,
+            UnboundedIpcOutcome::ConnectUnavailable
+        ));
+
+        let sock = tmp.path().join("unbounded.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (seen_ok_tx, seen_ok_rx) = oneshot::channel::<()>();
+        let (rel_ok_tx, rel_ok_rx) = oneshot::channel::<()>();
+        let (seen_eof_tx, seen_eof_rx) = oneshot::channel::<()>();
+        let (rel_eof_tx, rel_eof_rx) = oneshot::channel::<()>();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(stream);
+            let mut br = BufReader::new(r);
+            let mut line = String::new();
+            br.read_line(&mut line).await.unwrap();
+            let _ = seen_ok_tx.send(());
+            let _ = rel_ok_rx.await;
+            let body = serde_json::to_string(&IpcResponse::Ok {
+                data: serde_json::json!({ "decision": "allow" }),
+            })
+            .unwrap();
+            w.write_all(format!("{body}\n").as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+
+            let (stream2, _) = listener.accept().await.unwrap();
+            let (r2, w2) = tokio::io::split(stream2);
+            let mut br2 = BufReader::new(r2);
+            let mut line2 = String::new();
+            br2.read_line(&mut line2).await.unwrap();
+            let _ = seen_eof_tx.send(());
+            let _ = rel_eof_rx.await;
+            drop(br2);
+            drop(w2);
+        });
+
+        let ep = sock.display().to_string();
+        let ep1 = ep.clone();
+        let env1 = sample_env.clone();
+        let t1 = tokio::spawn(async move {
+            send_ipc_request_unbounded(&ep1, &env1, Duration::from_secs(2)).await
+        });
+        seen_ok_rx.await.unwrap();
+        assert!(!t1.is_finished(), "服务端未回复前必须持续挂起等待");
+        let _ = rel_ok_tx.send(());
+        assert!(matches!(
+            t1.await.unwrap(),
+            UnboundedIpcOutcome::Response(IpcResponse::Ok { ref data }) if data["decision"] == "allow"
+        ));
+
+        let t2 = tokio::spawn(async move {
+            send_ipc_request_unbounded(&ep, &sample_env, Duration::from_secs(2)).await
+        });
+        seen_eof_rx.await.unwrap();
+        let _ = rel_eof_tx.send(());
+        assert!(matches!(
+            t2.await.unwrap(),
+            UnboundedIpcOutcome::DisconnectedDuringWait(ref msg) if msg.contains("EOF")
+        ));
+
+        srv.await.unwrap();
     }
 }
