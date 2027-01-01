@@ -172,6 +172,9 @@ impl AppliedSessionOptions {
         if let Some(m) = &patch.model {
             self.model = m.clone();
         }
+        if patch.clear_reasoning_effort {
+            self.reasoning_effort = None;
+        }
         if let Some(e) = &patch.reasoning_effort {
             self.reasoning_effort = Some(e.clone());
         }

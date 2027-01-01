@@ -215,6 +215,8 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         &zf_bin,
     );
 
+    let extra_options =
+        crate::orchestrator_runtime_v3::filter_real_extra_options(&spec.extra_options);
     let open_spec = SessionOpenSpec {
         cwd: spec.workspace_root.display().to_string(),
         stage_dir: stage_dir.display().to_string(),
@@ -222,7 +224,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         reasoning_effort: spec.eff.reasoning_effort.clone(),
         permission_mode: None,
         interaction_mode: InteractionMode::Default,
-        extra_options: Vec::new(),
+        extra_options: extra_options.clone(),
         binary_path: spec.eff.binary_path.clone(),
         extra_args: spec.eff.extra_args.clone(),
         system_prompt: assembled.system_prompt,
@@ -241,7 +243,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         reasoning_effort_override: None,
         permission_mode_override: None,
         interaction_mode_override: None,
-        extra_options_override: Vec::new(),
+        extra_options_override: extra_options,
         system_note: None,
     };
 
