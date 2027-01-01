@@ -1171,6 +1171,47 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.svc_get_metrics_summary(p.flow_id.as_deref())?)
         }
+        "get_usage_summary" => {
+            #[derive(Deserialize)]
+            struct P {
+                query: zf_usage::UsageSummaryQuery,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_get_usage_summary(p.query)?)
+        }
+        "get_usage_status" => to_json(backend.svc_get_usage_status()),
+        "trigger_usage_scan" => {
+            #[derive(Deserialize, Default)]
+            struct P {
+                #[serde(default)]
+                runtime_id: Option<String>,
+                #[serde(default)]
+                full_rebuild: bool,
+            }
+            let p: P = parse_optional_params(params)?;
+            to_json(
+                backend
+                    .svc_trigger_usage_scan(p.runtime_id, p.full_rebuild)
+                    .await?,
+            )
+        }
+        "save_usage_settings" => {
+            #[derive(Deserialize)]
+            struct P {
+                settings: zf_usage::UsageSettings,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_save_usage_settings(p.settings)?)
+        }
+        "export_usage_data" => {
+            #[derive(Deserialize)]
+            struct P {
+                format: zf_usage::ExportFormat,
+                query: zf_usage::UsageSummaryQuery,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_export_usage_data(p.format, p.query)?)
+        }
         "get_fleet_audit" => {
             #[derive(Deserialize)]
             struct P {

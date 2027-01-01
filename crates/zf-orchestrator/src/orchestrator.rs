@@ -166,6 +166,7 @@ pub struct RunOutcome {
     pub final_summary: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cache_read_tokens: u64,
     pub thinking: Option<String>,
     pub thinking_duration_s: Option<f64>,
     pub duration_ms: u64,
@@ -190,7 +191,12 @@ struct PlainChatRunOutcome {
     drain_error: Option<String>,
     recorded_tools: Vec<RecordedToolCall>,
     recorded_work: Vec<RecordedWorkEntry>,
+    /// 本轮累计输入 Token（供用量引擎记录总消耗）。
     input_tokens: u64,
+    /// 本轮单步最大输入 Token（保留 `last_input_tokens` 上下文窗口水位语义）。
+    last_input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -248,6 +254,24 @@ pub struct AgentStreamDelta {
 
 pub type AgentDeltaCallback = Arc<dyn Fn(AgentStreamDelta) + Send + Sync>;
 pub type FlowUpdatedCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+/// 单次工作流节点、编排中枢或普通对话执行完成后上报给上层用量引擎的轻量事件。
+#[derive(Debug, Clone)]
+pub struct UsageRecordedEvent {
+    /// 场景类型：`"workflow"`（工作流节点 / 编排中枢）或 `"chat"`（普通对话）。
+    pub kind: &'static str,
+    pub runtime_id: String,
+    pub model_id: Option<String>,
+    pub session_id: Option<String>,
+    pub project_path: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    /// 为 `true` 表示运行时未回传真实 Token，统计引擎将计入 `unknown_requests` 而不污染精确总额。
+    pub usage_unknown: bool,
+}
+
+pub type UsageRecordedCallback = Arc<dyn Fn(UsageRecordedEvent) + Send + Sync>;
 
 /// 异步派发/唤醒节点后立即返回给编排 Agent 的回执（携带完整会话谱系用于追踪与恢复）。
 #[derive(Debug, Clone, Serialize)]
@@ -1127,6 +1151,7 @@ pub struct OrchestratorService {
     socket_endpoint: String,
     workspace_id: String,
     flow_updated_cb: Option<FlowUpdatedCallback>,
+    usage_recorded_cb: Option<UsageRecordedCallback>,
     active_runs: ActiveFlowRuns,
     session_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     worktree_leases: Arc<StdMutex<HashMap<(String, String), ActiveWorktreeLease>>>,
@@ -1660,6 +1685,7 @@ impl OrchestratorService {
             socket_endpoint: socket_endpoint.into(),
             workspace_id: workspace_id.into(),
             flow_updated_cb: None,
+            usage_recorded_cb: None,
             active_runs: ActiveFlowRuns::default(),
             session_locks: Arc::new(StdMutex::new(HashMap::new())),
             worktree_leases: Arc::new(StdMutex::new(HashMap::new())),
@@ -2803,9 +2829,21 @@ impl OrchestratorService {
         self
     }
 
+    /// 注入自身用量记录回调（供上层工作台写入独立 `usage.db` 并同步防抖日志扫描）。
+    pub fn with_usage_recorded_callback(mut self, cb: UsageRecordedCallback) -> Self {
+        self.usage_recorded_cb = Some(cb);
+        self
+    }
+
     fn notify_flow_updated(&self, flow_id: &str) {
         if let Some(cb) = &self.flow_updated_cb {
             cb(flow_id.to_string());
+        }
+    }
+
+    fn notify_usage_recorded(&self, event: UsageRecordedEvent) {
+        if let Some(cb) = &self.usage_recorded_cb {
+            cb(event);
         }
     }
 
@@ -3795,7 +3833,31 @@ impl OrchestratorService {
                 } else {
                     Some(out.session_id.clone())
                 };
-                let tok = (out.input_tokens > 0).then_some(out.input_tokens);
+                // 普通对话轮次结束：仅在存在真实用量或正常完成时上报至用量引擎（kind = "chat"）
+                let has_real_usage = out.input_tokens > 0
+                    || out.output_tokens > 0
+                    || out.cache_read_tokens > 0;
+                if has_real_usage
+                    || (!out.interrupted
+                        && out.runtime_failure.is_none()
+                        && out.drain_error.is_none())
+                {
+                    self.notify_usage_recorded(UsageRecordedEvent {
+                        kind: "chat",
+                        runtime_id: rt_id.clone(),
+                        model_id: model.clone(),
+                        session_id: out
+                            .session_id
+                            .clone()
+                            .or_else(|| Some(flow_id.to_string())),
+                        project_path: Some(self.engine.workspace_root().display().to_string()),
+                        input_tokens: out.input_tokens,
+                        output_tokens: out.output_tokens,
+                        cache_read_tokens: out.cache_read_tokens,
+                        usage_unknown: !has_real_usage,
+                    });
+                }
+                let tok = (out.last_input_tokens > 0).then_some(out.last_input_tokens);
                 (role, text, serde_json::Value::Object(meta_map), commit, tok)
             }
             Some(Err(err)) => {
@@ -3907,6 +3969,9 @@ impl OrchestratorService {
                 recorded_tools: Vec::new(),
                 recorded_work: Vec::new(),
                 input_tokens: 0,
+                last_input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
             });
         }
         let rx = match session.events(InvokeOpts::default()).await {
@@ -3926,6 +3991,9 @@ impl OrchestratorService {
         let mut new_vendor_sid: Option<String> = None;
         let mut runtime_failure: Option<String> = None;
         let mut input_tokens: u64 = 0;
+        let mut last_input_tokens: u64 = 0;
+        let mut output_tokens: u64 = 0;
+        let mut cache_read_tokens: u64 = 0;
 
         let flow_id_owned = flow_id.to_string();
         let runtime_id_owned = runtime_id.to_string();
@@ -4072,7 +4140,10 @@ impl OrchestratorService {
                     );
                 }
                 AgentEvent::Usage(u) => {
-                    input_tokens = input_tokens.max(u.input_tokens);
+                    last_input_tokens = last_input_tokens.max(u.input_tokens);
+                    input_tokens = input_tokens.saturating_add(u.input_tokens);
+                    output_tokens = output_tokens.saturating_add(u.output_tokens);
+                    cache_read_tokens = cache_read_tokens.saturating_add(u.cache_read_tokens);
                 }
                 AgentEvent::Warning(w) => {
                     let msg = format!("[WARN] {w}");
@@ -4163,6 +4234,9 @@ impl OrchestratorService {
             recorded_tools,
             recorded_work,
             input_tokens,
+            last_input_tokens,
+            output_tokens,
+            cache_read_tokens,
         })
     }
 
@@ -4985,6 +5059,28 @@ impl OrchestratorService {
                             turn_commit_sid = Some(out.session_id.clone());
                             turn_commit_input_tokens = (out.input_tokens > 0).then_some(out.input_tokens);
                         }
+                        // 编排中枢对话轮次完成：上报至独立用量引擎（kind = "workflow"）
+                        let has_real_usage = out.input_tokens > 0
+                            || out.output_tokens > 0
+                            || out.cache_read_tokens > 0;
+                        if has_real_usage || !out.interrupted {
+                            self.notify_usage_recorded(UsageRecordedEvent {
+                                kind: "workflow",
+                                runtime_id: orch_rt.clone(),
+                                model_id: orch_model.clone(),
+                                session_id: out
+                                    .session_id
+                                    .clone()
+                                    .or_else(|| Some(flow_id.to_string())),
+                                project_path: Some(
+                                    self.engine.workspace_root().display().to_string(),
+                                ),
+                                input_tokens: out.input_tokens,
+                                output_tokens: out.output_tokens,
+                                cache_read_tokens: out.cache_read_tokens,
+                                usage_unknown: !has_real_usage,
+                            });
+                        }
                         let mut meta_map = serde_json::Map::new();
                         meta_map.insert(
                             "ready_nodes".into(),
@@ -5315,6 +5411,7 @@ impl OrchestratorService {
                             final_summary: Some(format!("动态节点状态已更新为 `{}`", expanded.status)),
                             input_tokens: 0,
                             output_tokens: 0,
+                            cache_read_tokens: 0,
                             thinking: None,
                             thinking_duration_s: None,
                             duration_ms: 0,
@@ -5479,6 +5576,7 @@ impl OrchestratorService {
                 final_summary: Some(format!("控制节点 `{node_key}` 已完成")),
                 input_tokens: 0,
                 output_tokens: 0,
+                cache_read_tokens: 0,
                 thinking: None,
                 thinking_duration_s: None,
                 duration_ms: 0,
@@ -5779,6 +5877,7 @@ impl OrchestratorService {
                         final_summary: Some(output_str.clone()),
                         input_tokens: 0,
                         output_tokens: 0,
+                        cache_read_tokens: 0,
                         thinking: None,
                         thinking_duration_s: None,
                         duration_ms,
@@ -6378,6 +6477,24 @@ impl OrchestratorService {
                     retry_count: retries_used,
                     fallback_used,
                     created_at: Utc::now().to_rfc3339(),
+                });
+                // 工作流节点执行完成：同步上报至独立用量引擎（不干扰既有 node_metrics 写入）
+                let has_real_usage = out.input_tokens > 0
+                    || out.output_tokens > 0
+                    || out.cache_read_tokens > 0;
+                self.notify_usage_recorded(UsageRecordedEvent {
+                    kind: "workflow",
+                    runtime_id: rt_name.clone(),
+                    model_id: model_name.clone(),
+                    session_id: out
+                        .session_id
+                        .clone()
+                        .or_else(|| Some(flow_id.to_string())),
+                    project_path: Some(self.engine.workspace_root().display().to_string()),
+                    input_tokens: out.input_tokens,
+                    output_tokens: out.output_tokens,
+                    cache_read_tokens: out.cache_read_tokens,
+                    usage_unknown: !has_real_usage,
                 });
                 out
             }
@@ -7362,6 +7479,27 @@ impl OrchestratorService {
 
                     match run_res {
                         Ok(out) => {
+                            let has_real_usage = out.input_tokens > 0
+                                || out.output_tokens > 0
+                                || out.cache_read_tokens > 0;
+                            if has_real_usage || !out.interrupted {
+                                orch.notify_usage_recorded(UsageRecordedEvent {
+                                    kind: "workflow",
+                                    runtime_id: orch_eff.runtime.clone(),
+                                    model_id: orch_eff.model.clone(),
+                                    session_id: out
+                                        .session_id
+                                        .clone()
+                                        .or_else(|| Some(flow_id_owned.clone())),
+                                    project_path: Some(
+                                        orch.engine.workspace_root().display().to_string(),
+                                    ),
+                                    input_tokens: out.input_tokens,
+                                    output_tokens: out.output_tokens,
+                                    cache_read_tokens: out.cache_read_tokens,
+                                    usage_unknown: !has_real_usage,
+                                });
+                            }
                             let mut meta_map = serde_json::Map::new();
                             meta_map.insert("session_id".into(), serde_json::json!(out.session_id));
                             meta_map.insert("model_id".into(), serde_json::json!(orch_eff.model));
@@ -9149,6 +9287,25 @@ impl OrchestratorService {
 
         match run_res {
             Ok(out) => {
+                let has_real_usage = out.input_tokens > 0
+                    || out.output_tokens > 0
+                    || out.cache_read_tokens > 0;
+                if has_real_usage || !out.interrupted {
+                    self.notify_usage_recorded(UsageRecordedEvent {
+                        kind: "workflow",
+                        runtime_id: orch_eff.runtime.clone(),
+                        model_id: orch_eff.model.clone(),
+                        session_id: out
+                            .session_id
+                            .clone()
+                            .or_else(|| Some(flow_id.to_string())),
+                        project_path: Some(self.engine.workspace_root().display().to_string()),
+                        input_tokens: out.input_tokens,
+                        output_tokens: out.output_tokens,
+                        cache_read_tokens: out.cache_read_tokens,
+                        usage_unknown: !has_real_usage,
+                    });
+                }
                 let mut meta_map = serde_json::Map::new();
                 meta_map.insert("session_id".into(), serde_json::json!(out.session_id));
                 meta_map.insert("model_id".into(), serde_json::json!(orch_eff.model));
@@ -10118,6 +10275,7 @@ impl OrchestratorService {
                     final_summary: None,
                     input_tokens: 0,
                     output_tokens: 0,
+                    cache_read_tokens: 0,
                     thinking: None,
                     thinking_duration_s: None,
                     duration_ms: elapsed_ms,
@@ -10673,6 +10831,7 @@ impl OrchestratorService {
             final_summary: None,
             input_tokens: 0,
             output_tokens: 0,
+            cache_read_tokens: 0,
             thinking: None,
             thinking_duration_s: None,
             duration_ms: 0,
@@ -10862,8 +11021,10 @@ impl OrchestratorService {
                     recorded_events.push(("tool_result".into(), msg));
                 }
                 AgentEvent::Usage(u) => {
-                    outcome.input_tokens += u.input_tokens;
-                    outcome.output_tokens += u.output_tokens;
+                    outcome.input_tokens = outcome.input_tokens.saturating_add(u.input_tokens);
+                    outcome.output_tokens = outcome.output_tokens.saturating_add(u.output_tokens);
+                    outcome.cache_read_tokens =
+                        outcome.cache_read_tokens.saturating_add(u.cache_read_tokens);
                 }
                 AgentEvent::Warning(w) => {
                     let msg = format!("[WARN] {w}");

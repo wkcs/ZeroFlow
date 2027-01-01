@@ -2612,6 +2612,98 @@ pub async fn get_metrics_summary(
 }
 
 #[tauri::command]
+pub async fn get_usage_summary(
+    window: Window,
+    router: State<'_, AppRouter>,
+    query: zf_usage::UsageSummaryQuery,
+) -> Result<zf_usage::UsageSummaryPayload, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_get_usage_summary(query),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("get_usage_summary", serde_json::json!({ "query": query }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_usage_status(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<zf_usage::UsageStatusPayload, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => Ok(router.local.svc_get_usage_status()),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("get_usage_status", serde_json::json!({}))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn trigger_usage_scan(
+    window: Window,
+    router: State<'_, AppRouter>,
+    runtime_id: Option<String>,
+    full_rebuild: Option<bool>,
+) -> Result<zf_usage::UsageStatusPayload, String> {
+    let rebuild = full_rebuild.unwrap_or(false);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_trigger_usage_scan(runtime_id, rebuild).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "trigger_usage_scan",
+                serde_json::json!({
+                    "runtime_id": runtime_id,
+                    "full_rebuild": rebuild,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn save_usage_settings(
+    window: Window,
+    router: State<'_, AppRouter>,
+    settings: zf_usage::UsageSettings,
+) -> Result<zf_usage::UsageStatusPayload, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_save_usage_settings(settings),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "save_usage_settings",
+                serde_json::json!({ "settings": settings }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn export_usage_data(
+    window: Window,
+    router: State<'_, AppRouter>,
+    format: zf_usage::ExportFormat,
+    query: zf_usage::UsageSummaryQuery,
+) -> Result<String, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_export_usage_data(format, query),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "export_usage_data",
+                serde_json::json!({
+                    "format": format,
+                    "query": query,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn get_fleet_audit(
     window: Window,
     router: State<'_, AppRouter>,

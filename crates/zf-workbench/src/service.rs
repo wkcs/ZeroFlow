@@ -2174,6 +2174,194 @@ impl WorkbenchBackend {
         })
     }
 
+    /// 轻量读取单个项目目录对应的 Git Worktree 与 `.zeroflow/worktrees/` 路径列表（纯文件系统，零子进程阻塞）。
+    fn collect_workspace_worktree_paths(root_path: &str) -> Vec<String> {
+        let root = Path::new(root_path);
+        if !root.is_dir() {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        let mut push_path = |p: PathBuf| {
+            let raw = p.to_string_lossy().to_string();
+            if !raw.is_empty() && raw != root_path {
+                seen.insert(raw);
+            }
+            if let Ok(canon) = p.canonicalize() {
+                let c = canon.to_string_lossy().to_string();
+                if !c.is_empty() && c != root_path {
+                    seen.insert(c);
+                }
+            }
+        };
+
+        // 1. 解析主仓或 worktree 指向的公共 `.git` 目录，再读取 `.git/worktrees/*/gitdir`
+        let dot_git = root.join(".git");
+        let git_common_dir: Option<PathBuf> = if dot_git.is_dir() {
+            Some(dot_git)
+        } else if dot_git.is_file() {
+            fs::read_to_string(&dot_git).ok().and_then(|txt| {
+                let gitdir_raw = txt
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("gitdir:"))?
+                    .trim();
+                let gitdir_path = {
+                    let p = PathBuf::from(gitdir_raw);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        root.join(p)
+                    }
+                };
+                if let Ok(common_raw) = fs::read_to_string(gitdir_path.join("commondir")) {
+                    let trimmed = common_raw.trim();
+                    if !trimmed.is_empty() {
+                        let cp = PathBuf::from(trimmed);
+                        return Some(if cp.is_absolute() {
+                            cp
+                        } else {
+                            gitdir_path.join(cp)
+                        });
+                    }
+                }
+                // 兼容缺少 commondir 文件时由 `<common>/worktrees/<name>` 向上两级推导
+                gitdir_path.parent().and_then(|p| p.parent()).map(Path::to_path_buf)
+            })
+        } else {
+            None
+        };
+
+        if let Some(common_dir) = git_common_dir {
+            let wt_meta_dir = common_dir.join("worktrees");
+            if let Ok(entries) = fs::read_dir(&wt_meta_dir) {
+                for ent in entries.flatten() {
+                    let gitdir_file = ent.path().join("gitdir");
+                    let Ok(raw) = fs::read_to_string(&gitdir_file) else {
+                        continue;
+                    };
+                    let line = raw.lines().next().unwrap_or("").trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let mut target = PathBuf::from(line);
+                    if !target.is_absolute() {
+                        target = ent.path().join(target);
+                    }
+                    if target.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                        if let Some(parent) = target.parent() {
+                            push_path(parent.to_path_buf());
+                        }
+                    } else {
+                        push_path(target);
+                    }
+                }
+            }
+        }
+
+        // 2. 扫描 ZeroFlow 项目本地 `.zeroflow/worktrees/*` 目录，覆盖尚未登记或已脱离 git 的工作树路径
+        let zf_wt_dir = root.join(".zeroflow").join("worktrees");
+        if let Ok(entries) = fs::read_dir(&zf_wt_dir) {
+            for ent in entries.flatten() {
+                if ent.path().is_dir() {
+                    push_path(ent.path());
+                }
+            }
+        }
+
+        seen.into_iter().collect()
+    }
+
+    /// 构造供 `zf-usage` 归并 Worktree 项目归属的工作区映射列表。
+    fn build_usage_workspace_mappings(&self) -> Vec<zf_usage::WorkspaceMapping> {
+        let Ok(workspaces) = self.store.list_workspaces() else {
+            return Vec::new();
+        };
+        workspaces
+            .into_iter()
+            .map(|ws| {
+                let worktree_paths = Self::collect_workspace_worktree_paths(&ws.root_path);
+                zf_usage::WorkspaceMapping {
+                    project_path: ws.root_path,
+                    worktree_paths,
+                }
+            })
+            .collect()
+    }
+
+    /// 查询多维算力用量统计汇总（自动归并各工作区 Worktree 至主项目路径）。
+    pub fn svc_get_usage_summary(
+        &self,
+        query: zf_usage::UsageSummaryQuery,
+    ) -> Result<zf_usage::UsageSummaryPayload, String> {
+        let mappings = self.build_usage_workspace_mappings();
+        self.usage
+            .summary(&query, &mappings)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 查询本机 CLI 日志扫描开关、实时进度及各运行时日志源状态。
+    pub fn svc_get_usage_status(&self) -> zf_usage::UsageStatusPayload {
+        self.usage.status()
+    }
+
+    /// 触发本机 CLI 日志增量扫描或强制重建日志索引，完成后向前端广播 `zeroflow://usage-updated`。
+    pub async fn svc_trigger_usage_scan(
+        &self,
+        runtime_id: Option<String>,
+        full_rebuild: bool,
+    ) -> Result<zf_usage::UsageStatusPayload, String> {
+        let (_status, _committed) = self
+            .usage
+            .scan_now_async(runtime_id, full_rebuild)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://usage-updated", serde_json::json!({}));
+        // 扫描完成后重新采集状态快照，确保早退分支下 ScanGuard 已释放、scanning 状态准确
+        Ok(self.usage.status())
+    }
+
+    /// 持久化用量日志扫描配置并广播刷新事件；若由关闭切换为开启，自动异步发起一次增量扫描。
+    pub fn svc_save_usage_settings(
+        &self,
+        settings: zf_usage::UsageSettings,
+    ) -> Result<zf_usage::UsageStatusPayload, String> {
+        let prev_enabled = self.usage.status().enabled;
+        let next_enabled = settings.scan_local_logs;
+        let status = self
+            .usage
+            .save_settings(settings)
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://usage-updated", serde_json::json!({}));
+        if !prev_enabled && next_enabled {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let usage = std::sync::Arc::clone(&self.usage);
+                let event_tx = self.event_tx.clone();
+                handle.spawn(async move {
+                    if let Ok((_, committed)) = usage.scan_now_async(None, false).await {
+                        if committed > 0 {
+                            let _ = event_tx.send(crate::state::WorkbenchEvent {
+                                event: "zeroflow://usage-updated".into(),
+                                payload: serde_json::json!({}),
+                            });
+                        }
+                    }
+                });
+            }
+        }
+        Ok(status)
+    }
+
+    /// 导出当前筛选口径下的用量报表文本（CSV / JSON），与明细视图保持一致的 Worktree 归并口径。
+    pub fn svc_export_usage_data(
+        &self,
+        format: zf_usage::ExportFormat,
+        query: zf_usage::UsageSummaryQuery,
+    ) -> Result<String, String> {
+        let mappings = self.build_usage_workspace_mappings();
+        self.usage
+            .export(format, &query, &mappings)
+            .map_err(|e| e.to_string())
+    }
+
     fn resolve_audit_workspace_id(&self, workspace_id: Option<&str>) -> Option<String> {
         if let Some(ws) = workspace_id.map(str::trim).filter(|s| !s.is_empty()) {
             return Some(ws.to_string());
@@ -7902,7 +8090,15 @@ impl WorkbenchBackend {
             };
 
             if let Some(cfg) = candidate_cfg {
-                match crate::copilot::try_llm_copilot_generate(&self.zpf_host, req, &cfg).await {
+                let usage_cb = self.make_copilot_usage_callback();
+                match crate::copilot::try_llm_copilot_generate(
+                    &self.zpf_host,
+                    req,
+                    &cfg,
+                    Some(&usage_cb),
+                )
+                .await
+                {
                     Ok(res) => return Ok(res),
                     Err(err) => {
                         fallback_warnings.push(format!(
@@ -7924,6 +8120,7 @@ impl WorkbenchBackend {
         &self,
         req: &crate::copilot::StudioCopilotChatRequest,
     ) -> Result<crate::copilot::StudioCopilotChatResponse, String> {
+        let usage_cb = self.make_copilot_usage_callback();
         crate::copilot::run_studio_copilot_chat(
             &self.data_dir,
             &self.builtins_root,
@@ -7934,6 +8131,7 @@ impl WorkbenchBackend {
             &self.studio_approval_hub,
             &self.event_tx,
             &self.studio_copilot_sessions,
+            Some(&usage_cb),
             req,
         )
         .await
@@ -11318,6 +11516,251 @@ disable_plugins = ["@demo/wb-bundle-ext", "zf.hook.builtin"]
                 "RPC `{method}` 未知字段错误不符预期: {err}"
             );
         }
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn usage_services_self_recording_worktree_merge_and_rpc_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let builtins_dir = tmp.path().join("builtins");
+        fs::create_dir_all(&builtins_dir).unwrap();
+
+        let backend = WorkbenchBackend::boot(data_dir, builtins_dir)
+            .await
+            .expect("boot workbench");
+
+        // 构造主项目目录与一个通过 `.git/worktrees/<name>/gitdir` 关联的隔离工作树目录
+        let main_repo = tmp.path().join("my-project");
+        let wt_dir = tmp.path().join("worktrees").join("feat-usage");
+        fs::create_dir_all(main_repo.join(".git/worktrees/feat-usage")).unwrap();
+        fs::create_dir_all(&wt_dir).unwrap();
+        fs::write(
+            main_repo.join(".git/worktrees/feat-usage/gitdir"),
+            format!("{}\n", wt_dir.join(".git").display()),
+        )
+        .unwrap();
+
+        let ws = backend
+            .svc_register_workspace("MyProject", &main_repo.display().to_string())
+            .expect("注册工作空间应成功");
+        let mut ev_rx = backend.subscribe_events();
+
+        // 1. 校验初始状态与配置持久化（关闭本机扫描避免测试扫描宿主真实 HOME）
+        let init_status = backend.svc_get_usage_status();
+        assert!(init_status.enabled);
+        assert_eq!(init_status.sources.len(), 11);
+
+        let mut custom_paths = std::collections::HashMap::new();
+        custom_paths.insert("claude-code".to_string(), vec!["/tmp/custom-claude".to_string()]);
+        let saved_status = backend
+            .svc_save_usage_settings(zf_usage::UsageSettings {
+                scan_local_logs: false,
+                disabled_runtimes: vec!["qoder".to_string()],
+                custom_paths,
+            })
+            .expect("保存用量设置应成功");
+        assert!(!saved_status.enabled);
+        assert_eq!(
+            saved_status
+                .sources
+                .iter()
+                .find(|s| s.runtime_id == "qoder")
+                .map(|s| s.status),
+            Some(zf_usage::LogDiscoveryStatus::Disabled)
+        );
+        assert_eq!(
+            saved_status.settings.custom_paths.get("claude-code"),
+            Some(&vec!["/tmp/custom-claude".to_string()])
+        );
+        let ev1 = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+            .await
+            .expect("应收到设置保存广播")
+            .expect("广播通道有效");
+        assert_eq!(ev1.event, "zeroflow://usage-updated");
+
+        // 2. 写入 4 类 ZeroFlow 自身用量（含 Worktree 子目录路径、缓存读取、未知用量行）
+        let base_ms = 1_781_517_600_000_i64;
+        backend.record_zeroflow_usage_and_sync(zf_usage::ZeroFlowUsageInput {
+            key: Some("wf-wt-1".into()),
+            runtime_id: "claude-code".into(),
+            kind: zf_usage::UsageKind::Workflow,
+            session_id: Some("flow-1".into()),
+            project_path: Some(wt_dir.join("apps/desktop").display().to_string()),
+            model: "claude-sonnet-4-5".into(),
+            at_ms: Some(base_ms),
+            input_tokens: 1000,
+            output_tokens: 200,
+            reasoning_tokens: 0,
+            cache_read: 3000,
+            cache_write: 0,
+            cache_write_1h: 0,
+            turns: 1,
+            reported_cost: None,
+            usage_unknown: false,
+        });
+        backend.record_zeroflow_usage_and_sync(zf_usage::ZeroFlowUsageInput {
+            key: Some("chat-main-1".into()),
+            runtime_id: "codex".into(),
+            kind: zf_usage::UsageKind::Chat,
+            session_id: Some("flow-chat-1".into()),
+            project_path: Some(ws.root_path.clone()),
+            model: "gpt-5.4".into(),
+            at_ms: Some(base_ms + 60_000),
+            input_tokens: 500,
+            output_tokens: 150,
+            reasoning_tokens: 0,
+            cache_read: 100,
+            cache_write: 0,
+            cache_write_1h: 0,
+            turns: 1,
+            reported_cost: None,
+            usage_unknown: false,
+        });
+        backend.record_zeroflow_usage_and_sync(zf_usage::ZeroFlowUsageInput {
+            key: Some("bot-1".into()),
+            runtime_id: "pi".into(),
+            kind: zf_usage::UsageKind::Assistant,
+            session_id: Some("bot:ops:desktop:main".into()),
+            project_path: None,
+            model: "claude-sonnet-4-5".into(),
+            at_ms: Some(base_ms + 120_000),
+            input_tokens: 300,
+            output_tokens: 50,
+            reasoning_tokens: 0,
+            cache_read: 0,
+            cache_write: 0,
+            cache_write_1h: 0,
+            turns: 1,
+            reported_cost: None,
+            usage_unknown: false,
+        });
+        backend.record_zeroflow_usage_and_sync(zf_usage::ZeroFlowUsageInput {
+            key: Some("copilot-1".into()),
+            runtime_id: "claude-code".into(),
+            kind: zf_usage::UsageKind::Copilot,
+            session_id: Some("studio-1".into()),
+            project_path: None,
+            model: "claude-sonnet-4-5".into(),
+            at_ms: Some(base_ms + 180_000),
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cache_read: 0,
+            cache_write: 0,
+            cache_write_1h: 0,
+            turns: 1,
+            reported_cost: None,
+            usage_unknown: true,
+        });
+
+        // 确认写入已触发 `zeroflow://usage-updated`
+        let ev2 = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+            .await
+            .expect("应收到自身用量写入广播")
+            .expect("广播通道有效");
+        assert_eq!(ev2.event, "zeroflow://usage-updated");
+
+        // 3. 验证 svc_get_usage_summary 汇总口径与 Worktree 主项目归并
+        let query = zf_usage::UsageSummaryQuery {
+            range_preset: zf_usage::UsageRangePreset::All,
+            scope: zf_usage::UsageScope::ZeroFlow,
+            now_ms: Some(base_ms + 600_000),
+            ..Default::default()
+        };
+        let summary = backend
+            .svc_get_usage_summary(query.clone())
+            .expect("汇总查询应成功");
+        // 精确总 Token = (1000+200+3000) + (500+150+100) + (300+50) = 5300
+        assert_eq!(summary.totals.total_tokens, 5300);
+        assert_eq!(summary.totals.cache_read, 3100);
+        assert_eq!(summary.totals.requests, 4);
+        assert_eq!(summary.totals.unknown_requests, 1);
+        assert_eq!(summary.totals.turns, 4);
+
+        // Worktree 路径与主项目路径均归并到主项目 `ws.root_path` 下（无归属行单独以空串归组）
+        let merged_proj = summary
+            .breakdowns
+            .projects
+            .iter()
+            .find(|p| p.id == ws.root_path)
+            .expect("应将 Worktree 用量归并到主项目路径");
+        assert_eq!(merged_proj.total_tokens, 4950);
+        assert!(
+            !summary
+                .breakdowns
+                .projects
+                .iter()
+                .any(|p| p.id.contains("feat-usage")),
+            "不应在项目明细中泄露未归并的 Worktree 路径"
+        );
+
+        // 4. 验证 CSV / JSON 导出
+        let csv = backend
+            .svc_export_usage_data(zf_usage::ExportFormat::Csv, query.clone())
+            .expect("CSV 导出应成功");
+        assert!(csv.contains(&ws.root_path));
+        assert!(!csv.contains("feat-usage"));
+        let json_export = backend
+            .svc_export_usage_data(zf_usage::ExportFormat::Json, query.clone())
+            .expect("JSON 导出应成功");
+        assert!(json_export.contains(&ws.root_path));
+
+        // 5. 验证全部 5 个远端 RPC 契约（protocol::dispatch_rpc）
+        let rpc_status = crate::protocol::dispatch_rpc(
+            &backend,
+            "get_usage_status",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("RPC get_usage_status 应成功");
+        assert_eq!(rpc_status["enabled"], false);
+
+        let rpc_summary = crate::protocol::dispatch_rpc(
+            &backend,
+            "get_usage_summary",
+            serde_json::json!({ "query": query }),
+        )
+        .await
+        .expect("RPC get_usage_summary 应成功");
+        assert_eq!(rpc_summary["totals"]["total_tokens"], 5300);
+
+        let rpc_scan = crate::protocol::dispatch_rpc(
+            &backend,
+            "trigger_usage_scan",
+            serde_json::json!({ "runtime_id": null, "full_rebuild": false }),
+        )
+        .await
+        .expect("RPC trigger_usage_scan 应成功");
+        assert_eq!(rpc_scan["scanning"], false);
+
+        let rpc_save = crate::protocol::dispatch_rpc(
+            &backend,
+            "save_usage_settings",
+            serde_json::json!({
+                "settings": {
+                    "scan_local_logs": false,
+                    "disabled_runtimes": ["pi"],
+                    "custom_paths": {}
+                }
+            }),
+        )
+        .await
+        .expect("RPC save_usage_settings 应成功");
+        assert_eq!(rpc_save["settings"]["disabled_runtimes"], serde_json::json!(["pi"]));
+
+        let rpc_export = crate::protocol::dispatch_rpc(
+            &backend,
+            "export_usage_data",
+            serde_json::json!({
+                "format": "csv",
+                "query": query
+            }),
+        )
+        .await
+        .expect("RPC export_usage_data 应成功");
+        assert!(rpc_export.as_str().unwrap_or("").contains(&ws.root_path));
 
         backend.shutdown().await;
     }

@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -104,12 +105,32 @@ pub struct BotDetailView {
 pub struct BotManager {
     bots_root: PathBuf,
     store: Store,
+    usage_cb: RwLock<Option<crate::executor::BotUsageCallback>>,
 }
 
 impl BotManager {
     pub fn new(bots_root: PathBuf, store: Store) -> Result<Self, String> {
         fs::create_dir_all(&bots_root).map_err(|e| format!("创建 bots 根目录失败: {e}"))?;
-        Ok(Self { bots_root, store })
+        Ok(Self {
+            bots_root,
+            store,
+            usage_cb: RwLock::new(None),
+        })
+    }
+
+    /// 注册 Bot 单轮推理用量上报回调（供上层工作台统一接入独立用量引擎）。
+    pub fn set_usage_callback(&self, cb: crate::executor::BotUsageCallback) {
+        if let Ok(mut guard) = self.usage_cb.write() {
+            *guard = Some(cb);
+        }
+    }
+
+    /// 若已注册用量回调则派发本轮助手用量事件。
+    pub(crate) fn emit_usage(&self, event: crate::executor::BotUsageEvent) {
+        let cb_opt = self.usage_cb.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb_opt {
+            cb(event);
+        }
     }
 
     pub fn bots_root(&self) -> &Path {
