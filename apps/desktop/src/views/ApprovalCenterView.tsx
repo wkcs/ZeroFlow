@@ -31,6 +31,7 @@ import {
   EmptyState,
   Input,
   ListItem,
+  NoticeBanner,
   Panel,
   PanelBody,
   PanelFooter,
@@ -42,6 +43,7 @@ import {
   StatusBadge,
   toast,
 } from "../components/ui";
+import { resolveModelDisplayInfo } from "../utils/runtimeDisplay";
 import {
   LOCAL_HOST_ID,
   makeDisconnectedHostStatus,
@@ -176,7 +178,7 @@ function ApprovalStatusBadge({
 
 export function ApprovalCenterView({
   leadingSlot,
-  workspaceId,
+  workspaceId: _workspaceId,
   workspaces = [],
   flowsByWorkspace = {},
   agents = [],
@@ -361,13 +363,10 @@ export function ApprovalCenterView({
   const selected = selectedEntry?.item ?? null;
   const selectedHostId = selectedEntry?.host_id ?? null;
 
-  // 严格按选中审批项所属主机解析 workspaceId，绝不将远端审批回退到本机工作区
+  // 严格按 flowOwnerMap 解析审批所属 workspaceId；未命中时返回 null，绝不猜测同主机无关工作区
   const activeWsId = selectedEntry
     ? flowOwnerMap.get(makeApprovalKey(selectedEntry.host_id, selectedEntry.item.flow_id))
-        ?.workspaceId ??
-      (selectedEntry.host_id === LOCAL_HOST_ID
-        ? workspaceId ?? workspaces[0]?.id ?? null
-        : fedWorkspaces.find((w) => w.host_id === selectedEntry.host_id)?.item.id ?? null)
+        ?.workspaceId ?? null
     : null;
 
   // 供展开计划门禁编辑器使用的目标主机运行时列表
@@ -521,44 +520,89 @@ export function ApprovalCenterView({
   const submitVerdictForSelected = async (
     verdict: Parameters<ReturnType<typeof api.forHost>["submitApproval"]>[2],
     successMsg?: string
-  ) => {
-    if (!selected || !selectedHostId || !activeWsId) return false;
+  ): Promise<{ ok: boolean; stillSelected: boolean }> => {
+    if (!selected || !selectedHostId) {
+      return { ok: false, stillSelected: false };
+    }
+    if (!activeWsId) {
+      toast.warn("无法确认该审批所属项目，请刷新后重试");
+      return { ok: false, stillSelected: true };
+    }
+    const submittedKey = makeApprovalKey(selectedHostId, selected.approval_id);
     try {
       await api.forHost(selectedHostId).submitApproval(activeWsId, selected.approval_id, verdict);
+      const stillSelected = selectedKeyRef.current === submittedKey;
       if (successMsg) toast.ok(successMsg);
       await refreshAll();
-      return true;
+      return { ok: true, stillSelected };
     } catch (e) {
-      toast.err(`提交审批失败：${String(e)}`);
-      return false;
+      if (selectedKeyRef.current === submittedKey) {
+        toast.err(`提交审批失败：${String(e)}`);
+      }
+      return { ok: false, stillSelected: selectedKeyRef.current === submittedKey };
     }
   };
 
   const handleSubmitReview = async (kind: "approve" | "request_changes" | "comment") => {
-    if (!selected || !selectedHostId || !activeWsId) return;
-    let ok = false;
+    if (!selected || !selectedHostId) return;
+    if (!activeWsId) {
+      toast.warn("无法确认该审批所属项目，请刷新后重试");
+      return;
+    }
+    let res: { ok: boolean; stillSelected: boolean };
     if (kind === "approve") {
-      ok = await submitVerdictForSelected({
+      res = await submitVerdictForSelected({
         verdict: "approve",
         summary: summary || undefined,
         resolve_open_blockers: openBlockerCount > 0,
       });
     } else if (kind === "request_changes") {
-      ok = await submitVerdictForSelected({
+      res = await submitVerdictForSelected({
         verdict: "request_changes",
         summary: summary || "请按行级批注修改",
         comments: drafts,
       });
     } else {
-      ok = await submitVerdictForSelected({
+      res = await submitVerdictForSelected({
         verdict: "comment",
         summary: summary || "评审备注",
         comments: drafts,
       });
     }
-    if (ok) {
+    // 仅在仍选中同一条审批时清空草稿，防切项/切机误清其他审批项草稿
+    if (res.ok && res.stillSelected) {
       setSummary("");
       setDrafts([]);
+    }
+  };
+
+  const runThreadAction = async (
+    action: (
+      hostApi: ReturnType<typeof api.forHost>,
+      wsId: string,
+      flowId: string,
+      artifactKey: string
+    ) => Promise<void>
+  ) => {
+    if (!selected || !selectedHostId || selected.payload.kind !== "artifact_review") return;
+    if (!activeWsId) {
+      toast.warn("无法确认该审批所属项目，请刷新后重试");
+      return;
+    }
+    const targetKey = makeApprovalKey(selectedHostId, selected.approval_id);
+    const seq = ++artifactReqSeqRef.current;
+    const hostApi = api.forHost(selectedHostId);
+    const flowId = selected.flow_id;
+    const artifactKey = selected.payload.artifact_key;
+    try {
+      await action(hostApi, activeWsId, flowId, artifactKey);
+      const updated = await hostApi.listReviewThreads(flowId, artifactKey);
+      if (artifactReqSeqRef.current !== seq || selectedKeyRef.current !== targetKey) return;
+      setThreads(updated);
+    } catch (e) {
+      if (selectedKeyRef.current === targetKey) {
+        toast.err(`批注操作失败：${String(e)}`);
+      }
     }
   };
 
@@ -786,6 +830,11 @@ export function ApprovalCenterView({
               />
 
               <PanelBody style={{ gap: 12 }}>
+                {!activeWsId && (
+                  <NoticeBanner tone="warn">
+                    <span>无法确认该审批所属项目，请刷新后重试（已暂停定位跳转与提交操作以避免误操作其他项目）。</span>
+                  </NoticeBanner>
+                )}
                 {selected.status === "cancelled" && (
                   <Card variant="subtle" padding="sm">
                     <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
@@ -888,12 +937,12 @@ export function ApprovalCenterView({
                       );
                     }}
                     onRejectPlan={async (reason) => {
-                      const ok = await submitVerdictForSelected({
+                      const res = await submitVerdictForSelected({
                         verdict: "request_changes",
                         summary: reason,
                         comments: [],
                       });
-                      if (ok) toast.info("已打回给编排 Agent 重新拆分");
+                      if (res.ok) toast.info("已打回给编排 Agent 重新拆分");
                     }}
                   />
                 )}
@@ -995,9 +1044,28 @@ export function ApprovalCenterView({
                                 {op.agent && (
                                   <span className="zf-text-muted"> · Agent: {op.agent}</span>
                                 )}
-                                {op.model && (
-                                  <span className="zf-text-muted"> · Model: {op.model}</span>
-                                )}
+                                {op.model &&
+                                  (() => {
+                                    const modelInfo = resolveModelDisplayInfo(
+                                      selectedHostRuntimeConfigs,
+                                      null,
+                                      op.model
+                                    );
+                                    return (
+                                      <span
+                                        className="zf-text-muted"
+                                        title={modelInfo.tooltip}
+                                        style={{
+                                          fontFamily: modelInfo.isFriendly
+                                            ? "var(--zf-font-sans)"
+                                            : "var(--zf-font-mono)",
+                                        }}
+                                      >
+                                        {" "}
+                                        · 模型: {modelInfo.label}
+                                      </span>
+                                    );
+                                  })()}
                               </>
                             )}
                             {op.op === "skip_node" && (
@@ -1055,34 +1123,19 @@ export function ApprovalCenterView({
                       setDrafts((prev) => prev.map((d, i) => (i === idx ? next : d)))
                     }
                     onResolveThread={async (threadId) => {
-                      if (!activeWsId || selected.payload.kind !== "artifact_review") return;
-                      const hostApi = api.forHost(selectedHostId);
-                      await hostApi.resolveReviewThread(activeWsId, selected.flow_id, threadId);
-                      const updated = await hostApi.listReviewThreads(
-                        selected.flow_id,
-                        selected.payload.artifact_key
-                      );
-                      setThreads(updated);
+                      await runThreadAction(async (hostApi, wsId, flowId) => {
+                        await hostApi.resolveReviewThread(wsId, flowId, threadId);
+                      });
                     }}
                     onReopenThread={async (threadId) => {
-                      if (!activeWsId || selected.payload.kind !== "artifact_review") return;
-                      const hostApi = api.forHost(selectedHostId);
-                      await hostApi.reopenReviewThread(activeWsId, selected.flow_id, threadId);
-                      const updated = await hostApi.listReviewThreads(
-                        selected.flow_id,
-                        selected.payload.artifact_key
-                      );
-                      setThreads(updated);
+                      await runThreadAction(async (hostApi, wsId, flowId) => {
+                        await hostApi.reopenReviewThread(wsId, flowId, threadId);
+                      });
                     }}
                     onReplyThread={async (threadId, body) => {
-                      if (!activeWsId || selected.payload.kind !== "artifact_review") return;
-                      const hostApi = api.forHost(selectedHostId);
-                      await hostApi.replyReviewThread(activeWsId, selected.flow_id, threadId, body);
-                      const updated = await hostApi.listReviewThreads(
-                        selected.flow_id,
-                        selected.payload.artifact_key
-                      );
-                      setThreads(updated);
+                      await runThreadAction(async (hostApi, wsId, flowId) => {
+                        await hostApi.replyReviewThread(wsId, flowId, threadId, body);
+                      });
                     }}
                   />
                 )}
@@ -1176,11 +1229,11 @@ export function ApprovalCenterView({
                         variant="danger"
                         size="md"
                         onClick={async () => {
-                          const ok = await submitVerdictForSelected({
+                          const res = await submitVerdictForSelected({
                             verdict: "deny",
                             reason: "拒绝此次改图补丁",
                           });
-                          if (ok) toast.info("已拒绝改图提案");
+                          if (res.ok) toast.info("已拒绝改图提案");
                         }}
                       >
                         <XCircle size={14} strokeWidth={1.5} /> 拒绝

@@ -9,17 +9,24 @@ import type { HostId, HostKind } from "../../types";
 import { Badge, Button, Card, Checkbox, Modal, NoticeBanner } from "../ui";
 import { HostKindIcon, resolveHostPhaseTone } from "./HostScopeBar";
 
+export interface PushHostResultMeta {
+  /** 可选的非阻断提醒（例如跨机推送时剥离的敏感环境变量/Hook 清单）。 */
+  notice?: string;
+  /** 若为 true，结果行以警告色调展示提醒。 */
+  warning?: boolean;
+}
+
 export interface PushAssetModalProps {
   open: boolean;
   onClose: () => void;
   title: string;
   assetLabel: string;
-  /** 可选说明文案（例如覆盖同名版本提示）。 */
+  /** 可选说明文案（例如覆盖同名版本提示、自动脱敏说明）。 */
   description?: string;
   /** 默认排除的主机 ID（例如当前正在查看的本机资产，默认仍允许勾选）。 */
   defaultExcludedHostIds?: HostId[];
-  /** 向单台目标主机执行推送，抛出异常即视为该主机失败。 */
-  onPushToHost: (hostId: HostId) => Promise<void>;
+  /** 向单台目标主机执行推送，抛出异常即视为该主机失败；可返回脱敏提示。 */
+  onPushToHost: (hostId: HostId) => Promise<void | PushHostResultMeta>;
   /** 至少有一台主机推送成功后的回调。 */
   onAnySucceeded?: (succeededHostIds: HostId[]) => void;
 }
@@ -29,6 +36,8 @@ interface HostPushOutcome {
   hostName: string;
   ok: boolean;
   error?: string;
+  notice?: string;
+  warning?: boolean;
 }
 
 interface HostOptionRow {
@@ -126,15 +135,21 @@ export function PushAssetModal({
     const nameMap = new Map(hostRows.map((r) => [r.id, r.name]));
     const settled = await Promise.allSettled(
       targets.map(async (hostId) => {
-        await onPushToHost(hostId);
-        return hostId;
+        const meta = await onPushToHost(hostId);
+        return { hostId, meta };
       })
     );
     const nextOutcomes: HostPushOutcome[] = settled.map((res, idx) => {
       const hostId = targets[idx];
       const hostName = nameMap.get(hostId) ?? hostId;
       if (res.status === "fulfilled") {
-        return { hostId, hostName, ok: true };
+        return {
+          hostId,
+          hostName,
+          ok: true,
+          notice: res.value.meta?.notice,
+          warning: res.value.meta?.warning,
+        };
       }
       return {
         hostId,
@@ -290,12 +305,16 @@ export function PushAssetModal({
                 <span
                   style={{
                     fontSize: "var(--zf-text-2xs)",
-                    color: o.ok ? "var(--zf-ok-fg)" : "var(--zf-err-fg)",
+                    color: !o.ok
+                      ? "var(--zf-err-fg)"
+                      : o.warning
+                        ? "var(--zf-warn-fg)"
+                        : "var(--zf-ok-fg)",
                     textAlign: "right",
                     wordBreak: "break-word",
                   }}
                 >
-                  {o.ok ? "已推送" : o.error || "推送失败"}
+                  {o.ok ? o.notice || "已推送" : o.error || "推送失败"}
                 </span>
               </Card>
             ))}

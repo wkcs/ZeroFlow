@@ -15,6 +15,7 @@ import {
 import { api } from "../api";
 import { PushAssetModal } from "../components/remote/PushAssetModal";
 import { LOCAL_HOST_ID, useHostStore } from "../stores/hostStore";
+import { sanitizeAgentForRemotePush } from "../utils/remoteSecretSanitize";
 import { AssetListPane } from "../components/config/AssetListPane";
 import { AssetPickerList, type AssetPickerItem } from "../components/config/AssetPickerList";
 import { ResizableConfigSplit } from "../components/config/ResizableConfigSplit";
@@ -711,7 +712,7 @@ export function AgentsView({
   const handlePushAgentToHost = useCallback(
     async (targetHostId: string) => {
       if (!selected) throw new Error("未选择智能体");
-      const payload: AgentProfileInput = {
+      const rawPayload: AgentProfileInput = {
         id: selected.id,
         name: selected.name,
         description: selected.description,
@@ -727,7 +728,18 @@ export function AgentsView({
         env: selected.env,
         system_prompt: selected.system_prompt,
       };
-      await api.forHost(targetHostId).saveAgent(payload);
+      if (targetHostId !== LOCAL_HOST_ID) {
+        const { sanitized, skippedSecretFields } = sanitizeAgentForRemotePush(rawPayload);
+        await api.forHost(targetHostId).saveAgent(sanitized);
+        if (skippedSecretFields.length > 0) {
+          return {
+            warning: true,
+            notice: `已推送（已剥离 ${skippedSecretFields.length} 项敏感字段：${skippedSecretFields.join("、")}）`,
+          };
+        }
+        return { notice: "已推送" };
+      }
+      await api.forHost(targetHostId).saveAgent(rawPayload);
     },
     [selected]
   );
@@ -1463,7 +1475,7 @@ export function AgentsView({
           onClose={() => setPushModalOpen(false)}
           title="推送智能体到主机"
           assetLabel={`${selected.name} (${selected.id})`}
-          description="将当前已保存的智能体定义同步到所选在线主机（目标主机若存在同 ID 智能体将被覆盖）。"
+          description="将当前已保存的智能体定义同步到所选在线主机（若存在同 ID 将覆盖）。跨机推送将自动剥离敏感环境变量、vault 引用与含凭据的 Hook 命令。"
           onPushToHost={handlePushAgentToHost}
           onAnySucceeded={(succeededIds) => {
             if (succeededIds.includes(LOCAL_HOST_ID)) {

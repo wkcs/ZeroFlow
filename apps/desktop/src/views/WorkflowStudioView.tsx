@@ -188,6 +188,7 @@ import {
 import { useTheme } from "../theme/ThemeProvider";
 import {
   LOCAL_HOST_ID,
+  getHostStatus,
   makeDisconnectedHostStatus,
   refreshHostRuntimes,
   useHostStore,
@@ -195,6 +196,7 @@ import {
 import { resolveHostDisplayName } from "../components/remote/HostSourceBadge";
 import { exportFlowCanvasImage } from "../utils/canvasImageExport";
 import { resolveRuntimeDisplayName } from "../utils/runtimeDisplay";
+import { detectPlaintextSecretsInYaml } from "../utils/remoteSecretSanitize";
 import type {
   AgentProfile,
   AssetPluginSummary,
@@ -505,6 +507,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const [runWsLoading, setRunWsLoading] = useState(false);
     const runScopeGenRef = useRef(0);
     const runHostIdRef = useRef<HostId>(runHostId);
+    // 记录当前在线周期已尝试拉取运行时列表的远端主机，防空列表触发无限 RPC 循环
+    const attemptedRuntimeRefreshRef = useRef<Set<HostId>>(new Set());
     runHostIdRef.current = runHostId;
     const [runWorkspaceId, setRunWorkspaceId] = useState<string>(
       activeWorkspaceId ?? workspaces[0]?.id ?? ""
@@ -2740,6 +2744,19 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         successPrefix = "已发布",
         targetHostId: HostId = LOCAL_HOST_ID
       ): Promise<boolean> => {
+        if (targetHostId !== LOCAL_HOST_ID) {
+          if (getHostStatus(targetHostId).phase !== "connected") {
+            toast.err(`目标主机「${resolveHostDisplayName(targetHostId, hosts)}」当前离线，无法发布`);
+            return false;
+          }
+          const secretFindings = detectPlaintextSecretsInYaml(cleanedYaml);
+          if (secretFindings.length > 0) {
+            toast.err(
+              `检测到疑似明文凭据（${secretFindings.slice(0, 3).join("；")}${secretFindings.length > 3 ? ` 等 ${secretFindings.length} 处` : ""}），已拦截跨机发布，请改用 \${ENV} 或 vault: 引用`
+            );
+            return false;
+          }
+        }
         setPublishing(true);
         try {
           const hostApi = api.forHost(targetHostId);
@@ -2784,7 +2801,9 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             toast.ok(`${successPrefix} ${entry.name} (${publishedKey})`);
           } else {
             const hostName = resolveHostDisplayName(targetHostId, hosts);
-            toast.ok(`${successPrefix}至「${hostName}」：${entry.name} (${publishedKey})`);
+            toast.ok(
+              `${successPrefix}至「${hostName}」：${entry.name} (${publishedKey})（本机草稿尚未保存）`
+            );
           }
           return true;
         } catch (e) {
@@ -2847,7 +2866,18 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       setPublishTargetModalOpen(true);
     };
 
+    const isPublishTargetOnline =
+      publishTargetHostId === LOCAL_HOST_ID ||
+      (statuses[publishTargetHostId]?.phase === "connected");
+    const isRenameTargetOnline =
+      renameTargetHostId === LOCAL_HOST_ID ||
+      (statuses[renameTargetHostId]?.phase === "connected");
+
     const handleConfirmPublishToHost = async () => {
+      if (!isPublishTargetOnline) {
+        toast.err("目标远端主机当前离线，无法发布");
+        return;
+      }
       const cleaned = sanitizeWorkflowYaml(yamlText);
       if (!cleaned) {
         toast.err("YAML 语法无效");
@@ -2865,6 +2895,10 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     };
 
     const handleConfirmRenamePublish = async () => {
+      if (!isRenameTargetOnline) {
+        toast.err("目标远端主机当前离线，无法发布");
+        return;
+      }
       const cleanId = renameWfId.trim();
       const cleanName = renameWfName.trim();
       const cleanVer = renameWfVersion.trim() || "1.0.0";
@@ -2891,9 +2925,12 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       );
       if (ok) {
         setRenamePublishOpen(false);
-        const after = renameAfterPublishRef.current;
-        renameAfterPublishRef.current = null;
-        after?.();
+        // 仅当发布目标为本机时才消费未保存离开回调，远端发布保留本机未保存守卫
+        if (renameTargetHostId === LOCAL_HOST_ID) {
+          const after = renameAfterPublishRef.current;
+          renameAfterPublishRef.current = null;
+          after?.();
+        }
       }
     };
 
@@ -3013,7 +3050,17 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       }
     };
 
-    // 试跑弹窗切换目标主机时动态拉取目标主机工作区与运行时缓存（带防竞态代际）
+    const runHostOnline =
+      runHostId === LOCAL_HOST_ID || statuses[runHostId]?.phase === "connected";
+
+    // 主机掉线时清除该主机的运行时自动拉取记录，待下次重连时重新同步
+    useEffect(() => {
+      if (runHostId !== LOCAL_HOST_ID && !runHostOnline) {
+        attemptedRuntimeRefreshRef.current.delete(runHostId);
+      }
+    }, [runHostId, runHostOnline]);
+
+    // 试跑弹窗切换目标主机时动态拉取目标主机工作区与运行时缓存（不依赖整个 statuses/runtimeConfigsByHost 对象，防无限循环）
     useEffect(() => {
       if (!runModalOpen) return;
       const targetHostId = runHostId;
@@ -3026,14 +3073,14 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         );
         return;
       }
-      const st = statuses[targetHostId] ?? makeDisconnectedHostStatus(targetHostId);
-      if (st.phase !== "connected") {
+      if (!runHostOnline) {
         setRunRemoteWorkspaces([]);
         setRunWorkspaceId("");
         setRunWsLoading(false);
         return;
       }
-      if ((runtimeConfigsByHost[targetHostId] ?? []).length === 0) {
+      if (!attemptedRuntimeRefreshRef.current.has(targetHostId)) {
+        attemptedRuntimeRefreshRef.current.add(targetHostId);
         void refreshHostRuntimes(targetHostId).catch(() => {});
       }
       const gen = ++runScopeGenRef.current;
@@ -3060,7 +3107,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             setRunWsLoading(false);
           }
         });
-    }, [runModalOpen, runHostId, workspaces, activeWorkspaceId, statuses, runtimeConfigsByHost]);
+    }, [runModalOpen, runHostId, runHostOnline, workspaces, activeWorkspaceId]);
 
     const runTargetWorkspaces = runHostId === LOCAL_HOST_ID ? workspaces : runRemoteWorkspaces;
     const runTargetRuntimes =
@@ -4301,7 +4348,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               </Button>
               <Button
                 variant="primary"
-                disabled={publishing || !renameWfIdValid}
+                disabled={publishing || !renameWfIdValid || !isRenameTargetOnline}
                 onClick={() => void handleConfirmRenamePublish()}
               >
                 <Upload size={13} />
@@ -4372,7 +4419,16 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             </Field>
           </div>
           {hasRemoteHosts && (
-            <Field label="目标主机">
+            <Field
+              label="目标主机"
+              hint={
+                !isRenameTargetOnline
+                  ? "目标远端主机当前离线，请重新连接或切换至其他在线主机"
+                  : renameTargetHostId !== LOCAL_HOST_ID
+                    ? "发布到远端主机不会保存本机草稿，也不影响未保存离开提示"
+                    : undefined
+              }
+            >
               <Select
                 value={renameTargetHostId}
                 onValueChange={setRenameTargetHostId}
@@ -4402,7 +4458,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               </Button>
               <Button
                 variant="primary"
-                disabled={publishing}
+                disabled={publishing || !isPublishTargetOnline}
                 onClick={() => void handleConfirmPublishToHost()}
               >
                 <Upload size={13} strokeWidth={1.5} />
@@ -4414,9 +4470,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           <Field
             label="目标主机"
             hint={
-              publishTargetHostId === LOCAL_HOST_ID
-                ? "发布至本机资产中心并更新当前画布基线"
-                : "发布至所选在线远端主机（不会覆盖本机未发布基线）"
+              !isPublishTargetOnline
+                ? "目标远端主机当前离线，请先重新连接或切换主机"
+                : publishTargetHostId === LOCAL_HOST_ID
+                  ? "发布至本机资产中心并更新当前画布基线"
+                  : "发布至所选在线远端主机（不会覆盖本机未发布基线；含明文凭据将被拦截）"
             }
           >
             <Select

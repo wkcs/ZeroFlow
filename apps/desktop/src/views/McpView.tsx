@@ -537,6 +537,8 @@ export function McpView({
       toast.warn("请粘贴 mcpServers JSON 配置");
       return;
     }
+    const targetHostId = activeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
     try {
       const parsed = JSON.parse(jsonDraft) as Record<string, unknown>;
       const serversObj =
@@ -550,12 +552,14 @@ export function McpView({
         toast.warn("未识别到有效的 MCP Server 定义");
         return;
       }
-      const targetHostId = activeHostIdRef.current;
-      const scopeGen = hostScopeGenRef.current;
       const hostApi = api.forHost(targetHostId);
       let importedCount = 0;
       let lastId = "";
       for (const [id, cfg] of entries) {
+        // 每次迭代前校验作用域与代际，防止切机或掉线后继续向旧主机写入
+        if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) {
+          return;
+        }
         const command = typeof cfg.command === "string" ? cfg.command : null;
         const url = typeof cfg.url === "string" ? cfg.url : null;
         const transport =
@@ -589,6 +593,7 @@ export function McpView({
         importedCount += 1;
         lastId = saved.id;
       }
+      if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) return;
       const next = await hostApi.listSharedMcps();
       if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) return;
       applyScopedList(targetHostId, next);
@@ -598,7 +603,9 @@ export function McpView({
       setJsonDraft("");
       toast.ok(`已导入 ${importedCount} 个 MCP`);
     } catch (e) {
-      toast.err(`JSON 解析或导入失败：${String(e)}`);
+      if (activeHostIdRef.current === targetHostId && hostScopeGenRef.current === scopeGen) {
+        toast.err(`JSON 解析或导入失败：${String(e)}`);
+      }
     }
   };
 

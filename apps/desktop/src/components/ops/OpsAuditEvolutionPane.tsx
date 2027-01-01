@@ -165,6 +165,14 @@ export function OpsAuditEvolutionPane({
     }
   }, [flowOverviews, replayFlowId]);
 
+  // 同步派生当前主机有效的 workspaceId：切换主机首帧绝不携带旧主机 wsId 发起请求
+  const isHostTransitioning = prevHostIdRef.current !== hostId;
+  const effectiveWsId = isHostTransitioning
+    ? ""
+    : workspaces.some((w) => w.id === wsId)
+      ? wsId
+      : "";
+
   const loadAll = useCallback(async () => {
     const targetHostId = activeHostIdRef.current;
     const scopeGen = hostScopeGenRef.current;
@@ -174,7 +182,7 @@ export function OpsAuditEvolutionPane({
       const hostApi = api.forHost(targetHostId);
       const [auditRes, casesRes, propRes] = await Promise.all([
         hostApi.getFleetAudit({
-          workspaceId: wsId || null,
+          workspaceId: effectiveWsId || null,
           category: category || null,
         }),
         hostApi.listEvalCases(null),
@@ -208,7 +216,7 @@ export function OpsAuditEvolutionPane({
         setLoading(false);
       }
     }
-  }, [hostId, wsId, category]);
+  }, [hostId, effectiveWsId, category]);
 
   useEffect(() => {
     void loadAll();
@@ -220,7 +228,7 @@ export function OpsAuditEvolutionPane({
     setRunningEval(true);
     try {
       const rep = await api.forHost(targetHostId).runEvalSuite({
-        workspaceId: wsId || null,
+        workspaceId: effectiveWsId || null,
         candidateOverlayId: selectedOverlayId || null,
       });
       if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) {
@@ -239,7 +247,7 @@ export function OpsAuditEvolutionPane({
         setRunningEval(false);
       }
     }
-  }, [wsId, selectedOverlayId]);
+  }, [effectiveWsId, selectedOverlayId]);
 
   const handleReplay = useCallback(async () => {
     if (!replayFlowId) return;
@@ -249,7 +257,7 @@ export function OpsAuditEvolutionPane({
     try {
       const rep = await api
         .forHost(targetHostId)
-        .replayFlow({ workspaceId: wsId || null, flowId: replayFlowId });
+        .replayFlow({ workspaceId: effectiveWsId || null, flowId: replayFlowId });
       if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) {
         return;
       }
@@ -268,7 +276,7 @@ export function OpsAuditEvolutionPane({
         setRunningReplay(false);
       }
     }
-  }, [wsId, replayFlowId]);
+  }, [effectiveWsId, replayFlowId]);
 
   const handleExportIncident = useCallback(
     async (incidentId: string) => {
@@ -278,7 +286,7 @@ export function OpsAuditEvolutionPane({
       try {
         const hostApi = api.forHost(targetHostId);
         const ec = await hostApi.exportEvalFromIncident({
-          workspaceId: wsId || null,
+          workspaceId: effectiveWsId || null,
           incidentId,
         });
         if (activeHostIdRef.current !== targetHostId || hostScopeGenRef.current !== scopeGen) {
@@ -299,7 +307,7 @@ export function OpsAuditEvolutionPane({
         }
       }
     },
-    [wsId]
+    [effectiveWsId]
   );
 
   const handleTransitionProposal = useCallback(
@@ -312,7 +320,7 @@ export function OpsAuditEvolutionPane({
       setBusyProposalId(proposalId);
       try {
         await api.forHost(targetHostId).transitionRsiProposal({
-          workspaceId: wsId || null,
+          workspaceId: effectiveWsId || null,
           proposalId,
           action,
         });
@@ -331,7 +339,7 @@ export function OpsAuditEvolutionPane({
         }
       }
     },
-    [wsId, loadAll]
+    [effectiveWsId, loadAll]
   );
 
   const workspaceOptions = useMemo(

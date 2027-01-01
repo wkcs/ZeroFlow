@@ -70,6 +70,7 @@ import {
 } from "../components/ui";
 import { useI18n } from "../i18n";
 import { getSessionDisplayTitle } from "../utils/sessionTitle";
+import { detectPlaintextSecretsInYaml } from "../utils/remoteSecretSanitize";
 import type {
   AgentProfile,
   AssetMarketCatalog,
@@ -695,18 +696,33 @@ export function MarketView({
     [hasRemoteHosts, hasWorkspace, onInstantiate, defaultHostId, defaultWorkspaceId, statuses]
   );
 
-  // 打开启动弹窗或切换目标主机时拉取目标主机的工作区列表
+  // 并发多机推送时的本机 YAML/布局单次缓存（按 entry_key 命中，避免每台主机重复拉取）
+  const pushWfAssetCacheRef = useRef<{
+    entryKey: string;
+    promise: Promise<{ rawYaml: string; layoutJson: string | null }>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!pushWfTarget) {
+      pushWfAssetCacheRef.current = null;
+    }
+  }, [pushWfTarget]);
+
+  const launchHostOnline = useMemo(() => {
+    if (launchHostId === LOCAL_HOST_ID) return true;
+    const st = statuses[launchHostId] ?? makeDisconnectedHostStatus(launchHostId);
+    return st.phase === "connected";
+  }, [launchHostId, statuses]);
+
+  // 打开启动弹窗或切换目标主机时拉取目标主机的工作区列表（仅依赖派生布尔值，防无关主机心跳重拉）
   useEffect(() => {
     if (!launchTargetWf) return;
     const targetHostId = launchHostId;
-    if (targetHostId !== LOCAL_HOST_ID) {
-      const st = statuses[targetHostId] ?? makeDisconnectedHostStatus(targetHostId);
-      if (st.phase !== "connected") {
-        setLaunchWsList([]);
-        setLaunchWsId("");
-        setLaunchWsLoading(false);
-        return;
-      }
+    if (!launchHostOnline) {
+      setLaunchWsList([]);
+      setLaunchWsId("");
+      setLaunchWsLoading(false);
+      return;
     }
     const gen = ++launchHostGenRef.current;
     setLaunchWsLoading(true);
@@ -732,7 +748,7 @@ export function MarketView({
           setLaunchWsLoading(false);
         }
       });
-  }, [launchTargetWf, launchHostId, statuses]);
+  }, [launchTargetWf, launchHostId, launchHostOnline]);
 
   const handleConfirmLaunch = async () => {
     if (!launchTargetWf || !launchWsId) return;
@@ -750,10 +766,25 @@ export function MarketView({
   const handlePushWorkflowToHost = useCallback(
     async (targetHostId: HostId) => {
       if (!pushWfTarget) throw new Error("未选择工作流");
-      const [rawYaml, layoutJson] = await Promise.all([
-        api.marketGetYaml(pushWfTarget.id, pushWfTarget.version),
-        api.marketGetLayout(pushWfTarget.id, pushWfTarget.version).catch(() => null),
-      ]);
+      // 复用同一次弹窗会话内拉取的本机 YAML 与布局，避免多机并发重复读取
+      let cached = pushWfAssetCacheRef.current;
+      if (!cached || cached.entryKey !== pushWfTarget.entry_key) {
+        const promise = Promise.all([
+          api.marketGetYaml(pushWfTarget.id, pushWfTarget.version),
+          api.marketGetLayout(pushWfTarget.id, pushWfTarget.version).catch(() => null),
+        ]).then(([rawYaml, layoutJson]) => ({ rawYaml, layoutJson }));
+        cached = { entryKey: pushWfTarget.entry_key, promise };
+        pushWfAssetCacheRef.current = cached;
+      }
+      const { rawYaml, layoutJson } = await cached.promise;
+      if (targetHostId !== LOCAL_HOST_ID) {
+        const secretFindings = detectPlaintextSecretsInYaml(rawYaml);
+        if (secretFindings.length > 0) {
+          throw new Error(
+            `检测到疑似明文凭据（${secretFindings.slice(0, 3).join("；")}${secretFindings.length > 3 ? ` 等 ${secretFindings.length} 处` : ""}），已拦截跨机推送，请改用 \${ENV} 或 vault: 引用`
+          );
+        }
+      }
       const hostApi = api.forHost(targetHostId);
       const check = await hostApi.validateWorkflowYaml(rawYaml);
       if (!check.valid) {
@@ -1268,7 +1299,7 @@ export function MarketView({
           onClose={() => setPushWfTarget(null)}
           title="推送工作流到主机"
           assetLabel={`${pushWfTarget.name} (${pushWfTarget.id}@${pushWfTarget.version})`}
-          description="将当前工作流定义与画布布局并发推送到所选在线主机（若目标主机已存在同 ID 与版本将被覆盖）。"
+          description="将当前工作流定义与画布布局并发推送到所选在线主机（若存在同 ID 与版本将覆盖）。若 YAML 含明文凭据将自动拦截，请改用 ${ENV} 或 vault: 引用。"
           onPushToHost={handlePushWorkflowToHost}
           onAnySucceeded={(succeededIds) => {
             if (succeededIds.includes(LOCAL_HOST_ID)) {

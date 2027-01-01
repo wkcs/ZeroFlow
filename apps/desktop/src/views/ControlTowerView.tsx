@@ -134,6 +134,7 @@ export function ControlTowerView({
     workspaces.map((item) => ({ host_id: LOCAL_HOST_ID, item }))
   );
   const [fedApprovals, setFedApprovals] = useState<HostTagged<ApprovalRecord>[]>([]);
+  const [aprErrorHostIds, setAprErrorHostIds] = useState<Set<HostId>>(() => new Set());
   const [hostErrors, setHostErrors] = useState<HostErrorItem[]>([]);
   const [fedLoading, setFedLoading] = useState(false);
   const fedReqSeqRef = useRef(0);
@@ -173,6 +174,7 @@ export function ControlTowerView({
       setFedFlows(flowRes.items);
       setFedWorkspaces(wsRes.items);
       setFedApprovals(aprRes.items);
+      setAprErrorHostIds(new Set(aprRes.host_errors.map((e) => e.host_id)));
       // 合并各接口单机失败信息（按 host_id 去重保留最新错误）
       const errMap = new Map<HostId, string>();
       for (const e of [...flowRes.host_errors, ...wsRes.host_errors, ...aprRes.host_errors]) {
@@ -352,13 +354,26 @@ export function ControlTowerView({
         interruptedFlows += 1;
       }
     }
-    // 联邦审批接口可用时优先采用精确待审批数
-    if (fedApprovals.length > 0) {
-      pendingApprovals = fedApprovals.filter((entry) => {
-        if (entry.item.status !== "pending") return false;
-        if (hostFilter !== "all" && entry.host_id !== hostFilter) return false;
-        return true;
-      }).length;
+    // 按主机维度精确统计待审批数：联邦审批成功的主机采用精确值，查询失败的主机回退流程总览计数避免抹零
+    if (hasLoadedFedRef.current) {
+      const pendingByHost = new Map<HostId, number>();
+      for (const entry of fedApprovals) {
+        if (entry.item.status !== "pending") continue;
+        if (hostFilter !== "all" && entry.host_id !== hostFilter) continue;
+        pendingByHost.set(entry.host_id, (pendingByHost.get(entry.host_id) ?? 0) + 1);
+      }
+      const fallbackByHost = new Map<HostId, number>();
+      for (const entry of nonArchived) {
+        if (aprErrorHostIds.has(entry.host_id)) {
+          fallbackByHost.set(
+            entry.host_id,
+            (fallbackByHost.get(entry.host_id) ?? 0) + entry.item.pending_approvals
+          );
+        }
+      }
+      pendingApprovals = 0;
+      for (const count of pendingByHost.values()) pendingApprovals += count;
+      for (const count of fallbackByHost.values()) pendingApprovals += count;
     }
     let readyRuntimes = 0;
     if (hostFilter === "all") {
@@ -375,7 +390,7 @@ export function ControlTowerView({
       ).length;
     }
     return { runningFlows, activeAgents, pendingApprovals, interruptedFlows, readyRuntimes };
-  }, [nonArchived, fedApprovals, hostFilter, runtimeConfigs, hosts, runtimeConfigsByHost]);
+  }, [nonArchived, fedApprovals, aprErrorHostIds, hostFilter, runtimeConfigs, hosts, runtimeConfigsByHost]);
 
   const isAttentionFlow = (o: FlowOverview) =>
     o.pending_approvals > 0 ||

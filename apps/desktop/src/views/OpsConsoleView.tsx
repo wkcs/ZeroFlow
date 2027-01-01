@@ -51,6 +51,7 @@ import {
 } from "../components/ui";
 import {
   LOCAL_HOST_ID,
+  getHostStatus,
   makeDisconnectedHostStatus,
   refreshHostRuntimes,
   subscribeHostEvent,
@@ -206,6 +207,8 @@ export function OpsConsoleView({
   const channelsReqSeqRef = useRef(0);
   const contactsReqSeqRef = useRef(0);
   const hasLoadedFedMetaRef = useRef(false);
+  // 记录当前在线周期已尝试拉取运行时列表的远端主机，防空列表触发无限 RPC 循环
+  const attemptedRuntimeRefreshRef = useRef<Set<HostId>>(new Set());
 
   scopeHostIdRef.current = scopeHostId;
 
@@ -260,12 +263,33 @@ export function OpsConsoleView({
     setTestingChId(null);
   }, []);
 
-  // 选中远端主机且在线时，如运行时缓存为空则自动刷新以支持友好名映射
+  // 选中远端主机中途掉线时立即递增代际并清空单主机缓存与表单操作态
   useEffect(() => {
-    if (scopeHostId === LOCAL_HOST_ID || !isScopeHostOnline) return;
-    if ((runtimeConfigsByHost[scopeHostId] ?? []).length > 0) return;
-    void refreshHostRuntimes(scopeHostId).catch(() => {});
-  }, [scopeHostId, isScopeHostOnline, runtimeConfigsByHost]);
+    if (scopeHostId === LOCAL_HOST_ID) return;
+    if (!isScopeHostOnline) {
+      hostScopeGenRef.current += 1;
+      attemptedRuntimeRefreshRef.current.delete(scopeHostId);
+      setMetrics(null);
+      setLoadingMetrics(false);
+      setChannels([]);
+      setImAccounts([]);
+      setImPlugins([]);
+      setImRooms([]);
+      setImContacts([]);
+      setSelectedChId(null);
+      setChName("");
+      setChAccountId("");
+      setChTargetId("");
+      setChTargetLabel("");
+      setSavingCh(false);
+      setTestingChId(null);
+      return;
+    }
+    if (!attemptedRuntimeRefreshRef.current.has(scopeHostId)) {
+      attemptedRuntimeRefreshRef.current.add(scopeHostId);
+      void refreshHostRuntimes(scopeHostId).catch(() => {});
+    }
+  }, [scopeHostId, isScopeHostOnline]);
 
   const getHostRuntimesSafe = useCallback(
     (hostId: HostId): RuntimeView[] => {
@@ -357,56 +381,51 @@ export function OpsConsoleView({
     }
   }, []);
 
-  const loadMetrics = useCallback(
-    async (fid: string) => {
-      const targetHostId = scopeHostIdRef.current;
-      const scopeGen = hostScopeGenRef.current;
-      if (targetHostId !== LOCAL_HOST_ID) {
-        const st = statuses[targetHostId] ?? makeDisconnectedHostStatus(targetHostId);
-        if (st.phase !== "connected") return;
+  const loadMetrics = useCallback(async (fid: string) => {
+    const targetHostId = scopeHostIdRef.current;
+    const scopeGen = hostScopeGenRef.current;
+    if (targetHostId !== LOCAL_HOST_ID && getHostStatus(targetHostId).phase !== "connected") {
+      return;
+    }
+    const seq = ++metricsReqSeqRef.current;
+    setLoadingMetrics(true);
+    try {
+      const res = await api
+        .forHost(targetHostId)
+        .getMetricsSummary(fid === "all" ? null : fid);
+      if (
+        scopeHostIdRef.current !== targetHostId ||
+        hostScopeGenRef.current !== scopeGen ||
+        metricsReqSeqRef.current !== seq
+      ) {
+        return;
       }
-      const seq = ++metricsReqSeqRef.current;
-      setLoadingMetrics(true);
-      try {
-        const res = await api
-          .forHost(targetHostId)
-          .getMetricsSummary(fid === "all" ? null : fid);
-        if (
-          scopeHostIdRef.current !== targetHostId ||
-          hostScopeGenRef.current !== scopeGen ||
-          metricsReqSeqRef.current !== seq
-        ) {
-          return;
-        }
-        setMetrics(res);
-      } catch (e) {
-        if (
-          scopeHostIdRef.current !== targetHostId ||
-          hostScopeGenRef.current !== scopeGen ||
-          metricsReqSeqRef.current !== seq
-        ) {
-          return;
-        }
-        toast.err(`加载工程度量失败：${String(e)}`);
-      } finally {
-        if (
-          scopeHostIdRef.current === targetHostId &&
-          hostScopeGenRef.current === scopeGen &&
-          metricsReqSeqRef.current === seq
-        ) {
-          setLoadingMetrics(false);
-        }
+      setMetrics(res);
+    } catch (e) {
+      if (
+        scopeHostIdRef.current !== targetHostId ||
+        hostScopeGenRef.current !== scopeGen ||
+        metricsReqSeqRef.current !== seq
+      ) {
+        return;
       }
-    },
-    [statuses]
-  );
+      toast.err(`加载工程度量失败：${String(e)}`);
+    } finally {
+      if (
+        scopeHostIdRef.current === targetHostId &&
+        hostScopeGenRef.current === scopeGen &&
+        metricsReqSeqRef.current === seq
+      ) {
+        setLoadingMetrics(false);
+      }
+    }
+  }, []);
 
   const loadChannels = useCallback(async () => {
     const targetHostId = scopeHostIdRef.current;
     const scopeGen = hostScopeGenRef.current;
-    if (targetHostId !== LOCAL_HOST_ID) {
-      const st = statuses[targetHostId] ?? makeDisconnectedHostStatus(targetHostId);
-      if (st.phase !== "connected") return;
+    if (targetHostId !== LOCAL_HOST_ID && getHostStatus(targetHostId).phase !== "connected") {
+      return;
     }
     const seq = ++channelsReqSeqRef.current;
     try {
@@ -437,7 +456,7 @@ export function OpsConsoleView({
         toast.err(`加载 IM 告警通知失败：${String(e)}`);
       }
     }
-  }, [statuses]);
+  }, []);
 
   // 选中某个全局 IM 账号时拉取已知群聊与联系人供快捷选择目标
   useEffect(() => {
@@ -786,7 +805,7 @@ export function OpsConsoleView({
     } catch (e) {
       toast.err(`合入分支失败：${String(e)}`);
     } finally {
-      setBusyWtKey(null);
+      setBusyWtKey((prev) => (prev === wtKey ? null : prev));
     }
   };
 
@@ -801,7 +820,7 @@ export function OpsConsoleView({
     } catch (e) {
       toast.err(`清理 Worktree 失败：${String(e)}`);
     } finally {
-      setBusyWtKey(null);
+      setBusyWtKey((prev) => (prev === wtKey ? null : prev));
     }
   };
 
