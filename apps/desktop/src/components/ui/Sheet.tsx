@@ -1,4 +1,10 @@
-import type { CSSProperties, KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
+import type {
+  CSSProperties,
+  KeyboardEvent,
+  MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
+  ReactNode,
+} from "react";
 import { useWindowDragHandlers } from "./WindowChrome";
 
 export interface SheetProps {
@@ -103,11 +109,13 @@ export function SheetHeader({
 
 export interface SheetSplitResizerProps {
   active?: boolean;
+  title?: string;
   ariaLabel?: string;
   ariaValueNow?: number;
   ariaValueMin?: number;
   ariaValueMax?: number;
-  onMouseDown: (e: ReactMouseEvent<HTMLDivElement>) => void;
+  onMouseDown?: (e: ReactMouseEvent<HTMLDivElement>) => void;
+  onPointerDown?: (e: ReactPointerEvent<HTMLDivElement>) => void;
   onDoubleClick?: () => void;
   onKeyDown?: (e: KeyboardEvent<HTMLDivElement>) => void;
   className?: string;
@@ -119,11 +127,13 @@ export interface SheetSplitResizerProps {
  */
 export function SheetSplitResizer({
   active = false,
+  title = "拖拽调整宽度（双击重置）",
   ariaLabel = "调整分栏宽度",
   ariaValueNow,
   ariaValueMin,
   ariaValueMax,
   onMouseDown,
+  onPointerDown,
   onDoubleClick,
   onKeyDown,
   className = "",
@@ -137,8 +147,10 @@ export function SheetSplitResizer({
       aria-valuemin={ariaValueMin}
       aria-valuemax={ariaValueMax}
       tabIndex={0}
+      title={title}
       className={`zf-sheet-resizer ${active ? "is-active" : ""} ${className}`.trim()}
       onMouseDown={onMouseDown}
+      onPointerDown={onPointerDown}
       onDoubleClick={onDoubleClick}
       onKeyDown={onKeyDown}
     >

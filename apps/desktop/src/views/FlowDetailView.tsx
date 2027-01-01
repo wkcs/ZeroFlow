@@ -93,10 +93,12 @@ import {
   Modal,
   SegmentedControl,
   Select,
+  Sheet,
+  SheetHeader,
+  SheetSplitResizer,
   StatusBadge,
   Textarea,
   HorizontalScrollStrip,
-  TitlebarPortal,
   resolveFlowDisplayStatus,
   resolveNodeDisplayStatus,
   toast,
@@ -126,6 +128,7 @@ import type {
 import { resolveAgentProfile } from "../components/studio/studioModel";
 
 interface Props {
+  leadingSlot?: ReactNode;
   workspaceId: string;
   flowId: string;
   runtimeConfigs: RuntimeView[];
@@ -200,7 +203,7 @@ const RIGHT_PANE_WIDTH_STORAGE_KEY = "zeroflow.flowDetail.browserWidth.v5";
 const DEFAULT_RIGHT_PANE_WIDTH = 560;
 const MIN_CENTER_PANE_WIDTH = 360;
 const MIN_RIGHT_PANE_WIDTH = 340;
-const RESIZER_SIZE = 9;
+const RESIZER_SIZE = 8;
 
 function clamp(val: number, min: number, max: number): number {
   if (max < min) return min;
@@ -237,6 +240,7 @@ function formatBytes(bytes: number): string {
 }
 
 export function FlowDetailView({
+  leadingSlot,
   workspaceId,
   flowId,
   runtimeConfigs,
@@ -2496,11 +2500,15 @@ export function FlowDetailView({
       ref={splitContainerRef}
       className={`zf-flow-shell ${isResizingRight ? "is-resizing" : ""}`.trim()}
     >
-      {/* 将原双层顶栏（会话信息 + 内容浏览器标签栏）统一上移融入窗口顶栏 */}
-      <TitlebarPortal active={isVisible}>
-        <div className="zf-titlebar-flow-bar" data-tauri-drag-region>
-          {showChatPane && (
-            <div className="zf-titlebar-flow-chat" data-tauri-drag-region>
+      {/* 左栏：编排对话独立圆角 Sheet */}
+      {showChatPane && (
+        <Sheet className="zf-flow-chat-pane" ariaLabel="编排对话">
+          <SheetHeader
+            leadingSlot={leadingSlot}
+            reserveWindowControls={!browserOpen}
+            className="zf-flow-chat-sheet-header"
+          >
+            <div className="zf-flow-chat-header-inner" data-tauri-drag-region>
               <HorizontalScrollStrip
                 className="zf-titlebar-flow-chat-strip"
                 trackClassName="zf-titlebar-flow-chat-track"
@@ -2634,77 +2642,61 @@ export function FlowDetailView({
                       }
                     }}
                   >
-                    <PanelRightOpen size={14} strokeWidth={1.6} />
+                    <PanelRightOpen size={14} strokeWidth={1.5} />
                   </Button>
                 )}
               </div>
             </div>
-          )}
-
-          {browserOpen && (
-            <div
-              className="zf-titlebar-flow-browser"
-              data-tauri-drag-region
-              style={
-                browserMaximized
-                  ? { flex: "1 1 0", minWidth: 0 }
-                  : { flex: `0 0 ${effectiveRightPaneWidth}px`, width: effectiveRightPaneWidth }
-              }
-            >
-              <ContentBrowserTabBar
-                tabs={browserTabs}
-                activeTabId={activeBrowserTabId}
-                maximized={browserMaximized}
-                onActivateTab={handleActivateBrowserTab}
-                onCloseTab={handleCloseBrowserTab}
-                onCloseOtherTabs={handleCloseOtherBrowserTabs}
-                onCloseRightTabs={handleCloseRightBrowserTabs}
-                onAddNewTab={handleAddBrowserNewTab}
-                onToggleMaximize={() => setBrowserMaximized((prev) => !prev)}
-                onCollapse={() => {
-                  setBrowserMaximized(false);
-                  setBrowserOpen(false);
-                }}
-              />
-            </div>
-          )}
-        </div>
-      </TitlebarPortal>
-
-      {/* 中栏：编排对话主区域（顶部信息已融入窗口顶栏） */}
-      {showChatPane && (
-        <section className="zf-flow-chat-pane" aria-label="编排对话">
+          </SheetHeader>
           <div className="zf-flow-chat-body">{renderChatPaneBody()}</div>
-        </section>
+        </Sheet>
       )}
 
-      {/* 极细发丝线拖拽分隔条 */}
+      {/* 双圆角 Sheet 之间的 8px 柔和拖拽缝隙 */}
       {browserOpen && !browserMaximized && (
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="调整对话区与内容浏览器宽度"
-          aria-valuenow={effectiveRightPaneWidth}
-          aria-valuemin={MIN_RIGHT_PANE_WIDTH}
-          tabIndex={0}
-          title="拖拽调整宽度（双击重置）"
-          className={`zf-split-resizer ${isResizingRight ? "is-dragging" : ""}`.trim()}
+        <SheetSplitResizer
+          active={isResizingRight}
+          ariaLabel="调整对话区与内容浏览器宽度"
+          ariaValueNow={effectiveRightPaneWidth}
+          ariaValueMin={MIN_RIGHT_PANE_WIDTH}
           onPointerDown={handleStartRightResize}
           onDoubleClick={() => setRightPaneWidth(DEFAULT_RIGHT_PANE_WIDTH)}
           onKeyDown={handleRightResizerKeyDown}
         />
       )}
 
-      {/* 右栏：内容浏览器主体（标签栏已融入窗口顶栏） */}
+      {/* 右栏：内容浏览器独立圆角 Sheet */}
       {browserOpen && (
-        <div
+        <Sheet
           className="zf-flow-browser-wrap"
+          ariaLabel="内容浏览器"
           style={
             browserMaximized
               ? { flex: "1 1 0", width: "100%" }
               : { flex: `0 0 ${effectiveRightPaneWidth}px`, width: effectiveRightPaneWidth }
           }
         >
+          <SheetHeader
+            leadingSlot={browserMaximized ? leadingSlot : undefined}
+            reserveWindowControls
+            className="zf-flow-browser-sheet-header"
+          >
+            <ContentBrowserTabBar
+              tabs={browserTabs}
+              activeTabId={activeBrowserTabId}
+              maximized={browserMaximized}
+              onActivateTab={handleActivateBrowserTab}
+              onCloseTab={handleCloseBrowserTab}
+              onCloseOtherTabs={handleCloseOtherBrowserTabs}
+              onCloseRightTabs={handleCloseRightBrowserTabs}
+              onAddNewTab={handleAddBrowserNewTab}
+              onToggleMaximize={() => setBrowserMaximized((prev) => !prev)}
+              onCollapse={() => {
+                setBrowserMaximized(false);
+                setBrowserOpen(false);
+              }}
+            />
+          </SheetHeader>
           <ContentBrowserPane
             hideTabBar
             tabs={browserTabs}
@@ -2724,7 +2716,7 @@ export function FlowDetailView({
               renderBrowserTabContent(tabItem, tabActive)
             }
           />
-        </div>
+        </Sheet>
       )}
 
       {/* 交付件弹窗放大预览 */}
