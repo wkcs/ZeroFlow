@@ -22,10 +22,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AuthState, AuthStatus,
-    AttachmentItem, EnvPair, HookCapabilities, ModelDescriptor, RuntimeCapability, RuntimeInfo,
+    AttachmentItem, AuthState, AuthStatus, EnvPair, HookCapabilities, ModelDescriptor,
+    OptionChoice, OptionDescriptor, OptionKind, OptionRole, RuntimeCapability, RuntimeInfo,
     SessionOpenSpec, SkillDeliveryMode, SkillRootSpec, SlashCommandDescriptor, SteeringMode,
     TransportMode,
+};
+use zf_runtime_kit::acp_modes::extract_context_window;
+use zf_runtime_kit::command_scan::{
+    classify_slash_command_kind, scan_markdown_commands, CommandScanRoot,
 };
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
@@ -390,10 +394,90 @@ fn default_codex_slash_commands() -> Vec<SlashCommandDescriptor> {
     ]
 }
 
+/// 扫描项目级 `<cwd>/.codex/prompts` 与用户级 `$CODEX_HOME/prompts` 本地 Markdown Prompt。
+pub(crate) fn scan_codex_local_prompts(
+    cwd: Option<&str>,
+    env: &[EnvPair],
+) -> Vec<SlashCommandDescriptor> {
+    let mut roots = Vec::new();
+    if let Some(home) = codex_home_dir(env) {
+        roots.push(CommandScanRoot::user(home.join("prompts"), "user"));
+    }
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        roots.push(CommandScanRoot::project(
+            PathBuf::from(dir).join(".codex").join("prompts"),
+            "project",
+        ));
+    }
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    scan_markdown_commands(&roots)
+}
+
+/// 合并运行期命令/技能与本地 Markdown Prompt，按小写名称去重并统一补齐 `mcp_prompt` 分类。
+pub(crate) fn merge_codex_slash_commands(
+    primary: Vec<SlashCommandDescriptor>,
+    secondary: Vec<SlashCommandDescriptor>,
+) -> Vec<SlashCommandDescriptor> {
+    let mut out: Vec<SlashCommandDescriptor> = Vec::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+
+    for mut cmd in primary.into_iter().chain(secondary.into_iter()) {
+        let name = cmd.name.trim().trim_start_matches('/').trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        cmd.name = name;
+        cmd.kind = classify_slash_command_kind(
+            &cmd.name,
+            cmd.source.as_deref(),
+            Some(&cmd.kind),
+        );
+        let key = cmd.name.to_ascii_lowercase();
+        if let Some(&idx) = index_by_key.get(&key) {
+            let existing = &mut out[idx];
+            if existing.description.is_none() && cmd.description.is_some() {
+                existing.description = cmd.description;
+            }
+            if existing.argument_hint.is_none()
+                && cmd.argument_hint.is_some()
+                && existing.source.as_deref() != Some("builtin")
+            {
+                existing.argument_hint = cmd.argument_hint;
+                // 仅在真正向非内置命令回填参数提示时继承 insert_only，避免本地模板把可执行内置命令误翻为仅插入模板。
+                existing.insert_only |= cmd.insert_only;
+            }
+            if existing.source.is_none() && cmd.source.is_some() {
+                existing.source = cmd.source;
+            }
+            if cmd.kind == "mcp_prompt" {
+                existing.kind = "mcp_prompt".to_string();
+            }
+            for alias in cmd.aliases {
+                if !alias.eq_ignore_ascii_case(&existing.name)
+                    && !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias))
+                {
+                    existing.aliases.push(alias);
+                }
+            }
+        } else {
+            index_by_key.insert(key, out.len());
+            out.push(cmd);
+        }
+    }
+
+    out
+}
+
 pub fn parse_codex_skills_list(val: &Value) -> Vec<SlashCommandDescriptor> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let Some(data) = val.pointer("/result/data").and_then(|d| d.as_array()) else {
+    let data_opt = val
+        .pointer("/result/data")
+        .or_else(|| val.get("data"))
+        .and_then(|d| d.as_array());
+    let Some(data) = data_opt else {
         return out;
     };
     for entry in data {
@@ -423,17 +507,25 @@ pub fn parse_codex_skills_list(val: &Value) -> Vec<SlashCommandDescriptor> {
                         .filter(|s| !s.is_empty())
                 })
                 .map(ToString::to_string);
+            let argument_hint = sk
+                .get("argumentHint")
+                .or_else(|| sk.get("argument_hint"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             let scope = sk
                 .get("scope")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let kind = classify_slash_command_kind(name, scope.as_deref(), Some("skill"));
             out.push(SlashCommandDescriptor {
                 name: name.to_string(),
                 description: desc,
-                argument_hint: None,
-                kind: "skill".to_string(),
+                argument_hint,
+                kind,
                 aliases: Vec::new(),
                 insert_only: false,
                 source: scope,
@@ -468,11 +560,12 @@ impl Adapter for CodexRuntimeImpl {
         let Some(bin) = resolve_codex_binary_with_env(binary_path.as_deref(), &env) else {
             return Ok(Vec::new());
         };
-        let mut commands = default_codex_slash_commands();
-        if let Ok(skills) = probe_codex_skills_for_cwd(&bin, cwd.as_deref(), &env).await {
-            commands.extend(skills);
-        }
-        Ok(commands)
+        let skills = probe_codex_skills_for_cwd(&bin, cwd.as_deref(), &env)
+            .await
+            .unwrap_or_default();
+        let primary = merge_codex_slash_commands(default_codex_slash_commands(), skills);
+        let local_prompts = scan_codex_local_prompts(cwd.as_deref(), &env);
+        Ok(merge_codex_slash_commands(primary, local_prompts))
     }
 
     async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
@@ -485,6 +578,283 @@ impl Adapter for CodexRuntimeImpl {
         match CodexWarmSession::open(spec, binary).await {
             Ok(session) => Ok(WitResult::Ok(AgentSession::local(session))),
             Err(err) => Ok(WitResult::Err(err)),
+        }
+    }
+}
+
+/// 大小写无关读取环境变量是否非空（优先尊重显式传入的空串覆写，未传时回退宿主环境）。
+fn has_non_empty_env_key(env: &[EnvPair], key: &str) -> bool {
+    match env.iter().rev().find(|kv| kv.key.eq_ignore_ascii_case(key)) {
+        Some(kv) => !kv.value.trim().is_empty(),
+        None => std::env::var(key)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty()),
+    }
+}
+
+/// 判断 model_id 是否以指定家族前缀开头且后接合法分隔符，防止 `o30` 误匹配 `o3*`。
+fn matches_model_family_prefix(norm_id: &str, prefix: &str) -> bool {
+    let Some(rest) = norm_id.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'-' | b'.' | b'_' | b':'))
+}
+
+/// 精确已知 OpenAI Codex 模型家族上下文窗口兜底表（未知模型诚实返回 `0`）。
+fn known_codex_model_context_window(model_id: &str) -> u32 {
+    let norm = model_id.trim().to_ascii_lowercase();
+    if matches_model_family_prefix(&norm, "gpt-5") {
+        400_000
+    } else if matches_model_family_prefix(&norm, "o3")
+        || matches_model_family_prefix(&norm, "o4")
+        || matches_model_family_prefix(&norm, "codex")
+    {
+        200_000
+    } else {
+        0
+    }
+}
+
+/// 按三级优先级解析 Codex 模型上下文窗口：RPC 字段 → `models_cache.json` → 精确已知家族表（否则 `0`）。
+fn resolve_codex_context_window(
+    model_id: &str,
+    item: &Value,
+    ctx_map: &HashMap<String, u32>,
+) -> u32 {
+    let from_rpc = extract_context_window(item);
+    if from_rpc > 0 {
+        return from_rpc;
+    }
+    if let Some(&cached) = ctx_map.get(model_id).filter(|&&n| n > 0) {
+        return cached;
+    }
+    let lower = model_id.to_ascii_lowercase();
+    if let Some((_, &cached)) = ctx_map
+        .iter()
+        .find(|(k, &v)| v > 0 && k.eq_ignore_ascii_case(&lower))
+    {
+        return cached;
+    }
+    known_codex_model_context_window(model_id)
+}
+
+fn push_unique_tier(tiers: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if !trimmed.is_empty() && !tiers.iter().any(|t| t == &trimmed) {
+        tiers.push(trimmed);
+    }
+}
+
+fn extract_service_tier_array(obj: &Value) -> Vec<String> {
+    let mut tiers = Vec::new();
+    for key in [
+        "supportedServiceTiers",
+        "supported_service_tiers",
+        "serviceTiers",
+        "service_tiers",
+    ] {
+        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+            for elem in arr {
+                if let Some(s) = elem.as_str() {
+                    push_unique_tier(&mut tiers, s);
+                } else if let Some(s) = elem
+                    .get("value")
+                    .or_else(|| elem.get("id"))
+                    .or_else(|| elem.get("serviceTier"))
+                    .or_else(|| elem.get("service_tier"))
+                    .and_then(Value::as_str)
+                {
+                    push_unique_tier(&mut tiers, s);
+                }
+            }
+            if !tiers.is_empty() {
+                break;
+            }
+        }
+    }
+    tiers
+}
+
+fn object_fast_mode_flag(obj: &Value) -> Option<bool> {
+    for key in [
+        "supportsFastMode",
+        "supports_fast_mode",
+        "supportsFastTier",
+        "supports_fast_tier",
+        "fastMode",
+        "fast_mode",
+    ] {
+        if let Some(b) = obj.get(key).and_then(Value::as_bool) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn object_service_tier_value(obj: &Value) -> Option<String> {
+    for key in [
+        "serviceTier",
+        "service_tier",
+        "defaultServiceTier",
+        "default_service_tier",
+    ] {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn extract_account_service_tier_support(res: &Value) -> (bool, Option<String>) {
+    let acc = res.get("account");
+    let mut supports = object_fast_mode_flag(res) == Some(true)
+        || acc.and_then(object_fast_mode_flag) == Some(true)
+        || res.pointer("/features/fastMode").and_then(Value::as_bool) == Some(true);
+    let default_tier =
+        object_service_tier_value(res).or_else(|| acc.and_then(object_service_tier_value));
+    if default_tier.is_some() {
+        supports = true;
+    }
+    let res_tiers = extract_service_tier_array(res);
+    let acc_tiers = acc.map(extract_service_tier_array).unwrap_or_default();
+    if res_tiers.iter().any(|t| t == "fast")
+        || res_tiers.len() > 1
+        || acc_tiers.iter().any(|t| t == "fast")
+        || acc_tiers.len() > 1
+    {
+        supports = true;
+    }
+    (supports, default_tier)
+}
+
+fn format_service_tier_label(tier: &str) -> String {
+    match tier {
+        "default" => "Default".to_string(),
+        "fast" => "Fast".to_string(),
+        "flex" => "Flex".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 根据 `model/list` 条目与 `account/read` 探测结果构造 `service_tier`（Speed）选项。
+fn extract_codex_service_tier_option(
+    item: &Value,
+    account_has_fast: bool,
+    account_default_tier: Option<&str>,
+) -> Option<OptionDescriptor> {
+    let item_tiers = extract_service_tier_array(item);
+    let item_tier_val = object_service_tier_value(item);
+    let item_fast_flag = object_fast_mode_flag(item);
+
+    // 若模型条目显式禁用 fast mode 且未声明任何 serviceTier 列表，尊重模型级限制。
+    if item_fast_flag == Some(false) && item_tiers.is_empty() && item_tier_val.is_none() {
+        return None;
+    }
+
+    let declared = item_fast_flag == Some(true)
+        || !item_tiers.is_empty()
+        || item_tier_val.is_some()
+        || account_has_fast;
+    if !declared {
+        return None;
+    }
+
+    let mut choices_vals = item_tiers;
+    if choices_vals.is_empty() {
+        push_unique_tier(&mut choices_vals, "default");
+        push_unique_tier(&mut choices_vals, "fast");
+    } else if choices_vals.len() == 1 {
+        if choices_vals[0] == "default" {
+            push_unique_tier(&mut choices_vals, "fast");
+        } else {
+            choices_vals.insert(0, "default".to_string());
+        }
+    }
+
+    let current_value = item_tier_val
+        .or_else(|| account_default_tier.map(ToString::to_string))
+        .or_else(|| choices_vals.first().cloned());
+
+    let choices = choices_vals
+        .into_iter()
+        .map(|val| {
+            let label = format_service_tier_label(&val);
+            OptionChoice {
+                value: val,
+                label,
+                description: None,
+                conflicts_with: Vec::new(),
+            }
+        })
+        .collect();
+
+    Some(OptionDescriptor {
+        id: "service_tier".to_string(),
+        label: "Speed".to_string(),
+        kind: OptionKind::Select,
+        role: OptionRole::Speed,
+        choices,
+        current_value,
+        idle_only: false,
+    })
+}
+
+/// 诚实归约 Codex 三态认证状态：仅 `account/read` 成功确认无账号且需鉴权（且无 API Key）时报未认证；
+/// RPC 异常/超时且无 API Key 时报告 `AuthState::Unknown`。
+fn resolve_codex_auth_status(
+    rpc_res: Option<&CodexProbeResult>,
+    has_api_key_env: bool,
+) -> AuthStatus {
+    if let Some(res) = rpc_res {
+        if res.authenticated || has_api_key_env {
+            return AuthStatus {
+                state: AuthState::Authenticated,
+                account_label: res.account_label.clone(),
+                auth_method: res
+                    .auth_method
+                    .clone()
+                    .or_else(|| has_api_key_env.then(|| "api_key".to_string())),
+                login_hint: None,
+            };
+        }
+        if res.account_read_ok {
+            return AuthStatus {
+                state: AuthState::Unauthenticated,
+                account_label: None,
+                auth_method: None,
+                login_hint: Some("codex login".into()),
+            };
+        }
+        return AuthStatus {
+            state: AuthState::Unknown,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some("codex login".into()),
+        };
+    }
+
+    if has_api_key_env {
+        AuthStatus {
+            state: AuthState::Authenticated,
+            account_label: None,
+            auth_method: Some("api_key".to_string()),
+            login_hint: None,
+        }
+    } else {
+        AuthStatus {
+            state: AuthState::Unknown,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some("codex login".into()),
         }
     }
 }
@@ -516,35 +886,28 @@ pub async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) ->
         };
     };
 
-    let cli_version = read_cli_version(Path::new(&bin_path), &["--version"], Duration::from_secs(5))
-        .await
-        .map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch));
-    let rpc_probe = probe_codex_app_server(&bin_path, env).await;
+    // 并行执行版本检查与只读 App-Server 探测，共享单一 6s 预算避免超过 WIT probe 超时。
+    let probe_budget = Duration::from_secs(6);
+    let (cli_version, rpc_probe) = tokio::join!(
+        read_cli_version(Path::new(&bin_path), &["--version"], probe_budget),
+        probe_codex_app_server(&bin_path, env, probe_budget),
+    );
+    let cli_version = cli_version.map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch));
 
-    let has_api_key_env = env
-        .iter()
-        .any(|kv| kv.key == "OPENAI_API_KEY" && !kv.value.trim().is_empty())
-        || std::env::var("OPENAI_API_KEY")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
+    let has_api_key_env = has_non_empty_env_key(env, "OPENAI_API_KEY");
+    let auth = resolve_codex_auth_status(rpc_probe.as_ref().ok(), has_api_key_env);
 
-    let (authenticated, account_label, models, skills, config_reqs, rpc_err) = match rpc_probe {
-        Ok(res) => (
-            res.authenticated || has_api_key_env,
-            res.account_label,
-            res.models,
-            res.skills,
-            res.config_requirements,
-            None,
-        ),
-        Err(e) => (has_api_key_env, None, Vec::new(), Vec::new(), None, Some(e)),
+    let (models, skills, config_reqs, rpc_err) = match rpc_probe {
+        Ok(res) => (res.models, res.skills, res.config_requirements, None),
+        Err(e) => (Vec::new(), Vec::new(), None, Some(e)),
     };
 
     let (permission_modes, default_permission_mode) =
         resolve_codex_permission_modes(config_reqs.as_ref());
 
-    let mut slash_commands = default_codex_slash_commands();
-    slash_commands.extend(skills);
+    let primary_cmds = merge_codex_slash_commands(default_codex_slash_commands(), skills);
+    let local_prompts = scan_codex_local_prompts(None, env);
+    let slash_commands = merge_codex_slash_commands(primary_cmds, local_prompts);
 
     let online = cli_version.is_some() || !models.is_empty();
     let status_message = if !online {
@@ -552,9 +915,14 @@ pub async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) ->
             "检测到可执行文件 `{bin_path}` 但无法运行{}",
             rpc_err.map(|e| format!(": {e}")).unwrap_or_default()
         ))
-    } else if !authenticated {
+    } else if auth.state == AuthState::Unauthenticated {
         Some(format!(
             "已检测到 Codex CLI ({bin_path})，但尚未登录，请运行 `codex login`"
+        ))
+    } else if auth.state == AuthState::Unknown {
+        Some(format!(
+            "已检测到 Codex CLI ({bin_path})，暂时无法确认登录状态{}",
+            rpc_err.map(|e| format!(" ({e})")).unwrap_or_default()
         ))
     } else if models.is_empty() {
         Some(format!(
@@ -571,12 +939,7 @@ pub async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) ->
         cli_version,
         binary_path: Some(bin_path),
         online,
-        auth: AuthStatus {
-            state: if authenticated { AuthState::Authenticated } else { AuthState::Unauthenticated },
-            account_label,
-            auth_method: None,
-            login_hint: None,
-        },
+        auth,
         status_message,
         capabilities: codex_capabilities(
             models.is_empty()
@@ -593,7 +956,9 @@ pub async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) ->
 
 struct CodexProbeResult {
     authenticated: bool,
+    account_read_ok: bool,
     account_label: Option<String>,
+    auth_method: Option<String>,
     models: Vec<ModelDescriptor>,
     skills: Vec<SlashCommandDescriptor>,
     config_requirements: Option<Value>,
@@ -602,6 +967,7 @@ struct CodexProbeResult {
 async fn probe_codex_app_server(
     bin: &str,
     env: &[EnvPair],
+    timeout: Duration,
 ) -> std::result::Result<CodexProbeResult, String> {
     let mut cmd = Command::new(bin);
     cmd.arg("app-server")
@@ -647,14 +1013,18 @@ async fn probe_codex_app_server(
         let ctx_map = read_codex_models_cache_context(env);
         let mut lines = BufReader::new(stdout).lines();
 
-        let res = tokio::time::timeout(Duration::from_secs(8), async {
+        let res = tokio::time::timeout(timeout, async {
             let mut got_account = false;
             let mut got_models = false;
             let mut got_skills = false;
             let mut got_reqs = false;
             let mut authenticated = false;
+            let mut account_read_ok = false;
             let mut account_label = None;
-            let mut models = Vec::new();
+            let mut auth_method = None;
+            let mut account_supports_fast = false;
+            let mut account_default_tier = None;
+            let mut raw_models: Vec<Value> = Vec::new();
             let mut skills = Vec::new();
             let mut config_requirements = None;
 
@@ -695,80 +1065,38 @@ async fn probe_codex_app_server(
                     stdin.flush().await.map_err(|e| e.to_string())?;
                 } else if id == Some(2) {
                     got_account = true;
-                    if let Some(res) = v.get("result") {
-                        let requires_auth = res
-                            .get("requiresOpenaiAuth")
-                            .and_then(|b| b.as_bool())
-                            .unwrap_or(true);
-                        let acc = res.get("account").filter(|a| !a.is_null());
-                        authenticated = acc.is_some() || !requires_auth;
-                        if let Some(a) = acc {
-                            let email = a.get("email").and_then(|s| s.as_str());
-                            let typ = a.get("type").and_then(|s| s.as_str());
-                            let plan = a.get("planType").and_then(|s| s.as_str());
-                            account_label = match (email, typ, plan) {
-                                (Some(e), Some(t), Some(p)) => Some(format!("{e} ({t} · {p})")),
-                                (Some(e), Some(t), None) => Some(format!("{e} ({t})")),
-                                (Some(e), None, _) => Some(e.to_string()),
-                                (None, Some(t), Some(p)) => Some(format!("{t} · {p}")),
-                                (None, Some(t), None) => Some(t.to_string()),
-                                _ => None,
-                            };
+                    if !v.get("error").is_some_and(|e| !e.is_null()) {
+                        if let Some(res) = v.get("result") {
+                            account_read_ok = true;
+                            let (fast_ok, def_tier) = extract_account_service_tier_support(res);
+                            account_supports_fast = fast_ok;
+                            account_default_tier = def_tier;
+                            let requires_auth = res
+                                .get("requiresOpenaiAuth")
+                                .and_then(|b| b.as_bool())
+                                .unwrap_or(true);
+                            let acc = res.get("account").filter(|a| !a.is_null());
+                            authenticated = acc.is_some() || !requires_auth;
+                            if let Some(a) = acc {
+                                let email = a.get("email").and_then(|s| s.as_str());
+                                let typ = a.get("type").and_then(|s| s.as_str());
+                                let plan = a.get("planType").and_then(|s| s.as_str());
+                                auth_method = typ.map(ToString::to_string);
+                                account_label = match (email, typ, plan) {
+                                    (Some(e), Some(t), Some(p)) => Some(format!("{e} ({t} · {p})")),
+                                    (Some(e), Some(t), None) => Some(format!("{e} ({t})")),
+                                    (Some(e), None, _) => Some(e.to_string()),
+                                    (None, Some(t), Some(p)) => Some(format!("{t} · {p}")),
+                                    (None, Some(t), None) => Some(t.to_string()),
+                                    _ => None,
+                                };
+                            }
                         }
                     }
                 } else if id == Some(3) {
                     got_models = true;
                     if let Some(arr) = v.pointer("/result/data").and_then(|d| d.as_array()) {
-                        for item in arr {
-                            let Some(model_id) = item
-                                .get("id")
-                                .or_else(|| item.get("model"))
-                                .and_then(|s| s.as_str())
-                            else {
-                                continue;
-                            };
-                            let display_name = item
-                                .get("displayName")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or(model_id)
-                                .to_string();
-                            let description = item
-                                .get("description")
-                                .and_then(|s| s.as_str())
-                                .map(ToString::to_string);
-                            let is_default = item
-                                .get("isDefault")
-                                .and_then(|b| b.as_bool())
-                                .unwrap_or(false);
-                            let default_effort = item
-                                .get("defaultReasoningEffort")
-                                .and_then(|s| s.as_str())
-                                .map(ToString::to_string);
-                            let supported_efforts = item
-                                .get("supportedReasoningEfforts")
-                                .and_then(|a| a.as_array())
-                                .map(|a| {
-                                    a.iter()
-                                        .filter_map(|e| {
-                                            e.get("reasoningEffort")
-                                                .and_then(|s| s.as_str())
-                                                .map(ToString::to_string)
-                                        })
-                                        .collect::<Vec<_>>()
-                                })
-                                .unwrap_or_default();
-                            let context_window = ctx_map.get(model_id).copied().unwrap_or(0);
-                            models.push(ModelDescriptor {
-                                id: model_id.to_string(),
-                                display_name,
-                                context_window,
-                                description,
-                                is_default,
-                                default_reasoning_effort: default_effort,
-                                supported_reasoning_efforts: supported_efforts,
-                                options: Vec::new(),
-                            });
-                        }
+                        raw_models = arr.clone();
                     }
                 } else if id == Some(4) {
                     got_skills = true;
@@ -794,9 +1122,76 @@ async fn probe_codex_app_server(
                 }
             }
 
+            // 在全部响应收集完成后统一装配模型，确保乱序到达的 account/read 也能挂接 service_tier。
+            let mut models = Vec::with_capacity(raw_models.len());
+            for item in &raw_models {
+                let Some(model_id) = item
+                    .get("id")
+                    .or_else(|| item.get("model"))
+                    .and_then(|s| s.as_str())
+                else {
+                    continue;
+                };
+                let display_name = item
+                    .get("displayName")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or(model_id)
+                    .to_string();
+                let description = item
+                    .get("description")
+                    .and_then(|s| s.as_str())
+                    .map(ToString::to_string);
+                let is_default = item
+                    .get("isDefault")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                let default_effort = item
+                    .get("defaultReasoningEffort")
+                    .and_then(|s| s.as_str())
+                    .map(ToString::to_string);
+                let supported_efforts = item
+                    .get("supportedReasoningEfforts")
+                    .and_then(|a| a.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|e| {
+                                e.get("reasoningEffort")
+                                    .and_then(|s| s.as_str())
+                                    .map(ToString::to_string)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let context_window = resolve_codex_context_window(model_id, item, &ctx_map);
+                let mut options = Vec::new();
+                if let Some(tier_opt) = extract_codex_service_tier_option(
+                    item,
+                    account_supports_fast,
+                    account_default_tier.as_deref(),
+                ) {
+                    options.push(tier_opt);
+                }
+                models.push(ModelDescriptor {
+                    id: model_id.to_string(),
+                    display_name,
+                    context_window,
+                    description,
+                    is_default,
+                    default_reasoning_effort: default_effort,
+                    supported_reasoning_efforts: supported_efforts,
+                    options,
+                });
+            }
+
+            if !got_account && !got_models && !got_skills && !got_reqs {
+                return Err("codex app-server 未返回有效响应".into());
+            }
+
             Ok::<_, String>(CodexProbeResult {
                 authenticated,
+                account_read_ok,
                 account_label,
+                auth_method,
                 models,
                 skills,
                 config_requirements,
@@ -867,7 +1262,7 @@ async fn probe_codex_skills_for_cwd(
         };
 
         let mut lines = BufReader::new(stdout).lines();
-        let res = tokio::time::timeout(Duration::from_secs(8), async {
+        let res = tokio::time::timeout(Duration::from_secs(6), async {
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -910,20 +1305,29 @@ async fn probe_codex_skills_for_cwd(
 }
 
 pub(crate) fn codex_home_dir(env: &[EnvPair]) -> Option<PathBuf> {
-    env.iter()
-        .rev()
-        .find(|kv| kv.key.eq_ignore_ascii_case("CODEX_HOME") && !kv.value.trim().is_empty())
-        .map(|kv| PathBuf::from(kv.value.trim()))
-        .or_else(|| {
-            std::env::var_os("CODEX_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
-                .map(|h| PathBuf::from(h).join(".codex"))
-        })
+    match env.iter().rev().find(|kv| kv.key.eq_ignore_ascii_case("CODEX_HOME")) {
+        Some(kv) if !kv.value.trim().is_empty() => return Some(PathBuf::from(kv.value.trim())),
+        Some(_) => {}
+        None => {
+            if let Some(v) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+                return Some(PathBuf::from(v));
+            }
+        }
+    }
+    for home_key in ["USERPROFILE", "HOME"] {
+        match env.iter().rev().find(|kv| kv.key.eq_ignore_ascii_case(home_key)) {
+            Some(kv) if !kv.value.trim().is_empty() => {
+                return Some(PathBuf::from(kv.value.trim()).join(".codex"));
+            }
+            Some(_) => {}
+            None => {
+                if let Some(h) = std::env::var_os(home_key).filter(|v| !v.is_empty()) {
+                    return Some(PathBuf::from(h).join(".codex"));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn read_codex_models_cache_context(env: &[EnvPair]) -> HashMap<String, u32> {

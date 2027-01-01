@@ -352,7 +352,7 @@ pub fn build_codex_thread_request(spec: &SessionOpenSpec) -> (&'static str, Valu
     (method_name, params)
 }
 
-/// 构造单轮 `turn/start` 请求参数（含真实权限策略、正交 `collaborationMode` 与可选模型/思考覆盖）。
+/// 构造单轮 `turn/start` 请求参数（含真实权限策略、正交 `collaborationMode` 与可选模型/思考/速度档位覆盖）。
 #[allow(clippy::too_many_arguments)]
 pub fn build_codex_turn_params(
     thread_id: &str,
@@ -360,6 +360,7 @@ pub fn build_codex_turn_params(
     input_items: Vec<Value>,
     model: Option<&str>,
     reasoning_effort: Option<&str>,
+    service_tier: Option<&str>,
     permission_mode: Option<&str>,
     interaction_mode: InteractionMode,
     tool_policy: &ToolPolicySpec,
@@ -389,6 +390,12 @@ pub fn build_codex_turn_params(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
     {
         turn_params["effort"] = json!(eff);
+    }
+    if let Some(tier) = service_tier
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+    {
+        turn_params["serviceTier"] = json!(tier);
     }
     turn_params
 }
