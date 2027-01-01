@@ -82,7 +82,7 @@ ZeroFlow 最隐蔽的回归往往是「只改了本地 Tauri 路径，漏了远�
 
 ### 3.3 前端流式与快照对账不变量
 
-参考 `apps/desktop/src/components/chat/flowSessionStore.ts` 与 `apps/desktop/tests/optimisticHumanMessage.test.ts` 的既有设计，维护以下铁律：
+沿用 `apps/desktop/src/components/chat/flowSessionStore.ts` 与 `apps/desktop/tests/optimisticHumanMessage.test.ts` 的既有实现，维护以下铁律：
 
 1. **流式增量不可被旧快照回退**：后台拉取历史列表或轮询刷新时，不得用早于当前实时写入的旧快照直接覆写正在流式追加的消息数组。
 2. **乐观消息身份一致防双浮**：用户刚发送的乐观消息在服务端落盘消息返回时必须通过明确身份/游标对账替换（对齐 `mergeOptimisticHumanMessage`），避免气泡闪烁、重复出现或短暂消失。

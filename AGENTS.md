@@ -22,11 +22,11 @@
 
 - **技术底座**：Rust Workspace（`zf-contracts`、`zf-runtime-kit`、`zf-store`、`zf-vault`、`zf-host`、`zf-cli`、`zf-engine`、`zf-market`、`zf-orchestrator`、`zf-bot`、`zf-usage`、`zf-workbench`）+ ZeroPluginFW v2（ZPF）+ Tauri v2 + React 19 + TypeScript + Vite（桌面端位于 `apps/desktop/`）；历史决策详见 [`docs/adr/README.md`](docs/adr/README.md)（ADR-001~012）。
 - **工程品味准则**：
-  - **先修根因再加 UI**：优先更好默认值、自动检测或消除混乱状态，不为罕见边界劣化日常视图或堆砌开关与警告。
-  - **边界一次校验**：在 Tauri IPC、远端 RPC、CLI、文件反序列化入口做严格校验，内部传递强类型，避免内层层层重复防御。
-  - **不过早抽象**：单次使用的逻辑直接内联，仅在真实复用、清晰边界或显著提升可读性时提取抽象。
-  - **保护核心热路径**：启动、切换会话、发送消息、流式渲染路径不引入无必要的同步阻塞或全量重算。
-  - **不隐瞒代价**：汇报改动时用直白中文说明验证范围、引入的折中、变慢或未测试路径。
+  - **先修根因，连败两次必质疑前提**：优先更好默认值与根因修复，不为罕见边界劣化日常视图；同一前提连修两次仍过不了同一门禁时，停止打补丁，写出并直接验证隐含前提。
+  - **先减后加，内部 API 一次迁完删旧**：扩展或重构前先删死代码与单次过度抽象；内部接口一次迁移全部调用方并删旧实现，不留长期双轨垫片（用户存量持久化数据仍严格向后兼容）。
+  - **边界一次校验，保护核心热路径**：在 IPC、远端 RPC、CLI 与反序列化入口做严格校验，内部传强类型；启动、切会话、发消息与流式渲染不引入无必要阻塞。
+  - **教训焊进结构，先造杠杆再手工**：重复校验或反复出现的错误优先固化为类型、测试或 `scripts/guardrails.mjs` 规则；**每新增一条机械护栏，即删除文档中对应的重复说明**，防止约束文件膨胀腐烂。
+  - **不隐瞒代价**：汇报改动时直白说明验证证据、引入的折中或未测试路径。
 
 ---
 
@@ -48,21 +48,20 @@
    - macOS、Windows、Linux 为同等一等公民；不假设工作区必为 Git 仓库或 Worktree，不硬编码路径分隔符。
    - **杜绝 Windows Release 黑色命令行弹窗**：同步子进程统一用 `zf_vault::proc::hidden_command(program)`（禁裸 `std::process::Command::new`）；异步 `tokio::process::Command` 统一调用 `zf_runtime_kit::proc::configure_isolated_command` 或在 `#[cfg(windows)]` 下设 `CREATE_NO_WINDOW`（`#[cfg(test)]` 除外，macOS/Linux 开发期不可复现，新增子进程必须自查）。
    - **快捷键与输入法**：快捷键统一在 `apps/desktop/src/platform/shortcuts.ts`（`SHORTCUTS` + `matchesModKey`）注册与展示，禁硬编码 `e.metaKey`；所有 Enter 发送/提交输入框必须接入 `apps/desktop/src/utils/ime.ts`（`useImeCompositionGuard`），防止中文/日文输入法选词误发。
-8. **单文件膨胀治理**：仓库中已有超 2,500 行的历史大文件受 `scripts/guardrails.mjs` 棘轮锁定（只降不升）；新增功能应按领域拆分独立模块，禁止继续往巨型文件堆砌新特性。
+8. **机械护栏兜底（避免文档复读）**：i18n 键对齐、UI 文案去感叹号/Emoji、文档禁个人路径、CSS 禁 `transition: all` / `<11px` / 硬编码 `#hex`、禁原生 `<select>`、Windows 裸 `Command::new` 与 2,500 行单文件棘轮已由 `scripts/guardrails.mjs` 强制拦截，新增功能按领域拆独立模块，以护栏输出为准。
 
 ---
 
 ## 三、Modern UI 设计与去 AI 味红线摘要
 
-完整规范以 [`docs/design/design-system.md`](docs/design/design-system.md) 与 [`apps/desktop/src/styles/tokens.css`](apps/desktop/src/styles/tokens.css) 为唯一真相源，以下为不可破底线：
+完整规范以 [`docs/design/design-system.md`](docs/design/design-system.md) 与 [`apps/desktop/src/styles/tokens.css`](apps/desktop/src/styles/tokens.css) 为唯一真相源；以下聚焦静态护栏无法替代的审美与交互判断：
 
-- **设计方向**：沉静、精密、克制、有呼吸感（建筑制图桌 + 精密纸面仪器）。界面外壳（侧栏、标题行、工具条、卡片壳）彻底安静退后，色彩与视觉丰富度只留给 **1–2 个真实内容焦点**（工作流拓扑画布、工程度量主图、审批/Diff 正文）。
-- **Desk + Below-Titlebar Sheet 架构**：无顶部菜单栏，左上角**无应用 Logo 与品牌文字**；`<SheetHeader>`（`44px` / 紧凑 `40px`）坐落底座 `--zf-bg-app` 上无底边线，圆角白纸 `.zf-sheet-paper` 从其正下方浮起；侧栏收起即全隐藏；全站零十字分割线、零纸内 `.zf-view-rail` 竖轨、零内容容器 `padding: 0` 贴边拉扁。
+- **设计方向**：沉静、精密、克制、有呼吸感。外壳（侧栏、标题行、工具条、卡片壳）彻底安静退后，色彩与视觉密度只留给 **1–2 个真实内容焦点**（工作流拓扑画布、工程度量主图、审批/Diff 正文）。
+- **Desk + Below-Titlebar Sheet 架构**：无顶部菜单栏，左上角无应用 Logo 与品牌文字；`<SheetHeader>`（`44px` / 紧凑 `40px`）坐落底座 `--zf-bg-app` 上无底边线，圆角白纸 `.zf-sheet-paper` 从其正下方浮起；侧栏收起即全隐藏；全站零十字分割线、零纸内 `.zf-view-rail` 竖轨、零内容容器 `padding: 0` 贴边拉扁。
 - **反 AI 味与反话痨文案铁律（硬约束）**：
-  - **严格限制解释性文字**：控件名称与上下文能说明白的，**默认零副标题、零说明行、零引导横幅**。表单/开关确需说明时最多 **1 句 ≤ 24 个汉字（单行）**直写后果或格式；弹窗正文最多 1–2 句；空状态最多 1 句（≤ 16 字）+ 1 个行动按钮；占位符 2–6 字；已有文字标签的按钮禁复读 Tooltip。
-  - 禁用紫蓝渐变、渐变字、彩色发光（colored glow）、毛玻璃光球、霓虹边框、Emoji 图标、`✨` 闪星表征 AI、感叹号（`!`/`！`）、迎宾口号与营销吹捧词、`PRO`/`New`/`Beta` 闪烁徽标、统计卡装饰火花图与彩虹柱图。
-- **三层 Tokens 与排版**：业务 CSS/TSX 严禁硬编码 `#hex` / 语义 `rgba` / 阴影，严禁借用无关语义色 Token；亮色发丝线 `6%`/`10%`，主按钮柔和信号蓝且全主题亮暗对比度 ≥ `4.5:1`；全站严禁 `< 11px` 字号、仅用字重 `400`/`500`/`600`、禁斜体与全大写大字距标签；数字统一 `.zf-tabular`；短文案无句号，加载态用省略号 `…`。
-- **公共组件、友好名称与交互**：严禁原生 `<select>`（统一 `components/ui/Select`）；浮层走 Portal 并接入 `modalStack`；画布统一平滑贝塞尔/大圆弧与开放 V 尖；图标统一 `lucide-react`（`13–16px`、`strokeWidth={1.5}`）；所有运行时与模型名必须经 [`apps/desktop/src/utils/runtimeDisplay.ts`](apps/desktop/src/utils/runtimeDisplay.ts) 映射友好名；禁 `transition: all` 与布局属性动画，保留 `prefers-reduced-motion`、`:focus-visible` 与 `overscroll-behavior: contain`；所有用户可见文案接入 `useI18n()` 并保持 `zh-Hans.ts`/`en.ts` 键完全同步。
+  - **默认零解释**：控件名与上下文能说明白的，零副标题、零说明行、零引导横幅。表单/开关确需说明最多 **1 句 ≤ 24 个汉字（单行）**直写后果或格式；弹窗 ≤ 2 句；空状态 ≤ 1 句（≤ 16 字）+ 1 按钮；占位符 `2–6` 字；已有文字按钮禁复读 Tooltip。
+  - 禁用紫蓝渐变、渐变字、彩色发光、毛玻璃光球、霓虹边框、`✨` 闪星表征 AI、迎宾与营销吹捧词、`PRO`/`New`/`Beta` 闪烁徽标、统计卡装饰火花图与彩虹柱图。
+- **主题、排版与交互**：严禁借用无关语义色 Token；主按钮柔和信号蓝且亮暗对比度 ≥ `4.5:1`；字重仅 `400`/`500`/`600`，禁斜体与全大写大字距；数字统一 `.zf-tabular`，短文案无句号，加载态用 `…`；浮层走 Portal 并接入 `modalStack`；画布走平滑曲线与开放 V 尖；图标统一 `lucide-react`（`13–16px`、`strokeWidth={1.5}`）；运行时与模型名一律经 [`apps/desktop/src/utils/runtimeDisplay.ts`](apps/desktop/src/utils/runtimeDisplay.ts) 映射友好名；保留 `prefers-reduced-motion`、`:focus-visible` 与 `overscroll-behavior: contain`。
 
 ---
 
