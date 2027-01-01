@@ -2,7 +2,7 @@ schema = 1
 
 [plugin]
 name = "zf.runtime.qoder"
-version = "0.4.0"
+version = "0.5.0"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 description = "提供 Qoder CLI ACP 适配能力（需本机安装 qodercli / qoderclicn）"
 
