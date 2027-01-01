@@ -186,6 +186,7 @@ export type ModelBrandId =
   | "claude"
   | "openai"
   | "gemini"
+  | "gemma"
   | "deepseek"
   | "grok"
   | "qwen"
@@ -196,7 +197,14 @@ export type ModelBrandId =
   | "mistral"
   | "hunyuan"
   | "doubao"
-  | "stepfun";
+  | "stepfun"
+  | "yi"
+  | "cohere"
+  | "nova"
+  | "perplexity"
+  | "spark"
+  | "baichuan"
+  | "wenxin";
 
 /** 根据运行时 ID 解析其品牌图标标识（未命中返回 null） */
 export function resolveRuntimeBrand(
@@ -242,9 +250,11 @@ function matchModelBrandSegment(text: string): ModelBrandId | null {
   ) {
     return "openai";
   }
+  if (s.includes("gemma")) {
+    return "gemma";
+  }
   if (
     s.includes("gemini") ||
-    s.includes("gemma") ||
     /(^|[\s/:_.-])(veo|imagen|palm)($|[\s/:_.-])/.test(s)
   ) {
     return "gemini";
@@ -308,6 +318,48 @@ function matchModelBrandSegment(text: string): ModelBrandId | null {
     /(^|[\s/:_.-])step-[0-9]/.test(s)
   ) {
     return "stepfun";
+  }
+  if (
+    s.includes("01-ai") ||
+    /(^|[\s/:_.-])yi-[a-z0-9]/.test(s)
+  ) {
+    return "yi";
+  }
+  if (
+    s.includes("cohere") ||
+    /(^|[\s/:_.-])command-[ar]/.test(s)
+  ) {
+    return "cohere";
+  }
+  if (
+    /(^|[\s/:_.-])nova-(micro|lite|pro|premier|2)($|[\s/:_.-])/.test(s)
+  ) {
+    return "nova";
+  }
+  if (
+    s.includes("perplexity") ||
+    /(^|[\s/:_.-])sonar($|[\s/:_.-])/.test(s)
+  ) {
+    return "perplexity";
+  }
+  if (
+    s.includes("baichuan") ||
+    s.includes("百川")
+  ) {
+    return "baichuan";
+  }
+  if (
+    s.includes("wenxin") ||
+    s.includes("ernie") ||
+    s.includes("文心")
+  ) {
+    return "wenxin";
+  }
+  if (
+    s.includes("星火") ||
+    /(^|[\s/:_.-])spark(desk|-lite|-pro|-max|-ultra|-4)($|[\s/:_.-])/.test(s)
+  ) {
+    return "spark";
   }
   // 兜底：仅在具体模型家族名未命中时，检查显式厂商名
   if (/(^|[\s/:_.-])anthropic($|[\s/:_.-])/.test(s)) return "claude";

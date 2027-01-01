@@ -89,6 +89,14 @@ describe("resolveModelBrand", () => {
     expect(resolveModelBrand("hunyuan-turbos")).toBe("hunyuan");
     expect(resolveModelBrand("doubao-seed-1.6")).toBe("doubao");
     expect(resolveModelBrand("step-2-16k")).toBe("stepfun");
+    expect(resolveModelBrand("gemma-3-27b")).toBe("gemma");
+    expect(resolveModelBrand("yi-lightning")).toBe("yi");
+    expect(resolveModelBrand("command-r-plus")).toBe("cohere");
+    expect(resolveModelBrand("amazon.nova-pro-v1")).toBe("nova");
+    expect(resolveModelBrand("sonar-pro")).toBe("perplexity");
+    expect(resolveModelBrand("baichuan4-turbo")).toBe("baichuan");
+    expect(resolveModelBrand("ernie-4.5-turbo")).toBe("wenxin");
+    expect(resolveModelBrand("spark-max")).toBe("spark");
   });
 
   test("路径前缀存在路由商时优先按最终模型短名匹配品牌", () => {

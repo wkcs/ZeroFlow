@@ -1,15 +1,10 @@
 /* 运行时、模型品牌图标与跟随图标统一样式 */
 
-.zf-rt-brand-icon.is-gemini,
 .zf-rt-brand-icon.is-copilot,
 .zf-model-brand-icon {
   flex-shrink: 0;
   display: inline-block;
   color: var(--zf-text-primary);
-}
-
-.zf-model-brand-icon.is-claude {
-  color: var(--zf-brand-claude);
 }
 
 .zf-follow-rt-icon {
