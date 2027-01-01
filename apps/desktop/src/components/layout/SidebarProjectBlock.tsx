@@ -153,10 +153,8 @@ export function SidebarProjectBlock(props: SidebarProjectBlockProps) {
             setActiveWsId(ws.id);
             const firstFlow =
               allFlows.find((f) => f.status !== "archived") ?? allFlows[0] ?? null;
-            if (firstFlow) {
-              setActiveFlowId(firstFlow.flow_id);
-              setTab("flow");
-            }
+            setActiveFlowId(firstFlow ? firstFlow.flow_id : null);
+            setTab("flow");
           });
         }}
       >
@@ -204,8 +202,6 @@ export function SidebarProjectBlock(props: SidebarProjectBlockProps) {
             aria-label={`在 ${ws.name} 中新建会话`}
             onClick={(e) => {
               e.stopPropagation();
-              setActiveHostId(hostId);
-              setActiveWsId(ws.id);
               openNewSessionModal(hostId, ws.id);
             }}
           >
@@ -245,8 +241,6 @@ export function SidebarProjectBlock(props: SidebarProjectBlockProps) {
               type="button"
               className="zf-session-empty-action"
               onClick={() => {
-                setActiveHostId(hostId);
-                setActiveWsId(ws.id);
                 openNewSessionModal(hostId, ws.id);
               }}
             >

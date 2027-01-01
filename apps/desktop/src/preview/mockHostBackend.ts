@@ -36,7 +36,12 @@ import {
   type RemoteUpgradeResult,
   type RuntimeView,
   type WorkspaceRecord,
+  type FlowDetail,
   type FlowOverview,
+  type FlowRecord,
+  type TranscriptItemRecord,
+  type WorkspaceBranchSnapshot,
+  type WorkspaceWorktreeConfig,
   type ApprovalRecord,
   type ActionItemRecord,
   type BotAuditLogRecord,
@@ -50,6 +55,8 @@ import {
   type WorktreeInfo,
   type WatchdogHealthItem,
 } from "../types";
+
+import { PLAIN_CHAT_WORKFLOW_ID } from "../utils/plainChat";
 
 const nowIso = () => new Date().toISOString();
 
@@ -93,6 +100,8 @@ interface MockRemoteFixture {
   botMemory: Record<string, Record<string, string>>;
   botAuditLogs: BotAuditLogRecord[];
   actions: ActionItemRecord[];
+  flows?: FlowRecord[];
+  flowTranscripts?: Record<string, TranscriptItemRecord[]>;
 }
 
 let nextRemoteBotMsgId = 1000;
@@ -987,14 +996,279 @@ function handleRemoteRpc(
       fixture.workspaces = fixture.workspaces.filter((w) => w.id !== wsId);
       return null;
     }
-    case "list_flows":
+    case "list_flows": {
+      const wsId = String(params.workspace_id ?? "");
+      const list = (fixture.flows ?? []).filter((f) => !wsId || f.workspace_id === wsId);
+      return list.map((f) => ({ ...f }));
+    }
+    case "start_flow": {
+      const wsId = String(params.workspace_id ?? "");
+      const ws = fixture.workspaces.find((w) => w.id === wsId);
+      if (!ws) throw new Error(`远端主机「${host.name}」未找到工作区 \`${wsId}\``);
+      const now = nowIso();
+      const flowId =
+        typeof params.flow_id === "string" && params.flow_id.trim()
+          ? params.flow_id.trim()
+          : `20270101-${Math.random().toString(16).slice(2, 6)}`;
+      const yamlStr = String(params.workflow_yaml ?? "id: remote.workflow\n");
+      const nameMatch = yamlStr.match(/^\s*name:\s*(.+)$/m);
+      const idMatch = yamlStr.match(/^\s*id:\s*(.+)$/m);
+      const created: FlowRecord = {
+        flow_id: flowId,
+        workspace_id: wsId,
+        workflow_id: idMatch ? idMatch[1].trim().replace(/^["']|["']$/g, "") : "remote.workflow",
+        workflow_name: nameMatch ? nameMatch[1].trim().replace(/^["']|["']$/g, "") : "远端工作流",
+        workflow_version: "1.0.0",
+        status: "running",
+        workflow_yaml: yamlStr,
+        inputs_json: JSON.stringify(params.inputs ?? {}),
+        session_title: null,
+        orchestrator_session_id: null,
+        active_node_key: null,
+        total_reworks: 0,
+        total_human_turns: 0,
+        created_at: now,
+        updated_at: now,
+      };
+      if (!fixture.flows) fixture.flows = [];
+      fixture.flows.unshift(created);
+      if (!fixture.flowTranscripts) fixture.flowTranscripts = {};
+      fixture.flowTranscripts[flowId] = [];
+      return { ...created };
+    }
+    case "start_plain_chat": {
+      const wsId = String(params.workspace_id ?? "");
+      const ws = fixture.workspaces.find((w) => w.id === wsId);
+      if (!ws) throw new Error(`远端主机「${host.name}」未找到工作区 \`${wsId}\``);
+      const now = nowIso();
+      const flowId = `20270101-${Math.random().toString(16).slice(2, 6)}`;
+      const created: FlowRecord = {
+        flow_id: flowId,
+        workspace_id: wsId,
+        workflow_id: PLAIN_CHAT_WORKFLOW_ID,
+        workflow_name: "普通对话",
+        workflow_version: "0.0.1",
+        status: "running",
+        workflow_yaml: "id: zeroflow:plain-chat\n",
+        inputs_json: JSON.stringify({
+          runtime_id: params.runtime_id ?? fixture.runtimes[0]?.runtime_id ?? "codex",
+          model_id: params.model_id ?? null,
+        }),
+        session_title: null,
+        orchestrator_session_id: null,
+        active_node_key: null,
+        total_reworks: 0,
+        total_human_turns: 0,
+        created_at: now,
+        updated_at: now,
+      };
+      if (!fixture.flows) fixture.flows = [];
+      fixture.flows.unshift(created);
+      if (!fixture.flowTranscripts) fixture.flowTranscripts = {};
+      fixture.flowTranscripts[flowId] = [];
+      return { ...created };
+    }
+    case "get_flow_detail": {
+      const wsId = String(params.workspace_id ?? "");
+      const flowId = String(params.flow_id ?? "");
+      const flow = (fixture.flows ?? []).find(
+        (f) => f.flow_id === flowId && (!wsId || f.workspace_id === wsId)
+      );
+      if (!flow) {
+        throw new Error(`远端主机「${host.name}」未找到流程 \`${flowId}\``);
+      }
+      const isPlain = flow.workflow_id === PLAIN_CHAT_WORKFLOW_ID;
+      const detail: FlowDetail = {
+        flow: { ...flow },
+        nodes: isPlain
+          ? []
+          : [
+              {
+                flow_id: flow.flow_id,
+                node_key: "start",
+                parent_node_key: null,
+                node_id: "start",
+                title: "开始",
+                dir_rel_path: "start",
+                kind: "start",
+                is_dynamic: false,
+                mode: "auto",
+                status: "completed",
+                depends_on: [],
+                outputs: [],
+                active_output: null,
+                agent_id: null,
+                runtime_id: null,
+                model_id: null,
+                resume_session_id: null,
+                last_summary: null,
+                attempts: 1,
+                rework_count: 0,
+                human_turns: 0,
+                started_at: flow.created_at,
+                finished_at: flow.created_at,
+              },
+              {
+                flow_id: flow.flow_id,
+                node_key: "execute",
+                parent_node_key: null,
+                node_id: "execute",
+                title: "执行阶段",
+                dir_rel_path: "execute",
+                kind: "task",
+                is_dynamic: false,
+                mode: "auto",
+                status: "pending",
+                depends_on: ["start"],
+                outputs: [],
+                active_output: null,
+                agent_id: null,
+                runtime_id: "codex",
+                model_id: null,
+                resume_session_id: null,
+                last_summary: null,
+                attempts: 0,
+                rework_count: 0,
+                human_turns: 0,
+                started_at: null,
+                finished_at: null,
+              },
+              {
+                flow_id: flow.flow_id,
+                node_key: "end",
+                parent_node_key: null,
+                node_id: "end",
+                title: "结束",
+                dir_rel_path: "end",
+                kind: "end",
+                is_dynamic: false,
+                mode: "auto",
+                status: "pending",
+                depends_on: ["execute"],
+                outputs: [],
+                active_output: null,
+                agent_id: null,
+                runtime_id: null,
+                model_id: null,
+                resume_session_id: null,
+                last_summary: null,
+                attempts: 0,
+                rework_count: 0,
+                human_turns: 0,
+                started_at: null,
+                finished_at: null,
+              },
+            ],
+        edges: isPlain
+          ? []
+          : [
+              {
+                flow_id: flow.flow_id,
+                edge_id: "e-start-execute",
+                scope_node_key: null,
+                source_key: "start",
+                source_output: "default",
+                target_key: "execute",
+                label: null,
+                active: true,
+              },
+              {
+                flow_id: flow.flow_id,
+                edge_id: "e-execute-end",
+                scope_node_key: null,
+                source_key: "execute",
+                source_output: "default",
+                target_key: "end",
+                label: null,
+                active: true,
+              },
+            ],
+        artifacts: [],
+        approvals: [],
+        agent_sessions: [],
+        package_agents: [],
+        readme_md: `# ${flow.workflow_name}\n`,
+        resume_md: "",
+        orchestrator_busy: false,
+        active_nodes: [],
+      };
+      return detail;
+    }
+    case "list_transcripts": {
+      const flowId = String(params.flow_id ?? "");
+      return (fixture.flowTranscripts?.[flowId] ?? []).map((t) => ({ ...t }));
+    }
+    case "list_workspace_branches": {
+      const wsId = String(params.workspace_id ?? "");
+      const ws = fixture.workspaces.find((w) => w.id === wsId);
+      if (!ws) throw new Error(`远端主机「${host.name}」未找到工作区 \`${wsId}\``);
+      const snap: WorkspaceBranchSnapshot = {
+        is_git_repo: true,
+        current_branch: "main",
+        head_oid: "a1b2c3d4e5f6",
+        is_detached: false,
+        default_base: "main",
+        local_branches: [
+          {
+            name: "main",
+            is_remote: false,
+            is_current: true,
+            oid: "a1b2c3d4e5f6",
+            checked_out_in_worktree: ws.root_path,
+          },
+        ],
+        remote_branches: [],
+      };
+      return snap;
+    }
+    case "list_all_worktrees":
+    case "list_workspace_worktrees": {
+      const wsId = String(params.workspace_id ?? "");
+      const ws = fixture.workspaces.find((w) => w.id === wsId);
+      if (!ws) return [];
+      const mainWt: WorktreeInfo = {
+        workspace_id: ws.id,
+        workspace_name: ws.name,
+        path: ws.root_path,
+        branch: "main",
+        base_branch: "main",
+        head_oid: "a1b2c3d",
+        is_main: true,
+        is_zeroflow: false,
+        flow_id: null,
+        task_key: null,
+        dirty_files_count: 0,
+        dirty_preview: [],
+        ahead_commits: 0,
+        has_conflict: false,
+        setup_state: "ready",
+        bound_sessions: [],
+      };
+      return [mainWt];
+    }
+    case "get_workspace_worktree_config": {
+      const cfg: WorkspaceWorktreeConfig = {
+        default_base_branch: "main",
+        branch_template: "zf/{slug}",
+        shared_directories: [],
+        copy_paths: [],
+        setup_command: null,
+        setup_timeout_secs: 300,
+      };
+      return cfg;
+    }
+    case "switch_workspace_branch":
+      return { branch: String(params.branch ?? "main") };
+    case "list_plugin_commands":
+      return [];
+    case "probe_runtime_commands":
+      return { runtime_id: String(params.runtime_id ?? "codex"), commands: [] };
     case "list_all_flows_overview":
     case "list_approvals":
     case "list_shared_skills":
     case "list_shared_mcps":
     case "list_plugins":
     case "room_list":
-    case "list_workspace_worktrees":
     case "list_watchdog_health":
       return [];
     case "bot_list": {

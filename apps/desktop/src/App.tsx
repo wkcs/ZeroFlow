@@ -18,7 +18,6 @@ import {
   MessageSquarePlus,
   PanelLeftClose,
   PanelLeftOpen,
-  Plus,
   Puzzle,
   RefreshCw,
   Search,
@@ -42,6 +41,11 @@ import {
   waitForHostEventListenerReady,
 } from "./stores/hostStore";
 import { isPlainChatFlow } from "./utils/plainChat";
+import {
+  resolveActiveFlowRecord,
+  resolveActiveFlowViewMode,
+  upsertFlowInWsMap,
+} from "./utils/activeSession";
 import { getSessionDisplayTitle } from "./utils/sessionTitle";
 import {
   clearFlowSession,
@@ -91,13 +95,12 @@ import {
   formatMissingRequiredInputs,
   serializeLaunchInputs,
 } from "./components/flow/FlowLaunchForm";
+import { EmptySessionSheet } from "./components/flow/EmptySessionSheet";
 import { HostQuickPopover } from "./components/remote/HostQuickPopover";
 import {
   Badge,
   Button,
-  Card,
   Checkbox,
-  EmptyState,
   Input,
   Sheet,
   SheetHeader,
@@ -1605,8 +1608,14 @@ export function App() {
       ]);
       setActiveHostId(targetHostId);
       setActiveWsId(ws.id);
+      setActiveFlowId(null);
       setCollapsedHosts((prev) => ({ ...prev, [targetHostId]: false }));
-      await refreshProjectFlows(targetHostId, ws.id);
+      const wsFlows = await refreshProjectFlows(targetHostId, ws.id);
+      const firstFlow =
+        wsFlows.find((f) => f.status !== "archived") ?? wsFlows[0] ?? null;
+      if (firstFlow) {
+        setActiveFlowId(firstFlow.flow_id);
+      }
       setWsModalOpen(false);
       setNewWsName("");
       setNewWsPath("");
@@ -1627,7 +1636,10 @@ export function App() {
     const created = await api
       .forHost(targetHostId)
       .startFlow(targetWsId, yamlStr, inputs, flowId, worktree ?? null);
-    await refreshProjectFlows(targetHostId, targetWsId);
+    commitFlowsByWsKey((prev) =>
+      upsertFlowInWsMap(prev, targetHostId, targetWsId, created, sortFlowsByUpdatedDesc)
+    );
+    void refreshProjectFlows(targetHostId, targetWsId).catch(() => {});
     if (targetHostId === LOCAL_HOST_ID) {
       void refreshFlowOverviews();
     }
@@ -1754,7 +1766,10 @@ export function App() {
       const created = await api
         .forHost(hostId)
         .startPlainChat(wsId, undefined, undefined, worktreeOption ?? null);
-      await refreshProjectFlows(hostId, wsId);
+      commitFlowsByWsKey((prev) =>
+        upsertFlowInWsMap(prev, hostId, wsId, created, sortFlowsByUpdatedDesc)
+      );
+      void refreshProjectFlows(hostId, wsId).catch(() => {});
       if (hostId === LOCAL_HOST_ID) {
         void refreshFlowOverviews();
       }
@@ -1961,25 +1976,17 @@ export function App() {
     : null;
   const newSessionWs = newSessionWsItem?.workspace ?? null;
 
-  const activeFlow = useMemo(() => {
-    if (!activeFlowId) return null;
-    if (activeWsId) {
-      const hit = (flowsByWsKey[makeWsKey(activeHostId, activeWsId)] ?? []).find(
-        (f) => f.flow_id === activeFlowId
-      );
-      if (hit) return hit;
-    }
-    // 仅在当前 activeHostId 内兜底查找所属会话，绝不跨机串到其他主机同名 flowId
-    const hostPrefix = `${activeHostId}::`;
-    for (const [key, list] of Object.entries(flowsByWsKey)) {
-      if (!key.startsWith(hostPrefix)) continue;
-      const hit = list.find((f) => f.flow_id === activeFlowId);
-      if (hit) return hit;
-    }
-    return null;
-  }, [activeHostId, activeWsId, activeFlowId, flowsByWsKey]);
+  const activeFlow = useMemo(
+    () => resolveActiveFlowRecord(activeHostId, activeWsId, activeFlowId, flowsByWsKey),
+    [activeHostId, activeWsId, activeFlowId, flowsByWsKey]
+  );
   const effectiveFlowHostId = activeHostId;
   const effectiveFlowWsId = activeFlow?.workspace_id ?? activeWsId;
+  const activeFlowViewMode = resolveActiveFlowViewMode(
+    effectiveFlowWsId,
+    activeFlowId,
+    activeFlow
+  );
   const effectiveFlowWorkspace =
     workspaceItems.find(
       (item) => item.hostId === effectiveFlowHostId && item.workspace.id === effectiveFlowWsId
@@ -2100,6 +2107,28 @@ export function App() {
     [refreshWorkspacesForHost]
   );
 
+  const openFlowSession = useCallback(
+    (targetHostId: HostId, wsId: string, flowId: string, nodeKey?: string | null) => {
+      const key = makeWsKey(targetHostId, wsId);
+      const alreadyLoaded = (flowsByWsKeyRef.current[key] ?? []).some(
+        (f) => f.flow_id === flowId
+      );
+      if (!alreadyLoaded) {
+        void refreshProjectFlows(targetHostId, wsId).catch(() => {});
+      }
+      setActiveHostId(targetHostId);
+      setActiveWsId(wsId);
+      setActiveFlowId(flowId);
+      setCollapsedHosts((prev) => ({ ...prev, [targetHostId]: false }));
+      setCollapsedProjects((prev) => ({ ...prev, [key]: false }));
+      if (nodeKey !== undefined) {
+        setFocusNodeKey(nodeKey);
+      }
+      setTab("flow");
+    },
+    [refreshProjectFlows]
+  );
+
   const attachProjectContextMenu = (
     e: React.MouseEvent,
     hostId: HostId,
@@ -2118,8 +2147,6 @@ export function App() {
               label: t("ctx.newSession"),
               icon: <MessageSquarePlus size={13} strokeWidth={1.5} />,
               onSelect: () => {
-                setActiveHostId(hostId);
-                setActiveWsId(ws.id);
                 openNewSessionModal(hostId, ws.id);
               },
             },
@@ -2128,8 +2155,6 @@ export function App() {
               label: "新建普通对话",
               icon: <MessageSquare size={13} strokeWidth={1.5} />,
               onSelect: () => {
-                setActiveHostId(hostId);
-                setActiveWsId(ws.id);
                 // 普通对话无需预选任何配置，直接创建空会话并进入
                 runWithStudioGuard(() => void handleCreatePlainChat(hostId, ws.id));
               },
@@ -2784,17 +2809,7 @@ export function App() {
                 await Promise.all([refreshFlowOverviews(), refreshFederatedApprovals()]);
               }}
               onOpenFlow={(wsId, flowId, nodeKey, hostId) => {
-                const targetHostId = hostId ?? LOCAL_HOST_ID;
-                setActiveHostId(targetHostId);
-                setActiveWsId(wsId);
-                setActiveFlowId(flowId);
-                setCollapsedHosts((prev) => ({ ...prev, [targetHostId]: false }));
-                setCollapsedProjects((prev) => ({
-                  ...prev,
-                  [makeWsKey(targetHostId, wsId)]: false,
-                }));
-                if (nodeKey) setFocusNodeKey(nodeKey);
-                setTab("flow");
+                openFlowSession(hostId ?? LOCAL_HOST_ID, wsId, flowId, nodeKey ?? undefined);
               }}
               onOpenApprovals={() => {
                 setApprovalsReturnToTower(true);
@@ -2807,7 +2822,7 @@ export function App() {
             </div>
           )}
 
-          {effectiveFlowWsId && activeFlowId && !isPlainChatFlow(activeFlow) && (
+          {activeFlowViewMode === "flow" && effectiveFlowWsId && activeFlowId && (
             <div
               className={tab === "flow" ? "zf-view-enter" : ""}
               style={{
@@ -2851,7 +2866,16 @@ export function App() {
                 }}
                 onFlowForked={(forkedFlow, forkedHostId) => {
                   void (async () => {
-                    await refreshProjectFlows(forkedHostId, forkedFlow.workspace_id);
+                    commitFlowsByWsKey((prev) =>
+                      upsertFlowInWsMap(
+                        prev,
+                        forkedHostId,
+                        forkedFlow.workspace_id,
+                        forkedFlow,
+                        sortFlowsByUpdatedDesc
+                      )
+                    );
+                    void refreshProjectFlows(forkedHostId, forkedFlow.workspace_id).catch(() => {});
                     if (forkedHostId === LOCAL_HOST_ID) {
                       void refreshFlowOverviews();
                     }
@@ -2884,7 +2908,7 @@ export function App() {
             </div>
           )}
 
-          {effectiveFlowWsId && activeFlowId && activeFlow && isPlainChatFlow(activeFlow) && (
+          {activeFlowViewMode === "plain_chat" && effectiveFlowWsId && activeFlowId && activeFlow && (
             <div
               className={tab === "flow" ? "zf-view-enter" : ""}
               style={{
@@ -2921,66 +2945,17 @@ export function App() {
             </div>
           )}
 
-          {tab === "flow" && !(activeWsId && activeFlowId) && (
-            <Sheet ariaLabel="会话空态">
-              <SheetHeader
-                leadingSlot={collapsedSidebarExpandBtn}
-                reserveWindowControls
-                title={activeWs ? activeWs.name : "项目会话"}
-              />
-              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
-                {workspaceItems.length === 0 ? (
-                  <Card style={{ maxWidth: 440, width: "100%" }} padding="lg">
-                    <EmptyState
-                      icon={<FolderPlus size={20} strokeWidth={1.5} />}
-                      title="添加项目"
-                      description="绑定代码仓库后即可发起会话"
-                      action={
-                        <Button
-                          variant="primary"
-                          size="md"
-                          onClick={() => openAddProjectModal(LOCAL_HOST_ID)}
-                        >
-                          <FolderPlus size={14} strokeWidth={1.5} /> 添加项目
-                        </Button>
-                      }
-                    />
-                  </Card>
-                ) : (
-                  <Card style={{ maxWidth: 440, width: "100%" }} padding="lg">
-                    <EmptyState
-                      icon={<MessageSquarePlus size={20} strokeWidth={1.5} />}
-                      title={activeWs ? `「${activeWs.name}」暂无会话` : "选择或新建会话"}
-                      description="从左侧选择或新建工作流与对话"
-                      action={
-                        activeWs ? (
-                          <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>
-                            <Button
-                              variant="primary"
-                              size="md"
-                              onClick={() => openNewSessionModal(activeHostId, activeWs.id)}
-                            >
-                              <Plus size={14} strokeWidth={1.5} /> 新建会话
-                            </Button>
-                            <Button
-                              variant="secondary"
-                              size="md"
-                              onClick={() =>
-                                runWithStudioGuard(
-                                  () => void handleCreatePlainChat(activeHostId, activeWs.id)
-                                )
-                              }
-                            >
-                              <MessageSquare size={14} strokeWidth={1.5} /> 新建普通对话
-                            </Button>
-                          </div>
-                        ) : undefined
-                      }
-                    />
-                  </Card>
-                )}
-              </div>
-            </Sheet>
+          {tab === "flow" && activeFlowViewMode === "empty" && (
+            <EmptySessionSheet
+              leadingSlot={collapsedSidebarExpandBtn}
+              hasWorkspaces={workspaceItems.length > 0}
+              activeWorkspace={activeWs}
+              onAddProject={() => openAddProjectModal(LOCAL_HOST_ID)}
+              onNewSession={(wsId) => openNewSessionModal(activeHostId, wsId)}
+              onNewPlainChat={(wsId) =>
+                runWithStudioGuard(() => void handleCreatePlainChat(activeHostId, wsId))
+              }
+            />
           )}
 
           {tab === "approvals" && (
@@ -3038,8 +3013,6 @@ export function App() {
               runtimeConfigs={runtimeConfigs}
               onOpenUsageSettings={() => openSettings("usage")}
               onStartSessionInWorktree={(wsId, worktreePath, branch) => {
-                setActiveHostId(LOCAL_HOST_ID);
-                setActiveWsId(wsId);
                 openNewSessionModal(LOCAL_HOST_ID, wsId, "workflow", {
                   mode: "existing",
                   existing_path: worktreePath,
@@ -3050,17 +3023,7 @@ export function App() {
                 openWorkspaceConfig(LOCAL_HOST_ID, ws, "worktree")
               }
               onJumpToFlowNode={(wsId, flowId, nodeKey, hostId) => {
-                const targetHostId = hostId ?? LOCAL_HOST_ID;
-                setActiveHostId(targetHostId);
-                setActiveWsId(wsId);
-                setActiveFlowId(flowId);
-                setCollapsedHosts((prev) => ({ ...prev, [targetHostId]: false }));
-                setCollapsedProjects((prev) => ({
-                  ...prev,
-                  [makeWsKey(targetHostId, wsId)]: false,
-                }));
-                setFocusNodeKey(nodeKey ?? null);
-                setTab("flow");
+                openFlowSession(hostId ?? LOCAL_HOST_ID, wsId, flowId, nodeKey ?? null);
               }}
             />
             </div>
@@ -3360,10 +3323,7 @@ export function App() {
         }
         onOpenFlowLocal={(wsId, flowId) =>
           runWithStudioGuard(() => {
-            setActiveHostId(LOCAL_HOST_ID);
-            setActiveWsId(wsId);
-            setActiveFlowId(flowId);
-            setTab("flow");
+            openFlowSession(LOCAL_HOST_ID, wsId, flowId);
           })
         }
         openNewSessionModal={openNewSessionModal}
@@ -3388,6 +3348,7 @@ export function App() {
           ]);
           setActiveHostId(LOCAL_HOST_ID);
           setActiveWsId(ws.id);
+          setActiveFlowId(null);
           await refreshProjectFlows(LOCAL_HOST_ID, ws.id);
           await refreshFlowOverviews();
           setTab("tower");

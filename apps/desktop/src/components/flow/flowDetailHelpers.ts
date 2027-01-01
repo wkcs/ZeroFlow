@@ -93,3 +93,17 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
+
+/** 保持已有有效选中节点，否则按 workflow → task → 首节点顺序选取默认焦点节点。 */
+export function pickDefaultSelectedNodeKey(
+  nodes: ReadonlyArray<{ node_key: string; kind: string }>,
+  prev: string | null
+): string | null {
+  if (prev && nodes.some((n) => n.node_key === prev)) return prev;
+  return (
+    nodes.find((n) => n.kind === "workflow")?.node_key ??
+    nodes.find((n) => n.kind === "task")?.node_key ??
+    nodes[0]?.node_key ??
+    null
+  );
+}

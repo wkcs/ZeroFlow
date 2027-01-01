@@ -9,12 +9,14 @@ import {
 } from "lucide-react";
 import { api } from "../../api";
 import { isImeKeyEvent } from "../../utils/ime";
-import type {
-  SessionWorktreeLaunchMode,
-  SessionWorktreeLaunchOption,
-  WorkspaceBranchSnapshot,
-  WorkspaceWorktreeConfig,
-  WorktreeInfo,
+import {
+  LOCAL_HOST_ID,
+  type HostId,
+  type SessionWorktreeLaunchMode,
+  type SessionWorktreeLaunchOption,
+  type WorkspaceBranchSnapshot,
+  type WorkspaceWorktreeConfig,
+  type WorktreeInfo,
 } from "../../types";
 import {
   Badge,
@@ -30,6 +32,8 @@ import {
 } from "../ui";
 
 export interface WorktreeLaunchPickerProps {
+  /** 所属主机 ID（默认 `"local"`，远端严格走 `api.forHost(hostId)`） */
+  hostId?: HostId;
   workspaceId: string;
   value: SessionWorktreeLaunchOption;
   onChange: (next: SessionWorktreeLaunchOption) => void;
@@ -41,9 +45,15 @@ export interface WorktreeLaunchPickerProps {
 
 const STORAGE_PREFIX = "zf:wt:launch-mode:";
 
-function loadSavedMode(workspaceId: string): SessionWorktreeLaunchMode | null {
+function preferenceStorageKey(hostId: HostId, workspaceId: string): string {
+  return hostId === LOCAL_HOST_ID
+    ? `${STORAGE_PREFIX}${workspaceId}`
+    : `${STORAGE_PREFIX}${hostId}::${workspaceId}`;
+}
+
+function loadSavedMode(hostId: HostId, workspaceId: string): SessionWorktreeLaunchMode | null {
   try {
-    const raw = window.localStorage.getItem(`${STORAGE_PREFIX}${workspaceId}`);
+    const raw = window.localStorage.getItem(preferenceStorageKey(hostId, workspaceId));
     if (raw === "main" || raw === "new" || raw === "existing") {
       return raw;
     }
@@ -53,9 +63,13 @@ function loadSavedMode(workspaceId: string): SessionWorktreeLaunchMode | null {
   return null;
 }
 
-function saveModePreference(workspaceId: string, mode: SessionWorktreeLaunchMode): void {
+function saveModePreference(
+  hostId: HostId,
+  workspaceId: string,
+  mode: SessionWorktreeLaunchMode
+): void {
   try {
-    window.localStorage.setItem(`${STORAGE_PREFIX}${workspaceId}`, mode);
+    window.localStorage.setItem(preferenceStorageKey(hostId, workspaceId), mode);
   } catch {
     // 忽略存储异常
   }
@@ -95,12 +109,14 @@ function compactPath(fullPath: string): string {
  * - 按 workspaceId 记忆上次用户偏好（不覆盖调用方预选的 existing_path）
  */
 export function WorktreeLaunchPicker({
+  hostId = LOCAL_HOST_ID,
   workspaceId,
   value,
   onChange,
   hintText,
   onOpenProjectWorktreeConfig,
 }: WorktreeLaunchPickerProps) {
+  const hostApi = useMemo(() => api.forHost(hostId), [hostId]);
   const [loading, setLoading] = useState(false);
   const [snapshot, setSnapshot] = useState<WorkspaceBranchSnapshot | null>(null);
   const [worktrees, setWorktrees] = useState<WorktreeInfo[]>([]);
@@ -112,92 +128,102 @@ export function WorktreeLaunchPicker({
   const [showNewBranchInput, setShowNewBranchInput] = useState(false);
   const [newMainBranchName, setNewMainBranchName] = useState("");
 
-  // 使用 ref 跟踪最新回调与按 workspaceId 仅初始化一次偏好，避免渲染循环
+  // 使用 ref 跟踪最新回调与按 hostId::workspaceId 仅初始化一次偏好，避免渲染循环
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const valueRef = useRef(value);
   valueRef.current = value;
   const initializedWorkspaceRef = useRef<string | null>(null);
+  const loadSeqRef = useRef(0);
 
-  const loadWorkspaceData = useCallback(async (wsId: string) => {
-    if (!wsId) return;
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const [branchRes, wtRes, cfgRes] = await Promise.all([
-        api.listWorkspaceBranches(wsId),
-        api.listAllWorktrees(wsId, true),
-        api.getWorkspaceWorktreeConfig(wsId),
-      ]);
-      setSnapshot(branchRes);
-      setWorktrees(wtRes);
-      setConfig(cfgRes);
+  const loadWorkspaceData = useCallback(
+    async (wsId: string) => {
+      if (!wsId) return;
+      const seq = ++loadSeqRef.current;
+      const scopeKey = `${hostId}::${wsId}`;
+      setLoading(true);
+      setLoadError(null);
+      try {
+        const [branchRes, wtRes, cfgRes] = await Promise.all([
+          hostApi.listWorkspaceBranches(wsId),
+          hostApi.listAllWorktrees(wsId, true),
+          hostApi.getWorkspaceWorktreeConfig(wsId),
+        ]);
+        if (seq !== loadSeqRef.current) return;
+        setSnapshot(branchRes);
+        setWorktrees(wtRes);
+        setConfig(cfgRes);
 
-      const reusable = wtRes.filter(
-        (w) => !w.is_main && w.setup_state !== "missing" && w.setup_state !== "removed"
-      );
-      const defaultBase =
-        cfgRes.default_base_branch || branchRes.default_base || branchRes.current_branch || "main";
-      const cur = valueRef.current;
+        const reusable = wtRes.filter(
+          (w) => !w.is_main && w.setup_state !== "missing" && w.setup_state !== "removed"
+        );
+        const defaultBase =
+          cfgRes.default_base_branch || branchRes.default_base || branchRes.current_branch || "main";
+        const cur = valueRef.current;
 
-      // 非 Git 仓库时自动回落主目录
-      if (!branchRes.is_git_repo) {
-        if (cur.mode !== "main") {
-          onChangeRef.current({ mode: "main" });
-        }
-        return;
-      }
-
-      // 首次进入该 workspace 时按记忆恢复偏好（若外部强制预选了 existing_path 则尊重外部）
-      if (initializedWorkspaceRef.current !== wsId) {
-        initializedWorkspaceRef.current = wsId;
-        const hasPinnedExisting = cur.mode === "existing" && Boolean(cur.existing_path);
-        if (!hasPinnedExisting) {
-          const saved = loadSavedMode(wsId);
-          if (saved && saved !== cur.mode) {
-            if (saved === "existing") {
-              onChangeRef.current({
-                mode: "existing",
-                existing_path: reusable[0]?.path ?? null,
-                branch_name: reusable[0]?.branch ?? null,
-                base_ref: reusable[0]?.base_branch ?? defaultBase,
-              });
-              return;
-            }
-            if (saved === "new") {
-              onChangeRef.current({
-                mode: "new",
-                base_ref: cur.base_ref || defaultBase,
-                branch_name: cur.branch_name ?? null,
-                hint_text: cur.hint_text ?? null,
-              });
-              return;
-            }
+        // 非 Git 仓库时自动回落主目录
+        if (!branchRes.is_git_repo) {
+          if (cur.mode !== "main") {
             onChangeRef.current({ mode: "main" });
-            return;
+          }
+          return;
+        }
+
+        // 首次进入该主机下 workspace 时按记忆恢复偏好（若外部强制预选了 existing_path 则尊重外部）
+        if (initializedWorkspaceRef.current !== scopeKey) {
+          initializedWorkspaceRef.current = scopeKey;
+          const hasPinnedExisting = cur.mode === "existing" && Boolean(cur.existing_path);
+          if (!hasPinnedExisting) {
+            const saved = loadSavedMode(hostId, wsId);
+            if (saved && saved !== cur.mode) {
+              if (saved === "existing") {
+                onChangeRef.current({
+                  mode: "existing",
+                  existing_path: reusable[0]?.path ?? null,
+                  branch_name: reusable[0]?.branch ?? null,
+                  base_ref: reusable[0]?.base_branch ?? defaultBase,
+                });
+                return;
+              }
+              if (saved === "new") {
+                onChangeRef.current({
+                  mode: "new",
+                  base_ref: cur.base_ref || defaultBase,
+                  branch_name: cur.branch_name ?? null,
+                  hint_text: cur.hint_text ?? null,
+                });
+                return;
+              }
+              onChangeRef.current({ mode: "main" });
+              return;
+            }
           }
         }
-      }
 
-      // 若当前是 new 模式且尚未填 base_ref，自动填充推荐基线
-      if (cur.mode === "new" && !cur.base_ref) {
-        onChangeRef.current({ ...cur, base_ref: defaultBase });
+        // 若当前是 new 模式且尚未填 base_ref，自动填充推荐基线
+        if (cur.mode === "new" && !cur.base_ref) {
+          onChangeRef.current({ ...cur, base_ref: defaultBase });
+        }
+        // 若当前是 existing 模式且尚未选定路径，默认选中首个可用 Worktree
+        if (cur.mode === "existing" && !cur.existing_path && reusable.length > 0) {
+          onChangeRef.current({
+            ...cur,
+            existing_path: reusable[0].path,
+            branch_name: reusable[0].branch,
+            base_ref: reusable[0].base_branch ?? defaultBase,
+          });
+        }
+      } catch (e) {
+        if (seq !== loadSeqRef.current) return;
+        setLoadError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
-      // 若当前是 existing 模式且尚未选定路径，默认选中首个可用 Worktree
-      if (cur.mode === "existing" && !cur.existing_path && reusable.length > 0) {
-        onChangeRef.current({
-          ...cur,
-          existing_path: reusable[0].path,
-          branch_name: reusable[0].branch,
-          base_ref: reusable[0].base_branch ?? defaultBase,
-        });
-      }
-    } catch (e) {
-      setLoadError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    },
+    [hostId, hostApi]
+  );
 
   useEffect(() => {
     setShowNewBranchInput(false);
@@ -291,7 +317,7 @@ export function WorktreeLaunchPicker({
 
   const handleModeChange = useCallback(
     (nextMode: SessionWorktreeLaunchMode) => {
-      saveModePreference(workspaceId, nextMode);
+      saveModePreference(hostId, workspaceId, nextMode);
       if (nextMode === "main") {
         onChange({ mode: "main" });
         return;
@@ -316,7 +342,7 @@ export function WorktreeLaunchPicker({
         base_ref: keepCurrent?.base_branch ?? effectiveDefaultBase,
       });
     },
-    [workspaceId, value, effectiveDefaultBase, hintText, reusableWorktrees, onChange]
+    [hostId, workspaceId, value, effectiveDefaultBase, hintText, reusableWorktrees, onChange]
   );
 
   const handleSwitchMainBranch = useCallback(
@@ -325,7 +351,7 @@ export function WorktreeLaunchPicker({
       if (!clean || switchingBranch) return;
       setSwitchingBranch(true);
       try {
-        const res = await api.switchWorkspaceBranch(workspaceId, clean, createNew);
+        const res = await hostApi.switchWorkspaceBranch(workspaceId, clean, createNew);
         toast.ok(`主目录已切换至分支 ${res.branch}`, 2200);
         setShowNewBranchInput(false);
         setNewMainBranchName("");
@@ -336,7 +362,7 @@ export function WorktreeLaunchPicker({
         setSwitchingBranch(false);
       }
     },
-    [workspaceId, switchingBranch, loadWorkspaceData]
+    [hostApi, workspaceId, switchingBranch, loadWorkspaceData]
   );
 
   if (!workspaceId) {

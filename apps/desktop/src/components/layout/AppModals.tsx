@@ -328,7 +328,8 @@ export function AppModals(p: AppModalsProps) {
 
           {p.newSessionWsId && (
             <WorktreeLaunchPicker
-              key={`${p.newSessionWsId}:${p.worktreeConfigRevision}`}
+              key={`${p.newSessionTarget?.hostId ?? LOCAL_HOST_ID}:${p.newSessionWsId}:${p.worktreeConfigRevision}`}
+              hostId={p.newSessionTarget?.hostId ?? LOCAL_HOST_ID}
               workspaceId={p.newSessionWsId}
               value={p.newSessionWorktree}
               onChange={p.setNewSessionWorktree}

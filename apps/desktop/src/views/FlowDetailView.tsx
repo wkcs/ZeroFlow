@@ -29,6 +29,7 @@ import {
 import { api } from "../api";
 import { subscribeHostEvent, useHostStore } from "../stores/hostStore";
 import { HostConnectionBanner } from "../components/remote/HostConnectionBanner";
+import { FlowDetailLoadingSheet } from "../components/flow/FlowDetailLoadingSheet";
 import { PortsForwardPopover } from "../components/remote/PortsForwardPopover";
 import {
   ArtifactPreview,
@@ -93,7 +94,6 @@ import {
 import {
   Badge,
   Button,
-  Card,
   Checkbox,
   EmptyState,
   Field,
@@ -172,6 +172,7 @@ import {
   formatBytes,
   hasActiveInSubtree,
   loadStoredRightPaneWidth,
+  pickDefaultSelectedNodeKey,
 } from "../components/flow/flowDetailHelpers";
 
 export function FlowDetailView({
@@ -201,6 +202,7 @@ export function FlowDetailView({
     hostId === LOCAL_HOST_ID ? "connected" : hostStatuses[hostId]?.phase ?? "disconnected";
   const prevHostPhaseRef = useRef(hostPhase);
   const [detail, setDetail] = useState<FlowDetail | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [recovering, setRecovering] = useState(false);
   const [agentDrawer, setAgentDrawer] = useState<{
     open: boolean;
@@ -824,29 +826,32 @@ export function FlowDetailView({
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     const reqKey = sessionKey;
-    const d = await hostApi.getFlowDetail(workspaceId, flowId);
-    if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
-    const orch = await hostApi.listTranscripts(flowId, "orchestrator");
-    if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
-    detailRef.current = d;
-    setDetail(d);
-    setSelectedNode((prev) => {
-      if (prev && d.nodes.some((n) => n.node_key === prev)) return prev;
-      return (
-        d.nodes.find((n) => n.kind === "workflow")?.node_key ??
-        d.nodes.find((n) => n.kind === "task")?.node_key ??
-        d.nodes[0]?.node_key ??
-        null
+    if (!detailRef.current) {
+      setLoadError(null);
+    }
+    try {
+      const d = await hostApi.getFlowDetail(workspaceId, flowId);
+      if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
+      const orch = await hostApi.listTranscripts(flowId, "orchestrator");
+      if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
+      detailRef.current = d;
+      setLoadError(null);
+      setDetail(d);
+      setSelectedNode((prev) => pickDefaultSelectedNodeKey(d.nodes, prev));
+      setCenterOrchKey((prev) =>
+        prev && d.nodes.some((n) => n.node_key === prev && n.kind === "workflow") ? prev : null
       );
-    });
-    setCenterOrchKey((prev) =>
-      prev && d.nodes.some((n) => n.node_key === prev && n.kind === "workflow") ? prev : null
-    );
-    setOrchMessages(orch);
-    setCachedMessages(reqKey, orch);
-    setFlowBusy(reqKey, Boolean(d.orchestrator_busy));
-    if (!d.orchestrator_busy && !getFlowSessionSnapshot(reqKey).sending) {
-      clearOrchestratorLiveTurn(reqKey);
+      setOrchMessages(orch);
+      setCachedMessages(reqKey, orch);
+      setFlowBusy(reqKey, Boolean(d.orchestrator_busy));
+      if (!d.orchestrator_busy && !getFlowSessionSnapshot(reqKey).sending) {
+        clearOrchestratorLiveTurn(reqKey);
+      }
+    } catch (err) {
+      if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
+      if (!detailRef.current) {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      }
     }
   }, [hostApi, sessionKey, workspaceId, flowId]);
 
@@ -1822,23 +1827,15 @@ export function FlowDetailView({
 
   if (!detail) {
     return (
-      <Sheet className="zf-flow-chat-pane" ariaLabel="编排对话加载中">
-        <SheetHeader
-          leadingSlot={leadingSlot}
-          reserveWindowControls
-          title={activeWorkspace?.name ?? "工作流会话"}
-        />
-        <HostConnectionBanner hostId={hostId} onOpenRemoteSettings={onOpenRemoteSettings} />
-        <Card padding="lg" style={{ margin: "32px auto", maxWidth: 360 }}>
-          <EmptyState
-            title={
-              hostId !== LOCAL_HOST_ID && hostPhase !== "connected"
-                ? "等待远端主机连接…"
-                : "加载中…"
-            }
-          />
-        </Card>
-      </Sheet>
+      <FlowDetailLoadingSheet
+        leadingSlot={leadingSlot}
+        hostId={hostId}
+        hostPhase={hostPhase}
+        workspaceName={activeWorkspace?.name}
+        loadError={loadError}
+        onRetry={() => void loadAll()}
+        onOpenRemoteSettings={onOpenRemoteSettings}
+      />
     );
   }
 
