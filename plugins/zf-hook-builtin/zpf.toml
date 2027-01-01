@@ -10,8 +10,8 @@ description = "核心安全拦截器：强制保护 .zeroflow 只读金库、禁
 loader = "native"
 
 [contracts]
-"zeroflow.hook" = "^1.0"
+"zeroflow.hook" = "^2.0"
 
 [[provides]]
-interface = "zeroflow.hook/interceptor@1.0.0"
+interface = "zeroflow.hook/interceptor@2.0.0"
 attributes = { "zpf.priority" = "100", display_name = "安全底线 Hook" }

@@ -98,6 +98,75 @@ impl OrchestratorIpcHandler {
         }
     }
 
+    /// 按会话模式（普通对话 / 工作流节点）、工作流 `security_floor` 与节点能力配置构造 `HookContext`。
+    fn build_hook_context(
+        &self,
+        claims: &RunTokenClaims,
+        runtime_id: &str,
+    ) -> zf_contracts::zeroflow_hook::types::HookContext {
+        let node_id = claims
+            .node_key
+            .clone()
+            .unwrap_or_else(|| "_orchestrator".into());
+        let agent_id = claims
+            .agent_run_id
+            .clone()
+            .unwrap_or_else(|| format!("{:?}", claims.role));
+        let workspace_root = self
+            .orchestrator
+            .engine()
+            .workspace_root()
+            .display()
+            .to_string();
+        let flow_rec = self
+            .orchestrator
+            .engine()
+            .store()
+            .get_flow(&claims.flow_id)
+            .ok();
+        let is_plain_chat = flow_rec
+            .as_ref()
+            .is_some_and(|f| zf_contracts::dsl::is_plain_chat_workflow_id(&f.workflow_id));
+        if is_plain_chat {
+            return zf_contracts::zeroflow_hook::types::HookContext {
+                flow_id: claims.flow_id.clone(),
+                node_id,
+                step_id: None,
+                agent_id,
+                runtime_id: runtime_id.to_string(),
+                workspace_root,
+                session_kind: zf_contracts::zeroflow_hook::types::SessionKind::PlainChat,
+                allow_native_subagent: true,
+                readonly_zeroflow: false,
+                protect_secrets: false,
+                allow_shell: true,
+                forbidden_write_paths: Vec::new(),
+            };
+        }
+
+        // 工作流节点：失败或缺失流定义时回退默认安全底线（fail-closed）
+        let floor = flow_rec
+            .as_ref()
+            .and_then(|f| zf_contracts::dsl::parse_workflow_yaml(&f.workflow_yaml).ok())
+            .map(|wf| wf.security_floor)
+            .unwrap_or_default();
+        let (allow_shell, _caps) = self.inner.resolve_caller_capabilities(claims);
+        zf_contracts::zeroflow_hook::types::HookContext {
+            flow_id: claims.flow_id.clone(),
+            node_id,
+            step_id: None,
+            agent_id,
+            runtime_id: runtime_id.to_string(),
+            workspace_root,
+            session_kind: zf_contracts::zeroflow_hook::types::SessionKind::WorkflowNode,
+            allow_native_subagent: !floor.disallow_native_subagent,
+            readonly_zeroflow: true,
+            protect_secrets: true,
+            allow_shell,
+            forbidden_write_paths: floor.forbidden_write_paths,
+        }
+    }
+
     /// 统一核心双闸门（`self.inner` `HookPreTool` + `zf.hook.builtin` `before_tool`）严格 fail-closed 安全检查：
     /// - 任一核心闸门不可用、返回 `Err`、拒绝或要求审批均立即短路拒绝；
     /// - 若 `zf.hook.builtin` 返回 `Rewrite(payload)`：仅在 `allow_builtin_rewrite == true` 且为合法 JSON 时，
@@ -153,27 +222,7 @@ impl OrchestratorIpcHandler {
         }
 
         // 2) 第二道核心闸门：核心 `zf.hook.builtin` 插件（严格 fail-closed）
-        let node_key = claims
-            .node_key
-            .clone()
-            .unwrap_or_else(|| "_orchestrator".into());
-        let workspace_root = self
-            .orchestrator
-            .engine()
-            .workspace_root()
-            .display()
-            .to_string();
-        let hctx = zf_contracts::zeroflow_hook::types::HookContext {
-            flow_id: claims.flow_id.clone(),
-            node_id: node_key,
-            step_id: None,
-            agent_id: claims
-                .agent_run_id
-                .clone()
-                .unwrap_or_else(|| format!("{:?}", claims.role)),
-            runtime_id: runtime_id.to_string(),
-            workspace_root,
-        };
+        let hctx = self.build_hook_context(claims, runtime_id);
         let hook = match self.orchestrator.zpf_host().hook_client() {
             Ok(h) => h,
             Err(err) => {
@@ -1136,17 +1185,7 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     Err(err) => (true, err.to_string().chars().take(2000).collect::<String>()),
                 };
                 if let Ok(hook) = zpf_host.hook_client() {
-                    let hctx = zf_contracts::zeroflow_hook::types::HookContext {
-                        flow_id: claims.flow_id.clone(),
-                        node_id: node_key.clone(),
-                        step_id: None,
-                        agent_id: claims
-                            .agent_run_id
-                            .clone()
-                            .unwrap_or_else(|| format!("{:?}", claims.role)),
-                        runtime_id: "plugin-mcp".into(),
-                        workspace_root,
-                    };
+                    let hctx = self.build_hook_context(claims, "plugin-mcp");
                     let inv = zf_contracts::zeroflow_hook::types::ToolInvocation {
                         call_id: call_id.unwrap_or_default(),
                         tool_name: mcp_tool_name.clone(),
@@ -1336,22 +1375,7 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     .unwrap_or_else(|| "_orchestrator".into());
                 let zpf_host = self.orchestrator.zpf_host();
                 if let Ok(hook) = zpf_host.hook_client() {
-                    let hctx = zf_contracts::zeroflow_hook::types::HookContext {
-                        flow_id: claims.flow_id.clone(),
-                        node_id: node_key.clone(),
-                        step_id: None,
-                        agent_id: claims
-                            .agent_run_id
-                            .clone()
-                            .unwrap_or_else(|| format!("{:?}", claims.role)),
-                        runtime_id: "hook".into(),
-                        workspace_root: self
-                            .orchestrator
-                            .engine()
-                            .workspace_root()
-                            .display()
-                            .to_string(),
-                    };
+                    let hctx = self.build_hook_context(claims, "hook");
                     let inv = zf_contracts::zeroflow_hook::types::ToolInvocation {
                         call_id: call_id.clone().unwrap_or_default(),
                         tool_name: tool_name.clone(),
@@ -1605,6 +1629,195 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                 }
                 resp
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use zf_contracts::model::RunRole;
+    use zf_contracts::zeroflow_hook::types::SessionKind;
+    use zf_engine::WorkflowEngine;
+    use zf_host::{RunTokenSigner, ZeroFlowZpfHost};
+    use zf_store::Store;
+
+    fn make_claims(flow_id: &str, role: RunRole, node_key: &str) -> RunTokenClaims {
+        RunTokenClaims {
+            token_id: format!("tok-{flow_id}-{node_key}"),
+            role,
+            workspace_id: "ws-hook".into(),
+            flow_id: flow_id.into(),
+            node_key: Some(node_key.into()),
+            agent_run_id: Some(format!("run-{flow_id}-{node_key}")),
+            parent_run_id: None,
+            allowed_artifacts: Vec::new(),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_context_dual_mode_enforces_plain_chat_and_workflow_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let tpl_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("ZeroFlow root")
+            .to_path_buf();
+        let store = Store::open(&dir.path().join("hook_ctx.db")).unwrap();
+        let engine =
+            WorkflowEngine::new("ws-hook", "HookTest", &ws_root, &tpl_root, store.clone()).unwrap();
+        let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&runtime_dir, &ws_root).await.unwrap());
+        let orch = OrchestratorService::new(
+            engine.clone(),
+            zpf_host.clone(),
+            RunTokenSigner::random(),
+            "ipc://test-hook-ctx",
+            "ws-hook",
+        );
+        let ipc = OrchestratorIpcHandler::new(orch);
+
+        // 1) 普通对话：放行原生 Subagent 与 .zeroflow，但依然拦截原生 Ask
+        store
+            .insert_flow(&zf_store::FlowRecord {
+                flow_id: "f-plain".into(),
+                workspace_id: "ws-hook".into(),
+                workflow_id: zf_contracts::dsl::PLAIN_CHAT_WORKFLOW_ID.into(),
+                workflow_name: zf_contracts::dsl::PLAIN_CHAT_WORKFLOW_NAME.into(),
+                workflow_version: "0.0.1".into(),
+                status: "running".into(),
+                workflow_yaml: zf_contracts::dsl::PLAIN_CHAT_WORKFLOW_YAML.into(),
+                inputs_json: "{}".into(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                updated_at: chrono::Utc::now().to_rfc3339(),
+                ..zf_store::FlowRecord::default()
+            })
+            .unwrap();
+        let plain_claims = make_claims("f-plain", RunRole::Orchestrator, "_orchestrator");
+        let plain_ctx = ipc.build_hook_context(&plain_claims, "claude-code");
+        assert_eq!(plain_ctx.session_kind, SessionKind::PlainChat);
+        assert!(plain_ctx.allow_native_subagent);
+        assert!(!plain_ctx.readonly_zeroflow);
+        assert!(!plain_ctx.protect_secrets);
+        assert!(plain_ctx.allow_shell);
+        assert!(plain_ctx.forbidden_write_paths.is_empty());
+
+        let resp_plain_agent = ipc
+            .handle(
+                &plain_claims,
+                IpcCommand::HookPreTool {
+                    tool_name: "Agent".into(),
+                    arguments_json: r#"{"prompt":"search"}"#.into(),
+                    call_id: Some("c1".into()),
+                },
+            )
+            .await;
+        assert!(
+            matches!(resp_plain_agent, IpcResponse::Ok { ref data } if data["decision"] == "allow"),
+            "PlainChat 应放行原生 Agent，实际: {resp_plain_agent:?}"
+        );
+        let resp_plain_ask = ipc
+            .handle(
+                &plain_claims,
+                IpcCommand::HookPreTool {
+                    tool_name: "AskUserQuestion".into(),
+                    arguments_json: r#"{"questions":[]}"#.into(),
+                    call_id: Some("c2".into()),
+                },
+            )
+            .await;
+        assert!(
+            matches!(resp_plain_ask, IpcResponse::Ok { ref data } if data["decision"] == "deny"),
+            "PlainChat 仍须拦截原生 Ask，实际: {resp_plain_ask:?}"
+        );
+
+        // 2) 工作流默认严格策略：拦截原生 Agent，且 Orchestrator 角色 allow_shell=false
+        let wf_strict = "schema: zeroflow/v1\nid: wf-strict\nname: 严格工作流\nversion: 1.0.0\nnodes:\n  - id: start\n    name: 开始\n    kind: start\n  - id: dev\n    name: 开发\n    kind: task\n  - id: end\n    name: 结束\n    kind: end\nedges:\n  - id: e1\n    source: start\n    target: dev\n  - id: e2\n    source: dev\n    target: end\n";
+        engine
+            .start_flow("f-wf-strict", wf_strict, serde_json::json!({}))
+            .unwrap();
+        let strict_exec = make_claims("f-wf-strict", RunRole::Executor, "dev");
+        let strict_ctx = ipc.build_hook_context(&strict_exec, "claude-code");
+        assert_eq!(strict_ctx.session_kind, SessionKind::WorkflowNode);
+        assert!(!strict_ctx.allow_native_subagent);
+        assert!(strict_ctx.readonly_zeroflow);
+        assert!(strict_ctx.protect_secrets);
+        let strict_orch_ctx = ipc.build_hook_context(
+            &make_claims("f-wf-strict", RunRole::Orchestrator, "_orchestrator"),
+            "claude-code",
+        );
+        assert!(!strict_orch_ctx.allow_shell);
+        let resp_strict_agent = ipc
+            .handle(
+                &strict_exec,
+                IpcCommand::HookPreTool {
+                    tool_name: "Agent".into(),
+                    arguments_json: r#"{"prompt":"sub"}"#.into(),
+                    call_id: Some("c3".into()),
+                },
+            )
+            .await;
+        assert!(
+            matches!(resp_strict_agent, IpcResponse::Ok { ref data } if data["decision"] == "deny"),
+            "默认工作流应拦截原生 Agent，实际: {resp_strict_agent:?}"
+        );
+
+        // 3) 工作流显式放开原生 Subagent 且配置 forbidden_write_paths：放行 Agent，仍拦截 .zeroflow 与禁写目录
+        let wf_open = "schema: zeroflow/v1\nid: wf-open\nname: 开放子代理工作流\nversion: 1.0.0\nsecurity_floor:\n  disallow_native_subagent: false\n  forbidden_write_paths:\n    - docs/frozen\nnodes:\n  - id: start\n    name: 开始\n    kind: start\n  - id: dev\n    name: 开发\n    kind: task\n  - id: end\n    name: 结束\n    kind: end\nedges:\n  - id: e1\n    source: start\n    target: dev\n  - id: e2\n    source: dev\n    target: end\n";
+        engine
+            .start_flow("f-wf-open", wf_open, serde_json::json!({}))
+            .unwrap();
+        let open_exec = make_claims("f-wf-open", RunRole::Executor, "dev");
+        let open_ctx = ipc.build_hook_context(&open_exec, "claude-code");
+        assert_eq!(open_ctx.session_kind, SessionKind::WorkflowNode);
+        assert!(open_ctx.allow_native_subagent);
+        assert!(open_ctx.readonly_zeroflow);
+        assert!(open_ctx.protect_secrets);
+        assert_eq!(open_ctx.forbidden_write_paths, vec!["docs/frozen"]);
+
+        let resp_open_agent = ipc
+            .handle(
+                &open_exec,
+                IpcCommand::HookPreTool {
+                    tool_name: "Agent".into(),
+                    arguments_json: r#"{"prompt":"sub"}"#.into(),
+                    call_id: Some("c4".into()),
+                },
+            )
+            .await;
+        assert!(
+            matches!(resp_open_agent, IpcResponse::Ok { ref data } if data["decision"] == "allow"),
+            "显式放开的工作流应允许原生 Agent，实际: {resp_open_agent:?}"
+        );
+        for (tool, args) in [
+            ("Write", r#"{"path":".zeroflow/state.json","content":"x"}"#),
+            ("Write", r#"{"path":"docs/frozen/a.md","content":"x"}"#),
+            ("Read", r#"{"file_path":".env"}"#),
+        ] {
+            let denied = ipc
+                .handle(
+                    &open_exec,
+                    IpcCommand::HookPreTool {
+                        tool_name: tool.into(),
+                        arguments_json: args.into(),
+                        call_id: Some("c5".into()),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(denied, IpcResponse::Ok { ref data } if data["decision"] == "deny"),
+                "显式放开原生 Subagent 后仍须拦截 {tool} {args}，实际: {denied:?}"
+            );
+        }
+
+        drop(ipc);
+        if let Ok(host) = Arc::try_unwrap(zpf_host) {
+            host.shutdown().await;
         }
     }
 }

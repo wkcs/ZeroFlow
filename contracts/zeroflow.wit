@@ -218,8 +218,14 @@ interface adapter {
   execute: func(req: exec-request) -> result<own<agent-session>, string>;
 }
 
-package zeroflow:hook@1.0.0 {
+package zeroflow:hook@2.0.0 {
   interface types {
+    /// 会话类型：区分普通对话与工作流节点执行。
+    enum session-kind {
+      plain-chat,
+      workflow-node,
+    }
+
     record hook-context {
       flow-id: string,
       node-id: string,
@@ -227,6 +233,12 @@ package zeroflow:hook@1.0.0 {
       agent-id: string,
       runtime-id: string,
       workspace-root: string,
+      session-kind: session-kind,
+      allow-native-subagent: bool,
+      readonly-zeroflow: bool,
+      protect-secrets: bool,
+      allow-shell: bool,
+      forbidden-write-paths: list<string>,
     }
 
     record tool-invocation {

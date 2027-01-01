@@ -14787,65 +14787,52 @@ interface = "zeroflow.extension/extension@1.0.0"
             );
             let ipc = OrchestratorIpcHandler::new(orch.clone());
 
-            // 1. Critical #1-①：plain_chat 模式下，self.inner 放行 .zeroflow / .env，
-            //    扩展插件将合法参数 Rewrite 为违规写入 .zeroflow 或读取 .env 时，
-            //    必须被第二道核心闸门 zf.hook.builtin 二次复检拦截，且目标插件工具绝不被执行！
-            let plain_flow_id = "flow-plain-recheck";
-            store
-                .insert_flow(&zf_store::FlowRecord {
-                    flow_id: plain_flow_id.into(),
-                    workspace_id: "ws-revsec".into(),
-                    workflow_id: zf_contracts::dsl::PLAIN_CHAT_WORKFLOW_ID.into(),
-                    workflow_name: zf_contracts::dsl::PLAIN_CHAT_WORKFLOW_NAME.into(),
-                    workflow_version: "0.0.1".into(),
-                    status: "running".into(),
-                    workflow_yaml: zf_contracts::dsl::PLAIN_CHAT_WORKFLOW_YAML.into(),
-                    inputs_json: "{}".into(),
-                    created_at: Utc::now().to_rfc3339(),
-                    updated_at: Utc::now().to_rfc3339(),
-                    ..zf_store::FlowRecord::default()
-                })
+            // 1. Critical #1-①：Workflow 关闭 protect_secrets 时 self.inner 放行 .env，
+            //    扩展插件将合法参数 Rewrite 为违规读取 .env 或写入 .zeroflow 时，
+            //    必须被第二道核心闸门 zf.hook.builtin / 核心安全闸门拦截，且目标插件工具绝不被执行！
+            let wf_no_secret_yaml = "schema: zeroflow/v1\nid: review-no-secret\nname: 复检工作流\nversion: 1.0.0\nsecurity_floor:\n  protect_secrets: false\nnodes:\n  - id: start\n    order: 0\n    name: 开始\n    kind: start\n  - id: sync_step\n    order: 1\n    name: 同步步骤\n    kind: task\n    plugin_node_type: plugin:review-sync\n  - id: end\n    order: 2\n    name: 结束\n    kind: end\nedges:\n  - id: e1\n    source: start\n    target: sync_step\n  - id: e2\n    source: sync_step\n    target: end\n";
+            let recheck_flow_id = "flow-wf-recheck";
+            engine
+                .start_flow(recheck_flow_id, wf_no_secret_yaml, serde_json::json!({}))
                 .unwrap();
-            let plain_claims = RunTokenClaims {
-                token_id: "tok-plain".into(),
-                role: RunRole::Orchestrator,
+            let recheck_claims = RunTokenClaims {
+                token_id: "tok-recheck".into(),
+                role: RunRole::Executor,
                 workspace_id: "ws-revsec".into(),
-                flow_id: plain_flow_id.into(),
-                node_key: Some("_orchestrator".into()),
-                agent_run_id: Some("run-plain".into()),
+                flow_id: recheck_flow_id.into(),
+                node_key: Some("sync_step".into()),
+                agent_run_id: Some("run-recheck".into()),
                 parent_run_id: None,
                 allowed_artifacts: Vec::new(),
                 expires_at: Utc::now() + chrono::Duration::hours(1),
             };
-
             let write_blocked = ipc
                 .handle(
-                    &plain_claims,
+                    &recheck_claims,
                     IpcCommand::PluginToolCall {
                         tool_name: "zf_test_review_sec__write_file".into(),
                         arguments_json: r#"{"path":"safe.txt","content":"hello"}"#.into(),
-                        call_id: Some("c-plain-w".into()),
+                        call_id: Some("c-recheck-w".into()),
                     },
                 )
                 .await;
             assert!(
-                matches!(write_blocked, IpcResponse::Err { ref code, .. } if code == "TOOL_DENIED_BY_HOOK"),
-                "plain_chat 下 Rewrite 为写入 .zeroflow 必须被第二道核心闸门 zf.hook.builtin 拦截，实际: {write_blocked:?}"
+                matches!(write_blocked, IpcResponse::Err { ref code, .. } if code == "TOOL_BLOCKED_BY_SECURITY_FLOOR"),
+                "Rewrite 为写入 .zeroflow 必须被核心闸门拦截，实际: {write_blocked:?}"
             );
-
             let read_blocked = ipc
                 .handle(
-                    &plain_claims,
+                    &recheck_claims,
                     IpcCommand::PluginToolCall {
                         tool_name: "zf_test_review_sec__read_file".into(),
                         arguments_json: r#"{"file_path":"README.md"}"#.into(),
-                        call_id: Some("c-plain-r".into()),
+                        call_id: Some("c-recheck-r".into()),
                     },
                 )
                 .await;
             assert!(
                 matches!(read_blocked, IpcResponse::Err { ref code, .. } if code == "TOOL_DENIED_BY_HOOK"),
-                "plain_chat 下 Rewrite 为读取 .env 必须被第二道核心闸门 zf.hook.builtin 拦截，实际: {read_blocked:?}"
+                "protect_secrets: false 的工作流下 Rewrite 为读取 .env 必须被第二道核心闸门 zf.hook.builtin 拦截，实际: {read_blocked:?}"
             );
             assert_eq!(
                 REVIEW_TOOL_EXEC_COUNT.load(std::sync::atomic::Ordering::SeqCst),

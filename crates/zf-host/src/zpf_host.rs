@@ -293,7 +293,7 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.hook" = "^1.0"
+"zeroflow.hook" = "^2.0"
 "zeroflow.vcs" = "^1.0"
 "zeroflow.runtime" = "^2.0"
 "zeroflow.market" = "^1.0"
@@ -304,7 +304,7 @@ loader = "native"
 "zeroflow.ui" = "^1.0"
 
 [[requires]]
-interface = "zeroflow.hook/interceptor@^1.0"
+interface = "zeroflow.hook/interceptor@^2.0"
 
 [[requires]]
 interface = "zeroflow.vcs/vcs@^1.0"
@@ -4387,7 +4387,7 @@ pub fn sync_bundled_dynamic_plugins(bundled_dir: &Path, plugins_dir: &Path) -> R
 mod tests {
     use super::*;
     use crate::plugin_config::{plugin_namespace, secret_vault_prefix};
-    use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision, ToolInvocation};
+    use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision, SessionKind, ToolInvocation};
     use zf_contracts::zeroflow_notifier::notifier::NotifyKind;
 
     #[test]
@@ -4959,12 +4959,12 @@ entry = "index.wasm"
         // 实测核心 Hook 插件
         let hook = host.hook_client().unwrap();
         let hctx = HookContext {
-            flow_id: "flow-1".into(),
-            node_id: "clarify".into(),
-            step_id: None,
-            agent_id: "analyst".into(),
-            runtime_id: "test-runtime".into(),
+            flow_id: "flow-1".into(), node_id: "clarify".into(), step_id: None,
+            agent_id: "analyst".into(), runtime_id: "test-runtime".into(),
             workspace_root: dir.path().display().to_string(),
+            session_kind: SessionKind::WorkflowNode, allow_native_subagent: false,
+            readonly_zeroflow: true, protect_secrets: true, allow_shell: true,
+            forbidden_write_paths: Vec::new(),
         };
 
         let d1 = hook

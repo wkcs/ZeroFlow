@@ -19,7 +19,7 @@ use zf_contracts::model::{
     ThreadStatus,
 };
 use zf_contracts::zeroflow_checker::checker::{ArtifactKind, CheckRequest, Severity};
-use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision, ToolInvocation};
+use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision, SessionKind, ToolInvocation};
 use zf_contracts::zeroflow_notifier::notifier::{Notification, NotifyKind};
 use zf_engine::{
     DeciderError, EngineError, EngineIpcHandler, RegisterArtifactParams, WorkflowEngine,
@@ -111,6 +111,12 @@ nodes:
         agent_id: "analyst".into(),
         runtime_id: "claude-code".into(),
         workspace_root: dir.path().display().to_string(),
+        session_kind: SessionKind::WorkflowNode,
+        allow_native_subagent: false,
+        readonly_zeroflow: true,
+        protect_secrets: true,
+        allow_shell: true,
+        forbidden_write_paths: Vec::new(),
     };
 
     // Threat 1a: 写入/重定向 .zeroflow 拦截；只读 cat 放行

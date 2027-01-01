@@ -1906,7 +1906,7 @@ impl EngineIpcHandler {
         }
     }
 
-    fn resolve_caller_capabilities(
+    pub fn resolve_caller_capabilities(
         &self,
         claims: &RunTokenClaims,
     ) -> (bool, zf_contracts::agent::ResolvedCapabilityProfile) {
