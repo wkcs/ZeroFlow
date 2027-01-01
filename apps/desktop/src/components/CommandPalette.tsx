@@ -7,6 +7,7 @@ import {
   Blocks,
   CheckSquare,
   FolderPlus,
+  GitBranch,
   HeartPulse,
   Info,
   Play,
@@ -132,6 +133,15 @@ export function CommandPalette({
         onSelect: () => (onOpenOpsSection ? onOpenOpsSection("usage") : onNavigateTab("ops")),
       },
       {
+        id: "nav-worktrees",
+        group: t("cmdk.groupViews"),
+        title: t("cmdk.worktreePoolTitle"),
+        subtitle: t("cmdk.worktreePoolSub"),
+        icon: <GitBranch size={14} strokeWidth={1.5} />,
+        keywords: "worktree git branch pool merge cleanup 工作树 分支 总池 清理 合入",
+        onSelect: () => (onOpenOpsSection ? onOpenOpsSection("worktrees") : onNavigateTab("ops")),
+      },
+      {
         id: "nav-studio",
         group: t("cmdk.groupViews"),
         title: t("nav.studio"),
@@ -167,6 +177,16 @@ export function CommandPalette({
         keywords: "usage token cost log scan settings 用量 统计 日志 扫描 设置",
         onSelect: () =>
           onOpenSettingsSection ? onOpenSettingsSection("usage") : onOpenSettings(),
+      },
+      {
+        id: "settings-worktree",
+        group: t("cmdk.groupViews"),
+        title: t("cmdk.settingsWorktreeTitle"),
+        subtitle: t("cmdk.settingsWorktreeSub"),
+        icon: <GitBranch size={14} strokeWidth={1.5} />,
+        keywords: "worktree git branch root external settings 工作树 分支 根目录 外部 设置",
+        onSelect: () =>
+          onOpenSettingsSection ? onOpenSettingsSection("worktree") : onOpenSettings(),
       },
       {
         id: "settings-notifications",

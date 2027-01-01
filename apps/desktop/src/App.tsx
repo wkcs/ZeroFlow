@@ -16,6 +16,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  GitBranch,
   HeartPulse,
   MessageSquare,
   MessageSquarePlus,
@@ -72,7 +73,15 @@ import {
 import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { FlowEdgeMarkerDefs } from "./components/studio/FlowEdgeMarkerDefs";
-import { WorkspaceConfigModal } from "./components/WorkspaceConfigModal";
+import {
+  WorkspaceConfigModal,
+  type WorkspaceConfigTab,
+} from "./components/WorkspaceConfigModal";
+import {
+  RemoveWorktreeDialog,
+  type RemoveWorktreeTarget,
+} from "./components/worktree/RemoveWorktreeDialog";
+import { WorktreeLaunchPicker } from "./components/worktree/WorktreeLaunchPicker";
 import {
   FlowLaunchForm,
   applyOrchestrationModeOverride,
@@ -129,6 +138,7 @@ import type {
   PluginDescriptor,
   RemoteConnectionStatus,
   RuntimeView,
+  SessionWorktreeLaunchOption,
   SharedMcpServer,
   SharedSkill,
   WindowContext,
@@ -244,6 +254,39 @@ function statusDotClass(status: string): string | null {
     default:
       return null;
   }
+}
+
+/** 缩短侧栏会话行中的 Worktree 分支名展示，完整分支与路径通过 tooltip 展示 */
+function shortenWorktreeBranch(branch: string, maxLen = 22): string {
+  const clean = branch.trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+/** 从工作流启动表单输入中提取首个可读描述，用于新建 Worktree 分支模板实时预览 */
+function extractLaunchHintText(inputs: Record<string, unknown>): string {
+  const preferredKeys = [
+    "task",
+    "requirement",
+    "prompt",
+    "goal",
+    "title",
+    "description",
+    "topic",
+    "issue",
+  ];
+  for (const key of preferredKeys) {
+    const val = inputs[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  for (const val of Object.values(inputs)) {
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return "";
 }
 
 export function App() {
@@ -431,10 +474,14 @@ export function App() {
   // Project Modals
   const [wsModalOpen, setWsModalOpen] = useState(false);
   const [configWsTarget, setConfigWsTarget] = useState<WorkspaceRecord | null>(null);
+  const [configWsInitialTab, setConfigWsInitialTab] =
+    useState<WorkspaceConfigTab>("general");
+  // 项目 Worktree 配置保存后递增，促使新建会话选择器实时刷新配置摘要与模板预览
+  const [worktreeConfigRevision, setWorktreeConfigRevision] = useState(0);
   const [newWsName, setNewWsName] = useState("");
   const [newWsPath, setNewWsPath] = useState("");
 
-  // New Session Modal (v4.0 动态解析 inputs Schema)
+  // New Session Modal (v4.0 动态解析 inputs Schema + 会话级 Worktree 选择)
   const [newSessionWsId, setNewSessionWsId] = useState<string | null>(null);
   const [selectedMarketKey, setSelectedMarketKey] = useState("");
   const [newSessionYaml, setNewSessionYaml] = useState<string | null>(null);
@@ -446,6 +493,20 @@ export function App() {
   const [creatingSession, setCreatingSession] = useState(false);
   // 新建会话模式：`workflow` 选择市场工作流资产；`chat` 为非工作流模式的普通对话（直接透传原生 Runtime）
   const [newSessionMode, setNewSessionMode] = useState<"workflow" | "chat">("workflow");
+  const [newSessionWorktree, setNewSessionWorktree] =
+    useState<SessionWorktreeLaunchOption>({ mode: "main" });
+
+  // 全局共享的 Worktree 删除前安全体检弹窗目标（归档/删除会话联动触发）
+  const [removeWorktreeTarget, setRemoveWorktreeTarget] =
+    useState<RemoveWorktreeTarget | null>(null);
+
+  const openWorkspaceConfig = useCallback(
+    (ws: WorkspaceRecord, initialTab: WorkspaceConfigTab = "general") => {
+      setConfigWsInitialTab(initialTab);
+      setConfigWsTarget(ws);
+    },
+    []
+  );
 
   // Delete Session Confirmation Modal
   const [deleteFlowTarget, setDeleteFlowTarget] = useState<{
@@ -1023,6 +1084,24 @@ export function App() {
       void refreshFlowOverviews();
     }).then((fn) => cleanups.push(fn));
 
+    // 订阅 Worktree 变更与 Setup 更新事件，实时同步侧栏分支微标与会话工作树状态
+    void subscribeTauriEvent("zeroflow://worktree-updated", () => {
+      if (!active) return;
+      void api.listWorkspaces().then((wsList) => {
+        if (!active) return;
+        void refreshAllProjectFlows(wsList);
+      });
+      void refreshFlowOverviews();
+    }).then((fn) => cleanups.push(fn));
+
+    void subscribeTauriEvent("zeroflow://worktree-setup-updated", () => {
+      if (!active) return;
+      void api.listWorkspaces().then((wsList) => {
+        if (!active) return;
+        void refreshAllProjectFlows(wsList);
+      });
+    }).then((fn) => cleanups.push(fn));
+
     // 顶层全局订阅流式增量：切换会话或页面期间后台会话的实时内容持续累积到 flowSessionStore
     let pendingDeltas: AgentStreamDeltaPayload[] = [];
     let deltaRafId: number | null = null;
@@ -1208,9 +1287,16 @@ export function App() {
     targetWsId: string,
     yamlStr: string,
     inputs: Record<string, unknown>,
-    flowId?: string
+    flowId?: string,
+    worktree?: SessionWorktreeLaunchOption | null
   ) => {
-    const created = await api.startFlow(targetWsId, yamlStr, inputs, flowId);
+    const created = await api.startFlow(
+      targetWsId,
+      yamlStr,
+      inputs,
+      flowId,
+      worktree ?? null
+    );
     await refreshProjectFlows(targetWsId);
     void refreshFlowOverviews();
     setActiveWsId(targetWsId);
@@ -1225,14 +1311,19 @@ export function App() {
     version: string,
     inputs: Record<string, unknown>,
     flowId?: string,
-    orchestrationModeOverride?: string
+    orchestrationModeOverride?: string,
+    worktree?: SessionWorktreeLaunchOption | null
   ) => {
     const rawYaml = await api.marketGetYaml(marketId, version);
     const yamlStr = applyOrchestrationModeOverride(rawYaml, orchestrationModeOverride);
-    await handleStartFromYaml(targetWsId, yamlStr, inputs, flowId);
+    await handleStartFromYaml(targetWsId, yamlStr, inputs, flowId, worktree ?? null);
   };
 
-  const openNewSessionModal = (wsId: string, mode: "workflow" | "chat" = "workflow") => {
+  const openNewSessionModal = (
+    wsId: string,
+    mode: "workflow" | "chat" = "workflow",
+    presetWorktree?: SessionWorktreeLaunchOption
+  ) => {
     runWithStudioGuard(() => {
       if (
         sortedMarketEntries.length > 0 &&
@@ -1242,6 +1333,7 @@ export function App() {
       }
       setNewSessionInvalidKeys([]);
       setNewSessionMode(mode);
+      setNewSessionWorktree(presetWorktree ?? { mode: "main" });
       setNewSessionWsId(wsId);
     });
   };
@@ -1256,6 +1348,10 @@ export function App() {
       toast.warn("工作流配置加载中，请稍候再试");
       return;
     }
+    if (newSessionWorktree.mode === "existing" && !newSessionWorktree.existing_path) {
+      toast.warn("请选择要复用的已有 Worktree，或切换为新建 Worktree");
+      return;
+    }
     const fields = extractWorkflowInputs(newSessionYaml);
     const missing = findMissingRequiredInputs(fields, newSessionInputs);
     if (missing.length > 0) {
@@ -1266,19 +1362,29 @@ export function App() {
     setCreatingSession(true);
     try {
       const inputs = serializeLaunchInputs(fields, newSessionInputs);
+      const launchHint = extractLaunchHintText(newSessionInputs);
+      const worktreeOption: SessionWorktreeLaunchOption =
+        newSessionWorktree.mode === "new"
+          ? {
+              ...newSessionWorktree,
+              hint_text: newSessionWorktree.hint_text || launchHint || null,
+            }
+          : newSessionWorktree;
       await handleStartFromMarket(
         newSessionWsId,
         chosenEntry.id,
         chosenEntry.version,
         inputs,
         customFlowId.trim() || undefined,
-        newSessionOrchMode || undefined
+        newSessionOrchMode || undefined,
+        worktreeOption
       );
       setNewSessionWsId(null);
       setNewSessionInputs({});
       setNewSessionInvalidKeys([]);
       setCustomFlowId("");
       setNewSessionOrchMode("");
+      setNewSessionWorktree({ mode: "main" });
       toast.ok("已启动工程工作流");
     } catch (e) {
       toast.err(String(e));
@@ -1287,12 +1393,24 @@ export function App() {
     }
   };
 
-  // 创建非工作流模式的普通对话会话：不选择工作流资产，也不预选运行时/模型（由对话输入框按需选择），直接进入空会话
-  const handleCreatePlainChat = async (wsId: string) => {
+  // 创建非工作流模式的普通对话会话：支持可选 Worktree 隔离目录，运行时与模型在对话输入框按需选择
+  const handleCreatePlainChat = async (
+    wsId: string,
+    worktreeOption?: SessionWorktreeLaunchOption | null
+  ) => {
     if (!wsId) return;
+    if (worktreeOption?.mode === "existing" && !worktreeOption.existing_path) {
+      toast.warn("请选择要复用的已有 Worktree，或切换为新建 Worktree");
+      return;
+    }
     setCreatingSession(true);
     try {
-      const created = await api.startPlainChat(wsId);
+      const created = await api.startPlainChat(
+        wsId,
+        undefined,
+        undefined,
+        worktreeOption ?? null
+      );
       await refreshProjectFlows(wsId);
       void refreshFlowOverviews();
       setActiveWsId(wsId);
@@ -1300,6 +1418,7 @@ export function App() {
       setCollapsedProjects((prev) => ({ ...prev, [wsId]: false }));
       setTab("flow");
       setNewSessionWsId(null);
+      setNewSessionWorktree({ mode: "main" });
       toast.ok("已创建普通对话");
     } catch (e) {
       toast.err(String(e));
@@ -1308,16 +1427,60 @@ export function App() {
     }
   };
 
+  /**
+   * 会话归档或删除后，若其绑定了独立活跃 Worktree：
+   * - 检查同项目是否还有其他会话共用同一路径；有则温和提示自动保留
+   * - 无其他会话共用时，拉起全局安全删除体检弹窗，由用户明确决定是否移除目录与分支
+   */
+  const promptWorktreeCleanupAfterSessionAction = useCallback(
+    (
+      wsId: string,
+      flow: FlowRecord,
+      actionLabel: "归档" | "删除",
+      latestProjectFlows: FlowRecord[]
+    ) => {
+      if (!flow.worktree_path || flow.worktree_state === "removed") return;
+      const otherShared = latestProjectFlows.filter((f) => {
+        if (f.flow_id === flow.flow_id) return false;
+        if (f.worktree_path !== flow.worktree_path) return false;
+        if (f.worktree_state === "removed") return false;
+        // 归档操作仅将未归档的其他会话视为仍在活跃使用该工作树
+        if (actionLabel === "归档" && f.status === "archived") return false;
+        return true;
+      });
+      if (otherShared.length > 0) {
+        toast.info(
+          `该 Worktree 仍被 ${otherShared.length} 个其他会话使用，已自动保留`,
+          3200
+        );
+        return;
+      }
+      setRemoveWorktreeTarget({
+        workspaceId: wsId,
+        worktreePath: flow.worktree_path,
+        branch: flow.worktree_branch ?? undefined,
+        title: `${actionLabel}会话后的 Worktree 清理`,
+        description: `会话「${getSessionDisplayTitle(flow)}」已${actionLabel}，可确认是否一并清理绑定的独立 Worktree`,
+        excludeFlowId: flow.flow_id,
+      });
+    },
+    []
+  );
+
   const handleToggleArchiveSession = async (wsId: string, flow: FlowRecord) => {
     try {
-      if (flow.status === "archived") {
-        await api.unarchiveFlow(wsId, flow.flow_id);
-        toast.ok("已取消归档");
-      } else {
+      const archiving = flow.status !== "archived";
+      if (archiving) {
         await api.archiveFlow(wsId, flow.flow_id);
         toast.ok("已归档会话");
+      } else {
+        await api.unarchiveFlow(wsId, flow.flow_id);
+        toast.ok("已取消归档");
       }
-      await refreshProjectFlows(wsId);
+      const updated = await refreshProjectFlows(wsId);
+      if (archiving) {
+        promptWorktreeCleanupAfterSessionAction(wsId, flow, "归档", updated);
+      }
     } catch (e) {
       toast.err(String(e));
     }
@@ -1338,6 +1501,7 @@ export function App() {
       }
       closeDeleteFlowModal();
       toast.ok("已删除会话");
+      promptWorktreeCleanupAfterSessionAction(workspaceId, flow, "删除", updated);
     } catch (e) {
       toast.err(String(e));
       closeDeleteFlowModal();
@@ -1536,7 +1700,7 @@ export function App() {
               id: "project:config",
               label: t("ctx.projectConfig"),
               icon: <Settings2 size={13} strokeWidth={1.5} />,
-              onSelect: () => setConfigWsTarget(ws),
+              onSelect: () => openWorkspaceConfig(ws, "general"),
             },
             {
               id: "project:copy-path",
@@ -2034,7 +2198,8 @@ export function App() {
                     return (
                       title.includes(filterNeedle) ||
                       f.workflow_name.toLowerCase().includes(filterNeedle) ||
-                      f.flow_id.toLowerCase().includes(filterNeedle)
+                      f.flow_id.toLowerCase().includes(filterNeedle) ||
+                      (f.worktree_branch ?? "").toLowerCase().includes(filterNeedle)
                     );
                   });
 
@@ -2124,7 +2289,7 @@ export function App() {
                             aria-label={`配置项目 ${ws.name}`}
                             onClick={(e) => {
                               e.stopPropagation();
-                              setConfigWsTarget(ws);
+                              openWorkspaceConfig(ws, "general");
                             }}
                           >
                             <Settings2 size={12} />
@@ -2183,11 +2348,28 @@ export function App() {
                                 // 普通对话会话：空闲时用对话图标代替工作流状态点，正在生成时仍展示运行中状态点
                                 const plainChatIdle =
                                   isPlainChatFlow(flow) && displayStatus !== "running";
+                                const hasActiveWorktree = Boolean(
+                                  flow.worktree_branch && flow.worktree_state !== "removed"
+                                );
+                                const wtState = flow.worktree_state ?? null;
+                                const wtTooltip = hasActiveWorktree
+                                  ? `\nWorktree：${flow.worktree_branch}${
+                                      flow.worktree_path ? ` (${flow.worktree_path})` : ""
+                                    }${
+                                      wtState === "missing"
+                                        ? " · 目录缺失"
+                                        : wtState === "setup_failed"
+                                        ? " · Setup 失败"
+                                        : wtState === "preparing"
+                                        ? " · 初始化中"
+                                        : ""
+                                    }`
+                                  : "";
 
                                 return (
                                   <div
                                     key={flow.flow_id}
-                                    className={`zf-session-row ${isSelected ? "is-active" : ""} ${isArchived ? "is-archived" : ""}`.trim()}
+                                    className={`zf-session-row ${isSelected ? "is-active" : ""} ${isArchived ? "is-archived" : ""} ${hasActiveWorktree ? "has-worktree" : ""}`.trim()}
                                     onContextMenu={(e) =>
                                       attachSessionContextMenu(
                                         e,
@@ -2204,8 +2386,8 @@ export function App() {
                                       className="zf-session-row-main"
                                       title={
                                         isPlainChatFlow(flow)
-                                          ? `${title} · 普通对话 (${flow.flow_id})${plainChatIdle ? "" : ` · ${displayStatus}`}`
-                                          : `${title}\n${flow.workflow_name} (${flow.flow_id}) · ${displayStatus}`
+                                          ? `${title} · 普通对话 (${flow.flow_id})${plainChatIdle ? "" : ` · ${displayStatus}`}${wtTooltip}`
+                                          : `${title}\n${flow.workflow_name} (${flow.flow_id}) · ${displayStatus}${wtTooltip}`
                                       }
                                       onClick={() => {
                                         runWithStudioGuard(() => {
@@ -2230,7 +2412,42 @@ export function App() {
                                           />
                                         )
                                       )}
-                                      <span className="zf-session-title">{title}</span>
+                                      <span className="zf-session-main-text">
+                                        <span className="zf-session-title">{title}</span>
+                                        {hasActiveWorktree && flow.worktree_branch && (
+                                          <span
+                                            className={`zf-wt-sidebar-tag ${
+                                              wtState === "missing"
+                                                ? "is-missing"
+                                                : wtState === "setup_failed"
+                                                ? "is-warn"
+                                                : ""
+                                            }`.trim()}
+                                            title={`分支：${flow.worktree_branch}${
+                                              flow.worktree_path ? `\n路径：${flow.worktree_path}` : ""
+                                            }`}
+                                          >
+                                            <GitBranch
+                                              size={11}
+                                              strokeWidth={1.5}
+                                              className="zf-wt-sidebar-icon"
+                                              aria-hidden="true"
+                                            />
+                                            <span className="zf-wt-sidebar-branch">
+                                              {shortenWorktreeBranch(flow.worktree_branch)}
+                                            </span>
+                                            {(wtState === "missing" ||
+                                              wtState === "setup_failed") && (
+                                              <span
+                                                className={`zf-wt-sidebar-state-dot ${
+                                                  wtState === "missing" ? "is-err" : "is-warn"
+                                                }`}
+                                                aria-hidden="true"
+                                              />
+                                            )}
+                                          </span>
+                                        )}
+                                      </span>
                                     </button>
 
                                     <span className="zf-session-time zf-tabular">{relTime}</span>
@@ -2456,6 +2673,10 @@ export function App() {
               }}
                 onOpenSettings={() => openSettings("runtimes")}
                 onAgentsUpdated={setAgents}
+                onWorktreeChanged={() => {
+                  void refreshProjectFlows(effectiveFlowWsId);
+                  void refreshFlowOverviews();
+                }}
                 onFlowForked={(forkedFlow) => {
                   void (async () => {
                     await refreshProjectFlows(forkedFlow.workspace_id);
@@ -2510,6 +2731,10 @@ export function App() {
                 isVisible={tab === "flow"}
                 onOpenSettings={() => openSettings("runtimes")}
                 onOpenApprovals={() => runWithStudioGuard(() => setTab("approvals"))}
+                onWorktreeChanged={() => {
+                  void refreshProjectFlows(effectiveFlowWsId);
+                  void refreshFlowOverviews();
+                }}
               />
             </div>
           )}
@@ -2618,6 +2843,15 @@ export function App() {
               flowOverviews={flowOverviews}
               runtimeConfigs={runtimeConfigs}
               onOpenUsageSettings={() => openSettings("usage")}
+              onStartSessionInWorktree={(wsId, worktreePath, branch) => {
+                setActiveWsId(wsId);
+                openNewSessionModal(wsId, "workflow", {
+                  mode: "existing",
+                  existing_path: worktreePath,
+                  branch_name: branch,
+                });
+              }}
+              onOpenProjectWorktreeConfig={(ws) => openWorkspaceConfig(ws, "worktree")}
               onJumpToFlowNode={(wsId, flowId, nodeKey) => {
                 setActiveWsId(wsId);
                 setActiveFlowId(flowId);
@@ -2838,7 +3072,7 @@ export function App() {
         </Field>
       </Modal>
 
-      {/* 新建会话 Modal：工作流会话（选择市场工作流资产）或普通对话（直接透传原生 Runtime） */}
+      {/* 新建会话 Modal：工作流会话（选择市场工作流资产）或普通对话（直接透传原生 Runtime），共用 Worktree 选择器 */}
       <Modal
         open={newSessionWsId !== null}
         onClose={() => setNewSessionWsId(null)}
@@ -2847,6 +3081,7 @@ export function App() {
             ? `${newSessionMode === "chat" ? "新建普通对话" : "新建会话"} · ${newSessionWs.name}`
             : "新建会话"
         }
+        size="md"
         footer={
           <>
             <Button variant="ghost" onClick={() => setNewSessionWsId(null)}>
@@ -2861,63 +3096,87 @@ export function App() {
               }
               onClick={() =>
                 void (newSessionMode === "chat"
-                  ? newSessionWsId && handleCreatePlainChat(newSessionWsId)
+                  ? newSessionWsId && handleCreatePlainChat(newSessionWsId, newSessionWorktree)
                   : handleCreateSession())
               }
             >
-              <Play size={14} strokeWidth={1.5} /> {creatingSession ? "创建中..." : "创建"}
+              <Play size={14} strokeWidth={1.5} /> {creatingSession ? "创建中…" : "创建"}
             </Button>
           </>
         }
       >
-        <SegmentedControl
-          size="sm"
-          value={newSessionMode}
-          onChange={setNewSessionMode}
-          options={[
-            { value: "workflow", label: "工作流会话" },
-            { value: "chat", label: "普通对话" },
-          ]}
-        />
-        {newSessionMode === "chat" ? (
-          <NoticeBanner tone="info" icon={<MessageSquare size={14} strokeWidth={1.5} />}>
-            普通对话不编排工作流，直接使用运行时的开发能力在当前项目目录中工作，并自动接入 ZeroFlow 统一提问与权限审批（禁用原生提问，内置 `zeroflow-ui` MCP 与 `zf` 工具）；运行时与模型在对话输入框中按需选择，创建后即可直接开始对话。
-          </NoticeBanner>
-        ) : (
-          <>
-            <Field label="工作流资产">
-              <Select
-                value={selectedMarketKey}
-                onChange={(e) => setSelectedMarketKey(e.target.value)}
-              >
-                {sortedMarketEntries.map((m) => {
-                  const matchedWf = assetCatalog.workflows.find(
-                    (w) => w.entry_key === marketOptionKey(m) || (w.plugin_id === m.id && w.version === m.version)
-                  );
-                  const labelId = matchedWf?.id ?? m.id;
-                  return (
-                    <option key={marketOptionKey(m)} value={marketOptionKey(m)}>
-                      {m.name} ({labelId}@{m.version})
-                    </option>
-                  );
-                })}
-              </Select>
-            </Field>
-            <FlowLaunchForm
-              workflowYaml={newSessionYaml}
-              values={newSessionInputs}
-              onChangeValues={(next) => {
-                setNewSessionInputs(next);
-                if (newSessionInvalidKeys.length > 0) setNewSessionInvalidKeys([]);
-              }}
-              invalidKeys={newSessionInvalidKeys}
-              customFlowId={customFlowId}
-              onChangeCustomFlowId={setCustomFlowId}
-              orchestrationMode={newSessionOrchMode}
-              onChangeOrchestrationMode={setNewSessionOrchMode}
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <SegmentedControl
+            size="sm"
+            value={newSessionMode}
+            onChange={setNewSessionMode}
+            options={[
+              { value: "workflow", label: "工作流会话" },
+              { value: "chat", label: "普通对话" },
+            ]}
+          />
+
+          {newSessionWsId && (
+            <WorktreeLaunchPicker
+              key={`${newSessionWsId}:${worktreeConfigRevision}`}
+              workspaceId={newSessionWsId}
+              value={newSessionWorktree}
+              onChange={setNewSessionWorktree}
+              hintText={
+                newSessionMode === "workflow"
+                  ? extractLaunchHintText(newSessionInputs)
+                  : undefined
+              }
+              onOpenProjectWorktreeConfig={
+                newSessionWs
+                  ? () => openWorkspaceConfig(newSessionWs, "worktree")
+                  : undefined
+              }
             />
-          </>
-        )}
+          )}
+
+          {newSessionMode === "chat" ? (
+            <NoticeBanner tone="info" icon={<MessageSquare size={14} strokeWidth={1.5} />}>
+              普通对话不编排工作流，直接使用运行时的开发能力在选定工作目录中工作，并自动接入 ZeroFlow 统一提问与权限审批（禁用原生提问，内置 `zeroflow-ui` MCP 与 `zf` 工具）；运行时与模型在对话输入框中按需选择，创建后即可直接开始对话。
+            </NoticeBanner>
+          ) : (
+            <>
+              <Field label="工作流资产">
+                <Select
+                  value={selectedMarketKey}
+                  onChange={(e) => setSelectedMarketKey(e.target.value)}
+                >
+                  {sortedMarketEntries.map((m) => {
+                    const matchedWf = assetCatalog.workflows.find(
+                      (w) =>
+                        w.entry_key === marketOptionKey(m) ||
+                        (w.plugin_id === m.id && w.version === m.version)
+                    );
+                    const labelId = matchedWf?.id ?? m.id;
+                    return (
+                      <option key={marketOptionKey(m)} value={marketOptionKey(m)}>
+                        {m.name} ({labelId}@{m.version})
+                      </option>
+                    );
+                  })}
+                </Select>
+              </Field>
+              <FlowLaunchForm
+                workflowYaml={newSessionYaml}
+                values={newSessionInputs}
+                onChangeValues={(next) => {
+                  setNewSessionInputs(next);
+                  if (newSessionInvalidKeys.length > 0) setNewSessionInvalidKeys([]);
+                }}
+                invalidKeys={newSessionInvalidKeys}
+                customFlowId={customFlowId}
+                onChangeCustomFlowId={setCustomFlowId}
+                orchestrationMode={newSessionOrchMode}
+                onChangeOrchestrationMode={setNewSessionOrchMode}
+              />
+            </>
+          )}
+        </div>
       </Modal>
 
       {/* 删除会话确认 Modal（运行中的工作流需二次确认） */}
@@ -3047,12 +3306,27 @@ export function App() {
       <WorkspaceConfigModal
         open={configWsTarget !== null}
         workspace={configWsTarget}
+        initialTab={configWsInitialTab}
         sharedSkills={sharedSkills}
         sharedMcps={sharedMcps}
         onClose={() => setConfigWsTarget(null)}
         onSaved={(updated) => {
           setWorkspaces((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
+          setWorktreeConfigRevision((prev) => prev + 1);
           toast.ok(`已保存项目「${updated.name}」配置`);
+        }}
+      />
+
+      {/* 全局共享 Worktree 安全删除体检弹窗（会话归档/删除联动） */}
+      <RemoveWorktreeDialog
+        open={removeWorktreeTarget !== null}
+        target={removeWorktreeTarget}
+        onClose={() => setRemoveWorktreeTarget(null)}
+        onRemoved={() => {
+          if (removeWorktreeTarget) {
+            void refreshProjectFlows(removeWorktreeTarget.workspaceId);
+          }
+          void refreshFlowOverviews();
         }}
       />
 

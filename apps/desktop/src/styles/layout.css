@@ -14651,3 +14651,395 @@
     width: 100%;
   }
 }
+
+/* ==========================================================================
+   Worktree 生命周期管理全站样式（.zf-wt-* 与侧栏分支微标）
+   全令牌驱动 · 4px 栅格 · 亮/暗双模式自适应 · 最小 11px · 零硬编码色值
+   ========================================================================== */
+
+/* --- 侧栏会话行 Worktree 分支微标（零状态点重叠、克制低饱和） --- */
+.zf-session-main-text {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+}
+
+.zf-session-main-text .zf-session-title {
+  flex: 0 0 auto;
+  width: 100%;
+  line-height: 1.35;
+}
+
+.zf-session-row.has-worktree {
+  height: auto;
+  min-height: 44px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  align-items: flex-start;
+}
+
+.zf-session-row.has-worktree .zf-session-row-main {
+  height: auto;
+  min-height: 32px;
+  align-items: flex-start;
+}
+
+.zf-session-row.has-worktree .zf-session-dot {
+  margin-top: 6px;
+}
+
+.zf-session-row.has-worktree .zf-session-kind-icon {
+  margin-top: 3px;
+}
+
+.zf-session-row.has-worktree .zf-session-time,
+.zf-session-row.has-worktree .zf-session-row-actions {
+  margin-top: 2px;
+}
+
+.zf-wt-sidebar-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding-left: 1px;
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  line-height: 1.25;
+  color: var(--zf-text-muted);
+}
+
+.zf-wt-sidebar-tag.is-warn {
+  color: var(--zf-warn-fg);
+}
+
+.zf-wt-sidebar-tag.is-missing {
+  color: var(--zf-err-fg);
+}
+
+.zf-wt-sidebar-icon {
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.zf-wt-sidebar-branch {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-wt-sidebar-state-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: var(--zf-radius-pill);
+  flex-shrink: 0;
+}
+
+.zf-wt-sidebar-state-dot.is-warn {
+  background-color: var(--zf-warn);
+}
+
+.zf-wt-sidebar-state-dot.is-err {
+  background-color: var(--zf-err);
+}
+
+/* --- 会话头部 Worktree 芯片与详情 Popover --- */
+.zf-wt-header-chip {
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-wt-header-chip:hover {
+  background-color: var(--zf-bg-hover);
+  border-color: var(--zf-border-default);
+  color: var(--zf-text-primary);
+}
+
+.zf-wt-header-chip.is-open {
+  border-color: var(--zf-border-default);
+  color: var(--zf-text-primary);
+}
+
+.zf-wt-header-chip:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: 1px;
+}
+
+.zf-wt-header-popover {
+  overscroll-behavior: contain;
+}
+
+/* --- 会话顶部 Worktree 状态横条（preparing / setup_failed / missing） --- */
+.zf-wt-session-banner {
+  padding: 8px 16px 0;
+  flex-shrink: 0;
+}
+
+.zf-wt-setup-log {
+  overscroll-behavior: contain;
+  font-size: var(--zf-text-2xs);
+  line-height: 1.5;
+  padding: 8px 12px;
+  border-radius: var(--zf-radius-sm);
+  background-color: var(--zf-bg-well);
+  color: var(--zf-text-secondary);
+}
+
+/* --- 新建会话 Worktree 启动选择器 --- */
+.zf-wt-launch-picker {
+  width: 100%;
+}
+
+.zf-wt-launch-header {
+  min-height: 28px;
+}
+
+.zf-wt-launch-pane {
+  border: 1px solid var(--zf-border-subtle);
+}
+
+.zf-wt-config-summary {
+  padding-top: 4px;
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-wt-existing-list {
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+.zf-wt-existing-item {
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-wt-existing-item:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: 1px;
+}
+
+/* --- 安全删除体检弹窗 --- */
+.zf-wt-remove-dialog {
+  overscroll-behavior: contain;
+}
+
+.zf-wt-dialog-footer {
+  min-height: 32px;
+}
+
+.zf-wt-recover-box,
+.zf-wt-inspect-summary,
+.zf-wt-bound-warning {
+  width: 100%;
+}
+
+.zf-wt-dirty-preview {
+  max-height: 152px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+@keyframes zf-wt-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 0.92;
+  }
+}
+
+.zf-wt-skeleton {
+  animation: zf-wt-skeleton-pulse 1.4s var(--zf-ease) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zf-wt-skeleton {
+    animation: none;
+  }
+}
+
+/* --- 项目配置弹窗 Worktree 分页与占位符标签 --- */
+.zf-wt-config-tabs {
+  display: flex;
+  align-items: center;
+}
+
+.zf-wt-project-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.zf-wt-template-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.zf-wt-template-tokens {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.zf-wt-template-token-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid var(--zf-border-subtle);
+  background-color: var(--zf-bg-well);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-wt-template-token-btn:hover {
+  background-color: var(--zf-bg-hover);
+  border-color: var(--zf-border-default);
+  color: var(--zf-text-primary);
+}
+
+.zf-wt-template-token-btn:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: 1px;
+}
+
+.zf-wt-template-preview {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  padding: 2px 8px;
+  border-radius: var(--zf-radius-xs);
+  background-color: var(--zf-bg-well);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --- 全局设置「常规 → Worktree」面板 --- */
+.zf-wt-settings-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.zf-wt-settings-loading {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+  text-align: center;
+  padding: 16px 0;
+}
+
+.zf-wt-settings-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.zf-wt-settings-root-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.zf-wt-settings-root-row > :first-child {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.zf-wt-settings-effective {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--zf-radius-md);
+  background-color: var(--zf-bg-well);
+}
+
+.zf-wt-settings-effective-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  color: var(--zf-text-muted);
+  flex-shrink: 0;
+}
+
+.zf-wt-settings-effective-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 200px;
+  justify-content: flex-end;
+}
+
+.zf-wt-settings-effective-path {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+/* --- 运维与度量 → 跨项目 Worktree 总池 --- */
+.zf-wt-pool-pane {
+  width: 100%;
+}
+
+.zf-wt-pool-toolbar {
+  padding: 2px 0;
+}
+
+.zf-wt-pool-empty {
+  width: 100%;
+}
+
+.zf-wt-pool-card {
+  transition: border-color var(--zf-duration-fast) var(--zf-ease),
+    background-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-wt-pool-path-row {
+  padding: 4px 8px;
+  border-radius: var(--zf-radius-xs);
+  background-color: var(--zf-bg-well);
+}
+
+.zf-wt-pool-sessions {
+  padding-top: 2px;
+}
+
+@media (max-width: 680px) {
+  .zf-wt-inspect-metrics {
+    grid-template-columns: 1fr;
+  }
+
+  .zf-wt-settings-effective-value {
+    justify-content: flex-start;
+  }
+}

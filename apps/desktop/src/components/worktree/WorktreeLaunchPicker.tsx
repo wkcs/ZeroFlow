@@ -296,10 +296,12 @@ export function WorktreeLaunchPicker({
         return;
       }
       if (nextMode === "new") {
+        // 从「复用已有」切回「新建」时清空先前选中的复用分支名，避免误填为新分支名
+        const preservedNewBranch = value.mode === "new" ? (value.branch_name ?? null) : null;
         onChange({
           mode: "new",
           base_ref: value.base_ref || effectiveDefaultBase,
-          branch_name: value.branch_name ?? null,
+          branch_name: preservedNewBranch,
           hint_text: hintText ?? value.hint_text ?? null,
         });
         return;

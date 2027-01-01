@@ -571,13 +571,17 @@ export function WorktreePoolPane({
                 className="zf-ops-wt-card zf-wt-pool-card"
               >
                 {/* 第一行：身份、分支基线、状态与右侧动作 */}
-                <div className="zf-ops-health-head">
+                <div
+                  className="zf-ops-health-head zf-wt-pool-card-head"
+                  style={{ flexWrap: "nowrap", alignItems: "flex-start" }}
+                >
                   <div
                     style={{
                       display: "flex",
                       alignItems: "center",
                       gap: 8,
                       flexWrap: "wrap",
+                      flex: "1 1 auto",
                       minWidth: 0,
                     }}
                   >
@@ -613,9 +617,13 @@ export function WorktreePoolPane({
                       <Badge variant="warn">Setup 失败</Badge>
                     )}
                     {isMissing && <Badge variant="err">目录缺失</Badge>}
-                    {!wt.is_main && !isMissing && wt.merged_into_base && wt.ahead_commits === 0 && (
-                      <Badge variant="neutral">已合并</Badge>
-                    )}
+                    {!wt.is_main &&
+                      !isMissing &&
+                      wt.merged_into_base &&
+                      wt.ahead_commits === 0 &&
+                      !boundSessions.some((s) => s.is_running) && (
+                        <Badge variant="neutral">已合并</Badge>
+                      )}
                     {wt.ahead_commits > 0 && (
                       <Badge variant="info" mono className="zf-tabular">
                         +{wt.ahead_commits}
@@ -638,14 +646,14 @@ export function WorktreePoolPane({
                     )}
                   </div>
 
-                  {/* 右侧操作组 */}
+                  {/* 右侧操作组：固定靠右上对齐，不因左侧徽标较多而掉行 */}
                   <div
                     style={{
                       display: "inline-flex",
                       alignItems: "center",
                       gap: 6,
                       flexShrink: 0,
-                      flexWrap: "wrap",
+                      whiteSpace: "nowrap",
                     }}
                   >
                     {wt.is_main ? (

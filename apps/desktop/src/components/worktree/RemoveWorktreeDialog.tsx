@@ -269,7 +269,7 @@ export function RemoveWorktreeDialog({
           <Button variant="secondary" size="sm" disabled={busy} autoFocus onClick={onClose}>
             保留工作树
           </Button>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "nowrap" }}>
             <Button
               variant="outline"
               size="sm"
@@ -277,7 +277,7 @@ export function RemoveWorktreeDialog({
               disabled={busy || needsUnbindAck}
               onClick={() => void handleExecuteRemove("keep", needsForceDir)}
             >
-              仅移除目录（保留分支）
+              仅删目录（留分支）
             </Button>
             <Button
               variant="danger"
@@ -287,7 +287,7 @@ export function RemoveWorktreeDialog({
               onClick={() => void handleExecuteRemove("force_delete", true)}
             >
               <Trash2 size={13} strokeWidth={1.5} />
-              强制移除并删除分支（保留恢复快照）
+              强制删除（含恢复快照）
             </Button>
           </div>
         </div>

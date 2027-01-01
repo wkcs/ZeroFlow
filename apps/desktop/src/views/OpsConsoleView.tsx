@@ -1,22 +1,20 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { OpsAuditEvolutionPane } from "../components/ops/OpsAuditEvolutionPane";
 import { UsageDashboardPane } from "../components/ops/UsageDashboardPane";
+import { WorktreePoolPane } from "../components/ops/WorktreePoolPane";
 import { resolveRuntimeDisplayName } from "../utils/runtimeDisplay";
 import {
   Activity,
-  AlertTriangle,
   ArrowUpRight,
   BarChart3,
   CheckCircle2,
   GitBranch,
-  GitMerge,
   HeartPulse,
   RefreshCw,
   RotateCcw,
   Shield,
   ShieldAlert,
   Square,
-  Trash2,
 } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
 import {
@@ -24,8 +22,6 @@ import {
   Button,
   Card,
   EmptyState,
-  Input,
-  Select,
   Sheet,
   SheetHeader,
   StatusBadge,
@@ -37,7 +33,6 @@ import type {
   RuntimeView,
   WatchdogHealthItem,
   WorkspaceRecord,
-  WorktreeInfo,
 } from "../types";
 
 export type OpsSection = "health" | "usage" | "worktrees" | "audit";
@@ -54,6 +49,10 @@ interface Props {
   onJumpToFlowNode: (workspaceId: string, flowId: string, nodeKey?: string) => void;
   /** 打开设置弹窗并直达「用量统计」分区 */
   onOpenUsageSettings?: () => void;
+  /** 在指定 Worktree 中直接发起新会话（预选复用该工作树） */
+  onStartSessionInWorktree?: (workspaceId: string, worktreePath: string, branch: string) => void;
+  /** 打开指定项目的 Worktree 配置分页 */
+  onOpenProjectWorktreeConfig?: (workspace: WorkspaceRecord) => void;
 }
 
 const AUTONOMY_LABELS: Record<string, { label: string; variant: "neutral" | "info" | "dynamic" }> = {
@@ -79,6 +78,8 @@ export function OpsConsoleView({
   runtimeConfigs,
   onJumpToFlowNode,
   onOpenUsageSettings,
+  onStartSessionInWorktree,
+  onOpenProjectWorktreeConfig,
 }: Props) {
   const [section, setSection] = useState<OpsSection>(initialSection);
 
@@ -86,23 +87,9 @@ export function OpsConsoleView({
   const [healthItems, setHealthItems] = useState<WatchdogHealthItem[]>([]);
   const [loadingHealth, setLoadingHealth] = useState(false);
 
-  // 2. Worktree 状态
-  const [wtWsId, setWtWsId] = useState<string>(activeWorkspaceId ?? workspaces[0]?.id ?? "");
-  const [worktrees, setWorktrees] = useState<WorktreeInfo[]>([]);
-  const [loadingWt, setLoadingWt] = useState(false);
-  const [mergeTargetBranch, setMergeTargetBranch] = useState<string>("main");
-  const [busyWtPath, setBusyWtPath] = useState<string | null>(null);
-
   useEffect(() => {
     setSection(initialSection);
   }, [initialSection, initialSectionNonce]);
-
-  useEffect(() => {
-    // 项目被删除后自动切换到剩余的首个项目，避免继续查询已失效的 workspace
-    if (wtWsId && workspaces.some((w) => w.id === wtWsId)) return;
-    if (workspaces[0]) setWtWsId(workspaces[0].id);
-    else if (wtWsId) setWtWsId("");
-  }, [workspaces, wtWsId]);
 
   const loadHealth = useCallback(async () => {
     setLoadingHealth(true);
@@ -116,79 +103,21 @@ export function OpsConsoleView({
     }
   }, []);
 
-  const loadWorktrees = useCallback(async (wsId: string) => {
-    if (!wsId) {
-      setWorktrees([]);
-      return;
-    }
-    setLoadingWt(true);
-    try {
-      const list = await api.listWorkspaceWorktrees(wsId);
-      setWorktrees(list);
-      const mainWt = list.find((w) => w.is_main);
-      if (mainWt?.branch && mainWt.branch !== "(detached)") {
-        setMergeTargetBranch(mainWt.branch);
-      }
-    } catch (e) {
-      toast.err(`扫描 Git Worktree 失败：${String(e)}`);
-    } finally {
-      setLoadingWt(false);
-    }
-  }, []);
-
   useEffect(() => {
-    if (section === "health") {
+    if (section !== "health") return;
+    void loadHealth();
+    const timer = window.setInterval(() => void loadHealth(), 5000);
+    let unlisten: (() => void) | null = null;
+    void subscribeTauriEvent("zeroflow://flow-updated", () => {
       void loadHealth();
-      const timer = window.setInterval(() => void loadHealth(), 5000);
-      let unlisten: (() => void) | null = null;
-      void subscribeTauriEvent("zeroflow://flow-updated", () => {
-        void loadHealth();
-      }).then((fn) => {
-        unlisten = fn;
-      });
-      return () => {
-        window.clearInterval(timer);
-        unlisten?.();
-      };
-    }
-    if (section === "worktrees" && wtWsId) {
-      void loadWorktrees(wtWsId);
-    }
-  }, [section, wtWsId, loadHealth, loadWorktrees]);
-
-  const handleMergeWorktree = async (wt: WorktreeInfo) => {
-    if (!wtWsId) return;
-    setBusyWtPath(wt.path);
-    try {
-      const res = await api.mergeWorktree(wtWsId, wt.path, mergeTargetBranch || "main");
-      if (res.merged) {
-        toast.ok(res.message);
-      } else {
-        toast.warn(
-          `${res.message}${res.conflict_files.length > 0 ? `（冲突文件: ${res.conflict_files.join(", ")}）` : ""}`
-        );
-      }
-      await loadWorktrees(wtWsId);
-    } catch (e) {
-      toast.err(`合入分支失败：${String(e)}`);
-    } finally {
-      setBusyWtPath(null);
-    }
-  };
-
-  const handleRemoveWorktree = async (wt: WorktreeInfo, force = false) => {
-    if (!wtWsId) return;
-    setBusyWtPath(wt.path);
-    try {
-      await api.removeWorktree(wtWsId, wt.path, force);
-      toast.ok(`已清理 Worktree：${wt.branch || wt.path}`);
-      await loadWorktrees(wtWsId);
-    } catch (e) {
-      toast.err(String(e));
-    } finally {
-      setBusyWtPath(null);
-    }
-  };
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      window.clearInterval(timer);
+      unlisten?.();
+    };
+  }, [section, loadHealth]);
 
   // 将 runtime_id + model_id 映射到探测缓存中的友好展示名（如 DeepSeek-Flash · Qoder）
   const modelDisplayNameMap = useMemo(() => {
@@ -252,42 +181,6 @@ export function OpsConsoleView({
         >
           <RefreshCw size={14} strokeWidth={1.5} className={loadingHealth ? "zf-spin" : ""} />
         </Button>
-      )}
-
-      {section === "worktrees" && (
-        <>
-          <Select
-            size="sm"
-            variant="quiet"
-            value={wtWsId}
-            aria-label="选择项目"
-            onChange={(e) => setWtWsId(e.target.value)}
-          >
-            {workspaces.map((w) => (
-              <option key={w.id} value={w.id}>
-                {w.name}
-              </option>
-            ))}
-          </Select>
-          <div style={{ width: 112 }}>
-            <Input
-              value={mergeTargetBranch}
-              onChange={(e) => setMergeTargetBranch(e.target.value)}
-              placeholder="目标分支"
-              style={{ height: 28, fontSize: "var(--zf-text-xs)" }}
-            />
-          </div>
-          <Button
-            variant="ghost"
-            size="icon"
-            disabled={loadingWt || !wtWsId}
-            title="扫描 Worktree"
-            aria-label="扫描"
-            onClick={() => void loadWorktrees(wtWsId)}
-          >
-            <RefreshCw size={14} strokeWidth={1.5} className={loadingWt ? "zf-spin" : ""} />
-          </Button>
-        </>
       )}
     </>
   );
@@ -423,84 +316,15 @@ export function OpsConsoleView({
         </div>
       )}
 
-      {/* Tab 2: Worktree 池 */}
+      {/* Tab 2: 跨项目 Worktree 总池 */}
       {section === "worktrees" && (
-        <div className="zf-ops-list-stream">
-          {worktrees.length === 0 ? (
-            <Card padding="md" style={{ maxWidth: 420, margin: "24px auto" }}>
-              <EmptyState
-                icon={<GitBranch size={20} strokeWidth={1.5} />}
-                title="暂无隔离 Worktree"
-                description="并行任务开启隔离模式后会在此列出。"
-              />
-            </Card>
-          ) : (
-            worktrees.map((wt) => (
-              <Card key={wt.path} padding="none" className="zf-ops-wt-card">
-                <div className="zf-ops-health-head">
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
-                    <Badge variant={wt.is_main ? "accent" : wt.is_zeroflow ? "dynamic" : "neutral"}>
-                      {wt.is_main ? "主工作区" : wt.is_zeroflow ? "隔离区" : "外部"}
-                    </Badge>
-                    <strong className="zf-mono">{wt.branch || "(detached)"}</strong>
-                    <code className="zf-inline-code">{wt.head_oid}</code>
-                    {wt.ahead_commits > 0 && (
-                      <Badge variant="ok" mono>
-                        +{wt.ahead_commits}
-                      </Badge>
-                    )}
-                    {wt.dirty_files_count > 0 && (
-                      <Badge variant="warn" mono>
-                        {wt.dirty_files_count} 未提交
-                      </Badge>
-                    )}
-                    {wt.has_conflict && (
-                      <Badge variant="err">
-                        <AlertTriangle size={10} /> 冲突
-                      </Badge>
-                    )}
-                  </div>
-
-                  {!wt.is_main && (
-                    <div style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
-                      {wt.flow_id && (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => onJumpToFlowNode(wt.workspace_id, wt.flow_id!)}
-                        >
-                          <ArrowUpRight size={12} strokeWidth={1.5} /> 查看
-                        </Button>
-                      )}
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={busyWtPath === wt.path}
-                        onClick={() => void handleMergeWorktree(wt)}
-                      >
-                        <GitMerge size={12} strokeWidth={1.5} /> 合入 {mergeTargetBranch || "main"}
-                      </Button>
-                      <Button
-                        variant="danger"
-                        size="sm"
-                        disabled={busyWtPath === wt.path}
-                        onClick={() => void handleRemoveWorktree(wt, wt.dirty_files_count > 0)}
-                      >
-                        <Trash2 size={12} strokeWidth={1.5} /> {wt.dirty_files_count > 0 ? "强制清理" : "释放"}
-                      </Button>
-                    </div>
-                  )}
-                </div>
-
-                <div className="zf-mono zf-text-2xs zf-text-muted">{wt.path}</div>
-
-                {wt.dirty_preview.length > 0 && (
-                  <pre className="zf-ops-dirty-pre">{wt.dirty_preview.join("\n")}</pre>
-                )}
-              </Card>
-            ))
-          )}
-        </div>
+        <WorktreePoolPane
+          workspaces={workspaces}
+          activeWorkspaceId={activeWorkspaceId}
+          onJumpToFlow={(wsId, fid) => onJumpToFlowNode(wsId, fid)}
+          onStartSessionInWorktree={onStartSessionInWorktree}
+          onOpenProjectWorktreeConfig={onOpenProjectWorktreeConfig}
+        />
       )}
 
       {/* Tab 2: 用量 */}

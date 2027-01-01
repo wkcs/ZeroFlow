@@ -5,6 +5,7 @@ import {
   Bell,
   Cpu,
   FileCode2,
+  GitBranch,
   Info,
   Link2,
   Palette,
@@ -18,6 +19,7 @@ import { ChannelSettingsPane } from "./config/ChannelSettingsPane";
 import { NotificationSettingsPane } from "./config/NotificationSettingsPane";
 import { PromptOverridesPane } from "./config/PromptOverridesPane";
 import { UsageSettingsPane } from "./config/UsageSettingsPane";
+import { WorktreeSettingsPane } from "./config/WorktreeSettingsPane";
 import {
   Button,
   Input,
@@ -149,6 +151,14 @@ export function SettingsModal({
         description: "配置本机 CLI 日志增量扫描、各运行时日志源开关与自定义目录",
         keywords: "usage token cost log scan cache 用量 统计 日志 扫描 缓存 价格",
         icon: <BarChart3 size={15} strokeWidth={1.5} />,
+      },
+      {
+        id: "worktree",
+        label: t("settings.tabWorktree"),
+        group: "常规",
+        description: "配置全局 Worktree 存放根目录与外部工作树显示偏好",
+        keywords: "worktree git branch root external 工作树 分支 根目录 外部",
+        icon: <GitBranch size={15} strokeWidth={1.5} />,
       },
       {
         id: "runtimes",
@@ -332,6 +342,10 @@ export function SettingsModal({
 
             {section === "usage" && (
               <UsageSettingsPane runtimeConfigs={runtimeConfigs} />
+            )}
+
+            {section === "worktree" && (
+              <WorktreeSettingsPane isRemote={isRemote} />
             )}
 
             {section === "runtimes" && (
