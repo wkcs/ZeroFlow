@@ -2,7 +2,7 @@ schema = 1
 
 [plugin]
 name = "zf.hook.builtin"
-version = "0.5.1"
+version = "0.5.2"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 description = "核心安全拦截器：强制保护 .zeroflow 只读金库、禁用原生交互提问与交付守卫"
 

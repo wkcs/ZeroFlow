@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [0.5.2] - 2027-01-01
+
+### 修复
+- **远程主机升级**：修复远端旧版服务端命中协议不兼容（`PROTOCOL_MISMATCH`）时界面缺失「一键升级」按钮的问题，在设置页、侧边栏主机分组、底部主机枢纽、远端会话横幅与作用域空态补齐一键升级入口；同时严格校验新二进制协议 v2 与常驻附着能力，自动清理过期本机缓存并复用四级部署/源码编译管线完成升级。
+- **远端项目会话与工作树**：修复切换或添加远端项目时因残留本机旧会话 ID 导致界面永久停在「加载中…」的问题，补齐会话加载失败提示与重试入口，并修复新建会话弹窗中工作树与分支选择器未按目标远端主机路由的问题。
+
+### 优化
+- **桌面端通知提示**：将全局通知弹窗默认停留时长延长至 2 秒，并支持鼠标悬停时暂停自动消失。
+
 ## [0.5.1] - 2027-01-01
 
 ### 优化
@@ -74,7 +83,8 @@
 - **桌面端 Modern UI 与三平台打包体系**：提供沉静纸页架构、多主题与亮/暗双模式支持，以及 Windows / macOS / Linux 三平台一键打包与 GitHub Actions 自动发布流水线。
 - **统一版本号管理与发版闭环**：建立以根 `Cargo.toml` 为单一真相源的全仓版本同步/校验脚本 `scripts/version.mjs`、`CHANGELOG.md`、CI 版本一致性前置门禁与项目级发版 Skill（`version-release`）。
 
-[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/wkcs/ZeroFlow/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/wkcs/ZeroFlow/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/wkcs/ZeroFlow/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/wkcs/ZeroFlow/compare/v0.3.0...v0.4.0

@@ -34,7 +34,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 # 本项目采用 MITNC-1.0（MIT + NO CLAUDE License），完整条款见根目录 LICENSE
 license-file = "LICENSE"
