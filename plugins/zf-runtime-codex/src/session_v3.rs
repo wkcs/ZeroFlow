@@ -112,7 +112,7 @@ fn extract_service_tier_override(extra_options: &[OptionValue]) -> Option<Option
             if val.is_empty() || val.eq_ignore_ascii_case("default") {
                 result = Some(None);
             } else {
-                result = Some(Some(val.to_string()));
+                result = Some(Some(val.to_ascii_lowercase()));
             }
         }
     }

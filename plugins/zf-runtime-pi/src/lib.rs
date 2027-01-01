@@ -522,8 +522,6 @@ pub(crate) fn merge_pi_slash_commands(
                 && existing.source.as_deref() != Some("builtin")
             {
                 existing.argument_hint = cmd.argument_hint;
-                // 仅在真正向非内置命令回填参数提示时继承 insert_only，避免本地模板把可执行内置命令误翻为仅插入模板。
-                existing.insert_only |= cmd.insert_only;
             }
             if existing.source.is_none() && cmd.source.is_some() {
                 existing.source = cmd.source;

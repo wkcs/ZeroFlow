@@ -249,50 +249,52 @@ function runZfHook(subcmd, payload, timeoutMs = 5000) {{
         resolve(value);
       }}
     }};
-    const child = execFile(
-      bin,
-      ['hook', subcmd],
-      {{
-        encoding: 'utf8',
-        timeout: timeoutMs,
-        maxBuffer: 4 * 1024 * 1024,
-        env: {{ ...process.env, ZF_RUNTIME: 'pi', ZF_HOOK_FORMAT: 'flat' }},
-      }},
-      (err, stdoutRaw) => {{
-        const stdout = String(stdoutRaw || '').trim();
-        if (!err) {{
-          if (!stdout) return finish({{}});
-          try {{
-            const parsed = JSON.parse(stdout);
-            return finish(parsed && typeof parsed === 'object' ? parsed : (isPreTool ? failClosed() : {{}}));
-          }} catch {{
-            return finish(isPreTool ? failClosed() : {{}});
-          }}
-        }}
-        // 若 Hook 进程返回非零退出码但仍在 stdout 输出了结构化决策响应，保留有效拦截决策；
-        // 若因超时或被信号强杀（killed / ETIMEDOUT / signal），绝不采信 stdout 中可能残留的 allow，一律 Fail-Closed 拦截。
-        const timedOutOrKilled = Boolean(err?.killed || err?.code === 'ETIMEDOUT' || err?.signal);
-        if (stdout) {{
-          try {{
-            const parsed = JSON.parse(stdout);
-            const decisionAllowed =
-              !isPreTool ||
-              parsed?.decision === 'deny' ||
-              parsed?.decision === 'require_approval' ||
-              (!timedOutOrKilled && parsed?.decision === 'allow');
-            if (parsed && typeof parsed === 'object' && decisionAllowed) {{
-              return finish(parsed);
-            }}
-          }} catch {{}}
-        }}
-        finish(isPreTool ? failClosed() : {{}});
-      }}
-    );
     try {{
+      const child = execFile(
+        bin,
+        ['hook', subcmd],
+        {{
+          encoding: 'utf8',
+          timeout: timeoutMs,
+          maxBuffer: 4 * 1024 * 1024,
+          env: {{ ...process.env, ZF_RUNTIME: 'pi', ZF_HOOK_FORMAT: 'flat' }},
+        }},
+        (err, stdoutRaw) => {{
+          const stdout = String(stdoutRaw || '').trim();
+          if (!err) {{
+            if (!stdout) return finish({{}});
+            try {{
+              const parsed = JSON.parse(stdout);
+              return finish(parsed && typeof parsed === 'object' ? parsed : (isPreTool ? failClosed() : {{}}));
+            }} catch {{
+              return finish(isPreTool ? failClosed() : {{}});
+            }}
+          }}
+          // 若 Hook 进程返回非零退出码但仍在 stdout 输出了结构化决策响应，保留有效拦截决策；
+          // 若因超时或被信号强杀（killed / ETIMEDOUT / signal），绝不采信 stdout 中可能残留的 allow，一律 Fail-Closed 拦截。
+          const timedOutOrKilled = Boolean(err?.killed || err?.code === 'ETIMEDOUT' || err?.signal);
+          if (stdout) {{
+            try {{
+              const parsed = JSON.parse(stdout);
+              const decisionAllowed =
+                !isPreTool ||
+                parsed?.decision === 'deny' ||
+                parsed?.decision === 'require_approval' ||
+                (!timedOutOrKilled && parsed?.decision === 'allow');
+              if (parsed && typeof parsed === 'object' && decisionAllowed) {{
+                return finish(parsed);
+              }}
+            }} catch {{}}
+          }}
+          finish(isPreTool ? failClosed() : {{}});
+        }}
+      );
       // 忽略子进程提前退出导致的 EPIPE，统一交由 execFile 回调收口。
       child.stdin?.on('error', () => {{}});
       child.stdin?.end(JSON.stringify(payload ?? {{}}));
-    }} catch {{}}
+    }} catch {{
+      finish(isPreTool ? failClosed() : {{}});
+    }}
   }});
 }}
 

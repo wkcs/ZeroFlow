@@ -1556,6 +1556,54 @@ done
         "模型显式声明 supportsFastMode=false 时不应挂接 service_tier"
     );
 
+    // 边界回归：裸 serviceTier="default" 或仅 ["default"] 均不得暴露 service_tier，也不得伪造 "fast"。
+    let default_only_acct = crate::extract_account_service_tier_support(&json!({
+        "serviceTier": "default",
+        "supportedServiceTiers": ["default"]
+    }));
+    assert!(!default_only_acct.supports_fast);
+    assert!(
+        crate::extract_codex_service_tier_option(
+            &json!({ "id": "m-default-only", "serviceTier": "default" }),
+            &default_only_acct
+        )
+        .is_none(),
+        "裸 serviceTier=default 不得暴露 service_tier 选项"
+    );
+    assert!(
+        crate::extract_codex_service_tier_option(
+            &json!({ "id": "m-arr-default", "supportedServiceTiers": ["default"] }),
+            &default_only_acct
+        )
+        .is_none(),
+        "supportedServiceTiers=[\"default\"] 不得伪造 fast 选项"
+    );
+    // 账号声明真实 ["default", "flex"] 时，模型应复用账号声明而非硬编码 ["default", "fast"]。
+    let flex_acct = crate::extract_account_service_tier_support(&json!({
+        "supportedServiceTiers": ["default", "flex"]
+    }));
+    assert!(flex_acct.supports_fast);
+    let flex_opt = crate::extract_codex_service_tier_option(&json!({ "id": "m-flex" }), &flex_acct)
+        .expect("账号声明多档位时应挂接 service_tier");
+    let flex_vals: Vec<&str> = flex_opt.choices.iter().map(|c| c.value.as_str()).collect();
+    assert_eq!(flex_vals, vec!["default", "flex"]);
+    assert!(
+        crate::extract_codex_service_tier_option(
+            &json!({ "id": "m-block", "supportsFastMode": false, "supportedServiceTiers": ["default"] }),
+            &flex_acct
+        )
+        .is_none(),
+        "模型显式 supportsFastMode=false 且自身无非 default 档位时不得继承账号级支持"
+    );
+    assert!(
+        crate::extract_codex_service_tier_option(
+            &json!({ "id": "m-only-default", "supportedServiceTiers": ["default"] }),
+            &flex_acct
+        )
+        .is_none(),
+        "模型显式仅声明 [\"default\"] 时不得伪造或继承其他档位"
+    );
+
     let pool = Arc::new(SharedAppServerPool::new());
     let mut spec = base_open_spec(tmp.path(), &stage);
     spec.binary_path = Some(mock_bin.display().to_string());
@@ -1819,6 +1867,33 @@ done
     assert!(cmds
         .iter()
         .any(|c| c.name == "mcp__github__open_pr" && c.kind == "mcp_prompt"));
+
+    // 合并回归：即使主命令为非 builtin 且缺少 argument_hint，本地模板也不得翻转主命令 insert_only。
+    let primary_cmd = vec![SlashCommandDescriptor {
+        name: "deploy".into(),
+        description: Some("Run deploy".into()),
+        argument_hint: None,
+        kind: "command".into(),
+        aliases: Vec::new(),
+        insert_only: false,
+        source: Some("custom".into()),
+    }];
+    let local_tpl = vec![SlashCommandDescriptor {
+        name: "deploy".into(),
+        description: None,
+        argument_hint: Some("{{env}}".into()),
+        kind: "command".into(),
+        aliases: Vec::new(),
+        insert_only: true,
+        source: Some("project".into()),
+    }];
+    let merged_cmd = crate::merge_codex_slash_commands(primary_cmd, local_tpl);
+    assert_eq!(merged_cmd.len(), 1);
+    assert_eq!(merged_cmd[0].argument_hint.as_deref(), Some("{{env}}"));
+    assert!(
+        !merged_cmd[0].insert_only,
+        "合并副项本地模板时绝不得将主命令 insert_only 翻转为 true"
+    );
 
     let pool = Arc::new(SharedAppServerPool::new());
     let mut spec = base_open_spec(&cwd, &stage);

@@ -445,8 +445,6 @@ pub(crate) fn merge_codex_slash_commands(
                 && existing.source.as_deref() != Some("builtin")
             {
                 existing.argument_hint = cmd.argument_hint;
-                // 仅在真正向非内置命令回填参数提示时继承 insert_only，避免本地模板把可执行内置命令误翻为仅插入模板。
-                existing.insert_only |= cmd.insert_only;
             }
             if existing.source.is_none() && cmd.source.is_some() {
                 existing.source = cmd.source;
@@ -714,26 +712,43 @@ fn object_service_tier_value(obj: &Value) -> Option<String> {
     None
 }
 
-fn extract_account_service_tier_support(res: &Value) -> (bool, Option<String>) {
+#[derive(Debug, Default)]
+struct AccountServiceTierInfo {
+    supports_fast: bool,
+    default_tier: Option<String>,
+    declared_tiers: Vec<String>,
+}
+
+fn has_non_default_tier(tiers: &[String], single: Option<&str>) -> bool {
+    tiers.iter().any(|t| !t.eq_ignore_ascii_case("default"))
+        || single.is_some_and(|t| !t.eq_ignore_ascii_case("default"))
+}
+
+fn extract_account_service_tier_support(res: &Value) -> AccountServiceTierInfo {
     let acc = res.get("account");
-    let mut supports = object_fast_mode_flag(res) == Some(true)
+    let flag_fast = object_fast_mode_flag(res) == Some(true)
         || acc.and_then(object_fast_mode_flag) == Some(true)
         || res.pointer("/features/fastMode").and_then(Value::as_bool) == Some(true);
     let default_tier =
         object_service_tier_value(res).or_else(|| acc.and_then(object_service_tier_value));
-    if default_tier.is_some() {
-        supports = true;
+
+    let mut declared_tiers = extract_service_tier_array(res);
+    if let Some(a) = acc {
+        for tier in extract_service_tier_array(a) {
+            push_unique_tier(&mut declared_tiers, &tier);
+        }
     }
-    let res_tiers = extract_service_tier_array(res);
-    let acc_tiers = acc.map(extract_service_tier_array).unwrap_or_default();
-    if res_tiers.iter().any(|t| t == "fast")
-        || res_tiers.len() > 1
-        || acc_tiers.iter().any(|t| t == "fast")
-        || acc_tiers.len() > 1
-    {
-        supports = true;
+
+    // 裸 "serviceTier": "default" 或仅 ["default"] 不代表支持 fast/多档位，绝不虚标。
+    let supports_fast = flag_fast
+        || declared_tiers.len() > 1
+        || has_non_default_tier(&declared_tiers, default_tier.as_deref());
+
+    AccountServiceTierInfo {
+        supports_fast,
+        default_tier,
+        declared_tiers,
     }
-    (supports, default_tier)
 }
 
 fn format_service_tier_label(tier: &str) -> String {
@@ -746,42 +761,81 @@ fn format_service_tier_label(tier: &str) -> String {
 }
 
 /// 根据 `model/list` 条目与 `account/read` 探测结果构造 `service_tier`（Speed）选项。
+/// 仅在存在显式 fast 支持或非 `"default"` / 多档位声明时暴露，绝不凭裸 `"default"` 伪造 `"fast"`。
 fn extract_codex_service_tier_option(
     item: &Value,
-    account_has_fast: bool,
-    account_default_tier: Option<&str>,
+    account: &AccountServiceTierInfo,
 ) -> Option<OptionDescriptor> {
     let item_tiers = extract_service_tier_array(item);
     let item_tier_val = object_service_tier_value(item);
     let item_fast_flag = object_fast_mode_flag(item);
+    let item_has_multi_or_non_default =
+        item_tiers.len() > 1 || has_non_default_tier(&item_tiers, item_tier_val.as_deref());
 
-    // 若模型条目显式禁用 fast mode 且未声明任何 serviceTier 列表，尊重模型级限制。
-    if item_fast_flag == Some(false) && item_tiers.is_empty() && item_tier_val.is_none() {
+    // 模型显式禁用 fast mode 且未自行声明非 default/多档位时，立即返回 None，不继承账号级能力。
+    if item_fast_flag == Some(false) && !item_has_multi_or_non_default {
+        return None;
+    }
+    // 模型显式只声明 ["default"] 且未开启 fast flag 时，视为不支持速度档位，不伪造 "fast"。
+    if !item_tiers.is_empty() && !item_has_multi_or_non_default && item_fast_flag != Some(true) {
         return None;
     }
 
     let declared = item_fast_flag == Some(true)
-        || !item_tiers.is_empty()
-        || item_tier_val.is_some()
-        || account_has_fast;
+        || item_has_multi_or_non_default
+        || account.supports_fast;
     if !declared {
         return None;
     }
 
-    let mut choices_vals = item_tiers;
-    if choices_vals.is_empty() {
-        push_unique_tier(&mut choices_vals, "default");
-        push_unique_tier(&mut choices_vals, "fast");
-    } else if choices_vals.len() == 1 {
-        if choices_vals[0] == "default" {
-            push_unique_tier(&mut choices_vals, "fast");
+    let acct_has_multi_or_non_default = account.declared_tiers.len() > 1
+        || has_non_default_tier(&account.declared_tiers, None);
+
+    let mut choices_vals = if item_has_multi_or_non_default {
+        if !item_tiers.is_empty() {
+            item_tiers
+        } else if let Some(ref single) = item_tier_val {
+            vec!["default".to_string(), single.clone()]
         } else {
-            choices_vals.insert(0, "default".to_string());
+            Vec::new()
         }
+    } else if acct_has_multi_or_non_default {
+        account.declared_tiers.clone()
+    } else if item_fast_flag == Some(true) || account.supports_fast {
+        let mut vals = vec!["default".to_string()];
+        if let Some(ref def_tier) = account.default_tier {
+            if !def_tier.eq_ignore_ascii_case("default") {
+                push_unique_tier(&mut vals, def_tier);
+            } else {
+                push_unique_tier(&mut vals, "fast");
+            }
+        } else {
+            push_unique_tier(&mut vals, "fast");
+        }
+        vals
+    } else {
+        return None;
+    };
+
+    if choices_vals.len() == 1 {
+        if choices_vals[0].eq_ignore_ascii_case("default") {
+            return None;
+        }
+        choices_vals.insert(0, "default".to_string());
+    }
+    if choices_vals.is_empty() {
+        return None;
     }
 
     let current_value = item_tier_val
-        .or_else(|| account_default_tier.map(ToString::to_string))
+        .filter(|v| choices_vals.iter().any(|c| c == v))
+        .or_else(|| {
+            account
+                .default_tier
+                .as_ref()
+                .filter(|v| choices_vals.iter().any(|c| c == *v))
+                .cloned()
+        })
         .or_else(|| choices_vals.first().cloned());
 
     let choices = choices_vals
@@ -1022,8 +1076,7 @@ async fn probe_codex_app_server(
             let mut account_read_ok = false;
             let mut account_label = None;
             let mut auth_method = None;
-            let mut account_supports_fast = false;
-            let mut account_default_tier = None;
+            let mut account_tier_info = AccountServiceTierInfo::default();
             let mut raw_models: Vec<Value> = Vec::new();
             let mut skills = Vec::new();
             let mut config_requirements = None;
@@ -1068,9 +1121,7 @@ async fn probe_codex_app_server(
                     if !v.get("error").is_some_and(|e| !e.is_null()) {
                         if let Some(res) = v.get("result") {
                             account_read_ok = true;
-                            let (fast_ok, def_tier) = extract_account_service_tier_support(res);
-                            account_supports_fast = fast_ok;
-                            account_default_tier = def_tier;
+                            account_tier_info = extract_account_service_tier_support(res);
                             let requires_auth = res
                                 .get("requiresOpenaiAuth")
                                 .and_then(|b| b.as_bool())
@@ -1164,11 +1215,7 @@ async fn probe_codex_app_server(
                     .unwrap_or_default();
                 let context_window = resolve_codex_context_window(model_id, item, &ctx_map);
                 let mut options = Vec::new();
-                if let Some(tier_opt) = extract_codex_service_tier_option(
-                    item,
-                    account_supports_fast,
-                    account_default_tier.as_deref(),
-                ) {
+                if let Some(tier_opt) = extract_codex_service_tier_option(item, &account_tier_info) {
                     options.push(tier_opt);
                 }
                 models.push(ModelDescriptor {
