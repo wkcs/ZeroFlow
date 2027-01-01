@@ -7,23 +7,46 @@ use std::path::{Component, Path, PathBuf};
 /// 符号链接递归展开上限，避免循环软链导致死循环。
 const MAX_SYMLINK_HOPS: u8 = 16;
 
-/// 判断首词是否属于常见 Shell 解释器（避免将 `grep -c` 等普通参数误判为 Shell 包裹）。
-fn is_shell_binary(token: &str) -> bool {
+/// 统一规范化二进制名（去除外层引号、路径前缀与 `.exe` 后缀并转小写）。
+fn normalized_binary_name(token: &str) -> String {
     let lower = token
         .trim_matches(|c| c == '\'' || c == '"')
         .to_ascii_lowercase();
-    let name = lower.rsplit(['/', '\\']).next().unwrap_or(lower.as_str());
+    let raw_name = lower.rsplit(['/', '\\']).next().unwrap_or(lower.as_str());
+    raw_name.strip_suffix(".exe").unwrap_or(raw_name).to_string()
+}
+
+/// 判断首词是否属于常见 Shell 解释器（避免将 `grep -c` 等普通参数误判为 Shell 包裹）。
+fn is_shell_binary(token: &str) -> bool {
     matches!(
-        name,
-        "sh" | "bash"
-            | "zsh"
-            | "dash"
-            | "ksh"
-            | "ash"
-            | "fish"
-            | "pwsh"
-            | "powershell"
-            | "powershell.exe"
+        normalized_binary_name(token).as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish" | "pwsh" | "powershell"
+    )
+}
+
+/// 判断首词是否为 PowerShell 解释器（`pwsh` / `powershell`，已剥离 `.exe` 后缀）。
+fn is_powershell_binary(token: &str) -> bool {
+    matches!(
+        normalized_binary_name(token).as_str(),
+        "pwsh" | "powershell"
+    )
+}
+
+/// 判断 PowerShell 选项是否需要消费紧随其后的单个参数值。
+fn is_powershell_value_flag(flag_name: &str) -> bool {
+    matches!(
+        flag_name.to_ascii_lowercase().as_str(),
+        "-executionpolicy"
+            | "-ep"
+            | "-windowstyle"
+            | "-w"
+            | "-workingdirectory"
+            | "-inputformat"
+            | "-if"
+            | "-outputformat"
+            | "-of"
+            | "-configurationname"
+            | "-version"
     )
 }
 
@@ -108,7 +131,7 @@ fn extract_shell_payload(rest: &str) -> String {
 /// 跳过前置 `KEY=VAL` 赋值并仅解析 Shell 自身选项，提取首个 `-c` / `-lc` / `-ec` / `-xc` / `-command` 载荷。
 fn find_shell_command_payload(cur: &str) -> Option<String> {
     let mut pos = 0;
-    let bin_end = loop {
+    let (bin_end, is_powershell) = loop {
         let (tok_start, tok_end) = next_shell_token_span(cur, pos)?;
         let raw_tok = &cur[tok_start..tok_end];
         let trimmed_tok = raw_tok.trim_matches(|c| c == '\'' || c == '"');
@@ -119,7 +142,7 @@ fn find_shell_command_payload(cur: &str) -> Option<String> {
         if !is_shell_binary(trimmed_tok) {
             return None;
         }
-        break tok_end;
+        break (tok_end, is_powershell_binary(trimmed_tok));
     };
 
     let bytes = cur.as_bytes();
@@ -133,17 +156,41 @@ fn find_shell_command_payload(cur: &str) -> Option<String> {
         if raw_tok == "--" {
             return None;
         }
-        if raw_tok.starts_with("--") {
-            opt_pos = tok_end;
-            continue;
-        }
-        // 在首个引号处切分短选项与紧贴脚本载荷（如 `-c'rm -rf ./dist'`、`-lc"..."`）
+        // 在首个引号处切分选项与紧贴脚本载荷（如 `-c'rm -rf ./dist'`、`-lc"..."`、`-Command"..."`）
         let flag_len = raw_tok.find(['\'', '"']).unwrap_or(raw_tok.len());
         let flag = &raw_tok[..flag_len];
         let payload_start = tok_start + flag_len;
-        if flag.eq_ignore_ascii_case("-command") {
-            let payload = extract_shell_payload(&cur[payload_start..]);
-            return (!payload.is_empty()).then_some(payload);
+
+        if is_powershell {
+            // PowerShell 仅 `-c` / `-command`（大小写不敏感）引入脚本载荷，避免将 `-NonInteractive` 等多字母选项误判为含 `c` 短标志
+            if flag.eq_ignore_ascii_case("-c") || flag.eq_ignore_ascii_case("-command") {
+                let payload = extract_shell_payload(&cur[payload_start..]);
+                return (!payload.is_empty()).then_some(payload);
+            }
+            let flag_name = flag.split([':', '=']).next().unwrap_or(flag);
+            let rest_name = &flag_name[1..];
+            if rest_name.is_empty()
+                || !rest_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            if is_powershell_value_flag(flag_name) && flag == flag_name && payload_start == tok_end
+            {
+                let Some((_, val_end)) = next_shell_token_span(cur, tok_end) else {
+                    return None;
+                };
+                opt_pos = val_end;
+            } else {
+                opt_pos = tok_end;
+            }
+            continue;
+        }
+
+        if raw_tok.starts_with("--") {
+            opt_pos = tok_end;
+            continue;
         }
         let short_chars = &flag[1..];
         if short_chars.is_empty() || !short_chars.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -180,6 +227,20 @@ fn unwrap_shell_segments(command: &str) -> Vec<String> {
     out
 }
 
+/// 按引号与转义感知的方式切分单条命令片段 Token，避免带空格引号值（如 `FOO="a b"`）被截断。
+fn tokenize_shell_segment(s: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut pos = 0;
+    while let Some((tok_start, tok_end)) = next_shell_token_span(s, pos) {
+        let trimmed = s[tok_start..tok_end].trim_matches(|c| c == '\'' || c == '"');
+        if !trimmed.is_empty() {
+            tokens.push(trimmed);
+        }
+        pos = tok_end;
+    }
+    tokens
+}
+
 /// 按 `&&` / `||` / `;` / `|` 切分命令片段，逐段检查确定性高危模式。
 pub fn is_destructive_command(command: &str) -> Option<&'static str> {
     for raw in unwrap_shell_segments(command) {
@@ -190,10 +251,7 @@ pub fn is_destructive_command(command: &str) -> Option<&'static str> {
                     continue;
                 }
                 for expanded in unwrap_shell_segments(s) {
-                    let raw_tokens: Vec<&str> = expanded
-                        .split_whitespace()
-                        .map(|t| t.trim_matches(|c| c == '\'' || c == '"'))
-                        .collect();
+                    let raw_tokens = tokenize_shell_segment(&expanded);
                     if raw_tokens.is_empty() {
                         continue;
                     }
@@ -447,6 +505,24 @@ mod tests {
         assert!(is_destructive_command("bash -c'rm -rf ./dist'").is_some());
         assert!(is_destructive_command("chmod -R 777 /tmp/x").is_some());
         assert!(is_destructive_command("git.exe push --force").is_some());
+        // 回归：PowerShell 带参数选项解包、统一 .exe 剥离与含空格环境变量分词
+        assert!(
+            is_destructive_command("powershell -ExecutionPolicy Bypass -Command \"rm -rf ./dist\"")
+                .is_some()
+        );
+        assert!(
+            is_destructive_command("pwsh -NonInteractive -Command \"rm -rf ./dist\"").is_some()
+        );
+        assert!(is_destructive_command("bash.exe -c 'rm -rf ./dist'").is_some());
+        assert!(is_destructive_command("sh.exe -c 'rm -rf ./dist'").is_some());
+        assert!(is_destructive_command("pwsh.exe -Command \"rm -rf ./dist\"").is_some());
+        assert!(is_destructive_command("powershell.exe -Command \"rm -rf ./dist\"").is_some());
+        assert!(is_destructive_command("FOO=\"a b\" rm -rf ./dist").is_some());
+        assert!(
+            is_destructive_command("powershell -ExecutionPolicy Bypass -File script.ps1")
+                .is_none()
+        );
+        assert!(is_destructive_command("pwsh -NonInteractive -NoProfile").is_none());
     }
 
     #[test]
@@ -472,6 +548,11 @@ mod tests {
 
         assert!(is_path_within_workspace(&ws, "src/new_dir/file.rs"));
         assert!(is_path_within_workspace(&ws, "src/new_dir/../file.rs"));
+        assert!(is_path_within_workspace(&ws, "src/new_dir/../../outside.txt"));
+        assert!(!is_path_within_workspace(
+            &ws,
+            "src/new_dir/../../../outside.txt"
+        ));
         assert!(!is_path_within_workspace(&ws, "escape_link/pwned.txt"));
         assert!(!is_path_within_workspace(&ws, "dangling_link/pwned.txt"));
         assert!(!is_path_within_workspace(&ws, "../outside/pwned.txt"));
