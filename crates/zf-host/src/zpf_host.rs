@@ -3593,7 +3593,7 @@ impl ZeroFlowZpfHost {
     pub fn runtime_adapter(&self, runtime_id: &str) -> Result<AdapterClient> {
         let selector = format!("runtime={runtime_id}");
         AdapterClient::lookup(&self.ctx, Some(&selector))
-            .map_err(|e| anyhow::anyhow!("查找 Runtime `{runtime_id}` 失败（请确认对应运行时插件已动态加载）: {e}"))
+            .map_err(|e| anyhow::anyhow!("{}", crate::runtime_v3_validation::decorate_runtime_adapter_lookup_err(runtime_id, &self.list_plugins(), e)))
     }
 
     /// 列出当前内核中所有处于 Active 状态的运行时插件 ID 与展示属性。

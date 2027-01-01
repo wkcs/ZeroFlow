@@ -176,10 +176,10 @@ fn validate_models(models: &[ModelDescriptor], errs: &mut Vec<String>) {
     }
 }
 
-/// 校验斜杠命令名去除前导 `/` 与空白后非空。
+/// 校验斜杠命令名去除空白与前导 `/` 后非空。
 fn validate_slash_commands(commands: &[SlashCommandDescriptor], errs: &mut Vec<String>) {
     for cmd in commands {
-        if cmd.name.trim_start_matches('/').trim().is_empty() {
+        if cmd.name.trim().trim_start_matches('/').trim().is_empty() {
             errs.push(format!("slash_commands 存在空命令名: {:?}", cmd.name));
         }
     }
@@ -216,6 +216,54 @@ pub fn decorate_runtime_plugin_install_err(
         ""
     };
     format!("向 ZPF 内核安装插件 `{plugin_name}` 失败: {msg}{hint}")
+}
+
+const EXPECTED_RUNTIME_ADAPTER_INTERFACE: &str = "zeroflow.runtime/adapter@3.1.0";
+
+/// 判断已安装插件是否对应目标 `runtime_id`（优先 `runtime` 属性，其次 `zf.runtime.<id>` 命名约定）。
+fn plugin_matches_runtime_id(plugin: &crate::zpf_host::PluginDescriptor, runtime_id: &str) -> bool {
+    if plugin
+        .attributes
+        .get("runtime")
+        .map(|s| s.trim())
+        .is_some_and(|attr| attr == runtime_id)
+    {
+        return true;
+    }
+    plugin
+        .name
+        .strip_prefix("zf.runtime.")
+        .is_some_and(|suffix| {
+            !suffix.is_empty()
+                && (suffix == runtime_id
+                    || runtime_id
+                        .strip_prefix(suffix)
+                        .is_some_and(|rest| rest.starts_with('-')))
+        })
+}
+
+/// 为运行时适配器查找失败错误补充旧契约版本诊断，覆盖 `@3.0.0` 插件进入 Active 后 lookup 失败的场景。
+pub fn decorate_runtime_adapter_lookup_err(
+    runtime_id: &str,
+    plugins: &[crate::zpf_host::PluginDescriptor],
+    err: impl std::fmt::Display,
+) -> String {
+    if let Some((plugin, outdated_iface)) = plugins.iter().find_map(|p| {
+        if !plugin_matches_runtime_id(p, runtime_id) {
+            return None;
+        }
+        let iface = p.interfaces.iter().find(|i| {
+            i.starts_with("zeroflow.runtime/adapter@")
+                && i.as_str() != EXPECTED_RUNTIME_ADAPTER_INTERFACE
+        })?;
+        Some((p, iface))
+    }) {
+        return format!(
+            "查找 Runtime `{runtime_id}` 失败：已安装插件 `{}` 声明的契约接口为 `{outdated_iface}`，与宿主要求的 `zeroflow:runtime@3.1.0` 不一致，请运行 `node scripts/build-plugins.mjs` 重新构建插件: {err}",
+            plugin.name
+        );
+    }
+    format!("查找 Runtime `{runtime_id}` 失败（请确认对应运行时插件已动态加载）: {err}")
 }
 
 /// 跨运行时切换或父→子代理继承时，按安全秩选择“只窄不宽”的目标原生权限模式 ID。
@@ -580,16 +628,105 @@ mod tests {
     #[test]
     fn rejects_empty_slash_command_name() {
         let mut info = sample_runtime_info();
-        info.slash_commands = vec![SlashCommandDescriptor {
-            name: "///  ".into(),
-            description: None,
-            argument_hint: None,
-            kind: "command".into(),
-            source: Some("builtin".into()),
-            aliases: vec![],
-            insert_only: false,
-        }];
+        info.slash_commands = ["///  ", " / ", " // "]
+            .into_iter()
+            .map(|name| SlashCommandDescriptor {
+                name: name.into(),
+                description: None,
+                argument_hint: None,
+                kind: "command".into(),
+                source: Some("builtin".into()),
+                aliases: vec![],
+                insert_only: false,
+            })
+            .collect();
         let errs = validate_runtime_info(&info).unwrap_err();
-        assert!(errs.iter().any(|e| e.contains("slash_commands") && e.contains("空")));
+        assert_eq!(errs.len(), 3);
+        assert!(errs.iter().all(|e| e.contains("slash_commands") && e.contains("空")));
+    }
+
+    fn sample_plugin(
+        name: &str,
+        runtime_attr: Option<&str>,
+        iface: &str,
+    ) -> crate::zpf_host::PluginDescriptor {
+        let mut attributes = BTreeMap::new();
+        if let Some(rt) = runtime_attr {
+            attributes.insert("runtime".into(), rt.into());
+        }
+        crate::zpf_host::PluginDescriptor {
+            name: name.into(),
+            version: "0.4.0".into(),
+            state: "Active".into(),
+            tier: "normal".into(),
+            removable: true,
+            loaded: true,
+            source_dir: None,
+            error: None,
+            category: "runtime_adapter".into(),
+            description: String::new(),
+            interfaces: vec![iface.into()],
+            attributes,
+            origin: None,
+            loader: None,
+            trust_level: None,
+            spec: None,
+        }
+    }
+
+    #[test]
+    fn decorates_runtime_plugin_install_err_with_rebuild_hint_only_for_version_mismatch() {
+        let rt_ifaces = vec!["zeroflow.runtime/adapter@3.0.0".to_string()];
+        let mismatch = decorate_runtime_plugin_install_err(
+            "zf.runtime.claude",
+            &rt_ifaces,
+            "contract version mismatch",
+        );
+        assert!(mismatch.contains("node scripts/build-plugins.mjs"));
+
+        let unrelated = decorate_runtime_plugin_install_err(
+            "zf.runtime.claude",
+            &rt_ifaces,
+            "permission denied",
+        );
+        assert!(!unrelated.contains("node scripts/build-plugins.mjs"));
+
+        let non_rt = decorate_runtime_plugin_install_err(
+            "zf.market.local",
+            &["zeroflow.market/registry-source@1.0.0".to_string()],
+            "contract version mismatch",
+        );
+        assert!(!non_rt.contains("node scripts/build-plugins.mjs"));
+    }
+
+    #[test]
+    fn decorates_runtime_adapter_lookup_err_for_stale_contract_and_missing_plugin() {
+        let plugins = vec![
+            sample_plugin("zf.runtime.codex", Some("codex"), "zeroflow.runtime/adapter@3.0.0"),
+            sample_plugin("zf.runtime.claude", None, "zeroflow.runtime/adapter@3.0.0"),
+            sample_plugin("zf.runtime.pi", Some("pi"), "zeroflow.runtime/adapter@3.1.0"),
+        ];
+
+        // 1. 按 runtime 属性命中旧版 @3.0.0 插件
+        let stale_codex = decorate_runtime_adapter_lookup_err("codex", &plugins, "not found");
+        assert!(stale_codex.contains("zf.runtime.codex"));
+        assert!(stale_codex.contains("zeroflow.runtime/adapter@3.0.0"));
+        assert!(stale_codex.contains("zeroflow:runtime@3.1.0"));
+        assert!(stale_codex.contains("node scripts/build-plugins.mjs"));
+
+        // 2. 按插件名约定 zf.runtime.claude 命中 claude-code
+        let stale_claude = decorate_runtime_adapter_lookup_err("claude-code", &plugins, "not found");
+        assert!(stale_claude.contains("zf.runtime.claude"));
+        assert!(stale_claude.contains("zeroflow.runtime/adapter@3.0.0"));
+
+        // 3. 真正缺失（且不会把 zf.runtime.codex 误匹配给 code）
+        let missing = decorate_runtime_adapter_lookup_err("code", &plugins, "not found");
+        assert!(missing.contains("请确认对应运行时插件已动态加载"));
+        assert!(!missing.contains("node scripts/build-plugins.mjs"));
+
+        // 4. 接口已是 @3.1.0 时不误报为旧版契约
+        let current = decorate_runtime_adapter_lookup_err("pi", &plugins, "not found");
+        assert!(current.contains("请确认对应运行时插件已动态加载"));
+        assert!(!current.contains("node scripts/build-plugins.mjs"));
     }
 }
