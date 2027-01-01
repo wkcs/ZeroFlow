@@ -826,6 +826,7 @@ export function detectPlaintextSecretsInYaml(yamlText: string): string[] {
       indent: number;
       isSecret: boolean;
       isBlockScalar: boolean;
+      fromListItem: boolean;
     } | null;
   } | null = null;
 
@@ -877,9 +878,16 @@ export function detectPlaintextSecretsInYaml(yamlText: string): string[] {
         continue;
       }
 
-      // 缩进回退至最近子键同级或更外层时清空子键上下文
+      // 缩进回退至最近子键同级或更外层时清空子键上下文（兼容紧凑序列 `events:\n- item` 同列写法）
       if (pendingSecretBlock.activeSubKey && indent <= pendingSecretBlock.activeSubKey.indent) {
-        pendingSecretBlock.activeSubKey = null;
+        const keepCompactListSubKey =
+          !pendingSecretBlock.activeSubKey.fromListItem &&
+          !pendingSecretBlock.activeSubKey.isBlockScalar &&
+          indent === pendingSecretBlock.activeSubKey.indent &&
+          strippedLine.startsWith("- ");
+        if (!keepCompactListSubKey) {
+          pendingSecretBlock.activeSubKey = null;
+        }
       }
 
       // 若当前正处于某个子键的块标量文本内部（如 `webhook:\n  description: |\n    send workflow event`）
@@ -913,11 +921,15 @@ export function detectPlaintextSecretsInYaml(yamlText: string): string[] {
           const itemKey = listKv[1] ?? listKv[2] ?? listKv[3] ?? "";
           const itemVal = stripYamlInlineComment(listKv[4] ?? "");
           const itemIsSecret = isSecretKey(itemKey);
+          // 记录 list 项键名实际起始列（如 `    - description: |` 记为 6），避免同级 `secret:` 被误当作块正文
+          const listPrefixMatch = /^-\s+/.exec(strippedLine);
+          const keyIndent = indent + (listPrefixMatch ? listPrefixMatch[0].length : 2);
           pendingSecretBlock.activeSubKey = {
             key: itemKey,
-            indent,
+            indent: keyIndent,
             isSecret: itemIsSecret,
             isBlockScalar: isYamlBlockScalarIndicator(itemVal),
+            fromListItem: true,
           };
           if (
             itemIsSecret &&
@@ -954,6 +966,7 @@ export function detectPlaintextSecretsInYaml(yamlText: string): string[] {
           indent,
           isSecret: subIsSecret,
           isBlockScalar: isYamlBlockScalarIndicator(subVal),
+          fromListItem: false,
         };
         if (
           subIsSecret &&
