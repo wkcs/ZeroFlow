@@ -89,6 +89,10 @@ zf-hook-builtin = { path = "plugins/zf-hook-builtin" }
 zf-vcs-git = { path = "plugins/zf-vcs-git" }
 zf-checker-builtin = { path = "plugins/zf-checker-builtin" }
 
+# 开发期为纯加密哈希库开启优化，避免未优化软件 BLAKE3 拖慢插件校验与热重载
+[profile.dev.package.blake3]
+opt-level = 3
+
 # 发行版构建优化：缩小三平台安装包体积并保持合理的 CI 编译耗时
 [profile.release]
 opt-level = 3

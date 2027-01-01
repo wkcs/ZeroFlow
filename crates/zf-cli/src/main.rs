@@ -2842,17 +2842,19 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
                                                 );
                                             }
                                             Err(err) => {
+                                                // 输出完整错误链（含底层语法错误、加载器故障与回滚详情），避免只显示外层包装文案
+                                                let detail = format!("{err:#}");
                                                 if matches!(output_format, CliOutputFormat::Json) {
                                                     let _ = print_plugin_dev_json(
                                                         &serde_json::json!({
                                                             "ok": false,
                                                             "reload_seq": reload_seq,
-                                                            "error": err.to_string(),
+                                                            "error": detail,
                                                         }),
                                                         true,
                                                     );
                                                 } else {
-                                                    eprintln!("[FAIL] 第 {reload_seq} 次热重载失败: {err}");
+                                                    eprintln!("[FAIL] 第 {reload_seq} 次热重载失败: {detail}");
                                                 }
                                             }
                                         }

@@ -204,3 +204,100 @@ async fn init_storage_and_autoload_restore_plugin_state_after_restart() {
     );
     host2.shutdown().await;
 }
+
+#[tokio::test]
+async fn failed_hot_reload_rolls_back_and_recovers_after_syntax_fix() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let root = dir.path();
+    let plugin_src = root.join("hot-recover-src");
+    fs::create_dir_all(&plugin_src).expect("创建源码目录失败");
+    const PLUGIN: &str = "hot-recover-probe";
+    fs::write(
+        plugin_src.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": PLUGIN,
+            "version": "0.1.0",
+            "type": "module",
+            "main": "./index.mjs",
+            "zeroflow": {
+                "loader": "js",
+                "provides": ["zeroflow.extension/extension@1.0.0"]
+            }
+        }))
+        .unwrap(),
+    )
+    .expect("写入清单失败");
+
+    let make_code = |tag: &str| {
+        format!(
+            r#"import {{ defineZeroFlowPlugin }} from "@zeroflow/plugin-sdk";
+export default defineZeroFlowPlugin(async (ctx) => {{
+  ctx.tool("echo", {{ description: "版本探针", inputSchema: {{ type: "object" }} }}, async () => ({{ tag: "{tag}" }}));
+}});
+"#
+        )
+    };
+    fs::write(plugin_src.join("index.mjs"), make_code("v1")).expect("写入 v1 入口失败");
+
+    let options = HostBootOptions {
+        market_dir: None,
+        plugins_dir: Some(root.join("plugins")),
+        bundled_plugins_dir: None,
+        autoload_dynamic_plugins: false,
+    };
+    let host = ZeroFlowZpfHost::boot_with_options(&root.join("runtime"), root, options, &[])
+        .await
+        .expect("启动宿主失败");
+
+    let req = InstallPluginRequest {
+        spec: format!("dir:{}", plugin_src.display()),
+        approve_permissions: true,
+        confirm_cargo_build: false,
+        trust_store_path: None,
+    };
+
+    // 1. 首次安装 v1 成功
+    assert!(matches!(
+        host.install_plugin_spec(&req).await.expect("首次安装失败"),
+        InstallPluginOutcome::Installed { .. }
+    ));
+    let out1 = host
+        .execute_plugin_tool("hot_recover_probe__echo", "{}", "{}")
+        .await
+        .expect("调用 v1 工具失败");
+    assert!(out1.contains("\"v1\""), "期望 v1，实际 {out1}");
+
+    // 2. 写入语法错误触发热重载失败：应清理内核 Failed 残留并成功回滚至可运行的 v1
+    fs::write(plugin_src.join("index.mjs"), "export default ((( broken syntax;\n")
+        .expect("写入语法错误失败");
+    let err = host
+        .install_plugin_spec(&req)
+        .await
+        .expect_err("语法错误插件热重载应当失败");
+    let err_msg = format!("{err:#}");
+    assert!(
+        err_msg.contains("已回滚至旧版"),
+        "回滚应当完整清理 Failed 残留并重载旧版，实际错误：{err_msg}"
+    );
+    let out_rb = host
+        .execute_plugin_tool("hot_recover_probe__echo", "{}", "{}")
+        .await
+        .expect("回滚后旧版 v1 仍应可调用");
+    assert!(out_rb.contains("\"v1\""), "回滚后期望 v1，实际 {out_rb}");
+
+    // 3. 修复语法错误为 v2：同一宿主进程内应可正常恢复热重载
+    fs::write(plugin_src.join("index.mjs"), make_code("v2")).expect("写入 v2 入口失败");
+    assert!(matches!(
+        host.install_plugin_spec(&req)
+            .await
+            .expect("修复语法后再次热重载不应被 Failed 残留阻断"),
+        InstallPluginOutcome::Installed { .. }
+    ));
+    let out2 = host
+        .execute_plugin_tool("hot_recover_probe__echo", "{}", "{}")
+        .await
+        .expect("调用 v2 工具失败");
+    assert!(out2.contains("\"v2\""), "修复后期望 v2，实际 {out2}");
+
+    host.shutdown().await;
+}

@@ -2619,6 +2619,19 @@ impl ZeroFlowZpfHost {
         let mut rollback_errs: Vec<String> = Vec::new();
         let new_dir = self.plugins_dir.join(&new_entry.install_dir_rel);
 
+        // 加载失败时 ZPF 内核可能保留 `Failed` 状态实例，须先卸载清理再重载旧版或允许后续重试
+        if !new_is_protected && self.has_live_plugin_in_kernel(&new_entry.name) {
+            if let Err(err) = self.embedded.unload_plugin(&new_entry.name).await {
+                rollback_errs.push(format!(
+                    "清理失败残留内核实例 `{}` 失败: {err}",
+                    new_entry.name
+                ));
+            }
+            self.extension_hub.unregister_plugin(&new_entry.name);
+            self.host_api_state
+                .unregister_caller_by_name(&new_entry.name);
+        }
+
         if let Some((old_entry, old_dir, backup_guard, was_old_active)) = upgrade_backup {
             // 热升级失败：恢复旧版目录、旧锁快照与状态文件，并按需重新加载旧版
             if new_dir != old_dir && is_safe_rel_subpath(&new_entry.install_dir_rel) {
@@ -2908,9 +2921,10 @@ impl ZeroFlowZpfHost {
             .as_ref()
             .map(|(k, e)| (k.as_str(), e));
 
-        // 若同名旧版本当前正在内核中运行，先安全卸载再装载新版
+        // 若同名旧版本当前在内核中仍有未卸载实例（含 Active / Failed 残留），先安全卸载再装载新版
         let mut old_was_unloaded = false;
-        if self.is_plugin_active_in_kernel(&entry.name) {
+        let was_old_active_before_unload = self.is_plugin_active_in_kernel(&entry.name);
+        if self.has_live_plugin_in_kernel(&entry.name) {
             if let Err(err) = self.embedded.unload_plugin(&entry.name).await {
                 let upgrade_arg = backup_guard_opt
                     .as_mut()
@@ -2934,7 +2948,7 @@ impl ZeroFlowZpfHost {
             }
             self.extension_hub.unregister_plugin(&entry.name);
             self.host_api_state.unregister_caller_by_name(&entry.name);
-            old_was_unloaded = true;
+            old_was_unloaded = was_old_active_before_unload;
         }
 
         // 原子更新 plugins-state.json（失败时回滚）
@@ -3047,6 +3061,15 @@ impl ZeroFlowZpfHost {
                 .find(|p| p.name == trimmed)
                 .with_context(|| format!("插件 `{trimmed}` 已处于运行状态"));
         }
+        // 清理上次加载失败残留在内核中的 Failed 实例，避免重新加载时触发版本冲突
+        if self.has_live_plugin_in_kernel(trimmed) {
+            self.embedded
+                .unload_plugin(trimmed)
+                .await
+                .map_err(|e| anyhow::anyhow!("清理插件 `{trimmed}` 异常残留实例失败: {e}"))?;
+            self.host_api_state.unregister_caller_by_name(trimmed);
+            self.extension_hub.unregister_plugin(trimmed);
+        }
 
         let lock = load_plugins_lock(&self.plugins_dir)?;
         let discovered_all = discover_dynamic_plugins(&self.plugins_dir)?;
@@ -3122,7 +3145,7 @@ impl ZeroFlowZpfHost {
             bail!("受保护插件 `{trimmed}` 为系统安全与运行底线组件，禁止卸载");
         }
 
-        if self.is_plugin_active_in_kernel(trimmed) {
+        if self.has_live_plugin_in_kernel(trimmed) {
             self.embedded
                 .unload_plugin(trimmed)
                 .await
@@ -3286,7 +3309,7 @@ impl ZeroFlowZpfHost {
             if is_wasm {
                 wasm_plugin_data_dir(&self.runtime_dir, &entry_dir, &entry_name)?;
             }
-            if self.is_plugin_active_in_kernel(&entry_name) {
+            if self.has_live_plugin_in_kernel(&entry_name) {
                 if !has_other_same_name {
                     self.embedded
                         .unload_plugin(&entry_name)
@@ -3357,7 +3380,7 @@ impl ZeroFlowZpfHost {
                     origins_to_purge.insert(removed.storage_origin);
                 }
                 self.extension_hub.unregister_plugin(&entry_name);
-                if self.is_plugin_active_in_kernel(&entry_name) {
+                if self.has_live_plugin_in_kernel(&entry_name) {
                     if let Err(err) = self.sync_plugin_extensions(&entry_name).await {
                         eprintln!(
                             "[ZeroFlow] 同名并存插件 `{entry_name}` 重新同步扩展清单失败: {err}"
@@ -3431,7 +3454,7 @@ impl ZeroFlowZpfHost {
         for dir in &wasm_dirs {
             wasm_plugin_data_dir(&self.runtime_dir, dir, trimmed)?;
         }
-        if self.is_plugin_active_in_kernel(trimmed) {
+        if self.has_live_plugin_in_kernel(trimmed) {
             self.embedded
                 .unload_plugin(trimmed)
                 .await
@@ -3480,6 +3503,79 @@ impl ZeroFlowZpfHost {
             .status()
             .into_iter()
             .any(|s| s.name == name && format!("{:?}", s.state) == "Active")
+    }
+
+    /// 判断内核中是否存在尚未卸载的插件实例（含 `Active`、`Failed` 等非 `Unloaded` 状态）。
+    pub(crate) fn has_live_plugin_in_kernel(&self, name: &str) -> bool {
+        self.embedded
+            .kernel()
+            .status()
+            .into_iter()
+            .any(|s| s.name == name && format!("{:?}", s.state) != "Unloaded")
+    }
+
+    /// 判断插件是否为随安装包自动预置同步且未经用户手工安装覆盖的官方内置插件。
+    /// 组合包导出时跳过此类插件，避免把本机绝对路径 `dir:/...` 写入可分享配方。
+    pub(crate) fn is_bundled_preinstalled_plugin(&self, name: &str) -> bool {
+        if !self.bundled_official_hashes.contains_key(name) {
+            return false;
+        }
+        let st = self.load_state_file();
+        if st.user_managed.contains(name) {
+            return false;
+        }
+        let Ok(lock) = load_plugins_lock(&self.plugins_dir) else {
+            return false;
+        };
+        !lock.plugins.values().any(|entry| entry.name == name)
+    }
+
+    /// 定向核验单个插件是否处于健康运行态（避免在批处理循环中调用全量 `list_plugins()` 重复扫描与哈希其他插件）。
+    pub(crate) fn is_plugin_healthy_active(&self, name: &str) -> bool {
+        let Some(status) = self
+            .embedded
+            .kernel()
+            .status()
+            .into_iter()
+            .find(|s| s.name == name && format!("{:?}", s.state) == "Active")
+        else {
+            return false;
+        };
+        if status.reason.is_some() {
+            return false;
+        }
+        if self
+            .dynamic_errors
+            .lock()
+            .map(|g| g.contains_key(name))
+            .unwrap_or(true)
+        {
+            return false;
+        }
+        if is_core_plugin(name) || self.extra_plugin_names.contains(name) {
+            return true;
+        }
+        let Ok(lock) = load_plugins_lock(&self.plugins_dir) else {
+            return false;
+        };
+        if let Some((lock_key, lock_entry)) = lock.plugins.iter().find(|(_, e)| e.name == name) {
+            if !is_safe_rel_subpath(&lock_entry.install_dir_rel) {
+                return false;
+            }
+            let dir = self.plugins_dir.join(&lock_entry.install_dir_rel);
+            let Ok(discovered) = parse_dynamic_plugin_dir(&dir) else {
+                return false;
+            };
+            return validate_and_clamp_locked_entry(
+                lock_key,
+                lock_entry,
+                &discovered,
+                self.policy(),
+                &self.bundled_official_hashes,
+            )
+            .is_ok();
+        }
+        true
     }
 
     pub fn hook_client(&self) -> Result<InterceptorClient> {

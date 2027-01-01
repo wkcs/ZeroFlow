@@ -1312,6 +1312,7 @@ export function PluginsView({
         <Field
           label="插件安装 Spec"
           hint="支持 npm:@scope/pkg、cargo:crate-name、github:owner/repo、zpk:https://… 或本地目录路径；涉及权限声明或源码编译时将弹出二次确认"
+          hintPlacement="below"
         >
           <div style={{ display: "flex", alignItems: "center", gap: "var(--zf-gap)" }}>
             <Input
@@ -1946,7 +1947,12 @@ export function PluginsView({
                       : prop.description || "该字段将通过 SecretVault 加密落盘，绝不以明文存储";
 
                     return (
-                      <Field key={key} label={fieldLabel} hint={secretHint}>
+                      <Field
+                        key={key}
+                        label={fieldLabel}
+                        hint={secretHint}
+                        hintPlacement="below"
+                      >
                         <div
                           style={{
                             display: "flex",
@@ -2032,7 +2038,12 @@ export function PluginsView({
                         ? ""
                         : String(formValues[key]);
                     return (
-                      <Field key={key} label={fieldLabel} hint={prop.description}>
+                      <Field
+                        key={key}
+                        label={fieldLabel}
+                        hint={prop.description}
+                        hintPlacement="below"
+                      >
                         <Select
                           value={currentValue}
                           options={selectOptions}
@@ -2053,7 +2064,12 @@ export function PluginsView({
                         ? ""
                         : String(formValues[key]);
                     return (
-                      <Field key={key} label={fieldLabel} hint={prop.description}>
+                      <Field
+                        key={key}
+                        label={fieldLabel}
+                        hint={prop.description}
+                        hintPlacement="below"
+                      >
                         <Input
                           type="number"
                           step={prop.type === "integer" ? 1 : "any"}
@@ -2073,7 +2089,12 @@ export function PluginsView({
                       ? ""
                       : String(formValues[key]);
                   return (
-                    <Field key={key} label={fieldLabel} hint={prop.description}>
+                    <Field
+                      key={key}
+                      label={fieldLabel}
+                      hint={prop.description}
+                      hintPlacement="below"
+                    >
                       <Input
                         type="text"
                         disabled={savingConfig}

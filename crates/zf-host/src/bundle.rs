@@ -467,6 +467,7 @@ pub fn export_current_bundle(
         if p.tier == "core"
             || is_reserved_or_core_plugin(&p.name)
             || host.is_protected_plugin(&p.name)
+            || host.is_bundled_preinstalled_plugin(&p.name)
             || p.category == "asset"
         {
             continue;
@@ -819,15 +820,7 @@ fn collect_verified_secret_fields_if_active(
     host: &ZeroFlowZpfHost,
     plugin_name: &str,
 ) -> Option<(Option<Value>, BTreeSet<String>)> {
-    if !host.is_plugin_active_in_kernel(plugin_name) {
-        return None;
-    }
-    let desc_healthy = host
-        .list_plugins()
-        .into_iter()
-        .find(|p| p.name == plugin_name)
-        .is_some_and(|p| p.loaded && p.state == "Active" && p.error.is_none());
-    if !desc_healthy {
+    if !host.is_plugin_healthy_active(plugin_name) {
         return None;
     }
     let schema_opt = checked_bundle_schema(host, plugin_name).ok()?;
@@ -1049,6 +1042,8 @@ pub async fn apply_bundle(
     let mut requires_confirmation = false;
     let mut any_failed = false;
     let mut any_applied = false;
+    // 在批量应用循环前采集一次已安装快照，避免每处理一个成员都全量重扫与哈希预置插件目录
+    let mut installed_snapshot = host.list_plugins();
 
     for entry in &manifest.plugins {
         let normalized_spec = match normalize_install_spec(&entry.spec) {
@@ -1078,10 +1073,10 @@ pub async fn apply_bundle(
         }
 
         // 锁定的安装来源优先于安装目录，目录只是宿主存放已安装副本的位置。
-        let existing_healthy = host
-            .list_plugins()
-            .into_iter()
-            .find(|p| p.error.is_none() && p.spec.as_deref() == Some(normalized_spec.as_str()));
+        let existing_healthy = installed_snapshot
+            .iter()
+            .find(|p| p.error.is_none() && p.spec.as_deref() == Some(normalized_spec.as_str()))
+            .cloned();
 
         let plugin = if let Some(found) = existing_healthy {
             found
@@ -1100,7 +1095,11 @@ pub async fn apply_bundle(
                 })
                 .await;
             match install {
-                Ok(InstallPluginOutcome::Installed { plugin, .. }) => plugin,
+                Ok(InstallPluginOutcome::Installed { plugin, .. }) => {
+                    installed_snapshot.retain(|p| p.name != plugin.name);
+                    installed_snapshot.push(plugin.clone());
+                    plugin
+                }
                 Ok(InstallPluginOutcome::PermissionApprovalRequired {
                     plugin_name,
                     origin,
@@ -1373,6 +1372,9 @@ pub async fn switch_bundle_profile(
         }
     }
 
+    // 切换 Profile 前统一读取一次插件快照，消除循环内 O(N^2) 全量扫描与哈希
+    let installed_snapshot = host.list_plugins();
+
     for entry in &record.manifest.plugins {
         let Some(name) = entry.name.clone() else {
             warnings.push("组合包条目缺少已解析插件名，已跳过，请重新应用组合包".into());
@@ -1391,8 +1393,7 @@ pub async fn switch_bundle_profile(
             ));
             continue;
         }
-        let installed = host.list_plugins();
-        let Some(plugin) = installed.iter().find(|p| p.name == name) else {
+        let Some(plugin) = installed_snapshot.iter().find(|p| p.name == name) else {
             warnings.push(format!(
                 "插件 `{name}` 尚未安装于本机，已跳过 Profile 切换操作"
             ));

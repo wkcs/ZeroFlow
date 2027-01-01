@@ -10,6 +10,18 @@ import {
   type NormalizedDeclarativeUiDoc,
 } from "./pluginUiBridge";
 
+/** 同一插件的多个 L1/状态栏插槽之间共享动作完成通知事件，确保计数与状态同步刷新 */
+const PLUGIN_UI_STATE_CHANGED_EVENT = "zf:plugin-ui-state-changed";
+
+function emitPluginUiStateChanged(pluginName: string, sourceSlotId: string) {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent(PLUGIN_UI_STATE_CHANGED_EVENT, {
+      detail: { pluginName, sourceSlotId },
+    })
+  );
+}
+
 export interface PluginSlotHostProps {
   slot: IndexedUiSlot;
   context?: Record<string, unknown>;
@@ -151,6 +163,18 @@ export function PluginSlotHost({
     };
   }, [slot.layer, slot.plugin_name, slot.slot_id, contextJson, externalRefreshToken, loadDeclarative]);
 
+  useEffect(() => {
+    if (slot.layer !== "declarative" || typeof window === "undefined") return;
+    const onStateChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ pluginName?: string; sourceSlotId?: string }>).detail;
+      if (detail?.pluginName === slot.plugin_name && detail?.sourceSlotId !== slot.slot_id) {
+        void loadDeclarative();
+      }
+    };
+    window.addEventListener(PLUGIN_UI_STATE_CHANGED_EVENT, onStateChanged);
+    return () => window.removeEventListener(PLUGIN_UI_STATE_CHANGED_EVENT, onStateChanged);
+  }, [slot.layer, slot.plugin_name, slot.slot_id, loadDeclarative]);
+
   const handleRefresh = useCallback(() => {
     if (slot.layer === "iframe") {
       setIframeRefreshToken((prev) => prev + 1);
@@ -183,6 +207,7 @@ export function PluginSlotHost({
           toast.ok(msg);
         }
         await loadDeclarative();
+        emitPluginUiStateChanged(actionPluginName, actionSlotId);
       } catch (e) {
         if (!mountedRef.current || activeSlotKeyRef.current !== actionSlotKey) {
           return;
@@ -404,6 +429,18 @@ export function PluginStatusBarItem({
     };
   }, [loadStatus, contextJson, refreshKey]);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onStateChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ pluginName?: string; sourceSlotId?: string }>).detail;
+      if (detail?.pluginName === slot.plugin_name && detail?.sourceSlotId !== slot.slot_id) {
+        void loadStatus();
+      }
+    };
+    window.addEventListener(PLUGIN_UI_STATE_CHANGED_EVENT, onStateChanged);
+    return () => window.removeEventListener(PLUGIN_UI_STATE_CHANGED_EVENT, onStateChanged);
+  }, [slot.plugin_name, slot.slot_id, loadStatus]);
+
   const item = doc?.statusItem;
   const label = item?.label ?? doc?.title ?? slot.title;
   const value = item?.value ?? doc?.badge?.text;
@@ -433,6 +470,7 @@ export function PluginStatusBarItem({
         toast.ok(msg);
       }
       await loadStatus();
+      emitPluginUiStateChanged(actionPluginName, actionSlotId);
     } catch (e) {
       if (!mountedRef.current || activeSlotKeyRef.current !== actionSlotKey) {
         return;
