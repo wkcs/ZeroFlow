@@ -165,11 +165,27 @@ impl HostRecord {
         }
     }
 
-    /// 构造用于测试与示例的最小 SSH 主机记录。
-    pub fn sample_ssh(name: &str, ssh_host: &str) -> Self {
+    /// 构造临时的 SSH 远程主机记录（自动剥离可能已带有的 `ssh:` 前缀，供 CLI 直连等未入库场景使用）。
+    pub fn new_ssh_ad_hoc(name: &str, ssh_host: &str) -> Self {
         let now = Utc::now().to_rfc3339();
-        let host_trimmed = ssh_host.trim();
-        let name_trimmed = name.trim();
+        let raw_host = ssh_host.trim();
+        let host_trimmed = if raw_host
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ssh:"))
+        {
+            raw_host[4..].trim()
+        } else {
+            raw_host
+        };
+        let raw_name = name.trim();
+        let name_trimmed = if raw_name
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ssh:"))
+        {
+            raw_name[4..].trim()
+        } else {
+            raw_name
+        };
         Self {
             id: format!("ssh:{}", host_trimmed.to_lowercase()),
             kind: HostKind::Ssh,
@@ -203,6 +219,54 @@ impl HostRecord {
             created_at: now.clone(),
             updated_at: now,
         }
+    }
+
+    /// 构造临时的 WSL 远程主机记录（自动剥离可能已带有的 `wsl:` 前缀，供 CLI 直连等未入库场景使用）。
+    pub fn new_wsl_ad_hoc(distro: &str) -> Self {
+        let now = Utc::now().to_rfc3339();
+        let raw = distro.trim();
+        let clean = if raw
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("wsl:"))
+        {
+            raw[4..].trim()
+        } else {
+            raw
+        };
+        Self {
+            id: format!("wsl:{clean}"),
+            kind: HostKind::Wsl,
+            name: clean.to_string(),
+            ssh_host: None,
+            ssh_user: None,
+            ssh_port: None,
+            ssh_identity_file: None,
+            ssh_proxy_jump: None,
+            ssh_extra_args: Vec::new(),
+            wsl_distro: Some(clean.to_string()),
+            wsl_user: None,
+            pair_instance_id: None,
+            pair_spki_sha256: None,
+            pair_device_id: None,
+            pair_addrs: Vec::new(),
+            pair_url: None,
+            last_reachable_addr: None,
+            credential_ref: None,
+            remote_binary_path: None,
+            local_server_binary: None,
+            remote_data_dir: None,
+            default_workspace_path: None,
+            bootstrap_command: None,
+            port_forwards: Vec::new(),
+            last_connected_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    /// 构造用于测试与示例的最小 SSH 主机记录。
+    pub fn sample_ssh(name: &str, ssh_host: &str) -> Self {
+        Self::new_ssh_ad_hoc(name, ssh_host)
     }
 }
 
@@ -857,5 +921,18 @@ mod tests {
         assert_eq!(ssh.display_address(), "nick@10.0.0.5:2222");
         ssh.ssh_port = Some(22);
         assert_eq!(ssh.display_address(), "nick@10.0.0.5");
+    }
+
+    #[test]
+    fn ad_hoc_constructors_strip_duplicate_prefix() {
+        let ssh = HostRecord::new_ssh_ad_hoc("SSH:Prod-Box", "ssh:Prod-Box");
+        assert_eq!(ssh.id, "ssh:prod-box");
+        assert_eq!(ssh.name, "Prod-Box");
+        assert_eq!(ssh.ssh_host.as_deref(), Some("Prod-Box"));
+
+        let wsl = HostRecord::new_wsl_ad_hoc("WSL:Ubuntu-24.04");
+        assert_eq!(wsl.id, "wsl:Ubuntu-24.04");
+        assert_eq!(wsl.name, "Ubuntu-24.04");
+        assert_eq!(wsl.wsl_distro.as_deref(), Some("Ubuntu-24.04"));
     }
 }

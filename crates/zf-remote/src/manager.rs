@@ -1335,7 +1335,22 @@ impl HostManager {
         tail_lines: Option<usize>,
         force: bool,
     ) -> Result<serde_json::Value, String> {
+        self.daemon_action_with_binary(host_id, action, tail_lines, force, None)
+            .await
+    }
+
+    /// 执行远端 `zf daemon` 运维操作，支持为 `restart` 指定可选 `binary_path`，
+    /// 且在 `force == false` 时严格要求确认远端 `active_flows == 0`（无法获取状态时拒绝静默执行）。
+    pub async fn daemon_action_with_binary(
+        self: &Arc<Self>,
+        host_id: &str,
+        action: &str,
+        tail_lines: Option<usize>,
+        force: bool,
+        binary_path: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
         let normalized = action.trim().to_ascii_lowercase();
+        let clean_bin = binary_path.map(str::trim).filter(|s| !s.is_empty());
         match normalized.as_str() {
             "status" => {
                 let val = self.call(host_id, "daemon_status", serde_json::json!({})).await?;
@@ -1359,18 +1374,19 @@ impl HostManager {
             }
             "restart" => {
                 if !force {
-                    if let Some(st) = self.query_daemon_status_best_effort(host_id).await {
-                        check_active_flows_guard(host_id, st.active_flows, force, "重启守护进程")?;
-                    }
+                    let st = self.query_daemon_status_best_effort(host_id).await;
+                    verify_daemon_active_flows(host_id, st.as_ref(), force, "重启守护进程")?;
                 }
-                self.call(host_id, "daemon_restart", serde_json::json!({}))
-                    .await
+                let params = match clean_bin {
+                    Some(bp) => serde_json::json!({ "binary_path": bp }),
+                    None => serde_json::json!({}),
+                };
+                self.call(host_id, "daemon_restart", params).await
             }
             "stop" => {
                 if !force {
-                    if let Some(st) = self.query_daemon_status_best_effort(host_id).await {
-                        check_active_flows_guard(host_id, st.active_flows, force, "停止守护进程")?;
-                    }
+                    let st = self.query_daemon_status_best_effort(host_id).await;
+                    verify_daemon_active_flows(host_id, st.as_ref(), force, "停止守护进程")?;
                 }
                 let val = self.call(host_id, "daemon_stop", serde_json::json!({})).await?;
                 // 用户显式要求停止远端 daemon：立即断开本地连接，避免自动重连逻辑随即重新拉起 daemon
@@ -2127,6 +2143,25 @@ pub fn check_active_flows_guard(
         ));
     }
     Ok(())
+}
+
+/// 严格校验重启/停止守护进程前的活跃工作流状态：
+/// 当 `force == false` 且无法获取远端 `daemon_status` 时（`None`），拒绝静默执行并要求显式 `force = true` 确认。
+pub fn verify_daemon_active_flows(
+    host_label: &str,
+    status: Option<&DaemonStatusDto>,
+    force: bool,
+    action_label: &str,
+) -> Result<(), String> {
+    if force {
+        return Ok(());
+    }
+    match status {
+        Some(st) => check_active_flows_guard(host_label, st.active_flows, false, action_label),
+        None => Err(format!(
+            "{ERR_CONFIRM_ACTIVE_FLOWS}: 无法确认远端主机 `{host_label}` 当前活跃工作流数量，请确认后传入 force=true 再{action_label}"
+        )),
+    }
 }
 
 /// 格式化 `HostStatusSnapshot` 中的错误码与可读消息。
@@ -3817,5 +3852,78 @@ mod tests {
         let disc = mgr.disconnect(&saved.id).await.unwrap();
         assert_eq!(disc.phase, HostConnectionPhase::Disconnected);
         mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn daemon_action_with_binary_refuses_silent_restart_when_status_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = HostManager::new(dir.path().to_path_buf());
+
+        // 1. 纯函数校验：状态未知且未 force 时必须返回 CONFIRM_ACTIVE_FLOWS
+        let unknown_err = verify_daemon_active_flows("ssh:dev", None, false, "重启守护进程")
+            .unwrap_err();
+        assert!(unknown_err.contains(ERR_CONFIRM_ACTIVE_FLOWS));
+        assert!(verify_daemon_active_flows("ssh:dev", None, true, "重启守护进程").is_ok());
+
+        // 2. active_flows > 0 且未 force 时拒绝；== 0 时放行
+        let busy_dto = DaemonStatusDto {
+            running: true,
+            pid: Some(100),
+            protocol: PROTOCOL_VERSION,
+            version: "0.1.0".into(),
+            data_dir: String::new(),
+            endpoint: String::new(),
+            started_at: None,
+            connected_clients: 0,
+            bot_count: 0,
+            enabled_bot_count: 0,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            uptime_secs: 10,
+            active_flows: 2,
+            active_ptys: 0,
+            binary_path: None,
+            has_prev_backup: false,
+            remote_listener: None,
+        };
+        let busy_err =
+            verify_daemon_active_flows("ssh:dev", Some(&busy_dto), false, "重启守护进程")
+                .unwrap_err();
+        assert!(busy_err.contains(ERR_CONFIRM_ACTIVE_FLOWS));
+        let mut idle_dto = busy_dto;
+        idle_dto.active_flows = 0;
+        assert!(verify_daemon_active_flows("ssh:dev", Some(&idle_dto), false, "重启守护进程").is_ok());
+
+        // 3. 端到端调用 daemon_action_with_binary：远端无状态且 force=false 时绝不绕过活跃工作流保护
+        let res_err = mgr
+            .daemon_action_with_binary(
+                "ssh:offline-box",
+                "restart",
+                None,
+                false,
+                Some("/tmp/zf-new"),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            res_err.contains(ERR_CONFIRM_ACTIVE_FLOWS),
+            "传 binary_path 且 force=false 无法确认活跃工作流时必须返回 CONFIRM_ACTIVE_FLOWS，实际: {res_err}"
+        );
+
+        // force=true 时才会穿透至远程调用并因离线返回 HOST_OFFLINE
+        let forced_err = mgr
+            .daemon_action_with_binary(
+                "ssh:offline-box",
+                "restart",
+                None,
+                true,
+                Some("/tmp/zf-new"),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            forced_err.contains(ERR_HOST_OFFLINE),
+            "force=true 时应继续调用远端并因离线报 HOST_OFFLINE，实际: {forced_err}"
+        );
     }
 }

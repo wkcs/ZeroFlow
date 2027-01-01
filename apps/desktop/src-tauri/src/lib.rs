@@ -514,10 +514,13 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            // 退出应用时仅断开全部本地远端附着通道与端口转发隧道，绝不杀远端 `zf daemon`
+            // 退出应用时仅断开全部本地远端附着通道与端口转发隧道（加 3s 超时避免异常阻塞退出），绝不杀远端 `zf daemon`
             if let Some(hub) = app_handle.try_state::<HostHub>() {
                 let remote = Arc::clone(&hub.remote);
-                tauri::async_runtime::block_on(remote.shutdown_all());
+                let _ = tauri::async_runtime::block_on(tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    remote.shutdown_all(),
+                ));
             }
         }
     });

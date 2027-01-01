@@ -23,17 +23,16 @@ use zf_contracts::model::{
 };
 use zf_host::{extract_secret_fields, PluginDescriptor, SECRET_MASK};
 use zf_market::CatalogEntry;
-use zf_remote::manager::check_active_flows_guard;
+use zf_remote::manager::{check_active_flows_guard, ERR_HOST_OFFLINE};
 use zf_remote::{
-    ActiveForwardDto, HostConfigInput, HostEventEnvelope, HostInventoryDto, HostRecord,
-    HostStatusSnapshot, RemoteProbeResult, LOCAL_HOST_ID,
+    ActiveForwardDto, HostConfigInput, HostEventEnvelope, HostInventoryDto, HostManager,
+    HostRecord, HostStatusSnapshot, RemoteProbeResult, LOCAL_HOST_ID,
 };
 use zf_store::{
     AgentProfileRecord, AgentSessionRecord, ApprovalRecord, ArtifactVersionRecord, FlowRecord,
     NodeRecord, SharedMcpRecord, SharedSkillRecord, TranscriptItemRecord, WorkspaceRecord,
 };
 use zf_vault::VAULT_SECRET_PREFIX;
-use zf_workbench::daemon::DaemonStatusDto;
 use zf_workbench::ports::ListeningPortDto;
 use zf_workbench::protocol::dispatch_rpc;
 
@@ -124,6 +123,71 @@ pub(crate) fn focus_primary_local_window(app: &AppHandle) -> Option<String> {
     None
 }
 
+/// 规范化 CLI `--remote-ssh` / `--remote-wsl` 入参：剥离可能已自带的大小写不敏感前缀，杜绝 `ssh:ssh:` 双前缀。
+fn normalize_cli_host_arg(raw: &str, prefix: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let stripped = if trimmed
+        .get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    {
+        trimmed[prefix.len()..].trim()
+    } else {
+        trimmed
+    };
+    if stripped.is_empty() {
+        return Err(format!("命令行远程主机参数不能为空（{raw}）"));
+    }
+    Ok(stripped.to_string())
+}
+
+/// 触发 CLI / 单实例远程连接或配对动作；若目标已存在配置或已被 SSH/WSL 发现，绝不吞错用临时记录覆盖。
+pub(crate) async fn connect_cli_host_action(
+    remote: &Arc<HostManager>,
+    action: CliHostAction,
+) -> Result<String, String> {
+    match action {
+        CliHostAction::ConnectSsh(raw_host) => {
+            let clean = normalize_cli_host_arg(&raw_host, "ssh:")?;
+            let host_id = format!("ssh:{}", clean.to_lowercase());
+            match remote.connect(&host_id).await {
+                Ok(_) => Ok(host_id),
+                Err(err) => {
+                    // 仅在 store 不存在且明确未在 SSH config 中发现时，才用正式临时构造函数直连
+                    if remote.store().get(&host_id).is_none() && err.contains("未找到远程主机") {
+                        let rec = HostRecord::new_ssh_ad_hoc(&clean, &clean);
+                        remote.connect_target(rec).await.map(|_| host_id)
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        }
+        CliHostAction::ConnectWsl(raw_distro) => {
+            let clean = normalize_cli_host_arg(&raw_distro, "wsl:")?;
+            let host_id = format!("wsl:{clean}");
+            match remote.connect(&host_id).await {
+                Ok(_) => Ok(host_id),
+                Err(err) => {
+                    if remote.store().get(&host_id).is_none() && err.contains("未找到远程主机") {
+                        let rec = HostRecord::new_wsl_ad_hoc(&clean);
+                        remote.connect_target(rec).await.map(|_| host_id)
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        }
+        CliHostAction::PairAndConnect(uri) => {
+            let saved = remote
+                .add_paired_host(&uri, None)
+                .await
+                .map_err(|e| e.to_string())?;
+            let host_id = saved.id;
+            remote.connect(&host_id).await.map(|_| host_id)
+        }
+    }
+}
+
 /// 处理命令行或单实例唤醒传入的 `--remote-ssh` / `--remote-wsl` / `--pair` 动作，
 /// 不再新开独立窗口，而是触发 `HostManager` 连接/配对并向主窗口广播聚焦事件。
 pub(crate) async fn trigger_cli_host_action(app: &AppHandle, action: CliHostAction) {
@@ -131,82 +195,7 @@ pub(crate) async fn trigger_cli_host_action(app: &AppHandle, action: CliHostActi
         return;
     };
 
-    let result: Result<String, String> = match action {
-        CliHostAction::ConnectSsh(raw_host) => {
-            let trimmed = raw_host.trim();
-            let host_id = format!("ssh:{}", trimmed.to_lowercase());
-            // 优先复用已保存或可从 ~/.ssh/config 解析的主机记录；仅在未找到时构造最小临时记录
-            let connect_res = if hub.remote.store().get(&host_id).is_some() {
-                hub.remote.connect(&host_id).await
-            } else {
-                match hub.remote.connect(&host_id).await {
-                    Ok(snap) => Ok(snap),
-                    Err(_) => {
-                        let rec = HostRecord::sample_ssh(trimmed, trimmed);
-                        hub.remote.connect_target(rec).await
-                    }
-                }
-            };
-            connect_res.map(|_| host_id)
-        }
-        CliHostAction::ConnectWsl(raw_distro) => {
-            let trimmed = raw_distro.trim();
-            let host_id = format!("wsl:{trimmed}");
-            let connect_res = if hub.remote.store().get(&host_id).is_some() {
-                hub.remote.connect(&host_id).await
-            } else {
-                match hub.remote.connect(&host_id).await {
-                    Ok(snap) => Ok(snap),
-                    Err(_) => {
-                        let now = chrono::Utc::now().to_rfc3339();
-                        let rec = HostRecord {
-                            id: host_id.clone(),
-                            kind: zf_remote::HostKind::Wsl,
-                            name: trimmed.to_string(),
-                            ssh_host: None,
-                            ssh_user: None,
-                            ssh_port: None,
-                            ssh_identity_file: None,
-                            ssh_proxy_jump: None,
-                            ssh_extra_args: Vec::new(),
-                            wsl_distro: Some(trimmed.to_string()),
-                            wsl_user: None,
-                            pair_instance_id: None,
-                            pair_spki_sha256: None,
-                            pair_device_id: None,
-                            pair_addrs: Vec::new(),
-                            pair_url: None,
-                            last_reachable_addr: None,
-                            credential_ref: None,
-                            remote_binary_path: None,
-                            local_server_binary: None,
-                            remote_data_dir: None,
-                            default_workspace_path: None,
-                            bootstrap_command: None,
-                            port_forwards: Vec::new(),
-                            last_connected_at: None,
-                            created_at: now.clone(),
-                            updated_at: now,
-                        };
-                        hub.remote.connect_target(rec).await
-                    }
-                }
-            };
-            connect_res.map(|_| host_id)
-        }
-        CliHostAction::PairAndConnect(uri) => {
-            match hub.remote.add_paired_host(&uri, None).await {
-                Ok(saved) => {
-                    let host_id = saved.id;
-                    hub.remote
-                        .connect(&host_id)
-                        .await
-                        .map(|_| host_id)
-                }
-                Err(e) => Err(e.to_string()),
-            }
-        }
-    };
+    let result = connect_cli_host_action(&hub.remote, action).await;
 
     match result {
         Ok(host_id) => {
@@ -416,40 +405,14 @@ pub async fn hosts_daemon_action(
         };
     }
 
-    if normalized_action == "restart" {
-        if let Some(bp) = clean_bin {
-            if !force_flag {
-                if let Ok(Ok(dto)) = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    hub.remote.call_typed::<DaemonStatusDto>(
-                        trimmed_host,
-                        "daemon_status",
-                        serde_json::json!({}),
-                    ),
-                )
-                .await
-                {
-                    check_active_flows_guard(
-                        trimmed_host,
-                        dto.active_flows,
-                        false,
-                        "重启守护进程",
-                    )?;
-                }
-            }
-            return hub
-                .remote
-                .call(
-                    trimmed_host,
-                    "daemon_restart",
-                    serde_json::json!({ "binary_path": bp }),
-                )
-                .await;
-        }
-    }
-
     hub.remote
-        .daemon_action(trimmed_host, &normalized_action, tail_lines, force_flag)
+        .daemon_action_with_binary(
+            trimmed_host,
+            &normalized_action,
+            tail_lines,
+            force_flag,
+            clean_bin,
+        )
         .await
 }
 
@@ -516,37 +479,111 @@ fn is_secret_key(raw_key: &str) -> bool {
         "credential",
         "private_key",
         "private-key",
+        "privatekey",
         "api_key",
         "api-key",
         "apikey",
         "access_key",
         "access-key",
+        "accesskey",
+        "authkey",
         "signing_key",
         "signing-key",
+        "client_cert",
+        "client-cert",
+        "clientcert",
+        "connection_string",
+        "connection-string",
+        "connectionstring",
         "authorization",
         "cookie",
         "passphrase",
         "bearer",
         "pwd",
-        "webhook_url",
-        "webhook-url",
+        "webhook",
+        "dsn",
     ];
     if SUBSTRINGS.iter().any(|pat| lower.contains(pat)) {
         return true;
     }
     lower
         .split(['_', '-', '.'])
-        .any(|seg| matches!(seg, "key" | "auth" | "pat" | "ak" | "sk"))
+        .any(|seg| matches!(seg, "key" | "auth" | "pass" | "pat" | "ak" | "sk"))
 }
 
-/// 判断字符串值是否包含 `vault:` 引用、密钥掩码或常见明文凭据前缀。
+/// 判断 HTTP 头名称是否属于敏感凭据头。
+fn is_secret_http_header(raw_name: &str) -> bool {
+    let lower = raw_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "x-api-key"
+            | "api-key"
+            | "cookie"
+            | "set-cookie"
+            | "x-auth-token"
+            | "x-access-token"
+            | "x-amz-security-token"
+            | "private-token"
+    ) || is_secret_key(&lower)
+}
+
+/// 判断字符串是否符合三段 base64url JWT 令牌形态（首段以 `eyJ` 开头）。
+fn is_jwt_token(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_matches(['"', '\'', '`', ',', ';', '(', ')', '[', ']']);
+    if !trimmed.starts_with("eyJ") {
+        return false;
+    }
+    let mut parts = trimmed.split('.');
+    let (Some(h), Some(p), Some(s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let is_b64url = |seg: &str| {
+        seg.len() >= 8
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    is_b64url(h) && is_b64url(p) && is_b64url(s)
+}
+
+/// 检测文本中是否嵌入含 userinfo 口令的连接串或 URL（`scheme://user:pass@host` / `redis://:pass@host`）。
+fn contains_userinfo_password(raw: &str) -> bool {
+    let mut rest = raw;
+    while let Some(pos) = rest.find("://") {
+        let after = &rest[pos + 3..];
+        let auth_end = after
+            .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\t' | '\n' | '\r' | '"' | '\'' | ')' | '>'))
+            .unwrap_or(after.len());
+        let authority = &after[..auth_end];
+        if let Some((userinfo, _host)) = authority.rsplit_once('@') {
+            if userinfo.contains(':') {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+/// 判断字符串值是否包含 `vault:` 引用、密钥掩码、PEM 私钥、JWT、含口令连接串或常见明文凭据前缀。
 fn is_secret_string(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains(&VAULT_SECRET_PREFIX.to_ascii_lowercase()) || trimmed == SECRET_MASK {
+    if lower.contains(&VAULT_SECRET_PREFIX.to_ascii_lowercase())
+        || trimmed == SECRET_MASK
+        || trimmed.contains("-----BEGIN ")
+        || contains_userinfo_password(trimmed)
+        || is_jwt_token(trimmed)
+    {
         return true;
     }
     const PREFIXES: &[&str] = &[
@@ -556,6 +593,10 @@ fn is_secret_string(raw: &str) -> bool {
         "ghu_",
         "ghs_",
         "github_pat_",
+        "glpat-",
+        "hf_",
+        "npm_",
+        "pypi-",
         "xoxb-",
         "xoxp-",
         "xoxa-",
@@ -633,33 +674,165 @@ fn sanitize_string_map(
     out
 }
 
-/// 清洗 MCP 启动参数（剥离敏感 flag 对应的值及含 `vault:`/令牌特征的参数）。
+/// 判断单个 `--header` / `-H` 携带的 HTTP 头值是否敏感。
+fn is_secret_header_arg(val: &str) -> bool {
+    let trimmed = val.trim();
+    if let Some((name, hval)) = trimmed.split_once(':') {
+        is_secret_http_header(name) || is_secret_string(hval)
+    } else {
+        is_secret_string(trimmed)
+    }
+}
+
+/// 判断单个 `--env` / `-e` 携带的环境变量值是否敏感。
+fn is_secret_env_arg(val: &str) -> bool {
+    let trimmed = val.trim();
+    if let Some((key, eval)) = trimmed.split_once('=') {
+        is_secret_key(key) || is_secret_string(eval)
+    } else {
+        is_secret_key(trimmed) || is_secret_string(trimmed)
+    }
+}
+
+/// 清洗 MCP 启动参数（剥离 `--header`/`-H`、`--env`/`-e`、`-k`/`-p` 敏感选项及含 `vault:`/令牌/连接串特征的参数）。
 fn sanitize_mcp_args(args: Vec<String>, prefix: &str, skipped: &mut Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
-    let mut skip_next = false;
-    for (idx, arg) in args.into_iter().enumerate() {
-        if skip_next {
-            skipped.push(format!("{prefix}:arg[{idx}]"));
-            skip_next = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let next = args.get(i + 1);
+
+        // 1. --header <val> / -H <val>
+        if arg == "--header" || arg == "-H" {
+            if let Some(val) = next {
+                if is_secret_header_arg(val) {
+                    skipped.push(format!("{prefix}:header[{i}]"));
+                    i += 2;
+                    continue;
+                }
+                out.push(arg.clone());
+                out.push(val.clone());
+                i += 2;
+                continue;
+            }
+            out.push(arg.clone());
+            i += 1;
             continue;
         }
+        if let Some(val) = arg.strip_prefix("--header=") {
+            if is_secret_header_arg(val) {
+                skipped.push(format!("{prefix}:header[{i}]"));
+            } else {
+                out.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+        if arg.len() > 2 && arg.starts_with("-H") {
+            let val = &arg[2..];
+            if is_secret_header_arg(val) {
+                skipped.push(format!("{prefix}:header[{i}]"));
+            } else {
+                out.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+
+        // 2. --env <KEY=VAL> / -e <KEY=VAL>
+        if arg == "--env" || arg == "-e" {
+            if let Some(val) = next {
+                if is_secret_env_arg(val) {
+                    skipped.push(format!("{prefix}:env[{i}]"));
+                    i += 2;
+                    continue;
+                }
+                out.push(arg.clone());
+                out.push(val.clone());
+                i += 2;
+                continue;
+            }
+            out.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--env=") {
+            if is_secret_env_arg(val) {
+                skipped.push(format!("{prefix}:env[{i}]"));
+            } else {
+                out.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+        if arg.len() > 2 && arg.starts_with("-e") && arg.contains('=') {
+            let val = &arg[2..];
+            if is_secret_env_arg(val) {
+                skipped.push(format!("{prefix}:env[{i}]"));
+            } else {
+                out.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+
+        // 3. 拦截敏感短选项 -k / -p（及其贴合写法 -k=... / -p=... / -k<val> / -p<val>）
+        if arg == "-k" || arg == "-p" {
+            skipped.push(format!("{prefix}:{arg}"));
+            if next.is_some_and(|v| !v.starts_with('-')) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if (arg.starts_with("-k=") || arg.starts_with("-p="))
+            || ((arg.starts_with("-k") || arg.starts_with("-p")) && arg.len() > 2)
+        {
+            skipped.push(format!("{prefix}:arg[{i}]"));
+            i += 1;
+            continue;
+        }
+
+        // 4. --flag=value 形态（处理完毕后必须 continue，严禁穿透至步骤 5 误吞下一参数）
         if let Some((flag, val)) = arg.split_once('=') {
             let flag_key = flag.trim_start_matches('-');
             if is_secret_key(flag_key) || is_secret_string(val) {
                 skipped.push(format!("{prefix}:{flag_key}"));
+            } else {
+                out.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+
+        // 5. --secret-flag <next> 或下一参数本身命中凭据特征时，连同该选项整对剥离
+        if arg.starts_with('-') {
+            let flag_key = arg.trim_start_matches('-');
+            if is_secret_key(flag_key) {
+                skipped.push(format!("{prefix}:{arg}"));
+                if next.is_some() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if next.is_some_and(|v| is_secret_string(v)) {
+                skipped.push(format!("{prefix}:{arg}"));
+                i += 2;
                 continue;
             }
         }
-        if arg.starts_with('-') && is_secret_key(arg.trim_start_matches('-')) {
-            skipped.push(format!("{prefix}:{arg}"));
-            skip_next = true;
+
+        if is_secret_string(arg) {
+            skipped.push(format!("{prefix}:arg[{i}]"));
+            i += 1;
             continue;
         }
-        if is_secret_string(&arg) {
-            skipped.push(format!("{prefix}:arg[{idx}]"));
-            continue;
-        }
-        out.push(arg);
+
+        out.push(arg.clone());
+        i += 1;
     }
     out
 }
@@ -728,12 +901,42 @@ fn sanitize_mcp_url(raw: Option<String>, prefix: &str, skipped: &mut Vec<String>
     Some(rebuilt)
 }
 
-/// 扫描并剔除 Markdown 文本中含 `vault:` 引用或明显令牌/密钥赋值的行。
+/// 剥离 Shell/Markdown 行首可选的 `export ` 或 `set ` 前缀（大小写不敏感，UTF-8 字符边界安全）。
+fn strip_shell_assign_prefix(raw: &str) -> &str {
+    let trimmed = raw
+        .trim_start()
+        .trim_start_matches(['-', '*', '`', '"', '\''])
+        .trim_start();
+    for prefix in ["export ", "set "] {
+        if trimmed
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
+            return trimmed[prefix.len()..].trim_start();
+        }
+    }
+    trimmed
+}
+
+/// 扫描并剔除 Markdown 文本中含 `vault:`、PEM 私钥、JWT、含口令 URL、无键名 `Bearer`、
+/// 常见令牌前缀或密钥赋值（含 `export ` / `set ` 前缀）的行。
 fn sanitize_markdown_secrets(content: &str, prefix: &str, skipped: &mut Vec<String>) -> String {
     let mut kept = Vec::new();
     for (idx, line) in content.lines().enumerate() {
         let lower = line.to_ascii_lowercase();
         let has_vault = lower.contains(&VAULT_SECRET_PREFIX.to_ascii_lowercase());
+        let has_pem = line.contains("-----BEGIN ");
+        let has_userinfo_url = contains_userinfo_password(line);
+        let has_bearer = lower.find("bearer ").is_some_and(|pos| {
+            let tail = lower[pos + "bearer ".len()..].trim_start();
+            tail.chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '`' | ',' | ';'))
+                .count()
+                >= 6
+        });
+        let has_jwt = line
+            .split(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | '"' | '\'' | '`' | ',' | ';'))
+            .any(is_jwt_token);
         let has_token = [
             "sk-",
             "ghp_",
@@ -741,26 +944,32 @@ fn sanitize_markdown_secrets(content: &str, prefix: &str, skipped: &mut Vec<Stri
             "ghu_",
             "ghs_",
             "github_pat_",
+            "glpat-",
+            "hf_",
+            "npm_",
+            "pypi-",
             "xoxb-",
             "xoxp-",
+            "xoxa-",
             "akia",
             "aiza",
         ]
         .iter()
         .any(|pat| {
             lower.find(pat).is_some_and(|pos| {
-                let tail = &line[pos + pat.len()..];
+                let tail = &lower[pos + pat.len()..];
                 tail.chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
                     .count()
-                    >= 8
+                    >= 6
             })
         });
-        let has_secret_assign = line
+        let normalized_assign = strip_shell_assign_prefix(line);
+        let has_secret_assign = normalized_assign
             .split_once('=')
-            .or_else(|| line.split_once(':'))
+            .or_else(|| normalized_assign.split_once(':'))
             .is_some_and(|(lhs, rhs)| {
-                let k = lhs.trim().trim_start_matches(['-', '*', '`', '"', '\'']).trim();
+                let k = lhs.trim().trim_matches(['"', '\'', '`']);
                 let v = rhs.trim().trim_matches(['"', '\'', '`', ',', ';']);
                 !k.contains(' ')
                     && is_secret_key(k)
@@ -776,7 +985,14 @@ fn sanitize_markdown_secrets(content: &str, prefix: &str, skipped: &mut Vec<Stri
                     && !v.eq_ignore_ascii_case("false")
             });
 
-        if has_vault || has_token || has_secret_assign {
+        if has_vault
+            || has_pem
+            || has_userinfo_url
+            || has_bearer
+            || has_jwt
+            || has_token
+            || has_secret_assign
+        {
             skipped.push(format!("{prefix}:line:{}", idx + 1));
             continue;
         }
@@ -787,6 +1003,41 @@ fn sanitize_markdown_secrets(content: &str, prefix: &str, skipped: &mut Vec<Stri
         joined.push('\n');
     }
     joined
+}
+
+/// 判断 MCP 记录是否属于只读内置或插件来源（禁止跨机覆盖写入）。
+fn is_readonly_mcp(item: &SharedMcpRecord) -> bool {
+    item.source == "builtin"
+        || item.source == "plugin"
+        || item.plugin_id.is_some()
+        || item.id.contains(':')
+}
+
+/// 判断 Skill 记录是否属于只读内置或插件来源（禁止跨机覆盖写入）。
+fn is_readonly_skill(item: &SharedSkillRecord) -> bool {
+    item.source == "builtin" || item.source == "plugin" || item.plugin_id.is_some()
+}
+
+/// 将源主机 MCP 记录剥离全部敏感字段后构造待写入目标主机的 `SharedMcpInput`。
+fn sanitize_mcp_for_copy(item: SharedMcpRecord, skipped: &mut Vec<String>) -> SharedMcpInput {
+    let prefix = format!("mcp:{}", item.id);
+    let headers = sanitize_string_map(item.headers, &format!("{prefix}:header"), skipped);
+    let env = sanitize_string_map(item.env, &format!("{prefix}:env"), skipped);
+    let args = sanitize_mcp_args(item.args, &prefix, skipped);
+    let url = sanitize_mcp_url(item.url, &prefix, skipped);
+    SharedMcpInput {
+        id: item.id,
+        name: item.name,
+        description: item.description,
+        transport: item.transport,
+        command: item.command,
+        args,
+        url,
+        headers,
+        env,
+        enabled: item.enabled,
+        tags: item.tags,
+    }
 }
 
 /// 跨机配置复制核心逻辑（供 Tauri 命令与单元测试共同调用）。
@@ -807,6 +1058,28 @@ pub(crate) async fn copy_host_config_inner(
     }
 
     let normalized_kind = kind.trim().to_ascii_lowercase();
+    if !matches!(
+        normalized_kind.as_str(),
+        "mcp" | "skills" | "prompts" | "plugin_config"
+    ) {
+        return Err(format!(
+            "不支持的配置复制类型 `{normalized_kind}`（仅支持 mcp / skills / prompts / plugin_config）"
+        ));
+    }
+
+    // 在任何分支或 ids 为空提前返回之前，强制前置校验源/目标主机在线（绝不静默回退或假成功）
+    let connected = hub.remote.connected_host_ids();
+    if from != LOCAL_HOST_ID && !connected.iter().any(|id| id == from) {
+        return Err(format!(
+            "{ERR_HOST_OFFLINE}: 源主机 `{from}` 未连接，无法读取配置"
+        ));
+    }
+    if to != LOCAL_HOST_ID && !connected.iter().any(|id| id == to) {
+        return Err(format!(
+            "{ERR_HOST_OFFLINE}: 目标主机 `{to}` 未连接，无法复制配置"
+        ));
+    }
+
     let filter_ids: Option<HashSet<String>> = ids.map(|list| {
         list.into_iter()
             .map(|s| s.trim().to_string())
@@ -841,37 +1114,23 @@ pub(crate) async fn copy_host_config_inner(
                 .call_host_typed(from, "list_shared_mcps", serde_json::json!({}))
                 .await?;
             for item in items {
-                if let Some(ref set) = filter_ids {
-                    if !set.contains(&item.id) {
-                        continue;
+                let explicit = match filter_ids {
+                    Some(ref set) => {
+                        if !set.contains(&item.id) {
+                            continue;
+                        }
+                        true
                     }
-                }
-                let prefix = format!("mcp:{}", item.id);
-                let headers = sanitize_string_map(
-                    item.headers,
-                    &format!("{prefix}:header"),
-                    &mut skipped_secret_fields,
-                );
-                let env = sanitize_string_map(
-                    item.env,
-                    &format!("{prefix}:env"),
-                    &mut skipped_secret_fields,
-                );
-                let args = sanitize_mcp_args(item.args, &prefix, &mut skipped_secret_fields);
-                let url = sanitize_mcp_url(item.url, &prefix, &mut skipped_secret_fields);
-                let input = SharedMcpInput {
-                    id: item.id.clone(),
-                    name: item.name,
-                    description: item.description,
-                    transport: item.transport,
-                    command: item.command,
-                    args,
-                    url,
-                    headers,
-                    env,
-                    enabled: item.enabled,
-                    tags: item.tags,
+                    None => false,
                 };
+                if is_readonly_mcp(&item) {
+                    if explicit {
+                        skipped_items.push(format!("mcp:{}（只读内置或插件来源，已跳过）", item.id));
+                    }
+                    continue;
+                }
+                let item_id = item.id.clone();
+                let input = sanitize_mcp_for_copy(item, &mut skipped_secret_fields);
                 match hub
                     .call_host(
                         to,
@@ -880,8 +1139,8 @@ pub(crate) async fn copy_host_config_inner(
                     )
                     .await
                 {
-                    Ok(_) => copied_ids.push(item.id),
-                    Err(e) => errors.push(format!("mcp `{}` 复制失败：{e}", item.id)),
+                    Ok(_) => copied_ids.push(item_id),
+                    Err(e) => errors.push(format!("mcp `{item_id}` 复制失败：{e}")),
                 }
             }
         }
@@ -890,11 +1149,22 @@ pub(crate) async fn copy_host_config_inner(
                 .call_host_typed(from, "list_shared_skills", serde_json::json!({}))
                 .await?;
             for item in items {
-                if let Some(ref set) = filter_ids {
-                    if !set.contains(&item.id) {
-                        continue;
+                let explicit = match filter_ids {
+                    Some(ref set) => {
+                        if !set.contains(&item.id) {
+                            continue;
+                        }
+                        true
                     }
-                } else if item.source == "builtin" {
+                    None => false,
+                };
+                if is_readonly_skill(&item) {
+                    if explicit {
+                        skipped_items.push(format!(
+                            "skill:{}（只读内置或插件来源，已跳过）",
+                            item.id
+                        ));
+                    }
                     continue;
                 }
                 let content_md = sanitize_markdown_secrets(
@@ -3575,69 +3845,158 @@ mod tests {
     #[test]
     fn hosts_copy_config_helpers_strip_secrets_and_vault_refs() {
         use super::{
-            is_secret_key, is_secret_string, sanitize_json_value, sanitize_markdown_secrets,
-            sanitize_mcp_args, sanitize_mcp_url, sanitize_string_map,
+            is_readonly_mcp, is_readonly_skill, is_secret_key, is_secret_string,
+            sanitize_json_value, sanitize_markdown_secrets, sanitize_mcp_args,
+            sanitize_mcp_for_copy, sanitize_mcp_url, sanitize_string_map,
         };
         use std::collections::{BTreeMap, HashSet};
 
-        assert!(is_secret_key("OPENAI_API_KEY"));
-        assert!(is_secret_key("auth_token"));
-        assert!(is_secret_key("client-secret"));
-        assert!(is_secret_key("password"));
+        // 1. 扩展敏感键名检测
+        for k in [
+            "OPENAI_API_KEY",
+            "auth_token",
+            "client-secret",
+            "password",
+            "accesskey",
+            "privatekey",
+            "authkey",
+            "DB_DSN",
+            "connection_string",
+            "client_cert",
+            "slack_webhook",
+        ] {
+            assert!(is_secret_key(k), "应识别敏感键名: {k}");
+        }
         assert!(!is_secret_key("endpoint"));
         assert!(!is_secret_key("retries"));
 
-        assert!(is_secret_string("vault:plugin:ns:api_key"));
-        assert!(is_secret_string("sk-1234567890abcdef"));
-        assert!(is_secret_string("ghp_abcdef1234567890"));
+        // 2. 扩展敏感值检测（vault / 令牌前缀 / 连接串 userinfo 口令 / PEM / JWT）
+        for s in [
+            "vault:plugin:ns:api_key",
+            "sk-1234567890abcdef",
+            "ghp_abcdef1234567890",
+            "glpat-abcdef123456",
+            "hf_abcdef123456",
+            "npm_abcdef123456",
+            "pypi-abcdef123456",
+            "postgres://admin:supersecret@db.internal:5432/app",
+            "redis://:redispass@127.0.0.1:6379/0",
+            "mysql://root:pw@localhost/test",
+            "mongodb://u:p@mongo.local/db",
+            "https://user:pass@api.example.com/mcp",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456",
+        ] {
+            assert!(is_secret_string(s), "应识别敏感字符串: {s}");
+        }
         assert!(!is_secret_string("https://api.example.com/v1"));
+        assert!(!is_secret_string("https://example.com/user@domain"));
 
+        // 3. env / headers 清洗
         let mut skipped = Vec::new();
         let mut env = BTreeMap::new();
         env.insert("API_TOKEN".into(), "plain-secret-123".into());
         env.insert("CUSTOM_REF".into(), "vault:mcp:demo:token".into());
+        env.insert("DB_URL".into(), "postgres://u:p@db/app".into());
         env.insert("LOG_LEVEL".into(), "info".into());
         let clean_env = sanitize_string_map(env, "mcp:demo:env", &mut skipped);
         assert_eq!(clean_env.get("LOG_LEVEL").map(String::as_str), Some("info"));
         assert!(!clean_env.contains_key("API_TOKEN"));
         assert!(!clean_env.contains_key("CUSTOM_REF"));
+        assert!(!clean_env.contains_key("DB_URL"));
 
+        // 4. MCP args 全面清洗（--header / -H / --env / -e / -k / -p / 贴合写法 / 含凭据连接串）
         let clean_args = sanitize_mcp_args(
             vec![
                 "--port".into(),
                 "8080".into(),
-                "--api-key".into(),
-                "secret-val".into(),
-                "--token=sk-1234567890".into(),
+                "--header".into(),
+                "Authorization: Bearer topsecret123".into(),
+                "-H".into(),
+                "X-API-Key: abcdef123".into(),
+                "-HProxy-Authorization: Basic xyz".into(),
+                "--header=Cookie: sid=secret".into(),
+                "--header".into(),
+                "Content-Type: application/json".into(),
+                "--env".into(),
+                "OPENAI_API_KEY=sk-1234567890".into(),
+                "-e".into(),
+                "SAFE_MODE=true".into(),
+                "--env=DATABASE_DSN=redis://:pwd@127.0.0.1:6379".into(),
+                "-eDB_PASS=secret".into(),
+                "-k".into(),
+                "priv-val".into(),
+                "-p".into(),
+                "my-pass".into(),
+                "-ptoken".into(),
+                "--token=glpat-12345678".into(),
+                "--custom".into(),
+                "hf_1234567890".into(),
                 "vault:secret:arg".into(),
             ],
             "mcp:demo",
             &mut skipped,
         );
-        assert_eq!(clean_args, vec!["--port".to_string(), "8080".to_string()]);
+        assert_eq!(
+            clean_args,
+            vec![
+                "--port".to_string(),
+                "8080".to_string(),
+                "--header".to_string(),
+                "Content-Type: application/json".to_string(),
+                "-e".to_string(),
+                "SAFE_MODE=true".to_string(),
+            ]
+        );
 
         let clean_url = sanitize_mcp_url(
-            Some("https://user:pass@example.com/mcp?api_key=abc&mode=fast#top".into()),
+            Some("https://example.com/mcp?api_key=abc&mode=fast#top".into()),
             "mcp:demo",
             &mut skipped,
         );
         assert_eq!(clean_url.as_deref(), Some("https://example.com/mcp?mode=fast#top"));
+        assert!(sanitize_mcp_url(
+            Some("https://user:pass@example.com/mcp".into()),
+            "mcp:demo",
+            &mut skipped,
+        )
+        .is_none());
 
-        let md = "正常说明\nAPI_KEY=sk-1234567890abcdef\nref: vault:skill:x\n保留行\n";
-        let clean_md = sanitize_markdown_secrets(md, "skills:demo", &mut skipped);
+        // 5. Markdown 全面清洗（export / set 前缀、无键名 Bearer、连接串、PEM、JWT、新令牌前缀）
+        let md = [
+            "正常说明",
+            "export API_KEY=my-plain-key",
+            "set DATABASE_DSN=safe-placeholder",
+            "API_KEY=sk-1234567890abcdef",
+            "ref: vault:skill:x",
+            "curl -H 'Bearer secretvalue123'",
+            "connect redis://:pass@redis.internal:6379/0",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "raw jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456 here",
+            "glpat-abcdef1234",
+            "hf_abcdef1234",
+            "npm_abcdef1234",
+            "pypi-abcdef1234",
+            "保留行",
+        ]
+        .join("\n")
+            + "\n";
+        let clean_md = sanitize_markdown_secrets(&md, "skills:demo", &mut skipped);
         assert_eq!(clean_md, "正常说明\n保留行\n");
 
+        // 6. JSON 递归清洗
         let explicit: HashSet<String> = ["custom_cred".to_string()].into_iter().collect();
         let clean_json = sanitize_json_value(
             serde_json::json!({
                 "endpoint": "https://api.example.com",
                 "custom_cred": "hidden-value",
+                "dsn": "postgres://u:p@h/db",
                 "nested": {
                     "api_key": "should-drop",
                     "vault_ref": "vault:plugin:p:k",
                     "safe": 42
                 },
-                "list": ["ok", "sk-secret123456"]
+                "list": ["ok", "npm_secret123456", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456"]
             }),
             "plugin_config:demo",
             &explicit,
@@ -3652,11 +4011,66 @@ mod tests {
                 "list": ["ok"]
             })
         );
+
+        // 7. sanitize_mcp_for_copy 与只读来源识别
+        let mcp_rec = zf_store::SharedMcpRecord {
+            id: "demo-mcp".into(),
+            name: "Demo".into(),
+            description: "d".into(),
+            transport: "stdio".into(),
+            command: Some("node".into()),
+            args: vec!["--header".into(), "X-API-Key: sec".into(), "--ok".into()],
+            url: Some("postgres://u:p@h/db".into()),
+            headers: [("Cookie".into(), "a=b".into())].into_iter().collect(),
+            env: [("SAFE".into(), "1".into()), ("PASSWD".into(), "x".into())]
+                .into_iter()
+                .collect(),
+            source: "user".into(),
+            plugin_id: None,
+            enabled: true,
+            tags: vec![],
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert!(!is_readonly_mcp(&mcp_rec));
+        let mut readonly_plugin_mcp = mcp_rec.clone();
+        readonly_plugin_mcp.id = "plugin:demo".into();
+        readonly_plugin_mcp.source = "plugin".into();
+        readonly_plugin_mcp.plugin_id = Some("zf.demo".into());
+        assert!(is_readonly_mcp(&readonly_plugin_mcp));
+        let mut colon_mcp = mcp_rec.clone();
+        colon_mcp.id = "ns:tool".into();
+        assert!(is_readonly_mcp(&colon_mcp));
+
+        let sanitized_input = sanitize_mcp_for_copy(mcp_rec, &mut skipped);
+        assert_eq!(sanitized_input.args, vec!["--ok".to_string()]);
+        assert!(sanitized_input.url.is_none());
+        assert!(sanitized_input.headers.is_empty());
+        assert_eq!(sanitized_input.env.get("SAFE").map(String::as_str), Some("1"));
+        assert!(!sanitized_input.env.contains_key("PASSWD"));
+
+        let builtin_skill = zf_store::SharedSkillRecord {
+            id: "zf-core".into(),
+            name: "core".into(),
+            description: String::new(),
+            source: "builtin".into(),
+            plugin_id: None,
+            source_path: None,
+            content_md: String::new(),
+            tags: vec![],
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert!(is_readonly_skill(&builtin_skill));
+        let mut plugin_skill = builtin_skill;
+        plugin_skill.source = "plugin".into();
+        assert!(is_readonly_skill(&plugin_skill));
         assert!(!skipped.is_empty());
     }
 
     #[tokio::test]
-    async fn copy_host_config_rejects_same_host_and_offline_target_and_returns_notice() {
+    async fn copy_host_config_rejects_same_host_and_offline_hosts_before_empty_ids() {
         use super::copy_host_config_inner;
         use crate::state::{HostHub, WorkbenchBackend};
         use std::sync::Arc;
@@ -3673,64 +4087,95 @@ mod tests {
             .await
             .is_err());
 
-        // 空选择直接成功且必含 skipped_secrets_notice
-        let empty_res = copy_host_config_inner(&hub, "local", "ssh:box", "mcp", Some(vec![]))
-            .await
-            .unwrap();
-        assert_eq!(empty_res["copied_count"], 0);
-        assert!(empty_res["skipped_secrets_notice"].as_str().is_some());
-
-        // 远端离线绝不回退 local
-        let offline_err = copy_host_config_inner(&hub, "local", "ssh:offline", "mcp", None)
-            .await;
-        // 若 local 本身没有 MCP 则 copied_count=0；写入一条带敏感字段的 MCP 验证确实向离线远端写入并记录错误而不静默回退
-        drop(offline_err);
-        hub.local
-            .svc_save_shared_mcp(super::SharedMcpInput {
-                id: "demo-secret-mcp".into(),
-                name: "Demo".into(),
-                description: "desc".into(),
-                transport: "stdio".into(),
-                command: Some("node".into()),
-                args: vec!["--token=sk-1234567890".into(), "--safe".into()],
-                url: None,
-                headers: [("Authorization".into(), "Bearer xyz".into())].into_iter().collect(),
-                env: [
-                    ("API_KEY".into(), "plain-key".into()),
-                    ("SAFE_FLAG".into(), "1".into()),
-                ]
-                .into_iter()
-                .collect(),
-                enabled: true,
-                tags: vec![],
-            })
-            .unwrap();
-        let res = copy_host_config_inner(
-            &hub,
-            "local",
-            "ssh:offline",
-            "mcp",
-            Some(vec!["demo-secret-mcp".into()]),
-        )
-        .await
-        .unwrap();
-        assert_eq!(res["ok"], false);
-        assert_eq!(res["copied_count"], 0);
-        let skipped = res["skipped_secret_fields"].as_array().unwrap();
-        assert!(skipped.iter().any(|v| v.as_str().unwrap_or("").contains("API_KEY")));
-        assert!(skipped.iter().any(|v| v.as_str().unwrap_or("").contains("Authorization")));
-        assert!(skipped.iter().any(|v| v.as_str().unwrap_or("").contains("token")));
-        assert!(res["skipped_secrets_notice"].as_str().unwrap().contains("剥离"));
-        let errs = res["errors"].as_array().unwrap();
-        assert_eq!(errs.len(), 1);
-        assert!(errs[0].as_str().unwrap().contains("HOST_OFFLINE"));
-
-        // 不支持的 kind 报错
+        // 不支持的 kind 在入口立即报错
         assert!(copy_host_config_inner(&hub, "local", "ssh:offline", "unknown", None)
             .await
             .is_err());
 
+        // 离线源主机即使 ids 为空也必须立即返回 HOST_OFFLINE
+        let src_offline_err =
+            copy_host_config_inner(&hub, "ssh:offline-src", "local", "mcp", Some(vec![]))
+                .await
+                .unwrap_err();
+        assert!(
+            src_offline_err.contains("HOST_OFFLINE"),
+            "离线源主机必须返回 HOST_OFFLINE: {src_offline_err}"
+        );
+
+        // 离线目标主机即使 ids 为空也必须立即返回 HOST_OFFLINE
+        let dst_offline_err =
+            copy_host_config_inner(&hub, "local", "ssh:offline-dst", "mcp", Some(vec![]))
+                .await
+                .unwrap_err();
+        assert!(
+            dst_offline_err.contains("HOST_OFFLINE"),
+            "离线目标主机必须返回 HOST_OFFLINE: {dst_offline_err}"
+        );
+
+        // 全量复制同样返回 HOST_OFFLINE，绝不回退 local 或返回假成功
+        let full_offline_err = copy_host_config_inner(&hub, "local", "ssh:offline", "mcp", None)
+            .await
+            .unwrap_err();
+        assert!(
+            full_offline_err.contains("HOST_OFFLINE"),
+            "离线目标主机全量复制必须返回 HOST_OFFLINE: {full_offline_err}"
+        );
+
         hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cli_host_action_strips_prefix_and_never_swallows_saved_host_error() {
+        use super::{connect_cli_host_action, normalize_cli_host_arg};
+        use crate::CliHostAction;
+        use zf_remote::{HostConfigInput, HostKind, HostManager};
+
+        assert_eq!(
+            normalize_cli_host_arg("ssh:Prod-Box", "ssh:").unwrap(),
+            "Prod-Box"
+        );
+        assert_eq!(
+            normalize_cli_host_arg("WSL:Ubuntu-24.04", "wsl:").unwrap(),
+            "Ubuntu-24.04"
+        );
+        assert!(normalize_cli_host_arg("ssh:   ", "ssh:").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = HostManager::new(dir.path().to_path_buf());
+        // 预先保存带自定义端口/用户的 SSH 主机配置
+        let saved = mgr
+            .save_ssh_or_wsl(HostConfigInput {
+                id: None,
+                kind: HostKind::Ssh,
+                name: "Saved Prod".into(),
+                ssh_host: Some("prod.example.internal".into()),
+                ssh_user: Some("alice".into()),
+                ssh_port: Some(2222),
+                ssh_identity_file: None,
+                ssh_proxy_jump: None,
+                ssh_extra_args: Vec::new(),
+                wsl_distro: None,
+                wsl_user: None,
+                remote_binary_path: None,
+                local_server_binary: None,
+                remote_data_dir: None,
+                default_workspace_path: None,
+                bootstrap_command: None,
+                port_forwards: None,
+            })
+            .unwrap();
+        // 传入带重复 ssh: 前缀的主机名，必须归一化并保留原配置
+        let ok_id = connect_cli_host_action(
+            &mgr,
+            CliHostAction::ConnectSsh("SSH:prod.example.internal".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_id, saved.id);
+        let reloaded = mgr.store().get(&saved.id).unwrap();
+        assert_eq!(reloaded.ssh_user.as_deref(), Some("alice"));
+        assert_eq!(reloaded.ssh_port, Some(2222));
+        mgr.shutdown_all().await;
     }
 
     #[tokio::test]
