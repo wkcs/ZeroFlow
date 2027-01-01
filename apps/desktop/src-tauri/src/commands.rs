@@ -640,6 +640,7 @@ fn has_embedded_secret_header(lower: &str) -> bool {
         "set-cookie:",
         "x-auth-token:",
         "x-access-token:",
+        "x-amz-security-token:",
         "private-token:",
     ];
     HEADER_MARKS.iter().any(|mark| {
@@ -651,6 +652,19 @@ fn has_embedded_secret_header(lower: &str) -> bool {
                     .is_some_and(|c| c.is_ascii_alphanumeric())
         })
     })
+}
+
+/// 检查文本中是否嵌入了三段 base64url JWT（统一 `is_secret_string` 与 Markdown 扫描分词规则）。
+fn has_embedded_jwt(value: &str) -> bool {
+    value
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '=' | ':' | '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']'
+                )
+        })
+        .any(is_jwt_token)
 }
 
 /// 判断字符串值是否包含 `vault:` 引用、密钥掩码、PEM 私钥、嵌入 JWT、含口令连接串、敏感头或常见明文凭据前缀。
@@ -667,11 +681,7 @@ fn is_secret_string(raw: &str) -> bool {
         || has_embedded_secret_header(&lower)
         || has_bearer_secret(&lower)
         || has_token_prefix(&lower)
-        || trimmed
-            .split(|c: char| {
-                c.is_whitespace() || matches!(c, '=' | ':' | '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']')
-            })
-            .any(is_jwt_token)
+        || has_embedded_jwt(trimmed)
     {
         return true;
     }
@@ -823,7 +833,7 @@ fn sanitize_mcp_args(args: Vec<String>, prefix: &str, skipped: &mut Vec<String>)
             continue;
         }
         if arg.len() > 2 && arg.starts_with("-H") {
-            let val = &arg[2..];
+            let val = arg[2..].strip_prefix('=').unwrap_or(&arg[2..]);
             if is_secret_header_arg(val) {
                 skipped.push(format!("{prefix}:header[{i}]"));
             } else {
@@ -863,7 +873,7 @@ fn sanitize_mcp_args(args: Vec<String>, prefix: &str, skipped: &mut Vec<String>)
             continue;
         }
         if arg.len() > 2 && arg.starts_with("-e") {
-            let val = &arg[2..];
+            let val = arg[2..].strip_prefix('=').unwrap_or(&arg[2..]);
             if is_secret_env_arg(val) {
                 skipped.push(format!("{prefix}:env[{i}]"));
             } else {
@@ -1042,9 +1052,7 @@ fn sanitize_markdown_secrets(content: &str, prefix: &str, skipped: &mut Vec<Stri
         let has_userinfo_url = contains_userinfo_password(line);
         let has_header = has_embedded_secret_header(&lower);
         let has_bearer = has_bearer_secret(&lower);
-        let has_jwt = line
-            .split(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | '"' | '\'' | '`' | ',' | ';'))
-            .any(is_jwt_token);
+        let has_jwt = has_embedded_jwt(line);
         let has_token = has_token_prefix(&lower);
         let normalized_assign = strip_shell_assign_prefix(line);
         let has_secret_assign = normalized_assign
@@ -4022,6 +4030,9 @@ mod tests {
                 "8080".into(),
                 "--env=DATABASE_DSN=redis://:pwd@127.0.0.1:6379".into(),
                 "-eDB_PASS=secret".into(),
+                "-e=API_KEY=plain123".into(),
+                "-e=API_KEY".into(),
+                "-H=auth: plain123".into(),
                 "-k".into(),
                 "priv-val".into(),
                 "-p".into(),
