@@ -30,7 +30,11 @@ import {
 } from "lucide-react";
 import { useTheme } from "../../theme/ThemeProvider";
 import { exportFlowCanvasImage } from "../../utils/canvasImageExport";
-import type { AgentProfile } from "../../types";
+import {
+  resolveModelDisplayInfo,
+  resolveNodeEffectiveRuntime,
+} from "../../utils/runtimeDisplay";
+import type { AgentProfile, RuntimeView } from "../../types";
 import { Badge, Button, toast } from "../ui";
 import {
   resolveFlowEdgeMarkerId,
@@ -139,6 +143,7 @@ interface Props {
   layoutDirection?: LayoutDirection;
   layoutEdgeRoutes?: Record<string, EdgeRoute>;
   agents: AgentProfile[];
+  runtimeConfigs?: RuntimeView[];
   entryKey: string;
 }
 
@@ -156,6 +161,7 @@ function WorkflowPreviewCanvasInner({
   layoutDirection,
   layoutEdgeRoutes,
   agents,
+  runtimeConfigs = [],
   entryKey,
 }: Props) {
   const { resolvedMode } = useTheme();
@@ -369,7 +375,20 @@ function WorkflowPreviewCanvasInner({
       const agentLabel = resolvedAgent
         ? resolvedAgent.name
         : normAgentId || undefined;
-      const agentRuntime = resolvedAgent?.runtime_id ?? undefined;
+      const effectiveRt = resolveNodeEffectiveRuntime({
+        nodeRuntime: kind === "workflow" ? n.workflow?.orchestrator?.runtime : n.runtime,
+        agentRuntime: resolvedAgent?.runtime_id,
+        sharedRuntime: doc.shared?.runtime,
+        runtimeConfigs,
+      });
+      const explicitModelId =
+        (kind === "workflow" ? n.workflow?.orchestrator?.model : n.model) ??
+        resolvedAgent?.model_id ??
+        doc.shared?.model ??
+        null;
+      const modelInfo = explicitModelId
+        ? resolveModelDisplayInfo(runtimeConfigs, effectiveRt.runtimeId, explicitModelId)
+        : null;
 
       return {
         id: n.id,
@@ -386,7 +405,12 @@ function WorkflowPreviewCanvasInner({
           dynamic: Boolean(n.dynamic),
           outputs,
           agentLabel,
-          agentRuntime,
+          agentRuntime: effectiveRt.runtimeId ?? undefined,
+          runtimeId: effectiveRt.runtimeId,
+          runtimeDisplay: effectiveRt.displayName,
+          isFollowRuntime: effectiveRt.isFollow,
+          modelId: explicitModelId,
+          modelDisplay: modelInfo?.label,
           subNodeCount: n.workflow?.nodes?.length ?? 0,
           artifactCount: n.artifacts?.length ?? 0,
           hasReviewGate: Boolean(n.review_gate),
@@ -547,6 +571,9 @@ function WorkflowPreviewCanvasInner({
     return { computedNodes: nextNodes, computedEdges: nextEdges, graphSig: sig };
   }, [
     agents,
+    runtimeConfigs,
+    doc.shared?.runtime,
+    doc.shared?.model,
     enterSubworkflow,
     layoutPositions,
     layoutEdgeRoutes,

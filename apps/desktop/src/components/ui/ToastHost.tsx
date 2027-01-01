@@ -48,7 +48,7 @@ export function ToastHost() {
             onMouseMove={() => setToastHovered(item.id, true)}
             onMouseLeave={() => setToastHovered(item.id, false)}
           >
-            <Icon size={15} className="zf-toast-popup-icon" aria-hidden="true" />
+            <Icon size={15} strokeWidth={1.5} className="zf-toast-popup-icon" aria-hidden="true" />
             <span className="zf-toast-popup-text">{item.text}</span>
             <button
               type="button"

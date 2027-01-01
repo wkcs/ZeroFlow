@@ -20,6 +20,7 @@ import {
   Button,
   EmptyState,
   ListItem,
+  ModelBrandIcon,
   Panel,
   PanelBody,
   PanelHeader,
@@ -580,8 +581,15 @@ export function OpsAuditEvolutionPane({
                             <span
                               title={modelInfo.tooltip}
                               className={modelInfo.isFriendly ? undefined : "zf-mono"}
+                              style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
                             >
-                              · {modelInfo.label}
+                              <span>·</span>
+                              <ModelBrandIcon
+                                modelId={inc.model_id}
+                                modelName={modelInfo.label}
+                                size={11}
+                              />
+                              <span>{modelInfo.label}</span>
                             </span>
                           )}
                           {inc.template_version && (

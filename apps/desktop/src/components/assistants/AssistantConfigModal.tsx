@@ -40,10 +40,22 @@ import type {
 } from "../../types";
 import { LOCAL_HOST_ID, useHostStore } from "../../stores/hostStore";
 import {
+  formatReasoningEffortLabel,
   resolveModelDisplayInfo,
   resolveRuntimeDisplayName,
 } from "../../utils/runtimeDisplay";
-import { Badge, Button, Field, Input, Select, Textarea, toast } from "../ui";
+import {
+  Badge,
+  Button,
+  Field,
+  FollowRuntimeLabel,
+  Input,
+  ModelBrandLabel,
+  RuntimeBrandLabel,
+  Select,
+  Textarea,
+  toast,
+} from "../ui";
 import { BotAvatar } from "./BotAvatar";
 import { BotAvatarEditor } from "./BotAvatarEditor";
 
@@ -93,14 +105,6 @@ const AUTONOMY_DECISION_OPTIONS: Array<{ value: AutonomyDecision; label: string 
   { value: "confirm", label: "需人工确认" },
   { value: "deny", label: "禁止" },
 ];
-
-const EFFORT_LABELS: Record<string, string> = {
-  minimal: "极简",
-  low: "轻量",
-  medium: "均衡",
-  high: "深入",
-  xhigh: "极深",
-};
 
 interface Props {
   open: boolean;
@@ -261,11 +265,19 @@ export function AssistantConfigModal({
 
   const runtimeOptions = useMemo(
     () => [
-      { value: "", label: "自动选择已启用运行时" },
-      ...runtimeConfigs.map((r) => ({
-        value: r.runtime_id,
-        label: resolveRuntimeDisplayName(runtimeConfigs, r.runtime_id),
-      })),
+      {
+        value: "",
+        label: <FollowRuntimeLabel label="自动选择已启用运行时" size={13} />,
+        textLabel: "自动选择已启用运行时",
+      },
+      ...runtimeConfigs.map((r) => {
+        const displayName = resolveRuntimeDisplayName(runtimeConfigs, r.runtime_id);
+        return {
+          value: r.runtime_id,
+          label: <RuntimeBrandLabel runtimeId={r.runtime_id} label={displayName} size={14} />,
+          textLabel: displayName,
+        };
+      }),
     ],
     [runtimeConfigs]
   );
@@ -279,11 +291,27 @@ export function AssistantConfigModal({
   const modelOptions = useMemo(() => {
     const models = activeRt?.scan?.models ?? [];
     return [
-      { value: "", label: "跟随运行时默认模型" },
-      ...models.map((m) => ({
-        value: m.id,
-        label: resolveModelDisplayInfo(runtimeConfigs, activeRt?.runtime_id, m.id).label,
-      })),
+      {
+        value: "",
+        label: <FollowRuntimeLabel label="跟随运行时默认模型" size={13} />,
+        textLabel: "跟随运行时默认模型",
+      },
+      ...models.map((m) => {
+        const info = resolveModelDisplayInfo(runtimeConfigs, activeRt?.runtime_id, m.id);
+        return {
+          value: m.id,
+          label: (
+            <ModelBrandLabel
+              modelId={m.id}
+              modelName={info.label}
+              label={info.label}
+              size={14}
+              mono={!info.isFriendly}
+            />
+          ),
+          textLabel: info.label,
+        };
+      }),
     ];
   }, [activeRt, runtimeConfigs]);
 
@@ -294,8 +322,11 @@ export function AssistantConfigModal({
     const supported = matched?.supported_reasoning_efforts ?? [];
     const list = supported.length > 0 ? supported : ["low", "medium", "high"];
     return [
-      { value: "", label: "跟随默认推理强度" },
-      ...list.map((eff) => ({ value: eff, label: EFFORT_LABELS[eff] ?? eff })),
+      { value: "", label: "跟随默认思考等级" },
+      ...list.map((eff) => ({
+        value: eff,
+        label: formatReasoningEffortLabel(eff),
+      })),
     ];
   }, [activeRt, detail?.config.execution.model]);
 
@@ -701,7 +732,7 @@ export function AssistantConfigModal({
                       options={modelOptions}
                     />
                   </Field>
-                  <Field label="推理强度">
+                  <Field label="思考等级">
                     <Select
                       value={detail.config.execution.reasoning_effort ?? ""}
                       disabled={saving}
@@ -711,7 +742,7 @@ export function AssistantConfigModal({
                             ...detail.config,
                             execution: { ...detail.config.execution, reasoning_effort: v || null },
                           },
-                          "已更新推理强度"
+                          "已更新思考等级"
                         );
                       }}
                       options={effortOptions}

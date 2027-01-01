@@ -71,9 +71,12 @@ import {
   Select,
   StatusBadge,
   Textarea,
+  buildModelSelectOptions,
+  buildRuntimeSelectOptions,
   resolveNodeDisplayStatus,
   toast,
 } from "../ui";
+import { resolveNodeCardRuntimeModelMeta } from "../../utils/runtimeDisplay";
 import {
   StudioFlowEdge,
   type StudioFlowEdgeData,
@@ -1310,9 +1313,20 @@ export function FlowTopologyGraph({
         : n.kind === "workflow"
         ? "统一编排 Agent"
         : "默认执行 Agent";
-      const runtimeDisplay = isControlNode
-        ? undefined
-        : resolvedAgent?.runtime_id ?? n.runtime_id ?? defaultRuntime ?? "default";
+      const cardRuntimeMeta = isControlNode
+        ? null
+        : resolveNodeCardRuntimeModelMeta({
+            nodeRuntime: n.runtime_id,
+            specRuntime: n.kind === "workflow" ? spec?.workflow?.orchestrator?.runtime : spec?.runtime,
+            agentRuntime: resolvedAgent?.runtime_id,
+            sharedRuntime: parsedWorkflowDoc?.shared?.runtime,
+            sessionRuntime: defaultRuntime,
+            nodeModel: n.model_id,
+            specModel: n.kind === "workflow" ? spec?.workflow?.orchestrator?.model : spec?.model,
+            agentModel: resolvedAgent?.model_id,
+            sharedModel: parsedWorkflowDoc?.shared?.model,
+            runtimeConfigs,
+          });
 
       return {
         node: n,
@@ -1333,7 +1347,7 @@ export function FlowTopologyGraph({
           : latestSessionStatusByNode.get(n.node_key) ?? null,
         flowStatus,
         agentDisplayName,
-        runtimeDisplay,
+        ...(cardRuntimeMeta ?? {}),
         isAgentConfigOpen: configNodeKey === n.node_key,
         layoutDirection,
         onToggleInlineExpand: canInline ? toggleInlineExpand : undefined,
@@ -1690,6 +1704,7 @@ export function FlowTopologyGraph({
     parsedWorkflowDoc,
     isTemplateScope,
     allAgents,
+    runtimeConfigs,
     defaultRuntime,
     configNodeKey,
     onUpdateNodeAgent,
@@ -2598,42 +2613,34 @@ export function FlowTopologyGraph({
                         <Field label="运行时覆写">
                           <Select
                             value={overrideRuntime}
-                            onChange={(e) => {
-                              setOverrideRuntime(e.target.value);
+                            onValueChange={(nextRt) => {
+                              setOverrideRuntime(nextRt);
                               setOverrideModel("");
                             }}
-                          >
-                            <option value="">跟随会话</option>
-                            {runtimeConfigs
-                              .filter((r) => r.enabled || r.runtime_id === overrideRuntime)
-                              .map((r) => (
-                                <option key={r.runtime_id} value={r.runtime_id}>
-                                  {r.display_name}
-                                </option>
-                              ))}
-                          </Select>
+                            options={buildRuntimeSelectOptions({
+                              runtimes: runtimeConfigs,
+                              emptyLabel: "跟随会话",
+                              filter: (r) => r.enabled || r.runtime_id === overrideRuntime,
+                            })}
+                          />
                         </Field>
                         <Field label="模型覆写">
                           <Select
                             value={overrideModel}
-                            onChange={(e) => setOverrideModel(e.target.value)}
-                          >
-                            <option value="">跟随会话</option>
-                            {(
-                              runtimeConfigs.find(
-                                (r) =>
-                                  r.runtime_id ===
-                                  (overrideRuntime ||
-                                    resolvedConfigAgent?.runtime_id ||
-                                    defaultRuntime ||
-                                    "")
-                              )?.scan?.models ?? []
-                            ).map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.display_name}
-                              </option>
-                            ))}
-                          </Select>
+                            onValueChange={setOverrideModel}
+                            options={buildModelSelectOptions({
+                              models:
+                                runtimeConfigs.find(
+                                  (r) =>
+                                    r.runtime_id ===
+                                    (overrideRuntime ||
+                                      resolvedConfigAgent?.runtime_id ||
+                                      defaultRuntime ||
+                                      "")
+                                )?.scan?.models ?? [],
+                              emptyLabel: "跟随会话",
+                            })}
+                          />
                         </Field>
                       </div>
                       <Field label="节点专属指令覆写（可选）">
@@ -2672,6 +2679,7 @@ export function FlowTopologyGraph({
 
                 <EffectiveConfigWaterfall
                   compact
+                  runtimeConfigs={runtimeConfigs}
                   input={{
                     workspace_id: workspaceId,
                     agent_ref: summaryAgentRef,
@@ -2925,35 +2933,31 @@ export function FlowTopologyGraph({
             <Field label="运行时覆写（可选）">
               <Select
                 value={hotInsertRuntime}
-                onChange={(e) => {
-                  setHotInsertRuntime(e.target.value);
+                onValueChange={(nextRt) => {
+                  setHotInsertRuntime(nextRt);
                   setHotInsertModel("");
                 }}
-              >
-                <option value="">跟随会话</option>
-                {runtimeConfigs
-                  .filter((r) => r.enabled)
-                  .map((r) => (
-                    <option key={r.runtime_id} value={r.runtime_id}>
-                      {r.display_name}
-                    </option>
-                  ))}
-              </Select>
+                options={buildRuntimeSelectOptions({
+                  runtimes: runtimeConfigs,
+                  emptyLabel: "跟随会话",
+                  filter: (r) => r.enabled,
+                })}
+              />
             </Field>
           </div>
 
           {hotInsertRuntime && (
             <Field label="模型覆写（可选）">
-              <Select value={hotInsertModel} onChange={(e) => setHotInsertModel(e.target.value)}>
-                <option value="">跟随运行时默认</option>
-                {(
-                  runtimeConfigs.find((r) => r.runtime_id === hotInsertRuntime)?.scan?.models ?? []
-                ).map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.display_name}
-                  </option>
-                ))}
-              </Select>
+              <Select
+                value={hotInsertModel}
+                onValueChange={setHotInsertModel}
+                options={buildModelSelectOptions({
+                  models:
+                    runtimeConfigs.find((r) => r.runtime_id === hotInsertRuntime)?.scan?.models ??
+                    [],
+                  emptyLabel: "跟随运行时默认",
+                })}
+              />
             </Field>
           )}
 
@@ -3033,36 +3037,31 @@ export function FlowTopologyGraph({
             <Field label="运行时覆写（可选）">
               <Select
                 value={forkRuntime}
-                onChange={(e) => {
-                  setForkRuntime(e.target.value);
+                onValueChange={(nextRt) => {
+                  setForkRuntime(nextRt);
                   setForkModel("");
                 }}
-              >
-                <option value="">沿用原节点/跟随会话</option>
-                {runtimeConfigs
-                  .filter((r) => r.enabled)
-                  .map((r) => (
-                    <option key={r.runtime_id} value={r.runtime_id}>
-                      {r.display_name}
-                    </option>
-                  ))}
-              </Select>
+                options={buildRuntimeSelectOptions({
+                  runtimes: runtimeConfigs,
+                  emptyLabel: "沿用原节点/跟随会话",
+                  filter: (r) => r.enabled,
+                })}
+              />
             </Field>
           </div>
 
           <Field label="模型覆写（可选，便于 A/B 切换更强模型对比效果）">
-            <Select value={forkModel} onChange={(e) => setForkModel(e.target.value)}>
-              <option value="">沿用原节点/跟随会话</option>
-              {(
-                runtimeConfigs.find(
-                  (r) => r.runtime_id === (forkRuntime || defaultRuntime || "")
-                )?.scan?.models ?? []
-              ).map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.display_name}
-                </option>
-              ))}
-            </Select>
+            <Select
+              value={forkModel}
+              onValueChange={setForkModel}
+              options={buildModelSelectOptions({
+                models:
+                  runtimeConfigs.find(
+                    (r) => r.runtime_id === (forkRuntime || defaultRuntime || "")
+                  )?.scan?.models ?? [],
+                emptyLabel: "沿用原节点/跟随会话",
+              })}
+            />
           </Field>
 
           <Field label="分叉点指令覆写（可选）">

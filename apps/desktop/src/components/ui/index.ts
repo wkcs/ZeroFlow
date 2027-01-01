@@ -39,6 +39,19 @@ export { Panel, PanelBody, PanelFooter, PanelHeader } from "./Panel";
 export { Popover, closeAllPopovers, type PopoverProps } from "./Popover";
 export { RuntimeBrandIcon, type RuntimeBrandIconProps } from "./RuntimeBrandIcon";
 export {
+  ModelBrandIcon,
+  FollowRuntimeIcon,
+  RuntimeBrandLabel,
+  ModelBrandLabel,
+  FollowRuntimeLabel,
+  type ModelBrandIconProps,
+  type FollowRuntimeIconProps,
+} from "./ModelBrandIcon";
+export {
+  buildRuntimeSelectOptions,
+  buildModelSelectOptions,
+} from "./brandSelectOptions";
+export {
   Select,
   type SelectChangeEvent,
   type SelectOption,

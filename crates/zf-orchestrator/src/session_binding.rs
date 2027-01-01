@@ -565,7 +565,7 @@ pub fn infer_legacy_handle_for_scope(
     })
 }
 
-/// 跨运行时切换时清洗模型与推理强度选项，避免把旧运行时模型或不支持的参数透传给目标运行时。
+/// 跨运行时切换时清洗模型与思考等级选项，避免把旧运行时模型或不支持的参数透传给目标运行时。
 pub fn sanitize_cross_runtime_options(
     switched_runtime: bool,
     explicit_model_override: Option<&str>,

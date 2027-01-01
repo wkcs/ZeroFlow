@@ -640,7 +640,7 @@ export const en = {
   "effort.low": "Low",
   "effort.medium": "Medium",
   "effort.high": "High",
-  "effort.xhigh": "Extra High",
+  "effort.xhigh": "XHigh",
   "effort.max": "Max",
   "effort.ultra": "Ultra",
   "composer.searchModels": "Search models…",
@@ -652,4 +652,7 @@ export const en = {
   "assistants.collapseThreads": "Hide threads",
   "assistants.expandThreads": "Show threads",
   "assistants.imOnline": "IM online",
+  "host.protocolOutdated": "Protocol outdated",
+  "host.oneClickUpgrade": "Upgrade",
+  "host.upgrading": "Upgrading…",
 } as const satisfies Record<MessageKey, string>;

@@ -193,7 +193,7 @@ import {
 } from "../stores/hostStore";
 import { resolveHostDisplayName } from "../components/remote/HostSourceBadge";
 import { exportFlowCanvasImage } from "../utils/canvasImageExport";
-import { resolveRuntimeDisplayName } from "../utils/runtimeDisplay";
+import { resolveRuntimeDisplayName, resolveStudioNodeCardMeta } from "../utils/runtimeDisplay";
 import { detectPlaintextSecretsInYaml } from "../utils/remoteSecretSanitize";
 import type {
   AgentProfile,
@@ -882,8 +882,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             const agentLabel = resolvedAgent
               ? resolvedAgent.name
               : normAgentId || undefined;
-            const agentRuntime = resolvedAgent?.runtime_id ?? undefined;
-
+            const cardRuntimeMeta = resolveStudioNodeCardMeta(n, kind === "workflow", resolvedAgent, doc.shared, runtimeConfigs);
             const data: StudioFlowNodeData = {
               nodeId: n.id,
               order: n.order ?? idx + 1,
@@ -893,7 +892,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               outputs,
               layoutDirection: activeDir,
               agentLabel,
-              agentRuntime,
+              ...cardRuntimeMeta,
               subNodeCount: n.workflow?.nodes?.length ?? 0,
               artifactCount: n.artifacts?.length ?? 0,
               hasReviewGate: Boolean(n.review_gate ?? n.human_review),
@@ -1097,6 +1096,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       },
       [
         agents,
+        runtimeConfigs,
         computeApproxEdgeEndpoints,
         enterSubworkflow,
         focusNodeInspector,

@@ -37,20 +37,30 @@ import {
   ChipGroup,
   EmptyState,
   Field,
+  FollowRuntimeLabel,
   Input,
   Kbd,
   ListItem,
+  ModelBrandIcon,
+  ModelBrandLabel,
   NoticeBanner,
   Panel,
   PanelBody,
   PanelFooter,
   PanelHeader,
+  RuntimeBrandIcon,
+  RuntimeBrandLabel,
   Select,
   SwitchRow,
   Tabs,
   Textarea,
   toast,
 } from "../components/ui";
+import {
+  formatReasoningEffortLabel,
+  resolveModelDisplayInfo,
+  resolveRuntimeDisplayName,
+} from "../utils/runtimeDisplay";
 import { useI18n } from "../i18n";
 import { formatShortcut, matchesShortcut } from "../platform";
 import type {
@@ -777,7 +787,12 @@ export function AgentsView({
               a.role_kind === "orchestrator"
                 ? t("agents.roleOrchestrator")
                 : t("agents.roleExecutor");
-            const modelBrief = a.model_id || a.runtime_id || "";
+            const rtLabel = a.runtime_id
+              ? resolveRuntimeDisplayName(runtimeConfigs, a.runtime_id)
+              : "";
+            const modelInfo = a.model_id
+              ? resolveModelDisplayInfo(runtimeConfigs, a.runtime_id, a.model_id)
+              : null;
             return (
               <ListItem
                 key={a.id}
@@ -792,7 +807,26 @@ export function AgentsView({
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}>
                     {renderNamespacedId(a.id)}
                     <span>· {roleLabel}</span>
-                    {modelBrief && <span className="zf-mono">· {modelBrief}</span>}
+                    {modelInfo ? (
+                      <>
+                        <span>·</span>
+                        <ModelBrandIcon modelId={a.model_id} modelName={modelInfo.label} size={11} />
+                        <span
+                          className={modelInfo.isFriendly ? "zf-truncate" : "zf-mono zf-truncate"}
+                          title={modelInfo.tooltip}
+                        >
+                          {modelInfo.label}
+                        </span>
+                      </>
+                    ) : a.runtime_id ? (
+                      <>
+                        <span>·</span>
+                        <RuntimeBrandIcon runtimeId={a.runtime_id} size={11} />
+                        <span className="zf-truncate" title={rtLabel}>
+                          {rtLabel}
+                        </span>
+                      </>
+                    ) : null}
                   </span>
                 }
                 trailing={
@@ -949,52 +983,92 @@ export function AgentsView({
                           <Select
                             value={runtimeId}
                             disabled={isReadonly}
-                            onChange={(e) => {
-                              setRuntimeId(e.target.value);
+                            onValueChange={(nextRt) => {
+                              setRuntimeId(nextRt);
                               setModelId("");
                               setReasoningEffort("");
                             }}
-                          >
-                            <option value="">{t("agents.followDefault")}</option>
-                            {runtimeConfigs
-                              .filter((rt) => rt.enabled || rt.runtime_id === runtimeId)
-                              .map((rt) => (
-                                <option
-                                  key={rt.runtime_id}
-                                  value={rt.runtime_id}
-                                  disabled={!rt.enabled}
-                                >
-                                  {rt.display_name} · {RUNTIME_STATUS_LABEL[rt.status]}
-                                </option>
-                              ))}
-                          </Select>
+                            options={[
+                              {
+                                value: "",
+                                label: <FollowRuntimeLabel label={t("agents.followDefault")} size={13} />,
+                                textLabel: t("agents.followDefault"),
+                              },
+                              ...runtimeConfigs
+                                .filter((rt) => rt.enabled || rt.runtime_id === runtimeId)
+                                .map((rt) => {
+                                  const text = `${rt.display_name} · ${RUNTIME_STATUS_LABEL[rt.status]}`;
+                                  return {
+                                    value: rt.runtime_id,
+                                    disabled: !rt.enabled,
+                                    label: (
+                                      <RuntimeBrandLabel
+                                        runtimeId={rt.runtime_id}
+                                        label={text}
+                                        size={14}
+                                      />
+                                    ),
+                                    textLabel: text,
+                                  };
+                                }),
+                            ]}
+                          />
                         </Field>
 
                         <Field label={t("agents.model")}>
                           <Select
                             value={modelId}
                             disabled={isReadonly || !runtimeId}
-                            onChange={(e) => {
-                              setModelId(e.target.value);
+                            onValueChange={(nextModel) => {
+                              setModelId(nextModel);
                               setReasoningEffort("");
                             }}
-                          >
-                            <option value="">
-                              {t("agents.followDefault")}
-                              {boundRt?.default_model
-                                ? ` · ${
-                                    scannedModels.find((m) => m.id === boundRt.default_model)
-                                      ?.display_name || boundRt.default_model
-                                  }`
-                                : ""}
-                            </option>
-                            {hasMissingModelFallback && <option value={modelId}>{modelId}</option>}
-                            {scannedModels.map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.display_name}
-                              </option>
-                            ))}
-                          </Select>
+                            options={[
+                              (() => {
+                                const defaultText = `${t("agents.followDefault")}${
+                                  boundRt?.default_model
+                                    ? ` · ${
+                                        scannedModels.find((m) => m.id === boundRt.default_model)
+                                          ?.display_name || boundRt.default_model
+                                      }`
+                                    : ""
+                                }`;
+                                return {
+                                  value: "",
+                                  label: <FollowRuntimeLabel label={defaultText} size={13} />,
+                                  textLabel: defaultText,
+                                };
+                              })(),
+                              ...(hasMissingModelFallback
+                                ? [
+                                    {
+                                      value: modelId,
+                                      label: (
+                                        <ModelBrandLabel
+                                          modelId={modelId}
+                                          label={modelId}
+                                          size={14}
+                                          mono
+                                        />
+                                      ),
+                                      textLabel: modelId,
+                                    },
+                                  ]
+                                : []),
+                              ...scannedModels.map((m) => ({
+                                value: m.id,
+                                label: (
+                                  <ModelBrandLabel
+                                    modelId={m.id}
+                                    modelName={m.display_name}
+                                    label={m.display_name}
+                                    size={14}
+                                  />
+                                ),
+                                textLabel: m.display_name,
+                              })),
+                            ]}
+                          />
                         </Field>
 
                         {supportedEfforts.length > 0 && (
@@ -1007,7 +1081,7 @@ export function AgentsView({
                               <option value="">{t("agents.followDefault")}</option>
                               {supportedEfforts.map((eff) => (
                                 <option key={eff} value={eff}>
-                                  {eff}
+                                  {formatReasoningEffortLabel(eff)}
                                 </option>
                               ))}
                             </Select>

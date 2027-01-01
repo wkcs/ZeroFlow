@@ -53,6 +53,8 @@ import {
   EmptyState,
   HorizontalScrollStrip,
   Modal,
+  ModelBrandIcon,
+  RuntimeBrandIcon,
   Sheet,
   SheetHeader,
   SheetSplitResizer,
@@ -76,7 +78,10 @@ import {
 } from "../types";
 import type { ContentBrowserTab } from "../components/browser/browserTypes";
 import { getSessionDisplayTitle } from "../utils/sessionTitle";
-import { resolveRuntimeDisplayName } from "../utils/runtimeDisplay";
+import {
+  isSameBrandAsRuntime,
+  resolveRuntimeDisplayName,
+} from "../utils/runtimeDisplay";
 
 interface Props {
   leadingSlot?: ReactNode;
@@ -900,9 +905,21 @@ export function PlainChatView({
                   {isBusy ? (
                     <StatusBadge status="running" />
                   ) : (
-                    <span className="zf-mono zf-text-xs zf-text-muted zf-truncate">
-                      {runtimeLabel}
-                      {modelLabel ? ` · ${modelLabel}` : ""}
+                    <span
+                      className="zf-text-xs zf-text-muted zf-truncate"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}
+                    >
+                      {runtimeChoice && <RuntimeBrandIcon runtimeId={runtimeChoice} size={12} />}
+                      <span>{runtimeLabel}</span>
+                      {modelLabel && (
+                        <>
+                          <span>·</span>
+                          {!isSameBrandAsRuntime(runtimeChoice, modelChoice, modelLabel) && (
+                            <ModelBrandIcon modelId={modelChoice} modelName={modelLabel} size={12} />
+                          )}
+                          <span className="zf-truncate">{modelLabel}</span>
+                        </>
+                      )}
                     </span>
                   )}
                 </div>

@@ -2332,7 +2332,7 @@ impl OrchestratorService {
         map
     }
 
-    /// 当目标运行时相对当前绑定发生切换时，清洗未显式指定的模型与不支持的推理强度。
+    /// 当目标运行时相对当前绑定发生切换时，清洗未显式指定的模型与不支持的思考等级。
     fn sanitize_runtime_options_for_switch(
         &self,
         flow_id: &str,
@@ -6429,7 +6429,7 @@ impl OrchestratorService {
                                 let explicit_fb_model = fb_model.filter(|s| !s.is_empty());
                                 cur_eff.runtime = fb_rt.to_string();
                                 if prev_rt != cur_eff.runtime {
-                                    // 容错降级切换运行时时清洗未显式指定的模型与不支持的推理强度
+                                    // 容错降级切换运行时时清洗未显式指定的模型与不支持的思考等级
                                     let rt_cfg =
                                         store.get_runtime_config(&cur_eff.runtime).ok().flatten();
                                     let adapter_id = rt_cfg

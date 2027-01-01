@@ -10,7 +10,12 @@ import {
 } from "lucide-react";
 import { api } from "../../api";
 import { connectHost, refreshHostInventory } from "../../stores/hostStore";
-import type { HostConfigInput, HostId, RemoteProbeResult } from "../../types";
+import {
+  LOCAL_PROTOCOL_VERSION,
+  type HostConfigInput,
+  type HostId,
+  type RemoteProbeResult,
+} from "../../types";
 import {
   Button,
   Field,
@@ -170,7 +175,7 @@ export function RemoteConnectModal({
   const probeTone: "ok" | "warn" | "err" = probeResult
     ? !probeResult.reachable
       ? "err"
-      : probeResult.zf_binary && probeResult.supports_attach && probeResult.zf_protocol === 2
+      : probeResult.zf_binary && probeResult.supports_attach && probeResult.zf_protocol === LOCAL_PROTOCOL_VERSION
         ? "ok"
         : "warn"
     : "warn";

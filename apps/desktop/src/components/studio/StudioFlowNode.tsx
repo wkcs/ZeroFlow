@@ -14,7 +14,8 @@ import {
 } from "lucide-react";
 import type { NodeKind, OutputPortSpec } from "../../types";
 import type { LayoutDirection } from "./canvas/types";
-import { Card } from "../ui";
+import { isSameBrandAsRuntime } from "../../utils/runtimeDisplay";
+import { Card, FollowRuntimeIcon, ModelBrandIcon, RuntimeBrandIcon } from "../ui";
 import { normalizeOutputKind } from "./studioModel";
 
 export interface StudioFlowNodeData extends Record<string, unknown> {
@@ -27,6 +28,16 @@ export interface StudioFlowNodeData extends Record<string, unknown> {
   layoutDirection?: LayoutDirection;
   agentLabel?: string;
   agentRuntime?: string;
+  /** 节点实际生效的运行时 ID（设置为跟随且不确定时为 null） */
+  runtimeId?: string | null;
+  /** 运行时友好展示名或「跟随会话」 */
+  runtimeDisplay?: string;
+  /** 是否处于跟随会话且运行时不确定状态 */
+  isFollowRuntime?: boolean;
+  /** 节点或 Agent 显式配置的模型 ID */
+  modelId?: string | null;
+  /** 模型友好展示名 */
+  modelDisplay?: string;
   subNodeCount?: number;
   artifactCount?: number;
   hasReviewGate?: boolean;
@@ -234,11 +245,58 @@ export const StudioFlowNode = memo(function StudioFlowNode({
             <Bot size={12} strokeWidth={1.5} />
             <span>{data.agentLabel || "跟随会话"}</span>
           </span>
-          <span className="zf-flow-node-meta-right zf-tabular">
-            {isWorkflow
+          {(() => {
+            const concreteRt =
+              data.isFollowRuntime === false && data.runtimeId
+                ? data.runtimeId
+                : data.isFollowRuntime
+                  ? null
+                  : data.runtimeId || data.agentRuntime || null;
+            const isFollow = Boolean(data.isFollowRuntime || !concreteRt);
+            const rtText = isFollow
+              ? data.runtimeDisplay || "跟随会话"
+              : data.runtimeDisplay || concreteRt || "";
+            const showModelIcon = Boolean(
+              !isWorkflow &&
+                data.modelId &&
+                (!concreteRt ||
+                  !isSameBrandAsRuntime(concreteRt, data.modelId, data.modelDisplay))
+            );
+            const rightLabel = isWorkflow
               ? `${data.subNodeCount ?? 0} 节点`
-              : data.agentRuntime || ""}
-          </span>
+              : data.modelDisplay || rtText;
+            const rightTitle = isFollow
+              ? isWorkflow
+                ? `运行时：跟随会话 · ${data.subNodeCount ?? 0} 节点`
+                : "运行时：跟随会话"
+              : [
+                  `运行时：${rtText}`,
+                  data.modelDisplay ? `模型：${data.modelDisplay}` : null,
+                  isWorkflow ? `${data.subNodeCount ?? 0} 节点` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+            return (
+              <span
+                className="zf-flow-node-meta-right zf-tabular"
+                title={rightTitle}
+              >
+                {isFollow ? (
+                  <FollowRuntimeIcon size={12} />
+                ) : (
+                  <RuntimeBrandIcon runtimeId={concreteRt!} size={12} />
+                )}
+                {showModelIcon && (
+                  <ModelBrandIcon
+                    modelId={data.modelId}
+                    modelName={data.modelDisplay}
+                    size={12}
+                  />
+                )}
+                <span className="zf-flow-node-meta-right-text">{rightLabel}</span>
+              </span>
+            );
+          })()}
         </div>
 
         {visibleCues.length > 0 && (

@@ -767,10 +767,21 @@
 }
 
 .zf-flow-node-meta-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--zf-text-faint);
+}
+
+.zf-flow-node-meta-right-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .zf-flow-node-badges {

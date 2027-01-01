@@ -6,6 +6,7 @@ import type {
   UsageSeries,
 } from "../../types";
 import { resolveRuntimeDisplayName } from "../../utils/runtimeDisplay";
+import { RuntimeBrandIcon } from "../ui";
 import {
   OTHER_SERIES_COLOR_VAR,
   formatCompactTokens,
@@ -245,9 +246,12 @@ export function UsageTrendChart({
             <button
               type="button"
               className="zf-usage-inline-reset"
+              style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
               onClick={() => setFocusedRuntime(null)}
             >
-              仅看 {resolveRuntimeDisplayName(runtimeConfigs, focusedRuntime)} · 恢复全部
+              <span>仅看</span>
+              <RuntimeBrandIcon runtimeId={focusedRuntime} size={12} />
+              <span>{resolveRuntimeDisplayName(runtimeConfigs, focusedRuntime)} · 恢复全部</span>
             </button>
           )}
         </div>
@@ -282,6 +286,7 @@ export function UsageTrendChart({
                   className="zf-usage-color-dot"
                   style={{ backgroundColor: color }}
                 />
+                <RuntimeBrandIcon runtimeId={rt.runtime_id} size={13} />
                 <span className={isFallback ? "zf-mono" : ""}>{name}</span>
                 <span className="zf-usage-legend-val zf-tabular">
                   {formatCompactTokens(rt.total_tokens)}
@@ -498,6 +503,9 @@ export function UsageTrendChart({
                           className="zf-usage-color-dot"
                           style={{ backgroundColor: seg.color }}
                         />
+                        {seg.runtimeId !== "other" && (
+                          <RuntimeBrandIcon runtimeId={seg.runtimeId} size={12} />
+                        )}
                         <span>{rtName}</span>
                       </span>
                       <span className="zf-tabular">{formatCompactTokens(seg.value)}</span>

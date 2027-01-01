@@ -29,13 +29,17 @@ import {
   Checkbox,
   DropdownMenu,
   Field,
+  FollowRuntimeLabel,
   Input,
+  ModelBrandLabel,
+  RuntimeBrandLabel,
   Select,
   Switch,
   SwitchRow,
   Tabs,
   Textarea,
 } from "../ui";
+import { formatReasoningEffortLabel } from "../../utils/runtimeDisplay";
 import { NodeContractTab } from "./NodeContractTab";
 import { NodeFlowTab } from "./NodeFlowTab";
 import {
@@ -658,8 +662,7 @@ export function NodeInspectorPanel({
                       <Select
                         value={nodeOverrideRuntime}
                         disabled={readOnly}
-                        onChange={(e) => {
-                          const val = e.target.value;
+                        onValueChange={(val) => {
                           onMutateNode((t) => {
                             t.runtime = val || undefined;
                             if (!val) {
@@ -668,41 +671,76 @@ export function NodeInspectorPanel({
                             }
                           });
                         }}
-                      >
-                        <option value="">跟随会话</option>
-                        {runtimeConfigs
-                          .filter((r) => r.enabled || r.runtime_id === nodeOverrideRuntime)
-                          .map((r) => (
-                            <option key={r.runtime_id} value={r.runtime_id}>
-                              {r.display_name}
-                            </option>
-                          ))}
-                      </Select>
+                        options={[
+                          {
+                            value: "",
+                            label: <FollowRuntimeLabel label="跟随会话" size={13} />,
+                            textLabel: "跟随会话",
+                          },
+                          ...runtimeConfigs
+                            .filter((r) => r.enabled || r.runtime_id === nodeOverrideRuntime)
+                            .map((r) => ({
+                              value: r.runtime_id,
+                              label: (
+                                <RuntimeBrandLabel
+                                  runtimeId={r.runtime_id}
+                                  label={r.display_name}
+                                  size={14}
+                                />
+                              ),
+                              textLabel: r.display_name,
+                            })),
+                        ]}
+                      />
                     </Field>
 
                     <Field label="模型">
                       <Select
                         value={nodeOverrideModel}
                         disabled={readOnly}
-                        onChange={(e) => {
-                          const val = e.target.value;
+                        onValueChange={(val) => {
                           onMutateNode((t) => {
                             t.model = val || undefined;
                             if (!val) delete t.reasoning_effort;
                           });
                         }}
-                      >
-                        <option value="">跟随会话</option>
-                        {nodeOverrideModel &&
-                          !scannedModels.some((m) => m.id === nodeOverrideModel) && (
-                            <option value={nodeOverrideModel}>{nodeOverrideModel}</option>
-                          )}
-                        {scannedModels.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.display_name}
-                          </option>
-                        ))}
-                      </Select>
+                        options={[
+                          {
+                            value: "",
+                            label: <FollowRuntimeLabel label="跟随会话" size={13} />,
+                            textLabel: "跟随会话",
+                          },
+                          ...(nodeOverrideModel &&
+                          !scannedModels.some((m) => m.id === nodeOverrideModel)
+                            ? [
+                                {
+                                  value: nodeOverrideModel,
+                                  label: (
+                                    <ModelBrandLabel
+                                      modelId={nodeOverrideModel}
+                                      label={nodeOverrideModel}
+                                      size={14}
+                                      mono
+                                    />
+                                  ),
+                                  textLabel: nodeOverrideModel,
+                                },
+                              ]
+                            : []),
+                          ...scannedModels.map((m) => ({
+                            value: m.id,
+                            label: (
+                              <ModelBrandLabel
+                                modelId={m.id}
+                                modelName={m.display_name}
+                                label={m.display_name}
+                                size={14}
+                              />
+                            ),
+                            textLabel: m.display_name,
+                          })),
+                        ]}
+                      />
                     </Field>
                   </div>
 
@@ -721,7 +759,7 @@ export function NodeInspectorPanel({
                         <option value="">跟随会话</option>
                         {supportedEfforts.map((lv) => (
                           <option key={lv} value={lv}>
-                            {lv}
+                            {formatReasoningEffortLabel(lv)}
                           </option>
                         ))}
                       </Select>
@@ -748,6 +786,7 @@ export function NodeInspectorPanel({
 
             <EffectiveConfigWaterfall
               compact
+              runtimeConfigs={runtimeConfigs}
               input={{
                 workspace_id: activeWorkspaceId,
                 agent_ref: rawBoundAgent || null,

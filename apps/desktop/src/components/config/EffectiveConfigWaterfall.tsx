@@ -1,10 +1,21 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { api } from "../../api";
-import type { EffectiveNodeConfig, EffectiveNodeConfigInput } from "../../types";
+import type {
+  EffectiveNodeConfig,
+  EffectiveNodeConfigInput,
+  RuntimeView,
+} from "../../types";
+import {
+  formatReasoningEffortLabel,
+  resolveModelDisplayInfo,
+  resolveRuntimeDisplayName,
+} from "../../utils/runtimeDisplay";
+import { FollowRuntimeIcon, ModelBrandIcon, RuntimeBrandIcon } from "../ui";
 
 interface Props {
   input: EffectiveNodeConfigInput;
+  runtimeConfigs?: RuntimeView[];
   defaultOpen?: boolean;
   compact?: boolean;
 }
@@ -22,6 +33,7 @@ const LAYER_LABEL: Record<string, string> = {
 /** 轻量单层键值溯源表，不再给每条字段套独立圆角边框 */
 export function EffectiveConfigWaterfall({
   input,
+  runtimeConfigs,
   defaultOpen = false,
   compact = false,
 }: Props) {
@@ -51,8 +63,16 @@ export function EffectiveConfigWaterfall({
     };
   }, [open, sig]);
 
+  const rtIsConcrete = Boolean(data?.runtime && data.runtime !== "default");
+  const hintRtLabel = rtIsConcrete
+    ? resolveRuntimeDisplayName(runtimeConfigs, data!.runtime)
+    : data
+      ? "跟随会话"
+      : "";
+  const hintModelInfo =
+    data?.model ? resolveModelDisplayInfo(runtimeConfigs, data.runtime, data.model) : null;
   const hintText = data
-    ? `${data.runtime}${data.model ? ` · ${data.model}` : ""}`
+    ? `${hintRtLabel}${hintModelInfo ? ` · ${hintModelInfo.label}` : ""}`
     : "查看合并来源";
 
   return (
@@ -71,8 +91,18 @@ export function EffectiveConfigWaterfall({
           )}
           <span>生效来源</span>
         </span>
-        <span className="zf-waterfall-toggle-hint zf-mono" title={hintText}>
-          {hintText}
+        <span
+          className="zf-waterfall-toggle-hint"
+          title={hintText}
+          style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}
+        >
+          {data &&
+            (rtIsConcrete ? (
+              <RuntimeBrandIcon runtimeId={data.runtime} size={12} />
+            ) : (
+              <FollowRuntimeIcon size={12} />
+            ))}
+          <span className="zf-truncate">{hintText}</span>
         </span>
       </button>
 
@@ -86,6 +116,27 @@ export function EffectiveConfigWaterfall({
             <div className="zf-waterfall-list">
               {data.provenance.map((row) => {
                 const layerText = LAYER_LABEL[row.source_layer] ?? row.source_layer;
+                const isRuntimeRow = row.field === "runtime";
+                const isModelRow = row.field === "model";
+                const isEffortRow = row.field === "reasoning_effort";
+                const isSessionFollow = row.source_layer === "session";
+                const concreteRt =
+                  isRuntimeRow && !isSessionFollow && row.value && row.value !== "default"
+                    ? row.value
+                    : null;
+                const modelInfo =
+                  isModelRow && !isSessionFollow && row.value
+                    ? resolveModelDisplayInfo(runtimeConfigs, data.runtime, row.value)
+                    : null;
+                const displayVal = isRuntimeRow
+                  ? concreteRt
+                    ? resolveRuntimeDisplayName(runtimeConfigs, concreteRt)
+                    : row.value
+                  : isModelRow && modelInfo
+                    ? modelInfo.label
+                    : isEffortRow
+                      ? formatReasoningEffortLabel(row.value, row.value)
+                      : row.value;
                 return (
                   <div
                     key={row.field}
@@ -93,8 +144,27 @@ export function EffectiveConfigWaterfall({
                     title={row.source_detail}
                   >
                     <span className="zf-waterfall-label">{row.label}</span>
-                    <span className="zf-waterfall-val zf-mono" title={row.value}>
-                      {row.value}
+                    <span
+                      className={`zf-waterfall-val ${
+                        isRuntimeRow || isEffortRow || modelInfo?.isFriendly ? "" : "zf-mono"
+                      }`.trim()}
+                      title={modelInfo?.tooltip ?? row.value}
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}
+                    >
+                      {isRuntimeRow &&
+                        (concreteRt ? (
+                          <RuntimeBrandIcon runtimeId={concreteRt} size={12} />
+                        ) : (
+                          <FollowRuntimeIcon size={12} />
+                        ))}
+                      {isModelRow && !isSessionFollow && row.value && (
+                        <ModelBrandIcon
+                          modelId={row.value}
+                          modelName={modelInfo?.label}
+                          size={12}
+                        />
+                      )}
+                      <span className="zf-truncate">{displayVal}</span>
                     </span>
                     <span
                       className={`zf-waterfall-source ${

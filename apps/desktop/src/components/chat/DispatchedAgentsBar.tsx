@@ -15,6 +15,7 @@ import {
 import type { AgentSessionRecord } from "../../types";
 import { useImeCompositionGuard } from "../../utils/ime";
 import { resolveRuntimeDisplayName } from "../../utils/runtimeDisplay";
+import { RuntimeBrandIcon } from "../ui";
 
 interface Props {
   sessions: AgentSessionRecord[];
@@ -197,8 +198,15 @@ export function DispatchedAgentsBar({
 
                   <code className="zf-dispatched-chip-id">{shortId(s.run_id, 12)}</code>
 
-                  <span className="zf-dispatched-chip-meta" title={s.runtime_id}>
-                    {resolveRuntimeDisplayName(undefined, s.runtime_id)} · {dispatcherLabel(s)}
+                  <span
+                    className="zf-dispatched-chip-meta"
+                    title={s.runtime_id}
+                    style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                  >
+                    <RuntimeBrandIcon runtimeId={s.runtime_id} size={11} />
+                    <span>
+                      {resolveRuntimeDisplayName(undefined, s.runtime_id)} · {dispatcherLabel(s)}
+                    </span>
                   </span>
                 </button>
 

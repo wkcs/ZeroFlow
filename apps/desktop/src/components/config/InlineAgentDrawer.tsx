@@ -13,7 +13,22 @@ import {
   type SharedMcpServer,
   type SharedSkill,
 } from "../../types";
-import { Badge, Button, Field, Input, NoticeBanner, Select, SwitchRow, Tabs, Textarea, toast } from "../ui";
+import {
+  Badge,
+  Button,
+  Field,
+  FollowRuntimeLabel,
+  Input,
+  ModelBrandLabel,
+  NoticeBanner,
+  RuntimeBrandLabel,
+  Select,
+  SwitchRow,
+  Tabs,
+  Textarea,
+  toast,
+} from "../ui";
+import { formatReasoningEffortLabel } from "../../utils/runtimeDisplay";
 
 interface Props {
   open: boolean;
@@ -356,49 +371,87 @@ export function InlineAgentDrawer({
                     <Select
                       value={runtimeId}
                       disabled={isReadonlyView}
-                      onChange={(e) => {
-                        setRuntimeId(e.target.value);
+                      onValueChange={(nextRt) => {
+                        setRuntimeId(nextRt);
                         setModelId("");
                         setEffort("");
                       }}
-                    >
-                      <option value="">跟随会话</option>
-                      {runtimeConfigs
-                        .filter((r) => r.enabled || r.runtime_id === runtimeId)
-                        .map((r) => (
-                          <option key={r.runtime_id} value={r.runtime_id}>
-                            {r.display_name}
-                          </option>
-                        ))}
-                    </Select>
+                      options={[
+                        {
+                          value: "",
+                          label: <FollowRuntimeLabel label="跟随会话" size={13} />,
+                          textLabel: "跟随会话",
+                        },
+                        ...runtimeConfigs
+                          .filter((r) => r.enabled || r.runtime_id === runtimeId)
+                          .map((r) => ({
+                            value: r.runtime_id,
+                            label: (
+                              <RuntimeBrandLabel
+                                runtimeId={r.runtime_id}
+                                label={r.display_name}
+                                size={14}
+                              />
+                            ),
+                            textLabel: r.display_name,
+                          })),
+                      ]}
+                    />
                   </Field>
                   <Field label="模型">
                     <Select
                       value={modelId}
                       disabled={isReadonlyView || !runtimeId}
-                      onChange={(e) => {
-                        setModelId(e.target.value);
+                      onValueChange={(nextModel) => {
+                        setModelId(nextModel);
                         setEffort("");
                       }}
-                    >
-                      <option value="">
-                        跟随会话
-                        {boundRt?.default_model
-                          ? ` · ${
-                              scannedModels.find((m) => m.id === boundRt.default_model)
-                                ?.display_name || boundRt.default_model
-                            }`
-                          : ""}
-                      </option>
-                      {modelId && !scannedModels.some((m) => m.id === modelId) && (
-                        <option value={modelId}>{modelId}</option>
-                      )}
-                      {scannedModels.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.display_name}
-                        </option>
-                      ))}
-                    </Select>
+                      options={[
+                        (() => {
+                          const followText = `跟随会话${
+                            boundRt?.default_model
+                              ? ` · ${
+                                  scannedModels.find((m) => m.id === boundRt.default_model)
+                                    ?.display_name || boundRt.default_model
+                                }`
+                              : ""
+                          }`;
+                          return {
+                            value: "",
+                            label: <FollowRuntimeLabel label={followText} size={13} />,
+                            textLabel: followText,
+                          };
+                        })(),
+                        ...(modelId && !scannedModels.some((m) => m.id === modelId)
+                          ? [
+                              {
+                                value: modelId,
+                                label: (
+                                  <ModelBrandLabel
+                                    modelId={modelId}
+                                    label={modelId}
+                                    size={14}
+                                    mono
+                                  />
+                                ),
+                                textLabel: modelId,
+                              },
+                            ]
+                          : []),
+                        ...scannedModels.map((m) => ({
+                          value: m.id,
+                          label: (
+                            <ModelBrandLabel
+                              modelId={m.id}
+                              modelName={m.display_name}
+                              label={m.display_name}
+                              size={14}
+                            />
+                          ),
+                          textLabel: m.display_name,
+                        })),
+                      ]}
+                    />
                   </Field>
                 </div>
 
@@ -412,7 +465,7 @@ export function InlineAgentDrawer({
                       <option value="">跟随会话</option>
                       {supportedEfforts.map((lv) => (
                         <option key={lv} value={lv}>
-                          {lv}
+                          {formatReasoningEffortLabel(lv)}
                         </option>
                       ))}
                     </Select>

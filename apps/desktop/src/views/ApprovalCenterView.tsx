@@ -33,6 +33,7 @@ import {
   EmptyState,
   Input,
   ListItem,
+  ModelBrandIcon,
   NoticeBanner,
   Panel,
   PanelBody,
@@ -1066,13 +1067,21 @@ export function ApprovalCenterView({
                                         className="zf-text-muted"
                                         title={modelInfo.tooltip}
                                         style={{
+                                          display: "inline-flex",
+                                          alignItems: "center",
+                                          gap: 4,
                                           fontFamily: modelInfo.isFriendly
                                             ? "var(--zf-font-sans)"
                                             : "var(--zf-font-mono)",
                                         }}
                                       >
-                                        {" "}
-                                        · 模型: {modelInfo.label}
+                                        <span>·</span>
+                                        <ModelBrandIcon
+                                          modelId={op.model}
+                                          modelName={modelInfo.label}
+                                          size={11}
+                                        />
+                                        <span>模型: {modelInfo.label}</span>
                                       </span>
                                     );
                                   })()}

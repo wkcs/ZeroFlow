@@ -44,7 +44,12 @@ import type {
   SharedSkill,
   SlashCommandDescriptor,
 } from "../../types";
-import { Card, Popover, RuntimeBrandIcon } from "../ui";
+import { Card, ModelBrandIcon, Popover, RuntimeBrandIcon } from "../ui";
+import {
+  formatReasoningEffortLabel,
+  isSameBrandAsRuntime,
+  resolveModelBrand,
+} from "../../utils/runtimeDisplay";
 import { AttachmentFileIcon, classifyAttachment } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
 import {
@@ -184,37 +189,6 @@ const STATUS_TEXT: Record<RuntimeStatus, string> = {
   offline: "离线",
   disabled: "禁用",
 };
-
-function formatEffortDisplay(
-  effort: string,
-  t: ReturnType<typeof useI18n>["t"]
-): string {
-  const lower = effort.trim().toLowerCase();
-  switch (lower) {
-    case "":
-      return t("effort.default");
-    case "minimal":
-    case "none":
-      return t("effort.minimal");
-    case "low":
-      return t("effort.low");
-    case "medium":
-    case "med":
-      return t("effort.medium");
-    case "high":
-      return t("effort.high");
-    case "xhigh":
-    case "extra_high":
-    case "extra-high":
-      return t("effort.xhigh");
-    case "max":
-      return t("effort.max");
-    case "ultra":
-      return t("effort.ultra");
-    default:
-      return effort;
-  }
-}
 
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -1168,7 +1142,7 @@ export function ChatComposer({
   const hasDraft = Boolean(selectedCommand || text.trim() || attachments.length > 0);
   const activeEffortDisplay =
     activeSupportedEfforts.length > 0
-      ? formatEffortDisplay(selectedEffort || "", t)
+      ? formatReasoningEffortLabel(selectedEffort, "Default")
       : "";
   const modelButtonLabel =
     activeModelObj?.display_name ||
@@ -1176,6 +1150,11 @@ export function ChatComposer({
     activeRuntime?.display_name ||
     selectedRuntimeId ||
     "选择模型";
+  const showTriggerModelIcon = Boolean(
+    selectedModelId &&
+      resolveModelBrand(selectedModelId, activeModelObj?.display_name) &&
+      !isSameBrandAsRuntime(selectedRuntimeId, selectedModelId, activeModelObj?.display_name)
+  );
   const runtimeTooltip = `${activeRuntime?.display_name ?? (selectedRuntimeId || "Runtime")}${
     activeModelObj ? ` · ${activeModelObj.display_name}` : selectedModelId ? ` · ${selectedModelId}` : ""
   }${activeEffortDisplay ? ` · ${activeEffortDisplay}` : ""}`;
@@ -1663,6 +1642,13 @@ export function ChatComposer({
               }}
             >
               <RuntimeBrandIcon runtimeId={selectedRuntimeId} size={14} />
+              {showTriggerModelIcon && (
+                <ModelBrandIcon
+                  modelId={selectedModelId}
+                  modelName={activeModelObj?.display_name}
+                  size={13}
+                />
+              )}
               <span className="zf-composer-model-label">{modelButtonLabel}</span>
               {activeEffortDisplay && (
                 <span className="zf-composer-model-effort">{activeEffortDisplay}</span>
@@ -1797,12 +1783,15 @@ export function ChatComposer({
                                 }}
                               >
                                 <span className="zf-mp3-model-left">
-                                  <span className="zf-mp3-model-icon">
-                                    <RuntimeBrandIcon
-                                      runtimeId={entry.runtime.runtime_id}
-                                      size={15}
-                                    />
-                                  </span>
+                                  {resolveModelBrand(entry.model.id, entry.model.display_name) && (
+                                    <span className="zf-mp3-model-icon">
+                                      <ModelBrandIcon
+                                        modelId={entry.model.id}
+                                        modelName={entry.model.display_name}
+                                        size={15}
+                                      />
+                                    </span>
+                                  )}
                                   <span
                                     className="zf-mp3-model-name"
                                     title={`${entry.model.display_name} (${entry.model.id})`}
@@ -1813,6 +1802,17 @@ export function ChatComposer({
                                     <Check size={13} className="zf-mp3-model-check" />
                                   )}
                                 </span>
+                                {railRuntimeId === "all" && (
+                                  <span
+                                    className="zf-mp3-model-rt-badge"
+                                    title={entry.runtime.display_name}
+                                  >
+                                    <RuntimeBrandIcon
+                                      runtimeId={entry.runtime.runtime_id}
+                                      size={12}
+                                    />
+                                  </span>
+                                )}
                                 {idx < 9 && (
                                   <kbd className="zf-mp3-kbd">{formatModCombo(String(idx + 1))}</kbd>
                                 )}
@@ -1873,7 +1873,7 @@ export function ChatComposer({
                                   }`.trim()}
                                   onClick={() => handlePickReasoning(eff)}
                                 >
-                                  <span>{formatEffortDisplay(eff, t)}</span>
+                                  <span>{formatReasoningEffortLabel(eff)}</span>
                                   {effSelected && (
                                     <Check size={14} className="zf-mp3-effort-check" />
                                   )}

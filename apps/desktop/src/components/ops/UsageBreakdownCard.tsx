@@ -10,7 +10,7 @@ import {
   resolveModelDisplayInfo,
   resolveRuntimeDisplayName,
 } from "../../utils/runtimeDisplay";
-import { SegmentedControl } from "../ui";
+import { ModelBrandIcon, RuntimeBrandIcon, SegmentedControl } from "../ui";
 import {
   OTHER_SERIES_COLOR_VAR,
   formatCompactTokens,
@@ -420,6 +420,12 @@ export function UsageBreakdownCard({
                       className="zf-usage-color-dot"
                       style={{ backgroundColor: row.colorVar }}
                     />
+                    {!row.isOther && row.item && dimension === "runtimes" && (
+                      <RuntimeBrandIcon runtimeId={row.item.id} size={13} />
+                    )}
+                    {!row.isOther && row.item && dimension === "models" && (
+                      <ModelBrandIcon modelId={row.item.id} modelName={row.label} size={13} />
+                    )}
                     <span className={`zf-usage-breakdown-name ${row.isMono ? "zf-mono" : ""}`}>
                       {row.label}
                     </span>

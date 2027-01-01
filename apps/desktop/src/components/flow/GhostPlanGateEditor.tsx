@@ -39,15 +39,22 @@ import { computeElkLayout } from "../studio/canvas/elkLayout";
 import type { Point } from "../studio/canvas/types";
 import { computeStudioLayout } from "../studio/studioLayout";
 import {
+  isSameBrandAsRuntime,
   resolveModelDisplayInfo,
-  resolveRuntimeDisplayName,
+  resolveNodeEffectiveRuntime,
 } from "../../utils/runtimeDisplay";
 import {
   Badge,
   Button,
   Card,
   Field,
+  FollowRuntimeIcon,
+  FollowRuntimeLabel,
   Input,
+  ModelBrandIcon,
+  ModelBrandLabel,
+  RuntimeBrandIcon,
+  RuntimeBrandLabel,
   Select,
   Textarea,
   toast,
@@ -59,6 +66,10 @@ interface GhostTaskNodeData extends Record<string, unknown> {
   wave: number;
   selected: boolean;
   readOnly: boolean;
+  runtimeId: string | null;
+  runtimeDisplay: string;
+  isFollowRuntime: boolean;
+  modelId: string | null;
   modelDisplayLabel: string | null;
   modelDisplayTooltip: string | null;
   modelDisplayMono: boolean;
@@ -77,12 +88,19 @@ const GhostTaskNode = memo(function GhostTaskNode({
     wave,
     selected,
     readOnly,
+    runtimeId,
+    runtimeDisplay,
+    isFollowRuntime,
+    modelId,
     modelDisplayLabel,
     modelDisplayTooltip,
     modelDisplayMono,
     onSelect,
     onDelete,
   } = data;
+  const showModelIcon = Boolean(
+    modelId && (!runtimeId || !isSameBrandAsRuntime(runtimeId, modelId, modelDisplayLabel))
+  );
   return (
     <Card
       variant="dashed"
@@ -129,14 +147,22 @@ const GhostTaskNode = memo(function GhostTaskNode({
         <span className="zf-ghost-meta-chip">
           <Bot size={10} /> {task.agent || "继承容器 Agent"}
         </span>
-        {modelDisplayLabel && (
-          <span
-            className={`zf-ghost-meta-chip is-accent ${modelDisplayMono ? "zf-mono" : ""}`.trim()}
-            title={modelDisplayTooltip ?? undefined}
-          >
-            {modelDisplayLabel}
-          </span>
-        )}
+        <span
+          className={`zf-ghost-meta-chip ${modelDisplayLabel ? "is-accent" : ""} ${
+            modelDisplayMono ? "zf-mono" : ""
+          }`.trim()}
+          title={modelDisplayTooltip ?? (isFollowRuntime ? "运行时：跟随会话" : `运行时：${runtimeDisplay}`)}
+        >
+          {isFollowRuntime || !runtimeId ? (
+            <FollowRuntimeIcon size={11} />
+          ) : (
+            <RuntimeBrandIcon runtimeId={runtimeId} size={11} />
+          )}
+          {showModelIcon && (
+            <ModelBrandIcon modelId={modelId} modelName={modelDisplayLabel} size={11} />
+          )}
+          <span>{modelDisplayLabel || runtimeDisplay}</span>
+        </span>
       </div>
 
       <Handle
@@ -390,19 +416,27 @@ function GhostPlanGateEditorInner({
           selected: t.id === selectedTaskId,
           ...(old?.measured ? { measured: old.measured } : {}),
           data: (() => {
+            const matchedAgent = t.agent
+              ? agents.find((a) => a.id === t.agent) ?? null
+              : null;
+            const effectiveRt = resolveNodeEffectiveRuntime({
+              nodeRuntime: t.runtime,
+              agentRuntime: matchedAgent?.runtime_id,
+              runtimeConfigs,
+            });
+            const rawModel = t.model ?? matchedAgent?.model_id ?? null;
             let modelDisplayLabel: string | null = null;
             let modelDisplayTooltip: string | null = null;
             let modelDisplayMono = false;
-            if (t.model) {
-              const info = resolveModelDisplayInfo(runtimeConfigs, t.runtime, t.model);
+            if (rawModel) {
+              const info = resolveModelDisplayInfo(
+                runtimeConfigs,
+                effectiveRt.runtimeId,
+                rawModel
+              );
               modelDisplayLabel = info.label;
               modelDisplayTooltip = info.tooltip;
               modelDisplayMono = !info.isFriendly;
-            } else if (t.runtime) {
-              const rtLabel = resolveRuntimeDisplayName(runtimeConfigs, t.runtime);
-              modelDisplayLabel = rtLabel;
-              modelDisplayTooltip = rtLabel !== t.runtime ? `${rtLabel} (${t.runtime})` : t.runtime;
-              modelDisplayMono = rtLabel === t.runtime;
             }
             return {
               task: t,
@@ -410,6 +444,10 @@ function GhostPlanGateEditorInner({
               wave: analysis.waves.get(t.id) ?? 0,
               selected: t.id === selectedTaskId,
               readOnly,
+              runtimeId: effectiveRt.runtimeId,
+              runtimeDisplay: effectiveRt.displayName,
+              isFollowRuntime: effectiveRt.isFollow,
+              modelId: rawModel,
               modelDisplayLabel,
               modelDisplayTooltip,
               modelDisplayMono,
@@ -720,43 +758,66 @@ function GhostPlanGateEditorInner({
                   <Select
                     value={selectedTask.runtime ?? ""}
                     disabled={readOnly}
-                    onChange={(e) =>
+                    onValueChange={(nextRt) =>
                       mutateSelectedTask((t) => ({
                         ...t,
-                        runtime: e.target.value || null,
+                        runtime: nextRt || null,
                         model: null,
                       }))
                     }
-                  >
-                    <option value="">跟随会话</option>
-                    {runtimeConfigs
-                      .filter((r) => r.enabled)
-                      .map((r) => (
-                        <option key={r.runtime_id} value={r.runtime_id}>
-                          {r.display_name}
-                        </option>
-                      ))}
-                  </Select>
+                    options={[
+                      {
+                        value: "",
+                        label: <FollowRuntimeLabel label="跟随会话" size={13} />,
+                        textLabel: "跟随会话",
+                      },
+                      ...runtimeConfigs
+                        .filter((r) => r.enabled)
+                        .map((r) => ({
+                          value: r.runtime_id,
+                          label: (
+                            <RuntimeBrandLabel
+                              runtimeId={r.runtime_id}
+                              label={r.display_name}
+                              size={14}
+                            />
+                          ),
+                          textLabel: r.display_name,
+                        })),
+                    ]}
+                  />
                 </Field>
 
                 <Field label="模型覆写">
                   <Select
                     value={selectedTask.model ?? ""}
                     disabled={readOnly}
-                    onChange={(e) =>
+                    onValueChange={(nextModel) =>
                       mutateSelectedTask((t) => ({
                         ...t,
-                        model: e.target.value || null,
+                        model: nextModel || null,
                       }))
                     }
-                  >
-                    <option value="">跟随会话</option>
-                    {selectedRuntimeModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.display_name}
-                      </option>
-                    ))}
-                  </Select>
+                    options={[
+                      {
+                        value: "",
+                        label: <FollowRuntimeLabel label="跟随会话" size={13} />,
+                        textLabel: "跟随会话",
+                      },
+                      ...selectedRuntimeModels.map((m) => ({
+                        value: m.id,
+                        label: (
+                          <ModelBrandLabel
+                            modelId={m.id}
+                            modelName={m.display_name}
+                            label={m.display_name}
+                            size={14}
+                          />
+                        ),
+                        textLabel: m.display_name,
+                      })),
+                    ]}
+                  />
                 </Field>
               </div>
 

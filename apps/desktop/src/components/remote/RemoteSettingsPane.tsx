@@ -38,6 +38,7 @@ import {
   useHostStore,
 } from "../../stores/hostStore";
 import {
+  LOCAL_PROTOCOL_VERSION,
   type AccessScope,
   type DaemonLogsDto,
   type DaemonStatusDto,
@@ -232,9 +233,6 @@ function formatCountdown(expiresAt: string | null, nowMs: number): {
   const ss = String(remainSecs % 60).padStart(2, "0");
   return { expired: false, text: `${mm}:${ss}` };
 }
-
-/** 当前客户端支持的远程 RPC 协议版本（与 `zf_workbench::protocol::PROTOCOL_VERSION` 对齐）。 */
-const LOCAL_PROTOCOL_VERSION = 2;
 
 /** 校验被控端 WSS 监听端口输入（拦截空字符串避免静默转为 0）。 */
 export function validateListenPort(raw: string): { ok: true; port: number } | { ok: false; error: string } {
@@ -1117,7 +1115,6 @@ export function RemoteSettingsPane() {
                           <Button
                             variant="ghost"
                             size="sm"
-                            title="查看守护进程状态与尾部日志"
                             onClick={() => openDaemonModal(host)}
                           >
                             <Activity size={13} strokeWidth={1.5} />

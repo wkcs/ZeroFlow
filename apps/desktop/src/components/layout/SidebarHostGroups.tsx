@@ -212,7 +212,7 @@ export function SidebarHostGroups({
             {!isHostCollapsed &&
               (!isHostOnline ? (
                 <div className="zf-host-group-offline">
-                  <span>{showUpgrade ? "协议过旧" : toneMeta.label}</span>
+                  <span>{showUpgrade ? t("host.protocolOutdated") : toneMeta.label}</span>
                   {showUpgrade ? (
                     <Button
                       variant="ghost"
@@ -220,7 +220,7 @@ export function SidebarHostGroups({
                       disabled={isHostBusy}
                       onClick={() => onUpgradeHost?.(host.id, host.name)}
                     >
-                      {isHostUpgrading ? "升级中…" : "一键升级"}
+                      {isHostUpgrading ? t("host.upgrading") : t("host.oneClickUpgrade")}
                     </Button>
                   ) : (
                     <Button

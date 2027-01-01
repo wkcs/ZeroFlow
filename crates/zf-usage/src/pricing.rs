@@ -44,7 +44,7 @@ pub struct PriceBook {
     pub models: HashMap<String, ModelPrice>,
 }
 
-/// 常见的推理强度 / 模式标签。
+/// 常见的思考等级 / 模式标签。
 const EFFORT_TAGS: &[&str] = &[
     "extra-high",
     "x-high",
@@ -254,7 +254,7 @@ impl PriceBook {
 
 /// 将不同 CLI / 提供商上报的模型名归一化为统一规范键：
 /// - 转小写并去除首尾空白；
-/// - 剥离尾部 `[1m]`、`[200k]` 及 `(xhigh)` / `(medium)` 等上下文与推理强度标注；
+/// - 剥离尾部 `[1m]`、`[200k]` 及 `(xhigh)` / `(medium)` 等上下文与思考等级标注；
 /// - 剥离 `anthropic/`、`openai/` 等路由前缀与尾部 `/high` 强度段；
 /// - 剥离 `custom-*:`、`us.`、`anthropic.` 等前缀及 `@20251001`、`-20250929`、`-2026-03-05` 日期后缀；
 /// - 剥离尾部 `-high` / `-xhigh` / `-medium` / `-low` 等 reasoning effort 后缀；

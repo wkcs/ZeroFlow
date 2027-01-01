@@ -54,12 +54,15 @@ import {
   CodeBlock,
   EmptyState,
   Field,
+  FollowRuntimeIcon,
   ListItem,
   Modal,
+  ModelBrandIcon,
   NoticeBanner,
   Panel,
   PanelBody,
   PanelHeader,
+  RuntimeBrandIcon,
   SegmentedControl,
   Select,
   Sheet,
@@ -67,6 +70,11 @@ import {
   Tabs,
   toast,
 } from "../components/ui";
+import {
+  isSameBrandAsRuntime,
+  resolveModelDisplayInfo,
+  resolveNodeEffectiveRuntime,
+} from "../utils/runtimeDisplay";
 import { useI18n } from "../i18n";
 import { getSessionDisplayTitle } from "../utils/sessionTitle";
 import { detectPlaintextSecretsInYaml } from "../utils/remoteSecretSanitize";
@@ -201,10 +209,16 @@ function collectWorkflowStats(doc: StudioWorkflowDoc | null): WorkflowSummarySta
 function NodeDetailList({
   nodes,
   agents,
+  runtimeConfigs,
+  sharedRuntime,
+  sharedModel,
   depth = 0,
 }: {
   nodes: StudioNodeData[];
   agents: AgentProfile[];
+  runtimeConfigs: RuntimeView[];
+  sharedRuntime?: string | null;
+  sharedModel?: string | null;
   depth?: number;
 }) {
   const workNodes = nodes.filter((n) => {
@@ -231,6 +245,20 @@ function NodeDetailList({
         const agentLabel = resolvedAgent
           ? `${resolvedAgent.name} (${resolvedAgent.id})`
           : agentNorm || "未指定";
+        const effectiveRt = resolveNodeEffectiveRuntime({
+          nodeRuntime: isWf ? n.workflow?.orchestrator?.runtime : n.runtime,
+          agentRuntime: resolvedAgent?.runtime_id,
+          sharedRuntime,
+          runtimeConfigs,
+        });
+        const explicitModelId =
+          (isWf ? n.workflow?.orchestrator?.model : n.model) ??
+          resolvedAgent?.model_id ??
+          sharedModel ??
+          null;
+        const modelInfo = explicitModelId
+          ? resolveModelDisplayInfo(runtimeConfigs, effectiveRt.runtimeId, explicitModelId)
+          : null;
         return (
           <Card
             key={`${depth}-${n.id}`}
@@ -263,8 +291,51 @@ function NodeDetailList({
                   </Badge>
                 )}
               </div>
-              <span className="zf-market-node-item-agent">
-                <Bot size={11} /> {agentLabel}
+              <span
+                className="zf-market-node-item-agent"
+                style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                  <Bot size={11} /> {agentLabel}
+                </span>
+                <span
+                  style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                  title={
+                    effectiveRt.isFollow
+                      ? "运行时：跟随会话"
+                      : `运行时：${effectiveRt.displayName}${
+                          modelInfo ? ` · 模型：${modelInfo.tooltip}` : ""
+                        }`
+                  }
+                >
+                  <span>·</span>
+                  {effectiveRt.isFollow || !effectiveRt.runtimeId ? (
+                    <FollowRuntimeIcon size={11} />
+                  ) : (
+                    <RuntimeBrandIcon runtimeId={effectiveRt.runtimeId} size={11} />
+                  )}
+                  <span>{effectiveRt.displayName}</span>
+                  {modelInfo && (
+                    <>
+                      <span>·</span>
+                      {(!effectiveRt.runtimeId ||
+                        !isSameBrandAsRuntime(
+                          effectiveRt.runtimeId,
+                          explicitModelId,
+                          modelInfo.label
+                        )) && (
+                        <ModelBrandIcon
+                          modelId={explicitModelId}
+                          modelName={modelInfo.label}
+                          size={11}
+                        />
+                      )}
+                      <span className={modelInfo.isFriendly ? undefined : "zf-mono"}>
+                        {modelInfo.label}
+                      </span>
+                    </>
+                  )}
+                </span>
               </span>
             </div>
             {n.when?.trim() && (
@@ -287,7 +358,14 @@ function NodeDetailList({
               </div>
             )}
             {isWf && n.workflow?.nodes && (
-              <NodeDetailList nodes={n.workflow.nodes} agents={agents} depth={depth + 1} />
+              <NodeDetailList
+                nodes={n.workflow.nodes}
+                agents={agents}
+                runtimeConfigs={runtimeConfigs}
+                sharedRuntime={sharedRuntime}
+                sharedModel={sharedModel}
+                depth={depth + 1}
+              />
             )}
           </Card>
         );
@@ -1052,6 +1130,7 @@ export function MarketView({
                           layoutDirection={activePreviewData?.layoutDirection}
                           layoutEdgeRoutes={activePreviewData?.layoutEdgeRoutes}
                           agents={agents}
+                          runtimeConfigs={runtimeConfigs}
                           entryKey={previewWf.entry_key}
                         />
                       ) : (
@@ -1133,7 +1212,13 @@ export function MarketView({
                             <div className="zf-market-detail-section-title">
                               <Workflow size={12} /> 阶段与节点结构
                             </div>
-                            <NodeDetailList nodes={previewDoc.nodes ?? []} agents={agents} />
+                            <NodeDetailList
+                              nodes={previewDoc.nodes ?? []}
+                              agents={agents}
+                              runtimeConfigs={runtimeConfigs}
+                              sharedRuntime={previewDoc.shared?.runtime}
+                              sharedModel={previewDoc.shared?.model}
+                            />
                           </div>
                         )}
                       </div>

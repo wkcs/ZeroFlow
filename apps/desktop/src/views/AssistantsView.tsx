@@ -57,9 +57,13 @@ import {
   DropdownMenu,
   EmptyState,
   Field,
+  FollowRuntimeLabel,
   Input,
   Modal,
+  ModelBrandIcon,
+  ModelBrandLabel,
   RuntimeBrandIcon,
+  RuntimeBrandLabel,
   Select,
   Sheet,
   SheetHeader,
@@ -81,6 +85,8 @@ import type {
   RuntimeView,
 } from "../types";
 import {
+  formatReasoningEffortLabel,
+  isSameBrandAsRuntime,
   resolveModelDisplayInfo,
   resolveRuntimeDisplayName,
 } from "../utils/runtimeDisplay";
@@ -120,7 +126,7 @@ function formatUnreadCount(count: number): string {
 /**
  * ZeroFlow v8.0「助手与群聊」极简两栏 IM 工作台：
  * - 左栏：微信 / 飞书式清爽会话列表（圆角头像、飞书在线小绿点、模型/目标副标题）；
- * - 1v1 助手对话：直接复用 ZeroFlow 原生 MessagesTimeline 与 ChatComposer（可实时切换运行时 / 模型 / 推理强度）；
+ * - 1v1 助手对话：直接复用 ZeroFlow 原生 MessagesTimeline 与 ChatComposer（可实时切换运行时 / 模型 / 思考等级）；
  * - 协作群聊：采用 RoomChatStage（仅显示最终消息，省略工具轨迹）；
  * - 所有低频配置收进按需展开的右侧设置抽屉（AssistantSettingsDrawer / RoomInfoDrawer）。
  */
@@ -203,7 +209,7 @@ export function AssistantsView({
   // 群聊输入草稿
   const [roomDraft, setRoomDraft] = useState("");
 
-  // 新建助手弹窗（支持选择创建所在主机以及运行时、模型与推理强度）
+  // 新建助手弹窗（支持选择创建所在主机以及运行时、模型与思考等级）
   const [createOpen, setCreateOpen] = useState(false);
   const [createTargetHostId, setCreateTargetHostId] = useState<string>(LOCAL_HOST_ID);
   const [newId, setNewId] = useState("");
@@ -542,7 +548,7 @@ export function AssistantsView({
     );
   }, [rooms, searchQuery, listFilter]);
 
-  // 计算当前选中助手给 ChatComposer 使用的运行时 / 模型 / 推理强度
+  // 计算当前选中助手给 ChatComposer 使用的运行时 / 模型 / 思考等级
   const effectiveRuntimeId = useMemo(() => {
     const configured = detail?.config.execution.runtime_id?.trim() ?? "";
     if (configured && activeRuntimeConfigs.some((r) => r.runtime_id === configured)) {
@@ -582,44 +588,18 @@ export function AssistantsView({
     );
   }, [detail?.config.execution.reasoning_effort, effectiveRuntimeObj, effectiveModelId]);
 
-  const formatEffortLabel = useCallback(
-    (raw: string): string => {
-      switch (raw.trim().toLowerCase()) {
-        case "":
-          return "";
-        case "minimal":
-        case "none":
-          return t("effort.minimal");
-        case "low":
-          return t("effort.low");
-        case "medium":
-        case "med":
-          return t("effort.medium");
-        case "high":
-          return t("effort.high");
-        case "xhigh":
-        case "extra_high":
-        case "extra-high":
-          return t("effort.xhigh");
-        case "max":
-          return t("effort.max");
-        case "ultra":
-          return t("effort.ultra");
-        default:
-          return raw;
-      }
-    },
-    [t]
-  );
-
-  // 顶栏副标题友好展示信息（运行时以官方 Logo 呈现，禁止裸露原始 ID）
+  // 顶栏副标题友好展示信息（运行时与模型以官方 Logo 呈现，禁止裸露原始 ID）
   const activeRuntimeLabel = effectiveRuntimeId
     ? resolveRuntimeDisplayName(activeRuntimeConfigs, effectiveRuntimeId)
     : "";
   const activeModelInfo = effectiveModelId
     ? resolveModelDisplayInfo(activeRuntimeConfigs, effectiveRuntimeId, effectiveModelId)
     : null;
-  const effectiveEffortLabel = effectiveEffort ? formatEffortLabel(effectiveEffort) : "";
+  const effectiveEffortLabel = formatReasoningEffortLabel(effectiveEffort);
+  const showHeaderModelBrand = Boolean(
+    activeModelInfo &&
+      !isSameBrandAsRuntime(effectiveRuntimeId, effectiveModelId, activeModelInfo.label)
+  );
 
   // 切换助手时清空会话线程搜索词，避免残留过滤条件隐藏新助手线程
   useEffect(() => {
@@ -633,12 +613,31 @@ export function AssistantsView({
   );
   const createModelOptions = useMemo(
     () => [
-      { value: "", label: "跟随运行时默认模型" },
-      ...(createRtObj?.scan?.models ?? []).map((m) => ({
-        value: m.id,
-        label: resolveModelDisplayInfo(createTargetRuntimeConfigs, createRtObj?.runtime_id, m.id)
-          .label,
-      })),
+      {
+        value: "",
+        label: <FollowRuntimeLabel label="跟随运行时默认模型" size={13} />,
+        textLabel: "跟随运行时默认模型",
+      },
+      ...(createRtObj?.scan?.models ?? []).map((m) => {
+        const info = resolveModelDisplayInfo(
+          createTargetRuntimeConfigs,
+          createRtObj?.runtime_id,
+          m.id
+        );
+        return {
+          value: m.id,
+          label: (
+            <ModelBrandLabel
+              modelId={m.id}
+              modelName={info.label}
+              label={info.label}
+              size={14}
+              mono={!info.isFriendly}
+            />
+          ),
+          textLabel: info.label,
+        };
+      }),
     ],
     [createRtObj, createTargetRuntimeConfigs]
   );
@@ -649,10 +648,13 @@ export function AssistantsView({
         ? matched.supported_reasoning_efforts
         : EFFORT_OPTIONS_FALLBACK;
     return [
-      { value: "", label: "跟随默认推理强度" },
-      ...list.map((eff) => ({ value: eff, label: formatEffortLabel(eff) || eff })),
+      { value: "", label: "跟随默认思考等级" },
+      ...list.map((eff) => ({
+        value: eff,
+        label: formatReasoningEffortLabel(eff),
+      })),
     ];
-  }, [createRtObj, newModel, formatEffortLabel]);
+  }, [createRtObj, newModel]);
 
   const activeBotKey = detail ? makeBotKey(selectedBotHostId, detail.config.id) : "";
   const activeBotScope = activeBotKey
@@ -1347,6 +1349,14 @@ export function AssistantsView({
                         className="zf-asst-header-runtime-icon"
                       />
                     )}
+                    {showHeaderModelBrand && (
+                      <ModelBrandIcon
+                        modelId={effectiveModelId}
+                        modelName={activeModelInfo?.label}
+                        size={13}
+                        className="zf-asst-header-runtime-icon"
+                      />
+                    )}
                     {activeModelInfo && <span>{activeModelInfo.label}</span>}
                     {effectiveEffortLabel && (
                       <span>
@@ -1640,7 +1650,7 @@ export function AssistantsView({
         />
       )}
 
-      {/* 新建助手弹窗（支持直接指定运行时 / 模型 / 推理强度） */}
+      {/* 新建助手弹窗（支持直接指定运行时 / 模型 / 思考等级） */}
       <Modal
         open={createOpen}
         onClose={() => setCreateOpen(false)}
@@ -1701,11 +1711,28 @@ export function AssistantsView({
                 setNewEffort("");
               }}
               options={[
-                { value: "", label: "自动选择已启用运行时" },
-                ...createTargetRuntimeConfigs.map((r) => ({
-                  value: r.runtime_id,
-                  label: resolveRuntimeDisplayName(createTargetRuntimeConfigs, r.runtime_id),
-                })),
+                {
+                  value: "",
+                  label: <FollowRuntimeLabel label="自动选择已启用运行时" size={13} />,
+                  textLabel: "自动选择已启用运行时",
+                },
+                ...createTargetRuntimeConfigs.map((r) => {
+                  const displayName = resolveRuntimeDisplayName(
+                    createTargetRuntimeConfigs,
+                    r.runtime_id
+                  );
+                  return {
+                    value: r.runtime_id,
+                    label: (
+                      <RuntimeBrandLabel
+                        runtimeId={r.runtime_id}
+                        label={displayName}
+                        size={14}
+                      />
+                    ),
+                    textLabel: displayName,
+                  };
+                }),
               ]}
             />
           </Field>
@@ -1713,7 +1740,7 @@ export function AssistantsView({
             <Field label="模型">
               <Select value={newModel} onValueChange={setNewModel} options={createModelOptions} />
             </Field>
-            <Field label="推理强度">
+            <Field label="思考等级">
               <Select value={newEffort} onValueChange={setNewEffort} options={createEffortOptions} />
             </Field>
           </div>

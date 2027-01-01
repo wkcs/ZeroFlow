@@ -21,7 +21,14 @@ import type { LayoutDirection } from "../studio/canvas/types";
 import { computeNodeCardWidth } from "../studio/studioLayout";
 import { normalizeOutputKind } from "../studio/studioModel";
 import { shouldShowPortFooter } from "../studio/StudioFlowNode";
-import { Card, resolveNodeDisplayStatus } from "../ui";
+import { isSameBrandAsRuntime } from "../../utils/runtimeDisplay";
+import {
+  Card,
+  FollowRuntimeIcon,
+  ModelBrandIcon,
+  RuntimeBrandIcon,
+  resolveNodeDisplayStatus,
+} from "../ui";
 
 export const TOPO_NODE_BASE_WIDTH = 280;
 export const TOPO_NODE_HEIGHT = 112;
@@ -42,7 +49,15 @@ export interface FlowTopologyNodeData extends Record<string, unknown> {
   latestSessionStatus?: string | null;
   flowStatus?: string;
   agentDisplayName?: string;
+  /** 实际生效的运行时 ID（设置为跟随且当前不确定时为 null） */
+  runtimeId?: string | null;
   runtimeDisplay?: string;
+  /** 是否处于跟随会话且运行时不确定状态 */
+  isFollowRuntime?: boolean;
+  /** 实际生效的模型 ID */
+  modelId?: string | null;
+  /** 模型友好展示名 */
+  modelDisplay?: string;
   isAgentConfigOpen?: boolean;
   canInlineExpand?: boolean;
   hasPendingPlanGate?: boolean;
@@ -112,7 +127,11 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     latestSessionStatus,
     flowStatus,
     agentDisplayName,
+    runtimeId,
     runtimeDisplay,
+    isFollowRuntime,
+    modelId,
+    modelDisplay,
     isAgentConfigOpen,
     canInlineExpand,
     hasPendingPlanGate,
@@ -233,7 +252,26 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
       : isWorkflow
       ? "编排 Agent"
       : "默认 Agent");
-  const effectiveRuntime = runtimeDisplay || node.runtime_id || "";
+  const concreteRuntimeId =
+    isFollowRuntime === false && runtimeId
+      ? runtimeId
+      : isFollowRuntime
+        ? null
+        : runtimeId || (node.runtime_id && node.runtime_id !== "default" ? node.runtime_id : null);
+  const isFollow = Boolean(isFollowRuntime || !concreteRuntimeId);
+  const effectiveRuntime = isFollow
+    ? runtimeDisplay || "跟随会话"
+    : runtimeDisplay || concreteRuntimeId || "";
+  const effectiveModelId = modelId ?? node.model_id ?? null;
+  const effectiveModelLabel = modelDisplay || effectiveModelId || "";
+  const showModelIcon = Boolean(
+    !isWorkflow &&
+      !node.is_dynamic &&
+      !(isContainer && childCount > 0) &&
+      effectiveModelId &&
+      (!concreteRuntimeId ||
+        !isSameBrandAsRuntime(concreteRuntimeId, effectiveModelId, effectiveModelLabel))
+  );
   const elapsedLabel = (() => {
     if (!node.started_at) return null;
     const startTs = Date.parse(node.started_at);
@@ -258,12 +296,21 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     : isContainer && childCount > 0
     ? `${doneChildCount}/${childCount} 节点`
     : [
-        node.model_id || effectiveRuntime,
+        effectiveModelLabel || effectiveRuntime,
         elapsedLabel,
         node.rework_count > 0 ? `R${node.rework_count}` : null,
       ]
         .filter(Boolean)
         .join(" · ");
+  const rightMetaTooltip = [
+    isFollow ? "运行时：跟随会话" : `运行时：${effectiveRuntime}`,
+    effectiveModelLabel ? `模型：${effectiveModelLabel}` : null,
+    rightMetaText && rightMetaText !== effectiveRuntime && rightMetaText !== effectiveModelLabel
+      ? rightMetaText
+      : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   const cardWidth = computeNodeCardWidth(
     showPortFooter ? outputs.length : 1,
@@ -436,9 +483,21 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
           )}
           <span
             className="zf-flow-node-meta-right zf-tabular"
-            title={rightMetaText}
+            title={rightMetaTooltip}
           >
-            {rightMetaText}
+            {isFollow ? (
+              <FollowRuntimeIcon size={12} />
+            ) : (
+              <RuntimeBrandIcon runtimeId={concreteRuntimeId!} size={12} />
+            )}
+            {showModelIcon && (
+              <ModelBrandIcon
+                modelId={effectiveModelId}
+                modelName={effectiveModelLabel}
+                size={12}
+              />
+            )}
+            <span className="zf-flow-node-meta-right-text">{rightMetaText}</span>
           </span>
         </div>
       </div>

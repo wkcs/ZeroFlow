@@ -133,3 +133,352 @@ export function resolveModelDisplayName(
 ): string {
   return resolveModelDisplayInfo(runtimeConfigs, runtimeId, modelId).label;
 }
+
+/** 思考等级标准英文展示名映射（全站统一英文，不使用中文） */
+const REASONING_EFFORT_ENGLISH_MAP: Record<string, string> = {
+  minimal: "Minimal",
+  none: "None",
+  off: "Off",
+  low: "Low",
+  medium: "Medium",
+  med: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+  extra_high: "XHigh",
+  "extra-high": "XHigh",
+  "x-high": "XHigh",
+  max: "Max",
+  ultra: "Ultra",
+  default: "Default",
+};
+
+/**
+ * 将思考等级原始值统一格式化为英文标签：
+ * - 空值返回 `fallback`（默认空字符串，传入 `"Default"` 时返回 `"Default"`）；
+ * - 已知标准档位返回首字母大写的规范英文（如 `Low` / `Medium` / `High` / `XHigh`）；
+ * - 其他未知档位保留去首尾空格后的原文。
+ */
+export function formatReasoningEffortLabel(
+  raw?: string | null,
+  fallback = ""
+): string {
+  const clean = (raw ?? "").trim();
+  if (!clean) return fallback;
+  return REASONING_EFFORT_ENGLISH_MAP[clean.toLowerCase()] ?? clean;
+}
+
+/** 支持官方品牌 Logo 渲染的运行时标识 */
+export type RuntimeBrandId =
+  | "claude"
+  | "codex"
+  | "opencode"
+  | "agy"
+  | "qoder"
+  | "codebuddy"
+  | "pi"
+  | "grok"
+  | "dsh"
+  | "gemini"
+  | "copilot";
+
+/** 支持官方品牌 Logo 渲染的模型家族标识 */
+export type ModelBrandId =
+  | "claude"
+  | "openai"
+  | "gemini"
+  | "deepseek"
+  | "grok"
+  | "qwen"
+  | "glm"
+  | "kimi"
+  | "minimax"
+  | "llama"
+  | "mistral"
+  | "hunyuan"
+  | "doubao"
+  | "stepfun";
+
+/** 根据运行时 ID 解析其品牌图标标识（未命中返回 null） */
+export function resolveRuntimeBrand(
+  runtimeId?: string | null
+): RuntimeBrandId | null {
+  const lower = (runtimeId ?? "").trim().toLowerCase();
+  if (!lower) return null;
+  if (lower.includes("claude")) return "claude";
+  if (lower.includes("codex") || lower.includes("openai")) return "codex";
+  if (lower.includes("opencode")) return "opencode";
+  if (lower === "agy" || lower.includes("antigravity")) return "agy";
+  if (lower.includes("qoder")) return "qoder";
+  if (lower.includes("codebuddy")) return "codebuddy";
+  if (lower === "pi") return "pi";
+  if (lower.includes("grok")) return "grok";
+  if (lower === "dsh" || lower.includes("deepseek")) return "dsh";
+  if (lower === "gemini" || lower.includes("gemini-cli")) return "gemini";
+  if (lower.includes("copilot")) return "copilot";
+  return null;
+}
+
+/** 对单段模型名文本做精确品牌匹配（严格边界约束，避免子串误伤） */
+function matchModelBrandSegment(text: string): ModelBrandId | null {
+  const s = text.trim().toLowerCase();
+  if (!s) return null;
+
+  if (
+    s.includes("claude") ||
+    /(^|[\s/:_.-])(sonnet|opus|haiku)($|[\s/:_.-])/.test(s)
+  ) {
+    return "claude";
+  }
+  if (
+    s.includes("deepseek")
+  ) {
+    return "deepseek";
+  }
+  if (
+    s.includes("gpt") ||
+    s.includes("chatgpt") ||
+    /(^|[\s/:_.-])codex($|[\s/:_.-])/.test(s) ||
+    /(^|[\s/:_.-])o[134]($|[\s/:_.-])/.test(s)
+  ) {
+    return "openai";
+  }
+  if (
+    s.includes("gemini") ||
+    s.includes("gemma") ||
+    /(^|[\s/:_.-])(veo|imagen|palm)($|[\s/:_.-])/.test(s)
+  ) {
+    return "gemini";
+  }
+  if (
+    s.includes("grok") ||
+    /(^|[\s/:_.-])xai($|[\s/:_.-])/.test(s)
+  ) {
+    return "grok";
+  }
+  if (
+    s.includes("qwen") ||
+    /(^|[\s/:_.-])(qwq|qvq|tongyi)($|[\s/:_.-])/.test(s) ||
+    s.includes("通义")
+  ) {
+    return "qwen";
+  }
+  if (
+    s.includes("chatglm") ||
+    s.includes("codegeex") ||
+    s.includes("zhipu") ||
+    s.includes("智谱") ||
+    /(^|[\s/:_.-])glm($|[\s/:_.-]|[0-9])/.test(s)
+  ) {
+    return "glm";
+  }
+  if (s.includes("kimi") || s.includes("moonshot")) {
+    return "kimi";
+  }
+  if (
+    s.includes("minimax") ||
+    /(^|[\s/:_.-])abab[0-9]/.test(s)
+  ) {
+    return "minimax";
+  }
+  if (s.includes("llama")) {
+    return "llama";
+  }
+  if (
+    s.includes("mistral") ||
+    s.includes("mixtral") ||
+    s.includes("codestral") ||
+    s.includes("devstral") ||
+    s.includes("pixtral") ||
+    s.includes("ministral")
+  ) {
+    return "mistral";
+  }
+  if (s.includes("hunyuan") || s.includes("混元")) {
+    return "hunyuan";
+  }
+  if (
+    s.includes("doubao") ||
+    s.includes("豆包") ||
+    /(^|[\s/:_.-])seed-[0-9]/.test(s)
+  ) {
+    return "doubao";
+  }
+  if (
+    s.includes("stepfun") ||
+    /(^|[\s/:_.-])step-[0-9]/.test(s)
+  ) {
+    return "stepfun";
+  }
+  // 兜底：仅在具体模型家族名未命中时，检查显式厂商名
+  if (/(^|[\s/:_.-])anthropic($|[\s/:_.-])/.test(s)) return "claude";
+  if (/(^|[\s/:_.-])openai($|[\s/:_.-])/.test(s)) return "openai";
+  return null;
+}
+
+/**
+ * 仅根据模型 ID 与模型名称匹配模型品牌 Logo 标识（绝不回退运行时，未匹配返回 `null`）。
+ * 含路由商路径前缀时（如 `google-vertex/claude-sonnet-4-6`）优先按末段模型名匹配。
+ */
+export function resolveModelBrand(
+  modelId?: string | null,
+  modelName?: string | null
+): ModelBrandId | null {
+  const candidates: string[] = [];
+  const rawId = (modelId ?? "").trim();
+  const rawName = (modelName ?? "").trim();
+
+  if (rawId) {
+    // 优先尝试剥离 `/` 后的末段模型名，避免路由前缀（如 vertex / bedrock / openrouter）干扰
+    const slashIdx = rawId.lastIndexOf("/");
+    if (slashIdx >= 0 && slashIdx + 1 < rawId.length) {
+      candidates.push(rawId.slice(slashIdx + 1));
+    }
+    candidates.push(rawId);
+  }
+  if (rawName && rawName !== rawId) {
+    candidates.push(rawName);
+  }
+
+  for (const cand of candidates) {
+    const matched = matchModelBrandSegment(cand);
+    if (matched) return matched;
+  }
+  return null;
+}
+
+/** 运行时品牌到同源模型品牌的映射（用于复合展示时避免相邻渲染两个完全相同的 Logo） */
+const RUNTIME_TO_SAME_MODEL_BRAND: Partial<Record<RuntimeBrandId, ModelBrandId>> = {
+  claude: "claude",
+  codex: "openai",
+  dsh: "deepseek",
+  grok: "grok",
+  gemini: "gemini",
+};
+
+/** 判断指定运行时与模型是否共享同一个品牌矢量图标 */
+export function isSameBrandAsRuntime(
+  runtimeId?: string | null,
+  modelId?: string | null,
+  modelName?: string | null
+): boolean {
+  const rtBrand = resolveRuntimeBrand(runtimeId);
+  const modelBrand = resolveModelBrand(modelId, modelName);
+  if (!rtBrand || !modelBrand) return false;
+  return RUNTIME_TO_SAME_MODEL_BRAND[rtBrand] === modelBrand;
+}
+
+export interface EffectiveNodeRuntimeInfo {
+  /** 实际生效的运行时 ID；设置为跟随且当前不确定时为 `null` */
+  runtimeId: string | null;
+  /** 界面展示名（具体运行时经友好名映射，不确定时为「跟随会话」） */
+  displayName: string;
+  /** 是否处于跟随会话且运行时尚未确定的状态 */
+  isFollow: boolean;
+}
+
+function cleanConcreteRuntimeId(raw?: string | null): string | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || trimmed.toLowerCase() === "default") return null;
+  return trimmed;
+}
+
+/**
+ * 解析工作流节点卡片实际生效的运行时（与后端继承瀑布一致：节点覆写 > 模板声明 > Agent 绑定 > 工作流共享 > 会话默认）。
+ * 当全部未指定具体运行时时返回 `isFollow: true` 与 `runtimeId: null`。
+ */
+export function resolveNodeEffectiveRuntime(params: {
+  nodeRuntime?: string | null;
+  specRuntime?: string | null;
+  agentRuntime?: string | null;
+  sharedRuntime?: string | null;
+  sessionRuntime?: string | null;
+  runtimeConfigs?: readonly RuntimeView[];
+  followLabel?: string;
+}): EffectiveNodeRuntimeInfo {
+  const resolvedId =
+    cleanConcreteRuntimeId(params.nodeRuntime) ??
+    cleanConcreteRuntimeId(params.specRuntime) ??
+    cleanConcreteRuntimeId(params.agentRuntime) ??
+    cleanConcreteRuntimeId(params.sharedRuntime) ??
+    cleanConcreteRuntimeId(params.sessionRuntime);
+
+  if (!resolvedId) {
+    return {
+      runtimeId: null,
+      displayName: params.followLabel ?? "跟随会话",
+      isFollow: true,
+    };
+  }
+
+  return {
+    runtimeId: resolvedId,
+    displayName: resolveRuntimeDisplayName(params.runtimeConfigs, resolvedId),
+    isFollow: false,
+  };
+}
+
+export interface NodeCardRuntimeModelMeta {
+  runtimeId: string | null;
+  runtimeDisplay: string;
+  isFollowRuntime: boolean;
+  modelId: string | null;
+  modelDisplay?: string;
+}
+
+/** 一次解析工作流节点卡片所需的运行时与模型展示元数据（供工坊、预览与运行态画布共用） */
+export function resolveNodeCardRuntimeModelMeta(params: {
+  nodeRuntime?: string | null;
+  specRuntime?: string | null;
+  agentRuntime?: string | null;
+  sharedRuntime?: string | null;
+  sessionRuntime?: string | null;
+  nodeModel?: string | null;
+  specModel?: string | null;
+  agentModel?: string | null;
+  sharedModel?: string | null;
+  runtimeConfigs?: readonly RuntimeView[];
+}): NodeCardRuntimeModelMeta {
+  const effectiveRt = resolveNodeEffectiveRuntime({
+    nodeRuntime: params.nodeRuntime,
+    specRuntime: params.specRuntime,
+    agentRuntime: params.agentRuntime,
+    sharedRuntime: params.sharedRuntime,
+    sessionRuntime: params.sessionRuntime,
+    runtimeConfigs: params.runtimeConfigs,
+  });
+  const modelId =
+    params.nodeModel ?? params.specModel ?? params.agentModel ?? params.sharedModel ?? null;
+  const modelInfo = modelId
+    ? resolveModelDisplayInfo(params.runtimeConfigs, effectiveRt.runtimeId, modelId)
+    : null;
+  return {
+    runtimeId: effectiveRt.runtimeId,
+    runtimeDisplay: effectiveRt.displayName,
+    isFollowRuntime: effectiveRt.isFollow,
+    modelId,
+    modelDisplay: modelInfo?.label,
+  };
+}
+
+/** 快捷解析编排工坊 / 预览画布单节点的运行时与模型卡片元数据 */
+export function resolveStudioNodeCardMeta(
+  node: {
+    runtime?: string | null;
+    model?: string | null;
+    workflow?: { orchestrator?: { runtime?: string | null; model?: string | null } };
+  },
+  isWorkflow: boolean,
+  agent: { runtime_id?: string | null; model_id?: string | null } | null | undefined,
+  shared: { runtime?: string | null; model?: string | null } | null | undefined,
+  runtimeConfigs?: readonly RuntimeView[]
+): NodeCardRuntimeModelMeta {
+  return resolveNodeCardRuntimeModelMeta({
+    nodeRuntime: isWorkflow ? node.workflow?.orchestrator?.runtime : node.runtime,
+    agentRuntime: agent?.runtime_id,
+    sharedRuntime: shared?.runtime,
+    nodeModel: isWorkflow ? node.workflow?.orchestrator?.model : node.model,
+    agentModel: agent?.model_id,
+    sharedModel: shared?.model,
+    runtimeConfigs,
+  });
+}

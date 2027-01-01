@@ -27,6 +27,8 @@ import {
   Button,
   Card,
   EmptyState,
+  ModelBrandIcon,
+  RuntimeBrandIcon,
   Select,
   Sheet,
   SheetHeader,
@@ -42,6 +44,7 @@ import {
   useHostStore,
 } from "../stores/hostStore";
 import {
+  isSameBrandAsRuntime,
   resolveModelDisplayInfo,
   resolveRuntimeDisplayName,
 } from "../utils/runtimeDisplay";
@@ -458,8 +461,25 @@ export function OpsConsoleView({
                             <Shield size={10} /> {prof.label}
                           </Badge>
                           <Badge variant="neutral" title={fullTooltip}>
+                            <RuntimeBrandIcon runtimeId={item.runtime_id} size={11} />
                             <span>{rtName}</span>
-                            {modelInfo ? ` · ${modelInfo.label}` : ""}
+                            {modelInfo && (
+                              <>
+                                <span>·</span>
+                                {!isSameBrandAsRuntime(
+                                  item.runtime_id,
+                                  item.model_id,
+                                  modelInfo.label
+                                ) && (
+                                  <ModelBrandIcon
+                                    modelId={item.model_id}
+                                    modelName={modelInfo.label}
+                                    size={11}
+                                  />
+                                )}
+                                <span>{modelInfo.label}</span>
+                              </>
+                            )}
                           </Badge>
                         </div>
 

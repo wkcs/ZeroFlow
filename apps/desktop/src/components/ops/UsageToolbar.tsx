@@ -22,7 +22,10 @@ import {
 import {
   Button,
   DropdownMenu,
+  ModelBrandIcon,
   Popover,
+  RuntimeBrandIcon,
+  RuntimeBrandLabel,
   SegmentedControl,
   Select,
   toast,
@@ -154,12 +157,19 @@ export function UsageToolbar({
     const ids = new Set<string>(availableRuntimes);
     if (runtimeFilter) ids.add(runtimeFilter);
     return [
-      { value: "__all__", label: "全部运行时" },
+      { value: "__all__", label: "全部运行时", textLabel: "全部运行时" },
       ...Array.from(ids).map((id) => {
         const display = resolveRuntimeDisplayName(runtimeConfigs, id);
         return {
           value: id,
-          label: display,
+          label: (
+            <RuntimeBrandLabel
+              runtimeId={id}
+              label={display}
+              size={13}
+              mono={display === id}
+            />
+          ),
           textLabel: display !== id ? `${display} (${id})` : id,
         };
       }),
@@ -171,6 +181,7 @@ export function UsageToolbar({
       key: "runtime" | "model" | "project" | "kind";
       prefix: string;
       label: string;
+      rawId?: string;
       tooltip?: string;
       mono?: boolean;
     }> = [];
@@ -180,6 +191,7 @@ export function UsageToolbar({
         key: "runtime",
         prefix: "运行时",
         label: rtName,
+        rawId: runtimeFilter,
         tooltip: rtName !== runtimeFilter ? `${rtName} (${runtimeFilter})` : runtimeFilter,
         mono: rtName === runtimeFilter,
       });
@@ -194,6 +206,7 @@ export function UsageToolbar({
         key: "model",
         prefix: "模型",
         label: info.label,
+        rawId: activeDrilldown.model,
         tooltip: info.tooltip,
         mono: !info.isFriendly,
       });
@@ -424,6 +437,12 @@ export function UsageToolbar({
                 title={chip.tooltip}
               >
                 <span className="zf-usage-drilldown-prefix">{chip.prefix}</span>
+                {chip.key === "runtime" && chip.rawId && (
+                  <RuntimeBrandIcon runtimeId={chip.rawId} size={12} />
+                )}
+                {chip.key === "model" && chip.rawId && (
+                  <ModelBrandIcon modelId={chip.rawId} modelName={chip.label} size={12} />
+                )}
                 <span className={chip.mono ? "zf-mono" : ""}>{chip.label}</span>
                 <button
                   type="button"

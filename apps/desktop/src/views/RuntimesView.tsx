@@ -23,6 +23,8 @@ import {
   Field,
   Input,
   ListItem,
+  ModelBrandIcon,
+  ModelBrandLabel,
   Panel,
   PanelBody,
   PanelFooter,
@@ -32,6 +34,7 @@ import {
   Switch,
   toast,
 } from "../components/ui";
+import { formatReasoningEffortLabel } from "../utils/runtimeDisplay";
 import {
   LOCAL_HOST_ID,
   makeDisconnectedHostStatus,
@@ -57,20 +60,6 @@ interface Props {
   hostId?: HostId;
   /** 可选：受控作用域主机变更回调。 */
   onHostChange?: (hostId: HostId) => void;
-}
-
-const EFFORT_LABELS: Record<string, string> = {
-  minimal: "极简",
-  low: "轻量",
-  medium: "均衡",
-  high: "深入",
-  xhigh: "极深",
-  max: "最高",
-  ultra: "超深",
-};
-
-function formatEffortLabel(level: string): string {
-  return EFFORT_LABELS[level.trim().toLowerCase()] ?? level;
 }
 
 const STATUS_META: Record<
@@ -540,11 +529,16 @@ export function RuntimesView({
                                 : rt.default_model
                             }
                           >
-                            {defaultModelLabel}
+                            <ModelBrandIcon
+                              modelId={rt.default_model}
+                              modelName={defaultModelInfo?.display_name}
+                              size={11}
+                            />
+                            <span>{defaultModelLabel}</span>
                           </Badge>
                           {rt.default_reasoning_effort && (
                             <Badge variant="neutral" title={rt.default_reasoning_effort}>
-                              {formatEffortLabel(rt.default_reasoning_effort)}
+                              {formatReasoningEffortLabel(rt.default_reasoning_effort)}
                             </Badge>
                           )}
                         </>
@@ -709,8 +703,7 @@ export function RuntimesView({
                     {realModels.length > 0 ? (
                       <Select
                         value={defaultModel}
-                        onChange={(e) => {
-                          const nextM = e.target.value;
+                        onValueChange={(nextM) => {
                           setDefaultModel(nextM);
                           const mObj = realModels.find((m) => m.id === nextM);
                           if (mObj?.supported_reasoning_efforts.length) {
@@ -725,14 +718,22 @@ export function RuntimesView({
                             setDefaultEffort("");
                           }
                         }}
-                      >
-                        <option value="">未指定</option>
-                        {realModels.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.display_name}
-                          </option>
-                        ))}
-                      </Select>
+                        options={[
+                          { value: "", label: "未指定", textLabel: "未指定" },
+                          ...realModels.map((m) => ({
+                            value: m.id,
+                            label: (
+                              <ModelBrandLabel
+                                modelId={m.id}
+                                modelName={m.display_name}
+                                label={m.display_name}
+                                size={14}
+                              />
+                            ),
+                            textLabel: m.display_name,
+                          })),
+                        ]}
+                      />
                     ) : (
                       <Input disabled value="" placeholder="未发现模型" />
                     )}
@@ -744,10 +745,10 @@ export function RuntimesView({
                         value={defaultEffort}
                         onChange={(e) => setDefaultEffort(e.target.value)}
                       >
-                        <option value="">默认</option>
+                        <option value="">Default</option>
                         {effortChoices.map((lvl) => (
                           <option key={lvl} value={lvl}>
-                            {formatEffortLabel(lvl)}
+                            {formatReasoningEffortLabel(lvl)}
                           </option>
                         ))}
                       </Select>
@@ -863,17 +864,26 @@ export function RuntimesView({
                               }
                             }}
                           >
-                            <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-                              <strong style={{ fontSize: "var(--zf-text-xs)" }}>
-                                {m.display_name}
-                              </strong>
-                              <span className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
-                                {m.id}
-                                {m.context_window > 0 ? ` · ${Math.round(m.context_window / 1000)}K` : ""}
-                                {m.supported_reasoning_efforts.length > 0
-                                  ? ` · ${m.supported_reasoning_efforts.join("/")}`
-                                  : ""}
-                              </span>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                              <ModelBrandIcon
+                                modelId={m.id}
+                                modelName={m.display_name}
+                                size={15}
+                              />
+                              <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                                <strong style={{ fontSize: "var(--zf-text-xs)" }}>
+                                  {m.display_name}
+                                </strong>
+                                <span className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
+                                  {m.id}
+                                  {m.context_window > 0 ? ` · ${Math.round(m.context_window / 1000)}K` : ""}
+                                  {m.supported_reasoning_efforts.length > 0
+                                    ? ` · ${m.supported_reasoning_efforts
+                                        .map((lv) => formatReasoningEffortLabel(lv))
+                                        .join("/")}`
+                                    : ""}
+                                </span>
+                              </div>
                             </div>
                             {isDef && (
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: "var(--zf-text-xs)", color: "var(--zf-text-primary)", fontWeight: 500, flexShrink: 0 }}>

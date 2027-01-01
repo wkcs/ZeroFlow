@@ -26,7 +26,17 @@ import {
   formatExactNumber,
   formatSingleDayCn,
 } from "../ops/usageFormat";
-import { Badge, Button, Card, EmptyState, Input, Switch, SwitchRow, toast } from "../ui";
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  Input,
+  RuntimeBrandIcon,
+  Switch,
+  SwitchRow,
+  toast,
+} from "../ui";
 
 export interface UsageSettingsPaneProps {
   runtimeConfigs: RuntimeView[];
@@ -315,6 +325,7 @@ export function UsageSettingsPane({ runtimeConfigs }: UsageSettingsPaneProps) {
             >
               <div className="zf-usage-source-head">
                 <div className="zf-usage-source-ident">
+                  <RuntimeBrandIcon runtimeId={src.runtime_id} size={15} />
                   <span
                     className={`zf-usage-source-name ${isFallbackId ? "zf-mono" : ""}`}
                     title={isFallbackId ? src.runtime_id : `${displayName} (${src.runtime_id})`}

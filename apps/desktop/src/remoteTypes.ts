@@ -7,6 +7,9 @@ import type { DaemonStatusDto, HostInfo, SshConfigHost, WslDistroInfo } from "./
 /** 本机宿主固定标识（与 zf_remote::model::LOCAL_HOST_ID 对齐）。 */
 export const LOCAL_HOST_ID = "local" as const;
 
+/** 当前客户端支持的远程 RPC 协议版本（与 `zf_workbench::protocol::PROTOCOL_VERSION` 对齐）。 */
+export const LOCAL_PROTOCOL_VERSION = 2 as const;
+
 /** 主机唯一标识（如 `local`、`ssh:prod-dev`、`wsl:Ubuntu-24.04`、`pair:<instance_id>`）。 */
 export type HostId = string;
 
