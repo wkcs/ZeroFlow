@@ -66,6 +66,7 @@ const eventHandlersByName = new Map<string, Set<HostEventHandler>>();
 
 let unlistenHostEvent: (() => void) | null = null;
 let listenerStarting = false;
+let listenerReadyPromise: Promise<void> | null = null;
 let listenerGeneration = 0;
 let pendingInventoryRefresh: Promise<HostInventory | null> | null = null;
 const pendingRuntimeRefreshes = new Map<HostId, Promise<RuntimeView[]>>();
@@ -220,7 +221,7 @@ export function ensureHostEventListener(): void {
   listenerStarting = true;
   const currentGen = ++listenerGeneration;
 
-  void subscribeHostEventEnvelope((envelope) => {
+  listenerReadyPromise = subscribeHostEventEnvelope((envelope) => {
     handleHostEventEnvelope(envelope);
   })
     .then((unlisten) => {
@@ -231,19 +232,31 @@ export function ensureHostEventListener(): void {
       }
       listenerStarting = false;
       unlistenHostEvent = unlisten;
+      listenerReadyPromise = null;
     })
     .catch((err) => {
       if (currentGen === listenerGeneration) {
         listenerStarting = false;
+        listenerReadyPromise = null;
       }
       console.error("[HostStore] 订阅 zeroflow://host-event 失败:", err);
     });
+}
+
+/**
+ * 等待底层 `zeroflow://host-event` 全局监听真正完成 Tauri 注册（防御冷启动与 StrictMode 时序竞态）。
+ */
+export function waitForHostEventListenerReady(): Promise<void> {
+  ensureHostEventListener();
+  if (unlistenHostEvent) return Promise.resolve();
+  return listenerReadyPromise ?? Promise.resolve();
 }
 
 /** 释放底层单实例 `zeroflow://host-event` 监听器（主要用于应用卸载兜底与单元测试隔离）。 */
 export function teardownHostEventListener(): void {
   listenerGeneration += 1;
   listenerStarting = false;
+  listenerReadyPromise = null;
   if (unlistenHostEvent) {
     unlistenHostEvent();
     unlistenHostEvent = null;

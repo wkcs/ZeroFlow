@@ -939,7 +939,8 @@ pub async fn pull_binary_to_local_cache(
     // 并发排空有界 stderr（上限 16 KiB），彻底消除 64KB 管道写满死锁并保留排错诊断信息
     const MAX_STDERR_BYTES: usize = 16 * 1024;
     let copy_res = tokio::time::timeout(Duration::from_secs(120), async {
-        let stdout_fut = async {
+        // 将 stdout/stderr 各自 move 进异步块，任一端提前出错即立刻 drop 管道端触发远端 BrokenPipe
+        let stdout_fut = async move {
             let mut buf = vec![0u8; 64 * 1024];
             let mut total: u64 = 0;
             loop {
@@ -953,7 +954,7 @@ pub async fn pull_binary_to_local_cache(
             file.flush().await?;
             Ok::<u64, std::io::Error>(total)
         };
-        let stderr_fut = async {
+        let stderr_fut = async move {
             let mut collected = Vec::new();
             let mut chunk = [0u8; 4096];
             loop {
@@ -1000,6 +1001,11 @@ pub async fn pull_binary_to_local_cache(
                 let bounded: String = snippet.chars().take(400).collect();
                 log(format!(
                     "[Cache] 回传缓存失败（exit {:?}，已写 {total} 字节）：{bounded}",
+                    status.code()
+                ));
+            } else {
+                log(format!(
+                    "[Cache] 回传缓存失败（exit {:?}，已写 {total} 字节，无 stderr 输出）",
                     status.code()
                 ));
             }

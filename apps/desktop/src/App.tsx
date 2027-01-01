@@ -44,6 +44,7 @@ import {
   refreshHostRuntimes,
   subscribeHostEvent,
   useHostStore,
+  waitForHostEventListenerReady,
 } from "./stores/hostStore";
 import { isPlainChatFlow } from "./utils/plainChat";
 import { getSessionDisplayTitle } from "./utils/sessionTitle";
@@ -181,6 +182,9 @@ const ONBOARDING_DISMISSED_KEY = "zeroflow.onboarding.dismissed.v4";
 const DEFAULT_VISIBLE_SESSIONS = 6;
 const EMPTY_HOST_RUNTIMES: RuntimeView[] = [];
 const EMPTY_HOST_AGENTS: AgentProfile[] = [];
+/** 模块级冷启动 CLI 动作事件缓冲，防御 React StrictMode 首次卸载丢弃已 drain 事件。 */
+let pendingCliDrainPromise: Promise<void> | null = null;
+let bufferedCliEvents: HostEventEnvelope[] = [];
 
 // 工作流会话已进入终态、不再存在运行中任务的状态集合
 const FLOW_ENDED_STATUSES = new Set(["completed", "archived", "failed", "cancelled"]);
@@ -1317,10 +1321,10 @@ export function App() {
 
     // 响应 CLI 启动参数（--remote-ssh / --remote-wsl / --pair）推送的聚焦与报错事件
     const handledCliEventKeys = new Set<string>();
-    const dedupeTimers: number[] = [];
+    const dedupeTimers = new Set<number>();
     cleanups.push(() => {
       for (const id of dedupeTimers) window.clearTimeout(id);
-      dedupeTimers.length = 0;
+      dedupeTimers.clear();
       handledCliEventKeys.clear();
     });
     const rememberCliKey = (key: string): boolean => {
@@ -1328,9 +1332,10 @@ export function App() {
       handledCliEventKeys.add(key);
       // 仅在短窗口内去重，防止实时推送与冷启动队列回放撞车造成重复 Toast
       const timerId = window.setTimeout(() => {
+        dedupeTimers.delete(timerId);
         handledCliEventKeys.delete(key);
       }, 3000);
-      dedupeTimers.push(timerId);
+      dedupeTimers.add(timerId);
       return true;
     };
     const handleFocusHostEnvelope = (envelope: HostEventEnvelope<{ host_id?: string }>) => {
@@ -1363,20 +1368,36 @@ export function App() {
       )
     );
 
-    // 监听挂载完成后宣告前端就绪，并顺序回放冷启动期间缓存的 CLI 动作事件
-    void api.hosts
-      .drainPendingCliEvents()
-      .then((pending) => {
-        if (!active || pending.length === 0) return;
-        for (const env of pending) {
-          if (env.event === "zeroflow://focus-host") {
-            handleFocusHostEnvelope(env as HostEventEnvelope<{ host_id?: string }>);
-          } else if (env.event === "zeroflow://host-action-error") {
-            handleHostActionErrorEnvelope(env as HostEventEnvelope<{ error?: string }>);
-          }
+    // 显式等待底层 Tauri 监听注册完毕后单次 drain 至模块级缓冲，StrictMode 二次挂载可直接消费
+    const flushBufferedCliEvents = () => {
+      if (!active || bufferedCliEvents.length === 0) return;
+      const pending = bufferedCliEvents;
+      bufferedCliEvents = [];
+      for (const env of pending) {
+        if (env.event === "zeroflow://focus-host") {
+          handleFocusHostEnvelope(env as HostEventEnvelope<{ host_id?: string }>);
+        } else if (env.event === "zeroflow://host-action-error") {
+          handleHostActionErrorEnvelope(env as HostEventEnvelope<{ error?: string }>);
         }
-      })
-      .catch(() => {});
+      }
+    };
+    flushBufferedCliEvents();
+    if (pendingCliDrainPromise === null) {
+      pendingCliDrainPromise = (async () => {
+        try {
+          await waitForHostEventListenerReady();
+          const pending = await api.hosts.drainPendingCliEvents();
+          if (pending.length > 0) {
+            bufferedCliEvents.push(...pending);
+          }
+        } catch {
+          // 忽略冷启动事件队列拉取异常，不阻断主界面加载
+        }
+      })();
+    }
+    void pendingCliDrainPromise.then(() => {
+      flushBufferedCliEvents();
+    });
 
     cleanups.push(
       subscribeHostEvent<{ bot_id?: string; session_scope?: string }>(

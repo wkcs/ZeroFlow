@@ -264,12 +264,16 @@ export function ApprovalCenterView({
     const unlistenFlow = subscribeHostEvent("zeroflow://flow-updated", () => {
       void loadFederated();
     });
+    const unlistenApproval = subscribeHostEvent("zeroflow://approval-updated", () => {
+      void loadFederated();
+    });
     const unlistenStatus = subscribeHostEvent("zeroflow://host-status", () => {
       void loadFederated();
     });
     return () => {
       fedReqSeqRef.current += 1;
       unlistenFlow();
+      unlistenApproval();
       unlistenStatus();
     };
   }, [loadFederated]);
