@@ -18,11 +18,13 @@ import {
 } from "lucide-react";
 import { api } from "../../api";
 import { useI18n } from "../../i18n";
-import type { FsEntry, FsSearchHit } from "../../types";
+import { LOCAL_HOST_ID, type FsEntry, type FsSearchHit, type HostId } from "../../types";
 import { attachContextMenu, copyTextWithFeedback } from "../context-menu";
 import { Button, EmptyState } from "../ui";
 
 interface Props {
+  /** 目标主机 ID（默认 `"local"`，远端严格走 `api.forHost(hostId)`） */
+  hostId?: HostId;
   rootPath: string;
   workspaceName: string;
   activeFilePath?: string | null;
@@ -124,13 +126,16 @@ function FileTypeIcon({ name }: { name: string }) {
  * - 支持按需展开/收起搜索框（默认隐藏）、显示/隐藏点文件以及一键刷新
  */
 export function WorkspaceFileTreePane({
+  hostId = LOCAL_HOST_ID,
   rootPath,
   workspaceName,
   activeFilePath,
   onOpenFile,
 }: Props) {
   const { t } = useI18n();
-  const initialPersisted = loadPersistedTreeState(rootPath);
+  // 按主机 ID + 根目录拼接持久化键，防止不同主机同名路径串状态
+  const stateKey = rootPath ? `${hostId}::${rootPath}` : "";
+  const initialPersisted = loadPersistedTreeState(stateKey);
   const [showHidden, setShowHidden] = useState<boolean>(initialPersisted.showHidden);
   const [childrenByDir, setChildrenByDir] = useState<Record<string, FsEntry[]>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>(
@@ -148,63 +153,74 @@ export function WorkspaceFileTreePane({
   const scrollTopRef = useRef<number>(initialPersisted.scrollTop);
   const expandedDirsRef = useRef<Record<string, boolean>>(expandedDirs);
   expandedDirsRef.current = expandedDirs;
-  const loadedRootRef = useRef<string>(rootPath);
+  const loadedKeyRef = useRef<string>(stateKey);
+  const reqSeqRef = useRef<number>(0);
 
   const loadDir = useCallback(
-    async (dirPath: string, includeHidden: boolean) => {
+    async (dirPath: string, includeHidden: boolean, gen?: number) => {
       if (!dirPath) return;
+      const activeGen = gen ?? reqSeqRef.current;
       setLoadingDirs((prev) => ({ ...prev, [dirPath]: true }));
       try {
-        const res = await api.fsListDir(dirPath, true, includeHidden);
+        const res = await api.forHost(hostId).fsListDir(dirPath, true, includeHidden);
+        if (activeGen !== reqSeqRef.current) return;
         setChildrenByDir((prev) => ({ ...prev, [dirPath]: res.entries }));
         if (dirPath === rootPath) setRootError(null);
       } catch (e) {
+        if (activeGen !== reqSeqRef.current) return;
         if (dirPath === rootPath) setRootError(String(e));
       } finally {
-        setLoadingDirs((prev) => ({ ...prev, [dirPath]: false }));
+        if (activeGen === reqSeqRef.current) {
+          setLoadingDirs((prev) => ({ ...prev, [dirPath]: false }));
+        }
       }
     },
-    [rootPath]
+    [hostId, rootPath]
   );
 
   // 加载当前所有处于展开状态的目录（支持恢复记忆的展开层级）
   const loadExpandedDirs = useCallback(
     async (dirsMap: Record<string, boolean>, includeHidden: boolean) => {
       if (!rootPath) return;
+      const gen = ++reqSeqRef.current;
       const targets = new Set<string>([rootPath]);
       for (const [dir, isOpen] of Object.entries(dirsMap)) {
         if (isOpen && dir) targets.add(dir);
       }
-      await Promise.all(Array.from(targets).map((dir) => loadDir(dir, includeHidden)));
+      await Promise.all(Array.from(targets).map((dir) => loadDir(dir, includeHidden, gen)));
     },
     [rootPath, loadDir]
   );
 
-  // 切换工作区根目录时恢复对应工作区的记忆状态，并同步更新 ref 避免跨工作区串写
+  // 切换主机或工作区根目录时恢复对应记忆状态，并递增代际拦截旧异步响应
   useEffect(() => {
-    if (loadedRootRef.current !== rootPath) {
-      loadedRootRef.current = rootPath;
-      const restored = loadPersistedTreeState(rootPath);
-      expandedDirsRef.current = restored.expandedDirs;
+    if (loadedKeyRef.current !== stateKey) {
+      reqSeqRef.current += 1;
+      loadedKeyRef.current = stateKey;
+      const restored = loadPersistedTreeState(stateKey);
+      const normalizedExpanded = rootPath
+        ? { [rootPath]: true, ...restored.expandedDirs }
+        : restored.expandedDirs;
+      expandedDirsRef.current = normalizedExpanded;
       scrollTopRef.current = restored.scrollTop;
-      setExpandedDirs(restored.expandedDirs);
+      setExpandedDirs(normalizedExpanded);
       setShowHidden(restored.showHidden);
       setChildrenByDir({});
       setRootError(null);
     }
-  }, [rootPath]);
+  }, [stateKey, rootPath]);
 
   // 持久化当前工作区的展开目录、隐藏文件开关与滚动位置
   useEffect(() => {
-    if (!rootPath || loadedRootRef.current !== rootPath) return;
-    savePersistedTreeState(rootPath, {
+    if (!stateKey || loadedKeyRef.current !== stateKey) return;
+    savePersistedTreeState(stateKey, {
       expandedDirs,
       showHidden,
       scrollTop: scrollTopRef.current,
     });
-  }, [rootPath, expandedDirs, showHidden]);
+  }, [stateKey, expandedDirs, showHidden]);
 
-  // 根目录或隐藏文件开关变化时重新加载所有已展开目录，保留展开层级
+  // 主机、根目录或隐藏文件开关变化时重新加载所有已展开目录，保留展开层级
   useEffect(() => {
     if (!rootPath) return;
     setChildrenByDir({});
@@ -214,9 +230,9 @@ export function WorkspaceFileTreePane({
         scrollRef.current.scrollTop = scrollTopRef.current;
       }
     });
-  }, [rootPath, showHidden, loadExpandedDirs]);
+  }, [hostId, rootPath, showHidden, loadExpandedDirs]);
 
-  // 搜索框输入防抖调用后端有界文件搜索
+  // 搜索框输入防抖调用目标主机有界文件搜索
   useEffect(() => {
     const q = query.trim();
     if (!searchOpen || !q || !rootPath) {
@@ -228,6 +244,7 @@ export function WorkspaceFileTreePane({
     setSearching(true);
     const timer = window.setTimeout(() => {
       void api
+        .forHost(hostId)
         .fsSearchFiles(rootPath, q, 60)
         .then((hits) => {
           if (!cancelled) setSearchHits(hits);
@@ -243,7 +260,7 @@ export function WorkspaceFileTreePane({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [searchOpen, query, rootPath]);
+  }, [hostId, searchOpen, query, rootPath]);
 
   const handleToggleSearch = () => {
     setSearchOpen((prev) => {
@@ -569,8 +586,8 @@ export function WorkspaceFileTreePane({
         onScroll={(e) => {
           const top = e.currentTarget.scrollTop;
           scrollTopRef.current = top;
-          if (rootPath) {
-            savePersistedTreeState(rootPath, {
+          if (stateKey) {
+            savePersistedTreeState(stateKey, {
               expandedDirs: expandedDirsRef.current,
               showHidden,
               scrollTop: top,

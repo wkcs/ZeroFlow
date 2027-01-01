@@ -29,6 +29,79 @@ use crate::memory::resolve_prompt_home;
 use crate::policy::BotPolicyGuard;
 use crate::registry::BotManager;
 
+/// 跨主机协作群聊远程 Bot 调用器接口（由宿主层 `HostHub` 注入实现）。
+#[async_trait::async_trait]
+pub trait RemoteBotInvoker: Send + Sync {
+    /// 调用指定远端主机上的 Bot 执行一轮群聊发言并返回回复正文；
+    /// `display_message` 用于在远端 Bot 会话线程落库简洁可读的触发文本，避免暴露完整系统模板。
+    async fn invoke_remote_bot(
+        &self,
+        host_id: &str,
+        bot_id: &str,
+        scope: &str,
+        prompt: &str,
+        display_message: Option<&str>,
+    ) -> Result<String, String>;
+}
+
+/// 构造群聊 Bot 成员 ID：本机保持裸 `bot_id` 兼容旧数据，远端使用 `${host_id}::${bot_id}`。
+pub fn format_room_bot_member_id(host_id: &str, bot_id: &str) -> String {
+    let h = host_id.trim();
+    let b = bot_id.trim();
+    if h.is_empty() || h == "local" {
+        b.to_string()
+    } else {
+        format!("{h}::{b}")
+    }
+}
+
+/// 解析群聊 Bot 成员 ID 为 `(host_id, bot_id)`：
+/// - 不含 `::` 的存量成员视为本机 `("local", member_id)`，保持 100% 向后兼容；
+/// - 含 `::` 时按首个 `::` 拆分，若任一侧为空则显式报错，绝不静默回退 `"local"`。
+pub fn parse_room_bot_member_id(member_id: &str) -> Result<(String, String), String> {
+    let trimmed = member_id.trim();
+    if trimmed.is_empty() {
+        return Err("群聊 Bot 成员 ID 不能为空".into());
+    }
+    if let Some((host, bot)) = trimmed.split_once("::") {
+        let h = host.trim();
+        let b = bot.trim();
+        if h.is_empty() || b.is_empty() {
+            return Err(format!(
+                "非法跨机 Bot 成员标识 `{trimmed}`：主机 ID 与 Bot ID 均不能为空"
+            ));
+        }
+        // 严格校验远端主机 ID，拒绝含换行、Shell 元字符或前导 `-` 的畸形标识
+        zf_contracts::bot::validate_target_host_id(h)
+            .map_err(|e| format!("非法跨机 Bot 成员标识 `{trimmed}`：{e}"))?;
+        Ok((h.to_string(), b.to_string()))
+    } else {
+        Ok(("local".to_string(), trimmed.to_string()))
+    }
+}
+
+/// 判断群聊 Bot 成员 ID 是否指向非本机远端助手。
+pub fn is_remote_bot_member_id(member_id: &str) -> bool {
+    parse_room_bot_member_id(member_id).is_ok_and(|(h, _)| h != "local")
+}
+
+/// 为远端群成员构造内存虚拟 `BotConfig`，以便统一复用 `@提及`、显示名解析与跳数护栏逻辑。
+fn make_remote_bot_stub(
+    member_id: &str,
+    host_id: &str,
+    bot_id: &str,
+    display_name: Option<&str>,
+) -> BotConfig {
+    let name = display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("{bot_id}@{host_id}"));
+    let mut cfg = BotConfig::new_blank("remote-stub", name);
+    cfg.id = member_id.to_string();
+    cfg
+}
+
 /// 群聊触发 Bot 的上下文模式与来源元数据。
 struct RoomTriggerContext {
     target_bot_id: String,
@@ -82,6 +155,9 @@ pub struct CreateRoomInput {
     /// 群聊头像（`mark:` / `seal:` / 图片地址）。
     #[serde(default)]
     pub avatar: Option<String>,
+    /// 可选 Bot 成员显示名映射（主要用于远端主机 Bot 首次入群时保留友好名）。
+    #[serde(default)]
+    pub bot_display_names: HashMap<String, String>,
 }
 
 /// 群聊详情视图（含共享黑板、成员列表、近期消息与活跃行动项）。
@@ -119,6 +195,8 @@ pub struct RoomManager {
     outbound_msg_ids: RwLock<HashSet<String>>,
     /// 宿主事件广播回调（向桌面端推送 `zeroflow://room-messages-updated`）。
     event_emitter: RwLock<Option<ChannelEventEmitter>>,
+    /// 跨主机 Bot 调用器（由桌面端 `HostHub` 注入，支撑远端 Bot 参与群聊发言）。
+    remote_bot_invoker: RwLock<Option<Arc<dyn RemoteBotInvoker>>>,
 }
 
 impl RoomManager {
@@ -129,12 +207,18 @@ impl RoomManager {
             zpf_host,
             outbound_msg_ids: RwLock::new(HashSet::new()),
             event_emitter: RwLock::new(None),
+            remote_bot_invoker: RwLock::new(None),
         }
     }
 
     /// 绑定事件广播器，在群消息落库后实时推送到桌面端 UI（驱动实时刷新与未读红泡）。
     pub async fn set_event_emitter(&self, emitter: ChannelEventEmitter) {
         *self.event_emitter.write().await = Some(emitter);
+    }
+
+    /// 注入跨主机 Bot 调用器，使群聊中的远端复合成员（`${host_id}::${bot_id}`）可通过 `HostHub` 透明路由。
+    pub async fn set_remote_bot_invoker(&self, invoker: Arc<dyn RemoteBotInvoker>) {
+        *self.remote_bot_invoker.write().await = Some(invoker);
     }
 
     async fn emit_room_updated(&self, room_id: &str, msg: Option<&RoomMessageRecord>) {
@@ -287,11 +371,30 @@ impl RoomManager {
 
         for m in &mut members {
             if m.member_kind == "bot" {
-                if let Ok(cfg) = self.bots.get_bot_config(&m.member_id) {
-                    m.display_name = Some(cfg.name.clone());
-                    bot_configs.insert(cfg.id.clone(), cfg);
-                } else if m.display_name.is_none() {
-                    m.display_name = Some(m.member_id.clone());
+                match parse_room_bot_member_id(&m.member_id) {
+                    Ok((host_id, bot_id)) if host_id != "local" => {
+                        let stub = make_remote_bot_stub(
+                            &m.member_id,
+                            &host_id,
+                            &bot_id,
+                            m.display_name.as_deref(),
+                        );
+                        m.display_name = Some(stub.name.clone());
+                        bot_configs.insert(m.member_id.clone(), stub);
+                    }
+                    Ok((_, bot_id)) => {
+                        if let Ok(cfg) = self.bots.get_bot_config(&bot_id) {
+                            m.display_name = Some(cfg.name.clone());
+                            bot_configs.insert(m.member_id.clone(), cfg);
+                        } else if m.display_name.is_none() {
+                            m.display_name = Some(m.member_id.clone());
+                        }
+                    }
+                    Err(_) => {
+                        if m.display_name.is_none() {
+                            m.display_name = Some(m.member_id.clone());
+                        }
+                    }
                 }
             } else if m.member_id == OWNER_MEMBER_ID {
                 m.display_name = Some(OWNER_DISPLAY_NAME_UI.into());
@@ -353,7 +456,29 @@ impl RoomManager {
             if b_trim.is_empty() {
                 continue;
             }
-            let cfg = self.bots.get_bot_config(b_trim)?;
+            let (host_id, raw_bot_id) = parse_room_bot_member_id(b_trim)?;
+            if host_id != "local" {
+                let member_key = format_room_bot_member_id(&host_id, &raw_bot_id);
+                let disp = input
+                    .bot_display_names
+                    .get(b_trim)
+                    .or_else(|| input.bot_display_names.get(&member_key))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("{raw_bot_id}@{host_id}"));
+                bot_display_names.push(disp.clone());
+                member_records.push(RoomMemberRecord {
+                    room_id: room_id.clone(),
+                    member_kind: "bot".into(),
+                    member_id: member_key,
+                    display_name: Some(disp),
+                    external_id: None,
+                    bound_account_id: None,
+                    joined_at: now.clone(),
+                });
+                continue;
+            }
+            let cfg = self.bots.get_bot_config(&raw_bot_id)?;
             let bound_acc = cfg
                 .channel_bindings
                 .iter()
@@ -626,6 +751,7 @@ impl RoomManager {
         room_id: &str,
         bot_ids: &[String],
         member_ids: &[String],
+        bot_display_names: Option<&HashMap<String, String>>,
     ) -> Result<RoomDetailView, String> {
         let room = self
             .store
@@ -643,7 +769,28 @@ impl RoomManager {
             if b_trim.is_empty() {
                 continue;
             }
-            let cfg = self.bots.get_bot_config(b_trim)?;
+            let (host_id, raw_bot_id) = parse_room_bot_member_id(b_trim)?;
+            if host_id != "local" {
+                let member_key = format_room_bot_member_id(&host_id, &raw_bot_id);
+                let disp = bot_display_names
+                    .and_then(|map| map.get(b_trim).or_else(|| map.get(&member_key)))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("{raw_bot_id}@{host_id}"));
+                self.store
+                    .upsert_room_member(&RoomMemberRecord {
+                        room_id: room_id.to_string(),
+                        member_kind: "bot".into(),
+                        member_id: member_key,
+                        display_name: Some(disp),
+                        external_id: None,
+                        bound_account_id: None,
+                        joined_at: now.clone(),
+                    })
+                    .map_err(|e| e.to_string())?;
+                continue;
+            }
+            let cfg = self.bots.get_bot_config(&raw_bot_id)?;
             let bound_acc = cfg
                 .channel_bindings
                 .iter()
@@ -1072,8 +1219,21 @@ impl RoomManager {
             .get_room(room_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("群聊 `{room_id}` 不存在"))?;
-        let from_cfg = self.bots.get_bot_config(from_bot_id)?;
-        let target_cfg = self.bots.get_bot_config(target_bot_id)?;
+        let (members, bot_configs, contact_names, _) =
+            self.load_room_directory(room_id, &room.created_at);
+        let resolve_cfg = |id: &str| -> Result<BotConfig, String> {
+            if let Some(existing) = bot_configs.get(id) {
+                return Ok(existing.clone());
+            }
+            let (host_id, raw_bot_id) = parse_room_bot_member_id(id)?;
+            if host_id == "local" {
+                self.bots.get_bot_config(&raw_bot_id)
+            } else {
+                Ok(make_remote_bot_stub(id, &host_id, &raw_bot_id, None))
+            }
+        };
+        let from_cfg = resolve_cfg(from_bot_id)?;
+        let target_cfg = resolve_cfg(target_bot_id)?;
 
         if !from_cfg.group_policy.allow_delegate_out {
             return Err(format!("Bot `{}` 的 group_policy.allow_delegate_out 已关闭", from_cfg.name));
@@ -1094,8 +1254,6 @@ impl RoomManager {
             return Err(notice);
         }
 
-        let (members, bot_configs, contact_names, _) =
-            self.load_room_directory(room_id, &room.created_at);
         let reply_message = self
             .invoke_bot_in_room(
                 &room,
@@ -1410,110 +1568,13 @@ impl RoomManager {
             .ok()
             .and_then(|v| v.last().map(|m| m.id.clone()));
 
-        self.emit_room_stream_delta(serde_json::json!({
-            "room_id": room.id,
-            "bot_id": bot_id,
-            "bot_name": bot_name,
-            "reply_to_id": reply_to_id,
-            "phase": "started",
-            "delta": "",
-            "status_text": "正在思考…",
-        }))
-        .await;
-        self.emit_bot_messages_updated(bot_id, &session_scope).await;
-
-        let emitter_opt = self.event_emitter.read().await.clone();
-        let delta_cb: Option<BotDeltaCallback> = emitter_opt.as_ref().map(|em| {
-            let em_c = Arc::clone(em);
-            let room_id_c = room.id.clone();
-            let bot_id_c = bot_id.to_string();
-            let bot_name_c = bot_name.clone();
-            let reply_to_c = reply_to_id.clone();
-            Arc::new(move |payload: serde_json::Value| {
-                // 同步转发给成员 1v1 的 room:<id> 会话线程
-                em_c("zeroflow://agent-delta", payload.clone());
-
-                let role = payload
-                    .get("role")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let content = payload
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let is_err = payload
-                    .get("is_error")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                let mapped = match role {
-                    "thinking" => Some(("thinking", "", "正在思考…".to_string(), false)),
-                    "tool_call" => {
-                        let tool_name = payload
-                            .get("tool_name")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or("工具");
-                        // 进入工具调用时重置群聊流式正文缓冲，避免将工具前过渡旁白黏进最终气泡
-                        Some(("tool", "", format!("正在执行：{tool_name}"), true))
-                    }
-                    "tool_result" => Some(("tool", "", "正在整理结果…".to_string(), false)),
-                    "assistant" => Some(("delta", content, String::new(), false)),
-                    "turn_end" => Some((if is_err { "error" } else { "done" }, "", String::new(), false)),
-                    _ => None,
-                };
-
-                if let Some((phase, delta, status_text, reset_content)) = mapped {
-                    em_c(
-                        "zeroflow://room-stream-delta",
-                        serde_json::json!({
-                            "room_id": room_id_c,
-                            "bot_id": bot_id_c,
-                            "bot_name": bot_name_c,
-                            "reply_to_id": reply_to_c,
-                            "phase": phase,
-                            "delta": delta,
-                            "status_text": status_text,
-                            "reset_content": reset_content,
-                        }),
-                    );
-                }
-            }) as BotDeltaCallback
-        });
-
-        let turn_res = run_bot_turn_with_delta(
-            &self.zpf_host,
-            &self.store,
-            &self.bots,
-            BotTurnRequest {
-                bot_id: bot_id.to_string(),
-                message: context_prompt,
-                session_scope: session_scope.clone(),
-                profile: Some("group_triage".into()),
-                display_message: Some(display_message),
-            },
-            delta_cb,
-        )
-        .await;
-
-        let resp = match turn_res {
-            Ok(r) => r,
+        let (target_host_id, target_raw_bot_id) = match parse_room_bot_member_id(bot_id) {
+            Ok(pair) => pair,
             Err(err) => {
-                self.emit_room_stream_delta(serde_json::json!({
-                    "room_id": room.id,
-                    "bot_id": bot_id,
-                    "bot_name": bot_name,
-                    "reply_to_id": reply_to_id,
-                    "phase": "error",
-                    "delta": "",
-                    "status_text": err,
-                }))
-                .await;
                 if let Some(ref rid) = reply_to_id {
                     self.set_message_reaction(&room.id, rid, bot_id, &bot_name, "⚠️", "error")
                         .await;
                 }
-                // 出错时同步落库群聊系统错误消息，让群内实时可见并弹出未读提醒
                 let err_msg = RoomMessageRecord {
                     id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..10]),
                     room_id: room.id.clone(),
@@ -1537,38 +1598,248 @@ impl RoomManager {
                 };
                 let _ = self.store.insert_room_message(&err_msg);
                 self.emit_room_updated(&room.id, Some(&err_msg)).await;
-                self.emit_bot_messages_updated(bot_id, &session_scope).await;
                 return Err(err);
             }
         };
+        let is_remote = target_host_id != "local";
 
-        // 兜底防重：若 Bot 在本轮执行期间已通过 `zf room send` 主动向本群发过消息，则不再重复把过程汇报发成第二条
-        let recent_after = self.store.list_room_messages(&room.id, 20).unwrap_or_default();
-        if let Some(self_posted) =
-            find_bot_self_posted_after(&recent_after, prev_last_msg_id.as_deref(), bot_id)
-        {
+        let reply_text = if is_remote {
             self.emit_room_stream_delta(serde_json::json!({
                 "room_id": room.id,
                 "bot_id": bot_id,
                 "bot_name": bot_name,
                 "reply_to_id": reply_to_id,
-                "phase": "done",
+                "phase": "started",
                 "delta": "",
-                "status_text": "",
+                "status_text": format!("正在经由 {target_host_id} 调用远端助手…"),
             }))
             .await;
-            if let Some(ref rid) = reply_to_id {
-                self.set_message_reaction(&room.id, rid, bot_id, &bot_name, "✅", "done")
+
+            let invoker_opt = self.remote_bot_invoker.read().await.clone();
+            let remote_res = match invoker_opt {
+                Some(invoker) => {
+                    invoker
+                        .invoke_remote_bot(
+                            &target_host_id,
+                            &target_raw_bot_id,
+                            &session_scope,
+                            &context_prompt,
+                            Some(display_message.as_str()),
+                        )
+                        .await
+                }
+                None => Err(format!(
+                    "未注入跨机助手调用器，无法调度远端主机 `{target_host_id}` 上的助手 `{target_raw_bot_id}`"
+                )),
+            };
+
+            match remote_res {
+                Ok(reply) => reply,
+                Err(err) => {
+                    self.emit_room_stream_delta(serde_json::json!({
+                        "room_id": room.id,
+                        "bot_id": bot_id,
+                        "bot_name": bot_name,
+                        "reply_to_id": reply_to_id,
+                        "phase": "error",
+                        "delta": "",
+                        "status_text": err,
+                    }))
                     .await;
+                    if let Some(ref rid) = reply_to_id {
+                        self.set_message_reaction(&room.id, rid, bot_id, &bot_name, "⚠️", "error")
+                            .await;
+                    }
+                    let err_msg = RoomMessageRecord {
+                        id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                        room_id: room.id.clone(),
+                        sender_kind: "system".into(),
+                        sender_id: "error".into(),
+                        external_message_id: None,
+                        reply_to_id: reply_to_id.clone(),
+                        hop_depth,
+                        content: format!("「{bot_name}」调用失败：{err}"),
+                        mentions: Vec::new(),
+                        reactions: Vec::new(),
+                        card_state_json: Some(
+                            serde_json::json!({
+                                "kind": "error",
+                                "bot_id": bot_id,
+                                "bot_name": bot_name,
+                                "host_id": target_host_id,
+                            })
+                            .to_string(),
+                        ),
+                        created_at: Utc::now().to_rfc3339(),
+                    };
+                    let _ = self.store.insert_room_message(&err_msg);
+                    self.emit_room_updated(&room.id, Some(&err_msg)).await;
+                    return Err(err);
+                }
             }
+        } else {
+            self.emit_room_stream_delta(serde_json::json!({
+                "room_id": room.id,
+                "bot_id": bot_id,
+                "bot_name": bot_name,
+                "reply_to_id": reply_to_id,
+                "phase": "started",
+                "delta": "",
+                "status_text": "正在思考…",
+            }))
+            .await;
             self.emit_bot_messages_updated(bot_id, &session_scope).await;
-            return Ok(self_posted.clone());
-        }
+
+            let emitter_opt = self.event_emitter.read().await.clone();
+            let delta_cb: Option<BotDeltaCallback> = emitter_opt.as_ref().map(|em| {
+                let em_c = Arc::clone(em);
+                let room_id_c = room.id.clone();
+                let bot_id_c = bot_id.to_string();
+                let bot_name_c = bot_name.clone();
+                let reply_to_c = reply_to_id.clone();
+                Arc::new(move |payload: serde_json::Value| {
+                    // 同步转发给成员 1v1 的 room:<id> 会话线程
+                    em_c("zeroflow://agent-delta", payload.clone());
+
+                    let role = payload
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let content = payload
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let is_err = payload
+                        .get("is_error")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+
+                    let mapped = match role {
+                        "thinking" => Some(("thinking", "", "正在思考…".to_string(), false)),
+                        "tool_call" => {
+                            let tool_name = payload
+                                .get("tool_name")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("工具");
+                            // 进入工具调用时重置群聊流式正文缓冲，避免将工具前过渡旁白黏进最终气泡
+                            Some(("tool", "", format!("正在执行：{tool_name}"), true))
+                        }
+                        "tool_result" => Some(("tool", "", "正在整理结果…".to_string(), false)),
+                        "assistant" => Some(("delta", content, String::new(), false)),
+                        "turn_end" => Some((if is_err { "error" } else { "done" }, "", String::new(), false)),
+                        _ => None,
+                    };
+
+                    if let Some((phase, delta, status_text, reset_content)) = mapped {
+                        em_c(
+                            "zeroflow://room-stream-delta",
+                            serde_json::json!({
+                                "room_id": room_id_c,
+                                "bot_id": bot_id_c,
+                                "bot_name": bot_name_c,
+                                "reply_to_id": reply_to_c,
+                                "phase": phase,
+                                "delta": delta,
+                                "status_text": status_text,
+                                "reset_content": reset_content,
+                            }),
+                        );
+                    }
+                }) as BotDeltaCallback
+            });
+
+            let turn_res = run_bot_turn_with_delta(
+                &self.zpf_host,
+                &self.store,
+                &self.bots,
+                BotTurnRequest {
+                    bot_id: target_raw_bot_id.clone(),
+                    message: context_prompt,
+                    session_scope: session_scope.clone(),
+                    profile: Some("group_triage".into()),
+                    display_message: Some(display_message),
+                    target_host_id: None,
+                },
+                delta_cb,
+            )
+            .await;
+
+            let resp = match turn_res {
+                Ok(r) => r,
+                Err(err) => {
+                    self.emit_room_stream_delta(serde_json::json!({
+                        "room_id": room.id,
+                        "bot_id": bot_id,
+                        "bot_name": bot_name,
+                        "reply_to_id": reply_to_id,
+                        "phase": "error",
+                        "delta": "",
+                        "status_text": err,
+                    }))
+                    .await;
+                    if let Some(ref rid) = reply_to_id {
+                        self.set_message_reaction(&room.id, rid, bot_id, &bot_name, "⚠️", "error")
+                            .await;
+                    }
+                    // 出错时同步落库群聊系统错误消息，让群内实时可见并弹出未读提醒
+                    let err_msg = RoomMessageRecord {
+                        id: format!("msg-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                        room_id: room.id.clone(),
+                        sender_kind: "system".into(),
+                        sender_id: "error".into(),
+                        external_message_id: None,
+                        reply_to_id: reply_to_id.clone(),
+                        hop_depth,
+                        content: format!("「{bot_name}」调用失败：{err}"),
+                        mentions: Vec::new(),
+                        reactions: Vec::new(),
+                        card_state_json: Some(
+                            serde_json::json!({
+                                "kind": "error",
+                                "bot_id": bot_id,
+                                "bot_name": bot_name,
+                            })
+                            .to_string(),
+                        ),
+                        created_at: Utc::now().to_rfc3339(),
+                    };
+                    let _ = self.store.insert_room_message(&err_msg);
+                    self.emit_room_updated(&room.id, Some(&err_msg)).await;
+                    self.emit_bot_messages_updated(bot_id, &session_scope).await;
+                    return Err(err);
+                }
+            };
+
+            // 兜底防重：若 Bot 在本轮执行期间已通过 `zf room send` 主动向本群发过消息，则不再重复把过程汇报发成第二条
+            let recent_after = self.store.list_room_messages(&room.id, 20).unwrap_or_default();
+            if let Some(self_posted) =
+                find_bot_self_posted_after(&recent_after, prev_last_msg_id.as_deref(), bot_id)
+            {
+                self.emit_room_stream_delta(serde_json::json!({
+                    "room_id": room.id,
+                    "bot_id": bot_id,
+                    "bot_name": bot_name,
+                    "reply_to_id": reply_to_id,
+                    "phase": "done",
+                    "delta": "",
+                    "status_text": "",
+                }))
+                .await;
+                if let Some(ref rid) = reply_to_id {
+                    self.set_message_reaction(&room.id, rid, bot_id, &bot_name, "✅", "done")
+                        .await;
+                }
+                self.emit_bot_messages_updated(bot_id, &session_scope).await;
+                return Ok(self_posted.clone());
+            }
+            resp.reply
+        };
 
         let mentions =
-            resolve_room_mentions(members, bot_configs, contact_names, &[], &resp.reply);
+            resolve_room_mentions(members, bot_configs, contact_names, &[], &reply_text);
         let outbound_text = replace_internal_mentions_with_names(
-            &resp.reply,
+            &reply_text,
             members,
             bot_configs,
             contact_names,
@@ -1585,7 +1856,7 @@ impl RoomManager {
             external_message_id: ext_mid,
             reply_to_id: reply_to_id.clone(),
             hop_depth,
-            content: resp.reply,
+            content: reply_text,
             mentions,
             reactions: Vec::new(),
             card_state_json: None,
@@ -1609,7 +1880,9 @@ impl RoomManager {
             self.set_message_reaction(&room.id, rid, bot_id, &bot_name, "✅", "done")
                 .await;
         }
-        self.emit_bot_messages_updated(bot_id, &session_scope).await;
+        if !is_remote {
+            self.emit_bot_messages_updated(bot_id, &session_scope).await;
+        }
         Ok(msg)
     }
 
@@ -1673,7 +1946,8 @@ impl RoomManager {
         reply_to_id: Option<&str>,
     ) -> String {
         let session_scope = format!("room:{}", room.id);
-        let is_followup = has_saved_session(&self.bots.bot_dir(bot_id), &session_scope);
+        let is_remote = is_remote_bot_member_id(bot_id);
+        let is_followup = !is_remote && has_saved_session(&self.bots.bot_dir(bot_id), &session_scope);
 
         let member_vms: Vec<BotRoomMemberVm> = if is_followup {
             Vec::new()
@@ -1769,7 +2043,11 @@ impl RoomManager {
             trigger_sender_label: trigger_sender_label.map(ToString::to_string),
         };
 
-        let home = resolve_prompt_home(&self.bots.bot_dir(bot_id));
+        let home = if is_remote {
+            None
+        } else {
+            resolve_prompt_home(&self.bots.bot_dir(bot_id))
+        };
         render_prompt_with_home(home.as_deref(), PromptTemplate::BotRoomContext, &vm).text
     }
 }
@@ -1925,6 +2203,11 @@ fn member_mention_aliases(
         if let Some(cfg) = bot_configs.get(&member.member_id) {
             push_unique(&cfg.name);
             push_unique(&cfg.id);
+            if let Ok((host_id, raw_bot_id)) = parse_room_bot_member_id(&member.member_id) {
+                if host_id != "local" {
+                    push_unique(&format!("{raw_bot_id}@{host_id}"));
+                }
+            }
         } else {
             if let Some(name) = member.display_name.as_deref() {
                 push_unique(name);
@@ -2110,6 +2393,11 @@ pub fn select_explicit_bot_mentions(
             if cfg.id != cfg.name {
                 alias_pairs.push((cfg.id.clone(), cfg.id.clone()));
             }
+            if let Ok((host_id, raw_bot_id)) = parse_room_bot_member_id(&cfg.id) {
+                if host_id != "local" {
+                    alias_pairs.push((format!("{raw_bot_id}@{host_id}"), cfg.id.clone()));
+                }
+            }
         }
     }
     alias_pairs.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
@@ -2166,354 +2454,5 @@ pub fn select_target_bots(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use zf_contracts::bot::BotConfig;
-
-    #[test]
-    fn select_target_bots_filters_all_and_prevents_pile_on() {
-        let now = Utc::now().to_rfc3339();
-        let room = CollaborationRoomRecord {
-            id: "r1".into(),
-            name: "测试群".into(),
-            topic: String::new(),
-            blackboard: RoomBlackboard::default(),
-            primary_bot_id: Some("bot-a".into()),
-            external_channel_kind: Some("feishu".into()),
-            external_account_id: Some("acc-a".into()),
-            external_chat_id: Some("oc_1".into()),
-            max_bot_hops: 3,
-            archived: false,
-            created_at: now.clone(),
-            avatar: None,
-        };
-        let members = vec![
-            RoomMemberRecord {
-                room_id: "r1".into(),
-                member_kind: "human".into(),
-                member_id: "owner".into(),
-                display_name: Some("我".into()),
-                external_id: None,
-                bound_account_id: None,
-                joined_at: now.clone(),
-            },
-            RoomMemberRecord {
-                room_id: "r1".into(),
-                member_kind: "bot".into(),
-                member_id: "bot-a".into(),
-                display_name: Some("助手A".into()),
-                external_id: Some("ou_a".into()),
-                bound_account_id: Some("acc-a".into()),
-                joined_at: now.clone(),
-            },
-            RoomMemberRecord {
-                room_id: "r1".into(),
-                member_kind: "bot".into(),
-                member_id: "bot-b".into(),
-                display_name: Some("助手B".into()),
-                external_id: Some("ou_b".into()),
-                bound_account_id: Some("acc-b".into()),
-                joined_at: now,
-            },
-        ];
-        let mut cfgs = HashMap::new();
-        cfgs.insert("bot-a".into(), BotConfig::new_blank("bot-a", "助手A"));
-        cfgs.insert("bot-b".into(), BotConfig::new_blank("bot-b", "助手B"));
-        let accs = HashMap::new();
-
-        // @all 必须返回空
-        let all = vec![MentionTarget {
-            id: "all".into(),
-            name: Some("所有人".into()),
-            is_bot: false,
-            is_all: true,
-        }];
-        assert!(select_target_bots(&room, &members, &cfgs, &accs, &all, "@_all 公告", true).is_empty());
-
-        // 显式 @bot-b 只命中 bot-b
-        let mb = vec![MentionTarget {
-            id: "ou_b".into(),
-            name: Some("助手B".into()),
-            is_bot: true,
-            is_all: false,
-        }];
-        assert_eq!(
-            select_target_bots(&room, &members, &cfgs, &accs, &mb, "帮忙评审", true),
-            vec!["bot-b".to_string()]
-        );
-
-        // 文本 @显示名称 只命中对应 bot，且不误伤邮箱
-        assert_eq!(
-            select_target_bots(&room, &members, &cfgs, &accs, &[], "@助手B 看下这个问题", false),
-            vec!["bot-b".to_string()]
-        );
-        assert!(select_explicit_bot_mentions(&members, &cfgs, &accs, &[], "发邮件给 test@bot-a.com").is_empty());
-
-        // 未点名时只路由给 primary_bot_id
-        assert_eq!(
-            select_target_bots(&room, &members, &cfgs, &accs, &[], "今天进度如何", false),
-            vec!["bot-a".to_string()]
-        );
-
-        // resolve_room_mentions 能同时识别人类（@主人 / @owner / @我）与助手（@助手B / @bot-a）
-        let contacts = HashMap::new();
-        let refs = resolve_room_mentions(&members, &cfgs, &contacts, &[], "@主人 请确认，@助手B 同步补充");
-        assert!(mention_refs_include_owner(&refs));
-        assert!(refs.iter().any(|r| r.kind == "bot" && r.id == "bot-b" && r.display_name == "助手B"));
-        assert_eq!(
-            replace_internal_mentions_with_names("@owner 请和 @bot-b 确认", &members, &cfgs, &contacts),
-            "@主人 请和 @助手B 确认"
-        );
-    }
-
-    #[tokio::test]
-    async fn room_delegate_enforces_max_bot_hops_and_echo_suppression() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("room.db")).unwrap();
-        let bots = Arc::new(BotManager::new(dir.path().join("bots"), store.clone()).unwrap());
-        let zpf_rt = dir.path().join("zpf_rt");
-        let builtins = dir.path().join("builtins");
-        std::fs::create_dir_all(&zpf_rt).unwrap();
-        std::fs::create_dir_all(&builtins).unwrap();
-        let zpf_host = Arc::new(
-            ZeroFlowZpfHost::boot_with_options(
-                &zpf_rt,
-                &builtins,
-                zf_host::HostBootOptions {
-                    market_dir: Some(dir.path().join("market")),
-                    plugins_dir: Some(dir.path().join("plugins")),
-                    bundled_plugins_dir: None,
-                    autoload_dynamic_plugins: false,
-                },
-                &[],
-            )
-            .await
-            .unwrap(),
-        );
-        let mgr = RoomManager::new(store.clone(), Arc::clone(&bots), zpf_host);
-
-        bots.create_bot(crate::registry::CreateBotInput {
-            id: "alpha".into(),
-            name: "Alpha 助手".into(),
-            ..Default::default()
-        })
-        .unwrap();
-        bots.create_bot(crate::registry::CreateBotInput {
-            id: "beta".into(),
-            name: "Beta 助手".into(),
-            ..Default::default()
-        })
-        .unwrap();
-
-        let detail = mgr
-            .create_room(CreateRoomInput {
-                name: "协同群".into(),
-                goal: "验证委托上限".into(),
-                bot_ids: vec!["alpha".into(), "beta".into()],
-                max_bot_hops: Some(2),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-        // 建群后人类 owner 与 Bot 应作为对等成员同时在册，并填充 display_name
-        assert!(detail
-            .members
-            .iter()
-            .any(|m| m.member_kind == "human" && m.member_id == "owner" && m.display_name.as_deref() == Some("我")));
-        assert!(detail
-            .members
-            .iter()
-            .any(|m| m.member_kind == "bot" && m.member_id == "alpha" && m.display_name.as_deref() == Some("Alpha 助手")));
-
-        // Bot 发言 @主人 应写入结构化 mentions
-        let sent = mgr
-            .send_message(
-                &detail.room.id,
-                "bot",
-                "alpha",
-                "@主人 方案已就绪，请帮忙确认。",
-                0,
-                None,
-                false,
-            )
-            .await
-            .unwrap();
-        assert!(mention_refs_include_owner(&sent.posted.mentions));
-
-        // 回声抑制登记与命中
-        assert!(!mgr.is_known_outbound_message("om_out_1").await);
-        mgr.record_outbound_message("om_out_1").await;
-        assert!(mgr.is_known_outbound_message("om_out_1").await);
-
-        // 超过 max_bot_hops 必须硬拒绝并记录系统收敛提示（且 @主人 提醒）
-        let err = mgr
-            .delegate_bot(&detail.room.id, "alpha", "beta", "继续接力", 2)
-            .await
-            .unwrap_err();
-        assert!(err.contains("防循环保护"));
-        let msgs = mgr.list_messages(&detail.room.id, 10).unwrap();
-        assert!(msgs
-            .iter()
-            .any(|m| m.sender_id == "moderator" && mention_refs_include_owner(&m.mentions)));
-
-        // 更新群共享黑板后应可立即读回最新内容
-        let updated = mgr
-            .update_blackboard(
-                &detail.room.id,
-                RoomBlackboard {
-                    goal: "验证黑板在线更新".into(),
-                    linked_workspace_id: Some("ws-demo".into()),
-                    linked_flow_ids: vec!["flow-1".into(), "flow-2".into()],
-                    notes: vec!["达成发布共识".into()],
-                },
-            )
-            .unwrap();
-        assert_eq!(updated.room.blackboard.goal, "验证黑板在线更新");
-        assert_eq!(updated.room.blackboard.linked_flow_ids, vec!["flow-1", "flow-2"]);
-        assert_eq!(updated.room.blackboard.notes, vec!["达成发布共识"]);
-
-        // 校验英文别名大小写不敏感与 Markdown 粗体包裹的 @提及
-        let (members, bot_configs, contact_names, accounts) =
-            mgr.load_room_directory(&detail.room.id, &detail.room.created_at);
-        assert_eq!(
-            select_explicit_bot_mentions(&members, &bot_configs, &accounts, &[], "**@BETA** 请看下"),
-            vec!["beta".to_string()]
-        );
-
-        // 校验 Bot 之间 A -> B -> A 可正常接力（不再被永久 visited 拦住），直到超过 max_bot_hops 才收敛
-        let mut queue: VecDeque<RoomTriggerContext> = VecDeque::new();
-        mgr.enqueue_bot_relay_targets(
-            &detail.room,
-            "alpha",
-            &["beta".to_string()],
-            &bot_configs,
-            0,
-            "@Beta 帮忙复核",
-            None,
-            &mut queue,
-        )
-        .await;
-        assert_eq!(queue.len(), 1);
-        assert_eq!(queue[0].target_bot_id, "beta");
-        assert_eq!(queue[0].hop_depth, 1);
-
-        // 下一跳 B -> A (hop=1 -> hop=2 <= max_bot_hops=2) 仍可入队接力
-        mgr.enqueue_bot_relay_targets(
-            &detail.room,
-            "beta",
-            &["alpha".to_string()],
-            &bot_configs,
-            1,
-            "@Alpha 复核完成",
-            None,
-            &mut queue,
-        )
-        .await;
-        assert_eq!(queue.len(), 2);
-        assert_eq!(queue[1].target_bot_id, "alpha");
-        assert_eq!(queue[1].hop_depth, 2);
-
-        // 校验续聊增量上下文：当 alpha 已有 room:<id> 持久会话时，只注入它上次发言后的新增消息
-        let sess_path = bots.bot_dir("alpha").join("runtime").join("sessions.json");
-        std::fs::create_dir_all(sess_path.parent().unwrap()).unwrap();
-        let scope_key = format!("room:{}", detail.room.id);
-        std::fs::write(
-            &sess_path,
-            serde_json::json!({ scope_key: "sid-alpha-001" }).to_string(),
-        )
-        .unwrap();
-        let t0 = chrono::Utc::now() + chrono::Duration::seconds(10);
-        store
-            .insert_room_message(&RoomMessageRecord {
-                id: "m-old".into(),
-                room_id: detail.room.id.clone(),
-                sender_kind: "human".into(),
-                sender_id: "owner".into(),
-                external_message_id: None,
-                reply_to_id: None,
-                hop_depth: 0,
-                content: "这是很早之前的旧消息".into(),
-                mentions: vec![],
-                reactions: vec![],
-                card_state_json: None,
-                created_at: t0.to_rfc3339(),
-            })
-            .unwrap();
-        store
-            .insert_room_message(&RoomMessageRecord {
-                id: "m-alpha-prev".into(),
-                room_id: detail.room.id.clone(),
-                sender_kind: "bot".into(),
-                sender_id: "alpha".into(),
-                external_message_id: None,
-                reply_to_id: None,
-                hop_depth: 0,
-                content: "我上次的回复".into(),
-                mentions: vec![],
-                reactions: vec![],
-                card_state_json: None,
-                created_at: (t0 + chrono::Duration::seconds(1)).to_rfc3339(),
-            })
-            .unwrap();
-        store
-            .insert_room_message(&RoomMessageRecord {
-                id: "m-beta-new".into(),
-                room_id: detail.room.id.clone(),
-                sender_kind: "bot".into(),
-                sender_id: "beta".into(),
-                external_message_id: None,
-                reply_to_id: None,
-                hop_depth: 1,
-                content: "这是 alpha 上次发言后的新增讨论".into(),
-                mentions: vec![],
-                reactions: vec![],
-                card_state_json: None,
-                created_at: (t0 + chrono::Duration::seconds(2)).to_rfc3339(),
-            })
-            .unwrap();
-        store
-            .insert_room_message(&RoomMessageRecord {
-                id: "m-trigger".into(),
-                room_id: detail.room.id.clone(),
-                sender_kind: "human".into(),
-                sender_id: "owner".into(),
-                external_message_id: None,
-                reply_to_id: None,
-                hop_depth: 0,
-                content: "@Alpha 继续跟进".into(),
-                mentions: vec![],
-                reactions: vec![],
-                card_state_json: None,
-                created_at: (t0 + chrono::Duration::seconds(3)).to_rfc3339(),
-            })
-            .unwrap();
-
-        let inc_prompt = mgr.build_room_context_prompt(
-            &updated.room,
-            &members,
-            &bot_configs,
-            &contact_names,
-            "alpha",
-            "message",
-            None,
-            Some("主人"),
-            0,
-            "@Alpha 继续跟进",
-            Some("m-trigger"),
-        );
-        assert!(!inc_prompt.contains("这是很早之前的旧消息"));
-        assert!(!inc_prompt.contains("群聊协作规范"));
-        assert!(inc_prompt.contains("这是 alpha 上次发言后的新增讨论"));
-        assert_eq!(inc_prompt.matches("@Alpha 继续跟进").count(), 1);
-
-        // 校验防重复投递辅助函数：只命中 prev_last_id 之后同 Bot 主动写入的消息
-        let all_msgs = store.list_room_messages(&detail.room.id, 30).unwrap();
-        assert!(find_bot_self_posted_after(&all_msgs, Some("m-trigger"), "alpha").is_none());
-        assert!(find_bot_self_posted_after(&all_msgs, Some("m-old"), "alpha")
-            .is_some_and(|m| m.id == "m-alpha-prev"));
-        assert!(find_bot_self_posted_after(&all_msgs, Some("m-alpha-prev"), "alpha").is_none());
-        assert!(find_bot_self_posted_after(&all_msgs, Some("m-alpha-prev"), "beta")
-            .is_some_and(|m| m.id == "m-beta-new"));
-    }
-}
+#[path = "room_test.rs"]
+mod tests;

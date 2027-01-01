@@ -3,18 +3,22 @@ import { Bot, Copy, Lock, Save, X } from "lucide-react";
 import { api } from "../../api";
 import { AssetPickerList, type AssetPickerItem } from "./AssetPickerList";
 import { isReadonlyPluginAgent, splitNamespacedId } from "../studio/studioModel";
-import type {
-  AgentHookConfig,
-  AgentProfile,
-  AgentProfileInput,
-  RuntimeView,
-  SharedMcpServer,
-  SharedSkill,
+import {
+  LOCAL_HOST_ID,
+  type AgentHookConfig,
+  type AgentProfile,
+  type AgentProfileInput,
+  type HostId,
+  type RuntimeView,
+  type SharedMcpServer,
+  type SharedSkill,
 } from "../../types";
 import { Badge, Button, Field, Input, NoticeBanner, Select, SwitchRow, Tabs, Textarea, toast } from "../ui";
 
 interface Props {
   open: boolean;
+  /** 目标主机 ID（默认 `"local"`，远端严格走 `api.forHost(hostId)`） */
+  hostId?: HostId;
   mode: "edit" | "create" | "clone";
   sourceAgent: AgentProfile | null;
   defaultRoleKind?: "executor" | "orchestrator";
@@ -45,6 +49,7 @@ type DrawerTab = "prompt" | "capabilities";
 
 export function InlineAgentDrawer({
   open,
+  hostId = LOCAL_HOST_ID,
   mode,
   sourceAgent,
   defaultRoleKind = "executor",
@@ -217,8 +222,9 @@ export function InlineAgentDrawer({
         env: sourceAgent?.env ?? {},
         system_prompt: systemPrompt,
       };
-      const saved = await api.saveAgent(input);
-      const nextAgents = await api.listAgents();
+      const hostApi = api.forHost(hostId);
+      const saved = await hostApi.saveAgent(input);
+      const nextAgents = await hostApi.listAgents();
       toast.ok(`已保存 Agent「${saved.name}」`);
       onSaved(saved, nextAgents);
       onClose();

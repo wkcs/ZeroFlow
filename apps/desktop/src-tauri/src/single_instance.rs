@@ -4,7 +4,7 @@
 //! - Windows：`\\.\pipe\zeroflow-desktop-<hash>`（通过 `zf_host::create_secured_pipe` 限制当前用户 SID）
 //!
 //! 重复启动 ZeroFlow 时，新进程会将命令行参数发送给已运行的唯一主进程，
-//! 由主进程聚焦现有窗口（或打开远端窗口）后，新进程立即退出。
+//! 由主进程唤醒主窗口并按 `--remote-ssh` / `--remote-wsl` / `--pair` 触发连接后立即退出。
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -15,12 +15,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
-use crate::commands::{focus_primary_local_window, open_remote_window_internal};
-use crate::parse_cli_remote_target_from;
-use crate::remote::RemoteOpenRequest;
-use crate::state::AppRouter;
+use crate::commands::{focus_primary_local_window, trigger_cli_host_action};
+use crate::parse_cli_host_action_from;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct InstancePayload {
@@ -116,28 +114,21 @@ fn handle_secondary_invocation(app: &AppHandle, raw_line: &str) {
         Err(_) => InstancePayload { args: Vec::new() },
     };
 
+    let cli_action = parse_cli_host_action_from(&payload.args);
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Some(target) = parse_cli_remote_target_from(&payload.args) {
-            let router = app_handle.state::<AppRouter>();
-            if open_remote_window_internal(
-                &app_handle,
-                &router,
-                RemoteOpenRequest {
-                    target,
-                    force_new_window: false,
-                },
-            )
-            .is_ok()
-            {
-                #[cfg(target_os = "macos")]
-                crate::platform_macos::activate_app();
-                return;
-            }
-        }
+        // 单窗口架构：先唤醒并聚焦唯一主窗口 `"main"`
         let _ = focus_primary_local_window(&app_handle);
         #[cfg(target_os = "macos")]
         crate::platform_macos::activate_app();
+
+        // 若携带远程连接或配对参数，后台触发 HostManager 连接/配对并向主窗口广播聚焦事件
+        if let Some(action) = cli_action {
+            let handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                trigger_cli_host_action(&handle, action).await;
+            });
+        }
     });
 }
 

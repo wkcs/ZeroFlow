@@ -1,4 +1,4 @@
-//! 原生全局菜单栏（macOS）：支持中英文动态切换，并将菜单动作转发至当前聚焦窗口。
+//! 原生全局菜单栏（macOS）：支持中英文动态切换，并将菜单动作转发至唯一主窗口。
 
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -37,9 +37,9 @@ pub fn apply_app_menu(app: &AppHandle, locale: &str) -> tauri::Result<()> {
         .item(&PredefinedMenuItem::quit(app, Some(t("退出 ZeroFlow", "Quit ZeroFlow")))?)
         .build()?;
 
-    // 2. 文件菜单（本地工作台仅允许单窗口实例，不提供「新建本地窗口」入口）
+    // 2. 文件菜单（单窗口多主机架构：远程主机连接与管理均在主窗口弹窗内完成，不新开多窗口）
     let remote_item =
-        MenuItemBuilder::with_id("menu:remote-connect", t("远程连接…", "Remote Connect…"))
+        MenuItemBuilder::with_id("menu:remote-connect", t("远程主机…", "Remote Hosts…"))
             .accelerator("CmdOrCtrl+Shift+R")
             .build(app)?;
     let add_ws_item =
@@ -104,15 +104,10 @@ pub fn apply_app_menu(app: &AppHandle, locale: &str) -> tauri::Result<()> {
         .item(&PredefinedMenuItem::fullscreen(app, Some(t("切换全屏", "Toggle Full Screen")))?)
         .build()?;
 
-    // 5. 窗口菜单
+    // 5. 窗口菜单（单窗口工作台）
     let window_submenu = SubmenuBuilder::new(app, t("窗口", "Window"))
         .item(&PredefinedMenuItem::minimize(app, Some(t("最小化", "Minimize")))?)
         .item(&PredefinedMenuItem::maximize(app, Some(t("缩放", "Zoom")))?)
-        .separator()
-        .item(&PredefinedMenuItem::bring_all_to_front(
-            app,
-            Some(t("前置全部窗口", "Bring All to Front")),
-        )?)
         .separator()
         .item(&PredefinedMenuItem::close_window(app, Some(t("关闭窗口", "Close Window")))?)
         .build()?;
@@ -137,7 +132,7 @@ pub fn apply_app_menu(_app: &AppHandle, _locale: &str) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 统一分发原生菜单事件至当前聚焦窗口。
+/// 统一分发原生菜单事件至主窗口。
 pub fn handle_menu_event(app: &AppHandle, event_id: &str) {
     if !event_id.starts_with("menu:") {
         return;
@@ -145,22 +140,11 @@ pub fn handle_menu_event(app: &AppHandle, event_id: &str) {
 
     let target_label = {
         let windows = app.webview_windows();
-        windows
-            .iter()
-            .find_map(|(label, win)| {
-                if win.is_focused().unwrap_or(false) {
-                    Some(label.clone())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                if windows.contains_key("main") {
-                    Some("main".to_string())
-                } else {
-                    windows.keys().next().cloned()
-                }
-            })
+        if windows.contains_key("main") {
+            Some("main".to_string())
+        } else {
+            windows.keys().next().cloned()
+        }
     };
 
     if let Some(label) = target_label {

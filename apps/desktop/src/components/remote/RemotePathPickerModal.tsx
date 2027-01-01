@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   BookOpen,
@@ -11,7 +11,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { api } from "../../api";
-import type { FsDirListing, FsEntry } from "../../types";
+import type { FsDirListing, FsEntry, HostId } from "../../types";
 import { Badge, Button, EmptyState, Input, Modal } from "../ui";
 
 interface Props {
@@ -24,6 +24,8 @@ interface Props {
   /** "directory" 仅选择目录；"file" 仅选择文件 */
   mode: "directory" | "file";
   hostLabel?: string;
+  /** 指定目标主机 ID（传入时通过 `api.forHost(hostId)` 浏览远端文件系统）。 */
+  hostId?: HostId;
 }
 
 function formatSize(bytes: number): string {
@@ -41,6 +43,7 @@ export function RemotePathPickerModal({
   initialPath,
   mode,
   hostLabel,
+  hostId,
 }: Props) {
   const [listing, setListing] = useState<FsDirListing | null>(null);
   const [pathInput, setPathInput] = useState(initialPath ?? "");
@@ -48,33 +51,52 @@ export function RemotePathPickerModal({
   const [showHidden, setShowHidden] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
 
   const loadDir = useCallback(
     async (targetPath?: string, hiddenOverride?: boolean) => {
+      const seq = ++reqSeqRef.current;
       setLoading(true);
       setError(null);
       try {
-        const res = await api.fsListDir(
-          targetPath?.trim() || undefined,
-          mode === "file",
-          hiddenOverride ?? showHidden
-        );
+        const res = hostId
+          ? await api.forHost(hostId).fsListDir(
+              targetPath?.trim() || undefined,
+              mode === "file",
+              hiddenOverride ?? showHidden
+            )
+          : await api.fsListDir(
+              targetPath?.trim() || undefined,
+              mode === "file",
+              hiddenOverride ?? showHidden
+            );
+        if (seq !== reqSeqRef.current) return;
         setListing(res);
         setPathInput(res.path);
         setSelectedEntry(null);
       } catch (e) {
+        if (seq !== reqSeqRef.current) return;
         setError(String(e));
       } finally {
-        setLoading(false);
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [mode, showHidden]
+    [hostId, mode, showHidden]
   );
 
+  // 切换主机或打开弹窗时立即清空旧主机目录缓存并递增代际，防止串机展示
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      reqSeqRef.current += 1;
+      return;
+    }
+    setListing(null);
+    setSelectedEntry(null);
+    setError(null);
     void loadDir(initialPath, showHidden);
-  }, [open, initialPath, showHidden, loadDir]);
+  }, [open, hostId, initialPath, showHidden, loadDir]);
 
   const handleConfirm = () => {
     if (mode === "file") {

@@ -440,24 +440,46 @@ enum TopCmd {
     },
     /// 高内聚正交控制面命令（供 Bot 与人类统一操纵 ZeroFlow 全量能力）
     Ctl {
+        /// 目标主机 ID（缺省或 `local` 操作本机；指定远端主机时经 HostManager 路由，绝不回退本机）
+        #[arg(long, global = true)]
+        host: Option<String>,
         /// 以指定 Bot 身份执行并强制经过 `BotPolicyGuard` 风险校验与审计；
         /// 缺省自动读取 `ZF_BOT_ID` 环境变量，确保 Bot 运行时内调用 `zf ctl` 自动过护栏与审计
-        #[arg(long)]
+        #[arg(long, global = true)]
         as_bot: Option<String>,
-        #[arg(long)]
+        #[arg(long, global = true)]
         data_dir: Option<PathBuf>,
         #[command(subcommand)]
         sub: zf_cli::bot_cli::CtlCmd,
     },
-    /// 启动 ZeroFlow 远端无头工作台服务（供桌面端 SSH / WSL 远程窗口直连，零开放端口）
+    /// 管理远程主机（SSH / WSL / 配对 WSS）、运维与前台端口转发
+    Host {
+        #[command(subcommand)]
+        sub: zf_cli::remote_cmd::HostCmd,
+    },
+    /// 管理被控端远程 WSS 配对链接、已配对设备与本机身份
+    Pair(zf_cli::remote_cmd::PairArgs),
+    /// 启动 ZeroFlow 远端无头工作台服务（供桌面端 SSH / WSL 远程窗口直连，或 `--listen` 开启 TLS 1.3 配对监听）
     #[command(hide = true)]
     Serve {
         /// 以标准输入输出多路复用 JSON-RPC + 事件流模式运行（默认模式）
         #[arg(long, default_value_t = true)]
         stdio: bool,
         /// 附着到本机常驻 `zf daemon`（若未启动则自动后台拉起），供远端复用常驻 Bot 与 IM 连接
-        #[arg(long)]
+        #[arg(long, conflicts_with = "listen")]
         attach: bool,
+        /// 在无头服务端模式直接启用 TLS 1.3 WSS 远程配对监听器（示例：`0.0.0.0:17860`）
+        #[arg(long, conflicts_with = "attach")]
+        listen: Option<String>,
+        /// 允许任意公网来源接入 `--listen`（仍强制 TLS 1.3 + 配对码/令牌认证）
+        #[arg(long, conflicts_with = "refuse_public")]
+        allow_public: bool,
+        /// 拒绝公网来源接入 `--listen`，仅允许环回、私网与 Tailscale（默认策略）
+        #[arg(long, conflicts_with = "allow_public")]
+        refuse_public: bool,
+        /// 配置反代公开访问地址（必须以 `wss://` 开头，写入初始配对链接）
+        #[arg(long)]
+        pairing_address: Option<String>,
         /// 覆盖远端 ZEROFLOW_HOME 数据目录（缺省 ~/.zeroflow）
         #[arg(long)]
         data_dir: Option<PathBuf>,
@@ -465,7 +487,10 @@ enum TopCmd {
         #[arg(long)]
         builtins_root: Option<PathBuf>,
         /// 仅输出协议版本与主机平台信息 JSON 并立即退出（供远端探测使用）
-        #[arg(long)]
+        #[arg(
+            long,
+            conflicts_with_all = ["listen", "allow_public", "refuse_public", "pairing_address"]
+        )]
         info: bool,
     },
 }
@@ -3480,7 +3505,18 @@ async fn main() -> Result<()> {
             .await;
     }
 
+    if let TopCmd::Host { sub } = &cli.cmd {
+        return zf_cli::remote_cmd::run_host_command(sub, output_format == CliOutputFormat::Json)
+            .await;
+    }
+
+    if let TopCmd::Pair(args) = &cli.cmd {
+        return zf_cli::remote_cmd::run_pair_command(args, output_format == CliOutputFormat::Json)
+            .await;
+    }
+
     if let TopCmd::Ctl {
+        host,
         as_bot,
         data_dir,
         sub,
@@ -3495,6 +3531,18 @@ async fn main() -> Result<()> {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             });
+        // 当 --host 非空且不等于 "local" 时路由至目标远端主机，严禁回退本机
+        if let Some(remote_host_id) = zf_cli::remote_cmd::resolve_remote_host_target(host.as_deref())
+        {
+            return zf_cli::remote_cmd::run_ctl_remote_command(
+                remote_host_id,
+                sub,
+                resolved_bot.as_deref(),
+                data_dir.as_ref(),
+                output_format == CliOutputFormat::Json,
+            )
+            .await;
+        }
         return zf_cli::bot_cli::run_ctl_command(
             sub,
             resolved_bot.as_deref(),
@@ -3507,14 +3555,42 @@ async fn main() -> Result<()> {
     if let TopCmd::Serve {
         stdio: _,
         attach,
+        listen,
+        allow_public,
+        refuse_public,
+        pairing_address,
         data_dir,
         builtins_root,
         info,
     } = &cli.cmd
     {
         if *info {
-            println!("{}", zf_workbench::server::server_info_json());
+            if listen.is_some() || *allow_public || *refuse_public || pairing_address.is_some() {
+                bail!(
+                    "`--info` 与 `--listen`、`--allow-public`、`--refuse-public`、`--pairing-address` 互斥，不能同时指定"
+                );
+            }
+            // 透传 --data-dir，确保远端探针准确反映目标目录的 daemon_running / daemon_pid / has_prev_backup
+            println!(
+                "{}",
+                zf_workbench::server::server_info_json_for(data_dir.as_deref())
+            );
             return Ok(());
+        }
+        if let Some(listen_args) = zf_cli::remote_cmd::validate_serve_listen_args(
+            listen.as_deref(),
+            *attach,
+            *allow_public,
+            *refuse_public,
+            pairing_address.as_deref(),
+        )? {
+            return zf_cli::remote_cmd::run_serve_listen(
+                listen_args,
+                data_dir.clone(),
+                builtins_root.clone(),
+                output_format == CliOutputFormat::Json,
+            )
+            .await;
         }
         if *attach {
             let dir = data_dir
@@ -4500,6 +4576,8 @@ async fn main() -> Result<()> {
         | TopCmd::Channel { .. }
         | TopCmd::Room { .. }
         | TopCmd::Ctl { .. }
+        | TopCmd::Host { .. }
+        | TopCmd::Pair(_)
         | TopCmd::Market { .. }
         | TopCmd::UiMcp { .. }
         | TopCmd::PluginMcp
@@ -4719,126 +4797,5 @@ fn build_dynamic_expand_cmd(
 }
 
 #[cfg(test)]
-mod v7_cli_tests {
-    use super::*;
-
-    #[test]
-    fn parse_minimal_6_plus_4_and_hidden_aliases() {
-        assert!(matches!(
-            Cli::try_parse_from(["zf", "status"]).unwrap().cmd,
-            TopCmd::Status { .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["zf", "read", "n1.spec"]).unwrap().cmd,
-            TopCmd::Read { .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["zf", "submit", "spec", "--content", "ok"])
-                .unwrap()
-                .cmd,
-            TopCmd::Submit { .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["zf", "note", "--kind", "wip", "--reset", "进度"])
-                .unwrap()
-                .cmd,
-            TopCmd::Note { reset: true, .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["zf", "finish", "--output", "next", "--summary", "完成"])
-                .unwrap()
-                .cmd,
-            TopCmd::Finish { .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["zf", "block", "--reason", "缺依赖"])
-                .unwrap()
-                .cmd,
-            TopCmd::Block { .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["zf", "expand", "--target", "wave-execute"])
-                .unwrap()
-                .cmd,
-            TopCmd::Expand { .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["zf", "rework", "--target", "n1", "--reason", "返工"])
-                .unwrap()
-                .cmd,
-            TopCmd::Rework { .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "zf",
-                "dispatch",
-                "run",
-                "--target",
-                "n1",
-                "--focus",
-                "聚焦接口",
-            ])
-            .unwrap()
-            .cmd,
-            TopCmd::Dispatch { .. }
-        ));
-        // 隐藏兼容旧命令仍可正常解析
-        assert!(matches!(
-            Cli::try_parse_from(["zf", "context"]).unwrap().cmd,
-            TopCmd::Context { .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["zf", "artifact", "register", "--name", "spec", "--content", "x"])
-                .unwrap()
-                .cmd,
-            TopCmd::Artifact { .. }
-        ));
-        // P2 扁平别名：zf review <artifact> / zf review request / zf trace summary
-        assert!(matches!(
-            Cli::try_parse_from(["zf", "review", "design-spec"])
-                .unwrap()
-                .cmd,
-            TopCmd::Review {
-                artifact: Some(_),
-                sub: None,
-                ..
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["zf", "review", "request", "--artifact", "design-spec"])
-                .unwrap()
-                .cmd,
-            TopCmd::Review {
-                sub: Some(ReviewCmd::Request { .. }),
-                ..
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["zf", "trace", "summary"]).unwrap().cmd,
-            TopCmd::Journal {
-                sub: JournalCmd::Summary { .. }
-            }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "zf",
-                "history",
-                "read",
-                "--limit",
-                "5",
-                "--include-tools",
-                "--keyword",
-                "auth",
-            ])
-            .unwrap()
-            .cmd,
-            TopCmd::History {
-                sub: HistoryCmd::Read {
-                    limit: Some(5),
-                    include_tools: true,
-                    ..
-                }
-            }
-        ));
-    }
-}
+#[path = "main_test.rs"]
+mod v7_cli_tests;

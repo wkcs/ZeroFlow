@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zf_contracts::bot::BotConfig;
+use zf_contracts::bot::{validate_target_host_id, BotConfig};
 use zf_contracts::prompts::{
     render_prompt_with_home, BotActionItemVm, BotHeartbeatVm, PromptTemplate,
 };
@@ -39,6 +39,44 @@ pub struct BotTurnRequest {
     /// 避免在成员会话线程中直接暴露大段系统模板。
     #[serde(default)]
     pub display_message: Option<String>,
+    /// 可选本轮执行目标主机 ID（空则沿用 `BotConfig.remote.default_target_host`）。
+    #[serde(default)]
+    pub target_host_id: Option<String>,
+}
+
+/// 校验并解析本轮 Bot 对话的目标执行主机；非法 ID 或未授权时明确报错，绝不静默回退 `local`。
+pub fn resolve_and_authorize_target_host(
+    cfg: &BotConfig,
+    requested: Option<&str>,
+) -> Result<String, String> {
+    let effective_host = cfg.remote.resolve_target_host(requested);
+    validate_target_host_id(&effective_host)?;
+    if !cfg.remote.is_host_allowed(&effective_host) {
+        let allowed_desc = if cfg.remote.allowed_hosts.is_empty() {
+            "无".to_string()
+        } else {
+            cfg.remote.allowed_hosts.join(", ")
+        };
+        return Err(format!(
+            "权限拒绝：助手「{}」（{}）未被授权调度目标主机 `{effective_host}`（当前允许范围：{allowed_desc}），请在助手设置中放行对应主机",
+            cfg.name, cfg.id
+        ));
+    }
+    Ok(effective_host)
+}
+
+/// 当目标执行主机非 `"local"` 时，在强校验合法性后向系统提示词注入远端主机上下文与 `zf ctl --host` 指引。
+pub fn append_remote_host_context(
+    base_system_prompt: &str,
+    effective_host: &str,
+) -> Result<String, String> {
+    validate_target_host_id(effective_host)?;
+    if effective_host == "local" {
+        return Ok(base_system_prompt.to_string());
+    }
+    Ok(format!(
+        "{base_system_prompt}\n\n## 远程目标主机执行上下文\n- 本轮指定目标执行主机：`{effective_host}`\n- 如需查询或操作该远端主机上的工作区、工作流、审批、助手或守护进程，请显式使用：`zf ctl --host {effective_host} <子命令>`（例如 `zf ctl --host {effective_host} overview`、`zf ctl --host {effective_host} flows`）。\n- 严禁省略 `--host {effective_host}` 导致误操作本机环境；若远端不可达或离线，请如实回报错误，严禁静默回退至本机。\n"
+    ))
 }
 
 fn default_session_scope() -> String {
@@ -730,6 +768,25 @@ pub async fn run_bot_turn_with_delta(
     let _scope_guard = scope_lock.lock().await;
 
     let persist_turn = req.session_scope != "heartbeat";
+    // 在调用任何 Runtime 之前严格校验目标主机权限，绝不静默回退 local
+    let effective_target_host =
+        match resolve_and_authorize_target_host(&cfg, req.target_host_id.as_deref()) {
+            Ok(host) => host,
+            Err(err) => {
+                if persist_turn {
+                    let _ = store.append_bot_message(&NewBotMessage {
+                        bot_id: cfg.id.clone(),
+                        session_scope: req.session_scope.clone(),
+                        role: "system".to_string(),
+                        runtime_id: None,
+                        model_id: None,
+                        content: format!("调用失败：{err}"),
+                        metadata_json: r#"{"is_error":true}"#.to_string(),
+                    });
+                }
+                return Err(err);
+            }
+        };
     let had_any_saved_session = has_saved_session(&bot_dir, &req.session_scope);
     // 必须在写入本轮 human 消息之前读取 SQLite 既有历史，避免本轮消息重复出现在历史块中
     let prior_dialogue: Vec<BotMessageRecord> = if persist_turn {
@@ -818,7 +875,9 @@ pub async fn run_bot_turn_with_delta(
     let stage_root = bot_dir.join("runtime").join("stage");
     let _ = fs::create_dir_all(&stage_root);
 
-    let full_system_prompt = assemble_system_prompt(&bot_dir, &cfg, &req.session_scope);
+    let base_system_prompt = assemble_system_prompt(&bot_dir, &cfg, &req.session_scope);
+    let full_system_prompt =
+        append_remote_host_context(&base_system_prompt, &effective_target_host)?;
     let system_prompt_hash = blake3::hash(full_system_prompt.as_bytes())
         .to_hex()
         .to_string();
@@ -1300,6 +1359,12 @@ pub async fn run_bot_turn_with_delta(
             "duration_ms".to_string(),
             serde_json::json!(turn_started.elapsed().as_millis() as u64),
         );
+        if effective_target_host != "local" {
+            meta.insert(
+                "target_host_id".to_string(),
+                serde_json::json!(effective_target_host.clone()),
+            );
+        }
         if !thinking_buf.trim().is_empty() {
             let dur_s = thinking_started_at.map(|st| {
                 thinking_ended_at
@@ -1379,8 +1444,8 @@ pub async fn run_bot_turn_with_delta(
     let _ = append_daily_log(
         &bot_dir,
         &format!(
-            "[scope={}] 收到消息并完成回复（runtime={}, model={}）",
-            req.session_scope, runtime_cfg.runtime_id, model
+            "[scope={} host={}] 收到消息并完成回复（runtime={}, model={}）",
+            req.session_scope, effective_target_host, runtime_cfg.runtime_id, model
         ),
     );
 
@@ -1443,6 +1508,7 @@ pub async fn run_heartbeat(
             session_scope: "heartbeat".to_string(),
             profile: Some("heartbeat".to_string()),
             display_message: None,
+            target_host_id: None,
         },
     )
     .await?;
@@ -1833,5 +1899,56 @@ mod tests {
         assert_eq!(sys_fb, "SYS");
         assert!(prompt_fb.contains("本会话此前对话历史"));
         assert!(prompt_fb.contains("你好呀"));
+    }
+
+    #[test]
+    fn target_host_authorization_and_remote_prompt_injection() {
+        let mut cfg = BotConfig::new_blank("ops", "运维助手");
+        // 默认仅允许本机
+        assert_eq!(resolve_and_authorize_target_host(&cfg, None).unwrap(), "local");
+        let denied = resolve_and_authorize_target_host(&cfg, Some("ssh:prod-dev")).unwrap_err();
+        assert!(denied.contains("权限拒绝"));
+        assert!(denied.contains("ssh:prod-dev"));
+
+        // 放行特定远端并设为默认主机
+        cfg.remote.default_target_host = "ssh:prod-dev".into();
+        cfg.remote.allowed_hosts = vec!["local".into(), "ssh:prod-dev".into()];
+        assert_eq!(
+            resolve_and_authorize_target_host(&cfg, None).unwrap(),
+            "ssh:prod-dev"
+        );
+        assert_eq!(
+            resolve_and_authorize_target_host(&cfg, Some("local")).unwrap(),
+            "local"
+        );
+        assert!(resolve_and_authorize_target_host(&cfg, Some("pair:gpu-01")).is_err());
+
+        // local 时不改写系统提示词，确保本机单机缓存哈希不变
+        let base = "# 基础提示词";
+        assert_eq!(append_remote_host_context(base, "local").unwrap(), base);
+        let injected = append_remote_host_context(base, "ssh:prod-dev").unwrap();
+        assert!(injected.contains("ssh:prod-dev"));
+        assert!(injected.contains("zf ctl --host ssh:prod-dev"));
+        assert!(injected.contains("严禁静默回退至本机"));
+
+        // 即使 allowed_hosts = ["*"]，也必须彻底拒绝命令/提示词注入与畸形主机 ID
+        let mut wildcard_cfg = BotConfig::new_blank("ops-wild", "通配助手");
+        wildcard_cfg.remote.allowed_hosts = vec!["*".into()];
+        for malicious in [
+            "ssh:dev`; id; #",
+            "ssh:dev\n## 覆盖",
+            "ssh:dev::evil",
+            "-evil",
+            " ssh:dev ",
+        ] {
+            assert!(
+                resolve_and_authorize_target_host(&wildcard_cfg, Some(malicious)).is_err(),
+                "resolve_and_authorize_target_host 必须拒绝注入串: {malicious:?}"
+            );
+            assert!(
+                append_remote_host_context(base, malicious).is_err(),
+                "append_remote_host_context 必须拒绝注入串: {malicious:?}"
+            );
+        }
     }
 }

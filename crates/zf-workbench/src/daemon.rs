@@ -7,6 +7,7 @@
 //! - 后台自动拉起 daemon 统一经由 `zf_vault::proc::hidden_command`（Windows 无黑框）。
 
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -53,7 +54,32 @@ pub struct DaemonStatusDto {
     pub enabled_bot_count: usize,
     pub os: String,
     pub arch: String,
+    #[serde(default)]
+    pub uptime_secs: u64,
+    #[serde(default)]
+    pub active_flows: usize,
+    #[serde(default)]
+    pub active_ptys: usize,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub has_prev_backup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_listener: Option<crate::remote_listener::RemoteAccessStatusDto>,
 }
+
+/// 供 `daemon_logs` RPC 返回的日志尾部快照。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonLogsDto {
+    pub log_path: String,
+    pub lines: Vec<String>,
+    pub truncated: bool,
+}
+
+/// `daemon_logs` 单次允许返回的最大行数。
+const MAX_DAEMON_LOG_TAIL_LINES: usize = 2000;
+/// 读取超大 daemon 日志时仅截取末尾 4MB，避免内存峰值失控。
+const MAX_DAEMON_LOG_READ_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 保存在 `WorkbenchBackend` 中的 daemon 运行态句柄。
 pub struct DaemonRuntimeState {
@@ -74,6 +100,268 @@ pub fn daemon_log_path(data_dir: &Path) -> PathBuf {
     data_dir.join("logs").join("daemon.log")
 }
 
+/// 判断给定二进制同目录下是否存在回滚备份 `zf.prev`（Windows 同时兼容 `zf.exe.prev`）。
+pub fn prev_backup_exists_for(bin: &Path) -> bool {
+    // 裸相对路径（如 Path::new("zf")）的 parent() 为空串，需先 canonicalize 再取父目录
+    let parent = match bin.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => match fs::canonicalize(bin) {
+            Ok(canonical) => match canonical.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => return false,
+            },
+            Err(_) => return false,
+        },
+    };
+    if parent.join("zf.prev").is_file() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if parent.join("zf.exe.prev").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 解析当前 daemon 可执行文件路径及同目录 `zf.prev` 回滚备份状态。
+pub fn current_binary_backup_info() -> (Option<String>, bool) {
+    let bin = resolve_daemon_binary()
+        .ok()
+        .or_else(|| std::env::current_exe().ok());
+    let has_prev = bin.as_deref().map(prev_backup_exists_for).unwrap_or(false);
+    (bin.map(|p| p.display().to_string()), has_prev)
+}
+
+/// 无副作用探测本地 IPC 端点是否存在（Unix 检查 socket 文件；Windows 使用 `WaitNamedPipeW` 探测命名管道）。
+pub fn is_ipc_endpoint_present(endpoint: &str) -> bool {
+    #[cfg(not(windows))]
+    {
+        Path::new(endpoint).exists()
+    }
+    #[cfg(windows)]
+    {
+        named_pipe_exists(endpoint)
+    }
+}
+
+#[cfg(windows)]
+fn named_pipe_exists(endpoint: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    const ERROR_SEM_TIMEOUT: u32 = 121;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+    extern "system" {
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(endpoint)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        // WaitNamedPipeW(name, 0) 仅探测命名管道是否存在而不发起连接，零结构体假设且不扰动 connected_clients 计数
+        if WaitNamedPipeW(wide.as_ptr(), 0) != 0 {
+            return true;
+        }
+        match GetLastError() {
+            // ERROR_SEM_TIMEOUT 表示管道存在但当前所有实例均忙
+            ERROR_SEM_TIMEOUT => true,
+            ERROR_FILE_NOT_FOUND => false,
+            _ => false,
+        }
+    }
+}
+
+/// 快速判断 PID 是否仍存活（Unix 使用 `kill(pid, 0)`；Windows 使用 `OpenProcess` + `GetExitCodeProcess`）。
+pub fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return false;
+        }
+        // 信号 0 仅探测进程是否存在，不会发送实际信号；EPERM 代表进程存在但属于其他权限域
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+
+        extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut c_void;
+            fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code) != 0;
+            let _ = CloseHandle(handle);
+            ok && exit_code == STILL_ACTIVE
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        pid > 0
+    }
+}
+
+/// 为常驻守护进程或脱离重启辅助进程配置跨平台脱离会话组标志。
+fn configure_detached_daemon_command(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // 脱离父 SSH 会话与控制终端，避免 SSH 断连发送 SIGHUP 终止常驻 daemon
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        // 严禁与 DETACHED_PROCESS 组合：Win32 CreateProcess 文档规定 DETACHED_PROCESS 会忽略 CREATE_NO_WINDOW，
+        // 从而导致 release 桌面端拉起控制台程序时弹出黑色命令行窗口
+        cmd.creation_flags(zf_vault::proc::CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+fn open_daemon_log_pair(data_dir: &Path) -> Result<(PathBuf, fs::File, fs::File)> {
+    let log_path = daemon_log_path(data_dir);
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let log_file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("打开 daemon 日志文件 `{}` 失败", log_path.display()))?;
+    let log_err = log_file.try_clone()?;
+    Ok((log_path, log_file, log_err))
+}
+
+/// Windows 脱离重启辅助 PowerShell 脚本：
+/// - 使用原始字符串保留真实换行，避免行续接塌缩导致 PowerShell ParserError；
+/// - 通过环境变量传递路径并按 MSVC CommandLineToArgvW 规则转义引号与尾随反斜杠；
+/// - UseShellExecute = $false 且不开启 RedirectStandard* 时，.NET Framework 4.8 默认 bInheritHandles = true，
+///   子进程直接继承父进程以追加模式打开的 daemon.log stdout/stderr 句柄，避免 Start-Process 覆盖或无法共用同文件，
+///   同时设置 CreateNoWindow = $true 杜绝黑色命令行弹窗。
+#[cfg(any(windows, test))]
+const WINDOWS_RESTART_PS_SCRIPT: &str = r#"$pidNum = [int]$env:ZF_OLD_PID
+$p = Get-Process -Id $pidNum -ErrorAction SilentlyContinue
+if ($p) { try { $null = $p.WaitForExit(5000) } catch {} }
+function Quote-Arg([string]$s) {
+  if ($s -eq '') { return '""' }
+  if ($s -notmatch '[\s"]') { return $s }
+  $e = $s -replace '(\\*)"', '$1$1\"'
+  $e = $e -replace '(\\+)$', '$1$1'
+  return '"' + $e + '"'
+}
+$parts = @('daemon', 'start', '--foreground', '--data-dir', (Quote-Arg $env:ZF_DATA_DIR))
+if ($env:ZF_BUILTINS_ROOT) { $parts += @('--builtins-root', (Quote-Arg $env:ZF_BUILTINS_ROOT)) }
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = $env:ZF_TARGET_BIN
+$psi.Arguments = ($parts -join ' ')
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+[System.Diagnostics.Process]::Start($psi) | Out-Null
+"#;
+
+/// 在独立脱离会话中拉起辅助进程，等待旧 daemon 退出（最长 5 秒）后再启动新实例。
+fn spawn_daemon_restart_helper(
+    old_pid: u32,
+    target_bin: &Path,
+    data_dir: &Path,
+    builtins_root: Option<&Path>,
+) -> Result<()> {
+    let (_, log_file, log_err) = open_daemon_log_pair(data_dir)?;
+    let target_bin_str = target_bin.display().to_string();
+    let data_dir_str = data_dir.display().to_string();
+    let builtins_root_str = builtins_root.map(|p| p.display().to_string());
+
+    #[cfg(unix)]
+    let mut cmd = {
+        // 通过位置参数传递路径，杜绝 shell 字符串拼接注入；sleep 0.1 失败回退 1 秒时同步推进计数保持总等待约 5 秒
+        let script = r#"old_pid="$1"; shift; i=0; while [ "$i" -lt 50 ] && kill -0 "$old_pid" 2>/dev/null; do sleep 0.1 2>/dev/null || { sleep 1; i=$((i + 9)); }; i=$((i + 1)); done; exec "$@""#;
+        let mut c = zf_vault::proc::hidden_command("/bin/sh");
+        c.args([
+            "-c",
+            script,
+            "zf-daemon-restart",
+            &old_pid.to_string(),
+            &target_bin_str,
+            "daemon",
+            "start",
+            "--foreground",
+            "--data-dir",
+            &data_dir_str,
+        ]);
+        if let Some(br) = builtins_root_str.as_deref() {
+            c.args(["--builtins-root", br]);
+        }
+        c
+    };
+
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = zf_vault::proc::hidden_command("powershell.exe");
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            WINDOWS_RESTART_PS_SCRIPT,
+        ]);
+        c.env("ZF_OLD_PID", old_pid.to_string())
+            .env("ZF_TARGET_BIN", &target_bin_str)
+            .env("ZF_DATA_DIR", &data_dir_str);
+        if let Some(br) = builtins_root_str.as_deref() {
+            c.env("ZF_BUILTINS_ROOT", br);
+        } else {
+            c.env_remove("ZF_BUILTINS_ROOT");
+        }
+        c
+    };
+
+    configure_detached_daemon_command(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+    cmd.spawn().with_context(|| {
+        format!(
+            "拉起脱离会话的 daemon 重启辅助进程失败（bin={}）",
+            target_bin.display()
+        )
+    })?;
+    Ok(())
+}
+
 fn cleanup_daemon_files(data_dir: &Path, endpoint: &str) {
     let _ = fs::remove_file(daemon_pid_path(data_dir));
     let _ = fs::remove_file(daemon_info_path(data_dir));
@@ -85,6 +373,14 @@ fn cleanup_daemon_files(data_dir: &Path, endpoint: &str) {
     {
         let _ = endpoint;
     }
+}
+
+/// 延迟极短时间再广播关停信号，确保 RPC 响应帧先刷新回客户端后再退出 accept_loop。
+fn schedule_deferred_shutdown(shutdown_tx: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = shutdown_tx.send(true);
+    });
 }
 
 impl WorkbenchBackend {
@@ -197,6 +493,115 @@ impl WorkbenchBackend {
             }
         });
     }
+
+    /// 读取 `$ZF_HOME/logs/daemon.log` 末尾最多 `tail_lines` 行（上限 2000 行，文件不存在返回空列表）。
+    pub fn svc_daemon_logs(&self, tail_lines: usize) -> Result<DaemonLogsDto, String> {
+        let log_file = daemon_log_path(&self.data_dir);
+        let log_path = log_file.display().to_string();
+        if !log_file.is_file() {
+            return Ok(DaemonLogsDto {
+                log_path,
+                lines: Vec::new(),
+                truncated: false,
+            });
+        }
+
+        let limit = tail_lines.min(MAX_DAEMON_LOG_TAIL_LINES);
+        let mut file = fs::File::open(&log_file)
+            .map_err(|e| format!("打开 daemon 日志失败（{}）: {e}", log_file.display()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("读取 daemon 日志元信息失败（{}）: {e}", log_file.display()))?
+            .len();
+
+        let mut truncated_by_bytes = false;
+        let mut buf = Vec::new();
+        if file_len > MAX_DAEMON_LOG_READ_BYTES {
+            truncated_by_bytes = true;
+            file.seek(SeekFrom::End(-(MAX_DAEMON_LOG_READ_BYTES as i64)))
+                .map_err(|e| format!("定位 daemon 日志尾部失败（{}）: {e}", log_file.display()))?;
+        }
+        file.read_to_end(&mut buf)
+            .map_err(|e| format!("读取 daemon 日志失败（{}）: {e}", log_file.display()))?;
+
+        let content = String::from_utf8_lossy(&buf);
+        let mut all_lines: Vec<String> = content.lines().map(str::to_string).collect();
+        // 按字节截断时丢弃首条可能被切半的残行
+        if truncated_by_bytes && !all_lines.is_empty() {
+            all_lines.remove(0);
+        }
+
+        let truncated = truncated_by_bytes || all_lines.len() > limit;
+        let start = all_lines.len().saturating_sub(limit);
+        let lines = all_lines[start..].to_vec();
+
+        Ok(DaemonLogsDto {
+            log_path,
+            lines,
+            truncated,
+        })
+    }
+
+    /// 停止当前独立运行的 `zf daemon`（延后 60ms 向 `shutdown_tx` 发送关停信号，确保响应帧先送达客户端）。
+    pub async fn svc_daemon_stop(&self) -> Result<serde_json::Value, String> {
+        let Some((_, shutdown_tx)) = self.daemon_runtime_handle().await else {
+            return Err("当前实例不是独立运行的 zf daemon".to_string());
+        };
+        schedule_deferred_shutdown(shutdown_tx);
+        Ok(serde_json::json!({ "stopping": true }))
+    }
+
+    /// 在独立脱离进程中排队启动新 `zf daemon`（等待旧 PID 释放 IPC 后接管），随后延迟触发当前实例优雅退出。
+    pub async fn svc_daemon_restart(
+        &self,
+        binary_path: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let Some((old_pid, shutdown_tx)) = self.daemon_runtime_handle().await else {
+            return Err("当前实例不是独立运行的 zf daemon".to_string());
+        };
+
+        let target_bin = match binary_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => {
+                let raw_path = PathBuf::from(explicit);
+                let canonical = fs::canonicalize(&raw_path)
+                    .map_err(|_| format!("指定的重启二进制不存在：{}", raw_path.display()))?;
+                let meta = fs::metadata(&canonical).map_err(|e| {
+                    format!("读取重启二进制元信息失败（{}）: {e}", canonical.display())
+                })?;
+                if !meta.is_file() {
+                    return Err(format!(
+                        "指定的重启二进制不是普通文件：{}",
+                        canonical.display()
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o111 == 0 {
+                        return Err(format!(
+                            "指定的重启二进制缺少可执行权限：{}",
+                            canonical.display()
+                        ));
+                    }
+                }
+                canonical
+            }
+            None => resolve_daemon_binary().map_err(|e| e.to_string())?,
+        };
+
+        let builtins_opt = self.builtins_root.is_dir().then_some(self.builtins_root.as_path());
+        spawn_daemon_restart_helper(old_pid, &target_bin, &self.data_dir, builtins_opt)
+            .map_err(|e| e.to_string())?;
+
+        // 辅助进程已在独立会话中等待旧进程退出，延后 60ms 触发退出以确保响应帧完整返回
+        schedule_deferred_shutdown(shutdown_tx);
+
+        Ok(serde_json::json!({
+            "restarting": true,
+            "old_pid": old_pid,
+            "binary_path": target_bin.display().to_string(),
+        }))
+    }
 }
 
 /// 在当前任务中启动单例 `zf daemon` 主循环并阻塞直至收到优雅关停信号。
@@ -238,6 +643,9 @@ pub async fn run_daemon(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     backend.start_bot_services(true, shutdown_rx.clone()).await;
+    if let Err(e) = backend.start_remote_listener_if_enabled().await {
+        eprintln!("[zf-daemon] 启动远程 WSS 监听器失败: {e}");
+    }
 
     let connected_clients = Arc::new(AtomicUsize::new(0));
 
@@ -562,16 +970,7 @@ pub async fn spawn_daemon_background(
 
     let zf_bin = resolve_daemon_binary()?;
 
-    let log_path = daemon_log_path(data_dir);
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let log_file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .with_context(|| format!("打开 daemon 日志文件 `{}` 失败", log_path.display()))?;
-    let log_err = log_file.try_clone()?;
+    let (log_path, log_file, log_err) = open_daemon_log_pair(data_dir)?;
 
     let mut cmd = zf_vault::proc::hidden_command(&zf_bin.to_string_lossy());
     cmd.args([
@@ -584,6 +983,7 @@ pub async fn spawn_daemon_background(
     if let Some(br) = builtins_root {
         cmd.args(["--builtins-root", &br.display().to_string()]);
     }
+    configure_detached_daemon_command(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
@@ -1060,5 +1460,422 @@ mod tests {
             None => std::env::remove_var("ZF_BIN"),
         }
         assert_eq!(resolved, fake_zf);
+    }
+
+    #[tokio::test]
+    async fn daemon_logs_returns_tail_and_marks_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("home");
+        let builtins = crate::assets::resolve_or_materialize_builtins_root(&data_dir).unwrap();
+        let backend = WorkbenchBackend::boot(data_dir.clone(), builtins)
+            .await
+            .unwrap();
+
+        let log_file = daemon_log_path(&data_dir);
+        std::fs::create_dir_all(log_file.parent().unwrap()).unwrap();
+        let lines: Vec<String> = (1..=30).map(|i| format!("line-{i}")).collect();
+        std::fs::write(&log_file, lines.join("\n")).unwrap();
+
+        let dto = backend.svc_daemon_logs(5).unwrap();
+        assert!(dto.truncated);
+        assert_eq!(
+            dto.lines,
+            vec!["line-26", "line-27", "line-28", "line-29", "line-30"]
+        );
+
+        let all = backend.svc_daemon_logs(100).unwrap();
+        assert!(!all.truncated);
+        assert_eq!(all.lines.len(), 30);
+        backend.shutdown_shared().await;
+    }
+
+    #[tokio::test]
+    async fn pty_list_returns_active_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("home");
+        let builtins = crate::assets::resolve_or_materialize_builtins_root(&data_dir).unwrap();
+        let backend = WorkbenchBackend::boot(data_dir, builtins).await.unwrap();
+        assert!(backend.svc_pty_list().await.is_empty());
+        backend.shutdown_shared().await;
+    }
+
+    #[tokio::test]
+    async fn daemon_logs_handles_missing_file_and_caps_at_2000() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("home");
+        let builtins = crate::assets::resolve_or_materialize_builtins_root(&data_dir).unwrap();
+        let backend = WorkbenchBackend::boot(data_dir.clone(), builtins)
+            .await
+            .unwrap();
+
+        // 文件不存在时返回空列表且不标记截断
+        let empty = backend.svc_daemon_logs(50).unwrap();
+        assert!(empty.lines.is_empty());
+        assert!(!empty.truncated);
+
+        // 超过 2000 行时严格截断到最后 2000 行
+        let log_file = daemon_log_path(&data_dir);
+        fs::create_dir_all(log_file.parent().unwrap()).unwrap();
+        let lines: Vec<String> = (1..=2050).map(|i| format!("entry-{i}")).collect();
+        fs::write(&log_file, lines.join("\n")).unwrap();
+
+        let capped = backend.svc_daemon_logs(5000).unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.lines.len(), 2000);
+        assert_eq!(capped.lines.first().map(String::as_str), Some("entry-51"));
+        assert_eq!(capped.lines.last().map(String::as_str), Some("entry-2050"));
+
+        backend.shutdown_shared().await;
+    }
+
+    #[tokio::test]
+    async fn pty_list_and_daemon_ops_rpc_roundtrip() {
+        use crate::protocol::dispatch_rpc;
+
+        assert_eq!(PROTOCOL_VERSION, 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("home");
+        let work_dir = dir.path().join("proj");
+        fs::create_dir_all(&work_dir).unwrap();
+        let builtins = crate::assets::resolve_or_materialize_builtins_root(&data_dir).unwrap();
+        let backend = WorkbenchBackend::boot(data_dir.clone(), builtins)
+            .await
+            .unwrap();
+
+        // 非 daemon 模式下 stop / restart 返回明确错误文案
+        let stop_err = dispatch_rpc(&backend, "daemon_stop", serde_json::Value::Null)
+            .await
+            .unwrap_err();
+        assert_eq!(stop_err, "当前实例不是独立运行的 zf daemon");
+        let restart_err = dispatch_rpc(&backend, "daemon_restart", serde_json::Value::Null)
+            .await
+            .unwrap_err();
+        assert_eq!(restart_err, "当前实例不是独立运行的 zf daemon");
+
+        // 通过 daemon_logs RPC 验证缺省参数调用
+        let logs_val = dispatch_rpc(&backend, "daemon_logs", serde_json::Value::Null)
+            .await
+            .unwrap();
+        let logs_dto: DaemonLogsDto = serde_json::from_value(logs_val).unwrap();
+        assert!(logs_dto.lines.is_empty());
+
+        // 打开 PTY 后 pty_list 与 daemon_status.active_ptys 均应反映活跃会话
+        let _opened = backend
+            .svc_pty_open("s-test-1", &work_dir.display().to_string(), 80, 24)
+            .await
+            .unwrap();
+        let list_val = dispatch_rpc(&backend, "pty_list", serde_json::json!({}))
+            .await
+            .unwrap();
+        let items: Vec<crate::terminal::PtySessionSummaryDto> =
+            serde_json::from_value(list_val).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].session_id, "s-test-1");
+        assert!(items[0].alive);
+
+        let st = backend.daemon_status_dto().await;
+        assert_eq!(st.active_ptys, 1);
+        assert_eq!(st.protocol, 2);
+
+        backend.svc_pty_close("s-test-1").await.unwrap();
+        assert!(backend.svc_pty_list().await.is_empty());
+
+        backend.shutdown_shared().await;
+    }
+
+    #[cfg(unix)]
+    fn dead_child_pid() -> u32 {
+        let mut child = zf_vault::proc::hidden_command("/bin/sh")
+            .args(["-c", "true"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+        let _ = child.wait().expect("wait short-lived child");
+        pid
+    }
+
+    #[tokio::test]
+    async fn daemon_stop_and_restart_trigger_shutdown_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("home");
+        let builtins = crate::assets::resolve_or_materialize_builtins_root(&data_dir).unwrap();
+        let backend = WorkbenchBackend::boot(data_dir.clone(), builtins)
+            .await
+            .unwrap();
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        backend
+            .attach_daemon_runtime(DaemonRuntimeState {
+                info: DaemonInfo {
+                    pid: std::process::id(),
+                    protocol: PROTOCOL_VERSION,
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    data_dir: data_dir.display().to_string(),
+                    endpoint: daemon_socket_endpoint(&data_dir),
+                    started_at: Utc::now().to_rfc3339(),
+                    os: std::env::consts::OS.to_string(),
+                    arch: std::env::consts::ARCH.to_string(),
+                },
+                shutdown_tx,
+                connected_clients: Arc::new(AtomicUsize::new(1)),
+            })
+            .await;
+
+        let missing_err = backend
+            .svc_daemon_restart(Some(
+                &dir.path().join("no-such-zf").display().to_string(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(missing_err.contains("不存在"));
+        assert!(!*shutdown_rx.borrow());
+
+        // 目录路径不能作为重启二进制
+        let dir_err = backend
+            .svc_daemon_restart(Some(&dir.path().display().to_string()))
+            .await
+            .unwrap_err();
+        assert!(dir_err.contains("不是普通文件"));
+        assert!(!*shutdown_rx.borrow());
+
+        // Unix 下无可执行权限的普通文件必须被拒绝且不触发关停
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = dir.path().join("not-exec-zf");
+            fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+            let perm_err = backend
+                .svc_daemon_restart(Some(&non_exec.display().to_string()))
+                .await
+                .unwrap_err();
+            assert!(perm_err.contains("可执行权限"));
+            assert!(!*shutdown_rx.borrow());
+        }
+
+        // svc_daemon_stop 应先返回响应，延迟 ~60ms 后才触发 shutdown_tx
+        let stop_res = backend.svc_daemon_stop().await.unwrap();
+        assert_eq!(stop_res, serde_json::json!({ "stopping": true }));
+        assert!(!*shutdown_rx.borrow(), "关停信号应延后发送以免抢跑 RPC 响应帧");
+        tokio::time::timeout(Duration::from_secs(2), shutdown_rx.changed())
+            .await
+            .expect("shutdown_tx 应在短延迟后触发")
+            .unwrap();
+        assert!(*shutdown_rx.borrow());
+
+        backend.shutdown_shared().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_restart_spawns_detached_helper_and_signals_shutdown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("home");
+        let builtins = crate::assets::resolve_or_materialize_builtins_root(&data_dir).unwrap();
+        let backend = WorkbenchBackend::boot(data_dir.clone(), builtins)
+            .await
+            .unwrap();
+
+        let marker = dir.path().join("restarted.args");
+        let marker_tmp = dir.path().join("restarted.args.tmp");
+        let fake_bin = dir.path().join("fake-zf.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+sid=\"\"\n\
+if command -v python3 >/dev/null 2>&1; then\n\
+  sid=$(python3 -c 'import os; print(os.getsid(0))' 2>/dev/null)\n\
+fi\n\
+if [ -z \"$sid\" ]; then\n\
+  sid=$(ps -o sid= -p $$ 2>/dev/null | grep -E '^[[:space:]]*[0-9]+[[:space:]]*$' | tr -d ' ')\n\
+fi\n\
+{{ printf 'SID=%s\\n' \"$sid\"; printf '%s\\n' \"$@\"; }} > \"{}\" && mv \"{}\" \"{}\"\n",
+            marker_tmp.display(),
+            marker_tmp.display(),
+            marker.display(),
+        );
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let canonical_fake_bin = fs::canonicalize(&fake_bin).unwrap();
+        let dead_pid = dead_child_pid();
+
+        // 传入刚退出的真实子进程 PID，使脱离辅助进程立即拉起桩脚本而无需空等 5 秒
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        backend
+            .attach_daemon_runtime(DaemonRuntimeState {
+                info: DaemonInfo {
+                    pid: dead_pid,
+                    protocol: PROTOCOL_VERSION,
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    data_dir: data_dir.display().to_string(),
+                    endpoint: daemon_socket_endpoint(&data_dir),
+                    started_at: Utc::now().to_rfc3339(),
+                    os: std::env::consts::OS.to_string(),
+                    arch: std::env::consts::ARCH.to_string(),
+                },
+                shutdown_tx,
+                connected_clients: Arc::new(AtomicUsize::new(0)),
+            })
+            .await;
+
+        let res = backend
+            .svc_daemon_restart(Some(&fake_bin.display().to_string()))
+            .await
+            .unwrap();
+        assert_eq!(res["restarting"], serde_json::json!(true));
+        assert_eq!(res["old_pid"], serde_json::json!(dead_pid));
+        assert_eq!(
+            res["binary_path"],
+            serde_json::json!(canonical_fake_bin.display().to_string())
+        );
+        assert!(!*shutdown_rx.borrow(), "关停信号应延后发送以免抢跑 RPC 响应帧");
+        tokio::time::timeout(Duration::from_secs(2), shutdown_rx.changed())
+            .await
+            .expect("shutdown_tx 应在短延迟后触发")
+            .unwrap();
+        assert!(*shutdown_rx.borrow());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let recorded = fs::read_to_string(&marker).expect("重启辅助进程应原子写入标记文件");
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert!(lines.len() >= 6, "标记内容不足: {lines:?}");
+        if let Some(helper_sid) = lines[0]
+            .strip_prefix("SID=")
+            .and_then(|s| s.parse::<i32>().ok())
+        {
+            let parent_sid = unsafe { libc::getsid(0) };
+            assert_ne!(
+                helper_sid, parent_sid,
+                "重启辅助进程应通过 setsid 拥有独立会话 ID"
+            );
+        }
+        assert_eq!(
+            &lines[1..6],
+            &[
+                "daemon",
+                "start",
+                "--foreground",
+                "--data-dir",
+                &data_dir.display().to_string()
+            ]
+        );
+
+        backend.shutdown_shared().await;
+    }
+
+    #[tokio::test]
+    async fn daemon_stop_rpc_flushes_response_before_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("daemon_stop_home");
+
+        let d_dir = data_dir.clone();
+        let srv_task = tokio::spawn(async move {
+            run_daemon(d_dir, None).await.unwrap();
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if probe_status(&data_dir).await.is_some() {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("daemon 未在 30s 内就绪");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let mut client = DaemonClient::connect(&data_dir).await.unwrap();
+        let res = client
+            .call("daemon_stop", serde_json::json!({}))
+            .await
+            .expect("daemon_stop RPC 应在进程退出前完整返回响应");
+        assert_eq!(res, serde_json::json!({ "stopping": true }));
+        drop(client);
+
+        tokio::time::timeout(Duration::from_secs(10), srv_task)
+            .await
+            .expect("daemon 应在收到 daemon_stop 后 10s 内优雅退出")
+            .unwrap();
+        assert!(!daemon_pid_path(&data_dir).exists());
+        assert!(!daemon_info_path(&data_dir).exists());
+    }
+
+    #[test]
+    fn windows_restart_ps_script_is_well_formed() {
+        let script = WINDOWS_RESTART_PS_SCRIPT;
+        let open_braces = script.chars().filter(|&c| c == '{').count();
+        let close_braces = script.chars().filter(|&c| c == '}').count();
+        assert_eq!(open_braces, close_braces, "PowerShell 脚本花括号必须成对");
+        let single_quotes = script.chars().filter(|&c| c == '\'').count();
+        assert_eq!(single_quotes % 2, 0, "PowerShell 脚本单引号必须成对");
+
+        // 确保每条语句独立成行，不存在行续接塌缩导致的 `} if` / `} $` 语法错误
+        assert!(script.lines().count() >= 15);
+        assert!(!script.contains("} if"), "不得将相邻语句塌缩为无分号单行");
+        assert!(!script.contains("} $"), "不得将相邻语句塌缩为无分号单行");
+        assert!(script.lines().any(|l| l.trim() == "if ($s -eq '') { return '\"\"' }"));
+        assert!(script.lines().any(|l| l.trim() == "if ($s -notmatch '[\\s\"]') { return $s }"));
+        assert!(script.lines().any(|l| l.trim() == "$e = $s -replace '(\\\\*)\"', '$1$1\\\"'"));
+        assert!(script.lines().any(|l| l.trim() == "$e = $e -replace '(\\\\+)$', '$1$1'"));
+        assert!(script.contains("WaitForExit(5000)"));
+        assert!(script.contains("$psi.UseShellExecute = $false"));
+        assert!(script.contains("$psi.CreateNoWindow = $true"));
+        assert!(script.contains("Quote-Arg $env:ZF_DATA_DIR"));
+        assert!(script.contains("Quote-Arg $env:ZF_BUILTINS_ROOT"));
+    }
+
+    #[test]
+    fn server_info_json_for_reports_attach_backup_and_daemon_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // 裸相对路径（不存在）不应 panic 或误报
+        assert!(!prev_backup_exists_for(Path::new("nonexistent-zf-bin")));
+
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_zf = bin_dir.join("zf");
+        fs::write(&fake_zf, b"bin").unwrap();
+        assert!(!prev_backup_exists_for(&fake_zf));
+        fs::write(bin_dir.join("zf.prev"), b"prev").unwrap();
+        assert!(prev_backup_exists_for(&fake_zf));
+
+        // 无 daemon.pid 时判定为未运行
+        let cold = crate::server::server_info_json_for(Some(&data_dir));
+        assert_eq!(cold["protocol"], serde_json::json!(2));
+        assert_eq!(cold["supports_attach"], serde_json::json!(true));
+        assert_eq!(cold["daemon_running"], serde_json::json!(false));
+        assert!(cold["daemon_pid"].is_null());
+        assert!(cold.get("binary_path").is_some());
+        assert!(cold.get("has_prev_backup").is_some());
+
+        // 伪造存活 PID + socket 存在态时判定为运行中
+        let self_pid = std::process::id();
+        fs::write(daemon_pid_path(&data_dir), format!("{self_pid}\n")).unwrap();
+        let endpoint = daemon_socket_endpoint(&data_dir);
+        #[cfg(unix)]
+        {
+            fs::write(&endpoint, b"").unwrap();
+            let hot = crate::server::server_info_json_for(Some(&data_dir));
+            assert_eq!(hot["daemon_running"], serde_json::json!(true));
+            assert_eq!(hot["daemon_pid"], serde_json::json!(self_pid));
+
+            // 使用真实已退出的子进程 PID，确保不会误报为运行中
+            let dead_pid = dead_child_pid();
+            fs::write(daemon_pid_path(&data_dir), format!("{dead_pid}\n")).unwrap();
+            let stale = crate::server::server_info_json_for(Some(&data_dir));
+            assert_eq!(stale["daemon_running"], serde_json::json!(false));
+            assert!(stale["daemon_pid"].is_null());
+        }
+        #[cfg(windows)]
+        {
+            let _ = endpoint;
+        }
     }
 }

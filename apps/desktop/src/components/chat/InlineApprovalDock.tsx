@@ -16,12 +16,14 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../../api";
-import type {
-  ApprovalKind,
-  ApprovalRecord,
-  ApprovalVerdict,
-  DraftInlineComment,
-  InlineCommentThread,
+import {
+  LOCAL_HOST_ID,
+  type ApprovalKind,
+  type ApprovalRecord,
+  type ApprovalVerdict,
+  type DraftInlineComment,
+  type HostId,
+  type InlineCommentThread,
 } from "../../types";
 import {
   AskQuestionPanel,
@@ -31,6 +33,8 @@ import { GerritArtifactReviewer } from "../review/GerritArtifactReviewer";
 import { Button, Card, Input, Modal } from "../ui";
 
 interface Props {
+  /** 所属主机 ID（默认 `"local"`，远端严格走 `api.forHost(hostId)`） */
+  hostId?: HostId;
   workspaceId: string;
   approvals: ApprovalRecord[];
   onResolved: () => Promise<void>;
@@ -52,6 +56,7 @@ const KIND_META: Record<ApprovalKind, { label: string; tone: "accent" | "warn" |
 };
 
 export function InlineApprovalDock({
+  hostId = LOCAL_HOST_ID,
   workspaceId,
   approvals,
   onResolved,
@@ -93,6 +98,8 @@ export function InlineApprovalDock({
   }, [active?.approval_id]);
 
   // 打开增强评审弹窗时并行加载原文、Diff 与评审线程
+  const activeArtifactKey =
+    active?.payload.kind === "artifact_review" ? active.payload.artifact_key : "";
   useEffect(() => {
     if (!reviewModalOpen || !active || active.payload.kind !== "artifact_review") return;
     let cancelled = false;
@@ -102,10 +109,11 @@ export function InlineApprovalDock({
     setModalFromVer(fv);
     setModalToVer(tv);
     setModalLoading(true);
+    const hostApi = api.forHost(hostId);
     void Promise.all([
-      api.getArtifactPreview(workspaceId, active.flow_id, p.artifact_key, tv).catch(() => null),
-      api.getArtifactDiff(workspaceId, active.flow_id, p.artifact_key, fv, tv).catch(() => ""),
-      api.listReviewThreads(active.flow_id, p.artifact_key).catch(() => [] as InlineCommentThread[]),
+      hostApi.getArtifactPreview(workspaceId, active.flow_id, p.artifact_key, tv).catch(() => null),
+      hostApi.getArtifactDiff(workspaceId, active.flow_id, p.artifact_key, fv, tv).catch(() => ""),
+      hostApi.listReviewThreads(active.flow_id, p.artifact_key).catch(() => [] as InlineCommentThread[]),
     ]).then(([preview, diff, threadList]) => {
       if (cancelled) return;
       setModalContent(preview && preview.encoding === "utf8" ? preview.content : "");
@@ -118,18 +126,18 @@ export function InlineApprovalDock({
     return () => {
       cancelled = true;
     };
-  }, [reviewModalOpen, active?.approval_id, workspaceId]);
+  }, [hostId, reviewModalOpen, active?.approval_id, active?.flow_id, active?.payload.kind, workspaceId]);
 
   // 快捷审批条与增强评审弹窗共享同一份批注线程，提前加载未核销 Blocker 状态
   useEffect(() => {
-    if (!active || active.payload.kind !== "artifact_review") {
+    if (!active || active.payload.kind !== "artifact_review" || !activeArtifactKey) {
       setModalThreads([]);
       return;
     }
     let cancelled = false;
-    const artifactKey = active.payload.artifact_key;
     void api
-      .listReviewThreads(active.flow_id, artifactKey)
+      .forHost(hostId)
+      .listReviewThreads(active.flow_id, activeArtifactKey)
       .then((threadList) => {
         if (!cancelled) setModalThreads(threadList);
       })
@@ -139,7 +147,7 @@ export function InlineApprovalDock({
     return () => {
       cancelled = true;
     };
-  }, [active?.approval_id, active?.flow_id, active?.payload.kind]);
+  }, [hostId, active?.approval_id, active?.flow_id, active?.payload.kind, activeArtifactKey]);
 
   const openBlockerCount = modalThreads.filter(
     (t) => t.status === "open" && t.severity === "blocker"
@@ -155,10 +163,11 @@ export function InlineApprovalDock({
     setModalToVer(tv);
     setModalLoading(true);
     try {
+      const hostApi = api.forHost(hostId);
       const [d, preview] = await Promise.all([
-        api.getArtifactDiff(workspaceId, active.flow_id, key, fv, tv).catch(() => ""),
+        hostApi.getArtifactDiff(workspaceId, active.flow_id, key, fv, tv).catch(() => ""),
         tv !== prevTo
-          ? api.getArtifactPreview(workspaceId, active.flow_id, key, tv).catch(() => null)
+          ? hostApi.getArtifactPreview(workspaceId, active.flow_id, key, tv).catch(() => null)
           : Promise.resolve(null),
       ]);
       setModalDiff(d);
@@ -186,7 +195,7 @@ export function InlineApprovalDock({
       if (onSubmitVerdict) {
         await onSubmitVerdict(active.approval_id, verdict);
       } else {
-        await api.submitApproval(workspaceId, active.approval_id, verdict);
+        await api.forHost(hostId).submitApproval(workspaceId, active.approval_id, verdict);
       }
       await onResolved();
       return true;
@@ -208,7 +217,7 @@ export function InlineApprovalDock({
     if (diffText === null) {
       const p = active.payload;
       try {
-        const txt = await api.getArtifactDiff(
+        const txt = await api.forHost(hostId).getArtifactDiff(
           workspaceId,
           active.flow_id,
           p.artifact_key,
@@ -700,8 +709,9 @@ export function InlineApprovalDock({
               }
               onResolveThread={async (threadId) => {
                 if (active.payload.kind !== "artifact_review") return;
-                await api.resolveReviewThread(workspaceId, active.flow_id, threadId);
-                const updated = await api.listReviewThreads(
+                const hostApi = api.forHost(hostId);
+                await hostApi.resolveReviewThread(workspaceId, active.flow_id, threadId);
+                const updated = await hostApi.listReviewThreads(
                   active.flow_id,
                   active.payload.artifact_key
                 );
@@ -709,8 +719,9 @@ export function InlineApprovalDock({
               }}
               onReopenThread={async (threadId) => {
                 if (active.payload.kind !== "artifact_review") return;
-                await api.reopenReviewThread(workspaceId, active.flow_id, threadId);
-                const updated = await api.listReviewThreads(
+                const hostApi = api.forHost(hostId);
+                await hostApi.reopenReviewThread(workspaceId, active.flow_id, threadId);
+                const updated = await hostApi.listReviewThreads(
                   active.flow_id,
                   active.payload.artifact_key
                 );
@@ -718,8 +729,9 @@ export function InlineApprovalDock({
               }}
               onReplyThread={async (threadId, body) => {
                 if (active.payload.kind !== "artifact_review") return;
-                await api.replyReviewThread(workspaceId, active.flow_id, threadId, body);
-                const updated = await api.listReviewThreads(
+                const hostApi = api.forHost(hostId);
+                await hostApi.replyReviewThread(workspaceId, active.flow_id, threadId, body);
+                const updated = await hostApi.listReviewThreads(
                   active.flow_id,
                   active.payload.artifact_key
                 );

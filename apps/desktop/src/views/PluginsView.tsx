@@ -3,8 +3,6 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   ArrowUpRight,
-  Check,
-  Copy,
   FolderOpen,
   Layers,
   Lock,
@@ -20,7 +18,12 @@ import {
   SlidersHorizontal,
   Trash2,
 } from "lucide-react";
-import { api, isTauriEnv, subscribeTauriEvent } from "../api";
+import { api, isTauriEnv } from "../api";
+import { PluginBundleModal } from "../components/plugins/PluginBundleModal";
+import {
+  HostScopeBar,
+  RemoteHostOfflineState,
+} from "../components/remote/HostScopeBar";
 import {
   Badge,
   Button,
@@ -34,18 +37,27 @@ import {
   Modal,
   NoticeBanner,
   PageHeader,
+  Panel,
+  PanelBody,
   SegmentedControl,
   Select,
   SwitchRow,
-  Textarea,
   toast,
   type BadgeVariant,
 } from "../components/ui";
 import { useI18n } from "../i18n";
+import {
+  LOCAL_HOST_ID,
+  makeDisconnectedHostStatus,
+  setHostRuntimesCache,
+  subscribeHostEvent,
+  useHostStore,
+} from "../stores/hostStore";
 import type {
   BundleApplyOutcome,
   BundlePluginApplyStatus,
   ExportPluginBundleResult,
+  HostId,
   InstallPluginResponse,
   PluginConfigView,
   PluginDescriptor,
@@ -61,6 +73,10 @@ interface Props {
   onRuntimeConfigsUpdated?: (next: RuntimeView[]) => void;
   onOpenAssetPackages?: () => void;
   isRemote?: boolean;
+  /** 可选：受控作用域主机 ID（缺省时由页内 `HostScopeBar` 自主管理）。 */
+  hostId?: HostId;
+  /** 可选：作用域主机切换回调。 */
+  onHostChange?: (hostId: HostId) => void;
 }
 
 interface PendingPermissionApproval {
@@ -241,8 +257,26 @@ export function PluginsView({
   onRuntimeConfigsUpdated,
   onOpenAssetPackages,
   isRemote = false,
+  hostId: controlledHostId,
+  onHostChange,
 }: Props) {
   const { t } = useI18n();
+  const { statuses } = useHostStore();
+  const [innerHostId, setInnerHostId] = useState<HostId>(LOCAL_HOST_ID);
+  const activeHostId = controlledHostId ?? innerHostId;
+  const isLocalScope = activeHostId === LOCAL_HOST_ID;
+  const activeHostStatus = !isLocalScope
+    ? statuses[activeHostId] ?? makeDisconnectedHostStatus(activeHostId)
+    : null;
+  const isTargetOffline = Boolean(!isLocalScope && activeHostStatus?.phase !== "connected");
+  const isRemoteScope = isRemote || !isLocalScope;
+  const hostReqSeqRef = useRef(0);
+  const activeHostIdRef = useRef<HostId>(activeHostId);
+  activeHostIdRef.current = activeHostId;
+
+  const [remotePlugins, setRemotePlugins] = useState<PluginDescriptor[]>([]);
+  const effectivePlugins = isLocalScope ? plugins : remotePlugins;
+
   const [filter, setFilter] = useState("all");
   const [loading, setLoading] = useState(false);
   const [busyPlugin, setBusyPlugin] = useState<string | null>(null);
@@ -314,9 +348,54 @@ export function PluginsView({
     };
   }, []);
 
+  const applyPluginsUpdate = useCallback(
+    (targetHostId: HostId, next: PluginDescriptor[]) => {
+      if (targetHostId === LOCAL_HOST_ID) {
+        onUpdated(next);
+        return;
+      }
+      if (activeHostIdRef.current === targetHostId) {
+        setRemotePlugins(next);
+      }
+    },
+    [onUpdated]
+  );
+
+  const handleSelectHost = useCallback(
+    (nextHostId: HostId) => {
+      if (controlledHostId === undefined) {
+        setInnerHostId(nextHostId);
+      }
+      onHostChange?.(nextHostId);
+      // 切机时关闭旧主机相关浮层，避免误操作另一台主机的插件配置
+      detailReqSeqRef.current += 1;
+      setDetailPlugin(null);
+      setConfigView(null);
+      setConfigError(null);
+      setFormValues({});
+      setSecretInputs({});
+      setInstallModalOpen(false);
+      setPendingPermission(null);
+      setPendingCargo(null);
+      setConfirmRemove(null);
+      setBundleModalOpen(false);
+      setApplyOutcome(null);
+      setSavedBundles([]);
+      setExportedBundle(null);
+    },
+    [controlledHostId, onHostChange]
+  );
+
   const loadExtensions = useCallback(async () => {
+    const targetHostId = activeHostId;
+    const seq = hostReqSeqRef.current;
+    if (isTargetOffline) {
+      setExtensionsMap({});
+      return;
+    }
     try {
-      const snaps = await api.listPluginExtensions();
+      const snaps = await api.forHost(targetHostId).listPluginExtensions();
+      if (activeHostIdRef.current !== targetHostId || seq !== hostReqSeqRef.current) return;
       const map: Record<string, PluginExtensionSnapshot> = {};
       for (const snap of snaps) {
         map[snap.plugin_name] = snap;
@@ -325,12 +404,20 @@ export function PluginsView({
     } catch {
       // 忽略扩展清单查询的次要失败，避免阻塞插件列表展示
     }
-  }, []);
+  }, [activeHostId, isTargetOffline]);
 
   const loadSavedBundles = useCallback(async () => {
+    if (isTargetOffline) {
+      setSavedBundles([]);
+      setBundlesLoading(false);
+      return;
+    }
+    const targetHostId = activeHostId;
+    const seq = hostReqSeqRef.current;
     setBundlesLoading(true);
     try {
-      const list = await api.listPluginBundles();
+      const list = await api.forHost(targetHostId).listPluginBundles();
+      if (activeHostIdRef.current !== targetHostId || seq !== hostReqSeqRef.current) return;
       setSavedBundles(list);
       setProfileSelections((prev) => {
         const next: Record<string, string> = { ...prev };
@@ -340,49 +427,111 @@ export function PluginsView({
         return next;
       });
     } catch (e) {
+      if (activeHostIdRef.current !== targetHostId || seq !== hostReqSeqRef.current) return;
       toast.err(String(e));
     } finally {
-      setBundlesLoading(false);
+      if (activeHostIdRef.current === targetHostId && seq === hostReqSeqRef.current) {
+        setBundlesLoading(false);
+      }
     }
-  }, []);
+  }, [activeHostId, isTargetOffline]);
 
   useEffect(() => {
+    const seq = ++hostReqSeqRef.current;
     let cancelled = false;
-    api
+    setExtensionsMap({});
+    // 切换主机或在线状态变化时（含外部受控切换），统一失效详情请求、关闭旧浮层并复位操作态
+    detailReqSeqRef.current += 1;
+    setDetailPlugin(null);
+    setConfigView(null);
+    setConfigError(null);
+    setFormValues({});
+    setSecretInputs({});
+    setConfigLoading(false);
+    setInstallModalOpen(false);
+    setPendingPermission(null);
+    setPendingCargo(null);
+    setConfirmRemove(null);
+    setBundleModalOpen(false);
+    setApplyOutcome(null);
+    setSavedBundles([]);
+    setExportedBundle(null);
+    setBusyPlugin(null);
+    setVerifyingLock(false);
+    setInstalling(false);
+    setSavingConfig(false);
+    setApplyingBundle(false);
+    setExportingBundle(false);
+    setSwitchingBundleId(null);
+    if (isTargetOffline) {
+      setRemotePlugins([]);
+      setPolicyStatus(null);
+      setPolicyLoading(false);
+      setLoading(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setPolicyLoading(true);
+    const hostApi = api.forHost(activeHostId);
+    if (!isLocalScope) {
+      setRemotePlugins([]);
+      setLoading(true);
+      void hostApi
+        .listPlugins()
+        .then((list) => {
+          if (!cancelled && activeHostIdRef.current === activeHostId && seq === hostReqSeqRef.current) {
+            setRemotePlugins(list);
+          }
+        })
+        .catch((e) => {
+          if (!cancelled && activeHostIdRef.current === activeHostId && seq === hostReqSeqRef.current) {
+            toast.err(`读取远端插件失败：${String(e)}`);
+          }
+        })
+        .finally(() => {
+          if (!cancelled && activeHostIdRef.current === activeHostId && seq === hostReqSeqRef.current) {
+            setLoading(false);
+          }
+        });
+    } else {
+      setLoading(false);
+    }
+
+    hostApi
       .getSecurityPolicyStatus()
       .then((status) => {
-        if (!cancelled) {
+        if (!cancelled && activeHostIdRef.current === activeHostId && seq === hostReqSeqRef.current) {
           setPolicyStatus(status);
           setPolicyLoading(false);
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!cancelled && activeHostIdRef.current === activeHostId && seq === hostReqSeqRef.current) {
           setPolicyStatus(null);
           setPolicyLoading(false);
         }
       });
     void loadExtensions();
-    let unlisten: (() => void) | null = null;
-    void subscribeTauriEvent("zeroflow://plugins-changed", () => {
-      if (!cancelled) {
+    const unlisten = subscribeHostEvent("zeroflow://plugins-changed", (env) => {
+      if (
+        !cancelled &&
+        env.host_id === activeHostIdRef.current &&
+        seq === hostReqSeqRef.current
+      ) {
         void loadExtensions();
       }
-    })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
+    });
     return () => {
       cancelled = true;
-      unlisten?.();
+      unlisten();
     };
-  }, [loadExtensions]);
+  }, [activeHostId, isLocalScope, isTargetOffline, loadExtensions]);
 
   const systemPlugins = useMemo(
-    () => plugins.filter((p) => p.category !== "asset"),
-    [plugins]
+    () => effectivePlugins.filter((p) => p.category !== "asset"),
+    [effectivePlugins]
   );
 
   const filtered = useMemo(() => {
@@ -391,11 +540,15 @@ export function PluginsView({
     return systemPlugins.filter((p) => p.category === filter && p.tier !== "core");
   }, [systemPlugins, filter]);
 
-  const syncRuntimesAfterChange = async () => {
-    if (!onRuntimeConfigsUpdated) return;
+  const syncRuntimesAfterChange = async (targetHostId: HostId) => {
+    if (targetHostId === LOCAL_HOST_ID && !onRuntimeConfigsUpdated) return;
     try {
-      const nextRts = await api.listRuntimeConfigs();
-      onRuntimeConfigsUpdated(nextRts);
+      const nextRts = await api.forHost(targetHostId).listRuntimeConfigs();
+      if (targetHostId === LOCAL_HOST_ID) {
+        onRuntimeConfigsUpdated?.(nextRts);
+      } else {
+        setHostRuntimesCache(targetHostId, nextRts);
+      }
     } catch {
       // 忽略次要同步错误，避免阻断插件状态更新
     }
@@ -413,62 +566,92 @@ export function PluginsView({
   };
 
   const handleRefresh = async () => {
+    if (isTargetOffline) return;
+    const targetHostId = activeHostIdRef.current;
+    const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setLoading(true);
     try {
+      const hostApi = api.forHost(targetHostId);
       const [list, status] = await Promise.all([
-        api.listPlugins(),
-        api.getSecurityPolicyStatus().catch(() => null),
+        hostApi.listPlugins(),
+        hostApi.getSecurityPolicyStatus().catch(() => null),
       ]);
-      onUpdated(list);
+      if (isStale()) return;
+      applyPluginsUpdate(targetHostId, list);
       if (status) setPolicyStatus(status);
       await loadExtensions();
-      await syncRuntimesAfterChange();
+      await syncRuntimesAfterChange(targetHostId);
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setLoading(false);
+      if (!isStale()) {
+        setLoading(false);
+      }
     }
   };
 
   const handleVerifyLock = async () => {
+    if (isTargetOffline) return;
+    const targetHostId = activeHostIdRef.current;
+    const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setVerifyingLock(true);
     try {
-      await api.verifyPluginsLock();
+      await api.forHost(targetHostId).verifyPluginsLock();
+      if (isStale()) return;
       toast.ok("插件锁文件校验通过");
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setVerifyingLock(false);
+      if (!isStale()) {
+        setVerifyingLock(false);
+      }
     }
   };
 
   const handleToggleLoad = async (p: PluginDescriptor) => {
-    if (p.tier === "core" || !p.removable) return;
+    if (p.tier === "core" || !p.removable || isTargetOffline) return;
+    const targetHostId = activeHostIdRef.current;
+    const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setBusyPlugin(p.name);
     try {
+      const hostApi = api.forHost(targetHostId);
       const next = p.loaded
-        ? await api.unloadPlugin(p.name)
-        : await api.loadPlugin(p.name);
-      onUpdated(next);
+        ? await hostApi.unloadPlugin(p.name)
+        : await hostApi.loadPlugin(p.name);
+      if (isStale()) return;
+      applyPluginsUpdate(targetHostId, next);
       await loadExtensions();
-      await syncRuntimesAfterChange();
+      await syncRuntimesAfterChange(targetHostId);
+      if (isStale()) return;
       toast.ok(
         p.loaded
           ? `已动态卸载普通插件「${p.attributes?.display_name || p.name}」`
           : `已动态加载普通插件「${p.attributes?.display_name || p.name}」`
       );
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setBusyPlugin(null);
+      if (!isStale()) {
+        setBusyPlugin(null);
+      }
     }
   };
 
   const handleInstallOutcome = async (
+    targetHostId: HostId,
+    seq: number,
     spec: string,
     res: InstallPluginResponse,
     flags: { approvePermissions: boolean; confirmCargoBuild: boolean }
   ) => {
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
+    if (isStale()) return;
     setApprovedFlags({
       spec,
       approvePermissions: flags.approvePermissions,
@@ -476,9 +659,10 @@ export function PluginsView({
     });
 
     if (res.status === "installed") {
-      onUpdated(res.plugins);
+      applyPluginsUpdate(targetHostId, res.plugins);
       await loadExtensions();
-      await syncRuntimesAfterChange();
+      await syncRuntimesAfterChange(targetHostId);
+      if (isStale()) return;
       resetInstallWorkflow();
       setInstallSpecInput("");
       toast.ok(
@@ -513,19 +697,25 @@ export function PluginsView({
     flags: { approvePermissions: boolean; confirmCargoBuild: boolean }
   ) => {
     const spec = rawSpec.trim();
-    if (!spec) return;
+    if (!spec || isTargetOffline) return;
+    const targetHostId = activeHostIdRef.current;
+    const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setInstalling(true);
     try {
-      const res = await api.installPluginSpec({
+      const res = await api.forHost(targetHostId).installPluginSpec({
         spec,
         approve_permissions: flags.approvePermissions,
         confirm_cargo_build: flags.confirmCargoBuild,
       });
-      await handleInstallOutcome(spec, res, flags);
+      await handleInstallOutcome(targetHostId, seq, spec, res, flags);
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setInstalling(false);
+      if (!isStale()) {
+        setInstalling(false);
+      }
     }
   };
 
@@ -556,21 +746,28 @@ export function PluginsView({
   };
 
   const handleSwitchBundleProfile = async (record: SavedBundleRecord) => {
+    if (isTargetOffline) return;
+    const targetHostId = activeHostIdRef.current;
+    const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     const selected =
       profileSelections[record.manifest.id] ?? BUNDLE_DEFAULT_PROFILE_VALUE;
     const targetProfile =
       selected === BUNDLE_DEFAULT_PROFILE_VALUE ? null : selected;
     setSwitchingBundleId(record.manifest.id);
     try {
-      const outcome = await api.switchBundleProfile({
+      const hostApi = api.forHost(targetHostId);
+      const outcome = await hostApi.switchBundleProfile({
         bundle_id: record.manifest.id,
         profile: targetProfile,
       });
-      const nextPlugins = await api.listPlugins();
-      onUpdated(nextPlugins);
+      const nextPlugins = await hostApi.listPlugins();
+      if (isStale()) return;
+      applyPluginsUpdate(targetHostId, nextPlugins);
       await loadExtensions();
-      await syncRuntimesAfterChange();
+      await syncRuntimesAfterChange(targetHostId);
       await loadSavedBundles();
+      if (isStale()) return;
       const profileLabel = outcome.active_profile ?? "默认基础配置";
       setSwitchWarningsByBundle((prev) => ({
         ...prev,
@@ -583,9 +780,12 @@ export function PluginsView({
         toast.warn(outcome.warnings.join("；"));
       }
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setSwitchingBundleId(null);
+      if (!isStale()) {
+        setSwitchingBundleId(null);
+      }
     }
   };
 
@@ -598,24 +798,33 @@ export function PluginsView({
       toast.warn("请先粘贴 TOML 或 JSON 格式的组合包配方内容");
       return;
     }
+    if (isTargetOffline) return;
+    const targetHostId = activeHostIdRef.current;
+    const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setApplyingBundle(true);
     setBundleApplyFlags(flags);
     try {
-      const outcome = await api.applyPluginBundle({
+      const hostApi = api.forHost(targetHostId);
+      const outcome = await hostApi.applyPluginBundle({
         bundle_content: content,
         profile: applyProfile.trim() ? applyProfile.trim() : null,
         approve_permissions: flags.approvePermissions,
         confirm_cargo_build: flags.confirmCargoBuild,
       });
+      if (isStale()) return;
       setApplyOutcome(outcome);
       if (shouldRefreshBundlePlugins(outcome)) {
-        const nextPlugins = await api.listPlugins();
-        onUpdated(nextPlugins);
+        const nextPlugins = await hostApi.listPlugins();
+        if (isStale()) return;
+        applyPluginsUpdate(targetHostId, nextPlugins);
         await loadExtensions();
-        await syncRuntimesAfterChange();
+        await syncRuntimesAfterChange(targetHostId);
       }
+      if (isStale()) return;
       if (!outcome.requires_confirmation) {
         await loadSavedBundles();
+        if (isStale()) return;
         if (outcome.all_succeeded) {
           toast.ok(`组合包「${outcome.bundle_id}」应用完成`);
         } else {
@@ -623,9 +832,12 @@ export function PluginsView({
         }
       }
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setApplyingBundle(false);
+      if (!isStale()) {
+        setApplyingBundle(false);
+      }
     }
   };
 
@@ -637,22 +849,30 @@ export function PluginsView({
       toast.warn("请填写组合包 ID 与名称");
       return;
     }
+    if (isTargetOffline) return;
+    const targetHostId = activeHostIdRef.current;
+    const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setExportingBundle(true);
     setCopiedBundleToml(false);
     try {
-      const result = await api.exportPluginBundle({
+      const result = await api.forHost(targetHostId).exportPluginBundle({
         id,
         name,
         version,
         description: exportDescription,
         include_asset_packages: exportIncludeAssets,
       });
+      if (isStale()) return;
       setExportedBundle(result);
       toast.ok(`已生成组合包配方「${result.manifest.id}」`);
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setExportingBundle(false);
+      if (!isStale()) {
+        setExportingBundle(false);
+      }
     }
   };
 
@@ -675,7 +895,7 @@ export function PluginsView({
   };
 
   const handlePickLocalDir = async () => {
-    if (!isTauriEnv() || isRemote) return;
+    if (!isTauriEnv() || isRemoteScope) return;
     try {
       const picked = await open({
         directory: true,
@@ -708,25 +928,40 @@ export function PluginsView({
   };
 
   const handleConfirmUninstall = async () => {
-    if (!confirmRemove) return;
+    if (!confirmRemove || isTargetOffline) return;
     const target = confirmRemove;
+    const targetHostId = activeHostIdRef.current;
+    const seq = hostReqSeqRef.current;
+    const isStale = () => activeHostIdRef.current !== targetHostId || hostReqSeqRef.current !== seq;
     setBusyPlugin(target.name);
     setConfirmRemove(null);
     try {
-      const next = await api.uninstallPlugin(target.name);
-      onUpdated(next);
+      const next = await api.forHost(targetHostId).uninstallPlugin(target.name);
+      if (isStale()) return;
+      applyPluginsUpdate(targetHostId, next);
       await loadExtensions();
-      await syncRuntimesAfterChange();
+      await syncRuntimesAfterChange(targetHostId);
+      if (isStale()) return;
       toast.ok(`已彻底移除普通插件「${target.attributes?.display_name || target.name}」`);
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setBusyPlugin(null);
+      if (!isStale()) {
+        setBusyPlugin(null);
+      }
     }
   };
 
   const handleOpenPluginDetail = async (plugin: PluginDescriptor) => {
-    const seq = ++detailReqSeqRef.current;
+    if (isTargetOffline) return;
+    const targetHostId = activeHostIdRef.current;
+    const hostSeq = hostReqSeqRef.current;
+    const detailSeq = ++detailReqSeqRef.current;
+    const isStale = () =>
+      activeHostIdRef.current !== targetHostId ||
+      hostReqSeqRef.current !== hostSeq ||
+      detailReqSeqRef.current !== detailSeq;
     setDetailPlugin(plugin);
     setConfigView(null);
     setConfigError(null);
@@ -734,15 +969,15 @@ export function PluginsView({
     setSecretInputs({});
     setConfigLoading(true);
     try {
-      const view = await api.getPluginConfig(plugin.name);
-      if (seq !== detailReqSeqRef.current) return;
+      const view = await api.forHost(targetHostId).getPluginConfig(plugin.name);
+      if (isStale()) return;
       setConfigView(view);
       setFormValues(buildInitialFormValues(view));
     } catch (e) {
-      if (seq !== detailReqSeqRef.current) return;
+      if (isStale()) return;
       setConfigError(String(e));
     } finally {
-      if (seq === detailReqSeqRef.current) {
+      if (!isStale()) {
         setConfigLoading(false);
       }
     }
@@ -838,12 +1073,20 @@ export function PluginsView({
       payloadValues[key] = textVal;
     }
 
+    const targetHostId = activeHostIdRef.current;
+    const hostSeq = hostReqSeqRef.current;
+    const detailSeq = detailReqSeqRef.current;
+    const isStale = () =>
+      activeHostIdRef.current !== targetHostId ||
+      hostReqSeqRef.current !== hostSeq ||
+      detailReqSeqRef.current !== detailSeq;
     setSavingConfig(true);
     try {
-      const saved = await api.savePluginConfig({
+      const saved = await api.forHost(targetHostId).savePluginConfig({
         plugin_name: detailPlugin.name,
         values: payloadValues,
       });
+      if (isStale()) return;
       setConfigView(saved);
       setFormValues(buildInitialFormValues(saved));
       setSecretInputs({});
@@ -852,9 +1095,12 @@ export function PluginsView({
         toast.warn(saved.warning);
       }
     } catch (e) {
+      if (isStale()) return;
       toast.err(String(e));
     } finally {
-      setSavingConfig(false);
+      if (!isStale()) {
+        setSavingConfig(false);
+      }
     }
   };
 
@@ -955,6 +1201,21 @@ export function PluginsView({
         overflowY: "auto",
       }}
     >
+      <HostScopeBar
+        selectedHostId={activeHostId}
+        onSelectHost={handleSelectHost}
+        copyConfigKind="plugin_config"
+        onCopied={() => void handleRefresh()}
+      />
+
+      {isTargetOffline ? (
+        <Panel>
+          <PanelBody>
+            <RemoteHostOfflineState hostId={activeHostId} resourceLabel="系统扩展与插件配置" />
+          </PanelBody>
+        </Panel>
+      ) : (
+        <>
       <NoticeBanner
         tone={policyMeta.tone}
         icon={<PolicyIcon size={14} strokeWidth={1.5} />}
@@ -1330,7 +1591,7 @@ export function PluginsView({
               placeholder="npm:@scope/pkg、cargo:crate-name、github:owner/repo、zpk:https://… 或本地目录路径"
               autoFocus
             />
-            {isTauriEnv() && !isRemote && (
+            {isTauriEnv() && !isRemoteScope && (
               <Button
                 variant="secondary"
                 size="sm"
@@ -2132,621 +2393,56 @@ export function PluginsView({
         </div>
       </Modal>
 
-      {/* 「环境组合包（zf.bundle）」管理 Modal */}
-      <Modal
+      <PluginBundleModal
         open={bundleModalOpen}
         onClose={handleCloseBundleModal}
-        title="环境组合包（zf.bundle）"
-        subtitle="将多语言代码插件、非敏感默认配置叠加层与关联 .zfw 资产包打包导出、应用或热切换 Profile"
-        size="lg"
-        footer={
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={applyingBundle || exportingBundle || switchingBundleId !== null}
-            onClick={handleCloseBundleModal}
-          >
-            关闭
-          </Button>
+        bundleTab={bundleTab}
+        onChangeTab={(next) => setBundleTab(next)}
+        bundlesLoading={bundlesLoading}
+        savedBundles={savedBundles}
+        profileSelections={profileSelections}
+        onChangeProfileSelection={(bundleId, value) =>
+          setProfileSelections((prev) => ({ ...prev, [bundleId]: value }))
         }
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <SegmentedControl<BundleModalTab>
-            value={bundleTab}
-            onChange={(next) => setBundleTab(next)}
-            options={[
-              {
-                value: "saved",
-                label: "已保存组合包",
-                count: savedBundles.length,
-              },
-              {
-                value: "apply",
-                label: "导入 / 应用配方",
-              },
-              {
-                value: "export",
-                label: "导出当前环境",
-              },
-            ]}
-          />
-
-          {bundleTab === "saved" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {bundlesLoading ? (
-                <div
-                  style={{
-                    padding: 16,
-                    fontSize: "var(--zf-text-xs)",
-                    color: "var(--zf-text-muted)",
-                    textAlign: "center",
-                  }}
-                >
-                  正在加载已保存组合包…
-                </div>
-              ) : savedBundles.length === 0 ? (
-                <EmptyState
-                  icon={<Layers size={18} strokeWidth={1.5} />}
-                  title="暂无已保存的环境组合包"
-                  description="可切换到「导入 / 应用配方」粘贴团队配方，或先在「导出当前环境」生成一份可分享的 TOML 配方。"
-                />
-              ) : (
-                savedBundles.map((rec) => {
-                  const profileEntries = Object.entries(rec.manifest.profiles ?? {});
-                  const selectedProfile =
-                    profileSelections[rec.manifest.id] ??
-                    rec.active_profile ??
-                    BUNDLE_DEFAULT_PROFILE_VALUE;
-                  const isSwitching = switchingBundleId === rec.manifest.id;
-                  const profileOptions = [
-                    {
-                      value: BUNDLE_DEFAULT_PROFILE_VALUE,
-                      label: "默认基础配置",
-                    },
-                    ...profileEntries.map(([key, prof]) => ({
-                      value: key,
-                      label: prof.description ? `${key} — ${prof.description}` : key,
-                    })),
-                  ];
-
-                  return (
-                    <div
-                      key={rec.manifest.id}
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 8,
-                        padding: 12,
-                        borderRadius: "var(--zf-radius-md)",
-                        background: "var(--zf-bg-surface)",
-                        border: "1px solid var(--zf-border-subtle)",
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                          <span
-                            style={{
-                              fontSize: "var(--zf-text-sm)",
-                              fontWeight: 600,
-                              color: "var(--zf-text-primary)",
-                            }}
-                          >
-                            {rec.manifest.name}
-                          </span>
-                          <code
-                            className="zf-mono"
-                            style={{
-                              fontSize: "var(--zf-text-xs)",
-                              color: "var(--zf-text-muted)",
-                            }}
-                          >
-                            {rec.manifest.id}
-                          </code>
-                          <Badge variant="neutral" mono>
-                            v{rec.manifest.version}
-                          </Badge>
-                        </div>
-
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <Badge variant={rec.active_profile ? "info" : "neutral"}>
-                            Profile：{rec.active_profile ?? "默认基础配置"}
-                          </Badge>
-                          <Badge variant="neutral">
-                            插件 <span className="zf-tabular">{rec.manifest.plugins.length}</span>
-                          </Badge>
-                          <Badge variant="neutral">
-                            资产包{" "}
-                            <span className="zf-tabular">
-                              {rec.manifest.asset_packages.length}
-                            </span>
-                          </Badge>
-                        </div>
-                      </div>
-
-                      {rec.manifest.description && (
-                        <div
-                          style={{
-                            fontSize: "var(--zf-text-xs)",
-                            color: "var(--zf-text-secondary)",
-                            lineHeight: 1.5,
-                          }}
-                        >
-                          {rec.manifest.description}
-                        </div>
-                      )}
-
-                      {profileEntries.length > 0 && (
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 8,
-                            paddingTop: 4,
-                            borderTop: "1px solid var(--zf-border-subtle)",
-                          }}
-                        >
-                          <div style={{ flex: 1, minWidth: 0 }}>
-                            <Select
-                              value={selectedProfile}
-                              options={profileOptions}
-                              disabled={isSwitching}
-                              aria-label={`选择组合包 ${rec.manifest.name} 的目标 Profile`}
-                              onValueChange={(nextVal) =>
-                                setProfileSelections((prev) => ({
-                                  ...prev,
-                                  [rec.manifest.id]: nextVal,
-                                }))
-                              }
-                            />
-                          </div>
-                          <Button
-                            variant="primary"
-                            size="sm"
-                            disabled={isSwitching}
-                            onClick={() => void handleSwitchBundleProfile(rec)}
-                          >
-                            {isSwitching ? "切换中…" : "切换 Profile"}
-                          </Button>
-                        </div>
-                      )}
-
-                      {(switchWarningsByBundle[rec.manifest.id]?.length ?? 0) > 0 && (
-                        <NoticeBanner
-                          tone="warn"
-                          icon={<AlertTriangle size={14} strokeWidth={1.5} />}
-                        >
-                          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                            {switchWarningsByBundle[rec.manifest.id].map((warning, wi) => (
-                              <div key={wi}>{warning}</div>
-                            ))}
-                          </div>
-                        </NoticeBanner>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          )}
-
-          {bundleTab === "apply" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <NoticeBanner
-                tone="info"
-                icon={<ShieldCheck size={14} strokeWidth={1.5} />}
-              >
-                逐插件遵循当前安全策略门禁：严格模式拒载未签名插件，任何明文敏感密钥字段将被自动拦截并保留原有密钥。
-              </NoticeBanner>
-
-              <Field
-                label="组合包配方（TOML 或 JSON）"
-                hint="最大 1 MiB"
-              >
-                <Textarea
-                  className="zf-mono"
-                  rows={9}
-                  disabled={applyingBundle}
-                  value={applyContent}
-                  placeholder={`schema = 1\nid = "team-suite"\nname = "团队研发组合包"\nversion = "1.0.0"\n\n[[plugins]]\nspec = "dir:./my-plugin"\nenabled = true`}
-                  onChange={(e) => {
-                    setApplyContent(e.target.value);
-                    if (applyOutcome) {
-                      setApplyOutcome(null);
-                      setBundleApplyFlags({
-                        approvePermissions: false,
-                        confirmCargoBuild: false,
-                      });
-                    }
-                  }}
-                />
-              </Field>
-
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "flex-end",
-                  gap: 8,
-                }}
-              >
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <Field
-                    label="目标 Profile（可选）"
-                    hint="留空则应用默认基础配置"
-                  >
-                    <Input
-                      type="text"
-                      disabled={applyingBundle}
-                      value={applyProfile}
-                      placeholder="例如：strict-review"
-                      onChange={(e) => setApplyProfile(e.target.value)}
-                    />
-                  </Field>
-                </div>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={applyingBundle || !applyContent.trim()}
-                  onClick={() =>
-                    void submitApplyBundle({
-                      approvePermissions: false,
-                      confirmCargoBuild: false,
-                    })
-                  }
-                >
-                  {applyingBundle ? "应用中…" : "应用组合包"}
-                </Button>
-              </div>
-
-              {applyOutcome && applyOutcome.requires_confirmation && (
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 8,
-                    padding: 12,
-                    borderRadius: "var(--zf-radius-md)",
-                    background: "var(--zf-bg-surface)",
-                    border: "1px solid var(--zf-border-default)",
-                  }}
-                >
-                  <NoticeBanner
-                    tone="warn"
-                    icon={<ShieldAlert size={14} strokeWidth={1.5} />}
-                  >
-                    存在待二次确认的安全项：请仔细核查以下权限或编译期风险后再继续应用。
-                  </NoticeBanner>
-
-                  {pendingBundlePermissions.map((item) => (
-                    <div
-                      key={`perm:${item.spec}:${item.plugin_name}`}
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 4,
-                        padding: 8,
-                        borderRadius: "var(--zf-radius-sm)",
-                        background: "var(--zf-bg-elevated)",
-                        border: "1px solid var(--zf-border-subtle)",
-                        fontSize: "var(--zf-text-xs)",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <Badge variant="warn">待审批权限</Badge>
-                        <strong style={{ fontWeight: 600 }}>{item.plugin_name}</strong>
-                        <code className="zf-mono" style={{ color: "var(--zf-text-muted)" }}>
-                          {item.origin}
-                        </code>
-                      </div>
-                      {Object.entries(item.permissions ?? {}).map(([k, v]) => (
-                        <div key={k} style={{ color: "var(--zf-text-secondary)" }}>
-                          <code className="zf-mono">{k}</code>：{formatPermissionValue(v)}
-                        </div>
-                      ))}
-                    </div>
-                  ))}
-
-                  {pendingBundleCargo.map((item) => (
-                    <div
-                      key={`cargo:${item.spec}:${item.crate_name}`}
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 4,
-                        padding: 8,
-                        borderRadius: "var(--zf-radius-sm)",
-                        background: "var(--zf-bg-elevated)",
-                        border: "1px solid var(--zf-border-subtle)",
-                        fontSize: "var(--zf-text-xs)",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <Badge variant="warn">Cargo 编译风险</Badge>
-                        <strong style={{ fontWeight: 600 }}>{item.crate_name}</strong>
-                      </div>
-                      {item.reasons.map((reason, idx) => (
-                        <div key={idx} style={{ color: "var(--zf-text-secondary)" }}>
-                          • {reason}
-                        </div>
-                      ))}
-                    </div>
-                  ))}
-
-                  {pendingBundleFailed.map((item, idx) => (
-                    <div
-                      key={`confirm-failed:${item.spec}:${idx}`}
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 4,
-                        padding: 8,
-                        borderRadius: "var(--zf-radius-sm)",
-                        background: "var(--zf-bg-elevated)",
-                        border: "1px solid var(--zf-border-subtle)",
-                        fontSize: "var(--zf-text-xs)",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <Badge variant="err">失败</Badge>
-                        <code className="zf-mono">{item.plugin_name || item.spec}</code>
-                      </div>
-                      <div style={{ color: "var(--zf-err)" }}>{item.error}</div>
-                    </div>
-                  ))}
-
-                  {applyOutcome.asset_warnings.length > 0 && (
-                    <NoticeBanner
-                      tone="warn"
-                      icon={<AlertTriangle size={14} strokeWidth={1.5} />}
-                    >
-                      {applyOutcome.asset_warnings.join("；")}
-                    </NoticeBanner>
-                  )}
-
-                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={applyingBundle}
-                      onClick={() =>
-                        void submitApplyBundle({
-                          approvePermissions:
-                            bundleApplyFlags.approvePermissions ||
-                            pendingBundlePermissions.length > 0,
-                          confirmCargoBuild:
-                            bundleApplyFlags.confirmCargoBuild ||
-                            pendingBundleCargo.length > 0,
-                        })
-                      }
-                    >
-                      {applyingBundle
-                        ? "确认并应用中…"
-                        : pendingBundlePermissions.length > 0 &&
-                          pendingBundleCargo.length > 0
-                        ? "批准权限并确认编译后继续"
-                        : pendingBundlePermissions.length > 0
-                        ? "批准权限并继续应用"
-                        : "确认编译风险并继续应用"}
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-              {applyOutcome && !applyOutcome.requires_confirmation && (
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 8,
-                    padding: 12,
-                    borderRadius: "var(--zf-radius-md)",
-                    background: "var(--zf-bg-surface)",
-                    border: "1px solid var(--zf-border-subtle)",
-                    fontSize: "var(--zf-text-xs)",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <Badge variant={applyOutcome.all_succeeded ? "ok" : "warn"}>
-                      {applyOutcome.all_succeeded ? "全部应用成功" : "存在失败项"}
-                    </Badge>
-                    <span style={{ color: "var(--zf-text-secondary)" }}>
-                      组合包 <code className="zf-mono">{applyOutcome.bundle_id}</code> · 共处理{" "}
-                      <span className="zf-tabular">
-                        {applyOutcome.plugin_results.length}
-                      </span>{" "}
-                      个插件
-                    </span>
-                  </div>
-
-                  {applyOutcome.plugin_results.map((item, idx) => {
-                    if (item.status === "applied") {
-                      return (
-                        <div
-                          key={`applied:${item.plugin_name}:${idx}`}
-                          style={{
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 4,
-                            padding: 8,
-                            borderRadius: "var(--zf-radius-sm)",
-                            background: "var(--zf-bg-elevated)",
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <Badge variant="ok">已应用</Badge>
-                            <code className="zf-mono">{item.plugin_name}</code>
-                            <Badge variant="neutral">
-                              {item.enabled ? "已启用" : "已禁用"}
-                            </Badge>
-                            {item.config_applied && <Badge variant="info">配置已叠加</Badge>}
-                          </div>
-                          {item.warnings.map((w, wi) => (
-                            <div key={wi} style={{ color: "var(--zf-warn)" }}>
-                              告警：{w}
-                            </div>
-                          ))}
-                        </div>
-                      );
-                    }
-                    if (item.status === "failed") {
-                      return (
-                        <div
-                          key={`failed:${item.spec}:${idx}`}
-                          style={{
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 4,
-                            padding: 8,
-                            borderRadius: "var(--zf-radius-sm)",
-                            background: "var(--zf-bg-elevated)",
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <Badge variant="err">失败</Badge>
-                            <code className="zf-mono">
-                              {item.plugin_name || item.spec}
-                            </code>
-                          </div>
-                          <div style={{ color: "var(--zf-err)" }}>{item.error}</div>
-                        </div>
-                      );
-                    }
-                    return null;
-                  })}
-
-                  {applyOutcome.asset_warnings.length > 0 && (
-                    <NoticeBanner
-                      tone="warn"
-                      icon={<AlertTriangle size={14} strokeWidth={1.5} />}
-                    >
-                      {applyOutcome.asset_warnings.join("；")}
-                    </NoticeBanner>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {bundleTab === "export" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <NoticeBanner
-                tone="ok"
-                icon={<ShieldCheck size={14} strokeWidth={1.5} />}
-              >
-                已自动剥离所有敏感密钥字段（x-secret、掩码与 vault 引用），导出的 TOML 配方可安全分享。
-              </NoticeBanner>
-
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-                  gap: 12,
-                }}
-              >
-                <Field label="组合包 ID" hint="小写字母/数字/-/_">
-                  <Input
-                    type="text"
-                    disabled={exportingBundle}
-                    value={exportId}
-                    placeholder="team-dev-env"
-                    onChange={(e) => setExportId(e.target.value)}
-                  />
-                </Field>
-                <Field label="组合包名称">
-                  <Input
-                    type="text"
-                    disabled={exportingBundle}
-                    value={exportName}
-                    placeholder="研发团队环境配方"
-                    onChange={(e) => setExportName(e.target.value)}
-                  />
-                </Field>
-                <Field label="版本号">
-                  <Input
-                    type="text"
-                    disabled={exportingBundle}
-                    value={exportVersion}
-                    placeholder="0.1.0"
-                    onChange={(e) => setExportVersion(e.target.value)}
-                  />
-                </Field>
-                <Field label="说明（可选）">
-                  <Input
-                    type="text"
-                    disabled={exportingBundle}
-                    value={exportDescription}
-                    placeholder="简要描述适用团队或场景"
-                    onChange={(e) => setExportDescription(e.target.value)}
-                  />
-                </Field>
-              </div>
-
-              <div
-                style={{
-                  padding: "8px 12px",
-                  borderRadius: "var(--zf-radius-md)",
-                  background: "var(--zf-bg-surface)",
-                  border: "1px solid var(--zf-border-subtle)",
-                }}
-              >
-                <SwitchRow
-                  label="包含已安装的 .zfw 业务资产包引用"
-                  description="导出本机资产集市中已安装的资产包 ID 与版本列表，便于团队对齐工作流资产"
-                  checked={exportIncludeAssets}
-                  disabled={exportingBundle}
-                  onChange={setExportIncludeAssets}
-                />
-              </div>
-
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={exportingBundle || !exportId.trim() || !exportName.trim()}
-                  onClick={() => void handleExportBundle()}
-                >
-                  {exportingBundle ? "生成中…" : "生成配方"}
-                </Button>
-                {exportedBundle && (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => void handleCopyExportedToml()}
-                  >
-                    {copiedBundleToml ? (
-                      <Check size={13} strokeWidth={1.5} />
-                    ) : (
-                      <Copy size={13} strokeWidth={1.5} />
-                    )}
-                    {copiedBundleToml ? "已复制" : "一键复制 TOML"}
-                  </Button>
-                )}
-              </div>
-
-              {exportedBundle && (
-                <Field
-                  label="只读 TOML 配方预览"
-                  hint={`含 ${exportedBundle.manifest.plugins.length} 个普通插件、${exportedBundle.manifest.asset_packages.length} 个资产包引用`}
-                >
-                  <Textarea
-                    readOnly
-                    className="zf-mono"
-                    rows={10}
-                    value={exportedBundle.toml_content}
-                  />
-                </Field>
-              )}
-            </div>
-          )}
-        </div>
-      </Modal>
+        switchingBundleId={switchingBundleId}
+        switchWarningsByBundle={switchWarningsByBundle}
+        onSwitchBundleProfile={(rec) => void handleSwitchBundleProfile(rec)}
+        applyingBundle={applyingBundle}
+        applyContent={applyContent}
+        onChangeApplyContent={(next) => {
+          setApplyContent(next);
+          if (applyOutcome) {
+            setApplyOutcome(null);
+            setBundleApplyFlags({ approvePermissions: false, confirmCargoBuild: false });
+          }
+        }}
+        applyProfile={applyProfile}
+        onChangeApplyProfile={setApplyProfile}
+        applyOutcome={applyOutcome}
+        bundleApplyFlags={bundleApplyFlags}
+        pendingBundlePermissions={pendingBundlePermissions}
+        pendingBundleCargo={pendingBundleCargo}
+        pendingBundleFailed={pendingBundleFailed}
+        onSubmitApplyBundle={(flags) => void submitApplyBundle(flags)}
+        formatPermissionValue={formatPermissionValue}
+        exportingBundle={exportingBundle}
+        exportId={exportId}
+        onChangeExportId={setExportId}
+        exportName={exportName}
+        onChangeExportName={setExportName}
+        exportVersion={exportVersion}
+        onChangeExportVersion={setExportVersion}
+        exportDescription={exportDescription}
+        onChangeExportDescription={setExportDescription}
+        exportIncludeAssets={exportIncludeAssets}
+        onChangeExportIncludeAssets={setExportIncludeAssets}
+        exportedBundle={exportedBundle}
+        copiedBundleToml={copiedBundleToml}
+        onExportBundle={() => void handleExportBundle()}
+        onCopyExportedToml={() => void handleCopyExportedToml()}
+      />
+        </>
+      )}
     </div>
   );
 }

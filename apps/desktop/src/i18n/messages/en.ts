@@ -173,6 +173,7 @@ export const en = {
   "settings.tabPrompts": "Prompts",
   "settings.tabNotifications": "Alert Notifications",
   "settings.tabExtensions": "Extensions",
+  "settings.tabRemote": "Remote & Hosts",
   "settings.tabAgents": "Agents",
   "settings.tabSkills": "Skills",
   "settings.tabMcps": "MCP",

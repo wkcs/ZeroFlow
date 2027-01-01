@@ -14,11 +14,18 @@ import {
   Package,
   Play,
   Plug,
+  Send,
   ShieldCheck,
   Trash2,
   Workflow,
 } from "lucide-react";
 import { api } from "../api";
+import { PushAssetModal } from "../components/remote/PushAssetModal";
+import {
+  LOCAL_HOST_ID,
+  makeDisconnectedHostStatus,
+  useHostStore,
+} from "../stores/hostStore";
 import { AssetListPane } from "../components/config/AssetListPane";
 import {
   getWorkflowOrigin,
@@ -46,6 +53,7 @@ import {
   Checkbox,
   CodeBlock,
   EmptyState,
+  Field,
   ListItem,
   Modal,
   NoticeBanner,
@@ -53,6 +61,7 @@ import {
   PanelBody,
   PanelHeader,
   SegmentedControl,
+  Select,
   Sheet,
   SheetHeader,
   Tabs,
@@ -60,6 +69,7 @@ import {
 } from "../components/ui";
 import { useI18n } from "../i18n";
 import { getSessionDisplayTitle } from "../utils/sessionTitle";
+import { detectPlaintextSecretsInYaml } from "../utils/remoteSecretSanitize";
 import type {
   AgentProfile,
   AssetMarketCatalog,
@@ -67,9 +77,11 @@ import type {
   AssetWorkflow,
   FlowOverview,
   FlowRecord,
+  HostId,
   RuntimeView,
   SharedMcpServer,
   SharedSkill,
+  WorkspaceRecord,
 } from "../types";
 import { AgentsView } from "./AgentsView";
 import { AssetPackagesView, type AssetJumpTargetTab } from "./AssetPackagesView";
@@ -88,10 +100,17 @@ interface Props {
   sharedSkills: SharedSkill[];
   sharedMcps: SharedMcpServer[];
   hasWorkspace: boolean;
+  defaultHostId?: HostId;
+  defaultWorkspaceId?: string | null;
   isRemote?: boolean;
   remoteLabel?: string | null;
   onRefreshAssets: () => Promise<void>;
-  onInstantiate: (marketId: string, version: string) => Promise<void>;
+  onInstantiate: (
+    marketId: string,
+    version: string,
+    targetHostId?: HostId,
+    targetWsId?: string
+  ) => Promise<void>;
   onOpenInStudio?: (entryKey: string) => void;
   onAgentsUpdated: (next: AgentProfile[]) => void;
   onSharedSkillsUpdated: (next: SharedSkill[]) => void;
@@ -303,6 +322,8 @@ export function MarketView({
   sharedSkills,
   sharedMcps,
   hasWorkspace,
+  defaultHostId = LOCAL_HOST_ID,
+  defaultWorkspaceId = null,
   isRemote = false,
   remoteLabel,
   onRefreshAssets,
@@ -313,7 +334,23 @@ export function MarketView({
   onSharedMcpsUpdated,
 }: Props) {
   const { t } = useI18n();
+  const { hosts, statuses } = useHostStore();
+  const hasRemoteHosts = hosts.length > 0;
   const [section, setSection] = useState<AssetsSection>(initialSection);
+
+  // 工作流跨机推送弹窗状态
+  const [pushWfTarget, setPushWfTarget] = useState<AssetWorkflow | null>(null);
+
+  // 工作流显式选择目标主机与项目启动弹窗状态（避免隐式沿用侧栏远端主机）
+  const [launchTargetWf, setLaunchTargetWf] = useState<AssetWorkflow | null>(null);
+  const [launchHostId, setLaunchHostId] = useState<HostId>(defaultHostId);
+  const [launchWsList, setLaunchWsList] = useState<WorkspaceRecord[]>([]);
+  const [launchWsId, setLaunchWsId] = useState("");
+  const [launchWsLoading, setLaunchWsLoading] = useState(false);
+  const [launchingWf, setLaunchingWf] = useState(false);
+  const launchHostGenRef = useRef(0);
+  const launchHostIdRef = useRef<HostId>(launchHostId);
+  launchHostIdRef.current = launchHostId;
 
   // 跨页签联动跳转筛选上下文（如从「资产包」点进某包的智能体/模板，或从只读项跳回所属资产包）
   const [jumpQuery, setJumpQuery] = useState<Record<AssetJumpTargetTab, string>>({
@@ -632,6 +669,146 @@ export function MarketView({
     setSection(target);
   }, []);
 
+  const handleRequestLaunch = useCallback(
+    (wf: AssetWorkflow) => {
+      if (!hasRemoteHosts) {
+        if (hasWorkspace) {
+          void onInstantiate(wf.id, wf.version);
+        }
+        return;
+      }
+      const initialHost =
+        defaultHostId !== LOCAL_HOST_ID &&
+        (statuses[defaultHostId]?.phase === "connected")
+          ? defaultHostId
+          : LOCAL_HOST_ID;
+      launchHostGenRef.current += 1;
+      launchHostIdRef.current = initialHost;
+      setLaunchHostId(initialHost);
+      setLaunchWsList([]);
+      setLaunchWsId(
+        initialHost === defaultHostId && defaultWorkspaceId ? defaultWorkspaceId : ""
+      );
+      setLaunchTargetWf(wf);
+    },
+    [hasRemoteHosts, hasWorkspace, onInstantiate, defaultHostId, defaultWorkspaceId, statuses]
+  );
+
+  // 并发多机推送时的本机 YAML/布局单次缓存（按 entry_key 命中，避免每台主机重复拉取）
+  const pushWfAssetCacheRef = useRef<{
+    entryKey: string;
+    promise: Promise<{ rawYaml: string; layoutJson: string | null }>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!pushWfTarget) {
+      pushWfAssetCacheRef.current = null;
+    }
+  }, [pushWfTarget]);
+
+  const launchHostOnline = useMemo(() => {
+    if (launchHostId === LOCAL_HOST_ID) return true;
+    const st = statuses[launchHostId] ?? makeDisconnectedHostStatus(launchHostId);
+    return st.phase === "connected";
+  }, [launchHostId, statuses]);
+
+  // 打开启动弹窗或切换目标主机时拉取目标主机的工作区列表（仅依赖派生布尔值，防无关主机心跳重拉）
+  useEffect(() => {
+    if (!launchTargetWf) return;
+    const targetHostId = launchHostId;
+    if (!launchHostOnline) {
+      setLaunchWsList([]);
+      setLaunchWsId("");
+      setLaunchWsLoading(false);
+      return;
+    }
+    const gen = ++launchHostGenRef.current;
+    setLaunchWsLoading(true);
+    void api
+      .forHost(targetHostId)
+      .listWorkspaces()
+      .then((list) => {
+        if (launchHostGenRef.current !== gen || launchHostIdRef.current !== targetHostId) return;
+        setLaunchWsList(list);
+        setLaunchWsId((prev) =>
+          prev && list.some((w) => w.id === prev) ? prev : list[0]?.id ?? ""
+        );
+      })
+      .catch((e) => {
+        if (launchHostGenRef.current === gen && launchHostIdRef.current === targetHostId) {
+          setLaunchWsList([]);
+          setLaunchWsId("");
+          toast.err(`读取目标主机项目列表失败：${String(e)}`);
+        }
+      })
+      .finally(() => {
+        if (launchHostGenRef.current === gen && launchHostIdRef.current === targetHostId) {
+          setLaunchWsLoading(false);
+        }
+      });
+  }, [launchTargetWf, launchHostId, launchHostOnline]);
+
+  const handleConfirmLaunch = async () => {
+    if (!launchTargetWf || !launchWsId) return;
+    setLaunchingWf(true);
+    try {
+      await onInstantiate(launchTargetWf.id, launchTargetWf.version, launchHostId, launchWsId);
+      setLaunchTargetWf(null);
+    } catch (e) {
+      toast.err(`启动失败：${String(e)}`);
+    } finally {
+      setLaunchingWf(false);
+    }
+  };
+
+  const handlePushWorkflowToHost = useCallback(
+    async (targetHostId: HostId) => {
+      if (!pushWfTarget) throw new Error("未选择工作流");
+      // 复用同一次弹窗会话内拉取的本机 YAML 与布局，避免多机并发重复读取
+      let cached = pushWfAssetCacheRef.current;
+      if (!cached || cached.entryKey !== pushWfTarget.entry_key) {
+        const promise = Promise.all([
+          api.marketGetYaml(pushWfTarget.id, pushWfTarget.version),
+          api.marketGetLayout(pushWfTarget.id, pushWfTarget.version).catch(() => null),
+        ])
+          .then(([rawYaml, layoutJson]) => ({ rawYaml, layoutJson }))
+          .catch((err) => {
+            // 拉取失败时清除 rejected 缓存，确保「重试失败项」能够重新发起请求
+            if (pushWfAssetCacheRef.current?.promise === promise) {
+              pushWfAssetCacheRef.current = null;
+            }
+            throw err;
+          });
+        cached = { entryKey: pushWfTarget.entry_key, promise };
+        pushWfAssetCacheRef.current = cached;
+      }
+      const { rawYaml, layoutJson } = await cached.promise;
+      if (targetHostId !== LOCAL_HOST_ID) {
+        const secretFindings = detectPlaintextSecretsInYaml(rawYaml);
+        if (secretFindings.length > 0) {
+          throw new Error(
+            `检测到疑似明文凭据（${secretFindings.slice(0, 3).join("；")}${secretFindings.length > 3 ? ` 等 ${secretFindings.length} 处` : ""}），已拦截跨机推送，请改用 \${ENV} 或 vault: 引用`
+          );
+        }
+      }
+      const hostApi = api.forHost(targetHostId);
+      const check = await hostApi.validateWorkflowYaml(rawYaml);
+      if (!check.valid) {
+        throw new Error(`远端校验未通过：${check.error || "未知错误"}`);
+      }
+      await hostApi.marketPublishFromYaml(
+        pushWfTarget.id,
+        pushWfTarget.name || pushWfTarget.id,
+        pushWfTarget.version || "1.0.0",
+        pushWfTarget.description ?? "",
+        pushWfTarget.tags?.length ? pushWfTarget.tags : ["market-push"],
+        rawYaml,
+        layoutJson ?? null
+      );
+    },
+    [pushWfTarget]
+  );
+
   const navItems = [
     {
       value: "workflows" as const,
@@ -751,9 +928,15 @@ export function MarketView({
                         <Button
                           variant="secondary"
                           size="xs"
-                          disabled={!hasWorkspace}
-                          title={hasWorkspace ? "在当前项目中启动" : "请先添加项目"}
-                          onClick={() => void onInstantiate(w.id, w.version)}
+                          disabled={!hasRemoteHosts && !hasWorkspace}
+                          title={
+                            hasRemoteHosts
+                              ? "选择目标主机与项目并启动"
+                              : hasWorkspace
+                                ? "在当前项目中启动"
+                                : "请先添加项目"
+                          }
+                          onClick={() => handleRequestLaunch(w)}
                         >
                           <Play size={11} strokeWidth={1.5} /> 启动
                         </Button>
@@ -838,6 +1021,15 @@ export function MarketView({
                           onClick={() => handleInspectPlugin(previewWf.plugin_id!)}
                         >
                           <Package size={13} strokeWidth={1.5} /> {t("assets.viewPackage")}
+                        </Button>
+                      )}
+                      {hasRemoteHosts && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => setPushWfTarget(previewWf)}
+                        >
+                          <Send size={13} strokeWidth={1.5} /> 推送到主机
                         </Button>
                       )}
                       {onOpenInStudio && (
@@ -1107,6 +1299,103 @@ export function MarketView({
             </div>
           );
         })()}
+      </Modal>
+      {/* 推送工作流到多台在线主机 */}
+      {pushWfTarget && (
+        <PushAssetModal
+          open={Boolean(pushWfTarget)}
+          onClose={() => setPushWfTarget(null)}
+          title="推送工作流到主机"
+          assetLabel={`${pushWfTarget.name} (${pushWfTarget.id}@${pushWfTarget.version})`}
+          description="将当前工作流定义与画布布局并发推送到所选在线主机（若存在同 ID 与版本将覆盖）。若 YAML 含明文凭据将自动拦截，请改用 ${ENV} 或 vault: 引用。"
+          onPushToHost={handlePushWorkflowToHost}
+          onAnySucceeded={(succeededIds) => {
+            if (succeededIds.includes(LOCAL_HOST_ID)) {
+              void onRefreshAssets();
+            }
+          }}
+        />
+      )}
+
+      {/* 显式选择目标主机与项目启动工作流 */}
+      <Modal
+        open={Boolean(launchTargetWf)}
+        onClose={() => {
+          if (!launchingWf) setLaunchTargetWf(null);
+        }}
+        title="启动工作流"
+        subtitle={
+          launchTargetWf
+            ? `${launchTargetWf.name} (${launchTargetWf.id}@${launchTargetWf.version})`
+            : undefined
+        }
+        size="md"
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              disabled={launchingWf}
+              onClick={() => setLaunchTargetWf(null)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={launchingWf || launchWsLoading || !launchWsId}
+              onClick={() => void handleConfirmLaunch()}
+            >
+              <Play size={13} strokeWidth={1.5} /> {launchingWf ? "启动中…" : "启动并打开"}
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <Field label="目标主机">
+            <Select
+              value={launchHostId}
+              onValueChange={(next) => {
+                launchHostIdRef.current = next;
+                setLaunchHostId(next);
+                setLaunchWsId("");
+              }}
+              options={[
+                { value: LOCAL_HOST_ID, label: "本机" },
+                ...hosts.map((h) => {
+                  const st = statuses[h.id] ?? makeDisconnectedHostStatus(h.id);
+                  return {
+                    value: h.id,
+                    label: `${h.name}${st.phase === "connected" ? "" : "（离线）"}`,
+                    disabled: st.phase !== "connected",
+                  };
+                }),
+              ]}
+            />
+          </Field>
+          <Field
+            label="目标项目"
+            hint={
+              launchWsLoading
+                ? "正在读取目标主机项目列表…"
+                : launchWsList.length === 0
+                  ? "该主机暂无已绑定项目，请先在左侧添加项目"
+                  : undefined
+            }
+          >
+            <Select
+              value={launchWsId}
+              disabled={launchWsLoading || launchWsList.length === 0}
+              onValueChange={setLaunchWsId}
+              options={
+                launchWsList.length === 0
+                  ? [{ value: "", label: "暂无可用项目" }]
+                  : launchWsList.map((ws) => ({
+                      value: ws.id,
+                      label: `${ws.name} (${ws.root_path})`,
+                    }))
+              }
+            />
+          </Field>
+        </div>
       </Modal>
     </Sheet>
   );

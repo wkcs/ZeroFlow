@@ -1,13 +1,16 @@
 /**
- * 全局会话实时态外部存储（按 `flowId` 严格隔离）。
+ * 全局会话实时态外部存储（按复合会话键 `${hostId}::${flowId}` 严格隔离）。
  *
- * 解决切换普通对话 / 工作流会话时组件卸载导致进行中的流式内容、乐观消息、
- * 排队消息、已加载记录与输入草稿丢失的问题；同时配合 React 19
+ * 解决多机同时在线时不同主机出现相同 `flowId` 导致的流式内容、乐观消息、
+ * 排队消息、已加载记录与输入草稿冲突问题；同时配合 React 19
  * `useSyncExternalStore` 提供稳定的快照引用，避免多余重渲染。
+ *
+ * 兼容说明：Task 11–12 尚未全面迁移的存量调用方若传入不含 `::` 的裸 `flowId`，
+ * 会归一化为 `local::${flowId}`；已包含 `::` 的复合键则严格原样隔离，绝不跨机回退。
  */
 
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
-import type { RuntimeView, TranscriptItemRecord } from "../../types";
+import { LOCAL_HOST_ID, type RuntimeView, type TranscriptItemRecord } from "../../types";
 import type {
   AgentStreamDeltaPayload,
   ChatAttachment,
@@ -78,28 +81,87 @@ const sessions = new Map<string, FlowSessionSnapshot>();
 const listenersByFlow = new Map<string, Set<() => void>>();
 const draftsByKey = new Map<string, FlowDraftState>();
 
-function notifyFlow(flowId: string): void {
-  const set = listenersByFlow.get(flowId);
+/** 复合会话键分隔符。 */
+export const FLOW_SESSION_KEY_SEP = "::";
+
+/**
+ * 构造全局唯一的复合会话键（格式统一为 `${hostId}::${flowId}`，本机亦为 `"local::" + flowId`）。
+ * 若 `flowId` 为空则返回空串；若 `hostId` 为空则抛错，防止未知主机被静默串台到 `"local"`。
+ */
+export function makeFlowSessionKey(hostId: string, flowId: string): string {
+  if (!flowId) return "";
+  const normalizedHost = hostId.trim();
+  if (!normalizedHost) {
+    throw new Error("makeFlowSessionKey: hostId 不能为空");
+  }
+  return `${normalizedHost}${FLOW_SESSION_KEY_SEP}${flowId}`;
+}
+
+/**
+ * 解析复合会话键为 `{ hostId, flowId }`；若传入不含 `::` 的存量裸 `flowId`，则视为本机 `"local"`。
+ * 注意：若包含 `::` 但 `hostId` 为空（畸形键），会保留空串以便上层显式报错，绝不静默回退 `"local"`。
+ */
+export function parseFlowSessionKey(sessionKey: string): { hostId: string; flowId: string } {
+  if (!sessionKey) {
+    return { hostId: LOCAL_HOST_ID, flowId: "" };
+  }
+  const sepIdx = sessionKey.indexOf(FLOW_SESSION_KEY_SEP);
+  if (sepIdx === -1) {
+    return { hostId: LOCAL_HOST_ID, flowId: sessionKey };
+  }
+  return {
+    hostId: sessionKey.slice(0, sepIdx),
+    flowId: sessionKey.slice(sepIdx + FLOW_SESSION_KEY_SEP.length),
+  };
+}
+
+/**
+ * 将会话键归一化为复合键：
+ * - 显式传入 `hostId` 时强制按 `${hostId}::${keyOrFlowId}` 构造；
+ * - 不含 `::` 的存量裸 `flowId` 映射为 `local::${flowId}`；
+ * - 含 `::` 的复合键严格校验 `hostId.trim()` 与 `flowId.trim()` 均非空，拒绝畸形键。
+ */
+function normalizeSessionKey(keyOrFlowId: string, hostId?: string): string {
+  if (!keyOrFlowId) return "";
+  if (hostId !== undefined) {
+    return makeFlowSessionKey(hostId, keyOrFlowId);
+  }
+  if (keyOrFlowId.includes(FLOW_SESSION_KEY_SEP)) {
+    const parsed = parseFlowSessionKey(keyOrFlowId);
+    if (!parsed.hostId.trim() || !parsed.flowId.trim()) {
+      throw new Error(`normalizeSessionKey: 非法复合会话键 "${keyOrFlowId}"`);
+    }
+    return keyOrFlowId;
+  }
+  return makeFlowSessionKey(LOCAL_HOST_ID, keyOrFlowId);
+}
+
+function notifyFlow(sessionKey: string): void {
+  const key = normalizeSessionKey(sessionKey);
+  if (!key) return;
+  const set = listenersByFlow.get(key);
   if (!set || set.size === 0) return;
   for (const listener of set) {
     listener();
   }
 }
 
-function getOrCreateSnapshot(flowId: string): FlowSessionSnapshot {
-  return sessions.get(flowId) ?? EMPTY_FLOW_SESSION_SNAPSHOT;
+function getOrCreateSnapshot(sessionKey: string): FlowSessionSnapshot {
+  const key = normalizeSessionKey(sessionKey);
+  return sessions.get(key) ?? EMPTY_FLOW_SESSION_SNAPSHOT;
 }
 
 function updateSnapshot(
-  flowId: string,
+  sessionKey: string,
   updater: (cur: FlowSessionSnapshot) => FlowSessionSnapshot
 ): void {
-  if (!flowId) return;
-  const prev = getOrCreateSnapshot(flowId);
+  const key = normalizeSessionKey(sessionKey);
+  if (!key) return;
+  const prev = getOrCreateSnapshot(key);
   const next = updater(prev);
   if (next === prev) return;
-  sessions.set(flowId, next);
-  notifyFlow(flowId);
+  sessions.set(key, next);
+  notifyFlow(key);
 }
 
 function revokeDraftPreviewUrls(draft?: FlowDraftState): void {
@@ -137,60 +199,71 @@ function applySubagentDeltaBatchToMap(
   return changed ? next : prev;
 }
 
-/** 订阅指定会话的实时态变更。 */
-export function subscribeFlowSession(flowId: string, listener: () => void): () => void {
-  if (!flowId) return () => {};
-  let set = listenersByFlow.get(flowId);
+/** 订阅指定会话（支持复合键 `${hostId}::${flowId}` 或存量裸 `flowId`）的实时态变更。 */
+export function subscribeFlowSession(sessionKey: string, listener: () => void): () => void {
+  const key = normalizeSessionKey(sessionKey);
+  if (!key) return () => {};
+  let set = listenersByFlow.get(key);
   if (!set) {
     set = new Set();
-    listenersByFlow.set(flowId, set);
+    listenersByFlow.set(key, set);
   }
   set.add(listener);
   return () => {
-    const cur = listenersByFlow.get(flowId);
+    const cur = listenersByFlow.get(key);
     if (!cur) return;
     cur.delete(listener);
     if (cur.size === 0) {
-      listenersByFlow.delete(flowId);
+      listenersByFlow.delete(key);
     }
   };
 }
 
-/** 获取指定会话的稳定快照引用。 */
-export function getFlowSessionSnapshot(flowId: string): FlowSessionSnapshot {
-  if (!flowId) return EMPTY_FLOW_SESSION_SNAPSHOT;
-  return sessions.get(flowId) ?? EMPTY_FLOW_SESSION_SNAPSHOT;
+/** 获取指定会话（支持复合键 `${hostId}::${flowId}` 或存量裸 `flowId`）的稳定快照引用。 */
+export function getFlowSessionSnapshot(sessionKey: string): FlowSessionSnapshot {
+  const key = normalizeSessionKey(sessionKey);
+  if (!key) return EMPTY_FLOW_SESSION_SNAPSHOT;
+  return sessions.get(key) ?? EMPTY_FLOW_SESSION_SNAPSHOT;
 }
 
 /** React Hook：订阅指定会话的实时态快照。 */
-export function useFlowSession(flowId: string): FlowSessionSnapshot {
+export function useFlowSession(sessionKey: string): FlowSessionSnapshot {
+  const key = normalizeSessionKey(sessionKey);
   const subscribe = useCallback(
-    (onStoreChange: () => void) => subscribeFlowSession(flowId, onStoreChange),
-    [flowId]
+    (onStoreChange: () => void) => subscribeFlowSession(key, onStoreChange),
+    [key]
   );
-  const getSnapshot = useCallback(() => getFlowSessionSnapshot(flowId), [flowId]);
+  const getSnapshot = useCallback(() => getFlowSessionSnapshot(key), [key]);
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
-/** 批量合入来自全局 `zeroflow://agent-delta` 的流式事件，按 `flow_id` 独立归约。 */
-export function ingestAgentDeltaBatch(batch: AgentStreamDeltaPayload[]): void {
+/**
+ * 批量合入来自全局 `zeroflow://agent-delta` 或 `zeroflow://host-event` 的流式事件，
+ * 按复合键 `${hostId}::${flow_id}` 独立归约，彻底隔离多台主机同名 flowId。
+ */
+export function ingestAgentDeltaBatch(
+  batch: AgentStreamDeltaPayload[],
+  hostId: string = LOCAL_HOST_ID
+): void {
   if (batch.length === 0) return;
-  const byFlow = new Map<string, AgentStreamDeltaPayload[]>();
+  const bySessionKey = new Map<string, AgentStreamDeltaPayload[]>();
   for (const d of batch) {
     if (!d.flow_id) continue;
-    const list = byFlow.get(d.flow_id);
+    // 严格信任信封声明的 hostId，绝不解析或信任 d.flow_id 内部可能携带的 "::"
+    const key = makeFlowSessionKey(hostId, d.flow_id);
+    const list = bySessionKey.get(key);
     if (list) {
       list.push(d);
     } else {
-      byFlow.set(d.flow_id, [d]);
+      bySessionKey.set(key, [d]);
     }
   }
 
-  for (const [flowId, flowBatch] of byFlow.entries()) {
+  for (const [sessionKey, flowBatch] of bySessionKey.entries()) {
     const orchBatch = flowBatch.filter(isOrchestratorDelta);
     const subBatch = flowBatch.filter((d) => !isOrchestratorDelta(d));
 
-    updateSnapshot(flowId, (cur) => {
+    updateSnapshot(sessionKey, (cur) => {
       let nextOrch = cur.orchestratorLiveTurn;
       let nextSub = cur.subagentLiveTurns;
 
@@ -582,50 +655,123 @@ export function useFlowRuntimeSelection(params: {
   };
 }
 
-/** 读取指定 draftKey 或 flowId 的草稿。 */
-export function getDraft(draftKey: string): FlowDraftState {
-  if (!draftKey) return EMPTY_DRAFT;
-  return draftsByKey.get(draftKey) ?? sessions.get(draftKey)?.draft ?? EMPTY_DRAFT;
+/** 拆分并归一化草稿键，使裸键与 `local::` 复合键（含 `plain:` / `flow:` / `bot:` 前缀）映射到同一键名。 */
+function resolveDraftKey(draftKey: string): {
+  normalized: string;
+  legacyBare: string | null;
+} {
+  if (!draftKey) return { normalized: "", legacyBare: null };
+  let prefix = "";
+  let body = draftKey;
+  if (draftKey.startsWith("plain:")) {
+    prefix = "plain:";
+    body = draftKey.slice("plain:".length);
+  } else if (draftKey.startsWith("flow:")) {
+    prefix = "flow:";
+    body = draftKey.slice("flow:".length);
+  } else if (draftKey.startsWith("bot:")) {
+    prefix = "bot:";
+    body = draftKey.slice("bot:".length);
+  }
+  if (!body) return { normalized: "", legacyBare: null };
+  const normalizedBody = normalizeSessionKey(body);
+  const parsed = parseFlowSessionKey(normalizedBody);
+  const legacyBare =
+    parsed.hostId === LOCAL_HOST_ID && parsed.flowId ? `${prefix}${parsed.flowId}` : null;
+  return {
+    normalized: `${prefix}${normalizedBody}`,
+    legacyBare,
+  };
 }
 
-/** 写入指定 draftKey 的草稿；若文本与附件均为空则自动清理。 */
+/** 读取指定 draftKey 或复合会话键的草稿（兼容裸键与 `local::` 复合键互通）。 */
+export function getDraft(draftKey: string): FlowDraftState {
+  if (!draftKey) return EMPTY_DRAFT;
+  const { normalized, legacyBare } = resolveDraftKey(draftKey);
+  if (!normalized) return EMPTY_DRAFT;
+  return (
+    draftsByKey.get(normalized) ??
+    draftsByKey.get(draftKey) ??
+    (legacyBare ? draftsByKey.get(legacyBare) : undefined) ??
+    sessions.get(normalized)?.draft ??
+    sessions.get(draftKey)?.draft ??
+    EMPTY_DRAFT
+  );
+}
+
+/** 写入指定 draftKey 的草稿；若文本与附件均为空则自动清理，并同步消除历史裸键僵尸草稿。 */
 export function setDraft(draftKey: string, draft: FlowDraftState): void {
   if (!draftKey) return;
   if (!draft.text && draft.attachments.length === 0) {
     clearDraft(draftKey);
     return;
   }
-  draftsByKey.set(draftKey, draft);
-  if (sessions.has(draftKey)) {
+  const { normalized, legacyBare } = resolveDraftKey(draftKey);
+  if (!normalized) return;
+  draftsByKey.set(normalized, draft);
+  if (draftKey !== normalized) {
+    draftsByKey.delete(draftKey);
+  }
+  if (legacyBare && legacyBare !== normalized) {
+    draftsByKey.delete(legacyBare);
+  }
+  if (sessions.has(normalized)) {
+    updateSnapshot(normalized, (cur) => ({ ...cur, draft }));
+  } else if (draftKey !== normalized && sessions.has(draftKey)) {
     updateSnapshot(draftKey, (cur) => ({ ...cur, draft }));
   }
 }
 
-/** 清空指定 draftKey 的草稿。 */
+/** 清空指定 draftKey 的草稿（同步清理归一化键与本机历史裸键，杜绝僵尸草稿）。 */
 export function clearDraft(draftKey: string): void {
   if (!draftKey) return;
+  const { normalized, legacyBare } = resolveDraftKey(draftKey);
+  if (!normalized) return;
+  draftsByKey.delete(normalized);
   draftsByKey.delete(draftKey);
-  if (sessions.has(draftKey)) {
+  if (legacyBare) {
+    draftsByKey.delete(legacyBare);
+  }
+  if (sessions.has(normalized)) {
+    updateSnapshot(normalized, (cur) => (cur.draft === EMPTY_DRAFT ? cur : { ...cur, draft: EMPTY_DRAFT }));
+  }
+  if (draftKey !== normalized && sessions.has(draftKey)) {
     updateSnapshot(draftKey, (cur) => (cur.draft === EMPTY_DRAFT ? cur : { ...cur, draft: EMPTY_DRAFT }));
   }
 }
 
-/** 删除会话时彻底释放实时态缓存与草稿附件预览 URL。 */
-export function clearFlowSession(flowId: string): void {
-  if (!flowId) return;
-  const existing = sessions.get(flowId);
+/** 删除会话时彻底释放实时态缓存与草稿附件预览 URL（同时兼容复合键与存量裸键）。 */
+export function clearFlowSession(sessionKey: string): void {
+  if (!sessionKey) return;
+  const resolved = normalizeSessionKey(sessionKey);
+  const parsed = parseFlowSessionKey(resolved);
+  const existing = sessions.get(resolved);
   if (existing) {
     revokeDraftPreviewUrls(existing.draft);
-    sessions.delete(flowId);
+    sessions.delete(resolved);
   }
-  for (const key of [flowId, `plain:${flowId}`, `flow:${flowId}`]) {
+  const draftCandidates = new Set<string>([
+    sessionKey,
+    resolved,
+    `plain:${sessionKey}`,
+    `flow:${sessionKey}`,
+    `plain:${resolved}`,
+    `flow:${resolved}`,
+  ]);
+  // 仅本机复合键兼容清理旧版不带 hostId 前缀的草稿键，避免误删远端同名 flowId 草稿
+  if (parsed.hostId === LOCAL_HOST_ID && parsed.flowId) {
+    draftCandidates.add(parsed.flowId);
+    draftCandidates.add(`plain:${parsed.flowId}`);
+    draftCandidates.add(`flow:${parsed.flowId}`);
+  }
+  for (const key of draftCandidates) {
     const draft = draftsByKey.get(key);
     if (draft) {
       revokeDraftPreviewUrls(draft);
       draftsByKey.delete(key);
     }
   }
-  notifyFlow(flowId);
+  notifyFlow(resolved);
 }
 
 /** 仅用于单元测试：清空全部缓存状态与订阅者。 */

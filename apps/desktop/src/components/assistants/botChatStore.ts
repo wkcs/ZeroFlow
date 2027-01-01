@@ -9,16 +9,18 @@ import { useSyncExternalStore } from "react";
 import { api } from "../../api";
 import type { AgentStreamDeltaPayload, LiveStreamingTurn } from "../chat/chatTypes";
 import { applyDeltaBatchToLiveTurn } from "../chat/liveTurnDelta";
-import type {
-  BotMessageRecord,
-  BotSessionScopeSummary,
-  BotSummaryRecord,
-  ChannelPluginInfo,
-  CollaborationRoomRecord,
-  RoomMentionRef,
-  RoomMessageRecord,
-  RoomStreamDeltaPayload,
-  TranscriptItemRecord,
+import {
+  LOCAL_HOST_ID,
+  type BotMessageRecord,
+  type BotSessionScopeSummary,
+  type BotSummaryRecord,
+  type ChannelPluginInfo,
+  type CollaborationRoomRecord,
+  type HostTagged,
+  type RoomMentionRef,
+  type RoomMessageRecord,
+  type RoomStreamDeltaPayload,
+  type TranscriptItemRecord,
 } from "../../types";
 import {
   buildRoomMemberDirectory,
@@ -31,6 +33,7 @@ export type AssistantSelectionKind = "bot" | "room";
 
 export interface BotChatSelection {
   kind: AssistantSelectionKind;
+  botHostId: string | null;
   botId: string | null;
   roomId: string | null;
 }
@@ -97,9 +100,77 @@ interface ReadCursors {
 
 const READ_CURSORS_STORAGE_KEY = "zeroflow.assistants.read_cursors.v1";
 export const DESKTOP_SCOPE = "desktop:main";
+export const BOT_KEY_SEP = "::";
 
-export function makeBotScopeKey(botId: string, scope: string): string {
-  return `${botId}::${scope || DESKTOP_SCOPE}`;
+/** 构造全球唯一的 Bot 复合键 `${hostId}::${botId}`。 */
+export function makeBotKey(hostId: string, botId: string): string {
+  const h = hostId.trim();
+  const b = botId.trim();
+  if (!b) return "";
+  if (!h) {
+    throw new Error("makeBotKey: hostId 不能为空，禁止静默回退至 local");
+  }
+  return `${h}${BOT_KEY_SEP}${b}`;
+}
+
+/** 解析 Bot 复合键为 `{ hostId, botId }`；不含 `::` 的存量键默认视为 `"local"`。 */
+export function parseBotKey(keyOrBotId: string): { hostId: string; botId: string } {
+  const trimmed = keyOrBotId.trim();
+  if (!trimmed) {
+    return { hostId: LOCAL_HOST_ID, botId: "" };
+  }
+  const sepIdx = trimmed.indexOf(BOT_KEY_SEP);
+  if (sepIdx === -1) {
+    return { hostId: LOCAL_HOST_ID, botId: trimmed };
+  }
+  return {
+    hostId: trimmed.slice(0, sepIdx),
+    botId: trimmed.slice(sepIdx + BOT_KEY_SEP.length),
+  };
+}
+
+/**
+ * 归一化为复合 Bot 键：
+ * - 若显式传入 `hostId`，强制构造 `${hostId}::${botKeyOrId}`；
+ * - 若未传入且不含 `::`，归一化为 `local::${botKeyOrId}`；
+ * - 若已含 `::`，保留原样（畸形空侧抛出错误防串台）。
+ */
+function normalizeBotKey(botKeyOrId: string, hostId?: string): string {
+  const trimmed = botKeyOrId.trim();
+  if (!trimmed) return "";
+  if (hostId !== undefined) {
+    // 若调用方同时传了 hostId 和已经带前缀的 botKey，避免双重拼接
+    const parsed = parseBotKey(trimmed);
+    const rawId = trimmed.includes(BOT_KEY_SEP) ? parsed.botId : trimmed;
+    return makeBotKey(hostId, rawId);
+  }
+  if (trimmed.includes(BOT_KEY_SEP)) {
+    const parsed = parseBotKey(trimmed);
+    if (!parsed.hostId.trim() || !parsed.botId.trim()) {
+      throw new Error(`normalizeBotKey: 非法复合键 "${botKeyOrId}"`);
+    }
+    return trimmed;
+  }
+  return makeBotKey(LOCAL_HOST_ID, trimmed);
+}
+
+/**
+ * 构造会话隔离键 `${hostId}::${botId}::${scope}`。
+ * 兼容旧两参数调用 `makeBotScopeKey(botId, scope)`（默认 `"local"`）与三参数调用。
+ */
+export function makeBotScopeKey(botKeyOrId: string, scope: string, hostId?: string): string {
+  const botKey = normalizeBotKey(botKeyOrId, hostId);
+  return `${botKey}${BOT_KEY_SEP}${scope || DESKTOP_SCOPE}`;
+}
+
+/** 从 `${hostId}::${botId}::${scope}` 解析出 `{ botKey, scope }`。 */
+function splitBotScopeKey(scopeKey: string): { botKey: string; scope: string } | null {
+  const lastSep = scopeKey.lastIndexOf(BOT_KEY_SEP);
+  if (lastSep <= 0) return null;
+  return {
+    botKey: scopeKey.slice(0, lastSep),
+    scope: scopeKey.slice(lastSep + BOT_KEY_SEP.length),
+  };
 }
 
 function loadReadCursors(): ReadCursors {
@@ -129,7 +200,7 @@ function persistReadCursors(cursors: ReadCursors): void {
 }
 
 let readCursors: ReadCursors = loadReadCursors();
-let cachedBots: BotSummaryRecord[] = [];
+let cachedBots: Array<{ hostId: string; summary: BotSummaryRecord }> = [];
 let cachedRooms: CollaborationRoomRecord[] = [];
 const cachedRoomMessages = new Map<string, RoomMessageRecord[]>();
 const cachedBotMessages = new Map<string, BotMessageRecord[]>();
@@ -145,6 +216,7 @@ let state: BotChatStoreSnapshot = {
   sendingByTarget: {},
   lastSelection: {
     kind: "bot",
+    botHostId: LOCAL_HOST_ID,
     botId: null,
     roomId: null,
   },
@@ -218,7 +290,7 @@ function isRoomMessageActionable(
 }
 
 function computeBotScopeUnread(
-  botId: string,
+  botKey: string,
   scope: string,
   records: BotMessageRecord[]
 ): { count: number; latestText: string; latestAt: string } {
@@ -227,12 +299,16 @@ function computeBotScopeUnread(
   const latestText = latest ? cleanPreviewText(latest.content) : "";
   const latestAt = latest?.created_at ?? "";
 
-  const scopeKey = makeBotScopeKey(botId, scope);
+  const scopeKey = makeBotScopeKey(botKey, scope);
+  const selectedKey =
+    state.lastSelection.kind === "bot" && state.lastSelection.botId
+      ? makeBotKey(state.lastSelection.botHostId || LOCAL_HOST_ID, state.lastSelection.botId)
+      : "";
   const isCurrentlyViewing =
     state.viewVisible &&
     state.lastSelection.kind === "bot" &&
-    state.lastSelection.botId === botId &&
-    (state.activeScopeByBot[botId] ?? DESKTOP_SCOPE) === scope;
+    selectedKey === botKey &&
+    (state.activeScopeByBot[botKey] ?? DESKTOP_SCOPE) === scope;
 
   if (isCurrentlyViewing) {
     if (latest && latest.id > 0) {
@@ -278,7 +354,14 @@ function computeRoomUnread(
   roomId: string,
   records: RoomMessageRecord[]
 ): ConversationUnreadSummary {
-  const directory = buildRoomMemberDirectory([], cachedBots);
+  const directory = buildRoomMemberDirectory(
+    [],
+    cachedBots.map((entry) =>
+      entry.hostId === LOCAL_HOST_ID
+        ? entry.summary
+        : { ...entry.summary, id: makeBotKey(entry.hostId, entry.summary.id) }
+    )
+  );
   const visibleRecords = records.filter(
     (m) => m.sender_kind !== "tool" && cleanPreviewText(m.content).length > 0
   );
@@ -342,26 +425,29 @@ function recomputeAllUnreadSummaries(): void {
   const nextBotSummaryById: Record<string, ConversationUnreadSummary> = {};
   const nextRoomSummaryById: Record<string, ConversationUnreadSummary> = {};
 
-  const botIds = new Set<string>(cachedBots.map((b) => b.id));
+  const botKeys = new Set<string>(
+    cachedBots.map((b) => makeBotKey(b.hostId, b.summary.id))
+  );
   for (const key of Object.keys(state.scopesByBot)) {
-    botIds.add(key);
+    botKeys.add(normalizeBotKey(key));
   }
   for (const key of cachedBotMessages.keys()) {
-    const idx = key.indexOf("::");
-    if (idx > 0) botIds.add(key.slice(0, idx));
+    const parsed = splitBotScopeKey(key);
+    if (parsed) botKeys.add(parsed.botKey);
   }
 
   let totalUnread = 0;
   let totalHasMentionMe = false;
 
-  for (const botId of botIds) {
+  for (const botKey of botKeys) {
     const scopes = new Set<string>([DESKTOP_SCOPE]);
-    for (const s of state.scopesByBot[botId] ?? []) {
+    for (const s of state.scopesByBot[botKey] ?? []) {
       scopes.add(s.session_scope);
     }
+    const prefix = `${botKey}${BOT_KEY_SEP}`;
     for (const key of cachedBotMessages.keys()) {
-      if (key.startsWith(`${botId}::`)) {
-        scopes.add(key.slice(botId.length + 2));
+      if (key.startsWith(prefix)) {
+        scopes.add(key.slice(prefix.length));
       }
     }
 
@@ -370,9 +456,9 @@ function recomputeAllUnreadSummaries(): void {
     let latestAt = "";
 
     for (const scope of scopes) {
-      const scopeKey = makeBotScopeKey(botId, scope);
+      const scopeKey = makeBotScopeKey(botKey, scope);
       const msgs = cachedBotMessages.get(scopeKey) ?? [];
-      const info = computeBotScopeUnread(botId, scope, msgs);
+      const info = computeBotScopeUnread(botKey, scope, msgs);
       if (info.count > 0) {
         nextBotUnreadByScope[scopeKey] = info.count;
       }
@@ -383,12 +469,17 @@ function recomputeAllUnreadSummaries(): void {
       }
     }
 
-    nextBotSummaryById[botId] = {
+    nextBotSummaryById[botKey] = {
       count: botTotal,
       hasMentionMe: false,
       latestText,
       latestAt,
     };
+    // 本机 Bot 同时镜像到裸 botId，兼容存量未迁移读取点
+    const parsed = parseBotKey(botKey);
+    if (parsed.hostId === LOCAL_HOST_ID && parsed.botId) {
+      nextBotSummaryById[parsed.botId] = nextBotSummaryById[botKey];
+    }
     totalUnread += botTotal;
   }
 
@@ -418,12 +509,22 @@ function recomputeAllUnreadSummaries(): void {
   emit();
 }
 
-/** 同步外部加载的助手与群聊清单，并确保内存缓存与红点计算对齐。 */
+/** 同步外部加载的本机助手与群聊清单，并确保内存缓存与红点计算对齐。 */
 export function registerAssistantsDirectory(
   bots: BotSummaryRecord[],
   rooms: CollaborationRoomRecord[]
 ): void {
-  cachedBots = bots;
+  cachedBots = bots.map((summary) => ({ hostId: LOCAL_HOST_ID, summary }));
+  cachedRooms = rooms;
+  recomputeAllUnreadSummaries();
+}
+
+/** 同步联邦聚合的跨主机助手与本机群聊清单。 */
+export function registerFederatedAssistantsDirectory(
+  bots: HostTagged<BotSummaryRecord>[],
+  rooms: CollaborationRoomRecord[]
+): void {
+  cachedBots = bots.map((entry) => ({ hostId: entry.host_id, summary: entry.item }));
   cachedRooms = rooms;
   recomputeAllUnreadSummaries();
 }
@@ -439,11 +540,16 @@ export function setAssistantsViewVisible(visible: boolean): void {
   }
 }
 
-/** 显式将某个 `(botId, scope)` 标记为已读。 */
-export function markBotScopeRead(botId: string, scope?: string): void {
+/** 显式将某个 `(hostId, botId, scope)` 标记为已读。 */
+export function markBotScopeRead(
+  botId: string,
+  scope?: string,
+  hostId: string = LOCAL_HOST_ID
+): void {
   if (!botId) return;
-  const normalized = scope?.trim() || state.activeScopeByBot[botId] || DESKTOP_SCOPE;
-  const scopeKey = makeBotScopeKey(botId, normalized);
+  const botKey = normalizeBotKey(botId, hostId);
+  const normalized = scope?.trim() || state.activeScopeByBot[botKey] || DESKTOP_SCOPE;
+  const scopeKey = makeBotScopeKey(botKey, normalized);
   const msgs = cachedBotMessages.get(scopeKey) ?? [];
   const latest = msgs[msgs.length - 1];
   if (latest && latest.id > 0) {
@@ -550,22 +656,27 @@ export function formatBotScopeSubtitle(
   }
 }
 
-/** 判断指定助手当前是否有任意会话线程处于流式思考中（供左栏指示）。 */
-export function isBotWorking(snapshot: BotChatStoreSnapshot, botId: string): boolean {
-  const prefix = `${botId}::`;
+/** 判断指定主机与助手当前是否有任意会话线程处于流式思考中（供左栏指示）。 */
+export function isBotWorking(
+  snapshot: BotChatStoreSnapshot,
+  botId: string,
+  hostId: string = LOCAL_HOST_ID
+): boolean {
+  const prefix = `${normalizeBotKey(botId, hostId)}${BOT_KEY_SEP}`;
   for (const [k, turn] of Object.entries(snapshot.liveTurnByScope)) {
     if (k.startsWith(prefix) && turn) return true;
   }
   return false;
 }
 
-/** 判断指定助手的某一条独立会话线程是否正在流式思考中。 */
+/** 判断指定主机与助手的某一条独立会话线程是否正在流式思考中。 */
 export function isBotScopeWorking(
   snapshot: BotChatStoreSnapshot,
   botId: string,
-  scope: string
+  scope: string,
+  hostId: string = LOCAL_HOST_ID
 ): boolean {
-  return Boolean(snapshot.liveTurnByScope[makeBotScopeKey(botId, scope)]);
+  return Boolean(snapshot.liveTurnByScope[makeBotScopeKey(botId, scope, hostId)]);
 }
 
 function toTranscriptItem(rec: BotMessageRecord): TranscriptItemRecord {
@@ -604,6 +715,7 @@ export function setLastAssistantSelection(patch: Partial<BotChatSelection>) {
   const next: BotChatSelection = { ...state.lastSelection, ...patch };
   if (
     next.kind === state.lastSelection.kind &&
+    next.botHostId === state.lastSelection.botHostId &&
     next.botId === state.lastSelection.botId &&
     next.roomId === state.lastSelection.roomId
   ) {
@@ -626,34 +738,45 @@ export function setTargetSending(targetKey: string, busy: boolean) {
 }
 
 /** 切换某个助手当前查看的独立会话线程并立即拉取该线程消息。 */
-export function setBotActiveScope(botId: string, scope: string): void {
+export function setBotActiveScope(
+  botId: string,
+  scope: string,
+  hostId: string = LOCAL_HOST_ID
+): void {
   if (!botId) return;
+  const botKey = normalizeBotKey(botId, hostId);
+  const parsed = parseBotKey(botKey);
   const normalized = scope.trim() || DESKTOP_SCOPE;
-  if ((state.activeScopeByBot[botId] ?? DESKTOP_SCOPE) === normalized) {
-    markBotScopeRead(botId, normalized);
+  if ((state.activeScopeByBot[botKey] ?? DESKTOP_SCOPE) === normalized) {
+    markBotScopeRead(parsed.botId, normalized, parsed.hostId);
     return;
   }
   state = {
     ...state,
     activeScopeByBot: {
       ...state.activeScopeByBot,
-      [botId]: normalized,
+      [botKey]: normalized,
     },
   };
   recomputeAllUnreadSummaries();
-  void hydrateBotMessages(botId, true, normalized);
+  void hydrateBotMessages(parsed.botId, true, normalized, parsed.hostId);
 }
 
-/** 拉取指定助手的全部独立会话线程列表。 */
-export async function hydrateBotScopes(botId: string): Promise<void> {
+/** 拉取指定主机与助手的全部独立会话线程列表。 */
+export async function hydrateBotScopes(
+  botId: string,
+  hostId: string = LOCAL_HOST_ID
+): Promise<void> {
   if (!botId) return;
+  const botKey = normalizeBotKey(botId, hostId);
+  const parsed = parseBotKey(botKey);
   try {
-    const scopes = await api.listBotSessionScopes(botId);
+    const scopes = await api.forHost(parsed.hostId).listBotSessionScopes(parsed.botId);
     state = {
       ...state,
       scopesByBot: {
         ...state.scopesByBot,
-        [botId]: scopes,
+        [botKey]: scopes,
       },
     };
     recomputeAllUnreadSummaries();
@@ -769,26 +892,34 @@ export function ingestRoomUpdatedEvent(payload: RoomUpdatedEventPayload): void {
   void hydrateRoomSummary(roomId);
 }
 
-/** 批量拉取所有助手与群聊的消息摘要，刷新未读红泡与最新消息预览。 */
+/** 联邦批量拉取本机与所有在线远端机器的助手及本机群聊消息摘要，刷新未读红泡与最新消息预览。 */
 export async function hydrateAssistantSummaries(): Promise<void> {
   if (hydrateSummariesPromise) {
     return hydrateSummariesPromise;
   }
   hydrateSummariesPromise = (async () => {
     try {
-      const [bots, rooms] = await Promise.all([
-        api.listBots().catch(() => cachedBots),
+      const [federated, rooms] = await Promise.all([
+        api.federated.listAssistants().catch(() => ({
+          items: cachedBots.map((b) => ({ host_id: b.hostId, item: b.summary })),
+          host_errors: [],
+        })),
         api.listRooms(false).catch(() => cachedRooms),
       ]);
-      cachedBots = bots;
+      cachedBots = federated.items.map((entry) => ({
+        hostId: entry.host_id,
+        summary: entry.item,
+      }));
       cachedRooms = rooms;
 
       const nextScopesByBot: Record<string, BotSessionScopeSummary[]> = { ...state.scopesByBot };
       await Promise.all([
-        ...bots.map(async (b) => {
+        ...cachedBots.map(async ({ hostId, summary }) => {
+          const botKey = makeBotKey(hostId, summary.id);
+          const hostClient = api.forHost(hostId);
           try {
-            const scopes = await api.listBotSessionScopes(b.id);
-            nextScopesByBot[b.id] = scopes;
+            const scopes = await hostClient.listBotSessionScopes(summary.id);
+            nextScopesByBot[botKey] = scopes;
             const scopeSet = new Set<string>([DESKTOP_SCOPE]);
             for (const s of scopes) {
               scopeSet.add(s.session_scope);
@@ -796,8 +927,8 @@ export async function hydrateAssistantSummaries(): Promise<void> {
             await Promise.all(
               Array.from(scopeSet).map(async (scope) => {
                 try {
-                  const recs = await api.listBotMessages(b.id, scope, 50);
-                  cachedBotMessages.set(makeBotScopeKey(b.id, scope), recs);
+                  const recs = await hostClient.listBotMessages(summary.id, scope, 50);
+                  cachedBotMessages.set(makeBotScopeKey(botKey, scope), recs);
                 } catch {
                   // 忽略单个线程读取异常
                 }
@@ -826,16 +957,21 @@ export async function hydrateAssistantSummaries(): Promise<void> {
   return hydrateSummariesPromise;
 }
 
-/** 批量合入来自全局 `zeroflow://agent-delta` 的流式思考与工具调用增量，按 `(botId, session_scope)` 严格隔离。 */
-export function ingestBotDeltaBatch(batch: AgentStreamDeltaPayload[]): void {
+/** 批量合入来自全局 `zeroflow://host-event` 的流式思考与工具调用增量，按 `(hostId, botId, session_scope)` 严格隔离。 */
+export function ingestBotDeltaBatch(
+  batch: AgentStreamDeltaPayload[],
+  hostId: string = LOCAL_HOST_ID
+): void {
   if (batch.length === 0) return;
+  const normalizedHost = hostId.trim();
+  if (!normalizedHost) return;
   const byScopeKey = new Map<string, AgentStreamDeltaPayload[]>();
   for (const d of batch) {
     if (!d.flow_id.startsWith("bot:")) continue;
     const botId = d.flow_id.slice(4);
     if (!botId) continue;
     const scope = d.session_scope?.trim() || DESKTOP_SCOPE;
-    const scopeKey = makeBotScopeKey(botId, scope);
+    const scopeKey = makeBotScopeKey(botId, scope, normalizedHost);
     const list = byScopeKey.get(scopeKey);
     if (list) {
       list.push(d);
@@ -872,23 +1008,27 @@ export function ingestBotDeltaBatch(batch: AgentStreamDeltaPayload[]): void {
   }
 }
 
-/** 从后端 SQLite 严格拉取指定 `(botId, scope)` 的历史消息与该助手的独立会话线程清单。 */
+/** 从指定主机 SQLite 严格拉取 `(hostId, botId, scope)` 的历史消息与该助手的独立会话线程清单。 */
 export async function hydrateBotMessages(
   botId: string,
   force = false,
-  explicitScope?: string
+  explicitScope?: string,
+  hostId: string = LOCAL_HOST_ID
 ): Promise<void> {
   if (!botId) return;
-  const scope = explicitScope?.trim() || state.activeScopeByBot[botId] || DESKTOP_SCOPE;
-  const scopeKey = makeBotScopeKey(botId, scope);
+  const botKey = normalizeBotKey(botId, hostId);
+  const parsed = parseBotKey(botKey);
+  const scope = explicitScope?.trim() || state.activeScopeByBot[botKey] || DESKTOP_SCOPE;
+  const scopeKey = makeBotScopeKey(botKey, scope);
   const targetKey = `bot:${scopeKey}`;
   if (!force && state.sendingByTarget[targetKey]) {
     return;
   }
   try {
+    const hostClient = api.forHost(parsed.hostId);
     const [records, scopes] = await Promise.all([
-      api.listBotMessages(botId, scope, 200),
-      api.listBotSessionScopes(botId).catch(() => state.scopesByBot[botId] ?? []),
+      hostClient.listBotMessages(parsed.botId, scope, 200),
+      hostClient.listBotSessionScopes(parsed.botId).catch(() => state.scopesByBot[botKey] ?? []),
     ]);
     if (!force && state.sendingByTarget[targetKey]) return;
     cachedBotMessages.set(scopeKey, records);
@@ -900,7 +1040,7 @@ export async function hydrateBotMessages(
       },
       scopesByBot: {
         ...state.scopesByBot,
-        [botId]: scopes,
+        [botKey]: scopes,
       },
       loadedScopes: {
         ...state.loadedScopes,
@@ -913,22 +1053,26 @@ export async function hydrateBotMessages(
   }
 }
 
-/** 在桌面端主会话（`desktop:main`）独立发送消息并维护专属流式状态。 */
+/** 在指定主机助手的桌面端主会话（`desktop:main`）独立发送消息并维护专属流式状态。 */
 export async function sendBotMessageInStore(params: {
   botId: string;
+  hostId?: string;
   text: string;
   runtimeId: string;
   modelId: string | null;
+  targetHostId?: string | null;
 }): Promise<void> {
-  const { botId, text, runtimeId, modelId } = params;
+  const { botId, hostId = LOCAL_HOST_ID, text, runtimeId, modelId, targetHostId } = params;
   const trimmed = text.trim();
+  const botKey = normalizeBotKey(botId, hostId);
+  const parsed = parseBotKey(botKey);
   const sendScope = DESKTOP_SCOPE;
-  const scopeKey = makeBotScopeKey(botId, sendScope);
+  const scopeKey = makeBotScopeKey(botKey, sendScope);
   const targetKey = `bot:${scopeKey}`;
-  if (!botId || !trimmed || state.sendingByTarget[targetKey]) return;
+  if (!parsed.botId || !trimmed || state.sendingByTarget[targetKey]) return;
 
   appendOptimisticItem(scopeKey, {
-    flow_id: `bot:${botId}`,
+    flow_id: `bot:${parsed.botId}`,
     channel: "plain",
     node_key: null,
     attempt: 1,
@@ -956,7 +1100,10 @@ export async function sendBotMessageInStore(params: {
         child_nodes: [],
         work_entries: [],
         content: "",
-        statusText: "正在思考…",
+        statusText:
+          targetHostId && targetHostId !== "local"
+            ? `正在经由 ${targetHostId} 思考…`
+            : "正在思考…",
         warnings: [],
       },
     },
@@ -964,15 +1111,16 @@ export async function sendBotMessageInStore(params: {
   emit();
 
   try {
-    await api.chatWithBot({
-      bot_id: botId,
+    await api.forHost(parsed.hostId).sendBotMessage({
+      bot_id: parsed.botId,
       message: trimmed,
       session_scope: sendScope,
       profile: "interactive",
+      target_host_id: targetHostId?.trim() || null,
     });
   } catch (e) {
     appendOptimisticItem(scopeKey, {
-      flow_id: `bot:${botId}`,
+      flow_id: `bot:${parsed.botId}`,
       channel: "plain",
       node_key: null,
       attempt: 1,
@@ -994,23 +1142,28 @@ export async function sendBotMessageInStore(params: {
       liveTurnByScope: nextLive,
     };
     emit();
-    await hydrateBotMessages(botId, true, sendScope);
+    await hydrateBotMessages(parsed.botId, true, sendScope, parsed.hostId);
   }
 }
 
-/** 独立执行一次自检，结果落入 `desktop:main` 会话线程。 */
-export async function runBotHeartbeatInStore(botId: string): Promise<void> {
-  const scopeKey = makeBotScopeKey(botId, DESKTOP_SCOPE);
+/** 独立执行一次自检，结果落入目标主机对应助手的 `desktop:main` 会话线程。 */
+export async function runBotHeartbeatInStore(
+  botId: string,
+  hostId: string = LOCAL_HOST_ID
+): Promise<void> {
+  const botKey = normalizeBotKey(botId, hostId);
+  const parsed = parseBotKey(botKey);
+  const scopeKey = makeBotScopeKey(botKey, DESKTOP_SCOPE);
   const targetKey = `bot:${scopeKey}`;
-  if (!botId || state.sendingByTarget[targetKey]) return;
+  if (!parsed.botId || state.sendingByTarget[targetKey]) return;
 
   setTargetSending(targetKey, true);
   try {
-    const res = await api.runBotHeartbeat(botId);
-    await hydrateBotMessages(botId, true, DESKTOP_SCOPE);
+    const res = await api.forHost(parsed.hostId).runBotHeartbeat(parsed.botId);
+    await hydrateBotMessages(parsed.botId, true, DESKTOP_SCOPE, parsed.hostId);
     if (!state.transcriptsByScope[scopeKey]?.length) {
       appendOptimisticItem(scopeKey, {
-        flow_id: `bot:${botId}`,
+        flow_id: `bot:${parsed.botId}`,
         channel: "plain",
         node_key: null,
         attempt: 1,

@@ -26,7 +26,10 @@ import {
   Square,
   Workflow,
 } from "lucide-react";
-import { api, subscribeTauriEvent } from "../api";
+import { api } from "../api";
+import { subscribeHostEvent, useHostStore } from "../stores/hostStore";
+import { HostConnectionBanner } from "../components/remote/HostConnectionBanner";
+import { PortsForwardPopover } from "../components/remote/PortsForwardPopover";
 import {
   ArtifactPreview,
   type ArtifactPreviewMode,
@@ -67,6 +70,7 @@ import {
   clearOptimisticHuman,
   clearOrchestratorLiveTurn,
   getFlowSessionSnapshot,
+  makeFlowSessionKey,
   pruneSubagentLiveTurns,
   setCachedMessages,
   setFlowBusy,
@@ -107,32 +111,36 @@ import {
   resolveNodeDisplayStatus,
   toast,
 } from "../components/ui";
-import type {
-  AgentProfile,
-  ApprovalVerdict,
-  ArtifactVersionRecord,
-  AutonomyProfile,
-  ChatAttachmentUpload,
-  ExecutePluginCommandResult,
-  FlowDetail,
-  FlowRecord,
-  GraphPatchTx,
-  HandoffStrategy,
-  IndexedCommand,
-  IndexedUiSlot,
-  NodeOverrideInput,
-  ResiliencePolicy,
-  RuntimeView,
-  SharedMcpServer,
-  SharedSkill,
-  SlashCommandDescriptor,
-  TranscriptItemRecord,
-  WorkspaceRecord,
+import {
+  LOCAL_HOST_ID,
+  type AgentProfile,
+  type ApprovalVerdict,
+  type ArtifactVersionRecord,
+  type AutonomyProfile,
+  type ChatAttachmentUpload,
+  type ExecutePluginCommandResult,
+  type FlowDetail,
+  type FlowRecord,
+  type GraphPatchTx,
+  type HandoffStrategy,
+  type HostId,
+  type IndexedCommand,
+  type IndexedUiSlot,
+  type NodeOverrideInput,
+  type ResiliencePolicy,
+  type RuntimeView,
+  type SharedMcpServer,
+  type SharedSkill,
+  type SlashCommandDescriptor,
+  type TranscriptItemRecord,
+  type WorkspaceRecord,
 } from "../types";
 import { resolveAgentProfile } from "../components/studio/studioModel";
 
 interface Props {
   leadingSlot?: ReactNode;
+  /** 所属主机 ID（默认 `"local"`，远端严格走 `api.forHost(hostId)` 并按复合键隔离会话实时态） */
+  hostId?: HostId;
   workspaceId: string;
   flowId: string;
   runtimeConfigs: RuntimeView[];
@@ -144,109 +152,31 @@ interface Props {
   isVisible?: boolean;
   onOpenApprovals: () => void;
   onOpenSettings?: () => void;
+  onOpenRemoteSettings?: () => void;
   onAgentsUpdated?: (next: AgentProfile[]) => void;
-  onFlowForked?: (flow: FlowRecord) => void;
+  onFlowForked?: (flow: FlowRecord, hostId: HostId) => void;
   onOpenPlaybookInStudio?: (workflowYaml: string, publishedEntryKey?: string | null) => void;
   /** 会话绑定的 Worktree 状态或目录发生变更时通知外层刷新侧栏与列表 */
   onWorktreeChanged?: () => void;
 }
 
-const LIVE_TRANSIENT_NODE_STATUSES = new Set([
-  "expanding",
-  "verifying",
-]);
-
-const STOPPABLE_WAITING_STATUSES = new Set([
-  "waiting_for_approval",
-  "waiting_approval",
-  "waiting_plan_approval",
-  "waiting_review",
-]);
-
-function hasActiveInSubtree(
-  rootKey: string,
-  d: FlowDetail,
-  includeWaiting = false
-): boolean {
-  const activeSet = new Set(d.active_nodes ?? []);
-  if (activeSet.has(rootKey)) return true;
-  const prefix = `${rootKey}/`;
-  for (const nk of activeSet) {
-    if (nk.startsWith(prefix)) return true;
-  }
-  const byKey = new Map(d.nodes.map((n) => [n.node_key, n]));
-  const childrenMap = new Map<string, typeof d.nodes>();
-  for (const n of d.nodes) {
-    if (n.parent_node_key) {
-      const list = childrenMap.get(n.parent_node_key) ?? [];
-      list.push(n);
-      childrenMap.set(n.parent_node_key, list);
-    }
-  }
-  const visited = new Set<string>();
-  const stack = [rootKey];
-  while (stack.length > 0) {
-    const cur = stack.pop()!;
-    if (visited.has(cur)) continue;
-    visited.add(cur);
-    if (activeSet.has(cur)) return true;
-    const node = byKey.get(cur);
-    if (
-      node &&
-      (LIVE_TRANSIENT_NODE_STATUSES.has(node.status) ||
-        (includeWaiting && STOPPABLE_WAITING_STATUSES.has(node.status)))
-    ) {
-      return true;
-    }
-    for (const child of childrenMap.get(cur) ?? []) {
-      stack.push(child.node_key);
-    }
-  }
-  return false;
-}
-
-const RIGHT_PANE_WIDTH_STORAGE_KEY = "zeroflow.flowDetail.browserWidth.v5";
-const DEFAULT_RIGHT_PANE_WIDTH = 560;
-const MIN_CENTER_PANE_WIDTH = 360;
-const MIN_RIGHT_PANE_WIDTH = 340;
-const RESIZER_SIZE = 8;
-
-function clamp(val: number, min: number, max: number): number {
-  if (max < min) return min;
-  return Math.min(Math.max(val, min), max);
-}
-
-function loadStoredRightPaneWidth(): number {
-  try {
-    const raw = window.localStorage.getItem(RIGHT_PANE_WIDTH_STORAGE_KEY);
-    if (!raw) return DEFAULT_RIGHT_PANE_WIDTH;
-    const parsed = Number.parseInt(raw, 10);
-    return Number.isFinite(parsed)
-      ? Math.max(MIN_RIGHT_PANE_WIDTH, parsed)
-      : DEFAULT_RIGHT_PANE_WIDTH;
-  } catch {
-    return DEFAULT_RIGHT_PANE_WIDTH;
-  }
-}
-
-function computeEffectiveRightPaneWidth(
-  prefRight: number,
-  containerWidth: number
-): number {
-  if (containerWidth <= 0) return prefRight;
-  const avail = Math.max(0, containerWidth - RESIZER_SIZE);
-  const maxRight = Math.max(MIN_RIGHT_PANE_WIDTH, avail - MIN_CENTER_PANE_WIDTH);
-  return Math.round(clamp(prefRight, MIN_RIGHT_PANE_WIDTH, maxRight));
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
+import {
+  DEFAULT_RIGHT_PANE_WIDTH,
+  LIVE_TRANSIENT_NODE_STATUSES,
+  MIN_CENTER_PANE_WIDTH,
+  MIN_RIGHT_PANE_WIDTH,
+  RESIZER_SIZE,
+  RIGHT_PANE_WIDTH_STORAGE_KEY,
+  clamp,
+  computeEffectiveRightPaneWidth,
+  formatBytes,
+  hasActiveInSubtree,
+  loadStoredRightPaneWidth,
+} from "../components/flow/flowDetailHelpers";
 
 export function FlowDetailView({
   leadingSlot,
+  hostId = LOCAL_HOST_ID,
   workspaceId,
   flowId,
   runtimeConfigs,
@@ -258,11 +188,18 @@ export function FlowDetailView({
   isVisible = true,
   onOpenApprovals,
   onOpenSettings,
+  onOpenRemoteSettings,
   onAgentsUpdated,
   onFlowForked,
   onOpenPlaybookInStudio,
   onWorktreeChanged,
 }: Props) {
+  const sessionKey = useMemo(() => makeFlowSessionKey(hostId, flowId), [hostId, flowId]);
+  const hostApi = useMemo(() => api.forHost(hostId), [hostId]);
+  const { statuses: hostStatuses } = useHostStore();
+  const hostPhase =
+    hostId === LOCAL_HOST_ID ? "connected" : hostStatuses[hostId]?.phase ?? "disconnected";
+  const prevHostPhaseRef = useRef(hostPhase);
   const [detail, setDetail] = useState<FlowDetail | null>(null);
   const [recovering, setRecovering] = useState(false);
   const [agentDrawer, setAgentDrawer] = useState<{
@@ -273,8 +210,8 @@ export function FlowDetailView({
   const [topoScopeKey, setTopoScopeKey] = useState<string | null>(null);
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
   const [centerOrchKey, setCenterOrchKey] = useState<string | null>(null);
-  // 从全局会话存储订阅本会话实时态，切换工作流期间不丢失后台流式内容与排队消息
-  const sessionSnap = useFlowSession(flowId);
+  // 从全局会话存储按复合键订阅本会话实时态，切换主机/工作流期间不丢失后台流式内容与排队消息
+  const sessionSnap = useFlowSession(sessionKey);
   const liveTurn = sessionSnap.orchestratorLiveTurn;
   const liveSubTurns = sessionSnap.subagentLiveTurns;
   const optimisticHumanEntry = sessionSnap.optimisticHuman;
@@ -282,7 +219,7 @@ export function FlowDetailView({
   const queuedMessages = sessionSnap.queuedMessages;
 
   const [orchMessages, setOrchMessages] = useState<TranscriptItemRecord[]>(
-    () => getFlowSessionSnapshot(flowId).cachedMessages
+    () => getFlowSessionSnapshot(sessionKey).cachedMessages
   );
   const [centerOrchMessages, setCenterOrchMessages] = useState<TranscriptItemRecord[]>([]);
   const [subMessagesByNode, setSubMessagesByNode] = useState<
@@ -301,7 +238,7 @@ export function FlowDetailView({
     selectModel,
     selectEffort,
   } = useFlowRuntimeSelection({
-    flowId,
+    flowId: sessionKey,
     runtimeConfigs,
     messages: sessionSnap.cachedMessages,
     messagesLoaded: sessionSnap.messagesLoaded,
@@ -318,7 +255,7 @@ export function FlowDetailView({
   );
   useEffect(() => {
     setHandoffMode("auto");
-  }, [flowId, willSwitchRuntime]);
+  }, [sessionKey, willSwitchRuntime]);
   const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
   const [providerCommandsLoading, setProviderCommandsLoading] = useState<boolean>(false);
   const [pluginCommands, setPluginCommands] = useState<IndexedCommand[]>([]);
@@ -331,7 +268,7 @@ export function FlowDetailView({
     let cancelled = false;
     const refreshPluginExtensions = () => {
       const seq = ++pluginExtReqSeqRef.current;
-      void api
+      void hostApi
         .listPluginCommands()
         .then((cmds) => {
           if (!cancelled && seq === pluginExtReqSeqRef.current) {
@@ -339,7 +276,7 @@ export function FlowDetailView({
           }
         })
         .catch(() => {});
-      void api
+      void hostApi
         .listPluginUiSlots("drawer-tab")
         .then((slots) => {
           if (!cancelled && seq === pluginExtReqSeqRef.current) {
@@ -349,21 +286,17 @@ export function FlowDetailView({
         .catch(() => {});
     };
     refreshPluginExtensions();
-    let unlisten: (() => void) | null = null;
-    void subscribeTauriEvent("zeroflow://plugins-changed", () => {
-      if (!cancelled) refreshPluginExtensions();
-    })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
+    const unlisten = subscribeHostEvent("zeroflow://plugins-changed", (envelope) => {
+      if (!cancelled && envelope.host_id === hostId) {
+        refreshPluginExtensions();
+      }
+    });
     return () => {
       cancelled = true;
       pluginExtReqSeqRef.current += 1;
-      unlisten?.();
+      unlisten();
     };
-  }, []);
+  }, [hostApi, hostId]);
   const [browserOpen, setBrowserOpen] = useState(true);
   const [browserMaximized, setBrowserMaximized] = useState(false);
   const [browserTabs, setBrowserTabs] = useState<ContentBrowserTab[]>(() =>
@@ -401,7 +334,7 @@ export function FlowDetailView({
 
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
-  const activeFlowIdRef = useRef<string>(flowId);
+  const activeSessionKeyRef = useRef<string>(sessionKey);
   const loadSeqRef = useRef<number>(0);
   const detailRef = useRef<FlowDetail | null>(null);
   const interruptedByUserRef = useRef(false);
@@ -409,8 +342,8 @@ export function FlowDetailView({
   const stoppingRef = useRef(false);
 
   useEffect(() => {
-    activeFlowIdRef.current = flowId;
-  }, [flowId]);
+    activeSessionKeyRef.current = sessionKey;
+  }, [sessionKey]);
 
   // Persist user-adjusted right pane width
   useEffect(() => {
@@ -462,7 +395,7 @@ export function FlowDetailView({
         if (prev.some((t) => t.id === id)) return prev;
         const created: ContentBrowserTab =
           kind === "terminal"
-            ? { id, kind, title: titleMap[kind], sessionId: `term:${flowId}:1` }
+            ? { id, kind, title: titleMap[kind], sessionId: `term:${hostId}:${flowId}:1` }
             : kind === "artifacts"
             ? { id, kind, title: titleMap[kind], count: getArtifactGroupCount() }
             : { id, kind, title: titleMap[kind] };
@@ -470,7 +403,7 @@ export function FlowDetailView({
       });
       setActiveBrowserTabId(id);
     },
-    [flowId, getArtifactGroupCount]
+    [hostId, flowId, getArtifactGroupCount]
   );
 
   // 打开独立节点对话轨迹标签页（一条轨迹一个标签页，同节点复用并聚焦）
@@ -558,7 +491,7 @@ export function FlowDetailView({
       setBrowserTabs((prev) => {
         const target = prev.find((t) => t.id === tabId);
         if (target?.kind === "terminal" && target.sessionId) {
-          void api.ptyClose(target.sessionId).catch(() => {});
+          void hostApi.ptyClose(target.sessionId).catch(() => {});
         }
         const idx = prev.findIndex((t) => t.id === tabId);
         const next = prev.filter((t) => t.id !== tabId);
@@ -569,22 +502,25 @@ export function FlowDetailView({
         return next;
       });
     },
-    [activeBrowserTabId]
+    [hostApi, activeBrowserTabId]
   );
 
-  const handleCloseOtherBrowserTabs = useCallback((keepTabId: string) => {
-    setBrowserTabs((prev) => {
-      const target = prev.find((t) => t.id === keepTabId);
-      if (!target) return prev;
-      for (const tab of prev) {
-        if (tab.id !== keepTabId && tab.kind === "terminal" && tab.sessionId) {
-          void api.ptyClose(tab.sessionId).catch(() => {});
+  const handleCloseOtherBrowserTabs = useCallback(
+    (keepTabId: string) => {
+      setBrowserTabs((prev) => {
+        const target = prev.find((t) => t.id === keepTabId);
+        if (!target) return prev;
+        for (const tab of prev) {
+          if (tab.id !== keepTabId && tab.kind === "terminal" && tab.sessionId) {
+            void hostApi.ptyClose(tab.sessionId).catch(() => {});
+          }
         }
-      }
-      return [target];
-    });
-    setActiveBrowserTabId(keepTabId);
-  }, []);
+        return [target];
+      });
+      setActiveBrowserTabId(keepTabId);
+    },
+    [hostApi]
+  );
 
   const handleCloseRightBrowserTabs = useCallback(
     (anchorTabId: string) => {
@@ -594,7 +530,7 @@ export function FlowDetailView({
         const removed = prev.slice(idx + 1);
         for (const tab of removed) {
           if (tab.kind === "terminal" && tab.sessionId) {
-            void api.ptyClose(tab.sessionId).catch(() => {});
+            void hostApi.ptyClose(tab.sessionId).catch(() => {});
           }
         }
         const next = prev.slice(0, idx + 1);
@@ -604,7 +540,7 @@ export function FlowDetailView({
         return next;
       });
     },
-    [activeBrowserTabId]
+    [hostApi, activeBrowserTabId]
   );
 
   const handleAddBrowserNewTab = useCallback(() => {
@@ -616,14 +552,14 @@ export function FlowDetailView({
 
   const handleAddTerminalTab = useCallback(() => {
     const num = termSeqRef.current++;
-    const id = `term:${flowId}:${num}`;
+    const id = `term:${hostId}:${flowId}:${num}`;
     setBrowserOpen(true);
     setBrowserTabs((prev) => [
       ...prev,
       { id, kind: "terminal", title: `终端 ${num}`, sessionId: id },
     ]);
     setActiveBrowserTabId(id);
-  }, [flowId]);
+  }, [hostId, flowId]);
 
   // 将“新标签页”原地替换为选中的面板、节点轨迹、插件扩展面板或文件
   const replaceNewTabOrOpen = useCallback(
@@ -655,7 +591,7 @@ export function FlowDetailView({
                 id: existingId,
                 kind: "terminal",
                 title: titleMap[target.kind],
-                sessionId: `term:${flowId}:${termSeqRef.current++}`,
+                sessionId: `term:${hostId}:${flowId}:${termSeqRef.current++}`,
               }
             : target.kind === "artifacts"
             ? {
@@ -743,7 +679,7 @@ export function FlowDetailView({
       );
       setActiveBrowserTabId(fileTabId);
     },
-    [browserTabs, flowId, getArtifactGroupCount]
+    [browserTabs, hostId, flowId, getArtifactGroupCount]
   );
 
   // 快捷键 1 / 2 / 3 / 4 / 5 快速切换右侧浏览器：画布 / 轨迹 / 交付件 / 文件 / 终端
@@ -796,11 +732,12 @@ export function FlowDetailView({
     onFocusNodeConsumed?.();
   }, [focusNodeKey, detail, onFocusNodeConsumed, openNodeTraceTab]);
 
-  // 切换会话时仅重置本视图的临时 UI 状态（保留后台会话在 flowSessionStore 中的实时流式内容与排队消息）
+  // 切换主机或会话时重置本视图临时 UI 状态（保留后台会话在 flowSessionStore 中的实时流式内容与排队消息）
   useEffect(() => {
     loadSeqRef.current += 1;
     detailRef.current = null;
-    setOrchMessages(getFlowSessionSnapshot(flowId).cachedMessages);
+    setDetail(null);
+    setOrchMessages(getFlowSessionSnapshot(sessionKey).cachedMessages);
     setTopoScopeKey(null);
     setSelectedNode(null);
     setCenterOrchKey(null);
@@ -811,7 +748,7 @@ export function FlowDetailView({
     setActiveBrowserTabId("core:canvas");
     setBrowserMaximized(false);
     termSeqRef.current = 2;
-  }, [flowId]);
+  }, [sessionKey]);
 
   useEffect(() => {
     return () => {
@@ -827,22 +764,26 @@ export function FlowDetailView({
       }
       setProviderCommandsLoading(true);
       try {
-        const res = await api.probeRuntimeCommands(workspaceId, rtId, forceRefresh);
+        const res = await hostApi.probeRuntimeCommands(workspaceId, rtId, forceRefresh);
+        if (activeSessionKeyRef.current !== sessionKey) return;
         setProviderCommands(res.commands ?? []);
       } catch {
+        if (activeSessionKeyRef.current !== sessionKey) return;
         const fallback =
           runtimeConfigs.find((r) => r.runtime_id === rtId)?.scan?.slash_commands ?? [];
         setProviderCommands(fallback);
       } finally {
-        setProviderCommandsLoading(false);
+        if (activeSessionKeyRef.current === sessionKey) {
+          setProviderCommandsLoading(false);
+        }
       }
     },
-    [workspaceId, runtimeConfigs]
+    [hostApi, sessionKey, workspaceId, runtimeConfigs]
   );
 
   useEffect(() => {
     let cancelled = false;
-    void api
+    void hostApi
       .listSharedSkills()
       .then((skills) => {
         if (!cancelled) setSharedSkills(skills);
@@ -851,7 +792,7 @@ export function FlowDetailView({
     return () => {
       cancelled = true;
     };
-  }, [workspaceId]);
+  }, [hostApi, workspaceId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -860,7 +801,7 @@ export function FlowDetailView({
       return;
     }
     setProviderCommandsLoading(true);
-    void api
+    void hostApi
       .probeRuntimeCommands(workspaceId, runtimeChoice, false)
       .then((res) => {
         if (!cancelled) setProviderCommands(res.commands ?? []);
@@ -878,14 +819,15 @@ export function FlowDetailView({
     return () => {
       cancelled = true;
     };
-  }, [workspaceId, runtimeChoice, runtimeConfigs]);
+  }, [hostApi, workspaceId, runtimeChoice, runtimeConfigs]);
 
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
-    const d = await api.getFlowDetail(workspaceId, flowId);
-    if (seq !== loadSeqRef.current) return;
-    const orch = await api.listTranscripts(flowId, "orchestrator");
-    if (seq !== loadSeqRef.current) return;
+    const reqKey = sessionKey;
+    const d = await hostApi.getFlowDetail(workspaceId, flowId);
+    if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
+    const orch = await hostApi.listTranscripts(flowId, "orchestrator");
+    if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
     detailRef.current = d;
     setDetail(d);
     setSelectedNode((prev) => {
@@ -901,48 +843,55 @@ export function FlowDetailView({
       prev && d.nodes.some((n) => n.node_key === prev && n.kind === "workflow") ? prev : null
     );
     setOrchMessages(orch);
-    setCachedMessages(flowId, orch);
-    setFlowBusy(flowId, Boolean(d.orchestrator_busy));
-    if (!d.orchestrator_busy && !getFlowSessionSnapshot(flowId).sending) {
-      clearOrchestratorLiveTurn(flowId);
+    setCachedMessages(reqKey, orch);
+    setFlowBusy(reqKey, Boolean(d.orchestrator_busy));
+    if (!d.orchestrator_busy && !getFlowSessionSnapshot(reqKey).sending) {
+      clearOrchestratorLiveTurn(reqKey);
     }
-  }, [workspaceId, flowId]);
+  }, [hostApi, sessionKey, workspaceId, flowId]);
 
   useEffect(() => {
-    void loadAll();
-    let active = true;
-    const cleanups: Array<() => void> = [];
-    const registerCleanup = (fn: () => void) => {
-      if (!active) {
-        fn();
-        return;
+    if (hostPhase === "connected") {
+      void loadAll().catch(() => {});
+    }
+    const unlistenFlow = subscribeHostEvent<string>("zeroflow://flow-updated", (envelope) => {
+      if (envelope.host_id !== hostId) return;
+      const fid = envelope.payload;
+      if (fid === flowId || fid === "*") {
+        void loadAll().catch(() => {});
       }
-      cleanups.push(fn);
-    };
+    });
+    const unlistenApproval = subscribeHostEvent<string>(
+      "zeroflow://approval-updated",
+      (envelope) => {
+        if (envelope.host_id !== hostId) return;
+        const fid = envelope.payload;
+        if (fid === flowId || fid === "*") {
+          void loadAll().catch(() => {});
+        }
+      }
+    );
 
-    void subscribeTauriEvent<string>("zeroflow://flow-updated", (fid) => {
-      if (active && (fid === flowId || fid === "*")) {
-        void loadAll();
-      }
-    }).then(registerCleanup);
-
-    void subscribeTauriEvent<string>("zeroflow://approval-updated", (fid) => {
-      if (active && (fid === flowId || fid === "*")) {
-        void loadAll();
-      }
-    }).then(registerCleanup);
-
-    void subscribeTauriEvent("zeroflow://worktree-updated", () => {
-      if (active) {
-        void loadAll();
-      }
-    }).then(registerCleanup);
+    const unlistenWorktree = subscribeHostEvent("zeroflow://worktree-updated", (envelope) => {
+      if (envelope.host_id !== hostId) return;
+      void loadAll().catch(() => {});
+    });
 
     return () => {
-      active = false;
-      for (const fn of cleanups) fn();
+      unlistenFlow();
+      unlistenApproval();
+      unlistenWorktree();
     };
-  }, [workspaceId, flowId, loadAll]);
+  }, [hostId, hostPhase, workspaceId, flowId, loadAll]);
+
+  // 远端主机从离线/重连恢复至在线时，自动补刷一次会话详情与最新消息
+  useEffect(() => {
+    const prev = prevHostPhaseRef.current;
+    prevHostPhaseRef.current = hostPhase;
+    if (hostId !== LOCAL_HOST_ID && prev !== "connected" && hostPhase === "connected") {
+      void loadAll().catch(() => {});
+    }
+  }, [hostId, hostPhase, loadAll]);
 
   const activeTraceTabNodeKey = useMemo(() => {
     const active = browserTabs.find((t) => t.id === activeBrowserTabId);
@@ -985,7 +934,7 @@ export function FlowDetailView({
     const syncSubTraceAndPrune = async () => {
       if (activeTraceTabNodeKey) {
         try {
-          const items = await api.listTranscripts(flowId, "subagent", activeTraceTabNodeKey);
+          const items = await hostApi.listTranscripts(flowId, "subagent", activeTraceTabNodeKey);
           if (!cancelled) {
             setSubMessagesByNode((prev) => ({
               ...prev,
@@ -998,7 +947,7 @@ export function FlowDetailView({
       }
       if (centerOrchKey) {
         try {
-          const items = await api.listTranscripts(flowId, "subagent", centerOrchKey);
+          const items = await hostApi.listTranscripts(flowId, "subagent", centerOrchKey);
           if (!cancelled) {
             setCenterOrchMessages(items);
           }
@@ -1010,7 +959,7 @@ export function FlowDetailView({
       }
       if (cancelled) return;
       const now = Date.now();
-      pruneSubagentLiveTurns(flowId, (k, v) => {
+      pruneSubagentLiveTurns(sessionKey, (k, v) => {
         const isBooting =
           runningSessionSet.has(k) &&
           v.work_entries.length === 0 &&
@@ -1023,7 +972,7 @@ export function FlowDetailView({
     return () => {
       cancelled = true;
     };
-  }, [flowId, activeTraceTabNodeKey, centerOrchKey, detail]);
+  }, [hostApi, sessionKey, flowId, activeTraceTabNodeKey, centerOrchKey, detail]);
 
   const toAttachmentUploads = (attachments: ChatAttachment[]): ChatAttachmentUpload[] =>
     attachments
@@ -1054,7 +1003,7 @@ export function FlowDetailView({
       const uploads = toAttachmentUploads(attachments);
       const anchorId = latestTranscriptId(orchMessages);
       storeSetOptimisticHuman(
-        flowId,
+        sessionKey,
         {
           id: -Date.now(),
           flow_id: flowId,
@@ -1084,7 +1033,7 @@ export function FlowDetailView({
         },
         anchorId
       );
-      setOrchestratorLiveTurn(flowId, {
+      setOrchestratorLiveTurn(sessionKey, {
         runtime_id: runtimeChoice || "runtime",
         model_id: modelChoice || null,
         startedAt: Date.now(),
@@ -1099,8 +1048,9 @@ export function FlowDetailView({
         warnings: [],
       });
 
-      setFlowSending(flowId, true);
+      setFlowSending(sessionKey, true);
       const sendFlowId = flowId;
+      const sendSessionKey = sessionKey;
       const sendHandoffMode: HandoffStrategy | undefined = willSwitchRuntime
         ? handoffMode
         : undefined;
@@ -1108,7 +1058,7 @@ export function FlowDetailView({
         setHandoffMode("auto");
       }
       try {
-        await api.chatOrchestrator(
+        await hostApi.chatOrchestrator(
           workspaceId,
           sendFlowId,
           cleanMessage,
@@ -1118,34 +1068,39 @@ export function FlowDetailView({
           uploads,
           sendHandoffMode
         );
-        setFlowSending(sendFlowId, false);
-        if (activeFlowIdRef.current === sendFlowId) {
+        setFlowSending(sendSessionKey, false);
+        if (activeSessionKeyRef.current === sendSessionKey) {
           await loadAll();
           if (isSkillReloadCommand(cleanMessage) && runtimeChoice) {
             void loadRuntimeCommands(runtimeChoice, true);
           }
         }
       } catch (e) {
-        setFlowSending(sendFlowId, false);
+        setFlowSending(sendSessionKey, false);
         toast.err(String(e));
-        if (activeFlowIdRef.current === sendFlowId) {
+        if (activeSessionKeyRef.current === sendSessionKey) {
           try {
             await loadAll();
           } catch {
-            clearOrchestratorLiveTurn(sendFlowId);
+            clearOrchestratorLiveTurn(sendSessionKey);
           }
         } else {
-          clearOrchestratorLiveTurn(sendFlowId);
+          clearOrchestratorLiveTurn(sendSessionKey);
         }
       } finally {
-        setFlowSending(sendFlowId, false);
-        clearOptimisticHuman(sendFlowId);
-        if (activeFlowIdRef.current === sendFlowId && !detailRef.current?.orchestrator_busy) {
-          clearOrchestratorLiveTurn(sendFlowId);
+        setFlowSending(sendSessionKey, false);
+        clearOptimisticHuman(sendSessionKey);
+        if (
+          activeSessionKeyRef.current === sendSessionKey &&
+          !detailRef.current?.orchestrator_busy
+        ) {
+          clearOrchestratorLiveTurn(sendSessionKey);
         }
       }
     },
     [
+      hostApi,
+      sessionKey,
       workspaceId,
       flowId,
       runtimeChoice,
@@ -1278,18 +1233,18 @@ export function FlowDetailView({
       !interruptedByUserRef.current
     ) {
       const [nextItem, ...rest] = queuedMessages;
-      storeSetQueuedMessages(flowId, rest);
+      storeSetQueuedMessages(sessionKey, rest);
       void handleSendChat({ text: nextItem.text, attachments: nextItem.attachments });
     }
-  }, [flowId, isOrchestratorBusy, isOrchestratorTurnBusy, isSending, queuedMessages, handleSendChat]);
+  }, [sessionKey, isOrchestratorBusy, isOrchestratorTurnBusy, isSending, queuedMessages, handleSendChat]);
 
   const handleInterrupt = async () => {
     if (stoppingRef.current) return;
     stoppingRef.current = true;
     interruptedByUserRef.current = true;
     try {
-      const interruptedNodes = await api.interruptOrchestrator(workspaceId, flowId);
-      clearAllLiveTurns(flowId);
+      const interruptedNodes = await hostApi.interruptOrchestrator(workspaceId, flowId);
+      clearAllLiveTurns(sessionKey);
       toast.info(
         interruptedNodes.length > 0
           ? `已停止编排及子节点：${interruptedNodes.join(", ")}`
@@ -1314,7 +1269,7 @@ export function FlowDetailView({
         }
         if (att.relative_path) {
           try {
-            const loaded = await api.getChatAttachment(workspaceId, flowId, att.relative_path);
+            const loaded = await hostApi.getChatAttachment(workspaceId, flowId, att.relative_path);
             if (loaded.encoding === "base64") {
               out.push({
                 ...att,
@@ -1351,7 +1306,7 @@ export function FlowDetailView({
       }
       return out;
     },
-    [workspaceId, flowId]
+    [hostApi, workspaceId, flowId]
   );
 
   const handleEditHumanTurn = useCallback(
@@ -1359,28 +1314,28 @@ export function FlowDetailView({
       interruptedByUserRef.current = true;
       try {
         const hydrated = await hydrateAttachmentsForResend(attachments);
-        await api.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
-        storeSetQueuedMessages(flowId, []);
+        await hostApi.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
+        storeSetQueuedMessages(sessionKey, []);
         await loadAll();
         await handleSendChat({ text: newText, attachments: hydrated });
       } catch (e) {
         toast.err(String(e));
       }
     },
-    [workspaceId, flowId, hydrateAttachmentsForResend, loadAll, handleSendChat]
+    [hostApi, sessionKey, workspaceId, flowId, hydrateAttachmentsForResend, loadAll, handleSendChat]
   );
 
   const handleForkTurn = useCallback(
     async (transcriptItemId: number) => {
       try {
-        const forked = await api.forkOrchestratorTurn(workspaceId, flowId, transcriptItemId);
+        const forked = await hostApi.forkOrchestratorTurn(workspaceId, flowId, transcriptItemId);
         toast.ok("已从该回复创建独立对话分支");
-        onFlowForked?.(forked);
+        onFlowForked?.(forked, hostId);
       } catch (e) {
         toast.err(String(e));
       }
     },
-    [workspaceId, flowId, onFlowForked]
+    [hostApi, hostId, workspaceId, flowId, onFlowForked]
   );
 
   const handleUndoAssistantTurn = useCallback(
@@ -1388,16 +1343,16 @@ export function FlowDetailView({
       interruptedByUserRef.current = true;
       try {
         if (nextTurnId !== null) {
-          const deleted = await api.revertOrchestratorTurn(workspaceId, flowId, nextTurnId);
-          storeSetQueuedMessages(flowId, []);
+          const deleted = await hostApi.revertOrchestratorTurn(workspaceId, flowId, nextTurnId);
+          storeSetQueuedMessages(sessionKey, []);
           toast.ok(`已回退到此回复状态（移除后续 ${deleted} 条记录）`);
           await loadAll();
           return;
         }
         if (prevHumanTurn) {
           const hydrated = await hydrateAttachmentsForResend(prevHumanTurn.attachments);
-          await api.revertOrchestratorTurn(workspaceId, flowId, prevHumanTurn.id);
-          storeSetQueuedMessages(flowId, []);
+          await hostApi.revertOrchestratorTurn(workspaceId, flowId, prevHumanTurn.id);
+          storeSetQueuedMessages(sessionKey, []);
           setRestoredDraft({
             id: Date.now(),
             text: prevHumanTurn.content,
@@ -1407,15 +1362,15 @@ export function FlowDetailView({
           await loadAll();
           return;
         }
-        await api.revertOrchestratorTurn(workspaceId, flowId, assistantTurnId);
-        storeSetQueuedMessages(flowId, []);
+        await hostApi.revertOrchestratorTurn(workspaceId, flowId, assistantTurnId);
+        storeSetQueuedMessages(sessionKey, []);
         toast.ok("已撤回该回复");
         await loadAll();
       } catch (e) {
         toast.err(String(e));
       }
     },
-    [workspaceId, flowId, hydrateAttachmentsForResend, loadAll]
+    [hostApi, sessionKey, workspaceId, flowId, hydrateAttachmentsForResend, loadAll]
   );
 
   const handleMessageLinkCopied = useCallback(() => {
@@ -1425,7 +1380,7 @@ export function FlowDetailView({
   const handleQueueMessage = (payload: { text: string; attachments: ChatAttachment[] }) => {
     // 用户主动追加新消息时清除暂停抑制标记，确保本轮结束后可正常发送
     interruptedByUserRef.current = false;
-    storeSetQueuedMessages(flowId, (prev) => [
+    storeSetQueuedMessages(sessionKey, (prev) => [
       ...prev,
       {
         id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1445,7 +1400,7 @@ export function FlowDetailView({
     const cleanText = payload.text.trim();
     const uploads = toAttachmentUploads(payload.attachments);
     try {
-      const delivered = await api.sendOrchestratorFollowup(
+      const delivered = await hostApi.sendOrchestratorFollowup(
         workspaceId,
         flowId,
         cleanText,
@@ -1457,14 +1412,14 @@ export function FlowDetailView({
         return;
       }
       // 若调用期间主回合恰好已结束，直接发起下一轮发送而非滞留在队列里
-      if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(flowId).sending) {
+      if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(sessionKey).sending) {
         await handleSendChat(payload);
         return;
       }
       handleQueueMessage(payload);
       toast.info("当前会话暂不可实时插入，已放入待发送队列将在本轮结束后自动发送");
     } catch (e) {
-      if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(flowId).sending) {
+      if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(sessionKey).sending) {
         await handleSendChat(payload);
         return;
       }
@@ -1474,7 +1429,7 @@ export function FlowDetailView({
   };
 
   const handlePromoteQueuedToSteer = (item: QueuedFollowupItem) => {
-    storeSetQueuedMessages(flowId, (prev) => prev.filter((q) => q.id !== item.id));
+    storeSetQueuedMessages(sessionKey, (prev) => prev.filter((q) => q.id !== item.id));
     void handleSteerMessage({ text: item.text, attachments: item.attachments });
   };
 
@@ -1482,33 +1437,33 @@ export function FlowDetailView({
     (nodeKey: string) => {
       void (async () => {
         try {
-          await api.interruptNode(workspaceId, flowId, nodeKey);
+          await hostApi.interruptNode(workspaceId, flowId, nodeKey);
           await loadAll();
         } catch (e) {
           toast.err(String(e));
         }
       })();
     },
-    [workspaceId, flowId, loadAll]
+    [hostApi, workspaceId, flowId, loadAll]
   );
 
   const handleExpandDynamicNode = useCallback(
     async (nodeKey: string) => {
       try {
-        await api.expandDynamicNode(workspaceId, flowId, nodeKey);
+        await hostApi.expandDynamicNode(workspaceId, flowId, nodeKey);
         toast.ok("已触发动态节点展开");
         await loadAll();
       } catch (e) {
         toast.err(String(e));
       }
     },
-    [workspaceId, flowId, loadAll]
+    [hostApi, workspaceId, flowId, loadAll]
   );
 
   const handleUpdateNodeAgent = useCallback(
     async (nodeKey: string, agentId: string | null) => {
       try {
-        const updated = await api.updateNodeAgent(workspaceId, flowId, nodeKey, agentId);
+        const updated = await hostApi.updateNodeAgent(workspaceId, flowId, nodeKey, agentId);
         await loadAll();
         const combinedAgents = [...(detail?.package_agents ?? []), ...agents];
         const matched = resolveAgentProfile(combinedAgents, agentId);
@@ -1521,7 +1476,7 @@ export function FlowDetailView({
         throw e;
       }
     },
-    [workspaceId, flowId, loadAll, detail?.package_agents, agents]
+    [hostApi, workspaceId, flowId, loadAll, detail?.package_agents, agents]
   );
 
   const handleUpdateNodeOverrides = useCallback(
@@ -1530,7 +1485,7 @@ export function FlowDetailView({
       patch: Omit<NodeOverrideInput, "workspace_id" | "flow_id" | "node_key">
     ) => {
       try {
-        const updated = await api.updateNodeOverrides({
+        const updated = await hostApi.updateNodeOverrides({
           workspace_id: workspaceId,
           flow_id: flowId,
           node_key: nodeKey,
@@ -1543,13 +1498,13 @@ export function FlowDetailView({
         throw e;
       }
     },
-    [workspaceId, flowId, loadAll]
+    [hostApi, workspaceId, flowId, loadAll]
   );
 
   const handleSubmitFlowApproval = useCallback(
     async (approvalId: string, verdict: ApprovalVerdict) => {
       try {
-        await api.submitApproval(workspaceId, approvalId, verdict);
+        await hostApi.submitApproval(workspaceId, approvalId, verdict);
         toast.ok(
           verdict.verdict === "approve_plan"
             ? `已点燃动态子图（${verdict.tasks.length} 个子任务）`
@@ -1561,13 +1516,13 @@ export function FlowDetailView({
         throw e;
       }
     },
-    [workspaceId, loadAll]
+    [hostApi, workspaceId, loadAll]
   );
 
   const handleApplyGraphPatch = useCallback(
     async (patch: GraphPatchTx) => {
       try {
-        const res = await api.applyGraphPatchTx(workspaceId, flowId, patch);
+        const res = await hostApi.applyGraphPatchTx(workspaceId, flowId, patch);
         toast.ok(`事务热改图已生效（${res.applied_ops} 项变更）`);
         await loadAll();
       } catch (e) {
@@ -1575,13 +1530,13 @@ export function FlowDetailView({
         throw e;
       }
     },
-    [workspaceId, flowId, loadAll]
+    [hostApi, workspaceId, flowId, loadAll]
   );
 
   const handleRecoverFlow = useCallback(async () => {
     setRecovering(true);
     try {
-      const plan = await api.recoverFlow(workspaceId, flowId);
+      const plan = await hostApi.recoverFlow(workspaceId, flowId);
       await loadAll();
       toast.ok(
         `断点恢复完成：${plan.interrupted_nodes.length} 个中断节点已就绪，${plan.pending_approvals.length} 个待审批`
@@ -1591,7 +1546,7 @@ export function FlowDetailView({
     } finally {
       setRecovering(false);
     }
-  }, [workspaceId, flowId, loadAll]);
+  }, [hostApi, workspaceId, flowId, loadAll]);
 
   const handleExecuteSlash = async (cmd: SlashCommandDef, args: string): Promise<boolean> => {
     if (!detail) return false;
@@ -1611,7 +1566,7 @@ export function FlowDetailView({
       return false;
     }
     try {
-      const res = await api.executePluginCommand({
+      const res = await hostApi.executePluginCommand({
         command: matched.command,
         args,
         flow_id: flowId,
@@ -1634,8 +1589,8 @@ export function FlowDetailView({
   const handleClearSession = async () => {
     if (!detail) return;
     try {
-      await api.clearOrchestratorSession(workspaceId, flowId);
-      storeSetQueuedMessages(flowId, []);
+      await hostApi.clearOrchestratorSession(workspaceId, flowId);
+      storeSetQueuedMessages(sessionKey, []);
       await loadAll();
       toast.ok("已开启新会话，后续消息将使用全新运行时上下文");
     } catch (e) {
@@ -1836,7 +1791,7 @@ export function FlowDetailView({
       }
     ) => {
       try {
-        const outcome = await api.forkFlowFromNode(workspaceId, {
+        const outcome = await hostApi.forkFlowFromNode(workspaceId, {
           source_flow_id: flowId,
           from_node_key: nodeKey,
           override_agent: overrides.override_agent ?? null,
@@ -1847,13 +1802,13 @@ export function FlowDetailView({
         toast.ok(
           `时间分叉成功：${outcome.flow.flow_id}（保留 ${outcome.copied_nodes.length} 节点、${outcome.copied_artifacts} 交付件）`
         );
-        onFlowForked?.(outcome.flow);
+        onFlowForked?.(outcome.flow, hostId);
       } catch (e) {
         toast.err(`时间分叉失败：${String(e)}`);
         throw e;
       }
     },
-    [flowId, onFlowForked, workspaceId]
+    [hostApi, hostId, flowId, onFlowForked, workspaceId]
   );
 
   const effectiveRootPath = useMemo(() => {
@@ -1867,9 +1822,23 @@ export function FlowDetailView({
 
   if (!detail) {
     return (
-      <Card padding="lg" style={{ margin: "32px auto", maxWidth: 360 }}>
-        <EmptyState title="加载中..." />
-      </Card>
+      <Sheet className="zf-flow-chat-pane" ariaLabel="编排对话加载中">
+        <SheetHeader
+          leadingSlot={leadingSlot}
+          reserveWindowControls
+          title={activeWorkspace?.name ?? "工作流会话"}
+        />
+        <HostConnectionBanner hostId={hostId} onOpenRemoteSettings={onOpenRemoteSettings} />
+        <Card padding="lg" style={{ margin: "32px auto", maxWidth: 360 }}>
+          <EmptyState
+            title={
+              hostId !== LOCAL_HOST_ID && hostPhase !== "connected"
+                ? "等待远端主机连接…"
+                : "加载中…"
+            }
+          />
+        </Card>
+      </Sheet>
     );
   }
 
@@ -1991,6 +1960,7 @@ export function FlowDetailView({
             items={centerOrchMessages}
             liveTurn={centerOrchLiveTurn}
             emptyTitle="该工作流节点的编排 Agent 暂未产生会话轨迹"
+            hostId={hostId}
             workspaceId={workspaceId}
             flowId={flowId}
             runtimeConfigs={runtimeConfigs}
@@ -1998,6 +1968,7 @@ export function FlowDetailView({
           />
 
           <InlineApprovalDock
+            hostId={hostId}
             workspaceId={workspaceId}
             approvals={detail.approvals}
             onResolved={loadAll}
@@ -2009,6 +1980,7 @@ export function FlowDetailView({
           <MessagesTimeline
             items={displayedOrchMessages}
             liveTurn={liveTurn}
+            hostId={hostId}
             workspaceId={workspaceId}
             flowId={flowId}
             runtimeConfigs={runtimeConfigs}
@@ -2019,6 +1991,7 @@ export function FlowDetailView({
           />
 
           <InlineApprovalDock
+            hostId={hostId}
             workspaceId={workspaceId}
             approvals={detail.approvals}
             onResolved={loadAll}
@@ -2054,10 +2027,10 @@ export function FlowDetailView({
             onQueueMessage={handleQueueMessage}
             onSteerMessage={handleSteerMessage}
             onRemoveQueued={(id) =>
-              storeSetQueuedMessages(flowId, (prev) => prev.filter((q) => q.id !== id))
+              storeSetQueuedMessages(sessionKey, (prev) => prev.filter((q) => q.id !== id))
             }
             onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
-            draftKey={`flow:${flowId}`}
+            draftKey={`flow:${sessionKey}`}
             showHandoffPicker={willSwitchRuntime}
             handoffMode={handoffMode}
             onSelectHandoffMode={setHandoffMode}
@@ -2079,7 +2052,7 @@ export function FlowDetailView({
   const handleSaveResilience = async () => {
     setSavingResilience(true);
     try {
-      await api.updateFlowResilience(workspaceId, flowId, editAutonomy, {
+      await hostApi.updateFlowResilience(workspaceId, flowId, editAutonomy, {
         max_auto_retries: Math.max(0, Math.min(10, Number(editMaxRetries) || 0)),
         retry_backoff_secs: Math.max(0, Math.min(300, Number(editBackoffSecs) || 0)),
         fallback_chain: editFallbackChain
@@ -2117,7 +2090,7 @@ export function FlowDetailView({
   const handleExportPlaybook = async () => {
     setExportingPlaybook(true);
     try {
-      const res = await api.exportFlowAsPlaybook(workspaceId, flowId, {
+      const res = await hostApi.exportFlowAsPlaybook(workspaceId, flowId, {
         new_id: pbId.trim(),
         new_name: pbName.trim(),
         new_version: pbVersion.trim() || "1.0.0",
@@ -2355,6 +2328,7 @@ export function FlowDetailView({
                   ? "该工作流节点的编排 Agent 暂无轨迹"
                   : "暂无轨迹"
               }
+              hostId={hostId}
               workspaceId={workspaceId}
               flowId={flowId}
               runtimeConfigs={runtimeConfigs}
@@ -2389,6 +2363,7 @@ export function FlowDetailView({
         return (
           <div className="zf-browser-artifact-wrap">
             <ArtifactPreview
+              hostId={hostId}
               workspaceId={workspaceId}
               flowId={flowId}
               artifact={rec}
@@ -2417,7 +2392,8 @@ export function FlowDetailView({
       case "files":
         return (
           <WorkspaceFileTreePane
-            key={effectiveRootPath || "empty"}
+            key={`${hostId}::${effectiveRootPath || "empty"}`}
+            hostId={hostId}
             rootPath={effectiveRootPath}
             workspaceName={activeWorkspace?.name ?? "workspace"}
             activeFilePath={
@@ -2430,7 +2406,8 @@ export function FlowDetailView({
       case "file":
         return (
           <WorkspaceFileViewerPane
-            key={`${tabItem.filePath ?? ""}::${effectiveRootPath}`}
+            key={`${hostId}::${tabItem.filePath ?? ""}::${effectiveRootPath}`}
+            hostId={hostId}
             filePath={tabItem.filePath ?? ""}
             relPath={tabItem.relPath ?? tabItem.title}
             workspaceName={activeWorkspace?.name ?? "workspace"}
@@ -2440,8 +2417,9 @@ export function FlowDetailView({
       case "terminal":
         return (
           <WorkspaceTerminalPane
-            key={`${tabItem.sessionId ?? `term:${flowId}:1`}::${effectiveRootPath}`}
-            sessionId={tabItem.sessionId ?? `term:${flowId}:1`}
+            key={`${tabItem.sessionId ?? `term:${hostId}:${flowId}:1`}::${effectiveRootPath}`}
+            hostId={hostId}
+            sessionId={tabItem.sessionId ?? `term:${hostId}:${flowId}:1`}
             initialCwd={effectiveRootPath}
             isActive={isVisible && browserOpen && tabActive}
             onNewTerminal={handleAddTerminalTab}
@@ -2466,6 +2444,7 @@ export function FlowDetailView({
         }
         return (
           <PluginSlotHost
+            hostId={hostId}
             slot={matchedSlot}
             context={{
               workspaceId,
@@ -2490,6 +2469,7 @@ export function FlowDetailView({
         }));
         return (
           <BrowserNewTabPane
+            hostId={hostId}
             rootPath={effectiveRootPath}
             artifactCount={groupedArtifacts.length}
             traceNodes={traceNodes}
@@ -2660,6 +2640,7 @@ export function FlowDetailView({
                     {recovering ? "恢复中..." : `恢复 (${interruptedNodes.length})`}
                   </Button>
                 )}
+                {!browserOpen && <PortsForwardPopover hostId={hostId} />}
                 {!browserOpen && (
                   <Button
                     variant="ghost"
@@ -2680,6 +2661,7 @@ export function FlowDetailView({
               </div>
             </div>
           </SheetHeader>
+          <HostConnectionBanner hostId={hostId} onOpenRemoteSettings={onOpenRemoteSettings} />
           <div className="zf-flow-chat-body">
             <WorktreeSessionBanner
               workspaceId={workspaceId}
@@ -2738,6 +2720,7 @@ export function FlowDetailView({
                 setBrowserMaximized(false);
                 setBrowserOpen(false);
               }}
+              actionsSlot={<PortsForwardPopover hostId={hostId} />}
             />
           </SheetHeader>
           <ContentBrowserPane
@@ -2780,6 +2763,7 @@ export function FlowDetailView({
       >
         {modalArtifactRecord && modalArtifactGroup && (
           <ArtifactPreview
+            hostId={hostId}
             workspaceId={workspaceId}
             flowId={flowId}
             artifact={modalArtifactRecord}
@@ -2799,6 +2783,7 @@ export function FlowDetailView({
       {/* 运行态就地侧滑编辑 Agent 抽屉 */}
       <InlineAgentDrawer
         open={agentDrawer.open}
+        hostId={hostId}
         mode={agentDrawer.mode}
         sourceAgent={agentDrawer.agent}
         runtimeConfigs={runtimeConfigs}
@@ -2806,7 +2791,9 @@ export function FlowDetailView({
         sharedMcps={sharedMcps}
         onClose={() => setAgentDrawer((prev) => ({ ...prev, open: false }))}
         onSaved={(_saved, nextAgents) => {
-          onAgentsUpdated?.(nextAgents);
+          if (hostId === LOCAL_HOST_ID) {
+            onAgentsUpdated?.(nextAgents);
+          }
           void loadAll();
         }}
       />

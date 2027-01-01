@@ -8,6 +8,7 @@ use serde::Serialize;
 pub mod bot_cli;
 pub mod hook;
 pub mod mcp;
+pub mod remote_cmd;
 pub mod wf;
 
 /// 全局输出格式（默认 json 便于机器与 AI 解析，text 便于人类阅读）。

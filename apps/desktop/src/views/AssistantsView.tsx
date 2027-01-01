@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Bot,
   Clock,
@@ -11,8 +11,9 @@ import {
   Plus,
   Settings2,
   Users,
+  WifiOff,
 } from "lucide-react";
-import { api, subscribeTauriEvent } from "../api";
+import { api } from "../api";
 import { AssistantConfigModal } from "../components/assistants/AssistantConfigModal";
 import { BotAvatar } from "../components/assistants/BotAvatar";
 import { BotAvatarEditor } from "../components/assistants/BotAvatarEditor";
@@ -25,10 +26,11 @@ import {
   hydrateBotMessages,
   isBotScopeWorking,
   isBotWorking,
+  makeBotKey,
   makeBotScopeKey,
   markBotScopeRead,
   markRoomRead,
-  registerAssistantsDirectory,
+  registerFederatedAssistantsDirectory,
   runBotHeartbeatInStore,
   sendBotMessageInStore,
   setBotActiveScope,
@@ -40,9 +42,14 @@ import {
 import { buildDirectoryFromRoomDetail } from "../components/assistants/roomMentions";
 import { RoomChatStage } from "../components/assistants/RoomChatStage";
 import { RoomInfoDrawer } from "../components/assistants/RoomInfoDrawer";
-import { ChatComposer } from "../components/chat/ChatComposer";
+import { ChatComposer, type HostMentionOption } from "../components/chat/ChatComposer";
 import { MessagesTimeline } from "../components/chat/MessagesTimeline";
 import type { ChatAttachment } from "../components/chat/chatTypes";
+import {
+  FederatedErrorsBanner,
+  HostSourceBadge,
+  resolveHostDisplayName,
+} from "../components/remote/HostSourceBadge";
 import {
   Button,
   DropdownMenu,
@@ -56,6 +63,7 @@ import {
   Textarea,
   toast,
 } from "../components/ui";
+import { LOCAL_HOST_ID, subscribeHostEvent, useHostStore } from "../stores/hostStore";
 import type {
   ActionItemRecord,
   BotAuditLogRecord,
@@ -64,6 +72,8 @@ import type {
   ChannelAccountRecord,
   ChannelPluginInfo,
   CollaborationRoomRecord,
+  HostErrorItem,
+  HostTagged,
   RoomDetailView,
   RuntimeView,
 } from "../types";
@@ -117,7 +127,9 @@ export function AssistantsView({
   onOpenChannelSettings,
 }: Props) {
   const botChat = useBotChatStore();
-  const [bots, setBots] = useState<BotSummaryRecord[]>([]);
+  const { hosts: savedHosts, statuses: hostStatuses } = useHostStore();
+  const [federatedBots, setFederatedBots] = useState<HostTagged<BotSummaryRecord>[]>([]);
+  const [botHostErrors, setBotHostErrors] = useState<HostErrorItem[]>([]);
   const [rooms, setRooms] = useState<CollaborationRoomRecord[]>([]);
   const [channelPlugins, setChannelPlugins] = useState<ChannelPluginInfo[]>([]);
   const [channelAccounts, setChannelAccounts] = useState<ChannelAccountRecord[]>([]);
@@ -125,16 +137,58 @@ export function AssistantsView({
   const [selectionKind, setSelectionKind] = useState<SelectionKind>(
     () => botChat.lastSelection.kind
   );
+  const [selectedBotHostId, setSelectedBotHostId] = useState<string>(
+    () => botChat.lastSelection.botHostId || LOCAL_HOST_ID
+  );
   const [selectedBotId, setSelectedBotId] = useState<string | null>(
     () => botChat.lastSelection.botId
   );
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(
     () => botChat.lastSelection.roomId
   );
-  const [detail, setDetail] = useState<BotDetailView | null>(null);
+  // 将详情与所属 hostId 原子绑定，彻底杜绝切机/慢速加载期新旧主机错配
+  const [detailState, setDetailState] = useState<{
+    hostId: string;
+    view: BotDetailView;
+  } | null>(null);
+  // 按目标主机隔离的 IM 通道插件与账号状态（仅当 hostId === selectedBotHostId 时生效）
+  const [botChannelState, setBotChannelState] = useState<{
+    hostId: string;
+    plugins: ChannelPluginInfo[];
+    accounts: ChannelAccountRecord[];
+  } | null>(null);
+  const [botLoadError, setBotLoadError] = useState<string | null>(null);
   const [roomDetail, setRoomDetail] = useState<RoomDetailView | null>(null);
   const [actions, setActions] = useState<ActionItemRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<BotAuditLogRecord[]>([]);
+  // 按 hostId 缓存远端主机的 runtimeConfigs，确保跨机助手始终使用所属主机的友好名与模型列表
+  const [hostRuntimesMap, setHostRuntimesMap] = useState<Record<string, RuntimeView[]>>({});
+  // 当前 1v1 对话选定的执行目标主机（默认随当前 Bot 的 remote.default_target_host 同步）
+  const [chatTargetHostId, setChatTargetHostId] = useState<string>(LOCAL_HOST_ID);
+  const botLoadSeqRef = useRef(0);
+  const selectedBotHostIdRef = useRef(selectedBotHostId);
+  selectedBotHostIdRef.current = selectedBotHostId;
+  const selectedBotIdRef = useRef(selectedBotId);
+  selectedBotIdRef.current = selectedBotId;
+  // 仅当详情所属 hostId 与 botId 和当前选中完全一致时才视作有效详情
+  const detail = useMemo(
+    () =>
+      detailState &&
+      detailState.hostId === selectedBotHostId &&
+      detailState.view.config.id === selectedBotId
+        ? detailState.view
+        : null,
+    [detailState, selectedBotHostId, selectedBotId]
+  );
+  // 当前选中助手所属主机的 IM 通道与账号（远端绝不混用本机账号）
+  const activeBotChannelPlugins = useMemo(
+    () => (botChannelState && botChannelState.hostId === selectedBotHostId ? botChannelState.plugins : []),
+    [botChannelState, selectedBotHostId]
+  );
+  const activeBotChannelAccounts = useMemo(
+    () => (botChannelState && botChannelState.hostId === selectedBotHostId ? botChannelState.accounts : []),
+    [botChannelState, selectedBotHostId]
+  );
 
   const [searchQuery, setSearchQuery] = useState("");
   const [listFilter, setListFilter] = useState<ListFilterKind>("all");
@@ -144,8 +198,9 @@ export function AssistantsView({
   // 群聊输入草稿
   const [roomDraft, setRoomDraft] = useState("");
 
-  // 新建助手弹窗（支持直接选择运行时、模型与推理强度）
+  // 新建助手弹窗（支持选择创建所在主机以及运行时、模型与推理强度）
   const [createOpen, setCreateOpen] = useState(false);
+  const [createTargetHostId, setCreateTargetHostId] = useState<string>(LOCAL_HOST_ID);
   const [newId, setNewId] = useState("");
   const [newName, setNewName] = useState("");
   const [newDesc, setNewDesc] = useState("");
@@ -166,29 +221,80 @@ export function AssistantsView({
   const [newRoomMaxHops, setNewRoomMaxHops] = useState("3");
   const [newRoomAvatar, setNewRoomAvatar] = useState<string | null>("mark:trio");
 
-  // bot.toml 原文编辑 Modal
+  // bot.toml 原文编辑 Modal（记录打开时刻的主机与助手 ID，防止切换后错写）
   const [tomlModalOpen, setTomlModalOpen] = useState(false);
+  const [tomlTarget, setTomlTarget] = useState<{ hostId: string; botId: string } | null>(null);
   const [tomlPath, setTomlPath] = useState("");
   const [tomlDraft, setTomlDraft] = useState("");
   const [tomlError, setTomlError] = useState<string | null>(null);
   const [tomlSaving, setTomlSaving] = useState(false);
 
+  const ensureHostRuntimes = useCallback(
+    async (hostId: string) => {
+      if (!hostId || hostId === LOCAL_HOST_ID) return;
+      try {
+        const list = await api.forHost(hostId).listRuntimeConfigs();
+        setHostRuntimesMap((prev) => ({ ...prev, [hostId]: list }));
+      } catch {
+        // 远端离线时静默保留空列表，不回退本机运行时
+      }
+    },
+    []
+  );
+
   const loadList = useCallback(async () => {
     try {
-      const [botList, roomList, plugs, accs] = await Promise.all([
-        api.listBots(),
+      const [fedRes, roomList, plugs, accs] = await Promise.all([
+        api.federated.listAssistants(),
         api.listRooms(false),
         api.listChannelPlugins(),
         api.listChannelAccounts(),
       ]);
-      setBots(botList);
+      const botEntries = fedRes.items;
+      setFederatedBots(botEntries);
+      setBotHostErrors(fedRes.host_errors);
       setRooms(roomList);
       setChannelPlugins(plugs);
       setChannelAccounts(accs);
-      registerAssistantsDirectory(botList, roomList);
-      setSelectedBotId((prev) => {
-        if (prev && botList.some((b) => b.id === prev)) return prev;
-        return botList[0]?.id ?? null;
+      // 若当前选中助手在本机，顺手同步当前主机的 IM 通道状态；若在远端则异步刷新该远端主机
+      const curHostId = selectedBotHostIdRef.current;
+      if (curHostId === LOCAL_HOST_ID) {
+        setBotChannelState({ hostId: LOCAL_HOST_ID, plugins: plugs, accounts: accs });
+      } else {
+        const targetClient = api.forHost(curHostId);
+        void Promise.all([
+          targetClient.listChannelPlugins().catch(() => []),
+          targetClient.listChannelAccounts().catch(() => []),
+        ]).then(([remotePlugs, remoteAccs]) => {
+          if (selectedBotHostIdRef.current !== curHostId) return;
+          setBotChannelState({ hostId: curHostId, plugins: remotePlugs, accounts: remoteAccs });
+        });
+      }
+      registerFederatedAssistantsDirectory(botEntries, roomList);
+
+      // 预拉取在线远端主机的运行时列表，确保左侧列表副标题也能映射友好名称
+      const remoteHostIds = Array.from(
+        new Set(botEntries.map((e) => e.host_id).filter((id) => id !== LOCAL_HOST_ID))
+      );
+      for (const hid of remoteHostIds) {
+        void ensureHostRuntimes(hid);
+      }
+
+      setSelectedBotId((prevId) => {
+        if (
+          prevId &&
+          botEntries.some(
+            (e) => e.host_id === selectedBotHostIdRef.current && e.item.id === prevId
+          )
+        ) {
+          return prevId;
+        }
+        const first = botEntries[0];
+        if (first) {
+          setSelectedBotHostId(first.host_id);
+          return first.item.id;
+        }
+        return null;
       });
       setSelectedRoomId((prev) => {
         if (prev && roomList.some((r) => r.id === prev)) return prev;
@@ -197,22 +303,48 @@ export function AssistantsView({
     } catch (e) {
       toast.err(`加载助手与群聊列表失败：${String(e)}`);
     }
-  }, []);
+  }, [ensureHostRuntimes]);
 
-  const loadBotDetail = useCallback(async (botId: string) => {
-    try {
-      const [d, acts, logs] = await Promise.all([
-        api.showBot(botId),
-        api.listActionItems({ active_only: false }),
-        api.listBotAuditLogs(botId, 30),
-      ]);
-      setDetail(d);
-      setActions(acts);
-      setAuditLogs(logs);
-    } catch (e) {
-      toast.err(`读取助手详情失败：${String(e)}`);
-    }
-  }, []);
+  const loadBotDetail = useCallback(
+    async (hostId: string, botId: string) => {
+      const seq = ++botLoadSeqRef.current;
+      setDetailState(null);
+      setBotChannelState(null);
+      setActions([]);
+      setAuditLogs([]);
+      setChatTargetHostId(LOCAL_HOST_ID);
+      setBotLoadError(null);
+      const client = api.forHost(hostId);
+      try {
+        const [d, acts, logs, plugs, accs] = await Promise.all([
+          client.showBot(botId),
+          client.listActionItems({ active_only: false }).catch(() => []),
+          client.listBotAuditLogs(botId, 30).catch(() => []),
+          client.listChannelPlugins().catch(() => []),
+          client.listChannelAccounts().catch(() => []),
+        ]);
+        if (seq !== botLoadSeqRef.current) return;
+        setDetailState({ hostId, view: d });
+        setBotChannelState({ hostId, plugins: plugs, accounts: accs });
+        setActions(acts);
+        setAuditLogs(logs);
+        setChatTargetHostId(d.config.remote?.default_target_host?.trim() || LOCAL_HOST_ID);
+        if (hostId !== LOCAL_HOST_ID) {
+          void ensureHostRuntimes(hostId);
+        }
+      } catch (e) {
+        if (seq !== botLoadSeqRef.current) return;
+        setDetailState(null);
+        setBotChannelState(null);
+        setActions([]);
+        setAuditLogs([]);
+        const errText = String(e);
+        setBotLoadError(errText);
+        toast.err(`读取助手详情失败：${errText}`);
+      }
+    },
+    [ensureHostRuntimes]
+  );
 
   const loadRoomDetail = useCallback(async (roomId: string) => {
     try {
@@ -226,68 +358,69 @@ export function AssistantsView({
 
   const refreshActions = useCallback(async () => {
     try {
-      setActions(await api.listActionItems({ active_only: false }));
+      setActions(await api.forHost(selectedBotHostId).listActionItems({ active_only: false }));
     } catch {
       // 忽略次要刷新异常
     }
-  }, []);
+  }, [selectedBotHostId]);
 
   const refreshAudit = useCallback(async () => {
     if (!detail) return;
     try {
-      setAuditLogs(await api.listBotAuditLogs(detail.config.id, 30));
+      setAuditLogs(await api.forHost(selectedBotHostId).listBotAuditLogs(detail.config.id, 30));
     } catch {
       // 忽略次要刷新异常
     }
-  }, [detail]);
+  }, [detail, selectedBotHostId]);
 
   useEffect(() => {
     void loadList().then(() => hydrateAssistantSummaries());
   }, [loadList]);
 
-  // 订阅实时群消息更新：若正是当前打开的群聊立即刷新消息舞台并自动已读
+  // 订阅统一主机事件桥中的群消息更新：若正是当前打开的群聊立即刷新消息舞台并自动已读
   useEffect(() => {
     let active = true;
-    let cleanup: (() => void) | null = null;
-    void subscribeTauriEvent<{ room_id?: string }>(
+    const cleanup = subscribeHostEvent<{ room_id?: string }>(
       "zeroflow://room-messages-updated",
-      (payload) => {
+      (envelope) => {
         if (!active) return;
-        const rid = payload?.room_id?.trim();
+        if (envelope.host_id !== LOCAL_HOST_ID) return;
+        const rid = envelope.payload?.room_id?.trim();
         if (selectionKind === "room" && selectedRoomId && (!rid || rid === selectedRoomId)) {
           void loadRoomDetail(selectedRoomId);
         }
       }
-    ).then((fn) => {
-      if (!active) {
-        fn();
-        return;
-      }
-      cleanup = fn;
-    });
+    );
     return () => {
       active = false;
-      cleanup?.();
+      cleanup();
     };
   }, [selectionKind, selectedRoomId, loadRoomDetail]);
 
   useEffect(() => {
     setLastAssistantSelection({
       kind: selectionKind,
+      botHostId: selectedBotHostId,
       botId: selectedBotId,
       roomId: selectedRoomId,
     });
-  }, [selectionKind, selectedBotId, selectedRoomId]);
+  }, [selectionKind, selectedBotHostId, selectedBotId, selectedRoomId]);
 
   useEffect(() => {
     if (selectionKind === "bot" && selectedBotId) {
-      void loadBotDetail(selectedBotId);
-      void hydrateBotMessages(selectedBotId);
-      markBotScopeRead(selectedBotId);
+      void loadBotDetail(selectedBotHostId, selectedBotId);
+      void hydrateBotMessages(selectedBotId, false, undefined, selectedBotHostId);
+      markBotScopeRead(selectedBotId, undefined, selectedBotHostId);
     } else if (selectionKind === "bot") {
-      setDetail(null);
+      botLoadSeqRef.current += 1;
+      setDetailState(null);
+      setBotChannelState(null);
+      setActions([]);
+      setAuditLogs([]);
+      setChatTargetHostId(LOCAL_HOST_ID);
+      setBotLoadError(null);
     }
-  }, [selectionKind, selectedBotId, loadBotDetail]);
+  }, [selectionKind, selectedBotHostId, selectedBotId, loadBotDetail]);
 
   useEffect(() => {
     if (selectionKind === "room" && selectedRoomId) {
@@ -298,29 +431,99 @@ export function AssistantsView({
     }
   }, [selectionKind, selectedRoomId, loadRoomDetail]);
 
-  // 汇总每个助手的飞书在线状态（用于头像绿点）
-  const onlineBotIds = useMemo(() => {
+  // 将联邦 Bot 列表映射为群聊目录可用形态（远端成员 ID 统一使用 ${hostId}::${botId}，本机保持裸 id 兼容旧数据）
+  const roomMemberBots = useMemo<BotSummaryRecord[]>(
+    () =>
+      federatedBots.map((entry) =>
+        entry.host_id === LOCAL_HOST_ID
+          ? entry.item
+          : {
+              ...entry.item,
+              id: makeBotKey(entry.host_id, entry.item.id),
+            }
+      ),
+    [federatedBots]
+  );
+
+  // 按主机分组联邦 Bot（供发起群聊弹窗按主机选择成员）
+  const groupedBotsByHost = useMemo(() => {
+    const groups = new Map<string, HostTagged<BotSummaryRecord>[]>();
+    for (const entry of federatedBots) {
+      const list = groups.get(entry.host_id) ?? [];
+      list.push(entry);
+      groups.set(entry.host_id, list);
+    }
+    return Array.from(groups.entries());
+  }, [federatedBots]);
+
+  // 供 ChatComposer 使用的 @主机名 与底部目标执行主机选项
+  const hostMentionOptions = useMemo<HostMentionOption[]>(() => {
+    const list: HostMentionOption[] = [
+      { id: LOCAL_HOST_ID, name: "本机", kind: "local", online: true },
+    ];
+    for (const h of savedHosts) {
+      const st = hostStatuses[h.id];
+      list.push({
+        id: h.id,
+        name: h.name,
+        kind: h.kind,
+        online: st?.phase === "connected",
+      });
+    }
+    return list;
+  }, [savedHosts, hostStatuses]);
+
+  const onlineHostCreateOptions = useMemo(() => {
+    const opts: Array<{ value: string; label: string }> = [
+      { value: LOCAL_HOST_ID, label: "本机（local）" },
+    ];
+    for (const h of savedHosts) {
+      if (hostStatuses[h.id]?.phase === "connected") {
+        opts.push({ value: h.id, label: `${h.name}（${h.id}）` });
+      }
+    }
+    return opts;
+  }, [savedHosts, hostStatuses]);
+
+  // 当前选中助手所属主机的 runtimeConfigs（严格隔离，远端未拉取时不回退本机）
+  const activeRuntimeConfigs = useMemo<RuntimeView[]>(() => {
+    if (selectedBotHostId === LOCAL_HOST_ID) return runtimeConfigs;
+    return hostRuntimesMap[selectedBotHostId] ?? [];
+  }, [selectedBotHostId, runtimeConfigs, hostRuntimesMap]);
+
+  // 新建助手弹窗目标主机的 runtimeConfigs
+  const createTargetRuntimeConfigs = useMemo<RuntimeView[]>(() => {
+    if (createTargetHostId === LOCAL_HOST_ID) return runtimeConfigs;
+    return hostRuntimesMap[createTargetHostId] ?? [];
+  }, [createTargetHostId, runtimeConfigs, hostRuntimesMap]);
+
+  // 汇总每个助手的飞书在线状态（仅使用目标助手所属主机的 IM 账号，避免远端混用本机状态）
+  const onlineBotKeys = useMemo(() => {
     const connectedAccIds = new Set(
-      channelAccounts.filter((a) => a.status === "connected").map((a) => a.id)
+      activeBotChannelAccounts.filter((a) => a.status === "connected").map((a) => a.id)
     );
     const set = new Set<string>();
     if (detail && detail.config.channel_bindings.some((cb) => connectedAccIds.has(cb.account_id))) {
-      set.add(detail.config.id);
+      set.add(makeBotKey(selectedBotHostId, detail.config.id));
     }
     return set;
-  }, [channelAccounts, detail]);
+  }, [activeBotChannelAccounts, detail, selectedBotHostId]);
 
   const filteredBots = useMemo(() => {
     if (listFilter === "room") return [];
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return bots;
-    return bots.filter(
-      (b) =>
+    if (!q) return federatedBots;
+    return federatedBots.filter((entry) => {
+      const b = entry.item;
+      const hostLabel = resolveHostDisplayName(entry.host_id, savedHosts).toLowerCase();
+      return (
         b.name.toLowerCase().includes(q) ||
         b.id.toLowerCase().includes(q) ||
+        hostLabel.includes(q) ||
         b.tags.some((t) => t.toLowerCase().includes(q))
-    );
-  }, [bots, searchQuery, listFilter]);
+      );
+    });
+  }, [federatedBots, searchQuery, listFilter, savedHosts]);
 
   const filteredRooms = useMemo(() => {
     if (listFilter === "bot") return [];
@@ -337,15 +540,20 @@ export function AssistantsView({
   // 计算当前选中助手给 ChatComposer 使用的运行时 / 模型 / 推理强度
   const effectiveRuntimeId = useMemo(() => {
     const configured = detail?.config.execution.runtime_id?.trim() ?? "";
-    if (configured && runtimeConfigs.some((r) => r.runtime_id === configured)) {
+    if (configured && activeRuntimeConfigs.some((r) => r.runtime_id === configured)) {
       return configured;
     }
-    return runtimeConfigs.find((r) => r.enabled)?.runtime_id ?? runtimeConfigs[0]?.runtime_id ?? "";
-  }, [detail?.config.execution.runtime_id, runtimeConfigs]);
+    return (
+      configured ||
+      activeRuntimeConfigs.find((r) => r.enabled)?.runtime_id ||
+      activeRuntimeConfigs[0]?.runtime_id ||
+      ""
+    );
+  }, [detail?.config.execution.runtime_id, activeRuntimeConfigs]);
 
   const effectiveRuntimeObj = useMemo(
-    () => runtimeConfigs.find((r) => r.runtime_id === effectiveRuntimeId) ?? null,
-    [runtimeConfigs, effectiveRuntimeId]
+    () => activeRuntimeConfigs.find((r) => r.runtime_id === effectiveRuntimeId) ?? null,
+    [activeRuntimeConfigs, effectiveRuntimeId]
   );
 
   const effectiveModelId = useMemo(() => {
@@ -371,26 +579,27 @@ export function AssistantsView({
 
   // 顶栏副标题友好展示信息（禁止裸露原始 ID）
   const activeRuntimeLabel = effectiveRuntimeId
-    ? resolveRuntimeDisplayName(runtimeConfigs, effectiveRuntimeId)
+    ? resolveRuntimeDisplayName(activeRuntimeConfigs, effectiveRuntimeId)
     : "";
   const activeModelInfo = effectiveModelId
-    ? resolveModelDisplayInfo(runtimeConfigs, effectiveRuntimeId, effectiveModelId)
+    ? resolveModelDisplayInfo(activeRuntimeConfigs, effectiveRuntimeId, effectiveModelId)
     : null;
 
   // 新建助手弹窗内的联动选项
   const createRtObj = useMemo(
-    () => runtimeConfigs.find((r) => r.runtime_id === newRuntime) ?? null,
-    [runtimeConfigs, newRuntime]
+    () => createTargetRuntimeConfigs.find((r) => r.runtime_id === newRuntime) ?? null,
+    [createTargetRuntimeConfigs, newRuntime]
   );
   const createModelOptions = useMemo(
     () => [
       { value: "", label: "跟随运行时默认模型" },
       ...(createRtObj?.scan?.models ?? []).map((m) => ({
         value: m.id,
-        label: resolveModelDisplayInfo(runtimeConfigs, createRtObj?.runtime_id, m.id).label,
+        label: resolveModelDisplayInfo(createTargetRuntimeConfigs, createRtObj?.runtime_id, m.id)
+          .label,
       })),
     ],
-    [createRtObj, runtimeConfigs]
+    [createRtObj, createTargetRuntimeConfigs]
   );
   const createEffortOptions = useMemo(() => {
     const matched = createRtObj?.scan?.models?.find((m) => m.id === newModel);
@@ -404,10 +613,13 @@ export function AssistantsView({
     ];
   }, [createRtObj, newModel]);
 
-  const activeBotScope = detail
-    ? botChat.activeScopeByBot[detail.config.id] ?? DESKTOP_SCOPE
+  const activeBotKey = detail ? makeBotKey(selectedBotHostId, detail.config.id) : "";
+  const activeBotScope = activeBotKey
+    ? botChat.activeScopeByBot[activeBotKey] ?? DESKTOP_SCOPE
     : DESKTOP_SCOPE;
-  const activeScopeKey = detail ? makeBotScopeKey(detail.config.id, activeBotScope) : "";
+  const activeScopeKey = detail
+    ? makeBotScopeKey(detail.config.id, activeBotScope, selectedBotHostId)
+    : "";
   const isViewingExternalScope = activeBotScope !== DESKTOP_SCOPE;
 
   const activeBotTranscript = useMemo(
@@ -430,7 +642,7 @@ export function AssistantsView({
     [roomDetail, botChat.sendingByTarget]
   );
 
-  const activeBotScopes = detail ? botChat.scopesByBot[detail.config.id] ?? [] : [];
+  const activeBotScopes = activeBotKey ? botChat.scopesByBot[activeBotKey] ?? [] : [];
   const extraBotScopes = useMemo(
     () => activeBotScopes.filter((s) => s.session_scope !== DESKTOP_SCOPE),
     [activeBotScopes]
@@ -476,16 +688,18 @@ export function AssistantsView({
     if (!detail || !text) return;
     await sendBotMessageInStore({
       botId: detail.config.id,
+      hostId: selectedBotHostId,
       text,
       runtimeId: effectiveRuntimeId || "default",
       modelId: effectiveModelId || null,
+      targetHostId: chatTargetHostId || LOCAL_HOST_ID,
     });
   };
 
   const handleRunHeartbeat = async () => {
     if (!detail) return;
     try {
-      await runBotHeartbeatInStore(detail.config.id);
+      await runBotHeartbeatInStore(detail.config.id, selectedBotHostId);
     } catch (e) {
       toast.err(`自检失败：${String(e)}`);
     }
@@ -522,8 +736,10 @@ export function AssistantsView({
       toast.err("请填写助手 ID 与名称");
       return;
     }
+    const targetHost = createTargetHostId || LOCAL_HOST_ID;
+    const client = api.forHost(targetHost);
     try {
-      const created = await api.createBot({
+      const created = await client.createBot({
         id,
         name,
         description: newDesc.trim(),
@@ -536,7 +752,7 @@ export function AssistantsView({
         model: newModel || null,
       });
       if (newEffort) {
-        await api.updateBotConfig({
+        await client.updateBotConfig({
           ...created.config,
           execution: { ...created.config.execution, reasoning_effort: newEffort },
         });
@@ -550,10 +766,13 @@ export function AssistantsView({
       setNewRuntime("");
       setNewModel("");
       setNewEffort("");
-      await loadList();
       setSelectionKind("bot");
+      setSelectedBotHostId(targetHost);
       setSelectedBotId(created.config.id);
-      toast.ok(`已创建助手「${created.config.name}」`);
+      await loadList();
+      toast.ok(
+        `已在「${resolveHostDisplayName(targetHost, savedHosts)}」创建助手「${created.config.name}」`
+      );
     } catch (e) {
       toast.err(`创建助手失败：${String(e)}`);
     }
@@ -565,11 +784,17 @@ export function AssistantsView({
       toast.err("请填写群聊名称并至少选择 1 个助手");
       return;
     }
+    const displayNames: Record<string, string> = {};
+    for (const key of newRoomBots) {
+      const found = roomMemberBots.find((b) => b.id === key);
+      if (found) displayNames[key] = found.name;
+    }
     try {
       const created = await api.createRoom({
         name,
         goal: newRoomGoal.trim(),
         bot_ids: newRoomBots,
+        bot_display_names: displayNames,
         member_ids: newRoomMembers
           .split(",")
           .map((s) => s.trim())
@@ -604,9 +829,13 @@ export function AssistantsView({
 
   const handleOpenTomlModal = async () => {
     if (!detail) return;
+    const targetHost = selectedBotHostId;
+    const targetBot = detail.config.id;
     setTomlError(null);
     try {
-      const view = await api.getBotToml(detail.config.id);
+      const view = await api.forHost(targetHost).getBotToml(targetBot);
+      if (selectedBotHostIdRef.current !== targetHost || selectedBotIdRef.current !== targetBot) return;
+      setTomlTarget({ hostId: targetHost, botId: targetBot });
       setTomlPath(view.path);
       setTomlDraft(view.content);
       setTomlModalOpen(true);
@@ -616,14 +845,22 @@ export function AssistantsView({
   };
 
   const handleSaveToml = async () => {
-    if (!detail) return;
+    if (!tomlTarget) return;
     setTomlSaving(true);
     setTomlError(null);
     try {
-      const updated = await api.updateBotToml(detail.config.id, tomlDraft);
-      setDetail(updated);
+      const updated = await api
+        .forHost(tomlTarget.hostId)
+        .updateBotToml(tomlTarget.botId, tomlDraft);
+      if (
+        selectedBotHostIdRef.current === tomlTarget.hostId &&
+        selectedBotIdRef.current === tomlTarget.botId
+      ) {
+        setDetailState({ hostId: tomlTarget.hostId, view: updated });
+      }
       await loadList();
       setTomlModalOpen(false);
+      setTomlTarget(null);
       toast.ok("已保存 bot.toml");
     } catch (e) {
       setTomlError(String(e));
@@ -635,7 +872,7 @@ export function AssistantsView({
   const boundAccountConnected = Boolean(
     detail &&
       detail.config.channel_bindings.some((cb) =>
-        channelAccounts.some((a) => a.id === cb.account_id && a.status === "connected")
+        activeBotChannelAccounts.some((a) => a.id === cb.account_id && a.status === "connected")
       )
   );
 
@@ -726,18 +963,34 @@ export function AssistantsView({
         </div>
 
         <div className="zf-asst-conv-list">
-          {filteredBots.map((b) => {
-            const active = selectionKind === "bot" && b.id === selectedBotId;
+          {botHostErrors.length > 0 && (
+            <div style={{ padding: "0 2px 6px" }}>
+              <FederatedErrorsBanner
+                hostErrors={botHostErrors}
+                onRetry={() => void loadList()}
+              />
+            </div>
+          )}
+
+          {filteredBots.map((entry) => {
+            const b = entry.item;
+            const hostId = entry.host_id;
+            const botKey = makeBotKey(hostId, b.id);
+            const hostRts = hostId === LOCAL_HOST_ID ? runtimeConfigs : hostRuntimesMap[hostId] ?? [];
+            const active =
+              selectionKind === "bot" &&
+              selectedBotHostId === hostId &&
+              b.id === selectedBotId;
             const rtLabel = b.runtime_id
-              ? resolveRuntimeDisplayName(runtimeConfigs, b.runtime_id)
+              ? resolveRuntimeDisplayName(hostRts, b.runtime_id)
               : "";
             const modelInfo = b.model
-              ? resolveModelDisplayInfo(runtimeConfigs, b.runtime_id, b.model)
+              ? resolveModelDisplayInfo(hostRts, b.runtime_id, b.model)
               : null;
             const fallbackSubParts = [rtLabel, modelInfo?.label].filter(Boolean);
             const fallbackSub =
               fallbackSubParts.length > 0 ? fallbackSubParts.join(" · ") : "自动选择运行时与模型";
-            const summary = botChat.botSummaryById[b.id];
+            const summary = botChat.botSummaryById[botKey];
             const unreadCount = summary?.count ?? 0;
             const previewText = summary?.latestText || fallbackSub;
             const subTitle =
@@ -747,22 +1000,30 @@ export function AssistantsView({
                   ? `${rtLabel || "自动运行时"} · ${modelInfo.tooltip}`
                   : fallbackSub;
             const timeText = formatConvTime(summary?.latestAt);
-            const isOnline = onlineBotIds.has(b.id);
-            const isWorking = isBotWorking(botChat, b.id);
+            const isOnline = onlineBotKeys.has(botKey);
+            const isWorking = isBotWorking(botChat, b.id, hostId);
             return (
               <button
-                key={`bot:${b.id}`}
+                key={`bot:${botKey}`}
                 type="button"
                 className={`zf-asst-conv-item ${active ? "is-active" : ""}`.trim()}
                 onClick={() => {
+                  if (hostId !== selectedBotHostId || b.id !== selectedBotId) {
+                    setDetailState(null);
+                    setBotChannelState(null);
+                    setActions([]);
+                    setAuditLogs([]);
+                    setChatTargetHostId(LOCAL_HOST_ID);
+                  }
                   setSelectionKind("bot");
+                  setSelectedBotHostId(hostId);
                   setSelectedBotId(b.id);
-                  markBotScopeRead(b.id);
+                  markBotScopeRead(b.id, undefined, hostId);
                 }}
               >
                 <div className="zf-asst-avatar-wrap">
                   <BotAvatar
-                    botId={b.id}
+                    botId={botKey}
                     avatar={b.avatar}
                     size={36}
                     online={isOnline}
@@ -790,8 +1051,11 @@ export function AssistantsView({
                       <span className="zf-asst-conv-time zf-tabular">{timeText}</span>
                     ) : null}
                   </div>
-                  <div className="zf-asst-conv-sub" title={subTitle}>
-                    {previewText}
+                  <div className="zf-asst-conv-sub-row">
+                    <span className="zf-asst-conv-sub" title={subTitle}>
+                      {previewText}
+                    </span>
+                    {hostId !== LOCAL_HOST_ID && <HostSourceBadge hostId={hostId} />}
                   </div>
                 </div>
               </button>
@@ -909,7 +1173,7 @@ export function AssistantsView({
                     />
                     <span className="zf-sheet-header-title">{roomDetail.room.name}</span>
                     <span className="zf-sheet-header-subtitle zf-tabular">
-                      {buildDirectoryFromRoomDetail(roomDetail, bots).length} 名成员
+                      {buildDirectoryFromRoomDetail(roomDetail, roomMemberBots).length} 名成员
                       {roomDetail.room.external_chat_id ? " · 已桥接飞书" : ""}
                       {roomDetail.room.blackboard.goal
                         ? ` · ${roomDetail.room.blackboard.goal}`
@@ -931,7 +1195,7 @@ export function AssistantsView({
               />
               <RoomChatStage
                 roomDetail={roomDetail}
-                bots={bots}
+                bots={roomMemberBots}
                 draft={roomDraft}
                 sending={activeRoomSending}
                 liveStreams={Object.values(botChat.roomStreamsByRoom[roomDetail.room.id] ?? {})}
@@ -944,16 +1208,37 @@ export function AssistantsView({
           <>
             <SheetHeader reserveWindowControls borderless />
             <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
-              <EmptyState
-                icon={<Bot size={22} strokeWidth={1.5} />}
-                title="选择或创建一个助手"
-                description="ZeroFlow 提供记忆、工作模式、工作流与飞书接入等能力，不预定义固定角色。"
-                action={
-                  <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-                    <Plus size={13} strokeWidth={1.5} /> 新建助手
-                  </Button>
-                }
-              />
+              {botLoadError ? (
+                <EmptyState
+                  icon={<WifiOff size={22} strokeWidth={1.5} />}
+                  title="无法连接该助手所在主机"
+                  description={`${resolveHostDisplayName(selectedBotHostId, savedHosts)}：${botLoadError}`}
+                  action={
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        if (selectedBotId) {
+                          void loadBotDetail(selectedBotHostId, selectedBotId);
+                        }
+                      }}
+                    >
+                      重试加载
+                    </Button>
+                  }
+                />
+              ) : (
+                <EmptyState
+                  icon={<Bot size={22} strokeWidth={1.5} />}
+                  title="选择或创建一个助手"
+                  description="ZeroFlow 提供记忆、工作模式、工作流与飞书接入等能力，不预定义固定角色。"
+                  action={
+                    <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+                      <Plus size={13} strokeWidth={1.5} /> 新建助手
+                    </Button>
+                  }
+                />
+              )}
             </div>
           </>
         ) : (
@@ -963,13 +1248,16 @@ export function AssistantsView({
               left={
                 <div className="zf-asst-stage-identity" data-tauri-drag-region>
                   <BotAvatar
-                    botId={detail.config.id}
+                    botId={activeBotKey || detail.config.id}
                     avatar={detail.config.avatar}
                     size={24}
                     online={boundAccountConnected}
                     title={detail.config.name}
                   />
                   <span className="zf-sheet-header-title">{detail.config.name}</span>
+                  {selectedBotHostId !== LOCAL_HOST_ID && (
+                    <HostSourceBadge hostId={selectedBotHostId} alwaysShow />
+                  )}
                   <span
                     className="zf-sheet-header-subtitle"
                     title={activeModelInfo?.tooltip}
@@ -1042,9 +1330,16 @@ export function AssistantsView({
                     <div className="zf-asst-scope-list">
                       {[desktopScopeSummary, ...extraBotScopes].map((s) => {
                         const isActive = activeBotScope === s.session_scope;
-                        const isWorking = isBotScopeWorking(botChat, detail.config.id, s.session_scope);
+                        const isWorking = isBotScopeWorking(
+                          botChat,
+                          detail.config.id,
+                          s.session_scope,
+                          selectedBotHostId
+                        );
                         const scopeUnread =
-                          botChat.botUnreadByScope[makeBotScopeKey(detail.config.id, s.session_scope)] ?? 0;
+                          botChat.botUnreadByScope[
+                            makeBotScopeKey(detail.config.id, s.session_scope, selectedBotHostId)
+                          ] ?? 0;
                         const label = formatBotScopeLabel(s, channelPlugins);
                         const subLabel = formatBotScopeSubtitle(s, channelPlugins);
                         const subText =
@@ -1056,7 +1351,13 @@ export function AssistantsView({
                             className={`zf-asst-scope-item ${isActive ? "is-active" : ""}`.trim()}
                             aria-current={isActive ? "true" : undefined}
                             title={`${label} — ${subText}`}
-                            onClick={() => setBotActiveScope(detail.config.id, s.session_scope)}
+                            onClick={() =>
+                              setBotActiveScope(
+                                detail.config.id,
+                                s.session_scope,
+                                selectedBotHostId
+                              )
+                            }
                           >
                             <span className="zf-asst-scope-icon">{renderScopeIcon(s.scope_kind)}</span>
                             <div className="zf-asst-scope-main">
@@ -1087,9 +1388,16 @@ export function AssistantsView({
                     <div className="zf-asst-scope-collapsed-list">
                       {[desktopScopeSummary, ...extraBotScopes].map((s) => {
                         const isActive = activeBotScope === s.session_scope;
-                        const isWorking = isBotScopeWorking(botChat, detail.config.id, s.session_scope);
+                        const isWorking = isBotScopeWorking(
+                          botChat,
+                          detail.config.id,
+                          s.session_scope,
+                          selectedBotHostId
+                        );
                         const scopeUnread =
-                          botChat.botUnreadByScope[makeBotScopeKey(detail.config.id, s.session_scope)] ?? 0;
+                          botChat.botUnreadByScope[
+                            makeBotScopeKey(detail.config.id, s.session_scope, selectedBotHostId)
+                          ] ?? 0;
                         const label = formatBotScopeLabel(s, channelPlugins);
                         const subLabel = formatBotScopeSubtitle(s, channelPlugins);
                         const tip =
@@ -1104,7 +1412,13 @@ export function AssistantsView({
                             aria-current={isActive ? "true" : undefined}
                             aria-label={tip}
                             title={tip}
-                            onClick={() => setBotActiveScope(detail.config.id, s.session_scope)}
+                            onClick={() =>
+                              setBotActiveScope(
+                                detail.config.id,
+                                s.session_scope,
+                                selectedBotHostId
+                              )
+                            }
                           >
                             {renderScopeIcon(s.scope_kind)}
                             {scopeUnread > 0 ? (
@@ -1139,7 +1453,7 @@ export function AssistantsView({
                         ? "该会话线程暂无消息"
                         : `向「${detail.config.name}」发送消息开始对话`
                     }
-                    runtimeConfigs={runtimeConfigs}
+                    runtimeConfigs={activeRuntimeConfigs}
                   />
                 </div>
 
@@ -1160,7 +1474,9 @@ export function AssistantsView({
                         variant="secondary"
                         size="sm"
                         style={{ flexShrink: 0 }}
-                        onClick={() => setBotActiveScope(detail.config.id, DESKTOP_SCOPE)}
+                        onClick={() =>
+                          setBotActiveScope(detail.config.id, DESKTOP_SCOPE, selectedBotHostId)
+                        }
                       >
                         回到桌面端
                       </Button>
@@ -1169,14 +1485,17 @@ export function AssistantsView({
                 ) : (
                   <div className="zf-asst-direct-composer">
                     <ChatComposer
-                      runtimeConfigs={runtimeConfigs}
+                      runtimeConfigs={activeRuntimeConfigs}
                       selectedRuntimeId={effectiveRuntimeId}
                       selectedModelId={effectiveModelId}
                       selectedEffort={effectiveEffort}
                       hideModelPicker
+                      hostMentions={hostMentionOptions}
+                      selectedTargetHostId={chatTargetHostId}
+                      onSelectTargetHost={setChatTargetHostId}
                       onSend={handleSendBotChat}
                       isBusy={activeBotSending}
-                      draftKey={`bot:${detail.config.id}`}
+                      draftKey={`bot:${makeBotKey(selectedBotHostId, detail.config.id)}`}
                     />
                   </div>
                 )}
@@ -1192,7 +1511,7 @@ export function AssistantsView({
           open={drawerOpen}
           onClose={() => setDrawerOpen(false)}
           roomDetail={roomDetail}
-          bots={bots}
+          bots={roomMemberBots}
           onRoomUpdated={setRoomDetail}
           onRefreshList={loadList}
           onRoomArchived={async () => {
@@ -1204,14 +1523,25 @@ export function AssistantsView({
         <AssistantConfigModal
           open={drawerOpen}
           onClose={() => setDrawerOpen(false)}
+          hostId={selectedBotHostId}
+          hostName={resolveHostDisplayName(selectedBotHostId, savedHosts)}
           detail={detail}
-          runtimeConfigs={runtimeConfigs}
-          channelPlugins={channelPlugins}
-          channelAccounts={channelAccounts}
+          runtimeConfigs={activeRuntimeConfigs}
+          channelPlugins={activeBotChannelPlugins}
+          channelAccounts={activeBotChannelAccounts}
           actions={actions}
           auditLogs={auditLogs}
           onOpenChannelSettings={onOpenChannelSettings}
-          onDetailChange={setDetail}
+          onDetailChange={(next) => {
+            const targetHost = selectedBotHostId;
+            if (
+              selectedBotHostIdRef.current !== targetHost ||
+              selectedBotIdRef.current !== next.config.id
+            ) {
+              return;
+            }
+            setDetailState({ hostId: targetHost, view: next });
+          }}
           onRefreshList={loadList}
           onRefreshActions={refreshActions}
           onRefreshAudit={refreshAudit}
@@ -1220,6 +1550,7 @@ export function AssistantsView({
             if (!detail) return;
             const newBotId = `${detail.config.id}-copy`;
             void api
+              .forHost(selectedBotHostId)
               .cloneBot(detail.config.id, newBotId, `${detail.config.name} 副本`)
               .then(async (cloned) => {
                 await loadList();
@@ -1233,6 +1564,7 @@ export function AssistantsView({
             const targetId = detail.config.id;
             const targetName = detail.config.name;
             void api
+              .forHost(selectedBotHostId)
               .deleteBot(targetId, false)
               .then(async () => {
                 setDrawerOpen(false);
@@ -1279,6 +1611,23 @@ export function AssistantsView({
               <Input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="项目协调助手" />
             </Field>
           </div>
+          {onlineHostCreateOptions.length > 1 && (
+            <Field label="创建所在主机">
+              <Select
+                value={createTargetHostId}
+                onValueChange={(nextHost) => {
+                  setCreateTargetHostId(nextHost);
+                  setNewRuntime("");
+                  setNewModel("");
+                  setNewEffort("");
+                  if (nextHost !== LOCAL_HOST_ID) {
+                    void ensureHostRuntimes(nextHost);
+                  }
+                }}
+                options={onlineHostCreateOptions}
+              />
+            </Field>
+          )}
           <Field label="简介">
             <Input value={newDesc} onChange={(e) => setNewDesc(e.target.value)} placeholder="一句话说明职责" />
           </Field>
@@ -1292,9 +1641,9 @@ export function AssistantsView({
               }}
               options={[
                 { value: "", label: "自动选择已启用运行时" },
-                ...runtimeConfigs.map((r) => ({
+                ...createTargetRuntimeConfigs.map((r) => ({
                   value: r.runtime_id,
-                  label: resolveRuntimeDisplayName(runtimeConfigs, r.runtime_id),
+                  label: resolveRuntimeDisplayName(createTargetRuntimeConfigs, r.runtime_id),
                 })),
               ]}
             />
@@ -1353,25 +1702,42 @@ export function AssistantsView({
               placeholder="例如：跟进联调阻塞并确认发布"
             />
           </Field>
-          <Field label="邀请助手（至少 1 个）">
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              {bots.map((b) => {
-                const selected = newRoomBots.includes(b.id);
-                return (
-                  <Button
-                    key={b.id}
-                    variant={selected ? "primary" : "secondary"}
-                    size="sm"
-                    onClick={() =>
-                      setNewRoomBots((prev) =>
-                        selected ? prev.filter((x) => x !== b.id) : [...prev, b.id]
-                      )
-                    }
-                  >
-                    {b.name}
-                  </Button>
-                );
-              })}
+          <Field label="邀请助手（至少 1 个，支持跨机成员）">
+            <div className="zf-asst-host-group-list">
+              {groupedBotsByHost.map(([hostId, entries]) => (
+                <div key={hostId} className="zf-asst-host-group">
+                  {groupedBotsByHost.length > 1 && (
+                    <div className="zf-asst-host-group-label">
+                      {resolveHostDisplayName(hostId, savedHosts)}
+                    </div>
+                  )}
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {entries.map((entry) => {
+                      const memberKey =
+                        hostId === LOCAL_HOST_ID
+                          ? entry.item.id
+                          : makeBotKey(hostId, entry.item.id);
+                      const selected = newRoomBots.includes(memberKey);
+                      return (
+                        <Button
+                          key={memberKey}
+                          variant={selected ? "primary" : "secondary"}
+                          size="sm"
+                          onClick={() =>
+                            setNewRoomBots((prev) =>
+                              selected
+                                ? prev.filter((x) => x !== memberKey)
+                                : [...prev, memberKey]
+                            )
+                          }
+                        >
+                          {entry.item.name}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
             </div>
           </Field>
           <div className="zf-asst-field-grid-2">

@@ -8,6 +8,7 @@ import {
   Image as ImageIcon,
   ZoomIn,
 } from "lucide-react";
+import { LOCAL_HOST_ID, type HostId } from "../../types";
 import { fetchCachedChatAttachment } from "./ChatAttachmentPreviewModal";
 import { Card } from "../ui";
 import {
@@ -65,11 +66,13 @@ export function AttachmentFileIcon({
 
 function ImageAttachmentTile({
   att,
+  hostId = LOCAL_HOST_ID,
   workspaceId,
   flowId,
   onClick,
 }: {
   att: ChatAttachment;
+  hostId?: HostId;
   workspaceId?: string;
   flowId?: string;
   onClick?: (att: ChatAttachment) => void;
@@ -83,7 +86,7 @@ function ImageAttachmentTile({
   useEffect(() => {
     if (directSrc || !att.relative_path || !workspaceId || !flowId) return;
     let cancelled = false;
-    fetchCachedChatAttachment(workspaceId, flowId, att.relative_path)
+    fetchCachedChatAttachment(workspaceId, flowId, att.relative_path, hostId)
       .then((res) => {
         if (!cancelled && res.encoding === "base64" && res.content) {
           setLazySrc(`data:${res.mime || att.mime || "image/png"};base64,${res.content}`);
@@ -93,7 +96,7 @@ function ImageAttachmentTile({
     return () => {
       cancelled = true;
     };
-  }, [directSrc, att.relative_path, att.mime, workspaceId, flowId]);
+  }, [directSrc, att.relative_path, att.mime, hostId, workspaceId, flowId]);
 
   const src = directSrc || lazySrc;
 
@@ -125,11 +128,13 @@ function ImageAttachmentTile({
 
 export function HumanMessageAttachments({
   attachments,
+  hostId = LOCAL_HOST_ID,
   workspaceId,
   flowId,
   onPreview,
 }: {
   attachments: ChatAttachment[];
+  hostId?: HostId;
   workspaceId?: string;
   flowId?: string;
   onPreview?: (att: ChatAttachment) => void;
@@ -147,6 +152,7 @@ export function HumanMessageAttachments({
             <ImageAttachmentTile
               key={att.id}
               att={att}
+              hostId={hostId}
               workspaceId={workspaceId}
               flowId={flowId}
               onClick={onPreview}

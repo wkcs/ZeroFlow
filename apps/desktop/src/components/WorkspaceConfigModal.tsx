@@ -14,18 +14,22 @@ import {
   toast,
   type SelectOptionOrGroup,
 } from "../components/ui";
-import type {
-  SharedMcpServer,
-  SharedSkill,
-  WorkspaceBranchSnapshot,
-  WorkspaceRecord,
-  WorkspaceWorktreeConfig,
+import {
+  LOCAL_HOST_ID,
+  type HostId,
+  type SharedMcpServer,
+  type SharedSkill,
+  type WorkspaceBranchSnapshot,
+  type WorkspaceRecord,
+  type WorkspaceWorktreeConfig,
 } from "../types";
 
 export type WorkspaceConfigTab = "general" | "worktree";
 
 interface Props {
   open: boolean;
+  /** 目标主机 ID（默认 `"local"`，远端严格走 `api.forHost(hostId)`） */
+  hostId?: HostId;
   workspace: WorkspaceRecord | null;
   initialTab?: WorkspaceConfigTab;
   sharedSkills?: SharedSkill[];
@@ -75,6 +79,7 @@ function renderBranchTemplateSample(template: string): string {
 
 export function WorkspaceConfigModal({
   open,
+  hostId = LOCAL_HOST_ID,
   workspace,
   initialTab = "general",
   sharedMcps,
@@ -127,6 +132,7 @@ export function WorkspaceConfigModal({
 
     let cancelled = false;
     void api
+      .forHost(hostId)
       .getProjectHarnessConfig(workspace.id)
       .then((checks) => {
         if (cancelled) return;
@@ -139,8 +145,8 @@ export function WorkspaceConfigModal({
       });
 
     void Promise.all([
-      api.getWorkspaceWorktreeConfig(workspace.id).catch(() => null),
-      api.listWorkspaceBranches(workspace.id).catch(() => null),
+      api.forHost(hostId).getWorkspaceWorktreeConfig(workspace.id).catch(() => null),
+      api.forHost(hostId).listWorkspaceBranches(workspace.id).catch(() => null),
     ]).then(([cfg, snap]) => {
       if (cancelled) return;
       if (cfg) {
@@ -158,7 +164,7 @@ export function WorkspaceConfigModal({
     return () => {
       cancelled = true;
     };
-  }, [open, workspace, initialTab]);
+  }, [open, hostId, workspace, initialTab]);
 
   const baseBranchOptions = useMemo<SelectOptionOrGroup[]>(() => {
     const autoOption = {
@@ -271,8 +277,9 @@ export function WorkspaceConfigModal({
         setup_timeout_secs: Math.max(30, Number(wtSetupTimeoutSecs) || 300),
       };
 
+      const hostApi = api.forHost(hostId);
       const [updated, , savedWorktreeConfig] = await Promise.all([
-        api.updateWorkspaceConfig({
+        hostApi.updateWorkspaceConfig({
           workspace_id: workspace.id,
           name: name.trim() || workspace.name,
           max_concurrency: Math.max(1, Number(maxConcurrency) || 3),
@@ -285,8 +292,8 @@ export function WorkspaceConfigModal({
           cli_tools: ["zf"],
           env,
         }),
-        api.saveProjectHarnessConfig(workspace.id, checks),
-        api.saveWorkspaceWorktreeConfig(workspace.id, nextWorktreeConfig),
+        hostApi.saveProjectHarnessConfig(workspace.id, checks),
+        hostApi.saveWorkspaceWorktreeConfig(workspace.id, nextWorktreeConfig),
       ]);
       onSaved({ ...updated, worktree_config: savedWorktreeConfig });
       onClose();

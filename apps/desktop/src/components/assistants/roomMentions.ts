@@ -24,6 +24,8 @@ export interface RoomMentionCandidate {
   isSelf: boolean;
   avatar?: string | null;
   roleLabel: string;
+  /** 仅远端跨机 Bot 成员填充来源主机 ID，本机成员留空。 */
+  hostId?: string;
 }
 
 export interface ActiveMentionQuery {
@@ -95,13 +97,21 @@ export function buildRoomMemberDirectory(
     }
 
     if (kind === "bot") {
+      const sepIdx = m.member_id.indexOf("::");
+      const memberHostId = sepIdx > 0 ? m.member_id.slice(0, sepIdx) : undefined;
+      const memberRawBotId = sepIdx > 0 ? m.member_id.slice(sepIdx + 2) : m.member_id;
       const botInfo = botMap.get(m.member_id);
       const displayName =
-        botInfo?.name?.trim() || m.display_name?.trim() || m.member_id;
+        botInfo?.name?.trim() ||
+        m.display_name?.trim() ||
+        (memberHostId ? `${memberRawBotId}@${memberHostId}` : m.member_id);
       const aliases: string[] = [];
       pushUnique(aliases, displayName);
       pushUnique(aliases, m.display_name);
       pushUnique(aliases, m.member_id);
+      if (memberHostId && memberHostId !== "local") {
+        pushUnique(aliases, `${memberRawBotId}@${memberHostId}`);
+      }
       pushUnique(aliases, m.external_id);
       out.push({
         kind: "bot",
@@ -110,7 +120,8 @@ export function buildRoomMemberDirectory(
         aliases,
         isSelf: false,
         avatar: botInfo?.avatar ?? null,
-        roleLabel: "助手",
+        roleLabel: memberHostId && memberHostId !== "local" ? "远端助手" : "助手",
+        hostId: memberHostId && memberHostId !== "local" ? memberHostId : undefined,
       });
       continue;
     }

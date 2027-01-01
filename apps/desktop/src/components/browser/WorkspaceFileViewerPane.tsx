@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, FileWarning, RefreshCw } from "lucide-react";
 import { api } from "../../api";
-import type { FsFileContent } from "../../types";
+import { LOCAL_HOST_ID, type FsFileContent, type HostId } from "../../types";
 import { MarkdownContent } from "../chat/MarkdownContent";
 import { Badge, Button, CodeBlock, EmptyState, SegmentedControl } from "../ui";
 
 interface Props {
+  /** 目标主机 ID（默认 `"local"`，远端严格走 `api.forHost(hostId)`） */
+  hostId?: HostId;
   filePath: string;
   relPath: string;
   workspaceName: string;
@@ -50,26 +52,37 @@ function formatBytes(bytes: number): string {
 }
 
 /** 工作区文件内容阅读器：支持 Markdown 渲染/源码切换、代码预览与图片预览 */
-export function WorkspaceFileViewerPane({ filePath, relPath, workspaceName }: Props) {
+export function WorkspaceFileViewerPane({
+  hostId = LOCAL_HOST_ID,
+  filePath,
+  relPath,
+  workspaceName,
+}: Props) {
   const [data, setData] = useState<FsFileContent | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"rendered" | "source">("rendered");
   const [copied, setCopied] = useState(false);
+  const reqSeqRef = useRef(0);
 
   const loadFile = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
     try {
-      const res = await api.fsReadFile(filePath);
+      const res = await api.forHost(hostId).fsReadFile(filePath);
+      if (seq !== reqSeqRef.current) return;
       setData(res);
     } catch (e) {
+      if (seq !== reqSeqRef.current) return;
       setError(String(e));
       setData(null);
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [filePath]);
+  }, [hostId, filePath]);
 
   useEffect(() => {
     void loadFile();

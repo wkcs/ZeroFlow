@@ -3,8 +3,12 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { mockBackend } from "./preview/mockBackend";
 import { mockBotBackend } from "./preview/mockBotBackend";
-import type {
-  AgentProfile,
+import { mockHostBackend } from "./preview/mockHostBackend";
+import {
+  HOST_ERROR_CODES,
+  LOCAL_HOST_ID,
+  type ActiveForward,
+  type AgentProfile,
   AgentProfileInput,
   AgentSessionRecord,
   ApprovalRecord,
@@ -37,8 +41,26 @@ import type {
   CreateActionItemInput,
   CreateBotInput,
   CreateRoomInput,
+  CopyConfigKind,
+  CopyConfigResult,
+  DaemonAction,
+  DaemonLogsDto,
   DaemonServiceInstallDto,
   DaemonStatusDto,
+  FederatedResult,
+  HostConfigInput,
+  HostEventEnvelope,
+  HostId,
+  HostInventory,
+  HostRecord,
+  HostStatusSnapshot,
+  ListeningPort,
+  PairedDevice,
+  PairingSession,
+  RemoteAccessConfigureInput,
+  RemoteAccessStatus,
+  RemoteRollbackResult,
+  RemoteUpgradeResult,
   DmPolicy,
   GroupAccessPolicy,
   HeartbeatRunResult,
@@ -94,7 +116,6 @@ import type {
   NotificationChannel,
   NotificationChannelInput,
   NotificationTestResult,
-  OpenRemoteWindow,
   PackageFileContent,
   PackageFileEntry,
   PlaybookExportRequest,
@@ -103,12 +124,7 @@ import type {
   PluginDescriptor,
   PluginExtensionSnapshot,
   PromptTemplateItem,
-  RemoteConnectionStatus,
-  RemoteInventory,
   RemoteProbeResult,
-  RemoteProfile,
-  RemoteProfileInput,
-  RemoteTarget,
   RenderPluginUiInput,
   ResiliencePolicy,
   RsiProposalRecord,
@@ -162,6 +178,8 @@ import type {
   WorkspaceWorktreeConfig,
 } from "./types";
 
+import { localPreviewRpcDelegate } from "./preview/localPreviewRpc";
+import { createHostApi as buildHostApi } from "./hostApi";
 export function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -202,7 +220,237 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   return invoke<T>(cmd, args);
 }
 
+/** 订阅来自后端统一事件桥的 `zeroflow://host-event` 原始信封流。 */
+export async function subscribeHostEventEnvelope<TPayload = unknown>(
+  handler: (envelope: HostEventEnvelope<TPayload>) => void
+): Promise<UnlistenFn> {
+  return subscribeTauriEvent<HostEventEnvelope<TPayload>>("zeroflow://host-event", handler);
+}
+
+/**
+ * 订阅指定子事件名的跨主机事件信封（支持 `"*"` 通配全部子事件）。
+ * 组件内推荐优先使用 `stores/hostStore.ts` 中带单实例复用与同步解绑的 `subscribeHostEvent`。
+ */
+export async function subscribeHostEvent<TPayload = unknown>(
+  event: string,
+  handler: (envelope: HostEventEnvelope<TPayload>) => void
+): Promise<UnlistenFn> {
+  return subscribeHostEventEnvelope<TPayload>((envelope) => {
+    if (event === "*" || envelope.event === event) {
+      handler(envelope);
+    }
+  });
+}
+
+/**
+ * 统一跨主机 JSON-RPC 网关：`hostId === "local"` 路由至本机，其余严格路由至对应在线远端。
+ * 安全红线：绝不将空、离线或未知的 `hostId` 静默回退到 `"local"`。
+ */
+export async function hostRpc<T = unknown>(
+  hostId: HostId,
+  method: string,
+  params: Record<string, unknown> = {}
+): Promise<T> {
+  const trimmedHostId = hostId.trim();
+  if (!trimmedHostId) {
+    throw new Error(`${HOST_ERROR_CODES.HOST_OFFLINE}: 无效的 hostId`);
+  }
+  if (!isTauriEnv()) {
+    return (await mockHostBackend.hostRpc(
+      trimmedHostId,
+      method,
+      params,
+      localPreviewRpcDelegate
+    )) as T;
+  }
+  return call<T>("host_rpc", { hostId: trimmedHostId, method, params });
+}
+
+function preparePluginUiEntryImpl(assetUrl: string, hostId?: HostId): Promise<[id: string, proof: string]> {
+  const resolvedHostId = (hostId ?? LOCAL_HOST_ID).trim();
+  if (!resolvedHostId) {
+    return Promise.reject(new Error(`${HOST_ERROR_CODES.HOST_OFFLINE}: 无效的 hostId`));
+  }
+  return call<[id: string, proof: string]>("prepare_plugin_ui_entry", {
+    assetUrl,
+    hostId: resolvedHostId,
+  });
+}
+
+/** 构造严格绑定到指定 `hostId` 的多机 RPC 客户端（内层参数统一 snake_case 对齐 protocol.rs）。 */
+export function createHostApi(hostId: HostId) {
+  return buildHostApi(hostId, hostRpc, preparePluginUiEntryImpl);
+}
+
+export type HostApiClient = ReturnType<typeof createHostApi>;
+
 export const api = {
+  /** 跨主机统一 JSON-RPC 入口（与 Rust `host_rpc` 命令 1:1 对齐）。 */
+  hostRpc,
+  /** 返回严格绑定至指定 `hostId` 的方法集合（严禁静默回退 `"local"`）。 */
+  forHost: (hostId: HostId): HostApiClient => createHostApi(hostId),
+  /** 多机连接、探测、升级回滚、守护进程运维、端口转发与跨机配置复制。 */
+  hosts: {
+    listInventory: () =>
+      isTauriEnv()
+        ? call<HostInventory>("hosts_list_inventory")
+        : mockHostBackend.hostsListInventory(),
+    saveSsh: (input: HostConfigInput) =>
+      isTauriEnv()
+        ? call<HostRecord>("hosts_save_ssh", { input })
+        : mockHostBackend.hostsSaveSsh(input),
+    pairAdd: (uri: string, nameOverride?: string | null) =>
+      isTauriEnv()
+        ? call<HostRecord>("hosts_pair_add", { uri, nameOverride: nameOverride ?? null })
+        : mockHostBackend.hostsPairAdd(uri, nameOverride),
+    delete: (hostId: HostId) =>
+      isTauriEnv()
+        ? call<void>("hosts_delete", { hostId })
+        : mockHostBackend.hostsDelete(hostId),
+    connect: (hostId: HostId) =>
+      isTauriEnv()
+        ? call<HostStatusSnapshot>("hosts_connect", { hostId })
+        : mockHostBackend.hostsConnect(hostId),
+    disconnect: (hostId: HostId) =>
+      isTauriEnv()
+        ? call<HostStatusSnapshot>("hosts_disconnect", { hostId })
+        : mockHostBackend.hostsDisconnect(hostId),
+    reconnectNow: (hostId: HostId) =>
+      isTauriEnv()
+        ? call<HostStatusSnapshot>("hosts_reconnect_now", { hostId })
+        : mockHostBackend.hostsReconnectNow(hostId),
+    testConnection: (input: HostConfigInput) =>
+      isTauriEnv()
+        ? call<RemoteProbeResult>("hosts_test_connection", { input })
+        : mockHostBackend.hostsTestConnection(input),
+    upgradeRemote: (hostId: HostId, opts?: { localBin?: string | null; force?: boolean }) =>
+      isTauriEnv()
+        ? call<RemoteUpgradeResult>("hosts_upgrade_remote", {
+            hostId,
+            localBin: opts?.localBin ?? null,
+            force: opts?.force ?? false,
+          })
+        : mockHostBackend.hostsUpgradeRemote(hostId, opts?.localBin ?? null, Boolean(opts?.force)),
+    rollbackRemote: (hostId: HostId) =>
+      isTauriEnv()
+        ? call<RemoteRollbackResult>("hosts_rollback_remote", { hostId })
+        : mockHostBackend.hostsRollbackRemote(hostId),
+    daemonAction: <T = DaemonStatusDto | DaemonLogsDto | Record<string, unknown>>(
+      hostId: HostId,
+      action: DaemonAction,
+      opts?: { tailLines?: number | null; force?: boolean; binaryPath?: string | null }
+    ) =>
+      isTauriEnv()
+        ? call<T>("hosts_daemon_action", {
+            hostId,
+            action,
+            tailLines: opts?.tailLines ?? null,
+            force: opts?.force ?? false,
+            binaryPath: opts?.binaryPath ?? null,
+          })
+        : (mockHostBackend.hostsDaemonAction(hostId, action, opts) as Promise<T>),
+    listPorts: (hostId: HostId) =>
+      isTauriEnv()
+        ? call<ListeningPort[]>("hosts_list_ports", { hostId })
+        : mockHostBackend.hostsListPorts(hostId),
+    forwardPort: (
+      hostId: HostId,
+      remotePort: number,
+      opts?: { localPort?: number | null; autoRestore?: boolean }
+    ) =>
+      isTauriEnv()
+        ? call<ActiveForward>("hosts_forward_port", {
+            hostId,
+            remotePort,
+            localPort: opts?.localPort ?? null,
+            autoRestore: opts?.autoRestore ?? true,
+          })
+        : mockHostBackend.hostsForwardPort(hostId, remotePort, opts),
+    stopForward: (hostId: HostId, ruleId: string) =>
+      isTauriEnv()
+        ? call<void>("hosts_stop_forward", { hostId, ruleId })
+        : mockHostBackend.hostsStopForward(hostId, ruleId),
+    listPortForwards: (hostId?: HostId | null) =>
+      isTauriEnv()
+        ? call<ActiveForward[]>("hosts_list_port_forwards", { hostId: hostId ?? null })
+        : mockHostBackend.hostsListPortForwards(hostId ?? null),
+    copyConfig: (
+      fromHostId: HostId,
+      toHostId: HostId,
+      kind: CopyConfigKind,
+      ids?: string[] | null
+    ) =>
+      isTauriEnv()
+        ? call<CopyConfigResult>("hosts_copy_config", {
+            fromHostId,
+            toHostId,
+            kind,
+            ids: ids ?? null,
+          })
+        : mockHostBackend.hostsCopyConfig(fromHostId, toHostId, kind, ids ?? null),
+    drainPendingCliEvents: () =>
+      isTauriEnv()
+        ? call<HostEventEnvelope[]>("hosts_drain_pending_cli_events")
+        : Promise.resolve([] as HostEventEnvelope[]),
+  },
+  /** 联邦跨机并发聚合查询（单机失败记录在 host_errors，不阻断其余主机）。 */
+  federated: {
+    listWorkspaces: async (): Promise<FederatedResult<WorkspaceRecord>> =>
+      isTauriEnv()
+        ? call<FederatedResult<WorkspaceRecord>>("federated_list_workspaces")
+        : mockHostBackend.federatedListWorkspaces(await mockBackend.listWorkspaces()),
+    listFlows: async (): Promise<FederatedResult<FlowOverview>> =>
+      isTauriEnv()
+        ? call<FederatedResult<FlowOverview>>("federated_list_flows")
+        : mockHostBackend.federatedListFlows(await mockBackend.listAllFlowsOverview()),
+    listApprovals: async (): Promise<FederatedResult<ApprovalRecord>> =>
+      isTauriEnv()
+        ? call<FederatedResult<ApprovalRecord>>("federated_list_approvals")
+        : mockHostBackend.federatedListApprovals(await mockBackend.listApprovals()),
+    listAssistants: async (): Promise<FederatedResult<BotSummaryRecord>> =>
+      isTauriEnv()
+        ? call<FederatedResult<BotSummaryRecord>>("federated_list_assistants")
+        : mockHostBackend.federatedListAssistants(await mockBotBackend.listBots()),
+    listWorktrees: async (): Promise<FederatedResult<WorktreeInfo>> => {
+      if (isTauriEnv()) {
+        return call<FederatedResult<WorktreeInfo>>("federated_list_worktrees");
+      }
+      const wsList = await mockBackend.listWorkspaces();
+      const collected: WorktreeInfo[] = [];
+      for (const ws of wsList) {
+        const list = await mockBackend.listWorkspaceWorktrees(ws.id);
+        collected.push(...list);
+      }
+      return mockHostBackend.federatedListWorktrees(collected);
+    },
+    watchdogHealth: async (): Promise<FederatedResult<WatchdogHealthItem>> =>
+      isTauriEnv()
+        ? call<FederatedResult<WatchdogHealthItem>>("federated_watchdog_health")
+        : mockHostBackend.federatedWatchdogHealth(await mockBackend.listWatchdogHealth()),
+  },
+  /** 被控端远程访问监听与设备配对管理（默认操作 `"local"`，也可指定远端 `hostId`）。 */
+  remoteAccess: {
+    status: (hostId: HostId = LOCAL_HOST_ID) =>
+      hostRpc<RemoteAccessStatus>(hostId, "remote_access_status", {}),
+    configure: (input: RemoteAccessConfigureInput, hostId: HostId = LOCAL_HOST_ID) =>
+      hostRpc<RemoteAccessStatus>(
+        hostId,
+        "remote_access_configure",
+        input as unknown as Record<string, unknown>
+      ),
+    createPairing: (ttlSecs?: number | null, hostId: HostId = LOCAL_HOST_ID) =>
+      hostRpc<PairingSession>(
+        hostId,
+        "remote_access_create_pairing",
+        ttlSecs != null ? { ttl_secs: ttlSecs } : {}
+      ),
+    listDevices: (hostId: HostId = LOCAL_HOST_ID) =>
+      hostRpc<PairedDevice[]>(hostId, "remote_access_list_devices", {}),
+    revokeDevice: (deviceId: string, hostId: HostId = LOCAL_HOST_ID) =>
+      hostRpc<PairedDevice>(hostId, "remote_access_revoke_device", { device_id: deviceId }),
+    resetIdentity: (hostId: HostId = LOCAL_HOST_ID) =>
+      hostRpc<RemoteAccessStatus>(hostId, "remote_access_reset_identity", {}),
+  },
   getWindowContext: () =>
     isTauriEnv() ? call<WindowContext>("get_window_context") : mockBackend.getWindowContext(),
   hostInfo: () => (isTauriEnv() ? call<HostInfo>("host_info") : mockBackend.hostInfo()),
@@ -246,59 +494,6 @@ export const api = {
     isTauriEnv()
       ? call<void>("pty_close", { sessionId })
       : mockBackend.ptyClose(sessionId),
-
-  remoteListTargets: () =>
-    isTauriEnv()
-      ? call<RemoteInventory>("remote_list_targets")
-      : mockBackend.remoteListTargets(),
-  remoteSaveProfile: (input: RemoteProfileInput) =>
-    isTauriEnv()
-      ? call<RemoteProfile>("remote_save_profile", { input })
-      : mockBackend.remoteSaveProfile(input),
-  remoteDeleteProfile: (id: string) =>
-    isTauriEnv()
-      ? call<void>("remote_delete_profile", { id })
-      : mockBackend.remoteDeleteProfile(id),
-  remoteOpenWindow: (target: RemoteTarget, forceNewWindow = false) =>
-    isTauriEnv()
-      ? call<OpenRemoteWindow>("remote_open_window", {
-          req: { target, force_new_window: forceNewWindow },
-        })
-      : mockBackend.remoteOpenWindow(target, forceNewWindow),
-  remoteFocusWindow: (windowLabel: string) =>
-    isTauriEnv()
-      ? call<void>("remote_focus_window", { windowLabel })
-      : mockBackend.remoteFocusWindow(windowLabel),
-  remoteOpenLocalWindow: () =>
-    isTauriEnv()
-      ? call<string>("remote_open_local_window")
-      : mockBackend.remoteOpenLocalWindow(),
-  remoteReconnect: () =>
-    isTauriEnv()
-      ? call<RemoteConnectionStatus>("remote_reconnect")
-      : mockBackend.remoteReconnect(),
-  remoteUpdateAndRetry: (opts: {
-    remoteBinaryPath?: string | null;
-    localServerBinary?: string | null;
-    bootstrapCommand?: string | null;
-    allowRustupInstall?: boolean | null;
-  }) =>
-    isTauriEnv()
-      ? call<RemoteConnectionStatus>("remote_update_and_retry", {
-          remoteBinaryPath: opts.remoteBinaryPath ?? null,
-          localServerBinary: opts.localServerBinary ?? null,
-          bootstrapCommand: opts.bootstrapCommand ?? null,
-          allowRustupInstall: opts.allowRustupInstall ?? null,
-        })
-      : mockBackend.remoteReconnect(),
-  remoteGetStatus: () =>
-    isTauriEnv()
-      ? call<RemoteConnectionStatus>("remote_get_status")
-      : mockBackend.remoteGetStatus(),
-  remoteTestConnection: (target: RemoteTarget) =>
-    isTauriEnv()
-      ? call<RemoteProbeResult>("remote_test_connection", { target })
-      : mockBackend.remoteTestConnection(target),
 
   listWorkspaces: () =>
     isTauriEnv() ? call<WorkspaceRecord[]>("list_workspaces") : mockBackend.listWorkspaces(),
@@ -692,8 +887,7 @@ export const api = {
     isTauriEnv()
       ? call<Record<string, unknown>>("render_plugin_declarative_ui", { input })
       : mockBackend.renderPluginDeclarativeUi(input),
-  preparePluginUiEntry: (assetUrl: string) =>
-    call<[id: string, proof: string]>("prepare_plugin_ui_entry", { assetUrl }),
+  preparePluginUiEntry: preparePluginUiEntryImpl,
   cancelPluginUiEntry: (id: string) => call<void>("cancel_plugin_ui_entry", { id }),
   invokePluginUiAction: (input: InvokePluginUiActionInput) =>
     isTauriEnv()
@@ -1407,6 +1601,7 @@ export const api = {
     message: string;
     session_scope?: string;
     profile?: string | null;
+    target_host_id?: string | null;
   }) =>
     isTauriEnv() ? call<BotTurnResponse>("bot_chat", { req }) : mockBotBackend.chatWithBot(req),
 
@@ -1523,10 +1718,20 @@ export const api = {
       ? call<RoomDetailView>("room_create", { input })
       : mockBotBackend.createRoom(input),
 
-  inviteRoomMembers: (roomId: string, botIds: string[], memberIds: string[]) =>
+  inviteRoomMembers: (
+    roomId: string,
+    botIds: string[],
+    memberIds: string[],
+    botDisplayNames?: Record<string, string>
+  ) =>
     isTauriEnv()
-      ? call<RoomDetailView>("room_invite", { roomId, botIds, memberIds })
-      : mockBotBackend.inviteRoomMembers(roomId, botIds, memberIds),
+      ? call<RoomDetailView>("room_invite", {
+          roomId,
+          botIds,
+          memberIds,
+          botDisplayNames: botDisplayNames ?? null,
+        })
+      : mockBotBackend.inviteRoomMembers(roomId, botIds, memberIds, botDisplayNames),
 
   kickRoomMembers: (roomId: string, botIds: string[], memberIds: string[]) =>
     isTauriEnv()

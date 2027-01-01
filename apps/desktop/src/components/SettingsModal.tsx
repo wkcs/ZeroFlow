@@ -11,6 +11,7 @@ import {
   Palette,
   Puzzle,
   Search,
+  Server,
   SlidersHorizontal,
   X,
 } from "lucide-react";
@@ -18,6 +19,7 @@ import { api } from "../api";
 import { ChannelSettingsPane } from "./config/ChannelSettingsPane";
 import { NotificationSettingsPane } from "./config/NotificationSettingsPane";
 import { PromptOverridesPane } from "./config/PromptOverridesPane";
+import { RemoteSettingsPane } from "./remote/RemoteSettingsPane";
 import { UsageSettingsPane } from "./config/UsageSettingsPane";
 import { WorktreeSettingsPane } from "./config/WorktreeSettingsPane";
 import {
@@ -28,6 +30,7 @@ import {
   registerModal,
 } from "./ui";
 import { useI18n } from "../i18n";
+import { useHostStore } from "../stores/hostStore";
 import type { PluginDescriptor, RuntimeView } from "../types";
 import {
   filterSettingsSections,
@@ -82,6 +85,7 @@ export function SettingsModal({
   onOpenAbout,
 }: SettingsModalProps) {
   const { t } = useI18n();
+  const { hosts, statuses } = useHostStore();
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [searchQuery, setSearchQuery] = useState("");
   const [enabledNotifCount, setEnabledNotifCount] = useState(0);
@@ -111,7 +115,6 @@ export function SettingsModal({
       active = false;
     };
   }, [open]);
-
   // 接入全局弹窗栈：仅当设置弹窗位于最顶层时才响应 Escape，避免误关上层子弹窗
   useEffect(() => {
     if (!open) return;
@@ -133,6 +136,7 @@ export function SettingsModal({
   const readyRuntimesCount = runtimeConfigs.filter((r) => r.status === "ready").length;
   const enabledRuntimesCount = runtimeConfigs.filter((r) => r.enabled).length;
   const systemExtensionsCount = plugins.filter((p) => p.category !== "asset").length;
+  const connectedHostsCount = hosts.filter((h) => statuses[h.id]?.phase === "connected").length;
 
   const navItems = useMemo<SettingsNavItem[]>(
     () => [
@@ -143,6 +147,16 @@ export function SettingsModal({
         description: "明暗模式、界面语言、信息密度与主题配色预设",
         keywords: "appearance theme dark light language density 外观 主题 明暗 语言 密度 快捷键",
         icon: <Palette size={15} strokeWidth={1.5} />,
+      },
+      {
+        id: "remote",
+        label: t("settings.tabRemote"),
+        group: "连接",
+        description: "SSH / WSL 远端主机、TLS 1.3 配对电脑与本机被控监听中心",
+        keywords: "remote host ssh wsl pair pairing daemon tls wss 远程 主机 配对 被控 守护进程 电脑",
+        icon: <Server size={15} strokeWidth={1.5} />,
+        badge:
+          hosts.length > 0 ? `${connectedHostsCount}/${hosts.length}` : undefined,
       },
       {
         id: "usage",
@@ -209,6 +223,8 @@ export function SettingsModal({
     ],
     [
       t,
+      hosts.length,
+      connectedHostsCount,
       runtimeConfigs.length,
       readyRuntimesCount,
       enabledRuntimesCount,
@@ -339,6 +355,8 @@ export function SettingsModal({
                 }
               />
             )}
+
+            {section === "remote" && <RemoteSettingsPane />}
 
             {section === "usage" && (
               <UsageSettingsPane runtimeConfigs={runtimeConfigs} />

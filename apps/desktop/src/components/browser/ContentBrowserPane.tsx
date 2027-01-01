@@ -31,6 +31,8 @@ interface TabBarProps {
   onAddNewTab: () => void;
   onToggleMaximize: () => void;
   onCollapse: () => void;
+  /** 可选：展示在窗口操作按钮左侧的辅助操作插槽（如远端端口转发浮层入口） */
+  actionsSlot?: ReactNode;
 }
 
 interface PaneProps {
@@ -46,6 +48,7 @@ interface PaneProps {
   onCollapse: () => void;
   /** 为 true 时隐藏内置标签栏（用于标签栏已上移融入窗口顶栏的场景） */
   hideTabBar?: boolean;
+  actionsSlot?: ReactNode;
   renderTabContent: (tab: ContentBrowserTab, isActive: boolean) => ReactNode;
 }
 
@@ -88,6 +91,7 @@ export function ContentBrowserTabBar({
   onAddNewTab,
   onToggleMaximize,
   onCollapse,
+  actionsSlot,
 }: TabBarProps) {
   const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -288,6 +292,7 @@ export function ContentBrowserTabBar({
       </button>
 
       <div className="zf-browser-window-actions" data-tauri-drag-region>
+        {actionsSlot}
         <Button
           variant="ghost"
           size="icon"
@@ -332,6 +337,7 @@ export function ContentBrowserPane({
   onToggleMaximize,
   onCollapse,
   hideTabBar = false,
+  actionsSlot,
   renderTabContent,
 }: PaneProps) {
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null;
@@ -351,6 +357,7 @@ export function ContentBrowserPane({
           onAddNewTab={onAddNewTab}
           onToggleMaximize={onToggleMaximize}
           onCollapse={onCollapse}
+          actionsSlot={actionsSlot}
         />
       )}
 

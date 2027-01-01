@@ -1,215 +1,243 @@
-//! 桌面应用多窗口路由器与向后兼容的本地 `DesktopAppState` 导出。
+//! 桌面应用单窗口多主机调度中枢（`HostHub`）与本地后端状态重导出。
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::de::DeserializeOwned;
+use zf_remote::manager::ERR_HOST_OFFLINE;
+use zf_remote::{HostEventEnvelope, HostManager, LOCAL_HOST_ID};
+use zf_workbench::protocol::dispatch_rpc;
+
+/// 冷启动 CLI 动作事件缓存上限（防止极端情况下队列无界增长）。
+const MAX_PENDING_CLI_EVENTS: usize = 32;
 
 pub use zf_workbench::state::{
     agents_home_skills_dir, copy_dir_recursive, load_mcps_from_disk, parse_skill_title_and_desc,
     remove_agent_from_disk, reset_builtin_agent_from_md, seed_builtin_agents,
-    seed_builtin_shared_assets, sync_agent_to_disk, sync_loaded_runtime_configs,
-    sync_disk_skills_into_store, sync_hooks_to_disk, sync_mcps_to_disk, user_home_dir,
+    seed_builtin_shared_assets, sync_agent_to_disk, sync_disk_skills_into_store,
+    sync_hooks_to_disk, sync_loaded_runtime_configs, sync_mcps_to_disk, user_home_dir,
     NotifyEventDto, WorkbenchBackend, WorkbenchEvent,
 };
-
-use crate::remote::session::RemoteSession;
-use crate::remote::store::RemoteProfileStore;
-use crate::remote::{OpenRemoteWindowDto, RemoteKind};
 
 /// 保持与 `desktop_backend_e2e.rs` 等集成测试的向后兼容别名。
 pub type DesktopAppState = WorkbenchBackend;
 
+/// 按主机 ID 严格路由 JSON-RPC 调用（供 `HostHub` 与 `zf-plugin://` 异步协议处理器复用）。
+///
+/// 隔离红线：
+/// - `host_id == "local"` 直接走进程内 `dispatch_rpc(local, ...)`；
+/// - 其他 `host_id` 严格委托 `remote.call(host_id, ...)`，**绝不静默回退至 `local`**。
+pub async fn call_host_target(
+    local: &WorkbenchBackend,
+    remote: &HostManager,
+    host_id: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let trimmed = host_id.trim();
+    if trimmed == LOCAL_HOST_ID {
+        return dispatch_rpc(local, method, params).await;
+    }
+    if trimmed.is_empty() {
+        return Err(format!("{ERR_HOST_OFFLINE}: 主机 ID 不能为空"));
+    }
+    remote.call(trimmed, method, params).await
+}
+
+/// 单窗口多主机调度中枢：统一持有本地 `WorkbenchBackend` 与跨机 `HostManager`。
 #[derive(Clone)]
-pub enum WindowBackend {
-    Local,
-    Remote(Arc<RemoteSession>),
-}
-
-/// 多窗口后端路由器：将每个 Tauri 窗口严格绑定到本地工作台或独立的 SSH/WSL 远端会话。
-pub struct AppRouter {
+pub struct HostHub {
     pub local: Arc<WorkbenchBackend>,
-    pub remote_store: Arc<RemoteProfileStore>,
-    windows: RwLock<HashMap<String, WindowBackend>>,
-    next_seq: AtomicU64,
+    pub remote: Arc<HostManager>,
+    /// 冷启动期间早于前端首帧监听挂载的 CLI 动作事件队列。
+    pending_cli_events: Arc<Mutex<VecDeque<HostEventEnvelope>>>,
+    /// 前端是否已调用 `hosts_drain_pending_cli_events` 宣告监听就绪。
+    frontend_ready: Arc<AtomicBool>,
 }
 
-impl AppRouter {
+impl HostHub {
+    /// 基于已启动的本地工作台后端构造单窗口 `HostHub`。
     pub fn new(local: Arc<WorkbenchBackend>) -> Self {
-        let remote_store = Arc::new(RemoteProfileStore::new(&local.data_dir));
-        let mut windows = HashMap::new();
-        windows.insert("main".to_string(), WindowBackend::Local);
+        let remote = HostManager::new(local.data_dir.clone());
         Self {
             local,
-            remote_store,
-            windows: RwLock::new(windows),
-            next_seq: AtomicU64::new(1),
+            remote,
+            pending_cli_events: Arc::new(Mutex::new(VecDeque::new())),
+            frontend_ready: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// 严格按窗口标签解析后端目标：远端窗口绝不回退到本地后端，杜绝跨机器资源污染。
-    pub fn resolve_backend(&self, window_label: &str) -> Result<WindowBackend, String> {
-        if let Some(target) = self.windows.read().unwrap().get(window_label).cloned() {
-            return Ok(target);
+    /// 在前端宣告就绪前缓存冷启动 CLI 动作事件；就绪后不再入队，避免二次唤醒队列堆积。
+    ///
+    /// 先获取队列互斥锁再检查 `frontend_ready`，杜绝与 `drain_pending_cli_events` 并发竞态。
+    pub fn push_pending_cli_event(&self, event: HostEventEnvelope) {
+        let mut queue = self
+            .pending_cli_events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.frontend_ready.load(Ordering::Acquire) {
+            return;
         }
-        if window_label.starts_with("remote-") {
-            return Err(format!("远端窗口 `{window_label}` 会话未就绪或已关闭"));
+        if queue.len() >= MAX_PENDING_CLI_EVENTS {
+            queue.pop_front();
         }
-        Ok(WindowBackend::Local)
+        queue.push_back(event);
     }
 
-    /// 插件文档授权与加载必须命中真实窗口登记，未知标签不可回退到本地工作台。
-    pub fn registered_backend(&self, label: &str) -> Option<WindowBackend> {
-        self.windows.read().ok()?.get(label).cloned()
+    /// 宣告前端已挂载事件监听并按 FIFO 一次性取出冷启动缓存事件。
+    pub fn drain_pending_cli_events(&self) -> Vec<HostEventEnvelope> {
+        let mut queue = self
+            .pending_cli_events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.frontend_ready.store(true, Ordering::Release);
+        queue.drain(..).collect()
     }
 
-    pub fn local_window_labels(&self) -> Vec<String> {
-        self.windows
-            .read()
-            .unwrap()
-            .iter()
-            .filter_map(|(label, backend)| match backend {
-                WindowBackend::Local => Some(label.clone()),
-                WindowBackend::Remote(_) => None,
-            })
-            .collect()
-    }
-
-    pub fn register_local_window(&self, label: String) {
-        self.windows
-            .write()
-            .unwrap()
-            .insert(label, WindowBackend::Local);
-    }
-
-    pub fn register_remote_window(&self, label: String, session: Arc<RemoteSession>) {
-        self.windows
-            .write()
-            .unwrap()
-            .insert(label, WindowBackend::Remote(session));
-    }
-
-    pub fn find_remote_window_by_target(
+    /// 严格按 `host_id` 路由 JSON-RPC 请求；未知或离线远端立即返回含 `HOST_OFFLINE` 的错误。
+    pub async fn call_host(
         &self,
-        target_id: &str,
-    ) -> Option<(String, Arc<RemoteSession>)> {
-        self.windows
-            .read()
-            .unwrap()
-            .iter()
-            .find_map(|(label, backend)| match backend {
-                WindowBackend::Remote(sess) if sess.target().id == target_id => {
-                    Some((label.clone(), Arc::clone(sess)))
-                }
-                _ => None,
-            })
+        host_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        call_host_target(&self.local, &self.remote, host_id, method, params).await
     }
 
-    pub fn list_open_remote_windows(&self) -> Vec<OpenRemoteWindowDto> {
-        let mut out: Vec<OpenRemoteWindowDto> = self
-            .windows
-            .read()
-            .unwrap()
-            .iter()
-            .filter_map(|(label, backend)| match backend {
-                WindowBackend::Remote(sess) => Some(OpenRemoteWindowDto {
-                    window_label: label.clone(),
-                    target: sess.target(),
-                    status: sess.status(),
-                    reused_existing: false,
-                }),
-                WindowBackend::Local => None,
-            })
-            .collect();
-        out.sort_by(|a, b| a.window_label.cmp(&b.window_label));
-        out
+    /// 强类型封装的跨主机 JSON-RPC 调用。
+    pub async fn call_host_typed<T: DeserializeOwned>(
+        &self,
+        host_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<T, String> {
+        let val = self.call_host(host_id, method, params).await?;
+        serde_json::from_value(val)
+            .map_err(|e| format!("解析主机 `{host_id}` `{method}` 响应失败: {e}"))
     }
 
-    pub fn remove_window(&self, label: &str) -> Option<WindowBackend> {
-        self.windows.write().unwrap().remove(label)
-    }
-
-    pub fn next_remote_window_label(&self, kind: RemoteKind) -> String {
-        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
-        let prefix = match kind {
-            RemoteKind::Ssh => "remote-ssh",
-            RemoteKind::Wsl => "remote-wsl",
-        };
-        format!("{prefix}-{seq}")
-    }
-
-    pub fn next_local_window_label(&self) -> String {
-        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
-        format!("local-{seq}")
+    /// 优雅关闭全部远端本地附着通道与本地共享服务（**绝不向远端发送 `shutdown` RPC**）。
+    pub async fn shutdown(&self) {
+        self.remote.shutdown_all().await;
+        self.local.shutdown_shared().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::{RemoteTarget};
     use zf_workbench::resolve_or_materialize_builtins_root;
 
     #[tokio::test]
-    async fn remote_window_never_falls_back_to_local_backend() {
+    async fn host_hub_never_falls_back_to_local_when_remote_offline() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("local_home");
         let builtins = resolve_or_materialize_builtins_root(&data_dir).unwrap();
-        let backend = Arc::new(WorkbenchBackend::boot(data_dir.clone(), builtins).await.unwrap());
-        let router = AppRouter::new(Arc::clone(&backend));
-
-        // 1. main 窗口默认绑定本地
-        assert!(matches!(
-            router.resolve_backend("main").unwrap(),
-            WindowBackend::Local
-        ));
-
-        assert!(router.registered_backend("main").is_some());
-        assert!(router.registered_backend("unknown").is_none());
-
-        // 2. 未注册的 remote-* 窗口绝不回退本地
-        assert!(router.resolve_backend("remote-ssh-999").is_err());
-
-        // 3. 注册的 remote 窗口不会出现在 local_window_labels（保证事件完全隔离）
-        let target = RemoteTarget {
-            id: "ssh:dev-box".into(),
-            kind: RemoteKind::Ssh,
-            label: "dev-box".into(),
-            ssh_host: Some("dev-box".into()),
-            ssh_user: None,
-            ssh_port: None,
-            ssh_identity_file: None,
-            ssh_proxy_jump: None,
-            ssh_extra_args: vec![],
-            wsl_distro: None,
-            wsl_user: None,
-            remote_binary_path: None,
-            local_server_binary: None,
-            remote_data_dir: None,
-            default_workspace_path: None,
-            bootstrap_command: None,
-        };
-        let sess = RemoteSession::new(
-            "remote-ssh-1".into(),
-            target,
-            data_dir,
-            Arc::new(|_, _, _| {}),
-            None,
+        let backend = Arc::new(
+            WorkbenchBackend::boot(data_dir.clone(), builtins)
+                .await
+                .unwrap(),
         );
-        router.register_remote_window("remote-ssh-1".into(), sess);
-        assert!(router.registered_backend("remote-ssh-1").is_some());
-        assert!(matches!(
-            router.resolve_backend("remote-ssh-1").unwrap(),
-            WindowBackend::Remote(_)
-        ));
-        let locals = router.local_window_labels();
-        assert_eq!(locals, vec!["main".to_string()]);
-        assert_eq!(router.list_open_remote_windows().len(), 1);
+        let hub = HostHub::new(Arc::clone(&backend));
 
-        // 4. 移除远端窗口后立即隔离失败
-        let _ = router.remove_window("remote-ssh-1");
-        assert!(router.registered_backend("remote-ssh-1").is_none());
-        assert!(router.resolve_backend("remote-ssh-1").is_err());
+        // 1. local 调用正常返回
+        let info = hub
+            .call_host("local", "host_info", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(info.get("hostname").is_some());
 
-        backend.shutdown_shared().await;
+        // 2. 未连接/不存在远端绝不回退 local
+        let err = hub
+            .call_host("ssh:offline-box", "list_workspaces", serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("未连接") || err.contains("不存在") || err.contains("HOST_OFFLINE"),
+            "实际错误不符合预期: {err}"
+        );
+
+        // 3. 空主机 ID 同样绝不回退 local
+        let empty_err = hub
+            .call_host("   ", "host_info", serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            empty_err.contains("HOST_OFFLINE") && empty_err.contains("不能为空"),
+            "实际错误不符合预期: {empty_err}"
+        );
+
+        // 4. 即使远端已写入配置记录但尚未连接，也绝不回退 local
+        let saved = hub
+            .remote
+            .save_ssh_or_wsl(zf_remote::HostConfigInput {
+                id: Some("ssh:saved-offline".into()),
+                kind: zf_remote::HostKind::Ssh,
+                name: "Saved Offline".into(),
+                ssh_host: Some("offline.example.internal".into()),
+                ssh_user: None,
+                ssh_port: None,
+                ssh_identity_file: None,
+                ssh_proxy_jump: None,
+                ssh_extra_args: Vec::new(),
+                wsl_distro: None,
+                wsl_user: None,
+                remote_binary_path: None,
+                local_server_binary: None,
+                remote_data_dir: None,
+                default_workspace_path: None,
+                bootstrap_command: None,
+                port_forwards: None,
+            })
+            .unwrap();
+        let saved_err = hub
+            .call_host(&saved.id, "list_workspaces", serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            saved_err.contains("HOST_OFFLINE") || saved_err.contains("未连接"),
+            "已保存但未连接的远端绝不能回退 local: {saved_err}"
+        );
+
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn host_hub_buffers_cli_events_only_until_frontend_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("local_home");
+        let builtins = resolve_or_materialize_builtins_root(&data_dir).unwrap();
+        let backend = Arc::new(
+            WorkbenchBackend::boot(data_dir, builtins)
+                .await
+                .unwrap(),
+        );
+        let hub = HostHub::new(backend);
+
+        let make_ev = |host_id: &str| HostEventEnvelope {
+            host_id: host_id.to_string(),
+            event: "zeroflow://focus-host".to_string(),
+            payload: serde_json::json!({ "host_id": host_id }),
+        };
+
+        // 1. 前端未就绪前入队缓存（超过上限丢弃最旧事件，保留 FIFO 顺序）
+        for i in 0..(MAX_PENDING_CLI_EVENTS + 2) {
+            hub.push_pending_cli_event(make_ev(&format!("ssh:box-{i}")));
+        }
+        let drained = hub.drain_pending_cli_events();
+        assert_eq!(drained.len(), MAX_PENDING_CLI_EVENTS);
+        assert_eq!(drained.first().unwrap().host_id, "ssh:box-2");
+        assert_eq!(
+            drained.last().unwrap().host_id,
+            format!("ssh:box-{}", MAX_PENDING_CLI_EVENTS + 1)
+        );
+
+        // 2. 再次 drain 为空，且置就绪态后新事件不再滞留队列
+        assert!(hub.drain_pending_cli_events().is_empty());
+        hub.push_pending_cli_event(make_ev("ssh:after-ready"));
+        assert!(hub.drain_pending_cli_events().is_empty());
+
+        hub.shutdown().await;
     }
 }

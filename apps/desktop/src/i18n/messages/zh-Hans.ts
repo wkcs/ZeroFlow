@@ -174,6 +174,7 @@ export const zhHans = {
   "settings.tabPrompts": "系统提示词",
   "settings.tabNotifications": "告警通知",
   "settings.tabExtensions": "系统扩展",
+  "settings.tabRemote": "远程与主机",
   "settings.tabAgents": "智能体",
   "settings.tabSkills": "Skills",
   "settings.tabMcps": "MCP",

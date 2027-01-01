@@ -1,5 +1,8 @@
 //! ZeroFlow 远端工作台多路复用 JSON-RPC + 事件流线协议。
 
+#[path = "protocol_worktree.rs"]
+mod protocol_worktree;
+
 use serde::{Deserialize, Serialize};
 use zf_contracts::model::ApprovalVerdict;
 
@@ -13,7 +16,7 @@ use crate::service::{
 use crate::state::WorkbenchBackend;
 
 /// 协议版本号。
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// 线协议帧前缀：屏蔽远端登录 Shell / MOTD / `.bashrc` 或插件 stdout 杂音。
 pub const RPC_FRAME_PREFIX: &str = "@@ZF_RPC@@";
@@ -92,6 +95,9 @@ pub async fn dispatch_rpc(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if protocol_worktree::is_worktree_rpc(method) {
+        return protocol_worktree::dispatch_worktree_rpc(backend, method, params).await;
+    }
     match method {
         "host_info" => to_json(backend.svc_host_info()),
         "fs_list_dir" => {
@@ -175,6 +181,66 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             backend.svc_pty_close(&p.session_id).await?;
             Ok(serde_json::Value::Null)
+        }
+        "pty_list" => to_json(backend.svc_pty_list().await),
+        "ports_list" => {
+            // 未显式传 exclude_port 时，自动排除当前活跃的 ZeroFlow 远程 WSS 监听端口
+            #[derive(Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                #[serde(default)]
+                exclude_port: Option<u16>,
+            }
+            let p: P = parse_optional_params(params)?;
+            let exclude = p
+                .exclude_port
+                .or_else(|| backend.remote_listener.active_port());
+            to_json(backend.svc_ports_list_async(exclude).await?)
+        }
+        "remote_access_status" => {
+            #[derive(Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct P {}
+            let _: P = parse_optional_params(params)?;
+            to_json(backend.remote_listener.status().await)
+        }
+        "remote_access_configure" => {
+            let input: crate::remote_listener::RemoteAccessConfigureInput =
+                parse_optional_params(params)?;
+            to_json(backend.remote_listener.configure(input).await?)
+        }
+        "remote_access_create_pairing" => {
+            #[derive(Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                #[serde(default)]
+                ttl_secs: Option<u64>,
+            }
+            let p: P = parse_optional_params(params)?;
+            to_json(backend.remote_listener.create_pairing(p.ttl_secs).await?)
+        }
+        "remote_access_list_devices" => {
+            #[derive(Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct P {}
+            let _: P = parse_optional_params(params)?;
+            to_json(backend.remote_listener.list_devices().await)
+        }
+        "remote_access_revoke_device" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                device_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.remote_listener.revoke_device(&p.device_id).await?)
+        }
+        "remote_access_reset_identity" => {
+            #[derive(Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct P {}
+            let _: P = parse_optional_params(params)?;
+            to_json(backend.remote_listener.reset_identity().await?)
         }
         "list_workspaces" => to_json(backend.svc_list_workspaces()?),
         "register_workspace" => {
@@ -1387,191 +1453,6 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.svc_save_project_harness_config(&p.workspace_id, p.checks)?)
         }
-        "list_workspace_worktrees" => {
-            #[derive(Deserialize)]
-            struct P {
-                workspace_id: String,
-            }
-            let p: P = parse_params(params)?;
-            to_json(backend.svc_list_workspace_worktrees(&p.workspace_id)?)
-        }
-        "list_all_worktrees" => {
-            #[derive(Deserialize)]
-            struct P {
-                #[serde(default)]
-                workspace_id: Option<String>,
-                #[serde(default)]
-                include_external: Option<bool>,
-            }
-            let p: P = parse_optional_params(params)?;
-            to_json(backend.svc_list_all_worktrees(
-                p.workspace_id.as_deref(),
-                p.include_external.unwrap_or(true),
-            )?)
-        }
-        "list_workspace_branches" => {
-            #[derive(Deserialize)]
-            struct P {
-                workspace_id: String,
-            }
-            let p: P = parse_params(params)?;
-            to_json(backend.svc_list_workspace_branches(&p.workspace_id)?)
-        }
-        "switch_workspace_branch" => {
-            #[derive(Deserialize)]
-            struct P {
-                workspace_id: String,
-                branch: String,
-                #[serde(default)]
-                create_new: bool,
-            }
-            let p: P = parse_params(params)?;
-            to_json(backend.svc_switch_workspace_branch(
-                &p.workspace_id,
-                &p.branch,
-                p.create_new,
-            )?)
-        }
-        "create_worktree" => {
-            #[derive(Deserialize)]
-            struct P {
-                workspace_id: String,
-                #[serde(default)]
-                spec: zf_contracts::model::WorktreeCreateSpec,
-            }
-            let p: P = parse_params(params)?;
-            to_json(backend.svc_create_worktree(&p.workspace_id, p.spec)?)
-        }
-        "inspect_worktree" => {
-            #[derive(Deserialize)]
-            struct P {
-                workspace_id: String,
-                worktree_path: String,
-            }
-            let p: P = parse_params(params)?;
-            to_json(
-                backend
-                    .svc_inspect_worktree(&p.workspace_id, &p.worktree_path)
-                    .await?,
-            )
-        }
-        "remove_worktree_safe" => {
-            #[derive(Deserialize)]
-            struct P {
-                workspace_id: String,
-                worktree_path: String,
-                branch_action: zf_contracts::model::WorktreeBranchAction,
-                #[serde(default)]
-                force_remove_dir: bool,
-            }
-            let p: P = parse_params(params)?;
-            to_json(
-                backend
-                    .svc_remove_worktree_safe(
-                        &p.workspace_id,
-                        &p.worktree_path,
-                        p.branch_action,
-                        p.force_remove_dir,
-                    )
-                    .await?,
-            )
-        }
-        "batch_remove_worktrees" => {
-            #[derive(Deserialize)]
-            struct P {
-                #[serde(default)]
-                items: Vec<zf_contracts::model::BatchWorktreeRemoveItem>,
-            }
-            let p: P = parse_params(params)?;
-            to_json(backend.svc_batch_remove_worktrees(p.items).await?)
-        }
-        "recreate_session_worktree" => {
-            #[derive(Deserialize)]
-            struct P {
-                workspace_id: String,
-                flow_id: String,
-                mode: zf_contracts::model::WorktreeRecreateMode,
-            }
-            let p: P = parse_params(params)?;
-            to_json(
-                backend
-                    .svc_recreate_session_worktree(&p.workspace_id, &p.flow_id, p.mode)
-                    .await?,
-            )
-        }
-        "retry_worktree_setup" => {
-            #[derive(Deserialize)]
-            struct P {
-                workspace_id: String,
-                worktree_path: String,
-            }
-            let p: P = parse_params(params)?;
-            to_json(backend.svc_retry_worktree_setup(&p.workspace_id, &p.worktree_path)?)
-        }
-        "get_worktree_setup_log" => {
-            #[derive(Deserialize)]
-            struct P {
-                worktree_path: String,
-            }
-            let p: P = parse_params(params)?;
-            to_json(backend.svc_get_worktree_setup_log(&p.worktree_path)?)
-        }
-        "get_workspace_worktree_config" => {
-            #[derive(Deserialize)]
-            struct P {
-                workspace_id: String,
-            }
-            let p: P = parse_params(params)?;
-            to_json(backend.svc_get_workspace_worktree_config(&p.workspace_id)?)
-        }
-        "save_workspace_worktree_config" => {
-            #[derive(Deserialize)]
-            struct P {
-                workspace_id: String,
-                config: zf_contracts::model::WorkspaceWorktreeConfig,
-            }
-            let p: P = parse_params(params)?;
-            to_json(backend.svc_save_workspace_worktree_config(&p.workspace_id, p.config)?)
-        }
-        "get_worktree_global_settings" => to_json(backend.svc_get_worktree_global_settings()?),
-        "save_worktree_global_settings" => {
-            #[derive(Deserialize)]
-            struct P {
-                settings: zf_contracts::model::WorktreeGlobalSettings,
-            }
-            let p: P = parse_params(params)?;
-            to_json(backend.svc_save_worktree_global_settings(p.settings)?)
-        }
-        "open_path_in_file_manager" => {
-            // 远端宿主无本机桌面环境，返回明确提示避免在远端机器误弹窗
-            Err("远端宿主不支持直接打开本地文件管理器".to_string())
-        }
-        "merge_worktree" => {
-            #[derive(Deserialize)]
-            struct P {
-                workspace_id: String,
-                worktree_path: String,
-                target_branch: String,
-            }
-            let p: P = parse_params(params)?;
-            to_json(backend.svc_merge_worktree(
-                &p.workspace_id,
-                &p.worktree_path,
-                &p.target_branch,
-            )?)
-        }
-        "remove_worktree" => {
-            #[derive(Deserialize)]
-            struct P {
-                workspace_id: String,
-                worktree_path: String,
-                #[serde(default)]
-                force: bool,
-            }
-            let p: P = parse_params(params)?;
-            backend.svc_remove_worktree(&p.workspace_id, &p.worktree_path, p.force)?;
-            Ok(serde_json::Value::Null)
-        }
         "list_notification_channels" => to_json(backend.svc_list_notification_channels()?),
         "save_notification_channel" => {
             #[derive(Deserialize)]
@@ -1887,6 +1768,28 @@ pub async fn dispatch_rpc(
         // v8.0 zf daemon / Bot 可组合助手底座 / ActionItem RPC
         // ============================================================
         "daemon_status" => to_json(backend.daemon_status_dto().await),
+        "daemon_logs" => {
+            #[derive(Deserialize, Default)]
+            struct P {
+                #[serde(default = "default_daemon_log_tail")]
+                tail_lines: usize,
+            }
+            fn default_daemon_log_tail() -> usize {
+                200
+            }
+            let p: P = parse_optional_params(params)?;
+            to_json(backend.svc_daemon_logs(p.tail_lines)?)
+        }
+        "daemon_restart" => {
+            #[derive(Deserialize, Default)]
+            struct P {
+                #[serde(default)]
+                binary_path: Option<String>,
+            }
+            let p: P = parse_optional_params(params)?;
+            to_json(backend.svc_daemon_restart(p.binary_path.as_deref()).await?)
+        }
+        "daemon_stop" => to_json(backend.svc_daemon_stop().await?),
         "daemon_shutdown" => {
             backend.request_daemon_shutdown().await?;
             Ok(serde_json::Value::Null)
@@ -2365,12 +2268,19 @@ pub async fn dispatch_rpc(
                 bot_ids: Vec<String>,
                 #[serde(default)]
                 member_ids: Vec<String>,
+                #[serde(default)]
+                bot_display_names: Option<std::collections::HashMap<String, String>>,
             }
             let p: P = parse_params(params)?;
             to_json(
                 backend
                     .rooms
-                    .invite_members(&p.room_id, &p.bot_ids, &p.member_ids)
+                    .invite_members(
+                        &p.room_id,
+                        &p.bot_ids,
+                        &p.member_ids,
+                        p.bot_display_names.as_ref(),
+                    )
                     .await?,
             )
         }

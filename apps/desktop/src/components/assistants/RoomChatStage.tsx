@@ -15,10 +15,13 @@ import type {
   RoomMessageRecord,
 } from "../../types";
 import { useImeCompositionGuard } from "../../utils/ime";
+import { useHostStore } from "../../stores/hostStore";
+import { resolveHostDisplayName } from "../remote/HostSourceBadge";
 import { MarkdownContent } from "../chat/MarkdownContent";
-import { Button } from "../ui";
+import { Badge, Button } from "../ui";
 import { BotAvatar, HumanSelfAvatar } from "./BotAvatar";
 import type { RoomLiveStream } from "./botChatStore";
+import { parseBotKey } from "./botChatStore";
 import {
   buildDirectoryFromRoomDetail,
   filterMentionCandidates,
@@ -134,6 +137,7 @@ export function RoomChatStage({
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const mentionListRef = useRef<HTMLDivElement | null>(null);
   const ime = useImeCompositionGuard();
+  const { hosts: savedHosts } = useHostStore();
 
   const [mentionQuery, setMentionQuery] = useState<ActiveMentionQuery | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -327,13 +331,19 @@ export function RoomChatStage({
                 isWithinFiveMinutes(prev.created_at, msg.created_at);
 
               const botInfo = isBot ? botMap.get(msg.sender_id) ?? null : null;
+              const senderHostId = isBot ? parseBotKey(msg.sender_id).hostId : "local";
+              const isRemoteSender = isBot && senderHostId !== "local";
               const displayName = resolveRoomMemberDisplayName(
                 memberDirectory,
                 msg.sender_kind,
                 msg.sender_id,
                 bots
               );
-              const roleLabel = isBot ? "助手" : "成员";
+              const roleLabel = isRemoteSender
+                ? resolveHostDisplayName(senderHostId, savedHosts)
+                : isBot
+                  ? "助手"
+                  : "成员";
 
               return (
                 <div
@@ -369,7 +379,14 @@ export function RoomChatStage({
                     {!isGrouped && (
                       <div className="zf-room-sender-line">
                         {!isSelf && <span className="zf-room-sender-name">{displayName}</span>}
-                        {!isSelf && <span className="zf-room-sender-role">{roleLabel}</span>}
+                        {!isSelf &&
+                          (isRemoteSender ? (
+                            <Badge variant="info" title={`远端主机：${senderHostId}`}>
+                              {roleLabel}
+                            </Badge>
+                          ) : (
+                            <span className="zf-room-sender-role">{roleLabel}</span>
+                          ))}
                         {mentionsMe && (
                           <span className="zf-room-mention-me-tag">提及了你</span>
                         )}
@@ -434,6 +451,8 @@ export function RoomChatStage({
           )}
           {liveStreams.map((stream) => {
             const botInfo = botMap.get(stream.botId) ?? null;
+            const streamHostId = parseBotKey(stream.botId).hostId;
+            const isRemoteStream = streamHostId !== "local";
             const displayName = resolveRoomMemberDisplayName(
               memberDirectory,
               "bot",
@@ -454,7 +473,13 @@ export function RoomChatStage({
                 <div className="zf-room-content-col">
                   <div className="zf-room-sender-line">
                     <span className="zf-room-sender-name">{displayName}</span>
-                    <span className="zf-room-sender-role">助手</span>
+                    {isRemoteStream ? (
+                      <Badge variant="info" title={`远端主机：${streamHostId}`}>
+                        {resolveHostDisplayName(streamHostId, savedHosts)}
+                      </Badge>
+                    ) : (
+                      <span className="zf-room-sender-role">助手</span>
+                    )}
                     <span className="zf-room-streaming-badge">
                       {cleaned ? "正在输出…" : stream.statusText || "正在思考…"}
                     </span>
@@ -535,7 +560,11 @@ export function RoomChatStage({
                       >
                         {renderMentionAvatar(cand, 24)}
                         <span className="zf-room-mention-option-name">{cand.displayName}</span>
-                        <span className="zf-room-mention-option-role">{cand.roleLabel}</span>
+                        <span className="zf-room-mention-option-role">
+                          {cand.hostId
+                            ? resolveHostDisplayName(cand.hostId, savedHosts)
+                            : cand.roleLabel}
+                        </span>
                       </button>
                     );
                   })

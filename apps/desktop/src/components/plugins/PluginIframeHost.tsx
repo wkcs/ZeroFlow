@@ -4,7 +4,7 @@ import { api, isTauriEnv } from "../../api";
 import { useI18n } from "../../i18n";
 import { getPlatformOS } from "../../platform";
 import { useTheme } from "../../theme/ThemeProvider";
-import type { IndexedUiSlot } from "../../types";
+import { LOCAL_HOST_ID, type HostId, type IndexedUiSlot } from "../../types";
 import { NoticeBanner, toast } from "../ui";
 import {
   buildPluginAssetUrl,
@@ -15,6 +15,8 @@ import {
 } from "./pluginUiBridge";
 
 export interface PluginIframeHostProps {
+  /** 所属主机 ID（默认 `"local"`，内部全部资源与 RPC 严格走 `api.forHost(hostId)`，绝不静默回退本机） */
+  hostId?: HostId;
   slot: IndexedUiSlot;
   context?: Record<string, unknown>;
   /** 外部刷新递增键：每次变更会重新生成随机 sessionNonce 并重载沙箱 iframe */
@@ -25,15 +27,17 @@ export interface PluginIframeHostProps {
 /**
  * 插件 L2 隔离微前端面板宿主：
  * - 严格使用 `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" />`（严禁 `allow-same-origin`、`allow-top-navigation`、`allow-popups`、`allow-modals`）；
- * - 经 `zf-plugin://` 协议加载插件受控 `ui/` 静态资源；
- * - 入口凭据只绑定一次 MessagePort。宿主经端口推送主题、上下文和响应，上行 RPC 校验来源、实例 nonce 与白名单。
+ * - 经 `zf-plugin://` 协议加载对应目标主机插件受控 `ui/` 静态资源；
+ * - 入口凭据只绑定一次 MessagePort 与 `host_id`。宿主经端口推送主题、上下文和响应，上行 RPC 校验来源、实例 nonce 与白名单。
  */
 export function PluginIframeHost({
+  hostId = LOCAL_HOST_ID,
   slot,
   context,
   refreshToken = 0,
   minHeight = 280,
 }: PluginIframeHostProps) {
+  const targetHostId = hostId.trim();
   const { resolvedMode, theme, density } = useTheme();
   const { resolvedLocale } = useI18n();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -49,28 +53,32 @@ export function PluginIframeHost({
     [slot.plugin_slug, slot.entry_rel_path, isWindows]
   );
 
-  // 每次换槽或刷新都更换授权，绝不复用旧窗口或上一轮异步登记结果。
+  // 每次换主机、换槽或刷新都更换授权，绝不复用旧窗口或上一轮异步登记结果。
   const nonce = useMemo(
-    () => (inTauri && assetUrl ? generatePluginSessionNonce() : null),
-    [inTauri, slot.plugin_name, slot.slot_id, slot.kind, assetUrl, refreshToken]
+    () => (inTauri && assetUrl && targetHostId ? generatePluginSessionNonce() : null),
+    [inTauri, targetHostId, slot.plugin_name, slot.slot_id, slot.kind, assetUrl, refreshToken]
   );
 
   const [registration, setRegistration] = useState<{
+    hostId: string;
     nonce: string;
     entry: [id: string, proof: string] | null;
   }>();
-  const entry = registration?.nonce === nonce ? registration.entry : undefined;
+  const entry =
+    registration?.hostId === targetHostId && registration?.nonce === nonce
+      ? registration.entry
+      : undefined;
 
   useEffect(() => {
-    if (!nonce || !assetUrl) return;
+    if (!nonce || !assetUrl || !targetHostId) return;
     let active = true;
-    const pending = api.preparePluginUiEntry(assetUrl);
+    const pending = api.forHost(targetHostId).preparePluginUiEntry(assetUrl);
     void pending.then(
-      (entry) => {
-        if (active) setRegistration({ nonce, entry });
+      (nextEntry) => {
+        if (active) setRegistration({ hostId: targetHostId, nonce, entry: nextEntry });
       },
       () => {
-        if (active) setRegistration({ nonce, entry: null });
+        if (active) setRegistration({ hostId: targetHostId, nonce, entry: null });
       }
     );
     return () => {
@@ -78,7 +86,7 @@ export function PluginIframeHost({
       // 即使切换发生在 IPC 返回前，未消费的登记仍会撤销。窗口已关闭时由协议超时回收。
       void pending.then(([id]) => api.cancelPluginUiEntry(id)).catch(() => {});
     };
-  }, [assetUrl, nonce]);
+  }, [targetHostId, assetUrl, nonce]);
 
   const contextJson = useMemo(() => {
     try {
@@ -124,7 +132,9 @@ export function PluginIframeHost({
   // 在浏览器处理入口文档的首条消息前同步注册，主题或上下文更新不重建会话。
   useLayoutEffect(() => {
     const frame = iframeRef.current?.contentWindow;
-    if (!entry || !nonce || !frame) return;
+    if (!entry || !nonce || !frame || !targetHostId) return;
+    let active = true;
+    const boundHostApi = api.forHost(targetHostId);
     const session = createPluginIframeSession(frame, entry[1], nonce, () => ({
       pluginName: slot.plugin_name,
       pluginSlug: slot.plugin_slug,
@@ -138,7 +148,10 @@ export function PluginIframeHost({
     const reply = (
       requestId: string,
       outcome: { ok: true; result: unknown } | { ok: false; error: string }
-    ) => session.post({ type: "zf:response", requestId, ...outcome });
+    ) => {
+      if (!active || sessionRef.current !== session) return;
+      session.post({ type: "zf:response", requestId, ...outcome });
+    };
 
     const onMessage = (ev: MessageEvent) => {
       const msg = session.receive(ev);
@@ -146,7 +159,7 @@ export function PluginIframeHost({
 
       switch (msg.type) {
         case "zf:action":
-          void api
+          void boundHostApi
             .invokePluginUiAction({
               plugin_name: slot.plugin_name,
               slot_id: slot.slot_id,
@@ -163,7 +176,7 @@ export function PluginIframeHost({
           break;
 
         case "zf:get-config":
-          void api
+          void boundHostApi
             .getPluginConfig(slot.plugin_name)
             .then((cfg) => {
               // 后端已将密钥字段掩码脱敏，此处再做防御性过滤确保绝不向沙箱透传原始密钥
@@ -219,11 +232,14 @@ export function PluginIframeHost({
 
     window.addEventListener("message", onMessage);
     return () => {
+      active = false;
       session.close();
-      sessionRef.current = null;
+      if (sessionRef.current === session) {
+        sessionRef.current = null;
+      }
       window.removeEventListener("message", onMessage);
     };
-  }, [entry, nonce, slot.plugin_name, slot.plugin_slug, slot.slot_id, slot.kind]);
+  }, [entry, nonce, targetHostId, slot.plugin_name, slot.plugin_slug, slot.slot_id, slot.kind]);
 
   if (!inTauri) {
     return (
@@ -243,10 +259,14 @@ export function PluginIframeHost({
     );
   }
 
-  if (!nonce || entry === null) {
+  if (!targetHostId || !nonce || entry === null) {
     return (
       <NoticeBanner tone="err" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
-        {!nonce ? "Web Crypto 不可用，已禁用插件面板通信" : "插件面板授权失败，请刷新后重试"}
+        {!targetHostId
+          ? "无效的目标主机标识，已禁用插件面板加载"
+          : !nonce
+            ? "Web Crypto 不可用，已禁用插件面板通信"
+            : "插件面板授权失败，请刷新后重试"}
       </NoticeBanner>
     );
   }

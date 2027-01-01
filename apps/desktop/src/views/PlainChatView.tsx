@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Copy, MessageSquare, PanelRightOpen, Puzzle } from "lucide-react";
-import { api, subscribeTauriEvent } from "../api";
+import { api } from "../api";
+import { subscribeHostEvent, useHostStore } from "../stores/hostStore";
+import { HostConnectionBanner } from "../components/remote/HostConnectionBanner";
+import { PortsForwardPopover } from "../components/remote/PortsForwardPopover";
 import { BrowserNewTabPane } from "../components/browser/BrowserNewTabPane";
 import {
   ContentBrowserPane,
@@ -33,6 +36,7 @@ import {
   clearOptimisticHuman,
   clearOrchestratorLiveTurn,
   getFlowSessionSnapshot,
+  makeFlowSessionKey,
   setCachedMessages,
   setFlowBusy,
   setFlowSending,
@@ -55,18 +59,20 @@ import {
   StatusBadge,
   toast,
 } from "../components/ui";
-import type {
-  ChatAttachmentUpload,
-  ExecutePluginCommandResult,
-  FlowDetail,
-  FlowRecord,
-  HandoffStrategy,
-  IndexedCommand,
-  IndexedUiSlot,
-  RuntimeView,
-  SlashCommandDescriptor,
-  TranscriptItemRecord,
-  WorkspaceRecord,
+import {
+  LOCAL_HOST_ID,
+  type ChatAttachmentUpload,
+  type ExecutePluginCommandResult,
+  type FlowDetail,
+  type FlowRecord,
+  type HandoffStrategy,
+  type HostId,
+  type IndexedCommand,
+  type IndexedUiSlot,
+  type RuntimeView,
+  type SlashCommandDescriptor,
+  type TranscriptItemRecord,
+  type WorkspaceRecord,
 } from "../types";
 import type { ContentBrowserTab } from "../components/browser/browserTypes";
 import { getSessionDisplayTitle } from "../utils/sessionTitle";
@@ -74,6 +80,8 @@ import { resolveRuntimeDisplayName } from "../utils/runtimeDisplay";
 
 interface Props {
   leadingSlot?: ReactNode;
+  /** 所属主机 ID（默认 `"local"`，远端严格走 `api.forHost(hostId)` 并按复合键隔离会话实时态） */
+  hostId?: HostId;
   workspaceId: string;
   flowId: string;
   flow: FlowRecord;
@@ -81,6 +89,7 @@ interface Props {
   activeWorkspace: WorkspaceRecord | null;
   isVisible?: boolean;
   onOpenSettings?: () => void;
+  onOpenRemoteSettings?: () => void;
   onOpenApprovals?: () => void;
   /** 会话绑定的 Worktree 状态或目录发生变更时通知外层刷新侧栏与列表 */
   onWorktreeChanged?: () => void;
@@ -103,6 +112,7 @@ function createPlainChatBrowserTabs(): ContentBrowserTab[] {
  */
 export function PlainChatView({
   leadingSlot,
+  hostId = LOCAL_HOST_ID,
   workspaceId,
   flowId,
   flow,
@@ -110,11 +120,18 @@ export function PlainChatView({
   activeWorkspace,
   isVisible = true,
   onOpenSettings,
+  onOpenRemoteSettings,
   onOpenApprovals,
   onWorktreeChanged,
 }: Props) {
-  // 从全局会话存储订阅本会话的实时流式态、乐观消息、排队消息与已缓存记录
-  const sessionSnap = useFlowSession(flowId);
+  const sessionKey = useMemo(() => makeFlowSessionKey(hostId, flowId), [hostId, flowId]);
+  const hostApi = useMemo(() => api.forHost(hostId), [hostId]);
+  const { statuses: hostStatuses } = useHostStore();
+  const hostPhase =
+    hostId === LOCAL_HOST_ID ? "connected" : hostStatuses[hostId]?.phase ?? "disconnected";
+  const prevHostPhaseRef = useRef(hostPhase);
+  // 从全局会话存储按复合键订阅本会话的实时流式态、乐观消息、排队消息与已缓存记录
+  const sessionSnap = useFlowSession(sessionKey);
   const liveTurn = sessionSnap.orchestratorLiveTurn;
   const optimisticHumanEntry = sessionSnap.optimisticHuman;
   const isSending = sessionSnap.sending;
@@ -122,10 +139,11 @@ export function PlainChatView({
 
   const [detail, setDetail] = useState<FlowDetail | null>(null);
   const [messages, setMessages] = useState<TranscriptItemRecord[]>(
-    () => getFlowSessionSnapshot(flowId).cachedMessages
+    () => getFlowSessionSnapshot(sessionKey).cachedMessages
   );
-  // 右侧内容浏览器（仅工作区文件 / 终端），宽度与标签状态均按会话独立
+  // 右侧内容浏览器（仅工作区文件 / 终端），宽度与标签状态均按主机 + 会话独立
   const browser = useContentBrowserTabs({
+    hostId,
     namespace: flowId,
     initialTabs: createPlainChatBrowserTabs(),
     initialActiveId: "core:files",
@@ -155,7 +173,7 @@ export function PlainChatView({
     selectModel,
     selectEffort,
   } = useFlowRuntimeSelection({
-    flowId,
+    flowId: sessionKey,
     runtimeConfigs,
     messages: sessionSnap.cachedMessages,
     messagesLoaded: sessionSnap.messagesLoaded,
@@ -172,7 +190,7 @@ export function PlainChatView({
   );
   useEffect(() => {
     setHandoffMode("auto");
-  }, [flowId, willSwitchRuntime]);
+  }, [sessionKey, willSwitchRuntime]);
   const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
   const [providerCommandsLoading, setProviderCommandsLoading] = useState(false);
   const [pluginCommands, setPluginCommands] = useState<IndexedCommand[]>([]);
@@ -184,7 +202,7 @@ export function PlainChatView({
     let cancelled = false;
     const refreshPluginExtensions = () => {
       const seq = ++pluginExtReqSeqRef.current;
-      void api
+      void hostApi
         .listPluginCommands()
         .then((cmds) => {
           if (!cancelled && seq === pluginExtReqSeqRef.current) {
@@ -192,7 +210,7 @@ export function PlainChatView({
           }
         })
         .catch(() => {});
-      void api
+      void hostApi
         .listPluginUiSlots("drawer-tab")
         .then((slots) => {
           if (!cancelled && seq === pluginExtReqSeqRef.current) {
@@ -202,27 +220,28 @@ export function PlainChatView({
         .catch(() => {});
     };
     refreshPluginExtensions();
-    let unlisten: (() => void) | null = null;
-    void subscribeTauriEvent("zeroflow://plugins-changed", () => {
-      if (!cancelled) refreshPluginExtensions();
-    })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
+    const unlisten = subscribeHostEvent("zeroflow://plugins-changed", (envelope) => {
+      if (!cancelled && envelope.host_id === hostId) {
+        refreshPluginExtensions();
+      }
+    });
     return () => {
       cancelled = true;
       pluginExtReqSeqRef.current += 1;
-      unlisten?.();
+      unlisten();
     };
-  }, []);
+  }, [hostApi, hostId]);
 
   const mountedRef = useRef(true);
+  const activeSessionKeyRef = useRef(sessionKey);
   const loadSeqRef = useRef(0);
   const detailRef = useRef<FlowDetail | null>(null);
   const interruptedByUserRef = useRef(false);
   const stoppingRef = useRef(false);
+
+  useEffect(() => {
+    activeSessionKeyRef.current = sessionKey;
+  }, [sessionKey]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -233,65 +252,73 @@ export function PlainChatView({
 
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
+    const reqKey = sessionKey;
     const [detailRes, orchRes] = await Promise.allSettled([
-      api.getFlowDetail(workspaceId, flowId),
-      api.listTranscripts(flowId, "orchestrator"),
+      hostApi.getFlowDetail(workspaceId, flowId),
+      hostApi.listTranscripts(flowId, "orchestrator"),
     ]);
-    if (seq !== loadSeqRef.current) return;
+    if (seq !== loadSeqRef.current || activeSessionKeyRef.current !== reqKey) return;
     if (orchRes.status === "fulfilled") {
       const orch = orchRes.value;
       setMessages(orch);
-      setCachedMessages(flowId, orch);
+      setCachedMessages(reqKey, orch);
     }
     if (detailRes.status === "fulfilled") {
       const d = detailRes.value;
       detailRef.current = d;
       setDetail(d);
-      setFlowBusy(flowId, Boolean(d.orchestrator_busy));
-      if (!d.orchestrator_busy && !getFlowSessionSnapshot(flowId).sending) {
-        clearOrchestratorLiveTurn(flowId);
+      setFlowBusy(reqKey, Boolean(d.orchestrator_busy));
+      if (!d.orchestrator_busy && !getFlowSessionSnapshot(reqKey).sending) {
+        clearOrchestratorLiveTurn(reqKey);
       }
     }
-  }, [workspaceId, flowId]);
+  }, [hostApi, sessionKey, workspaceId, flowId]);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    if (hostPhase === "connected") {
+      void loadAll();
+    }
+  }, [hostPhase, loadAll]);
 
   useEffect(() => {
-    let active = true;
-    const cleanups: Array<() => void> = [];
-    const registerCleanup = (fn: () => void) => {
-      if (!active) {
-        fn();
-        return;
-      }
-      cleanups.push(fn);
-    };
-
-    void subscribeTauriEvent<string>("zeroflow://flow-updated", (fid) => {
-      if (active && (fid === flowId || fid === "*")) {
+    const unlistenFlow = subscribeHostEvent<string>("zeroflow://flow-updated", (envelope) => {
+      if (envelope.host_id !== hostId) return;
+      const fid = envelope.payload;
+      if (fid === flowId || fid === "*") {
         void loadAll();
       }
-    }).then(registerCleanup);
-
-    void subscribeTauriEvent<string>("zeroflow://approval-updated", (fid) => {
-      if (active && (fid === flowId || fid === "*")) {
-        void loadAll();
+    });
+    const unlistenApproval = subscribeHostEvent<string>(
+      "zeroflow://approval-updated",
+      (envelope) => {
+        if (envelope.host_id !== hostId) return;
+        const fid = envelope.payload;
+        if (fid === flowId || fid === "*") {
+          void loadAll();
+        }
       }
-    }).then(registerCleanup);
+    );
 
-    void subscribeTauriEvent("zeroflow://worktree-updated", () => {
-      if (active) {
-        void loadAll();
-      }
-    }).then(registerCleanup);
+    const unlistenWorktree = subscribeHostEvent("zeroflow://worktree-updated", (envelope) => {
+      if (envelope.host_id !== hostId) return;
+      void loadAll();
+    });
 
     return () => {
-      active = false;
-      for (const fn of cleanups) fn();
+      unlistenFlow();
+      unlistenApproval();
+      unlistenWorktree();
     };
-  }, [flowId, loadAll]);
+  }, [hostId, flowId, loadAll]);
+
+  // 远端主机重连恢复后自动对账最新会话记录
+  useEffect(() => {
+    const prev = prevHostPhaseRef.current;
+    prevHostPhaseRef.current = hostPhase;
+    if (hostId !== LOCAL_HOST_ID && prev !== "connected" && hostPhase === "connected") {
+      void loadAll();
+    }
+  }, [hostId, hostPhase, loadAll]);
 
   const loadRuntimeCommands = useCallback(
     async (rtId: string, forceRefresh = false) => {
@@ -301,17 +328,21 @@ export function PlainChatView({
       }
       setProviderCommandsLoading(true);
       try {
-        const res = await api.probeRuntimeCommands(workspaceId, rtId, forceRefresh);
+        const res = await hostApi.probeRuntimeCommands(workspaceId, rtId, forceRefresh);
+        if (activeSessionKeyRef.current !== sessionKey) return;
         setProviderCommands(res.commands ?? []);
       } catch {
+        if (activeSessionKeyRef.current !== sessionKey) return;
         const fallback =
           runtimeConfigs.find((r) => r.runtime_id === rtId)?.scan?.slash_commands ?? [];
         setProviderCommands(fallback);
       } finally {
-        setProviderCommandsLoading(false);
+        if (activeSessionKeyRef.current === sessionKey) {
+          setProviderCommandsLoading(false);
+        }
       }
     },
-    [workspaceId, runtimeConfigs]
+    [hostApi, sessionKey, workspaceId, runtimeConfigs]
   );
 
   useEffect(() => {
@@ -321,7 +352,7 @@ export function PlainChatView({
       return;
     }
     setProviderCommandsLoading(true);
-    void api
+    void hostApi
       .probeRuntimeCommands(workspaceId, runtimeChoice, false)
       .then((res) => {
         if (!cancelled) setProviderCommands(res.commands ?? []);
@@ -339,7 +370,7 @@ export function PlainChatView({
     return () => {
       cancelled = true;
     };
-  }, [workspaceId, runtimeChoice, runtimeConfigs]);
+  }, [hostApi, workspaceId, runtimeChoice, runtimeConfigs]);
 
   // 流式状态与后端繁忙快照的自愈对账
   useEffect(() => {
@@ -383,7 +414,7 @@ export function PlainChatView({
       const uploads = toAttachmentUploads(attachments);
       const anchorId = latestTranscriptId(messages);
       storeSetOptimisticHuman(
-        flowId,
+        sessionKey,
         {
           id: -Date.now(),
           flow_id: flowId,
@@ -413,7 +444,7 @@ export function PlainChatView({
         },
         anchorId
       );
-      setOrchestratorLiveTurn(flowId, {
+      setOrchestratorLiveTurn(sessionKey, {
         runtime_id: runtimeChoice || "runtime",
         model_id: modelChoice || null,
         startedAt: Date.now(),
@@ -427,7 +458,8 @@ export function PlainChatView({
         statusText: null,
         warnings: [],
       });
-      setFlowSending(flowId, true);
+      setFlowSending(sessionKey, true);
+      const sendSessionKey = sessionKey;
       const sendHandoffMode: HandoffStrategy | undefined = willSwitchRuntime
         ? handoffMode
         : undefined;
@@ -435,7 +467,7 @@ export function PlainChatView({
         setHandoffMode("auto");
       }
       try {
-        await api.chatOrchestrator(
+        await hostApi.chatOrchestrator(
           workspaceId,
           flowId,
           cleanMessage,
@@ -445,35 +477,39 @@ export function PlainChatView({
           uploads,
           sendHandoffMode
         );
-        setFlowSending(flowId, false);
-        if (mountedRef.current) {
+        setFlowSending(sendSessionKey, false);
+        if (mountedRef.current && activeSessionKeyRef.current === sendSessionKey) {
           await loadAll();
           if (isSkillReloadCommand(cleanMessage) && runtimeChoice) {
             void loadRuntimeCommands(runtimeChoice, true);
           }
         }
       } catch (e) {
-        setFlowSending(flowId, false);
+        setFlowSending(sendSessionKey, false);
         toast.err(String(e));
-        if (mountedRef.current) {
+        if (mountedRef.current && activeSessionKeyRef.current === sendSessionKey) {
           try {
             await loadAll();
           } catch {
-            clearOrchestratorLiveTurn(flowId);
+            clearOrchestratorLiveTurn(sendSessionKey);
           }
         } else {
-          clearOrchestratorLiveTurn(flowId);
+          clearOrchestratorLiveTurn(sendSessionKey);
         }
       } finally {
-        setFlowSending(flowId, false);
-        clearOptimisticHuman(flowId);
+        setFlowSending(sendSessionKey, false);
+        clearOptimisticHuman(sendSessionKey);
         // 仅当组件仍挂载且后端已空闲时兜底清理，后台切走期间交由 turn_end 与切回 loadAll 对账
-        if (mountedRef.current && !detailRef.current?.orchestrator_busy) {
-          clearOrchestratorLiveTurn(flowId);
+        if (
+          mountedRef.current &&
+          activeSessionKeyRef.current === sendSessionKey &&
+          !detailRef.current?.orchestrator_busy
+        ) {
+          clearOrchestratorLiveTurn(sendSessionKey);
         }
       }
     },
-    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, willSwitchRuntime, handoffMode, loadAll, loadRuntimeCommands, messages]
+    [hostApi, sessionKey, workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, willSwitchRuntime, handoffMode, loadAll, loadRuntimeCommands, messages]
   );
 
   // 回合结束后自动发送排队消息
@@ -483,17 +519,17 @@ export function PlainChatView({
       return;
     }
     const [nextItem, ...rest] = queuedMessages;
-    storeSetQueuedMessages(flowId, rest);
+    storeSetQueuedMessages(sessionKey, rest);
     void handleSendChat({ text: nextItem.text, attachments: nextItem.attachments });
-  }, [flowId, isBusy, isSending, queuedMessages, handleSendChat]);
+  }, [sessionKey, isBusy, isSending, queuedMessages, handleSendChat]);
 
   const handleInterrupt = async () => {
     if (stoppingRef.current) return;
     stoppingRef.current = true;
     interruptedByUserRef.current = true;
     try {
-      await api.interruptOrchestrator(workspaceId, flowId);
-      clearOrchestratorLiveTurn(flowId);
+      await hostApi.interruptOrchestrator(workspaceId, flowId);
+      clearOrchestratorLiveTurn(sessionKey);
       toast.info("已停止当前回复");
       await loadAll();
     } catch (e) {
@@ -514,7 +550,7 @@ export function PlainChatView({
         }
         if (att.relative_path) {
           try {
-            const loaded = await api.getChatAttachment(workspaceId, flowId, att.relative_path);
+            const loaded = await hostApi.getChatAttachment(workspaceId, flowId, att.relative_path);
             if (loaded.encoding === "base64") {
               out.push({
                 ...att,
@@ -545,7 +581,7 @@ export function PlainChatView({
       }
       return out;
     },
-    [workspaceId, flowId]
+    [hostApi, workspaceId, flowId]
   );
 
   const handleEditHumanTurn = useCallback(
@@ -553,15 +589,15 @@ export function PlainChatView({
       interruptedByUserRef.current = true;
       try {
         const hydrated = await hydrateAttachmentsForResend(attachments);
-        await api.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
-        storeSetQueuedMessages(flowId, []);
+        await hostApi.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
+        storeSetQueuedMessages(sessionKey, []);
         await loadAll();
         await handleSendChat({ text: newText, attachments: hydrated });
       } catch (e) {
         toast.err(String(e));
       }
     },
-    [workspaceId, flowId, hydrateAttachmentsForResend, loadAll, handleSendChat]
+    [hostApi, sessionKey, workspaceId, flowId, hydrateAttachmentsForResend, loadAll, handleSendChat]
   );
 
   const handleUndoAssistantTurn = useCallback(
@@ -569,16 +605,16 @@ export function PlainChatView({
       interruptedByUserRef.current = true;
       try {
         if (nextTurnId !== null) {
-          const deleted = await api.revertOrchestratorTurn(workspaceId, flowId, nextTurnId);
-          storeSetQueuedMessages(flowId, []);
+          const deleted = await hostApi.revertOrchestratorTurn(workspaceId, flowId, nextTurnId);
+          storeSetQueuedMessages(sessionKey, []);
           toast.ok(`已回退到此回复状态（移除后续 ${deleted} 条记录）`);
           await loadAll();
           return;
         }
         if (prevHumanTurn) {
           const hydrated = await hydrateAttachmentsForResend(prevHumanTurn.attachments);
-          await api.revertOrchestratorTurn(workspaceId, flowId, prevHumanTurn.id);
-          storeSetQueuedMessages(flowId, []);
+          await hostApi.revertOrchestratorTurn(workspaceId, flowId, prevHumanTurn.id);
+          storeSetQueuedMessages(sessionKey, []);
           setRestoredDraft({
             id: Date.now(),
             text: prevHumanTurn.content,
@@ -588,19 +624,19 @@ export function PlainChatView({
           await loadAll();
           return;
         }
-        await api.revertOrchestratorTurn(workspaceId, flowId, assistantTurnId);
-        storeSetQueuedMessages(flowId, []);
+        await hostApi.revertOrchestratorTurn(workspaceId, flowId, assistantTurnId);
+        storeSetQueuedMessages(sessionKey, []);
         toast.ok("已撤回该回复");
         await loadAll();
       } catch (e) {
         toast.err(String(e));
       }
     },
-    [workspaceId, flowId, hydrateAttachmentsForResend, loadAll]
+    [hostApi, sessionKey, workspaceId, flowId, hydrateAttachmentsForResend, loadAll]
   );
 
   const handleQueueMessage = (payload: { text: string; attachments: ChatAttachment[] }) => {
-    storeSetQueuedMessages(flowId, (prev) => [
+    storeSetQueuedMessages(sessionKey, (prev) => [
       ...prev,
       {
         id: `q-${Date.now()}-${prev.length}`,
@@ -613,14 +649,14 @@ export function PlainChatView({
 
   const handleSteerMessage = async (payload: { text: string; attachments: ChatAttachment[] }) => {
     interruptedByUserRef.current = false;
-    if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(flowId).sending) {
+    if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(sessionKey).sending) {
       await handleSendChat(payload);
       return;
     }
     const cleanText = payload.text.trim();
     const uploads = toAttachmentUploads(payload.attachments);
     try {
-      const delivered = await api.sendOrchestratorFollowup(
+      const delivered = await hostApi.sendOrchestratorFollowup(
         workspaceId,
         flowId,
         cleanText,
@@ -631,14 +667,14 @@ export function PlainChatView({
         await loadAll();
         return;
       }
-      if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(flowId).sending) {
+      if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(sessionKey).sending) {
         await handleSendChat(payload);
         return;
       }
       handleQueueMessage(payload);
       toast.info("当前会话暂不可实时插入，已放入待发送队列将在本轮结束后自动发送");
     } catch (e) {
-      if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(flowId).sending) {
+      if (!detailRef.current?.orchestrator_busy && !getFlowSessionSnapshot(sessionKey).sending) {
         await handleSendChat(payload);
         return;
       }
@@ -648,7 +684,7 @@ export function PlainChatView({
   };
 
   const handlePromoteQueuedToSteer = (item: QueuedFollowupItem) => {
-    storeSetQueuedMessages(flowId, (prev) => prev.filter((q) => q.id !== item.id));
+    storeSetQueuedMessages(sessionKey, (prev) => prev.filter((q) => q.id !== item.id));
     void handleSteerMessage({ text: item.text, attachments: item.attachments });
   };
 
@@ -666,7 +702,7 @@ export function PlainChatView({
         return false;
       }
       try {
-        const res = await api.executePluginCommand({
+        const res = await hostApi.executePluginCommand({
           command: matched.command,
           args,
           flow_id: flowId,
@@ -685,13 +721,13 @@ export function PlainChatView({
       }
       return true;
     },
-    [flowId, pluginCommands, workspaceId]
+    [hostApi, flowId, pluginCommands, workspaceId]
   );
 
   const handleClearSession = async () => {
     try {
-      await api.clearOrchestratorSession(workspaceId, flowId);
-      storeSetQueuedMessages(flowId, []);
+      await hostApi.clearOrchestratorSession(workspaceId, flowId);
+      storeSetQueuedMessages(sessionKey, []);
       await loadAll();
       toast.ok("已开启新会话，后续消息将使用全新运行时上下文");
     } catch (e) {
@@ -737,7 +773,8 @@ export function PlainChatView({
       case "files":
         return (
           <WorkspaceFileTreePane
-            key={effectiveRootPath || "empty"}
+            key={`${hostId}::${effectiveRootPath || "empty"}`}
+            hostId={hostId}
             rootPath={effectiveRootPath}
             workspaceName={activeWorkspace?.name ?? "workspace"}
             activeFilePath={
@@ -749,7 +786,8 @@ export function PlainChatView({
       case "file":
         return (
           <WorkspaceFileViewerPane
-            key={`${tabItem.filePath ?? ""}::${effectiveRootPath}`}
+            key={`${hostId}::${tabItem.filePath ?? ""}::${effectiveRootPath}`}
+            hostId={hostId}
             filePath={tabItem.filePath ?? ""}
             relPath={tabItem.relPath ?? tabItem.title}
             workspaceName={activeWorkspace?.name ?? "workspace"}
@@ -758,8 +796,9 @@ export function PlainChatView({
       case "terminal":
         return (
           <WorkspaceTerminalPane
-            key={`${tabItem.sessionId ?? `term:${flowId}:1`}::${effectiveRootPath}`}
-            sessionId={tabItem.sessionId ?? `term:${flowId}:1`}
+            key={`${tabItem.sessionId ?? `term:${hostId}:${flowId}:1`}::${effectiveRootPath}`}
+            hostId={hostId}
+            sessionId={tabItem.sessionId ?? `term:${hostId}:${flowId}:1`}
             initialCwd={effectiveRootPath}
             isActive={isVisible && browser.browserOpen && tabActive}
             onNewTerminal={browser.addTerminalTab}
@@ -783,6 +822,7 @@ export function PlainChatView({
         }
         return (
           <PluginSlotHost
+            hostId={hostId}
             slot={matchedSlot}
             context={{
               workspaceId,
@@ -795,6 +835,7 @@ export function PlainChatView({
       case "newtab":
         return (
           <BrowserNewTabPane
+            hostId={hostId}
             rootPath={effectiveRootPath}
             artifactCount={0}
             coreTabKinds={["files", "terminal"]}
@@ -877,6 +918,7 @@ export function PlainChatView({
                     {activeWorkspace.name}
                   </span>
                 ) : null}
+                {!browser.browserOpen && <PortsForwardPopover hostId={hostId} />}
                 {!browser.browserOpen && (
                   <Button
                     variant="ghost"
@@ -891,6 +933,7 @@ export function PlainChatView({
               </div>
             </div>
           </SheetHeader>
+          <HostConnectionBanner hostId={hostId} onOpenRemoteSettings={onOpenRemoteSettings} />
           <div className="zf-flow-chat-body">
             <WorktreeSessionBanner
               workspaceId={workspaceId}
@@ -905,6 +948,7 @@ export function PlainChatView({
               items={displayedMessages}
               liveTurn={liveTurn}
               emptyTitle="直接输入消息，开始普通对话"
+              hostId={hostId}
               workspaceId={workspaceId}
               flowId={flowId}
               runtimeConfigs={runtimeConfigs}
@@ -912,6 +956,7 @@ export function PlainChatView({
               onUndoAssistantTurn={handleUndoAssistantTurn}
             />
             <InlineApprovalDock
+              hostId={hostId}
               workspaceId={workspaceId}
               approvals={detail?.approvals ?? []}
               onResolved={loadAll}
@@ -944,10 +989,10 @@ export function PlainChatView({
               onQueueMessage={handleQueueMessage}
               onSteerMessage={handleSteerMessage}
               onRemoveQueued={(id) =>
-                storeSetQueuedMessages(flowId, (prev) => prev.filter((q) => q.id !== id))
+                storeSetQueuedMessages(sessionKey, (prev) => prev.filter((q) => q.id !== id))
               }
               onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
-              draftKey={`plain:${flowId}`}
+              draftKey={`plain:${sessionKey}`}
               showHandoffPicker={willSwitchRuntime}
               handoffMode={handoffMode}
               onSelectHandoffMode={setHandoffMode}
@@ -999,6 +1044,7 @@ export function PlainChatView({
                 browser.setBrowserMaximized(false);
                 browser.setBrowserOpen(false);
               }}
+              actionsSlot={<PortsForwardPopover hostId={hostId} />}
             />
           </SheetHeader>
           <ContentBrowserPane
