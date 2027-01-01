@@ -433,6 +433,41 @@ export function App() {
   const [flowsByWsKey, setFlowsByWsKey] = useState<Record<string, FlowRecord[]>>({});
   const flowsByWsKeyRef = useRef<Record<string, FlowRecord[]>>(flowsByWsKey);
   flowsByWsKeyRef.current = flowsByWsKey;
+
+  // 统一同步写入 ref 与 state，杜绝并发 refresh* 与增删项目互相覆盖或复活已删会话
+  const commitWorkspaceItems = useCallback(
+    (
+      updater:
+        | HostWorkspaceItem[]
+        | ((prev: HostWorkspaceItem[]) => HostWorkspaceItem[])
+    ): HostWorkspaceItem[] => {
+      const next =
+        typeof updater === "function"
+          ? updater(workspaceItemsRef.current)
+          : updater;
+      workspaceItemsRef.current = next;
+      setWorkspaceItems(next);
+      return next;
+    },
+    []
+  );
+
+  const commitFlowsByWsKey = useCallback(
+    (
+      updater:
+        | Record<string, FlowRecord[]>
+        | ((prev: Record<string, FlowRecord[]>) => Record<string, FlowRecord[]>)
+    ): Record<string, FlowRecord[]> => {
+      const next =
+        typeof updater === "function"
+          ? updater(flowsByWsKeyRef.current)
+          : updater;
+      flowsByWsKeyRef.current = next;
+      setFlowsByWsKey(next);
+      return next;
+    },
+    []
+  );
   const [flowOverviews, setFlowOverviews] = useState<FlowOverview[]>([]);
   const [overviewsLoading, setOverviewsLoading] = useState(false);
   const [activeFlowId, setActiveFlowId] = useState<string | null>(null);
@@ -779,19 +814,19 @@ export function App() {
         })
       );
       // 基于 ref 同步增量合并本次查询结果，杜绝 React 19 自动批处理下 updater 副作用导致返回空对象
-      const nextMap: Record<string, FlowRecord[]> = { ...flowsByWsKeyRef.current };
-      for (const [wsKey, list] of entries) {
-        if (list !== null) {
-          nextMap[wsKey] = list;
-        } else if (!(wsKey in nextMap)) {
-          nextMap[wsKey] = [];
+      return commitFlowsByWsKey((prev) => {
+        const nextMap: Record<string, FlowRecord[]> = { ...prev };
+        for (const [wsKey, list] of entries) {
+          if (list !== null) {
+            nextMap[wsKey] = list;
+          } else if (!(wsKey in nextMap)) {
+            nextMap[wsKey] = [];
+          }
         }
-      }
-      flowsByWsKeyRef.current = nextMap;
-      setFlowsByWsKey(nextMap);
-      return nextMap;
+        return nextMap;
+      });
     },
-    [sortFlowsByUpdatedDesc]
+    [commitFlowsByWsKey, sortFlowsByUpdatedDesc]
   );
 
   const refreshHostFlows = useCallback(
@@ -809,23 +844,24 @@ export function App() {
       );
       const validKeys = new Set(entries.map(([k]) => k));
       const prefix = `${hostId}::`;
-      const nextMap: Record<string, FlowRecord[]> = {};
-      for (const [k, v] of Object.entries(flowsByWsKeyRef.current)) {
-        if (!k.startsWith(prefix) || validKeys.has(k)) {
-          nextMap[k] = v;
+      commitFlowsByWsKey((prev) => {
+        const nextMap: Record<string, FlowRecord[]> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (!k.startsWith(prefix) || validKeys.has(k)) {
+            nextMap[k] = v;
+          }
         }
-      }
-      for (const [k, list] of entries) {
-        if (list !== null) {
-          nextMap[k] = list;
-        } else if (!nextMap[k]) {
-          nextMap[k] = [];
+        for (const [k, list] of entries) {
+          if (list !== null) {
+            nextMap[k] = list;
+          } else if (!nextMap[k]) {
+            nextMap[k] = [];
+          }
         }
-      }
-      flowsByWsKeyRef.current = nextMap;
-      setFlowsByWsKey(nextMap);
+        return nextMap;
+      });
     },
-    [sortFlowsByUpdatedDesc]
+    [commitFlowsByWsKey, sortFlowsByUpdatedDesc]
   );
 
   const refreshProjectFlows = useCallback(
@@ -833,33 +869,31 @@ export function App() {
       const hostApi = api.forHost(hostId);
       const fl = await hostApi.listFlows(wsId);
       const sorted = sortFlowsByUpdatedDesc(fl);
-      const nextMap = { ...flowsByWsKeyRef.current, [makeWsKey(hostId, wsId)]: sorted };
-      flowsByWsKeyRef.current = nextMap;
-      setFlowsByWsKey(nextMap);
+      commitFlowsByWsKey((prev) => ({ ...prev, [makeWsKey(hostId, wsId)]: sorted }));
       if (hostId === LOCAL_HOST_ID) {
         const aprs = await api.listApprovals().catch(() => null);
         if (aprs) setApprovals(aprs);
       }
       return sorted;
     },
-    [sortFlowsByUpdatedDesc]
+    [commitFlowsByWsKey, sortFlowsByUpdatedDesc]
   );
 
   const refreshWorkspacesForHost = useCallback(
     async (hostId: HostId) => {
       try {
         const wsList = await api.forHost(hostId).listWorkspaces();
-        const others = workspaceItemsRef.current.filter((item) => item.hostId !== hostId);
-        const nextItems = [...others, ...wsList.map((workspace) => ({ hostId, workspace }))];
-        workspaceItemsRef.current = nextItems;
-        setWorkspaceItems(nextItems);
+        commitWorkspaceItems((prev) => [
+          ...prev.filter((item) => item.hostId !== hostId),
+          ...wsList.map((workspace) => ({ hostId, workspace })),
+        ]);
         await refreshHostFlows(hostId, wsList);
         return wsList;
       } catch {
         return null;
       }
     },
-    [refreshHostFlows]
+    [commitWorkspaceItems, refreshHostFlows]
   );
 
   const refreshFederatedWorkspaces = useCallback(async () => {
@@ -870,13 +904,13 @@ export function App() {
     }));
     // 若某台远端瞬时出错，基于 ref 同步保留其既有项目列表以免侧栏闪烁清空
     const failedHosts = new Set(fed.host_errors.map((e) => e.host_id));
-    const preserved = workspaceItemsRef.current.filter((p) => failedHosts.has(p.hostId));
-    const merged = [...items, ...preserved];
-    workspaceItemsRef.current = merged;
-    setWorkspaceItems(merged);
+    const merged = commitWorkspaceItems((prev) => [
+      ...items,
+      ...prev.filter((p) => failedHosts.has(p.hostId)),
+    ]);
     const flowsMap = await refreshAllProjectFlows(merged);
     return { items: merged, flowsMap };
-  }, [refreshAllProjectFlows]);
+  }, [commitWorkspaceItems, refreshAllProjectFlows]);
 
   const refreshPluginUiSlots = useCallback(async () => {
     const seq = ++pluginSlotsReqSeqRef.current;
@@ -943,7 +977,7 @@ export function App() {
         hostId: tagged.host_id,
         workspace: tagged.item,
       }));
-      setWorkspaceItems(items);
+      commitWorkspaceItems(items);
       setApprovals(aprs);
       setAssetCatalog(cat);
       setMarketEntries(mkts);
@@ -1012,7 +1046,7 @@ export function App() {
     } catch (e) {
       toast.err(String(e));
     }
-  }, [refreshAllProjectFlows, refreshFlowOverviews]);
+  }, [commitWorkspaceItems, refreshAllProjectFlows, refreshFlowOverviews]);
 
   // 首帧获取本机窗口上下文并挂载全局菜单、快捷键与关闭护栏
   useEffect(() => {
@@ -1390,7 +1424,7 @@ export function App() {
     }
     try {
       const ws = await api.forHost(targetHostId).registerWorkspace(newWsName.trim(), newWsPath.trim());
-      setWorkspaceItems((prev) => [
+      commitWorkspaceItems((prev) => [
         { hostId: targetHostId, workspace: ws },
         ...prev.filter((item) => !(item.hostId === targetHostId && item.workspace.id === ws.id)),
       ]);
@@ -1575,15 +1609,16 @@ export function App() {
     setDeletingWorkspace(true);
     try {
       await api.forHost(hostId).deleteWorkspace(target.id);
-      const removedFlowIds = new Set((flowsByWsKey[targetWsKey] ?? []).map((f) => f.flow_id));
+      const removedFlowIds = new Set(
+        (flowsByWsKeyRef.current[targetWsKey] ?? []).map((f) => f.flow_id)
+      );
       for (const fid of removedFlowIds) {
         clearFlowSession(makeFlowSessionKey(hostId, fid));
       }
-      const remaining = workspaceItems.filter(
-        (item) => !(item.hostId === hostId && item.workspace.id === target.id)
+      const remaining = commitWorkspaceItems((prev) =>
+        prev.filter((item) => !(item.hostId === hostId && item.workspace.id === target.id))
       );
-      setWorkspaceItems(remaining);
-      setFlowsByWsKey((prev) => {
+      commitFlowsByWsKey((prev) => {
         const next = { ...prev };
         delete next[targetWsKey];
         return next;
@@ -1616,7 +1651,7 @@ export function App() {
           try {
             const list = await api.forHost(nextItem.hostId).listFlows(nextItem.workspace.id);
             const sorted = sortFlowsByUpdatedDesc(list);
-            setFlowsByWsKey((prev) => ({
+            commitFlowsByWsKey((prev) => ({
               ...prev,
               [makeWsKey(nextItem.hostId, nextItem.workspace.id)]: sorted,
             }));
@@ -3612,7 +3647,7 @@ export function App() {
         onClose={() => setConfigWsTarget(null)}
         onSaved={(updated) => {
           const targetHost = configWsTarget?.hostId ?? LOCAL_HOST_ID;
-          setWorkspaceItems((prev) =>
+          commitWorkspaceItems((prev) =>
             prev.map((item) =>
               item.hostId === targetHost && item.workspace.id === updated.id
                 ? { ...item, workspace: updated }
@@ -3720,7 +3755,7 @@ export function App() {
         onSharedMcpsUpdated={setSharedMcps}
         isRemote={false}
         onWorkspaceCreated={async (ws) => {
-          setWorkspaceItems((prev) => [
+          commitWorkspaceItems((prev) => [
             { hostId: LOCAL_HOST_ID, workspace: ws },
             ...prev.filter(
               (item) => !(item.hostId === LOCAL_HOST_ID && item.workspace.id === ws.id)
