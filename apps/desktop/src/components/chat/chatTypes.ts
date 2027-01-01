@@ -1,4 +1,4 @@
-import type { RuntimeSwitchMeta, TranscriptItemRecord } from "../../types";
+import type { RuntimeSwitchMeta, SubagentStatus, TranscriptItemRecord } from "../../types";
 
 export type ToolKind = "read" | "edit" | "command" | "dispatch" | "search";
 export type ToolStatus = "running" | "done" | "error";
@@ -48,6 +48,8 @@ export interface AgentStreamDeltaPayload {
   tool_name?: string | null;
   tool_input?: string | null;
   is_error?: boolean | null;
+  /** 归属的原生子代理 ID（携带此字段的高频流事件路由至独立子分片存储） */
+  subagent_id?: string | null;
   content: string;
 }
 
@@ -91,6 +93,14 @@ export type WorkEntryItem =
       node_key: string;
       message: string;
       status: "running" | "done" | "error";
+    }
+  | {
+      kind: "subagent";
+      id: string;
+      subagent_id: string;
+      title: string;
+      status: SubagentStatus;
+      parent_call_id?: string | null;
     };
 
 export interface LiveStreamingTurn {
@@ -342,7 +352,15 @@ type RawWorkEntry =
   | { entry_kind: "thinking"; id?: string; content: string; duration_s?: number }
   | { entry_kind: "tool"; tool: ToolCallItem }
   | { entry_kind: "text"; id?: string; content: string }
-  | { entry_kind: "system"; id?: string; content: string; is_error?: boolean };
+  | { entry_kind: "system"; id?: string; content: string; is_error?: boolean }
+  | {
+      entry_kind: "subagent";
+      id?: string;
+      subagent_id: string;
+      title: string;
+      status: SubagentStatus;
+      parent_call_id?: string | null;
+    };
 
 interface RawMetadata {
   thinking?: ThinkingBlockData;
@@ -563,6 +581,16 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
           id: entry.id ?? `sys-${item.id}-${idx}`,
           content: entry.content ?? "",
           isError: Boolean(entry.is_error),
+        };
+      }
+      if (entry.entry_kind === "subagent") {
+        return {
+          kind: "subagent",
+          id: entry.id ?? `sub-${entry.subagent_id}`,
+          subagent_id: entry.subagent_id,
+          title: entry.title,
+          status: entry.status,
+          parent_call_id: entry.parent_call_id ?? null,
         };
       }
       return {

@@ -1,23 +1,32 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
   clearFlowSession,
+  clearNativeSubagentStreamsForFlow,
   getDraft,
   getFlowSessionSnapshot,
+  getNativeSubagentStream,
   ingestAgentDeltaBatch,
+  makeFlowSessionKey,
+  makeNativeSubagentKey,
   resetFlowSessionStoreForTests,
   resolveEffectiveRuntimeSelection,
   setCachedMessages,
   setDraft,
   setFlowBusy,
+  setFlowNativeSubagentRuns,
+  setFlowRuntimeOptionsState,
   setFlowSending,
   setOptimisticHuman,
   setQueuedMessages,
   setRuntimeSelection,
   subscribeFlowSession,
+  subscribeNativeSubagentStream,
+  upsertFlowNativeSubagentRun,
 } from "../src/components/chat/flowSessionStore";
+import { normalizeUpdateFlowRuntimeOptionsInput } from "../src/runtimeV3Types";
 import { formatActionRow } from "../src/components/chat/timelineLogic";
 import type { AgentStreamDeltaPayload } from "../src/components/chat/chatTypes";
-import type { RuntimeView, TranscriptItemRecord } from "../src/types";
+import type { RuntimeView, SubagentRunRecord, TranscriptItemRecord } from "../src/types";
 
 function makeOrchDelta(
   flowId: string,
@@ -344,5 +353,410 @@ describe("formatActionRow Skill 工具展示", () => {
     });
     expect(done.iconKind).toBe("read");
     expect(done.label).toBe("已加载技能 zf-workflow-studio");
+  });
+});
+
+describe("flowSessionStore v3 原生子代理分片与运行时选项", () => {
+  beforeEach(() => {
+    resetFlowSessionStoreForTests();
+  });
+
+  test("原生子代理高频流严格隔离父会话通知与跨主机串台", () => {
+    const parentKey = makeFlowSessionKey("local", "flow-sub-1");
+    const remoteKey = makeFlowSessionKey("ssh-prod", "flow-sub-1");
+    expect(makeNativeSubagentKey(parentKey, "sub-1")).toBe("local::flow-sub-1::sub-1");
+    expect(makeNativeSubagentKey(remoteKey, "sub-1")).toBe("ssh-prod::flow-sub-1::sub-1");
+
+    let parentNotifies = 0;
+    let sub1Notifies = 0;
+    let sub2Notifies = 0;
+    let remoteSub1Notifies = 0;
+    const unsubParent = subscribeFlowSession(parentKey, () => {
+      parentNotifies += 1;
+    });
+    const unsubSub1 = subscribeNativeSubagentStream(parentKey, "sub-1", () => {
+      sub1Notifies += 1;
+    });
+    const unsubSub2 = subscribeNativeSubagentStream(parentKey, "sub-2", () => {
+      sub2Notifies += 1;
+    });
+    const unsubRemote = subscribeNativeSubagentStream(remoteKey, "sub-1", () => {
+      remoteSub1Notifies += 1;
+    });
+
+    ingestAgentDeltaBatch(
+      [
+        {
+          flow_id: "flow-sub-1",
+          channel: "subagent:sub-1",
+          node_key: "_orchestrator",
+          role: "thinking",
+          runtime_id: "claude-code",
+          subagent_id: "sub-1",
+          content: "正在检查模块边界",
+        },
+        {
+          flow_id: "flow-sub-1",
+          channel: "subagent:sub-1",
+          node_key: "_orchestrator",
+          role: "tool_call",
+          runtime_id: "claude-code",
+          subagent_id: "sub-1",
+          call_id: "tc-sub-1",
+          tool_name: "Read",
+          content: "src/types.ts",
+        },
+        {
+          flow_id: "flow-sub-1",
+          channel: "subagent:sub-1",
+          node_key: "_orchestrator",
+          role: "tool_result",
+          runtime_id: "claude-code",
+          subagent_id: "sub-1",
+          call_id: "tc-sub-1",
+          is_error: false,
+          content: "ok",
+        },
+        {
+          flow_id: "flow-sub-1",
+          channel: "subagent:sub-1",
+          node_key: "_orchestrator",
+          role: "assistant",
+          runtime_id: "claude-code",
+          subagent_id: "sub-1",
+          content: "模块边界清晰",
+        },
+      ],
+      "local"
+    );
+
+    // 仅命中 sub-1 分片订阅，父时间线及其他子代理/主机零重绘
+    expect(sub1Notifies).toBe(1);
+    expect(sub2Notifies).toBe(0);
+    expect(remoteSub1Notifies).toBe(0);
+    expect(parentNotifies).toBe(0);
+
+    const stream = getNativeSubagentStream(parentKey, "sub-1");
+    expect(stream?.thinking).toBe("正在检查模块边界");
+    expect(stream?.content).toBe("模块边界清晰");
+    expect(stream?.tool_calls.length).toBe(1);
+    expect(stream?.tool_calls[0].status).toBe("done");
+    expect(getNativeSubagentStream(remoteKey, "sub-1")).toBeNull();
+    expect(getFlowSessionSnapshot(parentKey).orchestratorLiveTurn).toBeNull();
+
+    // 清理本机 flow-sub-1 的子代理分片不影响远端分片
+    ingestAgentDeltaBatch(
+      [
+        {
+          flow_id: "flow-sub-1",
+          channel: "subagent:sub-1",
+          node_key: "_orchestrator",
+          role: "assistant",
+          runtime_id: "codex",
+          subagent_id: "sub-1",
+          content: "远端输出",
+        },
+      ],
+      "ssh-prod"
+    );
+    clearNativeSubagentStreamsForFlow(parentKey);
+    expect(getNativeSubagentStream(parentKey, "sub-1")).toBeNull();
+    expect(getNativeSubagentStream(remoteKey, "sub-1")?.content).toBe("远端输出");
+
+    unsubParent();
+    unsubSub1();
+    unsubSub2();
+    unsubRemote();
+  });
+
+  test("subagent_lifecycle 原子合并 replaces_provisional_id 且不丢失缓冲流与嵌套子父引用", () => {
+    const parentKey = makeFlowSessionKey("local", "flow-merge-1");
+    let parentNotifies = 0;
+    let provNotifies = 0;
+    let canonNotifies = 0;
+    const unsubParent = subscribeFlowSession(parentKey, () => {
+      parentNotifies += 1;
+    });
+    const unsubProv = subscribeNativeSubagentStream(parentKey, "prov-1", () => {
+      provNotifies += 1;
+    });
+    const unsubCanon = subscribeNativeSubagentStream(parentKey, "canon-1", () => {
+      canonNotifies += 1;
+    });
+
+    // 乱序帧先到达临时 ID，同时存在挂在 prov-1 下的嵌套子代理
+    const nestedChild: SubagentRunRecord = {
+      subagent_id: "child-nested",
+      flow_id: "flow-merge-1",
+      parent_turn_id: "turn-1",
+      parent_subagent_id: "prov-1",
+      parent_call_id: null,
+      runtime_id: "claude-code",
+      model_id: "claude-sonnet-4-6",
+      reasoning_effort: null,
+      title: "嵌套子代理",
+      description: null,
+      role_label: null,
+      status: "running",
+      current_action: null,
+      summary: null,
+      error: null,
+      input_tokens: 0,
+      output_tokens: 0,
+      tool_calls_count: 0,
+      started_at: "2027-01-01T00:00:02Z",
+      updated_at: "2027-01-01T00:00:02Z",
+      finished_at: null,
+    };
+    setFlowNativeSubagentRuns(parentKey, [
+      {
+        ...nestedChild,
+        subagent_id: "prov-1",
+        parent_subagent_id: null,
+        title: "临时记录",
+        tool_calls_count: 2,
+        input_tokens: 120,
+        output_tokens: 45,
+        started_at: "2027-01-01T00:00:01Z",
+      },
+      nestedChild,
+    ]);
+    const beforeMergeParentNotifies = parentNotifies;
+
+    ingestAgentDeltaBatch(
+      [
+        {
+          flow_id: "flow-merge-1",
+          channel: "subagent:prov-1",
+          node_key: "_orchestrator",
+          role: "thinking",
+          runtime_id: "claude-code",
+          subagent_id: "prov-1",
+          content: "临时思考-",
+        },
+        {
+          flow_id: "flow-merge-1",
+          channel: "subagent:prov-1",
+          node_key: "_orchestrator",
+          role: "tool_call",
+          runtime_id: "claude-code",
+          subagent_id: "prov-1",
+          call_id: "tc-shared",
+          tool_name: "Grep",
+          content: "subagent_id",
+        },
+        {
+          flow_id: "flow-merge-1",
+          channel: "subagent:canon-1",
+          node_key: "_orchestrator",
+          role: "tool_result",
+          runtime_id: "claude-code",
+          subagent_id: "canon-1",
+          call_id: "tc-shared",
+          is_error: false,
+          content: "3 hits",
+        },
+        {
+          flow_id: "flow-merge-1",
+          channel: "subagent:canon-1",
+          node_key: "_orchestrator",
+          role: "assistant",
+          runtime_id: "claude-code",
+          subagent_id: "canon-1",
+          content: "规范输出",
+        },
+      ],
+      "local"
+    );
+    expect(parentNotifies).toBe(beforeMergeParentNotifies);
+
+    // 合并事件到来：迁移 prov-1 -> canon-1 并通知父会话及两侧子代理监听器
+    ingestAgentDeltaBatch(
+      [
+        {
+          flow_id: "flow-merge-1",
+          channel: "orchestrator",
+          node_key: "_orchestrator",
+          role: "subagent_lifecycle",
+          runtime_id: "claude-code",
+          subagent_id: "canon-1",
+          content: JSON.stringify({
+            action: "merged",
+            subagent_id: "canon-1",
+            replaces_provisional_id: "prov-1",
+            parent_turn_id: "turn-1",
+            parent_subagent_id: null,
+            parent_call_id: "call-agent-1",
+            runtime_id: "claude-code",
+            model_id: "claude-sonnet-4-6",
+            reasoning_effort: "high",
+            title: "模块审查",
+            description: "核查边界",
+            role_label: "reviewer",
+            status: "running",
+            current_action: "读取类型",
+            summary: null,
+            error: null,
+            input_tokens: 100,
+            output_tokens: 30,
+            tool_calls_count: 1,
+            started_at: "2027-01-01T00:00:03Z",
+            updated_at: "2027-01-01T00:00:04Z",
+            finished_at: null,
+          }),
+        },
+      ],
+      "local"
+    );
+
+    const snap = getFlowSessionSnapshot(parentKey);
+    expect(parentNotifies).toBe(beforeMergeParentNotifies + 1);
+    // 单批次归约仅通知 1 次，加上合并迁移 1 次，精确合计 2 次
+    expect(provNotifies).toBe(2);
+    expect(canonNotifies).toBe(2);
+    expect(snap.nativeSubagentRuns["prov-1"]).toBeUndefined();
+    expect(snap.nativeSubagentRuns["canon-1"]?.title).toBe("模块审查");
+    expect(snap.nativeSubagentRuns["canon-1"]?.tool_calls_count).toBe(2);
+    expect(snap.nativeSubagentRuns["canon-1"]?.input_tokens).toBe(120);
+    expect(snap.nativeSubagentRuns["canon-1"]?.output_tokens).toBe(45);
+    expect(snap.nativeSubagentRuns["canon-1"]?.started_at).toBe("2027-01-01T00:00:01Z");
+    expect(snap.nativeSubagentRuns["child-nested"]?.parent_subagent_id).toBe("canon-1");
+
+    // 临时流已迁入规范键，原有缓冲思考与工具调用完整保留
+    expect(getNativeSubagentStream(parentKey, "prov-1")).toBeNull();
+    const mergedStream = getNativeSubagentStream(parentKey, "canon-1");
+    expect(mergedStream?.thinking).toBe("临时思考-");
+    expect(mergedStream?.content).toBe("规范输出");
+    expect(mergedStream?.tool_calls.length).toBe(1);
+    expect(mergedStream?.tool_calls[0].id).toBe("tc-shared");
+    expect(mergedStream?.tool_calls[0].status).toBe("done");
+    expect(mergedStream?.tool_calls[0].output).toBe("3 hits");
+
+    // 终态记录不接受迟到的 running 倒退更新
+    upsertFlowNativeSubagentRun(parentKey, {
+      ...snap.nativeSubagentRuns["canon-1"]!,
+      status: "completed",
+      summary: "审查通过",
+      finished_at: "2027-01-01T00:00:10Z",
+    });
+    ingestAgentDeltaBatch(
+      [
+        {
+          flow_id: "flow-merge-1",
+          channel: "orchestrator",
+          node_key: "_orchestrator",
+          role: "subagent_lifecycle",
+          runtime_id: "claude-code",
+          subagent_id: "canon-1",
+          content: JSON.stringify({
+            action: "updated",
+            subagent_id: "canon-1",
+            parent_turn_id: "turn-1",
+            runtime_id: "claude-code",
+            title: "模块审查",
+            status: "running",
+            input_tokens: 150,
+            output_tokens: 60,
+            tool_calls_count: 3,
+            started_at: "2027-01-01T00:00:01Z",
+            updated_at: "2027-01-01T00:00:11Z",
+          }),
+        },
+      ],
+      "local"
+    );
+    const afterLate = getFlowSessionSnapshot(parentKey).nativeSubagentRuns["canon-1"]!;
+    expect(afterLate.status).toBe("completed");
+    expect(afterLate.summary).toBe("审查通过");
+    expect(afterLate.tool_calls_count).toBe(3);
+
+    unsubParent();
+    unsubProv();
+    unsubCanon();
+  });
+
+  test("运行时选项状态同步不覆盖活跃 orchestratorLiveTurn 且 clearFlowSession 清理子流", () => {
+    const sessionKey = makeFlowSessionKey("local", "flow-opts-1");
+    setFlowBusy(sessionKey, true);
+    ingestAgentDeltaBatch(
+      [makeOrchDelta("flow-opts-1", "assistant", "进行中的主回答")],
+      "local"
+    );
+    ingestAgentDeltaBatch(
+      [
+        {
+          flow_id: "flow-opts-1",
+          channel: "subagent:sub-opt",
+          node_key: "_orchestrator",
+          role: "assistant",
+          runtime_id: "claude-code",
+          subagent_id: "sub-opt",
+          content: "子流缓冲",
+        },
+      ],
+      "local"
+    );
+
+    const liveBefore = getFlowSessionSnapshot(sessionKey).orchestratorLiveTurn;
+    expect(liveBefore?.content).toBe("进行中的主回答");
+
+    setFlowRuntimeOptionsState(sessionKey, {
+      permissionMode: "acceptEdits",
+      interactionMode: "plan",
+      pendingRestartNotice: "需重启当前进程后生效",
+    });
+
+    const snap = getFlowSessionSnapshot(sessionKey);
+    expect(snap.orchestratorLiveTurn).toBe(liveBefore);
+    expect(snap.permissionMode).toBe("acceptEdits");
+    expect(snap.interactionMode).toBe("plan");
+    expect(snap.pendingRestartNotice).toBe("需重启当前进程后生效");
+
+    // 显式置 null 清空 permissionMode 与 pendingRestartNotice，不重置 interactionMode
+    setFlowRuntimeOptionsState(sessionKey, {
+      permissionMode: null,
+      pendingRestartNotice: null,
+    });
+    const clearedSnap = getFlowSessionSnapshot(sessionKey);
+    expect(clearedSnap.permissionMode).toBeNull();
+    expect(clearedSnap.interactionMode).toBe("plan");
+    expect(clearedSnap.pendingRestartNotice).toBeNull();
+    expect(clearedSnap.orchestratorLiveTurn).toBe(liveBefore);
+
+    clearFlowSession(sessionKey);
+    expect(getNativeSubagentStream(sessionKey, "sub-opt")).toBeNull();
+    expect(getFlowSessionSnapshot(sessionKey).permissionMode).toBeNull();
+    expect(getFlowSessionSnapshot(sessionKey).interactionMode).toBe("default");
+  });
+
+  test("normalizeUpdateFlowRuntimeOptionsInput 精确区分省略字段与显式 null 清空", () => {
+    const omitted = normalizeUpdateFlowRuntimeOptionsInput({
+      flow_id: "f1",
+      interaction_mode: "plan",
+    });
+    expect("permission_mode" in omitted).toBe(false);
+    expect("reasoning_effort" in omitted).toBe(false);
+    expect(omitted.clear_permission_mode).toBeUndefined();
+    expect(omitted.clear_reasoning_effort).toBeUndefined();
+
+    const clearedByNull = normalizeUpdateFlowRuntimeOptionsInput({
+      flow_id: "f1",
+      permission_mode: null,
+      reasoning_effort: null,
+    });
+    expect(clearedByNull.permission_mode).toBeNull();
+    expect(clearedByNull.clear_permission_mode).toBe(true);
+    expect(clearedByNull.reasoning_effort).toBeNull();
+    expect(clearedByNull.clear_reasoning_effort).toBe(true);
+
+    const clearedByFlag = normalizeUpdateFlowRuntimeOptionsInput({
+      flow_id: "f1",
+      clear_permission_mode: true,
+      clear_reasoning_effort: true,
+    });
+    expect(clearedByFlag.permission_mode).toBeNull();
+    expect(clearedByFlag.clear_permission_mode).toBe(true);
+    expect(clearedByFlag.reasoning_effort).toBeNull();
+    expect(clearedByFlag.clear_reasoning_effort).toBe(true);
   });
 });

@@ -61,6 +61,7 @@ import {
   FlowOverview,
   FlowRecord,
   FlowReplayReport,
+  FlowRuntimeOptionsResult,
   FsDirListing,
   FsFileContent,
   FsSearchHit,
@@ -87,6 +88,7 @@ import {
   NotificationChannel,
   NotificationChannelInput,
   NotificationTestResult,
+  PermissionReplyDecision,
   PlaybookExportRequest,
   PlaybookExportResult,
   PluginConfigView,
@@ -95,6 +97,7 @@ import {
   PromptTemplateItem,
   RenderPluginUiInput,
   ResiliencePolicy,
+  RespondRuntimePermissionResult,
   RsiProposalRecord,
   RuntimeConfigInput,
   RuntimeCommandsResult,
@@ -107,10 +110,12 @@ import {
   SharedMcpServer,
   SharedSkill,
   PtyOpenResult,
+  SubagentRunRecord,
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
   UiSlotKind,
+  UpdateFlowRuntimeOptionsInput,
   UsageSettings,
   UsageStatusPayload,
   UsageSummaryPayload,
@@ -135,6 +140,9 @@ import {
   WorkspaceRecord,
   WorkspaceWorktreeConfig,
 } from "./types";
+
+
+import { normalizeUpdateFlowRuntimeOptionsInput } from "./runtimeV3Types";
 
 
 export function createHostApi(
@@ -281,8 +289,43 @@ export function createHostApi(
         reasoning_effort: reasoningEffort ?? null,
         handoff_mode: handoffMode ?? null,
       }),
-    interruptOrchestrator: (workspaceId: string, flowId: string) =>
-      rpc<string[]>("interrupt_orchestrator", { workspace_id: workspaceId, flow_id: flowId }),
+    interruptOrchestrator: (workspaceId: string, flowId: string, force?: boolean) =>
+      rpc<string[]>("interrupt_orchestrator", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        force: force ?? false,
+      }),
+    updateFlowRuntimeOptions: (input: UpdateFlowRuntimeOptionsInput) => {
+      const normalized = normalizeUpdateFlowRuntimeOptionsInput(input);
+      return rpc<FlowRuntimeOptionsResult>(
+        "update_flow_runtime_options",
+        normalized as unknown as Record<string, unknown>
+      );
+    },
+    respondRuntimePermission: (
+      flowId: string,
+      approvalId: string,
+      decision: PermissionReplyDecision,
+      feedback?: string | null
+    ) =>
+      rpc<RespondRuntimePermissionResult>("respond_runtime_permission", {
+        flow_id: flowId,
+        approval_id: approvalId,
+        decision,
+        feedback: feedback ?? null,
+      }),
+    listSubagentRuns: (flowId: string) =>
+      rpc<SubagentRunRecord[]>("list_subagent_runs", { flow_id: flowId }),
+    getSubagentTranscript: (flowId: string, subagentId: string) =>
+      rpc<TranscriptItemRecord[]>("get_subagent_transcript", {
+        flow_id: flowId,
+        subagent_id: subagentId,
+      }),
+    stopSubagent: (flowId: string, subagentId: string) =>
+      rpc<void>("stop_subagent", {
+        flow_id: flowId,
+        subagent_id: subagentId,
+      }),
     revertOrchestratorTurn: (workspaceId: string, flowId: string, transcriptItemId: number) =>
       rpc<number>("revert_orchestrator_turn", {
         workspace_id: workspaceId,

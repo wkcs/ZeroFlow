@@ -10,7 +10,14 @@
  */
 
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
-import { LOCAL_HOST_ID, type RuntimeView, type TranscriptItemRecord } from "../../types";
+import {
+  LOCAL_HOST_ID,
+  type InteractionMode,
+  type RuntimeView,
+  type SubagentLifecyclePayload,
+  type SubagentRunRecord,
+  type TranscriptItemRecord,
+} from "../../types";
 import type {
   AgentStreamDeltaPayload,
   ChatAttachment,
@@ -20,7 +27,9 @@ import type {
 import {
   applyDeltaBatchToLiveTurn,
   applyOrchestratorDeltaBatch,
+  isNativeSubagentStreamDelta,
   isOrchestratorDelta,
+  isSubagentLifecycleDelta,
 } from "./liveTurnDelta";
 
 export interface FlowDraftState {
@@ -42,6 +51,10 @@ export interface FlowRuntimeSelection {
 export interface FlowSessionSnapshot {
   orchestratorLiveTurn: LiveStreamingTurn | null;
   subagentLiveTurns: Record<string, LiveStreamingTurn>;
+  nativeSubagentRuns: Record<string, SubagentRunRecord>;
+  permissionMode: string | null;
+  interactionMode: InteractionMode;
+  pendingRestartNotice: string | null;
   optimisticHuman: OptimisticHumanEntry | null;
   sending: boolean;
   busy: boolean;
@@ -58,6 +71,7 @@ const EMPTY_DRAFT: FlowDraftState = Object.freeze({
 });
 
 const EMPTY_SUBAGENT_TURNS: Record<string, LiveStreamingTurn> = Object.freeze({});
+const EMPTY_NATIVE_SUBAGENT_RUNS: Record<string, SubagentRunRecord> = Object.freeze({});
 const EMPTY_QUEUED: QueuedFollowupItem[] = Object.freeze([]) as unknown as QueuedFollowupItem[];
 const EMPTY_MESSAGES: TranscriptItemRecord[] = Object.freeze(
   []
@@ -67,6 +81,10 @@ const EMPTY_MESSAGES: TranscriptItemRecord[] = Object.freeze(
 export const EMPTY_FLOW_SESSION_SNAPSHOT: FlowSessionSnapshot = Object.freeze({
   orchestratorLiveTurn: null,
   subagentLiveTurns: EMPTY_SUBAGENT_TURNS,
+  nativeSubagentRuns: EMPTY_NATIVE_SUBAGENT_RUNS,
+  permissionMode: null,
+  interactionMode: "default",
+  pendingRestartNotice: null,
   optimisticHuman: null,
   sending: false,
   busy: false,
@@ -80,6 +98,11 @@ export const EMPTY_FLOW_SESSION_SNAPSHOT: FlowSessionSnapshot = Object.freeze({
 const sessions = new Map<string, FlowSessionSnapshot>();
 const listenersByFlow = new Map<string, Set<() => void>>();
 const draftsByKey = new Map<string, FlowDraftState>();
+// 原生子代理明细流独立分片（键 `${hostId}::${flowId}::${subagentId}`），严禁与父会话共用通知通道
+const nativeSubagentStreams = new Map<string, LiveStreamingTurn>();
+const nativeSubagentListeners = new Map<string, Set<() => void>>();
+// 暂存乱序先到、尚未匹配到对应 tool_call 的原生子代理 tool_result，合并临时 ID 后自动重放
+const nativeSubagentOrphanResults = new Map<string, AgentStreamDeltaPayload[]>();
 
 /** 复合会话键分隔符。 */
 export const FLOW_SESSION_KEY_SEP = "::";
@@ -237,36 +260,534 @@ export function useFlowSession(sessionKey: string): FlowSessionSnapshot {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
+function notifyNativeSubagent(nativeKey: string): void {
+  if (!nativeKey) return;
+  const set = nativeSubagentListeners.get(nativeKey);
+  if (!set || set.size === 0) return;
+  for (const listener of set) {
+    listener();
+  }
+}
+
+/** 构造原生子代理流分片键（`${hostId}::${flowId}::${subagentId}`）。 */
+export function makeNativeSubagentKey(sessionKey: string, subagentId: string): string {
+  const normSession = normalizeSessionKey(sessionKey);
+  const normSub = subagentId.trim();
+  if (!normSession || !normSub) return "";
+  return `${normSession}${FLOW_SESSION_KEY_SEP}${normSub}`;
+}
+
+function subscribeNativeSubagentKey(key: string, listener: () => void): () => void {
+  if (!key) return () => {};
+  let set = nativeSubagentListeners.get(key);
+  if (!set) {
+    set = new Set();
+    nativeSubagentListeners.set(key, set);
+  }
+  set.add(listener);
+  return () => {
+    const cur = nativeSubagentListeners.get(key);
+    if (!cur) return;
+    cur.delete(listener);
+    if (cur.size === 0) {
+      nativeSubagentListeners.delete(key);
+    }
+  };
+}
+
+/** 订阅单个原生子代理的高频明细流（零父会话重绘）。 */
+export function subscribeNativeSubagentStream(
+  sessionKey: string,
+  subagentId: string,
+  listener: () => void
+): () => void {
+  return subscribeNativeSubagentKey(makeNativeSubagentKey(sessionKey, subagentId), listener);
+}
+
+/** 读取单个原生子代理的当前流式快照。 */
+export function getNativeSubagentStream(
+  sessionKey: string,
+  subagentId: string
+): LiveStreamingTurn | null {
+  const key = makeNativeSubagentKey(sessionKey, subagentId);
+  if (!key) return null;
+  return nativeSubagentStreams.get(key) ?? null;
+}
+
+/** React Hook：独立订阅单个原生子代理的实时明细流，绝不触发父时间线重绘。 */
+export function useNativeSubagentStream(
+  sessionKey: string,
+  subagentId: string
+): LiveStreamingTurn | null {
+  const key = makeNativeSubagentKey(sessionKey, subagentId);
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => subscribeNativeSubagentKey(key, onStoreChange),
+    [key]
+  );
+  const getSnapshot = useCallback(
+    () => (key ? nativeSubagentStreams.get(key) ?? null : null),
+    [key]
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/** 清理指定会话下全部原生子代理明细流分片（绝不波及其他会话或远端同名 flowId）。 */
+export function clearNativeSubagentStreamsForFlow(sessionKey: string): void {
+  const normSession = normalizeSessionKey(sessionKey);
+  if (!normSession) return;
+  const prefix = `${normSession}${FLOW_SESSION_KEY_SEP}`;
+  const removedKeys: string[] = [];
+  for (const key of nativeSubagentStreams.keys()) {
+    if (key.startsWith(prefix)) {
+      removedKeys.push(key);
+    }
+  }
+  for (const key of nativeSubagentOrphanResults.keys()) {
+    if (key.startsWith(prefix)) {
+      nativeSubagentOrphanResults.delete(key);
+    }
+  }
+  for (const key of removedKeys) {
+    nativeSubagentStreams.delete(key);
+    notifyNativeSubagent(key);
+  }
+}
+
+/**
+ * 归约原生子代理明细流批次，并暂存/重放因 `prov -> canon` 乱序合并而尚未匹配 `tool_call` 的 `tool_result`。
+ */
+function applyNativeChildDeltas(
+  nsKey: string,
+  deltas: AgentStreamDeltaPayload[]
+): void {
+  const prevStream = nativeSubagentStreams.get(nsKey) ?? null;
+  const knownCallIds = new Set<string>(prevStream?.tool_calls.map((t) => t.id) ?? []);
+  const pendingOrphans = [...(nativeSubagentOrphanResults.get(nsKey) ?? [])];
+  const nextOrphans: AgentStreamDeltaPayload[] = [];
+  const replayable: AgentStreamDeltaPayload[] = [];
+
+  for (const d of deltas) {
+    if (d.role === "tool_call") {
+      const cid = d.call_id?.trim();
+      if (cid) knownCallIds.add(cid);
+    }
+  }
+  for (const orphan of pendingOrphans) {
+    const cid = orphan.call_id?.trim();
+    if (cid && knownCallIds.has(cid)) {
+      replayable.push(orphan);
+    } else {
+      nextOrphans.push(orphan);
+    }
+  }
+  const runnable: AgentStreamDeltaPayload[] = [];
+  for (const d of deltas) {
+    if (d.role === "tool_result") {
+      const cid = d.call_id?.trim();
+      if (cid && !knownCallIds.has(cid)) {
+        nextOrphans.push(d);
+        continue;
+      }
+    }
+    runnable.push(d);
+  }
+
+  if (nextOrphans.length > 0) {
+    nativeSubagentOrphanResults.set(nsKey, nextOrphans);
+  } else {
+    nativeSubagentOrphanResults.delete(nsKey);
+  }
+
+  const combined = [...runnable, ...replayable];
+  if (combined.length > 0) {
+    const nextStream = applyDeltaBatchToLiveTurn(prevStream, combined);
+    nativeSubagentStreams.set(nsKey, nextStream);
+    notifyNativeSubagent(nsKey);
+  }
+}
+
+function isTerminalSubagentStatus(status: string): boolean {
+  return status === "completed" || status === "failed" || status === "stopped";
+}
+
+function mergeNativeSubagentStreams(
+  prov: LiveStreamingTurn,
+  canon: LiveStreamingTurn
+): LiveStreamingTurn {
+  // 合并工具调用（保留临时流顺序，同 call_id 由规范流覆盖终态与输出）
+  const toolCalls = prov.tool_calls.map((t) => ({ ...t }));
+  const toolIndexById = new Map<string, number>();
+  toolCalls.forEach((t, idx) => toolIndexById.set(t.id, idx));
+  for (const ct of canon.tool_calls) {
+    const existingIdx = toolIndexById.get(ct.id);
+    if (existingIdx !== undefined) {
+      toolCalls[existingIdx] = {
+        ...toolCalls[existingIdx],
+        ...ct,
+        target: ct.target ?? toolCalls[existingIdx].target,
+        input: ct.input ?? toolCalls[existingIdx].input,
+        output: ct.output ?? toolCalls[existingIdx].output,
+      };
+    } else {
+      toolIndexById.set(ct.id, toolCalls.length);
+      toolCalls.push({ ...ct });
+    }
+  }
+
+  // 合并 work_entries（同工具 id 原地更新，避免重复工具行）
+  const workEntries = prov.work_entries.map((w) =>
+    w.kind === "tool" ? { ...w, tool: { ...w.tool } } : { ...w }
+  );
+  for (const cw of canon.work_entries) {
+    if (cw.kind === "tool") {
+      const existing = workEntries.find((w) => w.kind === "tool" && w.id === cw.id);
+      if (existing && existing.kind === "tool") {
+        existing.tool = {
+          ...existing.tool,
+          ...cw.tool,
+          target: cw.tool.target ?? existing.tool.target,
+          input: cw.tool.input ?? existing.tool.input,
+          output: cw.tool.output ?? existing.tool.output,
+        };
+        continue;
+      }
+    }
+    workEntries.push(cw.kind === "tool" ? { ...cw, tool: { ...cw.tool } } : { ...cw });
+  }
+
+  const thinkingStartedAt =
+    prov.thinkingStartedAt != null && canon.thinkingStartedAt != null
+      ? Math.min(prov.thinkingStartedAt, canon.thinkingStartedAt)
+      : prov.thinkingStartedAt ?? canon.thinkingStartedAt;
+
+  return {
+    runtime_id: canon.runtime_id || prov.runtime_id,
+    model_id: canon.model_id ?? prov.model_id,
+    startedAt: Math.min(prov.startedAt, canon.startedAt),
+    thinking: prov.thinking + canon.thinking,
+    thinkingStartedAt,
+    thinkingDoneAt: canon.thinkingDoneAt ?? prov.thinkingDoneAt,
+    tool_calls: toolCalls,
+    child_nodes: [...prov.child_nodes, ...canon.child_nodes],
+    work_entries: workEntries,
+    content: prov.content + canon.content,
+    statusText: canon.statusText ?? prov.statusText,
+    warnings: [...prov.warnings, ...canon.warnings],
+  };
+}
+
+function mergeSubagentRunRecord(
+  existing: SubagentRunRecord | undefined,
+  incoming: SubagentRunRecord
+): SubagentRunRecord {
+  if (!existing) return incoming;
+  const keepTerminal =
+    isTerminalSubagentStatus(existing.status) && !isTerminalSubagentStatus(incoming.status);
+  const startedAt =
+    existing.started_at && (!incoming.started_at || existing.started_at < incoming.started_at)
+      ? existing.started_at
+      : incoming.started_at;
+  return {
+    ...incoming,
+    runtime_id: incoming.runtime_id || existing.runtime_id,
+    model_id: incoming.model_id ?? existing.model_id,
+    reasoning_effort: incoming.reasoning_effort ?? existing.reasoning_effort,
+    parent_subagent_id: incoming.parent_subagent_id ?? existing.parent_subagent_id,
+    parent_call_id: incoming.parent_call_id ?? existing.parent_call_id,
+    status: keepTerminal ? existing.status : incoming.status,
+    current_action: keepTerminal
+      ? existing.current_action
+      : incoming.current_action ?? existing.current_action,
+    summary: incoming.summary ?? existing.summary,
+    error: incoming.error ?? existing.error,
+    input_tokens: Math.max(existing.input_tokens, incoming.input_tokens),
+    output_tokens: Math.max(existing.output_tokens, incoming.output_tokens),
+    tool_calls_count: Math.max(existing.tool_calls_count, incoming.tool_calls_count),
+    started_at: startedAt,
+    finished_at: keepTerminal ? existing.finished_at : incoming.finished_at ?? existing.finished_at,
+  };
+}
+
+function parseSubagentLifecyclePayload(
+  delta: AgentStreamDeltaPayload
+): SubagentLifecyclePayload | null {
+  if (!delta.content) return null;
+  try {
+    const parsed = JSON.parse(delta.content) as Partial<SubagentLifecyclePayload>;
+    const sid = parsed.subagent_id?.trim();
+    if (!sid || !parsed.status) return null;
+    return parsed as SubagentLifecyclePayload;
+  } catch {
+    return null;
+  }
+}
+
+function lifecyclePayloadToRecord(
+  flowId: string,
+  fallbackRuntimeId: string,
+  payload: SubagentLifecyclePayload
+): SubagentRunRecord {
+  return {
+    subagent_id: payload.subagent_id.trim(),
+    flow_id: flowId,
+    parent_turn_id: payload.parent_turn_id ?? "",
+    parent_subagent_id: payload.parent_subagent_id ?? null,
+    parent_call_id: payload.parent_call_id ?? null,
+    runtime_id: payload.runtime_id || fallbackRuntimeId,
+    model_id: payload.model_id ?? null,
+    reasoning_effort: payload.reasoning_effort ?? null,
+    title: payload.title || payload.subagent_id,
+    description: payload.description ?? null,
+    role_label: payload.role_label ?? null,
+    status: payload.status,
+    current_action: payload.current_action ?? null,
+    summary: payload.summary ?? null,
+    error: payload.error ?? null,
+    input_tokens: payload.input_tokens ?? 0,
+    output_tokens: payload.output_tokens ?? 0,
+    tool_calls_count: payload.tool_calls_count ?? 0,
+    started_at: payload.started_at ?? "",
+    updated_at: payload.updated_at ?? "",
+    finished_at: payload.finished_at ?? null,
+  };
+}
+
+function applyLifecycleBatchToRuns(
+  sessionKey: string,
+  flowId: string,
+  curRuns: Record<string, SubagentRunRecord>,
+  lifecycleBatch: AgentStreamDeltaPayload[],
+  notifyStreamKeys: Set<string>
+): Record<string, SubagentRunRecord> {
+  let changed = false;
+  const nextRuns: Record<string, SubagentRunRecord> = { ...curRuns };
+
+  for (const delta of lifecycleBatch) {
+    const payload = parseSubagentLifecyclePayload(delta);
+    if (!payload) continue;
+    const incoming = lifecyclePayloadToRecord(flowId, delta.runtime_id, payload);
+    const canonId = incoming.subagent_id;
+    const provId = payload.replaces_provisional_id?.trim() || "";
+
+    let merged = mergeSubagentRunRecord(nextRuns[canonId], incoming);
+    if (provId && provId !== canonId) {
+      const provRec = nextRuns[provId];
+      if (provRec) {
+        merged = mergeSubagentRunRecord(provRec, merged);
+        delete nextRuns[provId];
+      }
+      // 同步修正挂在临时父 ID 下的嵌套子代理引用
+      for (const [id, child] of Object.entries(nextRuns)) {
+        if (id !== canonId && child.parent_subagent_id === provId) {
+          nextRuns[id] = { ...child, parent_subagent_id: canonId };
+        }
+      }
+      // 原子迁移临时流式分片与乱序暂存的 tool_result 到规范 ID，确保已缓冲的思考/工具不丢失
+      const provKey = makeNativeSubagentKey(sessionKey, provId);
+      const canonKey = makeNativeSubagentKey(sessionKey, canonId);
+      if (provKey && canonKey) {
+        const provStream = nativeSubagentStreams.get(provKey);
+        const provOrphans = nativeSubagentOrphanResults.get(provKey) ?? [];
+        const canonOrphans = nativeSubagentOrphanResults.get(canonKey) ?? [];
+        nativeSubagentOrphanResults.delete(provKey);
+
+        let mergedStream = nativeSubagentStreams.get(canonKey) ?? null;
+        if (provStream) {
+          nativeSubagentStreams.delete(provKey);
+          mergedStream = mergedStream
+            ? mergeNativeSubagentStreams(provStream, mergedStream)
+            : provStream;
+        }
+        const combinedOrphans = [...provOrphans, ...canonOrphans];
+        if (mergedStream && combinedOrphans.length > 0) {
+          const knownIds = new Set(mergedStream.tool_calls.map((t) => t.id));
+          const toReplay: AgentStreamDeltaPayload[] = [];
+          const remaining: AgentStreamDeltaPayload[] = [];
+          for (const orphan of combinedOrphans) {
+            const cid = orphan.call_id?.trim();
+            if (cid && knownIds.has(cid)) {
+              toReplay.push(orphan);
+            } else {
+              remaining.push(orphan);
+            }
+          }
+          if (toReplay.length > 0) {
+            mergedStream = applyDeltaBatchToLiveTurn(mergedStream, toReplay);
+          }
+          if (remaining.length > 0) {
+            nativeSubagentOrphanResults.set(canonKey, remaining);
+          } else {
+            nativeSubagentOrphanResults.delete(canonKey);
+          }
+        } else if (combinedOrphans.length > 0) {
+          nativeSubagentOrphanResults.set(canonKey, combinedOrphans);
+        }
+
+        if (provStream || combinedOrphans.length > 0) {
+          if (mergedStream) {
+            nativeSubagentStreams.set(canonKey, mergedStream);
+          }
+          notifyStreamKeys.add(provKey);
+          notifyStreamKeys.add(canonKey);
+        }
+      }
+    }
+
+    nextRuns[canonId] = merged;
+    changed = true;
+  }
+
+  return changed ? nextRuns : curRuns;
+}
+
+/** 批量覆盖指定会话的原生子代理运行记录（用于首次拉取或重连校准）。 */
+export function setFlowNativeSubagentRuns(
+  sessionKey: string,
+  runs: SubagentRunRecord[]
+): void {
+  updateSnapshot(sessionKey, (cur) => {
+    if (runs.length === 0 && Object.keys(cur.nativeSubagentRuns).length === 0) {
+      return cur;
+    }
+    const next: Record<string, SubagentRunRecord> = {};
+    for (const run of runs) {
+      const sid = run.subagent_id.trim();
+      if (!sid) continue;
+      next[sid] = run;
+    }
+    return {
+      ...cur,
+      nativeSubagentRuns: Object.keys(next).length === 0 ? EMPTY_NATIVE_SUBAGENT_RUNS : next,
+    };
+  });
+}
+
+/** 插入或合并单条原生子代理运行记录。 */
+export function upsertFlowNativeSubagentRun(
+  sessionKey: string,
+  run: SubagentRunRecord
+): void {
+  const sid = run.subagent_id.trim();
+  if (!sid) return;
+  updateSnapshot(sessionKey, (cur) => ({
+    ...cur,
+    nativeSubagentRuns: {
+      ...cur.nativeSubagentRuns,
+      [sid]: mergeSubagentRunRecord(cur.nativeSubagentRuns[sid], { ...run, subagent_id: sid }),
+    },
+  }));
+}
+
+/** 同步会话级运行时权限模式、交互模式与重启生效提示（绝不覆盖活跃流式回合）。 */
+export function setFlowRuntimeOptionsState(
+  sessionKey: string,
+  state: {
+    permissionMode?: string | null;
+    interactionMode?: InteractionMode;
+    pendingRestartNotice?: string | null;
+  }
+): void {
+  updateSnapshot(sessionKey, (cur) => {
+    const nextPermission =
+      state.permissionMode !== undefined ? state.permissionMode : cur.permissionMode;
+    const nextInteraction =
+      state.interactionMode !== undefined ? state.interactionMode : cur.interactionMode;
+    const nextNotice =
+      state.pendingRestartNotice !== undefined
+        ? state.pendingRestartNotice
+        : cur.pendingRestartNotice;
+    if (
+      nextPermission === cur.permissionMode &&
+      nextInteraction === cur.interactionMode &&
+      nextNotice === cur.pendingRestartNotice
+    ) {
+      return cur;
+    }
+    return {
+      ...cur,
+      permissionMode: nextPermission,
+      interactionMode: nextInteraction,
+      pendingRestartNotice: nextNotice,
+    };
+  });
+}
+
 /**
  * 批量合入来自全局 `zeroflow://agent-delta` 或 `zeroflow://host-event` 的流式事件，
- * 按复合键 `${hostId}::${flow_id}` 独立归约，彻底隔离多台主机同名 flowId。
+ * 按复合键 `${hostId}::${flow_id}` 独立归约，彻底隔离多台主机同名 flowId；
+ * 携带 `subagent_id` 的高频子流事件仅写入并通知 `nativeSubagentStreams` 分片，零父时间线重绘。
  */
 export function ingestAgentDeltaBatch(
   batch: AgentStreamDeltaPayload[],
   hostId: string = LOCAL_HOST_ID
 ): void {
   if (batch.length === 0) return;
-  const bySessionKey = new Map<string, AgentStreamDeltaPayload[]>();
+  const bySessionKey = new Map<string, { flowId: string; deltas: AgentStreamDeltaPayload[] }>();
   for (const d of batch) {
     if (!d.flow_id) continue;
     // 严格信任信封声明的 hostId，绝不解析或信任 d.flow_id 内部可能携带的 "::"
     const key = makeFlowSessionKey(hostId, d.flow_id);
-    const list = bySessionKey.get(key);
-    if (list) {
-      list.push(d);
+    const entry = bySessionKey.get(key);
+    if (entry) {
+      entry.deltas.push(d);
     } else {
-      bySessionKey.set(key, [d]);
+      bySessionKey.set(key, { flowId: d.flow_id, deltas: [d] });
     }
   }
 
-  for (const [sessionKey, flowBatch] of bySessionKey.entries()) {
-    const orchBatch = flowBatch.filter(isOrchestratorDelta);
-    const subBatch = flowBatch.filter((d) => !isOrchestratorDelta(d));
+  for (const [sessionKey, { flowId, deltas: flowBatch }] of bySessionKey.entries()) {
+    const childStreamById = new Map<string, AgentStreamDeltaPayload[]>();
+    const lifecycleBatch: AgentStreamDeltaPayload[] = [];
+    const parentBatch: AgentStreamDeltaPayload[] = [];
+
+    for (const d of flowBatch) {
+      if (isSubagentLifecycleDelta(d)) {
+        lifecycleBatch.push(d);
+        continue;
+      }
+      if (isNativeSubagentStreamDelta(d)) {
+        const sid = d.subagent_id!.trim();
+        const list = childStreamById.get(sid);
+        if (list) {
+          list.push(d);
+        } else {
+          childStreamById.set(sid, [d]);
+        }
+        continue;
+      }
+      parentBatch.push(d);
+    }
+
+    // 1. 高频原生子代理流仅更新对应分片并定向通知，绝不触发父会话 listenersByFlow
+    for (const [subId, childDeltas] of childStreamById.entries()) {
+      const nsKey = makeNativeSubagentKey(sessionKey, subId);
+      if (!nsKey) continue;
+      applyNativeChildDeltas(nsKey, childDeltas);
+    }
+
+    // 2. 仅生命周期汇总事件或主通道/旧版节点事件才进入父会话快照更新
+    if (lifecycleBatch.length === 0 && parentBatch.length === 0) {
+      continue;
+    }
+
+    const orchBatch = parentBatch.filter(isOrchestratorDelta);
+    const subBatch = parentBatch.filter((d) => !isOrchestratorDelta(d));
+    const migratedStreamKeys = new Set<string>();
 
     updateSnapshot(sessionKey, (cur) => {
       let nextOrch = cur.orchestratorLiveTurn;
       let nextSub = cur.subagentLiveTurns;
+      let nextNativeRuns = cur.nativeSubagentRuns;
 
+      if (lifecycleBatch.length > 0) {
+        nextNativeRuns = applyLifecycleBatchToRuns(
+          sessionKey,
+          flowId,
+          cur.nativeSubagentRuns,
+          lifecycleBatch,
+          migratedStreamKeys
+        );
+      }
       if (orchBatch.length > 0) {
         const allowCreate = cur.sending || cur.busy;
         nextOrch = applyOrchestratorDeltaBatch(cur.orchestratorLiveTurn, orchBatch, allowCreate);
@@ -275,15 +796,24 @@ export function ingestAgentDeltaBatch(
         nextSub = applySubagentDeltaBatchToMap(cur.subagentLiveTurns, subBatch);
       }
 
-      if (nextOrch === cur.orchestratorLiveTurn && nextSub === cur.subagentLiveTurns) {
+      if (
+        nextOrch === cur.orchestratorLiveTurn &&
+        nextSub === cur.subagentLiveTurns &&
+        nextNativeRuns === cur.nativeSubagentRuns
+      ) {
         return cur;
       }
       return {
         ...cur,
         orchestratorLiveTurn: nextOrch,
         subagentLiveTurns: nextSub,
+        nativeSubagentRuns: nextNativeRuns,
       };
     });
+
+    for (const nsKey of migratedStreamKeys) {
+      notifyNativeSubagent(nsKey);
+    }
   }
 }
 
@@ -771,6 +1301,7 @@ export function clearFlowSession(sessionKey: string): void {
       draftsByKey.delete(key);
     }
   }
+  clearNativeSubagentStreamsForFlow(resolved);
   notifyFlow(resolved);
 }
 
@@ -779,4 +1310,7 @@ export function resetFlowSessionStoreForTests(): void {
   sessions.clear();
   draftsByKey.clear();
   listenersByFlow.clear();
+  nativeSubagentStreams.clear();
+  nativeSubagentListeners.clear();
+  nativeSubagentOrphanResults.clear();
 }

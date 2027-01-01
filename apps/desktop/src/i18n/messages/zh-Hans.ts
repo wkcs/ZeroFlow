@@ -549,6 +549,52 @@ export const zhHans = {
   "prompts.name.BotRoomContext": "助手群聊协作上下文",
   "prompts.name.BotHeartbeat": "助手周期自检提示词",
   "prompts.name.BotEventTrigger": "助手事件触发提示词",
+
+  // 多运行时 v3：权限模式与动态选项
+  "runtime.permissionLabel": "权限模式",
+  "runtime.permissionDefault": "默认安全",
+  "runtime.permissionCycleHint": "切换权限模式 ({shortcut})",
+  "runtime.permissionFallbackTooltip": "当前运行时未提供原厂权限档位",
+  "runtime.permissionGuardTag": "ZeroFlow 物理锁",
+  "runtime.permissionEnforcementNative": "原厂",
+  "runtime.permissionEnforcementHook": "Hook 拦截",
+  "runtime.permissionEnforcementAcp": "回调审批",
+  "runtime.permissionEnforcementHybrid": "混合",
+  "runtime.pendingRestartNotice": "需重启当前进程后生效",
+  "runtime.applyOnNextTurnNotice": "将在下一轮对话生效",
+  "runtime.planModeLabel": "计划模式",
+  "runtime.defaultModeLabel": "执行模式",
+  "runtime.optionsLabel": "运行时选项",
+
+  // 多运行时 v3：实时权限审批与双段式停止
+  "permission.destructiveTag": "高危命令",
+  "permission.workspaceBoundsTag": "越界写入",
+  "permission.allowSession": "本会话允许",
+  "permission.allowOnce": "仅允许本次",
+  "permission.deny": "拒绝",
+  "permission.cancel": "取消",
+  "permission.feedbackPlaceholder": "补充说明或替代方案…",
+  "permission.sendFeedback": "拒绝并补充说明",
+  "permission.forceStop": "强制终止",
+  "permission.gracefulStop": "停止",
+  "permission.stoppingHint": "等待进程收口，可点击强制终止",
+  "permission.fromSubagent": "来自子代理 {title}",
+
+  // 多运行时 v3：原生子代理摘要与抽屉
+  "subagent.summaryActive": "{count} 个子代理运行中",
+  "subagent.summaryDone": "{count} 个子代理",
+  "subagent.drawerTitle": "子代理明细",
+  "subagent.stop": "停止子代理",
+  "subagent.openDetails": "查看明细",
+  "subagent.emptyTranscript": "暂无子代理明细",
+  "subagent.loadingTranscript": "加载明细…",
+  "subagent.toolCallsCount": "{count} 次工具调用",
+  "subagent.status.running": "运行中",
+  "subagent.status.waiting": "待审批",
+  "subagent.status.parked": "待命",
+  "subagent.status.completed": "已完成",
+  "subagent.status.failed": "已失败",
+  "subagent.status.stopped": "已停止",
 } as const;
 
 export type MessageKey = keyof typeof zhHans;

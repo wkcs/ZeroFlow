@@ -50,6 +50,7 @@ import type {
   FlowOverview,
   FlowRecord,
   FlowReplayReport,
+  FlowRuntimeOptionsResult,
   FsDirListing,
   FsFileContent,
   FsSearchHit,
@@ -78,6 +79,7 @@ import type {
   OpenRemoteWindow,
   PackageFileContent,
   PackageFileEntry,
+  PermissionReplyDecision,
   PlaybookExportRequest,
   PlaybookExportResult,
   PluginConfigView,
@@ -92,6 +94,7 @@ import type {
   RemoteTarget,
   RenderPluginUiInput,
   ResiliencePolicy,
+  RespondRuntimePermissionResult,
   RsiProposalRecord,
   RuntimeConfigInput,
   RuntimeCommandsResult,
@@ -114,10 +117,12 @@ import type {
   StudioCopilotResult,
   StudioCopilotSessionSnapshot,
   StudioCopilotSessionSummary,
+  SubagentRunRecord,
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
   UiSlotKind,
+  UpdateFlowRuntimeOptionsInput,
   UsageSettings,
   UsageStatusPayload,
   UsageSummaryPayload,
@@ -4370,7 +4375,11 @@ export const mockBackend = {
     state.transcripts = state.transcripts.filter((t) => t.flow_id !== flowId);
   },
 
-  interruptOrchestrator: async (_ws: string, flowId: string): Promise<string[]> => {
+  interruptOrchestrator: async (
+    _ws: string,
+    flowId: string,
+    _force?: boolean
+  ): Promise<string[]> => {
     const nodes = ensureNodesForFlow(flowId);
     const interrupted: string[] = [];
     for (const n of nodes) {
@@ -4387,6 +4396,61 @@ export const mockBackend = {
     }
     return interrupted;
   },
+
+  updateFlowRuntimeOptions: async (
+    input: UpdateFlowRuntimeOptionsInput
+  ): Promise<FlowRuntimeOptionsResult> => {
+    const flow = state.flows.find((f) => f.flow_id === input.flow_id);
+    const nextPermission =
+      input.clear_permission_mode || input.permission_mode === null
+        ? null
+        : input.permission_mode !== undefined
+          ? input.permission_mode
+          : (flow?.permission_mode ?? null);
+    const nextInteraction =
+      input.interaction_mode ?? (flow?.interaction_mode as "default" | "plan" | undefined) ?? "default";
+    const nextEffort =
+      input.clear_reasoning_effort || input.reasoning_effort === null
+        ? null
+        : input.reasoning_effort !== undefined
+          ? input.reasoning_effort
+          : (flow?.reasoning_effort ?? null);
+    if (flow) {
+      flow.permission_mode = nextPermission;
+      flow.interaction_mode = nextInteraction;
+      flow.reasoning_effort = nextEffort;
+      flow.updated_at = new Date().toISOString();
+    }
+    return {
+      flow_id: input.flow_id,
+      permission_mode: nextPermission,
+      interaction_mode: nextInteraction,
+      reasoning_effort: nextEffort,
+      outcome: "applied_live",
+    };
+  },
+
+  respondRuntimePermission: async (
+    _flowId: string,
+    approvalId: string,
+    decision: PermissionReplyDecision,
+    _feedback?: string | null
+  ): Promise<RespondRuntimePermissionResult> => ({
+    primary_approval_id: approvalId,
+    // 遵循铁律 1：即使本会话允许，外发决策亦降级为 allow_once
+    outbound_decision: decision === "allow_session" ? "allow_once" : decision,
+    recorded_grant_key: decision === "allow_session" ? "preview-grant" : null,
+    auto_approved_siblings: [],
+  }),
+
+  listSubagentRuns: async (_flowId: string): Promise<SubagentRunRecord[]> => [],
+
+  getSubagentTranscript: async (
+    _flowId: string,
+    _subagentId: string
+  ): Promise<TranscriptItemRecord[]> => [],
+
+  stopSubagent: async (_flowId: string, _subagentId: string): Promise<void> => {},
 
   revertOrchestratorTurn: async (_ws: string, flowId: string, transcriptItemId: number): Promise<number> => {
     const isRuntimeSwitchItem = (t: TranscriptItemRecord): boolean => {

@@ -658,7 +658,7 @@ export function formatWorkSummaryZh(entries: WorkEntryItem[]): string {
 
   for (const e of entries) {
     if (e.kind === "thinking" || e.kind === "text" || e.kind === "system") continue;
-    if (e.kind === "child_node") {
+    if (e.kind === "child_node" || e.kind === "subagent") {
       dispatches += 1;
       continue;
     }
@@ -707,7 +707,11 @@ function summarizeWork(entries: WorkEntryItem[], warnings: string[]): WorkSummar
     return true;
   });
   const hasProcessSteps = meaningful.some(
-    (e) => e.kind === "thinking" || e.kind === "tool" || e.kind === "child_node"
+    (e) =>
+      e.kind === "thinking" ||
+      e.kind === "tool" ||
+      e.kind === "child_node" ||
+      e.kind === "subagent"
   );
   const isSystemOnly =
     meaningful.length > 0 && meaningful.every((e) => e.kind === "system");

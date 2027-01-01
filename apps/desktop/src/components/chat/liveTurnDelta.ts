@@ -232,6 +232,23 @@ export function isOrchestratorDelta(d: AgentStreamDeltaPayload): boolean {
   return d.channel === "orchestrator" || d.node_key === "_orchestrator";
 }
 
+/** 判断是否为携带 `subagent_id` 的高频原生子代理明细流事件（仅路由至子分片，绝不唤醒父时间线）。 */
+export function isNativeSubagentStreamDelta(d: AgentStreamDeltaPayload): boolean {
+  const sid = d.subagent_id?.trim();
+  if (!sid) return false;
+  return (
+    d.role === "thinking" ||
+    d.role === "assistant" ||
+    d.role === "tool_call" ||
+    d.role === "tool_result"
+  );
+}
+
+/** 判断是否为原生子代理生命周期汇总事件（用于更新父会话 `nativeSubagentRuns` 摘要及合并临时 ID）。 */
+export function isSubagentLifecycleDelta(d: AgentStreamDeltaPayload): boolean {
+  return d.role === "subagent_lifecycle";
+}
+
 /**
  * 按批次归约总编排 delta：`turn_end` 会结束当前流式回合；
  * 在尚未建立回合且不允许从子节点状态创建时，丢弃孤立的 child_node 事件。

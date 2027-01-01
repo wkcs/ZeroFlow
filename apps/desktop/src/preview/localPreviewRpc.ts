@@ -26,6 +26,7 @@ import {
   SwitchBundleProfileInput,
   NodeOverrideInput,
   NotificationChannelInput,
+  PermissionReplyDecision,
   PlaybookExportRequest,
   RenderPluginUiInput,
   ResiliencePolicy,
@@ -35,6 +36,7 @@ import {
   SharedMcpInput,
   TimeTravelForkRequest,
   UiSlotKind,
+  UpdateFlowRuntimeOptionsInput,
   UsageSettings,
   UsageSummaryQuery,
   BatchWorktreeRemoveItem,
@@ -115,7 +117,36 @@ export const localPreviewRpcDelegate: LocalRpcDelegate = async (method, params) 
     case "interrupt_orchestrator":
       return mockBackend.interruptOrchestrator(
         String(params.workspace_id ?? ""),
-        String(params.flow_id ?? "")
+        String(params.flow_id ?? ""),
+        Boolean(params.force)
+      );
+    case "update_flow_runtime_options": {
+      const target =
+        typeof params.flow_id !== "string" &&
+        params.input &&
+        typeof params.input === "object"
+          ? (params.input as UpdateFlowRuntimeOptionsInput)
+          : (params as unknown as UpdateFlowRuntimeOptionsInput);
+      return mockBackend.updateFlowRuntimeOptions(target);
+    }
+    case "respond_runtime_permission":
+      return mockBackend.respondRuntimePermission(
+        String(params.flow_id ?? ""),
+        String(params.approval_id ?? ""),
+        params.decision as PermissionReplyDecision,
+        typeof params.feedback === "string" ? params.feedback : null
+      );
+    case "list_subagent_runs":
+      return mockBackend.listSubagentRuns(String(params.flow_id ?? ""));
+    case "get_subagent_transcript":
+      return mockBackend.getSubagentTranscript(
+        String(params.flow_id ?? ""),
+        String(params.subagent_id ?? "")
+      );
+    case "stop_subagent":
+      return mockBackend.stopSubagent(
+        String(params.flow_id ?? ""),
+        String(params.subagent_id ?? "")
       );
     case "list_transcripts":
       return mockBackend.listTranscripts(

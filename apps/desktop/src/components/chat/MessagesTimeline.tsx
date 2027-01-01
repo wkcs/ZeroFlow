@@ -858,6 +858,9 @@ function buildChronologicalSegments(entries: WorkEntryItem[]): TimelineSegment[]
       segments.push({ kind: "text", key: entry.id, entry });
     } else if (entry.kind === "system") {
       segments.push({ kind: "system", key: entry.id, entry });
+    } else if (entry.kind === "subagent") {
+      // 原生子代理引用行由 Task 13 专属组件渲染，此处跳过以免误入工具调用行
+      continue;
     } else {
       const last = segments[segments.length - 1];
       if (last && last.kind === "steps") {

@@ -57,6 +57,7 @@ export const SHORTCUTS = {
   agentSave: { key: "s", label: "S", mod: true },
   skillSave: { key: "s", label: "S", mod: true },
   mcpSave: { key: "s", label: "S", mod: true },
+  cyclePermissionMode: { key: "tab", label: "Tab", shift: true },
 } as const satisfies Record<string, ShortcutDef>;
 
 export type ShortcutId = keyof typeof SHORTCUTS;
@@ -143,7 +144,18 @@ export function formatModCombo(
 export function formatShortcut(id: ShortcutId, os: PlatformOS = getPlatformOS()): string {
   const def: ShortcutDef = SHORTCUTS[id];
   if (!def.mod) {
-    return isMacOS(os) ? macKeySymbol(def.label) : def.label;
+    if (isMacOS(os)) {
+      const parts: string[] = [];
+      if (def.alt) parts.push("⌥");
+      if (def.shift) parts.push("⇧");
+      parts.push(macKeySymbol(def.label));
+      return parts.join(" ");
+    }
+    const parts: string[] = [];
+    if (def.alt) parts.push("Alt");
+    if (def.shift) parts.push("Shift");
+    parts.push(def.label);
+    return parts.join("+");
   }
   return formatModCombo(def.label, { shift: def.shift, alt: def.alt }, os);
 }
