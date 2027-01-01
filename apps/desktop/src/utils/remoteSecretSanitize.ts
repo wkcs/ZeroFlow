@@ -817,7 +817,17 @@ export function detectPlaintextSecretsInYaml(yamlText: string): string[] {
   const lines = yamlText.split(/\r?\n/);
 
   let inPemBlock = false;
-  let pendingSecretBlock: { key: string; baseIndent: number; allowSubKeys: boolean } | null = null;
+  let pendingSecretBlock: {
+    key: string;
+    baseIndent: number;
+    allowSubKeys: boolean;
+    activeSubKey: {
+      key: string;
+      indent: number;
+      isSecret: boolean;
+      isBlockScalar: boolean;
+    } | null;
+  } | null = null;
 
   for (let i = 0; i < lines.length; i += 1) {
     const lineNo = i + 1;
@@ -867,11 +877,67 @@ export function detectPlaintextSecretsInYaml(yamlText: string): string[] {
         continue;
       }
 
-      // 空值后缩进子块：按结构化对象/列表规则校验（放行 mode/events/- flow.completed 等）
+      // 缩进回退至最近子键同级或更外层时清空子键上下文
+      if (pendingSecretBlock.activeSubKey && indent <= pendingSecretBlock.activeSubKey.indent) {
+        pendingSecretBlock.activeSubKey = null;
+      }
+
+      // 若当前正处于某个子键的块标量文本内部（如 `webhook:\n  description: |\n    send workflow event`）
+      if (
+        pendingSecretBlock.activeSubKey?.isBlockScalar &&
+        indent > pendingSecretBlock.activeSubKey.indent
+      ) {
+        checkDirectLineSecretFeatures(strippedLine, lineNo, findings);
+        scanInlineKeyValues(strippedLine, lineNo, findings);
+        if (
+          pendingSecretBlock.activeSubKey.isSecret &&
+          strippedLine &&
+          !isSafeSecretFieldValue(strippedLine)
+        ) {
+          findings.add(
+            `第 ${lineNo} 行：${pendingSecretBlock.key}.${pendingSecretBlock.activeSubKey.key} 多行值包含疑似明文内容`
+          );
+        }
+        continue;
+      }
+
+      // 空值后缩进子块：按结构化对象/列表规则校验
       if (strippedLine.startsWith("- ")) {
         const listVal = stripYamlInlineComment(strippedLine.slice(2)).trim();
         checkDirectLineSecretFeatures(listVal, lineNo, findings);
         scanInlineKeyValues(listVal, lineNo, findings);
+        const listKv = listVal.match(
+          /^(?:"([^"]+)"|'([^']+)'|([A-Za-z_][A-Za-z0-9_.\-]*))\s*:\s*(.*)$/
+        );
+        if (listKv) {
+          const itemKey = listKv[1] ?? listKv[2] ?? listKv[3] ?? "";
+          const itemVal = stripYamlInlineComment(listKv[4] ?? "");
+          const itemIsSecret = isSecretKey(itemKey);
+          pendingSecretBlock.activeSubKey = {
+            key: itemKey,
+            indent,
+            isSecret: itemIsSecret,
+            isBlockScalar: isYamlBlockScalarIndicator(itemVal),
+          };
+          if (
+            itemIsSecret &&
+            itemVal &&
+            !isYamlBlockScalarIndicator(itemVal) &&
+            !(itemVal.startsWith("{") && itemVal.endsWith("}")) &&
+            !isSafeSecretFieldValue(itemVal)
+          ) {
+            findings.add(`第 ${lineNo} 行：${pendingSecretBlock.key}.${itemKey} 包含明文值`);
+          }
+        } else {
+          // 纯标量列表项：直接挂在敏感父键或敏感子键下时严格拦截，仅在非敏感子键（如 events）下放行普通枚举
+          const subCtx = pendingSecretBlock.activeSubKey;
+          if ((!subCtx || subCtx.isSecret) && listVal && !isSafeSecretFieldValue(listVal)) {
+            const label = subCtx
+              ? `${pendingSecretBlock.key}.${subCtx.key}`
+              : pendingSecretBlock.key;
+            findings.add(`第 ${lineNo} 行：${label} 列表项包含明文值`);
+          }
+        }
         continue;
       }
       const subKv = strippedLine.match(
@@ -880,10 +946,17 @@ export function detectPlaintextSecretsInYaml(yamlText: string): string[] {
       if (subKv) {
         const subKey = subKv[1] ?? subKv[2] ?? subKv[3] ?? "";
         const subVal = stripYamlInlineComment(subKv[4] ?? "");
+        const subIsSecret = isSecretKey(subKey);
         checkDirectLineSecretFeatures(strippedLine, lineNo, findings);
         scanInlineKeyValues(strippedLine, lineNo, findings);
+        pendingSecretBlock.activeSubKey = {
+          key: subKey,
+          indent,
+          isSecret: subIsSecret,
+          isBlockScalar: isYamlBlockScalarIndicator(subVal),
+        };
         if (
-          isSecretKey(subKey) &&
+          subIsSecret &&
           subVal &&
           !isYamlBlockScalarIndicator(subVal) &&
           !(subVal.startsWith("{") && subVal.endsWith("}")) &&
@@ -920,6 +993,7 @@ export function detectPlaintextSecretsInYaml(yamlText: string): string[] {
             key,
             baseIndent: indent,
             allowSubKeys: !val,
+            activeSubKey: null,
           };
           continue;
         }
