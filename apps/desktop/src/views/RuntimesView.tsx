@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   Check,
@@ -10,6 +10,10 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, isTauriEnv } from "../api";
+import {
+  HostScopeBar,
+  RemoteHostOfflineState,
+} from "../components/remote/HostScopeBar";
 import { RemotePathPickerModal } from "../components/remote/RemotePathPickerModal";
 import {
   Badge,
@@ -28,8 +32,16 @@ import {
   Switch,
   toast,
 } from "../components/ui";
+import {
+  LOCAL_HOST_ID,
+  makeDisconnectedHostStatus,
+  refreshHostRuntimes,
+  setHostRuntimesCache,
+  useHostStore,
+} from "../stores/hostStore";
 import type {
   HookCapabilities,
+  HostId,
   RuntimeCapability,
   RuntimeConfigInput,
   RuntimeStatus,
@@ -41,6 +53,10 @@ interface Props {
   onUpdated: (next: RuntimeView[]) => void;
   isRemote?: boolean;
   remoteLabel?: string | null;
+  /** 可选：受控作用域主机 ID（缺省时由页内 `HostScopeBar` 自主管理）。 */
+  hostId?: HostId;
+  /** 可选：受控作用域主机变更回调。 */
+  onHostChange?: (hostId: HostId) => void;
 }
 
 const STATUS_META: Record<
@@ -78,7 +94,34 @@ const HOOK_CAPABILITY_ITEMS: ReadonlyArray<{
   { key: "post_tool_use", label: "PostTool" },
 ];
 
-export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remoteLabel }: Props) {
+export function RuntimesView({
+  runtimeConfigs,
+  onUpdated,
+  isRemote = false,
+  remoteLabel,
+  hostId: controlledHostId,
+  onHostChange,
+}: Props) {
+  const { hosts, statuses, runtimeConfigsByHost } = useHostStore();
+  const [innerHostId, setInnerHostId] = useState<HostId>(LOCAL_HOST_ID);
+  const activeHostId = controlledHostId ?? innerHostId;
+  const isLocalScope = activeHostId === LOCAL_HOST_ID;
+  const activeHost = !isLocalScope ? hosts.find((h) => h.id === activeHostId) ?? null : null;
+  const activeHostStatus = !isLocalScope
+    ? statuses[activeHostId] ?? makeDisconnectedHostStatus(activeHostId)
+    : null;
+  const isTargetOffline = Boolean(!isLocalScope && activeHostStatus?.phase !== "connected");
+  const isRemoteScope = isRemote || !isLocalScope;
+  const effectiveRemoteLabel = !isLocalScope
+    ? activeHost?.name ?? activeHostId
+    : remoteLabel;
+
+  const [remoteRuntimes, setRemoteRuntimes] = useState<RuntimeView[]>([]);
+  const [remoteLoading, setRemoteLoading] = useState(false);
+  const hostReqSeqRef = useRef(0);
+
+  const activeRuntimeConfigs = isLocalScope ? runtimeConfigs : remoteRuntimes;
+
   const [selectedId, setSelectedId] = useState<string>(
     runtimeConfigs[0]?.runtime_id ?? ""
   );
@@ -95,8 +138,67 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
   const [extraArgsText, setExtraArgsText] = useState("");
   const [envPairs, setEnvPairs] = useState<Array<{ key: string; value: string }>>([]);
 
+  const handleSelectHost = useCallback(
+    (nextHostId: HostId) => {
+      if (controlledHostId === undefined) {
+        setInnerHostId(nextHostId);
+      }
+      onHostChange?.(nextHostId);
+      setRemoteBinPickerOpen(false);
+    },
+    [controlledHostId, onHostChange]
+  );
+
+  // 更新当前作用域主机运行时列表（本机同步上层回调，远端同步 HostStore 缓存）
+  const applyRuntimesUpdate = useCallback(
+    (targetHostId: HostId, next: RuntimeView[]) => {
+      if (targetHostId === LOCAL_HOST_ID) {
+        onUpdated(next);
+        return;
+      }
+      setHostRuntimesCache(targetHostId, next);
+      if (activeHostId === targetHostId) {
+        setRemoteRuntimes(next);
+      }
+    },
+    [activeHostId, onUpdated]
+  );
+
+  // 切换至远端主机或主机上线后拉取对应主机的运行时配置（严格防竞态与离线隔离）
+  useEffect(() => {
+    const seq = ++hostReqSeqRef.current;
+    if (isLocalScope) {
+      setRemoteLoading(false);
+      return;
+    }
+    if (isTargetOffline) {
+      setRemoteRuntimes([]);
+      setRemoteLoading(false);
+      return;
+    }
+    // 仅回显目标主机自己的缓存，绝不残留上一台主机数据
+    setRemoteRuntimes(runtimeConfigsByHost[activeHostId] ?? []);
+    setRemoteLoading(true);
+    void refreshHostRuntimes(activeHostId)
+      .then((list) => {
+        if (seq !== hostReqSeqRef.current) return;
+        setRemoteRuntimes(list);
+      })
+      .catch((e) => {
+        if (seq !== hostReqSeqRef.current) return;
+        toast.err(`读取远端运行时失败：${String(e)}`);
+      })
+      .finally(() => {
+        if (seq === hostReqSeqRef.current) {
+          setRemoteLoading(false);
+        }
+      });
+  }, [activeHostId, isLocalScope, isTargetOffline]);
+
   const selected =
-    runtimeConfigs.find((r) => r.runtime_id === selectedId) ?? runtimeConfigs[0] ?? null;
+    activeRuntimeConfigs.find((r) => r.runtime_id === selectedId) ??
+    activeRuntimeConfigs[0] ??
+    null;
 
   useEffect(() => {
     if (!selected) return;
@@ -108,6 +210,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
     setExtraArgsText(selected.extra_args.join(" "));
     setEnvPairs(Object.entries(selected.env).map(([key, value]) => ({ key, value })));
   }, [
+    activeHostId,
     selected?.runtime_id,
     selected?.last_scanned_at,
     selected?.default_model,
@@ -141,12 +244,15 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
   };
 
   const handleScanAll = async () => {
+    const targetHostId = activeHostId;
+    const seq = hostReqSeqRef.current;
     setScanningAll(true);
     try {
-      const list = await api.scanLocalRuntimes();
-      onUpdated(list);
+      const list = await api.forHost(targetHostId).scanRuntimes();
+      if (targetHostId !== LOCAL_HOST_ID && seq !== hostReqSeqRef.current) return;
+      applyRuntimesUpdate(targetHostId, list);
       const ready = list.filter((r) => r.status === "ready").length;
-      toast.ok(`${isRemote ? "远端" : "本机"}支持 ${list.length} 个运行时，${ready} 个就绪`);
+      toast.ok(`${targetHostId !== LOCAL_HOST_ID || isRemote ? "远端" : "本机"}支持 ${list.length} 个运行时，${ready} 个就绪`);
     } catch (e) {
       toast.err(String(e));
     } finally {
@@ -156,10 +262,15 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
 
   // 单卡片刷新：只重扫指定运行时，更新其模型列表与就绪状态
   const handleScanOne = async (rt: RuntimeView) => {
+    const targetHostId = activeHostId;
+    const baseList = activeRuntimeConfigs;
     setScanningId(rt.runtime_id);
     try {
-      const updated = await api.scanRuntime(rt.runtime_id);
-      onUpdated(runtimeConfigs.map((r) => (r.runtime_id === updated.runtime_id ? updated : r)));
+      const updated = await api.forHost(targetHostId).scanRuntime(rt.runtime_id);
+      applyRuntimesUpdate(
+        targetHostId,
+        baseList.map((r) => (r.runtime_id === updated.runtime_id ? updated : r))
+      );
       toast.ok(`已刷新 ${updated.display_name}，发现 ${updated.scan?.models.length ?? 0} 个模型`);
     } catch (e) {
       toast.err(String(e));
@@ -169,17 +280,21 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
   };
 
   const handleToggleRuntime = async (rt: RuntimeView) => {
+    const targetHostId = activeHostId;
+    const baseList = activeRuntimeConfigs;
     const nextEnabled = !rt.enabled;
     setTogglingId(rt.runtime_id);
     // 乐观更新：开关立即翻转到目标状态，扫描期间由刷新按钮转圈提示
-    onUpdated(
-      runtimeConfigs.map((r) =>
+    applyRuntimesUpdate(
+      targetHostId,
+      baseList.map((r) =>
         r.runtime_id === rt.runtime_id ? { ...r, enabled: nextEnabled } : r
       )
     );
     if (nextEnabled) setScanningId(rt.runtime_id);
     try {
-      let updated = await api.saveRuntimeConfig({
+      const hostApi = api.forHost(targetHostId);
+      let updated = await hostApi.saveRuntimeConfig({
         runtime_id: rt.runtime_id,
         display_name: rt.display_name,
         enabled: nextEnabled,
@@ -194,13 +309,16 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
       let scanError: string | null = null;
       if (nextEnabled) {
         try {
-          updated = await api.scanRuntime(updated.runtime_id);
+          updated = await hostApi.scanRuntime(updated.runtime_id);
         } catch (e) {
           scanError = String(e);
         }
       }
-      onUpdated(runtimeConfigs.map((r) => (r.runtime_id === updated.runtime_id ? updated : r)));
-      if (selected?.runtime_id === updated.runtime_id) {
+      applyRuntimesUpdate(
+        targetHostId,
+        baseList.map((r) => (r.runtime_id === updated.runtime_id ? updated : r))
+      );
+      if (selected?.runtime_id === updated.runtime_id && activeHostId === targetHostId) {
         setEnabled(updated.enabled);
       }
       if (scanError) {
@@ -212,8 +330,9 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
       }
     } catch (e) {
       // 保存失败时回滚乐观更新，恢复开关原状态
-      onUpdated(
-        runtimeConfigs.map((r) =>
+      applyRuntimesUpdate(
+        targetHostId,
+        baseList.map((r) =>
           r.runtime_id === rt.runtime_id ? { ...r, enabled: rt.enabled } : r
         )
       );
@@ -227,10 +346,15 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
   const handleSave = async (rescan: boolean) => {
     const input = buildInput(rescan);
     if (!input) return;
+    const targetHostId = activeHostId;
+    const baseList = activeRuntimeConfigs;
     setSaving(true);
     try {
-      const updated = await api.saveRuntimeConfig(input);
-      onUpdated(runtimeConfigs.map((r) => (r.runtime_id === updated.runtime_id ? updated : r)));
+      const updated = await api.forHost(targetHostId).saveRuntimeConfig(input);
+      applyRuntimesUpdate(
+        targetHostId,
+        baseList.map((r) => (r.runtime_id === updated.runtime_id ? updated : r))
+      );
       toast.ok(`已保存 ${updated.display_name}`);
     } catch (e) {
       toast.err(String(e));
@@ -246,34 +370,46 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
+      <HostScopeBar
+        selectedHostId={activeHostId}
+        onSelectHost={handleSelectHost}
+      />
+
+      {isTargetOffline ? (
+        <Panel>
+          <PanelBody>
+            <RemoteHostOfflineState hostId={activeHostId} resourceLabel="运行时配置" />
+          </PanelBody>
+        </Panel>
+      ) : (
       <div className="zf-config-split">
         <Panel>
           <PanelHeader
-            title={isRemote ? "远端运行时" : "可用运行时"}
+            title={isRemoteScope ? "远端运行时" : "可用运行时"}
             icon={<Cpu size={14} strokeWidth={1.5} />}
             actions={
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={scanningAll || scanningId !== null}
+                disabled={scanningAll || scanningId !== null || remoteLoading}
                 onClick={() => void handleScanAll()}
               >
-                <RefreshCw size={13} strokeWidth={1.5} className={scanningAll ? "zf-spin" : ""} />
-                {scanningAll ? "扫描中..." : "扫描"}
+                <RefreshCw size={13} strokeWidth={1.5} className={scanningAll || remoteLoading ? "zf-spin" : ""} />
+                {scanningAll ? "扫描中..." : remoteLoading ? "加载中…" : "扫描"}
               </Button>
             }
           />
           <PanelBody>
-            {runtimeConfigs.length === 0 ? (
+            {activeRuntimeConfigs.length === 0 ? (
               <EmptyState
                 icon={<Cpu size={18} strokeWidth={1.5} />}
-                title="未检测到可用运行时"
+                title={remoteLoading ? "正在读取远端运行时…" : "未检测到可用运行时"}
                 description="支持 Claude Code、Codex、OpenCode、Antigravity、Qoder、CodeBuddy、Pi、Grok Build 与 DeepSeek Harness (dsh)。"
                 action={
                   <Button
                     variant="primary"
                     size="md"
-                    disabled={scanningAll || scanningId !== null}
+                    disabled={scanningAll || scanningId !== null || remoteLoading}
                     onClick={() => void handleScanAll()}
                   >
                     <RefreshCw size={14} strokeWidth={1.5} className={scanningAll ? "zf-spin" : ""} />{" "}
@@ -282,7 +418,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                 }
               />
             ) : (
-              runtimeConfigs.map((rt) => {
+              activeRuntimeConfigs.map((rt) => {
                 const meta = STATUS_META[rt.status] ?? STATUS_META.offline;
                 const isSelected = selected?.runtime_id === rt.runtime_id;
                 const modelCount = rt.scan?.models.length ?? 0;
@@ -507,7 +643,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                       variant="secondary"
                       size="md"
                       onClick={async () => {
-                        if (isRemote) {
+                        if (isRemoteScope) {
                           setRemoteBinPickerOpen(true);
                           return;
                         }
@@ -724,14 +860,16 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
           )}
         </Panel>
       </div>
+      )}
 
-      {isRemote && (
+      {isRemoteScope && !isTargetOffline && (
         <RemotePathPickerModal
           open={remoteBinPickerOpen}
           onClose={() => setRemoteBinPickerOpen(false)}
           mode="file"
           title="选择远端运行时可执行文件"
-          hostLabel={remoteLabel ?? undefined}
+          hostLabel={effectiveRemoteLabel ?? undefined}
+          hostId={!isLocalScope ? activeHostId : undefined}
           onSelect={(picked) => setBinaryPath(picked)}
         />
       )}

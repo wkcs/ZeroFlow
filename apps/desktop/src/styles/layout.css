@@ -12908,3 +12908,435 @@
   font-size: var(--zf-text-xs);
   color: var(--zf-text-faint);
 }
+
+/* ==========================================================================
+   多机远程与主机管理中心（RemoteSettingsPane）与页内 HostScopeBar
+   全部引用三层 Design Tokens，严禁硬编码色值与阴影
+   ========================================================================== */
+.zf-host-scope-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.zf-host-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: var(--zf-radius-lg);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-subtle);
+}
+
+.zf-host-scope-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.zf-host-scope-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-host-scope-pill:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-host-scope-pill.is-active {
+  background: var(--zf-bg-active);
+  border-color: var(--zf-border-default);
+  color: var(--zf-text-primary);
+}
+
+.zf-host-scope-pill.is-offline {
+  color: var(--zf-text-muted);
+}
+
+.zf-host-scope-pill:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: -1px;
+}
+
+.zf-host-scope-name {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-host-scope-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--zf-radius-pill);
+  flex-shrink: 0;
+  background: var(--zf-text-faint);
+}
+
+.zf-host-scope-dot.is-ok {
+  background: var(--zf-ok);
+}
+
+.zf-host-scope-dot.is-info {
+  background: var(--zf-info);
+}
+
+.zf-host-scope-dot.is-warn {
+  background: var(--zf-warn);
+}
+
+.zf-host-scope-dot.is-err {
+  background: var(--zf-err);
+}
+
+.zf-host-scope-dot.is-neutral {
+  background: var(--zf-text-faint);
+}
+
+.zf-host-scope-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zf-host-copy-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--zf-text-xs);
+  line-height: 1.5;
+}
+
+.zf-remote-settings-pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zf-gap);
+  flex-shrink: 0;
+}
+
+.zf-remote-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.zf-remote-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.zf-remote-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.zf-remote-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.zf-remote-item-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.zf-remote-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.zf-remote-item-error {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-err-fg);
+  line-height: 1.4;
+}
+
+.zf-remote-upgrade-chip {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-info-border);
+  background: var(--zf-info-soft);
+  color: var(--zf-info-fg);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: opacity var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-remote-upgrade-chip:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.zf-remote-upgrade-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.zf-remote-upgrade-chip:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: 1px;
+}
+
+.zf-remote-discovery {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-remote-discovery-toggle {
+  width: fit-content;
+  padding: 4px 8px 4px 4px;
+  border: none;
+  border-radius: var(--zf-radius-sm);
+  background: transparent;
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-remote-discovery-toggle:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-remote-discovery-toggle:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: -1px;
+}
+
+.zf-remote-discovery-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.zf-remote-muted-line {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+  line-height: 1.5;
+}
+
+.zf-remote-access-config {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--zf-radius-lg);
+  background: var(--zf-bg-subtle);
+  border: 1px solid var(--zf-border-subtle);
+}
+
+.zf-remote-config-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.zf-remote-fingerprint {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-remote-pairing-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border-default);
+}
+
+.zf-remote-pairing-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.zf-remote-pairing-code-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.zf-remote-pairing-label {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-remote-pairing-code {
+  font-size: var(--zf-text-lg);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+  letter-spacing: 0.08em;
+}
+
+.zf-remote-pairing-uri-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.zf-remote-pairing-uri-row > :first-child {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.zf-remote-pairing-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-remote-devices-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-remote-section-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  color: var(--zf-text-secondary);
+}
+
+.zf-remote-danger-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-remote-modal-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.zf-remote-daemon-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.zf-remote-daemon-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.zf-remote-stat-well {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-subtle);
+}
+
+.zf-remote-stat-label {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-remote-stat-value {
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+}
+
+.zf-remote-log-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.zf-remote-log-view {
+  margin: 0;
+  padding: 12px;
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-inset);
+  border: 1px solid var(--zf-border-subtle);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  line-height: 1.6;
+  max-height: 300px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.zf-remote-confirm-text {
+  margin: 0;
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-secondary);
+  line-height: 1.6;
+}
+
+@media (max-width: 720px) {
+  .zf-remote-daemon-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

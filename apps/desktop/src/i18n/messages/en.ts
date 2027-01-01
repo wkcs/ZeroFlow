@@ -162,6 +162,7 @@ export const en = {
   "settings.tabRuntimes": "Runtimes",
   "settings.tabPrompts": "Prompts",
   "settings.tabExtensions": "Extensions",
+  "settings.tabRemote": "Remote & Hosts",
   "settings.tabAgents": "Agents",
   "settings.tabSkills": "Skills",
   "settings.tabMcps": "MCP",

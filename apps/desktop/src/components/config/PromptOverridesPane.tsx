@@ -1,7 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Eye, FileCode2, RefreshCw, RotateCcw, Save, Search, Workflow } from "lucide-react";
 import { api } from "../../api";
 import { useI18n, type MessageKey } from "../../i18n";
+import {
+  LOCAL_HOST_ID,
+  makeDisconnectedHostStatus,
+  useHostStore,
+} from "../../stores/hostStore";
+import {
+  HostScopeBar,
+  RemoteHostOfflineState,
+} from "../remote/HostScopeBar";
 import {
   Badge,
   Button,
@@ -18,7 +27,7 @@ import {
   toast,
 } from "../ui";
 import { ResizableConfigSplit } from "./ResizableConfigSplit";
-import type { PromptTemplateItem } from "../../types";
+import type { HostId, PromptTemplateItem } from "../../types";
 
 /** 全部内置系统提示词模板 key 与 i18n 词条键映射。 */
 const PROMPT_NAME_KEYS: Record<string, MessageKey> = {
@@ -53,8 +62,28 @@ const SOURCE_LABEL_KEYS: Record<string, MessageKey> = {
 
 type PromptCategoryTab = "workflow" | "bot";
 
-export function PromptOverridesPane() {
+export interface PromptOverridesPaneProps {
+  /** 可选：外部受控作用域主机 ID。 */
+  hostId?: HostId;
+  /** 可选：作用域主机切换回调。 */
+  onHostChange?: (hostId: HostId) => void;
+}
+
+export function PromptOverridesPane({
+  hostId: controlledHostId,
+  onHostChange,
+}: PromptOverridesPaneProps = {}) {
   const { t } = useI18n();
+  const { statuses } = useHostStore();
+  const [innerHostId, setInnerHostId] = useState<HostId>(LOCAL_HOST_ID);
+  const activeHostId = controlledHostId ?? innerHostId;
+  const isLocalScope = activeHostId === LOCAL_HOST_ID;
+  const activeHostStatus = !isLocalScope
+    ? statuses[activeHostId] ?? makeDisconnectedHostStatus(activeHostId)
+    : null;
+  const isTargetOffline = Boolean(!isLocalScope && activeHostStatus?.phase !== "connected");
+  const reqSeqRef = useRef(0);
+
   const [items, setItems] = useState<PromptTemplateItem[]>([]);
   const [activeTab, setActiveTab] = useState<PromptCategoryTab>("workflow");
   const [query, setQuery] = useState("");
@@ -65,6 +94,18 @@ export function PromptOverridesPane() {
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+
+  const handleSelectHost = useCallback(
+    (nextHostId: HostId) => {
+      if (controlledHostId === undefined) {
+        setInnerHostId(nextHostId);
+      }
+      onHostChange?.(nextHostId);
+      setShowBuiltin(false);
+      setValidationError(null);
+    },
+    [controlledHostId, onHostChange]
+  );
 
   // 根据当前界面语言解析模板友好显示名称，未知模板回退原始 key
   const resolveTemplateTitle = useCallback(
@@ -84,9 +125,19 @@ export function PromptOverridesPane() {
   );
 
   const loadTemplates = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
+    if (isTargetOffline) {
+      setItems([]);
+      setSelectedRel("");
+      setDraft("");
+      setValidationError(null);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
-      const list = await api.listPromptTemplates();
+      const list = await api.forHost(activeHostId).listPromptTemplates();
+      if (seq !== reqSeqRef.current) return;
       setItems(list);
       setSelectedRel((prev) => {
         const picked = list.find((item) => item.rel_path === prev) ?? list[0];
@@ -95,16 +146,24 @@ export function PromptOverridesPane() {
           setValidationError(null);
           return picked.rel_path;
         }
+        setDraft("");
         return "";
       });
     } catch (e) {
+      if (seq !== reqSeqRef.current) return;
       toast.err(t("prompts.loadFailed", { error: String(e) }));
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [t]);
+  }, [activeHostId, isTargetOffline, t]);
 
   useEffect(() => {
+    setItems([]);
+    setSelectedRel("");
+    setDraft("");
+    setValidationError(null);
     void loadTemplates();
   }, [loadTemplates]);
 
@@ -165,44 +224,71 @@ export function PromptOverridesPane() {
   );
 
   const handleSave = useCallback(async () => {
-    if (!selected) return;
+    if (!selected || isTargetOffline) return;
+    const targetHostId = activeHostId;
+    const seq = reqSeqRef.current;
     setSaving(true);
     setValidationError(null);
     try {
-      const updated = await api.savePromptTemplateOverride(selected.rel_path, draft);
+      const updated = await api
+        .forHost(targetHostId)
+        .savePromptTemplateOverride(selected.rel_path, draft);
+      if (seq !== reqSeqRef.current) return;
       setItems((prev) => prev.map((item) => (item.rel_path === updated.rel_path ? updated : item)));
       setDraft(updated.active_content);
       toast.ok(t("prompts.savedToast", { name: resolveTemplateTitle(updated.key) }));
     } catch (e) {
+      if (seq !== reqSeqRef.current) return;
       const msg = String(e);
       setValidationError(msg);
       toast.err(t("prompts.saveFailed", { error: msg }));
     } finally {
       setSaving(false);
     }
-  }, [selected, draft, resolveTemplateTitle, t]);
+  }, [activeHostId, isTargetOffline, selected, draft, resolveTemplateTitle, t]);
 
   const handleReset = useCallback(async () => {
-    if (!selected) return;
+    if (!selected || isTargetOffline) return;
+    const targetHostId = activeHostId;
+    const seq = reqSeqRef.current;
     setResetting(true);
     setValidationError(null);
     try {
-      const updated = await api.resetPromptTemplateOverride(selected.rel_path);
+      const updated = await api
+        .forHost(targetHostId)
+        .resetPromptTemplateOverride(selected.rel_path);
+      if (seq !== reqSeqRef.current) return;
       setItems((prev) => prev.map((item) => (item.rel_path === updated.rel_path ? updated : item)));
       setDraft(updated.active_content);
       toast.ok(t("prompts.resetToast", { name: resolveTemplateTitle(updated.key) }));
     } catch (e) {
+      if (seq !== reqSeqRef.current) return;
       toast.err(t("prompts.resetFailed", { error: String(e) }));
     } finally {
       setResetting(false);
     }
-  }, [selected, resolveTemplateTitle, t]);
+  }, [activeHostId, isTargetOffline, selected, resolveTemplateTitle, t]);
 
   const selectedTitle = selected ? resolveTemplateTitle(selected.key) : "";
   const selectedSourceMeta = selected ? resolveSourceMeta(selected.source) : null;
 
   return (
-    <ResizableConfigSplit storageKey="zf_prompt_overrides_split" ariaLabel={t("prompts.splitAria")}>
+    <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
+      <HostScopeBar
+        selectedHostId={activeHostId}
+        onSelectHost={handleSelectHost}
+        copyConfigKind="prompts"
+        onCopied={() => void loadTemplates()}
+      />
+
+      {isTargetOffline ? (
+        <Panel>
+          <PanelBody>
+            <RemoteHostOfflineState hostId={activeHostId} resourceLabel="系统提示词覆写" />
+          </PanelBody>
+        </Panel>
+      ) : (
+      <ResizableConfigSplit storageKey="zf_prompt_overrides_split" ariaLabel={t("prompts.splitAria")}>
       <Panel style={{ height: "100%", display: "flex", flexDirection: "column" }}>
         <PanelHeader
           title={t("prompts.paneTitle")}
@@ -396,5 +482,7 @@ export function PromptOverridesPane() {
         )}
       </Panel>
     </ResizableConfigSplit>
+      )}
+    </div>
   );
 }

@@ -11,7 +11,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { api } from "../../api";
-import type { FsDirListing, FsEntry } from "../../types";
+import type { FsDirListing, FsEntry, HostId } from "../../types";
 import { Badge, Button, EmptyState, Input, Modal } from "../ui";
 
 interface Props {
@@ -24,6 +24,8 @@ interface Props {
   /** "directory" 仅选择目录；"file" 仅选择文件 */
   mode: "directory" | "file";
   hostLabel?: string;
+  /** 指定目标主机 ID（传入时通过 `api.forHost(hostId)` 浏览远端文件系统）。 */
+  hostId?: HostId;
 }
 
 function formatSize(bytes: number): string {
@@ -41,6 +43,7 @@ export function RemotePathPickerModal({
   initialPath,
   mode,
   hostLabel,
+  hostId,
 }: Props) {
   const [listing, setListing] = useState<FsDirListing | null>(null);
   const [pathInput, setPathInput] = useState(initialPath ?? "");
@@ -54,11 +57,17 @@ export function RemotePathPickerModal({
       setLoading(true);
       setError(null);
       try {
-        const res = await api.fsListDir(
-          targetPath?.trim() || undefined,
-          mode === "file",
-          hiddenOverride ?? showHidden
-        );
+        const res = hostId
+          ? await api.forHost(hostId).fsListDir(
+              targetPath?.trim() || undefined,
+              mode === "file",
+              hiddenOverride ?? showHidden
+            )
+          : await api.fsListDir(
+              targetPath?.trim() || undefined,
+              mode === "file",
+              hiddenOverride ?? showHidden
+            );
         setListing(res);
         setPathInput(res.path);
         setSelectedEntry(null);
@@ -68,7 +77,7 @@ export function RemotePathPickerModal({
         setLoading(false);
       }
     },
-    [mode, showHidden]
+    [hostId, mode, showHidden]
   );
 
   useEffect(() => {

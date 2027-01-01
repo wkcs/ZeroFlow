@@ -453,6 +453,19 @@ export async function refreshHostRuntimes(hostId: HostId): Promise<RuntimeView[]
   return task;
 }
 
+/** 直接回写指定主机的运行时缓存（供设置页扫描/保存后即时同步，避免冗余 RPC）。 */
+export function setHostRuntimesCache(hostId: HostId, list: RuntimeView[]): void {
+  const trimmed = hostId.trim();
+  if (!trimmed) return;
+  setSnapshot((prev) => ({
+    ...prev,
+    runtimeConfigsByHost: {
+      ...prev.runtimeConfigsByHost,
+      [trimmed]: list,
+    },
+  }));
+}
+
 /** 发起连接指定远程主机，并在连接就绪后同步刷新运行时缓存与端口转发。 */
 export async function connectHost(hostId: HostId): Promise<HostStatusSnapshot> {
   const status = await api.hosts.connect(hostId);

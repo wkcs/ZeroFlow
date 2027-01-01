@@ -22,6 +22,10 @@ import {
 } from "lucide-react";
 import { api, isTauriEnv, subscribeTauriEvent } from "../api";
 import {
+  HostScopeBar,
+  RemoteHostOfflineState,
+} from "../components/remote/HostScopeBar";
+import {
   Badge,
   Button,
   Card,
@@ -34,6 +38,8 @@ import {
   Modal,
   NoticeBanner,
   PageHeader,
+  Panel,
+  PanelBody,
   SegmentedControl,
   Select,
   SwitchRow,
@@ -42,10 +48,17 @@ import {
   type BadgeVariant,
 } from "../components/ui";
 import { useI18n } from "../i18n";
+import {
+  LOCAL_HOST_ID,
+  makeDisconnectedHostStatus,
+  setHostRuntimesCache,
+  useHostStore,
+} from "../stores/hostStore";
 import type {
   BundleApplyOutcome,
   BundlePluginApplyStatus,
   ExportPluginBundleResult,
+  HostId,
   InstallPluginResponse,
   PluginConfigView,
   PluginDescriptor,
@@ -61,6 +74,10 @@ interface Props {
   onRuntimeConfigsUpdated?: (next: RuntimeView[]) => void;
   onOpenAssetPackages?: () => void;
   isRemote?: boolean;
+  /** 可选：受控作用域主机 ID（缺省时由页内 `HostScopeBar` 自主管理）。 */
+  hostId?: HostId;
+  /** 可选：作用域主机切换回调。 */
+  onHostChange?: (hostId: HostId) => void;
 }
 
 interface PendingPermissionApproval {
@@ -241,8 +258,24 @@ export function PluginsView({
   onRuntimeConfigsUpdated,
   onOpenAssetPackages,
   isRemote = false,
+  hostId: controlledHostId,
+  onHostChange,
 }: Props) {
   const { t } = useI18n();
+  const { statuses } = useHostStore();
+  const [innerHostId, setInnerHostId] = useState<HostId>(LOCAL_HOST_ID);
+  const activeHostId = controlledHostId ?? innerHostId;
+  const isLocalScope = activeHostId === LOCAL_HOST_ID;
+  const activeHostStatus = !isLocalScope
+    ? statuses[activeHostId] ?? makeDisconnectedHostStatus(activeHostId)
+    : null;
+  const isTargetOffline = Boolean(!isLocalScope && activeHostStatus?.phase !== "connected");
+  const isRemoteScope = isRemote || !isLocalScope;
+  const hostReqSeqRef = useRef(0);
+
+  const [remotePlugins, setRemotePlugins] = useState<PluginDescriptor[]>([]);
+  const effectivePlugins = isLocalScope ? plugins : remotePlugins;
+
   const [filter, setFilter] = useState("all");
   const [loading, setLoading] = useState(false);
   const [busyPlugin, setBusyPlugin] = useState<string | null>(null);
@@ -314,9 +347,53 @@ export function PluginsView({
     };
   }, []);
 
+  const applyPluginsUpdate = useCallback(
+    (targetHostId: HostId, next: PluginDescriptor[]) => {
+      if (targetHostId === LOCAL_HOST_ID) {
+        onUpdated(next);
+        return;
+      }
+      if (activeHostId === targetHostId) {
+        setRemotePlugins(next);
+      }
+    },
+    [activeHostId, onUpdated]
+  );
+
+  const handleSelectHost = useCallback(
+    (nextHostId: HostId) => {
+      if (controlledHostId === undefined) {
+        setInnerHostId(nextHostId);
+      }
+      onHostChange?.(nextHostId);
+      // 切机时关闭旧主机相关浮层，避免误操作另一台主机的插件配置
+      detailReqSeqRef.current += 1;
+      setDetailPlugin(null);
+      setConfigView(null);
+      setConfigError(null);
+      setFormValues({});
+      setSecretInputs({});
+      setInstallModalOpen(false);
+      setPendingPermission(null);
+      setPendingCargo(null);
+      setConfirmRemove(null);
+      setBundleModalOpen(false);
+      setApplyOutcome(null);
+      setSavedBundles([]);
+      setExportedBundle(null);
+    },
+    [controlledHostId, onHostChange]
+  );
+
   const loadExtensions = useCallback(async () => {
+    const seq = hostReqSeqRef.current;
+    if (isTargetOffline) {
+      setExtensionsMap({});
+      return;
+    }
     try {
-      const snaps = await api.listPluginExtensions();
+      const snaps = await api.forHost(activeHostId).listPluginExtensions();
+      if (seq !== hostReqSeqRef.current) return;
       const map: Record<string, PluginExtensionSnapshot> = {};
       for (const snap of snaps) {
         map[snap.plugin_name] = snap;
@@ -325,12 +402,19 @@ export function PluginsView({
     } catch {
       // 忽略扩展清单查询的次要失败，避免阻塞插件列表展示
     }
-  }, []);
+  }, [activeHostId, isTargetOffline]);
 
   const loadSavedBundles = useCallback(async () => {
+    if (isTargetOffline) {
+      setSavedBundles([]);
+      setBundlesLoading(false);
+      return;
+    }
+    const seq = hostReqSeqRef.current;
     setBundlesLoading(true);
     try {
-      const list = await api.listPluginBundles();
+      const list = await api.forHost(activeHostId).listPluginBundles();
+      if (seq !== hostReqSeqRef.current) return;
       setSavedBundles(list);
       setProfileSelections((prev) => {
         const next: Record<string, string> = { ...prev };
@@ -340,49 +424,92 @@ export function PluginsView({
         return next;
       });
     } catch (e) {
+      if (seq !== hostReqSeqRef.current) return;
       toast.err(String(e));
     } finally {
-      setBundlesLoading(false);
+      if (seq === hostReqSeqRef.current) {
+        setBundlesLoading(false);
+      }
     }
-  }, []);
+  }, [activeHostId, isTargetOffline]);
 
   useEffect(() => {
+    const seq = ++hostReqSeqRef.current;
     let cancelled = false;
-    api
+    setExtensionsMap({});
+    if (isTargetOffline) {
+      setRemotePlugins([]);
+      setPolicyStatus(null);
+      setPolicyLoading(false);
+      setLoading(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setPolicyLoading(true);
+    const hostApi = api.forHost(activeHostId);
+    if (!isLocalScope) {
+      setRemotePlugins([]);
+      setLoading(true);
+      void hostApi
+        .listPlugins()
+        .then((list) => {
+          if (!cancelled && seq === hostReqSeqRef.current) {
+            setRemotePlugins(list);
+          }
+        })
+        .catch((e) => {
+          if (!cancelled && seq === hostReqSeqRef.current) {
+            toast.err(`读取远端插件失败：${String(e)}`);
+          }
+        })
+        .finally(() => {
+          if (!cancelled && seq === hostReqSeqRef.current) {
+            setLoading(false);
+          }
+        });
+    } else {
+      setLoading(false);
+    }
+
+    hostApi
       .getSecurityPolicyStatus()
       .then((status) => {
-        if (!cancelled) {
+        if (!cancelled && seq === hostReqSeqRef.current) {
           setPolicyStatus(status);
           setPolicyLoading(false);
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!cancelled && seq === hostReqSeqRef.current) {
           setPolicyStatus(null);
           setPolicyLoading(false);
         }
       });
     void loadExtensions();
     let unlisten: (() => void) | null = null;
-    void subscribeTauriEvent("zeroflow://plugins-changed", () => {
-      if (!cancelled) {
-        void loadExtensions();
-      }
-    })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
+    if (isLocalScope) {
+      void subscribeTauriEvent("zeroflow://plugins-changed", () => {
+        if (!cancelled && seq === hostReqSeqRef.current) {
+          void loadExtensions();
+        }
       })
-      .catch(() => {});
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    }
     return () => {
       cancelled = true;
       unlisten?.();
     };
-  }, [loadExtensions]);
+  }, [activeHostId, isLocalScope, isTargetOffline, loadExtensions]);
 
   const systemPlugins = useMemo(
-    () => plugins.filter((p) => p.category !== "asset"),
-    [plugins]
+    () => effectivePlugins.filter((p) => p.category !== "asset"),
+    [effectivePlugins]
   );
 
   const filtered = useMemo(() => {
@@ -391,11 +518,15 @@ export function PluginsView({
     return systemPlugins.filter((p) => p.category === filter && p.tier !== "core");
   }, [systemPlugins, filter]);
 
-  const syncRuntimesAfterChange = async () => {
-    if (!onRuntimeConfigsUpdated) return;
+  const syncRuntimesAfterChange = async (targetHostId: HostId) => {
+    if (targetHostId === LOCAL_HOST_ID && !onRuntimeConfigsUpdated) return;
     try {
-      const nextRts = await api.listRuntimeConfigs();
-      onRuntimeConfigsUpdated(nextRts);
+      const nextRts = await api.forHost(targetHostId).listRuntimeConfigs();
+      if (targetHostId === LOCAL_HOST_ID) {
+        onRuntimeConfigsUpdated?.(nextRts);
+      } else {
+        setHostRuntimesCache(targetHostId, nextRts);
+      }
     } catch {
       // 忽略次要同步错误，避免阻断插件状态更新
     }
@@ -413,27 +544,36 @@ export function PluginsView({
   };
 
   const handleRefresh = async () => {
+    if (isTargetOffline) return;
+    const targetHostId = activeHostId;
+    const seq = hostReqSeqRef.current;
     setLoading(true);
     try {
+      const hostApi = api.forHost(targetHostId);
       const [list, status] = await Promise.all([
-        api.listPlugins(),
-        api.getSecurityPolicyStatus().catch(() => null),
+        hostApi.listPlugins(),
+        hostApi.getSecurityPolicyStatus().catch(() => null),
       ]);
-      onUpdated(list);
+      if (seq !== hostReqSeqRef.current) return;
+      applyPluginsUpdate(targetHostId, list);
       if (status) setPolicyStatus(status);
       await loadExtensions();
-      await syncRuntimesAfterChange();
+      await syncRuntimesAfterChange(targetHostId);
     } catch (e) {
+      if (seq !== hostReqSeqRef.current) return;
       toast.err(String(e));
     } finally {
-      setLoading(false);
+      if (seq === hostReqSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   const handleVerifyLock = async () => {
+    if (isTargetOffline) return;
     setVerifyingLock(true);
     try {
-      await api.verifyPluginsLock();
+      await api.forHost(activeHostId).verifyPluginsLock();
       toast.ok("插件锁文件校验通过");
     } catch (e) {
       toast.err(String(e));
@@ -443,15 +583,19 @@ export function PluginsView({
   };
 
   const handleToggleLoad = async (p: PluginDescriptor) => {
-    if (p.tier === "core" || !p.removable) return;
+    if (p.tier === "core" || !p.removable || isTargetOffline) return;
+    const targetHostId = activeHostId;
+    const seq = hostReqSeqRef.current;
     setBusyPlugin(p.name);
     try {
+      const hostApi = api.forHost(targetHostId);
       const next = p.loaded
-        ? await api.unloadPlugin(p.name)
-        : await api.loadPlugin(p.name);
-      onUpdated(next);
+        ? await hostApi.unloadPlugin(p.name)
+        : await hostApi.loadPlugin(p.name);
+      if (seq !== hostReqSeqRef.current) return;
+      applyPluginsUpdate(targetHostId, next);
       await loadExtensions();
-      await syncRuntimesAfterChange();
+      await syncRuntimesAfterChange(targetHostId);
       toast.ok(
         p.loaded
           ? `已动态卸载普通插件「${p.attributes?.display_name || p.name}」`
@@ -465,10 +609,13 @@ export function PluginsView({
   };
 
   const handleInstallOutcome = async (
+    targetHostId: HostId,
+    seq: number,
     spec: string,
     res: InstallPluginResponse,
     flags: { approvePermissions: boolean; confirmCargoBuild: boolean }
   ) => {
+    if (seq !== hostReqSeqRef.current) return;
     setApprovedFlags({
       spec,
       approvePermissions: flags.approvePermissions,
@@ -476,9 +623,9 @@ export function PluginsView({
     });
 
     if (res.status === "installed") {
-      onUpdated(res.plugins);
+      applyPluginsUpdate(targetHostId, res.plugins);
       await loadExtensions();
-      await syncRuntimesAfterChange();
+      await syncRuntimesAfterChange(targetHostId);
       resetInstallWorkflow();
       setInstallSpecInput("");
       toast.ok(
@@ -513,15 +660,17 @@ export function PluginsView({
     flags: { approvePermissions: boolean; confirmCargoBuild: boolean }
   ) => {
     const spec = rawSpec.trim();
-    if (!spec) return;
+    if (!spec || isTargetOffline) return;
+    const targetHostId = activeHostId;
+    const seq = hostReqSeqRef.current;
     setInstalling(true);
     try {
-      const res = await api.installPluginSpec({
+      const res = await api.forHost(targetHostId).installPluginSpec({
         spec,
         approve_permissions: flags.approvePermissions,
         confirm_cargo_build: flags.confirmCargoBuild,
       });
-      await handleInstallOutcome(spec, res, flags);
+      await handleInstallOutcome(targetHostId, seq, spec, res, flags);
     } catch (e) {
       toast.err(String(e));
     } finally {
@@ -556,20 +705,25 @@ export function PluginsView({
   };
 
   const handleSwitchBundleProfile = async (record: SavedBundleRecord) => {
+    if (isTargetOffline) return;
+    const targetHostId = activeHostId;
+    const seq = hostReqSeqRef.current;
     const selected =
       profileSelections[record.manifest.id] ?? BUNDLE_DEFAULT_PROFILE_VALUE;
     const targetProfile =
       selected === BUNDLE_DEFAULT_PROFILE_VALUE ? null : selected;
     setSwitchingBundleId(record.manifest.id);
     try {
-      const outcome = await api.switchBundleProfile({
+      const hostApi = api.forHost(targetHostId);
+      const outcome = await hostApi.switchBundleProfile({
         bundle_id: record.manifest.id,
         profile: targetProfile,
       });
-      const nextPlugins = await api.listPlugins();
-      onUpdated(nextPlugins);
+      const nextPlugins = await hostApi.listPlugins();
+      if (seq !== hostReqSeqRef.current) return;
+      applyPluginsUpdate(targetHostId, nextPlugins);
       await loadExtensions();
-      await syncRuntimesAfterChange();
+      await syncRuntimesAfterChange(targetHostId);
       await loadSavedBundles();
       const profileLabel = outcome.active_profile ?? "默认基础配置";
       setSwitchWarningsByBundle((prev) => ({
@@ -598,21 +752,27 @@ export function PluginsView({
       toast.warn("请先粘贴 TOML 或 JSON 格式的组合包配方内容");
       return;
     }
+    if (isTargetOffline) return;
+    const targetHostId = activeHostId;
+    const seq = hostReqSeqRef.current;
     setApplyingBundle(true);
     setBundleApplyFlags(flags);
     try {
-      const outcome = await api.applyPluginBundle({
+      const hostApi = api.forHost(targetHostId);
+      const outcome = await hostApi.applyPluginBundle({
         bundle_content: content,
         profile: applyProfile.trim() ? applyProfile.trim() : null,
         approve_permissions: flags.approvePermissions,
         confirm_cargo_build: flags.confirmCargoBuild,
       });
+      if (seq !== hostReqSeqRef.current) return;
       setApplyOutcome(outcome);
       if (shouldRefreshBundlePlugins(outcome)) {
-        const nextPlugins = await api.listPlugins();
-        onUpdated(nextPlugins);
+        const nextPlugins = await hostApi.listPlugins();
+        if (seq !== hostReqSeqRef.current) return;
+        applyPluginsUpdate(targetHostId, nextPlugins);
         await loadExtensions();
-        await syncRuntimesAfterChange();
+        await syncRuntimesAfterChange(targetHostId);
       }
       if (!outcome.requires_confirmation) {
         await loadSavedBundles();
@@ -637,10 +797,11 @@ export function PluginsView({
       toast.warn("请填写组合包 ID 与名称");
       return;
     }
+    if (isTargetOffline) return;
     setExportingBundle(true);
     setCopiedBundleToml(false);
     try {
-      const result = await api.exportPluginBundle({
+      const result = await api.forHost(activeHostId).exportPluginBundle({
         id,
         name,
         version,
@@ -675,7 +836,7 @@ export function PluginsView({
   };
 
   const handlePickLocalDir = async () => {
-    if (!isTauriEnv() || isRemote) return;
+    if (!isTauriEnv() || isRemoteScope) return;
     try {
       const picked = await open({
         directory: true,
@@ -708,15 +869,18 @@ export function PluginsView({
   };
 
   const handleConfirmUninstall = async () => {
-    if (!confirmRemove) return;
+    if (!confirmRemove || isTargetOffline) return;
     const target = confirmRemove;
+    const targetHostId = activeHostId;
+    const seq = hostReqSeqRef.current;
     setBusyPlugin(target.name);
     setConfirmRemove(null);
     try {
-      const next = await api.uninstallPlugin(target.name);
-      onUpdated(next);
+      const next = await api.forHost(targetHostId).uninstallPlugin(target.name);
+      if (seq !== hostReqSeqRef.current) return;
+      applyPluginsUpdate(targetHostId, next);
       await loadExtensions();
-      await syncRuntimesAfterChange();
+      await syncRuntimesAfterChange(targetHostId);
       toast.ok(`已彻底移除普通插件「${target.attributes?.display_name || target.name}」`);
     } catch (e) {
       toast.err(String(e));
@@ -726,6 +890,7 @@ export function PluginsView({
   };
 
   const handleOpenPluginDetail = async (plugin: PluginDescriptor) => {
+    if (isTargetOffline) return;
     const seq = ++detailReqSeqRef.current;
     setDetailPlugin(plugin);
     setConfigView(null);
@@ -734,7 +899,7 @@ export function PluginsView({
     setSecretInputs({});
     setConfigLoading(true);
     try {
-      const view = await api.getPluginConfig(plugin.name);
+      const view = await api.forHost(activeHostId).getPluginConfig(plugin.name);
       if (seq !== detailReqSeqRef.current) return;
       setConfigView(view);
       setFormValues(buildInitialFormValues(view));
@@ -838,12 +1003,16 @@ export function PluginsView({
       payloadValues[key] = textVal;
     }
 
+    const targetHostId = activeHostId;
+    const hostSeq = hostReqSeqRef.current;
+    const detailSeq = detailReqSeqRef.current;
     setSavingConfig(true);
     try {
-      const saved = await api.savePluginConfig({
+      const saved = await api.forHost(targetHostId).savePluginConfig({
         plugin_name: detailPlugin.name,
         values: payloadValues,
       });
+      if (hostSeq !== hostReqSeqRef.current || detailSeq !== detailReqSeqRef.current) return;
       setConfigView(saved);
       setFormValues(buildInitialFormValues(saved));
       setSecretInputs({});
@@ -955,6 +1124,21 @@ export function PluginsView({
         overflowY: "auto",
       }}
     >
+      <HostScopeBar
+        selectedHostId={activeHostId}
+        onSelectHost={handleSelectHost}
+        copyConfigKind="plugin_config"
+        onCopied={() => void handleRefresh()}
+      />
+
+      {isTargetOffline ? (
+        <Panel>
+          <PanelBody>
+            <RemoteHostOfflineState hostId={activeHostId} resourceLabel="系统扩展与插件配置" />
+          </PanelBody>
+        </Panel>
+      ) : (
+        <>
       <NoticeBanner
         tone={policyMeta.tone}
         icon={<PolicyIcon size={14} strokeWidth={1.5} />}
@@ -1330,7 +1514,7 @@ export function PluginsView({
               placeholder="npm:@scope/pkg、cargo:crate-name、github:owner/repo、zpk:https://… 或本地目录路径"
               autoFocus
             />
-            {isTauriEnv() && !isRemote && (
+            {isTauriEnv() && !isRemoteScope && (
               <Button
                 variant="secondary"
                 size="sm"
@@ -2747,6 +2931,8 @@ export function PluginsView({
           )}
         </div>
       </Modal>
+        </>
+      )}
     </div>
   );
 }

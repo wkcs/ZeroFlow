@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   Link2,
   Pencil,
@@ -13,12 +14,22 @@ import {
 } from "lucide-react";
 import { api } from "../../api";
 import {
+  LOCAL_HOST_ID,
+  makeDisconnectedHostStatus,
+  useHostStore,
+} from "../../stores/hostStore";
+import {
+  HostScopeBar,
+  RemoteHostOfflineState,
+} from "../remote/HostScopeBar";
+import {
   Badge,
   Button,
   EmptyState,
   Field,
   Input,
   Modal,
+  NoticeBanner,
   Panel,
   PanelBody,
   PanelHeader,
@@ -30,18 +41,48 @@ import type {
   ChannelAccountRecord,
   ChannelPairingRecord,
   ChannelPluginInfo,
+  HostId,
 } from "../../types";
+
+interface ChannelConflictItem {
+  key: string;
+  kind: string;
+  appId: string;
+  hostNames: string[];
+}
+
+export interface ChannelSettingsPaneProps {
+  /** 可选：外部受控作用域主机 ID。 */
+  hostId?: HostId;
+  /** 可选：作用域主机切换回调。 */
+  onHostChange?: (hostId: HostId) => void;
+}
 
 /**
  * 设置页「IM 通道与配对」独立圆角卡片页（完全由 `zeroflow:channel` 插件驱动）：
- * - 动态展示已加载的 IM 通道插件（如飞书 / Lark 及未来任意插件化通道）；
- * - 集中查看所有自定义助手绑定的通道连接状态；
+ * - 支持通过 `HostScopeBar` 按主机独立管理 IM 通道账号与配对审批；
+ * - 自动检测本机与各已连接远端主机之间是否存在同 `(platform, app_id)` 同时启用的冲突；
  * - 集中审批陌生私聊配对码。
  */
-export function ChannelSettingsPane() {
+export function ChannelSettingsPane({
+  hostId: controlledHostId,
+  onHostChange,
+}: ChannelSettingsPaneProps = {}) {
+  const { hosts, statuses } = useHostStore();
+  const [innerHostId, setInnerHostId] = useState<HostId>(LOCAL_HOST_ID);
+  const activeHostId = controlledHostId ?? innerHostId;
+  const isLocalScope = activeHostId === LOCAL_HOST_ID;
+  const activeHostStatus = !isLocalScope
+    ? statuses[activeHostId] ?? makeDisconnectedHostStatus(activeHostId)
+    : null;
+  const isTargetOffline = Boolean(!isLocalScope && activeHostStatus?.phase !== "connected");
+  const reqSeqRef = useRef(0);
+  const conflictReqSeqRef = useRef(0);
+
   const [plugins, setPlugins] = useState<ChannelPluginInfo[]>([]);
   const [accounts, setAccounts] = useState<ChannelAccountRecord[]>([]);
   const [pairings, setPairings] = useState<ChannelPairingRecord[]>([]);
+  const [conflicts, setConflicts] = useState<ChannelConflictItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
@@ -57,27 +98,130 @@ export function ChannelSettingsPane() {
   const [bgServiceBusy, setBgServiceBusy] = useState(false);
   const [bgServiceMessage, setBgServiceMessage] = useState<string | null>(null);
 
+  const connectedRemoteIds = useMemo(
+    () =>
+      hosts
+        .filter((h) => statuses[h.id]?.phase === "connected")
+        .map((h) => h.id)
+        .sort(),
+    [hosts, statuses]
+  );
+  const connectedRemoteIdsKey = connectedRemoteIds.join(",");
+
+  const handleSelectHost = useCallback(
+    (nextHostId: HostId) => {
+      if (controlledHostId === undefined) {
+        setInnerHostId(nextHostId);
+      }
+      onHostChange?.(nextHostId);
+      setModalOpen(false);
+      setEditingAccount(null);
+      setBgServiceMessage(null);
+    },
+    [controlledHostId, onHostChange]
+  );
+
+  // 扫描本机与所有已连接远端主机，检查是否存在相同 (platform, app_id) 同时启用
+  const checkCrossHostConflicts = useCallback(async () => {
+    const seq = ++conflictReqSeqRef.current;
+    if (!connectedRemoteIdsKey) {
+      setConflicts([]);
+      return;
+    }
+    const remoteIds = connectedRemoteIdsKey.split(",").filter(Boolean);
+    const targets: Array<{ id: HostId; label: string }> = [
+      { id: LOCAL_HOST_ID, label: "本机" },
+      ...remoteIds.map((id) => ({
+        id,
+        label: hosts.find((h) => h.id === id)?.name ?? id,
+      })),
+    ];
+
+    const settled = await Promise.allSettled(
+      targets.map(async (target) => ({
+        target,
+        list: await api.forHost(target.id).listChannelAccounts(),
+      }))
+    );
+    if (seq !== conflictReqSeqRef.current) return;
+
+    const bucket = new Map<
+      string,
+      { kind: string; appId: string; hostNames: Set<string> }
+    >();
+    for (const item of settled) {
+      if (item.status !== "fulfilled") continue;
+      for (const acc of item.value.list) {
+        if (!acc.enabled) continue;
+        const appId = acc.app_id.trim();
+        if (!appId) continue;
+        const kind = acc.kind.trim().toLowerCase();
+        const key = `${kind}:${appId}`;
+        let entry = bucket.get(key);
+        if (!entry) {
+          entry = { kind: acc.kind, appId, hostNames: new Set() };
+          bucket.set(key, entry);
+        }
+        entry.hostNames.add(item.value.target.label);
+      }
+    }
+
+    const found: ChannelConflictItem[] = [];
+    for (const [key, entry] of bucket.entries()) {
+      if (entry.hostNames.size >= 2) {
+        found.push({
+          key,
+          kind: entry.kind,
+          appId: entry.appId,
+          hostNames: [...entry.hostNames],
+        });
+      }
+    }
+    setConflicts(found);
+  }, [connectedRemoteIdsKey, hosts]);
+
   const loadAll = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
+    if (isTargetOffline) {
+      setPlugins([]);
+      setAccounts([]);
+      setPairings([]);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
+      const hostApi = api.forHost(activeHostId);
       const [plugs, accs, pairs] = await Promise.all([
-        api.listChannelPlugins(),
-        api.listChannelAccounts(),
-        api.listChannelPairings(false),
+        hostApi.listChannelPlugins(),
+        hostApi.listChannelAccounts(),
+        hostApi.listChannelPairings(false),
       ]);
+      if (seq !== reqSeqRef.current) return;
       setPlugins(plugs);
       setAccounts(accs);
       setPairings(pairs);
+      void checkCrossHostConflicts();
     } catch (e) {
+      if (seq !== reqSeqRef.current) return;
       toast.err(`加载 IM 通道失败：${String(e)}`);
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [activeHostId, isTargetOffline, checkCrossHostConflicts]);
 
   useEffect(() => {
+    setPlugins([]);
+    setAccounts([]);
+    setPairings([]);
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    void checkCrossHostConflicts();
+  }, [checkCrossHostConflicts]);
 
   const activePlugin = useMemo(
     () => plugins.find((p) => p.kind === formKind) ?? plugins[0] ?? null,
@@ -144,9 +288,10 @@ export function ChannelSettingsPane() {
     }
     setBusyId("__save__");
     try {
+      const hostApi = api.forHost(activeHostId);
       const savedId = formId.trim();
       const shouldEnable = editingAccount?.enabled ?? true;
-      await api.upsertChannelAccount({
+      await hostApi.upsertChannelAccount({
         id: savedId,
         kind: formKind,
         display_name: formName.trim() || savedId,
@@ -161,7 +306,7 @@ export function ChannelSettingsPane() {
       setEditingAccount(null);
       if (shouldEnable) {
         try {
-          await api.connectChannelAccount(savedId);
+          await hostApi.connectChannelAccount(savedId);
           toast.ok(isEditing ? "已更新并自动连接 IM 通道" : "已保存并自动连接 IM 通道");
         } catch (connectErr) {
           toast.err(
@@ -182,7 +327,7 @@ export function ChannelSettingsPane() {
   const handleTest = async (id: string) => {
     setBusyId(id);
     try {
-      const res = await api.testChannelAccount(id);
+      const res = await api.forHost(activeHostId).testChannelAccount(id);
       toast.ok(`探测成功（open_id: ${res.bot_external_id || "未知"}）`);
       await loadAll();
     } catch (e) {
@@ -196,11 +341,12 @@ export function ChannelSettingsPane() {
   const handleConnectToggle = async (acc: ChannelAccountRecord) => {
     setBusyId(acc.id);
     try {
+      const hostApi = api.forHost(activeHostId);
       if (acc.status === "connected") {
-        await api.disconnectChannelAccount(acc.id);
+        await hostApi.disconnectChannelAccount(acc.id);
         toast.ok(`已断开「${acc.display_name}」`);
       } else {
-        await api.connectChannelAccount(acc.id);
+        await hostApi.connectChannelAccount(acc.id);
         toast.ok(`已建立长连接「${acc.display_name}」`);
       }
       await loadAll();
@@ -215,7 +361,7 @@ export function ChannelSettingsPane() {
   const handleRemove = async (acc: ChannelAccountRecord) => {
     setBusyId(acc.id);
     try {
-      await api.removeChannelAccount(acc.id);
+      await api.forHost(activeHostId).removeChannelAccount(acc.id);
       toast.ok(`已移除账号「${acc.display_name}」`);
       await loadAll();
     } catch (e) {
@@ -228,11 +374,12 @@ export function ChannelSettingsPane() {
   const handlePairing = async (code: string, approve: boolean) => {
     setBusyId(code);
     try {
+      const hostApi = api.forHost(activeHostId);
       if (approve) {
-        await api.approveChannelPairing(code);
+        await hostApi.approveChannelPairing(code);
         toast.ok(`已批准配对码 ${code}`);
       } else {
-        await api.rejectChannelPairing(code);
+        await hostApi.rejectChannelPairing(code);
         toast.ok(`已拒绝配对码 ${code}`);
       }
       await loadAll();
@@ -246,9 +393,10 @@ export function ChannelSettingsPane() {
   const handleToggleBackgroundService = async (install: boolean) => {
     setBgServiceBusy(true);
     try {
+      const hostApi = api.forHost(activeHostId);
       const res = install
-        ? await api.installDaemonService(false)
-        : await api.uninstallDaemonService(false);
+        ? await hostApi.installDaemonService(false)
+        : await hostApi.uninstallDaemonService(false);
       setBgServiceMessage(res.message || (install ? "已开启后台常驻服务" : "已移除后台常驻服务"));
       toast.ok(res.message || (install ? "已开启后台常驻服务" : "已移除后台常驻服务"));
     } catch (e) {
@@ -295,6 +443,32 @@ export function ChannelSettingsPane() {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)" }}>
+      <HostScopeBar
+        selectedHostId={activeHostId}
+        onSelectHost={handleSelectHost}
+      />
+
+      {conflicts.length > 0 && (
+        <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
+          检测到跨主机机器人长连接冲突：
+          {conflicts
+            .map(
+              (c) =>
+                `${c.kind} (${c.appId}) 同时在 ${c.hostNames.join("、")} 启用`
+            )
+            .join("；")}
+          。建议仅保留一台主机启用相同机器人，避免重复消费事件。
+        </NoticeBanner>
+      )}
+
+      {isTargetOffline ? (
+        <Panel>
+          <PanelBody>
+            <RemoteHostOfflineState hostId={activeHostId} resourceLabel="IM 通道与配对配置" />
+          </PanelBody>
+        </Panel>
+      ) : (
+        <>
       {/* 已发现的 IM 通道插件清单 */}
       <Panel>
         <PanelHeader
@@ -671,6 +845,8 @@ export function ChannelSettingsPane() {
           </details>
         </div>
       </Modal>
+        </>
+      )}
     </div>
   );
 }

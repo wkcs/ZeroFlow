@@ -415,10 +415,52 @@ const localPreviewRpcDelegate: LocalRpcDelegate = async (method, params) => {
       return mockBackend.installPlugin(String(params.source_dir ?? ""));
     case "uninstall_plugin":
       return mockBackend.uninstallPlugin(String(params.name ?? ""));
+    case "get_security_policy_status":
+      return mockBackend.getSecurityPolicyStatus();
+    case "install_plugin_spec":
+      return mockBackend.installPluginSpec(params.req as InstallPluginRequest);
+    case "verify_plugins_lock":
+      return mockBackend.verifyPluginsLock();
+    case "list_plugin_extensions":
+      return mockBackend.listPluginExtensions(
+        typeof params.plugin_name === "string" ? params.plugin_name : undefined
+      );
     case "get_plugin_config":
       return mockBackend.getPluginConfig(String(params.plugin_name ?? ""));
     case "save_plugin_config":
       return mockBackend.savePluginConfig(params.input as SavePluginConfigInput);
+    case "list_plugin_bundles":
+      return mockBackend.listPluginBundles();
+    case "export_plugin_bundle":
+      return mockBackend.exportPluginBundle(params.input as ExportPluginBundleInput);
+    case "apply_plugin_bundle":
+      return mockBackend.applyPluginBundle(params.input as ApplyPluginBundleInput);
+    case "switch_bundle_profile":
+      return mockBackend.switchBundleProfile(params.input as SwitchBundleProfileInput);
+    case "channel_plugin_list":
+      return mockBotBackend.listChannelPlugins();
+    case "channel_account_list":
+      return mockBotBackend.listChannelAccounts();
+    case "channel_account_upsert":
+      return mockBotBackend.upsertChannelAccount(params as unknown as UpsertChannelAccountInput);
+    case "channel_account_remove":
+      return mockBotBackend.removeChannelAccount(String(params.account_id ?? ""));
+    case "channel_account_test":
+      return mockBotBackend.testChannelAccount(String(params.account_id ?? ""));
+    case "channel_account_connect":
+      return mockBotBackend.connectChannelAccount(String(params.account_id ?? ""));
+    case "channel_account_disconnect":
+      return mockBotBackend.disconnectChannelAccount(String(params.account_id ?? ""));
+    case "channel_pairing_list":
+      return mockBotBackend.listChannelPairings(Boolean(params.pending_only));
+    case "channel_pairing_approve":
+      return mockBotBackend.approveChannelPairing(String(params.code ?? ""));
+    case "channel_pairing_reject":
+      return mockBotBackend.rejectChannelPairing(String(params.code ?? ""));
+    case "daemon_install_service":
+      return mockBotBackend.installDaemonService(Boolean(params.dry_run));
+    case "daemon_uninstall_service":
+      return mockBotBackend.uninstallDaemonService(Boolean(params.dry_run));
     case "list_prompt_templates":
       return mockBackend.listPromptTemplates();
     case "save_prompt_template_override":
@@ -853,10 +895,50 @@ export function createHostApi(hostId: HostId) {
     installPlugin: (sourceDir: string) =>
       rpc<PluginDescriptor[]>("install_plugin", { source_dir: sourceDir }),
     uninstallPlugin: (name: string) => rpc<PluginDescriptor[]>("uninstall_plugin", { name }),
+    getSecurityPolicyStatus: () => rpc<SecurityPolicyStatus>("get_security_policy_status"),
+    installPluginSpec: (req: InstallPluginRequest) =>
+      rpc<InstallPluginResponse>("install_plugin_spec", { req }),
+    verifyPluginsLock: () => rpc<void>("verify_plugins_lock"),
+    listPluginExtensions: (pluginName?: string) =>
+      rpc<PluginExtensionSnapshot[]>("list_plugin_extensions", {
+        plugin_name: pluginName ?? null,
+      }),
     getPluginConfig: (pluginName: string) =>
       rpc<PluginConfigView>("get_plugin_config", { plugin_name: pluginName }),
     savePluginConfig: (input: SavePluginConfigInput) =>
       rpc<PluginConfigView>("save_plugin_config", { input }),
+    listPluginBundles: () => rpc<SavedBundleRecord[]>("list_plugin_bundles"),
+    exportPluginBundle: (input: ExportPluginBundleInput) =>
+      rpc<ExportPluginBundleResult>("export_plugin_bundle", { input }),
+    applyPluginBundle: (input: ApplyPluginBundleInput) =>
+      rpc<BundleApplyOutcome>("apply_plugin_bundle", { input }),
+    switchBundleProfile: (input: SwitchBundleProfileInput) =>
+      rpc<BundleSwitchOutcome>("switch_bundle_profile", { input }),
+    listChannelPlugins: () => rpc<ChannelPluginInfo[]>("channel_plugin_list"),
+    listChannelAccounts: () => rpc<ChannelAccountRecord[]>("channel_account_list"),
+    upsertChannelAccount: (input: UpsertChannelAccountInput) =>
+      rpc<ChannelAccountRecord>(
+        "channel_account_upsert",
+        input as unknown as Record<string, unknown>
+      ),
+    removeChannelAccount: (accountId: string) =>
+      rpc<void>("channel_account_remove", { account_id: accountId }),
+    testChannelAccount: (accountId: string) =>
+      rpc<ChannelAccountRecord>("channel_account_test", { account_id: accountId }),
+    connectChannelAccount: (accountId: string) =>
+      rpc<ChannelAccountRecord>("channel_account_connect", { account_id: accountId }),
+    disconnectChannelAccount: (accountId: string) =>
+      rpc<void>("channel_account_disconnect", { account_id: accountId }),
+    listChannelPairings: (pendingOnly = false) =>
+      rpc<ChannelPairingRecord[]>("channel_pairing_list", { pending_only: pendingOnly }),
+    approveChannelPairing: (code: string) =>
+      rpc<ChannelPairingRecord>("channel_pairing_approve", { code }),
+    rejectChannelPairing: (code: string) =>
+      rpc<ChannelPairingRecord>("channel_pairing_reject", { code }),
+    installDaemonService: (dryRun = false) =>
+      rpc<DaemonServiceInstallDto>("daemon_install_service", { dry_run: dryRun }),
+    uninstallDaemonService: (dryRun = false) =>
+      rpc<DaemonServiceInstallDto>("daemon_uninstall_service", { dry_run: dryRun }),
     listPromptTemplates: () => rpc<PromptTemplateItem[]>("list_prompt_templates"),
     savePromptTemplateOverride: (relPath: string, content: string) =>
       rpc<PromptTemplateItem>("save_prompt_template_override", { rel_path: relPath, content }),

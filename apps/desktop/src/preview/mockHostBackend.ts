@@ -763,6 +763,61 @@ function handleRemoteRpc(
       return fixture.runtimes.map((r) => ({ ...r }));
     case "scan_local_runtimes":
       return fixture.runtimes.map((r) => ({ ...r, last_scanned_at: nowIso() }));
+    case "scan_runtime": {
+      const rtId = String(params.runtime_id ?? "");
+      const found = fixture.runtimes.find((r) => r.runtime_id === rtId);
+      if (!found) throw new Error(`未找到运行时 \`${rtId}\``);
+      found.last_scanned_at = nowIso();
+      return { ...found };
+    }
+    case "save_runtime_config": {
+      const input = params.input as Partial<RuntimeView> & { runtime_id?: string };
+      const rtId = String(input?.runtime_id ?? "");
+      const idx = fixture.runtimes.findIndex((r) => r.runtime_id === rtId);
+      if (idx < 0) throw new Error(`未找到运行时 \`${rtId}\``);
+      const updated: RuntimeView = {
+        ...fixture.runtimes[idx],
+        enabled: input.enabled ?? fixture.runtimes[idx].enabled,
+        binary_path:
+          input.binary_path !== undefined
+            ? input.binary_path
+            : fixture.runtimes[idx].binary_path,
+        default_model:
+          input.default_model !== undefined
+            ? input.default_model
+            : fixture.runtimes[idx].default_model,
+        default_reasoning_effort:
+          input.default_reasoning_effort !== undefined
+            ? input.default_reasoning_effort
+            : fixture.runtimes[idx].default_reasoning_effort,
+        env: input.env ?? fixture.runtimes[idx].env,
+        extra_args: input.extra_args ?? fixture.runtimes[idx].extra_args,
+      };
+      fixture.runtimes[idx] = updated;
+      return { ...updated };
+    }
+    case "list_prompt_templates":
+    case "list_plugin_extensions":
+    case "list_plugin_bundles":
+    case "channel_plugin_list":
+    case "channel_account_list":
+    case "channel_pairing_list":
+      return [];
+    case "get_security_policy_status":
+      return {
+        mode: "strict",
+        locked_by_policy: false,
+        lock_reason: null,
+        allowed_sources: [],
+        require_locked: true,
+        require_auditor: false,
+        allow_unsigned_native: false,
+        allow_cargo_source_build: false,
+        npm_ignore_scripts: true,
+        warnings: [],
+      };
+    case "verify_plugins_lock":
+      return null;
     case "ports_list":
       return fixture.ports.map((p) => ({ ...p }));
     case "pty_list":
