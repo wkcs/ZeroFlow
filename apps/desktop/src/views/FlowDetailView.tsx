@@ -55,7 +55,8 @@ import {
   type QueuedFollowupItem,
   type SlashCommandDef,
 } from "../components/chat/chatTypes";
-import { isBuiltinSlashCommand, isSkillReloadCommand } from "../components/chat/composerSlashSearch";
+import { isSkillReloadCommand } from "../components/chat/composerSlashSearch";
+import { useFlowModelAndSlash } from "../components/chat/useFlowModelAndSlash";
 import {
   clearAllLiveTurns,
   clearOptimisticHuman,
@@ -257,6 +258,30 @@ export function FlowDetailView({
   const pluginExtReqSeqRef = useRef(0);
   const [pluginCmdResult, setPluginCmdResult] = useState<ExecutePluginCommandResult | null>(null);
   const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
+  const isTurnBusyForHook = Boolean(liveTurn) || Boolean(detail?.orchestrator_busy) || isSending;
+  const openArtifactsForSlashRef = useRef<() => void>(() => {});
+  const {
+    modelOptionPreferences,
+    mergedProviderCommands,
+    handleCommitRuntimeOptions,
+    executeSlashWithPriority,
+    guardPromoteQueuedToSteer,
+  } = useFlowModelAndSlash({
+    hostId,
+    hostApi,
+    workspaceId,
+    flowId,
+    sessionKey,
+    runtimeChoice,
+    modelChoice,
+    flowScope: "workflow",
+    probedCommands: providerCommands,
+    pluginCommands,
+    isBusy: isTurnBusyForHook,
+    onPluginCommandResult: setPluginCmdResult,
+    onOpenArtifacts: () => openArtifactsForSlashRef.current(),
+    onBeforeExecutePlugin: () => Boolean(detailRef.current),
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -399,6 +424,7 @@ export function FlowDetailView({
     },
     [hostId, flowId, getArtifactGroupCount]
   );
+  openArtifactsForSlashRef.current = () => openCoreBrowserTab("artifacts");
 
   // 打开独立节点对话轨迹标签页（一条轨迹一个标签页，同节点复用并聚焦）
   const openNodeTraceTab = useCallback((nodeKey: string) => {
@@ -839,6 +865,7 @@ export function FlowDetailView({
       setFlowRuntimeOptionsState(reqKey, {
         permissionMode: d.flow.permission_mode ?? null,
         interactionMode: d.flow.interaction_mode === "plan" ? "plan" : "default",
+        extraOptions: d.flow.extra_options ?? {},
       });
       setFlowBusy(reqKey, Boolean(d.orchestrator_busy));
       if (!d.orchestrator_busy && !getFlowSessionSnapshot(reqKey).sending) {
@@ -1431,6 +1458,7 @@ export function FlowDetailView({
   };
 
   const handlePromoteQueuedToSteer = (item: QueuedFollowupItem) => {
+    if (!guardPromoteQueuedToSteer(item)) return;
     storeSetQueuedMessages(sessionKey, (prev) => prev.filter((q) => q.id !== item.id));
     void handleSteerMessage({ text: item.text, attachments: item.attachments });
   };
@@ -1550,43 +1578,8 @@ export function FlowDetailView({
     }
   }, [hostApi, workspaceId, flowId, loadAll]);
 
-  const handleExecuteSlash = async (cmd: SlashCommandDef, args: string): Promise<boolean> => {
-    if (!detail) return false;
-    if (cmd.command === "/diff") {
-      openCoreBrowserTab("artifacts");
-      return true;
-    }
-    const normalized = cmd.command.trim().toLowerCase();
-    // 禁止同名插件命令劫持 ZeroFlow 内置保留指令
-    if (isBuiltinSlashCommand(normalized)) {
-      return false;
-    }
-    const matched = pluginCommands.find(
-      (item) => item.command.trim().toLowerCase() === normalized
-    );
-    if (!matched) {
-      return false;
-    }
-    try {
-      const res = await hostApi.executePluginCommand({
-        command: matched.command,
-        args,
-        flow_id: flowId,
-        workspace_id: workspaceId,
-      });
-      const out = res.output ?? "";
-      if (out.length > 80 || out.includes("\n")) {
-        setPluginCmdResult(res);
-      } else if (out.trim()) {
-        toast.ok(`${res.command}：${out.trim()}`);
-      } else {
-        toast.ok(`已执行插件命令 ${res.command}`);
-      }
-    } catch (e) {
-      toast.err(`执行插件命令失败：${String(e)}`);
-    }
-    return true;
-  };
+  const handleExecuteSlash = (cmd: SlashCommandDef, args: string): Promise<boolean> =>
+    executeSlashWithPriority(cmd, args);
 
   const handleClearSession = async () => {
     if (!detail) return;
@@ -1975,13 +1968,16 @@ export function FlowDetailView({
             selectedRuntimeId={runtimeChoice}
             selectedModelId={modelChoice}
             selectedEffort={effortChoice}
-            providerCommands={providerCommands}
+            providerCommands={mergedProviderCommands}
             providerCommandsLoading={providerCommandsLoading}
             onRefreshProviderCommands={() => {
               if (runtimeChoice) void loadRuntimeCommands(runtimeChoice, true);
             }}
             pluginCommands={pluginCommands}
             sharedSkills={sharedSkills}
+            flowScope="workflow"
+            modelOptionPreferences={modelOptionPreferences}
+            onCommitRuntimeOptions={handleCommitRuntimeOptions}
             onSelectModel={selectModel}
             onSelectEffort={selectEffort}
             onSend={handleSendChat}

@@ -13,10 +13,13 @@ import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import {
   LOCAL_HOST_ID,
   type InteractionMode,
+  type OptionDescriptor,
+  type RuntimeCommandsUpdatedPayload,
   type RuntimeOptionsUpdatedPayload,
   type RuntimePermissionEventPayload,
   type RuntimePermissionRequestPayload,
   type RuntimeView,
+  type SlashCommandDescriptor,
   type SubagentLifecyclePayload,
   type SubagentRunRecord,
   type TranscriptItemRecord,
@@ -58,6 +61,9 @@ export interface FlowSessionSnapshot {
   nativeSubagentRuns: Record<string, SubagentRunRecord>;
   permissionMode: string | null;
   interactionMode: InteractionMode;
+  extraOptions: Record<string, string>;
+  dynamicOptions: OptionDescriptor[];
+  dynamicOptionsRuntimeId: string | null;
   pendingRestartNotice: string | null;
   pendingPermissions: Record<string, RuntimePermissionRequestPayload>;
   optimisticHuman: OptimisticHumanEntry | null;
@@ -77,6 +83,13 @@ const EMPTY_DRAFT: FlowDraftState = Object.freeze({
 
 const EMPTY_SUBAGENT_TURNS: Record<string, LiveStreamingTurn> = Object.freeze({});
 const EMPTY_NATIVE_SUBAGENT_RUNS: Record<string, SubagentRunRecord> = Object.freeze({});
+const EMPTY_EXTRA_OPTIONS: Record<string, string> = Object.freeze({});
+const EMPTY_DYNAMIC_OPTIONS: OptionDescriptor[] = Object.freeze(
+  []
+) as unknown as OptionDescriptor[];
+const EMPTY_SLASH_COMMANDS: SlashCommandDescriptor[] = Object.freeze(
+  []
+) as unknown as SlashCommandDescriptor[];
 const EMPTY_PENDING_PERMISSIONS: Record<string, RuntimePermissionRequestPayload> = Object.freeze(
   {}
 );
@@ -92,6 +105,9 @@ export const EMPTY_FLOW_SESSION_SNAPSHOT: FlowSessionSnapshot = Object.freeze({
   nativeSubagentRuns: EMPTY_NATIVE_SUBAGENT_RUNS,
   permissionMode: null,
   interactionMode: "default",
+  extraOptions: EMPTY_EXTRA_OPTIONS,
+  dynamicOptions: EMPTY_DYNAMIC_OPTIONS,
+  dynamicOptionsRuntimeId: null,
   pendingRestartNotice: null,
   pendingPermissions: EMPTY_PENDING_PERMISSIONS,
   optimisticHuman: null,
@@ -112,6 +128,9 @@ const nativeSubagentStreams = new Map<string, LiveStreamingTurn>();
 const nativeSubagentListeners = new Map<string, Set<() => void>>();
 // 暂存乱序先到、尚未匹配到对应 tool_call 的原生子代理 tool_result，合并临时 ID 后自动重放
 const nativeSubagentOrphanResults = new Map<string, AgentStreamDeltaPayload[]>();
+// 活会话实时斜杠命令独立分片（键 `${hostId}::${workspaceId}::${runtimeId}`），零父会话重绘
+const liveRuntimeCommands = new Map<string, SlashCommandDescriptor[]>();
+const liveRuntimeCommandsListeners = new Map<string, Set<() => void>>();
 
 /** 复合会话键分隔符。 */
 export const FLOW_SESSION_KEY_SEP = "::";
@@ -706,12 +725,15 @@ export function upsertFlowNativeSubagentRun(
   }));
 }
 
-/** 同步会话级运行时权限模式、交互模式与重启生效提示（绝不覆盖活跃流式回合）。 */
+/** 同步会话级运行时权限模式、交互模式、扩展选项、动态选项与重启生效提示（绝不覆盖活跃流式回合）。 */
 export function setFlowRuntimeOptionsState(
   sessionKey: string,
   state: {
     permissionMode?: string | null;
     interactionMode?: InteractionMode;
+    extraOptions?: Record<string, string>;
+    dynamicOptions?: OptionDescriptor[];
+    dynamicOptionsRuntimeId?: string | null;
     pendingRestartNotice?: string | null;
   }
 ): void {
@@ -720,6 +742,24 @@ export function setFlowRuntimeOptionsState(
       state.permissionMode !== undefined ? state.permissionMode : cur.permissionMode;
     const nextInteraction =
       state.interactionMode !== undefined ? state.interactionMode : cur.interactionMode;
+    const nextExtraOptions =
+      state.extraOptions !== undefined
+        ? Object.keys(state.extraOptions).length === 0
+          ? EMPTY_EXTRA_OPTIONS
+          : { ...state.extraOptions }
+        : cur.extraOptions;
+    const nextDynamicOptions =
+      state.dynamicOptions !== undefined
+        ? state.dynamicOptions.length === 0
+          ? EMPTY_DYNAMIC_OPTIONS
+          : state.dynamicOptions
+        : cur.dynamicOptions;
+    const nextDynamicOptionsRuntimeId =
+      state.dynamicOptionsRuntimeId !== undefined
+        ? state.dynamicOptionsRuntimeId
+        : state.dynamicOptions !== undefined && nextDynamicOptions.length === 0
+          ? null
+          : cur.dynamicOptionsRuntimeId;
     const rawNotice =
       state.pendingRestartNotice !== undefined
         ? state.pendingRestartNotice
@@ -730,6 +770,9 @@ export function setFlowRuntimeOptionsState(
     if (
       nextPermission === cur.permissionMode &&
       nextInteraction === cur.interactionMode &&
+      nextExtraOptions === cur.extraOptions &&
+      nextDynamicOptions === cur.dynamicOptions &&
+      nextDynamicOptionsRuntimeId === cur.dynamicOptionsRuntimeId &&
       nextNotice === cur.pendingRestartNotice
     ) {
       return cur;
@@ -738,12 +781,28 @@ export function setFlowRuntimeOptionsState(
       ...cur,
       permissionMode: nextPermission,
       interactionMode: nextInteraction,
+      extraOptions: nextExtraOptions,
+      dynamicOptions: nextDynamicOptions,
+      dynamicOptionsRuntimeId: nextDynamicOptionsRuntimeId,
       pendingRestartNotice: nextNotice,
     };
   });
 }
 
-/** 消费全局 `zeroflow://runtime-options-updated` 事件并按主机复合键同步选项态。 */
+/** 仅更新指定会话的热会话动态选项描述符快照，不触碰权限、交互模式与扩展选项值。 */
+export function applyFlowDynamicOptions(
+  sessionKey: string,
+  options: OptionDescriptor[],
+  runtimeId?: string | null
+): void {
+  const cleanRt = runtimeId?.trim() || null;
+  setFlowRuntimeOptionsState(sessionKey, {
+    dynamicOptions: options,
+    dynamicOptionsRuntimeId: options.length > 0 ? cleanRt : null,
+  });
+}
+
+/** 消费全局 `zeroflow://runtime-options-updated` 双形态事件，按显式出现的字段增量合并。 */
 export function handleRuntimeOptionsUpdatedEvent(
   payload: RuntimeOptionsUpdatedPayload,
   hostId: string = LOCAL_HOST_ID
@@ -751,13 +810,181 @@ export function handleRuntimeOptionsUpdatedEvent(
   const flowId = payload.flow_id?.trim();
   if (!flowId) return;
   const sessionKey = makeFlowSessionKey(hostId, flowId);
-  const nextInteraction: InteractionMode =
-    payload.interaction_mode === "plan" ? "plan" : "default";
-  setFlowRuntimeOptionsState(sessionKey, {
-    permissionMode: payload.permission_mode ?? null,
-    interactionMode: nextInteraction,
-    pendingRestartNotice: payload.outcome === "requires_restart" ? "requires_restart" : null,
-  });
+  const patch: {
+    permissionMode?: string | null;
+    interactionMode?: InteractionMode;
+    extraOptions?: Record<string, string>;
+    dynamicOptions?: OptionDescriptor[];
+    dynamicOptionsRuntimeId?: string | null;
+    pendingRestartNotice?: string | null;
+  } = {};
+  if (payload.permission_mode !== undefined) {
+    patch.permissionMode = payload.permission_mode;
+  }
+  if (payload.interaction_mode !== undefined) {
+    patch.interactionMode = payload.interaction_mode === "plan" ? "plan" : "default";
+  }
+  if (payload.extra_options !== undefined) {
+    patch.extraOptions = payload.extra_options;
+  }
+  if (payload.options !== undefined) {
+    const eventRtId = payload.runtime_id?.trim() || null;
+    const existing = getFlowSessionSnapshot(sessionKey);
+    const knownRtId = existing.runtimeSelection?.runtimeId?.trim() || null;
+    // 若会话已知当前选中运行时且晚到的 options-only 事件来自其他运行时，直接忽略以防串台
+    if (!eventRtId || !knownRtId || eventRtId === knownRtId) {
+      patch.dynamicOptions = payload.options;
+      patch.dynamicOptionsRuntimeId = payload.options.length > 0 ? eventRtId : null;
+    }
+  }
+  if (payload.outcome !== undefined) {
+    patch.pendingRestartNotice =
+      payload.outcome === "requires_restart" ? "requires_restart" : null;
+  }
+  if (Object.keys(patch).length > 0) {
+    setFlowRuntimeOptionsState(sessionKey, patch);
+  }
+}
+
+/** 构造活会话实时命令流分片键（`${hostId}::${workspaceId}::${runtimeId}`），任一为空返回空串。 */
+export function makeRuntimeCommandsKey(
+  hostId: string,
+  workspaceId: string,
+  runtimeId: string
+): string {
+  const h = hostId.trim();
+  const w = workspaceId.trim();
+  const r = runtimeId.trim();
+  if (!h || !w || !r) return "";
+  return `${h}${FLOW_SESSION_KEY_SEP}${w}${FLOW_SESSION_KEY_SEP}${r}`;
+}
+
+function notifyRuntimeCommands(key: string): void {
+  const set = liveRuntimeCommandsListeners.get(key);
+  if (!set || set.size === 0) return;
+  for (const listener of set) {
+    listener();
+  }
+}
+
+/** 消费 `zeroflow://commands-updated` 并按 `${hostId}::${workspaceId}::${runtimeId}` 隔离存储。 */
+export function applyRuntimeCommandsUpdated(
+  payload: RuntimeCommandsUpdatedPayload,
+  hostId: string = LOCAL_HOST_ID
+): void {
+  const key = makeRuntimeCommandsKey(hostId, payload.workspace_id, payload.runtime_id);
+  if (!key) return;
+  const next = Array.isArray(payload.commands) && payload.commands.length > 0
+    ? payload.commands
+    : EMPTY_SLASH_COMMANDS;
+  liveRuntimeCommands.set(key, next);
+  notifyRuntimeCommands(key);
+}
+
+/** 读取指定主机/工作区/运行时的最新活会话斜杠命令快照。 */
+export function getLiveRuntimeCommands(
+  hostId: string,
+  workspaceId: string,
+  runtimeId: string
+): SlashCommandDescriptor[] {
+  const key = makeRuntimeCommandsKey(hostId, workspaceId, runtimeId);
+  if (!key) return EMPTY_SLASH_COMMANDS;
+  return liveRuntimeCommands.get(key) ?? EMPTY_SLASH_COMMANDS;
+}
+
+/** 订阅指定主机/工作区/运行时的实时斜杠命令变更。 */
+export function subscribeLiveRuntimeCommands(
+  hostId: string,
+  workspaceId: string,
+  runtimeId: string,
+  listener: () => void
+): () => void {
+  const key = makeRuntimeCommandsKey(hostId, workspaceId, runtimeId);
+  if (!key) return () => {};
+  let set = liveRuntimeCommandsListeners.get(key);
+  if (!set) {
+    set = new Set();
+    liveRuntimeCommandsListeners.set(key, set);
+  }
+  set.add(listener);
+  return () => {
+    const cur = liveRuntimeCommandsListeners.get(key);
+    if (!cur) return;
+    cur.delete(listener);
+    if (cur.size === 0) {
+      liveRuntimeCommandsListeners.delete(key);
+    }
+  };
+}
+
+/** React Hook：稳定订阅指定 `${hostId}::${workspaceId}::${runtimeId}` 的实时命令列表。 */
+export function useLiveRuntimeCommands(
+  hostId: string,
+  workspaceId: string,
+  runtimeId: string
+): SlashCommandDescriptor[] {
+  const key = makeRuntimeCommandsKey(hostId, workspaceId, runtimeId);
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!key) return () => {};
+      let set = liveRuntimeCommandsListeners.get(key);
+      if (!set) {
+        set = new Set();
+        liveRuntimeCommandsListeners.set(key, set);
+      }
+      set.add(onStoreChange);
+      return () => {
+        const cur = liveRuntimeCommandsListeners.get(key);
+        if (!cur) return;
+        cur.delete(onStoreChange);
+        if (cur.size === 0) {
+          liveRuntimeCommandsListeners.delete(key);
+        }
+      };
+    },
+    [key]
+  );
+  const getSnapshot = useCallback(
+    () => (key ? liveRuntimeCommands.get(key) ?? EMPTY_SLASH_COMMANDS : EMPTY_SLASH_COMMANDS),
+    [key]
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/** 统一绑定多运行时 v3 实时控制面事件（命令流、动态选项与权限回调），返回解绑函数列表。 */
+export function bindRuntimeV3HostEvents(
+  subscribeHostEvent: <TPayload>(
+    event: string,
+    handler: (envelope: { host_id?: string | null; payload?: TPayload | null }) => void
+  ) => () => void,
+  isActive: () => boolean
+): Array<() => void> {
+  return [
+    subscribeHostEvent<RuntimeCommandsUpdatedPayload>(
+      "zeroflow://commands-updated",
+      (envelope) => {
+        if (!isActive() || !envelope.payload) return;
+        const hostId = envelope.host_id?.trim();
+        if (hostId) applyRuntimeCommandsUpdated(envelope.payload, hostId);
+      }
+    ),
+    subscribeHostEvent<RuntimeOptionsUpdatedPayload>(
+      "zeroflow://runtime-options-updated",
+      (envelope) => {
+        if (!isActive() || !envelope.payload) return;
+        const hostId = envelope.host_id?.trim();
+        if (hostId) handleRuntimeOptionsUpdatedEvent(envelope.payload, hostId);
+      }
+    ),
+    subscribeHostEvent<RuntimePermissionEventPayload>(
+      "zeroflow://permission-event",
+      (envelope) => {
+        if (!isActive() || !envelope.payload) return;
+        const hostId = envelope.host_id?.trim();
+        if (hostId) handleRuntimePermissionEvent(envelope.payload, hostId);
+      }
+    ),
+  ];
 }
 
 /** 移除指定会话下某条已裁决或撤回的实时权限审批元数据。 */
@@ -1412,4 +1639,6 @@ export function resetFlowSessionStoreForTests(): void {
   nativeSubagentStreams.clear();
   nativeSubagentListeners.clear();
   nativeSubagentOrphanResults.clear();
+  liveRuntimeCommands.clear();
+  liveRuntimeCommandsListeners.clear();
 }

@@ -10,11 +10,12 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, Mutex};
+use zf_contracts::model_catalog::SYNTHETIC_OPTION_PREFIX;
 use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, ContextUsageSnapshot, InteractionMode, OptionPatch,
-    OptionUpdateOutcome, PermissionReply, SessionHealth, SessionOpenSpec, TextChunkEvent,
-    TokenUsage, ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent, TurnRequest,
+    AgentEvent, AttachmentItem, ContextUsageSnapshot, EnvPair, InteractionMode, OptionPatch,
+    OptionUpdateOutcome, OptionValue, PermissionReply, SessionHealth, SessionOpenSpec,
+    TextChunkEvent, TokenUsage, ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent, TurnRequest,
     TurnTerminalEvent, UserInputRequestEvent,
 };
 use zf_runtime_kit::acp_v3::{pump_event_receiver_to_typed_sender, EventHub};
@@ -33,10 +34,11 @@ use crate::shared_server::{
 };
 use crate::subagent::{CodexSubagentTracker, CollabPhase};
 use crate::{
-    build_codex_user_inputs, extract_codex_file_change_output, extract_codex_file_change_spec,
-    extract_codex_item_output, extract_codex_item_spec, is_codex_file_change_kind,
-    load_codex_handoff_inject_file, parse_codex_slash_action, rewrite_codex_skill_tokens,
-    CodexHandoffInjectFile, CodexSlashAction,
+    build_codex_user_inputs, default_codex_slash_commands, extract_codex_file_change_output,
+    extract_codex_file_change_spec, extract_codex_item_output, extract_codex_item_spec,
+    is_codex_file_change_kind, load_codex_handoff_inject_file, merge_codex_slash_commands,
+    parse_codex_skills_list, parse_codex_slash_action, rewrite_codex_skill_tokens,
+    scan_codex_local_prompts, CodexHandoffInjectFile, CodexSlashAction,
 };
 
 struct ActiveTurnState {
@@ -91,8 +93,30 @@ enum TurnOutcome {
 struct SessionOptionsState {
     model: Option<String>,
     reasoning_effort: Option<String>,
+    service_tier: Option<String>,
     permission_mode: Option<String>,
     interaction_mode: InteractionMode,
+}
+
+/// 从扩展选项列表中提取 `service_tier` 覆写值（先 `trim` 再过滤 `__zf_*` 合成选项）。
+/// 返回 `None` 表示未指定；`Some(None)` 表示显式清空/重置为 `"default"`；`Some(Some(v))` 表示设置具体档位。
+fn extract_service_tier_override(extra_options: &[OptionValue]) -> Option<Option<String>> {
+    let mut result = None;
+    for opt in extra_options {
+        let id = opt.id.trim();
+        if id.is_empty() || id.starts_with(SYNTHETIC_OPTION_PREFIX) {
+            continue;
+        }
+        if id.eq_ignore_ascii_case("service_tier") {
+            let val = opt.value.trim();
+            if val.is_empty() || val.eq_ignore_ascii_case("default") {
+                result = Some(None);
+            } else {
+                result = Some(Some(val.to_ascii_lowercase()));
+            }
+        }
+    }
+    result
 }
 
 const MAX_RETIRED_CODEX_TURN_IDS: usize = 256;
@@ -1144,6 +1168,9 @@ impl CodexWarmSession {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let initial_service_tier = extract_service_tier_override(&spec.extra_options).flatten();
+        let refresh_cwd = spec.cwd.clone();
+        let refresh_env: Vec<EnvPair> = spec.env.clone();
 
         let core = Arc::new(CodexWarmCore {
             cwd: spec.cwd,
@@ -1160,6 +1187,7 @@ impl CodexWarmSession {
             options: Mutex::new(SessionOptionsState {
                 model: initial_model,
                 reasoning_effort: initial_effort,
+                service_tier: initial_service_tier,
                 permission_mode: initial_perm_mode,
                 interaction_mode: spec.interaction_mode,
             }),
@@ -1174,6 +1202,32 @@ impl CodexWarmSession {
         });
 
         tokio::spawn(run_session_frame_loop(Arc::clone(&core), frame_rx));
+
+        // 会话初始化后异步读取最新技能/MCP Prompts 并合并本地 `.codex/prompts`，发射 CommandsUpdated。
+        let cmd_core = Arc::clone(&core);
+        tokio::spawn(async move {
+            let skills_params = if !refresh_cwd.trim().is_empty() {
+                json!({ "cwds": [refresh_cwd] })
+            } else {
+                json!({})
+            };
+            let skills = cmd_core
+                .lease
+                .server()
+                .send_rpc_request("skills/list", skills_params, Duration::from_secs(2))
+                .await
+                .map(|val| parse_codex_skills_list(&val))
+                .unwrap_or_default();
+            if cmd_core.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            let primary = merge_codex_slash_commands(default_codex_slash_commands(), skills);
+            let local_prompts = scan_codex_local_prompts(Some(&refresh_cwd), &refresh_env);
+            let merged = merge_codex_slash_commands(primary, local_prompts);
+            if !merged.is_empty() {
+                cmd_core.hub.emit(AgentEvent::CommandsUpdated(merged));
+            }
+        });
 
         Ok(Self {
             core,
@@ -1303,8 +1357,16 @@ impl CodexWarmSession {
                 let rewritten = rewrite_codex_skill_tokens(&composed_prompt);
                 let input_items = build_codex_user_inputs(&rewritten, &turn.attachments);
 
-                let (eff_model, eff_effort, eff_perm_mode, eff_interaction_mode) = {
+                let (
+                    eff_model,
+                    eff_effort,
+                    eff_service_tier,
+                    eff_perm_mode,
+                    eff_interaction_mode,
+                ) = {
                     let opts = self.core.options.lock().await;
+                    let tier = extract_service_tier_override(&turn.extra_options_override)
+                        .unwrap_or_else(|| opts.service_tier.clone());
                     (
                         turn.model_override
                             .as_deref()
@@ -1318,6 +1380,7 @@ impl CodexWarmSession {
                             .filter(|s| !s.is_empty())
                             .map(ToString::to_string)
                             .or_else(|| opts.reasoning_effort.clone()),
+                        tier,
                         turn.permission_mode_override
                             .as_deref()
                             .map(str::trim)
@@ -1335,6 +1398,7 @@ impl CodexWarmSession {
                     input_items,
                     eff_model.as_deref(),
                     eff_effort.as_deref(),
+                    eff_service_tier.as_deref(),
                     eff_perm_mode.as_deref(),
                     eff_interaction_mode,
                     &self.core.tool_policy,
@@ -1606,6 +1670,11 @@ impl AgentSessionResource for CodexWarmSession {
             } else {
                 opts.reasoning_effort = Some(eff.to_string());
             }
+        } else if patch.clear_reasoning_effort {
+            opts.reasoning_effort = None;
+        }
+        if let Some(tier_override) = extract_service_tier_override(&patch.extra_options) {
+            opts.service_tier = tier_override;
         }
         if let Some(pm) = patch
             .permission_mode
@@ -1634,6 +1703,7 @@ impl AgentSessionResource for CodexWarmSession {
             reasoning_effort_override: None,
             permission_mode_override: None,
             interaction_mode_override: None,
+            extra_options_override: Vec::new(),
             system_note: None,
         };
         if let Err(err) = self.start_turn_internal(req, Some(tx), true).await {

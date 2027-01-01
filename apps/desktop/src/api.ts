@@ -112,6 +112,7 @@ import {
   MarketEntry,
   McpTestResult,
   MergedConfigPreview,
+  ModelOptionPreferenceRecord,
   NodeOverrideInput,
   NodeRecord,
   NotificationChannel,
@@ -659,6 +660,13 @@ export const api = {
         })
       : mockBackend.updateFlowRuntimeOptions(normalized);
   },
+  listModelOptionPreferences: (runtimeId?: string | null, hostId?: HostId) =>
+    isTauriEnv()
+      ? call<ModelOptionPreferenceRecord[]>("list_model_option_preferences", {
+          runtimeId: runtimeId ?? null,
+          ...(hostId ? { hostId } : {}),
+        })
+      : mockBackend.listModelOptionPreferences(runtimeId ?? null),
   respondRuntimePermission: (
     flowId: string,
     approvalId: string,

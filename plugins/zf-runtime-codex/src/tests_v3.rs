@@ -68,6 +68,7 @@ fn plain_turn(prompt: &str) -> TurnRequest {
         reasoning_effort_override: None,
         permission_mode_override: None,
         interaction_mode_override: None,
+        extra_options_override: Vec::new(),
         system_note: None,
     }
 }
@@ -158,6 +159,7 @@ fn codex_orthogonal_plan_sets_collaboration_mode_in_turn_start() {
         vec![json!({"type": "text", "text": "先出方案"})],
         Some("gpt-5"),
         Some("high"),
+        None,
         Some(CODEX_MODE_FULL_ACCESS),
         InteractionMode::Plan,
         &policy,
@@ -176,6 +178,7 @@ fn codex_orthogonal_plan_sets_collaboration_mode_in_turn_start() {
         "/workspace",
         vec![json!({"type": "text", "text": "开始实现"})],
         Some("gpt-5"),
+        None,
         None,
         Some(CODEX_MODE_WORKSPACE_WRITE),
         InteractionMode::Default,
@@ -612,6 +615,7 @@ async fn codex_passes_full_v3_adapter_contract_suite() {
         OptionPatch {
             model: Some("gpt-5".into()),
             reasoning_effort: Some("high".into()),
+            clear_reasoning_effort: false,
             permission_mode: Some(CODEX_MODE_FULL_ACCESS.into()),
             interaction_mode: Some(InteractionMode::Plan),
             extra_options: vec![],
@@ -776,6 +780,7 @@ async fn codex_bridges_request_user_input_and_apply_on_next_turn_options() {
             OptionPatch {
                 model: Some("gpt-5".into()),
                 reasoning_effort: Some("high".into()),
+                clear_reasoning_effort: false,
                 permission_mode: Some(CODEX_MODE_FULL_ACCESS.into()),
                 interaction_mode: Some(InteractionMode::Plan),
                 extra_options: vec![],
@@ -1469,4 +1474,541 @@ done
         "迟到 error 不得污染新轮次，实际 warnings: {t2_warnings:?}"
     );
     let _ = session.close(InvokeOpts::default()).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_exposes_service_tier_option_and_passes_on_turn_start() {
+    use std::os::unix::fs::PermissionsExt;
+    use zf_contracts::zeroflow_runtime::types::{OptionKind, OptionRole, OptionValue};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_home = tmp.path().join("fake-codex-home");
+    let stage = tmp.path().join("stage");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&stage).unwrap();
+    let rpc_log = tmp.path().join("rpc.log");
+    let mock_bin = tmp.path().join("mock-codex-speed");
+    // 故意先返回 model/list 再返回 account/read（带 supportsFastMode: true），校验乱序合并也能挂载 service_tier。
+    let script = format!(
+        r#"#!/bin/sh
+turn_seq=0
+while IFS= read -r line; do
+  printf "%s\n" "$line" >> "{rpc_log}"
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serverInfo":{{"name":"mock-speed"}}}}}}\n' "$id"
+      ;;
+    *'"method":"model/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"data":[{{"id":"gpt-5","displayName":"GPT-5","isDefault":true,"supportedServiceTiers":["default","fast"],"serviceTier":"default"}},{{"id":"gpt-5-acct","displayName":"GPT-5 Acct"}},{{"id":"gpt-5-nofast","displayName":"GPT-5 NoFast","supportsFastMode":false}}]}}}}\n' "$id"
+      ;;
+    *'"method":"account/read"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"requiresOpenaiAuth":true,"supportsFastMode":true,"account":{{"email":"speed@example.com","type":"chatgpt","planType":"pro"}}}}}}\n' "$id"
+      ;;
+    *'"method":"skills/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"data":[]}}}}\n' "$id"
+      ;;
+    *'"method":"configRequirements/read"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"thr_speed_1"}}}}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      turn_seq=$((turn_seq + 1))
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"trn_sp_%s"}}}}}}\n' "$id" "$turn_seq"
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_speed_1","turn":{{"id":"trn_sp_%s","status":"completed"}}}}}}\n' "$turn_seq"
+      ;;
+  esac
+done
+"#,
+        rpc_log = rpc_log.display()
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let env = vec![EnvPair {
+        key: "CODEX_HOME".into(),
+        value: fake_home.display().to_string(),
+    }];
+    let info = probe_codex_runtime(Some(&mock_bin.display().to_string()), &env).await;
+    let gpt5 = info.models.iter().find(|m| m.id == "gpt-5").unwrap();
+    let tier_opt = gpt5
+        .options
+        .iter()
+        .find(|o| o.id == "service_tier")
+        .expect("model/list 声明 serviceTier 时必须挂接 service_tier 选项");
+    assert_eq!(tier_opt.label, "Speed");
+    assert_eq!(tier_opt.kind, OptionKind::Select);
+    assert_eq!(tier_opt.role, OptionRole::Speed);
+    let choice_vals: Vec<&str> = tier_opt.choices.iter().map(|c| c.value.as_str()).collect();
+    assert_eq!(choice_vals, vec!["default", "fast"]);
+
+    let acct_model = info.models.iter().find(|m| m.id == "gpt-5-acct").unwrap();
+    assert!(
+        acct_model.options.iter().any(|o| o.id == "service_tier"),
+        "account/read 表明支持 fast tier 时也应挂接 service_tier"
+    );
+    let nofast_model = info.models.iter().find(|m| m.id == "gpt-5-nofast").unwrap();
+    assert!(
+        !nofast_model.options.iter().any(|o| o.id == "service_tier"),
+        "模型显式声明 supportsFastMode=false 时不应挂接 service_tier"
+    );
+
+    // 边界回归：裸 serviceTier="default" 或仅 ["default"] 均不得暴露 service_tier，也不得伪造 "fast"。
+    let default_only_acct = crate::extract_account_service_tier_support(&json!({
+        "serviceTier": "default",
+        "supportedServiceTiers": ["default"]
+    }));
+    assert!(!default_only_acct.supports_fast);
+    assert!(
+        crate::extract_codex_service_tier_option(
+            &json!({ "id": "m-default-only", "serviceTier": "default" }),
+            &default_only_acct
+        )
+        .is_none(),
+        "裸 serviceTier=default 不得暴露 service_tier 选项"
+    );
+    assert!(
+        crate::extract_codex_service_tier_option(
+            &json!({ "id": "m-arr-default", "supportedServiceTiers": ["default"] }),
+            &default_only_acct
+        )
+        .is_none(),
+        "supportedServiceTiers=[\"default\"] 不得伪造 fast 选项"
+    );
+    // 账号声明真实 ["default", "flex"] 时，模型应复用账号声明而非硬编码 ["default", "fast"]。
+    let flex_acct = crate::extract_account_service_tier_support(&json!({
+        "supportedServiceTiers": ["default", "flex"]
+    }));
+    assert!(flex_acct.supports_fast);
+    let flex_opt = crate::extract_codex_service_tier_option(&json!({ "id": "m-flex" }), &flex_acct)
+        .expect("账号声明多档位时应挂接 service_tier");
+    let flex_vals: Vec<&str> = flex_opt.choices.iter().map(|c| c.value.as_str()).collect();
+    assert_eq!(flex_vals, vec!["default", "flex"]);
+    assert!(
+        crate::extract_codex_service_tier_option(
+            &json!({ "id": "m-block", "supportsFastMode": false, "supportedServiceTiers": ["default"] }),
+            &flex_acct
+        )
+        .is_none(),
+        "模型显式 supportsFastMode=false 且自身无非 default 档位时不得继承账号级支持"
+    );
+    assert!(
+        crate::extract_codex_service_tier_option(
+            &json!({ "id": "m-only-default", "supportedServiceTiers": ["default"] }),
+            &flex_acct
+        )
+        .is_none(),
+        "模型显式仅声明 [\"default\"] 时不得伪造或继承其他档位"
+    );
+
+    let pool = Arc::new(SharedAppServerPool::new());
+    let mut spec = base_open_spec(tmp.path(), &stage);
+    spec.binary_path = Some(mock_bin.display().to_string());
+    spec.env = env;
+    spec.extra_options = vec![
+        OptionValue {
+            id: "  __zf_speed ".into(),
+            value: "fast".into(),
+        },
+        OptionValue {
+            id: " service_tier ".into(),
+            value: "fast".into(),
+        },
+    ];
+
+    let session = AgentSession::local(
+        CodexWarmSession::open_with_pool(spec, mock_bin.display().to_string(), pool)
+            .await
+            .unwrap(),
+    );
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    // 轮次 1：继承会话 extra_options 中的 service_tier=fast，且剥离 __zf_* 合成选项。
+    let t1 = match session
+        .start_turn(plain_turn("turn-fast"), InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("t1 失败: {e}"),
+    };
+    while let Some(Ok(ev)) = rx.recv().await {
+        if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == t1) {
+            break;
+        }
+    }
+
+    // 轮次 2：extra_options_override 将 service_tier 设为 default，应省略 serviceTier 字段。
+    let mut override_turn = plain_turn("turn-default-override");
+    override_turn.extra_options_override = vec![OptionValue {
+        id: "service_tier".into(),
+        value: "default".into(),
+    }];
+    let t2 = match session
+        .start_turn(override_turn, InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("t2 失败: {e}"),
+    };
+    while let Some(Ok(ev)) = rx.recv().await {
+        if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == t2) {
+            break;
+        }
+    }
+
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+
+    let rpc_lines: Vec<Value> = std::fs::read_to_string(&rpc_log)
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains(r#""method":"turn/start""#))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rpc_lines.len(), 2);
+    assert_eq!(rpc_lines[0]["params"]["serviceTier"], "fast");
+    assert!(rpc_lines[0]["params"].get("__zf_speed").is_none());
+    assert!(rpc_lines[1]["params"].get("serviceTier").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_clear_reasoning_effort_omits_effort_on_next_turn() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_home = tmp.path().join("fake-codex-home");
+    let stage = tmp.path().join("stage");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&stage).unwrap();
+    let rpc_log = tmp.path().join("rpc.log");
+    let mock_bin = tmp.path().join("mock-codex-clear-effort");
+    let script = format!(
+        r#"#!/bin/sh
+turn_seq=0
+while IFS= read -r line; do
+  printf "%s\n" "$line" >> "{rpc_log}"
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serverInfo":{{"name":"mock"}}}}}}\n' "$id"
+      ;;
+    *'"method":"skills/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"data":[]}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"thr_ce_1"}}}}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      turn_seq=$((turn_seq + 1))
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"trn_ce_%s"}}}}}}\n' "$id" "$turn_seq"
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_ce_1","turn":{{"id":"trn_ce_%s","status":"completed"}}}}}}\n' "$turn_seq"
+      ;;
+  esac
+done
+"#,
+        rpc_log = rpc_log.display()
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pool = Arc::new(SharedAppServerPool::new());
+    let mut spec = base_open_spec(tmp.path(), &stage);
+    spec.binary_path = Some(mock_bin.display().to_string());
+    spec.reasoning_effort = Some("high".into());
+    spec.env.push(EnvPair {
+        key: "CODEX_HOME".into(),
+        value: fake_home.display().to_string(),
+    });
+
+    let session = AgentSession::local(
+        CodexWarmSession::open_with_pool(spec, mock_bin.display().to_string(), pool)
+            .await
+            .unwrap(),
+    );
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    let t1 = match session
+        .start_turn(plain_turn("first"), InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("t1 失败: {e}"),
+    };
+    while let Some(Ok(ev)) = rx.recv().await {
+        if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == t1) {
+            break;
+        }
+    }
+
+    let outcome = session
+        .update_options(
+            OptionPatch {
+                model: None,
+                reasoning_effort: None,
+                clear_reasoning_effort: true,
+                permission_mode: None,
+                interaction_mode: None,
+                extra_options: Vec::new(),
+            },
+            InvokeOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, WitResult::Ok(OptionUpdateOutcome::ApplyOnNextTurn)));
+
+    let t2 = match session
+        .start_turn(plain_turn("second"), InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("t2 失败: {e}"),
+    };
+    while let Some(Ok(ev)) = rx.recv().await {
+        if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == t2) {
+            break;
+        }
+    }
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+
+    let rpc_lines: Vec<Value> = std::fs::read_to_string(&rpc_log)
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains(r#""method":"turn/start""#))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rpc_lines.len(), 2);
+    assert_eq!(rpc_lines[0]["params"]["effort"], "high");
+    assert!(
+        rpc_lines[1]["params"].get("effort").is_none(),
+        "clear_reasoning_effort 后下一轮 turn/start 必须省略 effort"
+    );
+    assert!(
+        rpc_lines[1]["params"]["collaborationMode"]["settings"]
+            .get("reasoning_effort")
+            .is_none(),
+        "clear_reasoning_effort 后 collaborationMode.settings 不应再含 reasoning_effort"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_probe_commands_includes_local_dot_codex_prompts_and_emits_commands_updated() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    let fake_home = tmp.path().join("fake-codex-home");
+    let stage = tmp.path().join("stage");
+    std::fs::create_dir_all(cwd.join(".codex/prompts")).unwrap();
+    std::fs::create_dir_all(fake_home.join("prompts")).unwrap();
+    std::fs::create_dir_all(&stage).unwrap();
+
+    std::fs::write(
+        cwd.join(".codex/prompts/review-pr.md"),
+        "---\ndescription: Review pull request\nargument-hint: \"{{pr}}\"\n---\nReview {{pr}}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fake_home.join("prompts/global-note.md"),
+        "---\ndescription: Global note\n---\nWrite concise notes\n",
+    )
+    .unwrap();
+    // 同名 compact 模板不应把已有内置命令 compact 的 insert_only 翻转为 true。
+    std::fs::write(
+        cwd.join(".codex/prompts/compact.md"),
+        "---\ndescription: Local compact\nargument-hint: \"{{focus}}\"\n---\nCompact {{focus}}\n",
+    )
+    .unwrap();
+
+    let mock_bin = tmp.path().join("mock-codex-cmds");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"serverInfo":{"name":"mock-cmds"}}}\n' "$id"
+      ;;
+    *'"method":"skills/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"skills":[{"name":"tdd-check","enabled":true,"description":"Run TDD","scope":"repo"},{"name":"mcp__github__open_pr","enabled":true,"description":"Open PR","scope":"mcp"}]}]}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thr_cmds_1"}}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let env = vec![EnvPair {
+        key: "CODEX_HOME".into(),
+        value: fake_home.display().to_string(),
+    }];
+    let cmds = crate::CodexRuntimeImpl
+        .probe_commands(
+            Some(cwd.display().to_string()),
+            Some(mock_bin.display().to_string()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+    assert!(cmds.iter().any(|c| c.name == "compact" && !c.insert_only));
+    assert!(cmds.iter().any(|c| c.name == "review-pr" && c.insert_only));
+    assert!(cmds.iter().any(|c| c.name == "global-note"));
+    assert!(cmds.iter().any(|c| c.name == "tdd-check" && c.kind == "skill"));
+    assert!(cmds
+        .iter()
+        .any(|c| c.name == "mcp__github__open_pr" && c.kind == "mcp_prompt"));
+
+    // 合并回归：即使主命令为非 builtin 且缺少 argument_hint，本地模板也不得翻转主命令 insert_only。
+    let primary_cmd = vec![SlashCommandDescriptor {
+        name: "deploy".into(),
+        description: Some("Run deploy".into()),
+        argument_hint: None,
+        kind: "command".into(),
+        aliases: Vec::new(),
+        insert_only: false,
+        source: Some("custom".into()),
+    }];
+    let local_tpl = vec![SlashCommandDescriptor {
+        name: "deploy".into(),
+        description: None,
+        argument_hint: Some("{{env}}".into()),
+        kind: "command".into(),
+        aliases: Vec::new(),
+        insert_only: true,
+        source: Some("project".into()),
+    }];
+    let merged_cmd = crate::merge_codex_slash_commands(primary_cmd, local_tpl);
+    assert_eq!(merged_cmd.len(), 1);
+    assert_eq!(merged_cmd[0].argument_hint.as_deref(), Some("{{env}}"));
+    assert!(
+        !merged_cmd[0].insert_only,
+        "合并副项本地模板时绝不得将主命令 insert_only 翻转为 true"
+    );
+
+    let pool = Arc::new(SharedAppServerPool::new());
+    let mut spec = base_open_spec(&cwd, &stage);
+    spec.binary_path = Some(mock_bin.display().to_string());
+    spec.env = env;
+    let session = AgentSession::local(
+        CodexWarmSession::open_with_pool(spec, mock_bin.display().to_string(), pool)
+            .await
+            .unwrap(),
+    );
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    let emitted = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(ev)) = rx.recv().await {
+            if let AgentEvent::CommandsUpdated(list) = ev {
+                return Some(list);
+            }
+        }
+        None
+    })
+    .await
+    .expect("等待 CommandsUpdated 超时")
+    .expect("会话初始化后必须发射 CommandsUpdated");
+
+    assert!(emitted.iter().any(|c| c.name == "review-pr"));
+    assert!(emitted.iter().any(|c| c.name == "global-note"));
+    assert!(emitted
+        .iter()
+        .any(|c| c.name == "mcp__github__open_pr" && c.kind == "mcp_prompt"));
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_context_window_prefers_rpc_then_cache_then_known_family() {
+    use std::os::unix::fs::PermissionsExt;
+    use zf_contracts::zeroflow_runtime::types::AuthState;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_home = tmp.path().join("fake-codex-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::write(
+        fake_home.join("models_cache.json"),
+        json!({
+            "models": [
+                { "slug": "gpt-5", "context_window": 333_000 },
+                { "slug": "gpt-5-cache", "context_window": 272_000 }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mock_bin = tmp.path().join("mock-codex-ctx");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"serverInfo":{"name":"mock-ctx"}}}\n' "$id"
+      ;;
+    *'"method":"account/read"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"requiresOpenaiAuth":true,"account":null}}\n' "$id"
+      ;;
+    *'"method":"model/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"gpt-5","contextWindow":500000},{"id":"gpt-5-cache"},{"id":"gpt-5.1"},{"id":"o3-mini"},{"id":"o4-mini"},{"id":"codex-mini-latest"},{"id":"totally-unknown-x1"},{"id":"o30-not-o3"}]}}\n' "$id"
+      ;;
+    *'"method":"skills/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[]}}\n' "$id"
+      ;;
+    *'"method":"configRequirements/read"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 显式置空 OPENAI_API_KEY，避免宿主机 shell 环境变量干扰未登录断言。
+    let env = vec![
+        EnvPair {
+            key: "CODEX_HOME".into(),
+            value: fake_home.display().to_string(),
+        },
+        EnvPair {
+            key: "OPENAI_API_KEY".into(),
+            value: String::new(),
+        },
+    ];
+    let info = probe_codex_runtime(Some(&mock_bin.display().to_string()), &env).await;
+    assert_eq!(info.auth.state, AuthState::Unauthenticated);
+    assert_eq!(info.auth.login_hint.as_deref(), Some("codex login"));
+
+    let cw = |id: &str| {
+        info.models
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("缺少模型 {id}"))
+            .context_window
+    };
+    assert_eq!(cw("gpt-5"), 500_000, "应优先采用 model/list 返回的 contextWindow");
+    assert_eq!(cw("gpt-5-cache"), 272_000, "缺失 RPC 字段时应回退到 models_cache.json");
+    assert_eq!(cw("gpt-5.1"), 400_000, "gpt-5* 已知家族回退");
+    assert_eq!(cw("o3-mini"), 200_000, "o3* 已知家族回退");
+    assert_eq!(cw("o4-mini"), 200_000, "o4* 已知家族回退");
+    assert_eq!(cw("codex-mini-latest"), 200_000, "codex* 已知家族回退");
+    assert_eq!(cw("totally-unknown-x1"), 0, "未知模型必须诚实填 0");
+    assert_eq!(cw("o30-not-o3"), 0, "不得把非 o3 家族误匹配为 o3*");
+
+    // 探测 RPC 异常退出且无 OPENAI_API_KEY 时应诚实返回 AuthState::Unknown。
+    let broken_bin = tmp.path().join("mock-codex-broken");
+    std::fs::write(&broken_bin, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&broken_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let unknown_info = probe_codex_runtime(Some(&broken_bin.display().to_string()), &env).await;
+    assert_eq!(unknown_info.auth.state, AuthState::Unknown);
+    assert_eq!(unknown_info.auth.login_hint.as_deref(), Some("codex login"));
 }

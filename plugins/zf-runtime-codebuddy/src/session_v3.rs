@@ -13,13 +13,16 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
+use zf_contracts::model_catalog::strip_synthetic_extra_options;
 use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, InteractionMode, OptionPatch, OptionUpdateOutcome, PermissionReply,
-    PermissionReplyDecision, SessionHealth, SessionOpenSpec, TextChunkEvent, TokenUsage, ToolPolicySpec, TurnRequest,
+    AgentEvent, AttachmentItem, InteractionMode, OptionPatch, OptionUpdateOutcome, OptionValue,
+    PermissionReply, PermissionReplyDecision, SessionHealth, SessionOpenSpec,
+    SlashCommandDescriptor, TextChunkEvent, TokenUsage, ToolPolicySpec, TurnRequest,
     TurnTerminalEvent, UserInputRequestEvent,
 };
 use zf_runtime_kit::acp_v3::{pump_event_receiver_to_typed_sender, EventHub};
+use zf_runtime_kit::command_scan::classify_slash_command_kind;
 use zf_runtime_kit::proc::{
     configure_isolated_command, kill_process_tree, process_group_has_descendants,
 };
@@ -429,6 +432,86 @@ impl CodeBuddyWarmCore {
         }
     }
 
+    /// 清除当前会话思考等级覆盖：下发 `apply_flag_settings { effortLevel: null }`，不支持则返回 `RequiresRestart`。
+    async fn apply_clear_effort_live(
+        &self,
+    ) -> std::result::Result<OptionUpdateOutcome, String> {
+        match self
+            .send_control_request(
+                json!({
+                    "subtype": "apply_flag_settings",
+                    "settings": { "effortLevel": Value::Null }
+                }),
+                Duration::from_secs(5),
+            )
+            .await
+        {
+            Ok(_) => {
+                *self.current_effort.lock().await = None;
+                Ok(OptionUpdateOutcome::AppliedLive)
+            }
+            Err(err) => {
+                if !self.alive.load(Ordering::SeqCst) {
+                    Err(err)
+                } else {
+                    Ok(OptionUpdateOutcome::RequiresRestart)
+                }
+            }
+        }
+    }
+
+    /// 下发泛化扩展选项（先 trim 再剥离 `__zf_*` 合成选项，并将 `"true"`/`"false"` 转为 JSON 布尔值）。
+    async fn apply_extra_options_live(
+        &self,
+        raw_options: &[OptionValue],
+    ) -> std::result::Result<OptionUpdateOutcome, String> {
+        if raw_options.is_empty() {
+            return Ok(OptionUpdateOutcome::AppliedLive);
+        }
+        let normalized: Vec<OptionValue> = raw_options
+            .iter()
+            .map(|opt| OptionValue {
+                id: opt.id.trim().to_string(),
+                value: opt.value.trim().to_string(),
+            })
+            .filter(|opt| !opt.id.is_empty() && !opt.value.is_empty())
+            .collect();
+        let filtered = strip_synthetic_extra_options(&normalized);
+        if filtered.is_empty() {
+            return Ok(OptionUpdateOutcome::AppliedLive);
+        }
+
+        let mut settings_map = serde_json::Map::new();
+        for opt in filtered {
+            let val = match opt.value.to_ascii_lowercase().as_str() {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                _ => Value::String(opt.value),
+            };
+            settings_map.insert(opt.id, val);
+        }
+
+        match self
+            .send_control_request(
+                json!({
+                    "subtype": "apply_flag_settings",
+                    "settings": Value::Object(settings_map),
+                }),
+                Duration::from_secs(5),
+            )
+            .await
+        {
+            Ok(_) => Ok(OptionUpdateOutcome::AppliedLive),
+            Err(err) => {
+                if !self.alive.load(Ordering::SeqCst) {
+                    Err(err)
+                } else {
+                    Ok(OptionUpdateOutcome::RequiresRestart)
+                }
+            }
+        }
+    }
+
     async fn shutdown_all(&self, end_reason: Option<String>, graceful_eof: bool) {
         let _gate = self.close_gate.lock().await;
         self.closing.store(true, Ordering::SeqCst);
@@ -484,6 +567,103 @@ impl CodeBuddyWarmCore {
             .take();
         drop(guard);
     }
+}
+
+/// 解析 CodeBuddy `system/init` 帧内下发的斜杠命令列表（兼容对象数组与字符串数组），并执行 `mcp_prompt` 归类。
+fn parse_codebuddy_init_commands(v: &Value) -> Vec<SlashCommandDescriptor> {
+    let raw_arr = v
+        .get("commands")
+        .or_else(|| v.get("slash_commands"))
+        .or_else(|| v.get("slashCommands"))
+        .and_then(Value::as_array);
+    let Some(items) = raw_arr else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<SlashCommandDescriptor> = Vec::new();
+    let mut index_by_key = HashMap::<String, usize>::new();
+    for item in items {
+        let (raw_name, description, argument_hint, source, aliases, raw_kind) = match item {
+            Value::String(s) => (s.as_str(), None, None, Some("init".to_string()), Vec::new(), Some("command")),
+            Value::Object(map) => {
+                let Some(n) = map.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let desc = map
+                    .get("menuDescription")
+                    .or_else(|| map.get("description"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let hint = map
+                    .get("argumentHint")
+                    .or_else(|| map.get("argument_hint"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let src = map
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        Some(
+                            if map.get("builtin").and_then(Value::as_bool).unwrap_or(false) {
+                                "builtin"
+                            } else {
+                                "init"
+                            }
+                            .to_string(),
+                        )
+                    });
+                let aliases = map
+                    .get("aliases")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().trim_start_matches('/').to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let kind = map.get("kind").and_then(Value::as_str);
+                (n, desc, hint, src, aliases, kind)
+            }
+            _ => continue,
+        };
+
+        let name = raw_name.trim().trim_start_matches('/').trim().to_string();
+        if name.is_empty() || name.starts_with("__") {
+            continue;
+        }
+        let kind = classify_slash_command_kind(&name, source.as_deref(), raw_kind);
+        let key = name.to_ascii_lowercase();
+        let desc_obj = SlashCommandDescriptor {
+            name,
+            description,
+            argument_hint,
+            kind,
+            aliases,
+            insert_only: false,
+            source,
+        };
+        if let Some(&idx) = index_by_key.get(&key) {
+            if out[idx].description.is_none() && desc_obj.description.is_some() {
+                out[idx].description = desc_obj.description;
+            }
+            if out[idx].argument_hint.is_none() && desc_obj.argument_hint.is_some() {
+                out[idx].argument_hint = desc_obj.argument_hint;
+            }
+        } else {
+            index_by_key.insert(key, out.len());
+            out.push(desc_obj);
+        }
+    }
+    out
 }
 
 async fn handle_inbound_control_request(core: &Arc<CodeBuddyWarmCore>, v: &Value) {
@@ -709,6 +889,12 @@ async fn handle_stdout_json_line(core: &Arc<CodeBuddyWarmCore>, v: &Value, raw_t
             let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("");
             let turn_id = core.current_turn_id();
             match subtype {
+                "init" => {
+                    let cmds = parse_codebuddy_init_commands(v);
+                    if !cmds.is_empty() {
+                        core.hub.emit(AgentEvent::CommandsUpdated(cmds));
+                    }
+                }
                 "task_started" => {
                     let evs = {
                         let mut tracker = core
@@ -1271,6 +1457,23 @@ impl AgentSessionResource for CodeBuddyWarmSession {
                 Ok(_) => {}
             }
         }
+        if !turn.extra_options_override.is_empty() {
+            match self
+                .core
+                .apply_extra_options_live(&turn.extra_options_override)
+                .await
+            {
+                Ok(OptionUpdateOutcome::RequiresRestart) => {
+                    rollback_turn();
+                    return Ok(WitResult::Err("切换 CodeBuddy 扩展选项需要重启会话".into()));
+                }
+                Err(e) => {
+                    rollback_turn();
+                    return Ok(WitResult::Err(e));
+                }
+                Ok(_) => {}
+            }
+        }
 
         let pre_interrupted = {
             let active = self
@@ -1543,6 +1746,22 @@ impl AgentSessionResource for CodeBuddyWarmSession {
                 Err(e) => return Ok(WitResult::Err(e)),
                 Ok(_) => {}
             }
+        } else if patch.clear_reasoning_effort {
+            match self.core.apply_clear_effort_live().await {
+                Ok(OptionUpdateOutcome::RequiresRestart) => {
+                    return Ok(WitResult::Ok(OptionUpdateOutcome::RequiresRestart));
+                }
+                Err(e) => return Ok(WitResult::Err(e)),
+                Ok(_) => {}
+            }
+        }
+
+        match self.core.apply_extra_options_live(&patch.extra_options).await {
+            Ok(OptionUpdateOutcome::RequiresRestart) => {
+                return Ok(WitResult::Ok(OptionUpdateOutcome::RequiresRestart));
+            }
+            Err(e) => return Ok(WitResult::Err(e)),
+            Ok(_) => {}
         }
 
         Ok(WitResult::Ok(OptionUpdateOutcome::AppliedLive))

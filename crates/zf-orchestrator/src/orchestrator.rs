@@ -54,8 +54,12 @@ use crate::handoff_briefing::{
     parse_generated_briefing, HANDOFF_BRIEFING_SYSTEM_PROMPT,
 };
 use crate::ipc_handler::ApprovalUpdatedCallback;
-use crate::orchestrator_runtime_v3::LiveInteractionBridge;
-use crate::permission_gateway::{GatewaySessionKind, PermissionGateway, WorkflowPhysicalLock};
+use crate::orchestrator_runtime_v3::{
+    extra_options_map_to_values, guard_steer_slash_command, resolve_exec_extra_options,
+    resolve_plain_chat_turn_options, LiveInteractionBridge,
+};
+use crate::permission_gateway::{GatewaySessionKind, PermissionGateway};
+use crate::physical_lock::build_bridge_workflow_lock;
 use crate::runtime_v3_bridge::{
     acquire_and_start_pooled_turn, interrupt_active_sessions_concurrently,
     run_ephemeral_single_turn, ActiveSessionRef, TurnStreamAccumulator,
@@ -64,8 +68,8 @@ use crate::session_binding::{
     apply_commit_session_turn_with_meta, apply_invalidate_runtime_handle,
     apply_mark_divider_written, apply_prune_handles_on_revert, infer_legacy_handle_for_scope,
     preview_narrowed_permission_mode_on_switch, reconcile_flow_permission_mode_on_switch,
-    resolve_session_launch_v2, sanitize_cross_runtime_options, CommitSessionMeta, HandoffStrategy,
-    SessionLaunchDecision, SessionLaunchOptions,
+    reconcile_model_effort_and_options, resolve_session_launch_v2, CommitSessionMeta,
+    HandoffStrategy, SessionLaunchDecision, SessionLaunchOptions,
 };
 use crate::session_handoff::{
     build_handoff_payload, compute_gap_summary, is_runtime_switch_item, is_session_boundary_item,
@@ -392,6 +396,8 @@ struct ExecutionTarget<'a> {
     switch_divider_item_id: Option<i64>,
     /// 本轮局部权限模式覆盖：`None` 沿用 `flows.permission_mode`；`Some(v)` 覆盖本轮（含 `Some(None)` fail-closed）。
     permission_mode_override: Option<Option<String>>,
+    /// 本轮显式扩展选项覆盖：`Some(opts)` 精确使用该列表；`None` 按会话归属决定继承或留空。
+    extra_options_override: Option<Vec<zf_contracts::zeroflow_runtime::types::OptionValue>>,
 }
 
 /// 单次会话启动决策与装配结果。
@@ -508,7 +514,7 @@ impl ActiveFlowRuns {
         guard.interrupt_epochs.get(flow_id).copied().unwrap_or(0)
     }
 
-    fn register_pending(
+    pub(crate) fn register_pending(
         &self,
         flow_id: &str,
         node_key: Option<&str>,
@@ -602,7 +608,7 @@ impl ActiveFlowRuns {
         !matched || cancelled
     }
 
-    fn attach_session(
+    pub(crate) fn attach_session(
         &self,
         flow_id: &str,
         node_key: Option<&str>,
@@ -807,7 +813,7 @@ impl ActiveFlowRuns {
         false
     }
 
-    fn active_orchestrator_session(&self, flow_id: &str) -> Option<(ActiveSessionRef, String)> {
+    pub(crate) fn active_orchestrator_session(&self, flow_id: &str) -> Option<(ActiveSessionRef, String)> {
         let guard = self.inner.lock().unwrap();
         guard.flows.get(flow_id).and_then(|s| {
             s.orchestrator
@@ -1011,12 +1017,12 @@ impl ActiveFlowRuns {
     }
 }
 
-struct ActiveRunGuard {
+pub(crate) struct ActiveRunGuard {
     runs: ActiveFlowRuns,
     flow_id: String,
     node_key: Option<String>,
     run_id: Option<String>,
-    token: u64,
+    pub(crate) token: u64,
 }
 
 impl Drop for ActiveRunGuard {
@@ -1206,7 +1212,7 @@ pub struct OrchestratorService {
     pub(crate) zpf_host: Arc<ZeroFlowZpfHost>,
     pub(crate) signer: RunTokenSigner,
     socket_endpoint: String,
-    workspace_id: String,
+    pub(crate) workspace_id: String,
     pub(crate) flow_updated_cb: Option<FlowUpdatedCallback>,
     pub(crate) approval_updated_cb: Option<ApprovalUpdatedCallback>,
     usage_recorded_cb: Option<UsageRecordedCallback>,
@@ -1214,6 +1220,7 @@ pub struct OrchestratorService {
     pub(crate) warm_pool: Arc<WarmSessionPool>,
     pub(crate) permission_gateway: Arc<PermissionGateway>,
     pub(crate) subagent_tracker: Arc<SubagentTracker>,
+    pub(crate) runtime_metadata_cb: Arc<StdMutex<crate::orchestrator_runtime_v3::RuntimeMetadataState>>,
     _idle_reaper: Option<Arc<IdleReaperGuard>>,
     session_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     worktree_leases: Arc<StdMutex<HashMap<(String, String), ActiveWorktreeLease>>>,
@@ -1766,6 +1773,9 @@ impl OrchestratorService {
             warm_pool,
             permission_gateway,
             subagent_tracker,
+            runtime_metadata_cb: Arc::new(StdMutex::new(
+                crate::orchestrator_runtime_v3::RuntimeMetadataState::default(),
+            )),
             _idle_reaper: idle_reaper,
             session_locks: Arc::new(StdMutex::new(HashMap::new())),
             worktree_leases: Arc::new(StdMutex::new(HashMap::new())),
@@ -2431,6 +2441,7 @@ impl OrchestratorService {
     /// 当目标运行时相对当前绑定发生切换时，清洗未显式指定的模型与不支持的思考等级。
     /// 返回本轮局部权限模式覆盖：`None` 表示未切换（沿用持久化值）；`Some(v)` 仅对 `_orchestrator`
     /// 持久化回写 `flows.permission_mode`，且任何错误均 fail-closed 返回 `Some(None)`。
+    #[cfg(test)]
     pub(crate) fn sanitize_runtime_options_for_switch(
         &self,
         flow_id: &str,
@@ -2438,47 +2449,56 @@ impl OrchestratorService {
         eff: &mut EffectiveNodeConfig,
         explicit_model_override: Option<&str>,
     ) -> Option<Option<String>> {
+        self.sanitize_runtime_options_for_switch_with_extra(flow_id, scope_key, eff, explicit_model_override).0
+    }
+
+    pub(crate) fn sanitize_runtime_options_for_switch_with_extra(
+        &self,
+        flow_id: &str,
+        scope_key: &str,
+        eff: &mut EffectiveNodeConfig,
+        explicit_model_override: Option<&str>,
+    ) -> (Option<Option<String>>, Option<Vec<zf_contracts::zeroflow_runtime::types::OptionValue>>) {
         let store = self.engine.store();
-        let prev_active_rt = store
-            .get_session_runtime_binding(flow_id, scope_key)
-            .ok()
-            .flatten()
-            .and_then(|b| b.active_runtime_id);
+        let binding = store.get_session_runtime_binding(flow_id, scope_key).ok().flatten();
+        let prev_active_rt = binding.as_ref().and_then(|b| b.active_runtime_id.clone());
+        let prev_active_model = binding.as_ref().and_then(|b| b.active_model_id.clone());
         let switched_runtime = prev_active_rt.as_deref().is_some_and(|rt| rt != eff.runtime);
+        let mut reconcile_ok = true;
         let permission_mode_override = if switched_runtime {
             let narrowed = if scope_key == "_orchestrator" {
                 reconcile_flow_permission_mode_on_switch(store, flow_id, prev_active_rt.as_deref(), &eff.runtime, None)
             } else {
-                // 单节点作用域切换仅计算本轮局部收敛权限，绝不覆盖全局 flows.permission_mode
                 preview_narrowed_permission_mode_on_switch(store, flow_id, prev_active_rt.as_deref(), None, &eff.runtime, None)
             };
+            reconcile_ok = narrowed.is_ok();
             Some(narrowed.unwrap_or(None))
-        } else {
-            None
-        };
+        } else { None };
         let rt_cfg = store.get_runtime_config(&eff.runtime).ok().flatten();
-        let adapter_id = rt_cfg
-            .as_ref()
-            .map(|c| c.adapter_id.as_str())
-            .unwrap_or(eff.runtime.as_str());
-        let caps = resolve_runtime_capability(
-            adapter_id,
-            rt_cfg.as_ref().and_then(|c| c.cached_scan_json.as_deref()),
+        let adapter_id = rt_cfg.as_ref().map(|c| c.adapter_id.as_str()).unwrap_or(eff.runtime.as_str());
+        let cached_scan = rt_cfg.as_ref().and_then(|c| c.cached_scan_json.as_deref());
+        let caps = resolve_runtime_capability(adapter_id, cached_scan);
+        let target_default_model = rt_cfg.as_ref().and_then(|c| c.default_model.as_deref());
+        let (clean_model, clean_effort, remembered_extra) = reconcile_model_effort_and_options(
+            store, &eff.runtime, switched_runtime, explicit_model_override, target_default_model,
+            eff.model.clone(), None, eff.reasoning_effort.clone(), &caps, cached_scan,
         );
-        let target_default_model = rt_cfg
-            .as_ref()
-            .and_then(|c| c.default_model.as_deref());
-        let (clean_model, clean_effort) = sanitize_cross_runtime_options(
-            switched_runtime,
-            explicit_model_override,
-            target_default_model,
-            eff.model.clone(),
-            eff.reasoning_effort.clone(),
-            &caps,
-        );
+        let switched_model = prev_active_model.as_deref().and_then(zf_contracts::reasoning::canonical_model_memory_key)
+            .zip(clean_model.as_deref().and_then(zf_contracts::reasoning::canonical_model_memory_key))
+            .is_some_and(|(a, b)| a != b);
+        let extra_override = if switched_runtime || switched_model {
+            if scope_key == "_orchestrator" && reconcile_ok {
+                if let Ok(latest) = store.get_flow(flow_id) {
+                    let _ = store.update_flow_runtime_options_full(
+                        flow_id, latest.permission_mode.as_deref(), None, clean_effort.as_deref(), Some(&remembered_extra),
+                    );
+                }
+            }
+            Some(extra_options_map_to_values(&remembered_extra))
+        } else { None };
         eff.model = clean_model;
         eff.reasoning_effort = clean_effort;
-        permission_mode_override
+        (permission_mode_override, extra_override)
     }
 
     /// 统一会话启动决策入口（四分支混合自适应状态机）：
@@ -3417,6 +3437,9 @@ impl OrchestratorService {
 
         let rt_cfg = self.resolve_plain_chat_runtime(runtime_override)?;
         let rt_id = rt_cfg.runtime_id.clone();
+        self.guard_plain_chat_slash_command(
+            flow_id, &rt_id, rt_cfg.cached_scan_json.as_deref(), trimmed_msg, flow.orchestrator_session_id.as_deref(),
+        )?;
         let adapter = self
             .zpf_host
             .runtime_adapter(&rt_id)
@@ -3444,18 +3467,8 @@ impl OrchestratorService {
                 &rt_id,
                 flow.permission_mode.clone(),
             );
-        let (model, effort) = sanitize_cross_runtime_options(
-            switched_runtime,
-            model_override,
-            rt_cfg.default_model.as_deref(),
-            None,
-            effort_override
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| flow.reasoning_effort.clone())
-                .or_else(|| rt_cfg.default_reasoning_effort.clone()),
-            &target_caps,
+        let (model, effort, plain_extra_options) = resolve_plain_chat_turn_options(
+            store, &flow, &rt_cfg, &target_caps, switched_runtime, !reconcile_failed, model_override, effort_override,
         );
 
         let (stored_atts, runtime_atts, _) = self.persist_chat_attachments(flow_id, attachments)?;
@@ -3721,7 +3734,7 @@ impl OrchestratorService {
                 reasoning_effort: effort.clone(),
                 permission_mode: flow_permission_mode.clone(),
                 interaction_mode: flow_interaction_mode,
-                extra_options: Vec::new(),
+                extra_options: plain_extra_options.clone(),
                 binary_path: rt_cfg.binary_path.clone(),
                 extra_args: rt_cfg.extra_args.clone(),
                 // 普通对话保持开发工具自由度，仅注入 `zf-chat` 交互规范、禁用原生提问并接入 `zeroflow-ui` MCP 与 `zf` CLI PATH
@@ -3746,7 +3759,7 @@ impl OrchestratorService {
                 reasoning_effort_override: None,
                 permission_mode_override: None,
                 interaction_mode_override: None,
-                system_note: None,
+                extra_options_override: plain_extra_options.clone(), system_note: None,
             };
             (open_spec, turn_req)
         };
@@ -4212,7 +4225,8 @@ impl OrchestratorService {
             bridge_workspace_root,
             None,
             on_delta.clone(),
-        );
+        )
+        .with_runtime_id(runtime_id);
         let sub_ctx = SubagentEventContext {
             flow_id,
             channel: "orchestrator",
@@ -4345,6 +4359,7 @@ impl OrchestratorService {
         message: &str,
         attachments: &[ChatAttachmentInput],
     ) -> Result<bool, OrchestratorError> {
+        guard_steer_slash_command(message)?;
         let Some((session, runtime_id)) = self.active_runs.active_orchestrator_session(flow_id)
         else {
             return Ok(false);
@@ -4712,8 +4727,8 @@ impl OrchestratorService {
             model_override,
             effort_override,
         )?;
-        let orch_perm_override =
-            self.sanitize_runtime_options_for_switch(flow_id, "_orchestrator", &mut orch_eff, model_override);
+        let (orch_perm_override, orch_extra_override) =
+            self.sanitize_runtime_options_for_switch_with_extra(flow_id, "_orchestrator", &mut orch_eff, model_override);
         let orch_rt = orch_eff.runtime.clone();
         let orch_model = orch_eff.model.clone();
 
@@ -5104,6 +5119,7 @@ impl OrchestratorService {
                             trace_transcript_id: Some(human_rec.id),
                             switch_divider_item_id: launch.switch_divider_item_id,
                             permission_mode_override: orch_perm_override,
+                            extra_options_override: orch_extra_override,
                         },
                         on_delta.clone(),
                     )
@@ -6246,6 +6262,7 @@ impl OrchestratorService {
         };
         let mut cur_eff = eff;
         let mut cur_permission_mode_override: Option<Option<String>> = None;
+        let mut cur_extra_options_override: Option<Vec<zf_contracts::zeroflow_runtime::types::OptionValue>> = None;
         let mut cur_resume_session_id = node_rec.resume_session_id.clone();
         let mut pending_pre_registered = pre_registered;
         let mut retries_used: u32 = 0;
@@ -6352,6 +6369,7 @@ impl OrchestratorService {
                         trace_transcript_id,
                         switch_divider_item_id: node_launch.switch_divider_item_id,
                         permission_mode_override: cur_permission_mode_override.clone(),
+                        extra_options_override: cur_extra_options_override.clone(),
                     },
                     on_delta.clone(),
                 )
@@ -6432,17 +6450,15 @@ impl OrchestratorService {
                                     let target_default_model = rt_cfg
                                         .as_ref()
                                         .and_then(|c| c.default_model.as_deref());
-                                    let (clean_model, clean_effort) =
-                                        sanitize_cross_runtime_options(
-                                            true,
-                                            explicit_fb_model.as_deref(),
-                                            target_default_model,
-                                            cur_eff.model.clone(),
-                                            cur_eff.reasoning_effort.clone(),
-                                            &caps,
-                                        );
+                                    let cached_scan = rt_cfg.as_ref().and_then(|c| c.cached_scan_json.as_deref());
+                                    let (clean_model, clean_effort, fb_extra) = reconcile_model_effort_and_options(
+                                        store, &cur_eff.runtime, true, explicit_fb_model.as_deref(),
+                                        target_default_model, cur_eff.model.clone(), None,
+                                        cur_eff.reasoning_effort.clone(), &caps, cached_scan,
+                                    );
                                     cur_eff.model = clean_model;
                                     cur_eff.reasoning_effort = clean_effort;
+                                    cur_extra_options_override = Some(extra_options_map_to_values(&fb_extra));
                                     switched_by_fallback = true;
                                 } else if let Some(m) = explicit_fb_model {
                                     cur_eff.model = Some(m);
@@ -7382,8 +7398,8 @@ impl OrchestratorService {
                 existing_sess.as_ref().and_then(|s| s.model_id.as_deref()),
                 None,
             )?;
-            let orch_perm_override =
-                self.sanitize_runtime_options_for_switch(flow_id, "_orchestrator", &mut orch_eff, None);
+            let (orch_perm_override, orch_extra_override) =
+                self.sanitize_runtime_options_for_switch_with_extra(flow_id, "_orchestrator", &mut orch_eff, None);
             let orch_sess = self.ensure_root_orchestrator_session(
                 flow_id,
                 &orch_eff.runtime,
@@ -7560,6 +7576,7 @@ impl OrchestratorService {
                                 trace_transcript_id: Some(tool_item.id),
                                 switch_divider_item_id: launch.switch_divider_item_id,
                                 permission_mode_override: orch_perm_override,
+                                extra_options_override: orch_extra_override,
                             },
                             on_delta.clone(),
                         )
@@ -8923,7 +8940,7 @@ impl OrchestratorService {
         self.spawn_deliver_agent_message(msg, parent_sess, on_delta);
     }
 
-    fn spawn_deliver_agent_message(
+    pub(crate) fn spawn_deliver_agent_message(
         &self,
         msg: AgentMessageRecord,
         target_sess: AgentSessionRecord,
@@ -8957,7 +8974,8 @@ impl OrchestratorService {
             // 1. 优先尝试向运行中且支持在线 steer 的目标会话实时注入消息
             // 注意：`auto_finish_nudge` 是回合结束前发给自身的续跑提醒，绝不能注入到即将退出的当前回合
             let is_self_nudge = msg.kind == "auto_finish_nudge";
-            if !is_self_nudge {
+            let deny_live_steer = zf_contracts::slash_policy::is_slash_command_input(&msg.content);
+            if !is_self_nudge && !deny_live_steer {
                 if let Some((live_session, rt_id)) = orch
                     .active_runs
                     .active_session_by_run_id(&flow_id, &target_sess.run_id)
@@ -9267,8 +9285,8 @@ impl OrchestratorService {
         ) else {
             return false;
         };
-        let orch_perm_override =
-            self.sanitize_runtime_options_for_switch(flow_id, "_orchestrator", &mut orch_eff, None);
+        let (orch_perm_override, orch_extra_override) =
+            self.sanitize_runtime_options_for_switch_with_extra(flow_id, "_orchestrator", &mut orch_eff, None);
 
         if self.engine.resume_flow_if_paused(flow_id).unwrap_or(false) {
             self.notify_flow_updated(flow_id);
@@ -9380,6 +9398,7 @@ impl OrchestratorService {
                     trace_transcript_id: incoming_orch_item_id,
                     switch_divider_item_id: launch.switch_divider_item_id,
                     permission_mode_override: orch_perm_override,
+                    extra_options_override: orch_extra_override,
                 },
                 on_delta,
             )
@@ -10749,6 +10768,10 @@ impl OrchestratorService {
             .apply_prompt_transform_hook(target.flow_id, target.node_key, target.prompt.clone())
             .await;
         let inject_plugin_mcp = self.zpf_host.extension_hub().tool_count() > 0;
+        let flow_rec_for_exec = store.get_flow(target.flow_id).ok();
+        let exec_extra_options = resolve_exec_extra_options(
+            store, flow_rec_for_exec.as_ref(), target.node_key, &target.eff.runtime, target.extra_options_override.as_deref(),
+        );
         let mut prepared = prepare_exec_env(ExecEnvSpec {
             workspace_root: &effective_ws_dir,
             templates_and_builtins_root: self.engine.template_root(),
@@ -10780,14 +10803,11 @@ impl OrchestratorService {
             },
             session_reminders: flow_spec.as_ref().map(|wf| wf.session_reminders.as_slice()).unwrap_or(&[]),
             handoff: target.handoff.clone(),
+            extra_options: exec_extra_options,
         })?;
-        if let Ok(flow_rec) = store.get_flow(target.flow_id) {
-            prepared.open_spec.permission_mode = match &target.permission_mode_override {
-                Some(overridden) => overridden.clone(),
-                None => flow_rec.permission_mode,
-            };
-            prepared.open_spec.interaction_mode =
-                parse_interaction_mode(&flow_rec.interaction_mode);
+        if let Some(flow_rec) = flow_rec_for_exec {
+            prepared.open_spec.permission_mode = target.permission_mode_override.clone().unwrap_or(flow_rec.permission_mode);
+            prepared.open_spec.interaction_mode = parse_interaction_mode(&flow_rec.interaction_mode);
         } else if let Some(overridden) = &target.permission_mode_override {
             prepared.open_spec.permission_mode = overridden.clone();
         }
@@ -11065,39 +11085,14 @@ impl OrchestratorService {
         } else {
             GatewaySessionKind::WorkflowNode
         };
-        let effective_shell_mode = if !eff_for_exec.tools_policy.allow_shell
-            && eff_for_exec.capabilities.shell_mode == zf_contracts::agent::ShellMode::Full
-        {
-            zf_contracts::agent::ShellMode::ZfOnly
-        } else {
-            eff_for_exec.capabilities.shell_mode
-        };
-        let bridge_workflow_lock = (!is_plain_chat_flow).then(|| WorkflowPhysicalLock {
-            readonly_zeroflow: security_floor.readonly_zeroflow,
-            readonly_role: matches!(
-                eff_for_exec.capabilities.write_scope,
-                zf_contracts::agent::WriteScope::None
-            ) || !eff_for_exec.tools_policy.allow_file_write,
-            protect_secrets: security_floor.protect_secrets,
-            allow_shell: !matches!(
-                effective_shell_mode,
-                zf_contracts::agent::ShellMode::None | zf_contracts::agent::ShellMode::ZfOnly
-            ),
-            shell_mode: Some(effective_shell_mode),
-            write_scope: Some(eff_for_exec.capabilities.write_scope),
-            stage_dir: Some(
-                turn_guard
-                    .handle
-                    .stage_dir
-                    .clone()
-                    .unwrap_or_else(|| prepared.stage_dir.clone()),
-            ),
-            allowed_write_paths: eff_for_exec.capabilities.write_paths.clone(),
-            forbidden_write_paths: security_floor.forbidden_write_paths.clone(),
-            disallow_native_subagent: security_floor.disallow_native_subagent,
-            enforce_workspace_bounds: true,
-            zf_bin: Some(prepared.open_spec.tool_policy.zf_bin_path.clone()),
-        });
+        let bridge_workflow_lock = build_bridge_workflow_lock(
+            is_plain_chat_flow,
+            &security_floor,
+            &eff_for_exec.tools_policy,
+            &eff_for_exec.capabilities,
+            Some(turn_guard.handle.stage_dir.clone().unwrap_or_else(|| prepared.stage_dir.clone())),
+            Some(prepared.open_spec.tool_policy.zf_bin_path.clone()),
+        );
         let mut interaction_bridge = LiveInteractionBridge::new(
             self.clone(),
             Arc::clone(&turn_guard.handle.session),
@@ -11111,7 +11106,8 @@ impl OrchestratorService {
             effective_ws_dir.clone(),
             bridge_workflow_lock,
             on_delta.clone(),
-        );
+        )
+        .with_runtime_id(&target.eff.runtime);
         let sub_ctx = SubagentEventContext {
             flow_id: target.flow_id,
             channel: target.channel,

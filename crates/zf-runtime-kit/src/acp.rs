@@ -965,16 +965,16 @@ pub(crate) fn find_model_config_option(result: &Value, target_model: &str) -> Op
     Some((id.to_string(), current, contains))
 }
 
-/// 从 `configOptions` 中查找思考等级配置项（优先 `category == "thought_level"`，其次 `id == "effort"`）。
+/// 从 `configOptions` 中查找思考等级配置项（优先 `category` 为 `thought_level|effort|reasoning`）。
 pub(crate) fn find_effort_config_option(result: &Value) -> Option<(String, Option<String>)> {
     let options = result.get("configOptions").and_then(Value::as_array)?;
     let opt = options
         .iter()
-        .find(|o| o.get("category").and_then(Value::as_str) == Some("thought_level"))
+        .find(|o| matches!(o.get("category").and_then(Value::as_str), Some("thought_level" | "effort" | "reasoning")))
         .or_else(|| {
             options
                 .iter()
-                .find(|o| o.get("id").and_then(Value::as_str) == Some("effort"))
+                .find(|o| matches!(o.get("id").and_then(Value::as_str), Some("effort" | "reasoning" | "thought_level")))
         })?;
     let id = opt.get("id").and_then(Value::as_str)?.trim();
     if id.is_empty() {
@@ -1716,6 +1716,8 @@ pub struct AcpCatalogProbeResult {
     pub default_permission_mode: Option<String>,
     pub supports_steering: bool,
     pub slash_commands: Vec<SlashCommandDescriptor>,
+    /// 本次探测是否已成功完成 `session/new` 命令采集（用于区分“真实空命令集”与“会话创建失败”）。
+    pub commands_probed_ok: bool,
 }
 
 async fn acp_probe_rpc(
@@ -1767,220 +1769,34 @@ async fn acp_probe_rpc(
     None
 }
 
-/// 递归收集 ACP `configOptions[].options`（兼容扁平数组与按供应商分组的嵌套 `options`）。
-fn collect_acp_config_model_options(
-    items: &[Value],
-    current_value: Option<&str>,
-    default_effort: Option<&str>,
-    supported_efforts: &[String],
-    out: &mut Vec<ModelDescriptor>,
-) {
-    for item in items {
-        if let Some(nested) = item.get("options").and_then(Value::as_array) {
-            collect_acp_config_model_options(
-                nested,
-                current_value,
-                default_effort,
-                supported_efforts,
-                out,
-            );
-            continue;
-        }
-        let Some(id) = item
-            .get("value")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        if out.iter().any(|existing| existing.id == id) {
-            continue;
-        }
-        let display_name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_string();
-        let description = item
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        out.push(ModelDescriptor {
-            id: id.to_string(),
-            display_name,
-            context_window: 0,
-            description,
-            is_default: current_value == Some(id),
-            default_reasoning_effort: default_effort.map(ToString::to_string), supported_reasoning_efforts: supported_efforts.to_vec(), options: Vec::new(),
-        });
-    }
-}
+pub use crate::acp_modes::extract_context_window;
 
-/// 从 ACP `initialize` 或 `session/new` 响应中的 `availableModels` 块解析模型列表。
-fn parse_acp_available_models_block(block: &Value) -> Vec<ModelDescriptor> {
-    let current_id = block
-        .get("currentModelId")
-        .or_else(|| block.get("current_model_id"))
-        .and_then(Value::as_str)
-        .map(str::trim);
-    let Some(arr) = block
-        .get("availableModels")
-        .or_else(|| block.get("available_models"))
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in arr {
-        let Some(id) = item
-            .get("modelId")
-            .or_else(|| item.get("id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        if out.iter().any(|existing: &ModelDescriptor| existing.id == id) {
-            continue;
-        }
-        let display_name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_string();
-        let description = item
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let context_window = item
-            .pointer("/_meta/totalContextTokens")
-            .or_else(|| item.get("contextWindow"))
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
-        let default_reasoning_effort = item
-            .pointer("/_meta/reasoningEffort")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let mut supported_reasoning_efforts = Vec::new();
-        if let Some(eff_arr) = item
-            .pointer("/_meta/reasoningEfforts")
-            .and_then(Value::as_array)
-        {
-            for eff in eff_arr {
-                let val = eff
-                    .get("value")
-                    .or_else(|| eff.get("id"))
-                    .and_then(Value::as_str)
-                    .or_else(|| eff.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(v) = val {
-                    if !supported_reasoning_efforts.iter().any(|e| e == v) {
-                        supported_reasoning_efforts.push(v.to_string());
-                    }
-                }
-            }
-        }
-        out.push(ModelDescriptor {
-            id: id.to_string(),
-            display_name,
-            context_window,
-            description,
-            is_default: current_id == Some(id),
-            default_reasoning_effort, supported_reasoning_efforts, options: Vec::new(),
-        });
-    }
-    out
-}
+/// 被动探测时注入的禁用用户 Hooks 环境变量，避免探测引发外部副作用。
+const PROBE_DISABLE_HOOK_ENV: &[(&str, &str)] = &[
+    ("ZEROFLOW_DISABLE_USER_HOOKS", "1"),
+    ("CLAUDE_CODE_DISABLE_HOOKS", "1"),
+    ("DISABLE_HOOKS", "1"),
+    ("NO_HOOKS", "1"),
+];
 
-/// 从 ACP `session/new` 响应的 `configOptions` 解析模型列表与思考等级。
-fn parse_acp_config_options_catalog(result: &Value) -> (Vec<ModelDescriptor>, bool) {
-    let Some(cfg_opts) = result.get("configOptions").and_then(Value::as_array) else {
-        return (Vec::new(), false);
-    };
-    let (default_effort, supported_efforts) = cfg_opts
-        .iter()
-        .find(|o| o.get("category").and_then(Value::as_str) == Some("thought_level"))
-        .or_else(|| {
-            cfg_opts
-                .iter()
-                .find(|o| o.get("id").and_then(Value::as_str) == Some("effort"))
-        })
-        .map(|effort_opt| {
-            let def = effort_opt
-                .get("currentValue")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let mut vals = Vec::new();
-            if let Some(arr) = effort_opt.get("options").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(v) = item
-                        .get("value")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if !vals.iter().any(|e| e == v) {
-                            vals.push(v.to_string());
-                        }
-                    }
-                }
-            }
-            (def, vals)
-        })
-        .unwrap_or((None, Vec::new()));
-
-    let Some(model_opt) = cfg_opts
-        .iter()
-        .find(|o| o.get("category").and_then(Value::as_str) == Some("model"))
-        .or_else(|| {
-            cfg_opts
-                .iter()
-                .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))
-        })
-    else {
-        return (Vec::new(), !supported_efforts.is_empty());
-    };
-    let current_val = model_opt
-        .get("currentValue")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let Some(options) = model_opt.get("options").and_then(Value::as_array) else {
-        return (Vec::new(), !supported_efforts.is_empty());
-    };
-    let mut models = Vec::new();
-    collect_acp_config_model_options(
-        options,
-        current_val,
-        default_effort.as_deref(),
-        &supported_efforts,
-        &mut models,
-    );
-    (models, !supported_efforts.is_empty())
-}
-
-/// 轻量 ACP 探测：执行 `initialize` 与（按需）`session/new` 拉取模型目录与版本信息，随后回收子进程树。
+/// 轻量 ACP 探测：兼容旧签名，默认不指定工作目录且采集命令目录。
 pub async fn probe_acp_catalog(
     bin: &Path,
     args: &[&str],
     env: &[(String, String)],
     timeout: Duration,
+) -> Option<AcpCatalogProbeResult> {
+    probe_acp_catalog_with_cwd(bin, args, env, timeout, None, true).await
+}
+
+/// 轻量 ACP 探测：支持显式传入工作目录与是否强制进入 `session/new` 采集命令目录。
+pub async fn probe_acp_catalog_with_cwd(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout: Duration,
+    cwd: Option<&Path>,
+    collect_commands: bool,
 ) -> Option<AcpCatalogProbeResult> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
@@ -1989,6 +1805,10 @@ pub async fn probe_acp_catalog(
         .stderr(Stdio::null());
     configure_isolated_command(&mut cmd);
     for (k, v) in env {
+        cmd.env(k, v);
+    }
+    // 禁用用户 Hooks 的隔离环境变量必须在调用方 env 之后注入，防止外部覆写破坏零副作用探测边界。
+    for (k, v) in PROBE_DISABLE_HOOK_ENV {
         cmd.env(k, v);
     }
 
@@ -2037,7 +1857,7 @@ pub async fn probe_acp_catalog(
 
         let mut models = init_res
             .pointer("/_meta/modelState")
-            .map(parse_acp_available_models_block)
+            .map(crate::acp_modes::parse_acp_available_models_block)
             .unwrap_or_default();
         let mut supports_reasoning_effort = models
             .iter()
@@ -2049,7 +1869,8 @@ pub async fn probe_acp_catalog(
                 zf_contracts::zeroflow_runtime::types::PermissionEnforcement::Hybrid,
             );
 
-        if models.is_empty() || permission_modes.is_empty() {
+        let mut commands_probed_ok = false;
+        if models.is_empty() || permission_modes.is_empty() || collect_commands {
             if let Some(auth_id) = select_acp_auto_auth_method(&init_res, env) {
                 let _ = acp_probe_rpc(
                     &mut stdin,
@@ -2061,7 +1882,9 @@ pub async fn probe_acp_catalog(
                 )
                 .await;
             }
-            let probe_cwd = std::env::temp_dir().display().to_string();
+            let probe_cwd = cwd
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| std::env::temp_dir().display().to_string());
             if let Some(new_res) = acp_probe_rpc(
                 &mut stdin,
                 &mut lines,
@@ -2072,22 +1895,40 @@ pub async fn probe_acp_catalog(
             )
             .await
             {
+                commands_probed_ok = true;
+                let (cfg_models, cfg_has_effort) =
+                    crate::acp_modes::parse_acp_config_options_catalog(&new_res);
+                supports_reasoning_effort = supports_reasoning_effort || cfg_has_effort;
                 if models.is_empty() {
-                    let (cfg_models, cfg_has_effort) = parse_acp_config_options_catalog(&new_res);
                     let avail_models = new_res
                         .get("models")
-                        .map(parse_acp_available_models_block)
+                        .map(crate::acp_modes::parse_acp_available_models_block)
                         .unwrap_or_default();
                     if !avail_models.is_empty() && avail_models.len() >= cfg_models.len() {
                         models = avail_models;
                         supports_reasoning_effort = supports_reasoning_effort
-                            || cfg_has_effort
                             || models
                                 .iter()
                                 .any(|m| !m.supported_reasoning_efforts.is_empty());
                     } else if !cfg_models.is_empty() {
                         models = cfg_models;
-                        supports_reasoning_effort = supports_reasoning_effort || cfg_has_effort;
+                    }
+                }
+                let extra_options =
+                    crate::acp_modes::extract_model_extra_options_from_config(&new_res);
+                if !extra_options.is_empty() {
+                    for m in &mut models {
+                        for opt in &extra_options {
+                            if !m.options.iter().any(|existing| existing.id == opt.id) {
+                                m.options.push(opt.clone());
+                            }
+                        }
+                    }
+                }
+                if slash_commands.is_empty() {
+                    let inline_cmds = crate::acp_subagent::parse_available_commands_update(&new_res);
+                    if !inline_cmds.is_empty() {
+                        slash_commands = inline_cmds;
                     }
                 }
                 if permission_modes.is_empty() {
@@ -2132,6 +1973,7 @@ pub async fn probe_acp_catalog(
             default_permission_mode,
             supports_steering,
             slash_commands,
+            commands_probed_ok,
         })
     };
 
@@ -2142,6 +1984,51 @@ pub async fn probe_acp_catalog(
     drop(stdin);
     kill_process_tree(&mut child).await;
     result
+}
+
+/// 静止态 ACP 命令探测（复用 `probe_cache` 磁盘指纹缓存，默认 TTL 60s，按二进制指纹 + 参数 + `cwd` + env 摘要分桶）。
+pub async fn probe_acp_commands(
+    bin: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Vec<SlashCommandDescriptor> {
+    let store = crate::probe_cache::ProbeCacheStore::default_store();
+    let fp = crate::probe_cache::fingerprint_binary(bin);
+    let cwd_key = cwd
+        .map(|p| {
+            std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .display()
+                .to_string()
+        })
+        .unwrap_or_else(|| "<none>".to_string());
+    let scope_key = format!(
+        "args={}|cwd={cwd_key}|env={}",
+        args.join("\u{1f}"),
+        crate::probe_cache::hash_env_scope(env)
+    );
+    const SCHEMA_VER: &str = "acp-commands-v1";
+    if let Some(ref key) = fp {
+        if let Some(cached) = store
+            .get_json(key, SCHEMA_VER, &scope_key)
+            .and_then(|v| crate::probe_cache::decode_slash_commands(&v))
+        {
+            return cached;
+        }
+    }
+    let Some(res) = probe_acp_catalog_with_cwd(bin, args, env, timeout, cwd, true).await else {
+        return Vec::new();
+    };
+    // 仅当 session/new 成功完成或已采到真实命令时写盘，严禁将瞬时失败负缓存为空命令列表。
+    if res.commands_probed_ok || !res.slash_commands.is_empty() {
+        if let Some(ref key) = fp {
+            let encoded = crate::probe_cache::encode_slash_commands(&res.slash_commands);
+            let _ = store.put_json(key, SCHEMA_VER, &scope_key, &encoded);
+        }
+    }
+    res.slash_commands
 }
 
 #[cfg(test)]

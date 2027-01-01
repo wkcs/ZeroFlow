@@ -295,7 +295,7 @@ loader = "native"
 [contracts]
 "zeroflow.hook" = "^2.0"
 "zeroflow.vcs" = "^1.0"
-"zeroflow.runtime" = "^3.0"
+"zeroflow.runtime" = "^3.1"
 "zeroflow.market" = "^1.0"
 "zeroflow.checker" = "^1.0"
 "zeroflow.notifier" = "^1.0"
@@ -310,7 +310,7 @@ interface = "zeroflow.hook/interceptor@^2.0"
 interface = "zeroflow.vcs/vcs@^1.0"
 
 [[requires]]
-interface = "zeroflow.runtime/adapter@^3.0"
+interface = "zeroflow.runtime/adapter@^3.1"
 cardinality = "many"
 when = "lazy"
 
@@ -2538,8 +2538,8 @@ impl ZeroFlowZpfHost {
         if let Err(e) = self.embedded.kernel().install_spec(spec).await {
             drop(caller_guard);
             return Err(anyhow::anyhow!(
-                "向 ZPF 内核安装插件 `{}` 失败: {e}",
-                discovered.name
+                "{}",
+                crate::runtime_v3_validation::decorate_runtime_plugin_install_err(&discovered.name, &discovered.interfaces, e)
             ));
         }
         caller_guard.commit();
@@ -3593,7 +3593,7 @@ impl ZeroFlowZpfHost {
     pub fn runtime_adapter(&self, runtime_id: &str) -> Result<AdapterClient> {
         let selector = format!("runtime={runtime_id}");
         AdapterClient::lookup(&self.ctx, Some(&selector))
-            .map_err(|e| anyhow::anyhow!("查找 Runtime `{runtime_id}` 失败（请确认对应运行时插件已动态加载）: {e}"))
+            .map_err(|e| anyhow::anyhow!("{}", crate::runtime_v3_validation::decorate_runtime_adapter_lookup_err(runtime_id, &self.list_plugins(), e)))
     }
 
     /// 列出当前内核中所有处于 Active 状态的运行时插件 ID 与展示属性。

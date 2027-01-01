@@ -1,4 +1,4 @@
-//! Claude Code CLI Runtime v3 适配器（`zeroflow:runtime@3.0.0`）。
+//! Claude Code CLI Runtime v3 适配器（`zeroflow:runtime@3.1.0`）。
 //! 支持长驻 `stream-json` 多轮热会话、原生 5 档权限模式动态探测与阶梯热切、
 //! 双向 `control_request`/`control_response` 实时审批（含 `ExitPlanMode` 与 `AskUserQuestion`）、
 //! 以及基于 `parent_tool_use_id` 的嵌套 Subagent 与乱序帧原地合并。
@@ -20,10 +20,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, HookCapabilities, HookSpec, InteractionMode,
-    ModelDescriptor, RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode,
-    SlashCommandDescriptor, SteeringMode, TextChunkEvent, ToolFinishedEvent, ToolPolicySpec,
-    ToolStartedEvent, TransportMode,
+    AgentEvent, AttachmentItem, AuthState, AuthStatus, EnvPair, HookCapabilities, HookSpec,
+    InteractionMode, ModelDescriptor, OptionChoice, OptionDescriptor, OptionKind, OptionRole,
+    RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor,
+    SteeringMode, TextChunkEvent, ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent,
+    TransportMode,
+};
+use zf_runtime_kit::acp_modes::extract_context_window;
+use zf_runtime_kit::command_scan::{
+    classify_slash_command_kind, scan_markdown_commands, CommandScanRoot,
 };
 use zf_runtime_kit::materialize::{
     pascal_hook_event_name, render_standard_mcp_servers_json, shell_join_command,
@@ -585,11 +590,28 @@ impl Adapter for ClaudeRuntimeImpl {
         let Some(bin) = resolve_claude_binary_with_env(binary_path.as_deref(), &env) else {
             return Ok(Vec::new());
         };
-        let cmds = probe_control_init(&bin, cwd.as_deref(), &env)
+        let primary = probe_control_init(&bin, cwd.as_deref(), &env, Duration::from_secs(6))
             .await
             .map(|c| c.slash_commands)
+            .filter(|cmds| !cmds.is_empty())
             .unwrap_or_else(default_claude_slash_commands);
-        Ok(cmds)
+        let mut roots = Vec::new();
+        if let Some(dir) = cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            roots.push(CommandScanRoot::project(
+                dir.join(".claude").join("commands"),
+                "project",
+            ));
+        }
+        if let Some(claude_home) = resolve_user_claude_dir(&env) {
+            roots.push(CommandScanRoot::user(claude_home.join("commands"), "user"));
+        }
+        let local = scan_markdown_commands(&roots);
+        Ok(merge_slash_commands(primary, local))
     }
 
     async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
@@ -619,8 +641,12 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
             cli_version: None,
             binary_path: None,
             online: false,
-            authenticated: false,
-            account_label: None,
+            auth: AuthStatus {
+                state: AuthState::Unauthenticated,
+                account_label: None,
+                auth_method: None,
+                login_hint: Some("claude login".into()),
+            },
             status_message: Some(
                 "未检测到 claude CLI，请安装 Claude Code 或在配置中指定可执行路径".into(),
             ),
@@ -636,17 +662,15 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
         .iter()
         .map(|kv| (kv.key.clone(), kv.value.clone()))
         .collect();
-    let cli_version = read_cli_version_raw(
-        Path::new(&bin_path),
-        &["--version"],
-        &env_pairs,
-        Duration::from_secs(5),
-    )
-    .await
-    .and_then(|raw| SemVer::parse(&raw).map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch)));
-
-    let auth_info = read_auth_status(&bin_path, env).await;
-    let ctrl_probe = probe_control_init(&bin_path, None, env).await;
+    // 三个只读探测并行执行，共享单一 6s 预算，避免串行叠加超过 WIT probe `@timeout(10s)`。
+    let probe_budget = Duration::from_secs(6);
+    let (cli_version_raw, auth_info, ctrl_probe) = tokio::join!(
+        read_cli_version_raw(Path::new(&bin_path), &["--version"], &env_pairs, probe_budget),
+        read_auth_status(&bin_path, env, probe_budget),
+        probe_control_init(&bin_path, None, env, probe_budget),
+    );
+    let cli_version = cli_version_raw
+        .and_then(|raw| SemVer::parse(&raw).map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch)));
 
     let (permission_modes, default_permission_mode) = resolve_claude_permission_modes(
         ctrl_probe.as_ref().map(|c| &c.raw_response),
@@ -660,25 +684,16 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
         .and_then(|c| c.version.clone())
         .or(cli_version);
 
-    let has_env_token = env.iter().any(|kv| {
-        matches!(kv.key.as_str(), "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN")
-            && !kv.value.trim().is_empty()
-    });
+    let has_env_token = has_non_empty_env_key(env, "ANTHROPIC_API_KEY")
+        || has_non_empty_env_key(env, "ANTHROPIC_AUTH_TOKEN");
 
-    let authenticated = auth_info
-        .as_ref()
-        .and_then(|a| a.logged_in)
-        .unwrap_or(false)
-        || ctrl_probe
+    let auth = resolve_claude_auth_status(
+        auth_info.as_ref(),
+        ctrl_probe
             .as_ref()
-            .and_then(|c| c.account_label.as_ref())
-            .is_some()
-        || has_env_token;
-
-    let account_label = auth_info
-        .as_ref()
-        .and_then(|a| a.label.clone())
-        .or_else(|| ctrl_probe.as_ref().and_then(|c| c.account_label.clone()));
+            .and_then(|c| c.account_label.as_deref()),
+        has_env_token,
+    );
 
     let mut models = ctrl_probe
         .as_ref()
@@ -703,9 +718,13 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
     let online = version_str.is_some() || !models.is_empty();
     let status_message = if !online {
         Some(format!("检测到可执行文件 `{bin_path}` 但无法执行版本探测"))
-    } else if !authenticated {
+    } else if auth.state == AuthState::Unauthenticated {
         Some(format!(
-            "已检测到 Claude CLI ({bin_path})，但尚未登录，请运行 `claude auth login`"
+            "已检测到 Claude CLI ({bin_path})，但尚未登录，请运行 `claude login`"
+        ))
+    } else if auth.state == AuthState::Unknown {
+        Some(format!(
+            "已检测到 Claude CLI ({bin_path})，暂时无法确认登录状态"
         ))
     } else if models.is_empty() {
         Some(format!(
@@ -729,8 +748,7 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
         cli_version: version_str,
         binary_path: Some(bin_path),
         online,
-        authenticated,
-        account_label,
+        auth,
         status_message,
         capabilities: claude_capabilities(supports_reasoning),
         permission_modes,
@@ -740,29 +758,77 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
     }
 }
 
+/// 大小写无关读取环境变量是否非空（优先尊重显式传入的空串覆写，未传时回退宿主环境）。
+fn has_non_empty_env_key(env: &[EnvPair], key: &str) -> bool {
+    match env.iter().rev().find(|kv| kv.key.eq_ignore_ascii_case(key)) {
+        Some(kv) => !kv.value.trim().is_empty(),
+        None => std::env::var(key)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty()),
+    }
+}
+
 struct AuthProbe {
     logged_in: Option<bool>,
     label: Option<String>,
+    method: Option<String>,
 }
 
-async fn read_auth_status(bin: &str, env: &[EnvPair]) -> Option<AuthProbe> {
+/// 诚实归约 Claude 认证状态：仅显式 `loggedIn: false`（且无 API Key/会话账号）报未认证；
+/// 探测失败/超时/输出异常且无确定凭据时报告 `AuthState::Unknown`。
+fn resolve_claude_auth_status(
+    auth_probe: Option<&AuthProbe>,
+    ctrl_account_label: Option<&str>,
+    has_env_token: bool,
+) -> AuthStatus {
+    let probe_logged_in = auth_probe.and_then(|a| a.logged_in);
+    let probe_label = auth_probe.and_then(|a| a.label.clone());
+    let probe_method = auth_probe.and_then(|a| a.method.clone());
+
+    if probe_logged_in == Some(true) || ctrl_account_label.is_some() || has_env_token {
+        return AuthStatus {
+            state: AuthState::Authenticated,
+            account_label: probe_label.or_else(|| ctrl_account_label.map(ToString::to_string)),
+            auth_method: probe_method.or_else(|| has_env_token.then(|| "api_key".to_string())),
+            login_hint: None,
+        };
+    }
+
+    if probe_logged_in == Some(false) {
+        return AuthStatus {
+            state: AuthState::Unauthenticated,
+            account_label: None,
+            auth_method: probe_method,
+            login_hint: Some("claude login".into()),
+        };
+    }
+
+    AuthStatus {
+        state: AuthState::Unknown,
+        account_label: None,
+        auth_method: None,
+        login_hint: Some("claude login".into()),
+    }
+}
+
+async fn read_auth_status(bin: &str, env: &[EnvPair], timeout: Duration) -> Option<AuthProbe> {
     let mut env_pairs: Vec<(String, String)> = env
         .iter()
         .map(|kv| (kv.key.clone(), kv.value.clone()))
         .collect();
     env_pairs.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()));
     env_pairs.push(("DISABLE_AUTOUPDATER".into(), "1".into()));
-    let (_status, stdout, _stderr) = run_isolated_probe_command(
-        Path::new(bin),
-        &["auth", "status"],
-        &env_pairs,
-        Duration::from_secs(5),
-    )
-    .await?;
+    let (_status, stdout, _stderr) =
+        run_isolated_probe_command(Path::new(bin), &["auth", "status"], &env_pairs, timeout)
+            .await?;
     let val: Value = serde_json::from_str(stdout.trim()).ok()?;
     let logged_in = val.get("loggedIn").and_then(|v| v.as_bool());
     let email = val.get("email").and_then(|v| v.as_str());
-    let method = val.get("authMethod").and_then(|v| v.as_str());
+    let method = val
+        .get("authMethod")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let provider = val.get("apiProvider").and_then(|v| v.as_str());
     let label = match (email, method, provider) {
         (Some(e), Some(m), _) => Some(format!("{e} ({m})")),
@@ -771,7 +837,11 @@ async fn read_auth_status(bin: &str, env: &[EnvPair]) -> Option<AuthProbe> {
         (None, Some(m), None) => Some(m.to_string()),
         _ => None,
     };
-    Some(AuthProbe { logged_in, label })
+    Some(AuthProbe {
+        logged_in,
+        label,
+        method: method.map(ToString::to_string),
+    })
 }
 
 struct ControlInitProbe {
@@ -788,6 +858,7 @@ async fn probe_control_init(
     bin: &str,
     cwd: Option<&str>,
     env: &[EnvPair],
+    timeout: Duration,
 ) -> Option<ControlInitProbe> {
     let (_stage_guard, empty_mcp, passive_settings) = prepare_passive_probe_stage().ok()?;
 
@@ -837,7 +908,7 @@ async fn probe_control_init(
     stdin.flush().await.ok()?;
 
     let mut lines = BufReader::new(stdout).lines();
-    let result = tokio::time::timeout(Duration::from_secs(8), async {
+    let result = tokio::time::timeout(timeout, async {
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -878,101 +949,7 @@ async fn probe_control_init(
                     .map(|v| v.as_slice()),
             );
             let settings_default = read_settings_default_model(env);
-            let raw_models = inner
-                .get("models")
-                .and_then(|m| m.as_array())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let default_resolved = raw_models
-                .iter()
-                .find(|m| m.get("value").and_then(|v| v.as_str()) == Some("default"))
-                .and_then(|m| m.get("resolvedModel").and_then(|v| v.as_str()))
-                .map(ToString::to_string);
-
-            let mut models = Vec::new();
-            let mut seen = HashMap::<String, usize>::new();
-            for m in raw_models {
-                let Some(val_id) = m.get("value").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if val_id == "default" {
-                    continue;
-                }
-                let resolved = m
-                    .get("resolvedModel")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(val_id);
-                let display_name = m
-                    .get("displayName")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(val_id)
-                    .to_string();
-                let desc = m
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .map(|d| {
-                        if resolved != val_id {
-                            format!("{d} · {resolved}")
-                        } else {
-                            d.to_string()
-                        }
-                    })
-                    .or_else(|| {
-                        if resolved != val_id {
-                            Some(resolved.to_string())
-                        } else {
-                            None
-                        }
-                    });
-                let efforts: Vec<String> = m
-                    .get("supportedEffortLevels")
-                    .and_then(|arr| arr.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(ToString::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let ctx_window = if val_id.contains("[1m]")
-                    || resolved.contains("[1m]")
-                    || desc
-                        .as_deref()
-                        .is_some_and(|d| d.to_ascii_lowercase().contains("1m"))
-                {
-                    1_000_000
-                } else {
-                    200_000
-                };
-                let is_default = settings_default.as_deref() == Some(val_id)
-                    || default_resolved.as_deref() == Some(val_id)
-                    || (settings_default.is_none()
-                        && default_resolved.as_deref() == Some(resolved)
-                        && !["opus", "sonnet", "haiku", "fable"].contains(&val_id));
-
-                let desc_obj = ModelDescriptor {
-                    id: val_id.to_string(),
-                    display_name,
-                    context_window: ctx_window,
-                    description: desc,
-                    is_default,
-                    default_reasoning_effort: if efforts.iter().any(|e| e == "medium") {
-                        Some("medium".into())
-                    } else {
-                        efforts.first().cloned()
-                    },
-                    supported_reasoning_efforts: efforts,
-                    options: Vec::new(),
-                };
-                if let Some(&idx) = seen.get(val_id) {
-                    models[idx] = desc_obj;
-                } else {
-                    seen.insert(val_id.to_string(), models.len());
-                    models.push(desc_obj);
-                }
-            }
-            if !models.is_empty() && !models.iter().any(|m| m.is_default) {
-                models[0].is_default = true;
-            }
+            let models = parse_claude_initialize_models(inner, settings_default.as_deref());
             return Some(ControlInitProbe {
                 version,
                 account_label,
@@ -989,6 +966,318 @@ async fn probe_control_init(
 
     kill_process_tree(&mut child).await;
     result
+}
+
+/// 在 `availableOptions` 数组中查找 `fast_mode` / `fastMode` 声明并返回可选当前值。
+fn find_fast_mode_in_available_options(obj: &Value) -> Option<Option<String>> {
+    let arr = obj.get("availableOptions").and_then(Value::as_array)?;
+    for item in arr {
+        if let Some(name) = item.as_str() {
+            if matches!(name.trim(), "fast_mode" | "fastMode" | "fast-mode") {
+                return Some(None);
+            }
+        } else if let Some(map) = item.as_object() {
+            let key = map
+                .get("id")
+                .or_else(|| map.get("name"))
+                .or_else(|| map.get("key"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if matches!(key, "fast_mode" | "fastMode" | "fast-mode") {
+                let current = map
+                    .get("currentValue")
+                    .or_else(|| map.get("value"))
+                    .or_else(|| map.get("default"))
+                    .and_then(|v| {
+                        v.as_bool()
+                            .map(|b| if b { "true" } else { "false" }.to_string())
+                            .or_else(|| {
+                                v.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                                    "true" | "on" => Some("true".to_string()),
+                                    "false" | "off" => Some("false".to_string()),
+                                    _ => None,
+                                })
+                            })
+                    });
+                return Some(current);
+            }
+        }
+    }
+    None
+}
+
+/// 仅当 `initialize` 响应或模型条目真实声明支持 `fastMode` 时构造 `OptionDescriptor`。
+fn extract_claude_fast_mode_option(inner: &Value, model: &Value) -> Option<OptionDescriptor> {
+    if model.get("supportsFastMode").and_then(Value::as_bool) == Some(false)
+        || inner.get("fastMode") == Some(&Value::Bool(false))
+    {
+        return None;
+    }
+
+    let top_fast_current: Option<String> = match inner.get("fastMode") {
+        Some(Value::Bool(true)) => Some("true".to_string()),
+        Some(Value::Object(obj)) => {
+            if obj.get("supported").and_then(Value::as_bool) == Some(true)
+                || obj.get("available").and_then(Value::as_bool) == Some(true)
+            {
+                Some(
+                    if obj.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                    .to_string(),
+                )
+            } else {
+                None
+            }
+        }
+        _ => match inner.get("fastModeState").and_then(Value::as_str) {
+            Some(s) if s.eq_ignore_ascii_case("on") => Some("true".to_string()),
+            Some(s) if s.eq_ignore_ascii_case("off") => Some("false".to_string()),
+            _ => None,
+        },
+    };
+
+    let model_fast_declared = model.get("supportsFastMode").and_then(Value::as_bool) == Some(true)
+        || model.get("fastMode").and_then(Value::as_bool) == Some(true);
+    let model_avail_fast = find_fast_mode_in_available_options(model);
+    let top_avail_fast = find_fast_mode_in_available_options(inner);
+    let top_supports_fast = inner.get("supportsFastMode").and_then(Value::as_bool) == Some(true);
+
+    if !model_fast_declared
+        && model_avail_fast.is_none()
+        && top_fast_current.is_none()
+        && top_avail_fast.is_none()
+        && !top_supports_fast
+    {
+        return None;
+    }
+
+    let current_value = model
+        .get("fastMode")
+        .and_then(Value::as_bool)
+        .map(|b| if b { "true" } else { "false" }.to_string())
+        .or_else(|| model_avail_fast.flatten())
+        .or(top_fast_current)
+        .or_else(|| top_avail_fast.flatten())
+        .or_else(|| Some("false".to_string()));
+
+    Some(OptionDescriptor {
+        id: "fast_mode".to_string(),
+        label: "Fast mode".to_string(),
+        kind: OptionKind::Boolean,
+        role: OptionRole::Speed,
+        choices: vec![
+            OptionChoice {
+                value: "false".to_string(),
+                label: "Standard".to_string(),
+                description: None,
+                conflicts_with: Vec::new(),
+            },
+            OptionChoice {
+                value: "true".to_string(),
+                label: "Fast".to_string(),
+                description: None,
+                conflicts_with: Vec::new(),
+            },
+        ],
+        current_value,
+        idle_only: false,
+    })
+}
+
+/// 解析 `initialize` 响应中的模型目录：优先读取模型对象 `contextWindow`/`maxContextTokens`，
+/// 并仅在真实声明 `fastMode` / `availableOptions` 时挂载 `fast_mode` 选项。
+pub fn parse_claude_initialize_models(
+    inner: &Value,
+    settings_default: Option<&str>,
+) -> Vec<ModelDescriptor> {
+    let raw_models = inner
+        .get("models")
+        .and_then(|m| m.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let default_resolved = raw_models
+        .iter()
+        .find(|m| m.get("value").and_then(|v| v.as_str()) == Some("default"))
+        .and_then(|m| m.get("resolvedModel").and_then(|v| v.as_str()))
+        .map(ToString::to_string);
+
+    let mut models = Vec::new();
+    let mut seen = HashMap::<String, usize>::new();
+    for m in raw_models {
+        let Some(val_id) = m.get("value").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if val_id == "default" {
+            continue;
+        }
+        let resolved = m
+            .get("resolvedModel")
+            .and_then(|v| v.as_str())
+            .unwrap_or(val_id);
+        let display_name = m
+            .get("displayName")
+            .and_then(|v| v.as_str())
+            .unwrap_or(val_id)
+            .to_string();
+        let desc = m
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(|d| {
+                if resolved != val_id {
+                    format!("{d} · {resolved}")
+                } else {
+                    d.to_string()
+                }
+            })
+            .or_else(|| {
+                if resolved != val_id {
+                    Some(resolved.to_string())
+                } else {
+                    None
+                }
+            });
+        let efforts: Vec<String> = m
+            .get("supportedEffortLevels")
+            .and_then(|arr| arr.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let explicit_ctx = extract_context_window(m);
+        let ctx_window = if explicit_ctx > 0 {
+            explicit_ctx
+        } else if val_id.contains("[1m]")
+            || resolved.contains("[1m]")
+            || desc
+                .as_deref()
+                .is_some_and(|d| d.to_ascii_lowercase().contains("1m"))
+        {
+            1_000_000
+        } else {
+            200_000
+        };
+        let is_default = settings_default == Some(val_id)
+            || default_resolved.as_deref() == Some(val_id)
+            || (settings_default.is_none()
+                && default_resolved.as_deref() == Some(resolved)
+                && !["opus", "sonnet", "haiku", "fable"].contains(&val_id));
+
+        let mut options = Vec::new();
+        if let Some(fast_opt) = extract_claude_fast_mode_option(inner, m) {
+            options.push(fast_opt);
+        }
+
+        let desc_obj = ModelDescriptor {
+            id: val_id.to_string(),
+            display_name,
+            context_window: ctx_window,
+            description: desc,
+            is_default,
+            default_reasoning_effort: if efforts.iter().any(|e| e == "medium") {
+                Some("medium".into())
+            } else {
+                efforts.first().cloned()
+            },
+            supported_reasoning_efforts: efforts,
+            options,
+        };
+        if let Some(&idx) = seen.get(val_id) {
+            models[idx] = desc_obj;
+        } else {
+            seen.insert(val_id.to_string(), models.len());
+            models.push(desc_obj);
+        }
+    }
+    if !models.is_empty() && !models.iter().any(|m| m.is_default) {
+        models[0].is_default = true;
+    }
+    models
+}
+
+/// 解析用户级 Claude 配置目录（优先尊重入参 `CLAUDE_CONFIG_DIR` / `USERPROFILE` / `HOME`，避免污染真实主目录）。
+fn resolve_user_claude_dir(env: &[EnvPair]) -> Option<PathBuf> {
+    if let Some(v) = env
+        .iter()
+        .rev()
+        .find(|kv| kv.key.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR") && !kv.value.trim().is_empty())
+        .map(|kv| PathBuf::from(kv.value.trim()))
+    {
+        return Some(v);
+    }
+    if let Some(v) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    env.iter()
+        .rev()
+        .find(|kv| {
+            (kv.key.eq_ignore_ascii_case("USERPROFILE") || kv.key.eq_ignore_ascii_case("HOME"))
+                && !kv.value.trim().is_empty()
+        })
+        .map(|kv| PathBuf::from(kv.value.trim()).join(".claude"))
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+                .map(|h| PathBuf::from(h).join(".claude"))
+        })
+}
+
+/// 合并运行期命令与本地 Markdown 命令，按小写名称去重并统一补齐 `mcp_prompt` 分类。
+fn merge_slash_commands(
+    primary: Vec<SlashCommandDescriptor>,
+    local: Vec<SlashCommandDescriptor>,
+) -> Vec<SlashCommandDescriptor> {
+    let mut out: Vec<SlashCommandDescriptor> = Vec::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+
+    for mut cmd in primary.into_iter().chain(local.into_iter()) {
+        let name = cmd.name.trim().trim_start_matches('/').trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        cmd.name = name;
+        cmd.kind = classify_slash_command_kind(
+            &cmd.name,
+            cmd.source.as_deref(),
+            Some(&cmd.kind),
+        );
+        let key = cmd.name.to_ascii_lowercase();
+        if let Some(&idx) = index_by_key.get(&key) {
+            let existing = &mut out[idx];
+            if existing.description.is_none() && cmd.description.is_some() {
+                existing.description = cmd.description;
+            }
+            if existing.argument_hint.is_none() && cmd.argument_hint.is_some() {
+                existing.argument_hint = cmd.argument_hint;
+                // 仅在真正回填参数提示时继承 insert_only，避免重复项把可执行主命令误翻为仅插入模板。
+                existing.insert_only |= cmd.insert_only;
+            }
+            if existing.source.is_none() && cmd.source.is_some() {
+                existing.source = cmd.source;
+            }
+            if cmd.kind == "mcp_prompt" {
+                existing.kind = "mcp_prompt".to_string();
+            }
+            for alias in cmd.aliases {
+                if !alias.eq_ignore_ascii_case(&existing.name)
+                    && !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias))
+                {
+                    existing.aliases.push(alias);
+                }
+            }
+        } else {
+            index_by_key.insert(key, out.len());
+            out.push(cmd);
+        }
+    }
+
+    out
 }
 
 fn read_settings_default_model(env: &[EnvPair]) -> Option<String> {
@@ -1268,6 +1557,8 @@ fn default_claude_slash_commands() -> Vec<SlashCommandDescriptor> {
         description: Some("压缩当前 Claude Code 会话上下文，释放 Token 空间".into()),
         argument_hint: Some("[可选压缩聚焦说明]".into()),
         kind: "command".into(),
+        aliases: Vec::new(),
+        insert_only: false,
         source: Some("builtin".into()),
     }]
 }
@@ -1339,12 +1630,15 @@ pub fn parse_claude_initialize_commands(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let source = Some(if is_builtin { "builtin" } else { "custom" }.to_string());
+            let kind = classify_slash_command_kind(&name, source.as_deref(), Some("command"));
 
             let desc = SlashCommandDescriptor {
                 name: name.clone(),
                 description,
                 argument_hint,
-                kind: "command".to_string(),
+                kind,
+                aliases: Vec::new(),
+                insert_only: false,
                 source,
             };
 

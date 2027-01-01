@@ -593,6 +593,206 @@ pub fn sanitize_cross_runtime_options(
     (model, effort)
 }
 
+/// 目标模型从缓存探测结果中解析出的思考等级目录。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelEffortCatalog {
+    pub supported_efforts: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
+/// 从 `RuntimeConfigRecord.cached_scan_json` 解析目标模型的思考档位目录（兼容 snake_case 与 kebab-case）。
+pub fn parse_model_effort_catalog_from_cached_scan(
+    cached_scan_json: Option<&str>,
+    target_model: Option<&str>,
+) -> ModelEffortCatalog {
+    let Some(raw) = cached_scan_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ModelEffortCatalog::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return ModelEffortCatalog::default();
+    };
+    let Some(models) = val.get("models").and_then(|v| v.as_array()) else {
+        return ModelEffortCatalog::default();
+    };
+
+    let wanted = clean_opt(target_model);
+    let selected = wanted
+        .as_deref()
+        .and_then(|target_id| {
+            models
+                .iter()
+                .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(target_id))
+                .or_else(|| {
+                    models.iter().find(|m| {
+                        m.get("id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|id| id.eq_ignore_ascii_case(target_id))
+                    })
+                })
+        })
+        .or_else(|| {
+            models
+                .iter()
+                .find(|m| {
+                    m.get("is_default")
+                        .or_else(|| m.get("is-default"))
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                })
+                .or_else(|| models.first())
+        });
+
+    let Some(model_obj) = selected else {
+        return ModelEffortCatalog::default();
+    };
+    let supported_efforts = model_obj
+        .get("supported_reasoning_efforts")
+        .or_else(|| model_obj.get("supported-reasoning-efforts"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let default_effort = model_obj
+        .get("default_reasoning_effort")
+        .or_else(|| model_obj.get("default-reasoning-effort"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    ModelEffortCatalog {
+        supported_efforts,
+        default_effort,
+    }
+}
+
+/// 从 `RuntimeConfigRecord.cached_scan_json` 解析运行时声明的原生斜杠命令名列表。
+pub fn parse_native_command_names_from_cached_scan(cached_scan_json: Option<&str>) -> Vec<String> {
+    let Some(raw) = cached_scan_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val
+        .get("slash_commands")
+        .or_else(|| val.get("slash-commands"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let kind = obj
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase());
+            if matches!(kind.as_deref(), Some("builtin")) {
+                return None;
+            }
+            obj.get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .collect()
+}
+
+/// 跨运行时/跨模型切换时，综合模型选项记忆与 10 级思考谱系向下吸附，返回 `(model, effort, extra_options)`。
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_model_effort_and_options(
+    store: &Store,
+    target_runtime_id: &str,
+    switched_runtime: bool,
+    explicit_model_override: Option<&str>,
+    target_default_model: Option<&str>,
+    current_model: Option<String>,
+    explicit_effort_override: Option<&str>,
+    current_effort: Option<String>,
+    target_caps: &RuntimeCapability,
+    target_cached_scan_json: Option<&str>,
+) -> (Option<String>, Option<String>, BTreeMap<String, String>) {
+    let model = if let Some(explicit) = clean_opt(explicit_model_override) {
+        Some(explicit)
+    } else if switched_runtime {
+        clean_opt(target_default_model)
+    } else {
+        clean_opt(current_model.as_deref()).or_else(|| clean_opt(target_default_model))
+    };
+
+    let catalog = parse_model_effort_catalog_from_cached_scan(
+        target_cached_scan_json,
+        model.as_deref(),
+    );
+    let pref = model
+        .as_deref()
+        .and_then(|m| {
+            store
+                .get_model_option_preference(target_runtime_id, m)
+                .ok()
+                .flatten()
+        });
+
+    let extra_options = pref
+        .as_ref()
+        .map(|p| {
+            p.extra_options
+                .iter()
+                .filter_map(|(k, v)| {
+                    let tk = k.trim();
+                    if tk.is_empty()
+                        || tk.starts_with(zf_contracts::model_catalog::SYNTHETIC_OPTION_PREFIX)
+                    {
+                        None
+                    } else {
+                        Some((tk.to_string(), v.clone()))
+                    }
+                })
+                .collect::<BTreeMap<String, String>>()
+        })
+        .unwrap_or_default();
+
+    let effort = if !target_caps.supports_reasoning_effort {
+        None
+    } else if let Some(explicit) = clean_opt(explicit_effort_override) {
+        if catalog.supported_efforts.is_empty() {
+            Some(explicit)
+        } else {
+            zf_contracts::reasoning::snap_reasoning_effort(
+                Some(explicit.as_str()),
+                &catalog.supported_efforts,
+                catalog.default_effort.as_deref(),
+            )
+        }
+    } else if let Some(ref p) = pref {
+        if catalog.supported_efforts.is_empty() {
+            clean_opt(p.reasoning_effort.as_deref())
+        } else {
+            zf_contracts::reasoning::snap_reasoning_effort(
+                p.reasoning_effort.as_deref(),
+                &catalog.supported_efforts,
+                catalog.default_effort.as_deref(),
+            )
+        }
+    } else if catalog.supported_efforts.is_empty() {
+        clean_opt(current_effort.as_deref())
+    } else {
+        zf_contracts::reasoning::snap_reasoning_effort(
+            current_effort.as_deref(),
+            &catalog.supported_efforts,
+            catalog.default_effort.as_deref(),
+        )
+    };
+
+    (model, effort, extra_options)
+}
+
 /// 从 `RuntimeConfigRecord.cached_scan_json` 解析缓存的原生权限模式列表（兼容 snake_case 与 kebab-case）。
 pub fn parse_permission_modes_from_cached_scan(
     cached_scan_json: Option<&str>,

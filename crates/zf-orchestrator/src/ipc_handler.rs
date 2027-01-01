@@ -325,7 +325,7 @@ impl OrchestratorIpcHandler {
     }
 
     /// 按会话记录与令牌上下文解析 `PermissionGateway` 所需的会话类型、权限秩、工作区与工作流物理锁。
-    fn build_gateway_context(
+    pub(crate) fn build_gateway_context(
         &self,
         claims: &RunTokenClaims,
     ) -> (
@@ -368,12 +368,19 @@ impl OrchestratorIpcHandler {
         let workflow_lock = if is_plain_chat {
             None
         } else {
-            let floor = flow_rec
+            let wf = flow_rec
                 .as_ref()
-                .and_then(|f| zf_contracts::dsl::parse_workflow_yaml(&f.workflow_yaml).ok())
-                .map(|wf| wf.security_floor)
+                .and_then(|f| zf_contracts::dsl::parse_workflow_yaml(&f.workflow_yaml).ok());
+            let floor = wf
+                .as_ref()
+                .map(|w| w.security_floor.clone())
                 .unwrap_or_default();
-            let (allow_shell, caps) = self.inner.resolve_caller_capabilities(claims);
+            let tools_policy = crate::physical_lock::resolve_tools_policy_for_claims(
+                engine.store(),
+                wf.as_ref(),
+                claims,
+            );
+            let (_, caps) = self.inner.resolve_caller_capabilities(claims);
             let stage_dir = claims
                 .node_key
                 .as_deref()
@@ -382,20 +389,13 @@ impl OrchestratorIpcHandler {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            Some(WorkflowPhysicalLock {
-                readonly_zeroflow: floor.readonly_zeroflow,
-                readonly_role: matches!(caps.write_scope, zf_contracts::agent::WriteScope::None),
-                protect_secrets: floor.protect_secrets,
-                allow_shell,
-                shell_mode: Some(caps.shell_mode),
-                write_scope: Some(caps.write_scope),
+            Some(crate::physical_lock::build_workflow_physical_lock(
+                &floor,
+                &tools_policy,
+                &caps,
                 stage_dir,
-                allowed_write_paths: caps.write_paths,
-                forbidden_write_paths: floor.forbidden_write_paths,
-                disallow_native_subagent: floor.disallow_native_subagent,
-                enforce_workspace_bounds: true,
                 zf_bin,
-            })
+            ))
         };
         (
             node_key,

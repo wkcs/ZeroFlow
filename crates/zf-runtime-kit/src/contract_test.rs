@@ -661,7 +661,7 @@ mod tests {
     use tokio::sync::{mpsc, oneshot, Mutex};
     use zf_contracts::zeroflow_runtime::adapter::{AgentSession, AgentSessionResource};
     use zf_contracts::zeroflow_runtime::types::{
-        EnvPair, HookCapabilities, InteractionMode, PermissionEnforcement,
+        AuthState, AuthStatus, EnvPair, HookCapabilities, InteractionMode, PermissionEnforcement,
         PermissionModeDescriptor, PermissionRequestEvent, RuntimeCapability, RuntimeInfo,
         SessionHealth, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode,
         SubagentFinishedEvent, SubagentStartedEvent, SubagentUpdatedEvent, TextChunkEvent,
@@ -1117,8 +1117,12 @@ mod tests {
                 cli_version: Some("3.0.0".into()),
                 binary_path: Some("/bin/fake".into()),
                 online: true,
-                authenticated: true,
-                account_label: None,
+                auth: AuthStatus {
+                    state: AuthState::Authenticated,
+                    account_label: None,
+                    auth_method: None,
+                    login_hint: None,
+                },
                 status_message: None,
                 capabilities: RuntimeCapability {
                     transport: TransportMode::NativeStream,
@@ -1208,6 +1212,7 @@ mod tests {
             reasoning_effort_override: None,
             permission_mode_override: None,
             interaction_mode_override: None,
+            extra_options_override: Vec::new(),
             system_note: None,
         }
     }
@@ -1243,6 +1248,7 @@ mod tests {
             OptionPatch {
                 model: None,
                 reasoning_effort: None,
+                clear_reasoning_effort: false,
                 permission_mode: Some("acceptEdits".into()),
                 interaction_mode: None,
                 extra_options: vec![],

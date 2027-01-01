@@ -161,6 +161,7 @@ impl AppliedSessionOptions {
         OptionSyncPlan::Patch(OptionPatch {
             model,
             reasoning_effort,
+            clear_reasoning_effort: false,
             permission_mode,
             interaction_mode,
             extra_options,
@@ -170,6 +171,9 @@ impl AppliedSessionOptions {
     pub fn apply_patch(&mut self, patch: &OptionPatch) {
         if let Some(m) = &patch.model {
             self.model = m.clone();
+        }
+        if patch.clear_reasoning_effort {
+            self.reasoning_effort = None;
         }
         if let Some(e) = &patch.reasoning_effort {
             self.reasoning_effort = Some(e.clone());

@@ -484,12 +484,61 @@ pub fn parse_available_commands_update(update: &Value) -> Vec<SlashCommandDescri
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let source = item
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("acp")
+            .to_string();
+        let raw_kind = item.get("kind").and_then(Value::as_str);
+        let kind = crate::command_scan::classify_slash_command_kind(
+            raw_name,
+            Some(&source),
+            raw_kind,
+        );
+        let mut aliases = Vec::new();
+        if let Some(arr_aliases) = item.get("aliases").and_then(Value::as_array) {
+            for a in arr_aliases {
+                if let Some(s) = a
+                    .as_str()
+                    .map(str::trim)
+                    .map(|s| s.trim_start_matches('/'))
+                    .filter(|s| !s.is_empty())
+                {
+                    if !s.eq_ignore_ascii_case(raw_name)
+                        && !aliases.iter().any(|old: &String| old.eq_ignore_ascii_case(s))
+                    {
+                        aliases.push(s.to_string());
+                    }
+                }
+            }
+        } else if let Some(single) = item
+            .get("aliases")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(|s| s.trim_start_matches('/'))
+            .filter(|s| !s.is_empty())
+        {
+            if !single.eq_ignore_ascii_case(raw_name) {
+                aliases.push(single.to_string());
+            }
+        }
+        let insert_only = item
+            .get("insertOnly")
+            .or_else(|| item.get("insert_only"))
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                crate::command_scan::detect_insert_only_template("", argument_hint.as_deref())
+            });
         out.push(SlashCommandDescriptor {
             name: raw_name.to_string(),
             description,
             argument_hint,
-            kind: "command".to_string(),
-            source: Some("acp".to_string()),
+            kind,
+            source: Some(source),
+            aliases,
+            insert_only,
         });
     }
     out
@@ -597,14 +646,21 @@ mod tests {
         let cmds = parse_available_commands_update(&json!({
             "sessionUpdate": "available_commands_update",
             "availableCommands": [
-                { "name": "/review", "description": "Code review", "input": { "hint": "[pr]" } },
+                { "name": "/review", "description": "Code review", "aliases": ["/rv", "rev", "review"], "input": { "hint": "{{target}}" } },
                 { "name": "review", "description": "duplicate ignored" },
-                { "name": "fix", "description": "Auto fix" }
+                { "name": "fix", "description": "Auto fix" },
+                { "name": "mcp:github:pr", "description": "PR prompt", "source": "mcp" }
             ]
         }));
-        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds.len(), 3);
         assert_eq!(cmds[0].name, "review");
-        assert_eq!(cmds[0].argument_hint.as_deref(), Some("[pr]"));
+        assert_eq!(cmds[0].argument_hint.as_deref(), Some("{{target}}"));
+        assert_eq!(cmds[0].aliases, vec!["rv", "rev"]);
+        assert!(cmds[0].insert_only);
+        assert_eq!(cmds[0].kind, "command");
         assert_eq!(cmds[1].name, "fix");
+        assert!(!cmds[1].insert_only);
+        assert_eq!(cmds[2].name, "mcp:github:pr");
+        assert_eq!(cmds[2].kind, "mcp_prompt");
     }
 }

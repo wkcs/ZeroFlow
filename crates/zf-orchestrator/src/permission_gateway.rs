@@ -115,7 +115,7 @@ pub enum GatewaySessionKind {
 }
 
 /// Workflow 节点物理锁策略快照（铁律 4：绝对优先于 `rank = 4`）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowPhysicalLock {
     pub readonly_zeroflow: bool,
     pub readonly_role: bool,

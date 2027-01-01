@@ -17,7 +17,7 @@ pub fn render_pi_hook_extension_mjs(hooks: &[HookSpec]) -> String {
 
     let pre_tool_hook_block = if has_pre_tool {
         format!(
-            r#"const res = runZfHook('pre-tool', {{ tool: event?.toolName, args: input, permissionMode: activeMode }}, {pre_tool_timeout_ms});
+            r#"const res = await runZfHook('pre-tool', {{ tool: event?.toolName, args: input, permissionMode: activeMode }}, {pre_tool_timeout_ms});
     if (res?.decision === 'deny') {{
       return {{ block: true, reason: res.reason || 'ZeroFlow 安全策略拦截了该工具调用' }};
     }}
@@ -48,7 +48,7 @@ pub fn render_pi_hook_extension_mjs(hooks: &[HookSpec]) -> String {
 
     let post_tool_block = if has_post_tool {
         r#"pi.on('tool_result', async (event) => {
-    const res = runZfHook('post-tool', {
+    const res = await runZfHook('post-tool', {
       tool: event?.toolName,
       args: event?.input ?? {},
       output: extractResultText(event?.content),
@@ -66,7 +66,7 @@ pub fn render_pi_hook_extension_mjs(hooks: &[HookSpec]) -> String {
 
     let session_start_block = if has_session_start {
         r#"pi.on('session_start', async (event) => {
-    runZfHook('session-start', { source: event?.reason || 'startup' }, 5000);
+    await runZfHook('session-start', { source: event?.reason || 'startup' }, 5000);
   });"#
     } else {
         ""
@@ -74,7 +74,7 @@ pub fn render_pi_hook_extension_mjs(hooks: &[HookSpec]) -> String {
 
     let pre_compact_block = if has_pre_compact {
         r#"pi.on('session_before_compact', async (event) => {
-    runZfHook('pre-compact', { trigger: event?.reason || 'auto' }, 5000);
+    await runZfHook('pre-compact', { trigger: event?.reason || 'auto' }, 5000);
   });"#
     } else {
         ""
@@ -82,7 +82,7 @@ pub fn render_pi_hook_extension_mjs(hooks: &[HookSpec]) -> String {
 
     format!(
         r#"// 由 ZeroFlow 自动生成：内置符号链接逃逸与 .git 写物理锁，并转发 Pi 生命周期事件给 `zf hook`
-import {{ execFileSync }} from 'node:child_process';
+import {{ execFile }} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -235,51 +235,67 @@ function readActivePermissionMode() {{
 
 function runZfHook(subcmd, payload, timeoutMs = 5000) {{
   const bin = process.env.ZF_BIN;
-  if (!bin) return {{}};
+  if (!bin) return Promise.resolve({{}});
   const isPreTool = subcmd === 'pre-tool';
   const failClosed = () => ({{
     decision: 'deny',
     reason: 'ZeroFlow pre-tool hook 执行失败或超时，已按 fail-closed 拦截',
   }});
-  try {{
-    const out = execFileSync(bin, ['hook', subcmd], {{
-      input: JSON.stringify(payload ?? {{}}),
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      env: {{ ...process.env, ZF_RUNTIME: 'pi', ZF_HOOK_FORMAT: 'flat' }},
-    }});
-    const trimmed = (out || '').trim();
-    if (!trimmed) return {{}};
-    const parsed = JSON.parse(trimmed);
-    if (!parsed || typeof parsed !== 'object') {{
-      return isPreTool ? failClosed() : {{}};
-    }}
-    return parsed;
-  }} catch (err) {{
-    // 若 Hook 进程返回非零退出码但仍在 stdout 输出了结构化决策响应，保留有效拦截决策；
-    // 若因超时或被信号强杀（killed / ETIMEDOUT / signal），绝不采信 stdout 中可能残留的 allow，一律 Fail-Closed 拦截。
-    const timedOutOrKilled = Boolean(err?.killed || err?.code === 'ETIMEDOUT' || err?.signal);
-    const rawStdout = Buffer.isBuffer(err?.stdout)
-      ? err.stdout.toString('utf8')
-      : typeof err?.stdout === 'string'
-        ? err.stdout
-        : '';
-    const stdout = rawStdout.trim();
-    if (stdout) {{
-      try {{
-        const parsed = JSON.parse(stdout);
-        const decisionAllowed =
-          !isPreTool ||
-          parsed.decision === 'deny' ||
-          parsed.decision === 'require_approval' ||
-          (!timedOutOrKilled && parsed.decision === 'allow');
-        if (parsed && typeof parsed === 'object' && decisionAllowed) {{
-          return parsed;
+  return new Promise((resolve) => {{
+    let settled = false;
+    const finish = (value) => {{
+      if (!settled) {{
+        settled = true;
+        resolve(value);
+      }}
+    }};
+    try {{
+      const child = execFile(
+        bin,
+        ['hook', subcmd],
+        {{
+          encoding: 'utf8',
+          timeout: timeoutMs,
+          maxBuffer: 4 * 1024 * 1024,
+          env: {{ ...process.env, ZF_RUNTIME: 'pi', ZF_HOOK_FORMAT: 'flat' }},
+        }},
+        (err, stdoutRaw) => {{
+          const stdout = String(stdoutRaw || '').trim();
+          if (!err) {{
+            if (!stdout) return finish({{}});
+            try {{
+              const parsed = JSON.parse(stdout);
+              return finish(parsed && typeof parsed === 'object' ? parsed : (isPreTool ? failClosed() : {{}}));
+            }} catch {{
+              return finish(isPreTool ? failClosed() : {{}});
+            }}
+          }}
+          // 若 Hook 进程返回非零退出码但仍在 stdout 输出了结构化决策响应，保留有效拦截决策；
+          // 若因超时或被信号强杀（killed / ETIMEDOUT / signal），绝不采信 stdout 中可能残留的 allow，一律 Fail-Closed 拦截。
+          const timedOutOrKilled = Boolean(err?.killed || err?.code === 'ETIMEDOUT' || err?.signal);
+          if (stdout) {{
+            try {{
+              const parsed = JSON.parse(stdout);
+              const decisionAllowed =
+                !isPreTool ||
+                parsed?.decision === 'deny' ||
+                parsed?.decision === 'require_approval' ||
+                (!timedOutOrKilled && parsed?.decision === 'allow');
+              if (parsed && typeof parsed === 'object' && decisionAllowed) {{
+                return finish(parsed);
+              }}
+            }} catch {{}}
+          }}
+          finish(isPreTool ? failClosed() : {{}});
         }}
-      }} catch {{}}
+      );
+      // 忽略子进程提前退出导致的 EPIPE，统一交由 execFile 回调收口。
+      child.stdin?.on('error', () => {{}});
+      child.stdin?.end(JSON.stringify(payload ?? {{}}));
+    }} catch {{
+      finish(isPreTool ? failClosed() : {{}});
     }}
-    return isPreTool ? failClosed() : {{}};
-  }}
+  }});
 }}
 
 function extractResultText(content) {{

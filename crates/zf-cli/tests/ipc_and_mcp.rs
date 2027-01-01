@@ -87,6 +87,7 @@ nodes:
             permission_mode: None,
             interaction_mode: "default".into(),
             reasoning_effort: None,
+            extra_options: Default::default(),
             created_at: Utc::now().to_rfc3339(),
             updated_at: Utc::now().to_rfc3339(),
         })

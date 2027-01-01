@@ -1,21 +1,33 @@
+/**
+ * 斜杠命令作用域隔离（PlainChat vs Workflow）、5 组分类、4 级同名去重与模板槽位解析。
+ *
+ * 与 Rust 端 `crates/zf-contracts/src/slash_policy.rs` 及 `crates/zf-runtime-kit/src/command_scan.rs` 保持 1:1 对齐。
+ */
+
 import type { IndexedCommand, SharedSkill, SlashCommandDescriptor } from "../../types";
 
-export type SlashMenuCategory = "builtin" | "provider" | "plugin" | "skill";
+/** 会话斜杠命令作用域。 */
+export type SlashFlowScope = "plain" | "workflow";
+
+/** 斜杠菜单 5 组分类（`mcp_prompt` 与 `skill` 同级，均让位于 `builtin` 与 `provider`）。 */
+export type SlashMenuCategory = "builtin" | "provider" | "mcp_prompt" | "plugin" | "skill";
 
 export interface SlashMenuItem {
   id: string;
   category: SlashMenuCategory;
-  /** The full slash invocation string, e.g. `/compact`, `/model`, `/skill:sp-tdd` */
+  /** 完整斜杠调用串，如 `/compact`、`/model`、`/skill:sp-tdd` */
   command: string;
-  /** Bare command or skill name without leading `/` or `skill:` */
+  /** 裸命令或技能名（无前导 `/` 或 `skill:`） */
   name: string;
   label: string;
   description: string;
   argumentHint?: string;
   sourceLabel?: string;
-  /** Built-in workflow commands and provider commands must start at position 0; `/model` and skills work anywhere. */
+  /** 可选别名列表，参与检索打分 */
+  aliases?: string[];
+  /** 内置工作流命令与 Provider 命令必须位于行首；`/model` 与技能可出现在任意位置 */
   mustBeAtStart: boolean;
-  /** When true, selecting with Enter inserts `${command} ` into the input instead of immediately submitting. */
+  /** 为 true 时按 Enter 仅将命令插入输入框并聚焦占位槽位，不直接提交 */
   insertOnly?: boolean;
 }
 
@@ -25,12 +37,18 @@ export interface SlashTriggerMatch {
   rangeEnd: number;
 }
 
+export interface TemplateSlotRange {
+  start: number;
+  end: number;
+  token: string;
+}
+
 function clampCursor(text: string, cursorInput: number): number {
   if (!Number.isFinite(cursorInput)) return text.length;
   return Math.max(0, Math.min(text.length, Math.floor(cursorInput)));
 }
 
-/** A second `/` or `\` makes the token a file path (e.g. `/src/main.rs`), never a slash command. */
+/** 出现第二个 `/` 或 `\` 时视作文件路径（如 `/src/main.rs`），不视作斜杠命令。 */
 function isPathToken(text: string, tokenStart: number, cursor: number): boolean {
   let tokenEnd = cursor;
   while (tokenEnd < text.length && !/\s/.test(text[tokenEnd] ?? "")) {
@@ -71,15 +89,24 @@ export function replaceTextRange(
   return { text: nextText, cursor: safeStart + replacement.length };
 }
 
-/** True when the draft invokes a slash command rather than a file path like `/src/a.ts`. */
+/** 提取前导 `/` 命令名（仅匹配 `[A-Za-z0-9][A-Za-z0-9_:-]*`，排除 `/usr/bin` 与 `/ foo`）。 */
+export function extractSlashCommandName(text: string): string | null {
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith("/")) return null;
+  const rest = trimmed.slice(1);
+  // 严禁先跳过前导空白，避免 `/ foo` 误匹配为 `foo`
+  const wsIdx = rest.search(/\s/);
+  const token = wsIdx === -1 ? rest : rest.slice(0, wsIdx);
+  if (!/^[A-Za-z0-9][A-Za-z0-9_:-]*$/.test(token)) {
+    return null;
+  }
+  return token;
+}
+
+/** 判断草稿是否调用斜杠命令（而非 `/src/a.ts` 文件路径）。 */
 export function isSlashCommandText(text: string, attachmentsCount: number): boolean {
   if (attachmentsCount > 0) return false;
-  const trimmed = text.trim();
-  if (!trimmed.startsWith("/")) return false;
-  const firstToken = trimmed.split(/\s+/, 1)[0] ?? "";
-  if (firstToken.length <= 1) return false;
-  if (/[/\\]/.test(firstToken.slice(1))) return false;
-  return /^\/[\w:.-]+$/u.test(firstToken);
+  return extractSlashCommandName(text) !== null;
 }
 
 const SKILL_RELOAD_COMMANDS = new Set(["/reload-skills", "/reload-plugins"]);
@@ -164,20 +191,120 @@ const BUILTIN_ITEMS: SlashMenuItem[] = [
   },
 ];
 
-const BUILTIN_COMMAND_SET = new Set(BUILTIN_ITEMS.map((item) => item.command.toLowerCase()));
+const PLAIN_BUILTIN_NAMES = new Set(["model", "clear"]);
+const WORKFLOW_BUILTIN_NAMES = new Set(BUILTIN_ITEMS.map((item) => item.name.toLowerCase()));
+const WORKFLOW_ONLY_ALWAYS_BLOCKED = new Set(["dispatch", "recover", "rework"]);
+const WORKFLOW_ONLY_NATIVE_ALLOWED = new Set(["status", "diff"]);
 
-/** 判断斜杠命令是否属于 ZeroFlow 内置保留命令（单一真相源，防止同名插件命令劫持内置指令）。 */
-export function isBuiltinSlashCommand(command: string): boolean {
+/** 判断斜杠命令是否属于指定作用域的 ZeroFlow 内置保留指令（默认 `"workflow"` 兼容存量调用方）。 */
+export function isBuiltinSlashCommand(
+  command: string,
+  flowScope: SlashFlowScope = "workflow"
+): boolean {
   const bare = command.trim().replace(/^\/+/, "").toLowerCase();
   if (!bare) return false;
-  return BUILTIN_COMMAND_SET.has(`/${bare}`);
+  return flowScope === "plain" ? PLAIN_BUILTIN_NAMES.has(bare) : WORKFLOW_BUILTIN_NAMES.has(bare);
+}
+
+/** 判断名称是否符合 `mcp__<srv>__<prompt>` 或 `mcp:<srv>:<prompt>` 规范。 */
+function isMcpPromptName(normName: string): boolean {
+  if (normName.startsWith("mcp__")) {
+    const rest = normName.slice("mcp__".length);
+    const sep = rest.indexOf("__");
+    return sep > 0 && sep + 2 < rest.length;
+  }
+  if (normName.startsWith("mcp:")) {
+    const rest = normName.slice("mcp:".length);
+    const sep = rest.indexOf(":");
+    return sep > 0 && sep + 1 < rest.length;
+  }
+  return false;
+}
+
+/** 与 Rust `classify_slash_command_kind` 对齐的命令来源分类归一化。 */
+function classifySlashDescriptorKind(desc: SlashCommandDescriptor): "provider" | "mcp_prompt" | "skill" {
+  const normName = desc.name.trim().replace(/^\/+/, "").toLowerCase();
+  const s = desc.source?.trim().toLowerCase() ?? "";
+  const sourceIsMcp =
+    s === "mcp" ||
+    s.startsWith("mcp:") ||
+    s.startsWith("mcp_") ||
+    s.startsWith("mcp-") ||
+    s.startsWith("mcp/") ||
+    s.endsWith(":mcp");
+  if (sourceIsMcp || isMcpPromptName(normName)) {
+    return "mcp_prompt";
+  }
+  const kind = desc.kind?.trim().toLowerCase() ?? "command";
+  if (kind === "mcp_prompt" || kind === "mcp-prompt" || kind === "mcp") {
+    return "mcp_prompt";
+  }
+  if (kind === "skill") {
+    return "skill";
+  }
+  return "provider";
+}
+
+/** 判断指定命令是否由当前运行时原生声明（非 `skill`、非 `mcp_prompt`），匹配名称或别名。 */
+export function isRuntimeNativeSlashCommand(
+  command: string,
+  providerCommands: readonly SlashCommandDescriptor[]
+): boolean {
+  const norm = command.trim().replace(/^\/+/, "").toLowerCase();
+  if (!norm) return false;
+  return providerCommands.some((desc) => {
+    if (classifySlashDescriptorKind(desc) !== "provider") return false;
+    const name = desc.name.trim().replace(/^\/+/, "").toLowerCase();
+    if (name === norm) return true;
+    return (desc.aliases ?? []).some(
+      (alias) => alias.trim().replace(/^\/+/, "").toLowerCase() === norm
+    );
+  });
+}
+
+/** 查找文本中首个闭合且非空的 `{{slot}}` 模板占位符起止偏移。 */
+export function findFirstTemplateSlotRange(text: string): TemplateSlotRange | null {
+  let offset = 0;
+  while (offset < text.length) {
+    const open = text.indexOf("{{", offset);
+    if (open === -1) return null;
+    const close = text.indexOf("}}", open + 2);
+    if (close === -1) return null;
+    const inner = text.slice(open + 2, close);
+    if (inner.trim().length > 0 && !inner.includes("\n")) {
+      return {
+        start: open,
+        end: close + 2,
+        token: text.slice(open, close + 2),
+      };
+    }
+    offset = close + 2;
+  }
+  return null;
 }
 
 function commandRequiresInsert(cmd: SlashCommandDescriptor): boolean {
+  if (cmd.insert_only) return true;
   const hint = cmd.argument_hint?.trim() ?? "";
   if (!hint) return false;
-  // Hints like `<required>` require arguments; `[optional]` can be submitted directly or Tab-completed
+  if (findFirstTemplateSlotRange(hint) !== null) return true;
+  // `<required>` 需填参数；`[optional]` 允许直接提交或 Tab 补全
   return hint.includes("<") && !hint.startsWith("[");
+}
+
+function normalizeAliases(raw: readonly string[] | undefined, selfName: string): string[] | undefined {
+  if (!raw || raw.length === 0) return undefined;
+  const selfLower = selfName.toLowerCase();
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const cleaned = item.trim().replace(/^\/+/, "");
+    const lower = cleaned.toLowerCase();
+    if (!cleaned || lower === selfLower || seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(cleaned);
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 function formatSourceLabel(
@@ -195,6 +322,8 @@ function formatSourceLabel(
       return runtimeDisplayName;
     case "custom":
       return "自定义";
+    case "mcp":
+      return "MCP";
     default:
       return runtimeDisplayName;
   }
@@ -203,6 +332,7 @@ function formatSourceLabel(
 export function buildSlashMenuItems(params: {
   runtimeId: string;
   runtimeDisplayName: string;
+  flowScope?: SlashFlowScope;
   providerCommands: SlashCommandDescriptor[];
   pluginCommands?: IndexedCommand[];
   sharedSkills: SharedSkill[];
@@ -211,6 +341,7 @@ export function buildSlashMenuItems(params: {
 }): SlashMenuItem[] {
   const {
     runtimeDisplayName,
+    flowScope = "workflow",
     providerCommands,
     pluginCommands = [],
     sharedSkills,
@@ -218,20 +349,105 @@ export function buildSlashMenuItems(params: {
     isAtPromptStart,
   } = params;
 
-  const skillItemsMap = new Map<string, SlashMenuItem>();
+  // 严格 4 级同名去重优先级：builtin > provider > mcp_prompt / skill > plugin
+  const claimedNames = new Set<string>();
+
+  // 1. builtin（按 flowScope 隔离，plain 作用域仅保留 /model 与 /clear）
+  const builtinItems =
+    flowScope === "plain"
+      ? BUILTIN_ITEMS.filter((item) => PLAIN_BUILTIN_NAMES.has(item.name.toLowerCase()))
+      : BUILTIN_ITEMS;
+  for (const item of builtinItems) {
+    claimedNames.add(item.name.toLowerCase());
+  }
+
+  // 2. provider（优先于同名的 mcp_prompt / skill / plugin）
+  const providerItems: SlashMenuItem[] = [];
+  for (const desc of providerCommands) {
+    if (classifySlashDescriptorKind(desc) !== "provider") continue;
+    const cleanName = desc.name.trim().replace(/^\/+/, "");
+    const lower = cleanName.toLowerCase();
+    if (!cleanName || claimedNames.has(lower)) continue;
+    if (flowScope === "plain" && WORKFLOW_ONLY_ALWAYS_BLOCKED.has(lower)) continue;
+    if (lower === "compact" && !supportsCompact) continue;
+    claimedNames.add(lower);
+
+    providerItems.push({
+      id: `provider:${lower}`,
+      category: "provider",
+      command: `/${cleanName}`,
+      name: cleanName,
+      label: `/${cleanName}`,
+      description: desc.description?.trim() || "运行运行时原生命令",
+      argumentHint: desc.argument_hint?.trim() || undefined,
+      sourceLabel: formatSourceLabel(desc.source, runtimeDisplayName),
+      aliases: normalizeAliases(desc.aliases, cleanName),
+      mustBeAtStart: true,
+      insertOnly: commandRequiresInsert(desc),
+    });
+  }
+
+  // 3a. mcp_prompt（与 skill 同级，让位于 builtin 与 provider）
+  const mcpPromptItems: SlashMenuItem[] = [];
+  for (const desc of providerCommands) {
+    if (classifySlashDescriptorKind(desc) !== "mcp_prompt") continue;
+    const cleanName = desc.name.trim().replace(/^\/+/, "");
+    const lower = cleanName.toLowerCase();
+    if (!cleanName || claimedNames.has(lower)) continue;
+    if (
+      flowScope === "plain" &&
+      (WORKFLOW_ONLY_ALWAYS_BLOCKED.has(lower) || WORKFLOW_ONLY_NATIVE_ALLOWED.has(lower))
+    ) {
+      continue;
+    }
+    claimedNames.add(lower);
+
+    mcpPromptItems.push({
+      id: `mcp_prompt:${lower}`,
+      category: "mcp_prompt",
+      command: `/${cleanName}`,
+      name: cleanName,
+      label: `/${cleanName}`,
+      description: desc.description?.trim() || "调用 MCP 提示模板",
+      argumentHint: desc.argument_hint?.trim() || undefined,
+      sourceLabel: desc.source?.trim() || "MCP",
+      aliases: normalizeAliases(desc.aliases, cleanName),
+      mustBeAtStart: true,
+      insertOnly: commandRequiresInsert(desc),
+    });
+  }
+
+  // 3b. skill（provider skill 优先于 sharedSkills，让位于 builtin 与 provider）
+  const skillItems: SlashMenuItem[] = [];
+  const seenSkillKeys = new Set<string>();
+  const isBlockedInPlainNonProvider = (nameLower: string): boolean =>
+    flowScope === "plain" &&
+    (WORKFLOW_ONLY_ALWAYS_BLOCKED.has(nameLower) ||
+      WORKFLOW_ONLY_NATIVE_ALLOWED.has(nameLower));
 
   for (const desc of providerCommands) {
-    if (desc.kind !== "skill") continue;
-    const key = desc.name.trim().toLowerCase();
-    if (!key || skillItemsMap.has(key)) continue;
-    skillItemsMap.set(key, {
+    if (classifySlashDescriptorKind(desc) !== "skill") continue;
+    const cleanName = desc.name.trim();
+    const key = cleanName.toLowerCase();
+    if (
+      !cleanName ||
+      seenSkillKeys.has(key) ||
+      claimedNames.has(key) ||
+      isBlockedInPlainNonProvider(key)
+    ) {
+      continue;
+    }
+    seenSkillKeys.add(key);
+    claimedNames.add(key);
+    skillItems.push({
       id: `skill:provider:${key}`,
       category: "skill",
-      command: `/skill:${desc.name.trim()}`,
-      name: desc.name.trim(),
-      label: `/skill:${desc.name.trim()}`,
+      command: `/skill:${cleanName}`,
+      name: cleanName,
+      label: `/skill:${cleanName}`,
       description: desc.description?.trim() || "调用运行时技能",
       sourceLabel: formatSourceLabel(desc.source, runtimeDisplayName),
+      aliases: normalizeAliases(desc.aliases, cleanName),
       mustBeAtStart: false,
       insertOnly: true,
     });
@@ -241,8 +457,17 @@ export function buildSlashMenuItems(params: {
     if (!sk.enabled) continue;
     const rawName = (sk.id || sk.name).trim();
     const key = rawName.toLowerCase();
-    if (!key || skillItemsMap.has(key)) continue;
-    skillItemsMap.set(key, {
+    if (
+      !rawName ||
+      seenSkillKeys.has(key) ||
+      claimedNames.has(key) ||
+      isBlockedInPlainNonProvider(key)
+    ) {
+      continue;
+    }
+    seenSkillKeys.add(key);
+    claimedNames.add(key);
+    skillItems.push({
       id: `skill:shared:${key}`,
       category: "skill",
       command: `/skill:${rawName}`,
@@ -255,51 +480,22 @@ export function buildSlashMenuItems(params: {
     });
   }
 
-  // 对与技能同名的 Provider 斜杠命令去重
-  const skillKeys = new Set(skillItemsMap.keys());
-  const providerItems: SlashMenuItem[] = [];
-  const seenProviderCmds = new Set<string>();
-
-  for (const desc of providerCommands) {
-    if (desc.kind === "skill") continue;
-    const cleanName = desc.name.trim().replace(/^\/+/, "");
-    const lower = cleanName.toLowerCase();
-    if (!cleanName || seenProviderCmds.has(lower)) continue;
-    if (lower === "clear" || lower === "model") continue;
-    if (lower === "compact" && !supportsCompact) continue;
-    if (skillKeys.has(lower)) continue;
-    seenProviderCmds.add(lower);
-
-    providerItems.push({
-      id: `provider:${lower}`,
-      category: "provider",
-      command: `/${cleanName}`,
-      name: cleanName,
-      label: `/${cleanName}`,
-      description: desc.description?.trim() || "运行运行时原生命令",
-      argumentHint: desc.argument_hint?.trim() || undefined,
-      sourceLabel: formatSourceLabel(desc.source, runtimeDisplayName),
-      mustBeAtStart: true,
-      insertOnly: commandRequiresInsert(desc),
-    });
-  }
-
+  // 4. plugin（最低优先级，绝不覆盖 builtin / provider / mcp_prompt / skill）
   const pluginItems: SlashMenuItem[] = [];
-  const seenPluginCmds = new Set<string>();
   for (const cmd of pluginCommands) {
     const bare = cmd.command.trim().replace(/^\/+/, "");
     const lowerBare = bare.toLowerCase();
-    if (!lowerBare) continue;
-    const normalized = `/${lowerBare}`;
-    if (BUILTIN_COMMAND_SET.has(normalized) || seenPluginCmds.has(normalized)) continue;
-    seenPluginCmds.add(normalized);
+    if (!lowerBare || claimedNames.has(lowerBare) || isBlockedInPlainNonProvider(lowerBare)) {
+      continue;
+    }
+    claimedNames.add(lowerBare);
     const hint = cmd.argument_hint?.trim() || undefined;
     pluginItems.push({
       id: `plugin:${lowerBare}`,
       category: "plugin",
-      command: normalized,
+      command: `/${lowerBare}`,
       name: lowerBare,
-      label: normalized,
+      label: `/${lowerBare}`,
       description: cmd.description?.trim() || "执行插件扩展指令",
       argumentHint: hint,
       sourceLabel: cmd.plugin_name,
@@ -308,7 +504,13 @@ export function buildSlashMenuItems(params: {
     });
   }
 
-  const allItems = [...BUILTIN_ITEMS, ...providerItems, ...pluginItems, ...skillItemsMap.values()];
+  const allItems = [
+    ...builtinItems,
+    ...providerItems,
+    ...mcpPromptItems,
+    ...skillItems,
+    ...pluginItems,
+  ];
   return isAtPromptStart ? allItems : allItems.filter((item) => !item.mustBeAtStart);
 }
 
@@ -337,20 +539,29 @@ export function searchSlashMenuItems(
   const categoryWeight: Record<SlashMenuCategory, number> = {
     builtin: 0,
     provider: 1,
-    plugin: 2,
-    skill: 3,
+    mcp_prompt: 2,
+    skill: 2,
+    plugin: 3,
   };
 
   const scored: Array<{ item: SlashMenuItem; score: number }> = [];
   for (const item of items) {
-    const primary = item.category === "skill" ? `skill:${item.name}`.toLowerCase() : item.name.toLowerCase();
+    const primary =
+      item.category === "skill" ? `skill:${item.name}`.toLowerCase() : item.name.toLowerCase();
     const altName = item.name.toLowerCase();
     const desc = item.description.toLowerCase();
 
-    const s1 = scoreField(primary, query);
-    const s2 = scoreField(altName, query);
-    const s3 = desc.includes(query) ? 24 : null;
-    const candidates = [s1, s2, s3].filter((n): n is number => n !== null);
+    const candidates: number[] = [];
+    for (const s of [scoreField(primary, query), scoreField(altName, query)]) {
+      if (s !== null) candidates.push(s);
+    }
+    for (const alias of item.aliases ?? []) {
+      const sa = scoreField(alias.toLowerCase(), query);
+      if (sa !== null) candidates.push(sa);
+    }
+    if (desc.includes(query)) {
+      candidates.push(24);
+    }
     if (candidates.length === 0) continue;
     scored.push({ item, score: Math.min(...candidates) });
   }

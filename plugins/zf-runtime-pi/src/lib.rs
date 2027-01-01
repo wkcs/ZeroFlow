@@ -10,6 +10,7 @@ pub mod subagent;
 #[cfg(test)]
 mod tests_v3;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -19,8 +20,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
+    AuthState, AuthStatus,
     AttachmentItem, EnvPair, HookCapabilities, ModelDescriptor, RuntimeCapability, RuntimeInfo,
     SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode, TransportMode,
+};
+use zf_runtime_kit::command_scan::{
+    classify_slash_command_kind, scan_markdown_commands, CommandScanRoot,
 };
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
@@ -98,24 +103,134 @@ async fn probe_pi_builtin_mcp_support(
     help_indicates_builtin_mcp(&format!("{stdout}\n{stderr}"))
 }
 
+/// 常见 Pi Provider API Key 环境变量列表（只判定非空存在性，绝不记录或返回明文值）。
+const PI_PROVIDER_API_KEY_ENVS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MISTRAL_API_KEY",
+    "GROQ_API_KEY",
+    "XAI_API_KEY",
+    "ZHIPU_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "MOONSHOT_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "CEREBRAS_API_KEY",
+    "MINIMAX_API_KEY",
+    "VOLCENGINE_API_KEY",
+    "ARK_API_KEY",
+    "PI_API_KEY",
+];
+
+/// 大小写无关读取环境变量是否非空（优先尊重显式传入的空串覆写，未传时回退宿主环境）。
+fn has_non_empty_env_key(env: &[EnvPair], key: &str) -> bool {
+    match env.iter().rev().find(|kv| kv.key.eq_ignore_ascii_case(key)) {
+        Some(kv) => !kv.value.trim().is_empty(),
+        None => std::env::var(key)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty()),
+    }
+}
+
+fn has_pi_provider_api_key(env: &[EnvPair]) -> bool {
+    PI_PROVIDER_API_KEY_ENVS
+        .iter()
+        .any(|key| has_non_empty_env_key(env, key))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PiAuthFileState {
+    HasCreds,
+    Empty,
+    Unreadable,
+}
+
+fn json_has_non_empty_credential(val: &Value) -> bool {
+    const CRED_KEYS: &[&str] = &[
+        "key",
+        "apiKey",
+        "api_key",
+        "access",
+        "accessToken",
+        "access_token",
+        "token",
+        "authToken",
+        "auth_token",
+        "refresh",
+        "refreshToken",
+        "refresh_token",
+    ];
+    match val {
+        Value::Object(map) => map.iter().any(|(k, v)| match v {
+            Value::String(s) => {
+                CRED_KEYS.iter().any(|ck| ck.eq_ignore_ascii_case(k)) && !s.trim().is_empty()
+            }
+            Value::Object(_) => json_has_non_empty_credential(v),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// 只读检查 `<pi_agent_dir>/auth.json` 是否存在非空凭据（绝不读取或暴露明文密钥）。
+fn inspect_pi_auth_json(agent_dir: Option<&Path>) -> PiAuthFileState {
+    let Some(dir) = agent_dir else {
+        return PiAuthFileState::Empty;
+    };
+    let path = dir.join("auth.json");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PiAuthFileState::Empty,
+        Err(_) => return PiAuthFileState::Unreadable,
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return PiAuthFileState::Unreadable;
+    };
+    if json_has_non_empty_credential(&val) {
+        PiAuthFileState::HasCreds
+    } else {
+        PiAuthFileState::Empty
+    }
+}
+
 fn resolve_user_pi_agent_dir(req_env: &[EnvPair]) -> Option<PathBuf> {
-    if let Some(v) = req_env
+    match req_env
         .iter()
         .rev()
-        .find(|kv| {
-            kv.key.eq_ignore_ascii_case("PI_CODING_AGENT_DIR") && !kv.value.trim().is_empty()
-        })
-        .map(|kv| PathBuf::from(kv.value.trim()))
+        .find(|kv| kv.key.eq_ignore_ascii_case("PI_CODING_AGENT_DIR"))
     {
-        return Some(v);
+        Some(kv) if !kv.value.trim().is_empty() => return Some(PathBuf::from(kv.value.trim())),
+        Some(_) => {}
+        None => {
+            if let Some(v) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|s| !s.is_empty()) {
+                return Some(PathBuf::from(v));
+            }
+        }
     }
-    if let Some(v) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(v));
+    for home_key in ["USERPROFILE", "HOME"] {
+        match req_env
+            .iter()
+            .rev()
+            .find(|kv| kv.key.eq_ignore_ascii_case(home_key))
+        {
+            Some(kv) if !kv.value.trim().is_empty() => {
+                return Some(PathBuf::from(kv.value.trim()).join(".pi").join("agent"));
+            }
+            Some(_) => {}
+            None => {
+                if let Some(h) = std::env::var_os(home_key).filter(|v| !v.is_empty()) {
+                    return Some(PathBuf::from(h).join(".pi").join("agent"));
+                }
+            }
+        }
     }
-    std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
-        .map(|h| PathBuf::from(h).join(".pi").join("agent"))
+    None
 }
 
 pub(crate) struct PreparedPiLaunch {
@@ -304,13 +419,188 @@ pub fn parse_pi_rpc_models(data: &Value) -> Vec<ModelDescriptor> {
     out
 }
 
-/// 通过轻量 `pi --mode rpc --no-session` 探测可用模型与斜杠命令列表。
+/// 解析 Pi RPC `get_commands` 响应数据，统一补齐 `mcp_prompt` 分类。
+pub(crate) fn parse_pi_rpc_commands(data: &Value) -> Vec<SlashCommandDescriptor> {
+    let Some(arr) = data.get("commands").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let argument_hint = item
+            .get("argumentHint")
+            .or_else(|| item.get("argument_hint"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let raw_kind = item
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("command");
+        let source = item
+            .get("location")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let kind = classify_slash_command_kind(name, source.as_deref(), Some(raw_kind));
+        out.push(SlashCommandDescriptor {
+            name: name.to_string(),
+            description,
+            argument_hint,
+            kind,
+            aliases: Vec::new(),
+            insert_only: false,
+            source,
+        });
+    }
+    out
+}
+
+/// 扫描项目级 `<cwd>/.pi/prompts` 与用户级 `~/.pi/agent/prompts` 本地 Markdown Prompt。
+pub(crate) fn scan_pi_local_prompts(
+    cwd: Option<&str>,
+    env: &[EnvPair],
+) -> Vec<SlashCommandDescriptor> {
+    let mut roots = Vec::new();
+    if let Some(agent_dir) = resolve_user_pi_agent_dir(env) {
+        roots.push(CommandScanRoot::user(agent_dir.join("prompts"), "user"));
+    }
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        roots.push(CommandScanRoot::project(
+            PathBuf::from(dir).join(".pi").join("prompts"),
+            "project",
+        ));
+    }
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    scan_markdown_commands(&roots)
+}
+
+/// 合并 Pi 运行期命令与本地 Markdown Prompt，按小写名称去重并统一补齐 `mcp_prompt` 分类。
+pub(crate) fn merge_pi_slash_commands(
+    primary: Vec<SlashCommandDescriptor>,
+    local: Vec<SlashCommandDescriptor>,
+) -> Vec<SlashCommandDescriptor> {
+    let mut out: Vec<SlashCommandDescriptor> = Vec::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+
+    for mut cmd in primary.into_iter().chain(local.into_iter()) {
+        let name = cmd.name.trim().trim_start_matches('/').trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        cmd.name = name;
+        cmd.kind = classify_slash_command_kind(
+            &cmd.name,
+            cmd.source.as_deref(),
+            Some(&cmd.kind),
+        );
+        let key = cmd.name.to_ascii_lowercase();
+        if let Some(&idx) = index_by_key.get(&key) {
+            let existing = &mut out[idx];
+            if existing.description.is_none() && cmd.description.is_some() {
+                existing.description = cmd.description;
+            }
+            if existing.argument_hint.is_none()
+                && cmd.argument_hint.is_some()
+                && existing.source.as_deref() != Some("builtin")
+            {
+                existing.argument_hint = cmd.argument_hint;
+            }
+            if existing.source.is_none() && cmd.source.is_some() {
+                existing.source = cmd.source;
+            }
+            if cmd.kind == "mcp_prompt" {
+                existing.kind = "mcp_prompt".to_string();
+            }
+            for alias in cmd.aliases {
+                if !alias.eq_ignore_ascii_case(&existing.name)
+                    && !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias))
+                {
+                    existing.aliases.push(alias);
+                }
+            }
+        } else {
+            index_by_key.insert(key, out.len());
+            out.push(cmd);
+        }
+    }
+
+    out
+}
+
+/// 诚实归约 Pi 三态认证状态：凭据文件/环境变量/非空 RPC 模型任一成立判 Authenticated；
+/// 仅在 RPC 成功返回空模型且无凭据/空 `auth.json` 时判 Unauthenticated，其余判 Unknown。
+fn resolve_pi_auth_status(
+    online: bool,
+    auth_file: PiAuthFileState,
+    has_provider_key: bool,
+    rpc_models_ok: bool,
+    models_empty: bool,
+) -> AuthStatus {
+    if !online {
+        return AuthStatus {
+            state: AuthState::Unauthenticated,
+            account_label: None,
+            auth_method: None,
+            login_hint: None,
+        };
+    }
+    if auth_file == PiAuthFileState::HasCreds || has_provider_key || !models_empty {
+        let auth_method = if has_provider_key {
+            Some("api_key".to_string())
+        } else if auth_file == PiAuthFileState::HasCreds {
+            Some("auth_json".to_string())
+        } else {
+            None
+        };
+        return AuthStatus {
+            state: AuthState::Authenticated,
+            account_label: None,
+            auth_method,
+            login_hint: None,
+        };
+    }
+    if rpc_models_ok && auth_file == PiAuthFileState::Empty {
+        return AuthStatus {
+            state: AuthState::Unauthenticated,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some("pi login".into()),
+        };
+    }
+    AuthStatus {
+        state: AuthState::Unknown,
+        account_label: None,
+        auth_method: None,
+        login_hint: Some("pi login".into()),
+    }
+}
+
+/// 通过轻量 `pi --mode rpc --no-session` 探测可用模型与/或斜杠命令列表（超时时保留已收到的部分结果）。
 async fn probe_pi_rpc_catalog(
     bin: &Path,
     env: &[(String, String)],
     cwd: Option<&str>,
+    include_models: bool,
     timeout: Duration,
-) -> (Vec<ModelDescriptor>, Vec<SlashCommandDescriptor>) {
+) -> (Vec<ModelDescriptor>, Vec<SlashCommandDescriptor>, bool) {
     let mut cmd = Command::new(bin);
     cmd.args(["--mode", "rpc", "--no-session"])
         .stdin(Stdio::piped())
@@ -325,22 +615,27 @@ async fn probe_pi_rpc_catalog(
     }
 
     let Ok(mut child) = cmd.spawn() else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), false);
     };
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         kill_process_tree(&mut child).await;
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), false);
     };
 
-    let reqs = b"{\"id\":\"m1\",\"type\":\"get_available_models\"}\n{\"id\":\"c1\",\"type\":\"get_commands\"}\n";
+    let reqs: &[u8] = if include_models {
+        b"{\"id\":\"m1\",\"type\":\"get_available_models\"}\n{\"id\":\"c1\",\"type\":\"get_commands\"}\n"
+    } else {
+        b"{\"id\":\"c1\",\"type\":\"get_commands\"}\n"
+    };
     let _ = stdin.write_all(reqs).await;
     let _ = stdin.flush().await;
 
+    let mut models = Vec::new();
+    let mut commands = Vec::new();
+    let mut rpc_models_ok = false;
     let mut lines = BufReader::new(stdout).lines();
     let probe_fut = async {
-        let mut models = Vec::new();
-        let mut commands = Vec::new();
-        let mut got_models = false;
+        let mut got_models = !include_models;
         let mut got_cmds = false;
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
@@ -354,8 +649,9 @@ async fn probe_pi_rpc_catalog(
                 continue;
             }
             match v.get("id").and_then(Value::as_str) {
-                Some("m1") => {
+                Some("m1") if include_models => {
                     if v.get("success").and_then(Value::as_bool) == Some(true) {
+                        rpc_models_ok = true;
                         if let Some(data) = v.get("data") {
                             models = parse_pi_rpc_models(data);
                         }
@@ -364,28 +660,8 @@ async fn probe_pi_rpc_catalog(
                 }
                 Some("c1") => {
                     if v.get("success").and_then(Value::as_bool) == Some(true) {
-                        if let Some(arr) = v.pointer("/data/commands").and_then(Value::as_array) {
-                            for item in arr {
-                                if let Some(name) = item.get("name").and_then(Value::as_str) {
-                                    commands.push(SlashCommandDescriptor {
-                                        name: name.to_string(),
-                                        description: item
-                                            .get("description")
-                                            .and_then(Value::as_str)
-                                            .map(ToString::to_string),
-                                        argument_hint: None,
-                                        kind: item
-                                            .get("source")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("command")
-                                            .to_string(),
-                                        source: item
-                                            .get("location")
-                                            .and_then(Value::as_str)
-                                            .map(ToString::to_string),
-                                    });
-                                }
-                            }
+                        if let Some(data) = v.get("data") {
+                            commands = parse_pi_rpc_commands(data);
                         }
                     }
                     got_cmds = true;
@@ -396,15 +672,12 @@ async fn probe_pi_rpc_catalog(
                 break;
             }
         }
-        (models, commands)
     };
 
-    let result = tokio::time::timeout(timeout, probe_fut)
-        .await
-        .unwrap_or_default();
+    let _ = tokio::time::timeout(timeout, probe_fut).await;
     drop(stdin);
     kill_process_tree(&mut child).await;
-    result
+    (models, commands, rpc_models_ok)
 }
 
 /// 构造 `pi --mode rpc` 启动参数、受管 `PI_CODING_AGENT_DIR` MCP Overlay 与始终启用的物理锁 Hook 扩展。
@@ -609,28 +882,61 @@ impl Adapter for PiRuntimeImpl {
             &env_pairs,
             &pi_extra_bin_dirs(),
         );
-        let cli_version = match bin.as_deref() {
+        // 三个只读探测并行执行，共享单一 6s 预算避免超过 WIT probe 超时。
+        let probe_budget = Duration::from_secs(6);
+        let (cli_version, models, rpc_cmds, rpc_models_ok, supports_mcp) = match bin.as_deref() {
             Some(b) => {
-                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
+                let (ver, (models, cmds, models_ok), has_mcp) = tokio::join!(
+                    read_cli_version_raw(b, &["--version"], &env_pairs, probe_budget),
+                    probe_pi_rpc_catalog(b, &env_pairs, None, true, probe_budget),
+                    probe_pi_builtin_mcp_support(b, &env_pairs, probe_budget),
+                );
+                if ver.is_some() {
+                    (ver, models, cmds, models_ok, has_mcp)
+                } else {
+                    (None, Vec::new(), Vec::new(), false, false)
+                }
             }
-            None => None,
+            None => (None, Vec::new(), Vec::new(), false, false),
         };
         let online = bin.is_some() && cli_version.is_some();
 
-        let (models, slash_commands, supports_mcp) = if online {
-            let b = bin.as_deref().unwrap();
-            let ((models, cmds), has_mcp) = tokio::join!(
-                probe_pi_rpc_catalog(b, &env_pairs, None, Duration::from_secs(8)),
-                probe_pi_builtin_mcp_support(b, &env_pairs, Duration::from_secs(3)),
-            );
-            (models, cmds, has_mcp)
+        let agent_dir = resolve_user_pi_agent_dir(&env);
+        let auth_file = inspect_pi_auth_json(agent_dir.as_deref());
+        let has_provider_key = has_pi_provider_api_key(&env);
+        let auth = resolve_pi_auth_status(
+            online,
+            auth_file,
+            has_provider_key,
+            rpc_models_ok,
+            models.is_empty(),
+        );
+        let slash_commands = if online {
+            merge_pi_slash_commands(rpc_cmds, scan_pi_local_prompts(None, &env))
         } else {
-            (Vec::new(), Vec::new(), false)
+            Vec::new()
         };
         let supports_effort = models
             .iter()
             .any(|m| !m.supported_reasoning_efforts.is_empty());
         let (permission_modes, default_permission_mode) = pi_permission_modes();
+        let status_message = Some(if !online {
+            "未检测到 pi CLI".into()
+        } else if auth.state == AuthState::Unauthenticated {
+            "已检测到 Pi CLI，但尚未登录，请运行 `pi login`".into()
+        } else if auth.state == AuthState::Unknown {
+            "已检测到 Pi CLI，暂时无法确认登录状态".into()
+        } else {
+            let mcp_note = if supports_mcp {
+                "含内置 MCP"
+            } else {
+                "无内置 MCP"
+            };
+            format!(
+                "在线就绪（RPC · {mcp_note}）· 已发现 {} 个模型",
+                models.len()
+            )
+        });
 
         Ok(RuntimeInfo {
             id: "pi".into(),
@@ -638,21 +944,8 @@ impl Adapter for PiRuntimeImpl {
             cli_version,
             binary_path: bin.map(|p| p.display().to_string()),
             online,
-            authenticated: online,
-            account_label: None,
-            status_message: Some(if online {
-                let mcp_note = if supports_mcp {
-                    "含内置 MCP"
-                } else {
-                    "无内置 MCP"
-                };
-                format!(
-                    "在线就绪（RPC · {mcp_note}）· 已发现 {} 个模型",
-                    models.len()
-                )
-            } else {
-                "未检测到 pi CLI".into()
-            }),
+            auth,
+            status_message,
             capabilities: pi_capabilities(supports_mcp, supports_effort),
             permission_modes,
             default_permission_mode,
@@ -676,9 +969,11 @@ impl Adapter for PiRuntimeImpl {
         ) else {
             return Ok(Vec::new());
         };
-        let (_, cmds) =
-            probe_pi_rpc_catalog(&bin, &env_pairs, cwd.as_deref(), Duration::from_secs(6)).await;
-        Ok(cmds)
+        let (_, rpc_cmds, _) =
+            probe_pi_rpc_catalog(&bin, &env_pairs, cwd.as_deref(), false, Duration::from_secs(6))
+                .await;
+        let local_prompts = scan_pi_local_prompts(cwd.as_deref(), &env);
+        Ok(merge_pi_slash_commands(rpc_cmds, local_prompts))
     }
 
     async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {

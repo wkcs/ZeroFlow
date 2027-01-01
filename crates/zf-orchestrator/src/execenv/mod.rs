@@ -136,6 +136,8 @@ pub struct ExecEnvSpec<'a> {
     pub session_reminders: &'a [zf_contracts::dsl::SessionReminderSpec],
     /// 可选的双轨跨运行时交接载荷（在 `prepare_exec_env` 中统一落盘快照并前置拼入 prompt）。
     pub handoff: Option<crate::session_handoff::PreparedHandoffPayload>,
+    /// 已清洗的真实动态扩展选项（`prepare_exec_env` 会二次剥离 `__zf_*` 合成键）。
+    pub extra_options: Vec<zf_contracts::zeroflow_runtime::types::OptionValue>,
 }
 
 /// 已装配完成的隔离执行环境句柄（Drop 时自动清理临时目录）。
@@ -789,6 +791,7 @@ mod tests {
             role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: None,
+            extra_options: Vec::new(),
         })
         .unwrap();
 
@@ -891,6 +894,7 @@ mod tests {
             role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: None,
+            extra_options: Vec::new(),
         })
         .unwrap();
 
@@ -1019,6 +1023,7 @@ mod tests {
             role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: None,
+            extra_options: Vec::new(),
         })
         .unwrap();
 
@@ -1077,6 +1082,7 @@ mod tests {
             role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: None,
+            extra_options: Vec::new(),
         })
         .unwrap();
         assert!(
@@ -1117,6 +1123,7 @@ mod tests {
             role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: None,
+            extra_options: Vec::new(),
         })
         .unwrap();
         let env_val = prep_guarded
@@ -1332,6 +1339,7 @@ mod tests {
             role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: Some(payload),
+            extra_options: Vec::new(),
         })
         .unwrap();
 
@@ -1436,6 +1444,7 @@ mod tests {
             role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: None,
+            extra_options: Vec::new(),
         })
         .unwrap();
 
@@ -1495,6 +1504,7 @@ mod tests {
             role: zf_contracts::dsl::ReminderRole::Executor,
             session_reminders: &[],
             handoff: None,
+            extra_options: Vec::new(),
         })
         .unwrap();
 

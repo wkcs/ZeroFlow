@@ -1,15 +1,19 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import {
+  applyFlowDynamicOptions,
+  applyRuntimeCommandsUpdated,
   clearFlowSession,
   clearNativeSubagentStreamsForFlow,
   getDraft,
   getFlowSessionSnapshot,
+  getLiveRuntimeCommands,
   getNativeSubagentStream,
   handleRuntimeOptionsUpdatedEvent,
   handleRuntimePermissionEvent,
   ingestAgentDeltaBatch,
   makeFlowSessionKey,
   makeNativeSubagentKey,
+  makeRuntimeCommandsKey,
   mergeNativeSubagentStreams,
   removeFlowPendingPermission,
   resetFlowSessionStoreForTests,
@@ -24,6 +28,7 @@ import {
   setQueuedMessages,
   setRuntimeSelection,
   subscribeFlowSession,
+  subscribeLiveRuntimeCommands,
   subscribeNativeSubagentStream,
   upsertFlowNativeSubagentRun,
 } from "../src/components/chat/flowSessionStore";
@@ -1170,5 +1175,191 @@ describe("flowSessionStore v3 原生子代理分片与运行时选项", () => {
     );
     removeFlowPendingPermission(remoteKey, "apr-2");
     expect(getFlowSessionSnapshot(remoteKey).pendingPermissions["apr-2"]).toBeUndefined();
+  });
+
+  test("applyRuntimeCommandsUpdated 按 hostId::workspaceId::runtimeId 严格隔离实时命令流", () => {
+    expect(makeRuntimeCommandsKey("local", "ws-1", "claude-code")).toBe(
+      "local::ws-1::claude-code"
+    );
+    expect(makeRuntimeCommandsKey("", "ws-1", "claude-code")).toBe("");
+
+    let localNotifies = 0;
+    let remoteNotifies = 0;
+    let otherWsNotifies = 0;
+    const unsubLocal = subscribeLiveRuntimeCommands("local", "ws-1", "claude-code", () => {
+      localNotifies += 1;
+    });
+    const unsubRemote = subscribeLiveRuntimeCommands("ssh-prod", "ws-1", "claude-code", () => {
+      remoteNotifies += 1;
+    });
+    const unsubOtherWs = subscribeLiveRuntimeCommands("local", "ws-2", "claude-code", () => {
+      otherWsNotifies += 1;
+    });
+
+    applyRuntimeCommandsUpdated(
+      {
+        flow_id: "f-1",
+        workspace_id: "ws-1",
+        runtime_id: "claude-code",
+        commands: [
+          {
+            name: "mcp__gh__pr",
+            description: "查看 PR",
+            kind: "mcp_prompt",
+            source: "mcp",
+            aliases: ["pr"],
+            insert_only: true,
+          },
+        ],
+      },
+      "local"
+    );
+
+    expect(localNotifies).toBe(1);
+    expect(remoteNotifies).toBe(0);
+    expect(otherWsNotifies).toBe(0);
+    expect(getLiveRuntimeCommands("local", "ws-1", "claude-code")).toHaveLength(1);
+    expect(getLiveRuntimeCommands("local", "ws-1", "claude-code")[0]?.name).toBe("mcp__gh__pr");
+    expect(getLiveRuntimeCommands("ssh-prod", "ws-1", "claude-code")).toEqual([]);
+    expect(getLiveRuntimeCommands("local", "ws-2", "claude-code")).toEqual([]);
+
+    unsubLocal();
+    unsubRemote();
+    unsubOtherWs();
+  });
+
+  test("applyFlowDynamicOptions 与双形态 runtime-options-updated 事件按字段增量合并互不覆写", () => {
+    const sessionKey = makeFlowSessionKey("local", "flow-dual-opts");
+    setFlowBusy(sessionKey, true);
+
+    // 1. 持久化事件写入权限、交互模式与 extra_options
+    handleRuntimeOptionsUpdatedEvent(
+      {
+        flow_id: "flow-dual-opts",
+        permission_mode: "acceptEdits",
+        interaction_mode: "plan",
+        reasoning_effort: "high",
+        extra_options: { service_tier: "fast" },
+        outcome: "applied_live",
+      },
+      "local"
+    );
+
+    // 2. 热会话 options-only 事件仅更新 dynamicOptions，绝不清空既有字段
+    handleRuntimeOptionsUpdatedEvent(
+      {
+        flow_id: "flow-dual-opts",
+        workspace_id: "ws-1",
+        runtime_id: "codex",
+        options: [
+          {
+            id: "service_tier",
+            label: "Speed",
+            kind: "select",
+            role: "speed",
+            choices: [
+              { value: "standard", label: "Standard" },
+              { value: "fast", label: "Fast" },
+            ],
+            current_value: "fast",
+          },
+        ],
+      },
+      "local"
+    );
+
+    const mid = getFlowSessionSnapshot(sessionKey);
+    expect(mid.permissionMode).toBe("acceptEdits");
+    expect(mid.interactionMode).toBe("plan");
+    expect(mid.extraOptions).toEqual({ service_tier: "fast" });
+    expect(mid.dynamicOptions.length).toBe(1);
+    expect(mid.dynamicOptions[0]?.id).toBe("service_tier");
+
+    // 3. 再次收到不含 options 的持久化事件，绝不清空已有的 dynamicOptions
+    handleRuntimeOptionsUpdatedEvent(
+      {
+        flow_id: "flow-dual-opts",
+        permission_mode: "default",
+        interaction_mode: "default",
+        reasoning_effort: null,
+        extra_options: { service_tier: "standard" },
+        outcome: "applied_live",
+      },
+      "local"
+    );
+
+    const afterPersist = getFlowSessionSnapshot(sessionKey);
+    expect(afterPersist.permissionMode).toBe("default");
+    expect(afterPersist.interactionMode).toBe("default");
+    expect(afterPersist.extraOptions).toEqual({ service_tier: "standard" });
+    expect(afterPersist.dynamicOptions.length).toBe(1);
+
+    // 4. applyFlowDynamicOptions 直接更新动态选项而不影响其余字段
+    applyFlowDynamicOptions(sessionKey, []);
+    const afterDirect = getFlowSessionSnapshot(sessionKey);
+    expect(afterDirect.dynamicOptions).toEqual([]);
+    expect(afterDirect.dynamicOptionsRuntimeId).toBeNull();
+    expect(afterDirect.permissionMode).toBe("default");
+    expect(afterDirect.extraOptions).toEqual({ service_tier: "standard" });
+  });
+
+  test("dynamicOptionsRuntimeId 追踪来源运行时并忽略晚到的异构运行时 options-only 事件", () => {
+    const sessionKey = makeFlowSessionKey("local", "flow-rt-guard");
+    setRuntimeSelection(sessionKey, {
+      runtimeId: "codex",
+      modelId: "gpt-5-codex",
+      effort: "medium",
+    });
+
+    // 1. 来自当前运行时的 options-only 事件正常写入并记录来源运行时
+    handleRuntimeOptionsUpdatedEvent(
+      {
+        flow_id: "flow-rt-guard",
+        workspace_id: "ws-1",
+        runtime_id: "codex",
+        options: [
+          {
+            id: "service_tier",
+            label: "Speed",
+            kind: "select",
+            role: "speed",
+            choices: [{ value: "fast", label: "Fast" }],
+            current_value: "fast",
+          },
+        ],
+      },
+      "local"
+    );
+    const snap1 = getFlowSessionSnapshot(sessionKey);
+    expect(snap1.dynamicOptionsRuntimeId).toBe("codex");
+    expect(snap1.dynamicOptions.map((o) => o.id)).toEqual(["service_tier"]);
+
+    // 2. 晚到的 claude-code options-only 事件必须被忽略，不覆盖 codex 快照
+    handleRuntimeOptionsUpdatedEvent(
+      {
+        flow_id: "flow-rt-guard",
+        workspace_id: "ws-1",
+        runtime_id: "claude-code",
+        options: [
+          {
+            id: "stale_claude_opt",
+            label: "Stale",
+            kind: "boolean",
+            role: "other",
+            choices: [],
+          },
+        ],
+      },
+      "local"
+    );
+    const snap2 = getFlowSessionSnapshot(sessionKey);
+    expect(snap2.dynamicOptionsRuntimeId).toBe("codex");
+    expect(snap2.dynamicOptions.map((o) => o.id)).toEqual(["service_tier"]);
+
+    // 3. 显式清空动态选项时同步清空来源运行时标记
+    applyFlowDynamicOptions(sessionKey, [], "codex");
+    const snap3 = getFlowSessionSnapshot(sessionKey);
+    expect(snap3.dynamicOptions).toEqual([]);
+    expect(snap3.dynamicOptionsRuntimeId).toBeNull();
   });
 });

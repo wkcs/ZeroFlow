@@ -1314,6 +1314,7 @@ mod tests {
                 permission_mode: None,
                 interaction_mode: "default".into(),
                 reasoning_effort: None,
+                extra_options: Default::default(),
                 created_at: "2026-12-31T00:00:00Z".into(),
                 updated_at: "2026-12-31T00:00:00Z".into(),
             })

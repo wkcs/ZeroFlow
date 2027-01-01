@@ -90,7 +90,7 @@ pub async fn try_llm_copilot_generate(
     };
     let turn_req = TurnRequest {
         prompt, attachments: Vec::new(), model_override: None, reasoning_effort_override: None,
-        permission_mode_override: None, interaction_mode_override: None, system_note: None,
+        permission_mode_override: None, interaction_mode_override: None, extra_options_override: Vec::new(), system_note: None,
     };
 
     let session = match tokio::time::timeout(Duration::from_secs(15), adapter.open_session(open_spec, InvokeOpts::default())).await {
@@ -4754,7 +4754,7 @@ async fn run_studio_copilot_chat_inner(
         let turn_req = TurnRequest {
             prompt, attachments: exec_attachments.clone(), model_override: None,
             reasoning_effort_override: None, permission_mode_override: None,
-            interaction_mode_override: None, system_note: None,
+            interaction_mode_override: None, extra_options_override: Vec::new(), system_note: None,
         };
         (open_spec, turn_req)
     };

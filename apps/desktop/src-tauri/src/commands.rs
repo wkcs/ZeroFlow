@@ -49,7 +49,7 @@ pub use zf_workbench::service::{
     FlowStageOverviewDto, FsDirListingDto, FsEntryDto, FsFileContentDto, FsSearchHitDto,
     HostInfoDto, InstallPluginServiceResult, InstallPluginSpecInput, InvokePluginUiActionInput,
     InvokePluginUiActionResultDto, MarketPublishParams, McpDiscoveredToolDto, McpTestResultDto,
-    MergedConfigPreviewDto, ModelDescriptorDto, NodeOverrideInput, NotificationChannelInput,
+    MergedConfigPreviewDto, ModelDescriptorDto, ModelOptionPreferenceDto, NodeOverrideInput, NotificationChannelInput,
     OptionChoiceDto, OptionConflictDto, OptionDescriptorDto, OptionValueDto, PermissionModeDto,
     PluginConfigViewDto, PluginUiAssetDto, PromptTemplateItemDto, RecoveryDto, RenderPluginUiInput,
     RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
@@ -2016,7 +2016,7 @@ pub async fn chat_orchestrator(
 }
 
 /// 校验并解析 Tauri 命令可选 `host_id`：`None` 或 `"local"` 走本机，其余严格路由远端，空白字符串报错绝不回退。
-fn resolve_remote_host_target(host_id: Option<&str>) -> Result<Option<&str>, String> {
+pub(crate) fn resolve_remote_host_target(host_id: Option<&str>) -> Result<Option<&str>, String> {
     let Some(raw) = host_id else {
         return Ok(None);
     };

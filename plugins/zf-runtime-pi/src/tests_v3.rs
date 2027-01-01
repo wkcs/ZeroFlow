@@ -61,6 +61,7 @@ fn plain_turn(prompt: &str) -> TurnRequest {
         reasoning_effort_override: None,
         permission_mode_override: None,
         interaction_mode_override: None,
+        extra_options_override: Vec::new(),
         system_note: None,
     }
 }
@@ -443,6 +444,7 @@ async fn pi_passes_full_v3_adapter_contract_suite_and_reuses_single_rpc_process(
         OptionPatch {
             model: Some("magpie/gpt-5".into()),
             reasoning_effort: Some("high".into()),
+            clear_reasoning_effort: false,
             permission_mode: Some(PI_MODE_ACCEPT_EDITS.into()),
             interaction_mode: None,
             extra_options: vec![],
@@ -896,6 +898,7 @@ done
         reasoning_effort_override: None,
         permission_mode_override: Some(PI_MODE_FULL_ACCESS.into()),
         interaction_mode_override: None,
+        extra_options_override: Vec::new(),
         system_note: None,
     };
     let fail_res = session.start_turn(fail_turn, InvokeOpts::default()).await.unwrap();
@@ -931,6 +934,7 @@ done
         reasoning_effort_override: Some("xhigh".into()),
         permission_mode_override: Some(PI_MODE_FULL_ACCESS.into()),
         interaction_mode_override: None,
+        extra_options_override: Vec::new(),
         system_note: None,
     };
     let busy_res = session.start_turn(concurrent, InvokeOpts::default()).await.unwrap();
@@ -1328,5 +1332,408 @@ done
         rpc_text.contains(r#""id":"ui-zf-2""#)
             && rpc_text.contains(r#""confirmed":false"#)
             && rpc_text.contains("先只跑定向单测")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_hook_extension_async_pre_tool_does_not_block_node_event_loop_and_fails_closed_on_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 1. 慢响应（0.6s）但未超时：验证等待期间 setInterval 心跳持续递增，证明事件循环未阻塞。
+    let delayed_ok_zf = tmp.path().join("zf-delayed-ok.sh");
+    std::fs::write(
+        &delayed_ok_zf,
+        "#!/bin/sh\nsleep 0.6\nprintf '{\"decision\":\"allow\"}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&delayed_ok_zf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 2. 超时（1.5s > 1s 门限）：先输出 allow 再挂起，超时后必须严格 Fail-Closed 且期间事件循环不阻塞。
+    let timeout_zf = tmp.path().join("zf-timeout-1500.sh");
+    std::fs::write(
+        &timeout_zf,
+        "#!/bin/sh\nprintf '{\"decision\":\"allow\"}'\nsleep 1.5\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&timeout_zf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let hooks = vec![HookSpec {
+        event: HookEventKind::PreToolUse,
+        matcher: Some("*".into()),
+        command: "/bin/zf".into(),
+        args: vec!["hook".into(), "pre-tool".into()],
+        timeout_secs: 1,
+    }];
+    let ext_src = render_pi_hook_extension_mjs(&hooks);
+    assert!(
+        ext_src.contains("import { execFile }") && !ext_src.contains("execFileSync"),
+        "Pi Hook 扩展必须使用异步 execFile 而非同步 execFileSync"
+    );
+    assert!(
+        ext_src.contains("await runZfHook('pre-tool'")
+            || ext_src.contains("await runZfHook(\"pre-tool\""),
+        "pre-tool 必须 await 异步 runZfHook"
+    );
+    std::fs::write(tmp.path().join("zf-hook-ext.mjs"), &ext_src).unwrap();
+
+    let runner = tmp.path().join("verify-async-loop.mjs");
+    std::fs::write(
+        &runner,
+        r#"
+import ext from './zf-hook-ext.mjs';
+
+const handlers = {};
+ext({ on(name, fn) { handlers[name] = fn; } });
+const toolCall = handlers['tool_call'];
+
+// 场景 A：等待 600ms 的异步 Hook 时，40ms 定时器心跳必须正常触发多次。
+process.env.ZF_BIN = process.env.DELAYED_OK_ZF;
+let ticksOk = 0;
+const timerOk = setInterval(() => { ticksOk += 1; }, 40);
+const allowRes = await toolCall({ toolName: 'read', input: { path: 'a.txt' } });
+clearInterval(timerOk);
+if (allowRes?.block) {
+  throw new Error('未超时 allow hook 不应拦截: ' + JSON.stringify(allowRes));
+}
+if (ticksOk < 5) {
+  throw new Error(`Node 事件循环疑似被同步阻塞，600ms 内心跳仅 ${ticksOk} 次`);
+}
+
+// 场景 B：1.5s 阻塞超过 1s 门限时，心跳仍应递增且结果严格 Fail-Closed 拦截。
+process.env.ZF_BIN = process.env.TIMEOUT_ZF;
+let ticksTimeout = 0;
+const timerTimeout = setInterval(() => { ticksTimeout += 1; }, 40);
+const timeoutRes = await toolCall({ toolName: 'read', input: { path: 'b.txt' } });
+clearInterval(timerTimeout);
+if (!timeoutRes?.block || !String(timeoutRes.reason || '').includes('fail-closed')) {
+  throw new Error('超时必须严格 fail-closed 拦截: ' + JSON.stringify(timeoutRes));
+}
+if (ticksTimeout < 8) {
+  throw new Error(`超时等待期间 Node 事件循环疑似阻塞，心跳仅 ${ticksTimeout} 次`);
+}
+
+console.log(`ASYNC_HOOK_OK ticksOk=${ticksOk} ticksTimeout=${ticksTimeout}`);
+"#,
+    )
+    .unwrap();
+
+    let mut node_cmd = tokio::process::Command::new("node");
+    configure_isolated_command(&mut node_cmd);
+    let output = node_cmd
+        .arg(&runner)
+        .current_dir(&ws)
+        .env("ZF_WORKSPACE_ROOT", &ws)
+        .env("DELAYED_OK_ZF", &delayed_ok_zf)
+        .env("TIMEOUT_ZF", &timeout_zf)
+        .output()
+        .await
+        .expect("运行 node 校验异步 pre-tool 事件循环失败");
+    assert!(
+        output.status.success(),
+        "异步 Hook 校验失败: stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("ASYNC_HOOK_OK"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_auth_status_checks_rpc_models_and_auth_json_honestly() {
+    use std::os::unix::fs::PermissionsExt;
+    use zf_contracts::zeroflow_runtime::types::AuthState;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let agent_dir = tmp.path().join("pi-agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+
+    let make_pi_mock = |name: &str, models_resp: &str| {
+        let p = tmp.path().join(name);
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "pi 0.9.0"
+  exit 0
+fi
+if [ "$1" = "--help" ]; then
+  echo "Usage: pi --mode rpc"
+  exit 0
+fi
+while IFS= read -r line; do
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_available_models"'*)
+      printf '{models_resp}\n' "$id"
+      ;;
+    *'"type":"get_commands"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"commands":[]}}}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        );
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+
+    let empty_models_bin = make_pi_mock(
+        "mock-pi-empty",
+        r#"{"type":"response","id":"%s","success":true,"data":{"models":[]}}"#,
+    );
+    let has_models_bin = make_pi_mock(
+        "mock-pi-models",
+        r#"{"type":"response","id":"%s","success":true,"data":{"models":[{"id":"gpt-5","provider":"openai"}]}}"#,
+    );
+    let fail_models_bin = make_pi_mock(
+        "mock-pi-fail-rpc",
+        r#"{"type":"response","id":"%s","success":false,"error":"rpc error"}"#,
+    );
+
+    let cleared_env = |extra: &[(&str, &str)]| {
+        let mut env = vec![EnvPair {
+            key: "PI_CODING_AGENT_DIR".into(),
+            value: agent_dir.display().to_string(),
+        }];
+        for k in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENROUTER_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "MISTRAL_API_KEY",
+            "GROQ_API_KEY",
+            "XAI_API_KEY",
+            "ZHIPU_API_KEY",
+            "DASHSCOPE_API_KEY",
+            "MOONSHOT_API_KEY",
+            "AZURE_OPENAI_API_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "TOGETHER_API_KEY",
+            "FIREWORKS_API_KEY",
+            "CEREBRAS_API_KEY",
+            "MINIMAX_API_KEY",
+            "VOLCENGINE_API_KEY",
+            "ARK_API_KEY",
+            "PI_API_KEY",
+        ] {
+            env.push(EnvPair {
+                key: k.into(),
+                value: String::new(),
+            });
+        }
+        for (k, v) in extra {
+            env.push(EnvPair {
+                key: (*k).into(),
+                value: (*v).into(),
+            });
+        }
+        env
+    };
+
+    // 1. 空凭据 + RPC 明确返回空模型 -> Unauthenticated + login_hint: "pi login"
+    std::fs::write(agent_dir.join("auth.json"), "{}").unwrap();
+    let unauth = PiRuntimeImpl
+        .probe_with_config(Some(empty_models_bin.display().to_string()), cleared_env(&[]))
+        .await
+        .unwrap();
+    assert_eq!(unauth.auth.state, AuthState::Unauthenticated);
+    assert_eq!(unauth.auth.login_hint.as_deref(), Some("pi login"));
+
+    // 2. 空凭据 + RPC 失败无法确认 -> Unknown + login_hint: "pi login"
+    let unknown = PiRuntimeImpl
+        .probe_with_config(Some(fail_models_bin.display().to_string()), cleared_env(&[]))
+        .await
+        .unwrap();
+    assert_eq!(unknown.auth.state, AuthState::Unknown);
+    assert_eq!(unknown.auth.login_hint.as_deref(), Some("pi login"));
+
+    // 3. auth.json 有有效凭据 -> Authenticated
+    std::fs::write(
+        agent_dir.join("auth.json"),
+        r#"{"anthropic":{"type":"api_key","key":"sk-test-dummy"}}"#,
+    )
+    .unwrap();
+    let by_file = PiRuntimeImpl
+        .probe_with_config(Some(empty_models_bin.display().to_string()), cleared_env(&[]))
+        .await
+        .unwrap();
+    assert_eq!(by_file.auth.state, AuthState::Authenticated);
+
+    // 4. 空 auth.json + RPC 模型非空 -> Authenticated
+    std::fs::write(agent_dir.join("auth.json"), "{}").unwrap();
+    let by_models = PiRuntimeImpl
+        .probe_with_config(Some(has_models_bin.display().to_string()), cleared_env(&[]))
+        .await
+        .unwrap();
+    assert_eq!(by_models.auth.state, AuthState::Authenticated);
+
+    // 5. 空 auth.json + 空模型 + 显式 Provider API Key -> Authenticated
+    let by_env = PiRuntimeImpl
+        .probe_with_config(
+            Some(empty_models_bin.display().to_string()),
+            cleared_env(&[("OPENAI_API_KEY", "sk-env-dummy")]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_env.auth.state, AuthState::Authenticated);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_probe_commands_merges_local_dot_pi_prompts_and_session_emits_commands_updated() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let agent_dir = tmp.path().join("pi-agent");
+    let stage = tmp.path().join("stage");
+    std::fs::create_dir_all(ws.join(".pi/prompts")).unwrap();
+    std::fs::create_dir_all(agent_dir.join("prompts")).unwrap();
+    std::fs::create_dir_all(&stage).unwrap();
+
+    std::fs::write(
+        ws.join(".pi/prompts/ship.md"),
+        "---\ndescription: Ship release\nargument-hint: \"{{env}}\"\n---\nShip to {{env}}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        agent_dir.join("prompts/global-tip.md"),
+        "---\ndescription: Global tip\n---\nKeep changes minimal\n",
+    )
+    .unwrap();
+    // 同名命令与主命令冲突且主命令已有 argument_hint：不得把主命令 insert_only 翻转为 true。
+    std::fs::write(
+        ws.join(".pi/prompts/existing.md"),
+        "---\ndescription: Local dup\nargument-hint: \"{{x}}\"\n---\nRun {{x}}\n",
+    )
+    .unwrap();
+
+    let mock_bin = tmp.path().join("mock-pi-cmds");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"sessionFile":"/tmp/pi-cmds.jsonl"}}\n' "$id"
+      ;;
+    *'"type":"get_commands"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"commands":[{"name":"existing","description":"Primary","argumentHint":"[arg]","source":"command","location":"builtin"},{"name":"mcp__docs__search","description":"Search docs","source":"prompt","location":"mcp"}]}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let env = vec![EnvPair {
+        key: "PI_CODING_AGENT_DIR".into(),
+        value: agent_dir.display().to_string(),
+    }];
+    let cmds = PiRuntimeImpl
+        .probe_commands(
+            Some(ws.display().to_string()),
+            Some(mock_bin.display().to_string()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(cmds.iter().any(|c| c.name == "ship" && c.insert_only));
+    assert!(cmds.iter().any(|c| c.name == "global-tip"));
+    assert!(cmds.iter().any(|c| c.name == "existing" && !c.insert_only));
+    assert!(cmds
+        .iter()
+        .any(|c| c.name == "mcp__docs__search" && c.kind == "mcp_prompt"));
+
+    let mut spec = base_open_spec(&ws, &stage);
+    spec.binary_path = Some(mock_bin.display().to_string());
+    spec.env = env;
+    let session = AgentSession::local(PiWarmSession::open(spec, mock_bin).await.unwrap());
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    let emitted = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(ev)) = rx.recv().await {
+            if let AgentEvent::CommandsUpdated(list) = ev {
+                return Some(list);
+            }
+        }
+        None
+    })
+    .await
+    .expect("等待 Pi CommandsUpdated 超时")
+    .expect("Pi 会话打开后必须发射 CommandsUpdated");
+
+    assert!(emitted.iter().any(|c| c.name == "ship"));
+    assert!(emitted.iter().any(|c| c.name == "global-tip"));
+    assert!(emitted
+        .iter()
+        .any(|c| c.name == "mcp__docs__search" && c.kind == "mcp_prompt"));
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_update_options_supports_clear_reasoning_effort() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let stage = tmp.path().join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let rpc_log = tmp.path().join("rpc.log");
+    let mock_bin = tmp.path().join("mock-pi-clear-effort");
+    let script = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  printf "%s\n" "$line" >> "{rpc_log}"
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"sessionFile":"/tmp/pi-clear.jsonl"}}}}\n' "$id"
+      ;;
+    *'"type":"get_commands"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"commands":[]}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        rpc_log = rpc_log.display()
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut spec = base_open_spec(tmp.path(), &stage);
+    spec.binary_path = Some(mock_bin.display().to_string());
+    let session = AgentSession::local(PiWarmSession::open(spec, mock_bin).await.unwrap());
+
+    let outcome = session
+        .update_options(
+            OptionPatch {
+                model: None,
+                reasoning_effort: None,
+                clear_reasoning_effort: true,
+                permission_mode: None,
+                interaction_mode: None,
+                extra_options: Vec::new(),
+            },
+            InvokeOpts::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, WitResult::Ok(OptionUpdateOutcome::RequiresRestart)),
+        "Pi RPC 不支持重置为模型默认思考强度时应诚实返回 RequiresRestart，实际: {outcome:?}"
+    );
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+
+    let rpc_text = std::fs::read_to_string(&rpc_log).unwrap();
+    assert!(
+        !rpc_text.contains(r#""type":"set_thinking_level""#),
+        "clear_reasoning_effort 不应发送伪造的 set_thinking_level"
     );
 }

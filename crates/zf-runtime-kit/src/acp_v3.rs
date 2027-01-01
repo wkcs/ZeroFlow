@@ -559,6 +559,121 @@ impl AcpWarmCore {
         }
     }
 
+    /// 清除当前思考等级覆盖：优先按 `configOptions` 声明的默认值重置，缺失时尝试 `null`，
+    /// 服务端不支持实时重置时诚实返回 `Ok(false)` 交由上层平滑重启会话。
+    async fn apply_clear_session_effort(
+        &self,
+        session_id: &str,
+    ) -> std::result::Result<bool, String> {
+        let config_payload = self.open_payload.lock().await.clone();
+        let Some((config_id, _)) = find_effort_config_option(&config_payload) else {
+            let had_effort = self.current_effort.lock().await.is_some();
+            if self.effort_requires_restart_if_unsupported_live && had_effort {
+                return Ok(false);
+            }
+            *self.current_effort.lock().await = None;
+            return Ok(true);
+        };
+        let reset_val = config_payload
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().find(|o| o.get("id").and_then(Value::as_str) == Some(config_id.as_str())))
+            .and_then(|opt| {
+                opt.get("defaultValue")
+                    .or_else(|| opt.get("default_value"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Value::String(s.to_string()))
+                    .or_else(|| {
+                        opt.get("options").and_then(Value::as_array).and_then(|choices| {
+                            ["default", "auto", "none"].iter().find_map(|candidate| {
+                                choices.iter().find_map(|c| {
+                                    let v = c.get("value").and_then(Value::as_str)?.trim();
+                                    v.eq_ignore_ascii_case(candidate)
+                                        .then(|| Value::String(v.to_string()))
+                                })
+                            })
+                        })
+                    })
+            })
+            .unwrap_or(Value::Null);
+
+        match self
+            .rpc_call(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": reset_val,
+                }),
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            Ok(res) => {
+                if !res.is_null() {
+                    let mut payload_guard = self.open_payload.lock().await;
+                    merge_open_payload(&mut payload_guard, &res);
+                }
+                *self.current_effort.lock().await = None;
+                Ok(true)
+            }
+            Err(RpcError::Server(_)) => Ok(false),
+            Err(RpcError::Transport(err)) => Err(err),
+        }
+    }
+
+    /// 按序向 ACP 会话下发扩展 `configOptions`（强制剥离 `__zf_*` 合成 UI 选项）。
+    async fn apply_session_extra_options(
+        &self,
+        session_id: &str,
+        raw_options: &[OptionValue],
+        strict: bool,
+    ) -> std::result::Result<(), String> {
+        let normalized: Vec<OptionValue> = raw_options
+            .iter()
+            .map(|extra| OptionValue {
+                id: extra.id.trim().to_string(),
+                value: extra.value.trim().to_string(),
+            })
+            .filter(|extra| !extra.id.is_empty() && !extra.value.is_empty())
+            .collect();
+        // 必须先 trim 再按 `__zf_` 前缀过滤，避免带前导空白的合成选项穿透下发。
+        let filtered = zf_contracts::model_catalog::strip_synthetic_extra_options(&normalized);
+        for extra in filtered {
+            let cid = extra.id.as_str();
+            let val = extra.value.as_str();
+            match self
+                .rpc_call(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": cid,
+                        "value": val,
+                    }),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                Ok(res) => {
+                    if !res.is_null() {
+                        let mut payload_guard = self.open_payload.lock().await;
+                        merge_open_payload(&mut payload_guard, &res);
+                    }
+                }
+                Err(RpcError::Server(msg)) if strict => {
+                    return Err(format!("设置 ACP 选项 `{cid}={val}` 失败: {msg}"));
+                }
+                Err(RpcError::Transport(err)) if strict => {
+                    return Err(err);
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
     fn is_restart_only_mode(&self, mode_id: &str) -> bool {
         self.launch_only_modes
             .iter()
@@ -1526,25 +1641,10 @@ impl AcpWarmSession {
             }
         }
 
-        for extra in &cfg.extra_options {
-            let cid = extra.id.trim();
-            let val = extra.value.trim();
-            if cid.is_empty() || val.is_empty() {
-                continue;
-            }
-            let _ = self
-                .core
-                .rpc_call(
-                    "session/set_config_option",
-                    json!({
-                        "sessionId": bound_session_id,
-                        "configId": cid,
-                        "value": val,
-                    }),
-                    Duration::from_secs(10),
-                )
-                .await;
-        }
+        let _ = self
+            .core
+            .apply_session_extra_options(&bound_session_id, &cfg.extra_options, false)
+            .await;
 
         Ok(())
     }
@@ -1685,6 +1785,16 @@ impl AgentSessionResource for AcpWarmSession {
                     return Ok(WitResult::Err(err));
                 }
                 Ok(OptionUpdateOutcome::AppliedLive | OptionUpdateOutcome::ApplyOnNextTurn) => {}
+            }
+        }
+        if !turn.extra_options_override.is_empty() {
+            if let Err(err) = self
+                .core
+                .apply_session_extra_options(&sid, &turn.extra_options_override, true)
+                .await
+            {
+                rollback_turn();
+                return Ok(WitResult::Err(err));
             }
         }
 
@@ -1986,7 +2096,7 @@ impl AgentSessionResource for AcpWarmSession {
             }
         }
 
-        // 3. 热切思考等级
+        // 3. 热切或清除思考等级
         if let Some(effort) = patch
             .reasoning_effort
             .as_deref()
@@ -2000,34 +2110,21 @@ impl AgentSessionResource for AcpWarmSession {
                 }
                 Err(e) => return Ok(WitResult::Err(e)),
             }
+        } else if patch.clear_reasoning_effort {
+            match self.core.apply_clear_session_effort(&sid).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Ok(WitResult::Ok(OptionUpdateOutcome::RequiresRestart));
+                }
+                Err(e) => return Ok(WitResult::Err(e)),
+            }
         }
 
-        // 4. 其余泛化 configOptions
-        for extra in &patch.extra_options {
-            let cid = extra.id.trim();
-            let val = extra.value.trim();
-            if cid.is_empty() || val.is_empty() {
-                continue;
-            }
-            if let Ok(res) = self
-                .core
-                .rpc_call(
-                    "session/set_config_option",
-                    json!({
-                        "sessionId": sid,
-                        "configId": cid,
-                        "value": val,
-                    }),
-                    Duration::from_secs(10),
-                )
-                .await
-            {
-                if !res.is_null() {
-                    let mut payload_guard = self.core.open_payload.lock().await;
-                    merge_open_payload(&mut payload_guard, &res);
-                }
-            }
-        }
+        // 4. 其余泛化 configOptions（自动剥离 __zf_* 合成 UI 选项）
+        let _ = self
+            .core
+            .apply_session_extra_options(&sid, &patch.extra_options, false)
+            .await;
 
         Ok(WitResult::Ok(outcome))
     }

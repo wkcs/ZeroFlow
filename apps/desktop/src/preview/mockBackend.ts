@@ -8,15 +8,16 @@ import {
 import { isPlainChatFlow, PLAIN_CHAT_WORKFLOW_ID } from "../utils/plainChat";
 import { mockHostBackend } from "./mockHostBackend";
 import {
-  applyMockFlowRuntimeOptions,
+  createMockRuntimeV3Methods,
   createV3DemoApprovals,
   createV3DemoOrchestratorTranscripts,
   createV3DemoPlainFlow,
+  deriveMockRuntimeStatus,
+  emitMockCommandsUpdatedAfterSend,
+  enrichMockPluginsV3,
   enrichMockRuntimesV3,
-  getMockSubagentRuns,
-  getMockSubagentTranscript,
-  resolveMockRuntimePermission,
-  stopMockSubagent,
+  guardMockPlainChatSlash,
+  resolveMockChatRuntimeId,
 } from "./mockRuntimeV3Fixtures";
 import {
   buildMockUsageExport,
@@ -61,7 +62,6 @@ import type {
   FlowOverview,
   FlowRecord,
   FlowReplayReport,
-  FlowRuntimeOptionsResult,
   FsDirListing,
   FsFileContent,
   FsSearchHit,
@@ -91,7 +91,6 @@ import type {
   OpenRemoteWindow,
   PackageFileContent,
   PackageFileEntry,
-  PermissionReplyDecision,
   PlaybookExportRequest,
   PlaybookExportResult,
   PluginConfigView,
@@ -106,7 +105,6 @@ import type {
   RemoteTarget,
   RenderPluginUiInput,
   ResiliencePolicy,
-  RespondRuntimePermissionResult,
   RsiProposalRecord,
   RuntimeConfigInput,
   RuntimeCommandsResult,
@@ -129,12 +127,10 @@ import type {
   StudioCopilotResult,
   StudioCopilotSessionSnapshot,
   StudioCopilotSessionSummary,
-  SubagentRunRecord,
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
   UiSlotKind,
-  UpdateFlowRuntimeOptionsInput,
   UsageSettings,
   UsageStatusPayload,
   UsageSummaryPayload,
@@ -2271,7 +2267,7 @@ const state: {
     },
   ]),
   runtimeConfigs: [],
-  plugins: [
+  plugins: enrichMockPluginsV3([
     {
       name: "zf.hook.builtin",
       version: "0.1.0",
@@ -2366,7 +2362,7 @@ const state: {
       origin: "npm:@zeroflow-community/pr-summary@0.2.0",
       spec: "npm:@zeroflow-community/pr-summary@0.2.0",
     },
-  ],
+  ]),
   pluginExtensions: {
     "zf.ext.pr-summary": {
       plugin_name: "zf.ext.pr-summary",
@@ -4460,38 +4456,7 @@ export const mockBackend = {
     return interrupted;
   },
 
-  updateFlowRuntimeOptions: async (
-    input: UpdateFlowRuntimeOptionsInput
-  ): Promise<FlowRuntimeOptionsResult> =>
-    applyMockFlowRuntimeOptions(state, input, emitMockBackendEvent),
-
-  respondRuntimePermission: async (
-    flowId: string,
-    approvalId: string,
-    decision: PermissionReplyDecision,
-    feedback?: string | null
-  ): Promise<RespondRuntimePermissionResult> =>
-    resolveMockRuntimePermission(
-      state.approvals,
-      flowId,
-      approvalId,
-      decision,
-      feedback,
-      emitMockBackendEvent
-    ),
-
-  listSubagentRuns: async (flowId: string): Promise<SubagentRunRecord[]> =>
-    getMockSubagentRuns(flowId),
-
-  getSubagentTranscript: async (
-    flowId: string,
-    subagentId: string
-  ): Promise<TranscriptItemRecord[]> =>
-    getMockSubagentTranscript(flowId, subagentId),
-
-  stopSubagent: async (flowId: string, subagentId: string): Promise<void> => {
-    stopMockSubagent(flowId, subagentId);
-  },
+  ...createMockRuntimeV3Methods(state, emitMockBackendEvent),
 
   revertOrchestratorTurn: async (_ws: string, flowId: string, transcriptItemId: number): Promise<number> => {
     const isRuntimeSwitchItem = (t: TranscriptItemRecord): boolean => {
@@ -4656,6 +4621,7 @@ export const mockBackend = {
       modelId = modelMatch[1];
       cleanMsg = cleanMsg.replace(modelMatch[0], "");
     }
+    guardMockPlainChatSlash(flowRec, cleanMsg);
     if (cleanMsg.trim().startsWith("/")) {
       slashCommand = cleanMsg.trim().split(/\s+/)[0];
     }
@@ -4674,6 +4640,7 @@ export const mockBackend = {
       created_at: now,
     };
 
+    const activeRuntimeId = resolveMockChatRuntimeId(flowRec, state.transcripts, modelId);
     const replyMsg: TranscriptItemRecord = {
       id: state.transcripts.length + 2,
       flow_id: flowId,
@@ -4681,7 +4648,7 @@ export const mockBackend = {
       node_key: null,
       attempt: 1,
       role: "assistant",
-      runtime_id: "codex",
+      runtime_id: activeRuntimeId,
       model_id: modelId,
       content: isPlainChatFlow(flowRec)
         ? `已使用 \`${modelId}\` 以纯原生模式回复${attachments.length > 0 ? `（附带 ${attachments.map((a) => `\`${a.name}\``).join("、")}）` : ""}。\n\n这是浏览器预览模式下的模拟回复；在桌面端，消息会直接发送给所选运行时，不附加任何 Agent、Skill、Hook 或 MCP。`
@@ -4710,6 +4677,7 @@ export const mockBackend = {
       created_at: now,
     };
     state.transcripts.push(humanMsg, replyMsg);
+    emitMockCommandsUpdatedAfterSend(state.runtimes, flowRec, activeRuntimeId, emitMockBackendEvent);
     return replyMsg;
   },
 
@@ -5856,7 +5824,7 @@ export const mockBackend = {
           display_name: rt.display_name,
           adapter_id: rt.id,
           enabled: true,
-          status: !rt.online ? "offline" : !rt.authenticated ? "need_login" : "ready",
+          status: deriveMockRuntimeStatus(rt, true),
           binary_path: rt.binary_path,
           default_model: rt.models.find((m) => m.is_default)?.id ?? rt.models[0]?.id ?? null,
           default_reasoning_effort:
@@ -5864,6 +5832,9 @@ export const mockBackend = {
           env: {},
           extra_args: [],
           last_scanned_at: new Date().toISOString(),
+          auth_state: rt.auth_state,
+          auth_method: rt.auth_method,
+          login_hint: rt.login_hint,
           scan: rt,
         }));
     }
@@ -5900,13 +5871,7 @@ export const mockBackend = {
         default_reasoning_effort: input.default_reasoning_effort ?? null,
         env: input.env,
         extra_args: input.extra_args,
-        status: !input.enabled
-          ? "disabled"
-          : !list[idx].scan?.online
-            ? "offline"
-            : !list[idx].scan?.authenticated
-              ? "need_login"
-              : "ready",
+        status: deriveMockRuntimeStatus(list[idx].scan, input.enabled),
       };
       state.runtimeConfigs[idx] = updated;
       return updated;

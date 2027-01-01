@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use zf_contracts::command_safety::{is_path_within_workspace, touches_dot_git};
 use zf_contracts::zeroflow_runtime::adapter::AgentSessionResource;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, ContextUsageSnapshot, OptionPatch, OptionUpdateOutcome,
+    AgentEvent, AttachmentItem, ContextUsageSnapshot, EnvPair, OptionPatch, OptionUpdateOutcome,
     PermissionEnforcement, PermissionModeDescriptor, PermissionReply, PermissionReplyDecision,
     PermissionRequestEvent, SessionHealth, SessionOpenSpec, TextChunkEvent, TokenUsage,
     ToolFinishedEvent, ToolPolicySpec, ToolStartedEvent, TurnRequest, TurnTerminalEvent,
@@ -32,8 +32,8 @@ use zpf_sdk::contract::TypedSender;
 
 use crate::subagent::PiSubagentTracker;
 use crate::{
-    extract_pi_tool_result_text, prepare_pi_launch, prepare_pi_message_and_images,
-    PreparedPiLaunch,
+    extract_pi_tool_result_text, merge_pi_slash_commands, parse_pi_rpc_commands,
+    prepare_pi_launch, prepare_pi_message_and_images, scan_pi_local_prompts, PreparedPiLaunch,
 };
 
 /// Pi ZeroFlow 托管守护模式常量（均通过 HookEnforced 物理锁强制，诚实不虚标 `auto`/`plan`）。
@@ -1353,6 +1353,26 @@ impl PiWarmSession {
             }
         }
 
+        // 会话打开后异步拉取最新 get_commands 并合并本地 `.pi/prompts`，发射 CommandsUpdated（含 mcp_prompt 分类）。
+        let cmd_core = Arc::clone(&core);
+        let refresh_cwd = spec.cwd.clone();
+        let refresh_env: Vec<EnvPair> = spec.env.clone();
+        tokio::spawn(async move {
+            let rpc_cmds = cmd_core
+                .send_rpc_command(json!({ "type": "get_commands" }), Duration::from_secs(2))
+                .await
+                .map(|data| parse_pi_rpc_commands(&data))
+                .unwrap_or_default();
+            if cmd_core.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            let local_prompts = scan_pi_local_prompts(Some(&refresh_cwd), &refresh_env);
+            let merged = merge_pi_slash_commands(rpc_cmds, local_prompts);
+            if !merged.is_empty() {
+                cmd_core.hub.emit(AgentEvent::CommandsUpdated(merged));
+            }
+        });
+
         Ok(Self {
             core,
             event_rx: Mutex::new(Some(event_rx)),
@@ -1829,6 +1849,9 @@ impl AgentSessionResource for PiWarmSession {
                 Ok(OptionUpdateOutcome::AppliedLive) => {}
                 Err(err) => return Ok(WitResult::Err(err)),
             }
+        } else if patch.clear_reasoning_effort {
+            // Pi RPC 仅支持显式思考档位（set_thinking_level），不支持重置为模型默认；诚实返回 RequiresRestart。
+            return Ok(WitResult::Ok(OptionUpdateOutcome::RequiresRestart));
         }
 
         Ok(WitResult::Ok(outcome))

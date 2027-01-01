@@ -889,3 +889,223 @@
     animation: none;
   }
 }
+
+/* ==========================================================================
+   Phase 2：三栏模型折叠浮层、动态选项、三态认证与排队 `/` 禁用态
+   ========================================================================== */
+
+.zf-mp3-card.zf-mp3-card-v2 {
+  width: min(620px, calc(100vw - 16px));
+}
+
+.zf-mp3-body.zf-mp3-body-v2 {
+  grid-template-columns: 48px minmax(0, 1fr) 220px;
+  height: 336px;
+}
+
+.zf-mp3-rail-status.is-unknown {
+  border-color: var(--zf-border-default);
+}
+
+.zf-mp3-model-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.zf-mp3-model-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zf-mp3-ctx-badge {
+  font-size: var(--zf-text-2xs);
+  font-weight: 400;
+  color: var(--zf-text-faint);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.zf-mp3-snapshots-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 26px;
+  padding-right: 6px;
+}
+
+.zf-mp3-snapshot-toggle {
+  align-self: flex-start;
+  height: 22px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--zf-radius-xs);
+  background: transparent;
+  color: var(--zf-text-faint);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 400;
+  cursor: pointer;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-mp3-snapshot-toggle:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-secondary);
+}
+
+.zf-mp3-snapshot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-bottom: 4px;
+}
+
+.zf-mp3-snapshot-row {
+  width: 100%;
+  min-height: 26px;
+  padding: 3px 8px;
+  border: none;
+  border-radius: var(--zf-radius-xs);
+  background: transparent;
+  color: var(--zf-text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--zf-text-2xs);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-mp3-snapshot-row:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-mp3-snapshot-row.is-selected {
+  background: var(--zf-bg-inset);
+  color: var(--zf-text-primary);
+  font-weight: 500;
+}
+
+.zf-mp3-snapshot-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-mp3-options-section {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--zf-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-left: 4px;
+  padding-right: 4px;
+  padding-bottom: 6px;
+}
+
+.zf-mp3-options-divider {
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  color: var(--zf-text-faint);
+}
+
+.zf-mp3-option-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.zf-mp3-option-inline-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.zf-mp3-option-block.is-disabled {
+  opacity: 0.6;
+}
+
+.zf-mp3-option-label {
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  color: var(--zf-text-secondary);
+}
+
+.zf-mp3-option-seg {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-well);
+}
+
+.zf-mp3-option-seg-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--zf-radius-xs);
+  background: transparent;
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-mp3-option-seg-btn:hover:not(:disabled) {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-mp3-option-seg-btn.is-active {
+  background: var(--zf-bg-surface);
+  border-color: var(--zf-border-default);
+  color: var(--zf-text-primary);
+}
+
+.zf-mp3-option-seg-btn:disabled {
+  cursor: not-allowed;
+}
+
+.zf-mp3-option-hint,
+.zf-mp3-conflict-note {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-faint);
+  line-height: 1.4;
+}
+
+.zf-mp3-snapshot-toggle:focus-visible,
+.zf-mp3-snapshot-row:focus-visible,
+.zf-mp3-option-seg-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--zf-focus-ring);
+}
+
+.zf-tl-queue-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+  pointer-events: auto;
+}

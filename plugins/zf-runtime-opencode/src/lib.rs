@@ -1,23 +1,32 @@
 //! OpenCode CLI Runtime 适配器（ACP v3 长驻热会话优先 + `OPENCODE_CONFIG_DIR` 受管 Overlay + 二进制指纹缓存 + 旧版 CLI 透明多轮回退）。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Notify;
+use zf_contracts::model_catalog::SYNTHETIC_OPTION_PREFIX;
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    EnvPair, HookCapabilities, ModelDescriptor, PermissionEnforcement, PermissionModeDescriptor,
-    RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor,
-    SteeringMode, TransportMode,
+    AuthState, AuthStatus, EnvPair, HookCapabilities, ModelDescriptor, OptionDescriptor,
+    OptionKind, OptionRole, PermissionEnforcement, PermissionModeDescriptor, RuntimeCapability,
+    RuntimeInfo, SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode,
+    TransportMode,
 };
+use zf_runtime_kit::acp::{extract_context_window, probe_acp_commands};
 use zf_runtime_kit::acp_modes::{
-    extract_acp_permission_modes, resolve_acp_permission_modes_with_fallback,
+    extract_acp_options_from_config, extract_acp_permission_modes,
+    resolve_acp_permission_modes_with_fallback,
 };
 use zf_runtime_kit::acp_subagent::parse_available_commands_update;
+use zf_runtime_kit::auth_probe::{
+    inspect_provider_auth_json, lookup_env_override, resolve_env_home, JsonCredentialPresence,
+};
+use zf_runtime_kit::command_scan::{merge_slash_commands, scan_markdown_commands, CommandScanRoot};
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
     configure_isolated_command, find_binary_with_extra_dirs, kill_process_tree, SemVer,
@@ -27,6 +36,9 @@ use zpf_sdk::prelude::*;
 
 mod materialize;
 mod v3_session;
+
+#[cfg(test)]
+mod tests_v3;
 
 use crate::materialize::{render_opencode_config_content, render_opencode_hook_plugin_js};
 use crate::v3_session::{get_or_probe_opencode_binary, open_opencode_session};
@@ -281,6 +293,226 @@ fn default_opencode_config_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(|h| PathBuf::from(h).join(".config").join("opencode"))
+}
+
+/// 基于传入 `env` 解析 OpenCode 配置目录（严格隔离显式空串覆写）。
+fn resolve_opencode_config_dir_from_env(env: &[EnvPair]) -> Option<PathBuf> {
+    if let Some(v) = lookup_env_override(env, "OPENCODE_CONFIG_DIR") {
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    if let Some(xdg) = lookup_env_override(env, "XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("opencode"));
+        }
+    }
+    resolve_env_home(env).map(|h| h.join(".config").join("opencode"))
+}
+
+/// 收集 OpenCode 只读 `auth.json` 候选路径（`$OPENCODE_CONFIG_DIR/auth.json`、`$XDG_DATA_HOME/opencode/auth.json` 及默认 XDG 路径）。
+fn opencode_auth_json_candidates(env: &[EnvPair]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !out.iter().any(|existing: &PathBuf| existing == &p) {
+            out.push(p);
+        }
+    };
+    if let Some(cfg) = lookup_env_override(env, "OPENCODE_CONFIG_DIR").filter(|s| !s.is_empty()) {
+        push_unique(PathBuf::from(cfg).join("auth.json"));
+    }
+    if let Some(xdg_data) = lookup_env_override(env, "XDG_DATA_HOME").filter(|s| !s.is_empty()) {
+        push_unique(PathBuf::from(xdg_data).join("opencode").join("auth.json"));
+    } else if let Some(home) = resolve_env_home(env) {
+        push_unique(home.join(".local/share/opencode/auth.json"));
+    }
+    if let Some(xdg_cfg) = lookup_env_override(env, "XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        push_unique(PathBuf::from(xdg_cfg).join("opencode").join("auth.json"));
+    } else if let Some(home) = resolve_env_home(env) {
+        push_unique(home.join(".config/opencode/auth.json"));
+    }
+    out
+}
+
+/// 只读检查 OpenCode `auth.json`（共享白名单判定）与 Provider API Key 环境变量，诚实输出三态 `AuthStatus`。
+fn resolve_opencode_auth_status(online: bool, env: &[EnvPair]) -> AuthStatus {
+    const LOGIN_HINT: &str = "opencode auth login";
+    if !online {
+        return AuthStatus {
+            state: AuthState::Unauthenticated,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some(LOGIN_HINT.into()),
+        };
+    }
+
+    let mut providers = Vec::new();
+    let mut saw_empty_json = false;
+    for path in opencode_auth_json_candidates(env) {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            saw_empty_json = true;
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let (presence, found) = inspect_provider_auth_json(&val);
+        match presence {
+            JsonCredentialPresence::HasCredential => {
+                for p in found {
+                    if !providers.contains(&p) {
+                        providers.push(p);
+                    }
+                }
+            }
+            JsonCredentialPresence::ExplicitlyEmpty => {
+                saw_empty_json = true;
+            }
+            JsonCredentialPresence::UnknownStructure => {}
+        }
+    }
+    if !providers.is_empty() {
+        providers.sort();
+        return AuthStatus {
+            state: AuthState::Authenticated,
+            account_label: Some(providers.join(", ")),
+            auth_method: Some("auth_json".into()),
+            login_hint: None,
+        };
+    }
+
+    const PROVIDER_ENV_KEYS: &[(&str, &str)] = &[
+        ("ANTHROPIC_API_KEY", "anthropic"),
+        ("OPENAI_API_KEY", "openai"),
+        ("GOOGLE_GENERATIVE_AI_API_KEY", "google"),
+        ("GEMINI_API_KEY", "gemini"),
+        ("OPENROUTER_API_KEY", "openrouter"),
+        ("DEEPSEEK_API_KEY", "deepseek"),
+        ("XAI_API_KEY", "xai"),
+        ("ZHIPU_API_KEY", "zhipu"),
+        ("GROQ_API_KEY", "groq"),
+        ("MISTRAL_API_KEY", "mistral"),
+        ("MOONSHOT_API_KEY", "moonshot"),
+        ("DASHSCOPE_API_KEY", "dashscope"),
+        ("SILICONFLOW_API_KEY", "siliconflow"),
+    ];
+    for (env_key, provider) in PROVIDER_ENV_KEYS {
+        if lookup_env_override(env, env_key).is_some_and(|v| !v.is_empty()) {
+            return AuthStatus {
+                state: AuthState::Authenticated,
+                account_label: Some((*provider).to_string()),
+                auth_method: Some("env_api_key".into()),
+                login_hint: None,
+            };
+        }
+    }
+
+    if saw_empty_json {
+        AuthStatus {
+            state: AuthState::Unauthenticated,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some(LOGIN_HINT.into()),
+        }
+    } else {
+        AuthStatus {
+            state: AuthState::Unknown,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some(LOGIN_HINT.into()),
+        }
+    }
+}
+
+/// 从单个 OpenCode 模型对象提取上下文窗口（兼容 `limit.context` 及 ACP 常用字段）。
+fn extract_opencode_cached_context_window(obj: &serde_json::Value) -> u32 {
+    obj.pointer("/limit/context")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| extract_context_window(obj))
+}
+
+/// 只读加载 OpenCode 本地模型缓存 / 配置文件中的 `context_window` 映射（单文件上限 16 MiB）。
+fn load_opencode_local_model_context_windows(env: &[EnvPair]) -> HashMap<String, u32> {
+    const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+    let mut candidates = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !candidates.iter().any(|existing: &PathBuf| existing == &p) {
+            candidates.push(p);
+        }
+    };
+    if let Some(cache_home) = lookup_env_override(env, "XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
+        push_unique(PathBuf::from(cache_home).join("opencode/models.json"));
+    } else if let Some(home) = resolve_env_home(env) {
+        push_unique(home.join(".cache/opencode/models.json"));
+    }
+    if let Some(data_home) = lookup_env_override(env, "XDG_DATA_HOME").filter(|s| !s.is_empty()) {
+        push_unique(PathBuf::from(data_home).join("opencode/models.json"));
+    } else if let Some(home) = resolve_env_home(env) {
+        push_unique(home.join(".local/share/opencode/models.json"));
+    }
+    if let Some(cfg_dir) = resolve_opencode_config_dir_from_env(env) {
+        push_unique(cfg_dir.join("opencode.json"));
+    }
+
+    let mut map = HashMap::new();
+    for path in candidates {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_CACHE_BYTES {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(root) = val.as_object() else {
+            continue;
+        };
+        // 1. 解析 opencode.json 的 `provider.<p>.models.<m>`
+        if let Some(providers) = root.get("provider").and_then(serde_json::Value::as_object) {
+            for (prov_id, prov_val) in providers {
+                if let Some(models) = prov_val.get("models").and_then(serde_json::Value::as_object)
+                {
+                    for (model_id, m_val) in models {
+                        let ctx = extract_opencode_cached_context_window(m_val);
+                        if ctx > 0 {
+                            map.entry(format!("{prov_id}/{model_id}")).or_insert(ctx);
+                            map.entry(model_id.clone()).or_insert(ctx);
+                        }
+                    }
+                }
+            }
+        }
+        // 2. 解析 models.json 扁平 `{ "provider/model": {...} }` 或 `models.dev` 嵌套 `{ "provider": { "models": {...} } }`
+        for (k, v) in root {
+            if k == "provider" {
+                continue;
+            }
+            if k.contains('/') {
+                let ctx = extract_opencode_cached_context_window(v);
+                if ctx > 0 {
+                    map.entry(k.clone()).or_insert(ctx);
+                }
+            } else if let Some(models) = v.get("models").and_then(serde_json::Value::as_object) {
+                for (model_id, m_val) in models {
+                    let ctx = extract_opencode_cached_context_window(m_val);
+                    if ctx > 0 {
+                        map.entry(format!("{k}/{model_id}")).or_insert(ctx);
+                    }
+                }
+            }
+        }
+    }
+    map
 }
 
 /// 准备 OpenCode 受管 `OPENCODE_CONFIG_DIR` Overlay、JS Hook 插件、版本化系统提示词与环境变量。
@@ -655,7 +887,7 @@ fn collect_acp_model_options(
         out.push(ModelDescriptor {
             id: id.to_string(),
             display_name,
-            context_window: 0,
+            context_window: extract_context_window(item),
             description,
             is_default: current_value == Some(id),
             default_reasoning_effort: None,
@@ -663,6 +895,27 @@ fn collect_acp_model_options(
             options: Vec::new(),
         });
     }
+}
+
+/// 从 ACP `configOptions` 提取除 `model`/`mode`/`thought_level|effort|reasoning` 与合成键之外的真实选项。
+fn extract_opencode_extra_options_from_config(result: &serde_json::Value) -> Vec<OptionDescriptor> {
+    extract_acp_options_from_config(result)
+        .into_iter()
+        .filter(|opt| {
+            let id = opt.id.trim();
+            if id.is_empty()
+                || id == "model"
+                || id.starts_with(SYNTHETIC_OPTION_PREFIX)
+                || matches!(opt.role, OptionRole::Mode | OptionRole::Reasoning)
+            {
+                return false;
+            }
+            match opt.kind {
+                OptionKind::Boolean => true,
+                OptionKind::Select => !opt.choices.is_empty(),
+            }
+        })
+        .collect()
 }
 
 /// 从 ACP `configOptions` 中提取模型思考等级（`category == "thought_level"` 或 `id == "effort"`）的可选值与默认值。
@@ -826,6 +1079,13 @@ async fn read_opencode_catalog_via_acp(
     env: &[(String, String)],
     timeout: Duration,
 ) -> OpenCodeAcpProbeResult {
+    const PROBE_DISABLE_HOOK_ENV: &[(&str, &str)] = &[
+        ("ZEROFLOW_DISABLE_USER_HOOKS", "1"),
+        ("CLAUDE_CODE_DISABLE_HOOKS", "1"),
+        ("DISABLE_HOOKS", "1"),
+        ("NO_HOOKS", "1"),
+    ];
+    let deadline = Instant::now() + timeout;
     let mut cmd = Command::new(bin);
     cmd.arg("acp")
         .stdin(Stdio::piped())
@@ -833,6 +1093,10 @@ async fn read_opencode_catalog_via_acp(
         .stderr(Stdio::null());
     configure_isolated_command(&mut cmd);
     for (k, v) in env {
+        cmd.env(k, v);
+    }
+    // 禁用用户 Hooks 的环境变量必须最后注入，防止调用方覆写破坏被动探测隔离。
+    for (k, v) in PROBE_DISABLE_HOOK_ENV {
         cmd.env(k, v);
     }
 
@@ -846,10 +1110,11 @@ async fn read_opencode_catalog_via_acp(
 
     let mut lines = BufReader::new(stdout).lines();
     let cwd = std::env::temp_dir().display().to_string();
+    // 累积结构置于外层 timeout 之外，确保逐模型探测逼近预算时保留已获取的目录数据。
+    let mut result = OpenCodeAcpProbeResult::default();
 
     let probe_fut = async {
-        let mut slash_commands = Vec::new();
-        let init_res = acp_probe_rpc_call(
+        let Some(init_res) = acp_probe_rpc_call(
             &mut stdin,
             &mut lines,
             1,
@@ -861,18 +1126,21 @@ async fn read_opencode_catalog_via_acp(
                     "terminal": false
                 }
             }),
-            &mut slash_commands,
+            &mut result.slash_commands,
         )
-        .await?;
+        .await
+        else {
+            return;
+        };
         let can_delete = init_res
             .pointer("/agentCapabilities/sessionCapabilities/delete")
             .is_some();
-        let supports_steering = init_res
+        result.supports_steering = init_res
             .pointer("/_meta/steering/supported")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
 
-        let sess_res = acp_probe_rpc_call(
+        let Some(sess_res) = acp_probe_rpc_call(
             &mut stdin,
             &mut lines,
             2,
@@ -881,9 +1149,12 @@ async fn read_opencode_catalog_via_acp(
                 "cwd": cwd,
                 "mcpServers": [],
             }),
-            &mut slash_commands,
+            &mut result.slash_commands,
         )
-        .await?;
+        .await
+        else {
+            return;
+        };
         let (model_cfg_id, current_model, mut models) =
             parse_opencode_models_from_session_new(&sess_res);
         let (permission_modes, default_permission_mode) =
@@ -893,26 +1164,43 @@ async fn read_opencode_catalog_via_acp(
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty());
 
-        let mut next_rpc_id = 3u64;
-        if let (Some(sid), Some(cfg_id)) = (session_id, model_cfg_id.as_deref()) {
-            let (init_def, init_sup) = parse_opencode_effort_from_config_options(&sess_res);
-            if !init_sup.is_empty() {
-                if let Some(cur_id) = current_model.as_deref() {
-                    if let Some(m) = models.iter_mut().find(|m| m.id == cur_id) {
-                        m.default_reasoning_effort = init_def;
-                        m.supported_reasoning_efforts = init_sup;
-                    }
+        let init_extra_options = extract_opencode_extra_options_from_config(&sess_res);
+        if !init_extra_options.is_empty() {
+            for m in &mut models {
+                m.options = init_extra_options.clone();
+            }
+        }
+        let (init_def, init_sup) = parse_opencode_effort_from_config_options(&sess_res);
+        if !init_sup.is_empty() {
+            if let Some(cur_id) = current_model.as_deref() {
+                if let Some(m) = models.iter_mut().find(|m| m.id == cur_id) {
+                    m.default_reasoning_effort = init_def;
+                    m.supported_reasoning_efforts = init_sup;
                 }
             }
-            if models.len() <= 128 {
-                for m in &mut models {
-                    if current_model.as_deref() == Some(m.id.as_str()) {
+        }
+        result.models = models;
+        result.permission_modes = permission_modes;
+        result.default_permission_mode = default_permission_mode;
+
+        let mut next_rpc_id = 3u64;
+        if let (Some(sid), Some(cfg_id)) = (session_id, model_cfg_id.as_deref()) {
+            if result.models.len() <= 128 {
+                for idx in 0..result.models.len() {
+                    if current_model.as_deref() == Some(result.models[idx].id.as_str()) {
                         continue;
                     }
+                    let remain = deadline.saturating_duration_since(Instant::now());
+                    if remain <= Duration::from_millis(450) {
+                        break;
+                    }
+                    let rpc_timeout = Duration::from_millis(500)
+                        .min(remain.saturating_sub(Duration::from_millis(400)));
                     let req_id = next_rpc_id;
                     next_rpc_id += 1;
-                    if let Ok(Some(res)) = tokio::time::timeout(
-                        Duration::from_millis(500),
+                    let model_id = result.models[idx].id.clone();
+                    match tokio::time::timeout(
+                        rpc_timeout,
                         acp_probe_rpc_call(
                             &mut stdin,
                             &mut lines,
@@ -921,18 +1209,26 @@ async fn read_opencode_catalog_via_acp(
                             serde_json::json!({
                                 "sessionId": sid,
                                 "configId": cfg_id,
-                                "value": m.id,
+                                "value": model_id,
                             }),
-                            &mut slash_commands,
+                            &mut result.slash_commands,
                         ),
                     )
                     .await
                     {
-                        let (def_eff, sup_eff) = parse_opencode_effort_from_config_options(&res);
-                        if !sup_eff.is_empty() {
-                            m.default_reasoning_effort = def_eff;
-                            m.supported_reasoning_efforts = sup_eff;
+                        Ok(Some(res)) => {
+                            let (def_eff, sup_eff) = parse_opencode_effort_from_config_options(&res);
+                            if !sup_eff.is_empty() {
+                                result.models[idx].default_reasoning_effort = def_eff;
+                                result.models[idx].supported_reasoning_efforts = sup_eff;
+                            }
+                            let model_opts = extract_opencode_extra_options_from_config(&res);
+                            if !model_opts.is_empty() {
+                                result.models[idx].options = model_opts;
+                            }
                         }
+                        Ok(None) => {}
+                        Err(_) => break,
                     }
                 }
             }
@@ -940,34 +1236,27 @@ async fn read_opencode_catalog_via_acp(
 
         if can_delete {
             if let Some(sid) = session_id {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    acp_probe_rpc_call(
-                        &mut stdin,
-                        &mut lines,
-                        next_rpc_id,
-                        "session/delete",
-                        serde_json::json!({ "sessionId": sid }),
-                        &mut slash_commands,
-                    ),
-                )
-                .await;
+                let remain = deadline.saturating_duration_since(Instant::now());
+                let del_timeout = Duration::from_millis(350).min(remain);
+                if del_timeout > Duration::from_millis(10) {
+                    let _ = tokio::time::timeout(
+                        del_timeout,
+                        acp_probe_rpc_call(
+                            &mut stdin,
+                            &mut lines,
+                            next_rpc_id,
+                            "session/delete",
+                            serde_json::json!({ "sessionId": sid }),
+                            &mut result.slash_commands,
+                        ),
+                    )
+                    .await;
+                }
             }
         }
-        Some(OpenCodeAcpProbeResult {
-            models,
-            permission_modes,
-            default_permission_mode,
-            supports_steering,
-            slash_commands,
-        })
     };
 
-    let result = tokio::time::timeout(timeout, probe_fut)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let _ = tokio::time::timeout(timeout, probe_fut).await;
 
     drop(stdin);
     kill_process_tree(&mut child).await;
@@ -987,6 +1276,8 @@ impl Adapter for OpenCodeRuntimeImpl {
         binary_path: Option<String>,
         env: Vec<EnvPair>,
     ) -> Result<RuntimeInfo> {
+        let probe_started = Instant::now();
+        let total_budget = Duration::from_secs(6);
         let env_pairs = dedup_env_pairs(&env);
         let bin = find_binary_with_extra_dirs(
             binary_path.as_deref(),
@@ -1004,28 +1295,28 @@ impl Adapter for OpenCodeRuntimeImpl {
         };
         let online = bin.is_some() && cli_version_raw.is_some();
 
-        let (models, native_modes, native_default, supports_steering, mut slash_commands) =
+        let (mut models, native_modes, native_default, supports_steering, slash_commands) =
             if online {
                 let b = bin.as_deref().unwrap();
-                let acp_cat = if supports_acp {
-                    read_opencode_catalog_via_acp(b, &env_pairs, Duration::from_secs(8)).await
+                let remain = total_budget.saturating_sub(probe_started.elapsed());
+                let acp_cat = if supports_acp && remain >= Duration::from_millis(200) {
+                    read_opencode_catalog_via_acp(b, &env_pairs, remain).await
                 } else {
                     OpenCodeAcpProbeResult::default()
                 };
                 let models = if !acp_cat.models.is_empty() {
                     acp_cat.models
                 } else {
-                    read_opencode_models(b, &env_pairs, Duration::from_secs(5)).await
-                };
-                let mut cmds = scan_opencode_commands(None);
-                for acp_cmd in acp_cat.slash_commands {
-                    if !cmds
-                        .iter()
-                        .any(|c| c.name.eq_ignore_ascii_case(&acp_cmd.name))
-                    {
-                        cmds.push(acp_cmd);
+                    let remain_models = total_budget.saturating_sub(probe_started.elapsed());
+                    if remain_models >= Duration::from_millis(200) {
+                        read_opencode_models(b, &env_pairs, remain_models).await
+                    } else {
+                        Vec::new()
                     }
-                }
+                };
+                let local_cmds = scan_opencode_commands(None, &env);
+                // ACP 主命令优先，本地 Markdown 命令补缺且不翻转主命令 insert_only。
+                let cmds = merge_slash_commands(acp_cat.slash_commands, local_cmds);
                 (
                     models,
                     acp_cat.permission_modes,
@@ -1036,6 +1327,17 @@ impl Adapter for OpenCodeRuntimeImpl {
             } else {
                 (Vec::new(), Vec::new(), None, false, Vec::new())
             };
+
+        if online && models.iter().any(|m| m.context_window == 0) {
+            let ctx_cache = load_opencode_local_model_context_windows(&env);
+            for m in &mut models {
+                if m.context_window == 0 {
+                    if let Some(&ctx) = ctx_cache.get(&m.id) {
+                        m.context_window = ctx;
+                    }
+                }
+            }
+        }
 
         let (permission_modes, default_permission_mode) = if supports_acp {
             resolve_acp_permission_modes_with_fallback(native_modes, native_default, &[])
@@ -1051,8 +1353,8 @@ impl Adapter for OpenCodeRuntimeImpl {
             supports_reasoning_effort,
             supports_steering,
         );
+        let auth = resolve_opencode_auth_status(online, &env);
         let mode_label = if supports_acp { "ACP 长连接" } else { "CLI 回退" };
-        slash_commands.sort_by(|a, b| a.name.cmp(&b.name));
 
         Ok(RuntimeInfo {
             id: "opencode".into(),
@@ -1060,8 +1362,7 @@ impl Adapter for OpenCodeRuntimeImpl {
             cli_version: cli_version_raw,
             binary_path: bin.map(|p| p.display().to_string()),
             online,
-            authenticated: online,
-            account_label: None,
+            auth,
             status_message: Some(if online {
                 format!("在线就绪（{mode_label}）· 已发现 {} 个模型", models.len())
             } else {
@@ -1078,10 +1379,37 @@ impl Adapter for OpenCodeRuntimeImpl {
     async fn probe_commands(
         &self,
         cwd: Option<String>,
-        _binary_path: Option<String>,
-        _env: Vec<EnvPair>,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
     ) -> Result<Vec<SlashCommandDescriptor>> {
-        Ok(scan_opencode_commands(cwd.as_deref()))
+        let started = Instant::now();
+        let total_budget = Duration::from_secs(6);
+        let env_pairs = dedup_env_pairs(&env);
+        let local_cmds = scan_opencode_commands(cwd.as_deref(), &env);
+        let bin = find_binary_with_extra_dirs(
+            binary_path.as_deref(),
+            &["opencode"],
+            &env_pairs,
+            &opencode_extra_bin_dirs(),
+        );
+        let acp_cmds = match bin.as_deref() {
+            Some(b) => {
+                let probe = get_or_probe_opencode_binary(b, &env_pairs).await;
+                let remain = total_budget.saturating_sub(started.elapsed());
+                if probe.supports_acp && remain >= Duration::from_millis(200) {
+                    let cwd_path = cwd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(Path::new);
+                    probe_acp_commands(b, &["acp"], cwd_path, &env_pairs, remain).await
+                } else {
+                    Vec::new()
+                }
+            }
+            None => Vec::new(),
+        };
+        Ok(merge_slash_commands(acp_cmds, local_cmds))
     }
 
     async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
@@ -1102,80 +1430,19 @@ impl Adapter for OpenCodeRuntimeImpl {
     }
 }
 
-fn scan_opencode_commands(cwd: Option<&str>) -> Vec<SlashCommandDescriptor> {
-    let mut dirs: Vec<(PathBuf, &'static str)> = Vec::new();
+/// 复用共享 `zf_runtime_kit::command_scan` 递归扫描项目与用户级 OpenCode 命令目录。
+fn scan_opencode_commands(cwd: Option<&str>, env: &[EnvPair]) -> Vec<SlashCommandDescriptor> {
+    let mut roots: Vec<CommandScanRoot> = Vec::new();
     if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
-        dirs.push((Path::new(dir).join(".opencode").join("commands"), "project"));
+        roots.push(CommandScanRoot::project(
+            Path::new(dir).join(".opencode").join("commands"),
+            "project",
+        ));
     }
-    if let Some(cfg_dir) = default_opencode_config_dir() {
-        dirs.push((cfg_dir.join("commands"), "user"));
+    if let Some(cfg_dir) = resolve_opencode_config_dir_from_env(env) {
+        roots.push(CommandScanRoot::user(cfg_dir.join("commands"), "user"));
     }
-    scan_markdown_command_dirs(&dirs)
-}
-
-fn scan_markdown_command_dirs(dirs: &[(PathBuf, &'static str)]) -> Vec<SlashCommandDescriptor> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for (dir, source) in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::trim) else {
-                continue;
-            };
-            if stem.is_empty() || !seen.insert(stem.to_ascii_lowercase()) {
-                continue;
-            }
-            let raw = std::fs::read_to_string(&path).unwrap_or_default();
-            let (desc, hint) = parse_command_frontmatter(&raw);
-            out.push(SlashCommandDescriptor {
-                name: stem.to_string(),
-                description: desc,
-                argument_hint: hint,
-                kind: "command".to_string(),
-                source: Some((*source).to_string()),
-            });
-        }
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
-}
-
-fn parse_command_frontmatter(raw: &str) -> (Option<String>, Option<String>) {
-    let trimmed = raw.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("---") {
-        if let Some(end) = rest.find("\n---") {
-            let fm = &rest[..end];
-            let mut desc = None;
-            let mut hint = None;
-            for line in fm.lines() {
-                if let Some((k, v)) = line.split_once(':') {
-                    let key = k.trim().to_ascii_lowercase();
-                    let val = v.trim().trim_matches('"').trim_matches('\'').trim();
-                    if val.is_empty() {
-                        continue;
-                    }
-                    if key == "description" && desc.is_none() {
-                        desc = Some(val.to_string());
-                    } else if (key == "argument-hint" || key == "argument_hint") && hint.is_none() {
-                        hint = Some(val.to_string());
-                    }
-                }
-            }
-            return (desc, hint);
-        }
-    }
-    let first_non_empty = raw
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|s| s.chars().take(120).collect());
-    (first_non_empty, None)
+    scan_markdown_commands(&roots)
 }
 
 pub struct OpenCodeRuntimePlugin {
@@ -1275,6 +1542,7 @@ mod tests {
             reasoning_effort_override: None,
             permission_mode_override: None,
             interaction_mode_override: None,
+            extra_options_override: Vec::new(),
             system_note: None,
         }
     }
@@ -1732,6 +2000,7 @@ if args and args[0] == "acp":
             OptionPatch {
                 model: Some("magpie/aws-quick/balanced".into()),
                 reasoning_effort: None,
+                clear_reasoning_effort: false,
                 permission_mode: Some("plan".into()),
                 interaction_mode: None,
                 extra_options: vec![],
@@ -1879,4 +2148,5 @@ sys.exit(2)
         assert!(!h.alive);
         assert!(!stage.join("overlay-opencode").exists());
     }
+
 }

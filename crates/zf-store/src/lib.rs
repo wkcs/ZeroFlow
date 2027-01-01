@@ -11,7 +11,9 @@ pub use bot_store::{
     ChannelAccountRecord, ChannelContactRecord, ChannelPairingRecord, NewBotMessage,
 };
 
-pub use runtime_v3_store::{SessionPermissionGrantRecord, SubagentRunRecord};
+pub use runtime_v3_store::{
+    ModelOptionPreferenceRecord, SessionPermissionGrantRecord, SubagentRunRecord,
+};
 
 pub use store::{
     AgentMessageRecord, AgentProfileRecord, AgentSessionRecord, ApprovalRecord,

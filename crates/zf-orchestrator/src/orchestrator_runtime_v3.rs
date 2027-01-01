@@ -8,7 +8,7 @@
 //!   并在裁决后即时回写 `AgentSession::respond_permission` / `respond_user_input`；
 //! - 独立拆文件以严守 `orchestrator.rs` 单文件大小棘轮基线。
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -20,8 +20,8 @@ use zf_contracts::model::{
 };
 use zf_contracts::zeroflow_runtime::adapter::AgentSession;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, InteractionMode, OptionPatch, OptionUpdateOutcome, OptionValue,
-    PermissionReplyDecision, PermissionRequestEvent, UserInputRequestEvent,
+    AgentEvent, InteractionMode, OptionDescriptor, OptionPatch, OptionUpdateOutcome, OptionValue,
+    PermissionReplyDecision, PermissionRequestEvent, SlashCommandDescriptor, UserInputRequestEvent,
 };
 use zf_engine::WaitOutcome;
 use zf_store::{SubagentRunRecord, TranscriptItemRecord};
@@ -29,7 +29,11 @@ use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
 
 use crate::orchestrator::{
-    parse_interaction_mode, AgentDeltaCallback, OrchestratorError, OrchestratorService,
+    is_compact_slash_command, parse_interaction_mode, AgentDeltaCallback, OrchestratorError,
+    OrchestratorService,
+};
+use crate::session_binding::{
+    infer_legacy_handle_for_scope, parse_native_command_names_from_cached_scan,
 };
 use crate::permission_gateway::{
     infer_permission_rank, GatewayPermissionRequest, GatewaySessionKind, PendingPermissionSummary,
@@ -75,6 +79,105 @@ pub struct FlowRuntimeOptionsPatch {
     pub extra_options: Vec<OptionValue>,
 }
 
+/// 运行时元数据热更新回调集合（供上层工作台订阅并刷新缓存、广播前端）。
+#[derive(Clone, Default)]
+pub struct RuntimeMetadataCallbacks {
+    /// 回调参数：`(flow_id, runtime_id, commands)`。
+    pub on_commands_updated:
+        Option<Arc<dyn Fn(String, String, Vec<SlashCommandDescriptor>) + Send + Sync>>,
+    /// 回调参数：`(flow_id, runtime_id, options)`。
+    pub on_options_updated:
+        Option<Arc<dyn Fn(String, String, Vec<OptionDescriptor>) + Send + Sync>>,
+}
+
+/// 运行时元数据热更新状态（回调 + 会话运行期观测到的原生斜杠命令缓存）。
+#[derive(Clone, Default)]
+pub(crate) struct RuntimeMetadataState {
+    pub callbacks: RuntimeMetadataCallbacks,
+    /// 按 `(workspace_id, runtime_id)` 记录热会话 `CommandsUpdated` 推送的原生 provider 命令名（含别名）。
+    pub live_native_commands: HashMap<(String, String), Vec<String>>,
+}
+
+fn is_mcp_prompt_name(norm_name: &str) -> bool {
+    if let Some(rest) = norm_name.strip_prefix("mcp__") {
+        if let Some(idx) = rest.find("__") {
+            return idx > 0 && idx + 2 < rest.len();
+        }
+    }
+    if let Some(rest) = norm_name.strip_prefix("mcp:") {
+        if let Some(idx) = rest.find(':') {
+            return idx > 0 && idx + 1 < rest.len();
+        }
+    }
+    false
+}
+
+/// 从活会话 `CommandsUpdated` 列表中提取真正的原生 provider 命令名及别名（排除 `builtin`、`skill`、`mcp_prompt`）。
+pub(crate) fn extract_native_provider_command_names(
+    commands: &[SlashCommandDescriptor],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for cmd in commands {
+        let norm_name = cmd.name.trim().trim_start_matches('/').to_ascii_lowercase();
+        if norm_name.is_empty() {
+            continue;
+        }
+        let kind = cmd.kind.trim().to_ascii_lowercase();
+        if matches!(
+            kind.as_str(),
+            "builtin" | "skill" | "mcp_prompt" | "mcp-prompt" | "mcp"
+        ) {
+            continue;
+        }
+        let src = cmd
+            .source
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let source_is_mcp = src == "mcp"
+            || src.starts_with("mcp:")
+            || src.starts_with("mcp_")
+            || src.starts_with("mcp-")
+            || src.starts_with("mcp/")
+            || src.ends_with(":mcp");
+        if source_is_mcp || is_mcp_prompt_name(&norm_name) {
+            continue;
+        }
+        out.push(norm_name);
+        for alias in &cmd.aliases {
+            let norm_alias = alias.trim().trim_start_matches('/').to_ascii_lowercase();
+            if !norm_alias.is_empty() {
+                out.push(norm_alias);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+impl RuntimeMetadataState {
+    fn record_live_native_commands(
+        &mut self,
+        workspace_id: &str,
+        runtime_id: &str,
+        commands: &[SlashCommandDescriptor],
+    ) {
+        let extracted = extract_native_provider_command_names(commands);
+        if extracted.is_empty() {
+            return;
+        }
+        let entry = self
+            .live_native_commands
+            .entry((workspace_id.to_string(), runtime_id.to_string()))
+            .or_default();
+        entry.extend(extracted);
+        entry.sort();
+        entry.dedup();
+    }
+}
+
 /// 更新会话运行时选项后的权威回执（含热池下发结果与落库最新值）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowRuntimeOptionsResult {
@@ -82,6 +185,8 @@ pub struct FlowRuntimeOptionsResult {
     pub permission_mode: Option<String>,
     pub interaction_mode: String,
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub extra_options: BTreeMap<String, String>,
     pub outcome: OptionUpdateOutcome,
 }
 
@@ -105,6 +210,166 @@ fn normalize_interaction_mode_str(raw: &str) -> &'static str {
     }
 }
 
+/// 过滤掉键名为空或带 `__zf_*` 合成前缀的选项（过滤前先 trim 键名），防止内部折叠键泄漏给运行时插件。
+pub fn filter_real_extra_options(options: &[OptionValue]) -> Vec<OptionValue> {
+    let trimmed: Vec<OptionValue> = options
+        .iter()
+        .filter_map(|o| {
+            let id = o.id.trim();
+            (!id.is_empty()).then(|| OptionValue {
+                id: id.to_string(),
+                value: o.value.clone(),
+            })
+        })
+        .collect();
+    zf_contracts::model_catalog::strip_synthetic_extra_options(&trimmed)
+}
+
+/// 将持久化的 `extra_options` 映射过滤合成键与空键后转换为下发给运行时的 `Vec<OptionValue>`。
+pub fn extra_options_map_to_values(map: &BTreeMap<String, String>) -> Vec<OptionValue> {
+    let raw: Vec<OptionValue> = map
+        .iter()
+        .map(|(k, v)| OptionValue {
+            id: k.trim().to_string(),
+            value: v.clone(),
+        })
+        .collect();
+    filter_real_extra_options(&raw)
+}
+
+/// 将补丁 `extra_options` 合并进既有映射（先 trim 并剥离 `__zf_*`；值为空串时删除该键）。
+pub fn merge_extra_options_into_map(
+    base: &BTreeMap<String, String>,
+    patch_options: &[OptionValue],
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in base {
+        let tk = k.trim();
+        if !tk.is_empty() && !tk.starts_with(zf_contracts::model_catalog::SYNTHETIC_OPTION_PREFIX) {
+            out.insert(tk.to_string(), v.clone());
+        }
+    }
+    for opt in filter_real_extra_options(patch_options) {
+        if opt.value.trim().is_empty() {
+            out.remove(&opt.id);
+        } else {
+            out.insert(opt.id, opt.value);
+        }
+    }
+    out
+}
+
+/// 拦截在线 Steer 追加消息中的前导斜杠命令，避免语义控制指令混入运行中回合。
+pub(crate) fn guard_steer_slash_command(message: &str) -> Result<(), OrchestratorError> {
+    if zf_contracts::slash_policy::is_slash_command_input(message) {
+        return Err(OrchestratorError::Runtime(
+            "运行中暂不支持通过追加消息发送斜杠命令，请等待当前回合结束后再发送".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 为普通对话解析最终下发的 `(model, effort, extra_options)`：跨运行时切入或同运行时切换规范模型时优先记忆恢复与思考吸附，未切换时保留会话级 `extra_options`。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_plain_chat_turn_options(
+    store: &zf_store::Store,
+    flow: &zf_store::FlowRecord,
+    rt_cfg: &zf_store::RuntimeConfigRecord,
+    target_caps: &zf_contracts::zeroflow_runtime::types::RuntimeCapability,
+    switched_runtime: bool,
+    persist_switch: bool,
+    model_override: Option<&str>,
+    effort_override: Option<&str>,
+) -> (Option<String>, Option<String>, Vec<OptionValue>) {
+    let explicit_effort = effort_override.and_then(|s| clean_opt_str(Some(s)));
+    let explicit_model = model_override.and_then(|s| clean_opt_str(Some(s)));
+    let current_effort = flow
+        .reasoning_effort
+        .clone()
+        .or_else(|| rt_cfg.default_reasoning_effort.clone());
+    let prev_active_model = store
+        .get_session_runtime_binding(&flow.flow_id, "_orchestrator")
+        .ok()
+        .flatten()
+        .and_then(|b| b.active_model_id);
+    let (model, effort, remembered_extra) =
+        crate::session_binding::reconcile_model_effort_and_options(
+            store,
+            &rt_cfg.runtime_id,
+            switched_runtime,
+            explicit_model.as_deref(),
+            rt_cfg.default_model.as_deref(),
+            prev_active_model.clone(),
+            explicit_effort.as_deref(),
+            current_effort,
+            target_caps,
+            rt_cfg.cached_scan_json.as_deref(),
+        );
+    let prev_canon = prev_active_model
+        .as_deref()
+        .and_then(zf_contracts::reasoning::canonical_model_memory_key);
+    let target_canon = model
+        .as_deref()
+        .and_then(zf_contracts::reasoning::canonical_model_memory_key);
+    let switched_model = match (&prev_canon, &target_canon) {
+        (Some(a), Some(b)) => a != b,
+        (None, Some(_)) => explicit_model.is_some(),
+        _ => false,
+    };
+    let should_restore_memory = switched_runtime || switched_model;
+    let extra_values = if should_restore_memory {
+        // 跨运行时或同运行时切换模型后回写收敛后的 effort 与 extra_options；须重读最新 permission_mode，绝不覆写刚收窄的权限模式。
+        if persist_switch
+            && (effort != flow.reasoning_effort || remembered_extra != flow.extra_options)
+        {
+            if let Ok(latest) = store.get_flow(&flow.flow_id) {
+                let _ = store.update_flow_runtime_options_full(
+                    &flow.flow_id,
+                    latest.permission_mode.as_deref(),
+                    None,
+                    effort.as_deref(),
+                    Some(&remembered_extra),
+                );
+            }
+        }
+        extra_options_map_to_values(&remembered_extra)
+    } else {
+        extra_options_map_to_values(&flow.extra_options)
+    };
+    (model, effort, extra_values)
+}
+
+/// 计算单次 `prepare_exec_env` 应注入的真实动态扩展选项：
+/// - 若显式指定 `extra_options_override: Some(opts)`，严格采用过滤 `__zf_*` 后的列表（跨运行时切换/fallback 时绝不回落旧 `flow.extra_options`）；
+/// - 若为 `None`：`_orchestrator` 继承 `flow.extra_options`；非 `_orchestrator` 节点仅在自身运行时与该会话 `_orchestrator` 活跃运行时一致时继承，异构运行时节点一律留空。
+pub(crate) fn resolve_exec_extra_options(
+    store: &zf_store::Store,
+    flow_rec: Option<&zf_store::FlowRecord>,
+    node_key: &str,
+    node_runtime: &str,
+    extra_options_override: Option<&[OptionValue]>,
+) -> Vec<OptionValue> {
+    if let Some(opts) = extra_options_override {
+        return filter_real_extra_options(opts);
+    }
+    let Some(flow) = flow_rec else {
+        return Vec::new();
+    };
+    if node_key == "_orchestrator" {
+        return extra_options_map_to_values(&flow.extra_options);
+    }
+    let orch_rt = store
+        .get_session_runtime_binding(&flow.flow_id, "_orchestrator")
+        .ok()
+        .flatten()
+        .and_then(|b| b.active_runtime_id);
+    if orch_rt.as_deref().is_some_and(|rt| rt == node_runtime) {
+        extra_options_map_to_values(&flow.extra_options)
+    } else {
+        Vec::new()
+    }
+}
+
 impl OrchestratorService {
     /// 挂载实时权限审批网关生命周期事件回调（`Opened` / `Resolved` / `Withdrawn`）。
     pub fn with_permission_event_callback(self, cb: PermissionGatewayEventCallback) -> Self {
@@ -112,7 +377,118 @@ impl OrchestratorService {
         self
     }
 
-    /// 更新会话级运行时动态选项（持久化写回 `flows` 表，并在存在存活热会话时即时调用 `WarmSessionPool::apply_options`）。
+    /// 挂载运行时元数据热更新回调（`CommandsUpdated` / `OptionsUpdated`）。
+    pub fn with_runtime_metadata_callbacks(self, cb: RuntimeMetadataCallbacks) -> Self {
+        self.runtime_metadata_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .callbacks = cb;
+        self
+    }
+
+    /// 校验普通对话作用域下的斜杠命令与 `/compact` 原生会话前提（拦截时严禁触发 Runtime 调用）。
+    pub(crate) fn guard_plain_chat_slash_command(
+        &self,
+        flow_id: &str,
+        runtime_id: &str,
+        cached_scan_json: Option<&str>,
+        trimmed_msg: &str,
+        legacy_orchestrator_session_id: Option<&str>,
+    ) -> Result<(), OrchestratorError> {
+        let mut native_cmds = parse_native_command_names_from_cached_scan(cached_scan_json);
+        let live_cmds = self
+            .runtime_metadata_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_native_commands
+            .get(&(self.workspace_id.clone(), runtime_id.to_string()))
+            .cloned()
+            .unwrap_or_default();
+        native_cmds.extend(live_cmds);
+        if let zf_contracts::slash_policy::SlashScopeVerdict::RejectWorkflowOnly { command } =
+            zf_contracts::slash_policy::evaluate_plain_chat_slash_scope(trimmed_msg, &native_cmds)
+        {
+            return Err(OrchestratorError::Runtime(format!(
+                "普通对话模式不支持工作流指令 `{command}`，请在工作流编排会话中使用"
+            )));
+        }
+        if is_compact_slash_command(trimmed_msg) {
+            let store = self.engine.store();
+            let binding = store
+                .get_session_runtime_binding(flow_id, "_orchestrator")
+                .ok()
+                .flatten();
+            let has_binding_handle = binding
+                .as_ref()
+                .and_then(|b| b.handles.get(runtime_id))
+                .is_some_and(|h| !h.vendor_session_id.trim().is_empty());
+            let has_legacy_handle = binding.is_none()
+                && infer_legacy_handle_for_scope(
+                    store,
+                    flow_id,
+                    "_orchestrator",
+                    "orchestrator",
+                    legacy_orchestrator_session_id,
+                )
+                .is_some_and(|hint| {
+                    hint.inferred_runtime_id.as_deref() == Some(runtime_id)
+                        && !hint.vendor_session_id.trim().is_empty()
+                });
+            let has_live_handle = self
+                .warm_pool
+                .live_sessions_for_flow(flow_id)
+                .into_iter()
+                .any(|(k, _)| {
+                    k.channel_scope == "_orchestrator" && k.runtime_id == runtime_id
+                });
+            if !has_binding_handle && !has_legacy_handle && !has_live_handle {
+                return Err(OrchestratorError::Runtime(
+                    "当前会话尚未建立原生上下文，无法执行 `/compact`（请先发送普通对话后再压缩）"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn notify_commands_updated(
+        &self,
+        flow_id: &str,
+        runtime_id: &str,
+        commands: Vec<SlashCommandDescriptor>,
+    ) {
+        let cb = {
+            let mut state = self
+                .runtime_metadata_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.record_live_native_commands(&self.workspace_id, runtime_id, &commands);
+            state.callbacks.on_commands_updated.clone()
+        };
+        if let Some(f) = cb {
+            f(flow_id.to_string(), runtime_id.to_string(), commands);
+        }
+    }
+
+    pub(crate) fn notify_options_updated(
+        &self,
+        flow_id: &str,
+        runtime_id: &str,
+        options: Vec<OptionDescriptor>,
+    ) {
+        let cb = self
+            .runtime_metadata_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .callbacks
+            .on_options_updated
+            .clone();
+        if let Some(f) = cb {
+            f(flow_id.to_string(), runtime_id.to_string(), options);
+        }
+    }
+
+    /// 更新会话级运行时动态选项（持久化写回 `flows` 表与模型偏好记忆，并在存在存活热会话时即时调用 `WarmSessionPool::apply_options`）。
     pub async fn update_flow_runtime_options(
         &self,
         flow_id: &str,
@@ -140,23 +516,30 @@ impl OrchestratorService {
             None => existing.reasoning_effort.clone(),
         };
 
-        store.update_flow_runtime_options(
+        let filtered_patch_extra = filter_real_extra_options(&patch.extra_options);
+        let has_extra_patch = !patch.extra_options.is_empty();
+        let next_extra_options = if has_extra_patch {
+            merge_extra_options_into_map(&existing.extra_options, &patch.extra_options)
+        } else {
+            merge_extra_options_into_map(&existing.extra_options, &[])
+        };
+
+        store.update_flow_runtime_options_full(
             flow_id,
             next_permission_mode.as_deref(),
             Some(&next_interaction_mode),
             next_reasoning_effort.as_deref(),
+            has_extra_patch.then_some(&next_extra_options),
         )?;
 
         // 解析待同步热会话的 runtime_id：显式参数 -> 活跃总编排 -> 会话绑定 -> 热池现有 _orchestrator 槽位
+        let binding = store
+            .get_session_runtime_binding(flow_id, "_orchestrator")
+            .ok()
+            .flatten();
         let target_rt = clean_opt_str(runtime_id)
             .or_else(|| self.active_runs.active_orchestrator_runtime_id(flow_id))
-            .or_else(|| {
-                store
-                    .get_session_runtime_binding(flow_id, "_orchestrator")
-                    .ok()
-                    .flatten()
-                    .and_then(|b| b.active_runtime_id)
-            })
+            .or_else(|| binding.as_ref().and_then(|b| b.active_runtime_id.clone()))
             .or_else(|| {
                 self.warm_pool
                     .live_sessions_for_flow(flow_id)
@@ -165,18 +548,50 @@ impl OrchestratorService {
                     .map(|(k, _)| k.runtime_id)
             });
 
+        // 仅当本次显式修改思考等级（含清空）或扩展选项时才持久化模型偏好记忆，
+        // 避免仅传 `patch.model` 时把旧模型的思考等级/扩展选项错误拷贝到新模型。
+        let should_save_pref =
+            patch.reasoning_effort.is_some() || !filtered_patch_extra.is_empty();
+        if should_save_pref {
+            if let Some(ref rt_id) = target_rt {
+                let model_for_pref = clean_opt_str(patch.model.as_deref())
+                    .or_else(|| binding.as_ref().and_then(|b| b.active_model_id.clone()))
+                    .or_else(|| {
+                        store
+                            .get_runtime_config(rt_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|cfg| cfg.default_model)
+                    });
+                if let Some(ref model_id) = model_for_pref {
+                    store.upsert_model_option_preference(
+                        rt_id,
+                        model_id,
+                        next_reasoning_effort.as_deref(),
+                        &next_extra_options,
+                    )?;
+                }
+            }
+        }
+
         let outcome = if let Some(rt_id) = target_rt {
             let pool_key = SessionPoolKey::new(flow_id, "_orchestrator", &rt_id);
-            if clearing_permission || clearing_effort {
-                // WIT OptionPatch 无法表达将已设置字段清空回 None，走平滑摘除/延迟重建，防止旧高权限残留
+            if clearing_permission {
+                // WIT OptionPatch 尚无 `clear_permission_mode`，清空权限模式仍须平滑摘除/延迟重建，防旧高权限残留
                 self.warm_pool.mark_pending_restart_or_evict(&pool_key).await
             } else {
+                // WIT 3.1.0 已支持 `clear_reasoning_effort`；若适配器返回 RequiresRestart，热池会自动淘汰重建
                 let wit_patch = OptionPatch {
                     model: clean_opt_str(patch.model.as_deref()),
-                    reasoning_effort: patch
-                        .reasoning_effort
-                        .as_ref()
-                        .and_then(|inner| clean_opt_str(inner.as_deref())),
+                    reasoning_effort: if clearing_effort {
+                        None
+                    } else {
+                        patch
+                            .reasoning_effort
+                            .as_ref()
+                            .and_then(|inner| clean_opt_str(inner.as_deref()))
+                    },
+                    clear_reasoning_effort: clearing_effort,
                     permission_mode: patch
                         .permission_mode
                         .as_ref()
@@ -185,10 +600,15 @@ impl OrchestratorService {
                         .interaction_mode
                         .as_deref()
                         .map(parse_interaction_mode),
-                    extra_options: patch.extra_options,
+                    // 空值删除哨兵仅用于从 DB 与偏好记忆删除键，不得透传给底层适配器。
+                    extra_options: filtered_patch_extra
+                        .into_iter()
+                        .filter(|o| !o.value.trim().is_empty())
+                        .collect(),
                 };
                 let has_patch = wit_patch.model.is_some()
                     || wit_patch.reasoning_effort.is_some()
+                    || wit_patch.clear_reasoning_effort
                     || wit_patch.permission_mode.is_some()
                     || wit_patch.interaction_mode.is_some()
                     || !wit_patch.extra_options.is_empty();
@@ -211,6 +631,7 @@ impl OrchestratorService {
             permission_mode: next_permission_mode,
             interaction_mode: next_interaction_mode,
             reasoning_effort: next_reasoning_effort,
+            extra_options: next_extra_options,
             outcome,
         })
     }
@@ -481,6 +902,7 @@ pub(crate) struct LiveInteractionBridge {
     flow_id: String,
     node_key: String,
     session_kind: GatewaySessionKind,
+    runtime_id: Option<String>,
     permission_rank: u8,
     is_plan_mode: bool,
     has_local_permission_override: bool,
@@ -523,6 +945,7 @@ impl LiveInteractionBridge {
             flow_id: flow_id.into(),
             node_key: node_key.into(),
             session_kind,
+            runtime_id: None,
             permission_rank,
             is_plan_mode,
             has_local_permission_override,
@@ -537,7 +960,17 @@ impl LiveInteractionBridge {
         }
     }
 
-    /// 非阻塞消费单条运行时交互事件（在同步 `drain_pooled_events_with_watchdog_cancelable` 回调中调用）。
+    /// 绑定当前热会话对应的 `runtime_id`，用于转发 `CommandsUpdated` / `OptionsUpdated` 元数据热更新回调。
+    pub fn with_runtime_id(mut self, runtime_id: impl Into<String>) -> Self {
+        let rt = runtime_id.into();
+        let trimmed = rt.trim();
+        if !trimmed.is_empty() {
+            self.runtime_id = Some(trimmed.to_string());
+        }
+        self
+    }
+
+    /// 非阻塞消费单条运行时交互与元数据事件（在同步 `drain_pooled_events_with_watchdog_cancelable` 回调中调用）。
     pub fn handle_event(&mut self, ev: &AgentEvent) {
         match ev {
             AgentEvent::PermissionRequested(perm_ev) => {
@@ -548,6 +981,18 @@ impl LiveInteractionBridge {
             }
             AgentEvent::UserInputRequested(ui_ev) => {
                 self.spawn_user_input_bridge(ui_ev.clone());
+            }
+            AgentEvent::CommandsUpdated(cmds) => {
+                if let Some(ref rt_id) = self.runtime_id {
+                    self.orchestrator
+                        .notify_commands_updated(&self.flow_id, rt_id, cmds.clone());
+                }
+            }
+            AgentEvent::OptionsUpdated(opts) => {
+                if let Some(ref rt_id) = self.runtime_id {
+                    self.orchestrator
+                        .notify_options_updated(&self.flow_id, rt_id, opts.clone());
+                }
             }
             AgentEvent::SessionEnded(_) => {
                 self.cancel_all_pending_user_inputs("运行时会话已退出，自动撤回用户输入请求");

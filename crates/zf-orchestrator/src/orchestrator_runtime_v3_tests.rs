@@ -7,6 +7,7 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
+    AuthState, AuthStatus,
     AgentEvent, AttachmentItem, EnvPair, HookCapabilities, InteractionMode, OptionPatch,
     OptionUpdateOutcome, PermissionEnforcement, PermissionModeDescriptor, PermissionReply,
     PermissionReplyDecision, PermissionRequestEvent, RuntimeCapability, RuntimeInfo,
@@ -36,16 +37,17 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^3.0"
+"zeroflow.runtime" = "^3.1"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@3.0.0"
+interface = "zeroflow.runtime/adapter@3.1.0"
 attributes = { runtime = "scripted-v3" }
 "#;
 
 #[derive(Default)]
 struct MockRuntimeState {
     opened_specs: Vec<SessionOpenSpec>,
+    started_turns: Vec<TurnRequest>,
     permission_replies: Vec<(String, PermissionReply)>,
     user_input_replies: Vec<(String, String)>,
     applied_patches: Vec<OptionPatch>,
@@ -148,8 +150,9 @@ impl AgentSessionResource for ScriptedSession {
 
     async fn start_turn(
         &self,
-        _turn: TurnRequest,
+        turn: TurnRequest,
     ) -> zpf_sdk::Result<WitResult<String, String>> {
+        self.state.lock().unwrap().started_turns.push(turn);
         let n = self
             .turn_seq
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -269,8 +272,12 @@ impl Adapter for ScriptedRuntimeImpl {
             cli_version: Some("1.0.0".into()),
             binary_path: None,
             online: true,
-            authenticated: true,
-            account_label: None,
+            auth: AuthStatus {
+                state: AuthState::Authenticated,
+                account_label: None,
+                auth_method: None,
+                login_hint: None,
+            },
             status_message: None,
             capabilities: RuntimeCapability {
                 transport: TransportMode::NativeStream,
@@ -1625,6 +1632,7 @@ async fn run_ephemeral_single_turn_fast_fail_closed_on_permission_and_user_input
         reasoning_effort_override: None,
         permission_mode_override: None,
         interaction_mode_override: None,
+        extra_options_override: Vec::new(),
         system_note: None,
     };
 
@@ -1656,3 +1664,775 @@ async fn run_ephemeral_single_turn_fast_fail_closed_on_permission_and_user_input
     assert!(st.user_input_replies[0].1.contains("\"dismissed\":true"));
     assert_eq!(st.closed_count, 1);
 }
+
+#[tokio::test]
+async fn plain_chat_rejects_workflow_commands_and_guards_compact_without_native_session() {
+    let (_dir, _cleanup, orch, flow_id, state, event_tx, turn_started, _, _, _) =
+        setup_orchestrator_with_scripted_runtime(Some("default"), "default").await;
+
+    // 1. /dispatch、/rework、未声明原生 /status、无原生会话 /compact 均必须在调 Runtime 前受控拒绝
+    for cmd in ["/dispatch step_a", "/rework step_a fix", "/status", "/compact"] {
+        let res = tokio::time::timeout(
+            Duration::from_millis(800),
+            orch.chat_with_plain_runtime(
+                &flow_id,
+                cmd,
+                &[],
+                Some("scripted-v3"),
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("PlainChat 收到 `{cmd}` 时不得调用 Runtime 挂起"));
+        assert!(res.is_err(), "PlainChat 收到 `{cmd}` 必须返回受控错误");
+    }
+    assert!(
+        state.lock().unwrap().opened_specs.is_empty(),
+        "被作用域拦截或 /compact 守卫拒绝时严禁启动 Runtime 会话"
+    );
+
+    // 2. 运行时显式声明原生 /status 后，PlainChat 必须放行透传
+    let mut cfg = orch
+        .engine()
+        .store()
+        .get_runtime_config("scripted-v3")
+        .unwrap()
+        .unwrap();
+    let mut scan: serde_json::Value =
+        serde_json::from_str(cfg.cached_scan_json.as_deref().unwrap()).unwrap();
+    scan["slash_commands"] = serde_json::json!([
+        { "name": "status", "description": "原生状态", "kind": "native" }
+    ]);
+    cfg.cached_scan_json = Some(scan.to_string());
+    orch.engine().store().upsert_runtime_config(&cfg).unwrap();
+
+    let driver = tokio::spawn(async move {
+        turn_started.notified().await;
+        let _ = event_tx.send(AgentEvent::SessionBound("sid-status-1".into()));
+        let _ = event_tx.send(AgentEvent::TextDelta(TextChunkEvent {
+            turn_id: "turn-1".into(),
+            subagent_id: None,
+            delta: "native status ok".into(),
+        }));
+        let _ = event_tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent {
+            turn_id: "turn-1".into(),
+            summary: Some("native status ok".into()),
+            error: None,
+            interrupted: false,
+        }));
+    });
+    let reply = orch
+        .chat_with_plain_runtime(
+            &flow_id,
+            "/status",
+            &[],
+            Some("scripted-v3"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("运行时声明原生 /status 后应允许透传");
+    driver.await.unwrap();
+    assert_eq!(reply.content, "native status ok");
+    let st = state.lock().unwrap();
+    assert_eq!(st.started_turns.len(), 1);
+    assert!(st.started_turns[0].prompt.contains("/status"));
+}
+
+#[tokio::test]
+async fn steer_followup_rejects_slash_commands_on_backend() {
+    let (_dir, _cleanup, orch, flow_id, state, event_tx, turn_started, _, _, _) =
+        setup_orchestrator_with_scripted_runtime(Some("default"), "default").await;
+
+    let orch_turn = orch.clone();
+    let fid = flow_id.clone();
+    let turn_handle = tokio::spawn(async move {
+        orch_turn
+            .chat_with_plain_runtime(&fid, "你好", &[], Some("scripted-v3"), None, None, None)
+            .await
+    });
+
+    turn_started.notified().await;
+
+    for slash in ["/compact", "/review focus on diff", "  /compact"] {
+        let err = orch
+            .send_orchestrator_followup_with_attachments(&flow_id, slash, &[])
+            .await
+            .expect_err("Steer 收到斜杠命令必须直接返回错误");
+        assert!(
+            err.to_string().contains("斜杠") || err.to_string().contains("命令"),
+            "错误文案应清晰说明原因，实际: {err}"
+        );
+    }
+    assert!(
+        state.lock().unwrap().steered_turns.is_empty(),
+        "Steer 拦截后严禁调用底层 steer_turn"
+    );
+
+    let _ = event_tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent {
+        turn_id: "turn-1".into(),
+        summary: Some("ok".into()),
+        error: None,
+        interrupted: false,
+    }));
+    turn_handle.await.unwrap().unwrap();
+}
+
+#[test]
+fn cross_runtime_switch_restores_model_preference_or_snaps_effort_downward() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("host.db")).unwrap();
+
+    // 预先给目标模型 gpt-5.4 存入偏好记忆
+    let mut mem_extra = BTreeMap::new();
+    mem_extra.insert("service_tier".into(), "priority".into());
+    store
+        .upsert_model_option_preference("rt-b", "gpt-5.4", Some("low"), &mem_extra)
+        .unwrap();
+
+    let scan_json = serde_json::json!({
+        "models": [
+            {
+                "id": "gpt-5.4",
+                "display_name": "GPT 5.4",
+                "is_default": true,
+                "supported_reasoning_efforts": ["low", "medium", "high", "max"],
+                "default_reasoning_effort": "medium"
+            },
+            {
+                "id": "gpt-5.5",
+                "display_name": "GPT 5.5",
+                "is_default": false,
+                "supported_reasoning_efforts": ["low", "medium", "high", "max"],
+                "default_reasoning_effort": "medium"
+            }
+        ]
+    })
+    .to_string();
+
+    let caps = RuntimeCapability {
+        transport: TransportMode::NativeStream,
+        supports_resume: true,
+        supports_fork: false,
+        supports_followup: true,
+        steering: SteeringMode::InjectLive,
+        supports_mcp: false,
+        supports_tool_policy: true,
+        supports_reasoning_effort: true,
+        supports_compact: true,
+        supports_compact_instructions: false,
+        supports_context_usage: false,
+        supports_orthogonal_plan: false,
+        supports_native_subagents: false,
+        supports_stop_subagent: false,
+        supports_live_option_update: true,
+        supports_live_permission_callback: false,
+        supports_user_input_callback: false,
+        skill_delivery: SkillDeliveryMode::NativeRoots,
+        instructions_each_start: false,
+        hooks: HookCapabilities {
+            pre_tool_use: false,
+            post_tool_use: false,
+            session_start: false,
+            pre_compact: false,
+        },
+    };
+
+    // 1. 命中偏好记忆时优先恢复记忆中的思考等级与 extra_options
+    let (model1, effort1, extra1) = crate::session_binding::reconcile_model_effort_and_options(
+        &store,
+        "rt-b",
+        true,
+        None,
+        Some("gpt-5.4"),
+        Some("claude-opus-4-6".into()),
+        None,
+        Some("xhigh".into()),
+        &caps,
+        Some(&scan_json),
+    );
+    assert_eq!(model1.as_deref(), Some("gpt-5.4"));
+    assert_eq!(effort1.as_deref(), Some("low"));
+    assert_eq!(extra1.get("service_tier").map(String::as_str), Some("priority"));
+
+    // 2. 无记忆时从 xhigh(7) 切到 [low, medium, high, max] 自动向下吸附为 high(6)
+    let (model2, effort2, extra2) = crate::session_binding::reconcile_model_effort_and_options(
+        &store,
+        "rt-b",
+        true,
+        Some("gpt-5.5"),
+        Some("gpt-5.4"),
+        Some("claude-opus-4-6".into()),
+        None,
+        Some("xhigh".into()),
+        &caps,
+        Some(&scan_json),
+    );
+    assert_eq!(model2.as_deref(), Some("gpt-5.5"));
+    assert_eq!(effort2.as_deref(), Some("high"));
+    assert!(extra2.is_empty());
+
+    // 3. 目标运行时不支持思考等级时必须清空
+    let mut caps_no_effort = caps;
+    caps_no_effort.supports_reasoning_effort = false;
+    let (_, effort3, _) = crate::session_binding::reconcile_model_effort_and_options(
+        &store,
+        "rt-b",
+        true,
+        None,
+        Some("gpt-5.4"),
+        None,
+        None,
+        Some("xhigh".into()),
+        &caps_no_effort,
+        Some(&scan_json),
+    );
+    assert_eq!(effort3, None);
+}
+
+#[tokio::test]
+async fn event_pump_forwards_commands_updated_and_options_updated_and_threads_extra_options() {
+    let (_dir, _cleanup, orch, flow_id, state, event_tx, turn_started, _, _, _) =
+        setup_orchestrator_with_scripted_runtime(Some("default"), "default").await;
+
+    let cmds_seen: Arc<StdMutex<Vec<(String, String, Vec<String>)>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    let opts_seen: Arc<StdMutex<Vec<(String, String, Vec<String>)>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    let cmds_cb_ref = Arc::clone(&cmds_seen);
+    let opts_cb_ref = Arc::clone(&opts_seen);
+    let orch = orch.with_runtime_metadata_callbacks(RuntimeMetadataCallbacks {
+        on_commands_updated: Some(Arc::new(move |fid, rt_id, cmds| {
+            cmds_cb_ref
+                .lock()
+                .unwrap()
+                .push((fid, rt_id, cmds.into_iter().map(|c| c.name).collect()));
+        })),
+        on_options_updated: Some(Arc::new(move |fid, rt_id, opts| {
+            opts_cb_ref
+                .lock()
+                .unwrap()
+                .push((fid, rt_id, opts.into_iter().map(|o| o.id).collect()));
+        })),
+    });
+
+    // 在 flows.extra_options 中故意混入带首尾空白的合成键 __zf_*
+    let mut init_extra = BTreeMap::new();
+    init_extra.insert("fast_mode".into(), "true".into());
+    init_extra.insert(" __zf_speed ".into(), "true".into());
+    init_extra.insert("__zf_context_tier".into(), "1m".into());
+    orch.engine()
+        .store()
+        .update_flow_runtime_options_full(
+            &flow_id,
+            Some("default"),
+            Some("default"),
+            Some("high"),
+            Some(&init_extra),
+        )
+        .unwrap();
+
+    let orch_turn = orch.clone();
+    let fid = flow_id.clone();
+    let turn_handle = tokio::spawn(async move {
+        orch_turn
+            .chat_with_plain_runtime(&fid, "测试元数据转发", &[], Some("scripted-v3"), None, None, None)
+            .await
+    });
+
+    turn_started.notified().await;
+
+    // 校验 SessionOpenSpec.extra_options 与 TurnRequest.extra_options_override 均已剥离 __zf_* 并透传真实选项
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.opened_specs.len(), 1);
+        assert_eq!(st.opened_specs[0].extra_options.len(), 1);
+        assert_eq!(st.opened_specs[0].extra_options[0].id, "fast_mode");
+        assert_eq!(st.opened_specs[0].extra_options[0].value, "true");
+        assert_eq!(st.started_turns.len(), 1);
+        assert_eq!(st.started_turns[0].extra_options_override.len(), 1);
+        assert_eq!(st.started_turns[0].extra_options_override[0].id, "fast_mode");
+        assert_eq!(st.started_turns[0].extra_options_override[0].value, "true");
+    }
+
+    // 推送 CommandsUpdated 与 OptionsUpdated
+    event_tx
+        .send(AgentEvent::CommandsUpdated(vec![SlashCommandDescriptor {
+            name: "review".into(),
+            description: Some("代码审查".into()),
+            argument_hint: None,
+            kind: "native".into(),
+            source: None,
+            aliases: Vec::new(),
+            insert_only: false,
+        }]))
+        .unwrap();
+    event_tx
+        .send(AgentEvent::OptionsUpdated(vec![
+            zf_contracts::zeroflow_runtime::types::OptionDescriptor {
+                id: "service_tier".into(),
+                label: "Service Tier".into(),
+                kind: zf_contracts::zeroflow_runtime::types::OptionKind::Select,
+                role: zf_contracts::zeroflow_runtime::types::OptionRole::Speed,
+                choices: Vec::new(),
+                current_value: Some("fast".into()),
+                idle_only: false,
+            },
+        ]))
+        .unwrap();
+
+    // 调用 update_flow_runtime_options 更新 extra_options（夹带带空白合成键）并持久化
+    let opt_res = orch
+        .update_flow_runtime_options(
+            &flow_id,
+            Some("scripted-v3"),
+            FlowRuntimeOptionsPatch {
+                extra_options: vec![
+                    OptionValue {
+                        id: " __zf_context_tier ".into(),
+                        value: "1m".into(),
+                    },
+                    OptionValue {
+                        id: "service_tier".into(),
+                        value: "fast".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(opt_res.outcome, OptionUpdateOutcome::AppliedLive);
+
+    // 清空 reasoning_effort 应将 clear_reasoning_effort=true 透传到 OptionPatch
+    let clear_res = orch
+        .update_flow_runtime_options(
+            &flow_id,
+            Some("scripted-v3"),
+            FlowRuntimeOptionsPatch {
+                reasoning_effort: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(clear_res.outcome, OptionUpdateOutcome::AppliedLive);
+    assert_eq!(clear_res.reasoning_effort, None);
+
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.applied_patches.len(), 2);
+        assert_eq!(st.applied_patches[0].extra_options.len(), 1);
+        assert_eq!(st.applied_patches[0].extra_options[0].id, "service_tier");
+        assert!(
+            st.applied_patches[1].clear_reasoning_effort,
+            "清空 reasoning_effort 时必须设置 OptionPatch.clear_reasoning_effort = true"
+        );
+        assert_eq!(st.applied_patches[1].reasoning_effort, None);
+    }
+
+    let persisted_flow = orch.engine().store().get_flow(&flow_id).unwrap();
+    assert_eq!(persisted_flow.extra_options.get("fast_mode").map(String::as_str), Some("true"));
+    assert_eq!(persisted_flow.extra_options.get("service_tier").map(String::as_str), Some("fast"));
+    assert!(!persisted_flow.extra_options.keys().any(|k| k.trim().starts_with("__zf_")));
+    assert_eq!(persisted_flow.reasoning_effort, None);
+
+    let pref = orch
+        .engine()
+        .store()
+        .get_model_option_preference("scripted-v3", "test-model")
+        .unwrap()
+        .expect("应同步写入 model_option_preferences");
+    assert_eq!(pref.reasoning_effort, None);
+    assert_eq!(pref.extra_options.get("service_tier").map(String::as_str), Some("fast"));
+
+    // 适配器对 clear_reasoning_effort 返回 RequiresRestart 时同样应平滑落库并标记热会话重启
+    state.lock().unwrap().option_outcome = Some(OptionUpdateOutcome::RequiresRestart);
+    let restart_res = orch
+        .update_flow_runtime_options(
+            &flow_id,
+            Some("scripted-v3"),
+            FlowRuntimeOptionsPatch {
+                reasoning_effort: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(restart_res.outcome, OptionUpdateOutcome::RequiresRestart);
+    state.lock().unwrap().option_outcome = None;
+
+    // 结束回合确保事件泵完整排空
+    event_tx
+        .send(AgentEvent::TurnCompleted(TurnTerminalEvent {
+            turn_id: "turn-1".into(),
+            summary: Some("done".into()),
+            error: None,
+            interrupted: false,
+        }))
+        .unwrap();
+    turn_handle.await.unwrap().unwrap();
+
+    assert_eq!(
+        *cmds_seen.lock().unwrap(),
+        vec![(flow_id.clone(), "scripted-v3".into(), vec!["review".into()])]
+    );
+    assert_eq!(
+        *opts_seen.lock().unwrap(),
+        vec![(flow_id, "scripted-v3".into(), vec!["service_tier".into()])]
+    );
+}
+
+#[tokio::test]
+async fn workflow_cross_runtime_switch_and_heterogeneous_node_isolate_extra_options() {
+    let (_dir, _cleanup, orch, flow_id, _state, _event_tx, _turn_started, _, _, _) =
+        setup_orchestrator_with_scripted_runtime(Some("default"), "default").await;
+    let store = orch.engine().store();
+    let now = Utc::now().to_rfc3339();
+
+    // 注册目标异构运行时 rt-b（无记忆）和 rt-c（有偏好记忆）
+    for (rt_id, model) in [("rt-b", "b-default"), ("rt-c", "c-default")] {
+        store
+            .upsert_runtime_config(&RuntimeConfigRecord {
+                runtime_id: rt_id.into(),
+                adapter_id: rt_id.into(),
+                display_name: rt_id.into(),
+                enabled: true,
+                binary_path: None,
+                default_model: Some(model.into()),
+                default_reasoning_effort: None,
+                env: BTreeMap::new(),
+                extra_args: Vec::new(),
+                cached_scan_json: Some(
+                    serde_json::json!({
+                        "capabilities": {
+                            "transport": "native-stream",
+                            "supports_reasoning_effort": true,
+                            "hooks": {
+                                "pre_tool_use": false,
+                                "post_tool_use": false,
+                                "session_start": false,
+                                "pre_compact": false
+                            }
+                        },
+                        "models": [{
+                            "id": model,
+                            "display_name": model,
+                            "is_default": true,
+                            "supported_reasoning_efforts": ["low", "medium", "high"],
+                            "default_reasoning_effort": "medium"
+                        }]
+                    })
+                    .to_string(),
+                ),
+                last_scanned_at: Some(now.clone()),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+    }
+
+    // 预先给 flow 写入旧运行时 scripted-v3 的 extra_options 并绑定 _orchestrator -> scripted-v3
+    let mut old_extra = BTreeMap::new();
+    old_extra.insert("old_rt_opt".into(), "true".into());
+    store
+        .update_flow_runtime_options_full(
+            &flow_id,
+            Some("default"),
+            Some("default"),
+            Some("high"),
+            Some(&old_extra),
+        )
+        .unwrap();
+    let binding = crate::session_binding::apply_commit_session_turn(
+        None,
+        &flow_id,
+        "_orchestrator",
+        "scripted-v3",
+        Some("test-model"),
+        Some("sid-old"),
+        1,
+    );
+    store.upsert_session_runtime_binding(&binding).unwrap();
+
+    // 1. 异构任务节点（node_runtime != _orchestrator.active_runtime_id）绝不继承 flow.extra_options
+    let flow_rec = store.get_flow(&flow_id).unwrap();
+    assert!(
+        resolve_exec_extra_options(store, Some(&flow_rec), "step_a", "rt-b", None).is_empty(),
+        "异构任务节点不得泄漏 _orchestrator 的 extra_options"
+    );
+    // 同运行时任务节点与 _orchestrator 可以继承 flow.extra_options
+    assert_eq!(
+        resolve_exec_extra_options(store, Some(&flow_rec), "step_a", "scripted-v3", None)
+            .into_iter()
+            .map(|o| (o.id, o.value))
+            .collect::<Vec<_>>(),
+        vec![("old_rt_opt".into(), "true".into())]
+    );
+    assert_eq!(
+        resolve_exec_extra_options(store, Some(&flow_rec), "_orchestrator", "scripted-v3", None)
+            .into_iter()
+            .map(|o| (o.id, o.value))
+            .collect::<Vec<_>>(),
+        vec![("old_rt_opt".into(), "true".into())]
+    );
+
+    // 2. 显式 extra_options_override=Some(vec![])（如 fallback 无记忆切到 rt-b）绝不回落旧 flow.extra_options
+    assert!(
+        resolve_exec_extra_options(store, Some(&flow_rec), "step_a", "scripted-v3", Some(&[]))
+            .is_empty()
+    );
+
+    // 3. sanitize_runtime_options_for_switch_with_extra 在节点从 scripted-v3 跨运行时切到无记忆 rt-b 时返回 Some([])，不污染全局 flows
+    let step_binding = crate::session_binding::apply_commit_session_turn(
+        None,
+        &flow_id,
+        "step_a",
+        "scripted-v3",
+        Some("test-model"),
+        Some("sid-step-old"),
+        1,
+    );
+    store.upsert_session_runtime_binding(&step_binding).unwrap();
+    let mut node_eff = zf_contracts::dsl::EffectiveNodeConfig {
+        runtime: "rt-b".into(),
+        model: Some("test-model".into()),
+        reasoning_effort: Some("high".into()),
+        ..Default::default()
+    };
+    let (_, node_extra_override) =
+        orch.sanitize_runtime_options_for_switch_with_extra(&flow_id, "step_a", &mut node_eff, None);
+    assert_eq!(node_extra_override, Some(Vec::new()));
+    assert_eq!(
+        store.get_flow(&flow_id).unwrap().extra_options.get("old_rt_opt").map(String::as_str),
+        Some("true"),
+        "单节点跨运行时切换不得覆写全局 flows.extra_options"
+    );
+
+    // 4. _orchestrator 跨运行时切到有记忆的 rt-c 时返回记忆选项并更新全局 flows.extra_options
+    let mut c_mem = BTreeMap::new();
+    c_mem.insert("c_fast".into(), "on".into());
+    store
+        .upsert_model_option_preference("rt-c", "c-default", Some("low"), &c_mem)
+        .unwrap();
+    let mut orch_eff = zf_contracts::dsl::EffectiveNodeConfig {
+        runtime: "rt-c".into(),
+        model: Some("test-model".into()),
+        reasoning_effort: Some("high".into()),
+        ..Default::default()
+    };
+    let (_, orch_extra_override) = orch
+        .sanitize_runtime_options_for_switch_with_extra(&flow_id, "_orchestrator", &mut orch_eff, None);
+    assert_eq!(
+        orch_extra_override
+            .unwrap()
+            .into_iter()
+            .map(|o| (o.id, o.value))
+            .collect::<Vec<_>>(),
+        vec![("c_fast".into(), "on".into())]
+    );
+    let updated_flow = store.get_flow(&flow_id).unwrap();
+    assert!(!updated_flow.extra_options.contains_key("old_rt_opt"));
+    assert_eq!(updated_flow.extra_options.get("c_fast").map(String::as_str), Some("on"));
+    assert_eq!(updated_flow.reasoning_effort.as_deref(), Some("low"));
+}
+
+#[tokio::test]
+async fn plain_chat_same_runtime_model_switch_restores_target_extra_options_preference() {
+    let (_dir, _cleanup, orch, flow_id, _state, _event_tx, _turn_started, _, _, _) =
+        setup_orchestrator_with_scripted_runtime(Some("default"), "default").await;
+    let store = orch.engine().store();
+
+    // 当前绑定在同一运行时 scripted-v3 的 model-a，且会话持有 model-a 专属选项
+    let binding = crate::session_binding::apply_commit_session_turn(
+        None,
+        &flow_id,
+        "_orchestrator",
+        "scripted-v3",
+        Some("model-a"),
+        Some("sid-a"),
+        1,
+    );
+    store.upsert_session_runtime_binding(&binding).unwrap();
+    let mut a_extra = BTreeMap::new();
+    a_extra.insert("alpha_only".into(), "yes".into());
+    store
+        .update_flow_runtime_options_full(
+            &flow_id,
+            Some("default"),
+            Some("default"),
+            Some("high"),
+            Some(&a_extra),
+        )
+        .unwrap();
+
+    // 为同运行时目标模型 model-b 预存独立偏好记忆
+    let mut b_extra = BTreeMap::new();
+    b_extra.insert("beta_fast".into(), "true".into());
+    store
+        .upsert_model_option_preference("scripted-v3", "model-b", Some("low"), &b_extra)
+        .unwrap();
+
+    let flow = store.get_flow(&flow_id).unwrap();
+    let rt_cfg = store.get_runtime_config("scripted-v3").unwrap().unwrap();
+    let caps = crate::execenv::resolve_runtime_capability(
+        &rt_cfg.adapter_id,
+        rt_cfg.cached_scan_json.as_deref(),
+    );
+
+    let (model, effort, extra) = resolve_plain_chat_turn_options(
+        store,
+        &flow,
+        &rt_cfg,
+        &caps,
+        false,
+        true,
+        Some("model-b"),
+        None,
+    );
+    assert_eq!(model.as_deref(), Some("model-b"));
+    assert_eq!(effort.as_deref(), Some("low"));
+    assert_eq!(
+        extra
+            .into_iter()
+            .map(|o| (o.id, o.value))
+            .collect::<Vec<_>>(),
+        vec![("beta_fast".into(), "true".into())]
+    );
+    let persisted = store.get_flow(&flow_id).unwrap();
+    assert!(!persisted.extra_options.contains_key("alpha_only"));
+    assert_eq!(persisted.extra_options.get("beta_fast").map(String::as_str), Some("true"));
+    assert_eq!(persisted.reasoning_effort.as_deref(), Some("low"));
+}
+
+#[tokio::test]
+async fn spawn_deliver_agent_message_skips_live_steer_for_slash_command() {
+    let (_dir, _cleanup, orch, flow_id, state, event_tx, turn_started, _, _, _) =
+        setup_orchestrator_with_scripted_runtime(Some("default"), "default").await;
+    let store = orch.engine().store();
+    let now = Utc::now().to_rfc3339();
+    let sess = zf_store::AgentSessionRecord {
+        run_id: "run-node-slash".into(),
+        flow_id: flow_id.clone(),
+        node_key: "step_slash".into(),
+        role: "executor".into(),
+        title: "Slash Guard Node".into(),
+        agent_id: None,
+        runtime_id: "scripted-v3".into(),
+        model_id: Some("test-model".into()),
+        dispatched_by_run_id: None,
+        dispatched_by_node_key: None,
+        dispatched_by_session_id: None,
+        vendor_session_id: Some("sid-live".into()),
+        status: "running".into(),
+        brief: String::new(),
+        last_summary: None,
+        parent_notified: false,
+        attempt: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        finished_at: None,
+    };
+    store.upsert_agent_session(&sess).unwrap();
+
+    // 启动活跃会话并将同一句柄登记到 run-node-slash，确保测试真实命中 active_session_by_run_id live-steer 分支
+    let orch_turn = orch.clone();
+    let fid = flow_id.clone();
+    let turn_handle = tokio::spawn(async move {
+        orch_turn
+            .chat_with_plain_runtime(&fid, "运行中测试", &[], Some("scripted-v3"), None, None, None)
+            .await
+    });
+    turn_started.notified().await;
+
+    let (active_sess, rt_id) = orch
+        .active_runs
+        .active_orchestrator_session(&flow_id)
+        .expect("活跃会话必须已注册");
+    let (run_guard, _cancel_rx) = orch.active_runs.register_pending(
+        &flow_id,
+        Some("step_slash"),
+        Some(&sess.run_id),
+        rt_id,
+    );
+    let _ = orch.active_runs.attach_session(
+        &flow_id,
+        Some("step_slash"),
+        Some(&sess.run_id),
+        run_guard.token,
+        active_sess,
+    );
+
+    // 1. 先投递普通消息，验证测试夹具确实会命中 steer_turn（防假绿）
+    let normal_msg = zf_store::AgentMessageRecord {
+        message_id: "msg-normal-1".into(),
+        flow_id: flow_id.clone(),
+        from_run_id: None,
+        from_node_key: "human".into(),
+        to_run_id: sess.run_id.clone(),
+        to_node_key: "step_slash".into(),
+        to_vendor_session_id: Some("sid-live".into()),
+        kind: "message".into(),
+        output: None,
+        content: "请补充日志检查".into(),
+        metadata: serde_json::json!({}),
+        delivery_status: "pending".into(),
+        created_at: now.clone(),
+        delivered_at: None,
+    };
+    orch.spawn_deliver_agent_message(normal_msg, sess.clone(), None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if state.lock().unwrap().steered_turns.len() == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "普通消息必须命中 live steer 分支"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // 2. 再投递 /compact，并立即中断待唤醒队列使任务确定性收口为 skipped_interrupted，断言不得调用 steer_turn
+    let slash_msg = zf_store::AgentMessageRecord {
+        message_id: "msg-slash-1".into(),
+        flow_id: flow_id.clone(),
+        from_run_id: None,
+        from_node_key: "human".into(),
+        to_run_id: sess.run_id.clone(),
+        to_node_key: "step_slash".into(),
+        to_vendor_session_id: Some("sid-live".into()),
+        kind: "message".into(),
+        output: None,
+        content: "/compact".into(),
+        metadata: serde_json::json!({}),
+        delivery_status: "pending".into(),
+        created_at: now,
+        delivered_at: None,
+    };
+    orch.spawn_deliver_agent_message(slash_msg, sess, None);
+    // 给后台任务让出调度片完成分支判定；若误调 steer_turn，steered_turns 将变为 2
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    let steered = state.lock().unwrap().steered_turns.clone();
+    assert_eq!(steered.len(), 1, "spawn_deliver_agent_message 收到 /compact 时不得调用 steer_turn");
+    assert!(
+        !steered[0].1.contains("/compact"),
+        "唯一一次 steer 应为普通消息"
+    );
+
+    drop(run_guard);
+    let _ = event_tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent {
+        turn_id: "turn-1".into(),
+        summary: Some("ok".into()),
+        error: None,
+        interrupted: false,
+    }));
+    turn_handle.await.unwrap().unwrap();
+}
+
+#[path = "orchestrator_runtime_v3_review_tests.rs"]
+mod review_tests;

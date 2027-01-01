@@ -36,9 +36,9 @@ pub use service::{
     WorkspaceConfigInput,
 };
 pub use service_runtime_v3::{
-    FlowRuntimeOptionsResultDto, OptionChoiceDto, OptionConflictDto, OptionDescriptorDto,
-    OptionValueDto, PermissionModeDto, RuntimePermissionResolveDto, SubagentRunDto,
-    UpdateFlowRuntimeOptionsInput,
+    FlowRuntimeOptionsResultDto, ModelOptionPreferenceDto, OptionChoiceDto, OptionConflictDto,
+    OptionDescriptorDto, OptionValueDto, PermissionModeDto, RuntimePermissionResolveDto,
+    SubagentRunDto, UpdateFlowRuntimeOptionsInput,
 };
 pub use state::{NotifyEventDto, WorkbenchBackend, WorkbenchEvent};
 pub use terminal::{PtyOpenResultDto, PtyOutputEventDto};

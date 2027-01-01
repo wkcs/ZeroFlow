@@ -1,6 +1,7 @@
 //! ZeroFlow Tauri v2 桌面工作台宿主库（单窗口 `HostHub` 多主机架构）。
 
 pub mod commands;
+pub mod commands_runtime_v3;
 mod menu;
 #[cfg(target_os = "macos")]
 mod platform_macos;
@@ -375,6 +376,7 @@ pub fn run() {
             commands::chat_orchestrator,
             commands::interrupt_orchestrator,
             commands::update_flow_runtime_options,
+            commands_runtime_v3::list_model_option_preferences,
             commands::respond_runtime_permission,
             commands::list_subagent_runs,
             commands::get_subagent_transcript,

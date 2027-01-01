@@ -139,6 +139,7 @@ pub fn build_title_session_request(
         reasoning_effort_override: None,
         permission_mode_override: None,
         interaction_mode_override: None,
+        extra_options_override: Vec::new(),
         system_note: None,
     };
     (open_spec, turn_req)

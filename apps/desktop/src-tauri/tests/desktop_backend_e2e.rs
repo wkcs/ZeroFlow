@@ -1270,6 +1270,7 @@ nodes:
         session_reminders: &[],
         handoff: None,
         inject_plugin_mcp: false,
+        extra_options: Vec::new(),
     })
     .unwrap();
     assert!(prep
@@ -1899,5 +1900,216 @@ async fn desktop_backend_runtime_v3_options_permission_and_subagents_e2e() {
         "离线远端调用必须报错且绝不回退 local: {offline_err}"
     );
 
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn runtime_v3_phase2_extra_options_preferences_and_commands_updated_parity() {
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use zeroflow_desktop::state::HostHub;
+    use zf_workbench::protocol::{decode_wire_frame, encode_wire_frame, WireMessage};
+    use zf_workbench::server::serve_io;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app_data = dir.path().join("app_data");
+    let ws_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let state = Arc::new(DesktopAppState::boot(app_data, repo_root()).await.unwrap());
+    let ws = state
+        .svc_register_workspace("phase2-e2e", &ws_dir.display().to_string())
+        .unwrap();
+    let flow = state
+        .svc_start_plain_chat(&ws.id, None, None, None)
+        .await
+        .unwrap();
+    let hub = HostHub::new(Arc::clone(&state));
+
+    // 1. 本地 HostHub 写入 extra_options 并同步落库 model_option_preferences
+    let updated = hub
+        .call_host(
+            "local",
+            "update_flow_runtime_options",
+            serde_json::json!({
+                "flow_id": flow.flow_id,
+                "runtime_id": "codex",
+                "model_id": "gpt-5.4",
+                "reasoning_effort": "high",
+                "extra_options": [{ "id": "service_tier", "value": "fast" }]
+            }),
+        )
+        .await
+        .expect("本地 update_flow_runtime_options 应支持 extra_options");
+    assert_eq!(updated["extra_options"]["service_tier"], "fast");
+
+    let prefs = hub
+        .call_host(
+            "local",
+            "list_model_option_preferences",
+            serde_json::json!({ "runtime_id": "codex" }),
+        )
+        .await
+        .expect("本地 list_model_option_preferences 应成功");
+    let prefs_arr = prefs.as_array().unwrap();
+    assert_eq!(prefs_arr.len(), 1);
+    assert_eq!(prefs_arr[0]["canonical_model_id"], "gpt-5.4");
+    assert_eq!(prefs_arr[0]["extra_options"]["service_tier"], "fast");
+
+    // 2. 远端 SSH/WSL stdio JSON-RPC 往返验证读写与 zeroflow://commands-updated 事件透传
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let (client_read, mut client_write) = tokio::io::split(client_io);
+
+    let srv_backend = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        serve_io(srv_backend, server_read, server_write)
+            .await
+            .unwrap();
+    });
+
+    let mut reader = BufReader::new(client_read);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(matches!(
+        decode_wire_frame(&line).unwrap().unwrap(),
+        WireMessage::Ready { .. }
+    ));
+
+    // 通过远端线协议广播 zeroflow://commands-updated 并验证 aliases 与 insert_only 完整透传
+    state.emit_event(
+        "zeroflow://commands-updated",
+        serde_json::json!({
+            "flow_id": flow.flow_id,
+            "workspace_id": ws.id,
+            "runtime_id": "codex",
+            "commands": [{
+                "name": "review",
+                "description": "审查",
+                "argument_hint": null,
+                "kind": "command",
+                "source": "native",
+                "aliases": ["rv"],
+                "insert_only": true
+            }]
+        }),
+    );
+
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    match decode_wire_frame(&line).unwrap().unwrap() {
+        WireMessage::Event { event, payload } => {
+            assert_eq!(event, "zeroflow://commands-updated");
+            assert_eq!(payload["flow_id"], flow.flow_id);
+            assert_eq!(payload["workspace_id"], ws.id);
+            assert_eq!(payload["runtime_id"], "codex");
+            assert_eq!(payload["commands"][0]["aliases"][0], "rv");
+            assert_eq!(payload["commands"][0]["insert_only"], true);
+        }
+        other => panic!("预期远端透传 zeroflow://commands-updated，实际: {other:?}"),
+    }
+
+    // 通过远端线协议调用 list_model_option_preferences 与 update_flow_runtime_options
+    let req_prefs = encode_wire_frame(&WireMessage::Request {
+        id: 101,
+        method: "list_model_option_preferences".into(),
+        params: serde_json::json!({ "runtime_id": "codex" }),
+    })
+    .unwrap();
+    client_write.write_all(&req_prefs).await.unwrap();
+    client_write.flush().await.unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    match decode_wire_frame(&line).unwrap().unwrap() {
+        WireMessage::Response {
+            id: 101,
+            ok: true,
+            result: Some(val),
+            ..
+        } => {
+            assert_eq!(val.as_array().unwrap().len(), 1);
+            assert_eq!(val[0]["extra_options"]["service_tier"], "fast");
+        }
+        other => panic!("预期远端 list_model_option_preferences 成功返回，实际: {other:?}"),
+    }
+
+    // 通过远端线协议调用 update_flow_runtime_options 修改 reasoning_effort 与 extra_options，并回读校验偏好已更新
+    let req_update = encode_wire_frame(&WireMessage::Request {
+        id: 102,
+        method: "update_flow_runtime_options".into(),
+        params: serde_json::json!({
+            "flow_id": flow.flow_id,
+            "runtime_id": "codex",
+            "model_id": "gpt-5.4",
+            "reasoning_effort": "low",
+            "extra_options": [
+                { "id": "service_tier", "value": "standard" },
+                { "id": "verbosity", "value": "concise" }
+            ]
+        }),
+    })
+    .unwrap();
+    client_write.write_all(&req_update).await.unwrap();
+    client_write.flush().await.unwrap();
+    loop {
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        match decode_wire_frame(&line).unwrap().unwrap() {
+            WireMessage::Event { .. } => continue,
+            WireMessage::Response {
+                id: 102,
+                ok: true,
+                result: Some(val),
+                ..
+            } => {
+                assert_eq!(val["reasoning_effort"], "low");
+                assert_eq!(val["extra_options"]["service_tier"], "standard");
+                assert_eq!(val["extra_options"]["verbosity"], "concise");
+                break;
+            }
+            other => panic!("预期远端 update_flow_runtime_options 成功返回，实际: {other:?}"),
+        }
+    }
+
+    let req_prefs_after = encode_wire_frame(&WireMessage::Request {
+        id: 103,
+        method: "list_model_option_preferences".into(),
+        params: serde_json::json!({ "runtime_id": "codex" }),
+    })
+    .unwrap();
+    client_write.write_all(&req_prefs_after).await.unwrap();
+    client_write.flush().await.unwrap();
+    loop {
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        match decode_wire_frame(&line).unwrap().unwrap() {
+            WireMessage::Event { .. } => continue,
+            WireMessage::Response {
+                id: 103,
+                ok: true,
+                result: Some(val),
+                ..
+            } => {
+                let arr = val.as_array().unwrap();
+                assert_eq!(arr.len(), 1);
+                assert_eq!(arr[0]["canonical_model_id"], "gpt-5.4");
+                assert_eq!(arr[0]["reasoning_effort"], "low");
+                assert_eq!(arr[0]["extra_options"]["service_tier"], "standard");
+                assert_eq!(arr[0]["extra_options"]["verbosity"], "concise");
+                break;
+            }
+            other => panic!("预期远端 list_model_option_preferences 返回更新后偏好，实际: {other:?}"),
+        }
+    }
+
+    let req_shutdown = encode_wire_frame(&WireMessage::Request {
+        id: 104,
+        method: "shutdown".into(),
+        params: serde_json::json!({}),
+    })
+    .unwrap();
+    client_write.write_all(&req_shutdown).await.unwrap();
+    client_write.flush().await.unwrap();
+    srv_task.await.unwrap();
     hub.shutdown().await;
 }

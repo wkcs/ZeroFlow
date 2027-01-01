@@ -4,18 +4,17 @@
   "cssHex": {},
   "cssFontLt11": {},
   "rustRawCommand": {
-    "crates/zf-orchestrator/src/orchestrator.rs": 2,
     "plugins/zf-market-git/src/lib.rs": 1
   },
   "fileSize": {
     "apps/desktop/src-tauri/src/commands.rs": 4699,
-    "apps/desktop/src/App.tsx": 3391,
+    "apps/desktop/src/App.tsx": 3364,
     "apps/desktop/src/components/flow/FlowTopologyGraph.tsx": 3079,
-    "apps/desktop/src/preview/mockBackend.ts": 8125,
+    "apps/desktop/src/preview/mockBackend.ts": 8090,
     "apps/desktop/src/styles/layout.css": 15036,
     "apps/desktop/src/styles/primitives.css": 2935,
-    "apps/desktop/src/types.ts": 2649,
-    "apps/desktop/src/views/FlowDetailView.tsx": 2986,
+    "apps/desktop/src/types.ts": 2639,
+    "apps/desktop/src/views/FlowDetailView.tsx": 2982,
     "apps/desktop/src/views/WorkflowStudioView.tsx": 4332,
     "crates/zf-cli/src/bot_cli.rs": 2802,
     "crates/zf-cli/src/main.rs": 4807,
@@ -26,13 +25,13 @@
     "crates/zf-host/src/bundle.rs": 3259,
     "crates/zf-host/src/extension_hub.rs": 2545,
     "crates/zf-host/src/zpf_host.rs": 6790,
-    "crates/zf-orchestrator/src/orchestrator.rs": 15057,
+    "crates/zf-orchestrator/src/orchestrator.rs": 15053,
     "crates/zf-orchestrator/src/session_handoff.rs": 2853,
-    "crates/zf-runtime-kit/src/acp.rs": 4084,
-    "crates/zf-store/src/store.rs": 5313,
+    "crates/zf-runtime-kit/src/acp.rs": 3971,
+    "crates/zf-store/src/store.rs": 5300,
     "crates/zf-vault/src/vault.rs": 3692,
     "crates/zf-workbench/src/copilot.rs": 5168,
-    "crates/zf-workbench/src/service.rs": 12955,
+    "crates/zf-workbench/src/service.rs": 12916,
     "crates/zf-workbench/src/worktree.rs": 3733
   }
 }

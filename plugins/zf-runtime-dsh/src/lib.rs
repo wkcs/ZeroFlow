@@ -1,16 +1,20 @@
 //! DeepSeek Harness (`dsh`) CLI Runtime 适配器（`dsh --profile acp` v3 长驻热会话 + 受管 Hook Patch）。
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zf_contracts::zeroflow_runtime::adapter::{self, Adapter, AdapterServer, AgentSession};
 use zf_contracts::zeroflow_runtime::types::{
-    EnvPair, HookCapabilities, RuntimeCapability, RuntimeInfo, SessionOpenSpec, SkillDeliveryMode,
-    SlashCommandDescriptor, SteeringMode, TransportMode,
+    AuthState, AuthStatus, EnvPair, HookCapabilities, RuntimeCapability, RuntimeInfo,
+    SessionOpenSpec, SkillDeliveryMode, SlashCommandDescriptor, SteeringMode, TransportMode,
 };
-use zf_runtime_kit::acp::probe_acp_catalog;
+use zf_runtime_kit::acp::{probe_acp_catalog_with_cwd, probe_acp_commands};
 use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
 use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
+use zf_runtime_kit::auth_probe::{
+    inspect_json_credentials, lookup_env_override, resolve_env_home, JsonCredentialPresence,
+};
+use zf_runtime_kit::command_scan::{merge_slash_commands, scan_markdown_commands, CommandScanRoot};
 use zf_runtime_kit::materialize::render_command_hooks_json;
 use zf_runtime_kit::proc::{find_binary_with_extra_dirs, read_cli_version_raw};
 use zpf_codec::WitResult;
@@ -149,6 +153,100 @@ fn dedup_env_pairs(pairs: &[EnvPair]) -> Vec<(String, String)> {
     out
 }
 
+fn resolve_dsh_home_from_env(env: &[EnvPair]) -> Option<PathBuf> {
+    if let Some(v) = lookup_env_override(env, "DSH_HOME") {
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    resolve_env_home(env).map(|h| h.join(".dsh"))
+}
+
+/// 只读探测 DeepSeek Harness 认证状态：基于共享白名单判定，无法离线确认时诚实返回 `Unknown`。
+fn resolve_dsh_auth_status(online: bool, env: &[EnvPair]) -> AuthStatus {
+    const LOGIN_HINT: &str = "dsh login";
+    if !online {
+        return AuthStatus {
+            state: AuthState::Unauthenticated,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some(LOGIN_HINT.into()),
+        };
+    }
+    for (env_key, label) in [
+        ("DEEPSEEK_API_KEY", "deepseek"),
+        ("DSH_API_KEY", "dsh"),
+        ("OPENAI_API_KEY", "openai"),
+        ("ANTHROPIC_API_KEY", "anthropic"),
+    ] {
+        if lookup_env_override(env, env_key).is_some_and(|v| !v.is_empty()) {
+            return AuthStatus {
+                state: AuthState::Authenticated,
+                account_label: Some(label.into()),
+                auth_method: Some("env_api_key".into()),
+                login_hint: None,
+            };
+        }
+    }
+    let mut saw_empty_json = false;
+    if let Some(dsh_home) = resolve_dsh_home_from_env(env) {
+        for file_name in ["auth.json", "credentials.json"] {
+            let Ok(raw) = std::fs::read_to_string(dsh_home.join(file_name)) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                saw_empty_json = true;
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            match inspect_json_credentials(&val) {
+                JsonCredentialPresence::HasCredential => {
+                    return AuthStatus {
+                        state: AuthState::Authenticated,
+                        account_label: None,
+                        auth_method: Some("auth_file".into()),
+                        login_hint: None,
+                    };
+                }
+                JsonCredentialPresence::ExplicitlyEmpty => saw_empty_json = true,
+                JsonCredentialPresence::UnknownStructure => {}
+            }
+        }
+    }
+    if saw_empty_json {
+        AuthStatus {
+            state: AuthState::Unauthenticated,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some(LOGIN_HINT.into()),
+        }
+    } else {
+        AuthStatus {
+            state: AuthState::Unknown,
+            account_label: None,
+            auth_method: None,
+            login_hint: Some(LOGIN_HINT.into()),
+        }
+    }
+}
+
+fn scan_dsh_local_commands(cwd: Option<&str>, env: &[EnvPair]) -> Vec<SlashCommandDescriptor> {
+    let mut roots = Vec::new();
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        roots.push(CommandScanRoot::project(
+            Path::new(dir).join(".dsh").join("commands"),
+            "project",
+        ));
+    }
+    if let Some(dsh_home) = resolve_dsh_home_from_env(env) {
+        roots.push(CommandScanRoot::user(dsh_home.join("commands"), "user"));
+    }
+    scan_markdown_commands(&roots)
+}
+
 /// 构造 `dsh --profile acp` 启动参数（忽略冲突的 `--profile` 覆盖）。
 pub fn build_dsh_acp_args(extra_args: &[String]) -> Vec<String> {
     let mut args = vec!["--profile".to_string(), "acp".to_string()];
@@ -194,9 +292,11 @@ impl Adapter for DshRuntimeImpl {
             &env_pairs,
             &dsh_extra_bin_dirs(),
         );
+        let probe_started = Instant::now();
+        let total_budget = Duration::from_secs(6);
         let cli_version = match bin.as_deref() {
             Some(b) => {
-                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
+                read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(2)).await
             }
             None => None,
         };
@@ -205,9 +305,23 @@ impl Adapter for DshRuntimeImpl {
         let (models, supports_effort, native_modes, native_default, supports_steering, slash_commands) =
             if online {
                 let b = bin.as_deref().unwrap();
-                match probe_acp_catalog(b, &["--profile", "acp"], &env_pairs, Duration::from_secs(10))
+                let acp_timeout = total_budget
+                    .saturating_sub(probe_started.elapsed())
+                    .min(Duration::from_secs(4));
+                let acp_cat = if acp_timeout >= Duration::from_millis(200) {
+                    probe_acp_catalog_with_cwd(
+                        b,
+                        &["--profile", "acp"],
+                        &env_pairs,
+                        acp_timeout,
+                        None,
+                        true,
+                    )
                     .await
-                {
+                } else {
+                    None
+                };
+                let (models, eff, modes, def_mode, steering, acp_cmds) = match acp_cat {
                     Some(cat) => (
                         cat.models,
                         cat.supports_reasoning_effort,
@@ -217,13 +331,23 @@ impl Adapter for DshRuntimeImpl {
                         cat.slash_commands,
                     ),
                     None => (Vec::new(), false, Vec::new(), None, false, Vec::new()),
-                }
+                };
+                let local_cmds = scan_dsh_local_commands(None, &env);
+                (
+                    models,
+                    eff,
+                    modes,
+                    def_mode,
+                    steering,
+                    merge_slash_commands(acp_cmds, local_cmds),
+                )
             } else {
                 (Vec::new(), false, Vec::new(), None, false, Vec::new())
             };
 
         let (permission_modes, default_permission_mode) =
             resolve_acp_permission_modes_with_fallback(native_modes, native_default, &[]);
+        let auth = resolve_dsh_auth_status(online, &env);
 
         Ok(RuntimeInfo {
             id: "dsh".into(),
@@ -231,8 +355,7 @@ impl Adapter for DshRuntimeImpl {
             cli_version,
             binary_path: bin.map(|p| p.display().to_string()),
             online,
-            authenticated: online,
-            account_label: None,
+            auth,
             status_message: Some(if online {
                 format!("在线就绪（ACP）· 已发现 {} 个模型", models.len())
             } else {
@@ -248,11 +371,37 @@ impl Adapter for DshRuntimeImpl {
 
     async fn probe_commands(
         &self,
-        _cwd: Option<String>,
-        _binary_path: Option<String>,
-        _env: Vec<EnvPair>,
+        cwd: Option<String>,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
     ) -> Result<Vec<SlashCommandDescriptor>> {
-        Ok(Vec::new())
+        let env_pairs = dedup_env_pairs(&env);
+        let local_cmds = scan_dsh_local_commands(cwd.as_deref(), &env);
+        let bin = find_binary_with_extra_dirs(
+            binary_path.as_deref(),
+            DSH_BIN_CANDIDATES,
+            &env_pairs,
+            &dsh_extra_bin_dirs(),
+        );
+        let acp_cmds = match bin.as_deref() {
+            Some(b) => {
+                let cwd_path = cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(Path::new);
+                probe_acp_commands(
+                    b,
+                    &["--profile", "acp"],
+                    cwd_path,
+                    &env_pairs,
+                    Duration::from_secs(6),
+                )
+                .await
+            }
+            None => Vec::new(),
+        };
+        Ok(merge_slash_commands(acp_cmds, local_cmds))
     }
 
     async fn open_session(&self, spec: SessionOpenSpec) -> Result<WitResult<AgentSession, String>> {
@@ -506,6 +655,7 @@ for line in sys.stdin:
             reasoning_effort_override: None,
             permission_mode_override: None,
             interaction_mode_override: None,
+            extra_options_override: Vec::new(),
             system_note: None,
         };
         let mut fixture = ContractFixture::new(
@@ -515,6 +665,7 @@ for line in sys.stdin:
             OptionPatch {
                 model: None,
                 reasoning_effort: None,
+                clear_reasoning_effort: false,
                 permission_mode: Some("code".into()),
                 interaction_mode: None,
                 extra_options: vec![],
@@ -530,5 +681,122 @@ for line in sys.stdin:
         run_adapter_contract_suite(&adapter, fixture)
             .await
             .expect("dsh 插件必须通过全部 5 项标准契约测试");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dsh_probe_commands_uses_acp_and_local_markdown() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("proj");
+        let dsh_home = tmp.path().join("dsh-home");
+        std::fs::create_dir_all(cwd.join(".dsh/commands")).unwrap();
+        std::fs::create_dir_all(&dsh_home).unwrap();
+        std::fs::write(
+            cwd.join(".dsh/commands/local-d.md"),
+            "---\ndescription: Local dsh cmd\n---\nRun d\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cwd.join(".dsh/commands/fix.md"),
+            "---\ndescription: Local fix template\n---\nFix {{issue}}\n",
+        )
+        .unwrap();
+
+        let fake_dsh = tmp.path().join("dsh-cmds");
+        std::fs::write(
+            &fake_dsh,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "method":"session/update",
+            "params":{
+                "sessionId":"d-cmd-1",
+                "update":{
+                    "sessionUpdate":"available_commands_update",
+                    "availableCommands":[
+                        {"name":"fix","description":"Native fix"},
+                        {"name":"mcp:ds:ask","description":"DS MCP prompt"}
+                    ]
+                }
+            }
+        }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"d-cmd-1"}}), flush=True)
+    elif method in ("session/close", "session/delete"):
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cmds = DshRuntimeImpl
+            .probe_commands(
+                Some(cwd.display().to_string()),
+                Some(fake_dsh.display().to_string()),
+                vec![EnvPair { key: "DSH_HOME".into(), value: dsh_home.display().to_string() }],
+            )
+            .await
+            .unwrap();
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"fix"), "应包含 ACP fix 命令: {names:?}");
+        assert!(names.contains(&"local-d"), "应包含本地 .dsh/commands 命令: {names:?}");
+        assert!(!cmds.iter().find(|c| c.name == "fix").unwrap().insert_only);
+        assert_eq!(cmds.iter().find(|c| c.name == "mcp:ds:ask").unwrap().kind, "mcp_prompt");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dsh_auth_status_reports_honest_three_states() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dsh_home = tmp.path().join("dsh-home");
+        std::fs::create_dir_all(&dsh_home).unwrap();
+        let fake_dsh = tmp.path().join("dsh-auth");
+        std::fs::write(
+            &fake_dsh,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'dsh 1.0.0'; exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let base_env = |ds_key: &str| {
+            vec![
+                EnvPair { key: "DSH_HOME".into(), value: dsh_home.display().to_string() },
+                EnvPair { key: "DEEPSEEK_API_KEY".into(), value: ds_key.into() },
+                EnvPair { key: "DSH_API_KEY".into(), value: String::new() },
+                EnvPair { key: "OPENAI_API_KEY".into(), value: String::new() },
+                EnvPair { key: "ANTHROPIC_API_KEY".into(), value: String::new() },
+            ]
+        };
+
+        let unknown = DshRuntimeImpl
+            .probe_with_config(Some(fake_dsh.display().to_string()), base_env(""))
+            .await
+            .unwrap();
+        assert_eq!(unknown.auth.state, AuthState::Unknown);
+
+        let authed = DshRuntimeImpl
+            .probe_with_config(Some(fake_dsh.display().to_string()), base_env("ds-secret"))
+            .await
+            .unwrap();
+        assert_eq!(authed.auth.state, AuthState::Authenticated);
+
+        std::fs::write(dsh_home.join("auth.json"), "{}").unwrap();
+        let unauth = DshRuntimeImpl
+            .probe_with_config(Some(fake_dsh.display().to_string()), base_env(""))
+            .await
+            .unwrap();
+        assert_eq!(unauth.auth.state, AuthState::Unauthenticated);
     }
 }
