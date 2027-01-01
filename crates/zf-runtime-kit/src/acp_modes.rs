@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
 use zf_contracts::zeroflow_runtime::types::{
-    OptionChoice, OptionDescriptor, OptionKind, OptionRole, PermissionEnforcement,
-    PermissionModeDescriptor, PermissionReply, PermissionReplyDecision, PermissionRequestEvent,
-    ToolPolicySpec,
+    ModelDescriptor, OptionChoice, OptionDescriptor, OptionKind, OptionRole,
+    PermissionEnforcement, PermissionModeDescriptor, PermissionReply, PermissionReplyDecision,
+    PermissionRequestEvent, ToolPolicySpec,
 };
 
 use crate::acp::{extract_acp_shell_command, is_file_write_tool_call, is_shell_tool_call};
@@ -487,10 +487,10 @@ pub fn extract_acp_options_from_config(result: &Value) -> Vec<OptionDescriptor> 
             continue;
         }
         let role = match cat {
-            "thought_level" => OptionRole::Reasoning,
+            "thought_level" | "effort" | "reasoning" => OptionRole::Reasoning,
             "mode" => OptionRole::Mode,
             "speed" => OptionRole::Speed,
-            _ if id == "effort" => OptionRole::Reasoning,
+            _ if matches!(id, "effort" | "reasoning" | "thought_level") => OptionRole::Reasoning,
             _ if id == "mode" => OptionRole::Mode,
             _ => OptionRole::Other,
         };
@@ -528,6 +528,256 @@ pub fn extract_acp_options_from_config(result: &Value) -> Vec<OptionDescriptor> 
         });
     }
     out
+}
+
+/// 从 ACP 模型条目提取上下文窗口大小（兼容驼峰、下划线及 `_meta` 多种字段路径）。
+pub fn extract_context_window(item: &Value) -> u32 {
+    item.get("contextWindow")
+        .or_else(|| item.get("context_window"))
+        .or_else(|| item.get("maxContextTokens"))
+        .or_else(|| item.get("max_context_tokens"))
+        .or_else(|| item.pointer("/_meta/totalContextTokens"))
+        .or_else(|| item.pointer("/_meta/contextWindow"))
+        .or_else(|| item.pointer("/_meta/context_window"))
+        .or_else(|| item.pointer("/_meta/maxContextTokens"))
+        .or_else(|| item.pointer("/_meta/max_context_tokens"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+/// 从 ACP `configOptions` 提取可挂载至 `ModelDescriptor.options` 的扩展选项
+/// （排除 `model`、`mode` 与 `thought_level|effort|reasoning` 主控项）。
+pub(crate) fn extract_model_extra_options_from_config(result: &Value) -> Vec<OptionDescriptor> {
+    extract_acp_options_from_config(result)
+        .into_iter()
+        .filter(|opt| {
+            if opt.id == "model"
+                || matches!(opt.role, OptionRole::Mode | OptionRole::Reasoning)
+            {
+                return false;
+            }
+            match opt.kind {
+                OptionKind::Boolean => true,
+                OptionKind::Select => !opt.choices.is_empty(),
+            }
+        })
+        .collect()
+}
+
+/// 递归收集 ACP `configOptions[].options`（兼容扁平数组与按供应商分组的嵌套 `options`）。
+fn collect_acp_config_model_options(
+    items: &[Value],
+    current_value: Option<&str>,
+    default_effort: Option<&str>,
+    supported_efforts: &[String],
+    out: &mut Vec<ModelDescriptor>,
+) {
+    for item in items {
+        if let Some(nested) = item.get("options").and_then(Value::as_array) {
+            collect_acp_config_model_options(
+                nested,
+                current_value,
+                default_effort,
+                supported_efforts,
+                out,
+            );
+            continue;
+        }
+        let Some(id) = item
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if out.iter().any(|existing| existing.id == id) {
+            continue;
+        }
+        let display_name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        out.push(ModelDescriptor {
+            id: id.to_string(),
+            display_name,
+            context_window: extract_context_window(item),
+            description,
+            is_default: current_value == Some(id),
+            default_reasoning_effort: default_effort.map(ToString::to_string),
+            supported_reasoning_efforts: supported_efforts.to_vec(),
+            options: Vec::new(),
+        });
+    }
+}
+
+/// 从 ACP `initialize` 或 `session/new` 响应中的 `availableModels` 块解析模型列表。
+pub(crate) fn parse_acp_available_models_block(block: &Value) -> Vec<ModelDescriptor> {
+    let current_id = block
+        .get("currentModelId")
+        .or_else(|| block.get("current_model_id"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let Some(arr) = block
+        .get("availableModels")
+        .or_else(|| block.get("available_models"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(id) = item
+            .get("modelId")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if out.iter().any(|existing: &ModelDescriptor| existing.id == id) {
+            continue;
+        }
+        let display_name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let context_window = extract_context_window(item);
+        let default_reasoning_effort = item
+            .pointer("/_meta/reasoningEffort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let mut supported_reasoning_efforts = Vec::new();
+        if let Some(eff_arr) = item
+            .pointer("/_meta/reasoningEfforts")
+            .and_then(Value::as_array)
+        {
+            for eff in eff_arr {
+                let val = eff
+                    .get("value")
+                    .or_else(|| eff.get("id"))
+                    .and_then(Value::as_str)
+                    .or_else(|| eff.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(v) = val {
+                    if !supported_reasoning_efforts.iter().any(|e| e == v) {
+                        supported_reasoning_efforts.push(v.to_string());
+                    }
+                }
+            }
+        }
+        out.push(ModelDescriptor {
+            id: id.to_string(),
+            display_name,
+            context_window,
+            description,
+            is_default: current_id == Some(id),
+            default_reasoning_effort,
+            supported_reasoning_efforts,
+            options: Vec::new(),
+        });
+    }
+    out
+}
+
+/// 从 ACP `session/new` 响应的 `configOptions` 解析模型列表与思考等级。
+pub(crate) fn parse_acp_config_options_catalog(result: &Value) -> (Vec<ModelDescriptor>, bool) {
+    let Some(cfg_opts) = result.get("configOptions").and_then(Value::as_array) else {
+        return (Vec::new(), false);
+    };
+    let (default_effort, supported_efforts) = cfg_opts
+        .iter()
+        .find(|o| {
+            matches!(
+                o.get("category").and_then(Value::as_str),
+                Some("thought_level" | "effort" | "reasoning")
+            )
+        })
+        .or_else(|| {
+            cfg_opts.iter().find(|o| {
+                matches!(
+                    o.get("id").and_then(Value::as_str),
+                    Some("effort" | "reasoning" | "thought_level")
+                )
+            })
+        })
+        .map(|effort_opt| {
+            let def = effort_opt
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let mut vals = Vec::new();
+            if let Some(arr) = effort_opt.get("options").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(v) = item
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !vals.iter().any(|e| e == v) {
+                            vals.push(v.to_string());
+                        }
+                    }
+                }
+            }
+            (def, vals)
+        })
+        .unwrap_or((None, Vec::new()));
+
+    let Some(model_opt) = cfg_opts
+        .iter()
+        .find(|o| o.get("category").and_then(Value::as_str) == Some("model"))
+        .or_else(|| {
+            cfg_opts
+                .iter()
+                .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))
+        })
+    else {
+        return (Vec::new(), !supported_efforts.is_empty());
+    };
+    let current_val = model_opt
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(options) = model_opt.get("options").and_then(Value::as_array) else {
+        return (Vec::new(), !supported_efforts.is_empty());
+    };
+    let mut models = Vec::new();
+    collect_acp_config_model_options(
+        options,
+        current_val,
+        default_effort.as_deref(),
+        &supported_efforts,
+        &mut models,
+    );
+    (models, !supported_efforts.is_empty())
 }
 
 /// 将 ACP `session/request_permission` 参数解析为标准 `PermissionRequestEvent`。

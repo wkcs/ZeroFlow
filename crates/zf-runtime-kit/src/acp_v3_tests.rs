@@ -1874,3 +1874,466 @@ for line in sys.stdin:
         let _ = sess.close(InvokeOpts::default()).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn acp_v3_probe_catalog_with_cwd_collects_commands_extra_options_and_context_window() {
+    #[cfg(unix)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let log_path = tmp.path().join("probe-log.jsonl");
+        let fake_acp = tmp.path().join("fake-acp-probe");
+
+        write_executable(
+            &fake_acp,
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = {log_path:?}
+
+def record(obj):
+    with open(log_path, "a") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {{}})
+    if method == "initialize":
+        record({{"event": "init", "disable_hooks": os.environ.get("ZEROFLOW_DISABLE_USER_HOOKS")}})
+        send({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"version": "3.1.0"}},
+                "agentCapabilities": {{"sessionCapabilities": {{"delete": {{}}}}}},
+                "_meta": {{
+                    "modelState": {{
+                        "currentModelId": "m-alpha",
+                        "availableModels": [
+                            {{
+                                "modelId": "m-alpha",
+                                "name": "Alpha",
+                                "max_context_tokens": 256000
+                            }},
+                            {{
+                                "modelId": "m-beta",
+                                "name": "Beta",
+                                "_meta": {{"contextWindow": 512000}}
+                            }}
+                        ]
+                    }}
+                }},
+                "modes": {{
+                    "currentModeId": "default",
+                    "availableModes": [{{"id": "default", "name": "Default"}}]
+                }}
+            }}
+        }})
+    elif method == "session/new":
+        record({{"event": "session/new", "params": params}})
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "p-1",
+                "update": {{
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        {{
+                            "name": "review",
+                            "description": "Review code",
+                            "aliases": ["rv"],
+                            "input": {{"hint": "{{{{target}}}}"}}
+                        }},
+                        {{
+                            "name": "mcp:github:pr",
+                            "description": "Inspect PR",
+                            "source": "mcp"
+                        }}
+                    ]
+                }}
+            }}
+        }})
+        send({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "sessionId": "p-1",
+                "configOptions": [
+                    {{"id": "model", "category": "model", "currentValue": "m-alpha", "options": [{{"value": "m-alpha", "name": "Alpha"}}]}},
+                    {{"id": "mode", "category": "mode", "currentValue": "default", "options": [{{"value": "default", "name": "Default"}}]}},
+                    {{"id": "effort", "category": "thought_level", "currentValue": "medium", "options": [{{"value": "medium", "name": "Medium"}}]}},
+                    {{
+                        "id": "service_tier",
+                        "category": "speed",
+                        "name": "Speed",
+                        "currentValue": "standard",
+                        "options": [
+                            {{"value": "standard", "name": "Standard"}},
+                            {{"value": "fast", "name": "Fast"}}
+                        ]
+                    }},
+                    {{
+                        "id": "fast_mode",
+                        "type": "boolean",
+                        "name": "Fast Mode",
+                        "currentValue": "false"
+                    }}
+                ]
+            }}
+        }})
+    elif method == "session/delete":
+        record({{"event": "session/delete", "params": params}})
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+"#,
+                log_path = log_path.display().to_string()
+            ),
+        );
+
+        let cat = probe_acp_catalog_with_cwd(
+            &fake_acp,
+            &[],
+            &[],
+            Duration::from_secs(5),
+            Some(&ws),
+            true,
+        )
+        .await
+        .expect("probe_acp_catalog_with_cwd 应成功");
+
+        assert_eq!(cat.models.len(), 2);
+        assert_eq!(cat.models[0].context_window, 256_000);
+        assert_eq!(cat.models[1].context_window, 512_000);
+        assert!(cat.supports_reasoning_effort);
+        let opt_ids: Vec<&str> = cat.models[0]
+            .options
+            .iter()
+            .map(|o| o.id.as_str())
+            .collect();
+        assert_eq!(opt_ids, vec!["service_tier", "fast_mode"]);
+        assert_eq!(
+            cat.models[0].options[0].role,
+            zf_contracts::zeroflow_runtime::types::OptionRole::Speed
+        );
+
+        let review = cat
+            .slash_commands
+            .iter()
+            .find(|c| c.name == "review")
+            .expect("应采集到 review 命令");
+        assert_eq!(review.kind, "command");
+        assert_eq!(review.aliases, vec!["rv"]);
+        assert!(review.insert_only);
+
+        let mcp_cmd = cat
+            .slash_commands
+            .iter()
+            .find(|c| c.name == "mcp:github:pr")
+            .expect("应采集到 mcp:github:pr");
+        assert_eq!(mcp_cmd.kind, "mcp_prompt");
+
+        let logs: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let new_log = logs
+            .iter()
+            .find(|e| e["event"] == "session/new")
+            .expect("即使 initialize 已有模型和权限，collect_commands=true 仍应进入 session/new");
+        assert_eq!(new_log["params"]["cwd"], ws.display().to_string());
+        assert_eq!(new_log["params"]["mcpServers"], json!([]));
+        assert!(logs.iter().any(|e| e["event"] == "session/delete"));
+        assert!(logs
+            .iter()
+            .any(|e| e["event"] == "init" && e["disable_hooks"] == "1"));
+
+        // 二次 probe_acp_commands 应命中磁盘指纹缓存，不重复冷启 session/new。
+        let cmds_1 = probe_acp_commands(
+            &fake_acp,
+            &[],
+            Some(&ws),
+            &[],
+            Duration::from_secs(5),
+        )
+        .await;
+        let new_count_after_first = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("\"session/new\""))
+            .count();
+        let cmds_2 = probe_acp_commands(
+            &fake_acp,
+            &[],
+            Some(&ws),
+            &[],
+            Duration::from_secs(5),
+        )
+        .await;
+        let new_count_after_second = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("\"session/new\""))
+            .count();
+        assert_eq!(cmds_1.len(), 2);
+        assert_eq!(cmds_2.len(), 2);
+        assert_eq!(new_count_after_first, new_count_after_second);
+
+        // extract_context_window 兼容全部 6 种字段路径。
+        assert_eq!(extract_context_window(&json!({"contextWindow": 100})), 100);
+        assert_eq!(extract_context_window(&json!({"context_window": 200})), 200);
+        assert_eq!(extract_context_window(&json!({"maxContextTokens": 300})), 300);
+        assert_eq!(extract_context_window(&json!({"max_context_tokens": 400})), 400);
+        assert_eq!(
+            extract_context_window(&json!({"_meta": {"totalContextTokens": 500}})),
+            500
+        );
+        assert_eq!(
+            extract_context_window(&json!({"_meta": {"contextWindow": 600}})),
+            600
+        );
+    }
+}
+
+#[tokio::test]
+async fn acp_v3_clear_reasoning_effort_and_extra_options_override_ordering() {
+    #[cfg(unix)]
+    {
+        use crate::acp_v3::{AcpWarmConfig, AcpWarmSession};
+        use zf_contracts::zeroflow_runtime::adapter::AgentSession;
+        use zf_contracts::zeroflow_runtime::types::{
+            InteractionMode, OptionPatch, OptionUpdateOutcome, OptionValue, TurnRequest,
+        };
+        use zpf_sdk::InvokeOpts;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_acp = tmp.path().join("fake-acp-effort-reset");
+        let rpc_log = tmp.path().join("rpc-order.jsonl");
+
+        write_executable(
+            &fake_acp,
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = {log_path:?}
+allow_default = os.environ.get("ALLOW_EFFORT_DEFAULT") == "1"
+effort = "medium"
+speed = "standard"
+
+def record(method, params):
+    with open(log_path, "a") as f:
+        f.write(json.dumps({{"method": method, "params": params}}) + "\n")
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+def cfg_opts():
+    opts = [{{"value": "low", "name": "Low"}}, {{"value": "medium", "name": "Medium"}}, {{"value": "high", "name": "High"}}]
+    if allow_default:
+        opts.insert(0, {{"value": "default", "name": "Default"}})
+    return [
+        {{"id": "effort", "category": "thought_level", "currentValue": effort, "options": opts}},
+        {{"id": "service_tier", "category": "speed", "currentValue": speed, "options": [{{"value": "standard", "name": "Standard"}}, {{"value": "fast", "name": "Fast"}}]}},
+    ]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {{}})
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "er-1", "configOptions": cfg_opts()}}}})
+    elif method == "session/set_config_option":
+        record(method, params)
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "effort":
+            if val is None and not allow_default:
+                send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32602, "message": "null unsupported"}}}})
+                continue
+            effort = val or "default"
+        elif cid == "service_tier":
+            speed = val
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"configOptions": cfg_opts()}}}})
+    elif method == "session/prompt":
+        record(method, params)
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+                log_path = rpc_log.display().to_string()
+            ),
+        );
+
+        let make_cfg = |allow_default: bool| AcpWarmConfig {
+            binary: fake_acp.clone(),
+            args: vec![],
+            cwd: tmp.path().to_path_buf(),
+            env: if allow_default {
+                vec![("ALLOW_EFFORT_DEFAULT".into(), "1".into())]
+            } else {
+                vec![]
+            },
+            runtime_name: "test-effort-reset".into(),
+            mcp_servers: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+            model: None,
+            reasoning_effort: Some("high".into()),
+            permission_mode: None,
+            interaction_mode: InteractionMode::Default,
+            extra_options: vec![],
+            system_prompt: None,
+            prepend_system_prompt_on_first_turn: false,
+            around_session_open: None,
+            launch_only_modes: vec![],
+            launched_with_restart_only_mode: None,
+            effort_requires_restart_if_unsupported_live: true,
+            resource_guard: None,
+        };
+
+        // 1. 支持默认档时 clear_reasoning_effort=true 实时重置并返回 AppliedLive。
+        let sess_live = AgentSession::local(AcpWarmSession::open(make_cfg(true)).await.unwrap());
+        let outcome = match sess_live
+            .update_options(
+                OptionPatch {
+                    model: None,
+                    reasoning_effort: None,
+                    clear_reasoning_effort: true,
+                    permission_mode: None,
+                    interaction_mode: None,
+                    extra_options: vec![OptionValue {
+                        id: "__zf_speed".into(),
+                        value: "true".into(),
+                    }],
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap()
+        {
+            zpf_codec::WitResult::Ok(v) => v,
+            zpf_codec::WitResult::Err(e) => panic!("update_options 失败: {e}"),
+        };
+        assert_eq!(outcome, OptionUpdateOutcome::AppliedLive);
+
+        // 2. start_turn 透传 extra_options_override 时须剥离 __zf_* 并在 session/prompt 前原子下发。
+        let mut rx = sess_live.events(InvokeOpts::default()).await.unwrap();
+        let tid = match sess_live
+            .start_turn(
+                TurnRequest {
+                    prompt: "go".into(),
+                    attachments: vec![],
+                    model_override: None,
+                    reasoning_effort_override: None,
+                    permission_mode_override: None,
+                    interaction_mode_override: None,
+                    extra_options_override: vec![
+                        OptionValue {
+                            id: "__zf_context_tier".into(),
+                            value: "1m".into(),
+                        },
+                        OptionValue {
+                            id: "service_tier".into(),
+                            value: "fast".into(),
+                        },
+                    ],
+                    system_note: None,
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap()
+        {
+            zpf_codec::WitResult::Ok(v) => v,
+            zpf_codec::WitResult::Err(e) => panic!("start_turn 失败: {e}"),
+        };
+        while let Some(Ok(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+        {
+            if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == tid) {
+                break;
+            }
+        }
+        let _ = sess_live.close(InvokeOpts::default()).await.unwrap();
+
+        let logs: Vec<Value> = std::fs::read_to_string(&rpc_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            !logs.iter().any(|e| {
+                e["method"] == "session/set_config_option"
+                    && e["params"]["configId"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("__zf_"))
+            }),
+            "合成选项 __zf_* 严禁下发给 ACP 服务端"
+        );
+        assert!(logs.iter().any(|e| {
+            e["method"] == "session/set_config_option"
+                && e["params"]["configId"] == "effort"
+                && e["params"]["value"] == "default"
+        }));
+        let speed_pos = logs
+            .iter()
+            .position(|e| {
+                e["method"] == "session/set_config_option"
+                    && e["params"]["configId"] == "service_tier"
+                    && e["params"]["value"] == "fast"
+            })
+            .expect("必须在 session/prompt 前设置 service_tier=fast");
+        let prompt_pos = logs
+            .iter()
+            .position(|e| e["method"] == "session/prompt")
+            .expect("必须发送 session/prompt");
+        assert!(speed_pos < prompt_pos);
+
+        // 3. 不支持重置时 clear_reasoning_effort=true 诚实返回 RequiresRestart。
+        let sess_restart =
+            AgentSession::local(AcpWarmSession::open(make_cfg(false)).await.unwrap());
+        let outcome_restart = match sess_restart
+            .update_options(
+                OptionPatch {
+                    model: None,
+                    reasoning_effort: None,
+                    clear_reasoning_effort: true,
+                    permission_mode: None,
+                    interaction_mode: None,
+                    extra_options: vec![],
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap()
+        {
+            zpf_codec::WitResult::Ok(v) => v,
+            zpf_codec::WitResult::Err(e) => panic!("update_options 失败: {e}"),
+        };
+        assert_eq!(outcome_restart, OptionUpdateOutcome::RequiresRestart);
+        let _ = sess_restart.close(InvokeOpts::default()).await.unwrap();
+    }
+}
