@@ -61,18 +61,18 @@ uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
 yaml-rust = "0.4"
 zstd = "0.13"
 
-# ZeroPluginFW v2 公开 crate（开发期指向本地 ZeroPluginFW v2；待 ZeroPluginFW main 推送远端后统一恢复 git 依赖）
-zpf-bindgen = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-bindgen" }
-zpf-codec = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-codec", default-features = false }
-zpf-contract-kernel = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-contract-kernel" }
-zpf-installer = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-installer" }
-zpf-kernel = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-kernel" }
-zpf-loader-exec = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-loader-exec" }
-zpf-loader-js = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-loader-js" }
-zpf-loader-proc = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-loader-proc" }
-zpf-loader-wasm = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-loader-wasm" }
-zpf-pack = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-pack" }
-zpf-sdk = { path = "/Volumes/nick-disk/projects/Zero-win/ZeroPluginFW/crates/zpf-sdk" }
+# ZeroPluginFW v2 公开 crate（GitHub 依赖）
+zpf-bindgen = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
+zpf-codec = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main", default-features = false }
+zpf-contract-kernel = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
+zpf-installer = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
+zpf-kernel = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
+zpf-loader-exec = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
+zpf-loader-js = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
+zpf-loader-proc = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
+zpf-loader-wasm = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
+zpf-pack = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
+zpf-sdk = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
 
 # ZeroFlow 内部 crate & 核心必须插件（仅允许静态链接 3 个核心必须插件；普通插件以动态库方式按需热加载）
 zf-contracts = { path = "crates/zf-contracts" }
