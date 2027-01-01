@@ -224,16 +224,18 @@ export function ensureHostEventListener(): void {
     handleHostEventEnvelope(envelope);
   })
     .then((unlisten) => {
-      listenerStarting = false;
-      // 若注册完成前已经被显式 teardown，则立即释放防止残留重复订阅
+      // 仅当仍处于同一代际时复位启动标志，防止旧 Promise 干扰新一轮订阅
       if (currentGen !== listenerGeneration) {
         unlisten();
         return;
       }
+      listenerStarting = false;
       unlistenHostEvent = unlisten;
     })
     .catch((err) => {
-      listenerStarting = false;
+      if (currentGen === listenerGeneration) {
+        listenerStarting = false;
+      }
       console.error("[HostStore] 订阅 zeroflow://host-event 失败:", err);
     });
 }
@@ -303,7 +305,21 @@ export function useHostStore(): HostStoreSnapshot {
   return useSyncExternalStore(subscribeHostStore, getHostStoreSnapshot, getHostStoreSnapshot);
 }
 
-/** 刷新完整主机清单、状态快照与当前活跃端口转发（内置并发去重）。 */
+/** 判断 inventory 返回的旧状态是否比本地已收到的实时事件状态更旧（防止慢请求回滚）。 */
+function shouldAcceptIncomingStatus(
+  prevSt: HostStatusSnapshot | undefined,
+  nextSt: HostStatusSnapshot
+): boolean {
+  if (!prevSt) return true;
+  const prevTs = prevSt.updated_at ? Date.parse(prevSt.updated_at) : Number.NaN;
+  const nextTs = nextSt.updated_at ? Date.parse(nextSt.updated_at) : Number.NaN;
+  if (Number.isFinite(prevTs) && Number.isFinite(nextTs) && nextTs < prevTs) {
+    return false;
+  }
+  return true;
+}
+
+/** 刷新完整主机清单、状态快照与当前活跃端口转发（内置并发去重、过期状态防回滚与已删主机裁剪）。 */
 export async function refreshHostInventory(): Promise<HostInventory | null> {
   if (pendingInventoryRefresh) {
     return pendingInventoryRefresh;
@@ -314,30 +330,65 @@ export async function refreshHostInventory(): Promise<HostInventory | null> {
     try {
       const [inv, forwards] = await Promise.all([
         api.hosts.listInventory(),
-        api.hosts.listPortForwards().catch(() => snapshot.activeForwards),
+        api.hosts.listPortForwards().catch(() => null),
       ]);
-      const statuses: Record<HostId, HostStatusSnapshot> = { ...snapshot.statuses };
-      for (const st of inv.statuses) {
-        statuses[st.host_id] = st;
-      }
-      for (const host of inv.hosts) {
-        if (!statuses[host.id]) {
-          statuses[host.id] = makeDisconnectedHostStatus(host.id);
+      setSnapshot((prev) => {
+        const validHostIds = new Set<HostId>([LOCAL_HOST_ID]);
+        for (const host of inv.hosts) {
+          validHostIds.add(host.id);
         }
-      }
-      setSnapshot((prev) => ({
-        ...prev,
-        hosts: inv.hosts,
-        statuses,
-        sshConfigHosts: inv.ssh_config_hosts,
-        wslDistros: inv.wsl_distros,
-        wslSupported: inv.wsl_supported,
-        localRemoteBinsDir: inv.local_remote_bins_dir,
-        activeForwards: forwards,
-        loaded: true,
-        loading: false,
-        error: null,
-      }));
+        for (const st of inv.statuses) {
+          validHostIds.add(st.host_id);
+        }
+
+        // 仅保留仍有效主机的状态，并比较 updated_at 防止慢返回的 inventory 覆写更新的实时事件
+        const statuses: Record<HostId, HostStatusSnapshot> = {};
+        for (const [id, st] of Object.entries(prev.statuses)) {
+          if (validHostIds.has(id)) {
+            statuses[id] = st;
+          }
+        }
+        for (const st of inv.statuses) {
+          if (shouldAcceptIncomingStatus(statuses[st.host_id], st)) {
+            statuses[st.host_id] = st;
+          }
+        }
+        for (const host of inv.hosts) {
+          if (!statuses[host.id]) {
+            statuses[host.id] = makeDisconnectedHostStatus(host.id);
+          }
+        }
+
+        // 裁剪已删除主机的运行时缓存与横幅折叠标记
+        const runtimeConfigsByHost: Record<HostId, RuntimeView[]> = {};
+        for (const [id, list] of Object.entries(prev.runtimeConfigsByHost)) {
+          if (validHostIds.has(id)) {
+            runtimeConfigsByHost[id] = list;
+          }
+        }
+        const connectionBannerDismissed: Record<HostId, boolean> = {};
+        for (const [id, dismissed] of Object.entries(prev.connectionBannerDismissed)) {
+          if (validHostIds.has(id)) {
+            connectionBannerDismissed[id] = dismissed;
+          }
+        }
+
+        return {
+          ...prev,
+          hosts: inv.hosts,
+          statuses,
+          sshConfigHosts: inv.ssh_config_hosts,
+          wslDistros: inv.wsl_distros,
+          wslSupported: inv.wsl_supported,
+          localRemoteBinsDir: inv.local_remote_bins_dir,
+          activeForwards: forwards !== null ? forwards : prev.activeForwards,
+          runtimeConfigsByHost,
+          connectionBannerDismissed,
+          loaded: true,
+          loading: false,
+          error: null,
+        };
+      });
       return inv;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

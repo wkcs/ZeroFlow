@@ -115,13 +115,22 @@ export function parseFlowSessionKey(sessionKey: string): { hostId: string; flowI
   };
 }
 
-/** 将会话键归一化为复合键（存量裸 `flowId` 默认映射为 `local::${flowId}`，已有 `::` 原样保留）。 */
+/**
+ * 将会话键归一化为复合键：
+ * - 显式传入 `hostId` 时强制按 `${hostId}::${keyOrFlowId}` 构造；
+ * - 不含 `::` 的存量裸 `flowId` 映射为 `local::${flowId}`；
+ * - 含 `::` 的复合键严格校验 `hostId.trim()` 与 `flowId.trim()` 均非空，拒绝畸形键。
+ */
 function normalizeSessionKey(keyOrFlowId: string, hostId?: string): string {
   if (!keyOrFlowId) return "";
   if (hostId !== undefined) {
     return makeFlowSessionKey(hostId, keyOrFlowId);
   }
   if (keyOrFlowId.includes(FLOW_SESSION_KEY_SEP)) {
+    const parsed = parseFlowSessionKey(keyOrFlowId);
+    if (!parsed.hostId.trim() || !parsed.flowId.trim()) {
+      throw new Error(`normalizeSessionKey: 非法复合会话键 "${keyOrFlowId}"`);
+    }
     return keyOrFlowId;
   }
   return makeFlowSessionKey(LOCAL_HOST_ID, keyOrFlowId);
@@ -240,7 +249,8 @@ export function ingestAgentDeltaBatch(
   const bySessionKey = new Map<string, AgentStreamDeltaPayload[]>();
   for (const d of batch) {
     if (!d.flow_id) continue;
-    const key = normalizeSessionKey(d.flow_id, d.flow_id.includes(FLOW_SESSION_KEY_SEP) ? undefined : hostId);
+    // 严格信任信封声明的 hostId，绝不解析或信任 d.flow_id 内部可能携带的 "::"
+    const key = makeFlowSessionKey(hostId, d.flow_id);
     const list = bySessionKey.get(key);
     if (list) {
       list.push(d);
@@ -645,42 +655,85 @@ export function useFlowRuntimeSelection(params: {
   };
 }
 
-/** 读取指定 draftKey 或复合会话键的草稿。 */
-export function getDraft(draftKey: string): FlowDraftState {
-  if (!draftKey) return EMPTY_DRAFT;
-  const normalized = normalizeSessionKey(draftKey);
-  return draftsByKey.get(draftKey) ?? sessions.get(draftKey)?.draft ?? sessions.get(normalized)?.draft ?? EMPTY_DRAFT;
+/** 拆分并归一化草稿键，使裸键与 `local::` 复合键（含 `plain:` / `flow:` 前缀）映射到同一键名。 */
+function resolveDraftKey(draftKey: string): {
+  normalized: string;
+  legacyBare: string | null;
+} {
+  if (!draftKey) return { normalized: "", legacyBare: null };
+  let prefix = "";
+  let body = draftKey;
+  if (draftKey.startsWith("plain:")) {
+    prefix = "plain:";
+    body = draftKey.slice("plain:".length);
+  } else if (draftKey.startsWith("flow:")) {
+    prefix = "flow:";
+    body = draftKey.slice("flow:".length);
+  }
+  if (!body) return { normalized: "", legacyBare: null };
+  const normalizedBody = normalizeSessionKey(body);
+  const parsed = parseFlowSessionKey(normalizedBody);
+  const legacyBare =
+    parsed.hostId === LOCAL_HOST_ID && parsed.flowId ? `${prefix}${parsed.flowId}` : null;
+  return {
+    normalized: `${prefix}${normalizedBody}`,
+    legacyBare,
+  };
 }
 
-/** 写入指定 draftKey 的草稿；若文本与附件均为空则自动清理。 */
+/** 读取指定 draftKey 或复合会话键的草稿（兼容裸键与 `local::` 复合键互通）。 */
+export function getDraft(draftKey: string): FlowDraftState {
+  if (!draftKey) return EMPTY_DRAFT;
+  const { normalized, legacyBare } = resolveDraftKey(draftKey);
+  if (!normalized) return EMPTY_DRAFT;
+  return (
+    draftsByKey.get(normalized) ??
+    draftsByKey.get(draftKey) ??
+    (legacyBare ? draftsByKey.get(legacyBare) : undefined) ??
+    sessions.get(normalized)?.draft ??
+    sessions.get(draftKey)?.draft ??
+    EMPTY_DRAFT
+  );
+}
+
+/** 写入指定 draftKey 的草稿；若文本与附件均为空则自动清理，并同步消除历史裸键僵尸草稿。 */
 export function setDraft(draftKey: string, draft: FlowDraftState): void {
   if (!draftKey) return;
   if (!draft.text && draft.attachments.length === 0) {
     clearDraft(draftKey);
     return;
   }
-  draftsByKey.set(draftKey, draft);
-  if (sessions.has(draftKey)) {
+  const { normalized, legacyBare } = resolveDraftKey(draftKey);
+  if (!normalized) return;
+  draftsByKey.set(normalized, draft);
+  if (draftKey !== normalized) {
+    draftsByKey.delete(draftKey);
+  }
+  if (legacyBare && legacyBare !== normalized) {
+    draftsByKey.delete(legacyBare);
+  }
+  if (sessions.has(normalized)) {
+    updateSnapshot(normalized, (cur) => ({ ...cur, draft }));
+  } else if (draftKey !== normalized && sessions.has(draftKey)) {
     updateSnapshot(draftKey, (cur) => ({ ...cur, draft }));
-  } else {
-    const normalized = normalizeSessionKey(draftKey);
-    if (sessions.has(normalized)) {
-      updateSnapshot(normalized, (cur) => ({ ...cur, draft }));
-    }
   }
 }
 
-/** 清空指定 draftKey 的草稿。 */
+/** 清空指定 draftKey 的草稿（同步清理归一化键与本机历史裸键，杜绝僵尸草稿）。 */
 export function clearDraft(draftKey: string): void {
   if (!draftKey) return;
+  const { normalized, legacyBare } = resolveDraftKey(draftKey);
+  if (!normalized) return;
+  draftsByKey.delete(normalized);
   draftsByKey.delete(draftKey);
-  if (sessions.has(draftKey)) {
+  if (legacyBare) {
+    draftsByKey.delete(legacyBare);
+  }
+  if (sessions.has(normalized)) {
+    updateSnapshot(normalized, (cur) => (cur.draft === EMPTY_DRAFT ? cur : { ...cur, draft: EMPTY_DRAFT }));
+  }
+  if (draftKey !== normalized && sessions.has(draftKey)) {
     updateSnapshot(draftKey, (cur) => (cur.draft === EMPTY_DRAFT ? cur : { ...cur, draft: EMPTY_DRAFT }));
-  } else {
-    const normalized = normalizeSessionKey(draftKey);
-    if (sessions.has(normalized)) {
-      updateSnapshot(normalized, (cur) => (cur.draft === EMPTY_DRAFT ? cur : { ...cur, draft: EMPTY_DRAFT }));
-    }
   }
 }
 

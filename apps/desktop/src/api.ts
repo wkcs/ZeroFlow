@@ -880,7 +880,11 @@ export function createHostApi(hostId: HostId) {
       session_scope?: string;
       profile?: string | null;
       display_message?: string | null;
-    }) => rpc<BotTurnResponse>("bot_chat", req as unknown as Record<string, unknown>),
+    }) =>
+      rpc<BotTurnResponse>("bot_chat", {
+        ...req,
+        session_scope: req.session_scope ?? "desktop:main",
+      } as Record<string, unknown>),
     listBotMessages: (botId: string, sessionScope = "desktop:main", limit = 200) =>
       rpc<BotMessageRecord[]>("bot_messages", {
         bot_id: botId,

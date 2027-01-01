@@ -1303,18 +1303,32 @@ export const mockHostBackend = {
       (f) => ({ ...f })
     ),
 
-  /** 模拟跨机配置复制（自动剥离敏感字段并给出中文提示）。 */
+  /** 模拟跨机配置复制（拦截同机与离线/未知远端，自动剥离敏感字段并给出中文提示）。 */
   hostsCopyConfig: async (
     fromHostId: HostId,
     toHostId: HostId,
     kind: CopyConfigKind,
     ids?: string[] | null
   ): Promise<CopyConfigResult> => {
+    const from = fromHostId.trim();
+    const to = toHostId.trim();
+    if (!from || !to) {
+      throw new Error(`${HOST_ERROR_CODES.HOST_OFFLINE}: 源主机与目标主机 ID 不能为空`);
+    }
+    if (from === to) {
+      throw new Error(`源主机与目标主机不能相同（${from}）`);
+    }
+    if (from !== LOCAL_HOST_ID) {
+      assertConnectedRemote(from);
+    }
+    if (to !== LOCAL_HOST_ID) {
+      assertConnectedRemote(to);
+    }
     const copiedIds = ids && ids.length > 0 ? [...ids] : [`sample-${kind}`];
     return {
       ok: true,
-      from_host_id: fromHostId,
-      to_host_id: toHostId,
+      from_host_id: from,
+      to_host_id: to,
       kind,
       copied_count: copiedIds.length,
       copied_ids: copiedIds,
