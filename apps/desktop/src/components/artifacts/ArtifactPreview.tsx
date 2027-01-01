@@ -14,10 +14,12 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { api } from "../../api";
-import type {
-  ArtifactPreview as ArtifactPreviewData,
-  ArtifactVersionRecord,
-  InlineCommentThread,
+import {
+  LOCAL_HOST_ID,
+  type ArtifactPreview as ArtifactPreviewData,
+  type ArtifactVersionRecord,
+  type HostId,
+  type InlineCommentThread,
 } from "../../types";
 import { GerritArtifactReviewer, type ReviewerViewMode } from "../review/GerritArtifactReviewer";
 import { Badge, Button, Card, EmptyState, Select } from "../ui";
@@ -25,6 +27,8 @@ import { Badge, Button, Card, EmptyState, Select } from "../ui";
 export type ArtifactPreviewMode = "preview" | "source" | "diff";
 
 interface Props {
+  /** 所属主机 ID（默认 `"local"`，远端严格走 `api.forHost(hostId)`） */
+  hostId?: HostId;
   workspaceId: string;
   flowId: string;
   artifact: ArtifactVersionRecord;
@@ -72,6 +76,7 @@ export function ArtifactTypeIcon({
 }
 
 export function ArtifactPreview({
+  hostId = LOCAL_HOST_ID,
   workspaceId,
   flowId,
   artifact,
@@ -100,9 +105,10 @@ export function ArtifactPreview({
     setErrorMsg(null);
     setDiffText(null);
 
+    const hostApi = api.forHost(hostId);
     void Promise.all([
-      api.getArtifactPreview(workspaceId, flowId, artifact.artifact_key, artifact.version),
-      api
+      hostApi.getArtifactPreview(workspaceId, flowId, artifact.artifact_key, artifact.version),
+      hostApi
         .listReviewThreads(flowId, artifact.artifact_key)
         .catch(() => [] as InlineCommentThread[]),
     ])
@@ -124,7 +130,7 @@ export function ArtifactPreview({
     return () => {
       cancelled = true;
     };
-  }, [workspaceId, flowId, artifact.artifact_key, artifact.version, reloadTick]);
+  }, [hostId, workspaceId, flowId, artifact.artifact_key, artifact.version, reloadTick]);
 
   useEffect(() => {
     if (reviewerMode !== "diff" || artifact.artifact_type === "binary") return;
@@ -134,6 +140,7 @@ export function ArtifactPreview({
 
     const fromVer = artifact.version > 1 ? artifact.version - 1 : 0;
     void api
+      .forHost(hostId)
       .getArtifactDiff(workspaceId, flowId, artifact.artifact_key, fromVer, artifact.version)
       .then((txt) => {
         if (!cancelled) {

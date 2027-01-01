@@ -12,15 +12,18 @@ import {
   Terminal as TerminalIcon,
   Trash2,
 } from "lucide-react";
-import { api, isTauriEnv, subscribeTauriEvent } from "../../api";
+import { api, isTauriEnv } from "../../api";
 import { useI18n } from "../../i18n";
 import { formatModCombo } from "../../platform";
+import { subscribeHostEvent, useHostStore } from "../../stores/hostStore";
 import { useTheme } from "../../theme/ThemeProvider";
-import type { PtyOutputEvent } from "../../types";
+import { LOCAL_HOST_ID, type HostId, type PtyOutputEvent } from "../../types";
 import { attachContextMenu, copyTextWithFeedback } from "../context-menu";
 import { Badge, Button, toast } from "../ui";
 
 interface Props {
+  /** 所属主机 ID（默认 `"local"`，远端严格走 `api.forHost(hostId)` 并按 `envelope.host_id` 隔离输出） */
+  hostId?: HostId;
   sessionId: string;
   initialCwd: string;
   isActive?: boolean;
@@ -104,6 +107,7 @@ function buildXtermTheme(mode: "dark" | "light"): ITheme {
  * - 对接后端 `portable-pty` 真伪终端，完整支持 zsh/bash/vim/less/Tab 补全/Ctrl+C/真彩色/中文零乱码
  */
 export function WorkspaceTerminalPane({
+  hostId = LOCAL_HOST_ID,
   sessionId,
   initialCwd,
   isActive = true,
@@ -111,6 +115,11 @@ export function WorkspaceTerminalPane({
 }: Props) {
   const { t } = useI18n();
   const { theme, resolvedMode } = useTheme();
+  const { statuses } = useHostStore();
+  const hostApi = useMemo(() => api.forHost(hostId), [hostId]);
+  const hostPhase =
+    hostId === LOCAL_HOST_ID ? "connected" : statuses[hostId]?.phase ?? "disconnected";
+  const prevHostPhaseRef = useRef(hostPhase);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -176,7 +185,7 @@ export function WorkspaceTerminalPane({
         (lastSizeRef.current.cols !== cols || lastSizeRef.current.rows !== rows)
       ) {
         lastSizeRef.current = { cols, rows };
-        void api.ptyResize(sessionId, cols, rows).catch(() => {});
+        void hostApi.ptyResize(sessionId, cols, rows).catch(() => {});
       }
     };
 
@@ -199,8 +208,11 @@ export function WorkspaceTerminalPane({
     let unlisten: (() => void) | undefined;
 
     if (isTauriEnv()) {
-      void subscribeTauriEvent<PtyOutputEvent>("zeroflow://pty-output", (ev) => {
-        if (disposed || ev.session_id !== sessionId) return;
+      // 统一订阅 zeroflow://host-event 中的 PTY 输出，严格校验 envelope.host_id === hostId 防本机双写与跨机串流
+      unlisten = subscribeHostEvent<PtyOutputEvent>("zeroflow://pty-output", (envelope) => {
+        if (disposed || envelope.host_id !== hostId) return;
+        const ev = envelope.payload;
+        if (!ev || ev.session_id !== sessionId) return;
         if (ev.data_b64) {
           term.write(decodeBase64ToBytes(ev.data_b64));
         }
@@ -211,13 +223,10 @@ export function WorkspaceTerminalPane({
             `\r\n\x1b[90m[进程已退出${ev.exit_code !== null ? `，退出码 ${ev.exit_code}` : ""}]\x1b[0m`
           );
         }
-      }).then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
       });
 
       const dataDisp = term.onData((data) => {
-        void api.ptyWrite(sessionId, data).catch(() => {});
+        void hostApi.ptyWrite(sessionId, data).catch(() => {});
       });
 
       // 首帧完成布局拟合后再启动 PTY，确保初始 COLUMNS / LINES 精确
@@ -234,7 +243,12 @@ export function WorkspaceTerminalPane({
         const rows = Math.max(6, term.rows || 24);
         lastSizeRef.current = { cols, rows };
 
-        void api
+        if (hostId !== LOCAL_HOST_ID && prevHostPhaseRef.current !== "connected") {
+          term.writeln("\x1b[90m远端主机当前未连接，重连成功后将自动恢复终端会话。\x1b[0m");
+          return;
+        }
+
+        void hostApi
           .ptyOpen(sessionId, initialCwd, cols, rows)
           .then((res) => {
             if (disposed) return;
@@ -297,9 +311,63 @@ export function WorkspaceTerminalPane({
       termRef.current = null;
       fitRef.current = null;
     };
-    // 仅在会话 ID、初始目录或手动重启时重建 PTY
+    // 仅在所属主机、会话 ID、初始目录或手动重启时重建 PTY
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, initialCwd, restartTick]);
+  }, [hostId, sessionId, initialCwd, restartTick]);
+
+  // 远端主机从非 connected 恢复至 connected 时，自动重新附着 PTY 并无损回放 backlog_b64
+  useEffect(() => {
+    const prevPhase = prevHostPhaseRef.current;
+    prevHostPhaseRef.current = hostPhase;
+    if (hostId === LOCAL_HOST_ID || !isTauriEnv()) return;
+    if (prevPhase === "connected" || hostPhase !== "connected") return;
+
+    const term = termRef.current;
+    if (!term) return;
+
+    let cancelled = false;
+    const cols = Math.max(20, term.cols || lastSizeRef.current.cols || 80);
+    const rows = Math.max(6, term.rows || lastSizeRef.current.rows || 24);
+    lastSizeRef.current = { cols, rows };
+
+    void hostApi
+      .ptyOpen(sessionId, initialCwd, cols, rows)
+      .then((res) => {
+        if (cancelled || termRef.current !== term) return;
+        openedRef.current = true;
+        setExited(false);
+        setExitCode(null);
+        setShellName(res.shell || "shell");
+        if (res.cwd) setCwd(res.cwd);
+        // 清空旧缓冲再以 UTF-8 字节安全写入服务端回放，避免输出重复叠加或中文截断
+        if (res.backlog_b64) {
+          term.reset();
+          term.write(decodeBase64ToBytes(res.backlog_b64));
+        }
+        window.requestAnimationFrame(() => {
+          try {
+            fitRef.current?.fit();
+            if (
+              termRef.current === term &&
+              (lastSizeRef.current.cols !== term.cols || lastSizeRef.current.rows !== term.rows)
+            ) {
+              lastSizeRef.current = { cols: term.cols, rows: term.rows };
+              void hostApi.ptyResize(sessionId, term.cols, term.rows).catch(() => {});
+            }
+          } catch {
+            // ignore
+          }
+        });
+      })
+      .catch((err) => {
+        if (cancelled || termRef.current !== term) return;
+        term.writeln(`\r\n\x1b[31m重连恢复终端失败: ${String(err)}\x1b[0m`);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hostApi, hostId, hostPhase, initialCwd, sessionId]);
 
   // 切回终端标签时重新拟合尺寸并聚焦输入框
   useEffect(() => {
@@ -318,7 +386,7 @@ export function WorkspaceTerminalPane({
             (lastSizeRef.current.cols !== term.cols || lastSizeRef.current.rows !== term.rows)
           ) {
             lastSizeRef.current = { cols: term.cols, rows: term.rows };
-            void api.ptyResize(sessionId, term.cols, term.rows).catch(() => {});
+            void hostApi.ptyResize(sessionId, term.cols, term.rows).catch(() => {});
           }
         } catch {
           // ignore
@@ -327,7 +395,7 @@ export function WorkspaceTerminalPane({
       term.focus();
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [isActive, sessionId]);
+  }, [hostApi, isActive, sessionId]);
 
   const shortCwd = useMemo(() => {
     if (!cwd) return "~";
@@ -338,7 +406,7 @@ export function WorkspaceTerminalPane({
 
   const handleRestart = async () => {
     if (isTauriEnv()) {
-      await api.ptyClose(sessionId).catch(() => {});
+      await hostApi.ptyClose(sessionId).catch(() => {});
     }
     setRestartTick((t) => t + 1);
   };
@@ -432,7 +500,7 @@ export function WorkspaceTerminalPane({
                         .then((text) => {
                           if (!text) return;
                           if (isTauriEnv()) {
-                            void api.ptyWrite(sessionId, text).catch(() => {});
+                            void hostApi.ptyWrite(sessionId, text).catch(() => {});
                           } else {
                             termRef.current?.paste(text);
                           }

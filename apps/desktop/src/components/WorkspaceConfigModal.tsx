@@ -2,14 +2,18 @@ import { useEffect, useState } from "react";
 import { Check, Lock, Plus, Save, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { Badge, Button, Card, Field, Input, Modal, toast } from "../components/ui";
-import type {
-  SharedMcpServer,
-  SharedSkill,
-  WorkspaceRecord,
+import {
+  LOCAL_HOST_ID,
+  type HostId,
+  type SharedMcpServer,
+  type SharedSkill,
+  type WorkspaceRecord,
 } from "../types";
 
 interface Props {
   open: boolean;
+  /** 目标主机 ID（默认 `"local"`，远端严格走 `api.forHost(hostId)`） */
+  hostId?: HostId;
   workspace: WorkspaceRecord | null;
   sharedSkills?: SharedSkill[];
   sharedMcps: SharedMcpServer[];
@@ -19,6 +23,7 @@ interface Props {
 
 export function WorkspaceConfigModal({
   open,
+  hostId = LOCAL_HOST_ID,
   workspace,
   sharedMcps,
   onClose,
@@ -40,6 +45,7 @@ export function WorkspaceConfigModal({
     setCheckPairs([]);
     let cancelled = false;
     void api
+      .forHost(hostId)
       .getProjectHarnessConfig(workspace.id)
       .then((checks) => {
         if (cancelled) return;
@@ -53,7 +59,7 @@ export function WorkspaceConfigModal({
     return () => {
       cancelled = true;
     };
-  }, [open, workspace]);
+  }, [open, hostId, workspace]);
 
   if (!workspace) return null;
 
@@ -71,8 +77,9 @@ export function WorkspaceConfigModal({
         const c = row.command.trim();
         if (s && c) checks[s] = c;
       }
+      const hostApi = api.forHost(hostId);
       const [updated] = await Promise.all([
-        api.updateWorkspaceConfig({
+        hostApi.updateWorkspaceConfig({
           workspace_id: workspace.id,
           name: name.trim() || workspace.name,
           max_concurrency: Math.max(1, Number(maxConcurrency) || 3),
@@ -83,7 +90,7 @@ export function WorkspaceConfigModal({
           cli_tools: ["zf"],
           env,
         }),
-        api.saveProjectHarnessConfig(workspace.id, checks),
+        hostApi.saveProjectHarnessConfig(workspace.id, checks),
       ]);
       onSaved(updated);
       onClose();

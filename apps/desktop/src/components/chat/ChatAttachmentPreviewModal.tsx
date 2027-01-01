@@ -11,7 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../../api";
-import type { ChatAttachmentPreview } from "../../types";
+import { LOCAL_HOST_ID, type ChatAttachmentPreview, type HostId } from "../../types";
 import { CodeBlock, Modal } from "../ui";
 import {
   formatAttachmentSize,
@@ -25,12 +25,14 @@ const attachmentPreviewCache = new Map<string, ChatAttachmentPreview>();
 export async function fetchCachedChatAttachment(
   workspaceId: string,
   flowId: string,
-  relativePath: string
+  relativePath: string,
+  hostId: HostId = LOCAL_HOST_ID
 ): Promise<ChatAttachmentPreview> {
-  const key = `${workspaceId}:${flowId}:${relativePath}`;
+  // 缓存键纳入 hostId，避免不同主机同名路径命中错误缓存
+  const key = `${hostId}::${workspaceId}:${flowId}:${relativePath}`;
   const hit = attachmentPreviewCache.get(key);
   if (hit) return hit;
-  const loaded = await api.getChatAttachment(workspaceId, flowId, relativePath);
+  const loaded = await api.forHost(hostId).getChatAttachment(workspaceId, flowId, relativePath);
   if (attachmentPreviewCache.size > 60) {
     const firstKey = attachmentPreviewCache.keys().next().value;
     if (firstKey) attachmentPreviewCache.delete(firstKey);
@@ -86,11 +88,13 @@ function triggerDownload(name: string, dataUrl: string) {
 
 export function ChatAttachmentPreviewModal({
   attachment,
+  hostId = LOCAL_HOST_ID,
   workspaceId,
   flowId,
   onClose,
 }: {
   attachment: ChatAttachment | null;
+  hostId?: HostId;
   workspaceId?: string;
   flowId?: string;
   onClose: () => void;
@@ -128,7 +132,7 @@ export function ChatAttachmentPreviewModal({
 
     let cancelled = false;
     setLoading(true);
-    fetchCachedChatAttachment(workspaceId, flowId, attachment.relative_path)
+    fetchCachedChatAttachment(workspaceId, flowId, attachment.relative_path, hostId)
       .then((res) => {
         if (!cancelled) setRemote(res);
       })
@@ -142,7 +146,7 @@ export function ChatAttachmentPreviewModal({
     return () => {
       cancelled = true;
     };
-  }, [attachment, isImg, workspaceId, flowId]);
+  }, [attachment, isImg, hostId, workspaceId, flowId]);
 
   if (!attachment) return null;
 

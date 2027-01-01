@@ -11,7 +11,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { api } from "../../api";
-import type { FsSearchHit, IndexedUiSlot } from "../../types";
+import { LOCAL_HOST_ID, type FsSearchHit, type HostId, type IndexedUiSlot } from "../../types";
 import { Badge, Card, StatusBadge } from "../ui";
 
 export interface BrowserNewTabTraceNode {
@@ -23,6 +23,8 @@ export interface BrowserNewTabTraceNode {
 }
 
 interface Props {
+  /** 目标主机 ID（默认 `"local"`） */
+  hostId?: HostId;
   rootPath: string;
   artifactCount: number;
   traceNodes?: BrowserNewTabTraceNode[];
@@ -40,6 +42,7 @@ const ALL_CORE_TAB_KINDS: NonNullable<Props["coreTabKinds"]> = ["canvas", "artif
 
 /** 内容浏览器新标签页启动器：居中文件搜索 + 快捷入口卡片 + 节点轨迹入口 */
 export function BrowserNewTabPane({
+  hostId = LOCAL_HOST_ID,
   rootPath,
   artifactCount,
   traceNodes = [],
@@ -65,6 +68,7 @@ export function BrowserNewTabPane({
     setLoading(true);
     const timer = window.setTimeout(() => {
       void api
+        .forHost(hostId)
         .fsSearchFiles(rootPath, q, 16)
         .then((res) => {
           if (!cancelled) setHits(res);
@@ -80,7 +84,7 @@ export function BrowserNewTabPane({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query, rootPath]);
+  }, [hostId, query, rootPath]);
 
   const trimmed = query.trim();
 

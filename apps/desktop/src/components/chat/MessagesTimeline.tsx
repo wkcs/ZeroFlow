@@ -34,10 +34,12 @@ import {
   Wrench,
 } from "lucide-react";
 import { formatShortcut, matchesShortcut } from "../../platform";
-import type {
-  RuntimeSwitchMeta,
-  RuntimeView,
-  TranscriptItemRecord,
+import {
+  LOCAL_HOST_ID,
+  type HostId,
+  type RuntimeSwitchMeta,
+  type RuntimeView,
+  type TranscriptItemRecord,
 } from "../../types";
 import { resolveRuntimeDisplayName } from "../../utils/runtimeDisplay";
 import { Card, EmptyState, RuntimeBrandIcon } from "../ui";
@@ -291,6 +293,8 @@ interface Props {
   liveTurn?: LiveStreamingTurn | null;
   emptyTitle?: string;
   readOnly?: boolean;
+  /** 所属主机 ID（默认 `"local"`，用于附件预览隔离跨机请求） */
+  hostId?: HostId;
   workspaceId?: string;
   flowId?: string;
   /** 运行时配置列表，用于将时间线中的 runtime_id / model_id 映射为友好展示名称 */
@@ -527,6 +531,7 @@ function ChildNodeTimelineRow({ entry }: { entry: Extract<WorkEntryItem, { kind:
 function HumanMessageCard({
   turn,
   readOnly,
+  hostId = LOCAL_HOST_ID,
   workspaceId,
   flowId,
   highlighted,
@@ -536,6 +541,7 @@ function HumanMessageCard({
 }: {
   turn: TimelineTurn;
   readOnly: boolean;
+  hostId?: HostId;
   workspaceId?: string;
   flowId?: string;
   highlighted?: boolean;
@@ -610,6 +616,7 @@ function HumanMessageCard({
         {turn.attachments.length > 0 && (
           <HumanMessageAttachments
             attachments={turn.attachments}
+            hostId={hostId}
             workspaceId={workspaceId}
             flowId={flowId}
             onPreview={onPreviewAttachment}
@@ -1210,6 +1217,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   liveTurn = null,
   emptyTitle = "开始工作流编排对话",
   readOnly = false,
+  hostId = LOCAL_HOST_ID,
   workspaceId,
   flowId,
   runtimeConfigs,
@@ -1555,6 +1563,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                   key={t.key}
                   turn={t}
                   readOnly={readOnly}
+                  hostId={hostId}
                   workspaceId={workspaceId}
                   flowId={flowId}
                   highlighted={highlightedId === t.id}
@@ -1614,6 +1623,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
 
       <ChatAttachmentPreviewModal
         attachment={previewAtt}
+        hostId={hostId}
         workspaceId={workspaceId}
         flowId={flowId}
         onClose={() => setPreviewAtt(null)}

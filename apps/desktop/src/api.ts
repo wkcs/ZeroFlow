@@ -116,7 +116,6 @@ import {
   NotificationChannel,
   NotificationChannelInput,
   NotificationTestResult,
-  OpenRemoteWindow,
   PackageFileContent,
   PackageFileEntry,
   PlaybookExportRequest,
@@ -125,12 +124,7 @@ import {
   PluginDescriptor,
   PluginExtensionSnapshot,
   PromptTemplateItem,
-  RemoteConnectionStatus,
-  RemoteInventory,
   RemoteProbeResult,
-  RemoteProfile,
-  RemoteProfileInput,
-  RemoteTarget,
   RenderPluginUiInput,
   ResiliencePolicy,
   RsiProposalRecord,
@@ -540,6 +534,49 @@ const localPreviewRpcDelegate: LocalRpcDelegate = async (method, params) => {
         String(params.id ?? ""),
         typeof params.version === "string" ? params.version : undefined
       );
+    case "get_project_harness_config":
+      return mockBackend.getProjectHarnessConfig(String(params.workspace_id ?? ""));
+    case "save_project_harness_config":
+      return mockBackend.saveProjectHarnessConfig(
+        String(params.workspace_id ?? ""),
+        (params.checks as Record<string, string>) ?? {}
+      );
+    case "asset_market_catalog":
+      return mockBackend.assetMarketCatalog(String(params.query ?? ""));
+    case "update_node_overrides":
+      return mockBackend.updateNodeOverrides(params.input as NodeOverrideInput);
+    case "apply_graph_patch_tx":
+      return mockBackend.applyGraphPatchTx(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? ""),
+        params.patch as GraphPatchTx
+      );
+    case "update_flow_resilience":
+      return mockBackend.updateFlowResilience(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? ""),
+        params.autonomy_profile as AutonomyProfile,
+        params.resilience as ResiliencePolicy
+      );
+    case "fork_flow_from_node":
+      return mockBackend.forkFlowFromNode(
+        String(params.workspace_id ?? ""),
+        params.request as TimeTravelForkRequest
+      );
+    case "export_flow_as_playbook":
+      return mockBackend.exportFlowAsPlaybook(
+        String(params.workspace_id ?? ""),
+        String(params.flow_id ?? ""),
+        params.request as PlaybookExportRequest
+      );
+    case "list_plugin_commands":
+      return mockBackend.listPluginCommands();
+    case "execute_plugin_command":
+      return mockBackend.executePluginCommand(params.input as ExecutePluginCommandInput);
+    case "list_plugin_ui_slots":
+      return mockBackend.listPluginUiSlots(
+        typeof params.kind === "string" ? (params.kind as UiSlotKind) : undefined
+      );
     default:
       throw new Error(`预览模式未模拟本机 RPC 方法: \`${method}\``);
   }
@@ -589,6 +626,13 @@ export function createHostApi(hostId: HostId) {
       rpc<void>("delete_workspace", { workspace_id: workspaceId }),
     updateWorkspaceConfig: (input: WorkspaceConfigInput) =>
       rpc<WorkspaceRecord>("update_workspace_config", { input }),
+    getProjectHarnessConfig: (workspaceId: string) =>
+      rpc<Record<string, string>>("get_project_harness_config", { workspace_id: workspaceId }),
+    saveProjectHarnessConfig: (workspaceId: string, checks: Record<string, string>) =>
+      rpc<Record<string, string>>("save_project_harness_config", {
+        workspace_id: workspaceId,
+        checks,
+      }),
     listFlows: (workspaceId: string) =>
       rpc<FlowRecord[]>("list_flows", { workspace_id: workspaceId }),
     listAllFlowsOverview: () => rpc<FlowOverview[]>("list_all_flows_overview"),
@@ -903,6 +947,11 @@ export function createHostApi(hostId: HostId) {
       rpc<PluginExtensionSnapshot[]>("list_plugin_extensions", {
         plugin_name: pluginName ?? null,
       }),
+    listPluginCommands: () => rpc<IndexedCommand[]>("list_plugin_commands"),
+    executePluginCommand: (input: ExecutePluginCommandInput) =>
+      rpc<ExecutePluginCommandResult>("execute_plugin_command", { input }),
+    listPluginUiSlots: (kind?: UiSlotKind) =>
+      rpc<IndexedUiSlot[]>("list_plugin_ui_slots", kind ? { kind } : {}),
     getPluginConfig: (pluginName: string) =>
       rpc<PluginConfigView>("get_plugin_config", { plugin_name: pluginName }),
     savePluginConfig: (input: SavePluginConfigInput) =>
@@ -1002,6 +1051,43 @@ export function createHostApi(hostId: HostId) {
     marketSearch: (query = "") => rpc<MarketEntry[]>("market_search", { query }),
     marketGetYaml: (id: string, version?: string) =>
       rpc<string>("market_get_yaml", { id, version: version ?? null }),
+    assetMarketCatalog: (query = "") =>
+      rpc<AssetMarketCatalog>("asset_market_catalog", { query }),
+    updateNodeOverrides: (input: NodeOverrideInput) =>
+      rpc<NodeRecord>("update_node_overrides", { input }),
+    applyGraphPatchTx: (workspaceId: string, flowId: string, patch: GraphPatchTx) =>
+      rpc<GraphPatchOutcome>("apply_graph_patch_tx", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        patch,
+      }),
+    updateFlowResilience: (
+      workspaceId: string,
+      flowId: string,
+      autonomyProfile: AutonomyProfile,
+      resilience: ResiliencePolicy
+    ) =>
+      rpc<FlowRecord>("update_flow_resilience", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        autonomy_profile: autonomyProfile,
+        resilience,
+      }),
+    forkFlowFromNode: (workspaceId: string, request: TimeTravelForkRequest) =>
+      rpc<TimeTravelForkOutcome>("fork_flow_from_node", {
+        workspace_id: workspaceId,
+        request,
+      }),
+    exportFlowAsPlaybook: (
+      workspaceId: string,
+      flowId: string,
+      request: PlaybookExportRequest
+    ) =>
+      rpc<PlaybookExportResult>("export_flow_as_playbook", {
+        workspace_id: workspaceId,
+        flow_id: flowId,
+        request,
+      }),
     // 被控端远程访问与配对 RPC（protocol.rs 严格 deny_unknown_fields，仅传有效字段）
     remoteAccessStatus: () => rpc<RemoteAccessStatus>("remote_access_status", {}),
     remoteAccessConfigure: (input: RemoteAccessConfigureInput) =>
@@ -1227,69 +1313,6 @@ export const api = {
     isTauriEnv()
       ? call<void>("pty_close", { sessionId })
       : mockBackend.ptyClose(sessionId),
-
-  /** @deprecated 将在 Task 11 迁移至 `api.hosts.listInventory()` */
-  remoteListTargets: () =>
-    isTauriEnv()
-      ? call<RemoteInventory>("remote_list_targets")
-      : mockBackend.remoteListTargets(),
-  /** @deprecated 将在 Task 11 迁移至 `api.hosts.saveSsh()` */
-  remoteSaveProfile: (input: RemoteProfileInput) =>
-    isTauriEnv()
-      ? call<RemoteProfile>("remote_save_profile", { input })
-      : mockBackend.remoteSaveProfile(input),
-  /** @deprecated 将在 Task 11 迁移至 `api.hosts.delete()` */
-  remoteDeleteProfile: (id: string) =>
-    isTauriEnv()
-      ? call<void>("remote_delete_profile", { id })
-      : mockBackend.remoteDeleteProfile(id),
-  /** @deprecated 将在 Task 11 迁移至单窗口 `api.hosts.connect()` */
-  remoteOpenWindow: (target: RemoteTarget, forceNewWindow = false) =>
-    isTauriEnv()
-      ? call<OpenRemoteWindow>("remote_open_window", {
-          req: { target, force_new_window: forceNewWindow },
-        })
-      : mockBackend.remoteOpenWindow(target, forceNewWindow),
-  /** @deprecated 将在 Task 11 移除（已切换为单窗口多机架构） */
-  remoteFocusWindow: (windowLabel: string) =>
-    isTauriEnv()
-      ? call<void>("remote_focus_window", { windowLabel })
-      : mockBackend.remoteFocusWindow(windowLabel),
-  /** @deprecated 将在 Task 12 移除（已切换为单窗口多机架构） */
-  remoteOpenLocalWindow: () =>
-    isTauriEnv()
-      ? call<string>("remote_open_local_window")
-      : mockBackend.remoteOpenLocalWindow(),
-  /** @deprecated 将在 Task 11 迁移至 `api.hosts.reconnectNow(hostId)` */
-  remoteReconnect: () =>
-    isTauriEnv()
-      ? call<RemoteConnectionStatus>("remote_reconnect")
-      : mockBackend.remoteReconnect(),
-  /** @deprecated 将在 Task 11 迁移至 `api.hosts.saveSsh()` + `api.hosts.connect()` */
-  remoteUpdateAndRetry: (opts: {
-    remoteBinaryPath?: string | null;
-    localServerBinary?: string | null;
-    bootstrapCommand?: string | null;
-    allowRustupInstall?: boolean | null;
-  }) =>
-    isTauriEnv()
-      ? call<RemoteConnectionStatus>("remote_update_and_retry", {
-          remoteBinaryPath: opts.remoteBinaryPath ?? null,
-          localServerBinary: opts.localServerBinary ?? null,
-          bootstrapCommand: opts.bootstrapCommand ?? null,
-          allowRustupInstall: opts.allowRustupInstall ?? null,
-        })
-      : mockBackend.remoteReconnect(),
-  /** @deprecated 将在 Task 11 迁移至 `useHostStore().statuses[hostId]` */
-  remoteGetStatus: () =>
-    isTauriEnv()
-      ? call<RemoteConnectionStatus>("remote_get_status")
-      : mockBackend.remoteGetStatus(),
-  /** @deprecated 将在 Task 11 迁移至 `api.hosts.testConnection(input)` */
-  remoteTestConnection: (target: RemoteTarget) =>
-    isTauriEnv()
-      ? call<RemoteProbeResult>("remote_test_connection", { target })
-      : mockBackend.remoteTestConnection(target),
 
   listWorkspaces: () =>
     isTauriEnv() ? call<WorkspaceRecord[]>("list_workspaces") : mockBackend.listWorkspaces(),

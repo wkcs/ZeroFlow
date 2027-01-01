@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { api } from "../../api";
+import { LOCAL_HOST_ID, type HostId } from "../../types";
 import type { ContentBrowserTab } from "./browserTypes";
 
 export type BrowserCoreTabKind = "canvas" | "artifacts" | "files" | "terminal";
@@ -13,6 +14,8 @@ const CORE_TAB_TITLES: Record<BrowserCoreTabKind, string> = {
 };
 
 export interface ContentBrowserTabsOptions {
+  /** 终端 PTY 所属主机 ID（默认 `"local"`，严禁跨机混用） */
+  hostId?: HostId;
   /** 终端 PTY 会话 ID 的命名空间（按会话隔离） */
   namespace: string;
   initialTabs: ContentBrowserTab[];
@@ -38,6 +41,7 @@ function fileBaseName(relPath: string, filePath: string): string {
  * 与具体标签种类无关：由调用方决定允许打开哪些面板（工作流会话含画布/交付件/轨迹，普通对话仅文件/终端）。
  */
 export function useContentBrowserTabs({
+  hostId = LOCAL_HOST_ID,
   namespace,
   initialTabs,
   initialActiveId,
@@ -49,11 +53,14 @@ export function useContentBrowserTabs({
   const newTabSeqRef = useRef(1);
   const termSeqRef = useRef(2);
 
-  const closeTerminalIfNeeded = useCallback((tab: ContentBrowserTab) => {
-    if (tab.kind === "terminal" && tab.sessionId) {
-      void api.ptyClose(tab.sessionId).catch(() => {});
-    }
-  }, []);
+  const closeTerminalIfNeeded = useCallback(
+    (tab: ContentBrowserTab) => {
+      if (tab.kind === "terminal" && tab.sessionId) {
+        void api.forHost(hostId).ptyClose(tab.sessionId).catch(() => {});
+      }
+    },
+    [hostId]
+  );
 
   const buildCoreTab = useCallback(
     (kind: BrowserCoreTabKind, count?: number): ContentBrowserTab => {
@@ -62,14 +69,14 @@ export function useContentBrowserTabs({
           id: `core:${kind}`,
           kind,
           title: CORE_TAB_TITLES[kind],
-          sessionId: `term:${namespace}:${termSeqRef.current++}`,
+          sessionId: `term:${hostId}:${namespace}:${termSeqRef.current++}`,
         };
       }
       return count !== undefined
         ? { id: `core:${kind}`, kind, title: CORE_TAB_TITLES[kind], count }
         : { id: `core:${kind}`, kind, title: CORE_TAB_TITLES[kind] };
     },
-    [namespace]
+    [hostId, namespace]
   );
 
   /** 打开（或聚焦）核心面板标签：文件 / 终端等 */
