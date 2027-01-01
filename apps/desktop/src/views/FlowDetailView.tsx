@@ -14,10 +14,12 @@ import {
   ArrowLeft,
   BookMarked,
   Bot,
+  Copy,
   FolderTree,
   Maximize2,
   Moon,
   PanelRightOpen,
+  Puzzle,
   RotateCcw,
   Save,
   Shield,
@@ -42,6 +44,7 @@ import {
   createDefaultBrowserTabs,
   type ContentBrowserTab,
 } from "../components/browser/browserTypes";
+import { PluginSlotHost } from "../components/plugins";
 import { InlineAgentDrawer } from "../components/config/InlineAgentDrawer";
 import { useRegisterQuoteToChatHandler } from "../components/context-menu";
 import { ChatComposer, type QuotedInsertionPayload } from "../components/chat/ChatComposer";
@@ -58,7 +61,7 @@ import {
   type QueuedFollowupItem,
   type SlashCommandDef,
 } from "../components/chat/chatTypes";
-import { isSkillReloadCommand } from "../components/chat/composerSlashSearch";
+import { isBuiltinSlashCommand, isSkillReloadCommand } from "../components/chat/composerSlashSearch";
 import {
   clearAllLiveTurns,
   clearOptimisticHuman,
@@ -104,10 +107,13 @@ import type {
   ArtifactVersionRecord,
   AutonomyProfile,
   ChatAttachmentUpload,
+  ExecutePluginCommandResult,
   FlowDetail,
   FlowRecord,
   GraphPatchTx,
   HandoffStrategy,
+  IndexedCommand,
+  IndexedUiSlot,
   NodeOverrideInput,
   ResiliencePolicy,
   RuntimeView,
@@ -304,7 +310,49 @@ export function FlowDetailView({
   }, [flowId, willSwitchRuntime]);
   const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
   const [providerCommandsLoading, setProviderCommandsLoading] = useState<boolean>(false);
+  const [pluginCommands, setPluginCommands] = useState<IndexedCommand[]>([]);
+  const [pluginDrawerSlots, setPluginDrawerSlots] = useState<IndexedUiSlot[]>([]);
+  const pluginExtReqSeqRef = useRef(0);
+  const [pluginCmdResult, setPluginCmdResult] = useState<ExecutePluginCommandResult | null>(null);
   const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const refreshPluginExtensions = () => {
+      const seq = ++pluginExtReqSeqRef.current;
+      void api
+        .listPluginCommands()
+        .then((cmds) => {
+          if (!cancelled && seq === pluginExtReqSeqRef.current) {
+            setPluginCommands(cmds);
+          }
+        })
+        .catch(() => {});
+      void api
+        .listPluginUiSlots("drawer-tab")
+        .then((slots) => {
+          if (!cancelled && seq === pluginExtReqSeqRef.current) {
+            setPluginDrawerSlots(slots);
+          }
+        })
+        .catch(() => {});
+    };
+    refreshPluginExtensions();
+    let unlisten: (() => void) | null = null;
+    void subscribeTauriEvent("zeroflow://plugins-changed", () => {
+      if (!cancelled) refreshPluginExtensions();
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      pluginExtReqSeqRef.current += 1;
+      unlisten?.();
+    };
+  }, []);
   const [browserOpen, setBrowserOpen] = useState(true);
   const [browserMaximized, setBrowserMaximized] = useState(false);
   const [browserTabs, setBrowserTabs] = useState<ContentBrowserTab[]>(() =>
@@ -566,7 +614,7 @@ export function FlowDetailView({
     setActiveBrowserTabId(id);
   }, [flowId]);
 
-  // 将“新标签页”原地替换为选中的面板、节点轨迹或文件
+  // 将“新标签页”原地替换为选中的面板、节点轨迹、插件扩展面板或文件
   const replaceNewTabOrOpen = useCallback(
     (
       newTabId: string,
@@ -574,6 +622,7 @@ export function FlowDetailView({
         | { mode: "core"; kind: "canvas" | "artifacts" | "files" | "terminal" }
         | { mode: "trace"; nodeKey: string }
         | { mode: "file"; filePath: string; relPath: string }
+        | { mode: "plugin"; pluginName: string; slotId: string; title: string }
     ) => {
       if (target.mode === "core") {
         const existingId = `core:${target.kind}`;
@@ -629,6 +678,31 @@ export function FlowDetailView({
           )
         );
         setActiveBrowserTabId(traceTabId);
+        return;
+      }
+
+      if (target.mode === "plugin") {
+        const pluginTabId = `plugin:${target.pluginName}:${target.slotId}`;
+        const hasPlugin = browserTabs.some((t) => t.id === pluginTabId);
+        if (hasPlugin) {
+          setBrowserTabs((prev) => prev.filter((t) => t.id !== newTabId));
+          setActiveBrowserTabId(pluginTabId);
+          return;
+        }
+        setBrowserTabs((prev) =>
+          prev.map((t) =>
+            t.id === newTabId
+              ? {
+                  id: pluginTabId,
+                  kind: "plugin",
+                  title: target.title,
+                  pluginName: target.pluginName,
+                  pluginSlotId: target.slotId,
+                }
+              : t
+          )
+        );
+        setActiveBrowserTabId(pluginTabId);
         return;
       }
 
@@ -1502,16 +1576,42 @@ export function FlowDetailView({
     }
   }, [workspaceId, flowId, loadAll]);
 
-  const handleExecuteSlash = async (cmd: SlashCommandDef): Promise<boolean> => {
+  const handleExecuteSlash = async (cmd: SlashCommandDef, args: string): Promise<boolean> => {
     if (!detail) return false;
-    switch (cmd.command) {
-      case "/diff": {
-        openCoreBrowserTab("artifacts");
-        return true;
-      }
-      default:
-        return false;
+    if (cmd.command === "/diff") {
+      openCoreBrowserTab("artifacts");
+      return true;
     }
+    const normalized = cmd.command.trim().toLowerCase();
+    // 禁止同名插件命令劫持 ZeroFlow 内置保留指令
+    if (isBuiltinSlashCommand(normalized)) {
+      return false;
+    }
+    const matched = pluginCommands.find(
+      (item) => item.command.trim().toLowerCase() === normalized
+    );
+    if (!matched) {
+      return false;
+    }
+    try {
+      const res = await api.executePluginCommand({
+        command: matched.command,
+        args,
+        flow_id: flowId,
+        workspace_id: workspaceId,
+      });
+      const out = res.output ?? "";
+      if (out.length > 80 || out.includes("\n")) {
+        setPluginCmdResult(res);
+      } else if (out.trim()) {
+        toast.ok(`${res.command}：${out.trim()}`);
+      } else {
+        toast.ok(`已执行插件命令 ${res.command}`);
+      }
+    } catch (e) {
+      toast.err(`执行插件命令失败：${String(e)}`);
+    }
+    return true;
   };
 
   const handleClearSession = async () => {
@@ -1909,6 +2009,7 @@ export function FlowDetailView({
             onRefreshProviderCommands={() => {
               if (runtimeChoice) void loadRuntimeCommands(runtimeChoice, true);
             }}
+            pluginCommands={pluginCommands}
             sharedSkills={sharedSkills}
             onSelectModel={selectModel}
             onSelectEffort={selectEffort}
@@ -2319,6 +2420,34 @@ export function FlowDetailView({
           />
         );
 
+      case "plugin": {
+        const matchedSlot = pluginDrawerSlots.find(
+          (s) =>
+            s.plugin_name === tabItem.pluginName && s.slot_id === tabItem.pluginSlotId
+        );
+        if (!matchedSlot) {
+          return (
+            <div className="zf-browser-empty-wrap">
+              <EmptyState
+                icon={<Puzzle size={16} strokeWidth={1.5} />}
+                title="该插件扩展面板已不可用"
+                description="对应插件可能已被卸载或停用，可关闭此标签页。"
+              />
+            </div>
+          );
+        }
+        return (
+          <PluginSlotHost
+            slot={matchedSlot}
+            context={{
+              workspaceId,
+              flowId,
+              nodeKey: selectedNode,
+            }}
+          />
+        );
+      }
+
       case "newtab": {
         const traceNodes = [...workflowNodes, ...taskNodes].map((n) => ({
           nodeKey: n.node_key,
@@ -2336,6 +2465,7 @@ export function FlowDetailView({
             rootPath={activeWorkspace?.root_path ?? ""}
             artifactCount={groupedArtifacts.length}
             traceNodes={traceNodes}
+            pluginDrawerSlots={pluginDrawerSlots}
             onOpenCoreTab={(kind) =>
               replaceNewTabOrOpen(tabItem.id, { mode: "core", kind })
             }
@@ -2344,6 +2474,14 @@ export function FlowDetailView({
             }
             onOpenFile={(filePath, relPath) =>
               replaceNewTabOrOpen(tabItem.id, { mode: "file", filePath, relPath })
+            }
+            onOpenPluginSlot={(slot) =>
+              replaceNewTabOrOpen(tabItem.id, {
+                mode: "plugin",
+                pluginName: slot.plugin_name,
+                slotId: slot.slot_id,
+                title: slot.title,
+              })
             }
           />
         );
@@ -2797,6 +2935,57 @@ export function FlowDetailView({
             label="同步发布到资产集市"
           />
         </div>
+      </Modal>
+
+      {/* 插件斜杠命令多行输出展示 Modal */}
+      <Modal
+        open={Boolean(pluginCmdResult)}
+        onClose={() => setPluginCmdResult(null)}
+        title={`插件命令结果 · ${pluginCmdResult?.command ?? ""}`}
+        subtitle={pluginCmdResult ? `来源插件：${pluginCmdResult.plugin_name}` : undefined}
+        size="md"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                if (!pluginCmdResult) return;
+                void navigator.clipboard
+                  .writeText(pluginCmdResult.output)
+                  .then(() => toast.ok("已复制命令输出"))
+                  .catch(() => toast.err("复制到剪贴板失败"));
+              }}
+            >
+              <Copy size={13} strokeWidth={1.5} />
+              复制输出
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => setPluginCmdResult(null)}>
+              关闭
+            </Button>
+          </>
+        }
+      >
+        <pre
+          className="zf-mono"
+          style={{
+            margin: 0,
+            padding: 12,
+            borderRadius: "var(--zf-radius-md)",
+            background: "var(--zf-bg-surface)",
+            border: "1px solid var(--zf-border-subtle)",
+            color: "var(--zf-text-primary)",
+            fontSize: "var(--zf-text-xs)",
+            lineHeight: 1.55,
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+            maxHeight: "60vh",
+            overflowY: "auto",
+            overscrollBehavior: "contain",
+          }}
+        >
+          {pluginCmdResult?.output ?? ""}
+        </pre>
       </Modal>
     </div>
   );

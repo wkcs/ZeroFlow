@@ -4595,6 +4595,190 @@ impl Store {
         conn.execute("DELETE FROM notification_channels WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    // ------------------------------------------------------------
+    // v9.0 插件隔离 KV 存储与配置持久化
+    // ------------------------------------------------------------
+
+    /// 读取指定命名空间下某个插件 KV 键的 JSON 值。
+    ///
+    /// 安全约定：`namespace` 必须由调用方采用无碰撞编码（例如长度前缀 BLAKE3 hex），严禁直接 `format!("{origin}:{name}")` 拼接。
+    pub fn plugin_kv_get(&self, namespace: &str, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let val = conn
+            .query_row(
+                "SELECT value_json FROM plugin_kv WHERE namespace = ?1 AND key = ?2",
+                params![namespace, key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    /// 写入或覆盖指定命名空间下某个插件 KV 键的 JSON 值。
+    ///
+    /// 安全约定：`namespace` 必须由调用方采用无碰撞编码（例如长度前缀 BLAKE3 hex），严禁直接 `format!("{origin}:{name}")` 拼接。
+    pub fn plugin_kv_set(
+        &self,
+        namespace: &str,
+        key: &str,
+        value_json: &str,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO plugin_kv (namespace, key, value_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(namespace, key) DO UPDATE SET
+               value_json = excluded.value_json,
+               updated_at = excluded.updated_at",
+            params![namespace, key, value_json, now],
+        )?;
+        Ok(())
+    }
+
+    /// 在单次 SQLite 连接锁与事务内原子校验命名空间键数上限并写入/覆盖插件 KV 记录。
+    ///
+    /// 返回 `Ok(true)` 表示写入成功，`Ok(false)` 表示该键不存在且命名空间已达到 `max_keys` 上限。
+    /// 校验仅执行 `SELECT EXISTS(...)` 与 `SELECT COUNT(*)`，不读取 `value_json` 载荷，消除 TOCTOU 与大值扫表。
+    pub fn plugin_kv_set_with_limit(
+        &self,
+        namespace: &str,
+        key: &str,
+        value_json: &str,
+        max_keys: usize,
+    ) -> Result<bool, StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM plugin_kv WHERE namespace = ?1 AND key = ?2)",
+            params![namespace, key],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM plugin_kv WHERE namespace = ?1",
+                params![namespace],
+                |row| row.get(0),
+            )?;
+            if count as usize >= max_keys {
+                drop(tx);
+                return Ok(false);
+            }
+        }
+        tx.execute(
+            "INSERT INTO plugin_kv (namespace, key, value_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(namespace, key) DO UPDATE SET
+               value_json = excluded.value_json,
+               updated_at = excluded.updated_at",
+            params![namespace, key, value_json, now],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// 删除指定命名空间下的某个插件 KV 键；若实际删除了一行则返回 `true`。
+    ///
+    /// 安全约定：`namespace` 必须由调用方采用无碰撞编码（例如长度前缀 BLAKE3 hex），严禁直接 `format!("{origin}:{name}")` 拼接。
+    pub fn plugin_kv_delete(&self, namespace: &str, key: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "DELETE FROM plugin_kv WHERE namespace = ?1 AND key = ?2",
+            params![namespace, key],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// 列出指定命名空间下满足精确前缀的 `(key, value_json)` 列表（按键字典序升序返回）。
+    ///
+    /// 安全约定：`namespace` 必须由调用方采用无碰撞编码（例如长度前缀 BLAKE3 hex），严禁直接 `format!("{origin}:{name}")` 拼接。
+    /// 实现说明：使用 `SUBSTR(key, 1, LENGTH(?2)) = ?2` 进行字符级精确前缀匹配，避免 `LIKE` 的 `%`/`_`/`\` 通配符
+    /// 解释与 ASCII 大小写不敏感问题，并完整兼容 UTF-8 多字节前缀；该方案面向小规模插件 KV（单命名空间内线性过滤）。
+    pub fn plugin_kv_list_prefix(
+        &self,
+        namespace: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT key, value_json FROM plugin_kv
+             WHERE namespace = ?1 AND SUBSTR(key, 1, LENGTH(?2)) = ?2
+             ORDER BY key ASC",
+        )?;
+        let rows = stmt.query_map(params![namespace, prefix], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 清空指定命名空间下的全部插件 KV 记录，返回删除行数。
+    ///
+    /// 安全约定：`namespace` 必须由调用方采用无碰撞编码（例如长度前缀 BLAKE3 hex），严禁直接 `format!("{origin}:{name}")` 拼接。
+    pub fn plugin_kv_delete_namespace(&self, namespace: &str) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "DELETE FROM plugin_kv WHERE namespace = ?1",
+            params![namespace],
+        )?;
+        Ok(affected)
+    }
+
+    /// 读取指定插件 `(plugin_origin, plugin_name)` 的非敏感配置 JSON。
+    pub fn plugin_config_get(
+        &self,
+        plugin_origin: &str,
+        plugin_name: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let val = conn
+            .query_row(
+                "SELECT config_json FROM plugin_configs WHERE plugin_origin = ?1 AND plugin_name = ?2",
+                params![plugin_origin, plugin_name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    /// 写入或覆盖指定插件 `(plugin_origin, plugin_name)` 的非敏感配置 JSON。
+    pub fn plugin_config_set(
+        &self,
+        plugin_origin: &str,
+        plugin_name: &str,
+        config_json: &str,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO plugin_configs (plugin_origin, plugin_name, config_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(plugin_origin, plugin_name) DO UPDATE SET
+               config_json = excluded.config_json,
+               updated_at = excluded.updated_at",
+            params![plugin_origin, plugin_name, config_json, now],
+        )?;
+        Ok(())
+    }
+
+    /// 删除指定插件 `(plugin_origin, plugin_name)` 的配置记录；若实际删除了一行则返回 `true`。
+    pub fn plugin_config_delete(
+        &self,
+        plugin_origin: &str,
+        plugin_name: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "DELETE FROM plugin_configs WHERE plugin_origin = ?1 AND plugin_name = ?2",
+            params![plugin_origin, plugin_name],
+        )?;
+        Ok(affected > 0)
+    }
 }
 
 fn map_agent_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSessionRecord> {
@@ -5659,5 +5843,279 @@ mod tests {
             .get_session_runtime_binding("flow-b1", "_orchestrator")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn plugin_kv_isolates_namespaces_and_matches_exact_prefix_with_wildcards() {
+        let store = Store::open_in_memory().unwrap();
+
+        // 不同命名空间同名键互不干扰
+        assert_eq!(store.plugin_kv_get("ns-a", "k1").unwrap(), None);
+        store.plugin_kv_set("ns-a", "k1", r#"{"v":1}"#).unwrap();
+        store.plugin_kv_set("ns-b", "k1", r#"{"v":2}"#).unwrap();
+        assert_eq!(
+            store.plugin_kv_get("ns-a", "k1").unwrap().as_deref(),
+            Some(r#"{"v":1}"#)
+        );
+        assert_eq!(
+            store.plugin_kv_get("ns-b", "k1").unwrap().as_deref(),
+            Some(r#"{"v":2}"#)
+        );
+
+        // 覆盖更新
+        store.plugin_kv_set("ns-a", "k1", r#"{"v":10}"#).unwrap();
+        assert_eq!(
+            store.plugin_kv_get("ns-a", "k1").unwrap().as_deref(),
+            Some(r#"{"v":10}"#)
+        );
+
+        // 带 SQL LIKE 通配符 %、_、\ 与中文前缀的精确匹配及排序
+        store.plugin_kv_set("ns-p", "a%b/2", r#""p2""#).unwrap();
+        store.plugin_kv_set("ns-p", "a%b/1", r#""p1""#).unwrap();
+        store.plugin_kv_set("ns-p", "aXXb/1", r#""wrong_pct""#).unwrap();
+        store.plugin_kv_set("ns-p", "c_d/1", r#""u1""#).unwrap();
+        store.plugin_kv_set("ns-p", "cXd/1", r#""wrong_under""#).unwrap();
+        store.plugin_kv_set("ns-p", "e\\f/1", r#""slash""#).unwrap();
+        store.plugin_kv_set("ns-p", "前缀:项1", r#""zh1""#).unwrap();
+        store.plugin_kv_set("ns-p", "前缀X项2", r#""zh_other""#).unwrap();
+        store.plugin_kv_set("ns-p", "Case/1", r#""upper""#).unwrap();
+        store.plugin_kv_set("ns-p", "case/1", r#""lower""#).unwrap();
+
+        assert_eq!(
+            store.plugin_kv_list_prefix("ns-p", "a%b/").unwrap(),
+            vec![
+                ("a%b/1".to_string(), r#""p1""#.to_string()),
+                ("a%b/2".to_string(), r#""p2""#.to_string()),
+            ]
+        );
+        assert_eq!(
+            store.plugin_kv_list_prefix("ns-p", "c_d/").unwrap(),
+            vec![("c_d/1".to_string(), r#""u1""#.to_string())]
+        );
+        assert_eq!(
+            store.plugin_kv_list_prefix("ns-p", "e\\f/").unwrap(),
+            vec![("e\\f/1".to_string(), r#""slash""#.to_string())]
+        );
+        assert_eq!(
+            store.plugin_kv_list_prefix("ns-p", "前缀:").unwrap(),
+            vec![("前缀:项1".to_string(), r#""zh1""#.to_string())]
+        );
+        assert_eq!(
+            store.plugin_kv_list_prefix("ns-p", "case/").unwrap(),
+            vec![("case/1".to_string(), r#""lower""#.to_string())]
+        );
+        assert_eq!(store.plugin_kv_list_prefix("ns-p", "").unwrap().len(), 10);
+
+        // 同名同前缀跨命名空间查询隔离
+        store.plugin_kv_set("ns-b", "a%b/1", r#""other_ns""#).unwrap();
+        assert_eq!(
+            store.plugin_kv_list_prefix("ns-p", "a%b/").unwrap(),
+            vec![
+                ("a%b/1".to_string(), r#""p1""#.to_string()),
+                ("a%b/2".to_string(), r#""p2""#.to_string()),
+            ]
+        );
+        assert_eq!(
+            store.plugin_kv_list_prefix("ns-b", "a%b/").unwrap(),
+            vec![("a%b/1".to_string(), r#""other_ns""#.to_string())]
+        );
+
+        // 单键删除返回值区分存在与否
+        assert!(store.plugin_kv_delete("ns-a", "k1").unwrap());
+        assert!(!store.plugin_kv_delete("ns-a", "k1").unwrap());
+        assert_eq!(store.plugin_kv_get("ns-a", "k1").unwrap(), None);
+        assert_eq!(
+            store.plugin_kv_get("ns-b", "k1").unwrap().as_deref(),
+            Some(r#"{"v":2}"#)
+        );
+
+        // 删除命名空间清理不影响其他命名空间
+        assert_eq!(store.plugin_kv_delete_namespace("ns-p").unwrap(), 10);
+        assert_eq!(store.plugin_kv_delete_namespace("ns-p").unwrap(), 0);
+        assert_eq!(store.plugin_kv_list_prefix("ns-p", "").unwrap(), vec![]);
+        assert_eq!(
+            store.plugin_kv_get("ns-b", "k1").unwrap().as_deref(),
+            Some(r#"{"v":2}"#)
+        );
+    }
+
+    #[test]
+    fn plugin_configs_roundtrip_update_and_delete() {
+        let store = Store::open_in_memory().unwrap();
+
+        assert_eq!(store.plugin_config_get("npm", "jira").unwrap(), None);
+        store
+            .plugin_config_set("npm", "jira", r#"{"baseUrl":"https://a.example"}"#)
+            .unwrap();
+        store
+            .plugin_config_set("github", "jira", r#"{"baseUrl":"https://b.example"}"#)
+            .unwrap();
+
+        assert_eq!(
+            store.plugin_config_get("npm", "jira").unwrap().as_deref(),
+            Some(r#"{"baseUrl":"https://a.example"}"#)
+        );
+        assert_eq!(
+            store.plugin_config_get("github", "jira").unwrap().as_deref(),
+            Some(r#"{"baseUrl":"https://b.example"}"#)
+        );
+
+        // 覆盖更新
+        store
+            .plugin_config_set("npm", "jira", r#"{"baseUrl":"https://a2.example"}"#)
+            .unwrap();
+        assert_eq!(
+            store.plugin_config_get("npm", "jira").unwrap().as_deref(),
+            Some(r#"{"baseUrl":"https://a2.example"}"#)
+        );
+
+        // 删除返回 bool 且仅删除目标来源插件
+        assert!(store.plugin_config_delete("npm", "jira").unwrap());
+        assert!(!store.plugin_config_delete("npm", "jira").unwrap());
+        assert_eq!(store.plugin_config_get("npm", "jira").unwrap(), None);
+        assert_eq!(
+            store.plugin_config_get("github", "jira").unwrap().as_deref(),
+            Some(r#"{"baseUrl":"https://b.example"}"#)
+        );
+    }
+
+    #[test]
+    fn plugin_kv_set_with_limit_enforces_limit_atomically_and_allows_overwrite() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let max_keys = 16usize;
+        let thread_count = 12usize;
+        let barrier = Arc::new(Barrier::new(thread_count));
+
+        // 12 个线程并发各写入 8 个不同新键（共 96 个），原子上限必须保证严格 <= 16
+        let handles: Vec<_> = (0..thread_count)
+            .map(|t| {
+                let s = store.clone();
+                let b = barrier.clone();
+                thread::spawn(move || {
+                    b.wait();
+                    let mut ok_count = 0usize;
+                    for i in 0..8 {
+                        if s.plugin_kv_set_with_limit(
+                            "ns-limit",
+                            &format!("t{t}-k{i}"),
+                            r#"{"v":1}"#,
+                            max_keys,
+                        )
+                        .unwrap()
+                        {
+                            ok_count += 1;
+                        }
+                    }
+                    ok_count
+                })
+            })
+            .collect();
+        let total_ok: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total_ok, max_keys);
+        let stored = store.plugin_kv_list_prefix("ns-limit", "").unwrap();
+        assert_eq!(stored.len(), max_keys);
+
+        // 已满时覆盖既有键必须允许，插入新键必须返回 false
+        let existing_key = stored[0].0.clone();
+        assert!(store
+            .plugin_kv_set_with_limit("ns-limit", &existing_key, r#"{"v":2}"#, max_keys)
+            .unwrap());
+        assert_eq!(
+            store.plugin_kv_get("ns-limit", &existing_key).unwrap().as_deref(),
+            Some(r#"{"v":2}"#)
+        );
+        assert!(!store
+            .plugin_kv_set_with_limit("ns-limit", "overflow", r#"{"v":3}"#, max_keys)
+            .unwrap());
+        assert_eq!(store.plugin_kv_get("ns-limit", "overflow").unwrap(), None);
+
+        // 删除 1 个键后即可再次新增
+        assert!(store.plugin_kv_delete("ns-limit", &existing_key).unwrap());
+        assert!(store
+            .plugin_kv_set_with_limit("ns-limit", "refilled", r#"{"v":4}"#, max_keys)
+            .unwrap());
+        assert_eq!(store.plugin_kv_list_prefix("ns-limit", "").unwrap().len(), max_keys);
+    }
+
+    #[test]
+    fn plugin_kv_set_with_limit_uses_immediate_tx_avoiding_cross_connection_busy() {
+        use std::thread;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("plugin_kv_immediate.db");
+        let store1 = Store::open(&db_path).unwrap();
+        let store2 = Store::open(&db_path).unwrap();
+        // 配置 busy_timeout：IMMEDIATE 事务在 BEGIN IMMEDIATE 阶段等待写锁释放，不会触发读升写 SQLITE_BUSY
+        store2
+            .conn
+            .lock()
+            .unwrap()
+            .busy_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        // 场景 A：连接 1 持写锁插入第 1 条记录且未提交（max_keys = 2），连接 2 并发写入第 2 条记录
+        {
+            let mut conn1 = store1.conn.lock().unwrap();
+            let tx1 = conn1
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            tx1.execute(
+                "INSERT INTO plugin_kv (namespace, key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params!["ns-cross", "k1", r#"{"v":1}"#, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+
+            let s2 = store2.clone();
+            let handle = thread::spawn(move || {
+                s2.plugin_kv_set_with_limit("ns-cross", "k2", r#"{"v":2}"#, 2)
+            });
+
+            // 留出窗口让连接 2 进入事务：若为 DEFERRED 会先读后写立即 SQLITE_BUSY；若为 IMMEDIATE 则等待提交
+            thread::sleep(Duration::from_millis(80));
+            tx1.commit().unwrap();
+            drop(conn1);
+
+            let inserted = handle
+                .join()
+                .expect("并发线程不应 panic")
+                .expect("IMMEDIATE 事务等待写锁后应成功提交，绝不触发 SQLITE_BUSY");
+            assert!(inserted);
+        }
+        assert_eq!(store1.plugin_kv_list_prefix("ns-cross", "").unwrap().len(), 2);
+
+        // 场景 B：连接 1 持写锁写满上限（max_keys = 1），连接 2 等待后看到最新计数并干净返回 Ok(false)
+        {
+            let mut conn1 = store1.conn.lock().unwrap();
+            let tx1 = conn1
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            tx1.execute(
+                "INSERT INTO plugin_kv (namespace, key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params!["ns-cap", "k1", r#"{"v":1}"#, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+
+            let s2 = store2.clone();
+            let handle = thread::spawn(move || {
+                s2.plugin_kv_set_with_limit("ns-cap", "k2", r#"{"v":2}"#, 1)
+            });
+
+            thread::sleep(Duration::from_millis(80));
+            tx1.commit().unwrap();
+            drop(conn1);
+
+            let inserted = handle
+                .join()
+                .expect("并发线程不应 panic")
+                .expect("IMMEDIATE 事务等待后应干净判断上限，绝不触发 SQLITE_BUSY");
+            assert!(!inserted, "已达 max_keys 上限时应返回 Ok(false)");
+        }
+        assert_eq!(store1.plugin_kv_list_prefix("ns-cap", "").unwrap().len(), 1);
     }
 }

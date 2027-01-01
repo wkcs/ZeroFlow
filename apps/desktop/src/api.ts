@@ -9,6 +9,7 @@ import type {
   AgentSessionRecord,
   ApprovalRecord,
   ApprovalVerdict,
+  ApplyPluginBundleInput,
   ArtifactPreview,
   ArtifactVersionRecord,
   AssetMarketCatalog,
@@ -17,6 +18,8 @@ import type {
   AssetTemplate,
   ActionItemRecord,
   ActionItemStatus,
+  BundleApplyOutcome,
+  BundleSwitchOutcome,
   BotAuditLogRecord,
   BotConfig,
   BotDetailView,
@@ -55,6 +58,8 @@ import type {
   EvalCaseRecord,
   EvalSuiteReport,
   ExportCustomAssetPluginInput,
+  ExportPluginBundleInput,
+  ExportPluginBundleResult,
   FleetAuditBundle,
   FlowDetail,
   FlowMetricsSummary,
@@ -67,8 +72,19 @@ import type {
   GraphPatchOutcome,
   GraphPatchTx,
   HandoffStrategy,
+  ExecutePluginCommandInput,
+  ExecutePluginCommandResult,
   HostInfo,
+  IndexedCommand,
+  IndexedUiSlot,
+  IndexedWorkflowNode,
   InlineCommentThread,
+  InstallPluginRequest,
+  InstallPluginResponse,
+  InvokePluginUiActionInput,
+  InvokePluginUiActionResult,
+  SavedBundleRecord,
+  SwitchBundleProfileInput,
   MarketEntry,
   McpTestResult,
   MergedConfigPreview,
@@ -82,7 +98,9 @@ import type {
   PackageFileEntry,
   PlaybookExportRequest,
   PlaybookExportResult,
+  PluginConfigView,
   PluginDescriptor,
+  PluginExtensionSnapshot,
   PromptTemplateItem,
   RemoteConnectionStatus,
   RemoteInventory,
@@ -90,13 +108,16 @@ import type {
   RemoteProfile,
   RemoteProfileInput,
   RemoteTarget,
+  RenderPluginUiInput,
   ResiliencePolicy,
   RsiProposalRecord,
   RuntimeConfigInput,
   RuntimeCommandsResult,
   RuntimeInfo,
   RuntimeView,
+  SavePluginConfigInput,
   SaveSharedSkillInput,
+  SecurityPolicyStatus,
   SharedMcpInput,
   SharedMcpServer,
   SharedSkill,
@@ -113,6 +134,7 @@ import type {
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
+  UiSlotKind,
   WatchdogHealthItem,
   WindowContext,
   WorktreeInfo,
@@ -593,6 +615,75 @@ export const api = {
     isTauriEnv()
       ? call<PluginDescriptor[]>("uninstall_plugin", { name })
       : mockBackend.uninstallPlugin(name),
+  getSecurityPolicyStatus: () =>
+    isTauriEnv()
+      ? call<SecurityPolicyStatus>("get_security_policy_status")
+      : mockBackend.getSecurityPolicyStatus(),
+  installPluginSpec: (req: InstallPluginRequest) =>
+    isTauriEnv()
+      ? call<InstallPluginResponse>("install_plugin_spec", { req })
+      : mockBackend.installPluginSpec(req),
+  verifyPluginsLock: () =>
+    isTauriEnv()
+      ? call<void>("verify_plugins_lock")
+      : mockBackend.verifyPluginsLock(),
+  listPluginExtensions: (pluginName?: string) =>
+    isTauriEnv()
+      ? call<PluginExtensionSnapshot[]>("list_plugin_extensions", {
+          pluginName: pluginName ?? null,
+        })
+      : mockBackend.listPluginExtensions(pluginName),
+  getPluginConfig: (pluginName: string) =>
+    isTauriEnv()
+      ? call<PluginConfigView>("get_plugin_config", { pluginName })
+      : mockBackend.getPluginConfig(pluginName),
+  savePluginConfig: (input: SavePluginConfigInput) =>
+    isTauriEnv()
+      ? call<PluginConfigView>("save_plugin_config", { input })
+      : mockBackend.savePluginConfig(input),
+  listPluginCommands: () =>
+    isTauriEnv()
+      ? call<IndexedCommand[]>("list_plugin_commands")
+      : mockBackend.listPluginCommands(),
+  executePluginCommand: (input: ExecutePluginCommandInput) =>
+    isTauriEnv()
+      ? call<ExecutePluginCommandResult>("execute_plugin_command", { input })
+      : mockBackend.executePluginCommand(input),
+  listPluginWorkflowNodes: () =>
+    isTauriEnv()
+      ? call<IndexedWorkflowNode[]>("list_plugin_workflow_nodes")
+      : mockBackend.listPluginWorkflowNodes(),
+  listPluginUiSlots: (kind?: UiSlotKind) =>
+    isTauriEnv()
+      ? call<IndexedUiSlot[]>("list_plugin_ui_slots", kind ? { kind } : {})
+      : mockBackend.listPluginUiSlots(kind),
+  renderPluginDeclarativeUi: (input: RenderPluginUiInput) =>
+    isTauriEnv()
+      ? call<Record<string, unknown>>("render_plugin_declarative_ui", { input })
+      : mockBackend.renderPluginDeclarativeUi(input),
+  preparePluginUiEntry: (assetUrl: string) =>
+    call<[id: string, proof: string]>("prepare_plugin_ui_entry", { assetUrl }),
+  cancelPluginUiEntry: (id: string) => call<void>("cancel_plugin_ui_entry", { id }),
+  invokePluginUiAction: (input: InvokePluginUiActionInput) =>
+    isTauriEnv()
+      ? call<InvokePluginUiActionResult>("invoke_plugin_ui_action", { input })
+      : mockBackend.invokePluginUiAction(input),
+  listPluginBundles: () =>
+    isTauriEnv()
+      ? call<SavedBundleRecord[]>("list_plugin_bundles")
+      : mockBackend.listPluginBundles(),
+  exportPluginBundle: (input: ExportPluginBundleInput) =>
+    isTauriEnv()
+      ? call<ExportPluginBundleResult>("export_plugin_bundle", { input })
+      : mockBackend.exportPluginBundle(input),
+  applyPluginBundle: (input: ApplyPluginBundleInput) =>
+    isTauriEnv()
+      ? call<BundleApplyOutcome>("apply_plugin_bundle", { input })
+      : mockBackend.applyPluginBundle(input),
+  switchBundleProfile: (input: SwitchBundleProfileInput) =>
+    isTauriEnv()
+      ? call<BundleSwitchOutcome>("switch_bundle_profile", { input })
+      : mockBackend.switchBundleProfile(input),
 
   listRuntimeConfigs: () =>
     isTauriEnv() ? call<RuntimeView[]>("list_runtime_configs") : mockBackend.listRuntimeConfigs(),

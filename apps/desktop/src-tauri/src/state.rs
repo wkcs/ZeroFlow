@@ -57,6 +57,11 @@ impl AppRouter {
         Ok(WindowBackend::Local)
     }
 
+    /// 插件文档授权与加载必须命中真实窗口登记，未知标签不可回退到本地工作台。
+    pub fn registered_backend(&self, label: &str) -> Option<WindowBackend> {
+        self.windows.read().ok()?.get(label).cloned()
+    }
+
     pub fn local_window_labels(&self) -> Vec<String> {
         self.windows
             .read()
@@ -158,6 +163,9 @@ mod tests {
             WindowBackend::Local
         ));
 
+        assert!(router.registered_backend("main").is_some());
+        assert!(router.registered_backend("unknown").is_none());
+
         // 2. 未注册的 remote-* 窗口绝不回退本地
         assert!(router.resolve_backend("remote-ssh-999").is_err());
 
@@ -188,6 +196,7 @@ mod tests {
             None,
         );
         router.register_remote_window("remote-ssh-1".into(), sess);
+        assert!(router.registered_backend("remote-ssh-1").is_some());
         assert!(matches!(
             router.resolve_backend("remote-ssh-1").unwrap(),
             WindowBackend::Remote(_)
@@ -198,6 +207,7 @@ mod tests {
 
         // 4. 移除远端窗口后立即隔离失败
         let _ = router.remove_window("remote-ssh-1");
+        assert!(router.registered_backend("remote-ssh-1").is_none());
         assert!(router.resolve_backend("remote-ssh-1").is_err());
 
         backend.shutdown_shared().await;

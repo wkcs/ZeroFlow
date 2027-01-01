@@ -133,7 +133,7 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
         "ZeroFlow Core 必须且仅内置 orchestrator / studio-copilot / worker 三个基础 Agent"
     );
 
-    // 2. 严格校验 ZeroFlow Core 仅内置 4 个核心 Skill（zf-chat / zf-core / zf-orchestrator / zf-workflow-studio）且不含行业模板/工作流
+    // 2. 严格校验 ZeroFlow Core 仅内置 5 个核心 Skill（zf-chat / zf-core / zf-orchestrator / zf-plugin-creator / zf-workflow-studio）且不含行业模板/工作流
     let skills_dir = root.join("builtins").join("skills");
     let mut core_skill_ids = Vec::new();
     for entry in std::fs::read_dir(&skills_dir).unwrap() {
@@ -158,9 +158,10 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
             "zf-chat".to_string(),
             "zf-core".to_string(),
             "zf-orchestrator".to_string(),
+            "zf-plugin-creator".to_string(),
             "zf-workflow-studio".to_string(),
         ],
-        "ZeroFlow Core 必须且仅内置 zf-chat / zf-core / zf-orchestrator / zf-workflow-studio"
+        "ZeroFlow Core 必须且仅内置 zf-chat / zf-core / zf-orchestrator / zf-plugin-creator / zf-workflow-studio"
     );
     assert!(
         root.join("builtins/skills/zf-orchestrator/references/plan-schema.md")
@@ -183,11 +184,21 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
             .is_file()
     );
     assert!(
+        root.join("builtins/skills/zf-plugin-creator/references/sdk-and-ui-patterns.md")
+            .is_file()
+    );
+    assert!(
         root.join("builtins/skills/zf-workflow-studio/references/goal-to-workflow-patterns.md")
             .is_file()
     );
     // 校验 Core Skill 具备完整结构（不只是简短占位摘要）
-    for core_id in ["zf-chat", "zf-core", "zf-orchestrator", "zf-workflow-studio"] {
+    for core_id in [
+        "zf-chat",
+        "zf-core",
+        "zf-orchestrator",
+        "zf-plugin-creator",
+        "zf-workflow-studio",
+    ] {
         let raw = std::fs::read_to_string(skills_dir.join(core_id).join("SKILL.md")).unwrap();
         assert!(
             raw.contains("<EXTREMELY-IMPORTANT>"),

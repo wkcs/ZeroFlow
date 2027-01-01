@@ -10,6 +10,7 @@ import type {
   AgentProfile,
   AgentProfileInput,
   AgentSessionRecord,
+  ApplyPluginBundleInput,
   ApprovalRecord,
   ApprovalVerdict,
   ArtifactPreview,
@@ -19,6 +20,9 @@ import type {
   AssetPluginSummary,
   AssetTemplate,
   AutonomyProfile,
+  BundleApplyOutcome,
+  BundlePluginApplyStatus,
+  BundleSwitchOutcome,
   ChatAttachmentPreview,
   ChatAttachmentUpload,
   EdgeRecord,
@@ -26,7 +30,11 @@ import type {
   EffectiveNodeConfigInput,
   EvalCaseRecord,
   EvalSuiteReport,
+  ExecutePluginCommandInput,
+  ExecutePluginCommandResult,
   ExportCustomAssetPluginInput,
+  ExportPluginBundleInput,
+  ExportPluginBundleResult,
   FleetAuditBundle,
   FlowDetail,
   FlowMetricsSummary,
@@ -39,7 +47,17 @@ import type {
   GraphPatchOutcome,
   GraphPatchTx,
   HostInfo,
+  IndexedCommand,
+  IndexedUiSlot,
+  IndexedWorkflowNode,
   InlineCommentThread,
+  InstallPluginRequest,
+  InstallPluginResponse,
+  InvokePluginUiActionInput,
+  InvokePluginUiActionResult,
+  SavedBundleRecord,
+  SwitchBundleProfileInput,
+  ZfBundleManifest,
   MarketEntry,
   McpTestResult,
   MergedConfigPreview,
@@ -53,7 +71,9 @@ import type {
   PackageFileEntry,
   PlaybookExportRequest,
   PlaybookExportResult,
+  PluginConfigView,
   PluginDescriptor,
+  PluginExtensionSnapshot,
   PromptTemplateItem,
   RemoteConnectionStatus,
   RemoteInventory,
@@ -61,13 +81,16 @@ import type {
   RemoteProfile,
   RemoteProfileInput,
   RemoteTarget,
+  RenderPluginUiInput,
   ResiliencePolicy,
   RsiProposalRecord,
   RuntimeConfigInput,
   RuntimeCommandsResult,
   RuntimeInfo,
   RuntimeView,
+  SavePluginConfigInput,
   SaveSharedSkillInput,
+  SecurityPolicyStatus,
   SharedMcpInput,
   SharedMcpServer,
   SharedSkill,
@@ -85,6 +108,7 @@ import type {
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
+  UiSlotKind,
   WatchdogHealthItem,
   WindowContext,
   WorkflowValidationResult,
@@ -625,6 +649,11 @@ const state: {
   runtimes: RuntimeInfo[];
   runtimeConfigs: RuntimeView[];
   plugins: PluginDescriptor[];
+  pluginExtensions: Record<string, PluginExtensionSnapshot>;
+  pluginConfigs: Record<string, Record<string, unknown>>;
+  pluginSecrets: Record<string, Record<string, string>>;
+  pluginUiState: Record<string, { syncCount: number; lastSyncedAt: string; lastAction: string }>;
+  pluginBundles: SavedBundleRecord[];
   agents: AgentProfile[];
   sharedSkills: SharedSkill[];
   sharedMcps: SharedMcpServer[];
@@ -2132,6 +2161,9 @@ const state: {
       description: "核心安全拦截器：强制保护 .zeroflow 只读金库、禁用原生交互提问与交付守卫",
       interfaces: ["zeroflow.hook/interceptor@1.0.0"],
       attributes: { display_name: "安全底线 Hook" },
+      loader: "native",
+      trust_level: "core",
+      origin: "builtin://core/zf.hook.builtin",
     },
     {
       name: "zf.vcs.git",
@@ -2144,6 +2176,9 @@ const state: {
       description: "核心版本控制：Git Worktree 隔离租约与隐藏 Checkpoint Ref 版本管理",
       interfaces: ["zeroflow.vcs/vcs@1.0.0"],
       attributes: { display_name: "Git VCS 引擎" },
+      loader: "native",
+      trust_level: "core",
+      origin: "builtin://core/zf.vcs.git",
     },
     {
       name: "zf.checker.builtin",
@@ -2156,6 +2191,9 @@ const state: {
       description: "核心合规检查器：Markdown 结构校验、秘钥脱敏扫描与 PatchSet 合规核查",
       interfaces: ["zeroflow.checker/checker@1.0.0"],
       attributes: { display_name: "内置合规检查器" },
+      loader: "native",
+      trust_level: "core",
+      origin: "builtin://core/zf.checker.builtin",
     },
     {
       name: "zf.runtime.claude",
@@ -2169,6 +2207,9 @@ const state: {
       description: "提供 Claude Code CLI 协议适配能力（需本机安装 claude CLI）",
       interfaces: ["zeroflow.runtime/adapter@2.0.0"],
       attributes: { runtime: "claude-code", display_name: "Claude Code CLI" },
+      loader: "native",
+      trust_level: "verified",
+      origin: "official://plugins/zf.runtime.claude@0.1.0",
     },
     {
       name: "zf.runtime.codex",
@@ -2182,6 +2223,216 @@ const state: {
       description: "提供 OpenAI Codex App-Server JSON-RPC 适配能力（需本机安装 codex CLI）",
       interfaces: ["zeroflow.runtime/adapter@2.0.0"],
       attributes: { runtime: "codex", display_name: "OpenAI Codex CLI" },
+      loader: "native",
+      trust_level: "verified",
+      origin: "official://plugins/zf.runtime.codex@0.1.0",
+    },
+    {
+      name: "zf.ext.pr-summary",
+      version: "0.2.0",
+      state: "Active",
+      tier: "normal",
+      removable: true,
+      loaded: true,
+      source_dir: "~/.zeroflow/plugins/zf.ext.pr-summary",
+      category: "extension",
+      description: "基于 JS 沙箱运行的社区示例扩展，用于生成结构化 PR 变更摘要",
+      interfaces: ["zeroflow.extension/command@1.0.0"],
+      attributes: { display_name: "PR 摘要扩展" },
+      loader: "js",
+      trust_level: "community",
+      origin: "npm:@zeroflow-community/pr-summary@0.2.0",
+      spec: "npm:@zeroflow-community/pr-summary@0.2.0",
+    },
+  ],
+  pluginExtensions: {
+    "zf.ext.pr-summary": {
+      plugin_name: "zf.ext.pr-summary",
+      tools: [
+        {
+          qualified_name: "zf_ext_pr_summary__generate_summary",
+          plugin_name: "zf.ext.pr-summary",
+          plugin_slug: "zf_ext_pr_summary",
+          raw_name: "generate_summary",
+          description: "根据工作区 Diff 与提交记录生成结构化 PR 摘要",
+          input_schema_json: JSON.stringify({
+            type: "object",
+            properties: { base_branch: { type: "string" } },
+          }),
+        },
+      ],
+      commands: [
+        {
+          command: "/pr-summary",
+          plugin_name: "zf.ext.pr-summary",
+          description: "按指定基线分支生成结构化 PR 变更摘要",
+          argument_hint: "<base-branch>",
+        },
+        {
+          command: "/pr-stats",
+          plugin_name: "zf.ext.pr-summary",
+          description: "快速统计当前会话关联 PR 的变更规模与风险提示",
+          argument_hint: null,
+        },
+      ],
+      hooks: [
+        {
+          point: "prompt:transform",
+          priority: 20,
+          plugin_name: "zf.ext.pr-summary",
+        },
+      ],
+      workflow_nodes: [
+        {
+          node_type: "plugin:pr-summary-gate",
+          plugin_name: "zf.ext.pr-summary",
+          display_name: "PR 摘要生成节点",
+          description: "在交付门禁前自动汇总变更说明与风险清单",
+          input_schema_json: JSON.stringify({ type: "object" }),
+          output_schema_json: JSON.stringify({ type: "object" }),
+        },
+      ],
+      ui_slots: [
+        {
+          plugin_name: "zf.ext.pr-summary",
+          plugin_slug: "zf_ext_pr_summary",
+          slot_id: "pr-overview",
+          kind: "sidebar",
+          layer: "declarative",
+          title: "PR 洞察",
+          icon: "git-pull-request",
+          entry_rel_path: null,
+          order: 10,
+        },
+        {
+          plugin_name: "zf.ext.pr-summary",
+          plugin_slug: "zf_ext_pr_summary",
+          slot_id: "pr-status",
+          kind: "statusbar-item",
+          layer: "declarative",
+          title: "PR 检查",
+          icon: "activity",
+          entry_rel_path: null,
+          order: 10,
+        },
+        {
+          plugin_name: "zf.ext.pr-summary",
+          plugin_slug: "zf_ext_pr_summary",
+          slot_id: "pr-drawer",
+          kind: "drawer-tab",
+          layer: "declarative",
+          title: "PR 审查清单",
+          icon: "list-checks",
+          entry_rel_path: null,
+          order: 20,
+        },
+      ],
+      settings_schema_json: JSON.stringify({
+        type: "object",
+        required: ["default_base_branch"],
+        properties: {
+          default_base_branch: {
+            type: "string",
+            title: "默认基线分支",
+            description: "生成 PR 摘要时默认对比的 Git 分支名称",
+          },
+          summary_style: {
+            type: "string",
+            title: "摘要风格",
+            description: "控制输出详略程度与结构模板",
+            enum: ["concise", "detailed", "release-notes"],
+          },
+          max_files: {
+            type: "integer",
+            title: "最大分析文件数",
+            description: "单次摘要扫描的变更文件上限",
+          },
+          include_risk_checklist: {
+            type: "boolean",
+            title: "附带风险核对清单",
+            description: "在摘要末尾追加自动化回归与回滚检查建议",
+          },
+          github_token: {
+            type: "string",
+            title: "GitHub 访问令牌",
+            description: "用于拉取远端 PR 上下文（加密存放于 SecretVault）",
+            "x-secret": true,
+          },
+        },
+      }),
+    },
+  },
+  pluginConfigs: {
+    "zf.ext.pr-summary": {
+      default_base_branch: "main",
+      summary_style: "detailed",
+      max_files: 50,
+      include_risk_checklist: true,
+    },
+  },
+  pluginSecrets: {
+    "zf.ext.pr-summary": {
+      github_token: "ghp_mock_encrypted_secret_token",
+    },
+  },
+  pluginUiState: {
+    "zf.ext.pr-summary": {
+      syncCount: 1,
+      lastSyncedAt: "刚刚",
+      lastAction: "初始化检查完成",
+    },
+  },
+  pluginBundles: [
+    {
+      manifest: {
+        schema: 1,
+        id: "fullstack-review",
+        name: "全栈代码评审套件",
+        version: "1.0.0",
+        description: "内置 PR 摘要扩展与标准配置叠加层，支持在日常评审与极简模式间一键切换",
+        author: "ZeroFlow",
+        plugins: [
+          {
+            spec: "dir:./plugins/zf.ext.pr-summary",
+            name: "zf.ext.pr-summary",
+            enabled: true,
+            config_overlay: {
+              default_base_branch: "main",
+              summary_style: "detailed",
+              max_files: 50,
+            },
+          },
+        ],
+        asset_packages: [
+          {
+            id: "zeroflow-official-core",
+            version: "1.0.0",
+            enabled: true,
+          },
+        ],
+        profiles: {
+          "lightweight": {
+            description: "轻量模式：临时卸载 PR 摘要扩展释放资源",
+            enable_plugins: [],
+            disable_plugins: ["zf.ext.pr-summary"],
+            config_overrides: {},
+          },
+          "strict-review": {
+            description: "严格评审：开启详细风险核对并扫描更多变更文件",
+            enable_plugins: ["zf.ext.pr-summary"],
+            disable_plugins: [],
+            config_overrides: {
+              "zf.ext.pr-summary": {
+                summary_style: "detailed",
+                max_files: 120,
+                include_risk_checklist: true,
+              },
+            },
+          },
+        },
+      },
+      active_profile: null,
+      updated_at: "2026-12-31T08:00:00Z",
     },
   ],
   agents: [
@@ -3888,6 +4139,13 @@ export const mockBackend = {
     target.loaded = true;
     target.state = "Active";
     target.error = null;
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: { event: "zeroflow://plugins-changed", payload: { action: "loaded", plugin: name } },
+        })
+      );
+    }
     return [...state.plugins];
   },
 
@@ -3899,6 +4157,13 @@ export const mockBackend = {
     }
     target.loaded = false;
     target.state = "Unloaded";
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: { event: "zeroflow://plugins-changed", payload: { action: "unloaded", plugin: name } },
+        })
+      );
+    }
     return [...state.plugins];
   },
 
@@ -3921,6 +4186,13 @@ export const mockBackend = {
         attributes: {},
       });
     }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: { event: "zeroflow://plugins-changed", payload: { action: "installed", plugin: seg } },
+        })
+      );
+    }
     return [...state.plugins];
   },
 
@@ -3930,7 +4202,809 @@ export const mockBackend = {
       throw new Error(`核心必须插件 \`${name}\` 禁止卸载或移除`);
     }
     state.plugins = state.plugins.filter((p) => p.name !== name);
+    delete state.pluginExtensions[name];
+    delete state.pluginConfigs[name];
+    delete state.pluginSecrets[name];
+    delete state.pluginUiState[name];
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: { event: "zeroflow://plugins-changed", payload: { action: "uninstalled", plugin: name } },
+        })
+      );
+    }
     return [...state.plugins];
+  },
+
+  getSecurityPolicyStatus: async (): Promise<SecurityPolicyStatus> => ({
+    mode: "permissive",
+    locked_by_policy: false,
+    lock_reason: null,
+    allowed_sources: [],
+    require_locked: false,
+    require_auditor: false,
+    allow_unsigned_native: true,
+    allow_cargo_source_build: false,
+    npm_ignore_scripts: true,
+    warnings: [],
+  }),
+
+  installPluginSpec: async (
+    req: InstallPluginRequest
+  ): Promise<InstallPluginResponse> => {
+    const spec = req.spec.trim();
+    if (!spec) {
+      throw new Error("插件安装 Spec 不能为空");
+    }
+
+    const isCargo = spec.startsWith("cargo:") || spec.startsWith("cargo+");
+    const isZpkUrl = /^https?:\/\/.+\.zpk(?:[?#].*)?$/i.test(spec);
+    const isRemoteJs =
+      spec.startsWith("npm:") ||
+      spec.startsWith("npm+") ||
+      spec.startsWith("github:") ||
+      spec.startsWith("zpk:") ||
+      isZpkUrl;
+
+    const rawName =
+      spec
+        .replace(/^(npm:|npm\+|cargo:|cargo\+|github:|zpk:|dir:|https?:\/\/)/i, "")
+        .replace(/[?#].*$/, "")
+        .replace(/\.zpk$/i, "")
+        .split(/[\\/@]/)
+        .filter(Boolean)
+        .pop() || "zf.custom.plugin";
+    const isCargoDemoPerm = isCargo && rawName === "demo-perm";
+
+    if (isCargo && !req.confirm_cargo_build) {
+      return {
+        status: "cargo_build_confirmation_required",
+        crate_name: rawName,
+        reasons: [
+          "将在本机执行 Cargo 编译流程并运行 crate 的 build.rs 脚本",
+          "编译产物为未签名原生动态库，拥有当前进程权限",
+        ],
+      };
+    }
+
+    if ((isRemoteJs || isCargoDemoPerm) && !req.approve_permissions) {
+      return {
+        status: "permission_approval_required",
+        plugin_name: rawName,
+        origin:
+          spec.startsWith("zpk:") || isZpkUrl
+            ? spec
+            : spec.startsWith("github:")
+            ? `https://github.com/${spec.slice("github:".length)}`
+            : isCargoDemoPerm
+            ? `cargo:${rawName}`
+            : `${spec.replace(/^npm\+/, "npm:")}@latest`,
+        permissions: {
+          fs_read: ["workspace:/src"],
+          network_hosts: ["api.github.com"],
+          env_keys: ["GITHUB_TOKEN"],
+        },
+      };
+    }
+
+    const pluginName = isRemoteJs ? `zf.ext.${rawName}` : rawName;
+    const loader = isRemoteJs ? "js" : "native";
+    const trustLevel = isRemoteJs ? "community" : "dev";
+    const origin = spec;
+
+    const existing = state.plugins.find((p) => p.name === pluginName);
+    const plugin: PluginDescriptor = existing ?? {
+      name: pluginName,
+      version: "0.1.0",
+      state: "Active",
+      tier: "normal",
+      removable: true,
+      loaded: true,
+      source_dir: spec.startsWith("dir:")
+        ? spec.slice("dir:".length)
+        : `~/.zeroflow/plugins/${pluginName}`,
+      category: "extension",
+      description: `通过统一 Spec 安装的示例插件 (${spec})`,
+      interfaces: ["zeroflow.extension/command@1.0.0"],
+      attributes: { display_name: rawName },
+      loader,
+      trust_level: trustLevel,
+      origin,
+      spec,
+    };
+
+    if (!existing) {
+      state.plugins.push(plugin);
+    } else {
+      existing.loaded = true;
+      existing.state = "Active";
+      existing.origin = origin;
+      existing.spec = spec;
+      existing.loader = loader;
+      existing.trust_level = trustLevel;
+      existing.error = null;
+    }
+
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: {
+            event: "zeroflow://plugins-changed",
+            payload: { action: "installed", plugin: plugin.name, origin },
+          },
+        })
+      );
+    }
+
+    return {
+      status: "installed",
+      plugin,
+      locked_origin: origin,
+      plugins: [...state.plugins],
+    };
+  },
+
+  verifyPluginsLock: async (): Promise<void> => {
+    // 浏览器预览模式下默认模拟校验通过
+  },
+
+  listPluginExtensions: async (pluginName?: string): Promise<PluginExtensionSnapshot[]> => {
+    const activeNames = new Set(
+      state.plugins.filter((p) => p.loaded && p.state === "Active").map((p) => p.name)
+    );
+    const trimmed = pluginName?.trim();
+    if (trimmed) {
+      if (!activeNames.has(trimmed)) return [];
+      const snap = state.pluginExtensions[trimmed];
+      return snap ? [structuredClone(snap)] : [];
+    }
+    return Object.values(state.pluginExtensions)
+      .filter((snap) => activeNames.has(snap.plugin_name))
+      .sort((a, b) => a.plugin_name.localeCompare(b.plugin_name))
+      .map((snap) => structuredClone(snap));
+  },
+
+  getPluginConfig: async (pluginName: string): Promise<PluginConfigView> => {
+    const trimmed = pluginName.trim();
+    if (!trimmed) throw new Error("插件名称不能为空");
+    const snap = state.pluginExtensions[trimmed];
+    let settingsSchema: Record<string, unknown> | null = null;
+    if (snap?.settings_schema_json) {
+      try {
+        settingsSchema = JSON.parse(snap.settings_schema_json) as Record<string, unknown>;
+      } catch {
+        settingsSchema = null;
+      }
+    }
+    const storedValues = { ...(state.pluginConfigs[trimmed] ?? {}) };
+    const secrets = state.pluginSecrets[trimmed] ?? {};
+    const secretFieldsSet = Object.keys(secrets).filter((k) => Boolean(secrets[k])).sort();
+    for (const key of secretFieldsSet) {
+      storedValues[key] = "********";
+    }
+    return {
+      plugin_name: trimmed,
+      settings_schema: settingsSchema,
+      values: storedValues,
+      secret_fields_set: secretFieldsSet,
+      warning: null,
+    };
+  },
+
+  savePluginConfig: async (input: SavePluginConfigInput): Promise<PluginConfigView> => {
+    const trimmed = input.plugin_name.trim();
+    if (!trimmed) throw new Error("插件名称不能为空");
+    const snap = state.pluginExtensions[trimmed];
+    let settingsSchema: Record<string, unknown> | null = null;
+    if (snap?.settings_schema_json) {
+      try {
+        settingsSchema = JSON.parse(snap.settings_schema_json) as Record<string, unknown>;
+      } catch {
+        settingsSchema = null;
+      }
+    }
+    const secretFieldNames = new Set<string>();
+    const props =
+      settingsSchema && typeof settingsSchema.properties === "object" && settingsSchema.properties !== null
+        ? (settingsSchema.properties as Record<string, Record<string, unknown>>)
+        : {};
+    for (const [k, def] of Object.entries(props)) {
+      if (def && def["x-secret"] === true) {
+        secretFieldNames.add(k);
+      }
+    }
+    const existingSecrets = { ...(state.pluginSecrets[trimmed] ?? {}) };
+    for (const k of Object.keys(existingSecrets)) {
+      secretFieldNames.add(k);
+    }
+
+    const nextPlain: Record<string, unknown> = {};
+    const nextMasked: Record<string, unknown> = {};
+    const secretFieldsSet: string[] = [];
+
+    for (const field of secretFieldNames) {
+      const incoming = input.values[field];
+      if (
+        incoming === undefined ||
+        incoming === null ||
+        incoming === "" ||
+        incoming === "********"
+      ) {
+        if (existingSecrets[field]) {
+          nextMasked[field] = "********";
+          secretFieldsSet.push(field);
+        }
+      } else if (typeof incoming === "string") {
+        existingSecrets[field] = incoming;
+        nextMasked[field] = "********";
+        secretFieldsSet.push(field);
+      } else {
+        throw new Error(`插件敏感字段 \`${field}\` 必须为字符串、null 或掩码`);
+      }
+    }
+    for (const [k, v] of Object.entries(input.values)) {
+      if (secretFieldNames.has(k)) continue;
+      nextPlain[k] = v;
+      nextMasked[k] = v;
+    }
+
+    state.pluginConfigs[trimmed] = nextPlain;
+    state.pluginSecrets[trimmed] = existingSecrets;
+    secretFieldsSet.sort();
+
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("zf:mock-event", {
+          detail: {
+            event: "zeroflow://plugins-changed",
+            payload: { action: "config_saved", plugin: trimmed },
+          },
+        })
+      );
+    }
+
+    return {
+      plugin_name: trimmed,
+      settings_schema: settingsSchema,
+      values: nextMasked,
+      secret_fields_set: secretFieldsSet,
+      warning: null,
+    };
+  },
+
+  listPluginCommands: async (): Promise<IndexedCommand[]> => {
+    const activeNames = new Set(
+      state.plugins.filter((p) => p.loaded && p.state === "Active").map((p) => p.name)
+    );
+    const out: IndexedCommand[] = [];
+    for (const snap of Object.values(state.pluginExtensions)) {
+      if (!activeNames.has(snap.plugin_name)) continue;
+      out.push(...snap.commands.map((c) => ({ ...c })));
+    }
+    out.sort((a, b) => a.command.localeCompare(b.command));
+    return out;
+  },
+
+  executePluginCommand: async (
+    input: ExecutePluginCommandInput
+  ): Promise<ExecutePluginCommandResult> => {
+    const raw = input.command.trim();
+    if (!raw) throw new Error("插件斜杠命令不能为空");
+    const normalized = raw.startsWith("/") ? raw.toLowerCase() : `/${raw.toLowerCase()}`;
+    const cmds = await mockBackend.listPluginCommands();
+    const matched = cmds.find((c) => c.command.toLowerCase() === normalized);
+    if (!matched) {
+      throw new Error(`未找到已注册的插件斜杠命令 \`${raw}\``);
+    }
+    const cfg = state.pluginConfigs[matched.plugin_name] ?? {};
+    const baseBranch =
+      input.args.trim() || String(cfg.default_base_branch ?? "main");
+    const output =
+      matched.command === "/pr-summary"
+        ? [
+            `# PR 变更摘要（对比基线：${baseBranch}）`,
+            `- 插件来源：${matched.plugin_name}`,
+            `- 会话 / 工作空间：${input.flow_id ?? "-"} / ${input.workspace_id ?? "-"}`,
+            `- 摘要风格：${String(cfg.summary_style ?? "detailed")}`,
+            `- 风险核对：${cfg.include_risk_checklist === false ? "已关闭" : "已开启"}`,
+          ].join("\n")
+        : `统计完成：当前对比分支 ${baseBranch}，共扫描 12 个文件，无阻断风险。`;
+    return {
+      command: matched.command,
+      plugin_name: matched.plugin_name,
+      output,
+    };
+  },
+
+  listPluginWorkflowNodes: async (): Promise<IndexedWorkflowNode[]> => {
+    const activeNames = new Set(
+      state.plugins.filter((p) => p.loaded && p.state === "Active").map((p) => p.name)
+    );
+    const out: IndexedWorkflowNode[] = [];
+    for (const snap of Object.values(state.pluginExtensions)) {
+      if (!activeNames.has(snap.plugin_name)) continue;
+      out.push(...snap.workflow_nodes.map((n) => ({ ...n })));
+    }
+    out.sort((a, b) => a.node_type.localeCompare(b.node_type));
+    return out;
+  },
+
+  listPluginUiSlots: async (kind?: UiSlotKind): Promise<IndexedUiSlot[]> => {
+    const activeNames = new Set(
+      state.plugins.filter((p) => p.loaded && p.state === "Active").map((p) => p.name)
+    );
+    const out: IndexedUiSlot[] = [];
+    for (const snap of Object.values(state.pluginExtensions)) {
+      if (!activeNames.has(snap.plugin_name)) continue;
+      for (const slot of snap.ui_slots ?? []) {
+        if (kind && slot.kind !== kind) continue;
+        out.push({ ...slot });
+      }
+    }
+    out.sort(
+      (a, b) =>
+        a.order - b.order ||
+        a.plugin_name.localeCompare(b.plugin_name) ||
+        a.slot_id.localeCompare(b.slot_id)
+    );
+    return out;
+  },
+
+  renderPluginDeclarativeUi: async (
+    input: RenderPluginUiInput
+  ): Promise<Record<string, unknown>> => {
+    const activeSlots = await mockBackend.listPluginUiSlots();
+    const matched = activeSlots.find(
+      (s) => s.plugin_name === input.plugin_name && s.slot_id === input.slot_id
+    );
+    if (!matched) {
+      throw new Error(`未找到已加载插件「${input.plugin_name}」的 UI 插槽「${input.slot_id}」`);
+    }
+    if (matched.layer !== "declarative") {
+      throw new Error(`UI 插槽「${input.slot_id}」不是 L1 声明式渲染插槽`);
+    }
+    const cfg = state.pluginConfigs[matched.plugin_name] ?? {};
+    const uiState = state.pluginUiState[matched.plugin_name] ?? {
+      syncCount: 1,
+      lastSyncedAt: "刚刚",
+      lastAction: "初始化检查完成",
+    };
+    const baseBranch = String(cfg.default_base_branch ?? "main");
+    const summaryStyle = String(cfg.summary_style ?? "detailed");
+    const maxFiles = Number(cfg.max_files ?? 50);
+    const riskEnabled = cfg.include_risk_checklist !== false;
+    const ctx = input.context ?? {};
+
+    if (matched.kind === "statusbar-item") {
+      return {
+        label: "PR 检查",
+        value: `已同步 ${uiState.syncCount} 次`,
+        tone: riskEnabled ? "ok" : "warn",
+        tooltip: `基线分支 ${baseBranch} · 点击触发一次快速同步（最近动作：${uiState.lastAction}）`,
+        action_id: "sync",
+      };
+    }
+
+    if (matched.kind === "drawer-tab") {
+      return {
+        title: "PR 审查清单",
+        subtitle: `基线分支 ${baseBranch} · 同步次数 ${uiState.syncCount}`,
+        badge: { text: riskEnabled ? "风险核对开启" : "仅基础摘要", tone: riskEnabled ? "ok" : "neutral" },
+        summary: `当前会话 ${String(ctx.flowId ?? "-")} 的声明式审查摘要，点击动作按钮可直接验证宿主状态联动。`,
+        blocks: [
+          {
+            type: "metrics",
+            items: [
+              { label: "同步次数", value: uiState.syncCount, hint: uiState.lastSyncedAt, tone: "info" },
+              { label: "扫描文件上限", value: maxFiles, hint: `风格 ${summaryStyle}`, tone: "neutral" },
+            ],
+          },
+          {
+            type: "list",
+            title: "自动化核对项",
+            items: [
+              {
+                id: "chk-diff",
+                title: "基线分支 Diff 扫描",
+                subtitle: `对比目标：${baseBranch}`,
+                badge: "通过",
+                badge_tone: "ok",
+                action_id: "sync",
+                action_label: "重新扫描",
+                payload: { scope: "diff" },
+              },
+              {
+                id: "chk-risk",
+                title: "高风险变更与回滚说明",
+                subtitle: riskEnabled ? "已附带风险核对清单" : "当前配置已关闭风险核对",
+                badge: riskEnabled ? "已启用" : "已关闭",
+                badge_tone: riskEnabled ? "ok" : "warn",
+                action_id: "toggle-risk",
+                action_label: riskEnabled ? "暂停核对" : "开启核对",
+              },
+            ],
+          },
+        ],
+      };
+    }
+
+    return {
+      title: "PR 洞察",
+      subtitle: `插件 ${matched.plugin_name} · L1 原生声明式视图`,
+      badge: { text: `同步 ${uiState.syncCount} 次`, tone: "ok" },
+      summary: `当前聚焦工作区：${String(ctx.workspaceId ?? "全部项目")}。所有界面控件由 ZeroFlow 公共设计令牌直接渲染。`,
+      blocks: [
+        {
+          type: "metrics",
+          items: [
+            { label: "累计同步", value: uiState.syncCount, hint: uiState.lastSyncedAt, tone: "ok" },
+            { label: "对比基线", value: baseBranch, hint: "默认 Git 分支", tone: "info" },
+            { label: "文件扫描上限", value: maxFiles, hint: `摘要风格：${summaryStyle}`, tone: "neutral" },
+          ],
+        },
+        {
+          type: "kv",
+          title: "当前插件生效配置",
+          items: [
+            { label: "最近动作", value: uiState.lastAction },
+            { label: "风险核对清单", value: riskEnabled ? "已开启" : "已关闭" },
+            { label: "摘要模板", value: summaryStyle, mono: true },
+          ],
+        },
+        {
+          type: "notice",
+          tone: "info",
+          content: "在设置 → 插件页卸载「PR 摘要扩展」后，本侧栏入口与底部状态指标将实时移除。",
+        },
+        {
+          type: "actions",
+          items: [
+            { action_id: "sync", label: "立即同步", variant: "primary", payload: { manual: true } },
+            { action_id: "reset", label: "重置计数", variant: "secondary" },
+          ],
+        },
+      ],
+    };
+  },
+
+  invokePluginUiAction: async (
+    input: InvokePluginUiActionInput
+  ): Promise<InvokePluginUiActionResult> => {
+    const activeSlots = await mockBackend.listPluginUiSlots();
+    const matched = activeSlots.find(
+      (s) => s.plugin_name === input.plugin_name && s.slot_id === input.slot_id
+    );
+    if (!matched) {
+      throw new Error(`未找到已加载插件「${input.plugin_name}」的 UI 插槽「${input.slot_id}」`);
+    }
+    const prev = state.pluginUiState[matched.plugin_name] ?? {
+      syncCount: 0,
+      lastSyncedAt: "刚刚",
+      lastAction: "初始化",
+    };
+    const nowText = new Date().toLocaleTimeString("zh-CN", {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+
+    if (input.action_id === "reset") {
+      state.pluginUiState[matched.plugin_name] = {
+        syncCount: 0,
+        lastSyncedAt: nowText,
+        lastAction: "已重置同步计数",
+      };
+      return {
+        plugin_name: matched.plugin_name,
+        slot_id: matched.slot_id,
+        action_id: input.action_id,
+        result: { syncCount: 0, message: "已重置同步计数" },
+      };
+    }
+
+    if (input.action_id === "toggle-risk") {
+      const cfg = { ...(state.pluginConfigs[matched.plugin_name] ?? {}) };
+      const nextRisk = cfg.include_risk_checklist === false;
+      cfg.include_risk_checklist = nextRisk;
+      state.pluginConfigs[matched.plugin_name] = cfg;
+      state.pluginUiState[matched.plugin_name] = {
+        syncCount: prev.syncCount + 1,
+        lastSyncedAt: nowText,
+        lastAction: nextRisk ? "已开启风险核对清单" : "已暂停风险核对清单",
+      };
+      return {
+        plugin_name: matched.plugin_name,
+        slot_id: matched.slot_id,
+        action_id: input.action_id,
+        result: { include_risk_checklist: nextRisk, message: state.pluginUiState[matched.plugin_name].lastAction },
+      };
+    }
+
+    const nextCount = prev.syncCount + 1;
+    state.pluginUiState[matched.plugin_name] = {
+      syncCount: nextCount,
+      lastSyncedAt: nowText,
+      lastAction: `动作 ${input.action_id} 执行成功（第 ${nextCount} 次）`,
+    };
+    return {
+      plugin_name: matched.plugin_name,
+      slot_id: matched.slot_id,
+      action_id: input.action_id,
+      result: {
+        syncCount: nextCount,
+        message: `同步完成（累计 ${nextCount} 次）`,
+      },
+    };
+  },
+
+  listPluginBundles: async (): Promise<SavedBundleRecord[]> => {
+    return state.pluginBundles
+      .map((rec) => JSON.parse(JSON.stringify(rec)) as SavedBundleRecord)
+      .sort((a, b) => a.manifest.id.localeCompare(b.manifest.id));
+  },
+
+  exportPluginBundle: async (
+    input: ExportPluginBundleInput
+  ): Promise<ExportPluginBundleResult> => {
+    const cleanId = input.id.trim();
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(cleanId)) {
+      throw new Error(`组合包 ID「${cleanId}」非法（仅允许小写字母/数字开头，字符集 [a-z0-9_-]）`);
+    }
+    if (!input.name.trim() || !input.version.trim()) {
+      throw new Error("组合包名称与版本不能为空");
+    }
+
+    const normalPlugins = state.plugins
+      .filter((p) => p.tier !== "core" && p.removable && p.category !== "asset")
+      .map((p) => {
+        const cfg = state.pluginConfigs[p.name] ?? {};
+        const safeOverlay: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(cfg)) {
+          if (v === null || v === undefined) continue;
+          if (typeof v === "string" && (v === "********" || v.startsWith("vault:"))) continue;
+          safeOverlay[k] = v;
+        }
+        return {
+          spec: p.spec || `dir:${p.source_dir || `./plugins/${p.name}`}`,
+          name: p.name,
+          enabled: p.loaded,
+          config_overlay: safeOverlay,
+        };
+      });
+
+    const manifest: ZfBundleManifest = {
+      schema: 1,
+      id: cleanId,
+      name: input.name.trim(),
+      version: input.version.trim(),
+      description: input.description ?? "",
+      author: input.author?.trim() || null,
+      plugins: normalPlugins,
+      asset_packages: input.include_asset_packages
+        ? [
+            {
+              id: "zeroflow-official-core",
+              version: "1.0.0",
+              enabled: true,
+            },
+          ]
+        : [],
+      profiles: {},
+    };
+
+    const lines: string[] = [
+      `schema = ${manifest.schema}`,
+      `id = ${JSON.stringify(manifest.id)}`,
+      `name = ${JSON.stringify(manifest.name)}`,
+      `version = ${JSON.stringify(manifest.version)}`,
+      `description = ${JSON.stringify(manifest.description)}`,
+    ];
+    if (manifest.author) {
+      lines.push(`author = ${JSON.stringify(manifest.author)}`);
+    }
+    for (const p of manifest.plugins) {
+      lines.push(
+        "",
+        "[[plugins]]",
+        `spec = ${JSON.stringify(p.spec)}`,
+        `name = ${JSON.stringify(p.name)}`,
+        `enabled = ${p.enabled}`
+      );
+      const overlayEntries = Object.entries(p.config_overlay);
+      if (overlayEntries.length > 0) {
+        lines.push("", "[plugins.config_overlay]");
+        for (const [k, v] of overlayEntries) {
+          lines.push(`${k} = ${JSON.stringify(v)}`);
+        }
+      }
+    }
+    for (const a of manifest.asset_packages) {
+      lines.push(
+        "",
+        "[[asset_packages]]",
+        `id = ${JSON.stringify(a.id)}`,
+        ...(a.version ? [`version = ${JSON.stringify(a.version)}`] : []),
+        `enabled = ${a.enabled}`
+      );
+    }
+
+    return {
+      manifest,
+      toml_content: `${lines.join("\n")}\n`,
+    };
+  },
+
+  applyPluginBundle: async (input: ApplyPluginBundleInput): Promise<BundleApplyOutcome> => {
+    const raw = input.bundle_content.trim();
+    if (!raw) {
+      throw new Error("组合包内容不能为空");
+    }
+    let manifest: ZfBundleManifest;
+    if (raw.startsWith("{")) {
+      manifest = JSON.parse(raw) as ZfBundleManifest;
+    } else {
+      // 预览模式简易 TOML 标量解析，完整 TOML 由 Rust 后端解析
+      const readStr = (key: string) => {
+        const m = raw.match(new RegExp(`^${key}\\s*=\\s*"([^"]*)"`, "m"));
+        return m ? m[1] : "";
+      };
+      const id = readStr("id");
+      const name = readStr("name");
+      const version = readStr("version") || "0.1.0";
+      if (!id || !name) {
+        throw new Error("组合包 TOML 缺少必填字段 `id` 或 `name`");
+      }
+      manifest = {
+        schema: 1,
+        id,
+        name,
+        version,
+        description: readStr("description"),
+        plugins: [],
+        asset_packages: [],
+        profiles: {},
+      };
+    }
+
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(manifest.id)) {
+      throw new Error(`组合包 ID「${manifest.id}」非法`);
+    }
+
+    const pluginResults: BundlePluginApplyStatus[] = [];
+    let requiresConfirmation = false;
+    for (const entry of manifest.plugins ?? []) {
+      const targetName = entry.name || entry.spec;
+      if (
+        !input.approve_permissions &&
+        (entry.spec.includes("perm") || entry.spec.startsWith("npm:"))
+      ) {
+        requiresConfirmation = true;
+        pluginResults.push({
+          status: "permission_approval_required",
+          spec: entry.spec,
+          plugin_name: targetName,
+          origin: entry.spec,
+          permissions: { net: ["https://api.example.test"] },
+        });
+        continue;
+      }
+      if (!input.confirm_cargo_build && entry.spec.startsWith("cargo:")) {
+        requiresConfirmation = true;
+        pluginResults.push({
+          status: "cargo_build_confirmation_required",
+          spec: entry.spec,
+          crate_name: targetName,
+          reasons: ["该 Cargo 插件包含编译期脚本，需要显式确认"],
+        });
+        continue;
+      }
+      const existing = state.plugins.find((p) => p.name === targetName);
+      if (existing && existing.tier !== "core") {
+        existing.loaded = entry.enabled;
+        existing.state = entry.enabled ? "Active" : "Unloaded";
+      }
+      pluginResults.push({
+        status: "applied",
+        plugin_name: targetName,
+        spec: entry.spec,
+        enabled: entry.enabled,
+        config_applied: Object.keys(entry.config_overlay ?? {}).length > 0,
+        warnings: [],
+      });
+    }
+
+    const allSucceeded =
+      !requiresConfirmation && pluginResults.every((r) => r.status === "applied");
+    if (!requiresConfirmation) {
+      const nextRec: SavedBundleRecord = {
+        manifest,
+        active_profile: input.profile ?? null,
+        updated_at: new Date().toISOString(),
+      };
+      const idx = state.pluginBundles.findIndex((b) => b.manifest.id === manifest.id);
+      if (idx >= 0) {
+        state.pluginBundles[idx] = nextRec;
+      } else {
+        state.pluginBundles.push(nextRec);
+      }
+    }
+
+    return {
+      bundle_id: manifest.id,
+      active_profile: input.profile ?? null,
+      plugin_results: pluginResults,
+      asset_warnings: [],
+      all_succeeded: allSucceeded,
+      requires_confirmation: requiresConfirmation,
+    };
+  },
+
+  switchBundleProfile: async (
+    input: SwitchBundleProfileInput
+  ): Promise<BundleSwitchOutcome> => {
+    const rec = state.pluginBundles.find((b) => b.manifest.id === input.bundle_id);
+    if (!rec) {
+      throw new Error(`未找到已保存的组合包「${input.bundle_id}」`);
+    }
+    const targetProfKey = input.profile?.trim() ? input.profile.trim() : null;
+    const targetProf = targetProfKey ? rec.manifest.profiles[targetProfKey] : null;
+    if (targetProfKey && !targetProf) {
+      throw new Error(`组合包「${input.bundle_id}」中不存在 Profile「${targetProfKey}」`);
+    }
+
+    const loadedPlugins: string[] = [];
+    const unloadedPlugins: string[] = [];
+    const skippedCorePlugins: string[] = [];
+    const warnings: string[] = [];
+
+    const coreNames = new Set(["zf.hook.builtin", "zf.vcs.git", "zf.checker.builtin"]);
+    const names = new Set<string>();
+    for (const p of rec.manifest.plugins) {
+      if (p.name) names.add(p.name);
+    }
+    if (targetProf) {
+      for (const n of targetProf.enable_plugins) names.add(n);
+      for (const n of targetProf.disable_plugins) names.add(n);
+    }
+
+    for (const name of names) {
+      if (coreNames.has(name)) {
+        skippedCorePlugins.push(name);
+        warnings.push(`已跳过核心插件「${name}」（禁止卸载）`);
+        continue;
+      }
+      const baseEntry = rec.manifest.plugins.find((p) => p.name === name);
+      let targetEnabled = baseEntry ? baseEntry.enabled : true;
+      if (targetProf?.enable_plugins.includes(name)) targetEnabled = true;
+      if (targetProf?.disable_plugins.includes(name)) targetEnabled = false;
+
+      const plugin = state.plugins.find((p) => p.name === name);
+      if (!plugin) {
+        warnings.push(`插件「${name}」尚未安装，已跳过`);
+        continue;
+      }
+      if (targetEnabled && !plugin.loaded) {
+        plugin.loaded = true;
+        plugin.state = "Active";
+        loadedPlugins.push(name);
+      } else if (!targetEnabled && plugin.loaded) {
+        plugin.loaded = false;
+        plugin.state = "Unloaded";
+        unloadedPlugins.push(name);
+      }
+    }
+
+    rec.active_profile = targetProfKey;
+    rec.updated_at = new Date().toISOString();
+
+    return {
+      bundle_id: rec.manifest.id,
+      active_profile: targetProfKey,
+      loaded_plugins: loadedPlugins,
+      unloaded_plugins: unloadedPlugins,
+      skipped_core_plugins: skippedCorePlugins,
+      warnings,
+    };
   },
 
   listRuntimeConfigs: async (): Promise<RuntimeView[]> => {

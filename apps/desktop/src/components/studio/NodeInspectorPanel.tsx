@@ -8,12 +8,20 @@ import {
   MoreHorizontal,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCcw,
   Trash2,
 } from "lucide-react";
-import type { AgentProfile, OutputKind, RuntimeView, SharedSkill } from "../../types";
+import type {
+  AgentProfile,
+  IndexedUiSlot,
+  OutputKind,
+  RuntimeView,
+  SharedSkill,
+} from "../../types";
 import { AssetPickerList, type AssetPickerItem } from "../config/AssetPickerList";
 import { EffectiveConfigWaterfall } from "../config/EffectiveConfigWaterfall";
+import { PluginSlotHost } from "../plugins";
 import {
   Badge,
   Button,
@@ -65,6 +73,7 @@ interface Props {
   runtimeConfigs: RuntimeView[];
   sharedSkills?: SharedSkill[];
   activeWorkspaceId?: string | null;
+  pluginInspectorSlots?: IndexedUiSlot[];
   readOnly?: boolean;
   onMutateNode: (
     fn: (node: StudioNodeData, edges: StudioEdgeData[]) => StudioEdgeData[] | void
@@ -82,7 +91,7 @@ const DYNAMIC_TEMPLATE_VARS = [
   { token: "{{task.inputs.acceptance}}", label: "验收标准" },
 ];
 
-type NodeTab = "basic" | "policy";
+type NodeTab = "basic" | "policy" | "plugin";
 
 export function NodeInspectorPanel({
   node,
@@ -94,6 +103,7 @@ export function NodeInspectorPanel({
   runtimeConfigs,
   sharedSkills = [],
   activeWorkspaceId = null,
+  pluginInspectorSlots = [],
   readOnly = false,
   onMutateNode,
   onRenameNode,
@@ -110,6 +120,9 @@ export function NodeInspectorPanel({
   const [customReviewArt, setCustomReviewArt] = useState("");
   const [showOverridePanel, setShowOverridePanel] = useState(false);
   const [expandedArtIdx, setExpandedArtIdx] = useState<number | null>(null);
+  const [inspectorSlotRefreshTokens, setInspectorSlotRefreshTokens] = useState<
+    Record<string, number>
+  >({});
   const effectiveReviewGate = node.review_gate ?? node.human_review;
   const reviewChecklistJoined = (effectiveReviewGate?.checklist ?? []).join("\n");
   const [checklistDraft, setChecklistDraft] = useState(reviewChecklistJoined);
@@ -132,6 +145,13 @@ export function NodeInspectorPanel({
       )
     );
   }, [node.id]);
+
+  // 当已选中的插件扩展插槽全部卸载归零时，自动切回基础页签（严格位于 if (isControl) 提前返回之前）
+  useEffect(() => {
+    if (activeTab === "plugin" && pluginInspectorSlots.length === 0) {
+      setActiveTab("basic");
+    }
+  }, [activeTab, pluginInspectorSlots.length]);
 
   const skillPickerItems = useMemo<AssetPickerItem[]>(() => {
     return sharedSkills
@@ -414,7 +434,7 @@ export function NodeInspectorPanel({
         </div>
       </div>
 
-      {/* 双子页签：基础 | 策略（始终可切换，不受只读态锁死） */}
+      {/* 子页签：基础 | 策略 | 扩展（按需展示，始终可切换，不受只读态锁死） */}
       <Tabs<NodeTab>
         value={activeTab}
         onChange={setActiveTab}
@@ -426,6 +446,15 @@ export function NodeInspectorPanel({
             label: "策略",
             count: strategyCount > 0 ? strategyCount : undefined,
           },
+          ...(pluginInspectorSlots.length > 0
+            ? [
+                {
+                  value: "plugin" as const,
+                  label: "扩展",
+                  count: pluginInspectorSlots.length,
+                },
+              ]
+            : []),
         ]}
       />
 
@@ -1185,6 +1214,54 @@ export function NodeInspectorPanel({
             )}
           </StudioSection>
         </>
+      ) : activeTab === "plugin" ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {pluginInspectorSlots.map((slot) => {
+            const slotKey = `${slot.plugin_name}:${slot.slot_id}`;
+            return (
+              <StudioSection
+                key={slotKey}
+                title={slot.title}
+                badge={
+                  <Badge variant="neutral" mono>
+                    {slot.plugin_name}
+                  </Badge>
+                }
+                action={
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title={`刷新「${slot.title}」`}
+                    aria-label={`刷新 ${slot.title}`}
+                    onClick={() =>
+                      setInspectorSlotRefreshTokens((prev) => ({
+                        ...prev,
+                        [slotKey]: (prev[slotKey] ?? 0) + 1,
+                      }))
+                    }
+                  >
+                    <RefreshCw size={13} strokeWidth={1.5} />
+                  </Button>
+                }
+                collapsible={false}
+              >
+                <PluginSlotHost
+                  slot={slot}
+                  compact
+                  showHeader={false}
+                  externalRefreshToken={inspectorSlotRefreshTokens[slotKey] ?? 0}
+                  context={{
+                    workspaceId: activeWorkspaceId,
+                    nodeId: node.id,
+                    nodeName: node.name,
+                    nodeKind: kind,
+                    pluginNodeType: node.plugin_node_type ?? null,
+                  }}
+                />
+              </StudioSection>
+            );
+          })}
+        </div>
       ) : (
         <>
           {/* 策略页签 1：动态裂化 */}

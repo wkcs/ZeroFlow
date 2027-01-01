@@ -71,7 +71,7 @@ async fn desktop_backend_full_workbench_lifecycle() {
     assert!(!catalog.iter().any(|c| c.id == "feature-delivery"));
     assert!(!catalog.iter().any(|c| c.id == "hotfix-triage"));
 
-    // 校验 Core 内置 3 个基础 Agents（orchestrator / studio-copilot / worker）与 4 个核心 Skills（zf-chat / zf-core / zf-orchestrator / zf-workflow-studio），
+    // 校验 Core 内置 3 个基础 Agents（orchestrator / studio-copilot / worker）与 5 个核心 Skills（zf-chat / zf-core / zf-orchestrator / zf-plugin-creator / zf-workflow-studio），
     // 且官方插件包持久化安装在 workflows/<id>/<version>/（含配套 agents/skills/templates）
     let seeded_agents = state.svc_list_agents().unwrap();
     let builtin_agent_ids: Vec<String> = seeded_agents
@@ -90,10 +90,11 @@ async fn desktop_backend_full_workbench_lifecycle() {
         .filter(|s| s.source == "builtin")
         .map(|s| s.id.clone())
         .collect();
-    assert_eq!(builtin_skill_ids.len(), 4);
+    assert_eq!(builtin_skill_ids.len(), 5);
     assert!(builtin_skill_ids.iter().any(|id| id == "zf-chat"));
     assert!(builtin_skill_ids.iter().any(|id| id == "zf-core"));
     assert!(builtin_skill_ids.iter().any(|id| id == "zf-orchestrator"));
+    assert!(builtin_skill_ids.iter().any(|id| id == "zf-plugin-creator"));
     assert!(builtin_skill_ids.iter().any(|id| id == "zf-workflow-studio"));
 
     // 官方工作流插件持久化安装目录保留完整领域资产与配套脚本（含 Unix 可执行位）
@@ -1254,6 +1255,7 @@ nodes:
         role: zf_contracts::dsl::ReminderRole::Executor,
         session_reminders: &[],
         handoff: None,
+        inject_plugin_mcp: false,
     })
     .unwrap();
     assert!(prep

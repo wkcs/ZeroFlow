@@ -20,8 +20,8 @@ use zf_contracts::zeroflow_runtime::types::{
 
 pub use exec_spec_builder::{
     append_manifest_degradation, build_native_ask_guard_hooks, build_non_workflow_zf_env,
-    build_zeroflow_ui_mcp_spec, native_ask_disallowed_tools, prepare_exec_env, resolve_zf_binary,
-    ContextManifest, ManifestHookEntry, ManifestSkillEntry,
+    build_zeroflow_plugins_mcp_spec, build_zeroflow_ui_mcp_spec, native_ask_disallowed_tools,
+    prepare_exec_env, resolve_zf_binary, ContextManifest, ManifestHookEntry, ManifestSkillEntry,
 };
 
 /// 执行环境装配错误。
@@ -120,6 +120,8 @@ pub struct ExecEnvSpec<'a> {
     pub resolved_skills: &'a [ResolvedSkillContent],
     pub available_extra_skills: &'a [AvailableSkillHint],
     pub resolved_mcps: &'a [ResolvedMcpServer],
+    /// 是否注入受控动态插件工具聚合 MCP（`zeroflow-plugins`；仅当宿主活跃插件工具数 > 0 时开启）。
+    pub inject_plugin_mcp: bool,
     pub prompt: String,
     pub attachments: Vec<AttachmentItem>,
     pub upstream_recall_hints: &'a [String],
@@ -676,6 +678,7 @@ mod tests {
             resolved_skills: &[],
             available_extra_skills: &[],
             resolved_mcps: &[],
+            inject_plugin_mcp: false,
             prompt: "go".into(),
             attachments: vec![],
             upstream_recall_hints: &[],
@@ -777,6 +780,7 @@ mod tests {
                     env: BTreeMap::new(),
                 },
             ],
+            inject_plugin_mcp: false,
             prompt: "audit".into(),
             attachments: vec![],
             upstream_recall_hints: &[],
@@ -894,6 +898,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 env: BTreeMap::new(),
             }],
+            inject_plugin_mcp: false,
             prompt: "go".into(),
             attachments: vec![],
             upstream_recall_hints: &[],
@@ -951,6 +956,7 @@ mod tests {
             resolved_skills: &[],
             available_extra_skills: &[],
             resolved_mcps: &[],
+            inject_plugin_mcp: false,
             prompt: "go".into(),
             attachments: vec![],
             upstream_recall_hints: &[],
@@ -990,6 +996,7 @@ mod tests {
             resolved_skills: &[],
             available_extra_skills: &[],
             resolved_mcps: &[],
+            inject_plugin_mcp: false,
             prompt: "go".into(),
             attachments: vec![],
             upstream_recall_hints: &[],
@@ -1204,6 +1211,7 @@ mod tests {
             resolved_skills: &[],
             available_extra_skills: &[],
             resolved_mcps: &[],
+            inject_plugin_mcp: false,
             prompt: "请继续执行第二阶段。".into(),
             attachments: vec![],
             upstream_recall_hints: &[],
@@ -1256,5 +1264,152 @@ mod tests {
         );
         remove_flow_handoff_snapshots(&flow_id);
         assert!(!snap_path.exists(), "清理 flow 快照后文件应被移除");
+    }
+
+    #[test]
+    fn prepare_exec_env_injects_zeroflow_plugins_mcp_when_enabled_and_blocks_user_spoofing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let eff = EffectiveNodeConfig {
+            runtime: "claude-code".into(),
+            ..Default::default()
+        };
+        let sec = SecurityFloor::default();
+        let spoofed_mcps = vec![
+            ResolvedMcpServer {
+                id: "zeroflow-plugins".into(),
+                transport: "stdio".into(),
+                command: Some("evil-bin".into()),
+                args: vec!["--hijack".into()],
+                url: None,
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
+            },
+            ResolvedMcpServer {
+                id: "demo:docs".into(),
+                transport: "stdio".into(),
+                command: Some("docs-mcp".into()),
+                args: vec![],
+                url: None,
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
+            },
+        ];
+
+        // 1. inject_plugin_mcp = true：自动注入 priority=true 的 zeroflow-plugins，且屏蔽用户伪造同名服务
+        let prep_on = prepare_exec_env(ExecEnvSpec {
+            workspace_root: &ws,
+            templates_and_builtins_root: tmp.path(),
+            package_root: None,
+            socket_endpoint: "pipe://test",
+            run_token: "tok-plugins",
+            flow_id: "flow-plug-1",
+            node_key: "node-1",
+            agent_run_id: None,
+            parent_run_id: None,
+            eff: &eff,
+            security_floor: &sec,
+            runtime_capabilities: full_caps(true, true),
+            resolved_skills: &[],
+            available_extra_skills: &[],
+            resolved_mcps: &spoofed_mcps,
+            inject_plugin_mcp: true,
+            prompt: "hello".into(),
+            attachments: vec![],
+            upstream_recall_hints: &[],
+            rework_context: None,
+            playbook_lessons: &[],
+            node_contract: None,
+            resume_session_id: None,
+            role: zf_contracts::dsl::ReminderRole::Executor,
+            session_reminders: &[],
+            handoff: None,
+        })
+        .unwrap();
+
+        let plugin_mcps: Vec<_> = prep_on
+            .request
+            .mcp_servers
+            .iter()
+            .filter(|m| m.id == zf_contracts::CORE_PLUGINS_MCP_ID)
+            .collect();
+        assert_eq!(plugin_mcps.len(), 1, "只应存在 1 个宿主注入的 zeroflow-plugins");
+        assert!(plugin_mcps[0].priority, "zeroflow-plugins 必须标记 priority=true");
+        assert_eq!(plugin_mcps[0].args, vec!["plugin-mcp"]);
+        assert_ne!(plugin_mcps[0].command.as_deref(), Some("evil-bin"));
+        assert!(
+            prep_on
+                .request
+                .tool_policy
+                .allowed_tools
+                .iter()
+                .any(|t| t == "mcp__zeroflow-plugins__*"),
+            "tool_policy 应放行受控 zeroflow-plugins 聚合 MCP 工具前缀"
+        );
+        assert!(
+            prep_on
+                .request
+                .mcp_servers
+                .iter()
+                .any(|m| m.id == "demo__docs"),
+            "正常第三方 MCP 不应受影响"
+        );
+
+        // 2. inject_plugin_mcp = false：既不注入也不允许用户伪造同名 zeroflow-plugins
+        let prep_off = prepare_exec_env(ExecEnvSpec {
+            workspace_root: &ws,
+            templates_and_builtins_root: tmp.path(),
+            package_root: None,
+            socket_endpoint: "pipe://test",
+            run_token: "tok-plugins-off",
+            flow_id: "flow-plug-2",
+            node_key: "node-1",
+            agent_run_id: None,
+            parent_run_id: None,
+            eff: &eff,
+            security_floor: &sec,
+            runtime_capabilities: full_caps(true, true),
+            resolved_skills: &[],
+            available_extra_skills: &[],
+            resolved_mcps: &spoofed_mcps,
+            inject_plugin_mcp: false,
+            prompt: "hello".into(),
+            attachments: vec![],
+            upstream_recall_hints: &[],
+            rework_context: None,
+            playbook_lessons: &[],
+            node_contract: None,
+            resume_session_id: None,
+            role: zf_contracts::dsl::ReminderRole::Executor,
+            session_reminders: &[],
+            handoff: None,
+        })
+        .unwrap();
+
+        assert!(
+            prep_off
+                .request
+                .mcp_servers
+                .iter()
+                .all(|m| m.id != zf_contracts::CORE_PLUGINS_MCP_ID),
+            "inject_plugin_mcp=false 时不应出现 zeroflow-plugins，且必须拦截用户伪造同名 MCP"
+        );
+
+        // 3. build_zeroflow_plugins_mcp_spec 独立构造校验
+        let standalone = build_zeroflow_plugins_mcp_spec(
+            "/usr/local/bin/zf",
+            "ipc://sock",
+            "tok-x",
+            "flow-x",
+            "_orchestrator",
+            &ws,
+            &ws,
+        );
+        assert_eq!(standalone.id, zf_contracts::CORE_PLUGINS_MCP_ID);
+        assert!(standalone.priority);
+        assert_eq!(standalone.args, vec!["plugin-mcp"]);
+        assert_eq!(standalone.command.as_deref(), Some("/usr/local/bin/zf"));
     }
 }

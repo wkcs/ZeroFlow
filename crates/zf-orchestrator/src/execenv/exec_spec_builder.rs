@@ -374,17 +374,37 @@ fn build_mcp_server_specs(
         args: vec!["ui-mcp".into()],
         url: None,
         headers: Vec::new(),
-        env: zf_mcp_env_pairs,
+        env: zf_mcp_env_pairs.clone(),
         priority: true,
     });
 
+    // 若宿主存在活跃插件工具，注入受控 zeroflow-plugins MCP（标记 priority=true，禁止用户同名覆盖）
+    if spec.inject_plugin_mcp {
+        let core_plugins_id = zf_contracts::CORE_PLUGINS_MCP_ID.to_string();
+        seen_keys.insert(core_plugins_id.clone());
+        mcp_server_specs.push(McpServerSpec {
+            id: core_plugins_id,
+            transport: McpTransport::Stdio,
+            command: Some(zf_bin.to_string()),
+            args: vec!["plugin-mcp".into()],
+            url: None,
+            headers: Vec::new(),
+            env: zf_mcp_env_pairs,
+            priority: true,
+        });
+    }
+
     for srv in spec.resolved_mcps {
-        if srv.id == "zeroflow-core" || srv.id == zf_contracts::CORE_UI_MCP_ID {
+        if srv.id == "zeroflow-core"
+            || srv.id == zf_contracts::CORE_UI_MCP_ID
+            || srv.id == zf_contracts::CORE_PLUGINS_MCP_ID
+            || zf_contracts::is_core_mcp_id(&srv.id)
+        {
             continue;
         }
         // 将命名空间中的 `:` 清洗为 `__` 并仅在确认条目有效且准备写入时登记去重键，避免前方无效条目抢占 key
         let server_key = zf_contracts::sanitize_mcp_runtime_key(&srv.id);
-        if seen_keys.contains(&server_key) {
+        if zf_contracts::is_core_mcp_id(&server_key) || seen_keys.contains(&server_key) {
             continue;
         }
         let env_pairs: Vec<EnvPair> = srv
@@ -844,6 +864,55 @@ pub fn build_zeroflow_ui_mcp_spec(
         transport: McpTransport::Stdio,
         command: Some(zf_bin.to_string()),
         args,
+        url: None,
+        headers: Vec::new(),
+        env,
+        priority: true,
+    }
+}
+
+/// 为非工作流交互场景（如普通对话）构造受控动态插件工具聚合 MCP（`zeroflow-plugins`）规格。
+#[allow(clippy::too_many_arguments)]
+pub fn build_zeroflow_plugins_mcp_spec(
+    zf_bin: &str,
+    socket_endpoint: &str,
+    run_token: &str,
+    flow_id: &str,
+    node_key: &str,
+    stage_dir: &Path,
+    workspace_root: &Path,
+) -> McpServerSpec {
+    let env = vec![
+        EnvPair {
+            key: "ZF_SOCKET".into(),
+            value: socket_endpoint.to_string(),
+        },
+        EnvPair {
+            key: "ZF_RUN_TOKEN".into(),
+            value: run_token.to_string(),
+        },
+        EnvPair {
+            key: "ZF_FLOW_ID".into(),
+            value: flow_id.to_string(),
+        },
+        EnvPair {
+            key: "ZF_NODE_ID".into(),
+            value: node_key.to_string(),
+        },
+        EnvPair {
+            key: "ZF_STAGE_DIR".into(),
+            value: stage_dir.display().to_string(),
+        },
+        EnvPair {
+            key: "ZF_WORKSPACE".into(),
+            value: workspace_root.display().to_string(),
+        },
+    ];
+    McpServerSpec {
+        id: zf_contracts::CORE_PLUGINS_MCP_ID.to_string(),
+        transport: McpTransport::Stdio,
+        command: Some(zf_bin.to_string()),
+        args: vec!["plugin-mcp".to_string()],
         url: None,
         headers: Vec::new(),
         env,

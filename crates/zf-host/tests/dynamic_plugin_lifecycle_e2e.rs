@@ -11,7 +11,18 @@
 
 use std::path::PathBuf;
 
-use zf_host::{HostBootOptions, ZeroFlowZpfHost, CORE_PLUGIN_NAMES};
+use zf_host::{HostBootOptions, SecurityPolicyResolution, ZeroFlowZpfHost, CORE_PLUGIN_NAMES};
+use zpf_kernel::security::SecurityPolicy;
+
+fn dev_policy_resolution() -> SecurityPolicyResolution {
+    SecurityPolicyResolution {
+        policy: SecurityPolicy::dev_default(),
+        locked_by_policy: false,
+        lock_reason: None,
+        system_policy_path: None,
+        warnings: Vec::new(),
+    }
+}
 
 fn repo_built_plugins_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -40,7 +51,8 @@ async fn dynamic_runtime_plugin_hot_load_unload_and_persistence_e2e() {
     std::fs::create_dir_all(&plugins_dir).unwrap();
 
     // 1. 干净宿主启动：仅含 3 个核心必须插件，0 个运行时插件
-    let host = ZeroFlowZpfHost::boot_with_options(
+    // 注意：测试未签名本地 `cdylib` 需显式启用 `dev` 模式；`permissive`/`strict` 默认硬拒未签名 `native`。
+    let host = ZeroFlowZpfHost::boot_with_policy(
         &runtime_dir,
         tmp.path(),
         HostBootOptions {
@@ -49,6 +61,7 @@ async fn dynamic_runtime_plugin_hot_load_unload_and_persistence_e2e() {
             bundled_plugins_dir: None,
             autoload_dynamic_plugins: true,
         },
+        dev_policy_resolution(),
         &[],
     )
     .await
@@ -86,7 +99,7 @@ async fn dynamic_runtime_plugin_hot_load_unload_and_persistence_e2e() {
 
     // 4. 重启宿主验证持久化卸载态：应保持 Unloaded 不自动加载
     host.shutdown().await;
-    let host2 = ZeroFlowZpfHost::boot_with_options(
+    let host2 = ZeroFlowZpfHost::boot_with_policy(
         &runtime_dir,
         tmp.path(),
         HostBootOptions {
@@ -95,6 +108,7 @@ async fn dynamic_runtime_plugin_hot_load_unload_and_persistence_e2e() {
             bundled_plugins_dir: None,
             autoload_dynamic_plugins: true,
         },
+        dev_policy_resolution(),
         &[],
     )
     .await

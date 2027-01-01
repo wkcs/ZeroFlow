@@ -570,6 +570,12 @@ pub fn wf_assets(
     );
     push_unique(
         "skill",
+        "zf-plugin-creator".into(),
+        "builtin",
+        "AI 插件工坊与零构建全栈插件开发/热重载 Skill".into(),
+    );
+    push_unique(
+        "skill",
         "zf-workflow-studio".into(),
         "builtin",
         "目标驱动工作流编排工坊 Skill".into(),

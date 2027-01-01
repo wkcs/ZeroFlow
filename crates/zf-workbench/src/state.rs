@@ -140,12 +140,21 @@ impl WorkbenchBackend {
                     market_dir: Some(market_dir.clone()),
                     plugins_dir: Some(plugins_dir),
                     bundled_plugins_dir: zf_host::detect_bundled_plugins_dir(),
-                    autoload_dynamic_plugins: true,
+                    autoload_dynamic_plugins: false,
                 },
                 extra_plugins,
             )
             .await?,
         );
+        // 必须在自动加载动态插件之前挂载 Store 与 SecretVault，使插件 init() 即可访问 zf.host.api
+        let secrets_dir = data_dir.join("secrets");
+        fs::create_dir_all(&secrets_dir)?;
+        zpf_host.attach_host_services(
+            Arc::new(store.clone()),
+            zf_vault::SecretVault::new(secrets_dir),
+            None,
+        );
+        zpf_host.autoload_enabled_dynamic_plugins().await;
         sync_loaded_runtime_configs(&store, &zpf_host)?;
         let signer = RunTokenSigner::random();
         let (event_tx, _) = broadcast::channel::<WorkbenchEvent>(4096);

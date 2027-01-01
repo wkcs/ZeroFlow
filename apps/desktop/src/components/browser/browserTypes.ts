@@ -8,6 +8,7 @@ export type ContentBrowserTabKind =
   | "files"
   | "file"
   | "terminal"
+  | "plugin"
   | "newtab";
 
 export interface ContentBrowserTab {
@@ -27,6 +28,9 @@ export interface ContentBrowserTab {
   relPath?: string;
   /** terminal 标签字段 */
   sessionId?: string;
+  /** plugin 扩展抽屉标签字段 */
+  pluginName?: string;
+  pluginSlotId?: string;
 }
 
 /** 创建默认打开的内容浏览器标签（默认仅打开画布，其余按需自行打开） */

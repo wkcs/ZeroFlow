@@ -22,7 +22,8 @@ export interface ContentBrowserTabsOptions {
 /** 新标签页可被原地替换为的目标 */
 export type ReplaceNewTabTarget =
   | { mode: "core"; kind: BrowserCoreTabKind; count?: number }
-  | { mode: "file"; filePath: string; relPath: string };
+  | { mode: "file"; filePath: string; relPath: string }
+  | { mode: "plugin"; pluginName: string; slotId: string; title: string };
 
 function fileBaseName(relPath: string, filePath: string): string {
   return (
@@ -175,11 +176,15 @@ export function useContentBrowserTabs({
     setActiveBrowserTabId(id);
   }, [namespace]);
 
-  /** 将「新标签页」原地替换为所选面板或文件；若目标标签已存在则直接聚焦并移除新标签页 */
+  /** 将「新标签页」原地替换为所选面板、文件或插件扩展面板；若目标标签已存在则直接聚焦并移除新标签页 */
   const replaceNewTabOrOpen = useCallback(
     (newTabId: string, target: ReplaceNewTabTarget) => {
       const targetId =
-        target.mode === "core" ? `core:${target.kind}` : `file:${target.filePath}`;
+        target.mode === "core"
+          ? `core:${target.kind}`
+          : target.mode === "plugin"
+          ? `plugin:${target.pluginName}:${target.slotId}`
+          : `file:${target.filePath}`;
       setBrowserTabs((prev) => {
         if (prev.some((t) => t.id === targetId && t.id !== newTabId)) {
           return prev.filter((t) => t.id !== newTabId);
@@ -187,6 +192,14 @@ export function useContentBrowserTabs({
         const created: ContentBrowserTab =
           target.mode === "core"
             ? buildCoreTab(target.kind, target.count)
+            : target.mode === "plugin"
+            ? {
+                id: targetId,
+                kind: "plugin",
+                title: target.title,
+                pluginName: target.pluginName,
+                pluginSlotId: target.slotId,
+              }
             : {
                 id: targetId,
                 kind: "file",

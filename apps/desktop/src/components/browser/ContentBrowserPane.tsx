@@ -11,6 +11,7 @@ import {
   Minimize2,
   PanelRightClose,
   Plus,
+  Puzzle,
   Terminal,
   X,
 } from "lucide-react";
@@ -63,6 +64,8 @@ function TabIcon({ kind }: { kind: ContentBrowserTab["kind"] }) {
       return <FileText size={13} strokeWidth={1.6} />;
     case "terminal":
       return <Terminal size={13} strokeWidth={1.6} />;
+    case "plugin":
+      return <Puzzle size={13} strokeWidth={1.5} />;
     default:
       return <Plus size={13} strokeWidth={1.6} />;
   }

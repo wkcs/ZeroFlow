@@ -1,18 +1,26 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   ArrowUpRight,
-  FolderPlus,
+  Check,
+  Copy,
+  FolderOpen,
+  Layers,
   Lock,
-  Package,
+  PackagePlus,
   Power,
   PowerOff,
   Puzzle,
   RefreshCw,
+  RotateCcw,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
-import { api, isTauriEnv } from "../api";
+import { api, isTauriEnv, subscribeTauriEvent } from "../api";
 import {
   Badge,
   Button,
@@ -27,10 +35,25 @@ import {
   NoticeBanner,
   PageHeader,
   SegmentedControl,
+  Select,
+  SwitchRow,
+  Textarea,
   toast,
+  type BadgeVariant,
 } from "../components/ui";
 import { useI18n } from "../i18n";
-import type { PluginDescriptor, RuntimeView } from "../types";
+import type {
+  BundleApplyOutcome,
+  BundlePluginApplyStatus,
+  ExportPluginBundleResult,
+  InstallPluginResponse,
+  PluginConfigView,
+  PluginDescriptor,
+  PluginExtensionSnapshot,
+  RuntimeView,
+  SavedBundleRecord,
+  SecurityPolicyStatus,
+} from "../types";
 
 interface Props {
   plugins: PluginDescriptor[];
@@ -38,6 +61,82 @@ interface Props {
   onRuntimeConfigsUpdated?: (next: RuntimeView[]) => void;
   onOpenAssetPackages?: () => void;
   isRemote?: boolean;
+}
+
+interface PendingPermissionApproval {
+  spec: string;
+  plugin_name: string;
+  origin: string;
+  permissions: Record<string, unknown>;
+}
+
+interface PendingCargoConfirmation {
+  spec: string;
+  crate_name: string;
+  reasons: string[];
+}
+
+interface JsonSchemaProperty {
+  type?: string;
+  title?: string;
+  description?: string;
+  enum?: unknown[];
+  default?: unknown;
+  "x-secret"?: boolean;
+}
+
+const PLUGIN_SECRET_MASK = "********";
+const BUNDLE_DEFAULT_PROFILE_VALUE = "__default__";
+
+type BundleModalTab = "saved" | "apply" | "export";
+
+export function shouldRefreshBundlePlugins(outcome: {
+  requires_confirmation: boolean;
+  plugin_results: Pick<BundlePluginApplyStatus, "status">[];
+}) {
+  // 安装后加载或配置也可能失败，关闭审批弹窗不会回滚已经发生的变更。
+  return (
+    !outcome.requires_confirmation ||
+    outcome.plugin_results.some((item) => item.status === "applied" || item.status === "failed")
+  );
+}
+
+function extractSchemaProperties(
+  schema: Record<string, unknown> | null | undefined
+): Array<[string, JsonSchemaProperty]> {
+  if (!schema || !isPlainObject(schema.properties)) return [];
+  return Object.entries(schema.properties).map(([key, raw]) => [
+    key,
+    isPlainObject(raw) ? (raw as JsonSchemaProperty) : {},
+  ]);
+}
+
+function extractSchemaRequiredSet(
+  schema: Record<string, unknown> | null | undefined
+): Set<string> {
+  if (!schema || !Array.isArray(schema.required)) return new Set();
+  return new Set(schema.required.filter((item): item is string => typeof item === "string"));
+}
+
+function buildInitialFormValues(view: PluginConfigView): Record<string, unknown> {
+  const props = extractSchemaProperties(view.settings_schema);
+  const next: Record<string, unknown> = {};
+  for (const [key, prop] of props) {
+    if (prop["x-secret"] === true) {
+      continue;
+    }
+    const existing = view.values[key];
+    if (existing !== undefined && existing !== null) {
+      next[key] = existing;
+    } else if (prop.default !== undefined && prop.default !== null) {
+      next[key] = prop.default;
+    } else if (prop.type === "boolean") {
+      next[key] = false;
+    } else {
+      next[key] = "";
+    }
+  }
+  return next;
 }
 
 const SYSTEM_CATEGORY_LABELS: Record<string, string> = {
@@ -49,10 +148,92 @@ const SYSTEM_CATEGORY_LABELS: Record<string, string> = {
   extension: "扩展",
 };
 
+function resolvePolicyMeta(mode?: string, loading = false) {
+  if (loading && !mode) {
+    return {
+      label: "策略加载中…",
+      tone: "neutral" as const,
+      badge: "neutral" as BadgeVariant,
+      Icon: Shield,
+    };
+  }
+  if (!mode) {
+    return {
+      label: "策略状态未知",
+      tone: "neutral" as const,
+      badge: "neutral" as BadgeVariant,
+      Icon: ShieldAlert,
+    };
+  }
+  switch (mode) {
+    case "strict":
+      return { label: "严格模式", tone: "ok" as const, badge: "ok" as BadgeVariant, Icon: ShieldCheck };
+    case "permissive":
+      return { label: "宽松模式", tone: "info" as const, badge: "info" as BadgeVariant, Icon: ShieldCheck };
+    case "dev":
+      return { label: "开发模式", tone: "warn" as const, badge: "warn" as BadgeVariant, Icon: ShieldAlert };
+    default:
+      return {
+        label: `未知模式 (${mode})`,
+        tone: "neutral" as const,
+        badge: "neutral" as BadgeVariant,
+        Icon: ShieldAlert,
+      };
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function resolveTrustBadge(
+  trustLevel: string | null | undefined,
+  isCore: boolean
+): { label: string; variant: BadgeVariant } {
+  switch (trustLevel) {
+    case "core":
+      return { label: "核心", variant: "info" };
+    case "verified":
+      return { label: "已签名", variant: "ok" };
+    case "community":
+      return { label: "社区沙箱", variant: "accent" };
+    case "dev":
+      return { label: "开发", variant: "warn" };
+    default:
+      if (trustLevel) {
+        return { label: trustLevel, variant: "neutral" };
+      }
+      return isCore
+        ? { label: "核心", variant: "info" }
+        : { label: "普通插件", variant: "neutral" };
+  }
+}
+
+function formatPermissionValue(value: unknown): string {
+  if (Array.isArray(value)) {
+    return value.length === 0 ? "无" : value.map((item) => String(item)).join("、");
+  }
+  if (typeof value === "boolean") {
+    return value ? "允许" : "禁止";
+  }
+  if (value === null || value === undefined) {
+    return "无";
+  }
+  if (typeof value === "object") {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return String(value);
+}
+
 /**
  * 系统插件管理页：
- * - 严格区分「核心必须插件（不可卸载）」与「普通插件（支持运行期动态加载、卸载、目录安装与移除）」；
- * - 业务资产包（.zfw）统一在「资产中心 → 资产包」中管理。
+ * - 展示当前插件安全策略态势与锁文件完整性校验入口；
+ * - 提供统一插件安装 Spec Modal（含权限审批与 Cargo 编译风险二次确认）；
+ * - 区分核心必须插件（不可卸载）与普通插件（支持多语言/信任徽标与运行期热启停、移除）。
  */
 export function PluginsView({
   plugins,
@@ -65,10 +246,139 @@ export function PluginsView({
   const [filter, setFilter] = useState("all");
   const [loading, setLoading] = useState(false);
   const [busyPlugin, setBusyPlugin] = useState<string | null>(null);
+  const [policyStatus, setPolicyStatus] = useState<SecurityPolicyStatus | null>(null);
+  const [policyLoading, setPolicyLoading] = useState(true);
+  const [verifyingLock, setVerifyingLock] = useState(false);
+
   const [installModalOpen, setInstallModalOpen] = useState(false);
-  const [installDirInput, setInstallDirInput] = useState("");
+  const [installSpecInput, setInstallSpecInput] = useState("");
   const [installing, setInstalling] = useState(false);
+  const [approvedFlags, setApprovedFlags] = useState({
+    spec: "",
+    approvePermissions: false,
+    confirmCargoBuild: false,
+  });
+  const [pendingPermission, setPendingPermission] =
+    useState<PendingPermissionApproval | null>(null);
+  const [pendingCargo, setPendingCargo] = useState<PendingCargoConfirmation | null>(null);
+
   const [confirmRemove, setConfirmRemove] = useState<PluginDescriptor | null>(null);
+  const [extensionsMap, setExtensionsMap] = useState<Record<string, PluginExtensionSnapshot>>({});
+
+  // 「详情与配置」弹窗状态（声明式 JSON Schema 动态表单）
+  const detailReqSeqRef = useRef(0);
+  const [detailPlugin, setDetailPlugin] = useState<PluginDescriptor | null>(null);
+  const [configView, setConfigView] = useState<PluginConfigView | null>(null);
+  const [configLoading, setConfigLoading] = useState(false);
+  const [configError, setConfigError] = useState<string | null>(null);
+  const [formValues, setFormValues] = useState<Record<string, unknown>>({});
+  const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
+  const [savingConfig, setSavingConfig] = useState(false);
+
+  // 「环境组合包（zf.bundle）」管理弹窗状态
+  const [bundleModalOpen, setBundleModalOpen] = useState(false);
+  const [bundleTab, setBundleTab] = useState<BundleModalTab>("saved");
+  const [savedBundles, setSavedBundles] = useState<SavedBundleRecord[]>([]);
+  const [bundlesLoading, setBundlesLoading] = useState(false);
+  const [profileSelections, setProfileSelections] = useState<Record<string, string>>({});
+  const [switchingBundleId, setSwitchingBundleId] = useState<string | null>(null);
+  const [switchWarningsByBundle, setSwitchWarningsByBundle] = useState<Record<string, string[]>>(
+    {}
+  );
+
+  const [applyContent, setApplyContent] = useState("");
+  const [applyProfile, setApplyProfile] = useState("");
+  const [applyingBundle, setApplyingBundle] = useState(false);
+  const [applyOutcome, setApplyOutcome] = useState<BundleApplyOutcome | null>(null);
+  const [bundleApplyFlags, setBundleApplyFlags] = useState({
+    approvePermissions: false,
+    confirmCargoBuild: false,
+  });
+
+  const [exportId, setExportId] = useState("team-dev-env");
+  const [exportName, setExportName] = useState("团队研发环境配方");
+  const [exportVersion, setExportVersion] = useState("0.1.0");
+  const [exportDescription, setExportDescription] = useState("");
+  const [exportIncludeAssets, setExportIncludeAssets] = useState(true);
+  const [exportingBundle, setExportingBundle] = useState(false);
+  const [exportedBundle, setExportedBundle] = useState<ExportPluginBundleResult | null>(null);
+  const [copiedBundleToml, setCopiedBundleToml] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const loadExtensions = useCallback(async () => {
+    try {
+      const snaps = await api.listPluginExtensions();
+      const map: Record<string, PluginExtensionSnapshot> = {};
+      for (const snap of snaps) {
+        map[snap.plugin_name] = snap;
+      }
+      setExtensionsMap(map);
+    } catch {
+      // 忽略扩展清单查询的次要失败，避免阻塞插件列表展示
+    }
+  }, []);
+
+  const loadSavedBundles = useCallback(async () => {
+    setBundlesLoading(true);
+    try {
+      const list = await api.listPluginBundles();
+      setSavedBundles(list);
+      setProfileSelections((prev) => {
+        const next: Record<string, string> = { ...prev };
+        for (const rec of list) {
+          next[rec.manifest.id] = rec.active_profile ?? BUNDLE_DEFAULT_PROFILE_VALUE;
+        }
+        return next;
+      });
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setBundlesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getSecurityPolicyStatus()
+      .then((status) => {
+        if (!cancelled) {
+          setPolicyStatus(status);
+          setPolicyLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPolicyStatus(null);
+          setPolicyLoading(false);
+        }
+      });
+    void loadExtensions();
+    let unlisten: (() => void) | null = null;
+    void subscribeTauriEvent("zeroflow://plugins-changed", () => {
+      if (!cancelled) {
+        void loadExtensions();
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [loadExtensions]);
 
   const systemPlugins = useMemo(
     () => plugins.filter((p) => p.category !== "asset"),
@@ -91,16 +401,44 @@ export function PluginsView({
     }
   };
 
+  const resetInstallWorkflow = () => {
+    setInstallModalOpen(false);
+    setPendingPermission(null);
+    setPendingCargo(null);
+    setApprovedFlags({
+      spec: "",
+      approvePermissions: false,
+      confirmCargoBuild: false,
+    });
+  };
+
   const handleRefresh = async () => {
     setLoading(true);
     try {
-      const list = await api.listPlugins();
+      const [list, status] = await Promise.all([
+        api.listPlugins(),
+        api.getSecurityPolicyStatus().catch(() => null),
+      ]);
       onUpdated(list);
+      if (status) setPolicyStatus(status);
+      await loadExtensions();
       await syncRuntimesAfterChange();
     } catch (e) {
       toast.err(String(e));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleVerifyLock = async () => {
+    setVerifyingLock(true);
+    try {
+      await api.verifyPluginsLock();
+      toast.ok("插件锁文件校验通过");
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setVerifyingLock(false);
     }
   };
 
@@ -112,6 +450,7 @@ export function PluginsView({
         ? await api.unloadPlugin(p.name)
         : await api.loadPlugin(p.name);
       onUpdated(next);
+      await loadExtensions();
       await syncRuntimesAfterChange();
       toast.ok(
         p.loaded
@@ -125,46 +464,247 @@ export function PluginsView({
     }
   };
 
-  const handlePickAndInstall = async () => {
-    if (isTauriEnv() && !isRemote) {
-      try {
-        const picked = await open({
-          directory: true,
-          multiple: false,
-          title: "选择包含 zpf.toml 与动态库的普通插件目录",
-        });
-        if (!picked || typeof picked !== "string") return;
-        setInstalling(true);
-        const next = await api.installPlugin(picked);
-        onUpdated(next);
-        await syncRuntimesAfterChange();
-        toast.ok("已安装并动态加载普通插件");
-      } catch (e) {
-        toast.err(String(e));
-      } finally {
-        setInstalling(false);
-      }
+  const handleInstallOutcome = async (
+    spec: string,
+    res: InstallPluginResponse,
+    flags: { approvePermissions: boolean; confirmCargoBuild: boolean }
+  ) => {
+    setApprovedFlags({
+      spec,
+      approvePermissions: flags.approvePermissions,
+      confirmCargoBuild: flags.confirmCargoBuild,
+    });
+
+    if (res.status === "installed") {
+      onUpdated(res.plugins);
+      await loadExtensions();
+      await syncRuntimesAfterChange();
+      resetInstallWorkflow();
+      setInstallSpecInput("");
+      toast.ok(
+        `已安装并加载插件「${res.plugin.attributes?.display_name || res.plugin.name}」`
+      );
       return;
     }
-    setInstallDirInput("");
-    setInstallModalOpen(true);
+
+    if (res.status === "permission_approval_required") {
+      setInstallModalOpen(false);
+      setPendingCargo(null);
+      setPendingPermission({
+        spec,
+        plugin_name: res.plugin_name,
+        origin: res.origin,
+        permissions: isPlainObject(res.permissions) ? res.permissions : {},
+      });
+      return;
+    }
+
+    setInstallModalOpen(false);
+    setPendingPermission(null);
+    setPendingCargo({
+      spec,
+      crate_name: res.crate_name,
+      reasons: res.reasons ?? [],
+    });
   };
 
-  const handleSubmitInstallDir = async () => {
-    const dir = installDirInput.trim();
-    if (!dir) return;
+  const submitInstallSpec = async (
+    rawSpec: string,
+    flags: { approvePermissions: boolean; confirmCargoBuild: boolean }
+  ) => {
+    const spec = rawSpec.trim();
+    if (!spec) return;
     setInstalling(true);
     try {
-      const next = await api.installPlugin(dir);
-      onUpdated(next);
-      await syncRuntimesAfterChange();
-      setInstallModalOpen(false);
-      toast.ok("已安装并动态加载普通插件");
+      const res = await api.installPluginSpec({
+        spec,
+        approve_permissions: flags.approvePermissions,
+        confirm_cargo_build: flags.confirmCargoBuild,
+      });
+      await handleInstallOutcome(spec, res, flags);
     } catch (e) {
       toast.err(String(e));
     } finally {
       setInstalling(false);
     }
+  };
+
+  const handleOpenInstallModal = () => {
+    setInstallSpecInput("");
+    setPendingPermission(null);
+    setPendingCargo(null);
+    setApprovedFlags({
+      spec: "",
+      approvePermissions: false,
+      confirmCargoBuild: false,
+    });
+    setInstallModalOpen(true);
+  };
+
+  const handleOpenBundleModal = () => {
+    setBundleModalOpen(true);
+    setBundleTab("saved");
+    setApplyOutcome(null);
+    setBundleApplyFlags({ approvePermissions: false, confirmCargoBuild: false });
+    setCopiedBundleToml(false);
+    void loadSavedBundles();
+  };
+
+  const handleCloseBundleModal = () => {
+    if (applyingBundle || exportingBundle || switchingBundleId !== null) return;
+    setBundleModalOpen(false);
+  };
+
+  const handleSwitchBundleProfile = async (record: SavedBundleRecord) => {
+    const selected =
+      profileSelections[record.manifest.id] ?? BUNDLE_DEFAULT_PROFILE_VALUE;
+    const targetProfile =
+      selected === BUNDLE_DEFAULT_PROFILE_VALUE ? null : selected;
+    setSwitchingBundleId(record.manifest.id);
+    try {
+      const outcome = await api.switchBundleProfile({
+        bundle_id: record.manifest.id,
+        profile: targetProfile,
+      });
+      const nextPlugins = await api.listPlugins();
+      onUpdated(nextPlugins);
+      await loadExtensions();
+      await syncRuntimesAfterChange();
+      await loadSavedBundles();
+      const profileLabel = outcome.active_profile ?? "默认基础配置";
+      setSwitchWarningsByBundle((prev) => ({
+        ...prev,
+        [record.manifest.id]: outcome.warnings,
+      }));
+      toast.ok(
+        `已切换组合包「${record.manifest.name}」至 ${profileLabel}（加载 ${outcome.loaded_plugins.length} 项、卸载 ${outcome.unloaded_plugins.length} 项）`
+      );
+      if (outcome.warnings.length > 0) {
+        toast.warn(outcome.warnings.join("；"));
+      }
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setSwitchingBundleId(null);
+    }
+  };
+
+  const submitApplyBundle = async (flags: {
+    approvePermissions: boolean;
+    confirmCargoBuild: boolean;
+  }) => {
+    const content = applyContent.trim();
+    if (!content) {
+      toast.warn("请先粘贴 TOML 或 JSON 格式的组合包配方内容");
+      return;
+    }
+    setApplyingBundle(true);
+    setBundleApplyFlags(flags);
+    try {
+      const outcome = await api.applyPluginBundle({
+        bundle_content: content,
+        profile: applyProfile.trim() ? applyProfile.trim() : null,
+        approve_permissions: flags.approvePermissions,
+        confirm_cargo_build: flags.confirmCargoBuild,
+      });
+      setApplyOutcome(outcome);
+      if (shouldRefreshBundlePlugins(outcome)) {
+        const nextPlugins = await api.listPlugins();
+        onUpdated(nextPlugins);
+        await loadExtensions();
+        await syncRuntimesAfterChange();
+      }
+      if (!outcome.requires_confirmation) {
+        await loadSavedBundles();
+        if (outcome.all_succeeded) {
+          toast.ok(`组合包「${outcome.bundle_id}」应用完成`);
+        } else {
+          toast.warn(`组合包「${outcome.bundle_id}」部分插件未能成功应用，请查看下方详情`);
+        }
+      }
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setApplyingBundle(false);
+    }
+  };
+
+  const handleExportBundle = async () => {
+    const id = exportId.trim();
+    const name = exportName.trim();
+    const version = exportVersion.trim() || "0.1.0";
+    if (!id || !name) {
+      toast.warn("请填写组合包 ID 与名称");
+      return;
+    }
+    setExportingBundle(true);
+    setCopiedBundleToml(false);
+    try {
+      const result = await api.exportPluginBundle({
+        id,
+        name,
+        version,
+        description: exportDescription,
+        include_asset_packages: exportIncludeAssets,
+      });
+      setExportedBundle(result);
+      toast.ok(`已生成组合包配方「${result.manifest.id}」`);
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setExportingBundle(false);
+    }
+  };
+
+  const handleCopyExportedToml = async () => {
+    if (!exportedBundle?.toml_content) return;
+    try {
+      await navigator.clipboard.writeText(exportedBundle.toml_content);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      setCopiedBundleToml(true);
+      toast.ok("已复制组合包 TOML 配方到剪贴板");
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedBundleToml(false);
+        copyTimerRef.current = null;
+      }, 1800);
+    } catch {
+      toast.err("写入剪贴板失败，请手动全选复制");
+    }
+  };
+
+  const handlePickLocalDir = async () => {
+    if (!isTauriEnv() || isRemote) return;
+    try {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: "选择包含 zpf.toml 的插件目录",
+      });
+      if (!picked || typeof picked !== "string") return;
+      setInstallSpecInput(picked.startsWith("dir:") ? picked : `dir:${picked}`);
+    } catch (e) {
+      toast.err(String(e));
+    }
+  };
+
+  const handleConfirmPermissionInstall = async () => {
+    if (!pendingPermission) return;
+    const sameSpec = approvedFlags.spec === pendingPermission.spec;
+    await submitInstallSpec(pendingPermission.spec, {
+      approvePermissions: true,
+      confirmCargoBuild: sameSpec ? approvedFlags.confirmCargoBuild : false,
+    });
+  };
+
+  const handleConfirmCargoInstall = async () => {
+    if (!pendingCargo) return;
+    const sameSpec = approvedFlags.spec === pendingCargo.spec;
+    await submitInstallSpec(pendingCargo.spec, {
+      approvePermissions: sameSpec ? approvedFlags.approvePermissions : false,
+      confirmCargoBuild: true,
+    });
   };
 
   const handleConfirmUninstall = async () => {
@@ -175,12 +715,146 @@ export function PluginsView({
     try {
       const next = await api.uninstallPlugin(target.name);
       onUpdated(next);
+      await loadExtensions();
       await syncRuntimesAfterChange();
       toast.ok(`已彻底移除普通插件「${target.attributes?.display_name || target.name}」`);
     } catch (e) {
       toast.err(String(e));
     } finally {
       setBusyPlugin(null);
+    }
+  };
+
+  const handleOpenPluginDetail = async (plugin: PluginDescriptor) => {
+    const seq = ++detailReqSeqRef.current;
+    setDetailPlugin(plugin);
+    setConfigView(null);
+    setConfigError(null);
+    setFormValues({});
+    setSecretInputs({});
+    setConfigLoading(true);
+    try {
+      const view = await api.getPluginConfig(plugin.name);
+      if (seq !== detailReqSeqRef.current) return;
+      setConfigView(view);
+      setFormValues(buildInitialFormValues(view));
+    } catch (e) {
+      if (seq !== detailReqSeqRef.current) return;
+      setConfigError(String(e));
+    } finally {
+      if (seq === detailReqSeqRef.current) {
+        setConfigLoading(false);
+      }
+    }
+  };
+
+  const handleClosePluginDetail = () => {
+    if (savingConfig) return;
+    detailReqSeqRef.current += 1;
+    setDetailPlugin(null);
+    setConfigView(null);
+    setConfigError(null);
+    setFormValues({});
+    setSecretInputs({});
+    setConfigLoading(false);
+  };
+
+  const handleSavePluginConfig = async () => {
+    if (!detailPlugin || !configView) return;
+    const schemaProps = extractSchemaProperties(configView.settings_schema);
+    const requiredSet = extractSchemaRequiredSet(configView.settings_schema);
+    const existingSecrets = new Set(configView.secret_fields_set);
+    const payloadValues: Record<string, unknown> = {};
+
+    for (const [key, prop] of schemaProps) {
+      const label = prop.title || key;
+      const isRequired = requiredSet.has(key);
+
+      if (prop["x-secret"] === true) {
+        const typed = secretInputs[key] ?? "";
+        if (typed.length > 0) {
+          payloadValues[key] = typed;
+        } else if (existingSecrets.has(key)) {
+          // 留空且后端已有密文时发送掩码哨兵，确保保持原密钥不变
+          payloadValues[key] = PLUGIN_SECRET_MASK;
+        } else if (isRequired) {
+          toast.warn(`请填写必填密钥项「${label}」`);
+          return;
+        }
+        continue;
+      }
+
+      if (prop.type === "boolean") {
+        payloadValues[key] = Boolean(formValues[key]);
+        continue;
+      }
+
+      if (Array.isArray(prop.enum)) {
+        const raw = formValues[key];
+        const rawStr = raw === undefined || raw === null ? "" : String(raw);
+        if (!rawStr) {
+          if (isRequired) {
+            toast.warn(`请选择必填项「${label}」`);
+            return;
+          }
+          continue;
+        }
+        const matched = prop.enum.find((item) => String(item) === rawStr);
+        payloadValues[key] = matched !== undefined ? matched : rawStr;
+        continue;
+      }
+
+      if (prop.type === "number" || prop.type === "integer") {
+        const raw = formValues[key];
+        const rawStr = raw === undefined || raw === null ? "" : String(raw).trim();
+        if (!rawStr) {
+          if (isRequired) {
+            toast.warn(`请填写必填数值项「${label}」`);
+            return;
+          }
+          continue;
+        }
+        const parsed = Number(rawStr);
+        if (!Number.isFinite(parsed)) {
+          toast.warn(`「${label}」必须是有效数字`);
+          return;
+        }
+        if (prop.type === "integer" && !Number.isInteger(parsed)) {
+          toast.warn(`「${label}」必须是整数`);
+          return;
+        }
+        payloadValues[key] = parsed;
+        continue;
+      }
+
+      const textVal =
+        formValues[key] === undefined || formValues[key] === null
+          ? ""
+          : String(formValues[key]);
+      if (isRequired && !textVal.trim()) {
+        toast.warn(`请填写必填项「${label}」`);
+        return;
+      }
+      payloadValues[key] = textVal;
+    }
+
+    setSavingConfig(true);
+    try {
+      const saved = await api.savePluginConfig({
+        plugin_name: detailPlugin.name,
+        values: payloadValues,
+      });
+      setConfigView(saved);
+      setFormValues(buildInitialFormValues(saved));
+      setSecretInputs({});
+      toast.ok("插件配置已保存");
+      if (saved.warning) {
+        toast.warn(saved.warning);
+      }
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setSavingConfig(false);
     }
   };
 
@@ -201,6 +875,75 @@ export function PluginsView({
   const normalLoadedCount = systemPlugins.filter((p) => p.tier !== "core" && p.loaded).length;
   const normalTotalCount = systemPlugins.filter((p) => p.tier !== "core").length;
 
+  const policyMeta = resolvePolicyMeta(policyStatus?.mode, policyLoading);
+  const PolicyIcon = policyMeta.Icon;
+  const allowedSources = policyStatus?.allowed_sources ?? [];
+  const policyWarnings = policyStatus?.warnings ?? [];
+  const permissionEntries = isPlainObject(pendingPermission?.permissions)
+    ? Object.entries(pendingPermission.permissions)
+    : [];
+
+  const detailExtSnap = detailPlugin ? extensionsMap[detailPlugin.name] ?? null : null;
+  const detailSchemaProps = useMemo(
+    () => extractSchemaProperties(configView?.settings_schema),
+    [configView?.settings_schema]
+  );
+  const detailRequiredSet = useMemo(
+    () => extractSchemaRequiredSet(configView?.settings_schema),
+    [configView?.settings_schema]
+  );
+  const detailSecretSet = useMemo(
+    () => new Set(configView?.secret_fields_set ?? []),
+    [configView?.secret_fields_set]
+  );
+  const hasDetailExtensions = Boolean(
+    detailExtSnap &&
+      (detailExtSnap.tools.length > 0 ||
+        detailExtSnap.commands.length > 0 ||
+        detailExtSnap.hooks.length > 0 ||
+        detailExtSnap.workflow_nodes.length > 0 ||
+        (detailExtSnap.ui_slots?.length ?? 0) > 0)
+  );
+
+  const pendingBundlePermissions = useMemo(
+    () =>
+      (applyOutcome?.plugin_results ?? []).filter(
+        (
+          item
+        ): item is Extract<
+          BundleApplyOutcome["plugin_results"][number],
+          { status: "permission_approval_required" }
+        > => item.status === "permission_approval_required"
+      ),
+    [applyOutcome]
+  );
+
+  const pendingBundleCargo = useMemo(
+    () =>
+      (applyOutcome?.plugin_results ?? []).filter(
+        (
+          item
+        ): item is Extract<
+          BundleApplyOutcome["plugin_results"][number],
+          { status: "cargo_build_confirmation_required" }
+        > => item.status === "cargo_build_confirmation_required"
+      ),
+    [applyOutcome]
+  );
+
+  const pendingBundleFailed = useMemo(
+    () =>
+      (applyOutcome?.plugin_results ?? []).filter(
+        (
+          item
+        ): item is Extract<
+          BundleApplyOutcome["plugin_results"][number],
+          { status: "failed" }
+        > => item.status === "failed"
+      ),
+    [applyOutcome]
+  );
+
   return (
     <div
       style={{
@@ -213,18 +956,78 @@ export function PluginsView({
       }}
     >
       <NoticeBanner
-        tone="neutral"
-        icon={<Package size={14} strokeWidth={1.5} />}
+        tone={policyMeta.tone}
+        icon={<PolicyIcon size={14} strokeWidth={1.5} />}
         action={
-          onOpenAssetPackages ? (
-            <Button variant="secondary" size="xs" onClick={onOpenAssetPackages}>
-              {t("assets.goToPackages")} <ArrowUpRight size={12} strokeWidth={1.5} />
+          <div style={{ display: "flex", alignItems: "center", gap: "var(--zf-gap)" }}>
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={verifyingLock}
+              onClick={() => void handleVerifyLock()}
+            >
+              <ShieldCheck size={12} strokeWidth={1.5} />
+              {verifyingLock ? "校验中…" : "校验锁文件"}
             </Button>
-          ) : undefined
+            {onOpenAssetPackages && (
+              <Button variant="secondary" size="xs" onClick={onOpenAssetPackages}>
+                {t("assets.goToPackages")} <ArrowUpRight size={12} strokeWidth={1.5} />
+              </Button>
+            )}
+          </div>
         }
       >
-        核心必须插件（{coreCount} 项）随内核静态嵌入且禁止卸载；普通插件（{normalLoadedCount}/{normalTotalCount} 已加载，含各运行时适配器、市场与通知插件）支持运行期热加载与热卸载。
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <Badge variant={policyMeta.badge}>
+            {policyMeta.label}
+          </Badge>
+          {policyStatus?.locked_by_policy && (
+            <Badge
+              variant="warn"
+              title={policyStatus.lock_reason || "当前安全模式由系统或组织策略锁定"}
+            >
+              <Lock size={11} strokeWidth={1.5} />
+              策略已锁定
+            </Badge>
+          )}
+          {allowedSources.length > 0 && (
+            <Badge
+              variant="neutral"
+              title={allowedSources.join("\n")}
+            >
+              来源白名单 <span className="zf-tabular">{allowedSources.length}</span> 项
+            </Badge>
+          )}
+          <span>
+            核心插件 <span className="zf-tabular">{coreCount}</span> 项不可卸载；普通插件{" "}
+            <span className="zf-tabular">
+              {normalLoadedCount}/{normalTotalCount}
+            </span>{" "}
+            已加载，支持运行期热加载与热卸载
+          </span>
+          {policyStatus?.locked_by_policy && policyStatus.lock_reason && (
+            <span style={{ color: "var(--zf-text-muted)" }}>
+              （{policyStatus.lock_reason}）
+            </span>
+          )}
+        </div>
       </NoticeBanner>
+
+      {policyWarnings.length > 0 && (
+        <NoticeBanner
+          tone="warn"
+          icon={<AlertTriangle size={14} strokeWidth={1.5} />}
+        >
+          {policyWarnings.join("；")}
+        </NoticeBanner>
+      )}
 
       <PageHeader
         left={
@@ -239,11 +1042,19 @@ export function PluginsView({
             <Button
               variant="secondary"
               size="sm"
-              disabled={installing}
-              onClick={() => void handlePickAndInstall()}
+              onClick={handleOpenBundleModal}
             >
-              <FolderPlus size={14} strokeWidth={1.5} />
-              {installing ? "安装中…" : "从目录安装"}
+              <Layers size={14} strokeWidth={1.5} />
+              组合包
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={installing}
+              onClick={handleOpenInstallModal}
+            >
+              <PackagePlus size={14} strokeWidth={1.5} />
+              {installing ? "安装中…" : "安装插件"}
             </Button>
             <Button
               variant="ghost"
@@ -263,7 +1074,7 @@ export function PluginsView({
         <EmptyState
           icon={<Puzzle size={18} strokeWidth={1.5} />}
           title={t("plugins.empty")}
-          description="可通过「从目录安装」导入动态插件，或执行 `node scripts/build-plugins.mjs --sync-home` 同步官方普通插件。"
+          description="可通过右上角「安装插件」按统一 Spec 安装（支持 npm / cargo / github / zpk / 本地目录）。"
         />
       ) : (
         <div className="zf-card-grid">
@@ -273,6 +1084,9 @@ export function PluginsView({
             const isFailed = p.state === "Failed" || Boolean(p.error);
             const isBusy = busyPlugin === p.name;
             const displayName = p.attributes?.display_name || p.name;
+            const trustBadge = resolveTrustBadge(p.trust_level, isCore);
+            const extSnap = extensionsMap[p.name];
+            const canOpenDetail = !isCore && (Boolean(extSnap) || isActive);
 
             return (
               <Card
@@ -299,9 +1113,12 @@ export function PluginsView({
                 />
 
                 <div className="zf-plugin-card-tags">
-                  <Badge variant={isCore ? "info" : "accent"}>
-                    {isCore ? "核心必须" : "普通插件"}
-                  </Badge>
+                  <Badge variant={trustBadge.variant}>{trustBadge.label}</Badge>
+                  {p.loader && (
+                    <Badge variant="neutral" mono>
+                      {p.loader}
+                    </Badge>
+                  )}
                   <Badge variant="neutral">
                     {SYSTEM_CATEGORY_LABELS[p.category] ?? p.category}
                   </Badge>
@@ -314,12 +1131,65 @@ export function PluginsView({
                   {p.description}
                 </CardDescription>
 
+                {p.origin && (
+                  <div
+                    title={p.origin}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 4,
+                      minWidth: 0,
+                      fontSize: "var(--zf-text-xs)",
+                      color: "var(--zf-text-muted)",
+                    }}
+                  >
+                    <span style={{ flexShrink: 0 }}>来源</span>
+                    <code
+                      className="zf-mono"
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        minWidth: 0,
+                        color: "var(--zf-text-secondary)",
+                      }}
+                    >
+                      {p.origin}
+                    </code>
+                  </div>
+                )}
+
                 <div className="zf-plugin-card-ifaces">
                   {p.interfaces.map((iface) => (
                     <Badge key={iface} variant="neutral" mono>
                       {iface}
                     </Badge>
                   ))}
+                  {extSnap && extSnap.tools.length > 0 && (
+                    <Badge variant="neutral">
+                      工具 <span className="zf-tabular">{extSnap.tools.length}</span>
+                    </Badge>
+                  )}
+                  {extSnap && extSnap.commands.length > 0 && (
+                    <Badge variant="neutral">
+                      命令 <span className="zf-tabular">{extSnap.commands.length}</span>
+                    </Badge>
+                  )}
+                  {extSnap && extSnap.hooks.length > 0 && (
+                    <Badge variant="neutral">
+                      钩子 <span className="zf-tabular">{extSnap.hooks.length}</span>
+                    </Badge>
+                  )}
+                  {extSnap && extSnap.workflow_nodes.length > 0 && (
+                    <Badge variant="neutral">
+                      节点 <span className="zf-tabular">{extSnap.workflow_nodes.length}</span>
+                    </Badge>
+                  )}
+                  {extSnap && (extSnap.ui_slots?.length ?? 0) > 0 && (
+                    <Badge variant="neutral">
+                      UI <span className="zf-tabular">{extSnap.ui_slots?.length ?? 0}</span>
+                    </Badge>
+                  )}
                 </div>
 
                 {p.error && (
@@ -337,7 +1207,7 @@ export function PluginsView({
                       style={{
                         display: "inline-flex",
                         alignItems: "center",
-                        gap: 6,
+                        gap: 4,
                         fontSize: "var(--zf-text-xs)",
                         color: "var(--zf-text-muted)",
                       }}
@@ -355,25 +1225,39 @@ export function PluginsView({
                         gap: "var(--zf-gap)",
                       }}
                     >
-                      <Button
-                        variant={isActive ? "secondary" : "primary"}
-                        size="xs"
-                        disabled={isBusy}
-                        onClick={() => void handleToggleLoad(p)}
-                      >
-                        {isActive ? (
-                          <PowerOff size={13} strokeWidth={1.5} />
-                        ) : (
-                          <Power size={13} strokeWidth={1.5} />
+                      <div style={{ display: "flex", alignItems: "center", gap: "var(--zf-gap)" }}>
+                        <Button
+                          variant={isActive ? "secondary" : "primary"}
+                          size="xs"
+                          disabled={isBusy}
+                          onClick={() => void handleToggleLoad(p)}
+                        >
+                          {isActive ? (
+                            <PowerOff size={13} strokeWidth={1.5} />
+                          ) : (
+                            <Power size={13} strokeWidth={1.5} />
+                          )}
+                          {isBusy
+                            ? isActive
+                              ? "卸载中…"
+                              : "加载中…"
+                            : isActive
+                            ? "卸载"
+                            : "加载"}
+                        </Button>
+
+                        {canOpenDetail && (
+                          <Button
+                            variant="secondary"
+                            size="xs"
+                            disabled={isBusy}
+                            onClick={() => void handleOpenPluginDetail(p)}
+                          >
+                            <SlidersHorizontal size={13} strokeWidth={1.5} />
+                            详情与配置
+                          </Button>
                         )}
-                        {isBusy
-                          ? isActive
-                            ? "卸载中…"
-                            : "加载中…"
-                          : isActive
-                          ? "卸载"
-                          : "加载"}
-                      </Button>
+                      </div>
 
                       <Button
                         variant="ghost"
@@ -396,8 +1280,8 @@ export function PluginsView({
 
       <Modal
         open={installModalOpen}
-        onClose={() => !installing && setInstallModalOpen(false)}
-        title="从目录安装普通插件"
+        onClose={() => !installing && resetInstallWorkflow()}
+        title="安装插件"
         size="md"
         footer={
           <>
@@ -405,15 +1289,20 @@ export function PluginsView({
               variant="secondary"
               size="sm"
               disabled={installing}
-              onClick={() => setInstallModalOpen(false)}
+              onClick={resetInstallWorkflow}
             >
               取消
             </Button>
             <Button
               variant="primary"
               size="sm"
-              disabled={installing || !installDirInput.trim()}
-              onClick={() => void handleSubmitInstallDir()}
+              disabled={installing || !installSpecInput.trim()}
+              onClick={() =>
+                void submitInstallSpec(installSpecInput, {
+                  approvePermissions: false,
+                  confirmCargoBuild: false,
+                })
+              }
             >
               {installing ? "安装中…" : "安装并加载"}
             </Button>
@@ -421,16 +1310,222 @@ export function PluginsView({
         }
       >
         <Field
-          label="插件目录路径"
-          hint="目录内需包含合法的 zpf.toml 清单及当前目标平台的动态库产物（.dylib / .so / .dll）"
+          label="插件安装 Spec"
+          hint="支持 npm:@scope/pkg、cargo:crate-name、github:owner/repo、zpk:https://… 或本地目录路径；涉及权限声明或源码编译时将弹出二次确认"
         >
-          <Input
-            value={installDirInput}
-            onChange={(e) => setInstallDirInput(e.target.value)}
-            placeholder="/path/to/zf.runtime.claude"
-            autoFocus
-          />
+          <div style={{ display: "flex", alignItems: "center", gap: "var(--zf-gap)" }}>
+            <Input
+              style={{ flex: 1, minWidth: 0 }}
+              value={installSpecInput}
+              onChange={(e) => setInstallSpecInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && installSpecInput.trim() && !installing) {
+                  void submitInstallSpec(installSpecInput, {
+                    approvePermissions: false,
+                    confirmCargoBuild: false,
+                  });
+                }
+              }}
+              placeholder="npm:@scope/pkg、cargo:crate-name、github:owner/repo、zpk:https://… 或本地目录路径"
+              autoFocus
+            />
+            {isTauriEnv() && !isRemote && (
+              <Button
+                variant="secondary"
+                size="sm"
+                style={{ flexShrink: 0 }}
+                disabled={installing}
+                onClick={() => void handlePickLocalDir()}
+              >
+                <FolderOpen size={14} strokeWidth={1.5} />
+                选择本地目录
+              </Button>
+            )}
+          </div>
         </Field>
+      </Modal>
+
+      <Modal
+        open={Boolean(pendingPermission)}
+        onClose={() => !installing && resetInstallWorkflow()}
+        title="批准插件权限"
+        size="md"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={installing}
+              onClick={resetInstallWorkflow}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={installing}
+              onClick={() => void handleConfirmPermissionInstall()}
+            >
+              {installing ? "安装中…" : "批准并安装"}
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <NoticeBanner
+            tone="info"
+            icon={<ShieldCheck size={14} strokeWidth={1.5} />}
+          >
+            插件「{pendingPermission?.plugin_name}」申请以下运行权限，确认来源可信后再继续安装
+          </NoticeBanner>
+
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+              fontSize: "var(--zf-text-xs)",
+              color: "var(--zf-text-muted)",
+            }}
+          >
+            <span>实际来源</span>
+            <code
+              className="zf-mono"
+              style={{
+                padding: 8,
+                borderRadius: "var(--zf-radius-sm)",
+                background: "var(--zf-bg-surface)",
+                border: "1px solid var(--zf-border-subtle)",
+                color: "var(--zf-text-primary)",
+                wordBreak: "break-all",
+              }}
+            >
+              {pendingPermission?.origin}
+            </code>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
+            <span
+              style={{
+                fontSize: "var(--zf-text-xs)",
+                color: "var(--zf-text-muted)",
+                fontWeight: 500,
+              }}
+            >
+              声明权限清单
+            </span>
+            {permissionEntries.length === 0 ? (
+              <div
+                style={{
+                  fontSize: "var(--zf-text-xs)",
+                  color: "var(--zf-text-secondary)",
+                }}
+              >
+                未声明额外高危权限
+              </div>
+            ) : (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                  padding: "8px 12px",
+                  borderRadius: "var(--zf-radius-md)",
+                  background: "var(--zf-bg-surface)",
+                  border: "1px solid var(--zf-border-subtle)",
+                }}
+              >
+                {permissionEntries.map(([key, value]) => (
+                  <div
+                    key={key}
+                    style={{
+                      display: "flex",
+                      alignItems: "flex-start",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      fontSize: "var(--zf-text-xs)",
+                    }}
+                  >
+                    <code
+                      className="zf-mono"
+                      style={{ color: "var(--zf-text-muted)", flexShrink: 0 }}
+                    >
+                      {key}
+                    </code>
+                    <span
+                      style={{
+                        color: "var(--zf-text-primary)",
+                        textAlign: "right",
+                        wordBreak: "break-word",
+                      }}
+                    >
+                      {formatPermissionValue(value)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(pendingCargo)}
+        onClose={() => !installing && resetInstallWorkflow()}
+        title="确认 Cargo 源码编译风险"
+        size="md"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={installing}
+              onClick={resetInstallWorkflow}
+            >
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={installing}
+              onClick={() => void handleConfirmCargoInstall()}
+            >
+              {installing ? "编译安装中…" : "已知悉风险并安装"}
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <NoticeBanner
+            tone="warn"
+            icon={<ShieldAlert size={14} strokeWidth={1.5} />}
+          >
+            即将从源码编译原生插件{" "}
+            <code className="zf-mono">{pendingCargo?.crate_name}</code>，请核对以下风险项
+          </NoticeBanner>
+
+          <ul
+            style={{
+              margin: 0,
+              paddingLeft: 20,
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+              fontSize: "var(--zf-text-sm)",
+              color: "var(--zf-text-secondary)",
+            }}
+          >
+            {(pendingCargo?.reasons ?? []).map((reason, idx) => (
+              <li key={idx}>{reason}</li>
+            ))}
+          </ul>
+        </div>
       </Modal>
 
       <Modal
@@ -459,11 +1554,1177 @@ export function PluginsView({
       >
         <p style={{ margin: 0, fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
           将先热卸载并从插件目录中彻底删除「
-          <strong style={{ color: "var(--zf-text-primary)" }}>
+          <strong style={{ color: "var(--zf-text-primary)", fontWeight: 600 }}>
             {confirmRemove?.attributes?.display_name || confirmRemove?.name}
           </strong>
-          」。移除后如需再次使用，可随时重新从目录安装。
+          」。移除后如需再次使用，可随时通过「安装插件」重新安装。
         </p>
+      </Modal>
+
+      <Modal
+        open={Boolean(detailPlugin)}
+        onClose={handleClosePluginDetail}
+        title={`插件详情与配置 · ${detailPlugin?.attributes?.display_name || detailPlugin?.name || ""}`}
+        subtitle={detailPlugin ? `${detailPlugin.name} · v${detailPlugin.version}` : undefined}
+        size="lg"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={savingConfig}
+              onClick={handleClosePluginDetail}
+            >
+              关闭
+            </Button>
+            {detailSchemaProps.length > 0 && !configLoading && !configError && (
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={savingConfig}
+                onClick={() => void handleSavePluginConfig()}
+              >
+                {savingConfig ? "保存中…" : "保存配置"}
+              </Button>
+            )}
+          </>
+        }
+      >
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 16,
+            overscrollBehavior: "contain",
+          }}
+        >
+          {/* 上方扩展清单区 */}
+          {hasDetailExtensions && detailExtSnap && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div
+                style={{
+                  fontSize: "var(--zf-text-sm)",
+                  fontWeight: 600,
+                  color: "var(--zf-text-primary)",
+                }}
+              >
+                动态扩展能力清单
+              </div>
+
+              {detailExtSnap.tools.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: "var(--zf-text-xs)",
+                      fontWeight: 500,
+                      color: "var(--zf-text-muted)",
+                    }}
+                  >
+                    <span>工具 (Tools)</span>
+                    <Badge variant="neutral">
+                      <span className="zf-tabular">{detailExtSnap.tools.length}</span>
+                    </Badge>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: 12,
+                      borderRadius: "var(--zf-radius-md)",
+                      background: "var(--zf-bg-surface)",
+                      border: "1px solid var(--zf-border-subtle)",
+                    }}
+                  >
+                    {detailExtSnap.tools.map((tool) => (
+                      <div
+                        key={tool.qualified_name}
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                          fontSize: "var(--zf-text-xs)",
+                        }}
+                      >
+                        <code
+                          className="zf-mono"
+                          style={{ color: "var(--zf-text-primary)", fontWeight: 500 }}
+                        >
+                          {tool.qualified_name}
+                        </code>
+                        {tool.description && (
+                          <span style={{ color: "var(--zf-text-secondary)" }}>
+                            {tool.description}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {detailExtSnap.commands.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: "var(--zf-text-xs)",
+                      fontWeight: 500,
+                      color: "var(--zf-text-muted)",
+                    }}
+                  >
+                    <span>斜杠命令 (Commands)</span>
+                    <Badge variant="neutral">
+                      <span className="zf-tabular">{detailExtSnap.commands.length}</span>
+                    </Badge>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: 12,
+                      borderRadius: "var(--zf-radius-md)",
+                      background: "var(--zf-bg-surface)",
+                      border: "1px solid var(--zf-border-subtle)",
+                    }}
+                  >
+                    {detailExtSnap.commands.map((cmd) => (
+                      <div
+                        key={cmd.command}
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                          fontSize: "var(--zf-text-xs)",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <code
+                            className="zf-mono"
+                            style={{ color: "var(--zf-text-primary)", fontWeight: 500 }}
+                          >
+                            {cmd.command}
+                          </code>
+                          {cmd.argument_hint && (
+                            <code
+                              className="zf-mono"
+                              style={{ color: "var(--zf-text-muted)" }}
+                            >
+                              {cmd.argument_hint}
+                            </code>
+                          )}
+                        </div>
+                        {cmd.description && (
+                          <span style={{ color: "var(--zf-text-secondary)" }}>
+                            {cmd.description}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {detailExtSnap.hooks.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: "var(--zf-text-xs)",
+                      fontWeight: 500,
+                      color: "var(--zf-text-muted)",
+                    }}
+                  >
+                    <span>生命周期钩子 (Hooks)</span>
+                    <Badge variant="neutral">
+                      <span className="zf-tabular">{detailExtSnap.hooks.length}</span>
+                    </Badge>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      gap: 8,
+                      padding: 12,
+                      borderRadius: "var(--zf-radius-md)",
+                      background: "var(--zf-bg-surface)",
+                      border: "1px solid var(--zf-border-subtle)",
+                    }}
+                  >
+                    {detailExtSnap.hooks.map((hook) => (
+                      <Badge key={`${hook.point}:${hook.priority}`} variant="neutral" mono>
+                        {hook.point} · 优先级{" "}
+                        <span className="zf-tabular">{hook.priority}</span>
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {detailExtSnap.workflow_nodes.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: "var(--zf-text-xs)",
+                      fontWeight: 500,
+                      color: "var(--zf-text-muted)",
+                    }}
+                  >
+                    <span>工作流节点 (Workflow Nodes)</span>
+                    <Badge variant="neutral">
+                      <span className="zf-tabular">{detailExtSnap.workflow_nodes.length}</span>
+                    </Badge>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: 12,
+                      borderRadius: "var(--zf-radius-md)",
+                      background: "var(--zf-bg-surface)",
+                      border: "1px solid var(--zf-border-subtle)",
+                    }}
+                  >
+                    {detailExtSnap.workflow_nodes.map((node) => (
+                      <div
+                        key={node.node_type}
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                          fontSize: "var(--zf-text-xs)",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <span style={{ color: "var(--zf-text-primary)", fontWeight: 500 }}>
+                            {node.display_name}
+                          </span>
+                          <code className="zf-mono" style={{ color: "var(--zf-text-muted)" }}>
+                            {node.node_type}
+                          </code>
+                        </div>
+                        {node.description && (
+                          <span style={{ color: "var(--zf-text-secondary)" }}>
+                            {node.description}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(detailExtSnap.ui_slots?.length ?? 0) > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: "var(--zf-text-xs)",
+                      fontWeight: 500,
+                      color: "var(--zf-text-muted)",
+                    }}
+                  >
+                    <span>UI 插槽 (UI Slots)</span>
+                    <Badge variant="neutral">
+                      <span className="zf-tabular">{detailExtSnap.ui_slots?.length ?? 0}</span>
+                    </Badge>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: 12,
+                      borderRadius: "var(--zf-radius-md)",
+                      background: "var(--zf-bg-surface)",
+                      border: "1px solid var(--zf-border-subtle)",
+                    }}
+                  >
+                    {(detailExtSnap.ui_slots ?? []).map((slot) => (
+                      <div
+                        key={`${slot.kind}:${slot.slot_id}`}
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                          fontSize: "var(--zf-text-xs)",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            gap: 8,
+                          }}
+                        >
+                          <span style={{ color: "var(--zf-text-primary)", fontWeight: 500 }}>
+                            {slot.title}
+                          </span>
+                          <code className="zf-mono" style={{ color: "var(--zf-text-muted)" }}>
+                            {slot.slot_id}
+                          </code>
+                          <Badge variant="neutral" mono>
+                            {slot.kind}
+                          </Badge>
+                          <Badge variant={slot.layer === "iframe" ? "info" : "neutral"}>
+                            {slot.layer === "iframe" ? "L2 沙箱" : "L1 声明式"}
+                          </Badge>
+                        </div>
+                        {slot.entry_rel_path && (
+                          <code className="zf-mono" style={{ color: "var(--zf-text-secondary)" }}>
+                            {slot.entry_rel_path}
+                          </code>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 下方声明式设置表单区 */}
+          {configLoading ? (
+            <div
+              style={{
+                padding: 16,
+                fontSize: "var(--zf-text-sm)",
+                color: "var(--zf-text-muted)",
+              }}
+            >
+              正在加载插件配置…
+            </div>
+          ) : configError ? (
+            <NoticeBanner
+              tone="err"
+              icon={<AlertTriangle size={14} strokeWidth={1.5} />}
+            >
+              加载插件配置失败：{configError}
+            </NoticeBanner>
+          ) : detailSchemaProps.length > 0 ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div
+                style={{
+                  fontSize: "var(--zf-text-sm)",
+                  fontWeight: 600,
+                  color: "var(--zf-text-primary)",
+                }}
+              >
+                插件设置
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                {detailSchemaProps.map(([key, prop]) => {
+                  const title = prop.title || key;
+                  const isRequired = detailRequiredSet.has(key);
+                  const fieldLabel = isRequired ? `${title} *` : title;
+
+                  if (prop["x-secret"] === true) {
+                    const isSet = detailSecretSet.has(key);
+                    const draftSecret = secretInputs[key] ?? "";
+                    const secretHint = isSet
+                      ? [
+                          prop.description,
+                          "已加密保存；留空提交将保持原密钥不变，输入新值将覆盖原密钥",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")
+                      : prop.description || "该字段将通过 SecretVault 加密落盘，绝不以明文存储";
+
+                    return (
+                      <Field key={key} label={fieldLabel} hint={secretHint}>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                          }}
+                        >
+                          <Input
+                            type="password"
+                            autoComplete="new-password"
+                            style={{ flex: 1, minWidth: 0 }}
+                            disabled={savingConfig}
+                            value={draftSecret}
+                            placeholder={
+                              isSet ? "已加密保存，留空则保持不变" : "请输入敏感密钥"
+                            }
+                            onChange={(e) =>
+                              setSecretInputs((prev) => ({
+                                ...prev,
+                                [key]: e.target.value,
+                              }))
+                            }
+                          />
+                          {isSet && (
+                            <Badge variant="ok">
+                              <Lock size={11} strokeWidth={1.5} />
+                              已加密
+                            </Badge>
+                          )}
+                          {draftSecret.length > 0 && (
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              disabled={savingConfig}
+                              title="撤销本次输入以保持原密钥"
+                              aria-label="撤销本次输入以保持原密钥"
+                              onClick={() =>
+                                setSecretInputs((prev) => ({
+                                  ...prev,
+                                  [key]: "",
+                                }))
+                              }
+                            >
+                              <RotateCcw size={13} strokeWidth={1.5} />
+                            </Button>
+                          )}
+                        </div>
+                      </Field>
+                    );
+                  }
+
+                  if (prop.type === "boolean") {
+                    return (
+                      <div
+                        key={key}
+                        style={{
+                          padding: "8px 12px",
+                          borderRadius: "var(--zf-radius-md)",
+                          background: "var(--zf-bg-surface)",
+                          border: "1px solid var(--zf-border-subtle)",
+                        }}
+                      >
+                        <SwitchRow
+                          label={fieldLabel}
+                          description={prop.description}
+                          checked={Boolean(formValues[key])}
+                          disabled={savingConfig}
+                          onChange={(checked) =>
+                            setFormValues((prev) => ({ ...prev, [key]: checked }))
+                          }
+                        />
+                      </div>
+                    );
+                  }
+
+                  if (Array.isArray(prop.enum)) {
+                    const selectOptions = prop.enum.map((item) => ({
+                      value: String(item),
+                      label: String(item),
+                    }));
+                    const currentValue =
+                      formValues[key] === undefined || formValues[key] === null
+                        ? ""
+                        : String(formValues[key]);
+                    return (
+                      <Field key={key} label={fieldLabel} hint={prop.description}>
+                        <Select
+                          value={currentValue}
+                          options={selectOptions}
+                          disabled={savingConfig}
+                          placeholder="请选择"
+                          aria-label={title}
+                          onValueChange={(nextVal) =>
+                            setFormValues((prev) => ({ ...prev, [key]: nextVal }))
+                          }
+                        />
+                      </Field>
+                    );
+                  }
+
+                  if (prop.type === "number" || prop.type === "integer") {
+                    const currentValue =
+                      formValues[key] === undefined || formValues[key] === null
+                        ? ""
+                        : String(formValues[key]);
+                    return (
+                      <Field key={key} label={fieldLabel} hint={prop.description}>
+                        <Input
+                          type="number"
+                          step={prop.type === "integer" ? 1 : "any"}
+                          disabled={savingConfig}
+                          value={currentValue}
+                          placeholder={prop.type === "integer" ? "请输入整数" : "请输入数字"}
+                          onChange={(e) =>
+                            setFormValues((prev) => ({ ...prev, [key]: e.target.value }))
+                          }
+                        />
+                      </Field>
+                    );
+                  }
+
+                  const currentText =
+                    formValues[key] === undefined || formValues[key] === null
+                      ? ""
+                      : String(formValues[key]);
+                  return (
+                    <Field key={key} label={fieldLabel} hint={prop.description}>
+                      <Input
+                        type="text"
+                        disabled={savingConfig}
+                        value={currentText}
+                        placeholder={`请输入${title}`}
+                        onChange={(e) =>
+                          setFormValues((prev) => ({ ...prev, [key]: e.target.value }))
+                        }
+                      />
+                    </Field>
+                  );
+                })}
+              </div>
+            </div>
+          ) : !hasDetailExtensions ? (
+            <EmptyState
+              icon={<Puzzle size={18} strokeWidth={1.5} />}
+              title="暂无扩展能力与可配置项"
+              description="该插件未声明自定义工具、斜杠命令、钩子、工作流节点或设置 Schema。"
+            />
+          ) : (
+            <div
+              style={{
+                padding: 12,
+                borderRadius: "var(--zf-radius-md)",
+                background: "var(--zf-bg-surface)",
+                border: "1px solid var(--zf-border-subtle)",
+                fontSize: "var(--zf-text-xs)",
+                color: "var(--zf-text-muted)",
+              }}
+            >
+              该插件未声明可编辑的设置 Schema。
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* 「环境组合包（zf.bundle）」管理 Modal */}
+      <Modal
+        open={bundleModalOpen}
+        onClose={handleCloseBundleModal}
+        title="环境组合包（zf.bundle）"
+        subtitle="将多语言代码插件、非敏感默认配置叠加层与关联 .zfw 资产包打包导出、应用或热切换 Profile"
+        size="lg"
+        footer={
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={applyingBundle || exportingBundle || switchingBundleId !== null}
+            onClick={handleCloseBundleModal}
+          >
+            关闭
+          </Button>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <SegmentedControl<BundleModalTab>
+            value={bundleTab}
+            onChange={(next) => setBundleTab(next)}
+            options={[
+              {
+                value: "saved",
+                label: "已保存组合包",
+                count: savedBundles.length,
+              },
+              {
+                value: "apply",
+                label: "导入 / 应用配方",
+              },
+              {
+                value: "export",
+                label: "导出当前环境",
+              },
+            ]}
+          />
+
+          {bundleTab === "saved" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {bundlesLoading ? (
+                <div
+                  style={{
+                    padding: 16,
+                    fontSize: "var(--zf-text-xs)",
+                    color: "var(--zf-text-muted)",
+                    textAlign: "center",
+                  }}
+                >
+                  正在加载已保存组合包…
+                </div>
+              ) : savedBundles.length === 0 ? (
+                <EmptyState
+                  icon={<Layers size={18} strokeWidth={1.5} />}
+                  title="暂无已保存的环境组合包"
+                  description="可切换到「导入 / 应用配方」粘贴团队配方，或先在「导出当前环境」生成一份可分享的 TOML 配方。"
+                />
+              ) : (
+                savedBundles.map((rec) => {
+                  const profileEntries = Object.entries(rec.manifest.profiles ?? {});
+                  const selectedProfile =
+                    profileSelections[rec.manifest.id] ??
+                    rec.active_profile ??
+                    BUNDLE_DEFAULT_PROFILE_VALUE;
+                  const isSwitching = switchingBundleId === rec.manifest.id;
+                  const profileOptions = [
+                    {
+                      value: BUNDLE_DEFAULT_PROFILE_VALUE,
+                      label: "默认基础配置",
+                    },
+                    ...profileEntries.map(([key, prof]) => ({
+                      value: key,
+                      label: prof.description ? `${key} — ${prof.description}` : key,
+                    })),
+                  ];
+
+                  return (
+                    <div
+                      key={rec.manifest.id}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                        padding: 12,
+                        borderRadius: "var(--zf-radius-md)",
+                        background: "var(--zf-bg-surface)",
+                        border: "1px solid var(--zf-border-subtle)",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                          <span
+                            style={{
+                              fontSize: "var(--zf-text-sm)",
+                              fontWeight: 600,
+                              color: "var(--zf-text-primary)",
+                            }}
+                          >
+                            {rec.manifest.name}
+                          </span>
+                          <code
+                            className="zf-mono"
+                            style={{
+                              fontSize: "var(--zf-text-xs)",
+                              color: "var(--zf-text-muted)",
+                            }}
+                          >
+                            {rec.manifest.id}
+                          </code>
+                          <Badge variant="neutral" mono>
+                            v{rec.manifest.version}
+                          </Badge>
+                        </div>
+
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <Badge variant={rec.active_profile ? "info" : "neutral"}>
+                            Profile：{rec.active_profile ?? "默认基础配置"}
+                          </Badge>
+                          <Badge variant="neutral">
+                            插件 <span className="zf-tabular">{rec.manifest.plugins.length}</span>
+                          </Badge>
+                          <Badge variant="neutral">
+                            资产包{" "}
+                            <span className="zf-tabular">
+                              {rec.manifest.asset_packages.length}
+                            </span>
+                          </Badge>
+                        </div>
+                      </div>
+
+                      {rec.manifest.description && (
+                        <div
+                          style={{
+                            fontSize: "var(--zf-text-xs)",
+                            color: "var(--zf-text-secondary)",
+                            lineHeight: 1.5,
+                          }}
+                        >
+                          {rec.manifest.description}
+                        </div>
+                      )}
+
+                      {profileEntries.length > 0 && (
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            paddingTop: 4,
+                            borderTop: "1px solid var(--zf-border-subtle)",
+                          }}
+                        >
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <Select
+                              value={selectedProfile}
+                              options={profileOptions}
+                              disabled={isSwitching}
+                              aria-label={`选择组合包 ${rec.manifest.name} 的目标 Profile`}
+                              onValueChange={(nextVal) =>
+                                setProfileSelections((prev) => ({
+                                  ...prev,
+                                  [rec.manifest.id]: nextVal,
+                                }))
+                              }
+                            />
+                          </div>
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={isSwitching}
+                            onClick={() => void handleSwitchBundleProfile(rec)}
+                          >
+                            {isSwitching ? "切换中…" : "切换 Profile"}
+                          </Button>
+                        </div>
+                      )}
+
+                      {(switchWarningsByBundle[rec.manifest.id]?.length ?? 0) > 0 && (
+                        <NoticeBanner
+                          tone="warn"
+                          icon={<AlertTriangle size={14} strokeWidth={1.5} />}
+                        >
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                            {switchWarningsByBundle[rec.manifest.id].map((warning, wi) => (
+                              <div key={wi}>{warning}</div>
+                            ))}
+                          </div>
+                        </NoticeBanner>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
+
+          {bundleTab === "apply" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <NoticeBanner
+                tone="info"
+                icon={<ShieldCheck size={14} strokeWidth={1.5} />}
+              >
+                逐插件遵循当前安全策略门禁：严格模式拒载未签名插件，任何明文敏感密钥字段将被自动拦截并保留原有密钥。
+              </NoticeBanner>
+
+              <Field
+                label="组合包配方（TOML 或 JSON）"
+                hint="最大 1 MiB"
+              >
+                <Textarea
+                  className="zf-mono"
+                  rows={9}
+                  disabled={applyingBundle}
+                  value={applyContent}
+                  placeholder={`schema = 1\nid = "team-suite"\nname = "团队研发组合包"\nversion = "1.0.0"\n\n[[plugins]]\nspec = "dir:./my-plugin"\nenabled = true`}
+                  onChange={(e) => {
+                    setApplyContent(e.target.value);
+                    if (applyOutcome) {
+                      setApplyOutcome(null);
+                      setBundleApplyFlags({
+                        approvePermissions: false,
+                        confirmCargoBuild: false,
+                      });
+                    }
+                  }}
+                />
+              </Field>
+
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "flex-end",
+                  gap: 8,
+                }}
+              >
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <Field
+                    label="目标 Profile（可选）"
+                    hint="留空则应用默认基础配置"
+                  >
+                    <Input
+                      type="text"
+                      disabled={applyingBundle}
+                      value={applyProfile}
+                      placeholder="例如：strict-review"
+                      onChange={(e) => setApplyProfile(e.target.value)}
+                    />
+                  </Field>
+                </div>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={applyingBundle || !applyContent.trim()}
+                  onClick={() =>
+                    void submitApplyBundle({
+                      approvePermissions: false,
+                      confirmCargoBuild: false,
+                    })
+                  }
+                >
+                  {applyingBundle ? "应用中…" : "应用组合包"}
+                </Button>
+              </div>
+
+              {applyOutcome && applyOutcome.requires_confirmation && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    padding: 12,
+                    borderRadius: "var(--zf-radius-md)",
+                    background: "var(--zf-bg-surface)",
+                    border: "1px solid var(--zf-border-default)",
+                  }}
+                >
+                  <NoticeBanner
+                    tone="warn"
+                    icon={<ShieldAlert size={14} strokeWidth={1.5} />}
+                  >
+                    存在待二次确认的安全项：请仔细核查以下权限或编译期风险后再继续应用。
+                  </NoticeBanner>
+
+                  {pendingBundlePermissions.map((item) => (
+                    <div
+                      key={`perm:${item.spec}:${item.plugin_name}`}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                        padding: 8,
+                        borderRadius: "var(--zf-radius-sm)",
+                        background: "var(--zf-bg-elevated)",
+                        border: "1px solid var(--zf-border-subtle)",
+                        fontSize: "var(--zf-text-xs)",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <Badge variant="warn">待审批权限</Badge>
+                        <strong style={{ fontWeight: 600 }}>{item.plugin_name}</strong>
+                        <code className="zf-mono" style={{ color: "var(--zf-text-muted)" }}>
+                          {item.origin}
+                        </code>
+                      </div>
+                      {Object.entries(item.permissions ?? {}).map(([k, v]) => (
+                        <div key={k} style={{ color: "var(--zf-text-secondary)" }}>
+                          <code className="zf-mono">{k}</code>：{formatPermissionValue(v)}
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+
+                  {pendingBundleCargo.map((item) => (
+                    <div
+                      key={`cargo:${item.spec}:${item.crate_name}`}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                        padding: 8,
+                        borderRadius: "var(--zf-radius-sm)",
+                        background: "var(--zf-bg-elevated)",
+                        border: "1px solid var(--zf-border-subtle)",
+                        fontSize: "var(--zf-text-xs)",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <Badge variant="warn">Cargo 编译风险</Badge>
+                        <strong style={{ fontWeight: 600 }}>{item.crate_name}</strong>
+                      </div>
+                      {item.reasons.map((reason, idx) => (
+                        <div key={idx} style={{ color: "var(--zf-text-secondary)" }}>
+                          • {reason}
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+
+                  {pendingBundleFailed.map((item, idx) => (
+                    <div
+                      key={`confirm-failed:${item.spec}:${idx}`}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                        padding: 8,
+                        borderRadius: "var(--zf-radius-sm)",
+                        background: "var(--zf-bg-elevated)",
+                        border: "1px solid var(--zf-border-subtle)",
+                        fontSize: "var(--zf-text-xs)",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <Badge variant="err">失败</Badge>
+                        <code className="zf-mono">{item.plugin_name || item.spec}</code>
+                      </div>
+                      <div style={{ color: "var(--zf-err)" }}>{item.error}</div>
+                    </div>
+                  ))}
+
+                  {applyOutcome.asset_warnings.length > 0 && (
+                    <NoticeBanner
+                      tone="warn"
+                      icon={<AlertTriangle size={14} strokeWidth={1.5} />}
+                    >
+                      {applyOutcome.asset_warnings.join("；")}
+                    </NoticeBanner>
+                  )}
+
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={applyingBundle}
+                      onClick={() =>
+                        void submitApplyBundle({
+                          approvePermissions:
+                            bundleApplyFlags.approvePermissions ||
+                            pendingBundlePermissions.length > 0,
+                          confirmCargoBuild:
+                            bundleApplyFlags.confirmCargoBuild ||
+                            pendingBundleCargo.length > 0,
+                        })
+                      }
+                    >
+                      {applyingBundle
+                        ? "确认并应用中…"
+                        : pendingBundlePermissions.length > 0 &&
+                          pendingBundleCargo.length > 0
+                        ? "批准权限并确认编译后继续"
+                        : pendingBundlePermissions.length > 0
+                        ? "批准权限并继续应用"
+                        : "确认编译风险并继续应用"}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {applyOutcome && !applyOutcome.requires_confirmation && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    padding: 12,
+                    borderRadius: "var(--zf-radius-md)",
+                    background: "var(--zf-bg-surface)",
+                    border: "1px solid var(--zf-border-subtle)",
+                    fontSize: "var(--zf-text-xs)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Badge variant={applyOutcome.all_succeeded ? "ok" : "warn"}>
+                      {applyOutcome.all_succeeded ? "全部应用成功" : "存在失败项"}
+                    </Badge>
+                    <span style={{ color: "var(--zf-text-secondary)" }}>
+                      组合包 <code className="zf-mono">{applyOutcome.bundle_id}</code> · 共处理{" "}
+                      <span className="zf-tabular">
+                        {applyOutcome.plugin_results.length}
+                      </span>{" "}
+                      个插件
+                    </span>
+                  </div>
+
+                  {applyOutcome.plugin_results.map((item, idx) => {
+                    if (item.status === "applied") {
+                      return (
+                        <div
+                          key={`applied:${item.plugin_name}:${idx}`}
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 4,
+                            padding: 8,
+                            borderRadius: "var(--zf-radius-sm)",
+                            background: "var(--zf-bg-elevated)",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <Badge variant="ok">已应用</Badge>
+                            <code className="zf-mono">{item.plugin_name}</code>
+                            <Badge variant="neutral">
+                              {item.enabled ? "已启用" : "已禁用"}
+                            </Badge>
+                            {item.config_applied && <Badge variant="info">配置已叠加</Badge>}
+                          </div>
+                          {item.warnings.map((w, wi) => (
+                            <div key={wi} style={{ color: "var(--zf-warn)" }}>
+                              告警：{w}
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    }
+                    if (item.status === "failed") {
+                      return (
+                        <div
+                          key={`failed:${item.spec}:${idx}`}
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 4,
+                            padding: 8,
+                            borderRadius: "var(--zf-radius-sm)",
+                            background: "var(--zf-bg-elevated)",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <Badge variant="err">失败</Badge>
+                            <code className="zf-mono">
+                              {item.plugin_name || item.spec}
+                            </code>
+                          </div>
+                          <div style={{ color: "var(--zf-err)" }}>{item.error}</div>
+                        </div>
+                      );
+                    }
+                    return null;
+                  })}
+
+                  {applyOutcome.asset_warnings.length > 0 && (
+                    <NoticeBanner
+                      tone="warn"
+                      icon={<AlertTriangle size={14} strokeWidth={1.5} />}
+                    >
+                      {applyOutcome.asset_warnings.join("；")}
+                    </NoticeBanner>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {bundleTab === "export" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <NoticeBanner
+                tone="ok"
+                icon={<ShieldCheck size={14} strokeWidth={1.5} />}
+              >
+                已自动剥离所有敏感密钥字段（x-secret、掩码与 vault 引用），导出的 TOML 配方可安全分享。
+              </NoticeBanner>
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                  gap: 12,
+                }}
+              >
+                <Field label="组合包 ID" hint="小写字母/数字/-/_">
+                  <Input
+                    type="text"
+                    disabled={exportingBundle}
+                    value={exportId}
+                    placeholder="team-dev-env"
+                    onChange={(e) => setExportId(e.target.value)}
+                  />
+                </Field>
+                <Field label="组合包名称">
+                  <Input
+                    type="text"
+                    disabled={exportingBundle}
+                    value={exportName}
+                    placeholder="研发团队环境配方"
+                    onChange={(e) => setExportName(e.target.value)}
+                  />
+                </Field>
+                <Field label="版本号">
+                  <Input
+                    type="text"
+                    disabled={exportingBundle}
+                    value={exportVersion}
+                    placeholder="0.1.0"
+                    onChange={(e) => setExportVersion(e.target.value)}
+                  />
+                </Field>
+                <Field label="说明（可选）">
+                  <Input
+                    type="text"
+                    disabled={exportingBundle}
+                    value={exportDescription}
+                    placeholder="简要描述适用团队或场景"
+                    onChange={(e) => setExportDescription(e.target.value)}
+                  />
+                </Field>
+              </div>
+
+              <div
+                style={{
+                  padding: "8px 12px",
+                  borderRadius: "var(--zf-radius-md)",
+                  background: "var(--zf-bg-surface)",
+                  border: "1px solid var(--zf-border-subtle)",
+                }}
+              >
+                <SwitchRow
+                  label="包含已安装的 .zfw 业务资产包引用"
+                  description="导出本机资产集市中已安装的资产包 ID 与版本列表，便于团队对齐工作流资产"
+                  checked={exportIncludeAssets}
+                  disabled={exportingBundle}
+                  onChange={setExportIncludeAssets}
+                />
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={exportingBundle || !exportId.trim() || !exportName.trim()}
+                  onClick={() => void handleExportBundle()}
+                >
+                  {exportingBundle ? "生成中…" : "生成配方"}
+                </Button>
+                {exportedBundle && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void handleCopyExportedToml()}
+                  >
+                    {copiedBundleToml ? (
+                      <Check size={13} strokeWidth={1.5} />
+                    ) : (
+                      <Copy size={13} strokeWidth={1.5} />
+                    )}
+                    {copiedBundleToml ? "已复制" : "一键复制 TOML"}
+                  </Button>
+                )}
+              </div>
+
+              {exportedBundle && (
+                <Field
+                  label="只读 TOML 配方预览"
+                  hint={`含 ${exportedBundle.manifest.plugins.length} 个普通插件、${exportedBundle.manifest.asset_packages.length} 个资产包引用`}
+                >
+                  <Textarea
+                    readOnly
+                    className="zf-mono"
+                    rows={10}
+                    value={exportedBundle.toml_content}
+                  />
+                </Field>
+              )}
+            </div>
+          )}
+        </div>
       </Modal>
     </div>
   );

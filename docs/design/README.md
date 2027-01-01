@@ -41,8 +41,9 @@
 | 13 | [编排控制面审计报告与整改方案](13-编排控制面审计报告与整改方案.md) | 7 层 32 个提示词注入点全景、9 个底层功能性缺陷、三类现象根因链、三层契约整改策略与提示词模板化设计 |
 | 14 | [v7.0 通用控制面重构与五维工程架构](14-v7-通用控制面重构与五维工程架构.md) | 领域无关通用控制面重构：统一交付件血缘脊柱、三档编排与 Wave/活图、`minijinja` 整页模板、CapabilityProfile 与四层晚绑定门禁、黑匣子可维可测与真闭环 RSI、极简 CLI 与 Superpowers 去壳留魂参考案例 |
 | 15 | [v8.0 Bot 助手底座、`zf daemon` 无头常驻与全双工 IM 群聊架构](15-v8-Bot助手底座与全双工IM群聊架构.md) | 能力底座不定义 Bot、单例无头 `zf daemon`（零端口面）、复用 BYOS Runtime 插件、多飞书机器人 `zeroflow:channel@1.0.0` 契约、`CollaborationRoom` 双向桥接与全局去重、行动项与 CLI 管理规范 |
+| 16 | [v9.0 全栈开放插件框架与 ZPF v2 融合架构](16-v9-全栈开放插件框架与ZPF-v2融合架构.md) | 基于 ZPF v2 `EmbeddedKernel` 的多语言插件体系、严格/宽松双安全模式、npm/Cargo/GitHub 直装、`zeroflow:host@1.0.0`、5 大动态扩展点（Tool 汇聚受控 MCP 赋能全 Runtime）、L1+L2 桌面端 UI 扩展插槽与 AI 插件工坊 |
 
-关联架构决策记录见 [`docs/adr/`](../adr/README.md)（ADR-001 ~ ADR-011）。
+关联架构决策记录见 [`docs/adr/`](../adr/README.md)（ADR-001 ~ ADR-012）。
 
 ---
 

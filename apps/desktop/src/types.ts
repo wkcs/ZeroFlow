@@ -473,6 +473,288 @@ export interface PluginDescriptor {
   description: string;
   interfaces: string[];
   attributes: Record<string, string>;
+  origin?: string | null;
+  loader?: string | null;
+  trust_level?: "core" | "verified" | "community" | "dev" | string | null;
+  spec?: string | null;
+}
+
+export interface SecurityPolicyStatus {
+  mode: "strict" | "permissive" | "dev" | string;
+  locked_by_policy: boolean;
+  lock_reason?: string | null;
+  allowed_sources: string[];
+  require_locked: boolean;
+  require_auditor: boolean;
+  allow_unsigned_native: boolean;
+  allow_cargo_source_build: boolean;
+  npm_ignore_scripts: boolean;
+  warnings: string[];
+}
+
+export interface InstallPluginRequest {
+  spec: string;
+  approve_permissions?: boolean;
+  confirm_cargo_build?: boolean;
+}
+
+export type InstallPluginResponse =
+  | {
+      status: "installed";
+      plugin: PluginDescriptor;
+      locked_origin: string;
+      plugins: PluginDescriptor[];
+    }
+  | {
+      status: "permission_approval_required";
+      plugin_name: string;
+      origin: string;
+      permissions: Record<string, unknown>;
+    }
+  | {
+      status: "cargo_build_confirmation_required";
+      crate_name: string;
+      reasons: string[];
+    };
+
+export interface IndexedTool {
+  qualified_name: string;
+  plugin_name: string;
+  plugin_slug: string;
+  raw_name: string;
+  description: string;
+  input_schema_json: string;
+}
+
+export interface IndexedCommand {
+  command: string;
+  plugin_name: string;
+  description: string;
+  argument_hint?: string | null;
+}
+
+export interface IndexedHook {
+  point: string;
+  priority: number;
+  plugin_name: string;
+}
+
+export interface IndexedWorkflowNode {
+  node_type: string;
+  plugin_name: string;
+  display_name: string;
+  description: string;
+  input_schema_json: string;
+  output_schema_json: string;
+}
+
+/** 插件 UI 扩展渲染层级：L1 声明式原生组件 vs L2 隔离 iframe 微前端。 */
+export type UiLayer = "declarative" | "iframe";
+
+/** 插件 UI 扩展插槽位置。 */
+export type UiSlotKind =
+  | "sidebar"
+  | "drawer-tab"
+  | "node-inspector"
+  | "statusbar-item"
+  | "message-card"
+  | "node-summary";
+
+/** 已索引的插件桌面端 UI 扩展插槽描述。 */
+export interface IndexedUiSlot {
+  plugin_name: string;
+  plugin_slug: string;
+  slot_id: string;
+  kind: UiSlotKind;
+  layer: UiLayer;
+  title: string;
+  icon?: string | null;
+  entry_rel_path?: string | null;
+  order: number;
+}
+
+/** 渲染插件 L1 声明式 UI 插槽入参。 */
+export interface RenderPluginUiInput {
+  plugin_name: string;
+  slot_id: string;
+  context?: Record<string, unknown>;
+}
+
+/** 调用插件 UI 插槽动作入参。 */
+export interface InvokePluginUiActionInput {
+  plugin_name: string;
+  slot_id: string;
+  action_id: string;
+  payload?: unknown;
+  context?: Record<string, unknown>;
+}
+
+/** 调用插件 UI 插槽动作返回结果。 */
+export interface InvokePluginUiActionResult {
+  plugin_name: string;
+  slot_id: string;
+  action_id: string;
+  result: unknown;
+}
+
+export interface PluginExtensionSnapshot {
+  plugin_name: string;
+  tools: IndexedTool[];
+  commands: IndexedCommand[];
+  hooks: IndexedHook[];
+  workflow_nodes: IndexedWorkflowNode[];
+  settings_schema_json?: string | null;
+  ui_slots?: IndexedUiSlot[];
+}
+
+export interface PluginConfigView {
+  plugin_name: string;
+  settings_schema?: Record<string, unknown> | null;
+  values: Record<string, unknown>;
+  secret_fields_set: string[];
+  warning?: string | null;
+}
+
+export interface SavePluginConfigInput {
+  plugin_name: string;
+  values: Record<string, unknown>;
+}
+
+export interface ExecutePluginCommandInput {
+  command: string;
+  args: string;
+  flow_id?: string | null;
+  workspace_id?: string | null;
+}
+
+export interface ExecutePluginCommandResult {
+  command: string;
+  plugin_name: string;
+  output: string;
+}
+
+/** `zf.bundle` 组合包中的代码插件条目（配置叠加层严禁包含明文密钥）。 */
+export interface BundlePluginEntry {
+  spec: string;
+  name?: string | null;
+  enabled: boolean;
+  config_overlay: Record<string, unknown>;
+}
+
+/** `zf.bundle` 组合包引用的 `.zfw` 业务资产包条目。 */
+export interface BundleAssetRef {
+  id: string;
+  version?: string | null;
+  source?: string | null;
+  enabled: boolean;
+}
+
+/** `zf.bundle` 环境 Profile 覆盖定义。 */
+export interface BundleProfile {
+  description?: string | null;
+  enable_plugins: string[];
+  disable_plugins: string[];
+  config_overrides: Record<string, Record<string, unknown>>;
+}
+
+/** `zf.bundle` 组合包清单。 */
+export interface ZfBundleManifest {
+  schema: number;
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author?: string | null;
+  plugins: BundlePluginEntry[];
+  asset_packages: BundleAssetRef[];
+  profiles: Record<string, BundleProfile>;
+}
+
+/** 已保存落盘的 `zf.bundle` 组合包记录。 */
+export interface SavedBundleRecord {
+  manifest: ZfBundleManifest;
+  active_profile?: string | null;
+  updated_at: string;
+}
+
+/** 导出 `zf.bundle` 组合包入参。 */
+export interface ExportPluginBundleInput {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author?: string | null;
+  include_asset_packages: boolean;
+}
+
+/** 导出 `zf.bundle` 组合包结果。 */
+export interface ExportPluginBundleResult {
+  manifest: ZfBundleManifest;
+  toml_content: string;
+}
+
+/** 应用 `zf.bundle` 组合包入参（严禁暴露 `trust_store_path`）。 */
+export interface ApplyPluginBundleInput {
+  bundle_content: string;
+  profile?: string | null;
+  approve_permissions: boolean;
+  confirm_cargo_build: boolean;
+}
+
+/** 组合包中单个插件条目的应用状态。 */
+export type BundlePluginApplyStatus =
+  | {
+      status: "applied";
+      plugin_name: string;
+      spec: string;
+      enabled: boolean;
+      config_applied: boolean;
+      warnings: string[];
+    }
+  | {
+      status: "permission_approval_required";
+      spec: string;
+      plugin_name: string;
+      origin: string;
+      permissions: Record<string, unknown>;
+    }
+  | {
+      status: "cargo_build_confirmation_required";
+      spec: string;
+      crate_name: string;
+      reasons: string[];
+    }
+  | {
+      status: "failed";
+      spec: string;
+      plugin_name?: string | null;
+      error: string;
+    };
+
+/** 应用 `zf.bundle` 组合包的汇总结果。 */
+export interface BundleApplyOutcome {
+  bundle_id: string;
+  active_profile?: string | null;
+  plugin_results: BundlePluginApplyStatus[];
+  asset_warnings: string[];
+  all_succeeded: boolean;
+  requires_confirmation: boolean;
+}
+
+/** 切换组合包 Profile 入参。 */
+export interface SwitchBundleProfileInput {
+  bundle_id: string;
+  profile?: string | null;
+}
+
+/** 切换组合包 Profile 的执行结果。 */
+export interface BundleSwitchOutcome {
+  bundle_id: string;
+  active_profile?: string | null;
+  loaded_plugins: string[];
+  unloaded_plugins: string[];
+  skipped_core_plugins: string[];
+  warnings: string[];
 }
 
 export interface AgentHookConfig {

@@ -11,7 +11,9 @@ default = []
 anyhow.workspace = true
 async-trait.workspace = true
 blake3.workspace = true
+bytes.workspace = true
 chrono.workspace = true
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -26,10 +28,16 @@ zf-hook-builtin.workspace = true
 zf-vcs-git.workspace = true
 zf-store.workspace = true
 zf-vault.workspace = true
+zpf-codec.workspace = true
 zpf-contract-kernel.workspace = true
+zpf-installer.workspace = true
 zpf-kernel.workspace = true
+zpf-loader-exec.workspace = true
+zpf-loader-js.workspace = true
+zpf-loader-proc.workspace = true
+zpf-loader-wasm.workspace = true
+zpf-pack.workspace = true
 zpf-sdk.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-zpf-codec.workspace = true

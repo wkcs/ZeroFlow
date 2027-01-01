@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { MessageSquare, PanelRightOpen } from "lucide-react";
+import { Copy, MessageSquare, PanelRightOpen, Puzzle } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
 import { BrowserNewTabPane } from "../components/browser/BrowserNewTabPane";
 import {
@@ -10,6 +10,7 @@ import { useContentBrowserTabs, useSplitPaneWidth } from "../components/browser/
 import { WorkspaceFileTreePane } from "../components/browser/WorkspaceFileTreePane";
 import { WorkspaceFileViewerPane } from "../components/browser/WorkspaceFileViewerPane";
 import { WorkspaceTerminalPane } from "../components/browser/WorkspaceTerminalPane";
+import { PluginSlotHost } from "../components/plugins";
 import { ChatComposer } from "../components/chat/ChatComposer";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
 import {
@@ -37,20 +38,25 @@ import {
   useFlowRuntimeSelection,
   useFlowSession,
 } from "../components/chat/flowSessionStore";
-import { isSkillReloadCommand } from "../components/chat/composerSlashSearch";
+import { isBuiltinSlashCommand, isSkillReloadCommand } from "../components/chat/composerSlashSearch";
 import {
   Badge,
   Button,
+  EmptyState,
   HorizontalScrollStrip,
+  Modal,
   StatusBadge,
   TitlebarPortal,
   toast,
 } from "../components/ui";
 import type {
   ChatAttachmentUpload,
+  ExecutePluginCommandResult,
   FlowDetail,
   FlowRecord,
   HandoffStrategy,
+  IndexedCommand,
+  IndexedUiSlot,
   RuntimeView,
   SlashCommandDescriptor,
   TranscriptItemRecord,
@@ -158,6 +164,48 @@ export function PlainChatView({
   }, [flowId, willSwitchRuntime]);
   const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
   const [providerCommandsLoading, setProviderCommandsLoading] = useState(false);
+  const [pluginCommands, setPluginCommands] = useState<IndexedCommand[]>([]);
+  const [pluginDrawerSlots, setPluginDrawerSlots] = useState<IndexedUiSlot[]>([]);
+  const pluginExtReqSeqRef = useRef(0);
+  const [pluginCmdResult, setPluginCmdResult] = useState<ExecutePluginCommandResult | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const refreshPluginExtensions = () => {
+      const seq = ++pluginExtReqSeqRef.current;
+      void api
+        .listPluginCommands()
+        .then((cmds) => {
+          if (!cancelled && seq === pluginExtReqSeqRef.current) {
+            setPluginCommands(cmds);
+          }
+        })
+        .catch(() => {});
+      void api
+        .listPluginUiSlots("drawer-tab")
+        .then((slots) => {
+          if (!cancelled && seq === pluginExtReqSeqRef.current) {
+            setPluginDrawerSlots(slots);
+          }
+        })
+        .catch(() => {});
+    };
+    refreshPluginExtensions();
+    let unlisten: (() => void) | null = null;
+    void subscribeTauriEvent("zeroflow://plugins-changed", () => {
+      if (!cancelled) refreshPluginExtensions();
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      pluginExtReqSeqRef.current += 1;
+      unlisten?.();
+    };
+  }, []);
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
@@ -587,8 +635,41 @@ export function PlainChatView({
     void handleSteerMessage({ text: item.text, attachments: item.attachments });
   };
 
-  // 普通对话不拦截任何斜杠指令：除 `/clear`（由输入框 onClearSession 本地处理）外全部原样透传给底层运行时
-  const handleExecuteSlash = useCallback((_cmd: SlashCommandDef): boolean => false, []);
+  // 优先拦截并执行已注册的插件扩展斜杠命令（内置保留指令严禁被同名插件劫持）；其余指令保持原样透传给底层运行时
+  const handleExecuteSlash = useCallback(
+    async (cmd: SlashCommandDef, args: string): Promise<boolean> => {
+      const normalized = cmd.command.trim().toLowerCase();
+      if (isBuiltinSlashCommand(normalized)) {
+        return false;
+      }
+      const matched = pluginCommands.find(
+        (item) => item.command.trim().toLowerCase() === normalized
+      );
+      if (!matched) {
+        return false;
+      }
+      try {
+        const res = await api.executePluginCommand({
+          command: matched.command,
+          args,
+          flow_id: flowId,
+          workspace_id: workspaceId,
+        });
+        const out = res.output ?? "";
+        if (out.length > 80 || out.includes("\n")) {
+          setPluginCmdResult(res);
+        } else if (out.trim()) {
+          toast.ok(`${res.command}：${out.trim()}`);
+        } else {
+          toast.ok(`已执行插件命令 ${res.command}`);
+        }
+      } catch (e) {
+        toast.err(`执行插件命令失败：${String(e)}`);
+      }
+      return true;
+    },
+    [flowId, pluginCommands, workspaceId]
+  );
 
   const handleClearSession = async () => {
     try {
@@ -655,16 +736,52 @@ export function PlainChatView({
             onNewTerminal={browser.addTerminalTab}
           />
         );
+      case "plugin": {
+        const matchedSlot = pluginDrawerSlots.find(
+          (s) =>
+            s.plugin_name === tabItem.pluginName && s.slot_id === tabItem.pluginSlotId
+        );
+        if (!matchedSlot) {
+          return (
+            <div className="zf-browser-empty-wrap">
+              <EmptyState
+                icon={<Puzzle size={16} strokeWidth={1.5} />}
+                title="该插件扩展面板已不可用"
+                description="对应插件可能已被卸载或停用，可关闭此标签页。"
+              />
+            </div>
+          );
+        }
+        return (
+          <PluginSlotHost
+            slot={matchedSlot}
+            context={{
+              workspaceId,
+              flowId,
+              nodeKey: null,
+            }}
+          />
+        );
+      }
       case "newtab":
         return (
           <BrowserNewTabPane
             rootPath={activeWorkspace?.root_path ?? ""}
             artifactCount={0}
             coreTabKinds={["files", "terminal"]}
+            pluginDrawerSlots={pluginDrawerSlots}
             onOpenCoreTab={(kind) => browser.replaceNewTabOrOpen(tabItem.id, { mode: "core", kind })}
             onOpenTraceNode={() => {}}
             onOpenFile={(filePath, relPath) =>
               browser.replaceNewTabOrOpen(tabItem.id, { mode: "file", filePath, relPath })
+            }
+            onOpenPluginSlot={(slot) =>
+              browser.replaceNewTabOrOpen(tabItem.id, {
+                mode: "plugin",
+                pluginName: slot.plugin_name,
+                slotId: slot.slot_id,
+                title: slot.title,
+              })
             }
           />
         );
@@ -796,6 +913,7 @@ export function PlainChatView({
               onRefreshProviderCommands={() => {
                 if (runtimeChoice) void loadRuntimeCommands(runtimeChoice, true);
               }}
+              pluginCommands={pluginCommands}
               onSelectModel={selectModel}
               onSelectEffort={selectEffort}
               onSend={handleSendChat}
@@ -868,6 +986,57 @@ export function PlainChatView({
           />
         </div>
       )}
+
+      {/* 插件斜杠命令多行输出展示 Modal */}
+      <Modal
+        open={Boolean(pluginCmdResult)}
+        onClose={() => setPluginCmdResult(null)}
+        title={`插件命令结果 · ${pluginCmdResult?.command ?? ""}`}
+        subtitle={pluginCmdResult ? `来源插件：${pluginCmdResult.plugin_name}` : undefined}
+        size="md"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                if (!pluginCmdResult) return;
+                void navigator.clipboard
+                  .writeText(pluginCmdResult.output)
+                  .then(() => toast.ok("已复制命令输出"))
+                  .catch(() => toast.err("复制到剪贴板失败"));
+              }}
+            >
+              <Copy size={13} strokeWidth={1.5} />
+              复制输出
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => setPluginCmdResult(null)}>
+              关闭
+            </Button>
+          </>
+        }
+      >
+        <pre
+          className="zf-mono"
+          style={{
+            margin: 0,
+            padding: 12,
+            borderRadius: "var(--zf-radius-md)",
+            background: "var(--zf-bg-surface)",
+            border: "1px solid var(--zf-border-subtle)",
+            color: "var(--zf-text-primary)",
+            fontSize: "var(--zf-text-xs)",
+            lineHeight: 1.55,
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+            maxHeight: "60vh",
+            overflowY: "auto",
+            overscrollBehavior: "contain",
+          }}
+        >
+          {pluginCmdResult?.output ?? ""}
+        </pre>
+      </Modal>
     </div>
   );
 }

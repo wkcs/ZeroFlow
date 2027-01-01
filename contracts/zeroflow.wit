@@ -469,3 +469,193 @@ package zeroflow:channel@1.0.0 {
     lookup-users: func(account-id: string, query: string) -> result<list<user-summary>, string>;
   }
 }
+
+package zeroflow:host@1.0.0 {
+  interface host-api {
+    record kv-entry {
+      key: string,
+      value-json: string,
+    }
+
+    record notify-request {
+      title: string,
+      summary: string,
+      flow-id: option<string>,
+      level: string,
+    }
+
+    record llm-request {
+      runtime-id: option<string>,
+      model: option<string>,
+      system-prompt: option<string>,
+      prompt: string,
+    }
+
+    /// 插件隔离 KV 存储（自动按 (origin, name) 命名空间隔离，落盘 zf-store）。
+    /// @idempotent
+    /// @timeout(10s)
+    storage-get: func(key: string) -> result<option<string>, string>;
+
+    /// 写入或覆盖当前插件命名空间下的 KV 条目。
+    /// @timeout(10s)
+    storage-set: func(key: string, value-json: string) -> result<_, string>;
+
+    /// 删除当前插件命名空间下的指定 KV 条目。
+    /// @timeout(10s)
+    storage-delete: func(key: string) -> result<_, string>;
+
+    /// 列出当前插件命名空间下匹配精确前缀的 KV 条目。
+    /// @idempotent
+    /// @timeout(10s)
+    storage-list: func(prefix: string) -> result<list<kv-entry>, string>;
+
+    /// 凭证读取（自动按插件命名空间映射到 zf-vault，硬性禁止跨插件读取）。
+    /// @idempotent
+    /// @timeout(10s)
+    secret-get: func(name: string) -> result<option<string>, string>;
+
+    /// 凭证写入（自动按插件命名空间映射到 zf-vault，硬性禁止跨插件写入）。
+    /// @timeout(10s)
+    secret-set: func(name: string, value: string) -> result<_, string>;
+
+    /// 工作区受限只读查询（受 fs.read grants 约束）。
+    /// @idempotent
+    /// @timeout(10s)
+    workspace-read-file: func(workspace-id: string, rel-path: string) -> result<string, string>;
+
+    /// 工作区变更 Diff 只读查询（受 fs.read grants 约束）。
+    /// @idempotent
+    /// @timeout(15s)
+    workspace-diff: func(workspace-id: string, flow-id: option<string>) -> result<string, string>;
+
+    /// 工作流只读状态查询（受 host:flow:read 约束）。
+    /// @idempotent
+    /// @timeout(10s)
+    flow-get: func(flow-id: string) -> result<string, string>;
+
+    /// 工作流列表只读查询（受 host:flow:read 约束）。
+    /// @idempotent
+    /// @timeout(10s)
+    flow-list: func(workspace-id: option<string>) -> result<string, string>;
+
+    /// 触发宿主通知（受 host:notify 约束）。
+    /// @timeout(10s)
+    notify: func(req: notify-request) -> result<_, string>;
+
+    /// 可选复用宿主已配置的模型能力（受 host:llm 约束，仅返回文本结果）。
+    /// @timeout(120s)
+    llm-complete: func(req: llm-request) -> result<string, string>;
+  }
+}
+
+package zeroflow:extension@1.0.0 {
+  interface extension {
+    record tool-descriptor {
+      name: string,
+      description: string,
+      input-schema-json: string,
+    }
+
+    record command-descriptor {
+      name: string,
+      description: string,
+      argument-hint: option<string>,
+    }
+
+    record hook-registration {
+      /// 钩子扩展点名称（例如 prompt:transform、node:before、flow:completed）。
+      point: string,
+      /// 钩子执行优先级：按升序排列，数值越小越先执行。
+      priority: s32,
+    }
+
+    record workflow-node-descriptor {
+      node-type: string,
+      display-name: string,
+      description: string,
+      input-schema-json: string,
+      output-schema-json: string,
+    }
+
+    record extension-manifest {
+      tools: list<tool-descriptor>,
+      commands: list<command-descriptor>,
+      hooks: list<hook-registration>,
+      workflow-nodes: list<workflow-node-descriptor>,
+      settings-schema-json: option<string>,
+    }
+
+    /// 返回插件声明的工具、斜杠命令、钩子、工作流节点与配置 Schema 清单。
+    /// @idempotent
+    /// @timeout(10s)
+    manifest-ext: func() -> result<extension-manifest, string>;
+
+    /// 执行插件注册的自定义工具。
+    /// @timeout(120s)
+    execute-tool: func(tool-name: string, args-json: string, ctx-json: string) -> result<string, string>;
+
+    /// 执行插件注册的斜杠命令。
+    /// @timeout(120s)
+    execute-command: func(command: string, args: string, ctx-json: string) -> result<string, string>;
+
+    /// 执行插件注册的生命周期钩子。
+    /// 入参：`point` 为已注册的钩子点名称，`payload-json` 为当前阶段载荷 JSON 字符串。
+    /// 返回：成功时返回改写后的载荷 JSON（Waterfall）或决策/结果 JSON（Decision/Parallel）；失败返回 err(string)。
+    /// @timeout(30s)
+    run-hook: func(point: string, payload-json: string) -> result<string, string>;
+
+    /// 执行插件注册的自定义工作流节点。
+    /// @timeout(120s)
+    execute-workflow-node: func(node-type: string, input-json: string, ctx-json: string) -> result<string, string>;
+
+    /// 热推送插件最新非敏感配置（JSON 字符串）至运行中插件实例。
+    /// @timeout(15s)
+    on-config-change: func(config-json: string) -> result<_, string>;
+  }
+}
+
+package zeroflow:ui@1.0.0 {
+  interface ui-provider {
+    /// UI 扩展渲染层级：L1 声明式原生组件 vs L2 隔离 iframe 微前端。
+    enum ui-layer {
+      declarative,
+      iframe,
+    }
+
+    /// UI 扩展插槽位置。
+    enum ui-slot-kind {
+      sidebar,
+      drawer-tab,
+      node-inspector,
+      statusbar-item,
+      message-card,
+      node-summary,
+    }
+
+    record ui-slot-descriptor {
+      /// 插件内唯一插槽标识（例如 `jira-board`）。
+      slot-id: string,
+      kind: ui-slot-kind,
+      layer: ui-layer,
+      title: string,
+      icon: option<string>,
+      /// 仅 `iframe` 层级必填：相对插件根目录的静态 HTML 入口（必须位于 `ui/` 子目录内，例如 `ui/dist/index.html`）。
+      entry-rel-path: option<string>,
+      /// 同插槽位内的展示排序权重：按升序排列，数值越小越靠前。
+      order: s32,
+    }
+
+    /// 返回插件声明的全部桌面端 UI 扩展插槽清单。
+    /// @idempotent
+    /// @timeout(10s)
+    list-ui-slots: func() -> result<list<ui-slot-descriptor>, string>;
+
+    /// 为 L1 声明式 UI 插槽生成结构化描述 JSON（前端原生映射为 components/ui 组件，零 HTML 注入）。
+    /// @timeout(15s)
+    render-declarative: func(slot-id: string, ctx-json: string) -> result<string, string>;
+
+    /// 处理 L1 声明式动作按钮点击或 L2 iframe 白名单 postMessage RPC 调用。
+    /// @timeout(30s)
+    invoke-action: func(slot-id: string, action-id: string, payload-json: string, ctx-json: string) -> result<string, string>;
+  }
+}
