@@ -909,6 +909,7 @@ impl SubagentTracker {
         self.flush_subagent_locked(&mut guard, ctx.flow_id, &ev.subagent_id)?;
 
         let rec = self.ensure_run_locked(&mut guard, ctx, &ev.subagent_id, &ev.turn_id)?;
+        let already_terminal = is_terminal_subagent_status(&rec.status);
         let now = Utc::now().to_rfc3339();
         let raw_status = subagent_status_str(ev.status);
         let final_status = match raw_status {
@@ -921,7 +922,10 @@ impl SubagentTracker {
                 }
             }
         };
-        rec.status = final_status.to_string();
+        // 终态单调性守卫：已处于 completed / failed / stopped 的记录不得被迟到的 SubagentFinished 覆写或复活
+        if !already_terminal {
+            rec.status = final_status.to_string();
+        }
         rec.current_action = None;
         if let Some(s) = non_empty_opt(ev.summary.as_deref()) {
             rec.summary = Some(s);
@@ -939,10 +943,12 @@ impl SubagentTracker {
             rec.tool_calls_count = rec.tool_calls_count.max(cnt);
         }
         rec.updated_at = now.clone();
-        if final_status == "parked" {
-            rec.finished_at = None;
-        } else {
-            rec.finished_at = Some(now);
+        if !already_terminal {
+            if final_status == "parked" {
+                rec.finished_at = None;
+            } else if rec.finished_at.is_none() {
+                rec.finished_at = Some(now);
+            }
         }
         let snapshot = rec.clone();
         self.store.upsert_subagent_run(&snapshot)?;
@@ -1946,5 +1952,105 @@ mod tests {
         assert_eq!(run.status, "completed");
         assert_eq!(run.tool_calls_count, 1);
         assert_eq!(run.current_action, None);
+    }
+
+    #[test]
+    fn subagent_finished_preserves_terminal_status_and_finished_at() {
+        let (_dir, store, flow_id) = setup_store();
+        let tracker = SubagentTracker::new(store.clone());
+
+        tracker
+            .handle_event(
+                &flow_id,
+                &AgentEvent::SubagentStarted(SubagentStartedEvent {
+                    subagent_id: "sub-mono".into(),
+                    turn_id: "turn-mono".into(),
+                    parent_subagent_id: None,
+                    parent_call_id: None,
+                    title: "可停止子代理".into(),
+                    description: None,
+                    role_label: None,
+                    model_id: None,
+                    reasoning_effort: None,
+                    replaces_provisional_id: None,
+                }),
+            )
+            .unwrap();
+
+        // 1. 用户手动停止子代理进入终态 stopped 并落盘 finished_at
+        tracker
+            .handle_event(
+                &flow_id,
+                &AgentEvent::SubagentFinished(SubagentFinishedEvent {
+                    subagent_id: "sub-mono".into(),
+                    turn_id: "turn-mono".into(),
+                    status: SubagentStatus::Stopped,
+                    summary: None,
+                    error: None,
+                    input_tokens: Some(10),
+                    output_tokens: Some(5),
+                    tool_calls_count: Some(2),
+                }),
+            )
+            .unwrap();
+        let stopped_rec = store
+            .list_subagent_runs(&flow_id)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.subagent_id == "sub-mono")
+            .unwrap();
+        assert_eq!(stopped_rec.status, "stopped");
+        let original_finished_at = stopped_rec
+            .finished_at
+            .clone()
+            .expect("stopped 终态必须记录 finished_at");
+
+        // 2. 迟到的 SubagentFinished(Completed) 与 SubagentFinished(Parked) 均不得覆写 status 或重置 finished_at
+        tracker
+            .handle_event(
+                &flow_id,
+                &AgentEvent::SubagentFinished(SubagentFinishedEvent {
+                    subagent_id: "sub-mono".into(),
+                    turn_id: "turn-mono".into(),
+                    status: SubagentStatus::Completed,
+                    summary: Some("迟到完成摘要".into()),
+                    error: None,
+                    input_tokens: Some(20),
+                    output_tokens: Some(10),
+                    tool_calls_count: Some(3),
+                }),
+            )
+            .unwrap();
+        tracker
+            .handle_event(
+                &flow_id,
+                &AgentEvent::SubagentFinished(SubagentFinishedEvent {
+                    subagent_id: "sub-mono".into(),
+                    turn_id: "turn-mono".into(),
+                    status: SubagentStatus::Parked,
+                    summary: None,
+                    error: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    tool_calls_count: None,
+                }),
+            )
+            .unwrap();
+
+        let after_rec = store
+            .list_subagent_runs(&flow_id)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.subagent_id == "sub-mono")
+            .unwrap();
+        assert_eq!(
+            after_rec.status, "stopped",
+            "已停止子代理不得被迟到的 Completed/Parked 完成帧覆盖或复活"
+        );
+        assert_eq!(
+            after_rec.finished_at.as_deref(),
+            Some(original_finished_at.as_str()),
+            "终态 finished_at 必须保持单调不可重置"
+        );
     }
 }

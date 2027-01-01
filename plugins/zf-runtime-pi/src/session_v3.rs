@@ -40,6 +40,8 @@ use crate::{
 pub const PI_MODE_DEFAULT: &str = "default";
 pub const PI_MODE_ACCEPT_EDITS: &str = "accept-edits";
 pub const PI_MODE_FULL_ACCESS: &str = "full-access";
+/// `zf-hook-ext.mjs` 通过 `ctx.ui.confirm` 发往宿主的权限审批标记常量。
+pub const PI_PERMISSION_UI_MARKER: &str = "__zf_permission__";
 
 /// 返回 Pi 诚实声明的 ZeroFlow Hook 托管权限模式列表及默认安全模式。
 pub fn pi_permission_modes() -> (Vec<PermissionModeDescriptor>, Option<String>) {
@@ -994,18 +996,46 @@ async fn handle_pi_extension_ui_request(core: &Arc<PiWarmCore>, v: &Value) {
         return;
     };
 
-    // 2. 确认/权限类交互 -> 经 Rust 物理锁预检后发射 PermissionRequested 并等待 respond_permission
+    // 2. 确认/权限类交互 -> 解析 `__zf_permission__` 标记并经 Rust 物理锁预检后发射 PermissionRequested 并等待 respond_permission
     if matches!(method, "confirm" | "permission" | "select") {
-        let tool_name = v
-            .get("toolName")
-            .or_else(|| v.get("tool"))
-            .and_then(Value::as_str)
+        let raw_title = v.get("title").and_then(Value::as_str).map(str::trim);
+        let raw_message = v.get("message").and_then(Value::as_str).map(str::trim);
+        let is_zf_permission_marker = raw_title == Some(PI_PERMISSION_UI_MARKER)
+            || raw_message == Some(PI_PERMISSION_UI_MARKER);
+        let marker_payload: Option<Value> = if is_zf_permission_marker {
+            let json_candidate = if raw_title == Some(PI_PERMISSION_UI_MARKER) {
+                raw_message
+            } else {
+                raw_title
+            };
+            json_candidate
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .or_else(|| v.get("payload").cloned())
+                .or_else(|| v.get("data").cloned())
+        } else {
+            None
+        };
+
+        let tool_name = marker_payload
+            .as_ref()
+            .and_then(|p| {
+                p.get("tool")
+                    .or_else(|| p.get("toolName"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                v.get("toolName")
+                    .or_else(|| v.get("tool"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("tool")
             .to_string();
-        let tool_input = v
-            .get("input")
-            .or_else(|| v.get("args"))
-            .cloned()
+        let tool_input = marker_payload
+            .as_ref()
+            .and_then(|p| p.get("args").or_else(|| p.get("input")).cloned())
+            .or_else(|| v.get("input").or_else(|| v.get("args")).cloned())
             .unwrap_or_else(|| json!({}));
 
         if validate_pi_tool_call(&core.workspace_root, &tool_name, &tool_input, &core.tool_policy)
@@ -1038,14 +1068,28 @@ async fn handle_pi_extension_ui_request(core: &Arc<PiWarmCore>, v: &Value) {
         } else {
             "other"
         };
-        let title = v
-            .get("title")
-            .or_else(|| v.get("message"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&tool_name)
-            .to_string();
+        let title = if is_zf_permission_marker {
+            if let Some(cmd) = command.as_deref() {
+                format!("{tool_name}: {cmd}")
+            } else if let Some(first_path) = target_paths.first() {
+                format!("{tool_name}: {first_path}")
+            } else if let Some(reason) = marker_payload
+                .as_ref()
+                .and_then(|p| p.get("reason").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("{tool_name}: {reason}")
+            } else {
+                tool_name.clone()
+            }
+        } else {
+            raw_title
+                .filter(|s| !s.is_empty())
+                .or_else(|| raw_message.filter(|s| !s.is_empty()))
+                .unwrap_or(&tool_name)
+                .to_string()
+        };
 
         let (tx, rx) = oneshot::channel::<PermissionReply>();
         {

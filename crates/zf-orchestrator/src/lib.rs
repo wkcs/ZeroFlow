@@ -35,6 +35,9 @@ pub use orchestrator::{
     UsageRecordedEvent,
 };
 pub use orchestrator_runtime_v3::{FlowRuntimeOptionsPatch, FlowRuntimeOptionsResult};
+pub use runtime_v3_bridge::{
+    reject_headless_interaction_async, spawn_reject_headless_interaction,
+};
 pub use session_binding::{
     narrow_permission_mode_on_runtime_switch, parse_permission_modes_from_cached_scan,
     preview_narrowed_permission_mode_on_switch, reconcile_flow_permission_mode_on_switch,

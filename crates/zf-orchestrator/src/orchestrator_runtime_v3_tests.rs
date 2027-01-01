@@ -1525,3 +1525,134 @@ async fn local_permission_override_cannot_be_widened_by_global_flow_permission_m
 
     bridge.shutdown(false);
 }
+
+#[tokio::test]
+async fn run_ephemeral_single_turn_fast_fail_closed_on_permission_and_user_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_root = dir.path().join("ws");
+    let runtime_dir = dir.path().join("runtime");
+    let market_dir = dir.path().join("market");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+
+    let state = Arc::new(StdMutex::new(MockRuntimeState::default()));
+    let (session, event_tx, turn_started, perm_replied, ui_replied, _interrupted) =
+        ScriptedSession::new(Arc::clone(&state));
+    let ws_key = ws_root.display().to_string();
+    scripted_registry().lock().unwrap().insert(
+        ws_key.clone(),
+        ScriptedSessionSlot {
+            state: Arc::clone(&state),
+            next_session: Some(session),
+        },
+    );
+    let _cleanup = RegistryCleanupGuard(ws_key.clone());
+
+    let extra: [(&str, &'static StaticPlugin); 1] =
+        [("zf.test.scripted-v3", &SCRIPTED_V3_PLUGIN)];
+    let host = ZeroFlowZpfHost::boot_with_extra_plugins(&runtime_dir, &ws_root, &market_dir, &extra)
+        .await
+        .unwrap();
+    let adapter = host.runtime_adapter("scripted-v3").unwrap();
+
+    // 模拟运行时在单轮无头调用中先后发出 PermissionRequested 和 UserInputRequested 并阻塞等待回调
+    let driver = tokio::spawn(async move {
+        turn_started.notified().await;
+        let _ = event_tx.send(AgentEvent::PermissionRequested(PermissionRequestEvent {
+            request_id: "eph-perm-1".into(),
+            turn_id: "turn-1".into(),
+            subagent_id: None,
+            tool_name: "Bash".into(),
+            tool_kind: "bash".into(),
+            title: "执行命令".into(),
+            arguments_json: r#"{"command":"ls"}"#.into(),
+            target_paths: Vec::new(),
+            command: Some("ls".into()),
+            plan_markdown: None,
+            native_options_json: "[]".into(),
+        }));
+        perm_replied.notified().await;
+
+        let _ = event_tx.send(AgentEvent::UserInputRequested(UserInputRequestEvent {
+            request_id: "eph-input-1".into(),
+            turn_id: "turn-1".into(),
+            subagent_id: None,
+            payload_json: r#"{"question":"继续吗？"}"#.into(),
+        }));
+        ui_replied.notified().await;
+
+        let _ = event_tx.send(AgentEvent::TextDelta(TextChunkEvent {
+            turn_id: "turn-1".into(),
+            subagent_id: None,
+            delta: "简短标题".into(),
+        }));
+        let _ = event_tx.send(AgentEvent::TurnCompleted(TurnTerminalEvent {
+            turn_id: "turn-1".into(),
+            summary: None,
+            error: None,
+            interrupted: false,
+        }));
+    });
+
+    let open_spec = SessionOpenSpec {
+        cwd: ws_key,
+        stage_dir: dir.path().display().to_string(),
+        model: "test-model".into(),
+        reasoning_effort: None,
+        permission_mode: None,
+        interaction_mode: InteractionMode::Default,
+        extra_options: Vec::new(),
+        binary_path: None,
+        extra_args: Vec::new(),
+        system_prompt: String::new(),
+        env: Vec::new(),
+        mcp_servers: Vec::new(),
+        hooks: Vec::new(),
+        skill_roots: Vec::new(),
+        tool_policy: zf_contracts::zeroflow_runtime::types::ToolPolicySpec {
+            allow_shell: false,
+            allow_file_write: false,
+            allowed_tools: Vec::new(),
+            disallowed_tools: Vec::new(),
+            zf_bin_path: String::new(),
+        },
+        resume_session_id: None,
+    };
+    let turn_req = TurnRequest {
+        prompt: "请总结标题".into(),
+        attachments: Vec::new(),
+        model_override: None,
+        reasoning_effort_override: None,
+        permission_mode_override: None,
+        interaction_mode_override: None,
+        system_note: None,
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let out = crate::runtime_v3_bridge::run_ephemeral_single_turn(
+        &adapter,
+        open_spec,
+        turn_req,
+        Duration::from_secs(5),
+        deadline,
+    )
+    .await
+    .expect("run_ephemeral_single_turn 应正常完成")
+    .expect("不应触发超时返回 None");
+    driver.await.unwrap();
+
+    assert_eq!(out.text, "简短标题");
+    assert!(out.runtime_failure.is_none());
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.permission_replies.len(), 1);
+    assert_eq!(st.permission_replies[0].0, "eph-perm-1");
+    assert_eq!(
+        st.permission_replies[0].1.decision,
+        PermissionReplyDecision::Deny
+    );
+    assert_eq!(st.user_input_replies.len(), 1);
+    assert_eq!(st.user_input_replies[0].0, "eph-input-1");
+    assert!(st.user_input_replies[0].1.contains("\"dismissed\":true"));
+    assert_eq!(st.closed_count, 1);
+}

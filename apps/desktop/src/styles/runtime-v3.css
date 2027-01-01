@@ -6,17 +6,54 @@
    严格复用 tokens.css 语义令牌：无硬编码 #hex、无 transition: all、不低于 11px
    ========================================================================== */
 
+/* 窄视口下输入栏底部工具条防挤压折行，避免模型/权限/Plan/自动交接与发送按钮重叠 */
+.zf-tl-composer-card .zf-composer-bar {
+  align-items: flex-end;
+  min-width: 0;
+}
+
+.zf-tl-composer-card .zf-composer-tools {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  min-height: 32px;
+  row-gap: 4px;
+  column-gap: 4px;
+}
+
+.zf-tl-composer-card .zf-composer-model-trigger {
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: min(260px, 100%);
+}
+
+.zf-tl-composer-card .zf-composer-handoff-trigger {
+  min-width: 0;
+  max-width: 100%;
+  flex-shrink: 0;
+}
+
+.zf-tl-composer-card .zf-composer-submit-group {
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
 .zf-perm-picker-group {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
   min-width: 0;
-  flex-shrink: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
 }
 
 .zf-perm-trigger {
   height: 28px;
-  max-width: 200px;
+  min-width: 0;
+  max-width: min(180px, 100%);
   padding: 0 8px;
   border-radius: var(--zf-radius-md);
   border: 1px solid transparent;

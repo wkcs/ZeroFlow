@@ -592,9 +592,10 @@ fn build_hook_specs(spec: &ExecEnvSpec<'_>, zf_bin: &str) -> Vec<HookSpec> {
     let hook_caps = &spec.runtime_capabilities.hooks;
 
     // 1. ZeroFlow Core 原生实时钩子（严格按 RuntimeCapability.hooks 诚实裁剪）
+    //    - PreToolUse 设为 3600s 长审批窗口，防止 Hook 阻塞型人工审批在 5s 被截断
     //    - SessionStart 严格收紧为 "compact|resume|clear"（剔除 startup，避免首轮重复注入上下文）
     let core_hooks = [
-        (HookEventKind::PreToolUse, "*", "pre-tool", 5u32),
+        (HookEventKind::PreToolUse, "*", "pre-tool", 3600u32),
         (
             HookEventKind::SessionStart,
             "compact|resume|clear",
@@ -942,7 +943,7 @@ pub fn build_native_ask_guard_hooks(hook_caps: &HookCapabilities, zf_bin: &str) 
         matcher: Some("*".to_string()),
         command: zf_bin.to_string(),
         args: vec!["hook".into(), "pre-tool".into()],
-        timeout_secs: 5,
+        timeout_secs: 3600,
     }]
 }
 

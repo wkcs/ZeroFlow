@@ -9,7 +9,7 @@ pub fn render_pi_hook_extension_mjs(hooks: &[HookSpec]) -> String {
     let pre_tool_hook = hooks.iter().find(|h| h.event == HookEventKind::PreToolUse);
     let has_pre_tool = pre_tool_hook.is_some();
     let pre_tool_timeout_ms: u64 = pre_tool_hook
-        .map(|h| u64::from(h.timeout_secs.max(5)) * 1000)
+        .map(|h| u64::from(h.timeout_secs.max(1)) * 1000)
         .unwrap_or(5000);
     let has_post_tool = hooks.iter().any(|h| h.event == HookEventKind::PostToolUse);
     let has_session_start = hooks.iter().any(|h| h.event == HookEventKind::SessionStart);
@@ -17,18 +17,29 @@ pub fn render_pi_hook_extension_mjs(hooks: &[HookSpec]) -> String {
 
     let pre_tool_hook_block = if has_pre_tool {
         format!(
-            r#"const res = runZfHook('pre-tool', {{ tool: event?.toolName, args: event?.input ?? {{}}, permissionMode: readActivePermissionMode() }}, {pre_tool_timeout_ms});
+            r#"const res = runZfHook('pre-tool', {{ tool: event?.toolName, args: input, permissionMode: activeMode }}, {pre_tool_timeout_ms});
     if (res?.decision === 'deny') {{
       return {{ block: true, reason: res.reason || 'ZeroFlow 安全策略拦截了该工具调用' }};
     }}
-    if (res?.decision === 'require_approval' && ctx?.ui?.confirm) {{
-      const ok = await ctx.ui.confirm(
-        `ZeroFlow 审批: ${{event?.toolName || 'tool'}}`,
-        res.reason || '该操作需要确认'
-      );
-      if (!ok) {{
-        return {{ block: true, reason: res.reason || '用户拒绝了该工具调用' }};
+    if (res?.decision === 'require_approval') {{
+      if (!ctx?.ui?.confirm) {{
+        return {{ block: true, reason: res.reason || 'ZeroFlow pre-tool 审批通道不可用，已按 fail-closed 拦截' }};
       }}
+      const payload = JSON.stringify({{
+        tool: rawToolName,
+        args: input,
+        permissionMode: activeMode,
+        reason: res.reason || undefined,
+      }});
+      const ok = await ctx.ui.confirm('__zf_permission__', payload);
+      const confirmed = typeof ok === 'object' && ok !== null ? Boolean(ok.confirmed) : Boolean(ok);
+      if (!confirmed) {{
+        const fb = typeof ok === 'object' && ok !== null && typeof ok.value === 'string' && ok.value.trim()
+          ? ok.value.trim()
+          : '';
+        return {{ block: true, reason: fb || res.reason || '用户拒绝了该工具调用' }};
+      }}
+      approvedByHook = true;
     }}"#
         )
     } else {
@@ -76,6 +87,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const MAX_SYMLINK_HOPS = 16;
+const READONLY_TOOLS = new Set([
+  'read', 'grep', 'find', 'ls', 'glob', 'read_file', 'list_dir', 'list_files', 'search',
+]);
 const FILE_WRITE_TOOLS = new Set([
   'write', 'edit', 'multiedit', 'multi_edit', 'write_file', 'edit_file',
   'apply_patch', 'create_file', 'delete_file', 'delete', 'notebookedit', 'notebook_edit',
@@ -84,6 +98,18 @@ const SHELL_TOOLS = new Set([
   'bash', 'shell', 'sh', 'zsh', 'powershell', 'pwsh', 'cmd', 'execute', 'run_command',
 ]);
 const SHELL_CONTROL_RE = /[;&|`<>]|[\r\n]|\$\(/;
+
+function needsPermissionConfirm(permissionMode, toolName) {{
+  const mode = String(permissionMode || 'default').trim().toLowerCase();
+  if (mode === 'full-access') return false;
+  const name = String(toolName || '').trim().toLowerCase();
+  if (READONLY_TOOLS.has(name)) return false;
+  if (mode === 'accept-edits') {{
+    return !FILE_WRITE_TOOLS.has(name);
+  }}
+  // default 及任何未知模式均按 fail-closed 要求确认写/编辑/Shell/非只读工具
+  return true;
+}}
 const PATH_KEYS = [
   'path', 'file_path', 'filePath', 'target_path', 'targetPath',
   'target_file', 'targetFile', 'new_path', 'old_path', 'file', 'filename', 'notebook_path',
@@ -210,6 +236,11 @@ function readActivePermissionMode() {{
 function runZfHook(subcmd, payload, timeoutMs = 5000) {{
   const bin = process.env.ZF_BIN;
   if (!bin) return {{}};
+  const isPreTool = subcmd === 'pre-tool';
+  const failClosed = () => ({{
+    decision: 'deny',
+    reason: 'ZeroFlow pre-tool hook 执行失败或超时，已按 fail-closed 拦截',
+  }});
   try {{
     const out = execFileSync(bin, ['hook', subcmd], {{
       input: JSON.stringify(payload ?? {{}}),
@@ -218,16 +249,37 @@ function runZfHook(subcmd, payload, timeoutMs = 5000) {{
       env: {{ ...process.env, ZF_RUNTIME: 'pi', ZF_HOOK_FORMAT: 'flat' }},
     }});
     const trimmed = (out || '').trim();
-    return trimmed ? JSON.parse(trimmed) : {{}};
+    if (!trimmed) return {{}};
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object') {{
+      return isPreTool ? failClosed() : {{}};
+    }}
+    return parsed;
   }} catch (err) {{
-    // 若 Hook 进程返回非零退出码但仍在 stdout 输出了结构化 deny 响应，必须保留拦截决策
-    const stdout = typeof err?.stdout === 'string' ? err.stdout.trim() : '';
+    // 若 Hook 进程返回非零退出码但仍在 stdout 输出了结构化决策响应，保留有效拦截决策；
+    // 对 pre-tool 而言，超时（ETIMEDOUT）或无合法决策的任何失败一律 Fail-Closed 拦截，绝不放行。
+    const rawStdout = Buffer.isBuffer(err?.stdout)
+      ? err.stdout.toString('utf8')
+      : typeof err?.stdout === 'string'
+        ? err.stdout
+        : '';
+    const stdout = rawStdout.trim();
     if (stdout) {{
       try {{
-        return JSON.parse(stdout);
+        const parsed = JSON.parse(stdout);
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          (!isPreTool ||
+            parsed.decision === 'deny' ||
+            parsed.decision === 'require_approval' ||
+            parsed.decision === 'allow')
+        ) {{
+          return parsed;
+        }}
       }} catch {{}}
     }}
-    return {{}};
+    return isPreTool ? failClosed() : {{}};
   }}
 }}
 
@@ -244,7 +296,8 @@ function extractResultText(content) {{
 
 export default function ZeroFlowPiHookExtension(pi) {{
   pi.on('tool_call', async (event, ctx) => {{
-    const toolName = String(event?.toolName || '').trim().toLowerCase();
+    const rawToolName = String(event?.toolName || '').trim() || 'tool';
+    const toolName = rawToolName.toLowerCase();
     const input = event?.input ?? {{}};
 
     if (FILE_WRITE_TOOLS.has(toolName)) {{
@@ -283,7 +336,26 @@ export default function ZeroFlowPiHookExtension(pi) {{
       }}
     }}
 
+    const activeMode = readActivePermissionMode();
+    let approvedByHook = false;
     {pre_tool_hook_block}
+
+    // HookEnforced 真实权限门控：物理锁与 pre-tool 放行后，按当前权限模式触发双向审批确认
+    if (!approvedByHook && needsPermissionConfirm(activeMode, toolName) && ctx?.ui?.confirm) {{
+      const payload = JSON.stringify({{
+        tool: rawToolName,
+        args: input,
+        permissionMode: activeMode,
+      }});
+      const ok = await ctx.ui.confirm('__zf_permission__', payload);
+      const confirmed = typeof ok === 'object' && ok !== null ? Boolean(ok.confirmed) : Boolean(ok);
+      if (!confirmed) {{
+        const fb = typeof ok === 'object' && ok !== null && typeof ok.value === 'string' && ok.value.trim()
+          ? ok.value.trim()
+          : '';
+        return {{ block: true, reason: fb || '用户拒绝了该工具调用' }};
+      }}
+    }}
     return undefined;
   }});
   {post_tool_block}

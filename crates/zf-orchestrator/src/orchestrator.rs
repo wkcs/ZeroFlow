@@ -3434,15 +3434,22 @@ impl OrchestratorService {
         let switched_runtime = prev_active_rt
             .as_deref()
             .is_some_and(|active_rt| active_rt != rt_id);
+        let mut reconcile_failed = false;
         let effective_flow_permission_mode = if switched_runtime {
-            reconcile_flow_permission_mode_on_switch(
+            match reconcile_flow_permission_mode_on_switch(
                 store,
                 flow_id,
                 prev_active_rt.as_deref(),
                 &rt_id,
                 None,
-            )
-            .unwrap_or(None)
+            ) {
+                Ok(mode) => mode,
+                Err(_) => {
+                    // DB 回写失败时标记局部收敛覆盖，防止 LiveInteractionBridge 回落读取旧的高权限 flows.permission_mode
+                    reconcile_failed = true;
+                    None
+                }
+            }
         } else {
             flow.permission_mode.clone()
         };
@@ -3837,6 +3844,7 @@ impl OrchestratorService {
                     open_spec,
                     turn_req,
                     wrote_codex_inject,
+                    reconcile_failed,
                     on_delta.clone(),
                 )
                 .await;
@@ -4087,6 +4095,7 @@ impl OrchestratorService {
         open_spec: SessionOpenSpec,
         turn_req: TurnRequest,
         force_rebuild: bool,
+        has_local_permission_override: bool,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<PlainChatRunOutcome, String> {
         let t0 = Instant::now();
@@ -4208,7 +4217,7 @@ impl OrchestratorService {
             GatewaySessionKind::PlainChat,
             bridge_perm_mode.as_deref(),
             bridge_interaction_mode,
-            false,
+            has_local_permission_override,
             bridge_workspace_root,
             None,
             on_delta.clone(),
@@ -11065,18 +11074,25 @@ impl OrchestratorService {
         } else {
             GatewaySessionKind::WorkflowNode
         };
+        let effective_shell_mode = if !eff_for_exec.tools_policy.allow_shell
+            && eff_for_exec.capabilities.shell_mode == zf_contracts::agent::ShellMode::Full
+        {
+            zf_contracts::agent::ShellMode::ZfOnly
+        } else {
+            eff_for_exec.capabilities.shell_mode
+        };
         let bridge_workflow_lock = (!is_plain_chat_flow).then(|| WorkflowPhysicalLock {
             readonly_zeroflow: security_floor.readonly_zeroflow,
             readonly_role: matches!(
                 eff_for_exec.capabilities.write_scope,
                 zf_contracts::agent::WriteScope::None
-            ),
+            ) || !eff_for_exec.tools_policy.allow_file_write,
             protect_secrets: security_floor.protect_secrets,
             allow_shell: !matches!(
-                eff_for_exec.capabilities.shell_mode,
-                zf_contracts::agent::ShellMode::None
+                effective_shell_mode,
+                zf_contracts::agent::ShellMode::None | zf_contracts::agent::ShellMode::ZfOnly
             ),
-            shell_mode: Some(eff_for_exec.capabilities.shell_mode),
+            shell_mode: Some(effective_shell_mode),
             write_scope: Some(eff_for_exec.capabilities.write_scope),
             stage_dir: Some(
                 turn_guard

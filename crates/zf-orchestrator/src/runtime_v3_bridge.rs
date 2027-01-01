@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use zf_contracts::zeroflow_runtime::adapter::{AdapterClient, AgentSession};
-use zf_contracts::zeroflow_runtime::types::{AgentEvent, SessionOpenSpec, TurnRequest};
+use zf_contracts::zeroflow_runtime::types::{
+    AgentEvent, PermissionReply, PermissionReplyDecision, SessionOpenSpec, TurnRequest,
+};
 use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
 
@@ -376,7 +378,12 @@ impl TurnStreamAccumulator {
                         RecordedWorkEntry::Subagent { subagent_id, .. } if subagent_id == &ev.subagent_id
                     )
                 }) {
-                    *status = status_str.to_string();
+                    // 终态单调性守卫：已处于 completed / failed / stopped 的记录绝不被迟到完成帧覆写或复活
+                    let already_terminal =
+                        matches!(status.as_str(), "completed" | "failed" | "stopped");
+                    if !already_terminal {
+                        *status = status_str.to_string();
+                    }
                     if let Some(cnt) = ev.tool_calls_count {
                         *tool_calls_count = (*tool_calls_count).max(cnt);
                     }
@@ -492,6 +499,98 @@ pub(crate) struct EphemeralTurnOutput {
     pub runtime_failure: Option<String>,
 }
 
+/// 无头/非编排会话对运行时实时权限请求与用户追问的快速 fail-closed 响应（异步直调，上限 3s）。
+/// 返回 `true` 表示事件已作为交互请求消费并回复。
+pub async fn reject_headless_interaction_async(
+    session: &AgentSession,
+    ev: &AgentEvent,
+    perm_feedback: &str,
+    input_reason: &str,
+) -> bool {
+    match ev {
+        AgentEvent::PermissionRequested(perm_ev) => {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                session.respond_permission(
+                    perm_ev.request_id.clone(),
+                    PermissionReply {
+                        decision: PermissionReplyDecision::Deny,
+                        feedback: Some(perm_feedback.to_string()),
+                        updated_input_json: None,
+                    },
+                    InvokeOpts::default(),
+                ),
+            )
+            .await;
+            true
+        }
+        AgentEvent::UserInputRequested(ui_ev) => {
+            let payload = serde_json::json!({
+                "dismissed": true,
+                "reason": input_reason,
+            })
+            .to_string();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                session.respond_user_input(ui_ev.request_id.clone(), payload, InvokeOpts::default()),
+            )
+            .await;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 在同步事件流回调中非阻塞触发无头 fail-closed 权限/追问回复，避免无头调用方死锁至超时。
+/// 返回 `true` 表示已派发后台回复任务。
+pub fn spawn_reject_headless_interaction(
+    session: &Arc<AgentSession>,
+    ev: &AgentEvent,
+    perm_feedback: &'static str,
+    input_reason: &'static str,
+) -> bool {
+    match ev {
+        AgentEvent::PermissionRequested(perm_ev) => {
+            let sess = Arc::clone(session);
+            let req_id = perm_ev.request_id.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    sess.respond_permission(
+                        req_id,
+                        PermissionReply {
+                            decision: PermissionReplyDecision::Deny,
+                            feedback: Some(perm_feedback.to_string()),
+                            updated_input_json: None,
+                        },
+                        InvokeOpts::default(),
+                    ),
+                )
+                .await;
+            });
+            true
+        }
+        AgentEvent::UserInputRequested(ui_ev) => {
+            let sess = Arc::clone(session);
+            let req_id = ui_ev.request_id.clone();
+            let payload = serde_json::json!({
+                "dismissed": true,
+                "reason": input_reason,
+            })
+            .to_string();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    sess.respond_user_input(req_id, payload, InvokeOpts::default()),
+                )
+                .await;
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
 /// 并发优雅/强制中断一组活跃回合会话（每个会话上限 3s，避免单点卡死拖慢取消）。
 pub(crate) async fn interrupt_active_sessions_concurrently(
     sessions: Vec<ActiveSessionRef>,
@@ -523,17 +622,19 @@ pub(crate) async fn run_ephemeral_single_turn(
     open_timeout: Duration,
     total_deadline: tokio::time::Instant,
 ) -> Result<Option<EphemeralTurnOutput>, String> {
-    let session = match tokio::time::timeout(
-        open_timeout,
-        adapter.open_session(open_spec, InvokeOpts::default()),
-    )
-    .await
-    {
-        Ok(Ok(WitResult::Ok(s))) => s,
-        Ok(Ok(WitResult::Err(err))) => return Err(err),
-        Ok(Err(err)) => return Err(err.to_string()),
-        Err(_) => return Ok(None),
-    };
+    let session = Arc::new(
+        match tokio::time::timeout(
+            open_timeout,
+            adapter.open_session(open_spec, InvokeOpts::default()),
+        )
+        .await
+        {
+            Ok(Ok(WitResult::Ok(s))) => s,
+            Ok(Ok(WitResult::Err(err))) => return Err(err),
+            Ok(Err(err)) => return Err(err.to_string()),
+            Err(_) => return Ok(None),
+        },
+    );
 
     let rx = match tokio::time::timeout_at(
         total_deadline,
@@ -605,6 +706,15 @@ pub(crate) async fn run_ephemeral_single_turn(
         |ev| match ev {
             AgentEvent::TextDelta(chunk) if chunk.subagent_id.is_none() => {
                 text.push_str(&chunk.delta);
+            }
+            AgentEvent::PermissionRequested(_) | AgentEvent::UserInputRequested(_) => {
+                // 无头后台辅助回合立即 fail-closed 拒绝交互审批与追问，防止运行时死锁
+                spawn_reject_headless_interaction(
+                    &session,
+                    ev,
+                    "后台辅助回合不支持交互式权限审批",
+                    "后台辅助回合不支持交互式追问",
+                );
             }
             AgentEvent::TurnCompleted(done) => {
                 if let Some(s) = &done.summary {
@@ -1007,6 +1117,34 @@ mod tests {
                 subagent_id: Some("canon-1".into()),
                 call_id: "tc-late".into(),
                 spec_json: "Read:late.rs".into(),
+            }),
+            &emit,
+        );
+        acc.handle_common_event(
+            "turn-1",
+            &AgentEvent::SubagentFinished(SubagentFinishedEvent {
+                subagent_id: "canon-1".into(),
+                turn_id: "turn-1".into(),
+                status: SubagentStatus::Parked,
+                summary: None,
+                error: None,
+                input_tokens: None,
+                output_tokens: None,
+                tool_calls_count: None,
+            }),
+            &emit,
+        );
+        acc.handle_common_event(
+            "turn-1",
+            &AgentEvent::SubagentFinished(SubagentFinishedEvent {
+                subagent_id: "canon-1".into(),
+                turn_id: "turn-1".into(),
+                status: SubagentStatus::Failed,
+                summary: None,
+                error: Some("late".into()),
+                input_tokens: None,
+                output_tokens: None,
+                tool_calls_count: None,
             }),
             &emit,
         );

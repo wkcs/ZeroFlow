@@ -956,3 +956,353 @@ done
     }
     let _ = session.close(InvokeOpts::default()).await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_hook_extension_pre_tool_timeout_and_failure_fail_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 1. 构造超时（1s 门限下睡眠 3s）、非零无输出退出、结构化 deny 非零退出、以及非法 JSON 输出四类假 zf 脚本
+    let slow_zf = tmp.path().join("zf-slow.sh");
+    std::fs::write(&slow_zf, "#!/bin/sh\nsleep 3\nprintf '{}'\n").unwrap();
+    std::fs::set_permissions(&slow_zf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let crash_zf = tmp.path().join("zf-crash.sh");
+    std::fs::write(&crash_zf, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&crash_zf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bad_json_zf = tmp.path().join("zf-bad-json.sh");
+    std::fs::write(&bad_json_zf, "#!/bin/sh\nprintf 'not-valid-json'\nexit 0\n").unwrap();
+    std::fs::set_permissions(&bad_json_zf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let deny_zf = tmp.path().join("zf-deny.sh");
+    std::fs::write(
+        &deny_zf,
+        "#!/bin/sh\nprintf '{\"decision\":\"deny\",\"reason\":\"自定义安全拒绝\"}'\nexit 2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&deny_zf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let hooks = vec![HookSpec {
+        event: HookEventKind::PreToolUse,
+        matcher: Some("*".into()),
+        command: "/bin/zf".into(),
+        args: vec!["hook".into(), "pre-tool".into()],
+        timeout_secs: 1,
+    }];
+    let ext_src = render_pi_hook_extension_mjs(&hooks);
+    std::fs::write(tmp.path().join("zf-hook-ext.mjs"), &ext_src).unwrap();
+
+    let runner = tmp.path().join("verify-fail-closed.mjs");
+    std::fs::write(
+        &runner,
+        r#"
+import ext from './zf-hook-ext.mjs';
+
+const handlers = {};
+ext({ on(name, fn) { handlers[name] = fn; } });
+const toolCall = handlers['tool_call'];
+
+const runCase = async (zfBin, expectedSubstring) => {
+  process.env.ZF_BIN = zfBin;
+  const res = await toolCall({ toolName: 'read', input: { path: 'README.md' } });
+  if (!res?.block) {
+    throw new Error(`expected fail-closed block for ${zfBin}, got: ${JSON.stringify(res)}`);
+  }
+  if (!String(res.reason || '').includes(expectedSubstring)) {
+    throw new Error(`unexpected reason for ${zfBin}: ${res.reason}`);
+  }
+};
+
+await runCase(process.env.CASE_SLOW, 'fail-closed');
+await runCase(process.env.CASE_CRASH, 'fail-closed');
+await runCase(process.env.CASE_BAD_JSON, 'fail-closed');
+await runCase(process.env.CASE_DENY, '自定义安全拒绝');
+console.log('ALL_PI_FAIL_CLOSED_OK');
+"#,
+    )
+    .unwrap();
+
+    let mut node_cmd = tokio::process::Command::new("node");
+    configure_isolated_command(&mut node_cmd);
+    let output = node_cmd
+        .arg(&runner)
+        .current_dir(&ws)
+        .env("ZF_WORKSPACE_ROOT", &ws)
+        .env("CASE_SLOW", &slow_zf)
+        .env("CASE_CRASH", &crash_zf)
+        .env("CASE_BAD_JSON", &bad_json_zf)
+        .env("CASE_DENY", &deny_zf)
+        .output()
+        .await
+        .expect("运行 node 校验 pre-tool fail-closed 失败");
+    assert!(
+        output.status.success(),
+        "pre-tool fail-closed 校验失败: stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("ALL_PI_FAIL_CLOSED_OK"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_hook_enforced_permission_modes_prompt_and_bridge_allow_and_deny() {
+    use std::os::unix::fs::PermissionsExt;
+    use zf_contracts::zeroflow_runtime::types::PermissionReply;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let stage = tmp.path().join("stage");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(&stage).unwrap();
+
+    // Part A: 验证 zf-hook-ext.mjs 在 default / accept-edits / full-access 三模式下的真实门控决策
+    let mode_file = tmp.path().join("zf-pi-mode.json");
+    let ext_src = render_pi_hook_extension_mjs(&[]);
+    std::fs::write(tmp.path().join("zf-hook-ext.mjs"), &ext_src).unwrap();
+
+    let runner = tmp.path().join("verify-perm-gate.mjs");
+    std::fs::write(
+        &runner,
+        r#"
+import fs from 'node:fs';
+import ext from './zf-hook-ext.mjs';
+
+const handlers = {};
+ext({ on(name, fn) { handlers[name] = fn; } });
+const toolCall = handlers['tool_call'];
+
+const calls = [];
+const makeCtx = (answer) => ({
+  ui: {
+    async confirm(title, message) {
+      calls.push({ title, message: JSON.parse(message) });
+      return answer;
+    },
+  },
+});
+
+// 1. default 模式：只读工具免弹窗；write / bash 必须弹 __zf_permission__，允许放行、拒绝拦截
+fs.writeFileSync(process.env.ZF_PI_MODE_FILE, JSON.stringify({ mode: 'default' }));
+const r1 = await toolCall({ toolName: 'read', input: { path: 'src/a.rs' } }, makeCtx(false));
+if (r1?.block || calls.length !== 0) throw new Error('default 模式下 read 不应弹窗或拦截');
+
+const wAllow = await toolCall({ toolName: 'write', input: { path: 'src/a.rs' } }, makeCtx(true));
+if (wAllow?.block || calls.length !== 1) throw new Error('default 模式允许 write 应放行');
+if (calls[0].title !== '__zf_permission__' || calls[0].message.tool !== 'write' || calls[0].message.permissionMode !== 'default') {
+  throw new Error('__zf_permission__ 载荷不匹配: ' + JSON.stringify(calls[0]));
+}
+
+const bDeny = await toolCall({ toolName: 'bash', input: { command: 'cargo test' } }, makeCtx(false));
+if (!bDeny?.block || calls.length !== 2) throw new Error('default 模式拒绝 bash 必须拦截');
+
+// 2. accept-edits 模式：write / edit 免弹窗，bash 与未知工具必须弹窗
+fs.writeFileSync(process.env.ZF_PI_MODE_FILE, JSON.stringify({ mode: 'accept-edits' }));
+const wAccept = await toolCall({ toolName: 'write', input: { path: 'src/b.rs' } }, makeCtx(false));
+if (wAccept?.block || calls.length !== 2) throw new Error('accept-edits 模式 write 应免弹窗放行');
+
+const bAccept = await toolCall({ toolName: 'bash', input: { command: 'echo hi' } }, makeCtx(false));
+if (!bAccept?.block || calls.length !== 3) throw new Error('accept-edits 模式 bash 必须弹窗审批');
+
+const customAccept = await toolCall({ toolName: 'custom_deploy', input: { target: 'prod' } }, makeCtx(false));
+if (!customAccept?.block || calls.length !== 4) throw new Error('accept-edits 模式未知工具必须弹窗审批');
+
+// 3. full-access 模式：write / bash 免弹窗放行
+fs.writeFileSync(process.env.ZF_PI_MODE_FILE, JSON.stringify({ mode: 'full-access' }));
+const bFull = await toolCall({ toolName: 'bash', input: { command: 'echo ok' } }, makeCtx(false));
+if (bFull?.block || calls.length !== 4) throw new Error('full-access 模式合法 bash 应免弹窗放行');
+
+console.log('ALL_PI_PERM_GATE_OK');
+"#,
+    )
+    .unwrap();
+
+    let mut node_cmd = tokio::process::Command::new("node");
+    configure_isolated_command(&mut node_cmd);
+    let output = node_cmd
+        .arg(&runner)
+        .current_dir(&ws)
+        .env("ZF_WORKSPACE_ROOT", &ws)
+        .env("ZF_PI_MODE_FILE", &mode_file)
+        .env("ZF_BIN", "")
+        .output()
+        .await
+        .expect("运行 node 校验 HookEnforced 权限门控失败");
+    assert!(
+        output.status.success(),
+        "HookEnforced 权限门控校验失败: stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("ALL_PI_PERM_GATE_OK"));
+
+    // Part B: 端到端验证 PiWarmSession 拦截 `__zf_permission__` 并发射结构化 PermissionRequested，
+    // 且 respond_permission(AllowOnce) 放行完成、respond_permission(Deny + feedback) 拦截并透传反馈
+    let rpc_log = tmp.path().join("rpc-perm-bridge.log");
+    let mock_bin = tmp.path().join("mock-pi-zf-perm");
+    let script = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  printf "%s\n" "$line" >> "{rpc_log}"
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"sessionFile":"/tmp/pi-zf-perm.jsonl"}}}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+      printf '{{"type":"agent_start"}}\n'
+      case "$line" in
+        *'"message":"ALLOW_WRITE"'*)
+          printf '{{"type":"extension_ui_request","id":"ui-zf-1","method":"confirm","title":"__zf_permission__","message":"{{\\"tool\\":\\"write\\",\\"args\\":{{\\"path\\":\\"src/app.rs\\"}},\\"permissionMode\\":\\"default\\"}}"}}\n'
+          while IFS= read -r rline; do
+            printf "%s\n" "$rline" >> "{rpc_log}"
+            case "$rline" in
+              *'"id":"ui-zf-1"'*)
+                case "$rline" in
+                  *'"confirmed":true'*)
+                    printf '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"write-allowed"}}}}\n'
+                    ;;
+                  *)
+                    printf '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"write-blocked"}}}}\n'
+                    ;;
+                esac
+                printf '{{"type":"agent_end","willRetry":false}}\n'
+                break
+                ;;
+            esac
+          done
+          ;;
+        *'"message":"DENY_BASH"'*)
+          printf '{{"type":"extension_ui_request","id":"ui-zf-2","method":"confirm","title":"__zf_permission__","message":"{{\\"tool\\":\\"bash\\",\\"args\\":{{\\"command\\":\\"cargo test\\"}},\\"permissionMode\\":\\"default\\"}}"}}\n'
+          while IFS= read -r rline; do
+            printf "%s\n" "$rline" >> "{rpc_log}"
+            case "$rline" in
+              *'"id":"ui-zf-2"'*)
+                case "$rline" in
+                  *'"confirmed":false'*)
+                    printf '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"bash-blocked"}}}}\n'
+                    ;;
+                  *)
+                    printf '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"bash-allowed"}}}}\n'
+                    ;;
+                esac
+                printf '{{"type":"agent_end","willRetry":false}}\n'
+                break
+                ;;
+            esac
+          done
+          ;;
+      esac
+      ;;
+  esac
+done
+"#,
+        rpc_log = rpc_log.display()
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut spec = base_open_spec(&ws, &stage);
+    spec.binary_path = Some(mock_bin.display().to_string());
+    spec.permission_mode = Some(PI_MODE_DEFAULT.into());
+
+    let session = AgentSession::local(PiWarmSession::open(spec, mock_bin).await.unwrap());
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    // 轮次 1：write -> 发射结构化 PermissionRequested -> AllowOnce 放行完成
+    let t1 = match session
+        .start_turn(plain_turn("ALLOW_WRITE"), InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("t1 失败: {e}"),
+    };
+    let mut t1_text = String::new();
+    let mut saw_write_perm = false;
+    while let Some(Ok(ev)) = rx.recv().await {
+        match ev {
+            AgentEvent::PermissionRequested(p) => {
+                assert_eq!(p.tool_name, "write");
+                assert_eq!(p.tool_kind, "edit");
+                assert_eq!(p.target_paths, vec!["src/app.rs".to_string()]);
+                assert_eq!(p.title, "write: src/app.rs");
+                saw_write_perm = true;
+                let resp = session
+                    .respond_permission(
+                        p.request_id,
+                        PermissionReply {
+                            decision: PermissionReplyDecision::AllowOnce,
+                            feedback: None,
+                            updated_input_json: None,
+                        },
+                        InvokeOpts::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(resp, WitResult::Ok(())));
+            }
+            AgentEvent::TextDelta(c) => t1_text.push_str(&c.delta),
+            AgentEvent::TurnCompleted(done) if done.turn_id == t1 => break,
+            _ => {}
+        }
+    }
+    assert!(saw_write_perm);
+    assert_eq!(t1_text, "write-allowed");
+
+    // 轮次 2：bash -> 发射结构化 PermissionRequested -> Deny + feedback 拦截并透传反馈
+    let t2 = match session
+        .start_turn(plain_turn("DENY_BASH"), InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("t2 失败: {e}"),
+    };
+    let mut t2_text = String::new();
+    let mut saw_bash_perm = false;
+    while let Some(Ok(ev)) = rx.recv().await {
+        match ev {
+            AgentEvent::PermissionRequested(p) => {
+                assert_eq!(p.tool_name, "bash");
+                assert_eq!(p.tool_kind, "execute");
+                assert_eq!(p.command.as_deref(), Some("cargo test"));
+                assert_eq!(p.title, "bash: cargo test");
+                saw_bash_perm = true;
+                let resp = session
+                    .respond_permission(
+                        p.request_id,
+                        PermissionReply {
+                            decision: PermissionReplyDecision::Deny,
+                            feedback: Some("先只跑定向单测".into()),
+                            updated_input_json: None,
+                        },
+                        InvokeOpts::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(resp, WitResult::Ok(())));
+            }
+            AgentEvent::TextDelta(c) => t2_text.push_str(&c.delta),
+            AgentEvent::TurnCompleted(done) if done.turn_id == t2 => break,
+            _ => {}
+        }
+    }
+    assert!(saw_bash_perm);
+    assert_eq!(t2_text, "bash-blocked");
+
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+    let rpc_text = std::fs::read_to_string(&rpc_log).unwrap();
+    assert!(rpc_text.contains(r#""id":"ui-zf-1""#) && rpc_text.contains(r#""confirmed":true"#));
+    assert!(
+        rpc_text.contains(r#""id":"ui-zf-2""#)
+            && rpc_text.contains(r#""confirmed":false"#)
+            && rpc_text.contains("先只跑定向单测")
+    );
+}

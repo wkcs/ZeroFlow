@@ -1372,6 +1372,19 @@ pub async fn run_bot_turn_with_delta(
                         }
                         emit_delta("assistant", None, None, None, None, t);
                     }
+                    Ok(
+                        ev @ (AgentEvent::PermissionRequested(_)
+                        | AgentEvent::UserInputRequested(_)),
+                    ) => {
+                        // Bot 无头回合不支持交互式审批/追问弹窗，立即按 fail-closed 回复避免死锁至超时
+                        zf_orchestrator::reject_headless_interaction_async(
+                            &session,
+                            &ev,
+                            "Bot 后台回合不支持交互式权限审批，已按 fail-closed 拒绝",
+                            "Bot 后台回合不支持交互式追问",
+                        )
+                        .await;
+                    }
                     Ok(AgentEvent::Usage(u)) => {
                         attempt_input_tokens = attempt_input_tokens.saturating_add(u.input_tokens);
                         attempt_output_tokens =

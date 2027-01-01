@@ -133,6 +133,9 @@ pub async fn try_llm_copilot_generate(
         while let Some(item) = stream.recv().await {
             match item {
                 Ok(AgentEvent::TextDelta(chunk)) if chunk.subagent_id.is_none() => buf.push_str(&chunk.delta),
+                Ok(ev @ (AgentEvent::PermissionRequested(_) | AgentEvent::UserInputRequested(_))) => {
+                    zf_orchestrator::reject_headless_interaction_async(&session, &ev, "Studio Copilot 单次生成回合不支持交互式权限审批", "Studio Copilot 单次生成回合不支持交互式追问").await;
+                }
                 Ok(AgentEvent::Usage(u)) => {
                     input_tokens = input_tokens.saturating_add(u.input_tokens);
                     output_tokens = output_tokens.saturating_add(u.output_tokens);
@@ -4070,6 +4073,9 @@ async fn execute_copilot_runtime_once(
         |ev| match ev {
             AgentEvent::SessionBound(sid) => {
                 new_vendor_sid = Some(sid.clone());
+            }
+            AgentEvent::PermissionRequested(_) | AgentEvent::UserInputRequested(_) => {
+                zf_orchestrator::spawn_reject_headless_interaction(&session, ev, "Studio Copilot 会话不支持交互式权限审批，已按 fail-closed 拒绝", "Studio Copilot 会话不支持交互式追问弹窗，请直接用文字提问");
             }
             AgentEvent::ThinkingDelta(chunk) if chunk.subagent_id.is_none() => {
                 let t = &chunk.delta;
