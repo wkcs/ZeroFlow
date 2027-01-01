@@ -14672,6 +14672,10 @@ interface = "zeroflow.extension/extension@1.0.0"
                     active_node_key: None,
                     total_reworks: 0,
                     total_human_turns: 0,
+                    worktree_path: None,
+                    worktree_branch: None,
+                    worktree_base: None,
+                    worktree_state: None,
                     created_at: Utc::now().to_rfc3339(),
                     updated_at: Utc::now().to_rfc3339(),
                 })

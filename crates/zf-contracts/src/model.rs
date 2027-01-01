@@ -795,6 +795,203 @@ pub struct FlowMetricsSummary {
     pub recent: Vec<NodeMetricRecord>,
 }
 
+/// Worktree 生命周期状态（用于会话绑定与总池展示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeState {
+    Ready,
+    Preparing,
+    SetupFailed,
+    Missing,
+    Removed,
+}
+
+impl WorktreeState {
+    /// 返回与 `serde(rename_all = "snake_case")` 一致的规范字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Preparing => "preparing",
+            Self::SetupFailed => "setup_failed",
+            Self::Missing => "missing",
+            Self::Removed => "removed",
+        }
+    }
+
+    /// 宽松解析数据库或外部传入的状态字符串。
+    pub fn parse_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ready" => Some(Self::Ready),
+            "preparing" => Some(Self::Preparing),
+            "setup_failed" => Some(Self::SetupFailed),
+            "missing" => Some(Self::Missing),
+            "removed" => Some(Self::Removed),
+            _ => None,
+        }
+    }
+}
+
+/// 删除 Worktree 时对本地分支的处理策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeBranchAction {
+    Keep,
+    DeleteIfMerged,
+    ForceDelete,
+}
+
+/// 外部误删 Worktree 后的会话恢复模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeRecreateMode {
+    Recreate,
+    FallbackMain,
+}
+
+/// 新建会话时的 Worktree 启动方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionWorktreeLaunchMode {
+    #[default]
+    Main,
+    New,
+    Existing,
+}
+
+/// 异步 Setup 初始化脚本的执行状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeSetupStatus {
+    #[default]
+    Idle,
+    Preparing,
+    Ready,
+    SetupFailed,
+}
+
+/// 新建会话时附带的 Worktree 选择参数。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionWorktreeLaunchOption {
+    #[serde(default)]
+    pub mode: SessionWorktreeLaunchMode,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub existing_path: Option<String>,
+    #[serde(default)]
+    pub hint_text: Option<String>,
+}
+
+fn default_worktree_branch_template() -> String {
+    "zf/{slug}".to_string()
+}
+
+fn default_worktree_setup_timeout_secs() -> u64 {
+    300
+}
+
+/// 项目级 Worktree 配置（持久化于 `workspaces.worktree_config_json`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceWorktreeConfig {
+    #[serde(default)]
+    pub default_base_branch: Option<String>,
+    #[serde(default = "default_worktree_branch_template")]
+    pub branch_template: String,
+    #[serde(default)]
+    pub shared_directories: Vec<String>,
+    #[serde(default)]
+    pub copy_paths: Vec<String>,
+    #[serde(default)]
+    pub setup_command: Option<String>,
+    #[serde(default = "default_worktree_setup_timeout_secs")]
+    pub setup_timeout_secs: u64,
+}
+
+impl Default for WorkspaceWorktreeConfig {
+    fn default() -> Self {
+        Self {
+            default_base_branch: None,
+            branch_template: default_worktree_branch_template(),
+            shared_directories: Vec::new(),
+            copy_paths: Vec::new(),
+            setup_command: None,
+            setup_timeout_secs: default_worktree_setup_timeout_secs(),
+        }
+    }
+}
+
+fn default_show_external_worktrees() -> bool {
+    true
+}
+
+/// 全局 Worktree 设置（持久化于 `app_settings` 表）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeGlobalSettings {
+    #[serde(default)]
+    pub root_dir: Option<String>,
+    #[serde(default)]
+    pub effective_root_dir: String,
+    #[serde(default = "default_show_external_worktrees")]
+    pub show_external_worktrees: bool,
+}
+
+impl Default for WorktreeGlobalSettings {
+    fn default() -> Self {
+        Self {
+            root_dir: None,
+            effective_root_dir: String::new(),
+            show_external_worktrees: default_show_external_worktrees(),
+        }
+    }
+}
+
+/// 单条 Git 分支摘要（本地或远端）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeBranchInfo {
+    pub name: String,
+    #[serde(default)]
+    pub is_remote: bool,
+    #[serde(default)]
+    pub is_current: bool,
+    #[serde(default)]
+    pub checked_out_in_worktree: Option<String>,
+    #[serde(default)]
+    pub oid: String,
+}
+
+/// 项目的分支与默认基线探测快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceBranchSnapshot {
+    pub is_git_repo: bool,
+    #[serde(default)]
+    pub current_branch: Option<String>,
+    #[serde(default)]
+    pub head_oid: String,
+    #[serde(default)]
+    pub is_detached: bool,
+    #[serde(default)]
+    pub default_base: String,
+    #[serde(default)]
+    pub local_branches: Vec<WorktreeBranchInfo>,
+    #[serde(default)]
+    pub remote_branches: Vec<WorktreeBranchInfo>,
+}
+
+/// 绑定在指定 Worktree 上的会话摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeBoundSession {
+    pub flow_id: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub status: String,
+    #[serde(default)]
+    pub is_running: bool,
+    #[serde(default)]
+    pub is_plain_chat: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeInfo {
     pub workspace_id: String,
@@ -809,6 +1006,158 @@ pub struct WorktreeInfo {
     pub dirty_preview: Vec<String>,
     pub ahead_commits: u32,
     pub has_conflict: bool,
+    #[serde(default)]
+    pub workspace_name: String,
+    #[serde(default)]
+    pub base_branch: String,
+    #[serde(default)]
+    pub unpushed_commits: u32,
+    #[serde(default)]
+    pub merged_into_base: bool,
+    #[serde(default)]
+    pub bound_sessions: Vec<WorktreeBoundSession>,
+    #[serde(default)]
+    pub setup_state: Option<WorktreeState>,
+}
+
+/// 创建 Worktree 的请求规格。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCreateSpec {
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub hint_text: Option<String>,
+    #[serde(default)]
+    pub run_setup: Option<bool>,
+}
+
+/// 创建 Worktree 的返回结果（含拷贝文件、共享目录、警告及是否启动异步 Setup）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeCreateResult {
+    pub worktree: WorktreeInfo,
+    #[serde(default)]
+    pub copied_files: Vec<String>,
+    #[serde(default)]
+    pub shared_dirs: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub setup_started: bool,
+}
+
+/// 单个 Worktree 的后台 Setup 执行状态与尾部日志快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeSetupState {
+    pub worktree_path: String,
+    #[serde(default)]
+    pub state: WorktreeSetupStatus,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub log_tail: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: Option<i64>,
+    #[serde(default)]
+    pub finished_at_ms: Option<i64>,
+}
+
+/// 删除前 Worktree 体检报告（含未提交改动、领先/未推送提交、合并态、绑定会话与活跃终端）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeInspection {
+    pub workspace_id: String,
+    pub path: String,
+    pub branch: String,
+    #[serde(default)]
+    pub base_branch: String,
+    #[serde(default)]
+    pub head_oid: String,
+    pub exists: bool,
+    pub branch_exists: bool,
+    pub is_main: bool,
+    pub is_zeroflow: bool,
+    #[serde(default)]
+    pub uncommitted_count: usize,
+    #[serde(default)]
+    pub uncommitted_preview: Vec<String>,
+    #[serde(default)]
+    pub ahead_commits: u32,
+    #[serde(default)]
+    pub unpushed_commits: u32,
+    #[serde(default)]
+    pub merged_into_base: bool,
+    #[serde(default)]
+    pub has_conflict: bool,
+    #[serde(default)]
+    pub bound_sessions: Vec<WorktreeBoundSession>,
+    #[serde(default)]
+    pub open_terminals_count: usize,
+    #[serde(default)]
+    pub at_stake: bool,
+}
+
+/// 单次安全删除 Worktree 的执行结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeRemoveResult {
+    pub removed_dir: bool,
+    pub deleted_branch: bool,
+    pub branch_preserved: bool,
+    #[serde(default)]
+    pub closed_terminals: usize,
+    #[serde(default)]
+    pub saved_ref: Option<String>,
+    #[serde(default)]
+    pub recover_command: Option<String>,
+    pub message: String,
+}
+
+/// 批量安全删除 Worktree 的单项输入。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchWorktreeRemoveItem {
+    pub workspace_id: String,
+    pub worktree_path: String,
+    pub branch_action: WorktreeBranchAction,
+    #[serde(default)]
+    pub force_remove_dir: bool,
+}
+
+/// 批量删除中的失败项明细。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchWorktreeRemoveFailure {
+    pub workspace_id: String,
+    pub worktree_path: String,
+    pub error: String,
+}
+
+/// 批量删除中被保护保留的分支明细。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreservedBranchItem {
+    pub workspace_id: String,
+    pub branch: String,
+    pub worktree_path: String,
+}
+
+/// 强删未合并分支前写入的保护引用与恢复命令明细。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedBranchRefItem {
+    pub branch: String,
+    pub saved_ref: String,
+    pub recover_command: String,
+}
+
+/// 批量安全删除 Worktree 的汇总结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchWorktreeRemoveResult {
+    pub succeeded: usize,
+    #[serde(default)]
+    pub failed: Vec<BatchWorktreeRemoveFailure>,
+    #[serde(default)]
+    pub preserved_branches: Vec<PreservedBranchItem>,
+    #[serde(default)]
+    pub saved_refs: Vec<SavedBranchRefItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1349,4 +1698,71 @@ pub struct EvolutionOverlayRecord {
     #[serde(default)]
     pub activated_at: Option<String>,
     pub updated_at: String,
+}
+
+#[cfg(test)]
+mod worktree_contract_tests {
+    use super::*;
+
+    #[test]
+    fn worktree_enums_serialize_in_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&WorktreeState::SetupFailed).unwrap(),
+            "\"setup_failed\""
+        );
+        assert_eq!(
+            serde_json::to_string(&WorktreeBranchAction::DeleteIfMerged).unwrap(),
+            "\"delete_if_merged\""
+        );
+        assert_eq!(
+            serde_json::to_string(&WorktreeRecreateMode::FallbackMain).unwrap(),
+            "\"fallback_main\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SessionWorktreeLaunchMode::Existing).unwrap(),
+            "\"existing\""
+        );
+        assert_eq!(
+            serde_json::to_string(&WorktreeSetupStatus::SetupFailed).unwrap(),
+            "\"setup_failed\""
+        );
+    }
+
+    #[test]
+    fn worktree_configs_and_info_deserialize_with_backward_compatible_defaults() {
+        let cfg: WorkspaceWorktreeConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.default_base_branch, None);
+        assert_eq!(cfg.branch_template, "zf/{slug}");
+        assert!(cfg.shared_directories.is_empty());
+        assert!(cfg.copy_paths.is_empty());
+        assert_eq!(cfg.setup_command, None);
+        assert_eq!(cfg.setup_timeout_secs, 300);
+
+        let global: WorktreeGlobalSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(global.root_dir, None);
+        assert_eq!(global.effective_root_dir, "");
+        assert!(global.show_external_worktrees);
+
+        let legacy_info_json = r#"{
+            "workspace_id": "ws-1",
+            "path": "/tmp/repo",
+            "branch": "main",
+            "head_oid": "abc1234",
+            "is_main": true,
+            "is_zeroflow": false,
+            "flow_id": null,
+            "task_key": null,
+            "dirty_files_count": 0,
+            "dirty_preview": [],
+            "ahead_commits": 0,
+            "has_conflict": false
+        }"#;
+        let info: WorktreeInfo = serde_json::from_str(legacy_info_json).unwrap();
+        assert_eq!(info.workspace_name, "");
+        assert_eq!(info.base_branch, "");
+        assert_eq!(info.unpushed_commits, 0);
+        assert!(!info.merged_into_base);
+        assert!(info.bound_sessions.is_empty());
+        assert_eq!(info.setup_state, None);
+    }
 }

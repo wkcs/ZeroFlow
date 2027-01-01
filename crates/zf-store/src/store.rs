@@ -17,6 +17,7 @@ use zf_contracts::model::{
     IncidentCategory, IncidentRecord, IncidentSeverity, InlineComment, InlineCommentThread,
     LedgerEntryKind, NextRecommendedAction, NodeMetricRecord, NotificationChannelKind,
     NotificationChannelRecord, OverlayStatus, RsiProposalRecord, ThreadStatus,
+    WorkspaceWorktreeConfig,
 };
 
 use crate::render::{
@@ -63,6 +64,9 @@ pub struct WorkspaceRecord {
     pub cli_tools: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// 项目级 Worktree 配置（默认基线、分支模板、共享目录、拷贝路径与 Setup 命令）
+    #[serde(default)]
+    pub worktree_config: WorkspaceWorktreeConfig,
     pub created_at: String,
 }
 
@@ -189,6 +193,18 @@ pub struct FlowRecord {
     pub active_node_key: Option<String>,
     pub total_reworks: u32,
     pub total_human_turns: u32,
+    /// 绑定的工作树规范路径；`None` 表示在项目主目录运行
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    /// 绑定的工作树分支名
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    /// 创建工作树时的基准分支或 ref
+    #[serde(default)]
+    pub worktree_base: Option<String>,
+    /// 工作树状态：`ready | preparing | setup_failed | missing | removed`
+    #[serde(default)]
+    pub worktree_state: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -532,10 +548,11 @@ impl Store {
         let hooks_json = serde_json::to_string(&ws.hooks)?;
         let cli_json = serde_json::to_string(&ws.cli_tools)?;
         let env_json = serde_json::to_string(&ws.env)?;
+        let worktree_config_json = serde_json::to_string(&ws.worktree_config)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO workspaces (id, name, root_path, default_runtime, default_model, default_reasoning_effort, max_concurrency, skills_json, mcps_json, hooks_json, cli_tools_json, env_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            "INSERT INTO workspaces (id, name, root_path, default_runtime, default_model, default_reasoning_effort, max_concurrency, skills_json, mcps_json, hooks_json, cli_tools_json, env_json, worktree_config_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, root_path = excluded.root_path,
                default_runtime = excluded.default_runtime,
                default_model = excluded.default_model,
@@ -545,7 +562,8 @@ impl Store {
                mcps_json = excluded.mcps_json,
                hooks_json = excluded.hooks_json,
                cli_tools_json = excluded.cli_tools_json,
-               env_json = excluded.env_json",
+               env_json = excluded.env_json,
+               worktree_config_json = excluded.worktree_config_json",
             params![
                 ws.id,
                 ws.name,
@@ -559,9 +577,28 @@ impl Store {
                 hooks_json,
                 cli_json,
                 env_json,
+                worktree_config_json,
                 ws.created_at
             ],
         )?;
+        Ok(())
+    }
+
+    /// 仅更新指定项目的 Worktree 配置（不影响项目其他配置字段）。
+    pub fn update_workspace_worktree_config(
+        &self,
+        workspace_id: &str,
+        config: &WorkspaceWorktreeConfig,
+    ) -> Result<(), StoreError> {
+        let config_json = serde_json::to_string(config)?;
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "UPDATE workspaces SET worktree_config_json = ?2 WHERE id = ?1",
+            params![workspace_id, config_json],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(format!("workspace {workspace_id}")));
+        }
         Ok(())
     }
 
@@ -569,7 +606,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let row_opt = conn
             .query_row(
-                "SELECT id, name, root_path, default_runtime, default_model, default_reasoning_effort, max_concurrency, skills_json, mcps_json, hooks_json, cli_tools_json, env_json, created_at FROM workspaces WHERE id = ?1",
+                "SELECT id, name, root_path, default_runtime, default_model, default_reasoning_effort, max_concurrency, skills_json, mcps_json, hooks_json, cli_tools_json, env_json, worktree_config_json, created_at FROM workspaces WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok((
@@ -586,6 +623,7 @@ impl Store {
                         row.get::<_, String>(10)?,
                         row.get::<_, String>(11)?,
                         row.get::<_, String>(12)?,
+                        row.get::<_, String>(13)?,
                     ))
                 },
             )
@@ -603,10 +641,16 @@ impl Store {
             hooks_json,
             cli_json,
             env_json,
+            worktree_config_json,
             created_at,
         )) = row_opt
         else {
             return Ok(None);
+        };
+        let worktree_config = if worktree_config_json.trim().is_empty() {
+            WorkspaceWorktreeConfig::default()
+        } else {
+            serde_json::from_str(&worktree_config_json)?
         };
         Ok(Some(WorkspaceRecord {
             id,
@@ -621,6 +665,7 @@ impl Store {
             hooks: serde_json::from_str(&hooks_json)?,
             cli_tools: serde_json::from_str(&cli_json)?,
             env: serde_json::from_str(&env_json)?,
+            worktree_config,
             created_at,
         }))
     }
@@ -628,7 +673,7 @@ impl Store {
     pub fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, root_path, default_runtime, default_model, default_reasoning_effort, max_concurrency, skills_json, mcps_json, hooks_json, cli_tools_json, env_json, created_at FROM workspaces ORDER BY created_at DESC",
+            "SELECT id, name, root_path, default_runtime, default_model, default_reasoning_effort, max_concurrency, skills_json, mcps_json, hooks_json, cli_tools_json, env_json, worktree_config_json, created_at FROM workspaces ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -645,6 +690,7 @@ impl Store {
                 row.get::<_, String>(10)?,
                 row.get::<_, String>(11)?,
                 row.get::<_, String>(12)?,
+                row.get::<_, String>(13)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -662,8 +708,14 @@ impl Store {
                 hooks_json,
                 cli_json,
                 env_json,
+                worktree_config_json,
                 created_at,
             ) = r?;
+            let worktree_config = if worktree_config_json.trim().is_empty() {
+                WorkspaceWorktreeConfig::default()
+            } else {
+                serde_json::from_str(&worktree_config_json)?
+            };
             out.push(WorkspaceRecord {
                 id,
                 name,
@@ -677,6 +729,7 @@ impl Store {
                 hooks: serde_json::from_str(&hooks_json)?,
                 cli_tools: serde_json::from_str(&cli_json)?,
                 env: serde_json::from_str(&env_json)?,
+                worktree_config,
                 created_at,
             });
         }
@@ -1644,8 +1697,8 @@ impl Store {
     pub fn insert_flow(&self, flow: &FlowRecord) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 flow.flow_id,
                 flow.workspace_id,
@@ -1660,6 +1713,10 @@ impl Store {
                 flow.active_node_key,
                 flow.total_reworks,
                 flow.total_human_turns,
+                flow.worktree_path,
+                flow.worktree_branch,
+                flow.worktree_base,
+                flow.worktree_state,
                 flow.created_at,
                 flow.updated_at,
             ],
@@ -1670,27 +1727,9 @@ impl Store {
     pub fn get_flow(&self, flow_id: &str) -> Result<FlowRecord, StoreError> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, created_at, updated_at FROM flows WHERE flow_id = ?1",
+            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, created_at, updated_at FROM flows WHERE flow_id = ?1",
             params![flow_id],
-            |row| {
-                Ok(FlowRecord {
-                    flow_id: row.get(0)?,
-                    workspace_id: row.get(1)?,
-                    workflow_id: row.get(2)?,
-                    workflow_name: row.get(3)?,
-                    workflow_version: row.get(4)?,
-                    status: row.get(5)?,
-                    workflow_yaml: row.get(6)?,
-                    inputs_json: row.get(7)?,
-                    session_title: row.get(8)?,
-                    orchestrator_session_id: row.get(9)?,
-                    active_node_key: row.get(10)?,
-                    total_reworks: row.get(11)?,
-                    total_human_turns: row.get(12)?,
-                    created_at: row.get(13)?,
-                    updated_at: row.get(14)?,
-                })
-            },
+            row_to_flow_record,
         )
         .optional()?
         .ok_or_else(|| StoreError::NotFound(format!("flow {flow_id}")))
@@ -1699,32 +1738,98 @@ impl Store {
     pub fn list_flows_by_workspace(&self, workspace_id: &str) -> Result<Vec<FlowRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, created_at, updated_at FROM flows WHERE workspace_id = ?1 ORDER BY created_at DESC",
+            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, created_at, updated_at FROM flows WHERE workspace_id = ?1 ORDER BY created_at DESC",
         )?;
-        let rows = stmt.query_map(params![workspace_id], |row| {
-            Ok(FlowRecord {
-                flow_id: row.get(0)?,
-                workspace_id: row.get(1)?,
-                workflow_id: row.get(2)?,
-                workflow_name: row.get(3)?,
-                workflow_version: row.get(4)?,
-                status: row.get(5)?,
-                workflow_yaml: row.get(6)?,
-                inputs_json: row.get(7)?,
-                session_title: row.get(8)?,
-                orchestrator_session_id: row.get(9)?,
-                active_node_key: row.get(10)?,
-                total_reworks: row.get(11)?,
-                total_human_turns: row.get(12)?,
-                created_at: row.get(13)?,
-                updated_at: row.get(14)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![workspace_id], row_to_flow_record)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// 更新会话绑定的 Worktree 元数据与状态。
+    pub fn update_flow_worktree(
+        &self,
+        flow_id: &str,
+        worktree_path: Option<&str>,
+        worktree_branch: Option<&str>,
+        worktree_base: Option<&str>,
+        worktree_state: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        fn norm(opt: Option<&str>) -> Option<&str> {
+            opt.map(str::trim).filter(|s| !s.is_empty())
+        }
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "UPDATE flows SET worktree_path = ?2, worktree_branch = ?3, worktree_base = ?4, worktree_state = ?5, updated_at = ?6 WHERE flow_id = ?1",
+            params![
+                flow_id,
+                norm(worktree_path),
+                norm(worktree_branch),
+                norm(worktree_base),
+                norm(worktree_state),
+                now,
+            ],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(format!("flow {flow_id}")));
+        }
+        Ok(())
+    }
+
+    /// 按工作树路径反查绑定的全部会话（兼容规范路径、尾部斜杠及符号链接别名匹配）。
+    pub fn list_flows_by_worktree_path(
+        &self,
+        worktree_path: &str,
+    ) -> Result<Vec<FlowRecord>, StoreError> {
+        let target_norm = normalize_path_for_match(worktree_path);
+        if target_norm.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target_raw = worktree_path.trim();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, worktree_path, worktree_branch, worktree_base, worktree_state, created_at, updated_at FROM flows WHERE worktree_path IS NOT NULL ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], row_to_flow_record)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let flow = r?;
+            if let Some(ref p) = flow.worktree_path {
+                if p.trim() == target_raw || normalize_path_for_match(p) == target_norm {
+                    out.push(flow);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 读取全局应用设置（`app_settings` 表）。
+    pub fn get_app_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let val = conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    /// 写入或覆盖全局应用设置（`app_settings` 表）。
+    pub fn set_app_setting(&self, key: &str, value_json: &str) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO app_settings (key, value_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![key, value_json, now],
+        )?;
+        Ok(())
     }
 
     pub fn update_flow_status(
@@ -4895,21 +5000,120 @@ fn ensure_notification_channel_columns(conn: &Connection) -> Result<(), StoreErr
     Ok(())
 }
 
+/// 将 SQLite 查询行映射为 `FlowRecord`。
+fn row_to_flow_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<FlowRecord> {
+    Ok(FlowRecord {
+        flow_id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        workflow_id: row.get(2)?,
+        workflow_name: row.get(3)?,
+        workflow_version: row.get(4)?,
+        status: row.get(5)?,
+        workflow_yaml: row.get(6)?,
+        inputs_json: row.get(7)?,
+        session_title: row.get(8)?,
+        orchestrator_session_id: row.get(9)?,
+        active_node_key: row.get(10)?,
+        total_reworks: row.get(11)?,
+        total_human_turns: row.get(12)?,
+        worktree_path: row.get(13)?,
+        worktree_branch: row.get(14)?,
+        worktree_base: row.get(15)?,
+        worktree_state: row.get(16)?,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
+    })
+}
+
+/// 将路径规范化为可比对键（尽量解析最长存在祖先以消除软链别名，如 macOS `/var` 与 `/private/var`）。
+fn normalize_path_for_match(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let path = Path::new(trimmed);
+    let resolved = if let Ok(canon) = std::fs::canonicalize(path) {
+        canon
+    } else {
+        // 路径尚不存在或已被删除时，尝试规范化其最长存在的祖先并拼接剩余段
+        let mut cur = path;
+        let mut suffix_parts = Vec::new();
+        while !cur.exists() {
+            if let Some(name) = cur.file_name() {
+                suffix_parts.push(name.to_os_string());
+            } else {
+                break;
+            }
+            if let Some(parent) = cur.parent() {
+                cur = parent;
+            } else {
+                break;
+            }
+        }
+        if let Ok(mut base) = std::fs::canonicalize(cur) {
+            for part in suffix_parts.into_iter().rev() {
+                base.push(part);
+            }
+            base
+        } else {
+            path.to_path_buf()
+        }
+    };
+    let mut s = resolved.to_string_lossy().to_string();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+        #[cfg(windows)]
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    #[cfg(windows)]
+    {
+        s = s.replace('\\', "/").to_ascii_lowercase();
+    }
+    s
+}
+
 /// 确保 flows 表包含增量迁移字段。
 fn ensure_flow_columns(conn: &Connection) -> Result<(), StoreError> {
     let mut stmt = conn.prepare("PRAGMA table_info(flows)")?;
     let cols: Vec<String> = stmt
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<Result<Vec<_>, _>>()?;
-    let migrations = [(
-        "session_title",
-        "ALTER TABLE flows ADD COLUMN session_title TEXT",
-    )];
+    let migrations = [
+        (
+            "session_title",
+            "ALTER TABLE flows ADD COLUMN session_title TEXT",
+        ),
+        (
+            "worktree_path",
+            "ALTER TABLE flows ADD COLUMN worktree_path TEXT",
+        ),
+        (
+            "worktree_branch",
+            "ALTER TABLE flows ADD COLUMN worktree_branch TEXT",
+        ),
+        (
+            "worktree_base",
+            "ALTER TABLE flows ADD COLUMN worktree_base TEXT",
+        ),
+        (
+            "worktree_state",
+            "ALTER TABLE flows ADD COLUMN worktree_state TEXT",
+        ),
+    ];
     for (col_name, sql) in migrations {
         if !cols.iter().any(|c| c == col_name) {
             conn.execute(sql, [])?;
         }
     }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_flows_worktree_path ON flows(worktree_path)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -5048,6 +5252,10 @@ fn ensure_workspace_columns(conn: &Connection) -> Result<(), StoreError> {
             "env_json",
             "ALTER TABLE workspaces ADD COLUMN env_json TEXT NOT NULL DEFAULT '{}'",
         ),
+        (
+            "worktree_config_json",
+            "ALTER TABLE workspaces ADD COLUMN worktree_config_json TEXT NOT NULL DEFAULT '{}'",
+        ),
     ];
     for (col_name, sql) in migrations {
         if !cols.iter().any(|c| c == col_name) {
@@ -5080,6 +5288,7 @@ mod tests {
                 hooks: Vec::new(),
                 cli_tools: vec!["zf".into()],
                 env: BTreeMap::new(),
+                worktree_config: WorkspaceWorktreeConfig::default(),
                 created_at: Utc::now().to_rfc3339(),
             })
             .unwrap();
@@ -5098,6 +5307,10 @@ mod tests {
                 active_node_key: Some("clarify".into()),
                 total_reworks: 0,
                 total_human_turns: 1,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: "2026-12-05T14:00:00+08:00".into(),
                 updated_at: "2026-12-05T14:05:00+08:00".into(),
             })
@@ -5295,6 +5508,7 @@ mod tests {
                 hooks: Vec::new(),
                 cli_tools: vec!["zf".into()],
                 env: BTreeMap::new(),
+                worktree_config: WorkspaceWorktreeConfig::default(),
                 created_at: now.clone(),
             })
             .unwrap();
@@ -5314,6 +5528,10 @@ mod tests {
                 active_node_key: Some("n-orphan-run".into()),
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -5483,6 +5701,7 @@ mod tests {
                 hooks: Vec::new(),
                 cli_tools: Vec::new(),
                 env: Default::default(),
+                worktree_config: WorkspaceWorktreeConfig::default(),
                 created_at: now.clone(),
             })
             .unwrap();
@@ -5501,6 +5720,10 @@ mod tests {
                 active_node_key: None,
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -5579,6 +5802,7 @@ mod tests {
                 hooks: Vec::new(),
                 cli_tools: Vec::new(),
                 env: Default::default(),
+                worktree_config: WorkspaceWorktreeConfig::default(),
                 created_at: now.clone(),
             })
             .unwrap();
@@ -5597,6 +5821,10 @@ mod tests {
                 active_node_key: None,
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -5668,6 +5896,10 @@ mod tests {
                 active_node_key: None,
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: now.clone(),
                 updated_at: now,
             })
@@ -5729,6 +5961,7 @@ mod tests {
                 hooks: vec![],
                 cli_tools: vec![],
                 env: BTreeMap::new(),
+                worktree_config: WorkspaceWorktreeConfig::default(),
                 created_at: now.clone(),
             })
             .unwrap();
@@ -5747,6 +5980,10 @@ mod tests {
                 active_node_key: None,
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -6117,5 +6354,175 @@ mod tests {
             assert!(!inserted, "已达 max_keys 上限时应返回 Ok(false)");
         }
         assert_eq!(store1.plugin_kv_list_prefix("ns-cap", "").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn worktree_legacy_migration_and_crud_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_worktree.db");
+
+        // 模拟旧版本数据库：缺少 workspaces.worktree_config_json、flows.worktree_* 四列以及 app_settings 表
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE workspaces (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    root_path TEXT NOT NULL UNIQUE,
+                    default_runtime TEXT NOT NULL DEFAULT 'claude-code',
+                    max_concurrency INTEGER NOT NULL DEFAULT 3,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO workspaces (id, name, root_path, default_runtime, max_concurrency, created_at)
+                VALUES ('ws-legacy', 'LegacyProj', '/tmp/legacy-proj', 'claude-code', 2, '2026-01-01T00:00:00Z');
+                CREATE TABLE flows (
+                    flow_id TEXT PRIMARY KEY,
+                    workspace_id TEXT NOT NULL,
+                    workflow_id TEXT NOT NULL,
+                    workflow_name TEXT NOT NULL,
+                    workflow_version TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    workflow_yaml TEXT NOT NULL,
+                    inputs_json TEXT NOT NULL,
+                    orchestrator_session_id TEXT,
+                    active_node_key TEXT,
+                    total_reworks INTEGER NOT NULL DEFAULT 0,
+                    total_human_turns INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, created_at, updated_at)
+                VALUES ('flow-old', 'ws-legacy', 'wf', 'WF', '1.0.0', 'completed', '', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        // 幂等迁移打开（连续打开两次确认幂等）
+        let _first_open = Store::open(&db_path).unwrap();
+        let store = Store::open(&db_path).unwrap();
+
+        // 验证旧工作空间获得默认 Worktree 配置
+        let ws = store.get_workspace("ws-legacy").unwrap().unwrap();
+        assert_eq!(ws.worktree_config.branch_template, "zf/{slug}");
+        assert_eq!(ws.worktree_config.setup_timeout_secs, 300);
+        assert!(ws.worktree_config.shared_directories.is_empty());
+
+        // 更新项目级 Worktree 配置
+        let custom_cfg = WorkspaceWorktreeConfig {
+            default_base_branch: Some("develop".into()),
+            branch_template: "feat/{issue}-{slug}".into(),
+            shared_directories: vec!["node_modules".into(), ".cache".into()],
+            copy_paths: vec![".env.local".into()],
+            setup_command: Some("pnpm install".into()),
+            setup_timeout_secs: 600,
+        };
+        store
+            .update_workspace_worktree_config("ws-legacy", &custom_cfg)
+            .unwrap();
+        let ws_updated = store.get_workspace("ws-legacy").unwrap().unwrap();
+        assert_eq!(ws_updated.worktree_config, custom_cfg);
+        assert!(matches!(
+            store.update_workspace_worktree_config("ws-nonexistent", &custom_cfg),
+            Err(StoreError::NotFound(_))
+        ));
+
+        // 验证旧会话的 4 个 worktree 字段平滑为 None
+        let old_flow = store.get_flow("flow-old").unwrap();
+        assert_eq!(old_flow.worktree_path, None);
+        assert_eq!(old_flow.worktree_branch, None);
+        assert_eq!(old_flow.worktree_base, None);
+        assert_eq!(old_flow.worktree_state, None);
+
+        // 创建真实子目录测试 worktree 绑定更新与路径反查
+        let wt_dir = dir.path().join("wt-auth");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        let wt_str = wt_dir.display().to_string();
+
+        store
+            .update_flow_worktree(
+                "flow-old",
+                Some(&wt_str),
+                Some("zf/auth"),
+                Some("main"),
+                Some("preparing"),
+            )
+            .unwrap();
+        let bound = store.get_flow("flow-old").unwrap();
+        assert_eq!(bound.worktree_path.as_deref(), Some(wt_str.as_str()));
+        assert_eq!(bound.worktree_branch.as_deref(), Some("zf/auth"));
+        assert_eq!(bound.worktree_base.as_deref(), Some("main"));
+        assert_eq!(bound.worktree_state.as_deref(), Some("preparing"));
+
+        // 再插入一条绑定同一 Worktree 的会话，验证按路径反查与末尾斜杠容错
+        let now = Utc::now().to_rfc3339();
+        store
+            .insert_flow(&FlowRecord {
+                flow_id: "flow-new".into(),
+                workspace_id: "ws-legacy".into(),
+                workflow_id: "plain-chat".into(),
+                workflow_name: "普通对话".into(),
+                workflow_version: "1.0.0".into(),
+                status: "running".into(),
+                workflow_yaml: String::new(),
+                inputs_json: "{}".into(),
+                session_title: Some("认证改造".into()),
+                orchestrator_session_id: None,
+                active_node_key: None,
+                total_reworks: 0,
+                total_human_turns: 0,
+                worktree_path: Some(wt_str.clone()),
+                worktree_branch: Some("zf/auth".into()),
+                worktree_base: Some("main".into()),
+                worktree_state: Some("ready".into()),
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let with_trailing = format!("{wt_str}/");
+        let matched = store.list_flows_by_worktree_path(&with_trailing).unwrap();
+        assert_eq!(matched.len(), 2);
+        assert!(matched.iter().any(|f| f.flow_id == "flow-old"));
+        assert!(matched.iter().any(|f| f.flow_id == "flow-new"));
+
+        // 解除绑定后不再出现在按路径查询结果中
+        store
+            .update_flow_worktree("flow-old", None, None, None, None)
+            .unwrap();
+        let matched_after = store.list_flows_by_worktree_path(&wt_str).unwrap();
+        assert_eq!(matched_after.len(), 1);
+        assert_eq!(matched_after[0].flow_id, "flow-new");
+
+        // 全局 app_settings 读写与覆盖
+        assert_eq!(
+            store.get_app_setting("worktree_global_settings").unwrap(),
+            None
+        );
+        store
+            .set_app_setting(
+                "worktree_global_settings",
+                r#"{"root_dir":"/custom/wt","show_external_worktrees":false}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_app_setting("worktree_global_settings")
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"root_dir":"/custom/wt","show_external_worktrees":false}"#)
+        );
+        store
+            .set_app_setting(
+                "worktree_global_settings",
+                r#"{"root_dir":null,"show_external_worktrees":true}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_app_setting("worktree_global_settings")
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"root_dir":null,"show_external_worktrees":true}"#)
+        );
     }
 }

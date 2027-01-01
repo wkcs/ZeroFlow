@@ -713,6 +713,7 @@ mod tests {
                 hooks: Vec::new(),
                 cli_tools: Vec::new(),
                 env: Default::default(),
+                worktree_config: Default::default(),
                 created_at: now.clone(),
             })
             .unwrap();
@@ -731,6 +732,10 @@ mod tests {
                 active_node_key: None,
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -873,6 +878,7 @@ mod tests {
                 hooks: Vec::new(),
                 cli_tools: Vec::new(),
                 env: Default::default(),
+                worktree_config: Default::default(),
                 created_at: now.clone(),
             })
             .unwrap();
@@ -891,6 +897,10 @@ mod tests {
                 active_node_key: None,
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: now.clone(),
                 updated_at: now,
             })
@@ -973,6 +983,7 @@ mod tests {
                 hooks: Vec::new(),
                 cli_tools: Vec::new(),
                 env: Default::default(),
+                worktree_config: Default::default(),
                 created_at: now.clone(),
             })
             .unwrap();
@@ -991,6 +1002,10 @@ mod tests {
                 active_node_key: None,
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: now.clone(),
                 updated_at: now,
             })
@@ -1049,6 +1064,7 @@ mod tests {
                 hooks: Vec::new(),
                 cli_tools: Vec::new(),
                 env: Default::default(),
+                worktree_config: Default::default(),
                 created_at: now.clone(),
             })
             .unwrap();
@@ -1067,6 +1083,10 @@ mod tests {
                 active_node_key: None,
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: now.clone(),
                 updated_at: now,
             })

@@ -1718,6 +1718,10 @@ impl WorkbenchBackend {
             active_node_key: None,
             total_reworks: 0,
             total_human_turns: 0,
+            worktree_path: None,
+            worktree_branch: None,
+            worktree_base: None,
+            worktree_state: None,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -2859,6 +2863,12 @@ impl WorkbenchBackend {
                 dirty_preview: dirty_lines.into_iter().take(10).collect(),
                 ahead_commits,
                 has_conflict,
+                workspace_name: ws.name.clone(),
+                base_branch: main_branch.clone(),
+                unpushed_commits: 0,
+                merged_into_base: false,
+                bound_sessions: Vec::new(),
+                setup_state: None,
             });
         }
         Ok(list)

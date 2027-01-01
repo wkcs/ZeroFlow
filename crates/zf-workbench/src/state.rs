@@ -567,6 +567,7 @@ impl WorkbenchBackend {
             hooks: Vec::new(),
             cli_tools: vec!["zf".into()],
             env: BTreeMap::new(),
+            worktree_config: Default::default(),
             created_at: Utc::now().to_rfc3339(),
         };
         self.store.upsert_workspace(&ws)?;

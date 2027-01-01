@@ -2899,6 +2899,7 @@ mod tests {
                 hooks: Vec::new(),
                 cli_tools: vec!["zf".into()],
                 env: BTreeMap::new(),
+                worktree_config: Default::default(),
                 created_at: Utc::now().to_rfc3339(),
             })
             .unwrap();
@@ -2944,6 +2945,10 @@ nodes:
                 active_node_key: Some("clarify".into()),
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: Utc::now().to_rfc3339(),
                 updated_at: Utc::now().to_rfc3339(),
             })
@@ -3188,6 +3193,7 @@ nodes:
                 hooks: Vec::new(),
                 cli_tools: vec!["zf".into()],
                 env: BTreeMap::new(),
+                worktree_config: Default::default(),
                 created_at: Utc::now().to_rfc3339(),
             })
             .unwrap();
@@ -3206,6 +3212,10 @@ nodes:
                 active_node_key: Some("clarify".into()),
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: Utc::now().to_rfc3339(),
                 updated_at: Utc::now().to_rfc3339(),
             })
@@ -3356,6 +3366,7 @@ edges:
                 hooks: Vec::new(),
                 cli_tools: vec!["zf".into()],
                 env: BTreeMap::new(),
+                worktree_config: Default::default(),
                 created_at: Utc::now().to_rfc3339(),
             })
             .unwrap();
@@ -3374,6 +3385,10 @@ edges:
                 orchestrator_session_id: None,
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: Utc::now().to_rfc3339(),
                 updated_at: Utc::now().to_rfc3339(),
             })
@@ -3608,6 +3623,7 @@ edges:
                 hooks: Vec::new(),
                 cli_tools: Vec::new(),
                 env: Default::default(),
+                worktree_config: Default::default(),
                 created_at: now.clone(),
             })
             .unwrap();
@@ -3626,6 +3642,10 @@ edges:
                 active_node_key: None,
                 total_reworks: 0,
                 total_human_turns: 0,
+                worktree_path: None,
+                worktree_branch: None,
+                worktree_base: None,
+                worktree_state: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })
