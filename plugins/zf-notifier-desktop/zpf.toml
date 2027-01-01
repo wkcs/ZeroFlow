@@ -2,7 +2,7 @@ schema = 1
 
 [plugin]
 name = "zf.notifier.desktop"
-version = "0.3.0"
+version = "0.4.0"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 description = "桌面通知扩展插件与审批提醒推送"
 

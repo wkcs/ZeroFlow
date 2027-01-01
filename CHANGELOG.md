@@ -4,6 +4,22 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+### 破坏性变更
+- **远程架构单窗口化与协议升级**：移除旧版「一主机一独立窗口」的远程窗口模式及旧版多窗口远程命令，全面升级为单窗口统一多机工作台与 `PROTOCOL_VERSION = 2`；存量 `remotes.json` 配置将自动幂等迁移至 `hosts.json`。
+
+### 新增
+- **单窗口多机远程工作台与侧栏主机枢纽**：同一窗口内并存本机与多台 SSH / WSL / 配对远程电脑，支持侧栏按主机分组的项目树、左下角统一「主机与远程」快捷状态枢纽、非阻塞断线重连横幅（含退避倒计时与近 50 行诊断日志）及统一目标主机添加项目流程。
+- **远端常驻守护进程附着与原子升级回滚**：SSH / WSL 接入改为 Unix `ControlMaster` 复用并附着远端常驻 `zf daemon`（`zf serve --attach`），关闭客户端或断网不再终止远端任务，支持指数退避自动重连、PTY 断线回放、守护进程日志/重启/停止管理，以及远程二进制原子升级与 15 秒健康检查失败自动回滚。
+- **局域网 / Tailscale 远程电脑配对直连（WSS）**：在「设置 → 远程与主机」与 `zf pair` / `zf serve --listen` 中新增默认关闭的 TLS 1.3 + SPKI 指纹 Pinning 被控配对中心，支持网段访问控制、一次性短时防爆破配对码、`SecretVault` 加密保存设备令牌与随时单设备吊销即时踢线。
+- **双通道端口自动发现与一键本地转发**：新增跨平台远端监听端口自动探测（Linux / macOS / Windows）与 SSH / WSS 二进制帧双通道本地回环端口转发，会话页顶栏提供「端口」弹层一键转发、浏览器打开与断线自动恢复。
+- **跨机联邦视图、分层设置与跨机助手路由**：总览、收件箱（含侧栏联邦待审角标）与运维监控支持跨主机联邦聚合与单机离线降级；设置弹窗与资产中心提供页内主机作用域切换与「从本机复制到此主机」（自动剥离明文凭据与密钥）；助手支持 `BotConfig.remote` 授权策略、1v1 输入框 `@主机名` 路由与跨主机协作群聊成员透明调度。
+- **CLI 远程命令全量对齐**：新增 `zf host`、`zf pair`、`zf serve --listen`（纯运行态零落盘）与 `zf ctl --host` 远程命令体系，与桌面端共用共享远程核心库。
+
+### 安全
+- **跨机凭据剥离与目标主机防注入**：跨主机配置复制、智能体推送与工作流 YAML 跨机发布统一拦截并剥离明文密钥、私钥块、JWT、敏感 HTTP 头与含口令连接串；助手跨机路由严格校验目标主机标识字符集，杜绝通配策略下的提示词与命令注入；远端插件 UI 面板（L1 声明式与 L2 Iframe）严格按 `host_id` 隔离，杜绝跨机静默回退本机。
+
 ## [0.3.0] - 2027-01-01
 
 ### 变更
@@ -37,7 +53,8 @@
 - **桌面端 Modern UI 与三平台打包体系**：提供沉静纸页架构、多主题与亮/暗双模式支持，以及 Windows / macOS / Linux 三平台一键打包与 GitHub Actions 自动发布流水线。
 - **统一版本号管理与发版闭环**：建立以根 `Cargo.toml` 为单一真相源的全仓版本同步/校验脚本 `scripts/version.mjs`、`CHANGELOG.md`、CI 版本一致性前置门禁与项目级发版 Skill（`version-release`）。
 
-[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/wkcs/ZeroFlow/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/wkcs/ZeroFlow/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/wkcs/ZeroFlow/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/wkcs/ZeroFlow/releases/tag/v0.1.0

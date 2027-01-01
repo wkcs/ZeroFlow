@@ -2,7 +2,7 @@ schema = 1
 
 [plugin]
 name = "zf.checker.builtin"
-version = "0.3.0"
+version = "0.4.0"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 description = "核心合规检查器：Markdown 结构校验、秘钥脱敏扫描与 PatchSet 合规核查"
 
