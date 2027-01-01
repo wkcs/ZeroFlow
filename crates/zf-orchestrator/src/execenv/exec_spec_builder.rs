@@ -478,9 +478,9 @@ fn build_tool_policy(
         }
     }
     if spec.security_floor.disallow_native_subagent {
-        for sub in ["Agent", "Task", "spawn_agent"] {
-            if !disallowed_tools.iter().any(|t| t == sub) {
-                disallowed_tools.push(sub.to_string());
+        for tool in zf_contracts::hook_rules::NATIVE_SUBAGENT_TOOLS {
+            if !disallowed_tools.iter().any(|t| t.eq_ignore_ascii_case(tool)) {
+                disallowed_tools.push((*tool).to_string());
             }
         }
     }

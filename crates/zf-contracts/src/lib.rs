@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod bot;
+pub mod command_safety;
 pub mod dsl;
 pub mod expr;
 pub mod hook_rules;
