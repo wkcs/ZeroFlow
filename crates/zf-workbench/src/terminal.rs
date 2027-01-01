@@ -59,6 +59,15 @@ pub struct PtyOpenResultDto {
     pub backlog_b64: String,
 }
 
+/// 当前后端登记的 PTY 终端会话摘要（供客户端重连后枚举与恢复）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PtySessionSummaryDto {
+    pub session_id: String,
+    pub cwd: String,
+    pub shell: String,
+    pub alive: bool,
+}
+
 /// 通过事件总线流式推送给前端 xterm.js 的 PTY 字节帧。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PtyOutputEventDto {
@@ -372,5 +381,26 @@ impl WorkbenchBackend {
             let _ = session.child.kill();
         }
         Ok(())
+    }
+
+    /// 枚举当前后端持有的 PTY 终端会话列表（按 session_id 升序排列）。
+    pub async fn svc_pty_list(&self) -> Vec<PtySessionSummaryDto> {
+        // 先克隆 Arc 并释放 map 锁，避免逐个加会话锁时长时间阻塞其他 PTY 操作
+        let entries: Vec<(String, Arc<tokio::sync::Mutex<TerminalSession>>)> = {
+            let map = self.terminals.lock().await;
+            map.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for (session_id, session_arc) in entries {
+            let session = session_arc.lock().await;
+            out.push(PtySessionSummaryDto {
+                session_id,
+                cwd: display_path(&session.cwd),
+                shell: session.shell.clone(),
+                alive: session.alive.load(Ordering::SeqCst),
+            });
+        }
+        out.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        out
     }
 }

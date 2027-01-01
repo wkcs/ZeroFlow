@@ -13,7 +13,7 @@ use crate::service::{
 use crate::state::WorkbenchBackend;
 
 /// 协议版本号。
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// 线协议帧前缀：屏蔽远端登录 Shell / MOTD / `.bashrc` 或插件 stdout 杂音。
 pub const RPC_FRAME_PREFIX: &str = "@@ZF_RPC@@";
@@ -176,6 +176,7 @@ pub async fn dispatch_rpc(
             backend.svc_pty_close(&p.session_id).await?;
             Ok(serde_json::Value::Null)
         }
+        "pty_list" => to_json(backend.svc_pty_list().await),
         "list_workspaces" => to_json(backend.svc_list_workspaces()?),
         "register_workspace" => {
             #[derive(Deserialize)]
@@ -1680,6 +1681,28 @@ pub async fn dispatch_rpc(
         // v8.0 zf daemon / Bot 可组合助手底座 / ActionItem RPC
         // ============================================================
         "daemon_status" => to_json(backend.daemon_status_dto().await),
+        "daemon_logs" => {
+            #[derive(Deserialize, Default)]
+            struct P {
+                #[serde(default = "default_daemon_log_tail")]
+                tail_lines: usize,
+            }
+            fn default_daemon_log_tail() -> usize {
+                200
+            }
+            let p: P = parse_optional_params(params)?;
+            to_json(backend.svc_daemon_logs(p.tail_lines)?)
+        }
+        "daemon_restart" => {
+            #[derive(Deserialize, Default)]
+            struct P {
+                #[serde(default)]
+                binary_path: Option<String>,
+            }
+            let p: P = parse_optional_params(params)?;
+            to_json(backend.svc_daemon_restart(p.binary_path.as_deref()).await?)
+        }
+        "daemon_stop" => to_json(backend.svc_daemon_stop().await?),
         "daemon_shutdown" => {
             backend.request_daemon_shutdown().await?;
             Ok(serde_json::Value::Null)

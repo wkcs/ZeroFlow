@@ -1,6 +1,6 @@
 //! ZeroFlow 远端无头工作台 stdio RPC 服务端（供 `zf serve --stdio` 启动）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -13,14 +13,45 @@ use crate::protocol::{
 };
 use crate::state::WorkbenchBackend;
 
-/// 输出轻量服务探针 JSON（供 `zf serve --info` 在 SSH/WSL 探测阶段快速验活）。
+/// 输出轻量服务探针 JSON（兼容无参调用，默认探测当前用户的 ZeroFlow 数据目录）。
 pub fn server_info_json() -> serde_json::Value {
+    server_info_json_for(None)
+}
+
+/// 面向指定 `data_dir` 输出轻量服务探针 JSON（供 `zf serve --info` 与单元测试复用）。
+pub fn server_info_json_for(data_dir: Option<&Path>) -> serde_json::Value {
+    let resolved_dir = data_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resolve_zeroflow_home_dir(None));
+    let (binary_path, has_prev_backup) = crate::daemon::current_binary_backup_info();
+    let (daemon_running, daemon_pid) = probe_daemon_running_fast(&resolved_dir);
+
     serde_json::json!({
         "protocol": PROTOCOL_VERSION,
         "version": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
+        "supports_attach": true,
+        "binary_path": binary_path,
+        "has_prev_backup": has_prev_backup,
+        "daemon_running": daemon_running,
+        "daemon_pid": daemon_pid,
     })
+}
+
+/// 基于 `daemon.pid` 与本地 IPC 端点存在态（Unix 额外校验 PID 存活）进行无阻塞快速探活。
+fn probe_daemon_running_fast(data_dir: &Path) -> (bool, Option<u32>) {
+    let pid_path = crate::daemon::daemon_pid_path(data_dir);
+    let Some(pid) = std::fs::read_to_string(&pid_path)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+    else {
+        return (false, None);
+    };
+    let endpoint = zf_host::daemon_socket_endpoint(data_dir);
+    let endpoint_ready = Path::new(&endpoint).exists();
+    let running = endpoint_ready && crate::daemon::is_pid_alive(pid);
+    (running, if running { Some(pid) } else { None })
 }
 
 /// 以标准输入输出承载多路复用 JSON-RPC 与实时事件流（零开放端口）。

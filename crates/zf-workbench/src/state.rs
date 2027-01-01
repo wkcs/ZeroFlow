@@ -273,23 +273,70 @@ impl WorkbenchBackend {
         let all_bots = self.bots.list_bots(None, false).unwrap_or_default();
         let bot_count = all_bots.len();
         let enabled_bot_count = all_bots.iter().filter(|b| b.enabled).count();
-        let guard = self.daemon_runtime.lock().await;
-        if let Some(st) = guard.as_ref() {
+
+        // 先提取 daemon_runtime 快照并立即释放锁，避免跨锁等待 engines / terminals
+        let runtime_snapshot = {
+            let guard = self.daemon_runtime.lock().await;
+            guard.as_ref().map(|st| {
+                (
+                    st.info.clone(),
+                    st.connected_clients
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                )
+            })
+        };
+
+        let cached_engines: Vec<(String, OrchestratorService)> = {
+            let guard = self.engines.lock().await;
+            guard
+                .iter()
+                .map(|(ws_id, item)| (ws_id.clone(), item.orchestrator.clone()))
+                .collect()
+        };
+        let mut active_flows = 0usize;
+        for (ws_id, orch) in cached_engines {
+            if let Ok(flows) = self.store.list_flows_by_workspace(&ws_id) {
+                for flow in flows {
+                    if orch.is_flow_busy(&flow.flow_id)
+                        || orch.is_orchestrator_running(&flow.flow_id)
+                    {
+                        active_flows += 1;
+                    }
+                }
+            }
+        }
+
+        let active_ptys = self
+            .svc_pty_list()
+            .await
+            .into_iter()
+            .filter(|p| p.alive)
+            .count();
+        let (binary_path, has_prev_backup) = crate::daemon::current_binary_backup_info();
+
+        if let Some((info, connected_clients)) = runtime_snapshot {
+            let uptime_secs = chrono::DateTime::parse_from_rfc3339(&info.started_at)
+                .ok()
+                .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds().max(0) as u64)
+                .unwrap_or(0);
             crate::daemon::DaemonStatusDto {
                 running: true,
-                pid: Some(st.info.pid),
-                protocol: st.info.protocol,
-                version: st.info.version.clone(),
-                data_dir: st.info.data_dir.clone(),
-                endpoint: st.info.endpoint.clone(),
-                started_at: Some(st.info.started_at.clone()),
-                connected_clients: st
-                    .connected_clients
-                    .load(std::sync::atomic::Ordering::Relaxed),
+                pid: Some(info.pid),
+                protocol: info.protocol,
+                version: info.version,
+                data_dir: info.data_dir,
+                endpoint: info.endpoint,
+                started_at: Some(info.started_at),
+                connected_clients,
                 bot_count,
                 enabled_bot_count,
-                os: st.info.os.clone(),
-                arch: st.info.arch.clone(),
+                os: info.os,
+                arch: info.arch,
+                uptime_secs,
+                active_flows,
+                active_ptys,
+                binary_path,
+                has_prev_backup,
             }
         } else {
             crate::daemon::DaemonStatusDto {
@@ -305,6 +352,11 @@ impl WorkbenchBackend {
                 enabled_bot_count,
                 os: std::env::consts::OS.to_string(),
                 arch: std::env::consts::ARCH.to_string(),
+                uptime_secs: 0,
+                active_flows,
+                active_ptys,
+                binary_path,
+                has_prev_backup,
             }
         }
     }
@@ -317,6 +369,14 @@ impl WorkbenchBackend {
             .ok_or_else(|| "当前工作台不是以 zf daemon 模式运行".to_string())?;
         let _ = st.shutdown_tx.send(true);
         Ok(())
+    }
+
+    /// 获取当前挂载的 `zf daemon` 运行态（仅克隆关停通道与 PID，便于无锁执行重启逻辑）。
+    pub(crate) async fn daemon_runtime_handle(&self) -> Option<(u32, tokio::sync::watch::Sender<bool>)> {
+        let guard = self.daemon_runtime.lock().await;
+        guard
+            .as_ref()
+            .map(|st| (st.info.pid, st.shutdown_tx.clone()))
     }
 
     pub fn skills_dir(&self) -> PathBuf {
