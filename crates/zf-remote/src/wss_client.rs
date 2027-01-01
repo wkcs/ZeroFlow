@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
@@ -38,7 +38,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error as TungsteniteError, Message};
 use zf_workbench::remote_listener::{
     ensure_rustls_crypto_provider, extract_spki_sha256_from_cert_der, is_allowed_tunnel_target,
-    TunnelFrame, TUNNEL_MAX_CHUNK_BYTES, TUNNEL_STREAM_QUEUE_FRAMES, WS_CLOSE_CODE_TOKEN_REVOKED,
+    TunnelFrame, TUNNEL_MAX_CHUNK_BYTES, WS_CLOSE_CODE_TOKEN_REVOKED,
     WS_CLOSE_REASON_TOKEN_REVOKED,
 };
 use zf_workbench::{HostInfoDto, WireMessage};
@@ -64,12 +64,17 @@ pub const SESSION_CANDIDATE_TIMEOUT_SECS: u64 = 8;
 const TUNNEL_OPEN_TIMEOUT_SECS: u64 = 10;
 /// WS 帧写入超时（秒），避免对端半开僵死导致写协程挂起。
 const WS_WRITE_TIMEOUT_SECS: u64 = 10;
-/// 单条隧道下行写入背压最大等待时长（毫秒），超时即驱逐慢流以保护主 WS 读取循环。
-const TUNNEL_INBOUND_BACKPRESSURE_TIMEOUT_MS: u64 = 200;
+/// 客户端单条隧道下行有界缓冲帧数（16 × 32 KiB = 512 KiB）；满载时立即无阻塞驱逐慢流。
+const CLIENT_TUNNEL_INBOUND_QUEUE_FRAMES: usize = 16;
+/// 入站非 Event 关键文本帧（如 RPC Response）队列满时的最大等待时长（秒）；超限即主动断开会话，绝不静默丢帧。
+const INBOUND_RPC_DELIVERY_TIMEOUT_SECS: u64 = 2;
 /// 单条 WSS 会话允许客户端同时打开的最大并发隧道流数量。
 const MAX_CLIENT_TUNNEL_STREAMS: usize = 128;
 /// 反代 `url` 模式握手阶段校验 `instance_id` 所用的保留 RPC 请求编号。
 const INSTANCE_VERIFY_RPC_ID: u64 = u64::MAX;
+
+/// 进程内缓存的系统原生根证书 + Mozilla WebPKI 根证书库，避免每次建连重复扫描 OS 证书存储。
+static CACHED_WEBPKI_ROOT_STORE: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
 
 /// 构造基于 `ring` 的 `rustls` 加密提供程序（全仓统一纯 Rust/ring 后端以规避 aws-lc-rs C 工具链依赖）。
 #[allow(deprecated)]
@@ -203,20 +208,21 @@ pub fn build_spki_tls_connector(expected_spki_sha256: &str) -> Result<TlsConnect
     Ok(TlsConnector::from(Arc::new(client_config)))
 }
 
-/// 构造反代 `url=wss://<domain>` 模式使用的标准系统根证书 + WebPKI TLS 1.3 连接器。
+/// 构造反代 `url=wss://<domain>` 模式使用的标准系统根证书 + WebPKI TLS 1.3 连接器（根证书库进程内缓存复用）。
 pub fn build_webpki_tls_connector() -> Result<TlsConnector> {
-    ensure_rustls_crypto_provider();
-    let mut root_store = rustls::RootCertStore::empty();
+    let root_store = CACHED_WEBPKI_ROOT_STORE.get_or_init(|| {
+        let mut store = rustls::RootCertStore::empty();
+        // 优先加载操作系统信任根（兼容企业自建 CA），并补充标准 Mozilla WebPKI 根证书兜底
+        let native = rustls_native_certs::load_native_certs();
+        let _ = store.add_parsable_certificates(native.certs);
+        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(store)
+    });
 
-    // 优先加载操作系统信任根（兼容企业自建 CA），并补充标准 Mozilla WebPKI 根证书兜底
-    let native = rustls_native_certs::load_native_certs();
-    let _ = root_store.add_parsable_certificates(native.certs);
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    build_root_store_tls_connector(root_store)
+    build_root_store_tls_connector(Arc::clone(root_store))
 }
 
-fn build_root_store_tls_connector(root_store: rustls::RootCertStore) -> Result<TlsConnector> {
+fn build_root_store_tls_connector(root_store: Arc<rustls::RootCertStore>) -> Result<TlsConnector> {
     ensure_rustls_crypto_provider();
     let provider = Arc::new(ring_crypto_provider());
     let client_config = rustls::ClientConfig::builder_with_provider(provider)
@@ -419,6 +425,9 @@ fn parse_candidate_endpoint(raw: &str, path_suffix: &str) -> Result<ParsedEndpoi
     if trimmed.contains("://") {
         bail!("拒绝使用非安全协议地址（仅允许直连 host:port 或 wss:// 反代地址）: `{trimmed}`");
     }
+    if trimmed.contains('@') {
+        bail!("直连候选地址不能包含非法用户信息 `@`: `{trimmed}`");
+    }
     if trimmed.contains('/') || trimmed.contains('?') {
         bail!("直连候选地址不能包含路径或查询参数: `{trimmed}`");
     }
@@ -553,6 +562,9 @@ async fn pair_with_remote_with_webpki_connector(
     client_name: &str,
     webpki_connector: TlsConnector,
 ) -> Result<(PairHandshakeResult, String)> {
+    if uri.instance_id.trim().is_empty() {
+        bail!("{ERR_INSTANCE_MISMATCH}: 配对链接缺少预期实例 ID（instance_id），拒绝连接");
+    }
     if uri.code.trim().is_empty() {
         bail!("配对链接缺少一次性配对码（code）");
     }
@@ -632,7 +644,7 @@ async fn pair_single_candidate(
             .header("Sec-WebSocket-Version", "13")
             .header("Sec-WebSocket-Key", generate_key())
             .body(())
-            .map_err(|e| CandidateAttemptError::Retryable(format!("构造配对请求失败: {e}")))?;
+            .map_err(|e| CandidateAttemptError::Fatal(anyhow!("构造配对请求失败: {e}")))?;
 
         let (mut ws, _) = tokio_tungstenite::client_async_with_config(
             req,
@@ -716,13 +728,11 @@ async fn pair_single_candidate(
             .host_info
             .ok_or_else(|| CandidateAttemptError::Fatal(anyhow!("配对响应缺少 host_info")))?;
 
-        // 无论反代还是直连模式，均强校验返回的 instance_id 与配对链接一致
-        if !uri.instance_id.trim().is_empty()
-            && !constant_time_str_eq(instance_id.trim(), uri.instance_id.trim())
-        {
+        // 无论反代还是直连模式，均无条件强校验返回的 instance_id 与配对链接一致（缺失即 fail-closed）
+        let expected_inst = uri.instance_id.trim();
+        if expected_inst.is_empty() || !constant_time_str_eq(instance_id.trim(), expected_inst) {
             return Err(CandidateAttemptError::Fatal(anyhow!(
-                "{ERR_INSTANCE_MISMATCH}: 被控端返回的实例 ID `{instance_id}` 与配对链接中的 `{}` 不一致",
-                uri.instance_id
+                "{ERR_INSTANCE_MISMATCH}: 被控端返回的实例 ID `{instance_id}` 与配对链接中的 `{expected_inst}` 不一致"
             )));
         }
 
@@ -924,6 +934,11 @@ impl WssTunnelBridge {
         .encode();
 
         let mut conn_cancel = self.inner.conn_cancel_rx.clone();
+        if *conn_cancel.borrow() {
+            opening_guard.armed = false;
+            self.inner.streams.lock().await.remove(&stream_id);
+            bail!("WSS 会话已断开，无法发送隧道 OPEN");
+        }
         let send_open_res = tokio::select! {
             biased;
             _ = conn_cancel.changed() => Err(anyhow!("WSS 会话已断开，发送隧道 OPEN 失败")),
@@ -943,6 +958,12 @@ impl WssTunnelBridge {
             return Err(err);
         }
 
+        if *conn_cancel.borrow() {
+            opening_guard.armed = false;
+            self.inner.streams.lock().await.remove(&stream_id);
+            self.send_close_frame_nonblocking(stream_id);
+            bail!("等待远端隧道 OPEN_OK 时 WSS 会话断开");
+        }
         let wait_res = tokio::select! {
             biased;
             _ = conn_cancel.changed() => Err(anyhow!("等待远端隧道 OPEN_OK 时 WSS 会话断开")),
@@ -974,6 +995,7 @@ impl WssTunnelBridge {
                         stream_id,
                         bridge: self.clone(),
                         sent_any_data: false,
+                        half_closed: false,
                         guard,
                     },
                 })
@@ -1019,20 +1041,22 @@ impl StreamCloseGuard {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        if flush_data_barrier && !self.bridge.is_closed() {
-            let (ack_tx, ack_rx) = oneshot::channel();
+        if flush_data_barrier {
             let mut cancel_rx = self.bridge.subscribe_closed();
-            let queued = tokio::select! {
-                biased;
-                _ = cancel_rx.changed() => false,
-                res = self.bridge.inner.bin_tx.send(BinDataOutMsg::Barrier(ack_tx)) => res.is_ok(),
-            };
-            if queued {
-                let _ = tokio::select! {
+            if !*cancel_rx.borrow() {
+                let (ack_tx, ack_rx) = oneshot::channel();
+                let queued = tokio::select! {
                     biased;
-                    _ = cancel_rx.changed() => (),
-                    _ = tokio::time::timeout(Duration::from_secs(3), ack_rx) => (),
+                    _ = cancel_rx.changed() => false,
+                    res = self.bridge.inner.bin_tx.send(BinDataOutMsg::Barrier(ack_tx)) => res.is_ok(),
                 };
+                if queued && !*cancel_rx.borrow() {
+                    let _ = tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => (),
+                        _ = tokio::time::timeout(Duration::from_secs(3), ack_rx) => (),
+                    };
+                }
             }
         }
         self.bridge.remove_stream_slot(self.stream_id).await;
@@ -1091,6 +1115,11 @@ impl WssTunnelStream {
         self.writer.flush_data_barrier().await
     }
 
+    /// 向远端发送写半关闭信号（`TunnelFrame::HalfClose`），保留读方向继续接收完整响应。
+    pub async fn half_close(&mut self) -> Result<()> {
+        self.writer.half_close().await
+    }
+
     /// 优雅冲刷并关闭该隧道流。
     pub async fn close_gracefully(&mut self) {
         self.writer.close_gracefully().await;
@@ -1126,6 +1155,7 @@ pub struct WssTunnelStreamWriter {
     stream_id: u32,
     bridge: WssTunnelBridge,
     sent_any_data: bool,
+    half_closed: bool,
     guard: Arc<StreamCloseGuard>,
 }
 
@@ -1140,11 +1170,17 @@ impl WssTunnelStreamWriter {
         if data.is_empty() {
             return Ok(());
         }
-        if self.bridge.is_closed() {
-            bail!("底层 WSS 会话已断开");
+        if self.half_closed {
+            bail!("隧道写半部已半关闭，无法继续发送 DATA 帧");
         }
         let mut cancel_rx = self.bridge.subscribe_closed();
+        if *cancel_rx.borrow() {
+            bail!("底层 WSS 会话已断开");
+        }
         for piece in data.chunks(TUNNEL_MAX_CHUNK_BYTES) {
+            if *cancel_rx.borrow() {
+                bail!("发送隧道 DATA 帧失败：WSS 会话已断开");
+            }
             let encoded = TunnelFrame::Data {
                 stream_id: self.stream_id,
                 payload: piece.to_vec(),
@@ -1163,16 +1199,43 @@ impl WssTunnelStreamWriter {
         Ok(())
     }
 
+    /// 通知服务端仅关闭向远端回环 TCP 的写半部（`TunnelFrame::HalfClose`），保留读方向继续接收完整响应。
+    ///
+    /// 该帧排入与 `Data` 相同的 FIFO 队列，严格保证在所有先前 `Data` 分片之后到达服务端且不阻塞读取循环。
+    pub async fn half_close(&mut self) -> Result<()> {
+        if self.half_closed || self.guard.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut cancel_rx = self.bridge.subscribe_closed();
+        if *cancel_rx.borrow() {
+            bail!("底层 WSS 会话已断开");
+        }
+        let encoded = TunnelFrame::HalfClose {
+            stream_id: self.stream_id,
+        }
+        .encode();
+        let sent = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => false,
+            res = self.bridge.inner.bin_tx.send(BinDataOutMsg::Data(encoded)) => res.is_ok(),
+        };
+        if !sent {
+            bail!("发送隧道 HALF_CLOSE 帧失败：WSS 会话已断开");
+        }
+        self.half_closed = true;
+        Ok(())
+    }
+
     /// 通过数据通道 Barrier 等待已入队数据全部经由 WS 发出。
     pub async fn flush_data_barrier(&mut self) -> Result<()> {
         if !self.sent_any_data {
             return Ok(());
         }
-        if self.bridge.is_closed() {
+        let mut cancel_rx = self.bridge.subscribe_closed();
+        if *cancel_rx.borrow() {
             bail!("底层 WSS 会话已断开");
         }
         let (ack_tx, ack_rx) = oneshot::channel();
-        let mut cancel_rx = self.bridge.subscribe_closed();
         let queued = tokio::select! {
             biased;
             _ = cancel_rx.changed() => false,
@@ -1180,6 +1243,9 @@ impl WssTunnelStreamWriter {
         };
         if !queued {
             bail!("提交隧道数据冲刷栅栏失败：WSS 会话已断开");
+        }
+        if *cancel_rx.borrow() {
+            bail!("等待隧道数据冲刷时 WSS 会话断开");
         }
         let _ = tokio::select! {
             biased;
@@ -1465,6 +1531,18 @@ async fn connect_single_session_candidate(
     device_token: &str,
     expected_instance_id: Option<&str>,
 ) -> std::result::Result<WssSessionHandle, CandidateAttemptError> {
+    // 反代 WebPKI 模式必须具备非空 pair_instance_id 以执行强身份校验，缺失时立即 fail-closed 阻断
+    let required_webpki_instance_id = if endpoint.mode == TlsVerifyMode::WebPki {
+        let Some(inst) = expected_instance_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(CandidateAttemptError::Fatal(anyhow!(
+                "{ERR_INSTANCE_MISMATCH}: 反代 WebPKI 模式缺少预期实例 ID（pair_instance_id），拒绝跳过远端身份校验"
+            )));
+        };
+        Some(inst)
+    } else {
+        None
+    };
+
     let attempt = async move {
         let tcp = TcpStream::connect((endpoint.tcp_host.as_str(), endpoint.tcp_port))
             .await
@@ -1493,7 +1571,7 @@ async fn connect_single_session_candidate(
             .header("Authorization", format!("Bearer {device_token}"))
             .header("X-ZF-Device-Id", device_id)
             .body(())
-            .map_err(|e| CandidateAttemptError::Retryable(format!("构造 WSS 握手请求失败: {e}")))?;
+            .map_err(|e| CandidateAttemptError::Fatal(anyhow!("构造 WSS 握手请求失败: {e}")))?;
 
         let (mut ws, _) = tokio_tungstenite::client_async_with_config(
             req,
@@ -1530,12 +1608,10 @@ async fn connect_single_session_candidate(
         // 1. 等待服务端首帧：若是已吊销设备重连，服务端会立即发 Close(4401 TOKEN_REVOKED)；正常设备返回 WireMessage::Ready
         let (protocol, host_info, mut early_messages) = wait_for_ready_frame(&mut ws).await?;
 
-        // 2. 反代 url 模式下强校验服务端 instance_id 与已记录预期值一致
-        if endpoint.mode == TlsVerifyMode::WebPki {
-            if let Some(expected) = expected_instance_id.map(str::trim).filter(|s| !s.is_empty()) {
-                let extra = verify_remote_instance_id_on_ws(&mut ws, expected).await?;
-                early_messages.extend(extra);
-            }
+        // 2. 反代 WebPKI 模式下无条件强校验服务端 instance_id 与已记录预期值一致
+        if let Some(expected) = required_webpki_instance_id {
+            let extra = verify_remote_instance_id_on_ws(&mut ws, expected).await?;
+            early_messages.extend(extra);
         }
 
         // 3. 启动分离的后台读写与二进制多路复用隧道泵送循环
@@ -1952,23 +2028,30 @@ where
                                 let _ = inbound_tx.try_send(wire);
                             }
                             other => {
-                                tokio::select! {
-                                    biased;
-                                    changed = reader_close_rx.changed() => {
-                                        if changed.is_err() || *reader_close_rx.borrow() {
-                                            disconnect_reason = WssDisconnectReason::ClientClosed;
-                                            break;
-                                        }
+                                match deliver_inbound_non_event_wire(
+                                    other,
+                                    &inbound_tx,
+                                    &mut reader_close_rx,
+                                    &mut reader_cancel_rx,
+                                    Duration::from_secs(INBOUND_RPC_DELIVERY_TIMEOUT_SECS),
+                                )
+                                .await
+                                {
+                                    InboundDeliveryOutcome::Delivered
+                                    | InboundDeliveryOutcome::ReceiverDropped => {}
+                                    InboundDeliveryOutcome::ClientClosed => {
+                                        disconnect_reason = WssDisconnectReason::ClientClosed;
+                                        break;
                                     }
-                                    changed = reader_cancel_rx.changed() => {
-                                        if changed.is_err() || *reader_cancel_rx.borrow() {
-                                            break;
-                                        }
+                                    InboundDeliveryOutcome::Cancelled => break,
+                                    InboundDeliveryOutcome::QueueCongested => {
+                                        // 绝不静默丢弃 RPC Response 导致调用方永久挂起：主动断开会话以便上层快速报错/重连
+                                        disconnect_reason = WssDisconnectReason::TransportError(
+                                            "WSS 入站文本队列持续拥塞，无法投递关键 RPC 响应帧，已主动断开会话"
+                                                .to_string(),
+                                        );
+                                        break;
                                     }
-                                    _ = tokio::time::timeout(
-                                        Duration::from_secs(2),
-                                        inbound_tx.send(other),
-                                    ) => {}
                                 }
                             }
                         }
@@ -1983,7 +2066,6 @@ where
                         &reader_streams,
                         &reader_ctrl_tx,
                         &reader_cancel_tx,
-                        &mut reader_cancel_rx,
                     )
                     .await;
                 }
@@ -2064,18 +2146,73 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundDeliveryOutcome {
+    Delivered,
+    ReceiverDropped,
+    ClientClosed,
+    Cancelled,
+    QueueCongested,
+}
+
+/// 投递入站非 `Event` 关键文本帧（如 `Response` / `Pong` / `Ready`）：
+/// - 优先零阻塞 `try_send`；
+/// - 队列满时等待有界窗口，仍满则明确回报 `QueueCongested` 以断开会话，绝不静默丢弃导致 RPC 调用永久挂死。
+async fn deliver_inbound_non_event_wire(
+    wire: WireMessage,
+    inbound_tx: &mpsc::Sender<WireMessage>,
+    reader_close_rx: &mut watch::Receiver<bool>,
+    reader_cancel_rx: &mut watch::Receiver<bool>,
+    timeout: Duration,
+) -> InboundDeliveryOutcome {
+    match inbound_tx.try_send(wire) {
+        Ok(()) => InboundDeliveryOutcome::Delivered,
+        Err(mpsc::error::TrySendError::Closed(_)) => InboundDeliveryOutcome::ReceiverDropped,
+        Err(mpsc::error::TrySendError::Full(pending)) => {
+            if *reader_close_rx.borrow() {
+                return InboundDeliveryOutcome::ClientClosed;
+            }
+            if *reader_cancel_rx.borrow() {
+                return InboundDeliveryOutcome::Cancelled;
+            }
+            tokio::select! {
+                biased;
+                changed = reader_close_rx.changed() => {
+                    if changed.is_err() || *reader_close_rx.borrow() {
+                        InboundDeliveryOutcome::ClientClosed
+                    } else {
+                        InboundDeliveryOutcome::Cancelled
+                    }
+                }
+                changed = reader_cancel_rx.changed() => {
+                    if changed.is_err() || *reader_cancel_rx.borrow() {
+                        InboundDeliveryOutcome::Cancelled
+                    } else {
+                        InboundDeliveryOutcome::Cancelled
+                    }
+                }
+                res = tokio::time::timeout(timeout, inbound_tx.send(pending)) => match res {
+                    Ok(Ok(())) => InboundDeliveryOutcome::Delivered,
+                    Ok(Err(_)) => InboundDeliveryOutcome::ReceiverDropped,
+                    Err(_) => InboundDeliveryOutcome::QueueCongested,
+                }
+            }
+        }
+    }
+}
+
 async fn handle_inbound_tunnel_frame(
     frame: TunnelFrame,
     streams: &Arc<AsyncMutex<HashMap<u32, ClientTunnelStreamSlot>>>,
     ctrl_tx: &mpsc::Sender<Vec<u8>>,
     conn_cancel_tx: &watch::Sender<bool>,
-    conn_cancel_rx: &mut watch::Receiver<bool>,
 ) {
     match frame {
         TunnelFrame::OpenOk { stream_id } => {
             let mut guard = streams.lock().await;
             if let Some(ClientTunnelStreamSlot::Opening { ready_tx }) = guard.remove(&stream_id) {
-                let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(TUNNEL_STREAM_QUEUE_FRAMES);
+                let (inbound_tx, inbound_rx) =
+                    mpsc::channel::<Vec<u8>>(CLIENT_TUNNEL_INBOUND_QUEUE_FRAMES);
                 if ready_tx.send(Ok(inbound_rx)).is_ok() {
                     guard.insert(stream_id, ClientTunnelStreamSlot::Open { inbound_tx });
                 } else {
@@ -2102,27 +2239,15 @@ async fn handle_inbound_tunnel_frame(
             if let Some(tx) = tx_opt {
                 match tx.try_send(payload) {
                     Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(data)) => {
-                        // 单流本地消费缓慢时仅做极短有界等待，超时驱逐该流以保护主 WS 文本 RPC 与心跳
-                        let send_res = tokio::select! {
-                            biased;
-                            _ = conn_cancel_rx.changed() => Err(()),
-                            r = tokio::time::timeout(
-                                Duration::from_millis(TUNNEL_INBOUND_BACKPRESSURE_TIMEOUT_MS),
-                                tx.send(data),
-                            ) => match r {
-                                Ok(Ok(())) => Ok(()),
-                                _ => Err(()),
-                            }
-                        };
-                        if send_res.is_err() {
-                            streams.lock().await.remove(&stream_id);
-                            if ctrl_tx
-                                .try_send(TunnelFrame::Close { stream_id }.encode())
-                                .is_err()
-                            {
-                                let _ = conn_cancel_tx.send(true);
-                            }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        // 单流 512 KiB 接收队列已满：立即无阻塞驱逐该慢流并发 Close，
+                        // 避免多条慢流在串行 WS 读循环中线性累加阻塞，饿死 RPC / Ping / 4401 踢线。
+                        streams.lock().await.remove(&stream_id);
+                        if ctrl_tx
+                            .try_send(TunnelFrame::Close { stream_id }.encode())
+                            .is_err()
+                        {
+                            let _ = conn_cancel_tx.send(true);
                         }
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -2137,7 +2262,7 @@ async fn handle_inbound_tunnel_frame(
                 let _ = ready_tx.send(Err("远端在握手完成前关闭了隧道流".to_string()));
             }
         }
-        TunnelFrame::Open { .. } => {}
+        TunnelFrame::Open { .. } | TunnelFrame::HalfClose { .. } => {}
     }
 }
 
@@ -2274,9 +2399,11 @@ mod tests {
             "wss://dev.example.com:8443/proxy/zf/v1/pair"
         );
 
-        // 拒绝明文 ws:// 与空 host
+        // 拒绝明文 ws://、空 host 以及直连/反代中的非法 `@` 用户信息
         assert!(parse_candidate_endpoint("ws://127.0.0.1:17860", "/zf/v1/ws").is_err());
         assert!(parse_candidate_endpoint("wss://:8443", "/zf/v1/ws").is_err());
+        assert!(parse_candidate_endpoint("user@127.0.0.1:17860", "/zf/v1/ws").is_err());
+        assert!(parse_candidate_endpoint("wss://user@dev.example.com", "/zf/v1/ws").is_err());
     }
 
     #[test]
@@ -2482,7 +2609,7 @@ mod tests {
         let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap();
         let mut custom_roots = rustls::RootCertStore::empty();
         custom_roots.add(cert_der).unwrap();
-        let test_webpki_connector = build_root_store_tls_connector(custom_roots).unwrap();
+        let test_webpki_connector = build_root_store_tls_connector(Arc::new(custom_roots)).unwrap();
 
         let pairing_dto = backend
             .remote_listener
@@ -2567,5 +2694,139 @@ mod tests {
         );
 
         backend.shutdown_shared().await;
+    }
+
+    #[tokio::test]
+    async fn webpki_missing_instance_id_fails_closed_for_pair_and_session() {
+        // 1. pair_with_remote 在 instance_id 为空或纯空白时立即 fail-closed 返回 INSTANCE_MISMATCH
+        let empty_id_uri = PairingUri {
+            version: 1,
+            instance_id: "   ".into(),
+            name: "NoId".into(),
+            spki_sha256: SAMPLE_FP.into(),
+            code: "pair-secret".into(),
+            addrs: vec!["127.0.0.1:17860".into()],
+            url: Some("wss://dev.example.com".into()),
+        };
+        let pair_err = pair_with_remote(&empty_id_uri, "Client").await.unwrap_err();
+        assert!(
+            pair_err.to_string().contains(ERR_INSTANCE_MISMATCH),
+            "配对链接缺少 instance_id 必须 fail-closed 返回 INSTANCE_MISMATCH: {pair_err}"
+        );
+
+        // 2. connect_wss_session 在 WebPKI 模式下缺少 pair_instance_id（None 或空白）必须立即 fail-closed 拒绝连接
+        let mut missing_id_host = sample_paired_host(
+            "placeholder",
+            SAMPLE_FP,
+            "dev-1",
+            Vec::new(),
+            Some("wss://localhost:17860".into()),
+            None,
+        );
+        missing_id_host.pair_instance_id = None;
+        let none_err = connect_wss_session(&missing_id_host, "tok-123")
+            .await
+            .unwrap_err();
+        assert!(
+            none_err.to_string().contains(ERR_INSTANCE_MISMATCH),
+            "WebPKI 模式缺失 pair_instance_id(None) 必须 fail-closed: {none_err}"
+        );
+
+        missing_id_host.pair_instance_id = Some("   ".into());
+        let blank_err = connect_wss_session(&missing_id_host, "tok-123")
+            .await
+            .unwrap_err();
+        assert!(
+            blank_err.to_string().contains(ERR_INSTANCE_MISMATCH),
+            "WebPKI 模式空白 pair_instance_id 必须 fail-closed: {blank_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_tunnel_stream_evicted_nonblocking_and_full_rpc_queue_fails_cleanly() {
+        // 1. 验证单条慢隧道流队列满载（16 帧 = 512 KiB）后，第 17 帧立即无阻塞驱逐并发 Close
+        let streams: Arc<AsyncMutex<HashMap<u32, ClientTunnelStreamSlot>>> =
+            Arc::new(AsyncMutex::new(HashMap::new()));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (conn_cancel_tx, conn_cancel_rx) = watch::channel(false);
+
+        let (ready_tx, ready_rx) = oneshot::channel();
+        streams
+            .lock()
+            .await
+            .insert(42, ClientTunnelStreamSlot::Opening { ready_tx });
+
+        handle_inbound_tunnel_frame(
+            TunnelFrame::OpenOk { stream_id: 42 },
+            &streams,
+            &ctrl_tx,
+            &conn_cancel_tx,
+        )
+        .await;
+        let _slow_rx = ready_rx.await.unwrap().unwrap();
+
+        // 连续灌入 16 帧填满该慢流缓冲队列（不消费 _slow_rx）
+        for _ in 0..CLIENT_TUNNEL_INBOUND_QUEUE_FRAMES {
+            handle_inbound_tunnel_frame(
+                TunnelFrame::Data {
+                    stream_id: 42,
+                    payload: vec![7u8; 64],
+                },
+                &streams,
+                &ctrl_tx,
+                &conn_cancel_tx,
+            )
+            .await;
+        }
+        assert!(streams.lock().await.contains_key(&42));
+
+        // 第 17 帧必须零等待立即驱逐慢流并发出 Close（耗时远小于 50ms，绝无 200ms 阻塞）
+        let started = std::time::Instant::now();
+        handle_inbound_tunnel_frame(
+            TunnelFrame::Data {
+                stream_id: 42,
+                payload: vec![9u8; 64],
+            },
+            &streams,
+            &ctrl_tx,
+            &conn_cancel_tx,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "慢流满载驱逐必须非阻塞完成，实际耗时 {:?}",
+            started.elapsed()
+        );
+        assert!(!streams.lock().await.contains_key(&42));
+        let ctrl_frame = TunnelFrame::decode(&ctrl_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ctrl_frame, TunnelFrame::Close { stream_id: 42 });
+        assert!(!*conn_cancel_rx.borrow());
+
+        // 2. 验证入站非 Event 关键文本帧队列满载时不会静默丢帧，而是明确返回 QueueCongested 触发会话断开
+        let (inbound_tx, _inbound_rx) = mpsc::channel::<WireMessage>(1);
+        inbound_tx
+            .try_send(WireMessage::Pong { id: 1 })
+            .unwrap();
+        let (_close_tx, mut close_rx) = watch::channel(false);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+
+        let outcome = deliver_inbound_non_event_wire(
+            WireMessage::Response {
+                id: 99,
+                ok: true,
+                result: Some(serde_json::json!({})),
+                error: None,
+            },
+            &inbound_tx,
+            &mut close_rx,
+            &mut cancel_rx,
+            Duration::from_millis(30),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            InboundDeliveryOutcome::QueueCongested,
+            "RPC Response 队列持续满载时必须返回 QueueCongested 断开会话，绝不可静默丢弃"
+        );
     }
 }

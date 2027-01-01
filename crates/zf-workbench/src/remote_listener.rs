@@ -86,6 +86,7 @@ const TUNNEL_OP_OPEN_OK: u8 = 0x02;
 const TUNNEL_OP_OPEN_ERR: u8 = 0x03;
 const TUNNEL_OP_DATA: u8 = 0x04;
 const TUNNEL_OP_CLOSE: u8 = 0x05;
+const TUNNEL_OP_HALF_CLOSE: u8 = 0x06;
 
 /// 构造基于 `ring` 的 `rustls` 加密提供程序（全仓采用纯 Rust/ring 后端以避免 aws-lc-rs 的 C 工具链依赖）。
 #[allow(deprecated)]
@@ -296,8 +297,10 @@ pub enum TunnelFrame {
     OpenErr { stream_id: u32, message: String },
     /// 原始 TCP 字节流分片（`0x04`），单帧上限 32 KiB。
     Data { stream_id: u32, payload: Vec<u8> },
-    /// 半关闭或关闭指定隧道流（`0x05`）。
+    /// 全双工关闭指定隧道流（`0x05`）。
     Close { stream_id: u32 },
+    /// 客户端写方向半关闭（`0x06`）：仅关闭向远端回环 TCP 的写半部（发送 FIN），保留读方向继续回传响应。
+    HalfClose { stream_id: u32 },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -314,7 +317,8 @@ impl TunnelFrame {
             | TunnelFrame::OpenOk { stream_id }
             | TunnelFrame::OpenErr { stream_id, .. }
             | TunnelFrame::Data { stream_id, .. }
-            | TunnelFrame::Close { stream_id } => *stream_id,
+            | TunnelFrame::Close { stream_id }
+            | TunnelFrame::HalfClose { stream_id } => *stream_id,
         }
     }
 
@@ -358,6 +362,11 @@ impl TunnelFrame {
             TunnelFrame::Close { stream_id } => {
                 out.reserve(5);
                 out.push(TUNNEL_OP_CLOSE);
+                out.extend_from_slice(&stream_id.to_be_bytes());
+            }
+            TunnelFrame::HalfClose { stream_id } => {
+                out.reserve(5);
+                out.push(TUNNEL_OP_HALF_CLOSE);
                 out.extend_from_slice(&stream_id.to_be_bytes());
             }
         }
@@ -407,6 +416,7 @@ impl TunnelFrame {
                 })
             }
             TUNNEL_OP_CLOSE => Ok(TunnelFrame::Close { stream_id }),
+            TUNNEL_OP_HALF_CLOSE => Ok(TunnelFrame::HalfClose { stream_id }),
             other => Err(format!("未知二进制隧道帧操作码: 0x{other:02x}")),
         }
     }
@@ -2304,6 +2314,8 @@ enum TunnelStreamState {
     Connecting,
     /// 回环目标 TCP 已就绪，可接收客户端发来的 `DATA` 载荷。
     Open { tx: mpsc::Sender<Vec<u8>> },
+    /// 客户端写方向已半关闭（`tx` 已释放以向回环 TCP 发送 FIN），但读方向仍开放继续回传完整响应。
+    HalfClosed,
 }
 
 struct TunnelStreamSlot {
@@ -2905,7 +2917,9 @@ async fn handle_ws_session<S>(
                                 TunnelStreamState::Open { tx } => {
                                     Some((slot.generation, tx.clone()))
                                 }
-                                TunnelStreamState::Connecting => None,
+                                TunnelStreamState::Connecting | TunnelStreamState::HalfClosed => {
+                                    None
+                                }
                             })
                         };
                         if let Some((stream_gen, tx)) = target_opt {
@@ -2953,8 +2967,18 @@ async fn handle_ws_session<S>(
                             }
                         }
                     }
+                    TunnelFrame::HalfClose { stream_id } => {
+                        // 仅释放 write_task 的发送端（触发有序写完残余缓冲后对回环 TCP 调用 shutdown 发送 FIN），
+                        // 不触发 cancel_tx，确保 tcp_read 继续流式回传远端慢速响应直至自然 EOF 发送 Close。
+                        let mut guard = tunnel_streams.lock().await;
+                        if let Some(slot) = guard.get_mut(&stream_id) {
+                            if matches!(slot.state, TunnelStreamState::Open { .. }) {
+                                slot.state = TunnelStreamState::HalfClosed;
+                            }
+                        }
+                    }
                     TunnelFrame::Close { stream_id } => {
-                        // 立即移除槽位并触发单流取消信号（无论处于 Connecting 还是 Open 态，均立刻退出并释放 TCP socket）
+                        // 立即移除槽位并触发单流取消信号（无论处于 Connecting 还是 Open/HalfClosed 态，均立刻退出并释放 TCP socket）
                         let removed_slot = tunnel_streams.lock().await.remove(&stream_id);
                         if let Some(slot) = removed_slot {
                             let _ = slot.cancel_tx.send(true);
@@ -3089,6 +3113,7 @@ mod tests {
                 payload: vec![1, 2, 3, 255],
             },
             TunnelFrame::Close { stream_id: 42 },
+            TunnelFrame::HalfClose { stream_id: 42 },
         ];
         for frame in frames {
             let bytes = frame.encode();
