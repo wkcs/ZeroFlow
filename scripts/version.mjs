@@ -1087,8 +1087,9 @@ export function runRelease(repoRoot, opts) {
   runGit(repoRoot, ["commit", "-m", `chore(release): ${tagName}`]);
   const commitHash = runGit(repoRoot, ["rev-parse", "--short", "HEAD"]).trim();
 
+  // 使用 `--cleanup=verbatim` 防止 git 把变更日志中的 `### 分类` Markdown 标题当成注释行裁剪
   const tagMessage = `ZeroFlow ${tagName}\n\n${changelogPreview.normalizedNotes}\n`;
-  runGit(repoRoot, ["tag", "-a", tagName, "-F", "-"], { input: tagMessage });
+  runGit(repoRoot, ["tag", "-a", "--cleanup=verbatim", tagName, "-F", "-"], { input: tagMessage });
 
   return {
     version: targetVersion,

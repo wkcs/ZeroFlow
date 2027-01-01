@@ -413,6 +413,7 @@ test("runRelease 完整闭环：基线初始化、安全护栏、常规递增发
     assert.equal(git(["log", "-1", "--pretty=%s"]).trim(), "chore(release): v0.1.0");
     assert.equal(git(["cat-file", "-t", "v0.1.0"]).trim(), "tag");
     assert.match(git(["tag", "-n99", "v0.1.0"]), /ZeroFlow v0\.1\.0/);
+    assert.match(git(["tag", "-n99", "v0.1.0"]), /### 新增/);
     assert.match(git(["tag", "-n99", "v0.1.0"]), /初始化基线版本/);
 
     const baselineCheck = checkConsistency(fixture.dir, {
