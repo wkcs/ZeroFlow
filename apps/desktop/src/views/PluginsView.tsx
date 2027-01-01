@@ -20,7 +20,7 @@ import {
   SlidersHorizontal,
   Trash2,
 } from "lucide-react";
-import { api, isTauriEnv, subscribeTauriEvent } from "../api";
+import { api, isTauriEnv } from "../api";
 import {
   HostScopeBar,
   RemoteHostOfflineState,
@@ -52,6 +52,7 @@ import {
   LOCAL_HOST_ID,
   makeDisconnectedHostStatus,
   setHostRuntimesCache,
+  subscribeHostEvent,
   useHostStore,
 } from "../stores/hostStore";
 import type {
@@ -515,22 +516,18 @@ export function PluginsView({
         }
       });
     void loadExtensions();
-    let unlisten: (() => void) | null = null;
-    if (isLocalScope) {
-      void subscribeTauriEvent("zeroflow://plugins-changed", () => {
-        if (!cancelled && activeHostIdRef.current === activeHostId && seq === hostReqSeqRef.current) {
-          void loadExtensions();
-        }
-      })
-        .then((fn) => {
-          if (cancelled) fn();
-          else unlisten = fn;
-        })
-        .catch(() => {});
-    }
+    const unlisten = subscribeHostEvent("zeroflow://plugins-changed", (env) => {
+      if (
+        !cancelled &&
+        env.host_id === activeHostIdRef.current &&
+        seq === hostReqSeqRef.current
+      ) {
+        void loadExtensions();
+      }
+    });
     return () => {
       cancelled = true;
-      unlisten?.();
+      unlisten();
     };
   }, [activeHostId, isLocalScope, isTargetOffline, loadExtensions]);
 

@@ -2500,6 +2500,7 @@ export function FlowDetailView({
         }
         return (
           <PluginSlotHost
+            hostId={hostId}
             slot={matchedSlot}
             context={{
               workspaceId,

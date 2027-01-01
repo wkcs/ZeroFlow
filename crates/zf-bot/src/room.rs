@@ -71,6 +71,9 @@ pub fn parse_room_bot_member_id(member_id: &str) -> Result<(String, String), Str
                 "非法跨机 Bot 成员标识 `{trimmed}`：主机 ID 与 Bot ID 均不能为空"
             ));
         }
+        // 严格校验远端主机 ID，拒绝含换行、Shell 元字符或前导 `-` 的畸形标识
+        zf_contracts::bot::validate_target_host_id(h)
+            .map_err(|e| format!("非法跨机 Bot 成员标识 `{trimmed}`：{e}"))?;
         Ok((h.to_string(), b.to_string()))
     } else {
         Ok(("local".to_string(), trimmed.to_string()))
@@ -2830,9 +2833,12 @@ mod tests {
             }
         }
 
-        // 畸形复合成员 ID 必须被拒绝
+        // 畸形复合成员 ID 必须被拒绝（含空侧、前导 `-`、换行与 Shell 元字符）
         assert!(parse_room_bot_member_id("::ops").is_err());
         assert!(parse_room_bot_member_id("ssh:dev::").is_err());
+        assert!(parse_room_bot_member_id("-oProxyCommand=id::ops").is_err());
+        assert!(parse_room_bot_member_id("ssh:dev;rm -rf /::ops").is_err());
+        assert!(parse_room_bot_member_id("ssh:dev\nwhoami::ops").is_err());
         assert_eq!(
             parse_room_bot_member_id("local-bot").unwrap(),
             ("local".to_string(), "local-bot".to_string())

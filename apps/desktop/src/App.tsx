@@ -142,6 +142,7 @@ import {
   type AssetMarketCatalog,
   type FlowOverview,
   type FlowRecord,
+  type HostEventEnvelope,
   type HostId,
   type HostStatusSnapshot,
   type IndexedUiSlot,
@@ -472,6 +473,9 @@ export function App() {
   const [overviewsLoading, setOverviewsLoading] = useState(false);
   const [activeFlowId, setActiveFlowId] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
+  const [federatedPendingCount, setFederatedPendingCount] = useState<number>(0);
+  const approvalsReqSeqRef = useRef(0);
+  const pendingCountByHostRef = useRef<Map<HostId, number>>(new Map());
   const [marketEntries, setMarketEntries] = useState<MarketEntry[]>([]);
   const [assetCatalog, setAssetCatalog] = useState<AssetMarketCatalog>({
     workflows: [],
@@ -864,6 +868,41 @@ export function App() {
     [commitFlowsByWsKey, sortFlowsByUpdatedDesc]
   );
 
+  const refreshFederatedApprovals = useCallback(async () => {
+    const seq = ++approvalsReqSeqRef.current;
+    try {
+      const fed = await api.federated.listApprovals();
+      if (seq !== approvalsReqSeqRef.current) return null;
+      const failedHosts = new Set(fed.host_errors.map((e) => e.host_id));
+      const nextCounts = new Map<HostId, number>();
+      // 保留瞬时报错主机的旧计数，避免网络抖动导致侧栏待审红点闪烁骤降
+      for (const [hid, count] of pendingCountByHostRef.current.entries()) {
+        if (failedHosts.has(hid)) {
+          nextCounts.set(hid, count);
+        }
+      }
+      const localApprovals: ApprovalRecord[] = [];
+      for (const tagged of fed.items) {
+        if (tagged.host_id === LOCAL_HOST_ID) {
+          localApprovals.push(tagged.item);
+        }
+        if (tagged.item.status === "pending") {
+          nextCounts.set(tagged.host_id, (nextCounts.get(tagged.host_id) ?? 0) + 1);
+        }
+      }
+      pendingCountByHostRef.current = nextCounts;
+      let total = 0;
+      for (const c of nextCounts.values()) total += c;
+      setFederatedPendingCount(total);
+      if (!failedHosts.has(LOCAL_HOST_ID)) {
+        setApprovals(localApprovals);
+      }
+      return localApprovals;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const refreshProjectFlows = useCallback(
     async (hostId: HostId, wsId: string) => {
       const hostApi = api.forHost(hostId);
@@ -871,12 +910,11 @@ export function App() {
       const sorted = sortFlowsByUpdatedDesc(fl);
       commitFlowsByWsKey((prev) => ({ ...prev, [makeWsKey(hostId, wsId)]: sorted }));
       if (hostId === LOCAL_HOST_ID) {
-        const aprs = await api.listApprovals().catch(() => null);
-        if (aprs) setApprovals(aprs);
+        void refreshFederatedApprovals();
       }
       return sorted;
     },
-    [commitFlowsByWsKey, sortFlowsByUpdatedDesc]
+    [commitFlowsByWsKey, sortFlowsByUpdatedDesc, refreshFederatedApprovals]
   );
 
   const refreshWorkspacesForHost = useCallback(
@@ -960,9 +998,9 @@ export function App() {
   const loadBootstrap = useCallback(async () => {
     const uiSlotsSeq = ++pluginSlotsReqSeqRef.current;
     try {
-      const [fedWs, aprs, cat, mkts, rtConfigs, plgs, ags, sks, mcps, uiSlots] = await Promise.all([
+      const [fedWs, , cat, mkts, rtConfigs, plgs, ags, sks, mcps, uiSlots] = await Promise.all([
         api.federated.listWorkspaces(),
-        api.listApprovals(),
+        refreshFederatedApprovals(),
         api.assetMarketCatalog(""),
         api.marketSearch(""),
         api.listRuntimeConfigs(),
@@ -978,7 +1016,6 @@ export function App() {
         workspace: tagged.item,
       }));
       commitWorkspaceItems(items);
-      setApprovals(aprs);
       setAssetCatalog(cat);
       setMarketEntries(mkts);
       setRuntimeConfigs(rtConfigs);
@@ -1168,21 +1205,15 @@ export function App() {
         const prefix =
           envelope.host_id !== LOCAL_HOST_ID ? `[${envelope.host_id}] ` : "";
         toast.warn(`${prefix}${msg.flow_id} · ${msg.title} — ${msg.summary}`);
-        if (envelope.host_id === LOCAL_HOST_ID) {
-          void api.listApprovals().then((aprs) => {
-            if (active) setApprovals(aprs);
-          });
-        }
+        void refreshFederatedApprovals();
       })
     );
 
     cleanups.push(
       subscribeHostEvent<string>("zeroflow://approval-updated", (envelope) => {
         if (!active) return;
+        void refreshFederatedApprovals();
         if (envelope.host_id === LOCAL_HOST_ID) {
-          void api.listApprovals().then((aprs) => {
-            if (active) setApprovals(aprs);
-          });
           void refreshFlowOverviews();
         }
       })
@@ -1252,7 +1283,7 @@ export function App() {
       })
     );
 
-    // 远端主机刚建立连接或重连恢复时，自动同步该主机项目与会话树
+    // 远端主机连接或重连恢复时同步项目与联邦待审数；退出 connected 时立即清理离线主机待审缓存
     cleanups.push(
       subscribeHostEvent<HostStatusSnapshot>("zeroflow://host-status", (envelope) => {
         if (!active) return;
@@ -1264,34 +1295,88 @@ export function App() {
         prevPhaseByHost.set(hid, st.phase);
         if (st.phase === "connected" && prevPhase !== "connected") {
           void refreshWorkspacesForHost(hid);
+          void refreshFederatedApprovals();
+        } else if (prevPhase === "connected" && st.phase !== "connected") {
+          pendingCountByHostRef.current.delete(hid);
+          let total = 0;
+          for (const c of pendingCountByHostRef.current.values()) total += c;
+          setFederatedPendingCount(total);
+          void refreshFederatedApprovals();
         }
+      })
+    );
+
+    // 远端事件流发生滞后丢包后，全量重新同步工作区、流程与联邦待审数
+    cleanups.push(
+      subscribeHostEvent("zeroflow://host-sync-needed", () => {
+        if (!active) return;
+        void refreshFederatedWorkspaces();
+        void refreshFederatedApprovals();
       })
     );
 
     // 响应 CLI 启动参数（--remote-ssh / --remote-wsl / --pair）推送的聚焦与报错事件
+    const handledCliEventKeys = new Set<string>();
+    const dedupeTimers: number[] = [];
+    cleanups.push(() => {
+      for (const id of dedupeTimers) window.clearTimeout(id);
+      dedupeTimers.length = 0;
+      handledCliEventKeys.clear();
+    });
+    const rememberCliKey = (key: string): boolean => {
+      if (handledCliEventKeys.has(key)) return false;
+      handledCliEventKeys.add(key);
+      // 仅在短窗口内去重，防止实时推送与冷启动队列回放撞车造成重复 Toast
+      const timerId = window.setTimeout(() => {
+        handledCliEventKeys.delete(key);
+      }, 3000);
+      dedupeTimers.push(timerId);
+      return true;
+    };
+    const handleFocusHostEnvelope = (envelope: HostEventEnvelope<{ host_id?: string }>) => {
+      if (!active) return;
+      const targetHostId = envelope.payload?.host_id || envelope.host_id;
+      if (!targetHostId || !rememberCliKey(`focus:${targetHostId}`)) return;
+      void refreshHostInventory();
+      setCollapsedHosts((prev) => ({ ...prev, [targetHostId]: false }));
+      if (targetHostId !== LOCAL_HOST_ID) {
+        void refreshWorkspacesForHost(targetHostId);
+        void refreshFederatedApprovals();
+      }
+      toast.info(`已聚焦远程主机：${targetHostId}`);
+    };
+    const handleHostActionErrorEnvelope = (envelope: HostEventEnvelope<{ error?: string }>) => {
+      if (!active) return;
+      const errMsg = envelope.payload?.error;
+      if (!errMsg || !rememberCliKey(`err:${errMsg}`)) return;
+      toast.err(`远程连接操作失败：${errMsg}`);
+    };
+
     cleanups.push(
-      subscribeHostEvent<{ host_id?: string }>("zeroflow://focus-host", (envelope) => {
-        if (!active) return;
-        const targetHostId = envelope.payload?.host_id || envelope.host_id;
-        if (!targetHostId) return;
-        void refreshHostInventory();
-        setCollapsedHosts((prev) => ({ ...prev, [targetHostId]: false }));
-        if (targetHostId !== LOCAL_HOST_ID) {
-          void refreshWorkspacesForHost(targetHostId);
-        }
-        toast.info(`已聚焦远程主机：${targetHostId}`);
-      })
+      subscribeHostEvent<{ host_id?: string }>("zeroflow://focus-host", handleFocusHostEnvelope)
     );
 
     cleanups.push(
-      subscribeHostEvent<{ error?: string }>("zeroflow://host-action-error", (envelope) => {
-        if (!active) return;
-        const errMsg = envelope.payload?.error;
-        if (errMsg) {
-          toast.err(`远程连接操作失败：${errMsg}`);
+      subscribeHostEvent<{ error?: string }>(
+        "zeroflow://host-action-error",
+        handleHostActionErrorEnvelope
+      )
+    );
+
+    // 监听挂载完成后宣告前端就绪，并顺序回放冷启动期间缓存的 CLI 动作事件
+    void api.hosts
+      .drainPendingCliEvents()
+      .then((pending) => {
+        if (!active || pending.length === 0) return;
+        for (const env of pending) {
+          if (env.event === "zeroflow://focus-host") {
+            handleFocusHostEnvelope(env as HostEventEnvelope<{ host_id?: string }>);
+          } else if (env.event === "zeroflow://host-action-error") {
+            handleHostActionErrorEnvelope(env as HostEventEnvelope<{ error?: string }>);
+          }
         }
       })
-    );
+      .catch(() => {});
 
     cleanups.push(
       subscribeHostEvent<{ bot_id?: string; session_scope?: string }>(
@@ -1380,10 +1465,10 @@ export function App() {
               const wsList = await refreshWorkspacesForHost(LOCAL_HOST_ID);
               if (!active || !wsList) return;
               void refreshFlowOverviews();
-              const aprs = await api.listApprovals();
-              if (active) setApprovals(aprs);
+              void refreshFederatedApprovals();
             } else {
               await refreshFederatedWorkspaces();
+              void refreshFederatedApprovals();
             }
           } catch {
             // 忽略事件驱动的刷新失败，避免打断当前界面
@@ -1399,6 +1484,7 @@ export function App() {
   }, [
     isBackendReady,
     loadBootstrap,
+    refreshFederatedApprovals,
     refreshFederatedWorkspaces,
     refreshFlowOverviews,
     refreshPluginUiSlots,
@@ -1669,11 +1755,8 @@ export function App() {
       toast.ok(`已删除项目「${target.name}」`);
       if (hostId === LOCAL_HOST_ID) {
         void refreshFlowOverviews();
-        void api
-          .listApprovals()
-          .then(setApprovals)
-          .catch(() => {});
       }
+      void refreshFederatedApprovals();
     } catch (e) {
       toast.err(String(e));
       closeDeleteWsModal();
@@ -1682,7 +1765,7 @@ export function App() {
     }
   };
 
-  const pendingCount = approvals.filter((a) => a.status === "pending").length;
+  const pendingCount = federatedPendingCount;
   const activeWsItem =
     workspaceItems.find(
       (item) => item.hostId === activeHostId && item.workspace.id === activeWsId
@@ -1773,7 +1856,7 @@ export function App() {
       try {
         await Promise.all([
           refreshFlowOverviews(),
-          api.listApprovals().then(setApprovals).catch(() => {}),
+          refreshFederatedApprovals(),
           activeWsId
             ? refreshProjectFlows(activeHostId, activeWsId).catch(() => [])
             : Promise.resolve([]),
@@ -1783,7 +1866,14 @@ export function App() {
         toast.err(String(e));
       }
     })();
-  }, [activeHostId, activeWsId, refreshFlowOverviews, refreshProjectFlows, t]);
+  }, [
+    activeHostId,
+    activeWsId,
+    refreshFederatedApprovals,
+    refreshFlowOverviews,
+    refreshProjectFlows,
+    t,
+  ]);
 
   const handleToggleThemeFromContext = useCallback(() => {
     setMode(resolvedModeRef.current === "dark" ? "light" : "dark");
@@ -2868,6 +2958,7 @@ export function App() {
             {statusbarPluginSlots.map((slot) => (
               <PluginStatusBarItem
                 key={`${slot.plugin_name}:${slot.slot_id}`}
+                hostId={LOCAL_HOST_ID}
                 slot={slot}
                 context={{ workspaceId: activeWsId }}
                 refreshKey={pluginSlotsVersion}
@@ -2919,9 +3010,7 @@ export function App() {
               runtimeConfigs={runtimeConfigs}
               loading={overviewsLoading}
               onRefresh={async () => {
-                await refreshFlowOverviews();
-                const aprs = await api.listApprovals();
-                setApprovals(aprs);
+                await Promise.all([refreshFlowOverviews(), refreshFederatedApprovals()]);
               }}
               onOpenFlow={(wsId, flowId, nodeKey, hostId) => {
                 const targetHostId = hostId ?? LOCAL_HOST_ID;
@@ -3122,8 +3211,7 @@ export function App() {
               runtimeConfigs={runtimeConfigs}
               approvals={approvals}
               onRefresh={async () => {
-                const list = await api.listApprovals();
-                setApprovals(list);
+                await refreshFederatedApprovals();
                 void refreshFlowOverviews();
                 if (activeHostId === LOCAL_HOST_ID && activeWsId) {
                   await refreshProjectFlows(LOCAL_HOST_ID, activeWsId);
@@ -3332,6 +3420,7 @@ export function App() {
                   }}
                 >
                   <PluginSlotHost
+                    hostId={LOCAL_HOST_ID}
                     slot={activeSidebarPluginSlot}
                     context={{ workspaceId: activeWsId }}
                     showHeader={false}

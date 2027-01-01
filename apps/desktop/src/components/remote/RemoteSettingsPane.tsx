@@ -30,6 +30,7 @@ import {
   makeDisconnectedHostStatus,
   reconnectHostNow,
   refreshHostInventory,
+  subscribeHostEvent,
   useHostStore,
 } from "../../stores/hostStore";
 import {
@@ -400,6 +401,12 @@ export function RemoteSettingsPane() {
   useEffect(() => {
     void refreshHostInventory();
     void loadRemoteAccess();
+    // 另一台电脑配对、吊销或重置身份后自动刷新已配对设备表与监听状态
+    return subscribeHostEvent("zeroflow://remote-access-updated", (env) => {
+      if (env.host_id === LOCAL_HOST_ID) {
+        void loadRemoteAccess();
+      }
+    });
   }, [loadRemoteAccess]);
 
   // 配对会话激活期间每秒刷新倒计时，过期后自动停止定时器

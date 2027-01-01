@@ -12,13 +12,7 @@ import {
   RotateCcw,
   Trash2,
 } from "lucide-react";
-import type {
-  AgentProfile,
-  IndexedUiSlot,
-  OutputKind,
-  RuntimeView,
-  SharedSkill,
-} from "../../types";
+import { LOCAL_HOST_ID, type AgentProfile, type IndexedUiSlot, type OutputKind, type RuntimeView, type SharedSkill } from "../../types";
 import { AssetPickerList, type AssetPickerItem } from "../config/AssetPickerList";
 import { EffectiveConfigWaterfall } from "../config/EffectiveConfigWaterfall";
 import { PluginSlotHost } from "../plugins";
@@ -1246,6 +1240,7 @@ export function NodeInspectorPanel({
                 collapsible={false}
               >
                 <PluginSlotHost
+                  hostId={LOCAL_HOST_ID}
                   slot={slot}
                   compact
                   showHeader={false}

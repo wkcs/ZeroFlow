@@ -1463,6 +1463,41 @@ function handleRemoteRpc(
       };
     case "fs_search_files":
       return [];
+    case "list_plugin_ui_slots":
+      return [];
+    case "render_plugin_declarative_ui": {
+      const input = (params.input ?? {}) as {
+        plugin_name?: string;
+        slot_id?: string;
+      };
+      return {
+        title: input.slot_id || "远端插件面板",
+        subtitle: `${host.name} (${hostId}) · ${input.plugin_name || "unknown"}`,
+        badge: { text: "远端", tone: "info" },
+        blocks: [
+          {
+            type: "notice",
+            tone: "info",
+            content: `浏览器预览模式已将插件声明式渲染隔离路由至远端主机「${host.name}」。`,
+          },
+        ],
+      };
+    }
+    case "invoke_plugin_ui_action": {
+      const input = (params.input ?? {}) as {
+        plugin_name?: string;
+        slot_id?: string;
+        action_id?: string;
+      };
+      return {
+        plugin_name: String(input.plugin_name ?? ""),
+        slot_id: String(input.slot_id ?? ""),
+        action_id: String(input.action_id ?? ""),
+        result: {
+          message: `已在远端主机「${host.name}」执行动作 ${String(input.action_id ?? "")}`,
+        },
+      };
+    }
     case "remote_access_status":
       return { ...fixture.remoteAccess };
     case "remote_access_list_devices":

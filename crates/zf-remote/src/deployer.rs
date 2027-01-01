@@ -929,45 +929,91 @@ pub async fn pull_binary_to_local_cache(
         return None;
     };
     let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
     let Ok(mut file) = tokio::fs::File::create(&tmp_path).await else {
         let _ = child.kill().await;
+        let _ = child.wait().await;
         return None;
     };
 
+    // 并发排空有界 stderr（上限 16 KiB），彻底消除 64KB 管道写满死锁并保留排错诊断信息
+    const MAX_STDERR_BYTES: usize = 16 * 1024;
     let copy_res = tokio::time::timeout(Duration::from_secs(120), async {
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut total: u64 = 0;
-        loop {
-            let n = stdout.read(&mut buf).await?;
-            if n == 0 {
-                break;
+        let stdout_fut = async {
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total: u64 = 0;
+            loop {
+                let n = stdout.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buf[..n]).await?;
+                total += n as u64;
             }
-            file.write_all(&buf[..n]).await?;
-            total += n as u64;
-        }
-        file.flush().await?;
+            file.flush().await?;
+            Ok::<u64, std::io::Error>(total)
+        };
+        let stderr_fut = async {
+            let mut collected = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stderr.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let remain = MAX_STDERR_BYTES.saturating_sub(collected.len());
+                        if remain > 0 {
+                            let take = remain.min(n);
+                            collected.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            collected
+        };
+        let (stdout_res, err_buf) = tokio::join!(stdout_fut, stderr_fut);
         let status = child.wait().await?;
-        Ok::<(std::process::ExitStatus, u64), std::io::Error>((status, total))
+        let total = stdout_res?;
+        Ok::<(std::process::ExitStatus, u64, Vec<u8>), std::io::Error>((status, total, err_buf))
     })
     .await;
 
-    if let Ok(Ok((status, total))) = copy_res {
-        if status.success() && total > 1024 * 100 && fs::rename(&tmp_path, &cache_path).is_ok() {
-            #[cfg(unix)]
+    match copy_res {
+        Ok(Ok((status, total, err_buf))) => {
+            if status.success() && total > 1024 * 100 && fs::rename(&tmp_path, &cache_path).is_ok()
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&cache_path, fs::Permissions::from_mode(0o700));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&cache_path, fs::Permissions::from_mode(0o700));
+                }
+                let mb = total as f64 / (1024.0 * 1024.0);
+                log(format!(
+                    "[Cache] 已回传缓存至本机 {}（{mb:.2} MB），后续同架构主机将免编译秒装",
+                    cache_path.display()
+                ));
+                return Some(cache_path);
             }
-            let mb = total as f64 / (1024.0 * 1024.0);
-            log(format!(
-                "[Cache] 已回传缓存至本机 {}（{mb:.2} MB），后续同架构主机将免编译秒装",
-                cache_path.display()
-            ));
-            return Some(cache_path);
+            let stderr_str = String::from_utf8_lossy(&err_buf);
+            let snippet = stderr_str.trim();
+            if !snippet.is_empty() {
+                let bounded: String = snippet.chars().take(400).collect();
+                log(format!(
+                    "[Cache] 回传缓存失败（exit {:?}，已写 {total} 字节）：{bounded}",
+                    status.code()
+                ));
+            }
         }
-    } else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            log(format!("[Cache] 回传缓存读写异常：{e}"));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            log("[Cache] 回传缓存超时（120s）".into());
+        }
     }
     let _ = fs::remove_file(&tmp_path);
     None

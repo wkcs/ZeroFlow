@@ -199,27 +199,32 @@ pub(crate) async fn trigger_cli_host_action(app: &AppHandle, action: CliHostActi
 
     match result {
         Ok(host_id) => {
-            emit_host_event_to_main(
-                app,
-                &HostEventEnvelope {
-                    host_id: host_id.clone(),
-                    event: "zeroflow://focus-host".to_string(),
-                    payload: serde_json::json!({ "host_id": host_id }),
-                },
-            );
+            let envelope = HostEventEnvelope {
+                host_id: host_id.clone(),
+                event: "zeroflow://focus-host".to_string(),
+                payload: serde_json::json!({ "host_id": host_id }),
+            };
+            // 若前端尚未挂载首帧监听则先缓存一份，待其 drain 时回放，避免冷启动丢事件
+            hub.push_pending_cli_event(envelope.clone());
+            emit_host_event_to_main(app, &envelope);
         }
         Err(err) => {
             eprintln!("[ZeroFlow] CLI 远程连接/配对动作失败: {err}");
-            emit_host_event_to_main(
-                app,
-                &HostEventEnvelope {
-                    host_id: LOCAL_HOST_ID.to_string(),
-                    event: "zeroflow://host-action-error".to_string(),
-                    payload: serde_json::json!({ "error": err }),
-                },
-            );
+            let envelope = HostEventEnvelope {
+                host_id: LOCAL_HOST_ID.to_string(),
+                event: "zeroflow://host-action-error".to_string(),
+                payload: serde_json::json!({ "error": err }),
+            };
+            hub.push_pending_cli_event(envelope.clone());
+            emit_host_event_to_main(app, &envelope);
         }
     }
+}
+
+/// 宣告前端已挂载远程主机事件监听，并一次性取出冷启动期间缓存的 CLI 动作事件（FIFO）。
+#[tauri::command]
+pub fn hosts_drain_pending_cli_events(hub: State<'_, HostHub>) -> Vec<HostEventEnvelope> {
+    hub.drain_pending_cli_events()
 }
 
 // ============================================================================

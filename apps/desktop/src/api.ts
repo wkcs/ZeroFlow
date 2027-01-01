@@ -734,6 +734,10 @@ const localPreviewRpcDelegate: LocalRpcDelegate = async (method, params) => {
       return mockBackend.listPluginUiSlots(
         typeof params.kind === "string" ? (params.kind as UiSlotKind) : undefined
       );
+    case "render_plugin_declarative_ui":
+      return mockBackend.renderPluginDeclarativeUi(params.input as RenderPluginUiInput);
+    case "invoke_plugin_ui_action":
+      return mockBackend.invokePluginUiAction(params.input as InvokePluginUiActionInput);
     default:
       throw new Error(`预览模式未模拟本机 RPC 方法: \`${method}\``);
   }
@@ -1109,6 +1113,11 @@ export function createHostApi(hostId: HostId) {
       rpc<ExecutePluginCommandResult>("execute_plugin_command", { input }),
     listPluginUiSlots: (kind?: UiSlotKind) =>
       rpc<IndexedUiSlot[]>("list_plugin_ui_slots", kind ? { kind } : {}),
+    renderPluginDeclarativeUi: (input: RenderPluginUiInput) =>
+      rpc<Record<string, unknown>>("render_plugin_declarative_ui", { input }),
+    invokePluginUiAction: (input: InvokePluginUiActionInput) =>
+      rpc<InvokePluginUiActionResult>("invoke_plugin_ui_action", { input }),
+    preparePluginUiEntry: (assetUrl: string) => api.preparePluginUiEntry(assetUrl, boundHostId),
     getPluginConfig: (pluginName: string) =>
       rpc<PluginConfigView>("get_plugin_config", { plugin_name: pluginName }),
     savePluginConfig: (input: SavePluginConfigInput) =>
@@ -1530,6 +1539,10 @@ export const api = {
             ids: ids ?? null,
           })
         : mockHostBackend.hostsCopyConfig(fromHostId, toHostId, kind, ids ?? null),
+    drainPendingCliEvents: () =>
+      isTauriEnv()
+        ? call<HostEventEnvelope[]>("hosts_drain_pending_cli_events")
+        : Promise.resolve([] as HostEventEnvelope[]),
   },
   /** 联邦跨机并发聚合查询（单机失败记录在 host_errors，不阻断其余主机）。 */
   federated: {
@@ -2012,8 +2025,16 @@ export const api = {
     isTauriEnv()
       ? call<Record<string, unknown>>("render_plugin_declarative_ui", { input })
       : mockBackend.renderPluginDeclarativeUi(input),
-  preparePluginUiEntry: (assetUrl: string) =>
-    call<[id: string, proof: string]>("prepare_plugin_ui_entry", { assetUrl }),
+  preparePluginUiEntry: (assetUrl: string, hostId?: HostId) => {
+    const resolvedHostId = (hostId ?? LOCAL_HOST_ID).trim();
+    if (!resolvedHostId) {
+      return Promise.reject(new Error(`${HOST_ERROR_CODES.HOST_OFFLINE}: 无效的 hostId`));
+    }
+    return call<[id: string, proof: string]>("prepare_plugin_ui_entry", {
+      assetUrl,
+      hostId: resolvedHostId,
+    });
+  },
   cancelPluginUiEntry: (id: string) => call<void>("cancel_plugin_ui_entry", { id }),
   invokePluginUiAction: (input: InvokePluginUiActionInput) =>
     isTauriEnv()

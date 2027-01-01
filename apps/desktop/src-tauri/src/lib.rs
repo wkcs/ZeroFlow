@@ -339,6 +339,7 @@ pub fn run() {
             commands::hosts_stop_forward,
             commands::hosts_list_port_forwards,
             commands::hosts_copy_config,
+            commands::hosts_drain_pending_cli_events,
             commands::federated_list_workspaces,
             commands::federated_list_flows,
             commands::federated_list_approvals,

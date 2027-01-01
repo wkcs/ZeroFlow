@@ -60,7 +60,7 @@ import {
   Undo2,
   Upload,
 } from "lucide-react";
-import { api, subscribeTauriEvent } from "../api";
+import { api } from "../api";
 import { useI18n } from "../i18n";
 import { formatShortcut, matchesShortcut } from "../platform";
 import { attachContextMenu, copyTextWithFeedback } from "../components/context-menu";
@@ -191,6 +191,7 @@ import {
   getHostStatus,
   makeDisconnectedHostStatus,
   refreshHostRuntimes,
+  subscribeHostEvent,
   useHostStore,
 } from "../stores/hostStore";
 import { resolveHostDisplayName } from "../components/remote/HostSourceBadge";
@@ -372,19 +373,15 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           .catch(() => {});
       };
       refreshInspectorSlots();
-      let unlisten: (() => void) | null = null;
-      void subscribeTauriEvent("zeroflow://plugins-changed", () => {
-        if (!cancelled) refreshInspectorSlots();
-      })
-        .then((fn) => {
-          if (cancelled) fn();
-          else unlisten = fn;
-        })
-        .catch(() => {});
+      const unlisten = subscribeHostEvent("zeroflow://plugins-changed", (env) => {
+        if (!cancelled && env.host_id === LOCAL_HOST_ID) {
+          refreshInspectorSlots();
+        }
+      });
       return () => {
         cancelled = true;
         pluginInspectorReqSeqRef.current += 1;
-        unlisten?.();
+        unlisten();
       };
     }, []);
 

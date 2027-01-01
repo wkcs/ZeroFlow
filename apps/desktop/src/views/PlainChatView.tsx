@@ -797,6 +797,7 @@ export function PlainChatView({
         }
         return (
           <PluginSlotHost
+            hostId={hostId}
             slot={matchedSlot}
             context={{
               workspaceId,

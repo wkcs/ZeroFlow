@@ -138,7 +138,7 @@ export function RemoteConnectModal({
   const handleSubmitPair = async () => {
     const uri = pairUri.trim();
     if (!uri) {
-      setInlineError("请粘贴被控端生成的配对 URI（zeroflow://pair?…）");
+      setInlineError("请粘贴被控端生成的配对 URI（zf://pair?…）");
       return;
     }
     setInlineError(null);
@@ -289,7 +289,7 @@ export function RemoteConnectModal({
               <Textarea
                 rows={3}
                 className="zf-mono"
-                placeholder="zeroflow://pair?..."
+                placeholder="zf://pair?..."
                 value={pairUri}
                 onChange={(e) => {
                   setPairUri(e.target.value);
