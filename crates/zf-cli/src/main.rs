@@ -8,7 +8,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use zf_cli::mcp::{parse_inline_option_str, parse_permission_payload, parse_question_payload};
 use zf_cli::{
     compute_plugin_dir_fingerprint, normalize_plugin_cmd_args, resolve_plugin_cli_storage_paths,
-    scaffold_plugin_project, CliOutputFormat, PluginInitLang,
+    scaffold_plugin_project, validate_local_plugin_dev_dir, CliOutputFormat, PluginInitLang,
 };
 use zf_cli::wf::{
     wf_assets, wf_dry_run, wf_edge_add, wf_edge_remove, wf_init, wf_inspect, wf_lint, wf_node_add,
@@ -1767,21 +1767,16 @@ struct PluginDevReport {
     smoke_checks: Vec<PluginDevSmokeCheck>,
 }
 
-/// 严格校验本地开发插件目录存在且为普通目录（非符号链接逃逸），返回规范路径。
-fn validate_local_plugin_dev_dir(dir: &Path) -> Result<PathBuf> {
-    let meta = std::fs::symlink_metadata(dir)
-        .with_context(|| format!("无法访问本地插件目录 `{}`", dir.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!(
-            "本地插件目录 `{}` 为符号链接，出于安全考虑已拒绝加载",
-            dir.display()
-        );
-    }
-    if !meta.is_dir() {
-        bail!("路径 `{}` 不是有效的本地插件目录", dir.display());
-    }
-    std::fs::canonicalize(dir)
-        .with_context(|| format!("解析本地插件目录 `{}` 规范路径失败", dir.display()))
+/// 单次 `zf plugin dev` 执行结果（由调用方按 `--once` / watch 模式统一输出格式）。
+#[derive(Debug, Clone)]
+enum PluginDevCycleOutcome {
+    Completed(PluginDevReport),
+    PermissionApprovalRequired {
+        reload_seq: u64,
+        plugin_name: String,
+        origin: String,
+        permissions: serde_json::Value,
+    },
 }
 
 /// 执行单次本地热安装/热重载与 L1/L2 结构化烟雾自测（严格经过 `install_plugin_spec` 与 `SecurityPolicy`）。
@@ -1790,8 +1785,7 @@ async fn execute_plugin_dev_cycle(
     canonical_dir: &Path,
     approve_permissions: bool,
     reload_seq: u64,
-    output_format: CliOutputFormat,
-) -> Result<PluginDevReport> {
+) -> Result<PluginDevCycleOutcome> {
     let spec = format!("dir:{}", canonical_dir.display());
     let outcome = host
         .install_plugin_spec(&zf_host::InstallPluginRequest {
@@ -1819,25 +1813,12 @@ async fn execute_plugin_dev_cycle(
             origin,
             permissions,
         } => {
-            if matches!(output_format, CliOutputFormat::Json) {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "ok": false,
-                        "status": "permission_approval_required",
-                        "plugin_name": plugin_name,
-                        "origin": origin,
-                        "permissions": permissions,
-                        "hint": "请复核敏感权限后附加 `--approve-permissions` 重新运行 `zf plugin dev`",
-                    }))?
-                );
-            } else {
-                println!(
-                    "[需要权限审批] 开发插件 `{plugin_name}` (origin={origin}) 声明了敏感权限：{permissions}"
-                );
-                println!("请复核权限风险后附加 `--approve-permissions` 重新执行 `zf plugin dev`。");
-            }
-            bail!("开发插件 `{plugin_name}` 等待敏感权限审批，请附加 `--approve-permissions` 重试");
+            return Ok(PluginDevCycleOutcome::PermissionApprovalRequired {
+                reload_seq,
+                plugin_name,
+                origin,
+                permissions,
+            });
         }
         zf_host::InstallPluginOutcome::CargoBuildConfirmationRequired {
             crate_name,
@@ -1927,7 +1908,7 @@ async fn execute_plugin_dev_cycle(
     }
 
     let all_ok = smoke_checks.iter().all(|c| c.ok);
-    Ok(PluginDevReport {
+    Ok(PluginDevCycleOutcome::Completed(PluginDevReport {
         ok: all_ok,
         reload_seq,
         dir: canonical_dir.display().to_string(),
@@ -1943,35 +1924,79 @@ async fn execute_plugin_dev_cycle(
         ui_slots,
         has_settings_schema,
         smoke_checks,
-    })
+    }))
 }
 
-/// 按输出格式打印 `zf plugin dev` 烟雾自测报告。
-fn print_plugin_dev_report(report: &PluginDevReport, output_format: CliOutputFormat) -> Result<()> {
-    if matches!(output_format, CliOutputFormat::Json) {
-        println!("{}", serde_json::to_string_pretty(report)?);
+/// 按 `--once`（pretty JSON）或 watch 模式（单行 NDJSON）统一输出结构化 JSON。
+fn print_plugin_dev_json<T: serde::Serialize>(val: &T, ndjson: bool) -> Result<()> {
+    if ndjson {
+        println!("{}", serde_json::to_string(val)?);
     } else {
-        let status_tag = if report.ok { "OK" } else { "FAIL" };
-        println!(
-            "[{status_tag}] 第 {} 次热加载 `{}` (v{}, loader={}, trust={})",
-            report.reload_seq,
-            report.plugin_name,
-            report.version,
-            report.loader.as_deref().unwrap_or("-"),
-            report.trust_level.as_deref().unwrap_or("-"),
-        );
-        println!(
-            "  扩展摘要: tools={}, commands={}, hooks={}, workflow_nodes={}, ui_slots={}, settings_schema={}",
-            report.tools.len(),
-            report.commands.len(),
-            report.hooks.len(),
-            report.workflow_nodes.len(),
-            report.ui_slots.len(),
-            if report.has_settings_schema { "是" } else { "否" },
-        );
-        for check in &report.smoke_checks {
-            let tag = if check.ok { "PASS" } else { "FAIL" };
-            println!("  [{tag}] {} ({}) — {}", check.kind, check.target, check.detail);
+        println!("{}", serde_json::to_string_pretty(val)?);
+    }
+    Ok(())
+}
+
+/// 按输出格式统一打印单次 `zf plugin dev` 执行结果（杜绝重复输出与格式混杂）。
+fn print_plugin_dev_outcome(
+    outcome: &PluginDevCycleOutcome,
+    output_format: CliOutputFormat,
+    ndjson: bool,
+) -> Result<()> {
+    match outcome {
+        PluginDevCycleOutcome::Completed(report) => {
+            if matches!(output_format, CliOutputFormat::Json) {
+                print_plugin_dev_json(report, ndjson)?;
+            } else {
+                let status_tag = if report.ok { "OK" } else { "FAIL" };
+                println!(
+                    "[{status_tag}] 第 {} 次热加载 `{}` (v{}, loader={}, trust={})",
+                    report.reload_seq,
+                    report.plugin_name,
+                    report.version,
+                    report.loader.as_deref().unwrap_or("-"),
+                    report.trust_level.as_deref().unwrap_or("-"),
+                );
+                println!(
+                    "  扩展摘要: tools={}, commands={}, hooks={}, workflow_nodes={}, ui_slots={}, settings_schema={}",
+                    report.tools.len(),
+                    report.commands.len(),
+                    report.hooks.len(),
+                    report.workflow_nodes.len(),
+                    report.ui_slots.len(),
+                    if report.has_settings_schema { "是" } else { "否" },
+                );
+                for check in &report.smoke_checks {
+                    let tag = if check.ok { "PASS" } else { "FAIL" };
+                    println!("  [{tag}] {} ({}) — {}", check.kind, check.target, check.detail);
+                }
+            }
+        }
+        PluginDevCycleOutcome::PermissionApprovalRequired {
+            reload_seq,
+            plugin_name,
+            origin,
+            permissions,
+        } => {
+            if matches!(output_format, CliOutputFormat::Json) {
+                print_plugin_dev_json(
+                    &serde_json::json!({
+                        "ok": false,
+                        "reload_seq": reload_seq,
+                        "status": "permission_approval_required",
+                        "plugin_name": plugin_name,
+                        "origin": origin,
+                        "permissions": permissions,
+                        "hint": "请复核敏感权限后附加 `--approve-permissions` 重新运行 `zf plugin dev`",
+                    }),
+                    ndjson,
+                )?;
+            } else {
+                println!(
+                    "[需要权限审批] 开发插件 `{plugin_name}` (origin={origin}) 声明了敏感权限：{permissions}"
+                );
+                println!("请复核权限风险后附加 `--approve-permissions` 重新执行 `zf plugin dev`。");
+            }
         }
     }
     Ok(())
@@ -2694,26 +2719,43 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
                 let canon_dir = validated_dev_dir
                     .as_ref()
                     .expect("PluginCmd::Dev 已预校验插件目录");
+                let watch_ndjson = !*once;
+                // watch 模式下在首次加载前先采集目录指纹，避免首次加载窗口期内的保存被漏检
+                let mut last_fp = if *once {
+                    String::new()
+                } else {
+                    compute_plugin_dir_fingerprint(canon_dir)?
+                };
                 let mut reload_seq: u64 = 1;
-                let first_report = execute_plugin_dev_cycle(
-                    &host,
-                    canon_dir,
-                    *approve_permissions,
-                    reload_seq,
-                    output_format,
-                )
-                .await?;
-                print_plugin_dev_report(&first_report, output_format)?;
+                let first_outcome =
+                    execute_plugin_dev_cycle(&host, canon_dir, *approve_permissions, reload_seq)
+                        .await?;
+                print_plugin_dev_outcome(&first_outcome, output_format, watch_ndjson)?;
                 if *once {
-                    if !first_report.ok {
-                        bail!(
-                            "开发插件 `{}` 烟雾自测存在失败项，请查看上方详情",
-                            first_report.plugin_name
-                        );
+                    match first_outcome {
+                        PluginDevCycleOutcome::Completed(report) => {
+                            if !report.ok {
+                                bail!(
+                                    "开发插件 `{}` 烟雾自测存在失败项，请查看上方详情",
+                                    report.plugin_name
+                                );
+                            }
+                        }
+                        PluginDevCycleOutcome::PermissionApprovalRequired { plugin_name, .. } => {
+                            bail!(
+                                "开发插件 `{plugin_name}` 等待敏感权限审批，请附加 `--approve-permissions` 重试"
+                            );
+                        }
                     }
                 } else {
+                    if let PluginDevCycleOutcome::PermissionApprovalRequired { plugin_name, .. } =
+                        first_outcome
+                    {
+                        bail!(
+                            "开发插件 `{plugin_name}` 等待敏感权限审批，请附加 `--approve-permissions` 重试"
+                        );
+                    }
                     let interval_ms = (*poll_ms).max(250);
-                    let mut last_fp = compute_plugin_dir_fingerprint(canon_dir)?;
                     if !matches!(output_format, CliOutputFormat::Json) {
                         println!(
                             "[监听中] 正在以 {}ms 间隔轮询 `{}` 变更（按 Ctrl-C 优雅退出）…",
@@ -2747,22 +2789,25 @@ async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> 
                                             canon_dir,
                                             *approve_permissions,
                                             reload_seq,
-                                            output_format,
                                         )
                                         .await
                                         {
-                                            Ok(rep) => {
-                                                let _ = print_plugin_dev_report(&rep, output_format);
+                                            Ok(outcome) => {
+                                                let _ = print_plugin_dev_outcome(
+                                                    &outcome,
+                                                    output_format,
+                                                    true,
+                                                );
                                             }
                                             Err(err) => {
                                                 if matches!(output_format, CliOutputFormat::Json) {
-                                                    println!(
-                                                        "{}",
-                                                        serde_json::json!({
+                                                    let _ = print_plugin_dev_json(
+                                                        &serde_json::json!({
                                                             "ok": false,
                                                             "reload_seq": reload_seq,
                                                             "error": err.to_string(),
-                                                        })
+                                                        }),
+                                                        true,
                                                     );
                                                 } else {
                                                     eprintln!("[FAIL] 第 {reload_seq} 次热重载失败: {err}");

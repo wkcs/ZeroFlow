@@ -1303,3 +1303,104 @@ fn plugin_init_and_dev_once_smoke_e2e_and_strict_mode_rejection() {
         .iter()
         .all(|c| c["ok"] == true));
 }
+
+#[test]
+fn plugin_dev_once_enforces_permission_approval_gate_e2e() {
+    let tmp = tempfile::tempdir().expect("创建临时目录失败");
+    let empty_bundled = tmp.path().join("empty_bundled");
+    fs::create_dir_all(&empty_bundled).unwrap();
+
+    let perm_dir = tmp.path().join("demo-perm-dev");
+    let perm_dir_arg = perm_dir.to_string_lossy().to_string();
+    let plugins_dir = tmp.path().join("plugins");
+    fs::create_dir_all(&plugins_dir).unwrap();
+    let plugins_arg = plugins_dir.to_string_lossy().to_string();
+
+    // 1. 先用 `zf plugin init` 生成带 UI 的 JS 脚手架，再往 package.json 注入敏感网络权限声明
+    let init_out = run_zf_isolated(
+        &[
+            "plugin",
+            "init",
+            "demo-perm-dev",
+            "--lang",
+            "js",
+            "--with-ui",
+            "--dir",
+            &perm_dir_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        init_out.status.success(),
+        "`zf plugin init` 失败: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let pkg_path = perm_dir.join("package.json");
+    let mut pkg_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&pkg_path).unwrap()).unwrap();
+    pkg_val["zeroflow"]["permissions"] = serde_json::json!({
+        "net": ["https://api.example.test"]
+    });
+    fs::write(&pkg_path, serde_json::to_string_pretty(&pkg_val).unwrap()).unwrap();
+
+    // 2. 不传 `--approve-permissions` 时 `zf plugin dev --once` 必须返回非零退出码并输出结构化待审批 JSON
+    let pending_out = run_zf_isolated(
+        &[
+            "plugin",
+            "dev",
+            &perm_dir_arg,
+            "--once",
+            "--plugins-dir",
+            &plugins_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        !pending_out.status.success(),
+        "声明敏感权限但未传 `--approve-permissions` 时 `zf plugin dev --once` 必须返回非零退出码"
+    );
+    let pending_json: serde_json::Value =
+        serde_json::from_slice(&pending_out.stdout).expect("待审批输出应为单条合法 JSON");
+    assert_eq!(pending_json["ok"], false);
+    assert_eq!(pending_json["status"], "permission_approval_required");
+    assert_eq!(pending_json["plugin_name"], "demo-perm-dev");
+
+    // 3. 附加 `--approve-permissions` 后应热加载成功且 L1/L2 烟雾自测全部通过
+    let approved_out = run_zf_isolated(
+        &[
+            "plugin",
+            "dev",
+            &perm_dir_arg,
+            "--once",
+            "--approve-permissions",
+            "--plugins-dir",
+            &plugins_arg,
+            "--format",
+            "json",
+        ],
+        &empty_bundled,
+        &[],
+    );
+    assert!(
+        approved_out.status.success(),
+        "附加 `--approve-permissions` 后 `zf plugin dev --once` 应成功，stdout={}\nstderr={}",
+        String::from_utf8_lossy(&approved_out.stdout),
+        String::from_utf8_lossy(&approved_out.stderr)
+    );
+    let approved_json: serde_json::Value =
+        serde_json::from_slice(&approved_out.stdout).expect("dev --once 输出应为合法 JSON");
+    assert_eq!(approved_json["ok"], true);
+    assert_eq!(approved_json["plugin_name"], "demo-perm-dev");
+    assert!(approved_json["smoke_checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["ok"] == true));
+}

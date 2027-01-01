@@ -43,6 +43,7 @@ digraph plugin_creator_flow {
     edit_l2 [label="编辑 index.mjs 与 ui/dist/index.html\n严格走 zf:init nonce + --zf-* 令牌桥"];
     smoke [label="运行 zf plugin dev <dir> --once --format json\n验证热加载、扩展快照与 L1/L2 烟雾自测"];
     smoke_ok [label="ok == true 且 smoke_checks 全绿?" shape=diamond];
+    fix_code [label="按错误提示修复插件代码或清单"];
     deliver [label="汇报已生成文件、扩展能力、烟雾结果\n以及热重载/组合包导出命令" shape=doublecircle];
 
     start -> check_policy;
@@ -60,7 +61,8 @@ digraph plugin_creator_flow {
     edit_l1 -> smoke;
     edit_l2 -> smoke;
     smoke -> smoke_ok;
-    smoke_ok -> edit_l2 [label="否：按错误修复"];
+    smoke_ok -> fix_code [label="否：按错误修复"];
+    fix_code -> smoke;
     smoke_ok -> deliver [label="是"];
 }
 ```

@@ -515,13 +515,13 @@ export default defineZeroFlowPlugin(async (ctx) => {
             titleEl.textContent = msg.pluginName;
           }
           applyTheme(msg.theme);
-          outputEl.textContent = JSON.stringify(
-            { status: "connected", pluginName: msg.pluginName, slotId: msg.slotId, context: msg.context ?? {} },
-            null,
-            2,
-          );
           if (!readySent) {
             readySent = true;
+            outputEl.textContent = JSON.stringify(
+              { status: "connected", pluginName: msg.pluginName, slotId: msg.slotId, context: msg.context ?? {} },
+              null,
+              2,
+            );
             postToHost({ type: "zf:ready" });
           }
           return;

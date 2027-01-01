@@ -392,8 +392,14 @@ pub fn validate_and_derive_plugin_name(raw: &str) -> Result<ValidatedPluginName>
         }
     }
     let dir_slug = slug.trim_matches('-').to_string();
-    if dir_slug.is_empty() || dir_slug.len() > 64 || dir_slug == "." || dir_slug == ".." {
+    if dir_slug.is_empty() || dir_slug == "." || dir_slug == ".." {
         bail!("无法从插件名称 `{raw}` 派生合法目录名");
+    }
+    if dir_slug.len() > 64 {
+        bail!(
+            "从插件名称 `{raw}` 派生的目录名长度（{} 字符）超过上限（最多 64 字符）",
+            dir_slug.len()
+        );
     }
 
     let raw_crate = dir_slug.replace('-', "_");
@@ -605,18 +611,18 @@ fn render_l2_ui_index_html(plugin_name: &str) -> String {
             titleEl.textContent = msg.pluginName;
           }}
           applyTheme(msg.theme);
-          outputEl.textContent = JSON.stringify(
-            {{
-              status: "connected",
-              pluginName: msg.pluginName,
-              slotId: msg.slotId,
-              context: msg.context ?? {{}},
-            }},
-            null,
-            2,
-          );
           if (!readyAckSent) {{
             readyAckSent = true;
+            outputEl.textContent = JSON.stringify(
+              {{
+                status: "connected",
+                pluginName: msg.pluginName,
+                slotId: msg.slotId,
+                context: msg.context ?? {{}},
+              }},
+              null,
+              2,
+            );
             sendToHost({{ type: "zf:ready" }});
           }}
           return;
@@ -1250,11 +1256,42 @@ zf plugin bundle export --id my-env --name "开发环境组合包" --out ./my-en
     )
 }
 
+/// 去除非根路径末尾的 `/` 与 `\` 分隔符（保留 `/` 与盘符根）。
+///
+/// 在 POSIX 系统中对带尾部 `/` 的符号链接调用 `lstat` / `symlink_metadata` 会穿透解析其目标，
+/// 必须先剥离尾部路径分隔符再执行符号链接检查，避免通过 `symlink/` 绕过安全护栏。
+pub fn strip_trailing_separators(path: &Path) -> PathBuf {
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        normalized
+    }
+}
+
+/// 严格校验本地开发插件目录存在且为普通目录（先剥离尾部斜杠防 POSIX 符号链接穿透），返回规范路径。
+pub fn validate_local_plugin_dev_dir(dir: &Path) -> Result<PathBuf> {
+    let clean_dir = strip_trailing_separators(dir);
+    let meta = std::fs::symlink_metadata(&clean_dir)
+        .with_context(|| format!("无法访问本地插件目录 `{}`", clean_dir.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "本地插件目录 `{}` 为符号链接，出于安全考虑已拒绝加载",
+            clean_dir.display()
+        );
+    }
+    if !meta.is_dir() {
+        bail!("路径 `{}` 不是有效的本地插件目录", clean_dir.display());
+    }
+    std::fs::canonicalize(&clean_dir)
+        .with_context(|| format!("解析本地插件目录 `{}` 规范路径失败", clean_dir.display()))
+}
+
 /// 生成开箱即用的 ZeroFlow 插件脚手架（支持 `js` / `ts` / `rust` 及可选 `--with-ui`）。
 ///
 /// 安全约束：
 /// - 严格校验插件名并防目录穿越；
-/// - 拒绝写入符号链接或已存在的非空目录，防止误覆盖已有源码。
+/// - 拒绝写入符号链接（含带尾部 `/` 写法）或已存在的非空目录，防止误覆盖已有源码。
 pub fn scaffold_plugin_project(
     name: &str,
     lang: PluginInitLang,
@@ -1262,12 +1299,13 @@ pub fn scaffold_plugin_project(
     target_dir: Option<&Path>,
 ) -> Result<PluginInitResult> {
     let validated = validate_and_derive_plugin_name(name)?;
-    let out_dir = match target_dir {
+    let raw_out_dir = match target_dir {
         Some(dir) => dir.to_path_buf(),
         None => std::env::current_dir()
             .context("读取当前工作目录失败")?
             .join(&validated.dir_slug),
     };
+    let out_dir = strip_trailing_separators(&raw_out_dir);
 
     // 检查目标路径：若已存在则必须是空普通目录（拒绝文件、符号链接与非空目录）
     match std::fs::symlink_metadata(&out_dir) {
@@ -1451,17 +1489,18 @@ fn fnv1a_update(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
 ///
 /// 跳过 `.git`、`node_modules`、`target` 以及符号链接；按相对 POSIX 路径排序并摘要文件名、长度与内容。
 pub fn compute_plugin_dir_fingerprint(dir: &Path) -> Result<String> {
-    let meta = std::fs::symlink_metadata(dir)
-        .with_context(|| format!("无法访问插件目录 `{}`", dir.display()))?;
+    let clean_dir = strip_trailing_separators(dir);
+    let meta = std::fs::symlink_metadata(&clean_dir)
+        .with_context(|| format!("无法访问插件目录 `{}`", clean_dir.display()))?;
     if meta.file_type().is_symlink() {
-        bail!("插件目录 `{}` 不允许为符号链接", dir.display());
+        bail!("插件目录 `{}` 不允许为符号链接", clean_dir.display());
     }
     if !meta.is_dir() {
-        bail!("插件路径 `{}` 不是有效目录", dir.display());
+        bail!("插件路径 `{}` 不是有效目录", clean_dir.display());
     }
 
     let mut files = Vec::new();
-    collect_fingerprint_files(dir, dir, &mut files)?;
+    collect_fingerprint_files(&clean_dir, &clean_dir, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1797,5 +1836,76 @@ mod tests {
         .unwrap();
         let fp_after_ui_edit = compute_plugin_dir_fingerprint(&dir).unwrap();
         assert_ne!(fp_after_edit, fp_after_ui_edit, "UI 文件修改后目录指纹必须立即变化");
+    }
+
+    #[test]
+    fn validate_plugin_name_reports_clear_64_char_dir_slug_limit() {
+        let too_long_name = format!("@scope-alpha/{}", "a".repeat(60));
+        let err = validate_and_derive_plugin_name(&too_long_name)
+            .expect_err("派生目录名超过 64 字符必须被拒绝");
+        assert!(
+            err.to_string().contains("64"),
+            "错误信息应明确提示派生目录名 <= 64 字符限制，实际: {err}"
+        );
+    }
+
+    #[test]
+    fn strip_trailing_separators_preserves_root_and_strips_non_root_tails() {
+        assert_eq!(
+            strip_trailing_separators(Path::new("/")),
+            PathBuf::from("/")
+        );
+        assert_eq!(
+            strip_trailing_separators(Path::new("/tmp/plugin-demo///")),
+            PathBuf::from("/tmp/plugin-demo")
+        );
+        assert_eq!(
+            strip_trailing_separators(Path::new("rel/demo/")),
+            PathBuf::from("rel/demo")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_dir_with_trailing_slash_is_rejected_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_empty = tmp.path().join("real-empty");
+        std::fs::create_dir_all(&real_empty).unwrap();
+        let link_empty = tmp.path().join("link-empty");
+        std::os::unix::fs::symlink(&real_empty, &link_empty).unwrap();
+        let link_empty_trailing = PathBuf::from(format!("{}/", link_empty.display()));
+
+        // 1. scaffold_plugin_project 必须拒绝带尾部 `/` 的符号链接目录（不得穿透写入目标目录）
+        let init_err = scaffold_plugin_project(
+            "symlink-guard",
+            PluginInitLang::Js,
+            false,
+            Some(&link_empty_trailing),
+        )
+        .expect_err("带尾部 `/` 的符号链接目录必须被 scaffold_plugin_project 拒绝");
+        assert!(
+            init_err.to_string().contains("符号链接"),
+            "scaffold_plugin_project 错误信息应指出符号链接: {init_err}"
+        );
+        assert!(
+            std::fs::read_dir(&real_empty).unwrap().next().is_none(),
+            "拒绝后不得向真实目标目录写入任何文件"
+        );
+
+        // 2. compute_plugin_dir_fingerprint 必须拒绝带尾部 `/` 的符号链接目录
+        let fp_err = compute_plugin_dir_fingerprint(&link_empty_trailing)
+            .expect_err("带尾部 `/` 的符号链接目录必须被 compute_plugin_dir_fingerprint 拒绝");
+        assert!(
+            fp_err.to_string().contains("符号链接"),
+            "compute_plugin_dir_fingerprint 错误信息应指出符号链接: {fp_err}"
+        );
+
+        // 3. validate_local_plugin_dev_dir 必须拒绝带尾部 `/` 的符号链接目录
+        let dev_err = validate_local_plugin_dev_dir(&link_empty_trailing)
+            .expect_err("带尾部 `/` 的符号链接目录必须被 validate_local_plugin_dev_dir 拒绝");
+        assert!(
+            dev_err.to_string().contains("符号链接"),
+            "validate_local_plugin_dev_dir 错误信息应指出符号链接: {dev_err}"
+        );
     }
 }
