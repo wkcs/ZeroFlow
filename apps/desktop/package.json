@@ -1,7 +1,7 @@
 {
   "name": "zeroflow-desktop",
   "private": true,
-  "version": "0.5.7",
+  "version": "0.5.8",
   "license": "SEE LICENSE IN ../../LICENSE",
   "type": "module",
   "scripts": {

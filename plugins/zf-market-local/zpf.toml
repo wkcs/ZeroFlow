@@ -2,7 +2,7 @@ schema = 1
 
 [plugin]
 name = "zf.market.local"
-version = "0.5.7"
+version = "0.5.8"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 description = "本地签名 .zfw 工作流包索引解析与校验安装"
 
