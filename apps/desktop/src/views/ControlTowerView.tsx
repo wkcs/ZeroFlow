@@ -359,6 +359,7 @@ export function ControlTowerView({
       const pendingByHost = new Map<HostId, number>();
       for (const entry of fedApprovals) {
         if (entry.item.status !== "pending") continue;
+        if (aprErrorHostIds.has(entry.host_id)) continue;
         if (hostFilter !== "all" && entry.host_id !== hostFilter) continue;
         pendingByHost.set(entry.host_id, (pendingByHost.get(entry.host_id) ?? 0) + 1);
       }

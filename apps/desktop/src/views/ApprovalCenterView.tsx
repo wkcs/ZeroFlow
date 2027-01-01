@@ -362,6 +362,10 @@ export function ApprovalCenterView({
     null;
   const selected = selectedEntry?.item ?? null;
   const selectedHostId = selectedEntry?.host_id ?? null;
+  // 同步基于实际 selectedEntry 派生的选中键，避免回退至 filteredApprovals[0] 时 selectedKeyRef 失步
+  selectedKeyRef.current = selectedEntry
+    ? makeApprovalKey(selectedEntry.host_id, selectedEntry.item.approval_id)
+    : null;
 
   // 严格按 flowOwnerMap 解析审批所属 workspaceId；未命中时返回 null，绝不猜测同主机无关工作区
   const activeWsId = selectedEntry
@@ -531,10 +535,10 @@ export function ApprovalCenterView({
     const submittedKey = makeApprovalKey(selectedHostId, selected.approval_id);
     try {
       await api.forHost(selectedHostId).submitApproval(activeWsId, selected.approval_id, verdict);
-      const stillSelected = selectedKeyRef.current === submittedKey;
       if (successMsg) toast.ok(successMsg);
       await refreshAll();
-      return { ok: true, stillSelected };
+      // 在异步刷新完成后再计算 stillSelected，防止刷新期间切项误清当前审批草稿
+      return { ok: true, stillSelected: selectedKeyRef.current === submittedKey };
     } catch (e) {
       if (selectedKeyRef.current === submittedKey) {
         toast.err(`提交审批失败：${String(e)}`);

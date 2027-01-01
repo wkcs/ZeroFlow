@@ -772,7 +772,15 @@ export function MarketView({
         const promise = Promise.all([
           api.marketGetYaml(pushWfTarget.id, pushWfTarget.version),
           api.marketGetLayout(pushWfTarget.id, pushWfTarget.version).catch(() => null),
-        ]).then(([rawYaml, layoutJson]) => ({ rawYaml, layoutJson }));
+        ])
+          .then(([rawYaml, layoutJson]) => ({ rawYaml, layoutJson }))
+          .catch((err) => {
+            // 拉取失败时清除 rejected 缓存，确保「重试失败项」能够重新发起请求
+            if (pushWfAssetCacheRef.current?.promise === promise) {
+              pushWfAssetCacheRef.current = null;
+            }
+            throw err;
+          });
         cached = { entryKey: pushWfTarget.entry_key, promise };
         pushWfAssetCacheRef.current = cached;
       }

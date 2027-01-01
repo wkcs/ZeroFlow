@@ -4372,7 +4372,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               placeholder="例如：标准工程研发交付流 (自定义)"
               onChange={(e) => setRenameWfName(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && renameWfIdValid && !publishing) {
+                if (e.key === "Enter" && renameWfIdValid && isRenameTargetOnline && !publishing) {
                   void handleConfirmRenamePublish();
                 }
               }}
@@ -4398,7 +4398,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 placeholder="my-custom-workflow"
                 onChange={(e) => setRenameWfId(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && renameWfIdValid && !publishing) {
+                  if (e.key === "Enter" && renameWfIdValid && isRenameTargetOnline && !publishing) {
                     void handleConfirmRenamePublish();
                   }
                 }}
@@ -4411,7 +4411,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 placeholder="1.0.0"
                 onChange={(e) => setRenameWfVersion(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && renameWfIdValid && !publishing) {
+                  if (e.key === "Enter" && renameWfIdValid && isRenameTargetOnline && !publishing) {
                     void handleConfirmRenamePublish();
                   }
                 }}
