@@ -132,7 +132,7 @@ pub fn current_binary_backup_info() -> (Option<String>, bool) {
     (bin.map(|p| p.display().to_string()), has_prev)
 }
 
-/// 无副作用探测本地 IPC 端点是否存在（Unix 检查 socket 文件；Windows 使用 `FindFirstFileW` 探测命名管道）。
+/// 无副作用探测本地 IPC 端点是否存在（Unix 检查 socket 文件；Windows 使用 `WaitNamedPipeW` 探测命名管道）。
 pub fn is_ipc_endpoint_present(endpoint: &str) -> bool {
     #[cfg(not(windows))]
     {
@@ -146,51 +146,31 @@ pub fn is_ipc_endpoint_present(endpoint: &str) -> bool {
 
 #[cfg(windows)]
 fn named_pipe_exists(endpoint: &str) -> bool {
-    use std::ffi::c_void;
-    use std::mem::MaybeUninit;
     use std::os::windows::ffi::OsStrExt;
 
-    #[repr(C)]
-    struct Win32FileTime {
-        dw_low_date_time: u32,
-        dw_high_date_time: u32,
-    }
-    #[repr(C)]
-    struct Win32FindDataW {
-        dw_file_attributes: u32,
-        ft_creation_time: Win32FileTime,
-        ft_last_access_time: Win32FileTime,
-        ft_last_write_time: Win32FileTime,
-        n_file_size_high: u32,
-        n_file_size_low: u32,
-        dw_reserved0: u32,
-        dw_reserved1: u32,
-        c_file_name: [u16; 260],
-        c_alternate_file_name: [u16; 14],
-    }
+    const ERROR_SEM_TIMEOUT: u32 = 121;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
 
     extern "system" {
-        fn FindFirstFileW(
-            lp_file_name: *const u16,
-            lp_find_file_data: *mut Win32FindDataW,
-        ) -> *mut c_void;
-        fn FindClose(h_find_file: *mut c_void) -> i32;
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+        fn GetLastError() -> u32;
     }
 
     let wide: Vec<u16> = std::ffi::OsStr::new(endpoint)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let invalid = (-1isize) as *mut c_void;
-    let mut data = MaybeUninit::<Win32FindDataW>::zeroed();
     unsafe {
-        // FindFirstFileW 对 \\.\pipe\<name> 仅查询目录项，不触发管道连接，不扰动 connected_clients 计数
-        let handle = FindFirstFileW(wide.as_ptr(), data.as_mut_ptr());
-        if handle.is_null() || handle == invalid {
-            return false;
+        // WaitNamedPipeW(name, 0) 仅探测命名管道是否存在而不发起连接，零结构体假设且不扰动 connected_clients 计数
+        if WaitNamedPipeW(wide.as_ptr(), 0) != 0 {
+            return true;
         }
-        let _ = FindClose(handle);
-        true
+        match GetLastError() {
+            // ERROR_SEM_TIMEOUT 表示管道存在但当前所有实例均忙
+            ERROR_SEM_TIMEOUT => true,
+            ERROR_FILE_NOT_FOUND => false,
+            _ => false,
+        }
     }
 }
 
@@ -283,6 +263,33 @@ fn open_daemon_log_pair(data_dir: &Path) -> Result<(PathBuf, fs::File, fs::File)
     Ok((log_path, log_file, log_err))
 }
 
+/// Windows 脱离重启辅助 PowerShell 脚本：
+/// - 使用原始字符串保留真实换行，避免行续接塌缩导致 PowerShell ParserError；
+/// - 通过环境变量传递路径并按 MSVC CommandLineToArgvW 规则转义引号与尾随反斜杠；
+/// - UseShellExecute = $false 且不开启 RedirectStandard* 时，.NET Framework 4.8 默认 bInheritHandles = true，
+///   子进程直接继承父进程以追加模式打开的 daemon.log stdout/stderr 句柄，避免 Start-Process 覆盖或无法共用同文件，
+///   同时设置 CreateNoWindow = $true 杜绝黑色命令行弹窗。
+#[cfg(any(windows, test))]
+const WINDOWS_RESTART_PS_SCRIPT: &str = r#"$pidNum = [int]$env:ZF_OLD_PID
+$p = Get-Process -Id $pidNum -ErrorAction SilentlyContinue
+if ($p) { try { $null = $p.WaitForExit(5000) } catch {} }
+function Quote-Arg([string]$s) {
+  if ($s -eq '') { return '""' }
+  if ($s -notmatch '[\s"]') { return $s }
+  $e = $s -replace '(\\*)"', '$1$1\"'
+  $e = $e -replace '(\\+)$', '$1$1'
+  return '"' + $e + '"'
+}
+$parts = @('daemon', 'start', '--foreground', '--data-dir', (Quote-Arg $env:ZF_DATA_DIR))
+if ($env:ZF_BUILTINS_ROOT) { $parts += @('--builtins-root', (Quote-Arg $env:ZF_BUILTINS_ROOT)) }
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = $env:ZF_TARGET_BIN
+$psi.Arguments = ($parts -join ' ')
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+[System.Diagnostics.Process]::Start($psi) | Out-Null
+"#;
+
 /// 在独立脱离会话中拉起辅助进程，等待旧 daemon 退出（最长 5 秒）后再启动新实例。
 fn spawn_daemon_restart_helper(
     old_pid: u32,
@@ -320,28 +327,6 @@ fn spawn_daemon_restart_helper(
 
     #[cfg(windows)]
     let mut cmd = {
-        // 通过环境变量传递路径并按 MSVC CommandLineToArgvW 规则转义引号与尾随反斜杠；
-        // UseShellExecute = $false 且不开启 RedirectStandard* 时，.NET Framework 4.8 默认 bInheritHandles = true，
-        // 子进程直接继承父进程以追加模式打开的 daemon.log stdout/stderr 句柄，避免 Start-Process 覆盖或无法共用同文件，
-        // 同时设置 CreateNoWindow = $true 杜绝黑色命令行弹窗
-        let script = "$pidNum = [int]$env:ZF_OLD_PID; \
-            $p = Get-Process -Id $pidNum -ErrorAction SilentlyContinue; \
-            if ($p) { try { $null = $p.WaitForExit(5000) } catch {} }; \
-            function Quote-Arg([string]$s) { \
-              if ($s -eq '') { return '\"\"' } \
-              if ($s -notmatch '[\\s\"]') { return $s } \
-              $e = $s -replace '(\\\\*)\"', '$1$1\\\"'; \
-              $e = $e -replace '(\\\\+)$', '$1$1'; \
-              return '\"' + $e + '\"' \
-            }; \
-            $parts = @('daemon','start','--foreground','--data-dir',(Quote-Arg $env:ZF_DATA_DIR)); \
-            if ($env:ZF_BUILTINS_ROOT) { $parts += @('--builtins-root',(Quote-Arg $env:ZF_BUILTINS_ROOT)) }; \
-            $psi = New-Object System.Diagnostics.ProcessStartInfo; \
-            $psi.FileName = $env:ZF_TARGET_BIN; \
-            $psi.Arguments = ($parts -join ' '); \
-            $psi.UseShellExecute = $false; \
-            $psi.CreateNoWindow = $true; \
-            [System.Diagnostics.Process]::Start($psi) | Out-Null";
         let mut c = zf_vault::proc::hidden_command("powershell.exe");
         c.args([
             "-NoProfile",
@@ -349,7 +334,7 @@ fn spawn_daemon_restart_helper(
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            script,
+            WINDOWS_RESTART_PS_SCRIPT,
         ]);
         c.env("ZF_OLD_PID", old_pid.to_string())
             .env("ZF_TARGET_BIN", &target_bin_str)
@@ -1812,6 +1797,30 @@ fi\n\
             .unwrap();
         assert!(!daemon_pid_path(&data_dir).exists());
         assert!(!daemon_info_path(&data_dir).exists());
+    }
+
+    #[test]
+    fn windows_restart_ps_script_is_well_formed() {
+        let script = WINDOWS_RESTART_PS_SCRIPT;
+        let open_braces = script.chars().filter(|&c| c == '{').count();
+        let close_braces = script.chars().filter(|&c| c == '}').count();
+        assert_eq!(open_braces, close_braces, "PowerShell 脚本花括号必须成对");
+        let single_quotes = script.chars().filter(|&c| c == '\'').count();
+        assert_eq!(single_quotes % 2, 0, "PowerShell 脚本单引号必须成对");
+
+        // 确保每条语句独立成行，不存在行续接塌缩导致的 `} if` / `} $` 语法错误
+        assert!(script.lines().count() >= 15);
+        assert!(!script.contains("} if"), "不得将相邻语句塌缩为无分号单行");
+        assert!(!script.contains("} $"), "不得将相邻语句塌缩为无分号单行");
+        assert!(script.lines().any(|l| l.trim() == "if ($s -eq '') { return '\"\"' }"));
+        assert!(script.lines().any(|l| l.trim() == "if ($s -notmatch '[\\s\"]') { return $s }"));
+        assert!(script.lines().any(|l| l.trim() == "$e = $s -replace '(\\\\*)\"', '$1$1\\\"'"));
+        assert!(script.lines().any(|l| l.trim() == "$e = $e -replace '(\\\\+)$', '$1$1'"));
+        assert!(script.contains("WaitForExit(5000)"));
+        assert!(script.contains("$psi.UseShellExecute = $false"));
+        assert!(script.contains("$psi.CreateNoWindow = $true"));
+        assert!(script.contains("Quote-Arg $env:ZF_DATA_DIR"));
+        assert!(script.contains("Quote-Arg $env:ZF_BUILTINS_ROOT"));
     }
 
     #[test]

@@ -39,7 +39,7 @@ pub fn server_info_json_for(data_dir: Option<&Path>) -> serde_json::Value {
     })
 }
 
-/// 基于 `daemon.pid` 与本地 IPC 端点存在态（Unix 额外校验 PID 存活）进行无阻塞快速探活。
+/// 基于 `daemon.pid` 与本地 IPC 端点存在态（Unix 与 Windows 均校验 PID 存活）进行无阻塞快速探活。
 fn probe_daemon_running_fast(data_dir: &Path) -> (bool, Option<u32>) {
     let pid_path = crate::daemon::daemon_pid_path(data_dir);
     let Some(pid) = std::fs::read_to_string(&pid_path)
