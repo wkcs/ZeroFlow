@@ -2,7 +2,7 @@ schema = 1
 
 [plugin]
 name = "zf.channel.feishu"
-version = "0.2.0"
+version = "0.3.0"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 description = "飞书/Lark 全双工多机器人通道插件（独立 WebSocket 长连接池、交互卡片、建群与查人）"
 

@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
+### 变更
+- **工作流 DSL 与编排工坊**：将节点出口与连线类型精简为「常规流转（`next`）」与「异常回退（`error`）」两类，多分支路由直接通过同一节点下的多个常规出口表达；历史工作流中的 `branch` / `end` 出口类型自动向后兼容归并为常规流转。
+
+### 优化
+- **工作流拓扑画布**：重构常规连线各执行阶段的高对比色阶（亮/暗双模式跨主题稳定），清晰区分未执行、等待/待审批、执行中、已完成、已跳过与异常回退状态，彻底避免与画布背景混淆，并在运行态拓扑画布右下角补充紧凑连线阶段图例。
+
+### 修复
+- **工作流画布与导出**：修复画布连线箭头端头不显示、导出图片缺失端头及常规连线对比度偏低的问题。
+
 ## [0.2.0] - 2027-01-01
 
 ### 新增
@@ -26,6 +37,7 @@
 - **桌面端 Modern UI 与三平台打包体系**：提供沉静纸页架构、多主题与亮/暗双模式支持，以及 Windows / macOS / Linux 三平台一键打包与 GitHub Actions 自动发布流水线。
 - **统一版本号管理与发版闭环**：建立以根 `Cargo.toml` 为单一真相源的全仓版本同步/校验脚本 `scripts/version.mjs`、`CHANGELOG.md`、CI 版本一致性前置门禁与项目级发版 Skill（`version-release`）。
 
-[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/wkcs/ZeroFlow/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/wkcs/ZeroFlow/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/wkcs/ZeroFlow/releases/tag/v0.1.0

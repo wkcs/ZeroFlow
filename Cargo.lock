@@ -6803,7 +6803,7 @@ dependencies = [
 
 [[package]]
 name = "zeroflow-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6898,7 +6898,7 @@ dependencies = [
 
 [[package]]
 name = "zf-bot"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6922,7 +6922,7 @@ dependencies = [
 
 [[package]]
 name = "zf-channel-feishu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -6939,7 +6939,7 @@ dependencies = [
 
 [[package]]
 name = "zf-checker-builtin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tempfile",
  "zf-contracts",
@@ -6950,7 +6950,7 @@ dependencies = [
 
 [[package]]
 name = "zf-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6975,7 +6975,7 @@ dependencies = [
 
 [[package]]
 name = "zf-contracts"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -6994,7 +6994,7 @@ dependencies = [
 
 [[package]]
 name = "zf-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -7019,7 +7019,7 @@ dependencies = [
 
 [[package]]
 name = "zf-hook-builtin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "zf-contracts",
@@ -7028,7 +7028,7 @@ dependencies = [
 
 [[package]]
 name = "zf-host"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7063,7 +7063,7 @@ dependencies = [
 
 [[package]]
 name = "zf-market"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "hex",
@@ -7080,7 +7080,7 @@ dependencies = [
 
 [[package]]
 name = "zf-market-git"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "tempfile",
@@ -7094,7 +7094,7 @@ dependencies = [
 
 [[package]]
 name = "zf-market-local"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "toml 0.8.23",
@@ -7106,7 +7106,7 @@ dependencies = [
 
 [[package]]
 name = "zf-notifier-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tokio",
  "zf-contracts",
@@ -7116,7 +7116,7 @@ dependencies = [
 
 [[package]]
 name = "zf-orchestrator"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7142,7 +7142,7 @@ dependencies = [
 
 [[package]]
 name = "zf-runtime-agy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -7156,7 +7156,7 @@ dependencies = [
 
 [[package]]
 name = "zf-runtime-claude"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -7170,7 +7170,7 @@ dependencies = [
 
 [[package]]
 name = "zf-runtime-codebuddy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -7184,7 +7184,7 @@ dependencies = [
 
 [[package]]
 name = "zf-runtime-codex"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -7202,7 +7202,7 @@ dependencies = [
 
 [[package]]
 name = "zf-runtime-dsh"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -7216,7 +7216,7 @@ dependencies = [
 
 [[package]]
 name = "zf-runtime-grok-build"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -7230,7 +7230,7 @@ dependencies = [
 
 [[package]]
 name = "zf-runtime-kit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -7242,7 +7242,7 @@ dependencies = [
 
 [[package]]
 name = "zf-runtime-opencode"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -7256,7 +7256,7 @@ dependencies = [
 
 [[package]]
 name = "zf-runtime-pi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -7270,7 +7270,7 @@ dependencies = [
 
 [[package]]
 name = "zf-runtime-qoder"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -7284,7 +7284,7 @@ dependencies = [
 
 [[package]]
 name = "zf-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -7297,7 +7297,7 @@ dependencies = [
 
 [[package]]
 name = "zf-usage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -7312,7 +7312,7 @@ dependencies = [
 
 [[package]]
 name = "zf-vault"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -7333,7 +7333,7 @@ dependencies = [
 
 [[package]]
 name = "zf-vcs-git"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "zf-contracts",
  "zf-vault",
@@ -7343,7 +7343,7 @@ dependencies = [
 
 [[package]]
 name = "zf-workbench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
