@@ -37,6 +37,7 @@ import {
   refreshHostInventory,
   refreshHostRuntimes,
   subscribeHostEvent,
+  upgradeRemoteHost,
   useHostStore,
   waitForHostEventListenerReady,
 } from "./stores/hostStore";
@@ -313,6 +314,7 @@ export function App() {
   const [remoteDirPickerOpen, setRemoteDirPickerOpen] = useState(false);
   const [collapsedHosts, setCollapsedHosts] = useState<Record<HostId, boolean>>({});
   const [connectingHostId, setConnectingHostId] = useState<HostId | null>(null);
+  const [upgradingHostId, setUpgradingHostId] = useState<HostId | null>(null);
 
   const [tab, setTab] = useState<Tab>("tower");
   // 记录是否从总览卡片跳转至收件箱，用于展示返回入口
@@ -2082,6 +2084,22 @@ export function App() {
     [hostStore.statuses, refreshWorkspacesForHost]
   );
 
+  const handleUpgradeHostFromSidebar = useCallback(
+    async (hostId: HostId, displayName: string) => {
+      setUpgradingHostId(hostId);
+      try {
+        const res = await upgradeRemoteHost(hostId, { force: false });
+        toast.ok(`已升级「${displayName}」至 ${res.remote_version ?? "最新版本"}`);
+        await refreshWorkspacesForHost(hostId);
+      } catch (e) {
+        toast.err(`升级「${displayName}」失败：${String(e)}`);
+      } finally {
+        setUpgradingHostId((prev) => (prev === hostId ? null : prev));
+      }
+    },
+    [refreshWorkspacesForHost]
+  );
+
   const attachProjectContextMenu = (
     e: React.MouseEvent,
     hostId: HostId,
@@ -2686,8 +2704,10 @@ export function App() {
                 localWorkspaces={localWorkspaces}
                 workspaceItems={workspaceItems}
                 connectingHostId={connectingHostId}
+                upgradingHostId={upgradingHostId}
                 openAddProjectModal={openAddProjectModal}
                 onConnectHost={(hid, hname) => void handleConnectHostFromSidebar(hid, hname)}
+                onUpgradeHost={(hid, hname) => void handleUpgradeHostFromSidebar(hid, hname)}
                 renderProjectBlock={renderProjectBlock}
               />
             )}

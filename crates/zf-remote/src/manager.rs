@@ -33,7 +33,8 @@ use zf_workbench::protocol::{decode_wire_frame, encode_wire_frame, WireMessage, 
 use zf_workbench::HostInfoDto;
 
 use crate::deployer::{
-    self, expected_local_binary_path, find_local_server_binary, resolve_local_source_roots,
+    self, expected_local_binary_path, find_local_server_binary,
+    find_local_server_binary_candidates, is_probe_protocol_compatible, resolve_local_source_roots,
     LogCallback,
 };
 use crate::discovery::{discover_ssh_config_hosts, discover_wsl_distros};
@@ -43,7 +44,7 @@ use crate::model::{
 };
 use crate::ssh_wsl::{
     build_remote_shell_command, close_control_master, posix_shell_quote, probe_remote,
-    spawn_remote_attach, validate_remote_binary_path,
+    spawn_remote_attach, validate_remote_binary_path, ProbeOutcome,
 };
 use crate::store::HostConfigStore;
 use crate::tunnel::{validate_forward_target, ActiveForwardDto, TunnelManager, TunnelTarget};
@@ -1141,6 +1142,8 @@ impl HostManager {
 
         let slot = self.get_or_create_slot(host.clone());
         let _op_guard = slot.lifecycle_op_lock.lock().await;
+        let prev_status = slot.snapshot();
+        let show_deploying_phase = prev_status.phase != HostConnectionPhase::Connected;
 
         // 1. 活跃工作流保护：若 active_flows > 0 且未显式 force，返回 CONFIRM_ACTIVE_FLOWS 要求二次确认
         let mut previous_pid: Option<u32> = None;
@@ -1149,50 +1152,77 @@ impl HostManager {
             check_active_flows_guard(&host.name, daemon_st.active_flows, force, "升级并重启守护进程")?;
         }
 
-        // 2. 确定待上传的本地预编译二进制
-        let resolved_bin = match local_bin {
+        let log_cb = self.make_slot_log_callback(&slot);
+
+        // 2 & 3. 部署并原子替换远端 `zf`（显式 `local_bin` 直接上传；未指定时走统一四级部署/源码编译管线并自动清理过期 v1 缓存）
+        let deploy_res: Result<String, String> = match local_bin {
             Some(p) => {
                 if !p.is_file() {
-                    return Err(format!("指定的本地二进制文件不存在：{}", p.display()));
+                    Err(format!("指定的本地二进制文件不存在：{}", p.display()))
+                } else {
+                    if show_deploying_phase {
+                        let _ = slot.update_status(&self.event_tx, |st| {
+                            st.phase = HostConnectionPhase::Deploying;
+                            st.message = format!(
+                                "正在上传指定二进制并校验协议 v{PROTOCOL_VERSION}（{}）…",
+                                p.display()
+                            );
+                        });
+                    }
+                    deployer::upgrade_remote_binary_atomic(&host, &self.data_dir, p, &log_cb)
+                        .await
+                        .map_err(|e| format!("{ERR_DEPLOY_FAILED}: {e}"))
                 }
-                p.to_path_buf()
             }
             None => {
-                let snap = slot.snapshot();
-                let (os, arch) = match (
-                    snap.detected_os
-                        .or_else(|| snap.host_info.as_ref().map(|h| h.os.clone())),
-                    snap.detected_arch
-                        .or_else(|| snap.host_info.as_ref().map(|h| h.arch.clone())),
-                ) {
-                    (Some(o), Some(a)) => (o, a),
-                    _ => {
-                        let probe = probe_remote(&host, &self.data_dir)
-                            .await
-                            .map_err(|e| format!("升级前探测远端平台失败：{e}"))?;
-                        (probe.os, probe.arch)
+                if show_deploying_phase {
+                    let _ = slot.update_status(&self.event_tx, |st| {
+                        st.phase = HostConnectionPhase::Deploying;
+                        st.message = format!("正在探测远端环境并准备升级 zf（{}）…", host.display_address());
+                    });
+                }
+                match probe_remote(&host, &self.data_dir).await {
+                    Ok(mut probe) => {
+                        let expected_cache =
+                            expected_local_binary_path(&self.data_dir, &probe.os, &probe.arch);
+                        let has_sources = resolve_local_source_roots().is_some();
+                        let _ = slot.update_status(&self.event_tx, |st| {
+                            apply_probe_metadata_to_status(
+                                st,
+                                host.kind,
+                                &probe,
+                                &expected_cache,
+                                has_sources,
+                            );
+                        });
+                        deploy_remote_binary_pipeline(
+                            self,
+                            &slot,
+                            &host,
+                            &mut probe,
+                            RemoteDeployMode::Upgrade,
+                            show_deploying_phase,
+                            &log_cb,
+                        )
+                        .await
+                        .map_err(|f| format!("{}: {}", f.code, f.message))
                     }
-                };
-                find_local_server_binary(&host, &self.data_dir, &os, &arch).ok_or_else(|| {
-                    format!(
-                        "本机未找到适配 {os}/{arch} 的预编译 zf 二进制，请显式指定 local_bin 或放置于 {}",
-                        expected_local_binary_path(&self.data_dir, &os, &arch).display()
-                    )
-                })?
+                    Err(e) => Err(format!("升级前探测远端平台失败：{e}")),
+                }
             }
         };
 
-        let log_cb = self.make_slot_log_callback(&slot);
-
-        // 3. 流式上传、执行 `serve --info` 校验、备份 `zf.prev` 并原子替换 `zf`
-        let deployed_path = deployer::upgrade_remote_binary_atomic(
-            &host,
-            &self.data_dir,
-            &resolved_bin,
-            &log_cb,
-        )
-        .await
-        .map_err(|e| format!("{ERR_DEPLOY_FAILED}: {e}"))?;
+        let deployed_path = match deploy_res {
+            Ok(path) => path,
+            Err(err_msg) => {
+                log_cb(format!("[Upgrade] {err_msg}"));
+                let still_connected = slot.active.lock().await.is_some();
+                let _ = slot.update_status(&self.event_tx, |st| {
+                    restore_status_after_upgrade_failure(st, &prev_status, still_connected, &err_msg);
+                });
+                return Err(err_msg);
+            }
+        };
 
         // 4. 触发远端以新二进制重启（在线优先走 daemon_restart RPC，离线/RPC 失败时走 SSH/WSL 重启脚本兜底）
         let old_pid = self

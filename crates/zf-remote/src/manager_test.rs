@@ -507,3 +507,127 @@ async fn daemon_action_with_binary_refuses_silent_restart_when_status_unknown() 
         "force=true 时应返回 HOST_OFFLINE，实际: {forced_err}"
     );
 }
+
+#[tokio::test]
+async fn protocol_mismatch_probe_sets_upgrade_metadata_for_ssh_and_wsl() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = HostManager::new(dir.path().to_path_buf());
+    let host = HostRecord::sample_ssh("legacy-dev", "10.0.0.99");
+    let slot = mgr.get_or_create_slot(host.clone());
+    let epoch = slot.epoch.load(Ordering::SeqCst);
+
+    let legacy_probe = ProbeOutcome {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        hostname: "legacy-dev".into(),
+        username: "ubuntu".into(),
+        home_dir: "/home/ubuntu".into(),
+        zf_binary: Some("/home/ubuntu/.zeroflow-server/bin/zf".into()),
+        zf_version: Some("0.1.0".into()),
+        zf_protocol: Some(1),
+        zf_build_id: None,
+        supports_attach: false,
+        daemon_running: false,
+        daemon_pid: None,
+        binary_path: None,
+        has_prev_backup: false,
+        has_cargo: true,
+        has_tar: true,
+        has_curl: true,
+        has_cc: true,
+        checked_paths: vec!["/home/ubuntu/.zeroflow-server/bin/zf".into()],
+        raw_logs: Vec::new(),
+    };
+    let expected_cache = expected_local_binary_path(dir.path(), "linux", "x86_64");
+
+    let _ = slot.update_status(&mgr.event_tx, |st| {
+        apply_probe_metadata_to_status(st, HostKind::Ssh, &legacy_probe, &expected_cache, true);
+    });
+    transition_slot_to_fatal_error(
+        &mgr,
+        &slot,
+        epoch,
+        ERR_PROTOCOL_MISMATCH,
+        "PROTOCOL_MISMATCH: 远端 zf（version=0.1.0, protocol=1, supports_attach=false）不支持常驻附着协议 v2，请点击「一键升级」更新远端 zf".into(),
+    )
+    .await;
+
+    let snap = slot.snapshot();
+    assert_eq!(snap.phase, HostConnectionPhase::Error);
+    assert_eq!(snap.error_code.as_deref(), Some(ERR_PROTOCOL_MISMATCH));
+    assert_eq!(snap.remote_protocol, Some(1));
+    assert_eq!(snap.remote_version.as_deref(), Some("0.1.0"));
+    assert_eq!(
+        snap.remote_binary_used.as_deref(),
+        Some("/home/ubuntu/.zeroflow-server/bin/zf")
+    );
+    assert!(
+        snap.upgrade_available,
+        "SSH 主机命中 PROTOCOL_MISMATCH 时必须标记 upgrade_available = true"
+    );
+
+    // 配对主机不支持 SSH/WSL 远程覆盖升级，upgrade_available 应保持 false
+    let mut paired_snap = HostStatusSnapshot::disconnected("pair:legacy");
+    apply_probe_metadata_to_status(
+        &mut paired_snap,
+        HostKind::Paired,
+        &legacy_probe,
+        &expected_cache,
+        true,
+    );
+    assert_eq!(paired_snap.remote_protocol, Some(1));
+    assert!(!paired_snap.upgrade_available);
+}
+
+#[test]
+fn upgrade_failure_restoration_preserves_protocol_mismatch_and_connected_state() {
+    // 1. PROTOCOL_MISMATCH 状态下升级失败：不能卡死在 Deploying，必须恢复 Error 并保留一键升级入口
+    let mut prev_mismatch = HostStatusSnapshot::disconnected("ssh:legacy");
+    prev_mismatch.phase = HostConnectionPhase::Error;
+    prev_mismatch.error_code = Some(ERR_PROTOCOL_MISMATCH.into());
+    prev_mismatch.recoverable = false;
+    prev_mismatch.remote_protocol = Some(1);
+    prev_mismatch.remote_version = Some("0.1.0".into());
+    prev_mismatch.upgrade_available = true;
+
+    let mut cur = prev_mismatch.clone();
+    cur.phase = HostConnectionPhase::Deploying;
+    cur.message = "正在升级…".into();
+    restore_status_after_upgrade_failure(&mut cur, &prev_mismatch, false, "远端缺少 cargo");
+    assert_eq!(cur.phase, HostConnectionPhase::Error);
+    assert_eq!(cur.error_code.as_deref(), Some(ERR_PROTOCOL_MISMATCH));
+    assert!(cur.upgrade_available);
+    assert_eq!(cur.remote_protocol, Some(1));
+    assert!(cur.message.contains("远端缺少 cargo"));
+
+    // 2. 在线主机升级前即失败（例如未找到本地包且无 cargo）：仍保持 Connected 不误报断线
+    let mut prev_online = HostStatusSnapshot::disconnected("ssh:prod");
+    prev_online.phase = HostConnectionPhase::Connected;
+    prev_online.message = "已连接 prod".into();
+    prev_online.upgrade_available = true;
+    prev_online.remote_protocol = Some(PROTOCOL_VERSION);
+    prev_online.remote_version = Some("0.1.0-rc.1".into());
+
+    let mut cur_online = prev_online.clone();
+    cur_online.phase = HostConnectionPhase::Deploying;
+    restore_status_after_upgrade_failure(&mut cur_online, &prev_online, true, "未找到预编译二进制");
+    assert_eq!(cur_online.phase, HostConnectionPhase::Connected);
+    assert_eq!(cur_online.error_code, None);
+    assert!(cur_online.upgrade_available);
+}
+
+#[test]
+fn binary_incompatibility_classifier_distinguishes_protocol_mismatch_from_transport_error() {
+    assert!(is_binary_incompatibility_error(
+        "远端二进制原子升级失败（exit Some(1)）：PROTOCOL_MISMATCH: 新二进制不支持常驻附着协议 v2"
+    ));
+    assert!(is_binary_incompatibility_error(
+        "新二进制执行 serve --info 失败：Exec format error"
+    ));
+    assert!(!is_binary_incompatibility_error(
+        "ssh: connect to host 10.0.0.5 port 22: Connection timed out"
+    ));
+    assert!(!is_binary_incompatibility_error(
+        "Permission denied (publickey)"
+    ));
+}

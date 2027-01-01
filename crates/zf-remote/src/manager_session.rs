@@ -55,10 +55,22 @@ pub(super) async fn run_host_supervisor(
             Ok(mut established) => {
                 // 校验线协议版本（主版本不兼容必须立即停在 Error，禁止循环重试）
                 if established.protocol != PROTOCOL_VERSION {
-                    let msg = format!(
-                        "{ERR_PROTOCOL_MISMATCH}: 远端协议版本不兼容（远端 v{}，本地期望 v{PROTOCOL_VERSION}）",
-                        established.protocol
-                    );
+                    let msg = if matches!(host.kind, HostKind::Ssh | HostKind::Wsl) {
+                        format!(
+                            "{ERR_PROTOCOL_MISMATCH}: 远端协议版本不兼容（远端 v{}，本地期望 v{PROTOCOL_VERSION}），请点击「一键升级」更新远端 zf",
+                            established.protocol
+                        )
+                    } else {
+                        format!(
+                            "{ERR_PROTOCOL_MISMATCH}: 远端协议版本不兼容（远端 v{}，本地期望 v{PROTOCOL_VERSION}），请在被控端本机更新 ZeroFlow",
+                            established.protocol
+                        )
+                    };
+                    let _ = slot.update_status_if_epoch(&mgr.event_tx, epoch, |st| {
+                        st.remote_protocol = Some(established.protocol);
+                        st.remote_version = Some(established.host_info.zf_version.clone());
+                        st.upgrade_available = matches!(host.kind, HostKind::Ssh | HostKind::Wsl);
+                    });
                     established.active.teardown_local(&msg).await;
                     slot.push_log(&mgr.event_tx, format!("[ERROR] {msg}"));
                     transition_slot_to_fatal_error(
@@ -577,6 +589,368 @@ pub(super) async fn establish_wss_session(
     })
 }
 
+/// 远端二进制部署模式：区分初次安装与显式「一键升级」，共享同一四级安全部署管线。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RemoteDeployMode {
+    InitialInstall,
+    Upgrade,
+}
+
+/// 将 `probe_remote` 探测到的平台、版本与协议兼容性元数据写入主机状态快照，
+/// 确保 `PROTOCOL_MISMATCH` 停机后前端能准确展示远端协议版本与「一键升级」入口。
+pub(super) fn apply_probe_metadata_to_status(
+    st: &mut HostStatusSnapshot,
+    host_kind: HostKind,
+    probe: &ProbeOutcome,
+    expected_cache: &Path,
+    has_local_sources: bool,
+) {
+    let can_auto_rustup =
+        probe.has_curl && probe.has_tar && has_local_sources && !probe.has_cargo;
+    st.detected_os = Some(probe.os.clone());
+    st.detected_arch = Some(probe.arch.clone());
+    st.checked_paths = probe.checked_paths.clone();
+    st.expected_local_binary_path = Some(expected_cache.display().to_string());
+    st.remote_has_cargo = probe.has_cargo;
+    st.remote_has_curl = probe.has_curl;
+    st.can_auto_install_rust = can_auto_rustup;
+    st.remote_binary_used = probe.zf_binary.clone();
+    st.remote_protocol = probe.zf_protocol;
+    st.remote_version = probe.zf_version.clone();
+    st.upgrade_available = if probe.zf_binary.is_some()
+        && matches!(host_kind, HostKind::Ssh | HostKind::Wsl)
+    {
+        !is_probe_protocol_compatible(probe)
+            || is_upgrade_available(probe.zf_version.as_deref(), env!("CARGO_PKG_VERSION"))
+    } else {
+        false
+    };
+}
+
+/// 判断二进制部署校验错误是否属于“候选二进制本身不兼容/已过期”（可跳过过期自动缓存并尝试后续部署源），
+/// 与 SSH 网络断连、认证失败或磁盘权限错误严格区分。
+pub(super) fn is_binary_incompatibility_error(err_msg: &str) -> bool {
+    err_msg.contains(ERR_PROTOCOL_MISMATCH)
+        || err_msg.contains("serve --info 失败")
+        || err_msg.contains("serve --info 缺少 protocol")
+        || err_msg.contains("Exec format error")
+}
+
+/// 当 `upgrade_remote` 在重启远端守护进程前失败时恢复槽位状态：
+/// - 若主机原先已在线且连接仍在，恢复 `Connected` 避免误报掉线；
+/// - 若主机原先处于 `PROTOCOL_MISMATCH` 或其他错误态，恢复为 `Error` 并保留协议不兼容元数据与 `upgrade_available`，
+///   防止状态卡死在 `Deploying` 或隐藏「一键升级」重试入口。
+pub(super) fn restore_status_after_upgrade_failure(
+    st: &mut HostStatusSnapshot,
+    prev: &HostStatusSnapshot,
+    still_connected: bool,
+    err_msg: &str,
+) {
+    if prev.phase == HostConnectionPhase::Connected && still_connected {
+        st.phase = HostConnectionPhase::Connected;
+        st.message = prev.message.clone();
+        st.error_code = None;
+        st.recoverable = true;
+        st.upgrade_available = prev.upgrade_available;
+        st.remote_protocol = prev.remote_protocol;
+        st.remote_version = prev.remote_version.clone();
+        st.daemon_status = prev.daemon_status.clone();
+        return;
+    }
+    st.phase = HostConnectionPhase::Error;
+    st.recoverable = false;
+    st.attempt = 0;
+    st.next_retry_ms = None;
+    st.daemon_status = None;
+    if prev.error_code.as_deref() == Some(ERR_PROTOCOL_MISMATCH) {
+        st.error_code = Some(ERR_PROTOCOL_MISMATCH.to_string());
+        st.upgrade_available = true;
+        st.remote_protocol = prev.remote_protocol;
+        st.remote_version = prev.remote_version.clone();
+        st.message = format!("{ERR_PROTOCOL_MISMATCH}: 一键升级未完成（{err_msg}）");
+    } else {
+        st.error_code = Some(ERR_DEPLOY_FAILED.to_string());
+        st.message = err_msg.to_string();
+    }
+}
+
+/// 统一四级远端 `zf` 部署/升级流水线（供首次自动部署与「一键升级」共同复用）：
+/// 1. 本机预编译候选二进制（若自动缓存目录中的产物是旧版 v1，则自动清理并继续后续层级）；
+/// 2. `ZEROFLOW_REMOTE_DOWNLOAD_URL` HTTPS 下载并缓存；
+/// 3. 主机自定义 `bootstrap_command` 并复检协议 v2；
+/// 4. 本机源码树无头打包同步编译（或在 Windows 连接无 cargo 的 Linux SSH 时借用本机 WSL 编译）。
+pub(super) async fn deploy_remote_binary_pipeline(
+    mgr: &Arc<HostManager>,
+    slot: &Arc<ManagedHostSlot>,
+    host: &HostRecord,
+    probe: &mut ProbeOutcome,
+    mode: RemoteDeployMode,
+    update_deploying_phase: bool,
+    log_cb: &LogCallback,
+) -> std::result::Result<String, ConnectFailure> {
+    let expected_cache = expected_local_binary_path(&mgr.data_dir, &probe.os, &probe.arch);
+    let local_sources = resolve_local_source_roots();
+    let action_label = match mode {
+        RemoteDeployMode::InitialInstall => "自动部署",
+        RemoteDeployMode::Upgrade => "一键升级",
+    };
+    let missing_err_code = match mode {
+        RemoteDeployMode::InitialInstall => ERR_SERVER_BINARY_MISSING,
+        RemoteDeployMode::Upgrade => ERR_DEPLOY_FAILED,
+    };
+
+    let set_deploying = |msg: String| {
+        if update_deploying_phase {
+            let _ = slot.update_status(&mgr.event_tx, |st| {
+                st.phase = HostConnectionPhase::Deploying;
+                st.message = msg;
+            });
+        }
+    };
+
+    // 第 1 级：本机预编译候选二进制（显式指定 / 本机缓存 / 随包分发 / 开发态交叉编译产物）
+    let candidates = find_local_server_binary_candidates(host, &mgr.data_dir, &probe.os, &probe.arch);
+    for cand in candidates {
+        set_deploying(format!(
+            "正在上传预编译 zf 并校验协议 v{PROTOCOL_VERSION}（{}）…",
+            cand.path.display()
+        ));
+        match deployer::upgrade_remote_binary_atomic(host, &mgr.data_dir, &cand.path, log_cb).await
+        {
+            Ok(deployed) => return Ok(deployed),
+            Err(err) => {
+                let err_text = err.to_string();
+                if cand.explicit {
+                    return Err(ConnectFailure::fatal(
+                        ERR_DEPLOY_FAILED,
+                        format!(
+                            "指定的本地二进制 {} 无法用于{action_label}：{err_text}",
+                            cand.path.display()
+                        ),
+                    ));
+                }
+                if is_binary_incompatibility_error(&err_text) {
+                    if cand.is_auto_cache {
+                        log_cb(format!(
+                            "[{action_label}] 本机缓存二进制 {} 不支持常驻附着协议 v{PROTOCOL_VERSION}，已移除过期缓存并尝试下一升级源",
+                            cand.path.display()
+                        ));
+                        let _ = std::fs::remove_file(&cand.path);
+                    } else {
+                        log_cb(format!(
+                            "[{action_label}] 跳过不兼容协议 v{PROTOCOL_VERSION} 的本机候选二进制 {}：{err_text}",
+                            cand.path.display()
+                        ));
+                    }
+                    continue;
+                }
+                return Err(ConnectFailure::fatal(
+                    ERR_DEPLOY_FAILED,
+                    format!("{action_label}远端 zf 失败：{err_text}"),
+                ));
+            }
+        }
+    }
+
+    // 第 2 级：环境变量指定的 HTTPS 下载模板
+    if let Some(url_tpl) = std::env::var("ZEROFLOW_REMOTE_DOWNLOAD_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        set_deploying(match mode {
+            RemoteDeployMode::InitialInstall => "远端未检测到 zf，正在自动下载预编译二进制…".into(),
+            RemoteDeployMode::Upgrade => "正在从预设地址下载新版 zf 并原子替换…".into(),
+        });
+        let installed = deployer::download_binary_from_url_on_remote(
+            host,
+            &mgr.data_dir,
+            &url_tpl,
+            &probe.os,
+            &probe.arch,
+            log_cb,
+        )
+        .await
+        .map_err(|e| ConnectFailure::fatal(ERR_DEPLOY_FAILED, format!("自动下载远端 zf 失败：{e}")))?;
+        let _ = deployer::pull_binary_to_local_cache(
+            host,
+            &mgr.data_dir,
+            &installed,
+            &probe.os,
+            &probe.arch,
+            log_cb,
+        )
+        .await;
+        return Ok(installed);
+    }
+
+    // 第 3 级：主机自定义初始化/安装命令
+    if let Some(boot_cmd) = host
+        .bootstrap_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        set_deploying("正在远端执行自定义初始化命令…".to_string());
+        slot.push_log(&mgr.event_tx, format!("[Bootstrap] 执行：{boot_cmd}"));
+        let logs = deployer::run_remote_bootstrap_command(host, &mgr.data_dir, boot_cmd)
+            .await
+            .map_err(|e| ConnectFailure::fatal(ERR_BOOTSTRAP_FAILED, e.to_string()))?;
+        for l in logs {
+            slot.push_log(&mgr.event_tx, l);
+        }
+        *probe = probe_remote(host, &mgr.data_dir).await.map_err(|e| {
+            ConnectFailure::fatal(missing_err_code, format!("初始化后复检远端失败：{e}"))
+        })?;
+        let _ = slot.update_status(&mgr.event_tx, |st| {
+            apply_probe_metadata_to_status(
+                st,
+                host.kind,
+                probe,
+                &expected_cache,
+                local_sources.is_some(),
+            );
+        });
+        let bin = probe.zf_binary.clone().ok_or_else(|| {
+            ConnectFailure::fatal(
+                missing_err_code,
+                "初始化命令执行完成，但仍未检测到支持 `zf serve` 的二进制",
+            )
+        })?;
+        if !is_probe_protocol_compatible(probe) {
+            return Err(ConnectFailure::fatal(
+                ERR_PROTOCOL_MISMATCH,
+                format!(
+                    "{ERR_PROTOCOL_MISMATCH}: 初始化命令安装的 zf（version={}, protocol={}, supports_attach={}）不支持常驻附着协议 v{}",
+                    probe.zf_version.as_deref().unwrap_or("未知"),
+                    probe.zf_protocol.unwrap_or(0),
+                    probe.supports_attach,
+                    PROTOCOL_VERSION
+                ),
+            ));
+        }
+        return Ok(bin);
+    }
+
+    // 第 4 级：本机源码树无头打包并在远端（或本机 WSL）编译升级
+    if let Some((ref zf_root, ref zpf_root)) = local_sources {
+        let allow_rustup = slot.allow_rustup_install.load(Ordering::SeqCst);
+        if probe.has_tar && (probe.has_cargo || (allow_rustup && probe.has_curl)) {
+            let msg = match (mode, probe.has_cargo) {
+                (RemoteDeployMode::Upgrade, true) => format!(
+                    "正在同步源码并在远端 ({}/{}) 编译升级 zf…",
+                    probe.os, probe.arch
+                ),
+                (RemoteDeployMode::Upgrade, false) => format!(
+                    "正在为远端 ({}/{}) 自动安装 Rust 工具链并编译升级 zf…",
+                    probe.os, probe.arch
+                ),
+                (RemoteDeployMode::InitialInstall, true) => format!(
+                    "远端 ({}/{}) 未安装 zf，正在自动同步源码并编译安装…",
+                    probe.os, probe.arch
+                ),
+                (RemoteDeployMode::InitialInstall, false) => format!(
+                    "正在为远端 ({}/{}) 自动安装 Rust 工具链并编译部署 zf…",
+                    probe.os, probe.arch
+                ),
+            };
+            set_deploying(msg);
+            let installed = deployer::sync_and_build_on_remote(
+                host,
+                &mgr.data_dir,
+                zf_root,
+                zpf_root,
+                allow_rustup && !probe.has_cargo,
+                log_cb,
+            )
+            .await
+            .map_err(|e| {
+                ConnectFailure::fatal(
+                    ERR_DEPLOY_FAILED,
+                    format!("自动编译{action_label}远端 zf 失败：{e}"),
+                )
+            })?;
+            let _ = deployer::pull_binary_to_local_cache(
+                host,
+                &mgr.data_dir,
+                &installed,
+                &probe.os,
+                &probe.arch,
+                log_cb,
+            )
+            .await;
+            return Ok(installed);
+        }
+        if host.kind == HostKind::Ssh && probe.os == "linux" && cfg!(windows) {
+            set_deploying(format!(
+                "远端 SSH ({}/{}) 缺少 cargo，正在检查能否借用本机 WSL 自动构建并上传 zf…",
+                probe.os, probe.arch
+            ));
+            if let Some(cached_bin) = deployer::try_build_via_local_wsl_for_linux_ssh(
+                &mgr.data_dir,
+                &probe.os,
+                &probe.arch,
+                zf_root,
+                zpf_root,
+                log_cb,
+            )
+            .await
+            {
+                return deployer::upgrade_remote_binary_atomic(
+                    host,
+                    &mgr.data_dir,
+                    &cached_bin,
+                    log_cb,
+                )
+                .await
+                .map_err(|e| {
+                    ConnectFailure::fatal(
+                        ERR_DEPLOY_FAILED,
+                        format!("上传 WSL 构建的 zf 失败：{e}"),
+                    )
+                });
+            }
+            return Err(ConnectFailure::fatal(
+                missing_err_code,
+                format!(
+                    "远端主机（{}/{}）缺少 cargo 工具链且未找到可借用的本机 WSL 环境，请将适配该平台的预编译 zf 放置于 {}",
+                    probe.os,
+                    probe.arch,
+                    expected_cache.display()
+                ),
+            ));
+        }
+        return Err(ConnectFailure::fatal(
+            missing_err_code,
+            format!(
+                "远端主机（{}/{}）缺少 {} 工具链，无法自动源码编译，请将预编译 zf 放置于 {}",
+                probe.os,
+                probe.arch,
+                if !probe.has_cargo { "cargo" } else { "tar" },
+                expected_cache.display()
+            ),
+        ));
+    }
+
+    Err(ConnectFailure::fatal(
+        missing_err_code,
+        match mode {
+            RemoteDeployMode::InitialInstall => format!(
+                "远端主机（{}/{}）尚未安装支持 `zf serve` 的二进制，且本机缓存目录 `{}` 中无对应平台产物",
+                probe.os,
+                probe.arch,
+                expected_cache.display()
+            ),
+            RemoteDeployMode::Upgrade => format!(
+                "本机未找到适配 {}/{} 的协议 v{PROTOCOL_VERSION} 预编译 zf 二进制，请放置于 {} 或配置下载/初始化命令",
+                probe.os,
+                probe.arch,
+                expected_cache.display()
+            ),
+        },
+    ))
+}
+
 /// 建立 SSH / WSL 远端会话（探活 → 四级自动部署 → `zf serve --attach` 附着 → Ready 握手）。
 pub(super) async fn establish_ssh_wsl_session(
     mgr: &Arc<HostManager>,
@@ -630,17 +1004,15 @@ pub(super) async fn establish_ssh_wsl_session(
 
     let expected_cache = expected_local_binary_path(&mgr.data_dir, &probe.os, &probe.arch);
     let local_sources = resolve_local_source_roots();
-    let can_auto_rustup =
-        probe.has_curl && probe.has_tar && local_sources.is_some() && !probe.has_cargo;
 
     let _ = slot.update_status(&mgr.event_tx, |st| {
-        st.detected_os = Some(probe.os.clone());
-        st.detected_arch = Some(probe.arch.clone());
-        st.checked_paths = probe.checked_paths.clone();
-        st.expected_local_binary_path = Some(expected_cache.display().to_string());
-        st.remote_has_cargo = probe.has_cargo;
-        st.remote_has_curl = probe.has_curl;
-        st.can_auto_install_rust = can_auto_rustup;
+        apply_probe_metadata_to_status(
+            st,
+            host.kind,
+            &probe,
+            &expected_cache,
+            local_sources.is_some(),
+        );
     });
 
     let log_cb = mgr.make_slot_log_callback(slot);
@@ -656,7 +1028,7 @@ pub(super) async fn establish_ssh_wsl_session(
                 probe.supports_attach
             ),
         );
-        if probe.zf_protocol.is_some_and(|p| p != PROTOCOL_VERSION) || !probe.supports_attach {
+        if !is_probe_protocol_compatible(&probe) {
             return Err(ConnectFailure::fatal(
                 ERR_PROTOCOL_MISMATCH,
                 format!(
@@ -669,183 +1041,17 @@ pub(super) async fn establish_ssh_wsl_session(
             ));
         }
         bin
-    } else if let Some(local_bin) =
-        find_local_server_binary(host, &mgr.data_dir, &probe.os, &probe.arch)
-    {
-        let _ = slot.update_status(&mgr.event_tx, |st| {
-            st.phase = HostConnectionPhase::Deploying;
-            st.message = format!(
-                "远端未检测到 zf，正在自动上传预编译二进制 {}…",
-                local_bin.display()
-            );
-        });
-        deployer::upgrade_remote_binary_atomic(host, &mgr.data_dir, &local_bin, &log_cb)
-            .await
-            .map_err(|e| ConnectFailure::fatal(ERR_DEPLOY_FAILED, format!("自动部署远端 zf 失败：{e}")))?
-    } else if let Some(url_tpl) = std::env::var("ZEROFLOW_REMOTE_DOWNLOAD_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        let _ = slot.update_status(&mgr.event_tx, |st| {
-            st.phase = HostConnectionPhase::Deploying;
-            st.message = "远端未检测到 zf，正在自动下载预编译二进制…".to_string();
-        });
-        let installed = deployer::download_binary_from_url_on_remote(
-            host,
-            &mgr.data_dir,
-            &url_tpl,
-            &probe.os,
-            &probe.arch,
-            &log_cb,
-        )
-        .await
-        .map_err(|e| ConnectFailure::fatal(ERR_DEPLOY_FAILED, format!("自动下载远端 zf 失败：{e}")))?;
-        let _ = deployer::pull_binary_to_local_cache(
-            host,
-            &mgr.data_dir,
-            &installed,
-            &probe.os,
-            &probe.arch,
-            &log_cb,
-        )
-        .await;
-        installed
-    } else if let Some(boot_cmd) = host
-        .bootstrap_command
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let _ = slot.update_status(&mgr.event_tx, |st| {
-            st.phase = HostConnectionPhase::Deploying;
-            st.message = "正在远端执行自定义初始化命令…".to_string();
-        });
-        slot.push_log(&mgr.event_tx, format!("[Bootstrap] 执行：{boot_cmd}"));
-        let logs = deployer::run_remote_bootstrap_command(host, &mgr.data_dir, boot_cmd)
-            .await
-            .map_err(|e| ConnectFailure::fatal(ERR_BOOTSTRAP_FAILED, e.to_string()))?;
-        for l in logs {
-            slot.push_log(&mgr.event_tx, l);
-        }
-        probe = probe_remote(host, &mgr.data_dir)
-            .await
-            .map_err(|e| ConnectFailure::fatal(ERR_SERVER_BINARY_MISSING, format!("初始化后复检远端失败：{e}")))?;
-        let bin = probe.zf_binary.clone().ok_or_else(|| {
-            ConnectFailure::fatal(
-                ERR_SERVER_BINARY_MISSING,
-                "初始化命令执行完成，但仍未检测到支持 `zf serve` 的二进制",
-            )
-        })?;
-        if probe.zf_protocol.is_some_and(|p| p != PROTOCOL_VERSION) || !probe.supports_attach {
-            return Err(ConnectFailure::fatal(
-                ERR_PROTOCOL_MISMATCH,
-                format!(
-                    "{ERR_PROTOCOL_MISMATCH}: 初始化命令安装的 zf（version={}, protocol={}, supports_attach={}）不支持常驻附着协议 v{}",
-                    probe.zf_version.as_deref().unwrap_or("未知"),
-                    probe.zf_protocol.unwrap_or(0),
-                    probe.supports_attach,
-                    PROTOCOL_VERSION
-                ),
-            ));
-        }
-        bin
-    } else if let Some((ref zf_root, ref zpf_root)) = local_sources {
-        let allow_rustup = slot.allow_rustup_install.load(Ordering::SeqCst);
-        if probe.has_tar && (probe.has_cargo || (allow_rustup && probe.has_curl)) {
-            let msg = if probe.has_cargo {
-                format!(
-                    "远端 ({}/{}) 未安装 zf，正在自动同步源码并编译安装…",
-                    probe.os, probe.arch
-                )
-            } else {
-                format!(
-                    "正在为远端 ({}/{}) 自动安装 Rust 工具链并编译部署 zf…",
-                    probe.os, probe.arch
-                )
-            };
-            let _ = slot.update_status(&mgr.event_tx, |st| {
-                st.phase = HostConnectionPhase::Deploying;
-                st.message = msg;
-            });
-            let installed = deployer::sync_and_build_on_remote(
-                host,
-                &mgr.data_dir,
-                zf_root,
-                zpf_root,
-                allow_rustup && !probe.has_cargo,
-                &log_cb,
-            )
-            .await
-            .map_err(|e| {
-                ConnectFailure::fatal(ERR_DEPLOY_FAILED, format!("自动编译安装远端 zf 失败：{e}"))
-            })?;
-            let _ = deployer::pull_binary_to_local_cache(
-                host,
-                &mgr.data_dir,
-                &installed,
-                &probe.os,
-                &probe.arch,
-                &log_cb,
-            )
-            .await;
-            installed
-        } else if host.kind == HostKind::Ssh && probe.os == "linux" && cfg!(windows) {
-            let _ = slot.update_status(&mgr.event_tx, |st| {
-                st.phase = HostConnectionPhase::Deploying;
-                st.message = format!(
-                    "远端 SSH ({}/{}) 缺少 cargo，正在检查能否借用本机 WSL 自动构建并上传 zf…",
-                    probe.os, probe.arch
-                );
-            });
-            if let Some(cached_bin) = deployer::try_build_via_local_wsl_for_linux_ssh(
-                &mgr.data_dir,
-                &probe.os,
-                &probe.arch,
-                zf_root,
-                zpf_root,
-                &log_cb,
-            )
-            .await
-            {
-                deployer::upgrade_remote_binary_atomic(host, &mgr.data_dir, &cached_bin, &log_cb)
-                    .await
-                    .map_err(|e| {
-                        ConnectFailure::fatal(
-                            ERR_DEPLOY_FAILED,
-                            format!("上传 WSL 构建的 zf 失败：{e}"),
-                        )
-                    })?
-            } else {
-                return Err(ConnectFailure::fatal(
-                    ERR_SERVER_BINARY_MISSING,
-                    format!(
-                        "远端主机（{}/{}）尚未安装 zf 且缺少 cargo 工具链（可启用自动安装 Rust 或上传本地预编译二进制）",
-                        probe.os, probe.arch
-                    ),
-                ));
-            }
-        } else {
-            return Err(ConnectFailure::fatal(
-                ERR_SERVER_BINARY_MISSING,
-                format!(
-                    "远端主机（{}/{}）尚未安装 zf 且缺少 {} 工具链",
-                    probe.os,
-                    probe.arch,
-                    if !probe.has_cargo { "cargo" } else { "tar" }
-                ),
-            ));
-        }
     } else {
-        return Err(ConnectFailure::fatal(
-            ERR_SERVER_BINARY_MISSING,
-            format!(
-                "远端主机（{}/{}）尚未安装支持 `zf serve` 的二进制，且本机缓存目录 `{}` 中无对应平台产物",
-                probe.os,
-                probe.arch,
-                expected_cache.display()
-            ),
-        ));
+        deploy_remote_binary_pipeline(
+            mgr,
+            slot,
+            host,
+            &mut probe,
+            RemoteDeployMode::InitialInstall,
+            true,
+            &log_cb,
+        )
+        .await?
     };
 
     if slot.epoch.load(Ordering::SeqCst) != epoch {

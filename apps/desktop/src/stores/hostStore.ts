@@ -11,6 +11,7 @@
 import { useSyncExternalStore } from "react";
 import { api, subscribeHostEventEnvelope } from "../api";
 import {
+  HOST_ERROR_CODES,
   LOCAL_HOST_ID,
   type ActiveForward,
   type HostEventEnvelope,
@@ -18,6 +19,7 @@ import {
   type HostInventory,
   type HostRecord,
   type HostStatusSnapshot,
+  type RemoteUpgradeResult,
   type RuntimeView,
   type SshConfigHost,
   type WslDistroInfo,
@@ -533,6 +535,56 @@ export async function reconnectHostNow(hostId: HostId): Promise<HostStatusSnapsh
     void refreshPortForwards(hostId).catch(() => {});
   }
   return status;
+}
+
+/** 判断主机连接状态是否因协议主版本不兼容（`PROTOCOL_MISMATCH`）被拦截。 */
+export function isHostProtocolMismatch(
+  status: Pick<HostStatusSnapshot, "phase" | "error_code"> | null | undefined
+): boolean {
+  return Boolean(
+    status &&
+      status.phase === "error" &&
+      status.error_code === HOST_ERROR_CODES.PROTOCOL_MISMATCH
+  );
+}
+
+/**
+ * 判断远程主机当前是否应展示「一键升级」入口：
+ * - 仅 SSH / WSL 主机支持经由控制端原子升级（配对电脑需在被控端本机更新）；
+ * - 覆盖「在线且存在新版」与「旧版协议不兼容被拦截（PROTOCOL_MISMATCH）」两种场景。
+ */
+export function canUpgradeRemoteHost(
+  host: Pick<HostRecord, "kind"> | null | undefined,
+  status:
+    | Pick<HostStatusSnapshot, "phase" | "error_code" | "upgrade_available">
+    | null
+    | undefined
+): boolean {
+  if (!host || !status) return false;
+  if (host.kind !== "ssh" && host.kind !== "wsl") return false;
+  if (isHostProtocolMismatch(status)) return true;
+  return status.phase === "connected" && Boolean(status.upgrade_available);
+}
+
+/** 判断远端升级/运维错误是否为运行中工作流二次确认哨兵（`CONFIRM_ACTIVE_FLOWS`）。 */
+export function isConfirmActiveFlowsError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes(HOST_ERROR_CODES.CONFIRM_ACTIVE_FLOWS);
+}
+
+/** 对远程 SSH / WSL 主机执行原子升级，并在升级完成后刷新主机清单、运行时与端口转发。 */
+export async function upgradeRemoteHost(
+  hostId: HostId,
+  opts?: { localBin?: string | null; force?: boolean }
+): Promise<RemoteUpgradeResult> {
+  const res = await api.hosts.upgradeRemote(hostId, opts);
+  await refreshHostInventory();
+  const next = getHostStatus(hostId);
+  if (next.phase === "connected") {
+    void refreshHostRuntimes(hostId).catch(() => {});
+    void refreshPortForwards(hostId).catch(() => {});
+  }
+  return res;
 }
 
 /** 设置某台主机的断线提醒横幅是否暂时关闭。 */

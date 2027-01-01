@@ -1,7 +1,11 @@
 import type { ReactNode } from "react";
-import { ChevronDown, ChevronRight, Plug, Plus, RefreshCw } from "lucide-react";
+import { ArrowUpCircle, ChevronDown, ChevronRight, Plug, Plus, RefreshCw } from "lucide-react";
 import { useI18n } from "../../i18n";
-import { makeDisconnectedHostStatus } from "../../stores/hostStore";
+import {
+  canUpgradeRemoteHost,
+  isHostProtocolMismatch,
+  makeDisconnectedHostStatus,
+} from "../../stores/hostStore";
 import {
   LOCAL_HOST_ID,
   type HostId,
@@ -26,8 +30,10 @@ export interface SidebarHostGroupsProps {
   localWorkspaces: WorkspaceRecord[];
   workspaceItems: Array<{ hostId: HostId; workspace: WorkspaceRecord }>;
   connectingHostId: HostId | null;
+  upgradingHostId?: HostId | null;
   openAddProjectModal: (hostId: HostId) => void;
   onConnectHost: (hostId: HostId, hostName: string) => void;
+  onUpgradeHost?: (hostId: HostId, hostName: string) => void;
   renderProjectBlock: (hostId: HostId, ws: WorkspaceRecord) => ReactNode;
 }
 
@@ -40,8 +46,10 @@ export function SidebarHostGroups({
   localWorkspaces,
   workspaceItems,
   connectingHostId,
+  upgradingHostId = null,
   openAddProjectModal,
   onConnectHost,
+  onUpgradeHost,
   renderProjectBlock,
 }: SidebarHostGroupsProps) {
   const { t } = useI18n();
@@ -104,7 +112,12 @@ export function SidebarHostGroups({
         const st = statuses[host.id] ?? makeDisconnectedHostStatus(host.id);
         const toneMeta = resolveHostPhaseTone(st.phase);
         const isHostOnline = st.phase === "connected";
-        const isHostBusy = connectingHostId === host.id || isHostPhaseBusy(st.phase);
+        const isHostUpgrading = upgradingHostId === host.id;
+        const isHostBusy =
+          connectingHostId === host.id || isHostUpgrading || isHostPhaseBusy(st.phase);
+        const showUpgrade = Boolean(
+          onUpgradeHost && isHostProtocolMismatch(st) && canUpgradeRemoteHost(host, st)
+        );
         const isHostCollapsed = Boolean(collapsedHosts[host.id]);
         const hostWs = workspaceItems
           .filter((item) => item.hostId === host.id)
@@ -153,6 +166,24 @@ export function SidebarHostGroups({
                   >
                     <Plus size={12} strokeWidth={1.5} />
                   </button>
+                ) : showUpgrade ? (
+                  <button
+                    type="button"
+                    className="zf-sidebar-icon-btn"
+                    title={`一键升级「${host.name}」`}
+                    aria-label={`一键升级 ${host.name}`}
+                    disabled={isHostBusy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onUpgradeHost?.(host.id, host.name);
+                    }}
+                  >
+                    {isHostBusy ? (
+                      <RefreshCw size={12} strokeWidth={1.5} className="zf-spin" />
+                    ) : (
+                      <ArrowUpCircle size={12} strokeWidth={1.5} />
+                    )}
+                  </button>
                 ) : (
                   <button
                     type="button"
@@ -181,19 +212,30 @@ export function SidebarHostGroups({
             {!isHostCollapsed &&
               (!isHostOnline ? (
                 <div className="zf-host-group-offline">
-                  <span>{toneMeta.label}</span>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    disabled={isHostBusy}
-                    onClick={() => onConnectHost(host.id, host.name)}
-                  >
-                    {isHostBusy
-                      ? t("host.connecting")
-                      : st.phase === "error"
-                        ? t("host.reconnect")
-                        : t("host.connect")}
-                  </Button>
+                  <span>{showUpgrade ? "协议过旧" : toneMeta.label}</span>
+                  {showUpgrade ? (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={isHostBusy}
+                      onClick={() => onUpgradeHost?.(host.id, host.name)}
+                    >
+                      {isHostUpgrading ? "升级中…" : "一键升级"}
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={isHostBusy}
+                      onClick={() => onConnectHost(host.id, host.name)}
+                    >
+                      {isHostBusy
+                        ? t("host.connecting")
+                        : st.phase === "error"
+                          ? t("host.reconnect")
+                          : t("host.connect")}
+                    </Button>
+                  )}
                 </div>
               ) : hostWs.length === 0 ? (
                 <div className="zf-host-group-empty">

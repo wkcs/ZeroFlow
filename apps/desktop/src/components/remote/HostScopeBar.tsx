@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Copy,
   Laptop,
   Monitor,
@@ -13,9 +14,12 @@ import {
 import { api } from "../../api";
 import {
   LOCAL_HOST_ID,
+  canUpgradeRemoteHost,
   connectHost,
+  isHostProtocolMismatch,
   makeDisconnectedHostStatus,
   reconnectHostNow,
+  upgradeRemoteHost,
   useHostStore,
 } from "../../stores/hostStore";
 import type {
@@ -59,7 +63,15 @@ export function resolveHostPhaseTone(phase: HostConnectionPhase): {
     case "deploying":
     case "attaching":
     case "reconnecting":
-      return { tone: "info", label: phase === "reconnecting" ? "重连中…" : "连接中…" };
+      return {
+        tone: "info",
+        label:
+          phase === "deploying"
+            ? "部署中…"
+            : phase === "reconnecting"
+              ? "重连中…"
+              : "连接中…",
+      };
     case "error":
       return { tone: "err", label: "异常" };
     default:
@@ -115,6 +127,7 @@ export function HostScopeBar({
   const { hosts, statuses, loaded } = useHostStore();
   const [copying, setCopying] = useState(false);
   const [connectingId, setConnectingId] = useState<HostId | null>(null);
+  const [upgradingId, setUpgradingId] = useState<HostId | null>(null);
   const [copyResult, setCopyResult] = useState<CopyConfigResult | null>(null);
 
   // 等待首次清单加载完成后再校验作用域，避免误将受控远端 hostId 提前重置为本机
@@ -143,6 +156,12 @@ export function HostScopeBar({
     : null;
   const isRemoteOnline = Boolean(selectedHost && selectedStatus?.phase === "connected");
   const isRemoteBusy = Boolean(selectedStatus && isHostPhaseBusy(selectedStatus.phase));
+  const showUpgradeSelected = Boolean(
+    selectedHost &&
+      selectedStatus &&
+      isHostProtocolMismatch(selectedStatus) &&
+      canUpgradeRemoteHost(selectedHost, selectedStatus)
+  );
 
   const handleConnectSelected = async () => {
     if (!selectedHost || !selectedStatus) return;
@@ -161,6 +180,19 @@ export function HostScopeBar({
       toast.err(`连接「${selectedHost.name}」失败：${String(e)}`);
     } finally {
       setConnectingId(null);
+    }
+  };
+
+  const handleUpgradeSelected = async () => {
+    if (!selectedHost) return;
+    setUpgradingId(selectedHost.id);
+    try {
+      const res = await upgradeRemoteHost(selectedHost.id, { force: false });
+      toast.ok(`已升级「${selectedHost.name}」至 ${res.remote_version ?? "最新版本"}`);
+    } catch (e) {
+      toast.err(`升级「${selectedHost.name}」失败：${String(e)}`);
+    } finally {
+      setUpgradingId((prev) => (prev === selectedHost.id ? null : prev));
     }
   };
 
@@ -244,7 +276,22 @@ export function HostScopeBar({
         </div>
 
         <div className="zf-host-scope-actions">
-          {selectedHost && !isRemoteOnline && (
+          {selectedHost && !isRemoteOnline && showUpgradeSelected && (
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={isRemoteBusy || upgradingId === selectedHost.id}
+              onClick={() => void handleUpgradeSelected()}
+            >
+              {isRemoteBusy || upgradingId === selectedHost.id ? (
+                <RefreshCw size={13} strokeWidth={1.5} className="zf-spin" />
+              ) : (
+                <ArrowUpCircle size={13} strokeWidth={1.5} />
+              )}
+              {upgradingId === selectedHost.id ? "升级中…" : "一键升级"}
+            </Button>
+          )}
+          {selectedHost && !isRemoteOnline && !showUpgradeSelected && (
             <Button
               variant="secondary"
               size="sm"
@@ -339,11 +386,13 @@ export function RemoteHostOfflineState({
 }) {
   const { hosts, statuses } = useHostStore();
   const [connecting, setConnecting] = useState(false);
+  const [upgrading, setUpgrading] = useState(false);
 
   const host = hosts.find((h) => h.id === hostId);
   const status = statuses[hostId] ?? makeDisconnectedHostStatus(hostId);
-  const busy = connecting || isHostPhaseBusy(status.phase);
+  const busy = connecting || upgrading || isHostPhaseBusy(status.phase);
   const displayName = host?.name ?? hostId;
+  const showUpgrade = isHostProtocolMismatch(status) && canUpgradeRemoteHost(host, status);
 
   const handleConnect = async () => {
     setConnecting(true);
@@ -364,6 +413,18 @@ export function RemoteHostOfflineState({
     }
   };
 
+  const handleUpgrade = async () => {
+    setUpgrading(true);
+    try {
+      const res = await upgradeRemoteHost(hostId, { force: false });
+      toast.ok(`已升级「${displayName}」至 ${res.remote_version ?? "最新版本"}`);
+    } catch (e) {
+      toast.err(`升级「${displayName}」失败：${String(e)}`);
+    } finally {
+      setUpgrading(false);
+    }
+  };
+
   return (
     <EmptyState
       icon={<Server size={18} strokeWidth={1.5} />}
@@ -372,19 +433,35 @@ export function RemoteHostOfflineState({
         status.message && status.message !== "未连接" ? `（${status.message}）` : ""
       }`}
       action={
-        <Button
-          variant="primary"
-          size="sm"
-          disabled={busy}
-          onClick={() => void handleConnect()}
-        >
-          {busy ? (
-            <RefreshCw size={13} strokeWidth={1.5} className="zf-spin" />
-          ) : (
-            <Plug size={13} strokeWidth={1.5} />
-          )}
-          {busy ? "连接中…" : status.phase === "error" ? "重连此主机" : "连接此主机"}
-        </Button>
+        showUpgrade ? (
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={busy}
+            onClick={() => void handleUpgrade()}
+          >
+            {busy ? (
+              <RefreshCw size={13} strokeWidth={1.5} className="zf-spin" />
+            ) : (
+              <ArrowUpCircle size={13} strokeWidth={1.5} />
+            )}
+            {upgrading ? "升级中…" : "一键升级"}
+          </Button>
+        ) : (
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={busy}
+            onClick={() => void handleConnect()}
+          >
+            {busy ? (
+              <RefreshCw size={13} strokeWidth={1.5} className="zf-spin" />
+            ) : (
+              <Plug size={13} strokeWidth={1.5} />
+            )}
+            {busy ? "连接中…" : status.phase === "error" ? "重连此主机" : "连接此主机"}
+          </Button>
+        )
       }
     />
   );

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUpCircle,
   ChevronDown,
   ChevronRight,
   RefreshCw,
@@ -9,9 +10,12 @@ import {
 } from "lucide-react";
 import {
   LOCAL_HOST_ID,
+  canUpgradeRemoteHost,
   dismissConnectionBanner,
+  isHostProtocolMismatch,
   makeDisconnectedHostStatus,
   reconnectHostNow,
+  upgradeRemoteHost,
   useHostStore,
 } from "../../stores/hostStore";
 import { HOST_ERROR_CODES, type HostId } from "../../types";
@@ -57,6 +61,7 @@ export function HostConnectionBanner({
   const { hosts, statuses, connectionBannerDismissed } = useHostStore();
   const [logsExpanded, setLogsExpanded] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const [upgrading, setUpgrading] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [retryAnchorMs, setRetryAnchorMs] = useState(() => Date.now());
 
@@ -107,6 +112,8 @@ export function HostConnectionBanner({
     return null;
   }
 
+  const isProtocolMismatch = isHostProtocolMismatch(status);
+  const canUpgrade = isProtocolMismatch && canUpgradeRemoteHost(host, status);
   const isUnrecoverable = Boolean(
     !status.recoverable ||
       (status.error_code && UNRECOVERABLE_ERROR_CODES.has(status.error_code))
@@ -122,7 +129,7 @@ export function HostConnectionBanner({
 
   const hostName = host?.name ?? hostId;
   const phaseLabel = PHASE_LABELS[phase] ?? phase;
-  const busy = reconnecting || isHostPhaseBusy(phase);
+  const busy = reconnecting || upgrading || isHostPhaseBusy(phase);
   const toneClass =
     phase === "error" || isUnrecoverable
       ? "is-err"
@@ -150,6 +157,18 @@ export function HostConnectionBanner({
       toast.err(`重连「${hostName}」失败：${String(e)}`);
     } finally {
       setReconnecting(false);
+    }
+  };
+
+  const handleUpgrade = async () => {
+    setUpgrading(true);
+    try {
+      const res = await upgradeRemoteHost(hostId, { force: false });
+      toast.ok(`已升级「${hostName}」至 ${res.remote_version ?? "最新版本"}`);
+    } catch (e) {
+      toast.err(`升级「${hostName}」失败：${String(e)}`);
+    } finally {
+      setUpgrading(false);
     }
   };
 
@@ -217,19 +236,34 @@ export function HostConnectionBanner({
             </button>
           )}
 
-          {isUnrecoverable && onOpenRemoteSettings ? (
+          {canUpgrade ? (
+            <Button
+              variant="primary"
+              size="xs"
+              disabled={busy}
+              onClick={() => void handleUpgrade()}
+            >
+              {upgrading ? (
+                <RefreshCw size={12} strokeWidth={1.5} className="zf-spin" />
+              ) : (
+                <ArrowUpCircle size={12} strokeWidth={1.5} />
+              )}
+              {upgrading ? "升级中…" : "一键升级"}
+            </Button>
+          ) : isUnrecoverable && onOpenRemoteSettings ? (
             <Button
               variant="secondary"
               size="xs"
               onClick={onOpenRemoteSettings}
             >
-              <Settings2 size={12} strokeWidth={1.5} /> 前往重新配对
+              <Settings2 size={12} strokeWidth={1.5} />
+              {host?.kind === "paired" ? "前往重新配对" : "主机设置"}
             </Button>
           ) : (
             <Button
               variant="secondary"
               size="xs"
-              disabled={reconnecting}
+              disabled={busy}
               onClick={() => void handleReconnect()}
             >
               <RefreshCw
@@ -241,13 +275,25 @@ export function HostConnectionBanner({
             </Button>
           )}
 
-          {isUnrecoverable && onOpenRemoteSettings && (
+          {canUpgrade && onOpenRemoteSettings && (
+            <Button
+              variant="ghost"
+              size="icon"
+              title="远程与主机设置"
+              aria-label="远程与主机设置"
+              onClick={onOpenRemoteSettings}
+            >
+              <Settings2 size={12} strokeWidth={1.5} />
+            </Button>
+          )}
+
+          {!canUpgrade && isUnrecoverable && onOpenRemoteSettings && (
             <Button
               variant="ghost"
               size="icon"
               title="立即重试连接"
               aria-label="立即重试连接"
-              disabled={reconnecting}
+              disabled={busy}
               onClick={() => void handleReconnect()}
             >
               <RefreshCw

@@ -119,6 +119,8 @@ export function RemoteConnectModal({
       const status = await connectHost(saved.id);
       if (status.phase === "connected") {
         toast.ok(`已连接「${saved.name}」`);
+      } else if (status.phase === "error") {
+        toast.warn(status.message || `「${saved.name}」连接异常`);
       } else {
         toast.info(status.message || `已保存「${saved.name}」，正在连接`);
       }
@@ -149,6 +151,8 @@ export function RemoteConnectModal({
       const status = await connectHost(saved.id);
       if (status.phase === "connected") {
         toast.ok(`已配对并连接「${saved.name}」`);
+      } else if (status.phase === "error") {
+        toast.warn(status.message || `配对主机「${saved.name}」连接异常`);
       } else {
         toast.info(status.message || `已保存配对主机「${saved.name}」，正在连接`);
       }
@@ -166,7 +170,7 @@ export function RemoteConnectModal({
   const probeTone: "ok" | "warn" | "err" = probeResult
     ? !probeResult.reachable
       ? "err"
-      : probeResult.zf_binary
+      : probeResult.zf_binary && probeResult.supports_attach && probeResult.zf_protocol === 2
         ? "ok"
         : "warn"
     : "warn";

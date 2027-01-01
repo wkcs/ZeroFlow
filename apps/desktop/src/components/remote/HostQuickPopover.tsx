@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import {
+  ArrowUpCircle,
   ExternalLink,
   Network,
   Plug,
@@ -14,11 +15,14 @@ import { api } from "../../api";
 import { useI18n } from "../../i18n";
 import {
   LOCAL_HOST_ID,
+  canUpgradeRemoteHost,
   connectHost,
   disconnectHost,
+  isHostProtocolMismatch,
   makeDisconnectedHostStatus,
   reconnectHostNow,
   refreshHostInventory,
+  upgradeRemoteHost,
   useHostStore,
 } from "../../stores/hostStore";
 import type { HostId, HostInfo, HostRecord } from "../../types";
@@ -74,6 +78,7 @@ export function HostQuickPopover({
   const { hosts, statuses, activeForwards, loading } = useHostStore();
   const [open, setOpen] = useState(false);
   const [busyHostId, setBusyHostId] = useState<HostId | null>(null);
+  const [upgradingHostId, setUpgradingHostId] = useState<HostId | null>(null);
   const [stoppingRuleKey, setStoppingRuleKey] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
 
@@ -162,6 +167,20 @@ export function HostQuickPopover({
       toast.err(`断开「${host.name}」失败：${String(e)}`);
     } finally {
       setBusyHostId(null);
+    }
+  };
+
+  const handleHostUpgrade = async (host: HostRecord) => {
+    setBusyHostId(host.id);
+    setUpgradingHostId(host.id);
+    try {
+      const res = await upgradeRemoteHost(host.id, { force: false });
+      toast.ok(`已升级「${host.name}」至 ${res.remote_version ?? "最新版本"}`);
+    } catch (e) {
+      toast.err(`升级「${host.name}」失败：${String(e)}`);
+    } finally {
+      setUpgradingHostId((prev) => (prev === host.id ? null : prev));
+      setBusyHostId((prev) => (prev === host.id ? null : prev));
     }
   };
 
@@ -286,9 +305,11 @@ export function HostQuickPopover({
               const st = statuses[host.id] ?? makeDisconnectedHostStatus(host.id);
               const toneMeta = resolveHostPhaseTone(st.phase);
               const isOnline = st.phase === "connected";
-              const isBusy = busyHostId === host.id || isHostPhaseBusy(st.phase);
+              const isUpgrading = upgradingHostId === host.id;
+              const isBusy = busyHostId === host.id || isUpgrading || isHostPhaseBusy(st.phase);
+              const showUpgrade = isHostProtocolMismatch(st) && canUpgradeRemoteHost(host, st);
               const subtitle =
-                st.phase === "error" && st.message
+                (st.phase === "error" || st.phase === "deploying") && st.message
                   ? st.message
                   : formatHostAddr(host);
 
@@ -327,6 +348,20 @@ export function HostQuickPopover({
                         onClick={() => void handleHostDisconnect(host)}
                       >
                         <Unplug size={13} strokeWidth={1.5} />
+                      </Button>
+                    ) : showUpgrade ? (
+                      <Button
+                        variant="primary"
+                        size="xs"
+                        disabled={isBusy}
+                        onClick={() => void handleHostUpgrade(host)}
+                      >
+                        {isUpgrading ? (
+                          <RefreshCw size={11} strokeWidth={1.5} className="zf-spin" />
+                        ) : (
+                          <ArrowUpCircle size={11} strokeWidth={1.5} />
+                        )}
+                        {isUpgrading ? "升级中…" : "一键升级"}
                       </Button>
                     ) : (
                       <Button

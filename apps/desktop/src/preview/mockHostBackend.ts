@@ -1565,6 +1565,15 @@ export type LocalRpcDelegate = (
   params: Record<string, unknown>
 ) => Promise<unknown>;
 
+const upgradedLegacyHosts = new Set<HostId>();
+
+function isLegacyProtocolMockHost(host: HostRecord): boolean {
+  if (host.kind === "paired") return false;
+  if (upgradedLegacyHosts.has(host.id)) return false;
+  const hay = `${host.id} ${host.name} ${host.ssh_host ?? ""}`.toLowerCase();
+  return host.id === "ssh:staging-api" || hay.includes("legacy");
+}
+
 /** 浏览器预览模式多机模拟后端集合。 */
 export const mockHostBackend = {
   /** 执行统一 `host_rpc`（本机优先处理 `remote_access_*`，其余交由 `localDelegate`）。 */
@@ -1746,6 +1755,39 @@ export const mockHostBackend = {
     }
     const fixture = getOrCreateFixture(host);
     const prev = mockStatuses.get(hostId);
+    if (isLegacyProtocolMockHost(host)) {
+      const errMessage = `${HOST_ERROR_CODES.PROTOCOL_MISMATCH}: 远端 zf（version=0.1.0, protocol=1, supports_attach=false）不支持常驻附着协议 v2，请点击「一键升级」更新远端 zf`;
+      const mismatchSnapshot: HostStatusSnapshot = {
+        host_id: hostId,
+        phase: "error",
+        message: errMessage,
+        error_code: HOST_ERROR_CODES.PROTOCOL_MISMATCH,
+        recoverable: false,
+        attempt: 0,
+        next_retry_ms: null,
+        detected_os: fixture.hostInfo.os,
+        detected_arch: fixture.hostInfo.arch,
+        checked_paths: [host.remote_binary_path ?? "/home/deploy/.zeroflow-server/bin/zf"],
+        expected_local_binary_path: "~/.zeroflow/remote-bins/zf-linux-x86_64",
+        remote_binary_used: host.remote_binary_path ?? "/home/deploy/.zeroflow-server/bin/zf",
+        remote_has_cargo: true,
+        remote_has_curl: true,
+        can_auto_install_rust: false,
+        upgrade_available: true,
+        remote_protocol: 1,
+        remote_version: "0.1.0",
+        host_info: null,
+        daemon_status: null,
+        logs: [
+          ...(prev?.logs ?? []),
+          `[Probe] 发现远端 zf：/home/deploy/.zeroflow-server/bin/zf（version=0.1.0, protocol=1, attach=false）`,
+          `[ERROR] ${errMessage}`,
+        ],
+        updated_at: nowIso(),
+      };
+      broadcastStatus(mismatchSnapshot);
+      return mismatchSnapshot;
+    }
     const snapshot: HostStatusSnapshot = {
       host_id: hostId,
       phase: "connected",
@@ -1793,51 +1835,82 @@ export const mockHostBackend = {
     mockHostBackend.hostsConnect(hostId),
 
   /** 模拟探测 SSH / WSL 主机环境。 */
-  hostsTestConnection: async (input: HostConfigInput): Promise<RemoteProbeResult> => ({
-    reachable: true,
-    os: "linux",
-    arch: "x86_64",
-    hostname: input.name,
-    username: input.ssh_user ?? input.wsl_user ?? "developer",
-    home_dir: "/home/developer",
-    zf_binary: input.remote_binary_path ?? "/home/developer/.zeroflow-server/bin/zf",
-    zf_version: "0.1.0",
-    zf_protocol: 2,
-    zf_build_id: "preview-build",
-    supports_attach: true,
-    daemon_running: true,
-    daemon_pid: 18422,
-    has_prev_backup: true,
-    local_deploy_candidate: null,
-    message: `预览模式：模拟探测 ${input.name} 成功`,
-    logs: [`[Probe] ${input.name} 可达（linux/x86_64）`],
-  }),
+  hostsTestConnection: async (input: HostConfigInput): Promise<RemoteProbeResult> => {
+    const hay = `${input.id ?? ""} ${input.name} ${input.ssh_host ?? ""}`.toLowerCase();
+    const isLegacy =
+      input.kind !== "paired" &&
+      !upgradedLegacyHosts.has(input.id ?? "") &&
+      (hay.includes("staging-api") || hay.includes("legacy"));
+    return {
+      reachable: true,
+      os: "linux",
+      arch: "x86_64",
+      hostname: input.name,
+      username: input.ssh_user ?? input.wsl_user ?? "developer",
+      home_dir: "/home/developer",
+      zf_binary: input.remote_binary_path ?? "/home/developer/.zeroflow-server/bin/zf",
+      zf_version: isLegacy ? "0.1.0" : "0.4.0",
+      zf_protocol: isLegacy ? 1 : 2,
+      zf_build_id: "preview-build",
+      supports_attach: !isLegacy,
+      daemon_running: !isLegacy,
+      daemon_pid: isLegacy ? null : 18422,
+      has_prev_backup: !isLegacy,
+      local_deploy_candidate: null,
+      message: isLegacy
+        ? "连接成功：检测到旧版远端 zf（version=0.1.0，protocol=1），建议升级至协议 v2"
+        : `预览模式：模拟探测 ${input.name} 成功`,
+      logs: [`[Probe] ${input.name} 可达（linux/x86_64）`],
+    };
+  },
 
-  /** 模拟原子升级远端 `zf` 二进制。 */
+  /** 模拟原子升级远端 `zf` 二进制（同时支持在线小版本升级与离线 PROTOCOL_MISMATCH 升级恢复）。 */
   hostsUpgradeRemote: async (
     hostId: HostId,
     _localBin?: string | null,
     _force = false
   ): Promise<RemoteUpgradeResult> => {
-    const { host, fixture } = assertConnectedRemote(hostId);
-    fixture.hostInfo.zf_version = "0.1.0";
-    fixture.daemonStatus.version = "0.1.0";
+    const host = mockHosts.find((h) => h.id === hostId);
+    if (!host) {
+      throw new Error(`${HOST_ERROR_CODES.HOST_OFFLINE}: 未找到远程主机 \`${hostId}\``);
+    }
+    if (host.kind === "paired") {
+      throw new Error(
+        `主机 \`${host.name}\`（paired）不支持经由远程传输直接替换二进制，请在被控端本机升级`
+      );
+    }
+    upgradedLegacyHosts.add(hostId);
+    const fixture = getOrCreateFixture(host);
+    fixture.hostInfo.zf_version = "0.4.0";
+    fixture.daemonStatus.version = "0.4.0";
+    fixture.daemonStatus.protocol = 2;
+    fixture.daemonStatus.running = true;
     fixture.daemonStatus.has_prev_backup = true;
-    const prev = mockStatuses.get(hostId)!;
+    const prev = mockStatuses.get(hostId) ?? disconnectedSnapshot(hostId);
+    const deployedPath = host.remote_binary_path ?? "/home/ubuntu/.zeroflow-server/bin/zf";
     broadcastStatus({
       ...prev,
+      phase: "connected",
+      message: `已连接 ${fixture.hostInfo.hostname}`,
+      error_code: null,
+      recoverable: true,
+      attempt: 0,
+      next_retry_ms: null,
+      remote_binary_used: deployedPath,
       upgrade_available: false,
-      remote_version: "0.1.0",
+      remote_protocol: 2,
+      remote_version: "0.4.0",
       host_info: { ...fixture.hostInfo },
       daemon_status: { ...fixture.daemonStatus },
-      logs: [...prev.logs, `[Upgrade] 已原子升级至 0.1.0`],
+      logs: [...prev.logs, `[Upgrade] 已原子升级至 0.4.0（protocol=2）并完成握手`],
       updated_at: nowIso(),
     });
+    host.last_connected_at = nowIso();
     return {
       ok: true,
       host_id: host.id,
-      deployed_path: host.remote_binary_path ?? "/home/ubuntu/.zeroflow-server/bin/zf",
-      remote_version: "0.1.0",
+      deployed_path: deployedPath,
+      remote_version: "0.4.0",
       remote_protocol: 2,
       daemon_status: { ...fixture.daemonStatus },
       rolled_back: false,

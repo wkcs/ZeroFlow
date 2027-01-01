@@ -15,13 +15,14 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use zf_workbench::protocol::PROTOCOL_VERSION;
 
 use crate::discovery::discover_wsl_distros;
 use crate::model::{HostKind, HostRecord};
 pub use crate::ssh_wsl::validate_remote_binary_path;
 use crate::ssh_wsl::{
     build_remote_shell_command, build_remote_shell_command_compressed, posix_shell_quote,
-    probe_remote,
+    probe_remote, ProbeOutcome,
 };
 
 /// 部署/编译进度实时日志回调。
@@ -38,38 +39,66 @@ pub fn expected_local_binary_path(data_dir: &Path, os: &str, arch: &str) -> Path
         .join(format!("zf-{os}-{arch}{ext}"))
 }
 
-/// 在本机查找可供自动推送到远端主机的预编译 `zf` 二进制。
-pub fn find_local_server_binary(
+/// 本机可推送到远端的预编译 `zf` 候选文件及其来源属性。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBinaryCandidate {
+    pub path: PathBuf,
+    /// 是否由用户在主机配置中显式指定（`host.local_server_binary`）；显式路径若不兼容必须直接报错。
+    pub explicit: bool,
+    /// 是否来自本机自动缓存目录 `data_dir/remote-bins/`；若远端校验不满足当前协议 v2，可自动清理并回退后续部署源。
+    pub is_auto_cache: bool,
+}
+
+/// 判断远端探活结果中的 `zf` 二进制是否完整支持当前常驻附着协议（`protocol == PROTOCOL_VERSION && supports_attach`）。
+pub fn is_probe_protocol_compatible(probe: &ProbeOutcome) -> bool {
+    probe.zf_binary.is_some()
+        && probe.supports_attach
+        && probe.zf_protocol == Some(PROTOCOL_VERSION)
+}
+
+/// 按优先级枚举本机可供推送到远端主机的所有预编译 `zf` 候选二进制（已按路径去重）。
+pub fn find_local_server_binary_candidates(
     host: &HostRecord,
     data_dir: &Path,
     os: &str,
     arch: &str,
-) -> Option<PathBuf> {
+) -> Vec<LocalBinaryCandidate> {
+    let mut out: Vec<LocalBinaryCandidate> = Vec::new();
+    let mut push_unique = |path: PathBuf, explicit: bool, is_auto_cache: bool| {
+        if !path.is_file() {
+            return;
+        }
+        if out.iter().any(|c| c.path == path) {
+            return;
+        }
+        out.push(LocalBinaryCandidate {
+            path,
+            explicit,
+            is_auto_cache,
+        });
+    };
+
     if let Some(explicit) = host
         .local_server_binary
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
+        push_unique(PathBuf::from(explicit), true, false);
     }
 
     let cached = expected_local_binary_path(data_dir, os, arch);
-    if cached.is_file() {
-        return Some(cached);
-    }
+    push_unique(cached, false, true);
 
     // 发行包同级 remote-bins/zf-<os>-<arch>
     let ext = if os == "windows" { ".exe" } else { "" };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let bundled = dir.join("remote-bins").join(format!("zf-{os}-{arch}{ext}"));
-            if bundled.is_file() {
-                return Some(bundled);
-            }
+            push_unique(
+                dir.join("remote-bins").join(format!("zf-{os}-{arch}{ext}")),
+                false,
+                false,
+            );
         }
     }
 
@@ -78,10 +107,7 @@ pub fn find_local_server_binary(
         let bin_name = if cfg!(windows) { "zf.exe" } else { "zf" };
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let sib = dir.join(bin_name);
-                if sib.is_file() {
-                    return Some(sib);
-                }
+                push_unique(dir.join(bin_name), false, false);
             }
         }
     }
@@ -98,15 +124,29 @@ pub fn find_local_server_binary(
     if let Some(repo) = manifest_dir.parent().and_then(|p| p.parent()) {
         for triple in rust_triples {
             for profile in ["release", "debug"] {
-                let candidate = repo.join("target").join(triple).join(profile).join("zf");
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+                push_unique(
+                    repo.join("target").join(triple).join(profile).join("zf"),
+                    false,
+                    false,
+                );
             }
         }
     }
 
-    None
+    out
+}
+
+/// 在本机查找可供自动推送到远端主机的首选预编译 `zf` 二进制。
+pub fn find_local_server_binary(
+    host: &HostRecord,
+    data_dir: &Path,
+    os: &str,
+    arch: &str,
+) -> Option<PathBuf> {
+    find_local_server_binary_candidates(host, data_dir, os, arch)
+        .into_iter()
+        .next()
+        .map(|c| c.path)
 }
 
 /// 自动定位本机 ZeroFlow 与同级 ZeroPluginFW 源码根目录（完整支持 git worktree 场景）。
@@ -348,9 +388,14 @@ fn verify_and_atomic_swap_block(remote_binary_path: Option<&str>) -> String {
     format!(
         r#"chmod -- 700 "$TMP"
 INFO=$("$TMP" serve --info 2>&1) || {{ echo "新二进制执行 serve --info 失败：$INFO" >&2; exit 1; }}
-case "$INFO" in
-  *'"protocol"'*) ;;
-  *) echo "新二进制 serve --info 缺少 protocol 字段：$INFO" >&2; exit 1 ;;
+INFO_COMPACT=$(printf '%s' "$INFO" | tr -d ' \t\r\n')
+case "$INFO_COMPACT" in
+  *'"protocol":{PROTOCOL_VERSION},'*|*'"protocol":{PROTOCOL_VERSION}}}') ;;
+  *) echo "PROTOCOL_MISMATCH: 新二进制协议版本不兼容（期望 v{PROTOCOL_VERSION}，serve --info: $INFO）" >&2; exit 1 ;;
+esac
+case "$INFO_COMPACT" in
+  *'"supports_attach":true,'*|*'"supports_attach":true}}') ;;
+  *) echo "PROTOCOL_MISMATCH: 新二进制不支持常驻附着协议 v{PROTOCOL_VERSION}（serve --info: $INFO）" >&2; exit 1 ;;
 esac
 {prev_line}
 if [ -f "$BIN" ]; then
@@ -1082,16 +1127,21 @@ pub async fn try_build_via_local_wsl_for_linux_ssh(
         if wsl_probe.os != target_os || wsl_probe.arch != target_arch {
             continue;
         }
-        // 若 WSL 里已经编译好兼容的 zf，直接回传缓存即可
-        if let Some(existing_bin) = wsl_probe.zf_binary {
+        // 仅当 WSL 里已有满足当前常驻附着协议 v2 的同架构 zf 时才直接回传缓存，
+        // 避免误把 WSL 中旧版 v1 二进制推送到 SSH 主机。
+        if let Some(existing_bin) = wsl_probe
+            .zf_binary
+            .as_deref()
+            .filter(|_| is_probe_protocol_compatible(&wsl_probe))
+        {
             log(format!(
-                "[AutoInstall] 发现本机 WSL ({}) 已有同架构 zf ({existing_bin})，正在缓存并准备上传至 SSH 主机…",
+                "[AutoInstall] 发现本机 WSL ({}) 已有兼容协议 v{PROTOCOL_VERSION} 的同架构 zf ({existing_bin})，正在缓存并准备上传至 SSH 主机…",
                 distro.name
             ));
             if let Some(cached) = pull_binary_to_local_cache(
                 &wsl_host,
                 data_dir,
-                &existing_bin,
+                existing_bin,
                 target_os,
                 target_arch,
                 log,
@@ -1258,6 +1308,94 @@ mod tests {
     }
 
     #[test]
+    fn atomic_upgrade_script_enforces_protocol_v2_and_supports_attach() {
+        let script = build_atomic_upgrade_script();
+        assert!(
+            script.contains("\"protocol\":2,") && script.contains("\"protocol\":2}"),
+            "升级脚本必须严格校验 protocol == 2（且拒绝 20 等前缀误判）"
+        );
+        assert!(
+            script.contains("\"supports_attach\":true,")
+                && script.contains("\"supports_attach\":true}"),
+            "升级脚本必须严格校验 supports_attach == true，拦截旧版 v1 二进制误覆写"
+        );
+        assert!(
+            script.contains("PROTOCOL_MISMATCH"),
+            "新二进制不满足协议 v2 时必须输出结构化 PROTOCOL_MISMATCH 错误，便于清理过期本机缓存"
+        );
+    }
+
+    #[test]
+    fn find_local_server_binary_candidates_marks_explicit_and_auto_cache_distinctly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_bin = expected_local_binary_path(dir.path(), "plan9", "riscv64");
+        fs::create_dir_all(cache_bin.parent().unwrap()).unwrap();
+        fs::write(&cache_bin, b"cached-zf").unwrap();
+
+        let explicit_bin = dir.path().join("custom-zf");
+        fs::write(&explicit_bin, b"explicit-zf").unwrap();
+
+        let mut host = HostRecord::sample_ssh("prod", "10.0.0.5");
+        host.local_server_binary = Some(explicit_bin.display().to_string());
+
+        let cands = find_local_server_binary_candidates(&host, dir.path(), "plan9", "riscv64");
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0].path, explicit_bin);
+        assert!(cands[0].explicit);
+        assert!(!cands[0].is_auto_cache);
+        assert_eq!(cands[1].path, cache_bin);
+        assert!(!cands[1].explicit);
+        assert!(cands[1].is_auto_cache);
+    }
+
+    #[test]
+    fn probe_protocol_compatibility_requires_v2_and_supports_attach() {
+        let make_probe = |bin: Option<&str>, protocol: Option<u32>, attach: bool| ProbeOutcome {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            hostname: "dev".into(),
+            username: "ubuntu".into(),
+            home_dir: "/home/ubuntu".into(),
+            zf_binary: bin.map(ToString::to_string),
+            zf_version: Some("0.1.0".into()),
+            zf_protocol: protocol,
+            zf_build_id: None,
+            supports_attach: attach,
+            daemon_running: false,
+            daemon_pid: None,
+            binary_path: None,
+            has_prev_backup: false,
+            has_cargo: true,
+            has_tar: true,
+            has_curl: true,
+            has_cc: true,
+            checked_paths: Vec::new(),
+            raw_logs: Vec::new(),
+        };
+
+        assert!(is_probe_protocol_compatible(&make_probe(
+            Some("/home/ubuntu/.zeroflow-server/bin/zf"),
+            Some(PROTOCOL_VERSION),
+            true
+        )));
+        assert!(!is_probe_protocol_compatible(&make_probe(
+            Some("/home/ubuntu/.zeroflow-server/bin/zf"),
+            Some(1),
+            false
+        )));
+        assert!(!is_probe_protocol_compatible(&make_probe(
+            Some("/home/ubuntu/.zeroflow-server/bin/zf"),
+            Some(PROTOCOL_VERSION),
+            false
+        )));
+        assert!(!is_probe_protocol_compatible(&make_probe(
+            None,
+            Some(PROTOCOL_VERSION),
+            true
+        )));
+    }
+
+    #[test]
     fn rollback_script_verifies_prev_before_swap() {
         let script = build_rollback_script();
         let check_exists_idx = script.find("[ ! -f \"$PREV\" ]").unwrap();
@@ -1334,9 +1472,9 @@ mod tests {
         let v2_script = "#!/bin/sh\necho '{\"protocol\":2,\"version\":\"2.0.0\",\"supports_attach\":true}'\n";
         let bad_script = "#!/bin/sh\necho 'corrupted' >&2\nexit 1\n";
 
-        // 1. 首次安装 v1
+        // 0. 尝试用不兼容的旧版 v1 二进制执行升级必须被拦截并输出 PROTOCOL_MISMATCH
         let upgrade_script = build_atomic_upgrade_script();
-        let mut child = StdCommand::new("sh")
+        let mut v1_child = StdCommand::new("sh")
             .args(["-c", &upgrade_script])
             .env("HOME", fake_home.path())
             .stdin(Stdio::piped())
@@ -1344,13 +1482,21 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(v1_script.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "首次安装失败: {}", String::from_utf8_lossy(&out.stderr));
+        v1_child.stdin.take().unwrap().write_all(v1_script.as_bytes()).unwrap();
+        let v1_out = v1_child.wait_with_output().unwrap();
+        assert!(!v1_out.status.success(), "旧版 v1 二进制必须被升级校验拒绝");
+        assert!(
+            String::from_utf8_lossy(&v1_out.stderr).contains("PROTOCOL_MISMATCH"),
+            "拒绝旧版二进制时应包含 PROTOCOL_MISMATCH"
+        );
+        assert!(!bin_path.exists());
+
+        // 1. 预置存量旧版 v1 二进制于远端路径
+        fs::write(&bin_path, v1_script).unwrap();
         assert!(bin_path.is_file());
         assert!(!prev_path.exists());
 
-        // 2. 损坏包升级应失败且不破坏 v1，也不产生残留 zf.new.*
+        // 2. 损坏包升级应失败且不破坏存量 v1，也不产生残留 zf.new.*
         let mut bad_child = StdCommand::new("sh")
             .args(["-c", &upgrade_script])
             .env("HOME", fake_home.path())

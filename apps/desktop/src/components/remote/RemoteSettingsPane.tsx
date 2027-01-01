@@ -25,16 +25,19 @@ import {
 import { api } from "../../api";
 import {
   LOCAL_HOST_ID,
+  canUpgradeRemoteHost,
   connectHost,
   disconnectHost,
+  isConfirmActiveFlowsError,
+  isHostProtocolMismatch,
   makeDisconnectedHostStatus,
   reconnectHostNow,
   refreshHostInventory,
   subscribeHostEvent,
+  upgradeRemoteHost,
   useHostStore,
 } from "../../stores/hostStore";
 import {
-  HOST_ERROR_CODES,
   type AccessScope,
   type DaemonLogsDto,
   type DaemonStatusDto,
@@ -249,11 +252,6 @@ export function validateListenPort(raw: string): { ok: true; port: number } | { 
   return { ok: true, port: parsed };
 }
 
-function isConfirmActiveFlowsError(err: unknown): boolean {
-  const msg = String(err);
-  return msg.includes(HOST_ERROR_CODES.CONFIRM_ACTIVE_FLOWS);
-}
-
 /**
  * 「设置 → 远程与主机」双卡片管理中心：
  * - 卡片 1：远程主机管理（SSH / WSL / 配对电脑添加、连接、升级回滚、Daemon 状态与日志、自动发现导入）；
@@ -266,6 +264,7 @@ export function RemoteSettingsPane() {
   // 卡片 1：主机列表筛选与操作态
   const [searchQuery, setSearchQuery] = useState("");
   const [busyHostId, setBusyHostId] = useState<HostId | null>(null);
+  const [upgradingHostId, setUpgradingHostId] = useState<HostId | null>(null);
   const [discoveryOpen, setDiscoveryOpen] = useState(false);
 
   // 添加/编辑 SSH/WSL 主机弹窗
@@ -581,11 +580,11 @@ export function RemoteSettingsPane() {
       });
       await refreshHostInventory();
       const st = await connectHost(saved.id);
-      toast.ok(
-        st.phase === "connected"
-          ? `已导入并连接「${saved.name}」`
-          : `已导入「${saved.name}」，当前状态：${st.message}`
-      );
+      if (st.phase === "connected") {
+        toast.ok(`已导入并连接「${saved.name}」`);
+      } else {
+        toast.warn(`已导入「${saved.name}」：${st.message}`);
+      }
     } catch (e) {
       toast.err(`导入「${item.alias}」失败：${String(e)}`);
     } finally {
@@ -604,11 +603,11 @@ export function RemoteSettingsPane() {
       });
       await refreshHostInventory();
       const st = await connectHost(saved.id);
-      toast.ok(
-        st.phase === "connected"
-          ? `已导入并连接 WSL「${saved.name}」`
-          : `已导入 WSL「${saved.name}」，当前状态：${st.message}`
-      );
+      if (st.phase === "connected") {
+        toast.ok(`已导入并连接 WSL「${saved.name}」`);
+      } else {
+        toast.warn(`已导入 WSL「${saved.name}」：${st.message}`);
+      }
     } catch (e) {
       toast.err(`导入 WSL「${distro.name}」失败：${String(e)}`);
     } finally {
@@ -698,9 +697,9 @@ export function RemoteSettingsPane() {
 
   const handleUpgradeHost = async (host: HostRecord, force = false) => {
     setBusyHostId(host.id);
+    setUpgradingHostId(host.id);
     try {
-      const res = await api.hosts.upgradeRemote(host.id, { force });
-      await refreshHostInventory();
+      const res = await upgradeRemoteHost(host.id, { force });
       toast.ok(
         `已升级「${host.name}」至 ${res.remote_version ?? "最新版本"}${
           res.rolled_back ? "（异常后已自动回滚）" : ""
@@ -713,7 +712,8 @@ export function RemoteSettingsPane() {
         toast.err(`升级「${host.name}」失败：${String(e)}`);
       }
     } finally {
-      setBusyHostId(null);
+      setUpgradingHostId((prev) => (prev === host.id ? null : prev));
+      setBusyHostId((prev) => (prev === host.id ? null : prev));
     }
   };
 
@@ -1014,7 +1014,11 @@ export function RemoteSettingsPane() {
                 const st = statuses[host.id] ?? makeDisconnectedHostStatus(host.id);
                 const toneMeta = resolveHostPhaseTone(st.phase);
                 const isOnline = st.phase === "connected";
-                const isBusy = busyHostId === host.id || isHostPhaseBusy(st.phase);
+                const isProtocolMismatch = isHostProtocolMismatch(st);
+                const canUpgrade = canUpgradeRemoteHost(host, st);
+                const isUpgrading = upgradingHostId === host.id;
+                const isBusy =
+                  busyHostId === host.id || isUpgrading || isHostPhaseBusy(st.phase);
                 const info = st.host_info;
                 const metaParts: string[] = [formatHostSubtitle(host)];
                 if (isOnline && info) {
@@ -1025,6 +1029,7 @@ export function RemoteSettingsPane() {
                 }
                 const canRollback =
                   isOnline && host.kind !== "paired" && Boolean(st.daemon_status?.has_prev_backup);
+                const showProtocolUpgradeAction = isProtocolMismatch && canUpgrade;
 
                 return (
                   <ListItem
@@ -1040,7 +1045,7 @@ export function RemoteSettingsPane() {
                         <Badge variant="neutral">{formatHostKindLabel(host.kind)}</Badge>
                         {((st.remote_protocol != null &&
                           st.remote_protocol !== LOCAL_PROTOCOL_VERSION) ||
-                          st.error_code === HOST_ERROR_CODES.PROTOCOL_MISMATCH) && (
+                          isProtocolMismatch) && (
                           <Badge
                             variant="warn"
                             title={`远端协议 v${st.remote_protocol ?? "?"}，当前客户端期望 v${LOCAL_PROTOCOL_VERSION}`}
@@ -1050,7 +1055,7 @@ export function RemoteSettingsPane() {
                             </span>
                           </Badge>
                         )}
-                        {st.upgrade_available && isOnline && host.kind !== "paired" && (
+                        {canUpgrade && isOnline && (
                           <button
                             type="button"
                             className="zf-remote-upgrade-chip"
@@ -1060,8 +1065,12 @@ export function RemoteSettingsPane() {
                               void handleUpgradeHost(host, false);
                             }}
                           >
-                            <ArrowUpCircle size={12} strokeWidth={1.5} />
-                            <span>可升级 · 一键升级</span>
+                            {isUpgrading ? (
+                              <RefreshCw size={12} strokeWidth={1.5} className="zf-spin" />
+                            ) : (
+                              <ArrowUpCircle size={12} strokeWidth={1.5} />
+                            )}
+                            <span>{isUpgrading ? "升级中…" : "可升级 · 一键升级"}</span>
                           </button>
                         )}
                       </span>
@@ -1072,10 +1081,27 @@ export function RemoteSettingsPane() {
                     tags={
                       st.phase === "error" && st.message ? (
                         <span className="zf-remote-item-error">{st.message}</span>
+                      ) : st.phase === "deploying" && st.message ? (
+                        <span className="zf-remote-muted-line">{st.message}</span>
                       ) : undefined
                     }
                     trailing={
                       <div className="zf-remote-item-actions">
+                        {showProtocolUpgradeAction && (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={isBusy}
+                            onClick={() => void handleUpgradeHost(host, false)}
+                          >
+                            {isUpgrading ? (
+                              <RefreshCw size={13} strokeWidth={1.5} className="zf-spin" />
+                            ) : (
+                              <ArrowUpCircle size={13} strokeWidth={1.5} />
+                            )}
+                            {isUpgrading ? "升级中…" : "一键升级"}
+                          </Button>
+                        )}
                         {canRollback && (
                           <Button
                             variant="ghost"
@@ -1087,16 +1113,17 @@ export function RemoteSettingsPane() {
                             回滚
                           </Button>
                         )}
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={!isOnline}
-                          title={isOnline ? "查看守护进程状态与尾部日志" : "请先连接主机后再查看状态与日志"}
-                          onClick={() => openDaemonModal(host)}
-                        >
-                          <Activity size={13} strokeWidth={1.5} />
-                          状态与日志
-                        </Button>
+                        {isOnline && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            title="查看守护进程状态与尾部日志"
+                            onClick={() => openDaemonModal(host)}
+                          >
+                            <Activity size={13} strokeWidth={1.5} />
+                            状态与日志
+                          </Button>
+                        )}
                         {host.kind !== "paired" && (
                           <Button
                             variant="ghost"
@@ -1110,7 +1137,7 @@ export function RemoteSettingsPane() {
                           </Button>
                         )}
                         <Button
-                          variant={isOnline ? "secondary" : "primary"}
+                          variant={isOnline || showProtocolUpgradeAction ? "secondary" : "primary"}
                           size="sm"
                           disabled={isBusy}
                           onClick={() => void handleToggleHostConnection(host)}
@@ -1123,7 +1150,9 @@ export function RemoteSettingsPane() {
                             <Plug size={13} strokeWidth={1.5} />
                           )}
                           {isBusy
-                            ? "处理中…"
+                            ? isUpgrading
+                              ? "升级中…"
+                              : "处理中…"
                             : isOnline
                               ? "断开"
                               : st.phase === "error"
@@ -1716,13 +1745,30 @@ export function RemoteSettingsPane() {
               {probeError}
             </NoticeBanner>
           )}
-          {probeResult && probeResult.reachable && (
-            <NoticeBanner tone="ok" icon={<Check size={14} strokeWidth={1.5} />}>
-              探测成功：{probeResult.os ?? "-"}/{probeResult.arch ?? "-"} ·{" "}
-              {probeResult.zf_version ? `zf v${probeResult.zf_version}` : "尚未安装 zf"}
-              {probeResult.daemon_running ? " · Daemon 运行中" : ""}
-            </NoticeBanner>
-          )}
+          {probeResult && probeResult.reachable && (() => {
+            const legacyRemote = Boolean(
+              probeResult.zf_binary &&
+                (!probeResult.supports_attach ||
+                  probeResult.zf_protocol !== LOCAL_PROTOCOL_VERSION)
+            );
+            return (
+              <NoticeBanner
+                tone={legacyRemote ? "warn" : "ok"}
+                icon={
+                  legacyRemote ? (
+                    <AlertTriangle size={14} strokeWidth={1.5} />
+                  ) : (
+                    <Check size={14} strokeWidth={1.5} />
+                  )
+                }
+              >
+                {probeResult.message ||
+                  `探测成功：${probeResult.os ?? "-"}/${probeResult.arch ?? "-"} · ${
+                    probeResult.zf_version ? `zf v${probeResult.zf_version}` : "尚未安装 zf"
+                  }${probeResult.daemon_running ? " · Daemon 运行中" : ""}`}
+              </NoticeBanner>
+            );
+          })()}
         </div>
       </Modal>
 
