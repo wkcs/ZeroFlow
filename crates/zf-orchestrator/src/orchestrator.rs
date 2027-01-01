@@ -63,9 +63,9 @@ use crate::runtime_v3_bridge::{
 use crate::session_binding::{
     apply_commit_session_turn_with_meta, apply_invalidate_runtime_handle,
     apply_mark_divider_written, apply_prune_handles_on_revert, infer_legacy_handle_for_scope,
-    reconcile_flow_permission_mode_on_switch, resolve_session_launch_v2,
-    sanitize_cross_runtime_options, CommitSessionMeta, HandoffStrategy, SessionLaunchDecision,
-    SessionLaunchOptions,
+    preview_narrowed_permission_mode_on_switch, reconcile_flow_permission_mode_on_switch,
+    resolve_session_launch_v2, sanitize_cross_runtime_options, CommitSessionMeta, HandoffStrategy,
+    SessionLaunchDecision, SessionLaunchOptions,
 };
 use crate::session_handoff::{
     build_handoff_payload, compute_gap_summary, is_runtime_switch_item, is_session_boundary_item,
@@ -390,6 +390,8 @@ struct ExecutionTarget<'a> {
     trace_transcript_id: Option<i64>,
     /// 本轮若已写入跨运行时切换分割线，记录其 ID 供零副作用降级时原地更新元数据（避免重复堆叠分割线）。
     switch_divider_item_id: Option<i64>,
+    /// 本轮局部权限模式覆盖：`None` 沿用 `flows.permission_mode`；`Some(v)` 覆盖本轮（含 `Some(None)` fail-closed）。
+    permission_mode_override: Option<Option<String>>,
 }
 
 /// 单次会话启动决策与装配结果。
@@ -2427,32 +2429,33 @@ impl OrchestratorService {
     }
 
     /// 当目标运行时相对当前绑定发生切换时，清洗未显式指定的模型与不支持的推理强度。
-    fn sanitize_runtime_options_for_switch(
+    /// 返回本轮局部权限模式覆盖：`None` 表示未切换（沿用持久化值）；`Some(v)` 仅对 `_orchestrator`
+    /// 持久化回写 `flows.permission_mode`，且任何错误均 fail-closed 返回 `Some(None)`。
+    pub(crate) fn sanitize_runtime_options_for_switch(
         &self,
         flow_id: &str,
         scope_key: &str,
         eff: &mut EffectiveNodeConfig,
         explicit_model_override: Option<&str>,
-    ) {
+    ) -> Option<Option<String>> {
         let store = self.engine.store();
         let prev_active_rt = store
             .get_session_runtime_binding(flow_id, scope_key)
             .ok()
             .flatten()
             .and_then(|b| b.active_runtime_id);
-        let switched_runtime = prev_active_rt
-            .as_deref()
-            .is_some_and(|active_rt| active_rt != eff.runtime);
-        if switched_runtime {
-            // 跨运行时切换时通过 select_narrowest_permission_mode 收敛并持久化回写 flows.permission_mode，绝不放宽权限
-            let _ = reconcile_flow_permission_mode_on_switch(
-                store,
-                flow_id,
-                prev_active_rt.as_deref(),
-                &eff.runtime,
-                None,
-            );
-        }
+        let switched_runtime = prev_active_rt.as_deref().is_some_and(|rt| rt != eff.runtime);
+        let permission_mode_override = if switched_runtime {
+            let narrowed = if scope_key == "_orchestrator" {
+                reconcile_flow_permission_mode_on_switch(store, flow_id, prev_active_rt.as_deref(), &eff.runtime, None)
+            } else {
+                // 单节点作用域切换仅计算本轮局部收敛权限，绝不覆盖全局 flows.permission_mode
+                preview_narrowed_permission_mode_on_switch(store, flow_id, prev_active_rt.as_deref(), None, &eff.runtime, None)
+            };
+            Some(narrowed.unwrap_or(None))
+        } else {
+            None
+        };
         let rt_cfg = store.get_runtime_config(&eff.runtime).ok().flatten();
         let adapter_id = rt_cfg
             .as_ref()
@@ -2475,6 +2478,7 @@ impl OrchestratorService {
         );
         eff.model = clean_model;
         eff.reasoning_effort = clean_effort;
+        permission_mode_override
     }
 
     /// 统一会话启动决策入口（四分支混合自适应状态机）：
@@ -3438,7 +3442,7 @@ impl OrchestratorService {
                 &rt_id,
                 None,
             )
-            .unwrap_or_else(|_| flow.permission_mode.clone())
+            .unwrap_or(None)
         } else {
             flow.permission_mode.clone()
         };
@@ -4227,7 +4231,7 @@ impl OrchestratorService {
             cancel_rx,
             |ev| {
                 interaction_bridge.handle_event(ev);
-                let _ = self.subagent_tracker.handle_event_with_context(&sub_ctx, ev);
+                let _ = self.subagent_tracker.handle_event_with_context(&sub_ctx, &turn_guard.turn_id, ev);
                 match ev {
                     AgentEvent::CapabilityDegraded(reason) => {
                         acc.push_system_note(
@@ -4285,6 +4289,7 @@ impl OrchestratorService {
             orphan_err,
             on_delta.as_ref(),
         );
+        acc.finalize_orphaned_subagents(orphan_status);
         turn_guard.finalize(should_evict).await;
 
         // 若 Runtime 仅在 TurnCompleted 携带最终正文而未流式发送 TextDelta，则补入时间轴末尾
@@ -4706,7 +4711,8 @@ impl OrchestratorService {
             model_override,
             effort_override,
         )?;
-        self.sanitize_runtime_options_for_switch(flow_id, "_orchestrator", &mut orch_eff, model_override);
+        let orch_perm_override =
+            self.sanitize_runtime_options_for_switch(flow_id, "_orchestrator", &mut orch_eff, model_override);
         let orch_rt = orch_eff.runtime.clone();
         let orch_model = orch_eff.model.clone();
 
@@ -5096,6 +5102,7 @@ impl OrchestratorService {
                             pre_registered: None,
                             trace_transcript_id: Some(human_rec.id),
                             switch_divider_item_id: launch.switch_divider_item_id,
+                            permission_mode_override: orch_perm_override,
                         },
                         on_delta.clone(),
                     )
@@ -6237,6 +6244,7 @@ impl OrchestratorService {
             }
         };
         let mut cur_eff = eff;
+        let mut cur_permission_mode_override: Option<Option<String>> = None;
         let mut cur_resume_session_id = node_rec.resume_session_id.clone();
         let mut pending_pre_registered = pre_registered;
         let mut retries_used: u32 = 0;
@@ -6342,6 +6350,7 @@ impl OrchestratorService {
                         pre_registered: pending_pre_registered.take(),
                         trace_transcript_id,
                         switch_divider_item_id: node_launch.switch_divider_item_id,
+                        permission_mode_override: cur_permission_mode_override.clone(),
                     },
                     on_delta.clone(),
                 )
@@ -6392,13 +6401,20 @@ impl OrchestratorService {
                                 let explicit_fb_model = fb_model.filter(|s| !s.is_empty());
                                 cur_eff.runtime = fb_rt.to_string();
                                 if prev_rt != cur_eff.runtime {
-                                    // 容错降级切换运行时时收敛原生权限模式（只窄不宽）并清洗模型与推理强度
-                                    let _ = reconcile_flow_permission_mode_on_switch(
-                                        store,
-                                        flow_id,
-                                        Some(&prev_rt),
-                                        &cur_eff.runtime,
-                                        None,
+                                    // 单节点 fallback_chain 仅计算局部收敛权限（只窄不宽，出错 fail-closed），不覆盖全局 flows.permission_mode
+                                    let prev_override = cur_permission_mode_override
+                                        .as_ref()
+                                        .map(|m| m.as_deref());
+                                    cur_permission_mode_override = Some(
+                                        preview_narrowed_permission_mode_on_switch(
+                                            store,
+                                            flow_id,
+                                            Some(&prev_rt),
+                                            prev_override,
+                                            &cur_eff.runtime,
+                                            None,
+                                        )
+                                        .unwrap_or(None),
                                     );
                                     let rt_cfg =
                                         store.get_runtime_config(&cur_eff.runtime).ok().flatten();
@@ -7365,7 +7381,8 @@ impl OrchestratorService {
                 existing_sess.as_ref().and_then(|s| s.model_id.as_deref()),
                 None,
             )?;
-            self.sanitize_runtime_options_for_switch(flow_id, "_orchestrator", &mut orch_eff, None);
+            let orch_perm_override =
+                self.sanitize_runtime_options_for_switch(flow_id, "_orchestrator", &mut orch_eff, None);
             let orch_sess = self.ensure_root_orchestrator_session(
                 flow_id,
                 &orch_eff.runtime,
@@ -7541,6 +7558,7 @@ impl OrchestratorService {
                                 pre_registered: None,
                                 trace_transcript_id: Some(tool_item.id),
                                 switch_divider_item_id: launch.switch_divider_item_id,
+                                permission_mode_override: orch_perm_override,
                             },
                             on_delta.clone(),
                         )
@@ -9248,7 +9266,8 @@ impl OrchestratorService {
         ) else {
             return false;
         };
-        self.sanitize_runtime_options_for_switch(flow_id, "_orchestrator", &mut orch_eff, None);
+        let orch_perm_override =
+            self.sanitize_runtime_options_for_switch(flow_id, "_orchestrator", &mut orch_eff, None);
 
         if self.engine.resume_flow_if_paused(flow_id).unwrap_or(false) {
             self.notify_flow_updated(flow_id);
@@ -9359,6 +9378,7 @@ impl OrchestratorService {
                     pre_registered: None,
                     trace_transcript_id: incoming_orch_item_id,
                     switch_divider_item_id: launch.switch_divider_item_id,
+                    permission_mode_override: orch_perm_override,
                 },
                 on_delta,
             )
@@ -10761,9 +10781,14 @@ impl OrchestratorService {
             handoff: target.handoff.clone(),
         })?;
         if let Ok(flow_rec) = store.get_flow(target.flow_id) {
-            prepared.open_spec.permission_mode = flow_rec.permission_mode;
+            prepared.open_spec.permission_mode = match &target.permission_mode_override {
+                Some(overridden) => overridden.clone(),
+                None => flow_rec.permission_mode,
+            };
             prepared.open_spec.interaction_mode =
                 parse_interaction_mode(&flow_rec.interaction_mode);
+        } else if let Some(overridden) = &target.permission_mode_override {
+            prepared.open_spec.permission_mode = overridden.clone();
         }
         let prepared = Arc::new(prepared);
         // 登记宿主可信的节点 stage_dir，供服务端 PreToolUse 精确放行 stage_only 写入
@@ -11098,7 +11123,7 @@ impl OrchestratorService {
             cancel_rx,
             |ev| {
                 interaction_bridge.handle_event(ev);
-                let _ = self.subagent_tracker.handle_event_with_context(&sub_ctx, ev);
+                let _ = self.subagent_tracker.handle_event_with_context(&sub_ctx, &turn_guard.turn_id, ev);
                 match ev {
                     AgentEvent::SessionBound(sid) => {
                         acc.vendor_session_id = Some(sid.clone());
@@ -11224,6 +11249,7 @@ impl OrchestratorService {
             orphan_err,
             on_delta.as_ref(),
         );
+        acc.finalize_orphaned_subagents(orphan_status);
         turn_guard.finalize(should_evict).await;
 
         // 若某些 Runtime 仅在 TurnCompleted 携带最终正文而未流式发送 TextDelta，则补入时间轴末尾

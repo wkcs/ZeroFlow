@@ -37,8 +37,8 @@ pub use orchestrator::{
 pub use orchestrator_runtime_v3::{FlowRuntimeOptionsPatch, FlowRuntimeOptionsResult};
 pub use session_binding::{
     narrow_permission_mode_on_runtime_switch, parse_permission_modes_from_cached_scan,
-    reconcile_flow_permission_mode_on_switch, resolve_source_permission_rank_and_plan,
-    HandoffStrategy,
+    preview_narrowed_permission_mode_on_switch, reconcile_flow_permission_mode_on_switch,
+    resolve_source_permission_rank_and_plan, HandoffStrategy,
 };
 pub use subagent_tracker::{subagent_status_str, SubagentEventContext, SubagentTracker};
 pub use session_pool::{

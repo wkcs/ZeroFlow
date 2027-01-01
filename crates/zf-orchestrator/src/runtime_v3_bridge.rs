@@ -224,48 +224,107 @@ impl TurnStreamAccumulator {
             }
             AgentEvent::SubagentStarted(ev) => {
                 // 主对话仅记录轻量引用元数据，绝不把子代理内部思考/工具正文混入主通道
-                let status = "running".to_string();
                 let replace_id = ev
                     .replaces_provisional_id
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(existing) = self.recorded_work.iter_mut().find(|w| {
+                    .filter(|s| !s.is_empty() && *s != ev.subagent_id);
+                let canon_idx = self.recorded_work.iter().position(|w| {
                     matches!(
                         w,
-                        RecordedWorkEntry::Subagent { subagent_id, .. }
-                        if subagent_id == &ev.subagent_id
-                            || replace_id.is_some_and(|p| subagent_id == p)
+                        RecordedWorkEntry::Subagent { subagent_id, .. } if subagent_id == &ev.subagent_id
                     )
-                }) {
-                    if let RecordedWorkEntry::Subagent {
-                        subagent_id,
-                        title,
-                        role_label,
-                        model_id,
-                        ..
-                    } = existing
-                    {
-                        *subagent_id = ev.subagent_id.clone();
-                        if !ev.title.trim().is_empty() {
-                            *title = ev.title.clone();
+                });
+                let prov_idx = replace_id.and_then(|p| {
+                    self.recorded_work.iter().position(|w| {
+                        matches!(
+                            w,
+                            RecordedWorkEntry::Subagent { subagent_id, .. } if subagent_id == p
+                        )
+                    })
+                });
+                match (canon_idx, prov_idx) {
+                    (Some(mut c_idx), Some(p_idx)) => {
+                        // 临时与规范条目同时存在时原地去重合并，保留较大工具计数与已终态
+                        let prov = self.recorded_work.remove(p_idx);
+                        if p_idx < c_idx {
+                            c_idx -= 1;
                         }
-                        if ev.role_label.is_some() {
-                            *role_label = ev.role_label.clone();
-                        }
-                        if ev.model_id.is_some() {
-                            *model_id = ev.model_id.clone();
+                        if let (
+                            RecordedWorkEntry::Subagent {
+                                title,
+                                role_label,
+                                model_id,
+                                status,
+                                tool_calls_count,
+                                ..
+                            },
+                            RecordedWorkEntry::Subagent {
+                                title: prov_title,
+                                role_label: prov_role,
+                                model_id: prov_model,
+                                status: prov_status,
+                                tool_calls_count: prov_cnt,
+                                ..
+                            },
+                        ) = (&mut self.recorded_work[c_idx], prov)
+                        {
+                            *tool_calls_count = (*tool_calls_count).max(prov_cnt);
+                            let canon_terminal =
+                                matches!(status.as_str(), "completed" | "failed" | "stopped");
+                            let prov_terminal =
+                                matches!(prov_status.as_str(), "completed" | "failed" | "stopped");
+                            if !canon_terminal && prov_terminal {
+                                *status = prov_status;
+                            }
+                            if !ev.title.trim().is_empty() {
+                                *title = ev.title.clone();
+                            } else if title.trim().is_empty() && !prov_title.trim().is_empty() {
+                                *title = prov_title;
+                            }
+                            if ev.role_label.is_some() {
+                                *role_label = ev.role_label.clone();
+                            } else if role_label.is_none() {
+                                *role_label = prov_role;
+                            }
+                            if ev.model_id.is_some() {
+                                *model_id = ev.model_id.clone();
+                            } else if model_id.is_none() {
+                                *model_id = prov_model;
+                            }
                         }
                     }
-                } else {
-                    self.recorded_work.push(RecordedWorkEntry::Subagent {
-                        subagent_id: ev.subagent_id.clone(),
-                        title: ev.title.clone(),
-                        role_label: ev.role_label.clone(),
-                        model_id: ev.model_id.clone(),
-                        status,
-                        tool_calls_count: 0,
-                    });
+                    (Some(idx), None) | (None, Some(idx)) => {
+                        if let RecordedWorkEntry::Subagent {
+                            subagent_id,
+                            title,
+                            role_label,
+                            model_id,
+                            ..
+                        } = &mut self.recorded_work[idx]
+                        {
+                            *subagent_id = ev.subagent_id.clone();
+                            if !ev.title.trim().is_empty() {
+                                *title = ev.title.clone();
+                            }
+                            if ev.role_label.is_some() {
+                                *role_label = ev.role_label.clone();
+                            }
+                            if ev.model_id.is_some() {
+                                *model_id = ev.model_id.clone();
+                            }
+                        }
+                    }
+                    (None, None) => {
+                        self.recorded_work.push(RecordedWorkEntry::Subagent {
+                            subagent_id: ev.subagent_id.clone(),
+                            title: ev.title.clone(),
+                            role_label: ev.role_label.clone(),
+                            model_id: ev.model_id.clone(),
+                            status: "running".to_string(),
+                            tool_calls_count: 0,
+                        });
+                    }
                 }
             }
             AgentEvent::SubagentUpdated(ev) => {
@@ -282,7 +341,16 @@ impl TurnStreamAccumulator {
                         RecordedWorkEntry::Subagent { subagent_id, .. } if subagent_id == &ev.subagent_id
                     )
                 }) {
-                    *status = status_str.to_string();
+                    let already_terminal =
+                        matches!(status.as_str(), "completed" | "failed" | "stopped");
+                    let next_terminal =
+                        matches!(status_str, "completed" | "failed" | "stopped");
+                    if already_terminal && !next_terminal {
+                        return;
+                    }
+                    if !already_terminal {
+                        *status = status_str.to_string();
+                    }
                     if let Some(ref t) = ev.title {
                         if !t.trim().is_empty() {
                             *title = t.clone();
@@ -317,14 +385,18 @@ impl TurnStreamAccumulator {
             AgentEvent::ToolStarted(ev) if ev.subagent_id.is_some() => {
                 if let Some(sid) = ev.subagent_id.as_deref() {
                     if let Some(RecordedWorkEntry::Subagent {
-                        tool_calls_count, ..
+                        status,
+                        tool_calls_count,
+                        ..
                     }) = self.recorded_work.iter_mut().find(|w| {
                         matches!(
                             w,
                             RecordedWorkEntry::Subagent { subagent_id, .. } if subagent_id == sid
                         )
                     }) {
-                        *tool_calls_count = tool_calls_count.saturating_add(1);
+                        if !matches!(status.as_str(), "completed" | "failed" | "stopped") {
+                            *tool_calls_count = tool_calls_count.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -365,6 +437,18 @@ impl TurnStreamAccumulator {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 将 `recorded_work` 中非终态且非 `parked` 的子代理引用条目收口为 `final_status`，
+    /// 防止主对话落库元数据停留在 `"running"` / `"waiting"`。
+    pub fn finalize_orphaned_subagents(&mut self, final_status: &str) {
+        for entry in &mut self.recorded_work {
+            if let RecordedWorkEntry::Subagent { status, .. } = entry {
+                if !matches!(status.as_str(), "completed" | "failed" | "stopped" | "parked") {
+                    *status = final_status.to_string();
+                }
+            }
         }
     }
 
@@ -777,5 +861,225 @@ mod tests {
         );
         assert_eq!(acc.reply, "fresh-text");
         assert_eq!(emitted.borrow().len(), 1);
+    }
+
+    #[test]
+    fn finalize_orphaned_subagents_and_deduplicates_provisional_merge_and_blocks_downgrade() {
+        use zf_contracts::zeroflow_runtime::types::{
+            SubagentFinishedEvent, SubagentStartedEvent, SubagentStatus, SubagentUpdatedEvent,
+        };
+
+        let mut acc = TurnStreamAccumulator::new(None, false);
+        let emit = |_: &str,
+                    _: Option<String>,
+                    _: Option<String>,
+                    _: Option<String>,
+                    _: Option<bool>,
+                    _: String| {};
+
+        // 1. 构造同时存在的临时条目 prov-1（2 次工具）和规范条目 canon-1（1 次工具）
+        acc.handle_common_event(
+            "turn-1",
+            &AgentEvent::SubagentStarted(SubagentStartedEvent {
+                subagent_id: "prov-1".into(),
+                turn_id: "turn-1".into(),
+                parent_subagent_id: None,
+                parent_call_id: None,
+                title: "临时标题".into(),
+                description: None,
+                role_label: Some("scout".into()),
+                model_id: None,
+                reasoning_effort: None,
+                replaces_provisional_id: None,
+            }),
+            &emit,
+        );
+        for cid in ["tc-p1", "tc-p2"] {
+            acc.handle_common_event(
+                "turn-1",
+                &AgentEvent::ToolStarted(ToolStartedEvent {
+                    turn_id: "turn-1".into(),
+                    subagent_id: Some("prov-1".into()),
+                    call_id: cid.into(),
+                    spec_json: "Read:a.rs".into(),
+                }),
+                &emit,
+            );
+        }
+        acc.handle_common_event(
+            "turn-1",
+            &AgentEvent::SubagentStarted(SubagentStartedEvent {
+                subagent_id: "canon-1".into(),
+                turn_id: "turn-1".into(),
+                parent_subagent_id: None,
+                parent_call_id: None,
+                title: "规范标题".into(),
+                description: None,
+                role_label: None,
+                model_id: Some("model-x".into()),
+                reasoning_effort: None,
+                replaces_provisional_id: None,
+            }),
+            &emit,
+        );
+        acc.handle_common_event(
+            "turn-1",
+            &AgentEvent::ToolStarted(ToolStartedEvent {
+                turn_id: "turn-1".into(),
+                subagent_id: Some("canon-1".into()),
+                call_id: "tc-c1".into(),
+                spec_json: "Read:b.rs".into(),
+            }),
+            &emit,
+        );
+
+        // 2. 携带 replaces_provisional_id 的 SubagentStarted 去重合并两者
+        acc.handle_common_event(
+            "turn-1",
+            &AgentEvent::SubagentStarted(SubagentStartedEvent {
+                subagent_id: "canon-1".into(),
+                turn_id: "turn-1".into(),
+                parent_subagent_id: None,
+                parent_call_id: None,
+                title: "合并标题".into(),
+                description: None,
+                role_label: None,
+                model_id: None,
+                reasoning_effort: None,
+                replaces_provisional_id: Some("prov-1".into()),
+            }),
+            &emit,
+        );
+        assert_eq!(acc.recorded_work.len(), 1);
+        match &acc.recorded_work[0] {
+            RecordedWorkEntry::Subagent {
+                subagent_id,
+                title,
+                role_label,
+                model_id,
+                tool_calls_count,
+                ..
+            } => {
+                assert_eq!(subagent_id, "canon-1");
+                assert_eq!(title, "合并标题");
+                assert_eq!(role_label.as_deref(), Some("scout"));
+                assert_eq!(model_id.as_deref(), Some("model-x"));
+                assert_eq!(*tool_calls_count, 2);
+            }
+            other => panic!("unexpected entry: {other:?}"),
+        }
+
+        // 3. 终态后迟到的 SubagentUpdated(Running) 与 ToolStarted 不得倒退状态或增加计数
+        acc.handle_common_event(
+            "turn-1",
+            &AgentEvent::SubagentFinished(SubagentFinishedEvent {
+                subagent_id: "canon-1".into(),
+                turn_id: "turn-1".into(),
+                status: SubagentStatus::Completed,
+                summary: None,
+                error: None,
+                input_tokens: None,
+                output_tokens: None,
+                tool_calls_count: Some(2),
+            }),
+            &emit,
+        );
+        acc.handle_common_event(
+            "turn-1",
+            &AgentEvent::SubagentUpdated(SubagentUpdatedEvent {
+                subagent_id: "canon-1".into(),
+                turn_id: "turn-1".into(),
+                status: SubagentStatus::Running,
+                title: None,
+                current_action: None,
+                model_id: None,
+                reasoning_effort: None,
+                input_tokens: None,
+                output_tokens: None,
+                tool_calls_count: Some(10),
+            }),
+            &emit,
+        );
+        acc.handle_common_event(
+            "turn-1",
+            &AgentEvent::ToolStarted(ToolStartedEvent {
+                turn_id: "turn-1".into(),
+                subagent_id: Some("canon-1".into()),
+                call_id: "tc-late".into(),
+                spec_json: "Read:late.rs".into(),
+            }),
+            &emit,
+        );
+        match &acc.recorded_work[0] {
+            RecordedWorkEntry::Subagent {
+                status,
+                tool_calls_count,
+                ..
+            } => {
+                assert_eq!(status, "completed");
+                assert_eq!(*tool_calls_count, 2);
+            }
+            other => panic!("unexpected entry: {other:?}"),
+        }
+
+        // 4. finalize_orphaned_subagents 仅收口 running / waiting，保留 parked 与 completed
+        for (sid, st) in [
+            ("sub-run", None),
+            ("sub-wait", Some(SubagentStatus::Waiting)),
+            ("sub-park", Some(SubagentStatus::Parked)),
+        ] {
+            acc.handle_common_event(
+                "turn-1",
+                &AgentEvent::SubagentStarted(SubagentStartedEvent {
+                    subagent_id: sid.into(),
+                    turn_id: "turn-1".into(),
+                    parent_subagent_id: None,
+                    parent_call_id: None,
+                    title: sid.into(),
+                    description: None,
+                    role_label: None,
+                    model_id: None,
+                    reasoning_effort: None,
+                    replaces_provisional_id: None,
+                }),
+            &emit,
+            );
+            if let Some(status) = st {
+                acc.handle_common_event(
+                    "turn-1",
+                    &AgentEvent::SubagentUpdated(SubagentUpdatedEvent {
+                        subagent_id: sid.into(),
+                        turn_id: "turn-1".into(),
+                        status,
+                        title: None,
+                        current_action: None,
+                        model_id: None,
+                        reasoning_effort: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        tool_calls_count: None,
+                    }),
+                    &emit,
+                );
+            }
+        }
+        acc.finalize_orphaned_subagents("stopped");
+        let status_of = |id: &str| {
+            acc.recorded_work
+                .iter()
+                .find_map(|w| match w {
+                    RecordedWorkEntry::Subagent {
+                        subagent_id,
+                        status,
+                        ..
+                    } if subagent_id == id => Some(status.as_str()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(status_of("canon-1"), "completed");
+        assert_eq!(status_of("sub-run"), "stopped");
+        assert_eq!(status_of("sub-wait"), "stopped");
+        assert_eq!(status_of("sub-park"), "parked");
     }
 }

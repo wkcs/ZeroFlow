@@ -734,21 +734,26 @@ pub fn narrow_permission_mode_on_runtime_switch(
     )
 }
 
-/// 跨运行时切换时收敛 `flows.permission_mode` 并持久化回写数据库（绝不放大权限）。
-pub fn reconcile_flow_permission_mode_on_switch(
+/// 在不修改全局 `flows.permission_mode` 的前提下，计算跨运行时切换后的局部收敛权限模式。
+/// 调用方可在节点级 / `fallback_chain` 切换场景复用本函数，避免污染会话全局权限模式。
+pub fn preview_narrowed_permission_mode_on_switch(
     store: &Store,
     flow_id: &str,
     prev_runtime_id: Option<&str>,
+    prev_mode_override: Option<Option<&str>>,
     target_runtime_id: &str,
     target_modes_override: Option<&[PermissionModeDescriptor]>,
 ) -> Result<Option<String>, zf_store::StoreError> {
     let flow = store.get_flow(flow_id)?;
+    let effective_prev_mode = match prev_mode_override {
+        Some(overridden) => clean_opt(overridden),
+        None => clean_opt(flow.permission_mode.as_deref()),
+    };
     if prev_runtime_id.is_some_and(|prev| prev == target_runtime_id) {
-        return Ok(flow.permission_mode);
+        return Ok(effective_prev_mode);
     }
-    let prev_mode = clean_opt(flow.permission_mode.as_deref());
     let interaction_is_plan = flow.interaction_mode.trim().eq_ignore_ascii_case("plan");
-    if prev_mode.is_none() && !interaction_is_plan {
+    if effective_prev_mode.is_none() && !interaction_is_plan {
         return Ok(None);
     }
 
@@ -771,12 +776,34 @@ pub fn reconcile_flow_permission_mode_on_switch(
         }
     };
 
-    let narrowed = narrow_permission_mode_on_runtime_switch(
-        prev_mode.as_deref(),
+    Ok(narrow_permission_mode_on_runtime_switch(
+        effective_prev_mode.as_deref(),
         &flow.interaction_mode,
         &source_modes,
         target_modes,
-    );
+    ))
+}
+
+/// 跨运行时切换时收敛 `flows.permission_mode` 并持久化回写数据库（绝不放大权限）。
+pub fn reconcile_flow_permission_mode_on_switch(
+    store: &Store,
+    flow_id: &str,
+    prev_runtime_id: Option<&str>,
+    target_runtime_id: &str,
+    target_modes_override: Option<&[PermissionModeDescriptor]>,
+) -> Result<Option<String>, zf_store::StoreError> {
+    let flow = store.get_flow(flow_id)?;
+    if prev_runtime_id.is_some_and(|prev| prev == target_runtime_id) {
+        return Ok(flow.permission_mode);
+    }
+    let narrowed = preview_narrowed_permission_mode_on_switch(
+        store,
+        flow_id,
+        prev_runtime_id,
+        None,
+        target_runtime_id,
+        target_modes_override,
+    )?;
 
     if narrowed != flow.permission_mode {
         store.update_flow_runtime_options(

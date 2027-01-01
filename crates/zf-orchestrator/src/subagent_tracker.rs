@@ -192,15 +192,20 @@ impl SubagentTracker {
             session_generation: None,
             on_delta: None,
         };
-        self.handle_event_with_context(&ctx, event)
+        self.handle_event_with_context(&ctx, "", event)
     }
 
     /// 完整上下文入口：消费子代理生命周期事件、带 `subagent_id` 的流式帧以及终态/撤回联动。
+    /// 若 `expected_turn_id` 非空，携有不同非空 `turn_id` 的跨回合陈旧事件会在修改状态前被丢弃。
     pub fn handle_event_with_context(
         &self,
         ctx: &SubagentEventContext<'_>,
+        expected_turn_id: &str,
         event: &AgentEvent,
     ) -> Result<bool, StoreError> {
+        if crate::watchdog::is_mismatched_turn_event(event, expected_turn_id) {
+            return Ok(false);
+        }
         match event {
             AgentEvent::SubagentStarted(ev) => {
                 let deltas = self.handle_subagent_started(ctx, ev)?;
@@ -839,15 +844,24 @@ impl SubagentTracker {
             self.flush_subagent_locked(&mut guard, ctx.flow_id, &ev.subagent_id)?;
         }
         let rec = self.ensure_run_locked(&mut guard, ctx, &ev.subagent_id, &ev.turn_id)?;
+        let already_terminal = is_terminal_subagent_status(&rec.status);
+        // 一旦子代理进入终态（completed / failed / stopped），绝不接受迟到的 running / waiting / parked 倒退更新
+        if already_terminal && !is_terminal_subagent_status(status_str) {
+            return Ok(Vec::new());
+        }
         let now = Utc::now().to_rfc3339();
-        rec.status = status_str.to_string();
+        if !already_terminal {
+            rec.status = status_str.to_string();
+        }
         if let Some(title) = non_empty_opt(ev.title.as_deref()) {
             rec.title = title;
         }
-        if let Some(action) = non_empty_opt(ev.current_action.as_deref()) {
-            rec.current_action = Some(action);
-        } else if status_str == "parked" || is_terminal_subagent_status(status_str) {
-            rec.current_action = None;
+        if !already_terminal {
+            if let Some(action) = non_empty_opt(ev.current_action.as_deref()) {
+                rec.current_action = Some(action);
+            } else if status_str == "parked" || is_terminal_subagent_status(status_str) {
+                rec.current_action = None;
+            }
         }
         if let Some(m) = non_empty_opt(ev.model_id.as_deref()) {
             rec.model_id = Some(m);
@@ -865,9 +879,9 @@ impl SubagentTracker {
             rec.tool_calls_count = rec.tool_calls_count.max(cnt);
         }
         rec.updated_at = now.clone();
-        if is_terminal_subagent_status(status_str) {
+        if is_terminal_subagent_status(status_str) && rec.finished_at.is_none() {
             rec.finished_at = Some(now);
-        } else if status_str == "parked" {
+        } else if !already_terminal && status_str == "parked" {
             rec.finished_at = None;
         }
         let snapshot = rec.clone();
@@ -1024,14 +1038,17 @@ impl SubagentTracker {
             .clone()
             .unwrap_or_else(|| ev.spec_json.clone());
 
-        let snapshot = {
+        let (snapshot, is_terminal) = {
             let rec = self.ensure_run_locked(&mut guard, ctx, sid, &ev.turn_id)?;
-            rec.tool_calls_count = rec.tool_calls_count.saturating_add(1);
-            rec.current_action = Some(title.clone());
-            rec.updated_at = Utc::now().to_rfc3339();
-            let snap = rec.clone();
-            self.store.upsert_subagent_run(&snap)?;
-            snap
+            let terminal = is_terminal_subagent_status(&rec.status);
+            // 已终态子代理不再递增 tool_calls_count 或覆盖 current_action，防止迟到工具帧污染卡片终态
+            if !terminal {
+                rec.tool_calls_count = rec.tool_calls_count.saturating_add(1);
+                rec.current_action = Some(title.clone());
+                rec.updated_at = Utc::now().to_rfc3339();
+                self.store.upsert_subagent_run(rec)?;
+            }
+            (rec.clone(), terminal)
         };
 
         let rt_id = if !ctx.runtime_id.is_empty() {
@@ -1091,17 +1108,21 @@ impl SubagentTracker {
             content: display_target,
             subagent_id: Some(sid.to_string()),
         };
-        let lifecycle_delta = build_lifecycle_delta(
-            ctx.flow_id,
-            ctx.channel,
-            ctx.node_key,
-            &rt_id,
-            model_id,
-            "updated",
-            None,
-            &snapshot,
-        );
-        Ok(vec![tool_delta, lifecycle_delta])
+        if is_terminal {
+            Ok(vec![tool_delta])
+        } else {
+            let lifecycle_delta = build_lifecycle_delta(
+                ctx.flow_id,
+                ctx.channel,
+                ctx.node_key,
+                &rt_id,
+                model_id,
+                "updated",
+                None,
+                &snapshot,
+            );
+            Ok(vec![tool_delta, lifecycle_delta])
+        }
     }
 
     fn handle_child_tool_finished(
@@ -1267,6 +1288,7 @@ mod tests {
         assert!(tracker
             .handle_event_with_context(
                 &ctx,
+                "turn-1",
                 &AgentEvent::SubagentStarted(SubagentStartedEvent {
                     subagent_id: "sub-1".into(),
                     turn_id: "turn-1".into(),
@@ -1285,6 +1307,7 @@ mod tests {
         assert!(tracker
             .handle_event_with_context(
                 &ctx,
+                "turn-1",
                 &AgentEvent::ToolStarted(ToolStartedEvent {
                     turn_id: "turn-1".into(),
                     subagent_id: Some("sub-1".into()),
@@ -1297,6 +1320,7 @@ mod tests {
         assert!(tracker
             .handle_event_with_context(
                 &ctx,
+                "turn-1",
                 &AgentEvent::ToolFinished(ToolFinishedEvent {
                     turn_id: "turn-1".into(),
                     subagent_id: Some("sub-1".into()),
@@ -1310,6 +1334,7 @@ mod tests {
         assert!(tracker
             .handle_event_with_context(
                 &ctx,
+                "turn-1",
                 &AgentEvent::ThinkingDelta(TextChunkEvent {
                     turn_id: "turn-1".into(),
                     subagent_id: Some("sub-1".into()),
@@ -1321,6 +1346,7 @@ mod tests {
         assert!(tracker
             .handle_event_with_context(
                 &ctx,
+                "turn-1",
                 &AgentEvent::TextDelta(TextChunkEvent {
                     turn_id: "turn-1".into(),
                     subagent_id: Some("sub-1".into()),
@@ -1332,6 +1358,7 @@ mod tests {
         assert!(tracker
             .handle_event_with_context(
                 &ctx,
+                "turn-1",
                 &AgentEvent::SubagentFinished(SubagentFinishedEvent {
                     subagent_id: "sub-1".into(),
                     turn_id: "turn-1".into(),
@@ -1491,6 +1518,7 @@ mod tests {
         tracker
             .handle_event_with_context(
                 &ctx,
+                "turn-crash",
                 &AgentEvent::SubagentStarted(SubagentStartedEvent {
                     subagent_id: "sub-running".into(),
                     turn_id: "turn-crash".into(),
@@ -1508,6 +1536,7 @@ mod tests {
         tracker
             .handle_event_with_context(
                 &ctx,
+                "turn-crash",
                 &AgentEvent::SubagentStarted(SubagentStartedEvent {
                     subagent_id: "sub-parked".into(),
                     turn_id: "turn-crash".into(),
@@ -1525,6 +1554,7 @@ mod tests {
         tracker
             .handle_event_with_context(
                 &ctx,
+                "turn-crash",
                 &AgentEvent::SubagentUpdated(SubagentUpdatedEvent {
                     subagent_id: "sub-parked".into(),
                     turn_id: "turn-crash".into(),
@@ -1590,7 +1620,11 @@ mod tests {
 
         // 3. 收到 SessionEnded(Some("crash"))
         tracker
-            .handle_event_with_context(&ctx, &AgentEvent::SessionEnded(Some("crash".into())))
+            .handle_event_with_context(
+                &ctx,
+                "turn-crash",
+                &AgentEvent::SessionEnded(Some("crash".into())),
+            )
             .unwrap();
 
         // 挂起审批卡应立即同步撤回，且等待方收到 Cancel
@@ -1743,5 +1777,174 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn drops_mismatched_turn_events_and_never_downgrades_terminal_subagent() {
+        let (_dir, store, flow_id) = setup_store();
+        let tracker = SubagentTracker::new(store.clone());
+        let ctx = SubagentEventContext {
+            flow_id: &flow_id,
+            channel: "orchestrator",
+            node_key: "_orchestrator",
+            turn_id: "turn-2",
+            runtime_id: "claude-code",
+            model_id: None,
+            session_generation: Some(1),
+            on_delta: None,
+        };
+
+        // 1. 携带不同 turn_id 的陈旧事件必须全部被丢弃，不创建任何记录
+        assert!(!tracker
+            .handle_event_with_context(
+                &ctx,
+                "turn-2",
+                &AgentEvent::SubagentStarted(SubagentStartedEvent {
+                    subagent_id: "sub-stale".into(),
+                    turn_id: "turn-1".into(),
+                    parent_subagent_id: None,
+                    parent_call_id: None,
+                    title: "陈旧子代理".into(),
+                    description: None,
+                    role_label: None,
+                    model_id: None,
+                    reasoning_effort: None,
+                    replaces_provisional_id: None,
+                }),
+            )
+            .unwrap());
+        assert!(!tracker
+            .handle_event_with_context(
+                &ctx,
+                "turn-2",
+                &AgentEvent::ToolStarted(ToolStartedEvent {
+                    turn_id: "turn-1".into(),
+                    subagent_id: Some("sub-stale".into()),
+                    call_id: "tc-stale".into(),
+                    spec_json: r#"{"tool":"Read","path":"a.rs"}"#.into(),
+                }),
+            )
+            .unwrap());
+        assert!(!tracker
+            .handle_event_with_context(
+                &ctx,
+                "turn-2",
+                &AgentEvent::TextDelta(TextChunkEvent {
+                    turn_id: "turn-1".into(),
+                    subagent_id: Some("sub-stale".into()),
+                    delta: "stale".into(),
+                }),
+            )
+            .unwrap());
+        assert!(store.list_subagent_runs(&flow_id).unwrap().is_empty());
+
+        // 2. 正常启动并结束 sub-term
+        tracker
+            .handle_event_with_context(
+                &ctx,
+                "turn-2",
+                &AgentEvent::SubagentStarted(SubagentStartedEvent {
+                    subagent_id: "sub-term".into(),
+                    turn_id: "turn-2".into(),
+                    parent_subagent_id: None,
+                    parent_call_id: None,
+                    title: "终态子代理".into(),
+                    description: None,
+                    role_label: None,
+                    model_id: None,
+                    reasoning_effort: None,
+                    replaces_provisional_id: None,
+                }),
+            )
+            .unwrap();
+        tracker
+            .handle_event_with_context(
+                &ctx,
+                "turn-2",
+                &AgentEvent::ToolStarted(ToolStartedEvent {
+                    turn_id: "turn-2".into(),
+                    subagent_id: Some("sub-term".into()),
+                    call_id: "tc-1".into(),
+                    spec_json: r#"{"tool":"Read","path":"lib.rs"}"#.into(),
+                }),
+            )
+            .unwrap();
+        tracker
+            .handle_event_with_context(
+                &ctx,
+                "turn-2",
+                &AgentEvent::SubagentFinished(SubagentFinishedEvent {
+                    subagent_id: "sub-term".into(),
+                    turn_id: "turn-2".into(),
+                    status: SubagentStatus::Completed,
+                    summary: Some("done".into()),
+                    error: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    tool_calls_count: Some(1),
+                }),
+            )
+            .unwrap();
+
+        // 3. 终态后到达迟到的 Running / Waiting 更新及 ToolStarted，不得倒退状态或递增工具数/覆盖 current_action
+        let upd_running = tracker
+            .handle_event_with_context(
+                &ctx,
+                "turn-2",
+                &AgentEvent::SubagentUpdated(SubagentUpdatedEvent {
+                    subagent_id: "sub-term".into(),
+                    turn_id: "turn-2".into(),
+                    status: SubagentStatus::Running,
+                    title: None,
+                    current_action: Some("迟到动作".into()),
+                    model_id: None,
+                    reasoning_effort: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    tool_calls_count: Some(9),
+                }),
+            )
+            .unwrap();
+        assert!(upd_running);
+        tracker
+            .handle_event_with_context(
+                &ctx,
+                "turn-2",
+                &AgentEvent::SubagentUpdated(SubagentUpdatedEvent {
+                    subagent_id: "sub-term".into(),
+                    turn_id: "turn-2".into(),
+                    status: SubagentStatus::Waiting,
+                    title: None,
+                    current_action: Some("迟到等待".into()),
+                    model_id: None,
+                    reasoning_effort: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    tool_calls_count: None,
+                }),
+            )
+            .unwrap();
+        tracker
+            .handle_event_with_context(
+                &ctx,
+                "turn-2",
+                &AgentEvent::ToolStarted(ToolStartedEvent {
+                    turn_id: "turn-2".into(),
+                    subagent_id: Some("sub-term".into()),
+                    call_id: "tc-late".into(),
+                    spec_json: r#"{"tool":"Bash","command":"echo late"}"#.into(),
+                }),
+            )
+            .unwrap();
+
+        let run = store
+            .list_subagent_runs(&flow_id)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.subagent_id == "sub-term")
+            .unwrap();
+        assert_eq!(run.status, "completed");
+        assert_eq!(run.tool_calls_count, 1);
+        assert_eq!(run.current_action, None);
     }
 }
