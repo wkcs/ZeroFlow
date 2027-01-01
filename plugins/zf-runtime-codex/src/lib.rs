@@ -1027,7 +1027,7 @@ async fn probe_codex_app_server(
     cmd.arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
     configure_isolated_command(&mut cmd);
     for kv in env {
         cmd.env(&kv.key, &kv.value);

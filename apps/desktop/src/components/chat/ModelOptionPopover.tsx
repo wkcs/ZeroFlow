@@ -75,6 +75,7 @@ export interface ModelOptionPopoverProps {
   selectedEffort: string;
   sessionExtraOptions: Record<string, string>;
   sessionDynamicOptions: OptionDescriptor[];
+  sessionDynamicOptionsRuntimeId?: string | null;
   modelOptionPreferences?: ModelOptionPreferenceRecord[];
   isBusy?: boolean;
   onSelectModel?: (runtimeId: string, modelId: string, defaultEffort?: string) => void;
@@ -165,6 +166,7 @@ export function ModelOptionPopover({
   selectedEffort,
   sessionExtraOptions,
   sessionDynamicOptions,
+  sessionDynamicOptionsRuntimeId = null,
   modelOptionPreferences = [],
   isBusy = false,
   onSelectModel,
@@ -325,12 +327,21 @@ export function ModelOptionPopover({
     [inspectedActiveGroup]
   );
 
-  // 仅合并当前选中会话的实时动态选项；避免跨模型串入旧模型选项
+  const canUseDynamicOptions =
+    !sessionDynamicOptionsRuntimeId || sessionDynamicOptionsRuntimeId === selectedRuntimeId;
+
+  // 仅合并当前选中会话且运行时匹配的实时动态选项；避免跨模型/跨运行时串入旧选项
   const inspectedOptions = useMemo<OptionDescriptor[]>(() => {
     if (!inspectedActiveGroup) return [];
-    const live = isInspectedSelected ? sessionDynamicOptions : [];
+    const live = isInspectedSelected && canUseDynamicOptions ? sessionDynamicOptions : [];
     return mergeModelDisplayOptions(inspectedActiveGroup.options, live, inspectedEfforts.length > 0);
-  }, [inspectedActiveGroup, isInspectedSelected, sessionDynamicOptions, inspectedEfforts.length]);
+  }, [
+    inspectedActiveGroup,
+    isInspectedSelected,
+    canUseDynamicOptions,
+    sessionDynamicOptions,
+    inspectedEfforts.length,
+  ]);
 
   const inspectedOptionValues = useMemo<Record<string, string>>(() => {
     if (!inspectedEntry || !inspectedActiveGroup) return {};
@@ -392,7 +403,8 @@ export function ModelOptionPopover({
     desiredEffort: string | null,
     optionValues: Record<string, string>,
     clearEffortExplicit = false,
-    preserveBaseExtra?: Record<string, string>
+    preserveBaseExtra?: Record<string, string>,
+    managedOptionIds?: Iterable<string>
   ) => {
     const resolved = resolveFoldedModelSelection(
       group,
@@ -400,7 +412,7 @@ export function ModelOptionPopover({
       recordToOptionValues(optionValues)
     );
     const realExtraOptions = preserveBaseExtra
-      ? mergePreservedExtraOptions(preserveBaseExtra, optionValues)
+      ? mergePreservedExtraOptions(preserveBaseExtra, optionValues, managedOptionIds)
       : stripSyntheticExtraOptions(recordToOptionValues(optionValues));
     const effectiveEffort = resolved.reasoningEffort ?? "";
     onSelectModel?.(rt.runtime_id, resolved.modelId, effectiveEffort);
@@ -424,7 +436,7 @@ export function ModelOptionPopover({
 
     const mergedOptions = mergeModelDisplayOptions(
       group.options,
-      isSameGroup ? sessionDynamicOptions : [],
+      isSameGroup && canUseDynamicOptions ? sessionDynamicOptions : [],
       group.supportedReasoningEfforts.length > 0
     );
     const baseSourceExtra = isSameGroup
@@ -471,7 +483,8 @@ export function ModelOptionPopover({
       nextEffort || null,
       optionValues,
       clearExplicit,
-      isSameGroup ? sessionExtraOptions : undefined
+      isSameGroup ? sessionExtraOptions : undefined,
+      isSameGroup ? mergedOptions.map((o) => o.id) : undefined
     );
   };
 
@@ -505,6 +518,7 @@ export function ModelOptionPopover({
     const preserveBase = isInspectedSelected
       ? sessionExtraOptions
       : (savedPref?.extra_options ?? {});
+    const managedIds = inspectedOptions.map((o) => o.id);
     if (isInspectedSelected && inspectedActiveGroup.variants.length <= 1) {
       onSelectEffort?.(effortValue);
       void onCommitRuntimeOptions?.({
@@ -512,7 +526,7 @@ export function ModelOptionPopover({
         model_id: selectedModelId || inspectedActiveGroup.primaryModelId,
         reasoning_effort: clearExplicit ? null : effortValue,
         clear_reasoning_effort: clearExplicit ? true : undefined,
-        extra_options: mergePreservedExtraOptions(preserveBase, inspectedOptionValues),
+        extra_options: mergePreservedExtraOptions(preserveBase, inspectedOptionValues, managedIds),
       });
       return;
     }
@@ -522,7 +536,8 @@ export function ModelOptionPopover({
       clearExplicit ? null : effortValue,
       inspectedOptionValues,
       clearExplicit,
-      preserveBase
+      preserveBase,
+      managedIds
     );
   };
 
@@ -555,7 +570,8 @@ export function ModelOptionPopover({
       desiredEffort,
       values,
       !desiredEffort,
-      preserveBase
+      preserveBase,
+      inspectedOptions.map((o) => o.id)
     );
   };
 

@@ -90,6 +90,94 @@ pub struct RuntimeMetadataCallbacks {
         Option<Arc<dyn Fn(String, String, Vec<OptionDescriptor>) + Send + Sync>>,
 }
 
+/// 运行时元数据热更新状态（回调 + 会话运行期观测到的原生斜杠命令缓存）。
+#[derive(Clone, Default)]
+pub(crate) struct RuntimeMetadataState {
+    pub callbacks: RuntimeMetadataCallbacks,
+    /// 按 `(workspace_id, runtime_id)` 记录热会话 `CommandsUpdated` 推送的原生 provider 命令名（含别名）。
+    pub live_native_commands: HashMap<(String, String), Vec<String>>,
+}
+
+fn is_mcp_prompt_name(norm_name: &str) -> bool {
+    if let Some(rest) = norm_name.strip_prefix("mcp__") {
+        if let Some(idx) = rest.find("__") {
+            return idx > 0 && idx + 2 < rest.len();
+        }
+    }
+    if let Some(rest) = norm_name.strip_prefix("mcp:") {
+        if let Some(idx) = rest.find(':') {
+            return idx > 0 && idx + 1 < rest.len();
+        }
+    }
+    false
+}
+
+/// 从活会话 `CommandsUpdated` 列表中提取真正的原生 provider 命令名及别名（排除 `builtin`、`skill`、`mcp_prompt`）。
+pub(crate) fn extract_native_provider_command_names(
+    commands: &[SlashCommandDescriptor],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for cmd in commands {
+        let norm_name = cmd.name.trim().trim_start_matches('/').to_ascii_lowercase();
+        if norm_name.is_empty() {
+            continue;
+        }
+        let kind = cmd.kind.trim().to_ascii_lowercase();
+        if matches!(
+            kind.as_str(),
+            "builtin" | "skill" | "mcp_prompt" | "mcp-prompt" | "mcp"
+        ) {
+            continue;
+        }
+        let src = cmd
+            .source
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let source_is_mcp = src == "mcp"
+            || src.starts_with("mcp:")
+            || src.starts_with("mcp_")
+            || src.starts_with("mcp-")
+            || src.starts_with("mcp/")
+            || src.ends_with(":mcp");
+        if source_is_mcp || is_mcp_prompt_name(&norm_name) {
+            continue;
+        }
+        out.push(norm_name);
+        for alias in &cmd.aliases {
+            let norm_alias = alias.trim().trim_start_matches('/').to_ascii_lowercase();
+            if !norm_alias.is_empty() {
+                out.push(norm_alias);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+impl RuntimeMetadataState {
+    fn record_live_native_commands(
+        &mut self,
+        workspace_id: &str,
+        runtime_id: &str,
+        commands: &[SlashCommandDescriptor],
+    ) {
+        let extracted = extract_native_provider_command_names(commands);
+        if extracted.is_empty() {
+            return;
+        }
+        let entry = self
+            .live_native_commands
+            .entry((workspace_id.to_string(), runtime_id.to_string()))
+            .or_default();
+        entry.extend(extracted);
+        entry.sort();
+        entry.dedup();
+    }
+}
+
 /// 更新会话运行时选项后的权威回执（含热池下发结果与落库最新值）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowRuntimeOptionsResult {
@@ -291,10 +379,10 @@ impl OrchestratorService {
 
     /// 挂载运行时元数据热更新回调（`CommandsUpdated` / `OptionsUpdated`）。
     pub fn with_runtime_metadata_callbacks(self, cb: RuntimeMetadataCallbacks) -> Self {
-        *self
-            .runtime_metadata_cb
+        self.runtime_metadata_cb
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = cb;
+            .unwrap_or_else(|e| e.into_inner())
+            .callbacks = cb;
         self
     }
 
@@ -307,7 +395,16 @@ impl OrchestratorService {
         trimmed_msg: &str,
         legacy_orchestrator_session_id: Option<&str>,
     ) -> Result<(), OrchestratorError> {
-        let native_cmds = parse_native_command_names_from_cached_scan(cached_scan_json);
+        let mut native_cmds = parse_native_command_names_from_cached_scan(cached_scan_json);
+        let live_cmds = self
+            .runtime_metadata_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_native_commands
+            .get(&(self.workspace_id.clone(), runtime_id.to_string()))
+            .cloned()
+            .unwrap_or_default();
+        native_cmds.extend(live_cmds);
         if let zf_contracts::slash_policy::SlashScopeVerdict::RejectWorkflowOnly { command } =
             zf_contracts::slash_policy::evaluate_plain_chat_slash_scope(trimmed_msg, &native_cmds)
         {
@@ -360,12 +457,14 @@ impl OrchestratorService {
         runtime_id: &str,
         commands: Vec<SlashCommandDescriptor>,
     ) {
-        let cb = self
-            .runtime_metadata_cb
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_commands_updated
-            .clone();
+        let cb = {
+            let mut state = self
+                .runtime_metadata_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.record_live_native_commands(&self.workspace_id, runtime_id, &commands);
+            state.callbacks.on_commands_updated.clone()
+        };
         if let Some(f) = cb {
             f(flow_id.to_string(), runtime_id.to_string(), commands);
         }
@@ -381,6 +480,7 @@ impl OrchestratorService {
             .runtime_metadata_cb
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .callbacks
             .on_options_updated
             .clone();
         if let Some(f) = cb {
@@ -448,10 +548,10 @@ impl OrchestratorService {
                     .map(|(k, _)| k.runtime_id)
             });
 
-        // 仅当本次确实涉及模型/思考等级/扩展选项变更时同步持久化模型偏好记忆（浮动别名由 Store 自动跳过）。
-        let should_save_pref = patch.model.is_some()
-            || patch.reasoning_effort.is_some()
-            || !filtered_patch_extra.is_empty();
+        // 仅当本次显式修改思考等级（含清空）或扩展选项时才持久化模型偏好记忆，
+        // 避免仅传 `patch.model` 时把旧模型的思考等级/扩展选项错误拷贝到新模型。
+        let should_save_pref =
+            patch.reasoning_effort.is_some() || !filtered_patch_extra.is_empty();
         if should_save_pref {
             if let Some(ref rt_id) = target_rt {
                 let model_for_pref = clean_opt_str(patch.model.as_deref())
@@ -500,7 +600,11 @@ impl OrchestratorService {
                         .interaction_mode
                         .as_deref()
                         .map(parse_interaction_mode),
-                    extra_options: filtered_patch_extra,
+                    // 空值删除哨兵仅用于从 DB 与偏好记忆删除键，不得透传给底层适配器。
+                    extra_options: filtered_patch_extra
+                        .into_iter()
+                        .filter(|o| !o.value.trim().is_empty())
+                        .collect(),
                 };
                 let has_patch = wit_patch.model.is_some()
                     || wit_patch.reasoning_effort.is_some()

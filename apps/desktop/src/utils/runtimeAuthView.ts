@@ -279,17 +279,26 @@ export function resolveBooleanOptionValues(
 }
 
 /**
- * 合并既有非合成 `extra_options` 与本次选项变更结果，保留未出现在当前选项列表中的既有键；
+ * 合并既有非合成 `extra_options` 与本次选项变更结果，仅保留未出现在 `managedOptionIds` 中的外部既有键；
+ * 若某个键属于当前选项组管理范围但本次已被互斥规则删除，则不得从 `existingExtra` 复活；
  * 同时剔除空白键与 `__zf_*` 合成键。
  */
 export function mergePreservedExtraOptions(
   existingExtra: Record<string, string>,
-  updatedValues: Record<string, string>
+  updatedValues: Record<string, string>,
+  managedOptionIds?: Iterable<string>
 ): OptionValue[] {
+  const managed = new Set<string>();
+  if (managedOptionIds) {
+    for (const rawId of managedOptionIds) {
+      const id = rawId.trim();
+      if (id) managed.add(id);
+    }
+  }
   const merged = new Map<string, string>();
   for (const [rawId, val] of Object.entries(existingExtra)) {
     const id = rawId.trim();
-    if (!id || id.startsWith("__zf_")) continue;
+    if (!id || id.startsWith("__zf_") || managed.has(id)) continue;
     merged.set(id, val);
   }
   for (const [rawId, val] of Object.entries(updatedValues)) {

@@ -1298,7 +1298,68 @@ describe("flowSessionStore v3 原生子代理分片与运行时选项", () => {
     applyFlowDynamicOptions(sessionKey, []);
     const afterDirect = getFlowSessionSnapshot(sessionKey);
     expect(afterDirect.dynamicOptions).toEqual([]);
+    expect(afterDirect.dynamicOptionsRuntimeId).toBeNull();
     expect(afterDirect.permissionMode).toBe("default");
     expect(afterDirect.extraOptions).toEqual({ service_tier: "standard" });
+  });
+
+  test("dynamicOptionsRuntimeId 追踪来源运行时并忽略晚到的异构运行时 options-only 事件", () => {
+    const sessionKey = makeFlowSessionKey("local", "flow-rt-guard");
+    setRuntimeSelection(sessionKey, {
+      runtimeId: "codex",
+      modelId: "gpt-5-codex",
+      effort: "medium",
+    });
+
+    // 1. 来自当前运行时的 options-only 事件正常写入并记录来源运行时
+    handleRuntimeOptionsUpdatedEvent(
+      {
+        flow_id: "flow-rt-guard",
+        workspace_id: "ws-1",
+        runtime_id: "codex",
+        options: [
+          {
+            id: "service_tier",
+            label: "Speed",
+            kind: "select",
+            role: "speed",
+            choices: [{ value: "fast", label: "Fast" }],
+            current_value: "fast",
+          },
+        ],
+      },
+      "local"
+    );
+    const snap1 = getFlowSessionSnapshot(sessionKey);
+    expect(snap1.dynamicOptionsRuntimeId).toBe("codex");
+    expect(snap1.dynamicOptions.map((o) => o.id)).toEqual(["service_tier"]);
+
+    // 2. 晚到的 claude-code options-only 事件必须被忽略，不覆盖 codex 快照
+    handleRuntimeOptionsUpdatedEvent(
+      {
+        flow_id: "flow-rt-guard",
+        workspace_id: "ws-1",
+        runtime_id: "claude-code",
+        options: [
+          {
+            id: "stale_claude_opt",
+            label: "Stale",
+            kind: "boolean",
+            role: "other",
+            choices: [],
+          },
+        ],
+      },
+      "local"
+    );
+    const snap2 = getFlowSessionSnapshot(sessionKey);
+    expect(snap2.dynamicOptionsRuntimeId).toBe("codex");
+    expect(snap2.dynamicOptions.map((o) => o.id)).toEqual(["service_tier"]);
+
+    // 3. 显式清空动态选项时同步清空来源运行时标记
+    applyFlowDynamicOptions(sessionKey, [], "codex");
+    const snap3 = getFlowSessionSnapshot(sessionKey);
+    expect(snap3.dynamicOptions).toEqual([]);
+    expect(snap3.dynamicOptionsRuntimeId).toBeNull();
   });
 });

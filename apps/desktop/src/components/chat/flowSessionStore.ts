@@ -63,6 +63,7 @@ export interface FlowSessionSnapshot {
   interactionMode: InteractionMode;
   extraOptions: Record<string, string>;
   dynamicOptions: OptionDescriptor[];
+  dynamicOptionsRuntimeId: string | null;
   pendingRestartNotice: string | null;
   pendingPermissions: Record<string, RuntimePermissionRequestPayload>;
   optimisticHuman: OptimisticHumanEntry | null;
@@ -106,6 +107,7 @@ export const EMPTY_FLOW_SESSION_SNAPSHOT: FlowSessionSnapshot = Object.freeze({
   interactionMode: "default",
   extraOptions: EMPTY_EXTRA_OPTIONS,
   dynamicOptions: EMPTY_DYNAMIC_OPTIONS,
+  dynamicOptionsRuntimeId: null,
   pendingRestartNotice: null,
   pendingPermissions: EMPTY_PENDING_PERMISSIONS,
   optimisticHuman: null,
@@ -731,6 +733,7 @@ export function setFlowRuntimeOptionsState(
     interactionMode?: InteractionMode;
     extraOptions?: Record<string, string>;
     dynamicOptions?: OptionDescriptor[];
+    dynamicOptionsRuntimeId?: string | null;
     pendingRestartNotice?: string | null;
   }
 ): void {
@@ -751,6 +754,12 @@ export function setFlowRuntimeOptionsState(
           ? EMPTY_DYNAMIC_OPTIONS
           : state.dynamicOptions
         : cur.dynamicOptions;
+    const nextDynamicOptionsRuntimeId =
+      state.dynamicOptionsRuntimeId !== undefined
+        ? state.dynamicOptionsRuntimeId
+        : state.dynamicOptions !== undefined && nextDynamicOptions.length === 0
+          ? null
+          : cur.dynamicOptionsRuntimeId;
     const rawNotice =
       state.pendingRestartNotice !== undefined
         ? state.pendingRestartNotice
@@ -763,6 +772,7 @@ export function setFlowRuntimeOptionsState(
       nextInteraction === cur.interactionMode &&
       nextExtraOptions === cur.extraOptions &&
       nextDynamicOptions === cur.dynamicOptions &&
+      nextDynamicOptionsRuntimeId === cur.dynamicOptionsRuntimeId &&
       nextNotice === cur.pendingRestartNotice
     ) {
       return cur;
@@ -773,6 +783,7 @@ export function setFlowRuntimeOptionsState(
       interactionMode: nextInteraction,
       extraOptions: nextExtraOptions,
       dynamicOptions: nextDynamicOptions,
+      dynamicOptionsRuntimeId: nextDynamicOptionsRuntimeId,
       pendingRestartNotice: nextNotice,
     };
   });
@@ -781,9 +792,14 @@ export function setFlowRuntimeOptionsState(
 /** 仅更新指定会话的热会话动态选项描述符快照，不触碰权限、交互模式与扩展选项值。 */
 export function applyFlowDynamicOptions(
   sessionKey: string,
-  options: OptionDescriptor[]
+  options: OptionDescriptor[],
+  runtimeId?: string | null
 ): void {
-  setFlowRuntimeOptionsState(sessionKey, { dynamicOptions: options });
+  const cleanRt = runtimeId?.trim() || null;
+  setFlowRuntimeOptionsState(sessionKey, {
+    dynamicOptions: options,
+    dynamicOptionsRuntimeId: options.length > 0 ? cleanRt : null,
+  });
 }
 
 /** 消费全局 `zeroflow://runtime-options-updated` 双形态事件，按显式出现的字段增量合并。 */
@@ -799,6 +815,7 @@ export function handleRuntimeOptionsUpdatedEvent(
     interactionMode?: InteractionMode;
     extraOptions?: Record<string, string>;
     dynamicOptions?: OptionDescriptor[];
+    dynamicOptionsRuntimeId?: string | null;
     pendingRestartNotice?: string | null;
   } = {};
   if (payload.permission_mode !== undefined) {
@@ -811,7 +828,14 @@ export function handleRuntimeOptionsUpdatedEvent(
     patch.extraOptions = payload.extra_options;
   }
   if (payload.options !== undefined) {
-    patch.dynamicOptions = payload.options;
+    const eventRtId = payload.runtime_id?.trim() || null;
+    const existing = getFlowSessionSnapshot(sessionKey);
+    const knownRtId = existing.runtimeSelection?.runtimeId?.trim() || null;
+    // 若会话已知当前选中运行时且晚到的 options-only 事件来自其他运行时，直接忽略以防串台
+    if (!eventRtId || !knownRtId || eventRtId === knownRtId) {
+      patch.dynamicOptions = payload.options;
+      patch.dynamicOptionsRuntimeId = payload.options.length > 0 ? eventRtId : null;
+    }
   }
   if (payload.outcome !== undefined) {
     patch.pendingRestartNotice =

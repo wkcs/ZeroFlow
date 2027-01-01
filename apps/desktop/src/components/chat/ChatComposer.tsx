@@ -59,6 +59,7 @@ import { PermissionModePicker } from "./PermissionModePicker";
 import {
   buildSlashMenuItems,
   detectSlashTrigger,
+  extractSlashCommandName,
   isSlashCommandText,
   replaceTextRange,
   searchSlashMenuItems,
@@ -1359,7 +1360,7 @@ export function ChatComposer({
 
                     <div className="zf-tl-queue-actions">
                       {isBusy && onPromoteQueuedToSteer && (() => {
-                        const steerBlocked = isSlashCommandText(q.text, q.attachments.length);
+                        const steerBlocked = extractSlashCommandName(q.text) !== null;
                         return (
                           <button
                             type="button"
@@ -1757,6 +1758,7 @@ export function ChatComposer({
               selectedEffort={selectedEffort}
               sessionExtraOptions={sessionSnap.extraOptions}
               sessionDynamicOptions={sessionSnap.dynamicOptions}
+              sessionDynamicOptionsRuntimeId={sessionSnap.dynamicOptionsRuntimeId}
               modelOptionPreferences={modelOptionPreferences}
               isBusy={isBusy}
               onSelectModel={onSelectModel}

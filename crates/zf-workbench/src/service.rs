@@ -6713,7 +6713,6 @@ impl WorkbenchBackend {
             cached_supports_compact,
             scanned_at.clone(),
         );
-        let _ = cache_key;
         Ok(RuntimeCommandsResultDto {
             runtime_id: runtime_id.to_string(),
             supports_compact: cached_supports_compact,

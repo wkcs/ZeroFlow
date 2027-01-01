@@ -176,11 +176,41 @@ fn validate_models(models: &[ModelDescriptor], errs: &mut Vec<String>) {
     }
 }
 
-/// 校验斜杠命令名去除空白与前导 `/` 后非空。
+/// 校验斜杠命令名与别名非空，且规范化别名不得与命令名或同命令其他别名重复。
 fn validate_slash_commands(commands: &[SlashCommandDescriptor], errs: &mut Vec<String>) {
     for cmd in commands {
-        if cmd.name.trim().trim_start_matches('/').trim().is_empty() {
+        let norm_name = cmd
+            .name
+            .trim()
+            .trim_start_matches('/')
+            .trim()
+            .to_ascii_lowercase();
+        if norm_name.is_empty() {
             errs.push(format!("slash_commands 存在空命令名: {:?}", cmd.name));
+        }
+        let mut seen_aliases = BTreeSet::new();
+        for alias in &cmd.aliases {
+            let norm_alias = alias
+                .trim()
+                .trim_start_matches('/')
+                .trim()
+                .to_ascii_lowercase();
+            if norm_alias.is_empty() {
+                errs.push(format!(
+                    "slash_commands[{}] 存在空别名: {:?}",
+                    cmd.name, alias
+                ));
+            } else if !norm_name.is_empty() && norm_alias == norm_name {
+                errs.push(format!(
+                    "slash_commands[{}] 的别名 {:?} 与命令名重复",
+                    cmd.name, alias
+                ));
+            } else if !seen_aliases.insert(norm_alias) {
+                errs.push(format!(
+                    "slash_commands[{}] 存在重复别名: {:?}",
+                    cmd.name, alias
+                ));
+            }
         }
     }
 }
@@ -220,15 +250,15 @@ pub fn decorate_runtime_plugin_install_err(
 
 const EXPECTED_RUNTIME_ADAPTER_INTERFACE: &str = "zeroflow.runtime/adapter@3.1.0";
 
-/// 判断已安装插件是否对应目标 `runtime_id`（优先 `runtime` 属性，其次 `zf.runtime.<id>` 命名约定）。
+/// 判断已安装插件是否对应目标 `runtime_id`（显式声明非空 `runtime` 属性时以该属性为准，不再回退插件名）。
 fn plugin_matches_runtime_id(plugin: &crate::zpf_host::PluginDescriptor, runtime_id: &str) -> bool {
-    if plugin
+    if let Some(attr) = plugin
         .attributes
         .get("runtime")
         .map(|s| s.trim())
-        .is_some_and(|attr| attr == runtime_id)
+        .filter(|s| !s.is_empty())
     {
-        return true;
+        return attr == runtime_id;
     }
     plugin
         .name
@@ -643,6 +673,46 @@ mod tests {
         let errs = validate_runtime_info(&info).unwrap_err();
         assert_eq!(errs.len(), 3);
         assert!(errs.iter().all(|e| e.contains("slash_commands") && e.contains("空")));
+    }
+
+    #[test]
+    fn rejects_empty_and_duplicate_slash_command_aliases() {
+        let mut info = sample_runtime_info();
+        info.slash_commands = vec![SlashCommandDescriptor {
+            name: "/review".into(),
+            description: None,
+            argument_hint: None,
+            kind: "command".into(),
+            source: Some("project".into()),
+            aliases: vec!["   ".into(), " / ".into(), "REVIEW".into(), "rv".into(), "/RV".into()],
+            insert_only: false,
+        }];
+        let errs = validate_runtime_info(&info).unwrap_err();
+        assert_eq!(errs.len(), 4);
+        assert!(errs.iter().filter(|e| e.contains("空别名")).count() == 2);
+        assert!(errs.iter().any(|e| e.contains("与命令名重复") && e.contains("REVIEW")));
+        assert!(errs.iter().any(|e| e.contains("重复别名") && e.contains("/RV")));
+    }
+
+    #[test]
+    fn plugin_matches_runtime_id_respects_explicit_runtime_attribute() {
+        let explicit_other = sample_plugin(
+            "zf.runtime.claude",
+            Some("custom-claude"),
+            "zeroflow.runtime/adapter@3.0.0",
+        );
+        // 显式声明 runtime 属性且非空时，不得回退插件名约定误匹配 claude / claude-code
+        assert!(!plugin_matches_runtime_id(&explicit_other, "claude"));
+        assert!(!plugin_matches_runtime_id(&explicit_other, "claude-code"));
+        assert!(plugin_matches_runtime_id(&explicit_other, "custom-claude"));
+
+        // runtime 属性为空白时允许回退插件名约定
+        let blank_attr = sample_plugin(
+            "zf.runtime.claude",
+            Some("   "),
+            "zeroflow.runtime/adapter@3.0.0",
+        );
+        assert!(plugin_matches_runtime_id(&blank_attr, "claude-code"));
     }
 
     fn sample_plugin(

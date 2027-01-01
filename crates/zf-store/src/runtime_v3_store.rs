@@ -187,12 +187,13 @@ pub(crate) fn serialize_extra_options(raw: &BTreeMap<String, String>) -> Result<
     Ok(serde_json::to_string(&sanitize_extra_options(raw))?)
 }
 
-/// 安全反序列化扩展运行时选项 JSON；为空或损坏时回退为空映射，绝不崩溃。
+/// 安全反序列化并清洗扩展运行时选项 JSON；为空或损坏时回退为空映射，绝不崩溃。
 pub(crate) fn parse_extra_options_json(raw: Option<&str>) -> BTreeMap<String, String> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return BTreeMap::new();
     };
-    serde_json::from_str::<BTreeMap<String, String>>(s).unwrap_or_default()
+    let parsed = serde_json::from_str::<BTreeMap<String, String>>(s).unwrap_or_default();
+    sanitize_extra_options(&parsed)
 }
 
 fn row_to_model_option_preference(
@@ -1556,5 +1557,46 @@ mod tests {
             .update_flow_runtime_options_full("f1", None, None, None, Some(&empty))
             .unwrap();
         assert!(reopened.get_flow("f1").unwrap().extra_options.is_empty());
+    }
+
+    #[test]
+    fn parse_extra_options_json_sanitizes_synthetic_and_blank_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("dirty_extra_opts.db");
+        let store = Store::open(&db_path).unwrap();
+        store.seed_flow_for_test("ws1", "f-dirty");
+
+        // 直接注入历史/外部脏 JSON（含带空白的 __zf_*、空白键、空白值）
+        let dirty_json = r#"{" __zf_context_tier":"1m","__zf_speed":"fast","   ":"x","empty_val":"   "," fast_mode ":" true "}"#;
+        let parsed = parse_extra_options_json(Some(dirty_json));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.get("fast_mode").map(String::as_str), Some("true"));
+
+        drop(store);
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE flows SET extra_options_json = ?1 WHERE flow_id = 'f-dirty'",
+                rusqlite::params![dirty_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO model_option_preferences (runtime_id, canonical_model_id, reasoning_effort, extra_options_json, updated_at)
+                 VALUES ('claude-code', 'claude-sonnet-4-6', 'high', ?1, '2027-01-01T00:00:00Z')",
+                rusqlite::params![dirty_json],
+            )
+            .unwrap();
+        }
+        let reopened = Store::open(&db_path).unwrap();
+        let flow = reopened.get_flow("f-dirty").unwrap();
+        assert_eq!(flow.extra_options.len(), 1);
+        assert_eq!(flow.extra_options.get("fast_mode").map(String::as_str), Some("true"));
+
+        let pref = reopened
+            .get_model_option_preference("claude-code", "claude-sonnet-4-6")
+            .unwrap()
+            .expect("偏好记录应可读");
+        assert_eq!(pref.extra_options.len(), 1);
+        assert_eq!(pref.extra_options.get("fast_mode").map(String::as_str), Some("true"));
     }
 }

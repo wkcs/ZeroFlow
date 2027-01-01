@@ -248,6 +248,23 @@ describe("mergePreservedExtraOptions / resolveBooleanOptionValues / resolveMockC
     ]);
   });
 
+  test("传入 managedOptionIds 时不复活被互斥规则删除的受管键，仅保留未受管外部键", () => {
+    const merged = mergePreservedExtraOptions(
+      {
+        hidden_acp_opt: "strict",
+        exclusive_flag: "on",
+        speed_mode: "standard",
+        __zf_speed: "fast",
+      },
+      { speed_mode: "fast" },
+      ["speed_mode", "exclusive_flag"]
+    );
+    expect(merged).toEqual([
+      { id: "hidden_acp_opt", value: "strict" },
+      { id: "speed_mode", value: "fast" },
+    ]);
+  });
+
   test("boolean 选项优先读取 choices 声明的开关值", () => {
     expect(
       resolveBooleanOptionValues({

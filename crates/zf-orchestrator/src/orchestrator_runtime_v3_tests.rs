@@ -2433,3 +2433,6 @@ async fn spawn_deliver_agent_message_skips_live_steer_for_slash_command() {
     }));
     turn_handle.await.unwrap().unwrap();
 }
+
+#[path = "orchestrator_runtime_v3_review_tests.rs"]
+mod review_tests;

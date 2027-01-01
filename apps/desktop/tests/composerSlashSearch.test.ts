@@ -259,4 +259,12 @@ describe("composerSlashSearch 作用域隔离、5 组与 4 级同名去重", () 
     expect(skillHitIdx).toBeGreaterThanOrEqual(0);
     expect(pluginHitIdx).toBeGreaterThan(skillHitIdx);
   });
+
+  test("队列 Steer 门控基于 extractSlashCommandName，携带附件时同样拦截斜杠命令", () => {
+    // 队列「立即插入」与后端 guard_steer_slash_command 对齐：无论是否附带附件均拒绝 `/` 命令
+    expect(extractSlashCommandName("/compact focus")).toBe("compact");
+    expect(extractSlashCommandName("  /review src/main.rs")).toBe("review");
+    expect(extractSlashCommandName("/src/main.rs")).toBeNull();
+    expect(extractSlashCommandName("请检查附件")).toBeNull();
+  });
 });

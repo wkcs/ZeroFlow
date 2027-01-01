@@ -568,12 +568,20 @@ pub fn resolve_folded_model_selection(
     (target.model_id.clone(), effort_out)
 }
 
-/// 剥离仅用于折叠 UI 的 `__zf_*` 合成选项，严禁透传给底层运行时插件。
+/// 剥离仅用于折叠 UI 的 `__zf_*` 合成选项与空 ID 项（先 trim 再校验），严禁透传给底层运行时插件。
 pub fn strip_synthetic_extra_options(options: &[OptionValue]) -> Vec<OptionValue> {
     options
         .iter()
-        .filter(|o| !o.id.starts_with(SYNTHETIC_OPTION_PREFIX))
-        .cloned()
+        .filter_map(|o| {
+            let id = o.id.trim();
+            if id.is_empty() || id.starts_with(SYNTHETIC_OPTION_PREFIX) {
+                return None;
+            }
+            Some(OptionValue {
+                id: id.to_string(),
+                value: o.value.clone(),
+            })
+        })
         .collect()
 }
 
@@ -731,12 +739,21 @@ mod tests {
                 value: "1m".into(),
             },
             OptionValue {
-                id: "fast_mode".into(),
+                id: " __zf_context_tier".into(),
+                value: "1m".into(),
+            },
+            OptionValue {
+                id: "   ".into(),
+                value: "ignored".into(),
+            },
+            OptionValue {
+                id: " fast_mode ".into(),
                 value: "true".into(),
             },
         ]);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].id, "fast_mode");
+        assert_eq!(out[0].value, "true");
     }
 
     #[test]

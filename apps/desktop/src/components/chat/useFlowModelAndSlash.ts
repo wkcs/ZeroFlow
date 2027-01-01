@@ -9,8 +9,8 @@ import type { api } from "../../api";
 import { useI18n } from "../../i18n";
 import { toast } from "../ui";
 import {
+  extractSlashCommandName,
   isBuiltinSlashCommand,
-  isSlashCommandText,
   type SlashFlowScope,
 } from "./composerSlashSearch";
 import type { QueuedFollowupItem, SlashCommandDef } from "./chatTypes";
@@ -116,7 +116,10 @@ export function useFlowModelAndSlash({
       );
       // 跨运行时或跨模型族切换时先清空旧会话动态选项，杜绝旧选项串入新模型
       if (runtimeChanged || modelChanged) {
-        setFlowRuntimeOptionsState(sessionKey, { dynamicOptions: [] });
+        setFlowRuntimeOptionsState(sessionKey, {
+          dynamicOptions: [],
+          dynamicOptionsRuntimeId: null,
+        });
       }
       try {
         const res = await hostApi.updateFlowRuntimeOptions({
@@ -126,12 +129,21 @@ export function useFlowModelAndSlash({
           extra_options: sanitizedExtra,
         });
         if (seq !== commitSeqRef.current) return;
+        const resolvedRtId = patch.runtime_id?.trim() || runtimeChoice || null;
         setFlowRuntimeOptionsState(sessionKey, {
           permissionMode: res.permission_mode,
           interactionMode: res.interaction_mode === "plan" ? "plan" : "default",
           extraOptions: res.extra_options ?? {},
           dynamicOptions:
             runtimeChanged || modelChanged ? (res.options ?? []) : res.options,
+          dynamicOptionsRuntimeId:
+            res.options !== undefined
+              ? res.options.length > 0
+                ? resolvedRtId
+                : null
+              : runtimeChanged || modelChanged
+                ? null
+                : undefined,
           pendingRestartNotice:
             res.outcome === "requires_restart" && isBusy ? "requires_restart" : null,
         });
@@ -224,10 +236,10 @@ export function useFlowModelAndSlash({
     ]
   );
 
-  // 排队 `/` 命令严禁中途 Steer 插入运行中会话（UI 禁用 + 逻辑双重门控）
+  // 排队 `/` 命令严禁中途 Steer 插入运行中会话（无论是否携带附件，与后端 guard_steer_slash_command 严格对齐）
   const guardPromoteQueuedToSteer = useCallback(
     (item: QueuedFollowupItem): boolean => {
-      if (isSlashCommandText(item.text, item.attachments.length)) {
+      if (extractSlashCommandName(item.text) !== null) {
         toast.warn(t("slash.queuedInsertBlocked"));
         return false;
       }
