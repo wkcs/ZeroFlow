@@ -55,9 +55,15 @@ pub struct RawListeningPort {
     pub cwd: Option<String>,
 }
 
+fn matches_word_token(name: &str, token: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|seg| seg == token)
+}
+
 /// 推断端口协议提示：常见 Web 开发端口标为 `http`，已知数据库/基础设施服务及非 Web 端口标为 `tcp`。
 pub fn infer_protocol_hint(port: u16, process_name: Option<&str>) -> String {
-    let proc_lower = process_name.unwrap_or("").to_ascii_lowercase();
+    let raw_lower = process_name.unwrap_or("").trim().to_ascii_lowercase();
+    let proc_lower = raw_lower.strip_suffix(".exe").unwrap_or(&raw_lower);
     let db_proc = [
         "postgres",
         "mysqld",
@@ -73,14 +79,13 @@ pub fn infer_protocol_hint(port: u16, process_name: Option<&str>) -> String {
         return "tcp".to_string();
     }
     let web_proc = [
-        "node", "vite", "next", "bun", "deno", "python", "uvicorn", "gunicorn", "nginx", "caddy",
-        "ruby", "rails", "php", "cargo", "trunk",
+        "node", "vite", "next", "deno", "python", "uvicorn", "gunicorn", "nginx", "caddy", "ruby",
+        "rails", "php", "cargo", "trunk",
     ]
     .iter()
     .any(|k| proc_lower.contains(k))
-        || proc_lower == "go"
-        || proc_lower.starts_with("go-")
-        || proc_lower.ends_with("-go");
+        || matches_word_token(proc_lower, "go")
+        || matches_word_token(proc_lower, "bun");
     if matches!(
         port,
         80 | 443 | 3000..=3999 | 4000..=4999 | 5000..=5999 | 8000..=8999 | 9000..=9099
@@ -103,17 +108,24 @@ pub fn parse_linux_proc_net_tcp(content: &str, ipv6: bool) -> Vec<(String, u16, 
         let Some((addr_hex, port_hex)) = cols[1].split_once(':') else {
             continue;
         };
+        // 严格校验 ASCII 十六进制与十进制字节，杜绝非 UTF-8 边界切片 panic 与 `+` 前缀绕过
+        if port_hex.is_empty() || !port_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
         let Ok(port) = u16::from_str_radix(port_hex, 16) else {
             continue;
         };
         if port == 0 {
             continue;
         }
+        if cols[9].is_empty() || !cols[9].bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
         let Ok(inode) = cols[9].parse::<u64>() else {
             continue;
         };
         let bind_addr = if ipv6 {
-            if addr_hex.len() != 32 {
+            if addr_hex.len() != 32 || !addr_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 continue;
             }
             let mut bytes = [0u8; 16];
@@ -131,7 +143,7 @@ pub fn parse_linux_proc_net_tcp(content: &str, ipv6: bool) -> Vec<(String, u16, 
             }
             Ipv6Addr::from(bytes).to_string()
         } else {
-            if addr_hex.len() != 8 {
+            if addr_hex.len() != 8 || !addr_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 continue;
             }
             let Ok(word) = u32::from_str_radix(addr_hex, 16) else {
@@ -144,7 +156,7 @@ pub fn parse_linux_proc_net_tcp(content: &str, ipv6: bool) -> Vec<(String, u16, 
     results
 }
 
-/// 拆分 `host:port`、`[ipv6]:port` 或 `*:port` 端点（自动剥离尾部 ` (LISTEN)` 状态标注）。
+/// 拆分 `host:port`、`[ipv6]:port` 或 `*:port` 端点（自动剥离尾部 ` (LISTEN)` 状态标注，拒绝裸 IPv6）。
 fn split_endpoint_addr_port(raw: &str) -> Option<(String, u16)> {
     let trimmed = raw
         .trim()
@@ -157,9 +169,18 @@ fn split_endpoint_addr_port(raw: &str) -> Option<(String, u16)> {
     let (addr, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
         rest.split_once("]:")?
     } else {
-        trimmed.rsplit_once(':')?
+        let (addr, port_str) = trimmed.rsplit_once(':')?;
+        // 拒绝未加方括号的裸 IPv6（如 `fe80::1`），防止把末段误解析为端口
+        if addr.contains(':') {
+            return None;
+        }
+        (addr, port_str)
     };
-    let port = port_str.trim().parse::<u16>().ok()?;
+    let port_str = port_str.trim();
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
     if port == 0 || addr.trim().is_empty() {
         return None;
     }
@@ -240,7 +261,7 @@ pub fn parse_windows_netstat_output(content: &str) -> Vec<RawListeningPort> {
         if cols.len() < 5 {
             continue;
         }
-        if !cols[0].to_ascii_uppercase().starts_with("TCP") {
+        if !cols[0].eq_ignore_ascii_case("TCP") && !cols[0].eq_ignore_ascii_case("TCPV6") {
             continue;
         }
         if !is_windows_listening_state(cols[3]) {
@@ -249,7 +270,9 @@ pub fn parse_windows_netstat_output(content: &str) -> Vec<RawListeningPort> {
         let Some((bind_addr, port)) = split_endpoint_addr_port(cols[1]) else {
             continue;
         };
-        let pid = cols[4].parse::<u32>().ok().filter(|&p| p > 0);
+        let pid = (!cols[4].is_empty() && cols[4].bytes().all(|b| b.is_ascii_digit()))
+            .then(|| cols[4].parse::<u32>().ok().filter(|&p| p > 0))
+            .flatten();
         results.push(RawListeningPort {
             port,
             bind_addr,
@@ -269,6 +292,8 @@ fn is_windows_drive_path(path: &str) -> bool {
 
 fn normalize_path_for_match(raw: &str) -> Option<(String, bool)> {
     let trimmed = raw.trim();
+    // 剥离 Windows verbatim 路径前缀 `\\?\`
+    let trimmed = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -618,14 +643,17 @@ fn parse_windows_tasklist_csv(content: &str) -> std::collections::HashMap<u32, S
 
 #[cfg(target_os = "windows")]
 fn collect_raw_listening_ports() -> Vec<RawListeningPort> {
-    let Ok(output) = zf_vault::proc::hidden_command("netstat")
-        .args(["-ano", "-p", "TCP"])
-        .output()
-    else {
-        return Vec::new();
-    };
-    let decoded = decode_windows_netstat_bytes(&output.stdout);
-    let mut ports = parse_windows_netstat_output(&decoded);
+    let mut ports = Vec::new();
+    // 同时查询 TCP 与 TCPv6，避免遗漏监听在 `[::1]` / `[::]` 的 IPv6 开发服务
+    for proto in ["TCP", "TCPv6"] {
+        if let Ok(output) = zf_vault::proc::hidden_command("netstat")
+            .args(["-ano", "-p", proto])
+            .output()
+        {
+            let decoded = decode_windows_netstat_bytes(&output.stdout);
+            ports.extend(parse_windows_netstat_output(&decoded));
+        }
+    }
     if ports.is_empty() {
         return ports;
     }
@@ -657,6 +685,18 @@ impl WorkbenchBackend {
     ) -> Result<Vec<ListeningPortDto>, String> {
         let workspaces = self.svc_list_workspaces()?;
         let raw = collect_raw_listening_ports();
+        Ok(build_listening_ports(raw, &workspaces, exclude_port))
+    }
+
+    /// 异步探测活跃监听 TCP 端口，将阻塞的 OS 子进程或 `/proc` 扫描卸载到 blocking 线程池。
+    pub async fn svc_ports_list_async(
+        &self,
+        exclude_port: Option<u16>,
+    ) -> Result<Vec<ListeningPortDto>, String> {
+        let workspaces = self.svc_list_workspaces()?;
+        let raw = tokio::task::spawn_blocking(collect_raw_listening_ports)
+            .await
+            .map_err(|e| format!("监听端口探测任务执行失败: {e}"))?;
         Ok(build_listening_ports(raw, &workspaces, exclude_port))
     }
 }
@@ -757,6 +797,28 @@ n127.0.0.1:8080 (LISTEN)
         assert_eq!(parsed[2].bind_addr, "127.0.0.1");
         assert_eq!(parsed[2].pid, Some(202));
         assert_eq!(parsed[2].process_name, None);
+
+        // 拒绝未加方括号的裸 IPv6 与带 `+` 号的端口
+        let malformed = "p303\ncssh\nnfe80::1\nn127.0.0.1:+5173\n";
+        assert!(parse_macos_lsof_output(malformed).is_empty());
+    }
+
+    #[test]
+    fn rejects_malformed_non_ascii_linux_ipv6_and_signed_fields() {
+        // 构造恰好 32 字节的非 ASCII UTF-8 字符串，验证不会在字节切片处 panic
+        let non_ascii_32 = format!("{}aa", "中".repeat(10));
+        assert_eq!(non_ascii_32.len(), 32);
+        let sample = format!(
+            "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: {non_ascii_32}:1F40 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 10001 1 0000000000000000 100 0 0 10 0
+   1: 00000000000000000000000001000000:+1435 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 10002 1 0000000000000000 100 0 0 10 0
+   2: 00000000000000000000000001000000:1F40 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 +10003 1 0000000000000000 100 0 0 10 0
+   3: +000007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 10004 1 0000000000000000 100 0 0 10 0
+"
+        );
+        assert!(parse_linux_proc_net_tcp(&sample, true).is_empty());
+        assert!(parse_linux_proc_net_tcp(&sample, false).is_empty());
     }
 
     #[test]
@@ -785,8 +847,9 @@ Active Connections
   协议  本地地址               外部地址               状态           PID
   TCP    127.0.0.1:5173         0.0.0.0:0              正在侦听       4120
   TCP    0.0.0.0:3001           0.0.0.0:0              侦听           5100
-  TCP    [::1]:8080             [::]:0                 正在监听       6200
+  TCPv6  [::1]:8080             [::]:0                 正在监听       6200
   TCP    0.0.0.0:9090           0.0.0.0:0              listening      0
+  TCP2   0.0.0.0:9091           0.0.0.0:0              LISTENING      9999
   TCP    127.0.0.1:5174         0.0.0.0:0              SYN_SENT       7300
   TCP    127.0.0.1:5175         127.0.0.1:52010        已建立         4120
 ";
@@ -837,6 +900,11 @@ Active Connections
             Some("ws-win")
         );
         assert_eq!(match_workspace_id(Some(r"C:\work\app2\frontend"), &workspaces), None);
+        assert_eq!(
+            match_workspace_id(Some(r"\\?\C:\work\app\frontend"), &workspaces).as_deref(),
+            Some("ws-win")
+        );
+        assert_eq!(match_workspace_id(Some(r"\\?\C:\work\app2\frontend"), &workspaces), None);
         assert_eq!(match_workspace_id(None, &workspaces), None);
         assert_eq!(match_workspace_id(Some(""), &workspaces), None);
     }
@@ -964,6 +1032,52 @@ Active Connections
         assert_eq!(infer_protocol_hint(27017, Some("mongod")), "tcp");
         assert_eq!(infer_protocol_hint(5432, None), "tcp");
         assert_eq!(infer_protocol_hint(12345, Some("go")), "http");
+        assert_eq!(infer_protocol_hint(12345, Some("go.exe")), "http");
+        assert_eq!(infer_protocol_hint(12345, Some("bun")), "http");
+        assert_eq!(infer_protocol_hint(12345, Some("bun.exe")), "http");
+        assert_eq!(infer_protocol_hint(12345, Some("ubuntu")), "tcp");
+        assert_eq!(infer_protocol_hint(12345, Some("bundle")), "tcp");
+        assert_eq!(infer_protocol_hint(5432, Some("postgres.exe")), "tcp");
         assert_eq!(infer_protocol_hint(12345, Some("my-mongo-tool")), "tcp");
+    }
+
+    #[tokio::test]
+    async fn dispatches_ports_list_rpc_params_validation_and_execution() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let empty_builtins = tmp.path().join("builtins");
+        std::fs::create_dir_all(&empty_builtins).unwrap();
+        let backend = WorkbenchBackend::boot(data_dir, empty_builtins)
+            .await
+            .unwrap();
+
+        let from_null = crate::dispatch_rpc(&backend, "ports_list", serde_json::Value::Null)
+            .await
+            .unwrap();
+        assert!(from_null.is_array());
+
+        let from_empty = crate::dispatch_rpc(&backend, "ports_list", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(from_empty.is_array());
+
+        let excluded = crate::dispatch_rpc(
+            &backend,
+            "ports_list",
+            serde_json::json!({ "exclude_port": 5173 }),
+        )
+        .await
+        .unwrap();
+        let items: Vec<ListeningPortDto> = serde_json::from_value(excluded).unwrap();
+        assert!(items.iter().all(|item| item.port != 5173));
+
+        let err = crate::dispatch_rpc(
+            &backend,
+            "ports_list",
+            serde_json::json!({ "unexpected": true }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("RPC 参数解析失败"));
     }
 }

@@ -186,7 +186,7 @@ pub async fn dispatch_rpc(
                 exclude_port: Option<u16>,
             }
             let p: P = parse_optional_params(params)?;
-            to_json(backend.svc_ports_list(p.exclude_port)?)
+            to_json(backend.svc_ports_list_async(p.exclude_port).await?)
         }
         "list_workspaces" => to_json(backend.svc_list_workspaces()?),
         "register_workspace" => {
