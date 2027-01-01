@@ -10,9 +10,10 @@ use tauri::http::header::{self, HeaderValue};
 use tauri::http::{Method, Request, Response, StatusCode};
 use tauri::Manager;
 use zf_host::{sanitize_single_csp_net_host, MAX_PLUGIN_SLUG_LEN};
+use zf_remote::LOCAL_HOST_ID;
 use zf_workbench::{contains_host_abs_path, PluginUiAssetDto};
 
-use crate::state::{AppRouter, WindowBackend};
+use crate::state::{call_host_target, HostHub};
 
 /// `zf-plugin://` 协议规范允许的静态资产根目录前缀。
 const UI_PREFIX: &str = "ui/";
@@ -379,7 +380,8 @@ pub fn sanitize_error_body(message: &str, status: StatusCode) -> String {
 /// 将底层资产读取或远端 RPC 错误归类为对应 HTTP 状态码与固定安全中文说明（绝不回显底层/远端原始细节）。
 pub fn classify_asset_error(err: &str) -> (StatusCode, String) {
     let normalized = strip_backtick_segments(err);
-    let status = if normalized.contains("未就绪")
+    let status = if normalized.contains("HOST_OFFLINE")
+        || normalized.contains("未就绪")
         || normalized.contains("已关闭")
         || normalized.contains("已断开")
         || normalized.contains("未连接")
@@ -420,40 +422,98 @@ pub fn classify_asset_error(err: &str) -> (StatusCode, String) {
     (status, fallback_error_message(status).to_string())
 }
 
-// 只保留尚未发起加载的入口。请求编号可见于 URL，真正的凭据只经 IPC 和受控响应交付。
+// 只保留尚未发起加载的入口与已授权子资源主机绑定。请求编号可见于 URL，真正的凭据只经 IPC 和受控响应交付。
 const ENTRY_TTL: Duration = Duration::from_secs(30);
+const ACTIVE_HOST_TTL: Duration = Duration::from_secs(3600);
 const MAX_PENDING_ENTRIES: usize = 256;
+const MAX_ACTIVE_HOSTS: usize = 256;
 
-struct PendingEntry {
-    webview: String,
-    slug: String,
-    path: String,
-    proof: Uuid,
-    created: Instant,
+/// 单次待加载插件 UI 入口记录，严格绑定目标 `host_id`（绝不默认回退 `local`）。
+pub struct PluginUiEntry {
+    pub webview: String,
+    pub slug: String,
+    pub path: String,
+    pub host_id: String,
+    pub proof: Uuid,
+    pub created: Instant,
+}
+
+struct ActiveHostBinding {
+    host_id: String,
+    updated: Instant,
+}
+
+struct PluginUiEntriesInner {
+    pending: HashMap<Uuid, PluginUiEntry>,
+    active_hosts: HashMap<(String, String), ActiveHostBinding>,
+}
+
+impl Default for PluginUiEntriesInner {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+            active_hosts: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Default)]
-pub struct PluginUiEntries(Mutex<HashMap<Uuid, PendingEntry>>);
+pub struct PluginUiEntries(Mutex<PluginUiEntriesInner>);
+
+/// 从 query 字符串中严格提取唯一 `zf_l2=<val>` 参数；若重复出现返回 `Err(())`。
+fn extract_l2_token(query: Option<&str>) -> Result<Option<&str>, ()> {
+    let Some(q) = query.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut found: Option<&str> = None;
+    for pair in q.split('&') {
+        if let Some(val) = pair.strip_prefix("zf_l2=") {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(val);
+        }
+    }
+    Ok(found)
+}
 
 impl PluginUiEntries {
+    #[cfg(test)]
     fn register(&self, webview: &str, url: &str) -> Result<(Uuid, Uuid), String> {
+        self.register_for_host(webview, url, LOCAL_HOST_ID)
+    }
+
+    /// 登记与特定 `host_id` 绑定的单次插件 UI 入口，返回 `(entry_id, proof)`。
+    pub fn register_for_host(
+        &self,
+        webview: &str,
+        url: &str,
+        host_id: &str,
+    ) -> Result<(Uuid, Uuid), String> {
         if url.len() > 8192 || url.contains(['?', '#']) {
             return Err("插件入口 URL 非法".into());
         }
+        let trimmed_host = host_id.trim();
+        if trimmed_host.is_empty() {
+            return Err("非法插件 UI host_id：不能为空".into());
+        }
         let (slug, path) = parse_zf_plugin_uri(url)?;
-        let mut pending = self.0.lock().map_err(|_| "插件入口登记失败")?;
-        pending.retain(|_, entry| entry.created.elapsed() < ENTRY_TTL);
-        if pending.len() >= MAX_PENDING_ENTRIES {
+        let mut inner = self.0.lock().map_err(|_| "插件入口登记失败")?;
+        inner
+            .pending
+            .retain(|_, entry| entry.created.elapsed() < ENTRY_TTL);
+        if inner.pending.len() >= MAX_PENDING_ENTRIES {
             return Err("等待加载的插件面板过多".into());
         }
         let id = Uuid::new_v4();
         let proof = Uuid::new_v4();
-        pending.insert(
+        inner.pending.insert(
             id,
-            PendingEntry {
+            PluginUiEntry {
                 webview: webview.to_owned(),
                 slug,
                 path,
+                host_id: trimmed_host.to_owned(),
                 proof,
                 created: Instant::now(),
             },
@@ -461,24 +521,94 @@ impl PluginUiEntries {
         Ok((id, proof))
     }
 
-    fn take(&self, query: &str, webview: &str, slug: &str, path: &str) -> Option<Uuid> {
-        let id = Uuid::parse_str(query.strip_prefix("zf_l2=")?).ok()?;
-        let mut pending = self.0.lock().ok()?;
-        let entry = pending.get(&id)?;
-        if entry.webview != webview || entry.slug != slug || entry.path != path {
-            return None;
+    /// 解析当前 `zf-plugin://` 请求绑定的 `(host_id, 可选一次性 proof)`。
+    ///
+    /// 安全红线：
+    /// - 若携带 `zf_l2=` 参数，必须命中有效未过期且匹配 `(webview, slug, path)` 的入口记录，否则返回 `403`；
+    /// - 若为不带 `zf_l2=` 的静态子资源请求，必须命中已由入口授权记录的 `active_hosts[(webview, slug)]`，否则返回 `403`；
+    /// - **任何未知、失效或过期请求绝不回退 `local`**。
+    pub fn resolve_request_host(
+        &self,
+        query: Option<&str>,
+        webview: &str,
+        slug: &str,
+        path: &str,
+        is_head: bool,
+    ) -> Result<(String, Option<Uuid>), StatusCode> {
+        let token_opt = extract_l2_token(query).map_err(|_| StatusCode::FORBIDDEN)?;
+        let mut inner = self.0.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        inner
+            .pending
+            .retain(|_, entry| entry.created.elapsed() < ENTRY_TTL);
+        inner
+            .active_hosts
+            .retain(|_, binding| binding.updated.elapsed() < ACTIVE_HOST_TTL);
+
+        if let Some(raw_token) = token_opt {
+            let id = Uuid::parse_str(raw_token).map_err(|_| StatusCode::FORBIDDEN)?;
+            let matched = inner.pending.get(&id).is_some_and(|entry| {
+                entry.webview == webview && entry.slug == slug && entry.path == path
+            });
+            if !matched {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            if is_head {
+                let host_id = inner
+                    .pending
+                    .get(&id)
+                    .map(|e| e.host_id.clone())
+                    .ok_or(StatusCode::FORBIDDEN)?;
+                return Ok((host_id, None));
+            }
+            let entry = inner.pending.remove(&id).ok_or(StatusCode::FORBIDDEN)?;
+            if entry.created.elapsed() >= ENTRY_TTL {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            // 超限时淘汰最旧记录，防止内存无界增长
+            if inner.active_hosts.len() >= MAX_ACTIVE_HOSTS
+                && !inner
+                    .active_hosts
+                    .contains_key(&(webview.to_owned(), slug.to_owned()))
+            {
+                if let Some(oldest_key) = inner
+                    .active_hosts
+                    .iter()
+                    .min_by_key(|(_, b)| b.updated)
+                    .map(|(k, _)| k.clone())
+                {
+                    inner.active_hosts.remove(&oldest_key);
+                }
+            }
+            inner.active_hosts.insert(
+                (webview.to_owned(), slug.to_owned()),
+                ActiveHostBinding {
+                    host_id: entry.host_id.clone(),
+                    updated: Instant::now(),
+                },
+            );
+            return Ok((entry.host_id, Some(entry.proof)));
         }
-        let entry = pending.remove(&id)?;
-        (entry.created.elapsed() < ENTRY_TTL).then_some(entry.proof)
+
+        // 不带 zf_l2= 的同源子资源请求：必须命中先前由入口授权过的 (webview, slug) -> host_id 绑定
+        let binding = inner
+            .active_hosts
+            .get_mut(&(webview.to_owned(), slug.to_owned()))
+            .ok_or(StatusCode::FORBIDDEN)?;
+        if binding.updated.elapsed() >= ACTIVE_HOST_TTL {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        binding.updated = Instant::now();
+        Ok((binding.host_id.clone(), None))
     }
 
     fn cancel(&self, webview: &str, id: Uuid) {
-        if let Ok(mut pending) = self.0.lock() {
-            if pending
+        if let Ok(mut inner) = self.0.lock() {
+            if inner
+                .pending
                 .get(&id)
                 .is_some_and(|entry| entry.webview == webview)
             {
-                pending.remove(&id);
+                inner.pending.remove(&id);
             }
         }
     }
@@ -497,18 +627,28 @@ fn is_workbench_url(url: &tauri::Url) -> bool {
 #[tauri::command]
 pub async fn prepare_plugin_ui_entry(
     webview: tauri::Webview,
-    router: tauri::State<'_, AppRouter>,
     entries: tauri::State<'_, PluginUiEntries>,
     asset_url: String,
+    host_id: Option<String>,
 ) -> Result<(Uuid, Uuid), String> {
-    // 仅允许已登记的本地或远端工作台主 Webview，不能采用未知标签的本地回退。
-    if webview.label() != webview.window().label()
-        || router.registered_backend(webview.label()).is_none()
+    // 单窗口架构：仅允许主工作台 Webview 申请插件入口凭据，绝不接受子 iframe 或未知来源。
+    if webview.label() != "main"
+        || webview.label() != webview.window().label()
         || !webview.url().is_ok_and(|url| is_workbench_url(&url))
     {
         return Err("当前窗口未获插件面板授权".into());
     }
-    entries.register(webview.label(), &asset_url)
+    let resolved_host = match host_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("非法插件 UI host_id：不能为空".into());
+            }
+            trimmed.to_string()
+        }
+        None => LOCAL_HOST_ID.to_string(),
+    };
+    entries.register_for_host(webview.label(), &asset_url, &resolved_host)
 }
 
 #[tauri::command]
@@ -619,12 +759,11 @@ pub fn build_error_response(status: StatusCode, message: &str) -> Response<Vec<u
     build_error_response_for_method(status, message, false)
 }
 
-/// Tauri v2 `zf-plugin://` 异步自定义协议入口。
+/// Tauri v2 `zf-plugin://` 异步自定义协议入口（单窗口 `HostHub` 版本）。
 ///
-/// - 本地窗口直接读取本地 `WorkbenchBackend`；
-/// - 远端 SSH/WSL 窗口严格通过对应 `RemoteSession` 异步调用远端 `resolve_plugin_ui_asset`，
-///   **绝不回退读取本地插件资产**；
-/// - 窗口未注册或后端未就绪时返回 `503 Service Unavailable`，绝不 panic。
+/// - 每个入口通过 `prepare_plugin_ui_entry` 显式绑定目标 `host_id`（默认 `"local"`）；
+/// - 请求经 `call_host_target(&hub.local, &hub.remote, &host_id, "resolve_plugin_ui_asset", ...)` 加载；
+/// - **未知/过期 token、未授权子资源或离线远端一律返回错误，绝不回退读取 `local` 插件资产**。
 pub fn handle_zf_plugin_protocol<R: tauri::Runtime>(
     ctx: tauri::UriSchemeContext<'_, R>,
     request: Request<Vec<u8>>,
@@ -655,7 +794,16 @@ pub fn handle_zf_plugin_protocol<R: tauri::Runtime>(
     };
 
     let webview_label = ctx.webview_label().to_string();
-    let Some(router) = ctx.app_handle().try_state::<AppRouter>() else {
+    if webview_label != "main" {
+        responder.respond(build_error_response_for_method(
+            StatusCode::FORBIDDEN,
+            "当前窗口未获插件面板授权",
+            is_head,
+        ));
+        return;
+    }
+
+    let Some(hub) = ctx.app_handle().try_state::<HostHub>() else {
         responder.respond(build_error_response_for_method(
             StatusCode::SERVICE_UNAVAILABLE,
             "工作台后端尚未就绪，请稍后重试",
@@ -664,120 +812,97 @@ pub fn handle_zf_plugin_protocol<R: tauri::Runtime>(
         return;
     };
 
-    let backend = match router.registered_backend(&webview_label) {
-        Some(b) => b,
-        None => {
+    let Some(entries) = ctx.app_handle().try_state::<PluginUiEntries>() else {
+        responder.respond(build_error_response_for_method(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "插件入口注册表尚未就绪，请稍后重试",
+            is_head,
+        ));
+        return;
+    };
+
+    let (host_id, proof) = match entries.resolve_request_host(
+        request.uri().query(),
+        &webview_label,
+        &slug,
+        &rel_path,
+        is_head,
+    ) {
+        Ok(resolved) => resolved,
+        Err(status) => {
             responder.respond(build_error_response_for_method(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "当前窗口后端会话未就绪或已关闭",
+                status,
+                fallback_error_message(status),
                 is_head,
             ));
             return;
         }
     };
 
-    let proof = request
-        .uri()
-        .query()
-        .filter(|_| !is_head)
-        .and_then(|query| {
-            ctx.app_handle().try_state::<PluginUiEntries>()?.take(
-                query,
-                &webview_label,
-                &slug,
-                &rel_path,
-            )
-        });
-    match backend {
-        WindowBackend::Local => {
-            let local = Arc::clone(&router.local);
-            tauri::async_runtime::spawn(async move {
-                let res = tokio::task::spawn_blocking(move || {
-                    local.svc_resolve_plugin_ui_asset(&slug, &rel_path)
-                })
-                .await;
-                match res {
-                    Ok(Ok(asset)) => {
-                        let csp = build_plugin_csp_header(&asset.allowed_net_hosts);
+    let local = Arc::clone(&hub.local);
+    let remote = Arc::clone(&hub.remote);
+    tauri::async_runtime::spawn(async move {
+        let res = call_host_target(
+            &local,
+            &remote,
+            &host_id,
+            "resolve_plugin_ui_asset",
+            serde_json::json!({
+                "plugin_slug": slug,
+                "rel_path": rel_path,
+            }),
+        )
+        .await;
+
+        match res {
+            Ok(val) => match serde_json::from_value::<PluginUiAssetDto>(val) {
+                Ok(dto) => match decode_base64_strict_with_limit(
+                    &dto.body_base64,
+                    zf_host::MAX_UI_ASSET_BYTES,
+                ) {
+                    Ok(bytes) => {
+                        let csp = build_plugin_csp_header(&dto.allowed_net_hosts);
                         responder.respond(build_asset_response(
-                            asset.content_type,
+                            &dto.content_type,
                             &csp,
-                            asset.bytes,
+                            bytes,
                             is_head,
                             proof,
                         ));
                     }
-                    Ok(Err(err)) => {
-                        let (status, safe_msg) = classify_asset_error(&err);
+                    Err(err) => {
+                        let status = if err.contains("超过大小上限") {
+                            StatusCode::FORBIDDEN
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        };
                         #[cfg(debug_assertions)]
-                        eprintln!("[zf-plugin] 本地资产解析失败 ({status}): {err}");
+                        eprintln!("[zf-plugin] 资产解码失败 ({host_id}, {status}): {err}");
                         responder.respond(build_error_response_for_method(
-                            status, &safe_msg, is_head,
-                        ));
-                    }
-                    Err(_) => {
-                        responder.respond(build_error_response_for_method(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            fallback_error_message(StatusCode::SERVICE_UNAVAILABLE),
+                            status,
+                            fallback_error_message(status),
                             is_head,
                         ));
                     }
+                },
+                Err(err) => {
+                    #[cfg(debug_assertions)]
+                    eprintln!("[zf-plugin] 资产响应反序列化失败 ({host_id}): {err}");
+                    responder.respond(build_error_response_for_method(
+                        StatusCode::BAD_GATEWAY,
+                        fallback_error_message(StatusCode::BAD_GATEWAY),
+                        is_head,
+                    ));
                 }
-            });
+            },
+            Err(err) => {
+                let (status, safe_msg) = classify_asset_error(&err);
+                #[cfg(debug_assertions)]
+                eprintln!("[zf-plugin] 资产 RPC 失败 ({host_id}, {status}): {err}");
+                responder.respond(build_error_response_for_method(status, &safe_msg, is_head));
+            }
         }
-        WindowBackend::Remote(sess) => {
-            tauri::async_runtime::spawn(async move {
-                let res = sess
-                    .call_typed::<PluginUiAssetDto>(
-                        "resolve_plugin_ui_asset",
-                        serde_json::json!({
-                            "plugin_slug": slug,
-                            "rel_path": rel_path,
-                        }),
-                    )
-                    .await;
-                match res {
-                    Ok(dto) => match decode_base64_strict_with_limit(
-                        &dto.body_base64,
-                        zf_host::MAX_UI_ASSET_BYTES,
-                    ) {
-                        Ok(bytes) => {
-                            let csp = build_plugin_csp_header(&dto.allowed_net_hosts);
-                            responder.respond(build_asset_response(
-                                &dto.content_type,
-                                &csp,
-                                bytes,
-                                is_head,
-                                proof,
-                            ));
-                        }
-                        Err(err) => {
-                            let status = if err.contains("超过大小上限") {
-                                StatusCode::FORBIDDEN
-                            } else {
-                                StatusCode::BAD_GATEWAY
-                            };
-                            #[cfg(debug_assertions)]
-                            eprintln!("[zf-plugin] 远端资产解码失败 ({status}): {err}");
-                            responder.respond(build_error_response_for_method(
-                                status,
-                                fallback_error_message(status),
-                                is_head,
-                            ));
-                        }
-                    },
-                    Err(err) => {
-                        let (status, safe_msg) = classify_asset_error(&err);
-                        #[cfg(debug_assertions)]
-                        eprintln!("[zf-plugin] 远端资产 RPC 失败 ({status}): {err}");
-                        responder.respond(build_error_response_for_method(
-                            status, &safe_msg, is_head,
-                        ));
-                    }
-                }
-            });
-        }
-    }
+    });
 }
 
 #[cfg(test)]
@@ -1000,19 +1125,60 @@ mod tests {
     }
 
     #[test]
-    fn entry_proof_is_private_single_use_and_bound_to_window_slug_and_path() {
+    fn entry_proof_is_private_single_use_and_bound_to_window_slug_path_and_host() {
         let entries = PluginUiEntries::default();
         let (id, proof) = entries
-            .register("main", "zf-plugin://localhost/a/ui/index.html")
+            .register_for_host("main", "zf-plugin://localhost/a/ui/index.html", "ssh:prod")
             .unwrap();
         assert_ne!(id, proof);
         let query = format!("zf_l2={id}");
-        let take = |window, slug, path| entries.take(&query, window, slug, path);
-        assert_eq!(take("other", "a", "ui/index.html"), None);
-        assert_eq!(take("main", "b", "ui/index.html"), None);
-        assert_eq!(take("main", "a", "ui/other.html"), None);
-        assert_eq!(take("main", "a", "ui/index.html"), Some(proof));
-        assert_eq!(take("main", "a", "ui/index.html"), None);
+        let resolve =
+            |window, slug, path| entries.resolve_request_host(Some(&query), window, slug, path, false);
+        assert_eq!(resolve("other", "a", "ui/index.html"), Err(StatusCode::FORBIDDEN));
+        assert_eq!(resolve("main", "b", "ui/index.html"), Err(StatusCode::FORBIDDEN));
+        assert_eq!(resolve("main", "a", "ui/other.html"), Err(StatusCode::FORBIDDEN));
+        // 首次合法消费返回绑定的远端 host_id 与一次性 proof
+        assert_eq!(
+            resolve("main", "a", "ui/index.html"),
+            Ok(("ssh:prod".to_string(), Some(proof)))
+        );
+        // 再次使用同一一次性 token 必须拒绝（绝不回退 local）
+        assert_eq!(resolve("main", "a", "ui/index.html"), Err(StatusCode::FORBIDDEN));
+        // 随后的同 slug 子资源无 token 请求继续绑定同一远端 host_id
+        assert_eq!(
+            entries.resolve_request_host(None, "main", "a", "ui/app.js", false),
+            Ok(("ssh:prod".to_string(), None))
+        );
+        // 未曾授权的 slug 子资源绝不回退 local
+        assert_eq!(
+            entries.resolve_request_host(None, "main", "unauth", "ui/app.js", false),
+            Err(StatusCode::FORBIDDEN)
+        );
+        // 未知 token 或空 host_id 一律拒绝
+        assert_eq!(
+            entries.resolve_request_host(
+                Some(&format!("zf_l2={}", Uuid::new_v4())),
+                "main",
+                "a",
+                "ui/index.html",
+                false
+            ),
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert!(entries
+            .register_for_host("main", "zf-plugin://localhost/a/ui/index.html", "  ")
+            .is_err());
+        // 重复 zf_l2 参数拒绝
+        assert_eq!(
+            entries.resolve_request_host(
+                Some(&format!("zf_l2={id}&zf_l2={id}")),
+                "main",
+                "a",
+                "ui/index.html",
+                false
+            ),
+            Err(StatusCode::FORBIDDEN)
+        );
     }
 
     #[test]
@@ -1022,25 +1188,39 @@ mod tests {
         assert!(entries
             .register("main", &format!("{url}?zf_l2=other"))
             .is_err());
-        let (id, _) = entries.register("remote-ssh-1", url).unwrap();
+        let (id, _) = entries.register("main", url).unwrap();
+        entries.cancel("other", id);
+        assert!(entries.0.lock().unwrap().pending.contains_key(&id));
         entries.cancel("main", id);
-        assert!(entries.0.lock().unwrap().contains_key(&id));
-        entries.cancel("remote-ssh-1", id);
-        assert!(entries.0.lock().unwrap().is_empty());
+        assert!(entries.0.lock().unwrap().pending.is_empty());
         let (expired, _) = entries.register("main", url).unwrap();
-        entries.0.lock().unwrap().get_mut(&expired).unwrap().created -= ENTRY_TTL;
-        assert!(entries
-            .take(&format!("zf_l2={expired}"), "main", "a", "ui/index.html")
-            .is_none());
+        entries
+            .0
+            .lock()
+            .unwrap()
+            .pending
+            .get_mut(&expired)
+            .unwrap()
+            .created -= ENTRY_TTL;
+        assert_eq!(
+            entries.resolve_request_host(
+                Some(&format!("zf_l2={expired}")),
+                "main",
+                "a",
+                "ui/index.html",
+                false
+            ),
+            Err(StatusCode::FORBIDDEN)
+        );
         for _ in 0..MAX_PENDING_ENTRIES {
             entries.register("main", url).unwrap();
         }
         assert!(entries.register("main", url).is_err());
-        for entry in entries.0.lock().unwrap().values_mut() {
+        for entry in entries.0.lock().unwrap().pending.values_mut() {
             entry.created -= ENTRY_TTL;
         }
         assert!(entries.register("main", url).is_ok());
-        assert_eq!(entries.0.lock().unwrap().len(), 1);
+        assert_eq!(entries.0.lock().unwrap().pending.len(), 1);
     }
 
     #[test]
@@ -1231,6 +1411,10 @@ mod tests {
         assert!(!msg_503_conn.contains("dev-box.internal"));
         assert_eq!(
             classify_asset_error("远端窗口 `remote-ssh-1` 会话未就绪或已关闭").0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            classify_asset_error("HOST_OFFLINE: 远端主机 `ssh:box` 未连接").0,
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(

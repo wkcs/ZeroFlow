@@ -1,11 +1,10 @@
-//! ZeroFlow Tauri v2 桌面工作台宿主库（支持本地窗口 + 独立 SSH/WSL 远端开发窗口）。
+//! ZeroFlow Tauri v2 桌面工作台宿主库（单窗口 `HostHub` 多主机架构）。
 
 pub mod commands;
 mod menu;
 #[cfg(target_os = "macos")]
 mod platform_macos;
 pub mod plugin_protocol;
-pub mod remote;
 pub mod single_instance;
 pub mod state;
 mod window_chrome;
@@ -13,60 +12,43 @@ mod window_chrome;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager};
+use zf_remote::{HostEventEnvelope, HostStatusEvent, LOCAL_HOST_ID};
 use zf_workbench::{
     resolve_or_materialize_builtins_root, resolve_zeroflow_home_dir, WorkbenchBackend,
 };
 
-use crate::remote::{RemoteKind, RemoteOpenRequest, RemoteTarget};
-use crate::state::{AppRouter, WindowBackend};
+use crate::state::HostHub;
 
-/// 从命令行参数中解析 `--remote-ssh` / `--remote-wsl` 目标。
-pub(crate) fn parse_cli_remote_target_from(args: &[String]) -> Option<RemoteTarget> {
+/// 命令行启动或单实例唤醒传入的远程主机动作（统一在单窗口内触发连接/配对，绝不新开独立窗口）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CliHostAction {
+    ConnectSsh(String),
+    ConnectWsl(String),
+    PairAndConnect(String),
+}
+
+/// 从命令行参数中解析 `--remote-ssh <host>` / `--remote-wsl <distro>` / `--pair <uri>`。
+pub(crate) fn parse_cli_host_action_from(args: &[String]) -> Option<CliHostAction> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == "--remote-ssh" {
-            if let Some(host) = iter.next().filter(|s| !s.trim().is_empty()) {
-                return Some(RemoteTarget {
-                    id: format!("ssh:{}", host.trim().to_lowercase()),
-                    kind: RemoteKind::Ssh,
-                    label: host.trim().to_string(),
-                    ssh_host: Some(host.trim().to_string()),
-                    ssh_user: None,
-                    ssh_port: None,
-                    ssh_identity_file: None,
-                    ssh_proxy_jump: None,
-                    ssh_extra_args: Vec::new(),
-                    wsl_distro: None,
-                    wsl_user: None,
-                    remote_binary_path: None,
-                    local_server_binary: None,
-                    remote_data_dir: None,
-                    default_workspace_path: None,
-                    bootstrap_command: None,
-                });
+        match arg.as_str() {
+            "--remote-ssh" => {
+                if let Some(host) = iter.next().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    return Some(CliHostAction::ConnectSsh(host.to_string()));
+                }
             }
-        } else if arg == "--remote-wsl" {
-            if let Some(distro) = iter.next().filter(|s| !s.trim().is_empty()) {
-                return Some(RemoteTarget {
-                    id: format!("wsl:{}", distro.trim()),
-                    kind: RemoteKind::Wsl,
-                    label: distro.trim().to_string(),
-                    ssh_host: None,
-                    ssh_user: None,
-                    ssh_port: None,
-                    ssh_identity_file: None,
-                    ssh_proxy_jump: None,
-                    ssh_extra_args: Vec::new(),
-                    wsl_distro: Some(distro.trim().to_string()),
-                    wsl_user: None,
-                    remote_binary_path: None,
-                    local_server_binary: None,
-                    remote_data_dir: None,
-                    default_workspace_path: None,
-                    bootstrap_command: None,
-                });
+            "--remote-wsl" => {
+                if let Some(distro) = iter.next().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    return Some(CliHostAction::ConnectWsl(distro.to_string()));
+                }
             }
+            "--pair" => {
+                if let Some(uri) = iter.next().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    return Some(CliHostAction::PairAndConnect(uri.to_string()));
+                }
+            }
+            _ => {}
         }
     }
     None
@@ -119,16 +101,16 @@ pub fn run() {
         return;
     }
 
-    // 2. 桌面单实例检查：若已有运行中的 ZeroFlow，则唤醒现有窗口并立即退出
+    // 2. 桌面单实例检查：若已有运行中的 ZeroFlow，则唤醒现有主窗口并移交远程参数后立即退出
     let instance_data_dir = resolve_zeroflow_home_dir(None);
     if single_instance::try_handover_to_existing_instance(&instance_data_dir, &raw_args) {
         return;
     }
 
-    let cli_remote = parse_cli_remote_target_from(&raw_args);
+    let cli_action = parse_cli_host_action_from(&raw_args);
     let listener_data_dir = instance_data_dir;
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(plugin_protocol::PluginUiEntries::default())
         .register_asynchronous_uri_scheme_protocol(
@@ -168,6 +150,17 @@ pub fn run() {
                 builtins_root,
             ))?);
 
+            // 先绑定被控端 WSS 监听器弱引用，并在异步任务中按持久化配置自动拉起（失败仅打印警告，不阻塞主窗口启动）
+            local_backend.bind_remote_listener_backend();
+            let wss_backend = Arc::clone(&local_backend);
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = wss_backend.start_remote_listener_if_enabled().await {
+                    eprintln!(
+                        "[ZeroFlow] 警告：自动启动被控端 WSS 远程监听器失败（不影响主窗口启动）: {e}"
+                    );
+                }
+            });
+
             // 持有 Bot 后台服务关停句柄：退出时通知调度器与事件监听任务优雅停止
             struct BotServicesGuard(tokio::sync::watch::Sender<bool>);
             impl Drop for BotServicesGuard {
@@ -189,24 +182,38 @@ pub fn run() {
             });
             app.manage(BotServicesGuard(bot_shutdown_tx));
 
-            let router = AppRouter::new(Arc::clone(&local_backend));
+            let hub = HostHub::new(Arc::clone(&local_backend));
 
-            // 将本地后端事件严格仅定向转发给本地窗口，避免污染 SSH/WSL 远端窗口
-            let ev_handle = app.handle().clone();
+            // 统一事件桥 1：将本地后端事件包装为 HostEventEnvelope 发射至 zeroflow://host-event，并保留原事件名兼容存量监听
+            let local_ev_handle = app.handle().clone();
             let mut local_rx = local_backend.subscribe_events();
             tauri::async_runtime::spawn(async move {
                 loop {
                     match local_rx.recv().await {
                         Ok(ev) => {
-                            let local_labels = ev_handle.state::<AppRouter>().local_window_labels();
-                            for label in local_labels {
-                                let _ = ev_handle.emit_to(&label, &ev.event, &ev.payload);
+                            let envelope = HostEventEnvelope {
+                                host_id: LOCAL_HOST_ID.to_string(),
+                                event: ev.event.clone(),
+                                payload: ev.payload.clone(),
+                            };
+                            commands::emit_host_event_to_main(&local_ev_handle, &envelope);
+                            if local_ev_handle.get_webview_window("main").is_some() {
+                                let _ = local_ev_handle.emit_to("main", &ev.event, &ev.payload);
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let local_labels = ev_handle.state::<AppRouter>().local_window_labels();
-                            for label in local_labels {
-                                let _ = ev_handle.emit_to(&label, "zeroflow://flow-updated", "*");
+                            let envelope = HostEventEnvelope {
+                                host_id: LOCAL_HOST_ID.to_string(),
+                                event: "zeroflow://flow-updated".to_string(),
+                                payload: serde_json::json!("*"),
+                            };
+                            commands::emit_host_event_to_main(&local_ev_handle, &envelope);
+                            if local_ev_handle.get_webview_window("main").is_some() {
+                                let _ = local_ev_handle.emit_to(
+                                    "main",
+                                    "zeroflow://flow-updated",
+                                    "*",
+                                );
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -214,7 +221,38 @@ pub fn run() {
                 }
             });
 
-            app.manage(router);
+            // 统一事件桥 2：将全部远端主机事件（状态机变更、端口转发更新、工作台事件）统一发射至 zeroflow://host-event
+            let remote_ev_handle = app.handle().clone();
+            let remote_mgr = Arc::clone(&hub.remote);
+            let mut remote_rx = remote_mgr.subscribe_events();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match remote_rx.recv().await {
+                        Ok(envelope) => {
+                            commands::emit_host_event_to_main(&remote_ev_handle, &envelope);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // 消费滞后时向主窗口补发最新状态快照并提示刷新
+                            for host_id in remote_mgr.connected_host_ids() {
+                                let status = remote_mgr.get_status(&host_id);
+                                let env = HostStatusEvent::new(status).into_envelope();
+                                commands::emit_host_event_to_main(&remote_ev_handle, &env);
+                            }
+                            commands::emit_host_event_to_main(
+                                &remote_ev_handle,
+                                &HostEventEnvelope {
+                                    host_id: "*".to_string(),
+                                    event: "zeroflow://host-sync-needed".to_string(),
+                                    payload: serde_json::json!("*"),
+                                },
+                            );
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
+            app.manage(hub);
 
             // 绑定桌面单实例监听守卫，阻止后续重复启动多开窗口
             if let Ok(guard) = single_instance::spawn_single_instance_listener(
@@ -224,45 +262,46 @@ pub fn run() {
                 app.manage(guard);
             }
 
-            // 若通过命令行 `--remote-ssh <host>` / `--remote-wsl <distro>` 启动，直接打开远端窗口；否则通过统一窗口工厂创建本地主窗
-            if let Some(target) = cli_remote {
+            // 单窗口架构：始终创建唯一主窗口 `"main"`
+            window_chrome::build_workbench_window(app.handle(), "main", "ZeroFlow")?;
+
+            // 若启动参数携带 `--remote-ssh` / `--remote-wsl` / `--pair`，异步触发连接/配对并通知主窗口聚焦
+            if let Some(action) = cli_action {
                 let handle = app.handle().clone();
-                let router_state = app.state::<AppRouter>();
-                if commands::open_remote_window_internal(
-                    &handle,
-                    &router_state,
-                    RemoteOpenRequest {
-                        target,
-                        force_new_window: true,
-                    },
-                )
-                .is_err()
-                {
-                    let _ = window_chrome::build_workbench_window(app.handle(), "main", "ZeroFlow");
-                }
-            } else {
-                window_chrome::build_workbench_window(app.handle(), "main", "ZeroFlow")?;
+                tauri::async_runtime::spawn(async move {
+                    commands::trigger_cli_host_action(&handle, action).await;
+                });
             }
 
             Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let WindowEvent::Destroyed = event {
-                let label = window.label().to_string();
-                let app = window.app_handle().clone();
-                if let Some(router) = app.try_state::<AppRouter>() {
-                    if let Some(WindowBackend::Remote(session)) = router.remove_window(&label) {
-                        tauri::async_runtime::spawn(async move {
-                            session.disconnect().await;
-                        });
-                    }
-                }
-            }
         })
         .invoke_handler(tauri::generate_handler![
             plugin_protocol::prepare_plugin_ui_entry,
             plugin_protocol::cancel_plugin_ui_entry,
             commands::get_window_context,
+            commands::host_rpc,
+            commands::hosts_list_inventory,
+            commands::hosts_save_ssh,
+            commands::hosts_pair_add,
+            commands::hosts_delete,
+            commands::hosts_connect,
+            commands::hosts_disconnect,
+            commands::hosts_reconnect_now,
+            commands::hosts_test_connection,
+            commands::hosts_upgrade_remote,
+            commands::hosts_rollback_remote,
+            commands::hosts_daemon_action,
+            commands::hosts_list_ports,
+            commands::hosts_forward_port,
+            commands::hosts_stop_forward,
+            commands::hosts_list_port_forwards,
+            commands::hosts_copy_config,
+            commands::federated_list_workspaces,
+            commands::federated_list_flows,
+            commands::federated_list_approvals,
+            commands::federated_list_assistants,
+            commands::federated_list_worktrees,
+            commands::federated_watchdog_health,
             commands::host_info,
             commands::set_app_locale,
             commands::open_external_url,
@@ -273,16 +312,6 @@ pub fn run() {
             commands::pty_write,
             commands::pty_resize,
             commands::pty_close,
-            commands::remote_list_targets,
-            commands::remote_save_profile,
-            commands::remote_delete_profile,
-            commands::remote_open_window,
-            commands::remote_focus_window,
-            commands::remote_open_local_window,
-            commands::remote_reconnect,
-            commands::remote_update_and_retry,
-            commands::remote_get_status,
-            commands::remote_test_connection,
             commands::list_workspaces,
             commands::register_workspace,
             commands::delete_workspace,
@@ -480,6 +509,40 @@ pub fn run() {
             commands::daemon_install_service,
             commands::daemon_uninstall_service,
         ])
-        .run(tauri::generate_context!())
-        .expect("启动 ZeroFlow Tauri 桌面工作台失败");
+        .build(tauri::generate_context!())
+        .expect("构建 ZeroFlow Tauri 桌面工作台失败");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            // 退出应用时仅断开全部本地远端附着通道与端口转发隧道，绝不杀远端 `zf daemon`
+            if let Some(hub) = app_handle.try_state::<HostHub>() {
+                let remote = Arc::clone(&hub.remote);
+                tauri::async_runtime::block_on(remote.shutdown_all());
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_cli_host_action_from, CliHostAction};
+
+    #[test]
+    fn cli_host_action_parses_ssh_wsl_and_pair() {
+        assert_eq!(
+            parse_cli_host_action_from(&["--remote-ssh".into(), "dev-box".into()]),
+            Some(CliHostAction::ConnectSsh("dev-box".into()))
+        );
+        assert_eq!(
+            parse_cli_host_action_from(&["--remote-wsl".into(), "Ubuntu-24.04".into()]),
+            Some(CliHostAction::ConnectWsl("Ubuntu-24.04".into()))
+        );
+        assert_eq!(
+            parse_cli_host_action_from(&["--pair".into(), "zf://pair?v=1&id=abc".into()]),
+            Some(CliHostAction::PairAndConnect("zf://pair?v=1&id=abc".into()))
+        );
+        assert_eq!(parse_cli_host_action_from(&["--remote-ssh".into(), "  ".into()]), None);
+        assert_eq!(parse_cli_host_action_from(&["--pair".into()]), None);
+        assert_eq!(parse_cli_host_action_from(&[]), None);
+    }
 }

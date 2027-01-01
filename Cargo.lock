@@ -6870,6 +6870,7 @@ dependencies = [
  "zf-host",
  "zf-market",
  "zf-orchestrator",
+ "zf-remote",
  "zf-store",
  "zf-vault",
  "zf-workbench",
