@@ -924,7 +924,7 @@ export function StudioCopilotDrawer({
             </Card>
           )}
 
-          {/* 独立轻量提问与权限审批卡片（不写入业务工作区决策收件箱） */}
+          {/* 独立轻量提问与权限审批卡片（不写入业务工作区收件箱） */}
           {pendingApprovals.length > 0 && (
             <InlineApprovalDock
               workspaceId="_studio_workspace"

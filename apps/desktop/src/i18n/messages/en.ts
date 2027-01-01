@@ -31,7 +31,7 @@ export const en = {
 
   // Sidebar & navigation
   "nav.searchCommands": "Search",
-  "nav.tower": "Control Tower",
+  "nav.tower": "Overview",
   "nav.approvals": "Inbox",
   "nav.ops": "Operations",
   "nav.studio": "Studio",
@@ -115,19 +115,23 @@ export const en = {
   "cmdk.groupActions": "Actions",
   "cmdk.groupStart": "Launch",
   "cmdk.groupFlows": "Workflows",
-  "cmdk.towerSub": "Status and recovery across projects",
-  "cmdk.approvalsSub": "Plans, reviews, and permissions",
-  "cmdk.opsSub": "Health, worktrees, metrics, and alerts",
+  "cmdk.towerSub": "Cross-project workflow status and recovery",
+  "cmdk.approvalsSub": "Questions, permissions, plans, and reviews",
+  "cmdk.opsSub": "Health, usage, worktrees, and audit",
+  "cmdk.usageSub": "Token usage, estimated cost, cache savings, and activity",
   "cmdk.studioSub": "Visual DAG editor and dry run",
   "cmdk.marketSub": "Workflows, agents, skills, MCP, templates, and packages",
-  "cmdk.settingsSub": "Appearance, language, runtimes, and system extensions",
+  "cmdk.settingsSub": "Appearance, usage, runtimes, alerts, and extensions",
+  "cmdk.settingsUsageTitle": "Usage Settings",
+  "cmdk.settingsUsageSub": "Settings · Local CLI log scanning and custom paths",
+  "cmdk.settingsNotificationsSub": "Settings · IM alert delivery rules for workflow events",
   "cmdk.addProjectSub": "Bind a local or remote repository",
   "cmdk.select": "Select",
   "cmdk.run": "Run",
   "cmdk.toggleHint": "Toggle",
   "cmdk.pendingBadge": "{count} pending",
 
-  // Control Tower
+  // Overview
   "tower.filterAll": "All",
   "tower.filterActive": "Active",
   "tower.filterAttention": "Attention",
@@ -159,8 +163,10 @@ export const en = {
 
   // Settings shell & appearance/language
   "settings.tabAppearance": "Appearance",
+  "settings.tabUsage": "Usage",
   "settings.tabRuntimes": "Runtimes",
   "settings.tabPrompts": "Prompts",
+  "settings.tabNotifications": "Alert Notifications",
   "settings.tabExtensions": "Extensions",
   "settings.tabAgents": "Agents",
   "settings.tabSkills": "Skills",
@@ -347,8 +353,8 @@ export const en = {
   // Operations
   "ops.tabHealth": "Health",
   "ops.tabWorktrees": "Worktrees",
-  "ops.tabMetrics": "Metrics",
-  "ops.tabNotifications": "Webhooks",
+  "ops.tabMetrics": "Usage",
+  "ops.tabNotifications": "Alert Notifications",
   "ops.newChannel": "New Webhook",
   "ops.emptyHealth": "No unhealthy nodes",
   "ops.emptyHealthDesc": "All running workflows are healthy.",

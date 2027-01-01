@@ -13,6 +13,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import { GhostPlanGateEditor } from "../components/flow/GhostPlanGateEditor";
 import {
   AskQuestionPanel,
@@ -58,7 +59,7 @@ interface Props {
   approvals: ApprovalRecord[];
   onRefresh: () => Promise<void>;
   onJumpToFlowNode?: (workspaceId: string, flowId: string, nodeKey: string) => void;
-  /** 从其他页面（如运行态势）跳转进入时显示返回按钮 */
+  /** 从其他页面（如总览）跳转进入时显示返回按钮 */
   onBack?: () => void;
   backLabel?: string;
 }
@@ -157,8 +158,9 @@ export function ApprovalCenterView({
   onRefresh,
   onJumpToFlowNode,
   onBack,
-  backLabel = "返回运行态势",
+  backLabel = "返回总览",
 }: Props) {
+  const { t } = useI18n();
   const [filter, setFilter] = useState<"all" | "pending" | "resolved">("pending");
   const [kindFilter, setKindFilter] = useState<string>("all");
   const [wsFilter, setWsFilter] = useState<string>("all");
@@ -350,7 +352,7 @@ export function ApprovalCenterView({
   const pendingTotal = approvals.filter((a) => a.status === "pending").length;
 
   return (
-    <Sheet className="zf-approval-sheet" ariaLabel="决策收件箱">
+    <Sheet className="zf-approval-sheet" ariaLabel={t("nav.approvals")}>
       <SheetHeader
         leadingSlot={leadingSlot}
         reserveWindowControls
@@ -362,7 +364,7 @@ export function ApprovalCenterView({
               </Button>
             )}
             <CheckSquare size={15} strokeWidth={1.5} className="zf-head-identity-icon" />
-            <span className="zf-sheet-header-title">决策收件箱</span>
+            <span className="zf-sheet-header-title">{t("nav.approvals")}</span>
             {pendingTotal > 0 && (
               <Badge variant="warn" className="zf-tabular">
                 {pendingTotal} 待处理

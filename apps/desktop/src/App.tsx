@@ -140,7 +140,7 @@ import { ControlTowerView } from "./views/ControlTowerView";
 import { FlowDetailView } from "./views/FlowDetailView";
 import { PlainChatView } from "./views/PlainChatView";
 import { MarketView, type AssetsSection } from "./views/MarketView";
-import { OpsConsoleView } from "./views/OpsConsoleView";
+import { OpsConsoleView, type OpsSection } from "./views/OpsConsoleView";
 import type { SettingsSection } from "./views/SettingsView";
 import {
   WorkflowStudioView,
@@ -259,9 +259,11 @@ export function App() {
   const [remoteDirPickerOpen, setRemoteDirPickerOpen] = useState(false);
 
   const [tab, setTab] = useState<Tab>("tower");
-  // 记录是否从运行态势卡片跳转至决策收件箱，用于展示返回入口
+  // 记录是否从总览卡片跳转至收件箱，用于展示返回入口
   const [approvalsReturnToTower, setApprovalsReturnToTower] = useState(false);
   const [marketSection, setMarketSection] = useState<AssetsSection>("workflows");
+  const [opsInitialSection, setOpsInitialSection] = useState<OpsSection>("health");
+  const [opsSectionNonce, setOpsSectionNonce] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("appearance");
   const [isMacFullscreen, setIsMacFullscreen] = useState(false);
@@ -347,7 +349,7 @@ export function App() {
   tabRef.current = tab;
   studioDirtyRef.current = studioDirty;
 
-  // 离开决策收件箱时自动清除返回标记，避免从侧栏重新进入后仍残留返回按钮
+  // 离开收件箱时自动清除返回标记，避免从侧栏重新进入后仍残留返回按钮
   useEffect(() => {
     if (tab !== "approvals" && approvalsReturnToTower) {
       setApprovalsReturnToTower(false);
@@ -490,7 +492,11 @@ export function App() {
           runWithStudioGuard(() => setTab("approvals"));
           break;
         case "menu:nav-ops":
-          runWithStudioGuard(() => setTab("ops"));
+          runWithStudioGuard(() => {
+            setOpsInitialSection("health");
+            setOpsSectionNonce((prev) => prev + 1);
+            setTab("ops");
+          });
           break;
         case "menu:nav-studio":
           setTab("studio");
@@ -1446,7 +1452,7 @@ export function App() {
     );
   }, [sidebarPluginSlots, activePluginSlotKey]);
 
-  // 当前选中的插件侧边栏扩展被卸载时平滑回退到运行态势，避免白屏或悬空视图
+  // 当前选中的插件侧边栏扩展被卸载时平滑回退到总览，避免白屏或悬空视图
   useEffect(() => {
     if (tab === "plugin" && !activeSidebarPluginSlot) {
       setActivePluginSlotKey(null);
@@ -1830,7 +1836,13 @@ export function App() {
               type="button"
               title={`${t("nav.ops")} (${formatShortcut("navOps")})`}
               className={`zf-nav-item ${tab === "ops" ? "is-active" : ""}`.trim()}
-              onClick={() => runWithStudioGuard(() => setTab("ops"))}
+              onClick={() =>
+                runWithStudioGuard(() => {
+                  setOpsInitialSection("health");
+                  setOpsSectionNonce((prev) => prev + 1);
+                  setTab("ops");
+                })
+              }
             >
               <span className="zf-nav-item-main">
                 <HeartPulse size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
@@ -2590,7 +2602,7 @@ export function App() {
                     }
                   : undefined
               }
-              backLabel="返回运行态势"
+              backLabel="返回总览"
             />
             </div>
           )}
@@ -2598,12 +2610,14 @@ export function App() {
           {tab === "ops" && (
             <div key="ops" className="zf-view-enter">
             <OpsConsoleView
+              initialSection={opsInitialSection}
+              initialSectionNonce={opsSectionNonce}
               leadingSlot={collapsedSidebarExpandBtn}
               workspaces={workspaces}
               activeWorkspaceId={activeWsId}
               flowOverviews={flowOverviews}
               runtimeConfigs={runtimeConfigs}
-              onOpenChannelSettings={() => openSettings("channels")}
+              onOpenUsageSettings={() => openSettings("usage")}
               onJumpToFlowNode={(wsId, flowId, nodeKey) => {
                 setActiveWsId(wsId);
                 setActiveFlowId(flowId);
@@ -3099,8 +3113,24 @@ export function App() {
         overviews={flowOverviews}
         workspaces={workspaces}
         pendingApprovals={pendingCount}
-        onNavigateTab={(nextTab) => runWithStudioGuard(() => setTab(nextTab))}
+        onNavigateTab={(nextTab) =>
+          runWithStudioGuard(() => {
+            if (nextTab === "ops") {
+              setOpsInitialSection("health");
+              setOpsSectionNonce((prev) => prev + 1);
+            }
+            setTab(nextTab);
+          })
+        }
+        onOpenOpsSection={(sec) =>
+          runWithStudioGuard(() => {
+            setOpsInitialSection(sec);
+            setOpsSectionNonce((prev) => prev + 1);
+            setTab("ops");
+          })
+        }
         onOpenSettings={() => openSettings()}
+        onOpenSettingsSection={(sec) => openSettings(sec)}
         onOpenFlow={(wsId, flowId) =>
           runWithStudioGuard(() => {
             setActiveWsId(wsId);

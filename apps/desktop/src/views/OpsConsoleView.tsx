@@ -6,17 +6,14 @@ import {
   AlertTriangle,
   ArrowUpRight,
   BarChart3,
-  Bell,
   CheckCircle2,
   Clock,
   GitBranch,
   GitMerge,
   HeartPulse,
-  Plus,
   RefreshCw,
   RotateCcw,
-  Save,
-  Send,
+  Settings,
   Shield,
   ShieldAlert,
   Square,
@@ -27,16 +24,8 @@ import {
   Badge,
   Button,
   Card,
-  Checkbox,
-  Chip,
   EmptyState,
-  Field,
   Input,
-  ListItem,
-  Panel,
-  PanelBody,
-  PanelFooter,
-  PanelHeader,
   Select,
   Sheet,
   SheetHeader,
@@ -45,39 +34,29 @@ import {
   toast,
 } from "../components/ui";
 import type {
-  ChannelAccountRecord,
-  ChannelContactRecord,
-  ChannelPluginInfo,
-  CollaborationRoomRecord,
   FlowMetricsSummary,
   FlowOverview,
-  NotificationChannel,
   RuntimeView,
   WatchdogHealthItem,
   WorkspaceRecord,
   WorktreeInfo,
 } from "../types";
 
-export type OpsSection = "health" | "worktrees" | "metrics" | "audit" | "notifications";
+export type OpsSection = "health" | "usage" | "worktrees" | "audit";
 
 interface Props {
   initialSection?: OpsSection;
+  /** 外部定向切换分区时的递增令牌，保证已在运维页内时也能可靠跳转 */
+  initialSectionNonce?: number;
   leadingSlot?: ReactNode;
   workspaces: WorkspaceRecord[];
   activeWorkspaceId: string | null;
   flowOverviews: FlowOverview[];
   runtimeConfigs?: RuntimeView[];
   onJumpToFlowNode: (workspaceId: string, flowId: string, nodeKey?: string) => void;
-  onOpenChannelSettings?: () => void;
+  /** 打开设置弹窗并直达「用量统计」分区 */
+  onOpenUsageSettings?: () => void;
 }
-
-const NOTIF_EVENT_OPTIONS: Array<{ id: string; label: string }> = [
-  { id: "approval", label: "待审批" },
-  { id: "failed", label: "失败" },
-  { id: "completed", label: "完成" },
-  { id: "conflict", label: "合并冲突" },
-  { id: "watchdog", label: "失活告警" },
-];
 
 const AUTONOMY_LABELS: Record<string, { label: string; variant: "neutral" | "info" | "dynamic" }> = {
   strict: { label: "严控模式", variant: "neutral" },
@@ -109,51 +88,36 @@ function formatTokens(n: number): string {
 
 export function OpsConsoleView({
   initialSection = "health",
+  initialSectionNonce = 0,
   leadingSlot,
   workspaces,
   activeWorkspaceId,
   flowOverviews,
   runtimeConfigs,
   onJumpToFlowNode,
-  onOpenChannelSettings,
+  onOpenUsageSettings,
 }: Props) {
   const [section, setSection] = useState<OpsSection>(initialSection);
 
-  // 1. Watchdog Health state
+  // 1. 运行健康状态
   const [healthItems, setHealthItems] = useState<WatchdogHealthItem[]>([]);
   const [loadingHealth, setLoadingHealth] = useState(false);
 
-  // 2. Worktrees state
+  // 2. 用量数据状态（暂留原度量摘要，待后续替换为 UsageDashboardPane）
+  const [metricsFlowId, setMetricsFlowId] = useState<string>("all");
+  const [metrics, setMetrics] = useState<FlowMetricsSummary | null>(null);
+  const [loadingMetrics, setLoadingMetrics] = useState(false);
+
+  // 3. Worktree 状态
   const [wtWsId, setWtWsId] = useState<string>(activeWorkspaceId ?? workspaces[0]?.id ?? "");
   const [worktrees, setWorktrees] = useState<WorktreeInfo[]>([]);
   const [loadingWt, setLoadingWt] = useState(false);
   const [mergeTargetBranch, setMergeTargetBranch] = useState<string>("main");
   const [busyWtPath, setBusyWtPath] = useState<string | null>(null);
 
-  // 3. Engineering Metrics state
-  const [metricsFlowId, setMetricsFlowId] = useState<string>("all");
-  const [metrics, setMetrics] = useState<FlowMetricsSummary | null>(null);
-  const [loadingMetrics, setLoadingMetrics] = useState(false);
-
-  // 4. IM 告警通知状态（直发，不经 AI，允许复用已被 Bot 绑定的全局 IM 账号）
-  const [channels, setChannels] = useState<NotificationChannel[]>([]);
-  const [imAccounts, setImAccounts] = useState<ChannelAccountRecord[]>([]);
-  const [imPlugins, setImPlugins] = useState<ChannelPluginInfo[]>([]);
-  const [imRooms, setImRooms] = useState<CollaborationRoomRecord[]>([]);
-  const [imContacts, setImContacts] = useState<ChannelContactRecord[]>([]);
-  const [selectedChId, setSelectedChId] = useState<string | null>(null);
-  const [chName, setChName] = useState("");
-  const [chAccountId, setChAccountId] = useState("");
-  const [chTargetId, setChTargetId] = useState("");
-  const [chTargetLabel, setChTargetLabel] = useState("");
-  const [chEnabled, setChEnabled] = useState(true);
-  const [chEvents, setChEvents] = useState<string[]>(["approval", "failed", "completed"]);
-  const [savingCh, setSavingCh] = useState(false);
-  const [testingChId, setTestingChId] = useState<string | null>(null);
-
   useEffect(() => {
     setSection(initialSection);
-  }, [initialSection]);
+  }, [initialSection, initialSectionNonce]);
 
   useEffect(() => {
     // 项目被删除后自动切换到剩余的首个项目，避免继续查询已失效的 workspace
@@ -200,48 +164,11 @@ export function OpsConsoleView({
       const res = await api.getMetricsSummary(fid === "all" ? null : fid);
       setMetrics(res);
     } catch (e) {
-      toast.err(`加载工程度量失败：${String(e)}`);
+      toast.err(`加载用量数据失败：${String(e)}`);
     } finally {
       setLoadingMetrics(false);
     }
   }, []);
-
-  const loadChannels = useCallback(async () => {
-    try {
-      const [list, accounts, plugins, rooms] = await Promise.all([
-        api.listNotificationChannels(),
-        api.listChannelAccounts(),
-        api.listChannelPlugins(),
-        api.listRooms(false).catch(() => []),
-      ]);
-      setChannels(list);
-      setImAccounts(accounts);
-      setImPlugins(plugins);
-      setImRooms(rooms);
-    } catch (e) {
-      toast.err(`加载 IM 告警通知失败：${String(e)}`);
-    }
-  }, []);
-
-  // 选中某个全局 IM 账号时拉取已知群聊与联系人供快捷选择目标
-  useEffect(() => {
-    if (section !== "notifications" || !chAccountId) {
-      setImContacts([]);
-      return;
-    }
-    let alive = true;
-    void api
-      .listChannelContacts(chAccountId, 50)
-      .then((list) => {
-        if (alive) setImContacts(list);
-      })
-      .catch(() => {
-        if (alive) setImContacts([]);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [section, chAccountId]);
 
   useEffect(() => {
     if (section === "health") {
@@ -258,136 +185,13 @@ export function OpsConsoleView({
         unlisten?.();
       };
     }
+    if (section === "usage") {
+      void loadMetrics(metricsFlowId);
+    }
     if (section === "worktrees" && wtWsId) {
       void loadWorktrees(wtWsId);
     }
-    if (section === "metrics") {
-      void loadMetrics(metricsFlowId);
-    }
-    if (section === "notifications") {
-      void loadChannels();
-    }
-  }, [section, wtWsId, metricsFlowId, loadHealth, loadWorktrees, loadMetrics, loadChannels]);
-
-  const resolveImPluginLabel = useCallback(
-    (kind: string) => imPlugins.find((p) => p.kind === kind)?.display_name ?? kind,
-    [imPlugins]
-  );
-
-  // 允许复用全部全局 IM 账号（包含已被助手绑定的账号），均正常可选
-  const imAccountOptions = useMemo(
-    () => [
-      { value: "", label: "选择全局 IM 账号" },
-      ...imAccounts.map((acc) => {
-        const pluginLabel = resolveImPluginLabel(acc.kind);
-        const ownerSuffix = acc.bound_bot_id
-          ? ` · 已绑定助手：${acc.bound_bot_name || acc.bound_bot_id}（告警可共用）`
-          : " · 未绑定助手";
-        return {
-          value: acc.id,
-          label: `${acc.display_name}（${pluginLabel}）${ownerSuffix}`,
-          textLabel: `${acc.display_name} ${pluginLabel} ${acc.bound_bot_name || ""}`,
-        };
-      }),
-    ],
-    [imAccounts, resolveImPluginLabel]
-  );
-
-  // 合并联系人与绑定该账号的外部协作群，生成已知目标快捷选项
-  const knownTargetOptions = useMemo(() => {
-    if (!chAccountId) return [];
-    const seen = new Set<string>();
-    const opts: Array<{ value: string; label: string; rawLabel: string }> = [];
-    for (const r of imRooms) {
-      if (r.external_account_id === chAccountId && r.external_chat_id) {
-        const tid = r.external_chat_id.trim();
-        if (tid && !seen.has(tid)) {
-          seen.add(tid);
-          opts.push({
-            value: tid,
-            label: `协作群：${r.name}（${tid}）`,
-            rawLabel: r.name,
-          });
-        }
-      }
-    }
-    for (const c of imContacts) {
-      const tid = (c.chat_kind === "direct" ? c.external_user_id : c.external_chat_id).trim();
-      if (!tid || seen.has(tid)) continue;
-      seen.add(tid);
-      const kindLabel = c.chat_kind === "direct" ? "私聊" : "群聊";
-      const disp = c.display_name?.trim() || tid;
-      opts.push({
-        value: tid,
-        label: `${kindLabel}：${disp}（${tid}）`,
-        rawLabel: disp,
-      });
-    }
-    return opts;
-  }, [chAccountId, imRooms, imContacts]);
-
-  const selectChannelForEdit = (ch: NotificationChannel | null) => {
-    if (!ch) {
-      setSelectedChId(null);
-      setChName("");
-      setChAccountId(imAccounts[0]?.id ?? "");
-      setChTargetId("");
-      setChTargetLabel("");
-      setChEnabled(true);
-      setChEvents(["approval", "failed", "completed"]);
-      return;
-    }
-    setSelectedChId(ch.id);
-    setChName(ch.name);
-    setChAccountId(ch.channel_account_id || "");
-    setChTargetId(ch.target_id || "");
-    setChTargetLabel(ch.target_label || "");
-    setChEnabled(ch.enabled);
-    setChEvents(ch.events.length > 0 ? ch.events : ["approval", "failed"]);
-  };
-
-  const handleSaveChannel = async () => {
-    if (!chName.trim() || !chAccountId.trim() || !chTargetId.trim()) {
-      toast.warn("请填写规则名称、选择全局 IM 账号并填写目标会话 ID");
-      return;
-    }
-    setSavingCh(true);
-    try {
-      const saved = await api.saveNotificationChannel({
-        id: selectedChId,
-        name: chName.trim(),
-        kind: "im_channel",
-        channel_account_id: chAccountId.trim(),
-        target_id: chTargetId.trim(),
-        target_label: chTargetLabel.trim() || null,
-        enabled: chEnabled,
-        events: chEvents,
-      });
-      await loadChannels();
-      setSelectedChId(saved.id);
-      toast.ok(`已保存 IM 告警规则「${saved.name}」`);
-    } catch (e) {
-      toast.err(`保存告警规则失败：${String(e)}`);
-    } finally {
-      setSavingCh(false);
-    }
-  };
-
-  const handleTestChannel = async (id: string) => {
-    setTestingChId(id);
-    try {
-      const res = await api.testNotificationChannel(id);
-      if (res.ok) {
-        toast.ok(res.message);
-      } else {
-        toast.err(res.message);
-      }
-    } catch (e) {
-      toast.err(`测试发送失败：${String(e)}`);
-    } finally {
-      setTestingChId(null);
-    }
-  };
+  }, [section, wtWsId, metricsFlowId, loadHealth, loadWorktrees, loadMetrics]);
 
   const handleMergeWorktree = async (wt: WorktreeInfo) => {
     if (!wtWsId) return;
@@ -469,8 +273,6 @@ export function OpsConsoleView({
     [runtimeConfigs]
   );
 
-  const enabledChannelsCount = channels.filter((c) => c.enabled).length;
-
   const opsNavItems = [
     {
       value: "health" as const,
@@ -479,25 +281,19 @@ export function OpsConsoleView({
       count: healthItems.length > 0 ? String(healthItems.length) : undefined,
     },
     {
+      value: "usage" as const,
+      label: "用量",
+      icon: <BarChart3 size={14} strokeWidth={1.5} />,
+    },
+    {
       value: "worktrees" as const,
       label: "Worktree",
       icon: <GitBranch size={14} strokeWidth={1.5} />,
     },
     {
-      value: "metrics" as const,
-      label: "工程度量",
-      icon: <BarChart3 size={14} strokeWidth={1.5} />,
-    },
-    {
       value: "audit" as const,
       label: "审计与演化",
       icon: <ShieldAlert size={14} strokeWidth={1.5} />,
-    },
-    {
-      value: "notifications" as const,
-      label: "IM 告警通知",
-      icon: <Bell size={14} strokeWidth={1.5} />,
-      count: enabledChannelsCount > 0 ? String(enabledChannelsCount) : undefined,
     },
   ];
 
@@ -514,6 +310,46 @@ export function OpsConsoleView({
         >
           <RefreshCw size={14} strokeWidth={1.5} className={loadingHealth ? "zf-spin" : ""} />
         </Button>
+      )}
+
+      {section === "usage" && (
+        <>
+          <Select
+            size="sm"
+            variant="quiet"
+            value={metricsFlowId}
+            aria-label="筛选用量范围"
+            onChange={(e) => setMetricsFlowId(e.target.value)}
+          >
+            <option value="all">全部项目聚合</option>
+            {flowOverviews.map((o) => (
+              <option key={o.flow.flow_id} value={o.flow.flow_id}>
+                {o.workspace_name} · {o.flow.workflow_name}
+              </option>
+            ))}
+          </Select>
+          {onOpenUsageSettings && (
+            <Button
+              variant="ghost"
+              size="icon"
+              title="用量统计设置"
+              aria-label="用量统计设置"
+              onClick={onOpenUsageSettings}
+            >
+              <Settings size={14} strokeWidth={1.5} />
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            size="icon"
+            disabled={loadingMetrics}
+            title="刷新用量"
+            aria-label="刷新用量"
+            onClick={() => void loadMetrics(metricsFlowId)}
+          >
+            <RefreshCw size={14} strokeWidth={1.5} className={loadingMetrics ? "zf-spin" : ""} />
+          </Button>
+        </>
       )}
 
       {section === "worktrees" && (
@@ -551,45 +387,8 @@ export function OpsConsoleView({
           </Button>
         </>
       )}
-
-      {section === "metrics" && (
-        <>
-          <Select
-            size="sm"
-            variant="quiet"
-            value={metricsFlowId}
-            aria-label="筛选度量范围"
-            onChange={(e) => setMetricsFlowId(e.target.value)}
-          >
-            <option value="all">全部项目聚合</option>
-            {flowOverviews.map((o) => (
-              <option key={o.flow.flow_id} value={o.flow.flow_id}>
-                {o.workspace_name} · {o.flow.workflow_name}
-              </option>
-            ))}
-          </Select>
-          <Button
-            variant="ghost"
-            size="icon"
-            disabled={loadingMetrics}
-            title="刷新度量"
-            aria-label="刷新"
-            onClick={() => void loadMetrics(metricsFlowId)}
-          >
-            <RefreshCw size={14} strokeWidth={1.5} className={loadingMetrics ? "zf-spin" : ""} />
-          </Button>
-        </>
-      )}
-
-      {section === "notifications" && selectedChId !== null && (
-        <Button variant="primary" size="sm" onClick={() => selectChannelForEdit(null)}>
-          <Plus size={13} strokeWidth={1.5} /> 新建告警规则
-        </Button>
-      )}
     </>
   );
-
-  const isSplitSection = section === "notifications";
 
   return (
     <Sheet className="zf-ops-sheet" ariaLabel="运维与度量">
@@ -606,8 +405,8 @@ export function OpsConsoleView({
       />
 
       {/* 纸页顶部的无边框分段导航条：彻底消灭纸内竖轨十字交叉线 */}
-      <div className={`zf-subnav-bar ${isSplitSection ? "is-full" : ""}`.trim()}>
-        <div className={isSplitSection ? "zf-subnav-inner-full" : "zf-subnav-inner"}>
+      <div className="zf-subnav-bar">
+        <div className="zf-subnav-inner">
           <Tabs<OpsSection>
             variant="quiet"
             ariaLabel="运维与度量分类"
@@ -618,10 +417,8 @@ export function OpsConsoleView({
         </div>
       </div>
 
-      <div
-        className={`zf-ops-root ${isSplitSection ? "is-full-bleed" : "is-centered"}`.trim()}
-      >
-        <div className={isSplitSection ? "zf-ops-full-wrap" : "zf-page-container zf-ops-container"}>
+      <div className="zf-ops-root is-centered">
+        <div className="zf-page-container zf-ops-container">
 
       {/* Tab 1: 运行健康 */}
       {section === "health" && (
@@ -800,8 +597,8 @@ export function OpsConsoleView({
         </div>
       )}
 
-      {/* Tab 3: 工程度量与成本（四张发丝线摘要砖 + 无边框静谧浅灰凹槽图表） */}
-      {section === "metrics" && (
+      {/* Tab 2: 用量（暂留原度量摘要渲染体，后续由 UsageDashboardPane 替换） */}
+      {section === "usage" && (
         <div className="zf-ops-metrics-stack">
           {metrics && (
             <>
@@ -960,248 +757,6 @@ export function OpsConsoleView({
           flowOverviews={flowOverviews}
           runtimeConfigs={runtimeConfigs}
         />
-      )}
-
-      {/* Tab 5: IM 告警通知（复用全局 IM 账号直发，不经 AI，允许选用已被助手绑定的账号） */}
-      {section === "notifications" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)" }}>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 12,
-              padding: "10px 14px",
-              borderRadius: "var(--zf-radius-lg)",
-              border: "1px solid var(--zf-border-subtle)",
-              background: "var(--zf-bg-surface)",
-              fontSize: "var(--zf-text-xs)",
-              color: "var(--zf-text-secondary)",
-            }}
-          >
-            <span>
-              通过已配置的全局 IM 渠道账号直发工作流告警与运行通知（不经过 AI 推理，零 Token 消耗）；支持直接复用已被助手绑定的 IM 账号。
-            </span>
-            {onOpenChannelSettings && (
-              <Button variant="secondary" size="sm" onClick={onOpenChannelSettings}>
-                管理全局 IM 账号
-              </Button>
-            )}
-          </div>
-          <div className="zf-config-split">
-            <Panel>
-              <PanelHeader title="已配置 IM 告警" icon={<Bell size={14} strokeWidth={1.5} />} />
-              <PanelBody className="zf-market-list-body">
-                {channels.length === 0 ? (
-                  <EmptyState
-                    icon={<Bell size={18} strokeWidth={1.5} />}
-                    title="暂未配置 IM 告警规则"
-                    description="选择全局 IM 账号与目标群聊/用户后，工作流待审批、失败、完成等事件将直接推送到对应会话，不经 AI。"
-                  />
-                ) : (
-                  channels.map((ch) => {
-                    const acc = imAccounts.find((a) => a.id === ch.channel_account_id);
-                    const accLabel = acc ? acc.display_name : ch.channel_account_id || "未绑定账号";
-                    const pluginLabel = acc ? resolveImPluginLabel(acc.kind) : ch.kind;
-                    const targetDisplay = ch.target_label || ch.target_id || "未设置目标";
-                    return (
-                      <ListItem
-                        key={ch.id}
-                        bordered
-                        selected={selectedChId === ch.id}
-                        onClick={() => selectChannelForEdit(ch)}
-                        title={ch.name}
-                        subtitle={
-                          <span className="zf-text-2xs zf-text-muted">
-                            {accLabel} → {targetDisplay} ·{" "}
-                            {ch.events.length > 0 ? `${ch.events.length} 类事件` : "全部事件"}
-                          </span>
-                        }
-                        trailing={
-                          <Badge variant={ch.enabled ? "ok" : "neutral"} dot>
-                            {ch.enabled ? "已启用" : "已停用"}
-                          </Badge>
-                        }
-                        tags={
-                          <>
-                            <Badge variant="info">{pluginLabel}</Badge>
-                            {acc?.bound_bot_id && (
-                              <Badge variant="accent">
-                                共用：{acc.bound_bot_name || acc.bound_bot_id}
-                              </Badge>
-                            )}
-                          </>
-                        }
-                      />
-                    );
-                  })
-                )}
-              </PanelBody>
-            </Panel>
-
-            <Panel>
-              <PanelHeader
-                title={selectedChId ? "编辑 IM 告警通知" : "新建 IM 告警通知"}
-                icon={<Send size={14} strokeWidth={1.5} />}
-                actions={
-                  selectedChId ? (
-                    <div style={{ display: "inline-flex", gap: 6 }}>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={testingChId === selectedChId}
-                        onClick={() => void handleTestChannel(selectedChId)}
-                      >
-                        <Send size={12} strokeWidth={1.5} />{" "}
-                        {testingChId === selectedChId ? "发送中…" : "测试推送"}
-                      </Button>
-                      <Button
-                        variant="danger"
-                        size="sm"
-                        onClick={async () => {
-                          await api.deleteNotificationChannel(selectedChId);
-                          await loadChannels();
-                          selectChannelForEdit(null);
-                          toast.info("已删除 IM 告警规则");
-                        }}
-                      >
-                        <Trash2 size={12} strokeWidth={1.5} /> 删除
-                      </Button>
-                    </div>
-                  ) : undefined
-                }
-              />
-              <PanelBody style={{ gap: 12 }}>
-                <Field label="规则名称">
-                  <Input
-                    value={chName}
-                    onChange={(e) => setChName(e.target.value)}
-                    placeholder="研发值守飞书告警群"
-                  />
-                </Field>
-
-                <Field
-                  label="全局 IM 账号"
-                  hint="支持直接复用已被助手绑定的全局 IM 账号；发送告警消息不经 AI 处理"
-                >
-                  {imAccounts.length === 0 ? (
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 10,
-                        padding: "8px 12px",
-                        borderRadius: "var(--zf-radius-md)",
-                        border: "1px solid var(--zf-border-subtle)",
-                        background: "var(--zf-bg-canvas)",
-                        fontSize: "var(--zf-text-xs)",
-                        color: "var(--zf-text-muted)",
-                      }}
-                    >
-                      <span>尚未配置任何全局 IM 账号</span>
-                      {onOpenChannelSettings && (
-                        <Button variant="secondary" size="sm" onClick={onOpenChannelSettings}>
-                          前往设置添加
-                        </Button>
-                      )}
-                    </div>
-                  ) : (
-                    <Select
-                      value={chAccountId}
-                      onValueChange={(nextAccId) => {
-                        setChAccountId(nextAccId);
-                      }}
-                      options={imAccountOptions}
-                    />
-                  )}
-                </Field>
-
-                {knownTargetOptions.length > 0 && (
-                  <Field label="选择已知会话（快捷填充）">
-                    <Select
-                      value={
-                        knownTargetOptions.some((o) => o.value === chTargetId) ? chTargetId : ""
-                      }
-                      onValueChange={(val) => {
-                        const hit = knownTargetOptions.find((o) => o.value === val);
-                        if (hit) {
-                          setChTargetId(hit.value);
-                          setChTargetLabel(hit.rawLabel);
-                        }
-                      }}
-                      options={[
-                        { value: "", label: "从已知群聊或联系人中快捷选择…" },
-                        ...knownTargetOptions.map((o) => ({
-                          value: o.value,
-                          label: o.label,
-                        })),
-                      ]}
-                    />
-                  </Field>
-                )}
-
-                <div className="zf-form-grid-2">
-                  <Field label="目标会话 / 用户 ID" hint="oc_... / ou_...">
-                    <Input
-                      value={chTargetId}
-                      onChange={(e) => setChTargetId(e.target.value)}
-                      placeholder="oc_xxxxxxxxxx"
-                    />
-                  </Field>
-                  <Field label="目标备注名" hint="可选">
-                    <Input
-                      value={chTargetLabel}
-                      onChange={(e) => setChTargetLabel(e.target.value)}
-                      placeholder="研发值守飞书群"
-                    />
-                  </Field>
-                </div>
-
-                <Field
-                  label="订阅事件"
-                  hint="若同一飞书群已由助手推送交互审批卡片，可取消勾选“待审批”避免重复提醒"
-                >
-                  <div className="zf-studio-toggle-chips">
-                    {NOTIF_EVENT_OPTIONS.map((ev) => {
-                      const active = chEvents.includes(ev.id);
-                      return (
-                        <Chip
-                          key={ev.id}
-                          active={active}
-                          onClick={() =>
-                            setChEvents((prev) =>
-                              active ? prev.filter((x) => x !== ev.id) : [...prev, ev.id]
-                            )
-                          }
-                        >
-                          {ev.label}
-                        </Chip>
-                      );
-                    })}
-                  </div>
-                </Field>
-
-                <Checkbox
-                  checked={chEnabled}
-                  onChange={setChEnabled}
-                  label="启用此 IM 告警通知"
-                />
-              </PanelBody>
-              <PanelFooter>
-                <div />
-                <Button
-                  variant="primary"
-                  size="md"
-                  disabled={savingCh || imAccounts.length === 0}
-                  onClick={() => void handleSaveChannel()}
-                >
-                  <Save size={14} strokeWidth={1.5} /> {savingCh ? "保存中…" : "保存"}
-                </Button>
-              </PanelFooter>
-            </Panel>
-          </div>
-        </div>
       )}
         </div>
       </div>

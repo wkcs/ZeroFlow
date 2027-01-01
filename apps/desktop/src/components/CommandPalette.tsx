@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
   AppWindow,
+  BarChart3,
+  Bell,
   Blocks,
   CheckSquare,
   FolderPlus,
@@ -15,6 +17,8 @@ import {
   Workflow,
 } from "lucide-react";
 import type { FlowOverview, WorkspaceRecord } from "../types";
+import type { OpsSection } from "../views/OpsConsoleView";
+import type { SettingsSection } from "../views/SettingsView";
 import { useI18n } from "../i18n";
 import { useImeCompositionGuard } from "../utils/ime";
 import { getSessionDisplayTitle } from "../utils/sessionTitle";
@@ -38,7 +42,9 @@ interface Props {
   workspaces: WorkspaceRecord[];
   pendingApprovals: number;
   onNavigateTab: (tab: "tower" | "approvals" | "ops" | "studio" | "market") => void;
+  onOpenOpsSection?: (section: OpsSection) => void;
   onOpenSettings: () => void;
+  onOpenSettingsSection?: (section: SettingsSection) => void;
   onOpenFlow: (workspaceId: string, flowId: string) => void;
   onNewSession: (workspaceId: string) => void;
   onAddWorkspace: () => void;
@@ -59,7 +65,9 @@ export function CommandPalette({
   workspaces,
   pendingApprovals,
   onNavigateTab,
+  onOpenOpsSection,
   onOpenSettings,
+  onOpenSettingsSection,
   onOpenFlow,
   onNewSession,
   onAddWorkspace,
@@ -102,7 +110,7 @@ export function CommandPalette({
             <Badge variant="warn">{t("cmdk.pendingBadge", { count: pendingApprovals })}</Badge>
           ) : undefined,
         icon: <CheckSquare size={14} strokeWidth={1.5} />,
-        keywords: "approval review gerrit plan gate 审批",
+        keywords: "approval inbox review gerrit plan gate 收件箱 审批 待处理",
         onSelect: () => onNavigateTab("approvals"),
       },
       {
@@ -111,8 +119,17 @@ export function CommandPalette({
         title: t("nav.ops"),
         subtitle: t("cmdk.opsSub"),
         icon: <HeartPulse size={14} strokeWidth={1.5} />,
-        keywords: "ops health watchdog worktree metrics cost webhook feishu dingtalk slack 运维 度量 告警",
+        keywords: "ops health watchdog worktree usage audit evolution 运维 度量 健康 审计 演化",
         onSelect: () => onNavigateTab("ops"),
+      },
+      {
+        id: "nav-usage",
+        group: t("cmdk.groupViews"),
+        title: t("ops.tabMetrics"),
+        subtitle: t("cmdk.usageSub"),
+        icon: <BarChart3 size={14} strokeWidth={1.5} />,
+        keywords: "usage token cost cache metrics stats 用量 统计 费用 缓存 模型 成本",
+        onSelect: () => (onOpenOpsSection ? onOpenOpsSection("usage") : onNavigateTab("ops")),
       },
       {
         id: "nav-studio",
@@ -140,6 +157,26 @@ export function CommandPalette({
         icon: <Settings size={14} strokeWidth={1.5} />,
         keywords: "settings runtime extension language theme appearance 设置 外观 语言 运行时 系统扩展",
         onSelect: onOpenSettings,
+      },
+      {
+        id: "settings-usage",
+        group: t("cmdk.groupViews"),
+        title: t("cmdk.settingsUsageTitle"),
+        subtitle: t("cmdk.settingsUsageSub"),
+        icon: <BarChart3 size={14} strokeWidth={1.5} />,
+        keywords: "usage token cost log scan settings 用量 统计 日志 扫描 设置",
+        onSelect: () =>
+          onOpenSettingsSection ? onOpenSettingsSection("usage") : onOpenSettings(),
+      },
+      {
+        id: "settings-notifications",
+        group: t("cmdk.groupViews"),
+        title: t("settings.tabNotifications"),
+        subtitle: t("cmdk.settingsNotificationsSub"),
+        icon: <Bell size={14} strokeWidth={1.5} />,
+        keywords: "alert notification webhook im push feishu dingtalk slack 告警 通知 推送 飞书 钉钉 设置",
+        onSelect: () =>
+          onOpenSettingsSection ? onOpenSettingsSection("notifications") : onOpenSettings(),
       },
       {
         id: "act-add-ws",
@@ -243,7 +280,9 @@ export function CommandPalette({
     workspaces,
     pendingApprovals,
     onNavigateTab,
+    onOpenOpsSection,
     onOpenSettings,
+    onOpenSettingsSection,
     onOpenFlow,
     onNewSession,
     onAddWorkspace,

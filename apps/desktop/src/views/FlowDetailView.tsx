@@ -776,7 +776,7 @@ export function FlowDetailView({
     handleAddBrowserNewTab,
   ]);
 
-  // 支持从运行态势大盘或决策收件箱直跳具体节点轨迹
+  // 支持从总览或收件箱直跳具体节点轨迹
   useEffect(() => {
     if (!focusNodeKey || !detail) return;
     const found = detail.nodes.find((n) => n.node_key === focusNodeKey);

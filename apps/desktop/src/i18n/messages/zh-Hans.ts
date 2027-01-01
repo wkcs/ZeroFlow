@@ -32,8 +32,8 @@ export const zhHans = {
 
   // 侧栏与导航
   "nav.searchCommands": "搜索命令",
-  "nav.tower": "运行态势",
-  "nav.approvals": "决策收件箱",
+  "nav.tower": "总览",
+  "nav.approvals": "收件箱",
   "nav.ops": "运维与度量",
   "nav.studio": "编排工坊",
   "nav.studioDirty": "编排工坊 · 未发布",
@@ -116,19 +116,23 @@ export const zhHans = {
   "cmdk.groupActions": "操作",
   "cmdk.groupStart": "发起工作流",
   "cmdk.groupFlows": "工作流",
-  "cmdk.towerSub": "跨项目工作流状态与恢复",
-  "cmdk.approvalsSub": "展开计划、产物评审与权限审批",
-  "cmdk.opsSub": "健康检查、Worktree、成本与告警",
+  "cmdk.towerSub": "跨项目全局工作流状态、待办与恢复",
+  "cmdk.approvalsSub": "AI 提问、权限审批、展开计划与产物评审",
+  "cmdk.opsSub": "运行健康、算力用量、Worktree 与审计演化",
+  "cmdk.usageSub": "算力消耗、估算费用、缓存节省与活动节律",
   "cmdk.studioSub": "可视化编排与试跑工作流",
   "cmdk.marketSub": "工作流、智能体、技能库、MCP、模板与资产包",
-  "cmdk.settingsSub": "外观、语言、运行时与系统扩展",
+  "cmdk.settingsSub": "外观、用量统计、运行时、告警通知与系统扩展",
+  "cmdk.settingsUsageTitle": "用量统计设置",
+  "cmdk.settingsUsageSub": "设置 · 本机 CLI 日志增量扫描与自定义目录",
+  "cmdk.settingsNotificationsSub": "设置 · 基于全局 IM 账号的工作流告警推送规则",
   "cmdk.addProjectSub": "绑定本地或远端仓库",
   "cmdk.select": "选择",
   "cmdk.run": "执行",
   "cmdk.toggleHint": "随时唤起",
   "cmdk.pendingBadge": "{count} 待处理",
 
-  // 运行态势
+  // 总览
   "tower.filterAll": "全部",
   "tower.filterActive": "进行中",
   "tower.filterAttention": "待处理",
@@ -160,8 +164,10 @@ export const zhHans = {
 
   // 设置外壳与外观/语言
   "settings.tabAppearance": "外观",
+  "settings.tabUsage": "用量统计",
   "settings.tabRuntimes": "运行时",
   "settings.tabPrompts": "系统提示词",
+  "settings.tabNotifications": "告警通知",
   "settings.tabExtensions": "系统扩展",
   "settings.tabAgents": "智能体",
   "settings.tabSkills": "Skills",
@@ -320,7 +326,7 @@ export const zhHans = {
   "plugins.export": "导出 .zfw",
   "plugins.uninstall": "卸载",
 
-  // 决策收件箱
+  // 收件箱
   "approvals.pending": "待处理",
   "approvals.all": "全部",
   "approvals.resolved": "已处理",
@@ -348,8 +354,8 @@ export const zhHans = {
   // 运维与度量
   "ops.tabHealth": "运行健康",
   "ops.tabWorktrees": "Worktree",
-  "ops.tabMetrics": "工程度量",
-  "ops.tabNotifications": "出站 Webhook",
+  "ops.tabMetrics": "用量",
+  "ops.tabNotifications": "告警通知",
   "ops.newChannel": "新建 Webhook",
   "ops.emptyHealth": "暂无异常节点",
   "ops.emptyHealthDesc": "所有运行中的工作流状态正常。",

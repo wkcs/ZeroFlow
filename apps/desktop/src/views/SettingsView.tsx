@@ -17,9 +17,11 @@ import { useTheme } from "../theme/ThemeProvider";
 
 export type SettingsSection =
   | "appearance"
+  | "usage"
   | "runtimes"
-  | "channels"
   | "prompts"
+  | "channels"
+  | "notifications"
   | "extensions";
 
 interface AppearanceSettingsPaneProps {

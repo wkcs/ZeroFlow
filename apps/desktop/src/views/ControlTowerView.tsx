@@ -14,6 +14,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import { getSessionDisplayTitle } from "../utils/sessionTitle";
 import {
   FlowLaunchForm,
@@ -126,6 +127,7 @@ export function ControlTowerView({
   onAddWorkspace,
   onStartFlow,
 }: Props) {
+  const { t } = useI18n();
   const [filter, setFilter] = useState<"all" | "active" | "attention" | "completed">("all");
   const [wsFilter, setWsFilter] = useState<string>("all");
   const [recoveringFlowId, setRecoveringFlowId] = useState<string | null>(null);
@@ -360,7 +362,7 @@ export function ControlTowerView({
   );
 
   return (
-    <Sheet className="zf-tower-sheet" ariaLabel="运行态势">
+    <Sheet className="zf-tower-sheet" ariaLabel={t("nav.tower")}>
       {/* 外置底座标题行：仅呈现页面身份、安静就绪提示与主操作，彻底清空杂乱控件 */}
       <SheetHeader
         leadingSlot={leadingSlot}
@@ -368,7 +370,7 @@ export function ControlTowerView({
         left={
           <div className="zf-head-identity" data-tauri-drag-region>
             <Activity size={15} strokeWidth={1.5} className="zf-head-identity-icon" />
-            <span className="zf-sheet-header-title">运行态势</span>
+            <span className="zf-sheet-header-title">{t("nav.tower")}</span>
             <span
               className="zf-head-status-quiet zf-tabular"
               title={`${stats.readyRuntimes} 个运行时处于就绪状态`}
@@ -434,7 +436,7 @@ export function ControlTowerView({
             <button
               type="button"
               className="zf-telemetry-card"
-              title="打开决策收件箱查看待审批事项"
+              title="打开收件箱查看待审批事项"
               onClick={onOpenApprovals}
             >
               <span className="zf-tower-kpi-head">
