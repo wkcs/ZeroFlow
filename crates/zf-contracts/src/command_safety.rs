@@ -1,6 +1,7 @@
 //! 确定性命令高危红线与路径符号链接安全校验（供 `PermissionGateway` 与 Runtime Hook 共享）。
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 /// 符号链接递归展开上限，避免循环软链导致死循环。
@@ -11,10 +12,7 @@ fn is_shell_binary(token: &str) -> bool {
     let lower = token
         .trim_matches(|c| c == '\'' || c == '"')
         .to_ascii_lowercase();
-    let name = Path::new(&lower)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(lower.as_str());
+    let name = lower.rsplit(['/', '\\']).next().unwrap_or(lower.as_str());
     matches!(
         name,
         "sh" | "bash"
@@ -29,7 +27,139 @@ fn is_shell_binary(token: &str) -> bool {
     )
 }
 
-/// 拆解 `sh -c '...'` / `bash -lc "..."` / `zsh -lc '...'` / `powershell -Command "..."` 外壳以暴露真实内层命令。
+/// 按引号与转义感知的方式读取自 `start` 起的下一个 Token 字节区间 `[tok_start, tok_end)`。
+fn next_shell_token_span(s: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let tok_start = i;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single {
+            if i + 1 < bytes.len() {
+                let ch = s[i + 1..].chars().next().unwrap();
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            i += 1;
+            break;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b.is_ascii_whitespace() {
+            break;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    Some((tok_start, i))
+}
+
+/// 提取 `-c` / `-lc` / `-ec` / `-Command` 紧随的脚本正文（仅剥离一对匹配的外层引号，避免误切内部 `-c`）。
+fn extract_shell_payload(rest: &str) -> String {
+    let s = rest.trim_start();
+    if let Some(after_open) = s.strip_prefix('\'') {
+        return match after_open.find('\'') {
+            Some(end) => after_open[..end].to_string(),
+            None => after_open.to_string(),
+        };
+    }
+    if let Some(after_open) = s.strip_prefix('"') {
+        let bytes = after_open.as_bytes();
+        let mut out = String::with_capacity(after_open.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < bytes.len() {
+                let next = bytes[i + 1];
+                if matches!(next, b'"' | b'\\' | b'$' | b'`') {
+                    out.push(next as char);
+                    i += 2;
+                    continue;
+                }
+            }
+            if b == b'"' {
+                return out;
+            }
+            let ch = after_open[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        return out;
+    }
+    s.trim().to_string()
+}
+
+/// 跳过前置 `KEY=VAL` 赋值并仅解析 Shell 自身选项，提取首个 `-c` / `-lc` / `-ec` / `-xc` / `-command` 载荷。
+fn find_shell_command_payload(cur: &str) -> Option<String> {
+    let mut pos = 0;
+    let bin_end = loop {
+        let (tok_start, tok_end) = next_shell_token_span(cur, pos)?;
+        let raw_tok = &cur[tok_start..tok_end];
+        let trimmed_tok = raw_tok.trim_matches(|c| c == '\'' || c == '"');
+        if is_env_assignment(trimmed_tok) {
+            pos = tok_end;
+            continue;
+        }
+        if !is_shell_binary(trimmed_tok) {
+            return None;
+        }
+        break tok_end;
+    };
+
+    let bytes = cur.as_bytes();
+    let mut opt_pos = bin_end;
+    while let Some((tok_start, tok_end)) = next_shell_token_span(cur, opt_pos) {
+        if bytes[tok_start] != b'-' {
+            // 已进入非选项参数，不再向后扫描，防止误匹配内层命令的 `-c`
+            return None;
+        }
+        let raw_tok = &cur[tok_start..tok_end];
+        if raw_tok == "--" {
+            return None;
+        }
+        if raw_tok.starts_with("--") {
+            opt_pos = tok_end;
+            continue;
+        }
+        // 在首个引号处切分短选项与紧贴脚本载荷（如 `-c'rm -rf ./dist'`、`-lc"..."`）
+        let flag_len = raw_tok.find(['\'', '"']).unwrap_or(raw_tok.len());
+        let flag = &raw_tok[..flag_len];
+        let payload_start = tok_start + flag_len;
+        if flag.eq_ignore_ascii_case("-command") {
+            let payload = extract_shell_payload(&cur[payload_start..]);
+            return (!payload.is_empty()).then_some(payload);
+        }
+        let short_chars = &flag[1..];
+        if short_chars.is_empty() || !short_chars.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        // 仅识别小写 `-c`（`-C` 在 POSIX Shell 中为 noclobber 选项）
+        if short_chars.bytes().any(|b| b == b'c') {
+            let payload = extract_shell_payload(&cur[payload_start..]);
+            return (!payload.is_empty()).then_some(payload);
+        }
+        opt_pos = tok_end;
+    }
+    None
+}
+
+/// 拆解 `sh -c '...'` / `bash -lc "..."` / `bash -ec '...'` / `powershell -Command "..."` 外壳以暴露真实内层命令。
 fn unwrap_shell_segments(command: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut queue = VecDeque::new();
@@ -43,24 +173,8 @@ fn unwrap_shell_segments(command: &str) -> Vec<String> {
         if depth >= 4 {
             continue;
         }
-        // 仅展开常见 Shell 解释器的命令参数，并按段再尝试识别 `&& / ; / |` 后的子 Shell
-        let first_tok = cur.split_whitespace().next().unwrap_or("");
-        if !is_shell_binary(first_tok) {
-            continue;
-        }
-        let lower = cur.to_ascii_lowercase();
-        for flag in ["-lc ", "-c ", "-command "] {
-            if let Some(idx) = lower.find(flag) {
-                let rest = cur[idx + flag.len()..].trim();
-                let unquoted = rest
-                    .strip_prefix('\'')
-                    .and_then(|s| s.strip_suffix('\''))
-                    .or_else(|| rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-                    .unwrap_or(rest);
-                if !unquoted.is_empty() {
-                    queue.push_back((unquoted.to_string(), depth + 1));
-                }
-            }
+        if let Some(payload) = find_shell_command_payload(&cur) {
+            queue.push_back((payload, depth + 1));
         }
     }
     out
@@ -119,10 +233,8 @@ fn check_destructive_tokens(raw_tokens: &[&str]) -> Option<&'static str> {
         .iter()
         .map(|t| t.to_ascii_lowercase())
         .collect();
-    let cmd = Path::new(&tokens[0])
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(tokens[0].as_str());
+    let raw_cmd = tokens[0].rsplit(['/', '\\']).next().unwrap_or(tokens[0].as_str());
+    let cmd = raw_cmd.strip_suffix(".exe").unwrap_or(raw_cmd);
     let args = &tokens[1..];
     let raw_args = &effective_raw[1..];
 
@@ -165,9 +277,9 @@ fn check_destructive_tokens(raw_tokens: &[&str]) -> Option<&'static str> {
             return Some("git reset --hard 会丢弃未提交改动");
         }
         if sub == "clean"
-            && rest
-                .iter()
-                .any(|a| a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f')))
+            && rest.iter().any(|a| {
+                a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
+            })
         {
             return Some("git clean -f 会永久删除未追踪文件");
         }
@@ -194,14 +306,35 @@ pub fn is_safe_for_session_grant(command: &str) -> bool {
     is_destructive_command(trimmed).is_none()
 }
 
-/// 解析可能尚未创建的末段路径：对最深已存在祖先执行 `canonicalize()` 并拼接剩余逻辑段，防符号链接逃逸。
+/// 拥有所有权的路径组件，用于正向逐段规范化与符号链接展开。
+enum PathSeg {
+    Root(OsString),
+    Cur,
+    Parent,
+    Normal(OsString),
+}
+
+fn path_to_owned_segs(path: &Path) -> Vec<PathSeg> {
+    path.components()
+        .map(|c| match c {
+            Component::Prefix(p) => PathSeg::Root(p.as_os_str().to_os_string()),
+            Component::RootDir => PathSeg::Root(c.as_os_str().to_os_string()),
+            Component::CurDir => PathSeg::Cur,
+            Component::ParentDir => PathSeg::Parent,
+            Component::Normal(name) => PathSeg::Normal(name.to_os_string()),
+        })
+        .collect()
+}
+
+/// 解析可能尚未创建的末段路径：正向逐段折叠 `.`/`..` 并沿途展开所有已存在符号链接（含悬空符号链接），
+/// 避免 `new_dir/../symlink` 这类路径因回溯遇 `..` 提前中止或漏解符号链接。
 pub fn resolve_canonical_target_path(
     workspace_root: &Path,
     raw_path: &str,
 ) -> Result<PathBuf, String> {
     let ws_canon =
         std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    let mut candidate = {
+    let initial = {
         let p = Path::new(raw_path);
         if p.is_absolute() {
             p.to_path_buf()
@@ -210,61 +343,43 @@ pub fn resolve_canonical_target_path(
         }
     };
 
+    let mut pending: VecDeque<PathSeg> = path_to_owned_segs(&initial).into();
+    let mut resolved = PathBuf::new();
     let mut hops = 0u8;
-    loop {
-        let mut existing = candidate.as_path();
-        let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
-        let mut dangling_link: Option<PathBuf> = None;
 
-        while !existing.exists() {
-            // 若未存在段本身是悬空符号链接，继续解开目标路径以防止逃逸工作区
-            if let Ok(meta) = std::fs::symlink_metadata(existing) {
-                if meta.file_type().is_symlink() {
-                    if let Ok(target) = std::fs::read_link(existing) {
-                        let base = existing.parent().unwrap_or(&ws_canon);
-                        let resolved_link = if target.is_absolute() {
-                            target
-                        } else {
-                            base.join(target)
-                        };
-                        dangling_link = Some(resolved_link);
-                        break;
+    while let Some(seg) = pending.pop_front() {
+        match seg {
+            PathSeg::Root(r) => resolved.push(r),
+            PathSeg::Cur => {}
+            PathSeg::Parent => {
+                resolved.pop();
+            }
+            PathSeg::Normal(name) => {
+                let next = resolved.join(&name);
+                let is_symlink = std::fs::symlink_metadata(&next)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if is_symlink {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(format!("符号链接解析层级过深: {raw_path}"));
                     }
+                    let target = std::fs::read_link(&next)
+                        .map_err(|e| format!("无法读取符号链接 {}: {e}", next.display()))?;
+                    if target.is_absolute() {
+                        resolved.clear();
+                    }
+                    for tseg in path_to_owned_segs(&target).into_iter().rev() {
+                        pending.push_front(tseg);
+                    }
+                } else {
+                    resolved = next;
                 }
             }
-            let Some(name) = existing.file_name() else {
-                break;
-            };
-            missing_tail.push(name.to_os_string());
-            let Some(parent) = existing.parent() else {
-                break;
-            };
-            existing = parent;
         }
-
-        if let Some(mut link_target) = dangling_link {
-            hops += 1;
-            if hops > MAX_SYMLINK_HOPS {
-                return Err(format!("符号链接解析层级过深: {raw_path}"));
-            }
-            for seg in missing_tail.into_iter().rev() {
-                link_target.push(seg);
-            }
-            candidate = link_target;
-            continue;
-        }
-
-        let mut resolved = std::fs::canonicalize(existing)
-            .map_err(|e| format!("无法规范化目标路径 {}: {e}", existing.display()))?;
-        for seg in missing_tail.into_iter().rev() {
-            if seg == ".." {
-                resolved.pop();
-            } else if seg != "." {
-                resolved.push(seg);
-            }
-        }
-        return Ok(resolved);
     }
+
+    Ok(resolved)
 }
 
 /// 判断目标路径（规范化并解开符号链接后）是否严格位于工作区根目录内。
@@ -325,6 +440,13 @@ mod tests {
         assert!(is_destructive_command("git clean -fd").is_some());
         assert!(is_destructive_command("git clean --dry-run --exclude=foo").is_none());
         assert!(is_destructive_command("grep -c 'rm -rf'").is_none());
+        // 回归：前置 env + Shell 包裹、选项解析防误报、组合短标志、紧贴引号、chmod 777 与 Windows .exe
+        assert!(is_destructive_command("FOO=1 /bin/sh -c 'rm -rf ./dist'").is_some());
+        assert!(is_destructive_command("bash -lc 'grep -c \"rm -rf\" foo.txt'").is_none());
+        assert!(is_destructive_command("bash -ec 'git branch -D feat'").is_some());
+        assert!(is_destructive_command("bash -c'rm -rf ./dist'").is_some());
+        assert!(is_destructive_command("chmod -R 777 /tmp/x").is_some());
+        assert!(is_destructive_command("git.exe push --force").is_some());
     }
 
     #[test]
@@ -342,16 +464,20 @@ mod tests {
         let ws = tmp.path().join("ws");
         let outside = tmp.path().join("outside");
         std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
         std::os::unix::fs::symlink(outside.join("missing_dir"), ws.join("dangling_link")).unwrap();
+        std::os::unix::fs::symlink(ws.join(".git"), ws.join("link_to_dot_git")).unwrap();
 
         assert!(is_path_within_workspace(&ws, "src/new_dir/file.rs"));
+        assert!(is_path_within_workspace(&ws, "src/new_dir/../file.rs"));
         assert!(!is_path_within_workspace(&ws, "escape_link/pwned.txt"));
         assert!(!is_path_within_workspace(&ws, "dangling_link/pwned.txt"));
         assert!(!is_path_within_workspace(&ws, "../outside/pwned.txt"));
         assert!(touches_dot_git(&ws, ".git/config"));
         assert!(touches_dot_git(&ws, "./.git/hooks/pre-commit"));
+        assert!(touches_dot_git(&ws, "new_dir/../link_to_dot_git/config"));
         assert!(!touches_dot_git(&ws, "src/git_helper.rs"));
     }
 }
