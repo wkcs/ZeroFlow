@@ -5,6 +5,7 @@ pub mod bot_ops;
 pub mod copilot;
 pub mod daemon;
 pub mod notifier;
+pub mod ports;
 pub mod protocol;
 pub mod server;
 pub mod service;

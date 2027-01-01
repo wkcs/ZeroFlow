@@ -177,6 +177,17 @@ pub async fn dispatch_rpc(
             Ok(serde_json::Value::Null)
         }
         "pty_list" => to_json(backend.svc_pty_list().await),
+        "ports_list" => {
+            // Task 3 接入 remote_listener 后将自动排除当前活跃监听端口
+            #[derive(Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                #[serde(default)]
+                exclude_port: Option<u16>,
+            }
+            let p: P = parse_optional_params(params)?;
+            to_json(backend.svc_ports_list(p.exclude_port)?)
+        }
         "list_workspaces" => to_json(backend.svc_list_workspaces()?),
         "register_workspace" => {
             #[derive(Deserialize)]
