@@ -193,6 +193,8 @@ const BUILTIN_ITEMS: SlashMenuItem[] = [
 
 const PLAIN_BUILTIN_NAMES = new Set(["model", "clear"]);
 const WORKFLOW_BUILTIN_NAMES = new Set(BUILTIN_ITEMS.map((item) => item.name.toLowerCase()));
+const WORKFLOW_ONLY_ALWAYS_BLOCKED = new Set(["dispatch", "recover", "rework"]);
+const WORKFLOW_ONLY_NATIVE_ALLOWED = new Set(["status", "diff"]);
 
 /** 判断斜杠命令是否属于指定作用域的 ZeroFlow 内置保留指令（默认 `"workflow"` 兼容存量调用方）。 */
 export function isBuiltinSlashCommand(
@@ -366,6 +368,7 @@ export function buildSlashMenuItems(params: {
     const cleanName = desc.name.trim().replace(/^\/+/, "");
     const lower = cleanName.toLowerCase();
     if (!cleanName || claimedNames.has(lower)) continue;
+    if (flowScope === "plain" && WORKFLOW_ONLY_ALWAYS_BLOCKED.has(lower)) continue;
     if (lower === "compact" && !supportsCompact) continue;
     claimedNames.add(lower);
 
@@ -391,6 +394,12 @@ export function buildSlashMenuItems(params: {
     const cleanName = desc.name.trim().replace(/^\/+/, "");
     const lower = cleanName.toLowerCase();
     if (!cleanName || claimedNames.has(lower)) continue;
+    if (
+      flowScope === "plain" &&
+      (WORKFLOW_ONLY_ALWAYS_BLOCKED.has(lower) || WORKFLOW_ONLY_NATIVE_ALLOWED.has(lower))
+    ) {
+      continue;
+    }
     claimedNames.add(lower);
 
     mcpPromptItems.push({
@@ -411,11 +420,23 @@ export function buildSlashMenuItems(params: {
   // 3b. skill（provider skill 优先于 sharedSkills，让位于 builtin 与 provider）
   const skillItems: SlashMenuItem[] = [];
   const seenSkillKeys = new Set<string>();
+  const isBlockedInPlainNonProvider = (nameLower: string): boolean =>
+    flowScope === "plain" &&
+    (WORKFLOW_ONLY_ALWAYS_BLOCKED.has(nameLower) ||
+      WORKFLOW_ONLY_NATIVE_ALLOWED.has(nameLower));
+
   for (const desc of providerCommands) {
     if (classifySlashDescriptorKind(desc) !== "skill") continue;
     const cleanName = desc.name.trim();
     const key = cleanName.toLowerCase();
-    if (!cleanName || seenSkillKeys.has(key) || claimedNames.has(key)) continue;
+    if (
+      !cleanName ||
+      seenSkillKeys.has(key) ||
+      claimedNames.has(key) ||
+      isBlockedInPlainNonProvider(key)
+    ) {
+      continue;
+    }
     seenSkillKeys.add(key);
     claimedNames.add(key);
     skillItems.push({
@@ -436,7 +457,14 @@ export function buildSlashMenuItems(params: {
     if (!sk.enabled) continue;
     const rawName = (sk.id || sk.name).trim();
     const key = rawName.toLowerCase();
-    if (!rawName || seenSkillKeys.has(key) || claimedNames.has(key)) continue;
+    if (
+      !rawName ||
+      seenSkillKeys.has(key) ||
+      claimedNames.has(key) ||
+      isBlockedInPlainNonProvider(key)
+    ) {
+      continue;
+    }
     seenSkillKeys.add(key);
     claimedNames.add(key);
     skillItems.push({
@@ -457,7 +485,9 @@ export function buildSlashMenuItems(params: {
   for (const cmd of pluginCommands) {
     const bare = cmd.command.trim().replace(/^\/+/, "");
     const lowerBare = bare.toLowerCase();
-    if (!lowerBare || claimedNames.has(lowerBare)) continue;
+    if (!lowerBare || claimedNames.has(lowerBare) || isBlockedInPlainNonProvider(lowerBare)) {
+      continue;
+    }
     claimedNames.add(lowerBare);
     const hint = cmd.argument_hint?.trim() || undefined;
     pluginItems.push({
@@ -478,8 +508,8 @@ export function buildSlashMenuItems(params: {
     ...builtinItems,
     ...providerItems,
     ...mcpPromptItems,
-    ...pluginItems,
     ...skillItems,
+    ...pluginItems,
   ];
   return isAtPromptStart ? allItems : allItems.filter((item) => !item.mustBeAtStart);
 }

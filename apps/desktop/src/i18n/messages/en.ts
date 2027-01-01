@@ -721,6 +721,6 @@ export const en = {
   "slash.group.mcpPrompt": "MCP prompts",
   "slash.group.plugin": "Plugins",
   "slash.group.skill": "Skills",
-  "slash.queuedInsertBlocked": "Wait for the current turn first",
+  "slash.queuedInsertBlocked": "Stop or wait for current turn",
   "slash.workflowOnlyBlocked": "Workflow sessions only",
 } as const satisfies Record<MessageKey, string>;

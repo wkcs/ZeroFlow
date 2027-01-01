@@ -751,9 +751,13 @@ export function resolveFoldedModelSelection(
   };
 }
 
-/** 剥离仅用于折叠 UI 的 `__zf_*` 合成选项，严禁透传给底层运行时插件。 */
+/** 剥离仅用于折叠 UI 的 `__zf_*` 合成选项与空 ID 项（先 trim 再校验），严禁透传给底层运行时插件。 */
 export function stripSyntheticExtraOptions(options: readonly OptionValue[]): OptionValue[] {
-  return options
-    .filter((o) => !o.id.startsWith(SYNTHETIC_OPTION_PREFIX))
-    .map((o) => ({ ...o }));
+  const out: OptionValue[] = [];
+  for (const o of options) {
+    const id = o.id.trim();
+    if (!id || id.startsWith(SYNTHETIC_OPTION_PREFIX)) continue;
+    out.push({ ...o, id });
+  }
+  return out;
 }

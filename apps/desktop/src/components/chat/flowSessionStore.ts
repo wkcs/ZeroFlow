@@ -927,6 +927,42 @@ export function useLiveRuntimeCommands(
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
+/** 统一绑定多运行时 v3 实时控制面事件（命令流、动态选项与权限回调），返回解绑函数列表。 */
+export function bindRuntimeV3HostEvents(
+  subscribeHostEvent: <TPayload>(
+    event: string,
+    handler: (envelope: { host_id?: string | null; payload?: TPayload | null }) => void
+  ) => () => void,
+  isActive: () => boolean
+): Array<() => void> {
+  return [
+    subscribeHostEvent<RuntimeCommandsUpdatedPayload>(
+      "zeroflow://commands-updated",
+      (envelope) => {
+        if (!isActive() || !envelope.payload) return;
+        const hostId = envelope.host_id?.trim();
+        if (hostId) applyRuntimeCommandsUpdated(envelope.payload, hostId);
+      }
+    ),
+    subscribeHostEvent<RuntimeOptionsUpdatedPayload>(
+      "zeroflow://runtime-options-updated",
+      (envelope) => {
+        if (!isActive() || !envelope.payload) return;
+        const hostId = envelope.host_id?.trim();
+        if (hostId) handleRuntimeOptionsUpdatedEvent(envelope.payload, hostId);
+      }
+    ),
+    subscribeHostEvent<RuntimePermissionEventPayload>(
+      "zeroflow://permission-event",
+      (envelope) => {
+        if (!isActive() || !envelope.payload) return;
+        const hostId = envelope.host_id?.trim();
+        if (hostId) handleRuntimePermissionEvent(envelope.payload, hostId);
+      }
+    ),
+  ];
+}
+
 /** 移除指定会话下某条已裁决或撤回的实时权限审批元数据。 */
 export function removeFlowPendingPermission(sessionKey: string, approvalId: string): void {
   const aid = approvalId.trim();

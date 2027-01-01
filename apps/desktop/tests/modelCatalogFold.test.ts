@@ -208,11 +208,13 @@ describe("modelCatalogFold 模型族折叠与还原", () => {
     });
   });
 
-  test("stripSyntheticExtraOptions 仅剥离 __zf_ 前缀合成选项", () => {
+  test("stripSyntheticExtraOptions 先 trim id 后剥离 __zf_ 前缀合成选项与空 id", () => {
     const out = stripSyntheticExtraOptions([
       { id: SYNTHETIC_CONTEXT_OPTION_ID, value: "1m" },
+      { id: " __zf_context_tier", value: "1m" },
       { id: SYNTHETIC_SPEED_OPTION_ID, value: "true" },
-      { id: "fast_mode", value: "true" },
+      { id: "   ", value: "empty" },
+      { id: " fast_mode ", value: "true" },
     ]);
     expect(out).toEqual([{ id: "fast_mode", value: "true" }]);
   });

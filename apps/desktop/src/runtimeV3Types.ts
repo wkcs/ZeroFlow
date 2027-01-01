@@ -3,8 +3,6 @@
  * `subagent_tracker.rs` 序列化字段 1:1 严格锁定）。
  */
 
-import type { SlashCommandDescriptor } from "./types";
-
 /** 运行时认证三态（`unknown` 保持就绪可用，绝不误判为需登录）。 */
 export type AuthState = "authenticated" | "unauthenticated" | "unknown";
 
@@ -15,6 +13,30 @@ export interface ModelOptionPreferenceRecord {
   reasoning_effort: string | null;
   extra_options: Record<string, string>;
   updated_at: string;
+}
+
+/** 斜杠命令描述符（含别名与仅插入标记，与 Rust `SlashCommandDescriptorDto` 1:1 对齐）。 */
+export interface SlashCommandDescriptor {
+  name: string;
+  description?: string | null;
+  argument_hint?: string | null;
+  kind: "command" | "skill" | "mcp_prompt" | string;
+  source?: string | null;
+  aliases?: string[];
+  insert_only?: boolean;
+}
+
+/** 模型描述符（含 v3 泛化动态选项 `options`，与 Rust `ModelDescriptorDto` 1:1 对齐）。 */
+export interface ModelDescriptor {
+  id: string;
+  display_name: string;
+  context_window: number;
+  description?: string | null;
+  is_default: boolean;
+  default_reasoning_effort?: string | null;
+  supported_reasoning_efforts: string[];
+  /** 模型级泛化动态选项（思考等级、速度档与扩展开关） */
+  options?: OptionDescriptor[];
 }
 
 /** `zeroflow://commands-updated` 活会话实时命令流载荷。 */

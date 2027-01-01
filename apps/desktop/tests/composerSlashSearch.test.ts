@@ -179,4 +179,84 @@ describe("composerSlashSearch 作用域隔离、5 组与 4 级同名去重", () 
     expect(findFirstTemplateSlotRange("/open {{   }}")).toBeNull();
     expect(findFirstTemplateSlotRange("/open {{unclosed")).toBeNull();
   });
+
+  test("PlainChat 下拦截全分组 dispatch/recover/rework 及非 provider 的 status/diff", () => {
+    const providerCommands: SlashCommandDescriptor[] = [
+      { name: "dispatch", description: "Provider dispatch", kind: "command", source: "builtin" },
+      { name: "recover", description: "Provider recover", kind: "command", source: "project" },
+      { name: "rework", description: "Provider rework", kind: "command", source: "project" },
+      { name: "status", description: "Provider status", kind: "command", source: "builtin" },
+      { name: "diff", description: "Provider diff", kind: "command", source: "builtin" },
+      { name: "status", description: "Skill status", kind: "skill", source: "project" },
+    ];
+    const plainItemsWithNative = buildSlashMenuItems({
+      runtimeId: "codex",
+      runtimeDisplayName: "Codex",
+      flowScope: "plain",
+      providerCommands,
+      pluginCommands: [
+        makePluginCmd("/dispatch", "Plugin dispatch"),
+        makePluginCmd("/recover", "Plugin recover"),
+        makePluginCmd("/rework", "Plugin rework"),
+      ],
+      sharedSkills: EMPTY_SKILLS,
+      supportsCompact: true,
+      isAtPromptStart: true,
+    });
+    for (const blocked of ["/dispatch", "/recover", "/rework"]) {
+      expect(plainItemsWithNative.some((i) => i.command === blocked)).toBe(false);
+    }
+    expect(plainItemsWithNative.find((i) => i.command === "/status")?.category).toBe("provider");
+    expect(plainItemsWithNative.find((i) => i.command === "/diff")?.category).toBe("provider");
+
+    // 非 provider（mcp_prompt / skill / plugin）提供的 status/diff 在 plain 下必须拦截
+    const plainItemsNonNative = buildSlashMenuItems({
+      runtimeId: "codex",
+      runtimeDisplayName: "Codex",
+      flowScope: "plain",
+      providerCommands: [
+        { name: "status", description: "MCP status", kind: "mcp_prompt", source: "mcp" },
+        { name: "diff", description: "Skill diff", kind: "skill", source: "project" },
+      ],
+      pluginCommands: [
+        makePluginCmd("/status", "Plugin status"),
+        makePluginCmd("/diff", "Plugin diff"),
+      ],
+      sharedSkills: EMPTY_SKILLS,
+      supportsCompact: true,
+      isAtPromptStart: true,
+    });
+    expect(plainItemsNonNative.some((i) => i.command === "/status")).toBe(false);
+    expect(plainItemsNonNative.some((i) => i.command === "/diff")).toBe(false);
+  });
+
+  test("菜单顺序与检索权重一致：builtin > provider > mcp_prompt / skill > plugin", () => {
+    const items = buildSlashMenuItems({
+      runtimeId: "claude-code",
+      runtimeDisplayName: "Claude Code",
+      flowScope: "workflow",
+      providerCommands: [
+        { name: "alpha-rt", description: "rt", kind: "command", source: "builtin" },
+        { name: "mcp__s__p", description: "mcp", kind: "mcp_prompt", source: "mcp" },
+        { name: "demo-sk", description: "sk", kind: "skill", source: "project" },
+      ],
+      pluginCommands: [makePluginCmd("/demo-pl", "pl")],
+      sharedSkills: EMPTY_SKILLS,
+      supportsCompact: true,
+      isAtPromptStart: true,
+    });
+    const order = items.map((i) => i.category);
+    const firstIdx = (cat: string) => order.indexOf(cat as (typeof order)[number]);
+    expect(firstIdx("builtin")).toBeLessThan(firstIdx("provider"));
+    expect(firstIdx("provider")).toBeLessThan(firstIdx("mcp_prompt"));
+    expect(firstIdx("mcp_prompt")).toBeLessThan(firstIdx("skill"));
+    expect(firstIdx("skill")).toBeLessThan(firstIdx("plugin"));
+
+    // 同分检索下 skill 必须排在 plugin 之前
+    const hits = searchSlashMenuItems(items, "demo");
+    const skillHitIdx = hits.findIndex((i) => i.category === "skill");
+    const pluginHitIdx = hits.findIndex((i) => i.category === "plugin");
+    expect(skillHitIdx).toBeGreaterThanOrEqual(0);
+    expect(pluginHitIdx).toBeGreaterThan(skillHitIdx);
+  });
 });

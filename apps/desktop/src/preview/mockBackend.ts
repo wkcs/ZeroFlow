@@ -1,18 +1,18 @@
 import yaml from "js-yaml";
-import { getPlatformOS, getSampleHomeDir, getSampleProjectsRoot, isMacOS } from "../platform";
+import {
+  getPlatformOS,
+  getSampleHomeDir,
+  getSampleProjectsRoot,
+  isMacOS,
+} from "../platform";
 import { isPlainChatFlow, PLAIN_CHAT_WORKFLOW_ID } from "../utils/plainChat";
 import { mockHostBackend } from "./mockHostBackend";
 import {
-  applyMockFlowRuntimeOptions,
+  createMockRuntimeV3Methods,
   createV3DemoApprovals,
   createV3DemoOrchestratorTranscripts,
   createV3DemoPlainFlow,
   enrichMockRuntimesV3,
-  getMockModelOptionPreferences,
-  getMockSubagentRuns,
-  getMockSubagentTranscript,
-  resolveMockRuntimePermission,
-  stopMockSubagent,
 } from "./mockRuntimeV3Fixtures";
 import {
   buildMockUsageExport,
@@ -57,7 +57,6 @@ import type {
   FlowOverview,
   FlowRecord,
   FlowReplayReport,
-  FlowRuntimeOptionsResult,
   FsDirListing,
   FsFileContent,
   FsSearchHit,
@@ -87,7 +86,6 @@ import type {
   OpenRemoteWindow,
   PackageFileContent,
   PackageFileEntry,
-  PermissionReplyDecision,
   PlaybookExportRequest,
   PlaybookExportResult,
   PluginConfigView,
@@ -102,7 +100,6 @@ import type {
   RemoteTarget,
   RenderPluginUiInput,
   ResiliencePolicy,
-  RespondRuntimePermissionResult,
   RsiProposalRecord,
   RuntimeConfigInput,
   RuntimeCommandsResult,
@@ -125,12 +122,10 @@ import type {
   StudioCopilotResult,
   StudioCopilotSessionSnapshot,
   StudioCopilotSessionSummary,
-  SubagentRunRecord,
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
   TranscriptItemRecord,
   UiSlotKind,
-  UpdateFlowRuntimeOptionsInput,
   UsageSettings,
   UsageStatusPayload,
   UsageSummaryPayload,
@@ -4456,39 +4451,7 @@ export const mockBackend = {
     return interrupted;
   },
 
-  updateFlowRuntimeOptions: async (
-    input: UpdateFlowRuntimeOptionsInput
-  ): Promise<FlowRuntimeOptionsResult> =>
-    applyMockFlowRuntimeOptions(state, input, emitMockBackendEvent),
-  listModelOptionPreferences: async (runtimeId?: string | null) => getMockModelOptionPreferences(runtimeId),
-
-  respondRuntimePermission: async (
-    flowId: string,
-    approvalId: string,
-    decision: PermissionReplyDecision,
-    feedback?: string | null
-  ): Promise<RespondRuntimePermissionResult> =>
-    resolveMockRuntimePermission(
-      state.approvals,
-      flowId,
-      approvalId,
-      decision,
-      feedback,
-      emitMockBackendEvent
-    ),
-
-  listSubagentRuns: async (flowId: string): Promise<SubagentRunRecord[]> =>
-    getMockSubagentRuns(flowId),
-
-  getSubagentTranscript: async (
-    flowId: string,
-    subagentId: string
-  ): Promise<TranscriptItemRecord[]> =>
-    getMockSubagentTranscript(flowId, subagentId),
-
-  stopSubagent: async (flowId: string, subagentId: string): Promise<void> => {
-    stopMockSubagent(flowId, subagentId);
-  },
+  ...createMockRuntimeV3Methods(state, emitMockBackendEvent),
 
   revertOrchestratorTurn: async (_ws: string, flowId: string, transcriptItemId: number): Promise<number> => {
     const isRuntimeSwitchItem = (t: TranscriptItemRecord): boolean => {

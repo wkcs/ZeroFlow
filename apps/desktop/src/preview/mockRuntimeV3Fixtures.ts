@@ -896,3 +896,48 @@ export function getMockModelOptionPreferences(
     .filter((r) => r.runtime_id === trimmed)
     .map((r) => ({ ...r, extra_options: { ...r.extra_options } }));
 }
+
+/** 构造预览态多运行时 v3 控制面方法集合，保持 `mockBackend.ts` 整洁且低于行数棘轮。 */
+export function createMockRuntimeV3Methods(
+  state: {
+    flows: FlowRecord[];
+    workspaces: WorkspaceRecord[];
+    transcripts: TranscriptItemRecord[];
+    runtimes: RuntimeInfo[];
+    approvals: ApprovalRecord[];
+  },
+  emitEvent: (event: string, payload: unknown) => void
+) {
+  return {
+    updateFlowRuntimeOptions: async (
+      input: UpdateFlowRuntimeOptionsInput
+    ): Promise<FlowRuntimeOptionsResult> =>
+      applyMockFlowRuntimeOptions(state, input, emitEvent),
+    listModelOptionPreferences: async (
+      runtimeId?: string | null
+    ): Promise<ModelOptionPreferenceRecord[]> => getMockModelOptionPreferences(runtimeId),
+    respondRuntimePermission: async (
+      flowId: string,
+      approvalId: string,
+      decision: PermissionReplyDecision,
+      feedback?: string | null
+    ): Promise<RespondRuntimePermissionResult> =>
+      resolveMockRuntimePermission(
+        state.approvals,
+        flowId,
+        approvalId,
+        decision,
+        feedback,
+        emitEvent
+      ),
+    listSubagentRuns: async (flowId: string): Promise<SubagentRunRecord[]> =>
+      getMockSubagentRuns(flowId),
+    getSubagentTranscript: async (
+      flowId: string,
+      subagentId: string
+    ): Promise<TranscriptItemRecord[]> => getMockSubagentTranscript(flowId, subagentId),
+    stopSubagent: async (flowId: string, subagentId: string): Promise<void> => {
+      stopMockSubagent(flowId, subagentId);
+    },
+  };
+}

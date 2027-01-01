@@ -1,4 +1,11 @@
-import type { AuthState, InteractionMode, OptionDescriptor, PermissionModeDescriptor, SteeringMode } from "./runtimeV3Types";
+import type {
+  AuthState,
+  InteractionMode,
+  ModelDescriptor,
+  PermissionModeDescriptor,
+  SlashCommandDescriptor,
+  SteeringMode,
+} from "./runtimeV3Types";
 
 export interface WorkspaceRecord {
   id: string;
@@ -56,8 +63,10 @@ export interface FlowRecord {
   permission_mode?: string | null;
   /** 当前会话交互模式（与权限模式正交） */
   interaction_mode?: InteractionMode | string;
-  /** 当前会话选中的思考等级覆写与扩展动态选项键值 */
-  reasoning_effort?: string | null; extra_options?: Record<string, string>;
+  /** 当前会话选中的思考等级覆写 */
+  reasoning_effort?: string | null;
+  /** 当前会话扩展动态选项键值 */
+  extra_options?: Record<string, string>;
   created_at: string;
   updated_at: string;
 }
@@ -394,26 +403,6 @@ export interface FlowDetail {
   active_nodes: string[];
 }
 
-export interface ModelDescriptor {
-  id: string;
-  display_name: string;
-  context_window: number;
-  description?: string | null;
-  is_default: boolean;
-  default_reasoning_effort?: string | null;
-  supported_reasoning_efforts: string[];
-  /** 模型级泛化动态选项（思考等级、速度档与扩展开关） */
-  options?: OptionDescriptor[];
-}
-
-export interface SlashCommandDescriptor {
-  name: string;
-  description?: string | null;
-  argument_hint?: string | null;
-  kind: "command" | "skill" | "mcp_prompt" | string;
-  source?: string | null; aliases?: string[]; insert_only?: boolean;
-}
-
 export interface RuntimeCommandsResult {
   runtime_id: string;
   supports_compact: boolean;
@@ -460,7 +449,9 @@ export interface RuntimeInfo {
   binary_path: string | null;
   online: boolean;
   authenticated: boolean;
-  auth_state?: AuthState; auth_method?: string | null; login_hint?: string | null;
+  auth_state?: AuthState;
+  auth_method?: string | null;
+  login_hint?: string | null;
   account_label: string | null;
   status_message: string | null;
   capabilities: RuntimeCapability;
@@ -486,7 +477,9 @@ export interface RuntimeView {
   env: Record<string, string>;
   extra_args: string[];
   last_scanned_at: string | null;
-  auth_state?: AuthState; auth_method?: string | null; login_hint?: string | null;
+  auth_state?: AuthState;
+  auth_method?: string | null;
+  login_hint?: string | null;
   scan: RuntimeInfo | null;
 }
 

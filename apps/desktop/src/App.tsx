@@ -48,9 +48,10 @@ import {
 } from "./utils/activeSession";
 import { getSessionDisplayTitle } from "./utils/sessionTitle";
 import {
-  applyRuntimeCommandsUpdated, clearFlowSession,
-  handleRuntimeOptionsUpdatedEvent, handleRuntimePermissionEvent,
-  ingestAgentDeltaBatch, makeFlowSessionKey,
+  bindRuntimeV3HostEvents,
+  clearFlowSession,
+  ingestAgentDeltaBatch,
+  makeFlowSessionKey,
 } from "./components/chat/flowSessionStore";
 import {
   hydrateAssistantSummaries,
@@ -71,10 +72,7 @@ import {
   useStudioCopilot,
 } from "./components/studio/studioCopilotStore";
 import type { AgentStreamDeltaPayload } from "./components/chat/chatTypes";
-import type {
-  RoomStreamDeltaPayload, RuntimeCommandsUpdatedPayload,
-  RuntimeOptionsUpdatedPayload, RuntimePermissionEventPayload,
-} from "./types";
+import type { RoomStreamDeltaPayload } from "./types";
 import {
   ContextMenuProvider,
   attachContextMenu,
@@ -1275,24 +1273,7 @@ export function App() {
       })
     );
 
-    cleanups.push(subscribeHostEvent<RuntimeCommandsUpdatedPayload>("zeroflow://commands-updated", (ev) => {
-      if (!active || !ev.payload) return; const hostId = ev.host_id?.trim(); if (hostId) applyRuntimeCommandsUpdated(ev.payload, hostId);
-    }));
-    cleanups.push(subscribeHostEvent<RuntimeOptionsUpdatedPayload>("zeroflow://runtime-options-updated", (ev) => {
-      if (!active || !ev.payload) return; const hostId = ev.host_id?.trim(); if (hostId) handleRuntimeOptionsUpdatedEvent(ev.payload, hostId);
-    }));
-
-    cleanups.push(
-      subscribeHostEvent<RuntimePermissionEventPayload>(
-        "zeroflow://permission-event",
-        (envelope) => {
-          if (!active || !envelope.payload) return;
-          const hostId = envelope.host_id?.trim();
-          if (!hostId) return;
-          handleRuntimePermissionEvent(envelope.payload, hostId);
-        }
-      )
-    );
+    cleanups.push(...bindRuntimeV3HostEvents(subscribeHostEvent, () => active));
 
     cleanups.push(
       subscribeHostEvent<string>("zeroflow://flow-updated", (envelope) => {

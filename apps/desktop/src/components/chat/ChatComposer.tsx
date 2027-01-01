@@ -664,7 +664,7 @@ export function ChatComposer({
   ]);
 
   const slashGroups = useMemo(() => {
-    const order: SlashMenuCategory[] = ["builtin", "provider", "mcp_prompt", "plugin", "skill"];
+    const order: SlashMenuCategory[] = ["builtin", "provider", "mcp_prompt", "skill", "plugin"];
     const labels: Record<SlashMenuCategory, string> = {
       builtin: "ZeroFlow 控制指令",
       provider: `运行时原生指令 · ${activeRuntime?.display_name ?? (selectedRuntimeId || "Runtime")}`,
