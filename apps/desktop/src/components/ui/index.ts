@@ -64,7 +64,6 @@ export {
 } from "./StatusBadge";
 export { Switch, SwitchRow, type SwitchProps } from "./Switch";
 export { Tabs, type TabItem, type TabsProps } from "./Tabs";
-export { TitlebarPortal, TitlebarSlotProvider, useTitlebarSlot } from "./TitlebarSlot";
 export { ToastBanner, type BannerTone } from "./ToastBanner";
 export { ToastHost, dismissToast, showToast, toast, type ToastItem } from "./ToastHost";
 export { WindowControls, useWindowDragHandlers } from "./WindowChrome";
