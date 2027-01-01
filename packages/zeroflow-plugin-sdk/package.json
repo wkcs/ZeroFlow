@@ -1,6 +1,6 @@
 {
   "name": "@zeroflow/plugin-sdk",
-  "version": "0.5.7",
+  "version": "0.6.0",
   "description": "ZeroFlow Cordis 风格零依赖 JS/TS 插件 SDK",
   "type": "module",
   "exports": {

@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-02
+
+### 破坏性变更
+- **运行时与 Hook 插件契约升级**：ZPF 插件接口升级至 `zeroflow:runtime@3.0.0` 与 `zeroflow:hook@2.0.0`，全部 9 个自带运行时插件（Claude Code、Codex、CodeBuddy、Pi、OpenCode、Agy、Qoder、DSH、Grok Build）与内置安全 Hook 插件已同步迁移；自定义第三方运行时插件需按新契约重新编译，重新构建动态插件库即可无缝生效。
+
+### 新增
+- **多运行时原生权限与正交计划模式**：完整保留各运行时原厂权限模式名称与真实生效机制，桌面端对话栏新增原生权限选择器（`Shift+Tab` 快速轮换）、正交 `Plan` 计划开关与无原厂档位时的 ZeroFlow 托管标识，跨运行时切换坚持「只收窄不放大」原则。
+- **三方实时权限审批与双段式停止**：新增行内实时权限审批坞，支持「仅允许本次」「本会话允许」「拒绝并附纠偏反馈」与子代理来源归因；对高危破坏性命令与越界写入自动高亮并隐藏会话级持久放行；对话停止升级为「先优雅中断、再强制终止」双段式控制。
+- **一等公民原生子代理系统**：支持运行中与历史子代理并行摘要折叠条、独立明细抽屉、同轮子代理切换、独立流式明细通道与单点停止，普通对话默认开放并全链路追踪，工作流节点默认遵循物理隔离边界并支持按需放行。
+- **热会话池与跨端能力打通**：引入多运行时常驻热会话进程池（含 Codex 共享进程复用与动态选项热同步），并完整打通本地桌面端、远端 SSH/WSL 主机 RPC、CLI 与浏览器高仿真预览。
+
+### 修复
+- **内置安全 Hook 边界修复**：修复普通对话下内置安全 Hook 误封原生子代理工具及权限门控硬编码放行的问题，并加固 Pi 运行时 Hook 的超时与无审批通道 Fail-Closed 拦截，以及子代理与审批终态单调性保护。
+- **无头执行防死锁**：Bot、Copilot 与临时单轮执行收到权限或人工输入请求时改为立即 Fail-Closed 快速拒答，避免后台会话超时挂起。
+
 ## [0.5.7] - 2027-01-01
 
 ### 修复
@@ -118,7 +133,8 @@
 - **桌面端 Modern UI 与三平台打包体系**：提供沉静纸页架构、多主题与亮/暗双模式支持，以及 Windows / macOS / Linux 三平台一键打包与 GitHub Actions 自动发布流水线。
 - **统一版本号管理与发版闭环**：建立以根 `Cargo.toml` 为单一真相源的全仓版本同步/校验脚本 `scripts/version.mjs`、`CHANGELOG.md`、CI 版本一致性前置门禁与项目级发版 Skill（`version-release`）。
 
-[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.5.7...HEAD
+[Unreleased]: https://github.com/wkcs/ZeroFlow/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/wkcs/ZeroFlow/compare/v0.5.7...v0.6.0
 [0.5.7]: https://github.com/wkcs/ZeroFlow/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/wkcs/ZeroFlow/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/wkcs/ZeroFlow/compare/v0.5.4...v0.5.5

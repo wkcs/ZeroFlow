@@ -2,7 +2,7 @@ schema = 1
 
 [plugin]
 name = "zf.runtime.opencode"
-version = "0.5.7"
+version = "0.6.0"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 description = "提供 OpenCode CLI 隔离适配能力（需本机安装 opencode CLI）"
 
