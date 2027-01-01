@@ -431,6 +431,55 @@ pub fn scan_markdown_commands(roots: &[CommandScanRoot]) -> Vec<SlashCommandDesc
     merged.into_values().collect()
 }
 
+/// 合并主命令（ACP / 运行时原生）与次命令（本地 Markdown），规范化 `kind` 且绝不从次命令翻转主命令 `insert_only`。
+pub fn merge_slash_commands(
+    primary: Vec<SlashCommandDescriptor>,
+    secondary: Vec<SlashCommandDescriptor>,
+) -> Vec<SlashCommandDescriptor> {
+    let mut merged: BTreeMap<String, SlashCommandDescriptor> = BTreeMap::new();
+    for mut cmd in primary {
+        let name = cmd.name.trim().trim_start_matches('/');
+        if name.is_empty() {
+            continue;
+        }
+        cmd.name = name.to_string();
+        cmd.kind = classify_slash_command_kind(&cmd.name, cmd.source.as_deref(), Some(&cmd.kind));
+        merged.entry(cmd.name.to_ascii_lowercase()).or_insert(cmd);
+    }
+    for mut cmd in secondary {
+        let name = cmd.name.trim().trim_start_matches('/');
+        if name.is_empty() {
+            continue;
+        }
+        cmd.name = name.to_string();
+        cmd.kind = classify_slash_command_kind(&cmd.name, cmd.source.as_deref(), Some(&cmd.kind));
+        let key = cmd.name.to_ascii_lowercase();
+        if let Some(existing) = merged.get_mut(&key) {
+            if existing.description.is_none() && cmd.description.is_some() {
+                existing.description = cmd.description;
+            }
+            if existing.argument_hint.is_none() && cmd.argument_hint.is_some() {
+                existing.argument_hint = cmd.argument_hint;
+            }
+            if existing.source.is_none() && cmd.source.is_some() {
+                existing.source = cmd.source;
+            }
+            for alias in cmd.aliases {
+                if !alias.eq_ignore_ascii_case(&existing.name)
+                    && !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias))
+                {
+                    existing.aliases.push(alias);
+                }
+            }
+        } else {
+            merged.insert(key, cmd);
+        }
+    }
+    let mut out: Vec<SlashCommandDescriptor> = merged.into_values().collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

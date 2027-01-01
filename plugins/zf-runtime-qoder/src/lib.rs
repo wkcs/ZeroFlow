@@ -1,6 +1,5 @@
 //! Qoder CLI Runtime 适配器（`qodercli --acp` v3 长驻热会话 + 受管 `QODER_CONFIG_DIR` Overlay）。
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -13,9 +12,10 @@ use zf_contracts::zeroflow_runtime::types::{
 use zf_runtime_kit::acp::{probe_acp_catalog_with_cwd, probe_acp_commands};
 use zf_runtime_kit::acp_modes::resolve_acp_permission_modes_with_fallback;
 use zf_runtime_kit::acp_v3::{AcpWarmConfig, AcpWarmSession};
-use zf_runtime_kit::command_scan::{
-    classify_slash_command_kind, scan_markdown_commands, CommandScanRoot,
+use zf_runtime_kit::auth_probe::{
+    inspect_json_credentials, lookup_env_override, resolve_env_home, JsonCredentialPresence,
 };
+use zf_runtime_kit::command_scan::{merge_slash_commands, scan_markdown_commands, CommandScanRoot};
 use zf_runtime_kit::materialize::merge_settings_json_with_command_hooks;
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{find_binary_with_extra_dirs, read_cli_version_raw};
@@ -120,34 +120,7 @@ fn is_qoder_cn_binary(binary: &Path) -> bool {
         .is_some_and(|s| s.to_ascii_lowercase().contains("qoderclicn"))
 }
 
-/// 大小写无关读取环境变量（优先尊重显式空串覆写，未传时才回退宿主环境）。
-fn lookup_env_override(env: &[(String, String)], key: &str) -> Option<String> {
-    match env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
-        Some((_, v)) => Some(v.trim().to_string()),
-        None => std::env::var(key).ok().map(|v| v.trim().to_string()),
-    }
-}
-
-/// 大小写无关解析主目录：显式传空 `HOME` 时仅允许同样显式传入的非空 `USERPROFILE` 覆盖。
-fn resolve_env_home(env: &[(String, String)]) -> Option<PathBuf> {
-    if let Some(h) = lookup_env_override(env, "HOME") {
-        if !h.is_empty() {
-            return Some(PathBuf::from(h));
-        }
-        return env
-            .iter()
-            .rev()
-            .find(|(k, _)| k.eq_ignore_ascii_case("USERPROFILE"))
-            .map(|(_, v)| v.trim())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-    }
-    lookup_env_override(env, "USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-fn resolve_qoder_config_dir_from_pairs(env: &[(String, String)], is_cn: bool) -> Option<PathBuf> {
+fn resolve_qoder_config_dir_from_env(env: &[EnvPair], is_cn: bool) -> Option<PathBuf> {
     let config_var = if is_cn {
         "QODERCN_CONFIG_DIR"
     } else {
@@ -162,17 +135,8 @@ fn resolve_qoder_config_dir_from_pairs(env: &[(String, String)], is_cn: bool) ->
     resolve_env_home(env).map(|h| h.join(dir_name))
 }
 
-fn json_value_has_non_empty_credential(val: &serde_json::Value) -> bool {
-    match val {
-        serde_json::Value::String(s) => !s.trim().is_empty(),
-        serde_json::Value::Object(map) => map.values().any(json_value_has_non_empty_credential),
-        serde_json::Value::Array(arr) => arr.iter().any(json_value_has_non_empty_credential),
-        _ => false,
-    }
-}
-
-/// 只读探测 Qoder 认证状态：无法离线证实登录态且无 API Key / 本地凭据时诚实返回 `Unknown`。
-fn resolve_qoder_auth_status(online: bool, env: &[(String, String)], is_cn: bool) -> AuthStatus {
+/// 只读探测 Qoder 认证状态：基于共享白名单判定，不可离线证实登录态时诚实返回 `Unknown`。
+fn resolve_qoder_auth_status(online: bool, env: &[EnvPair], is_cn: bool) -> AuthStatus {
     let login_hint = if is_cn {
         "qoderclicn login"
     } else {
@@ -202,7 +166,7 @@ fn resolve_qoder_auth_status(online: bool, env: &[(String, String)], is_cn: bool
         }
     }
     let mut saw_empty_json = false;
-    if let Some(cfg_dir) = resolve_qoder_config_dir_from_pairs(env, is_cn) {
+    if let Some(cfg_dir) = resolve_qoder_config_dir_from_env(env, is_cn) {
         for file_name in ["auth.json", "credentials.json", ".credentials.json"] {
             let Ok(raw) = std::fs::read_to_string(cfg_dir.join(file_name)) else {
                 continue;
@@ -215,15 +179,18 @@ fn resolve_qoder_auth_status(online: bool, env: &[(String, String)], is_cn: bool
             let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
                 continue;
             };
-            if json_value_has_non_empty_credential(&val) {
-                return AuthStatus {
-                    state: AuthState::Authenticated,
-                    account_label: None,
-                    auth_method: Some("auth_file".into()),
-                    login_hint: None,
-                };
+            match inspect_json_credentials(&val) {
+                JsonCredentialPresence::HasCredential => {
+                    return AuthStatus {
+                        state: AuthState::Authenticated,
+                        account_label: None,
+                        auth_method: Some("auth_file".into()),
+                        login_hint: None,
+                    };
+                }
+                JsonCredentialPresence::ExplicitlyEmpty => saw_empty_json = true,
+                JsonCredentialPresence::UnknownStructure => {}
             }
-            saw_empty_json = true;
         }
     }
     if saw_empty_json {
@@ -243,58 +210,9 @@ fn resolve_qoder_auth_status(online: bool, env: &[(String, String)], is_cn: bool
     }
 }
 
-/// 合并 ACP 主命令与本地 Markdown 次命令，规范化 `kind` 且不从次命令翻转主命令 `insert_only`。
-fn merge_slash_commands(
-    primary: Vec<SlashCommandDescriptor>,
-    secondary: Vec<SlashCommandDescriptor>,
-) -> Vec<SlashCommandDescriptor> {
-    let mut merged: BTreeMap<String, SlashCommandDescriptor> = BTreeMap::new();
-    for mut cmd in primary {
-        let name = cmd.name.trim().trim_start_matches('/');
-        if name.is_empty() {
-            continue;
-        }
-        cmd.name = name.to_string();
-        cmd.kind = classify_slash_command_kind(&cmd.name, cmd.source.as_deref(), Some(&cmd.kind));
-        merged.entry(cmd.name.to_ascii_lowercase()).or_insert(cmd);
-    }
-    for mut cmd in secondary {
-        let name = cmd.name.trim().trim_start_matches('/');
-        if name.is_empty() {
-            continue;
-        }
-        cmd.name = name.to_string();
-        cmd.kind = classify_slash_command_kind(&cmd.name, cmd.source.as_deref(), Some(&cmd.kind));
-        let key = cmd.name.to_ascii_lowercase();
-        if let Some(existing) = merged.get_mut(&key) {
-            if existing.description.is_none() && cmd.description.is_some() {
-                existing.description = cmd.description;
-            }
-            if existing.argument_hint.is_none() && cmd.argument_hint.is_some() {
-                existing.argument_hint = cmd.argument_hint;
-            }
-            if existing.source.is_none() && cmd.source.is_some() {
-                existing.source = cmd.source;
-            }
-            for alias in cmd.aliases {
-                if !alias.eq_ignore_ascii_case(&existing.name)
-                    && !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias))
-                {
-                    existing.aliases.push(alias);
-                }
-            }
-        } else {
-            merged.insert(key, cmd);
-        }
-    }
-    let mut out: Vec<SlashCommandDescriptor> = merged.into_values().collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
-}
-
 fn scan_qoder_local_commands(
     cwd: Option<&str>,
-    env: &[(String, String)],
+    env: &[EnvPair],
     is_cn: bool,
 ) -> Vec<SlashCommandDescriptor> {
     let mut roots = Vec::new();
@@ -305,7 +223,7 @@ fn scan_qoder_local_commands(
             "project",
         ));
     }
-    if let Some(cfg_dir) = resolve_qoder_config_dir_from_pairs(env, is_cn) {
+    if let Some(cfg_dir) = resolve_qoder_config_dir_from_env(env, is_cn) {
         roots.push(CommandScanRoot::user(cfg_dir.join("commands"), "user"));
     }
     scan_markdown_commands(&roots)
@@ -505,7 +423,7 @@ impl Adapter for QoderRuntimeImpl {
                     ),
                     None => (Vec::new(), false, Vec::new(), None, false, Vec::new()),
                 };
-                let local_cmds = scan_qoder_local_commands(None, &env_pairs, is_cn);
+                let local_cmds = scan_qoder_local_commands(None, &env, is_cn);
                 (
                     models,
                     eff,
@@ -520,7 +438,7 @@ impl Adapter for QoderRuntimeImpl {
 
         let (permission_modes, default_permission_mode) =
             resolve_acp_permission_modes_with_fallback(native_modes, native_default, &launch_only);
-        let auth = resolve_qoder_auth_status(online, &env_pairs, is_cn);
+        let auth = resolve_qoder_auth_status(online, &env, is_cn);
 
         Ok(RuntimeInfo {
             id: "qoder".into(),
@@ -556,7 +474,7 @@ impl Adapter for QoderRuntimeImpl {
             &qoder_extra_bin_dirs(),
         );
         let is_cn = bin.as_deref().is_some_and(is_qoder_cn_binary);
-        let local_cmds = scan_qoder_local_commands(cwd.as_deref(), &env_pairs, is_cn);
+        let local_cmds = scan_qoder_local_commands(cwd.as_deref(), &env, is_cn);
         let acp_cmds = match bin.as_deref() {
             Some(b) => {
                 let cwd_path = cwd
