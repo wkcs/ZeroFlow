@@ -460,6 +460,7 @@ pub(crate) struct LiveInteractionBridge {
     session_kind: GatewaySessionKind,
     permission_rank: u8,
     is_plan_mode: bool,
+    has_local_permission_override: bool,
     workspace_root: PathBuf,
     workflow_lock: Option<WorkflowPhysicalLock>,
     on_delta: Option<AgentDeltaCallback>,
@@ -482,6 +483,7 @@ impl LiveInteractionBridge {
         session_kind: GatewaySessionKind,
         permission_mode: Option<&str>,
         interaction_mode: InteractionMode,
+        has_local_permission_override: bool,
         workspace_root: PathBuf,
         workflow_lock: Option<WorkflowPhysicalLock>,
         on_delta: Option<AgentDeltaCallback>,
@@ -500,6 +502,7 @@ impl LiveInteractionBridge {
             session_kind,
             permission_rank,
             is_plan_mode,
+            has_local_permission_override,
             workspace_root,
             workflow_lock,
             on_delta,
@@ -558,8 +561,9 @@ impl LiveInteractionBridge {
             );
         }
 
-        // 实时从 flows 表读取最新持久化权限模式，保证运行中热切后新到达的权限请求立刻遵循最新秩
-        let (effective_rank, effective_plan) = self
+        // 实时从 flows 表读取最新持久化权限模式，保证运行中热切后新到达的权限请求立刻遵循最新秩；
+        // 若本回合存在单节点/回退局部权限覆盖（含 fail-closed 的 None），绝不能被全局 flows.permission_mode 放宽。
+        let (live_rank, live_plan) = self
             .orchestrator
             .engine
             .store()
@@ -574,6 +578,11 @@ impl LiveInteractionBridge {
                 (rank, plan)
             })
             .unwrap_or((self.permission_rank, self.is_plan_mode));
+        let (effective_rank, effective_plan) = if self.has_local_permission_override {
+            (live_rank.min(self.permission_rank), live_plan || self.is_plan_mode)
+        } else {
+            (live_rank, live_plan)
+        };
 
         let req = GatewayPermissionRequest::from_native_event(
             self.flow_id.clone(),

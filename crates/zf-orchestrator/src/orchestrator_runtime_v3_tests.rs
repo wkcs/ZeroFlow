@@ -1228,6 +1228,7 @@ async fn permission_withdrawn_before_spawned_bridge_polls_restores_subagent_runn
         GatewaySessionKind::PlainChat,
         Some("default"),
         InteractionMode::Default,
+        false,
         dir.path().join("ws"),
         None,
         None,
@@ -1434,4 +1435,93 @@ async fn cross_runtime_switch_fails_closed_and_node_switch_preserves_global_perm
         None,
     )
     .is_err());
+}
+
+#[tokio::test]
+async fn local_permission_override_cannot_be_widened_by_global_flow_permission_mode() {
+    let (
+        dir,
+        _cleanup,
+        orch,
+        flow_id,
+        state,
+        _event_tx,
+        _turn_started,
+        _perm_replied,
+        _ui_replied,
+        _interrupted,
+    ) = setup_orchestrator_with_scripted_runtime(Some("bypassPermissions"), "default").await;
+
+    let apr_notify = Arc::new(Notify::new());
+    let apr_notify_cb = Arc::clone(&apr_notify);
+    let orch = orch.with_approval_updated_callback(Arc::new(move |_| {
+        apr_notify_cb.notify_one();
+    }));
+
+    let (raw_session, _rx, _ts, pr, _ur, _int) = ScriptedSession::new(Arc::clone(&state));
+    let session = Arc::new(AgentSession::local(raw_session));
+    // 全局 flows.permission_mode 为 bypassPermissions (rank 4)，但节点局部覆盖收窄到 None (rank 1)
+    let mut bridge = LiveInteractionBridge::new(
+        orch.clone(),
+        session,
+        1,
+        &flow_id,
+        "node_narrowed",
+        GatewaySessionKind::WorkflowNode,
+        None,
+        InteractionMode::Default,
+        true,
+        dir.path().join("ws"),
+        None,
+        None,
+    );
+
+    bridge.handle_event(&AgentEvent::PermissionRequested(PermissionRequestEvent {
+        request_id: "req-narrowed-1".into(),
+        turn_id: "turn-narrowed".into(),
+        subagent_id: None,
+        tool_name: "Bash".into(),
+        tool_kind: "bash".into(),
+        title: "执行敏感命令".into(),
+        arguments_json: r#"{"command":"cargo test"}"#.into(),
+        target_paths: Vec::new(),
+        command: Some("cargo test".into()),
+        plan_markdown: None,
+        native_options_json: "[]".into(),
+    }));
+
+    // 若未正确钳位，rank 4 (bypassPermissions) 会直接自动放行而不落盘审批卡；
+    // 正确钳位到 rank 1 后必须进入人工审批挂起队列
+    let pending_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pending = orch.permission_gateway().list_pending(&flow_id);
+            if let Some(first) = pending.first() {
+                break first.approval_id.clone();
+            }
+            apr_notify.notified().await;
+        }
+    })
+    .await
+    .expect("局部 fail-closed 收窄后 Bash 请求必须挂起等待人工审批，而不能被全局 bypassPermissions 自动放行");
+
+    assert!(
+        state.lock().unwrap().permission_replies.is_empty(),
+        "挂起人工审批前绝不能自动回传 respond_permission"
+    );
+
+    orch.respond_runtime_permission(
+        &flow_id,
+        &pending_id,
+        PermissionReplyDecision::AllowOnce,
+        None,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), pr.notified())
+        .await
+        .expect("等待人工审批回写 respond_permission 超时");
+    assert_eq!(state.lock().unwrap().permission_replies.len(), 1);
+    assert_eq!(state.lock().unwrap().permission_replies[0].0, "req-narrowed-1");
+
+    bridge.shutdown(false);
 }
