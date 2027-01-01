@@ -1183,3 +1183,290 @@ done
         .unwrap();
     assert!(turn_line.contains("FALLBACK_PRELUDE"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_evict_if_sole_lease_respects_lease_count_atomically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_home = tmp.path().join("fake-codex-home");
+    let stage1 = tmp.path().join("stage-1");
+    let stage2 = tmp.path().join("stage-2");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&stage1).unwrap();
+    std::fs::create_dir_all(&stage2).unwrap();
+    let spawn_log = tmp.path().join("spawns.log");
+    let rpc_log = tmp.path().join("rpc.log");
+    let mock_bin = write_mock_codex_app_server(tmp.path(), "mock-codex-evict", &spawn_log, &rpc_log);
+
+    let pool = Arc::new(SharedAppServerPool::new());
+    let mut spec1 = base_open_spec(tmp.path(), &stage1);
+    spec1.binary_path = Some(mock_bin.display().to_string());
+    spec1.env.push(EnvPair {
+        key: "CODEX_HOME".into(),
+        value: fake_home.display().to_string(),
+    });
+    let mut spec2 = spec1.clone();
+    spec2.stage_dir = stage2.display().to_string();
+
+    let key = compute_shared_server_key(&mock_bin.display().to_string(), &spec1, None).unwrap();
+    let (lease1, _rx1) = pool.acquire(&mock_bin.display().to_string(), &spec1).await.unwrap();
+    let (lease2, _rx2) = pool.acquire(&mock_bin.display().to_string(), &spec2).await.unwrap();
+    let srv = Arc::clone(lease1.server());
+    assert_eq!(srv.lease_count(), 2);
+
+    // 2 条租约共存时原子驱逐必须返回 false，且共享实例仍在池中
+    assert!(!pool.evict_if_sole_lease(&key, &srv).await);
+    assert_eq!(pool.active_server_count().await, 1);
+
+    // 释放一条租约后仅剩独占租约，原子驱逐必须返回 true 并立即摘除
+    lease2.release().await;
+    assert_eq!(srv.lease_count(), 1);
+    assert!(pool.evict_if_sole_lease(&key, &srv).await);
+    assert_eq!(pool.active_server_count().await, 0);
+    // 再次调用应返回 false（幂等）
+    assert!(!pool.evict_if_sole_lease(&key, &srv).await);
+
+    lease1.release().await;
+    assert_eq!(pool.active_server_count().await, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_retired_thread_late_notification_does_not_crosstalk_to_sibling_session() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_home = tmp.path().join("fake-codex-home");
+    let stage1 = tmp.path().join("stage-1");
+    let stage2 = tmp.path().join("stage-2");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&stage1).unwrap();
+    std::fs::create_dir_all(&stage2).unwrap();
+
+    let mock_bin = tmp.path().join("mock-codex-retired-thread");
+    let script = r#"#!/bin/sh
+thread_seq=0
+while IFS= read -r line; do
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"serverInfo":{"name":"mock"}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      thread_seq=$((thread_seq + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thr_sib_%s"}}}\n' "$id" "$thread_seq"
+      ;;
+    *'"method":"turn/start"'*)
+      case "$line" in
+        *'"threadId":"thr_sib_2"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"trn_sib_2"}}}\n' "$id"
+          # s1 已关闭，此时 s2 是唯一存活会话；故意注入已退休 thr_sib_1、其子线程及未知线程的迟到帧
+          printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr_sib_1","delta":"LEAK_FROM_S1"}}\n'
+          printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr_sib_1_child","parentThreadId":"thr_sib_1","delta":"LEAK_FROM_S1_CHILD"}}\n'
+          printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr_unknown_999","delta":"LEAK_FROM_UNKNOWN"}}\n'
+          printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr_sib_2","delta":"GOOD_S2"}}\n'
+          printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr_sib_2","turn":{"id":"trn_sib_2","status":"completed"}}}\n'
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"trn_sib_1"}}}\n' "$id"
+          printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr_sib_1","delta":"OK_S1"}}\n'
+          printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr_sib_1","turn":{"id":"trn_sib_1","status":"completed"}}}\n'
+          ;;
+      esac
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pool = Arc::new(SharedAppServerPool::new());
+    let mut spec1 = base_open_spec(tmp.path(), &stage1);
+    spec1.binary_path = Some(mock_bin.display().to_string());
+    spec1.env.push(EnvPair {
+        key: "CODEX_HOME".into(),
+        value: fake_home.display().to_string(),
+    });
+    let mut spec2 = spec1.clone();
+    spec2.stage_dir = stage2.display().to_string();
+
+    let s1 = AgentSession::local(
+        CodexWarmSession::open_with_pool(spec1, mock_bin.display().to_string(), Arc::clone(&pool))
+            .await
+            .unwrap(),
+    );
+    let s2 = AgentSession::local(
+        CodexWarmSession::open_with_pool(spec2, mock_bin.display().to_string(), Arc::clone(&pool))
+            .await
+            .unwrap(),
+    );
+    let mut rx2 = s2.events(InvokeOpts::default()).await.unwrap();
+
+    // 先关闭 s1，确保共享服务端内仅剩 s2 一个存活会话
+    let _ = s1.close(InvokeOpts::default()).await.unwrap();
+
+    let t2 = match s2
+        .start_turn(plain_turn("check-isolation"), InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("s2 start_turn 失败: {e}"),
+    };
+    let mut s2_texts = Vec::new();
+    while let Some(Ok(ev)) = rx2.recv().await {
+        match ev {
+            AgentEvent::TextDelta(c) => s2_texts.push(c.delta),
+            AgentEvent::TurnCompleted(done) if done.turn_id == t2 => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        s2_texts,
+        vec!["GOOD_S2"],
+        "已注销或未知 thread_id 的迟到通知绝不可串话到存活的兄弟会话"
+    );
+
+    let _ = s2.close(InvokeOpts::default()).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_retired_turn_id_late_completed_and_deltas_ignored_while_codex_turn_id_none() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_home = tmp.path().join("fake-codex-home");
+    let stage = tmp.path().join("stage");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&stage).unwrap();
+
+    let mock_bin = tmp.path().join("mock-codex-retired-turn");
+    let script = r#"#!/bin/sh
+turn_seq=0
+while IFS= read -r line; do
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"serverInfo":{"name":"mock"}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thr_ret_turn"}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      turn_seq=$((turn_seq + 1))
+      if [ "$turn_seq" -eq 1 ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"trn_old_1"}}}\n' "$id"
+        printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr_ret_turn","turnId":"trn_old_1","delta":"FIRST_OK"}}\n'
+        printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr_ret_turn","turn":{"id":"trn_old_1","status":"completed"}}}\n'
+      else
+        # 刻意延迟 turn/start 响应，使新轮次保持 codex_turn_id == None 窗口；先注入旧轮次迟到帧并用审批回包做零 sleep FIFO 屏障
+        printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr_ret_turn","turnId":"trn_old_1","delta":"STALE_DELTA"}}\n'
+        printf '{"jsonrpc":"2.0","method":"error","params":{"threadId":"thr_ret_turn","turnId":"trn_old_1","error":{"message":"STALE_ERROR"}}}\n'
+        printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr_ret_turn","turn":{"id":"trn_old_1","status":"completed"}}}\n'
+        printf '{"jsonrpc":"2.0","id":9501,"method":"item/commandExecution/requestApproval","params":{"threadId":"thr_ret_turn","command":"echo sync-barrier"}}\n'
+        while IFS= read -r rline; do
+          case "$rline" in
+            *'"id":9501'*) break ;;
+          esac
+        done
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"trn_new_2"}}}\n' "$id"
+        printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr_ret_turn","turnId":"trn_new_2","delta":"FRESH_DELTA"}}\n'
+        printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr_ret_turn","turn":{"id":"trn_new_2","status":"completed"}}}\n'
+      fi
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pool = Arc::new(SharedAppServerPool::new());
+    let mut spec = base_open_spec(tmp.path(), &stage);
+    spec.binary_path = Some(mock_bin.display().to_string());
+    spec.env.push(EnvPair {
+        key: "CODEX_HOME".into(),
+        value: fake_home.display().to_string(),
+    });
+
+    let session = Arc::new(AgentSession::local(
+        CodexWarmSession::open_with_pool(spec, mock_bin.display().to_string(), pool)
+            .await
+            .unwrap(),
+    ));
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+
+    // 轮次 1 正常完成，trn_old_1 进入 retired_codex_turn_ids
+    let t1 = match session
+        .start_turn(plain_turn("turn-1"), InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("turn 1 失败: {e}"),
+    };
+    while let Some(Ok(ev)) = rx.recv().await {
+        if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == t1) {
+            break;
+        }
+    }
+
+    // 轮次 2 在 tokio::spawn 中发起（turn/start 响应刻意挂在 FIFO 屏障之后），主任务立即消费事件
+    let session_for_t2 = Arc::clone(&session);
+    let t2_handle = tokio::spawn(async move {
+        match session_for_t2
+            .start_turn(plain_turn("turn-2"), InvokeOpts::default())
+            .await
+            .unwrap()
+        {
+            WitResult::Ok(id) => id,
+            WitResult::Err(e) => panic!("turn 2 失败: {e}"),
+        }
+    });
+
+    let mut t2_texts = Vec::new();
+    let mut t2_warnings = Vec::new();
+    let mut saw_barrier = false;
+    let mut started_t2_id = None;
+    while let Some(Ok(ev)) = rx.recv().await {
+        match ev {
+            AgentEvent::TurnStarted(id) => started_t2_id = Some(id),
+            AgentEvent::TextDelta(c) => t2_texts.push(c.delta),
+            AgentEvent::Warning(w) => t2_warnings.push(w),
+            AgentEvent::PermissionRequested(req) => {
+                // 到达屏障时前面三条迟到帧已完成处理，t2 仍必须保持活跃
+                saw_barrier = true;
+                assert!(
+                    session.health_check(InvokeOpts::default()).await.unwrap().busy,
+                    "迟到 turn/completed 不得在 codex_turn_id == None 窗口误收口新轮次"
+                );
+                let _ = session
+                    .respond_permission(
+                        req.request_id,
+                        PermissionReply {
+                            decision: PermissionReplyDecision::AllowOnce,
+                            feedback: None,
+                            updated_input_json: None,
+                        },
+                        InvokeOpts::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            AgentEvent::TurnCompleted(done) => {
+                assert!(saw_barrier, "t2 不得在 FIFO 屏障放行前就被迟到帧收口");
+                assert_eq!(started_t2_id.as_deref(), Some(done.turn_id.as_str()));
+                break;
+            }
+            _ => {}
+        }
+    }
+    let t2 = t2_handle.await.unwrap();
+    assert_eq!(started_t2_id.as_deref(), Some(t2.as_str()));
+    assert_eq!(t2_texts, vec!["FRESH_DELTA"]);
+    assert!(
+        t2_warnings.is_empty(),
+        "迟到 error 不得污染新轮次，实际 warnings: {t2_warnings:?}"
+    );
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+}

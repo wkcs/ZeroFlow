@@ -75,6 +75,40 @@ pub fn pi_permission_modes() -> (Vec<PermissionModeDescriptor>, Option<String>) 
     (modes, Some(PI_MODE_DEFAULT.into()))
 }
 
+static MODE_FILE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 原子写入 Pi 动态权限模式文件（同目录临时文件 + rename 覆盖），避免 Hook 读到半截 JSON。
+pub(crate) fn write_mode_file_atomic(path: &Path, mode: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("创建 Pi 权限模式目录 `{}` 失败: {e}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("zf-pi-mode.json");
+    let seq = MODE_FILE_TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let tmp_path = parent.join(format!("{file_name}.tmp.{}.{}", std::process::id(), seq));
+    let content = json!({ "mode": mode }).to_string();
+    if let Err(e) = std::fs::write(&tmp_path, content.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "写入 Pi 权限模式临时文件 `{}` 失败: {e}",
+            tmp_path.display()
+        ));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "原子替换 Pi 权限模式文件 `{}` 失败: {e}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn normalize_pi_permission_mode(raw: Option<&str>) -> &'static str {
     match raw.map(str::trim).unwrap_or("") {
         PI_MODE_ACCEPT_EDITS => PI_MODE_ACCEPT_EDITS,
@@ -1336,6 +1370,18 @@ impl PiWarmSession {
             }
         }
     }
+
+    fn rollback_turn_reservation(&self, turn_id: &str) {
+        let mut active = self
+            .core
+            .active_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active.as_ref().is_some_and(|cur| cur.turn_id == turn_id) {
+            *active = None;
+            self.core.busy.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 #[zpf_sdk::async_trait]
@@ -1356,37 +1402,7 @@ impl AgentSessionResource for PiWarmSession {
             return Ok(WitResult::Err("Pi 热会话已关闭".into()));
         }
 
-        // 先按需热切单轮覆盖选项
-        if let Some(raw_pm) = turn
-            .permission_mode_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let norm = normalize_pi_permission_mode(Some(raw_pm));
-            *self.core.current_permission_mode.lock().await = norm.to_string();
-            let _ = std::fs::write(
-                &self.core.mode_file_path,
-                json!({ "mode": norm }).to_string(),
-            );
-        }
-        if let Some(m) = turn
-            .model_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "default")
-        {
-            let _ = self.apply_model_live(m).await;
-        }
-        if let Some(eff) = turn
-            .reasoning_effort_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
-        {
-            let _ = self.apply_thinking_level_live(eff).await;
-        }
-
+        // 先原子校验并占位 active_turn，绝不在 busy 拒绝路径上污染活跃会话选项
         let turn_id = format!(
             "pi-turn-{}",
             self.core.next_turn_seq.fetch_add(1, Ordering::SeqCst)
@@ -1403,13 +1419,90 @@ impl AgentSessionResource for PiWarmSession {
                 ));
             }
             *active = Some(ActiveTurnState::new(turn_id.clone()));
+            self.core.busy.store(true, Ordering::SeqCst);
         }
+
+        // 按需热切单轮覆盖选项；任一覆盖失败时回滚轮次占位并返回错误
+        if let Some(m) = turn
+            .model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+        {
+            match self.apply_model_live(m).await {
+                Ok(OptionUpdateOutcome::AppliedLive) => {}
+                Ok(_) => {
+                    self.rollback_turn_reservation(&turn_id);
+                    return Ok(WitResult::Err(format!(
+                        "Pi 当前不支持热切换模型 `{m}`，需重启会话"
+                    )));
+                }
+                Err(err) => {
+                    self.rollback_turn_reservation(&turn_id);
+                    return Ok(WitResult::Err(err));
+                }
+            }
+        }
+        if let Some(eff) = turn
+            .reasoning_effort_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        {
+            match self.apply_thinking_level_live(eff).await {
+                Ok(OptionUpdateOutcome::AppliedLive) => {}
+                Ok(_) => {
+                    self.rollback_turn_reservation(&turn_id);
+                    return Ok(WitResult::Err(format!(
+                        "Pi 当前不支持热切换思考强度 `{eff}`，需重启会话"
+                    )));
+                }
+                Err(err) => {
+                    self.rollback_turn_reservation(&turn_id);
+                    return Ok(WitResult::Err(err));
+                }
+            }
+        }
+        if let Some(raw_pm) = turn
+            .permission_mode_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm = normalize_pi_permission_mode(Some(raw_pm));
+            let mut mode_guard = self.core.current_permission_mode.lock().await;
+            if let Err(err) = write_mode_file_atomic(&self.core.mode_file_path, norm) {
+                drop(mode_guard);
+                self.rollback_turn_reservation(&turn_id);
+                return Ok(WitResult::Err(err));
+            }
+            *mode_guard = norm.to_string();
+        }
+
+        // 二次核验占位期间未发生关闭或强中断
+        let still_active = {
+            let active = self
+                .core
+                .active_turn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            active
+                .as_ref()
+                .is_some_and(|cur| cur.turn_id == turn_id && !cur.interrupted && !cur.force_killed)
+        };
+        if !still_active
+            || !self.core.alive.load(Ordering::SeqCst)
+            || self.core.closing.load(Ordering::SeqCst)
+        {
+            self.rollback_turn_reservation(&turn_id);
+            return Ok(WitResult::Err("Pi 轮次在启动前已中断或关闭".into()));
+        }
+
         self.core
             .subagent_tracker
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset_for_new_turn();
-        self.core.busy.store(true, Ordering::SeqCst);
         self.core.hub.emit(AgentEvent::TurnStarted(turn_id.clone()));
 
         let trimmed = turn.prompt.trim();
@@ -1651,11 +1744,11 @@ impl AgentSessionResource for PiWarmSession {
             .filter(|s| !s.is_empty())
         {
             let norm = normalize_pi_permission_mode(Some(raw_pm));
-            *self.core.current_permission_mode.lock().await = norm.to_string();
-            let _ = std::fs::write(
-                &self.core.mode_file_path,
-                json!({ "mode": norm }).to_string(),
-            );
+            let mut mode_guard = self.core.current_permission_mode.lock().await;
+            if let Err(err) = write_mode_file_atomic(&self.core.mode_file_path, norm) {
+                return Ok(WitResult::Err(err));
+            }
+            *mode_guard = norm.to_string();
         }
 
         if let Some(model) = patch

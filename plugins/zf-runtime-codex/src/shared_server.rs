@@ -3,7 +3,7 @@
 //! 按 `threadId` / `parentThreadId` / `turnId` 隔离路由全部通知与服务端双向审批/用户输入请求；
 //! 租约归零时先彻底回收子进程树再释放受管 Overlay 守卫，零孤儿残留。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -185,10 +185,14 @@ pub fn compute_shared_server_key(
     })
 }
 
+const MAX_RETIRED_THREAD_IDS: usize = 256;
+
 struct RouterTables {
     sessions: HashMap<u64, mpsc::UnboundedSender<RoutedServerFrame>>,
     thread_routes: HashMap<String, u64>,
     turn_routes: HashMap<String, u64>,
+    retired_thread_ids: HashSet<String>,
+    retired_thread_order: VecDeque<String>,
 }
 
 impl RouterTables {
@@ -197,12 +201,40 @@ impl RouterTables {
             sessions: HashMap::new(),
             thread_routes: HashMap::new(),
             turn_routes: HashMap::new(),
+            retired_thread_ids: HashSet::new(),
+            retired_thread_order: VecDeque::new(),
+        }
+    }
+
+    fn retire_thread_id(&mut self, tid: String) {
+        if tid.is_empty() || !self.retired_thread_ids.insert(tid.clone()) {
+            return;
+        }
+        self.retired_thread_order.push_back(tid);
+        while self.retired_thread_order.len() > MAX_RETIRED_THREAD_IDS {
+            if let Some(evicted) = self.retired_thread_order.pop_front() {
+                self.retired_thread_ids.remove(&evicted);
+            }
+        }
+    }
+
+    fn unretire_thread_id(&mut self, tid: &str) {
+        if self.retired_thread_ids.remove(tid) {
+            self.retired_thread_order.retain(|item| item != tid);
         }
     }
 
     fn unregister_session(&mut self, session_id: u64) {
         self.sessions.remove(&session_id);
-        self.thread_routes.retain(|_, &mut sid| sid != session_id);
+        let removed_threads: Vec<String> = self
+            .thread_routes
+            .iter()
+            .filter_map(|(tid, &sid)| (sid == session_id).then(|| tid.clone()))
+            .collect();
+        for tid in removed_threads {
+            self.thread_routes.remove(&tid);
+            self.retire_thread_id(tid);
+        }
         self.turn_routes.retain(|_, &mut sid| sid != session_id);
     }
 }
@@ -544,7 +576,9 @@ impl SharedAppServer {
         {
             for v in arr {
                 if let Some(tid) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    tbl.thread_routes.insert(tid.to_string(), session_id);
+                    if !tbl.retired_thread_ids.contains(tid) {
+                        tbl.thread_routes.insert(tid.to_string(), session_id);
+                    }
                 }
             }
         }
@@ -558,7 +592,9 @@ impl SharedAppServer {
             "targetThreadId",
         ] {
             if let Some(tid) = item.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                tbl.thread_routes.insert(tid.to_string(), session_id);
+                if !tbl.retired_thread_ids.contains(tid) {
+                    tbl.thread_routes.insert(tid.to_string(), session_id);
+                }
             }
         }
         if let Some(states) = item
@@ -567,8 +603,9 @@ impl SharedAppServer {
             .and_then(Value::as_object)
         {
             for tid in states.keys() {
-                if !tid.trim().is_empty() {
-                    tbl.thread_routes.insert(tid.trim().to_string(), session_id);
+                let trimmed = tid.trim();
+                if !trimmed.is_empty() && !tbl.retired_thread_ids.contains(trimmed) {
+                    tbl.thread_routes.insert(trimmed.to_string(), session_id);
                 }
             }
         }
@@ -582,13 +619,24 @@ impl SharedAppServer {
         let (thread_id, parent_thread_id, turn_id) = extract_routing_ids(params);
         let mut tbl = self.router.lock().unwrap_or_else(|e| e.into_inner());
 
+        // 已注销会话的迟到帧必须立即丢弃，严禁串话路由到其他存活会话
+        if let Some(tid) = thread_id.as_deref() {
+            if tbl.retired_thread_ids.contains(tid) {
+                return None;
+            }
+        }
+
         let resolved_sid = if let Some(tid) = thread_id.as_deref() {
             if let Some(&sid) = tbl.thread_routes.get(tid) {
                 Some(sid)
             } else if let Some(ptid) = parent_thread_id.as_deref() {
-                if let Some(&sid) = tbl.thread_routes.get(ptid) {
-                    tbl.thread_routes.insert(tid.to_string(), sid);
-                    Some(sid)
+                if !tbl.retired_thread_ids.contains(ptid) {
+                    if let Some(&sid) = tbl.thread_routes.get(ptid) {
+                        tbl.thread_routes.insert(tid.to_string(), sid);
+                        Some(sid)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -609,11 +657,9 @@ impl SharedAppServer {
                 })
         })
         .or_else(|| {
-            if tbl.sessions.len() == 1 {
+            // 仅无 thread_id 作用域的全局通知允许回退到唯一存活会话；未知 thread_id 绝不串话
+            if thread_id.is_none() && tbl.sessions.len() == 1 {
                 let (&sid, _) = tbl.sessions.iter().next()?;
-                if let Some(tid) = thread_id.as_deref() {
-                    tbl.thread_routes.insert(tid.to_string(), sid);
-                }
                 Some(sid)
             } else {
                 None
@@ -946,13 +992,20 @@ impl SharedAppServerPool {
         }
     }
 
-    async fn evict_if_same(&self, key: &SharedServerKey, server: &Arc<SharedAppServer>) {
+    /// 持池锁原子核验当前租约是否为唯一持有者；若是则立即从池中摘除并返回 `true`，防止强杀前被并发 `acquire` 复用。
+    pub async fn evict_if_sole_lease(
+        &self,
+        key: &SharedServerKey,
+        server: &Arc<SharedAppServer>,
+    ) -> bool {
         let mut map = self.entries.lock().await;
         if let Some(entry) = map.get(key) {
-            if Arc::ptr_eq(&entry.server, server) {
+            if Arc::ptr_eq(&entry.server, server) && server.lease_count() <= 1 {
                 map.remove(key);
+                return true;
             }
         }
+        false
     }
 }
 
@@ -981,22 +1034,28 @@ impl SharedServerLease {
         if tid.is_empty() {
             return;
         }
-        self.server
-            .router
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .thread_routes
-            .insert(tid.to_string(), self.route_id);
-    }
-
-    pub fn unregister_thread(&self, thread_id: &str) {
         let mut tbl = self
             .server
             .router
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if tbl.thread_routes.get(thread_id) == Some(&self.route_id) {
-            tbl.thread_routes.remove(thread_id);
+        tbl.unretire_thread_id(tid);
+        tbl.thread_routes.insert(tid.to_string(), self.route_id);
+    }
+
+    pub fn unregister_thread(&self, thread_id: &str) {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return;
+        }
+        let mut tbl = self
+            .server
+            .router
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if tbl.thread_routes.get(tid) == Some(&self.route_id) {
+            tbl.thread_routes.remove(tid);
+            tbl.retire_thread_id(tid.to_string());
         }
     }
 
@@ -1040,10 +1099,9 @@ impl SharedServerLease {
         self.server.child_pid()
     }
 
-    /// 仅当当前租约是共享进程的唯一持有者时强杀进程树，避免误杀同池其他活跃会话。
+    /// 仅当当前租约是共享进程的唯一持有者时原子摘除并强杀进程树，避免误杀同池并发新会话。
     pub async fn force_kill_if_sole_lease(&self) -> bool {
-        if self.server.lease_count() <= 1 {
-            self.pool.evict_if_same(&self.key, &self.server).await;
+        if self.pool.evict_if_sole_lease(&self.key, &self.server).await {
             self.server.shutdown("强制终止当前独占 Codex 会话").await;
             true
         } else {

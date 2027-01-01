@@ -83,6 +83,7 @@ const FILE_WRITE_TOOLS = new Set([
 const SHELL_TOOLS = new Set([
   'bash', 'shell', 'sh', 'zsh', 'powershell', 'pwsh', 'cmd', 'execute', 'run_command',
 ]);
+const SHELL_CONTROL_RE = /[;&|`<>]|[\r\n]|\$\(/;
 const PATH_KEYS = [
   'path', 'file_path', 'filePath', 'target_path', 'targetPath',
   'target_file', 'targetFile', 'new_path', 'old_path', 'file', 'filename', 'notebook_path',
@@ -195,7 +196,13 @@ function readActivePermissionMode() {{
       if (parsed && typeof parsed.mode === 'string' && parsed.mode.trim()) {{
         return parsed.mode.trim();
       }}
-    }} catch {{}}
+      // 文件存在但缺少合法 mode 字段时 fail-closed 到 default，绝不回落启动环境变量提权
+      return 'default';
+    }} catch (err) {{
+      if (err && err.code !== 'ENOENT') {{
+        return 'default';
+      }}
+    }}
   }}
   return (process.env.ZF_PI_PERMISSION_MODE || 'default').trim();
 }}
@@ -265,7 +272,12 @@ export default function ZeroFlowPiHookExtension(pi) {{
     if (SHELL_TOOLS.has(toolName) && process.env.ZF_ALLOW_SHELL === '0') {{
       const rawCmd = String(input?.command || input?.cmd || input?.script || '').trim();
       const zfBin = String(process.env.ZF_BIN || '').trim();
-      const looksZf = rawCmd === 'zf' || rawCmd.startsWith('zf ') || (zfBin && (rawCmd === zfBin || rawCmd.startsWith(zfBin + ' ')));
+      const hasShellControl = SHELL_CONTROL_RE.test(rawCmd);
+      const looksZf =
+        !hasShellControl &&
+        (rawCmd === 'zf' ||
+          rawCmd.startsWith('zf ') ||
+          (zfBin && (rawCmd === zfBin || rawCmd.startsWith(zfBin + ' '))));
       if (!looksZf) {{
         return {{ block: true, reason: 'ZeroFlow 安全策略拦截：当前策略禁止执行非 zf Shell 命令' }};
       }}

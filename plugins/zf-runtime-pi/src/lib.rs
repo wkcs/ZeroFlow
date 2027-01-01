@@ -31,7 +31,9 @@ use zpf_codec::WitResult;
 use zpf_sdk::prelude::*;
 
 use crate::materialize::{merge_pi_mcp_json, render_pi_hook_extension_mjs};
-use crate::session_v3::{normalize_pi_permission_mode, pi_permission_modes, PiWarmSession};
+use crate::session_v3::{
+    normalize_pi_permission_mode, pi_permission_modes, write_mode_file_atomic, PiWarmSession,
+};
 
 const PI_BIN_CANDIDATES: &[&str] = &["pi"];
 
@@ -479,11 +481,7 @@ pub(crate) fn prepare_pi_launch(
     // 写入动态权限模式状态文件，供 update_options 热切换同步至扩展
     let effective_mode = normalize_pi_permission_mode(spec.permission_mode.as_deref());
     let mode_file_path = stage_dir.join("zf-pi-mode.json");
-    std::fs::write(
-        &mode_file_path,
-        json!({ "mode": effective_mode }).to_string(),
-    )
-    .map_err(|e| format!("写入 Pi 权限模式文件失败: {e}"))?;
+    write_mode_file_atomic(&mode_file_path, effective_mode)?;
 
     // 根据 tool_policy 约束 Pi 内置工具集合
     let mut tools = vec!["read", "grep", "find", "ls"];

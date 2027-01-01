@@ -3,7 +3,7 @@
 //! 真实双向 `requestApproval` / `requestUserInput` 桥接（零污染回包）、
 //! `collabAgentToolCall` + 非主 `threadId` 嵌套子代理及双段式中断。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -95,6 +95,39 @@ struct SessionOptionsState {
     interaction_mode: InteractionMode,
 }
 
+const MAX_RETIRED_CODEX_TURN_IDS: usize = 256;
+
+struct RetiredTurnIds {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl RetiredTurnIds {
+    fn new() -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, tid: &str) {
+        let trimmed = tid.trim();
+        if trimmed.is_empty() || !self.set.insert(trimmed.to_string()) {
+            return;
+        }
+        self.order.push_back(trimmed.to_string());
+        while self.order.len() > MAX_RETIRED_CODEX_TURN_IDS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+    }
+
+    fn contains(&self, tid: &str) -> bool {
+        self.set.contains(tid.trim())
+    }
+}
+
 struct CodexWarmCore {
     cwd: String,
     tool_policy: ToolPolicySpec,
@@ -110,6 +143,7 @@ struct CodexWarmCore {
     options: Mutex<SessionOptionsState>,
     handoff_inject: Mutex<Option<CodexHandoffInjectFile>>,
     active_turn: std::sync::Mutex<Option<ActiveTurnState>>,
+    retired_codex_turn_ids: std::sync::Mutex<RetiredTurnIds>,
     pending_permissions: Mutex<HashMap<String, PendingPermissionEntry>>,
     pending_user_inputs: Mutex<HashMap<String, PendingUserInputEntry>>,
     pending_permission_count: AtomicU32,
@@ -118,6 +152,20 @@ struct CodexWarmCore {
 }
 
 impl CodexWarmCore {
+    fn retire_codex_turn_id(&self, ctid: &str) {
+        self.retired_codex_turn_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ctid);
+    }
+
+    fn is_codex_turn_retired(&self, ctid: &str) -> bool {
+        self.retired_codex_turn_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(ctid)
+    }
+
     fn current_turn_id(&self) -> String {
         self.active_turn
             .lock()
@@ -195,6 +243,7 @@ impl CodexWarmCore {
 
         if let Some(ctid) = turn.codex_turn_id.as_deref() {
             self.lease.unregister_turn(ctid);
+            self.retire_codex_turn_id(ctid);
         }
         self.withdraw_pending_interactions(Some(&turn.turn_id)).await;
 
@@ -381,11 +430,36 @@ async fn run_session_frame_loop(
     }
 }
 
+fn extract_frame_turn_id(params: &Value) -> Option<&str> {
+    for ptr in ["/turn/id", "/turnId", "/turn_id", "/item/turnId", "/item/turn_id"] {
+        if let Some(s) = params
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
 async fn handle_server_notification(core: &Arc<CodexWarmCore>, method: &str, params: &Value) {
     let frame_tid = extract_frame_thread_id(params, &core.primary_thread_id);
+    let frame_codex_turn_id = extract_frame_turn_id(params);
+    let is_child = frame_tid != core.primary_thread_id;
+
+    // 丢弃已退休主轮次迟到的 turn/*、item/*、error 等通知，避免在 codex_turn_id == None 窗口误收口或污染新轮次
+    if !is_child {
+        if let Some(ctid) = frame_codex_turn_id {
+            if core.is_codex_turn_retired(ctid) {
+                return;
+            }
+        }
+    }
+
     let primary_turn_id = core.current_turn_id();
 
-    let is_child = frame_tid != core.primary_thread_id;
     let subagent_id: Option<String> = if is_child {
         core.lease.register_thread(frame_tid);
         let parent_tid = extract_frame_parent_thread_id(params);
@@ -731,21 +805,32 @@ async fn handle_server_notification(core: &Arc<CodexWarmCore>, method: &str, par
                 return;
             }
 
-            // 防止陈旧/已强杀轮次迟到的 turn/completed 误收口后续新轮次
+            // 防止陈旧/已强杀轮次迟到的 turn/completed 误收口后续新轮次（含 codex_turn_id 尚未回填的窗口）
             let matched_local_tid = {
                 let guard = core.active_turn.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(cur) = guard.as_ref() else {
+                    if let Some(ev_ctid) = completed_codex_tid {
+                        core.retire_codex_turn_id(ev_ctid);
+                    }
                     return;
                 };
-                if let (Some(active_ctid), Some(ev_ctid)) =
-                    (cur.codex_turn_id.as_deref(), completed_codex_tid)
-                {
-                    if active_ctid != ev_ctid {
+                if let Some(ev_ctid) = completed_codex_tid {
+                    if core.is_codex_turn_retired(ev_ctid) {
                         return;
+                    }
+                    if let Some(active_ctid) = cur.codex_turn_id.as_deref() {
+                        if active_ctid != ev_ctid {
+                            return;
+                        }
                     }
                 }
                 cur.turn_id.clone()
             };
+            // 若 turn/completed 先于 turn/start 响应到达，cur.codex_turn_id 仍为 None，必须同时把 ev_ctid 记为已退休
+            if let Some(ev_ctid) = completed_codex_tid {
+                core.lease.unregister_turn(ev_ctid);
+                core.retire_codex_turn_id(ev_ctid);
+            }
 
             let outcome = match status_s {
                 "completed" => TurnOutcome::Completed {
@@ -1080,6 +1165,7 @@ impl CodexWarmSession {
             }),
             handoff_inject: Mutex::new(handoff_inject),
             active_turn: std::sync::Mutex::new(None),
+            retired_codex_turn_ids: std::sync::Mutex::new(RetiredTurnIds::new()),
             pending_permissions: Mutex::new(HashMap::new()),
             pending_user_inputs: Mutex::new(HashMap::new()),
             pending_permission_count: AtomicU32::new(0),
@@ -1277,9 +1363,15 @@ impl CodexWarmSession {
                         .unwrap_or_else(|e| e.into_inner());
                     if let Some(cur) = active.as_mut() {
                         if cur.turn_id == local_turn_id {
-                            cur.codex_turn_id = Some(ctid.to_string());
-                            self.core.lease.register_turn(ctid);
+                            if !self.core.is_codex_turn_retired(ctid) {
+                                cur.codex_turn_id = Some(ctid.to_string());
+                                self.core.lease.register_turn(ctid);
+                            }
+                        } else {
+                            self.core.retire_codex_turn_id(ctid);
                         }
+                    } else {
+                        self.core.retire_codex_turn_id(ctid);
                     }
                 }
                 Ok(local_turn_id)

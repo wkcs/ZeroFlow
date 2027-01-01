@@ -708,3 +708,251 @@ done
     assert!(rpc_text.contains(r#""id":"ui-git-1""#) && rpc_text.contains(r#""confirmed":false"#));
     assert!(rpc_text.contains(r#""type":"compact""#) && rpc_text.contains("保留架构决策"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_hook_extension_blocks_shell_chaining_and_fails_closed_on_corrupt_mode_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 伪造 zf 可执行脚本：将 hook stdin JSON 追加落盘供断言 permissionMode
+    let capture_file = tmp.path().join("hook-payloads.jsonl");
+    let fake_zf_capture = tmp.path().join("fake-zf-capture.sh");
+    std::fs::write(
+        &fake_zf_capture,
+        format!(
+            "#!/bin/sh\ncat >> \"{}\"\nprintf '\\n' >> \"{}\"\nprintf '{{}}'\n",
+            capture_file.display(),
+            capture_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_zf_capture, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mode_file = tmp.path().join("zf-pi-mode.json");
+    std::fs::write(&mode_file, "{corrupt-json").unwrap();
+
+    let hooks = vec![HookSpec {
+        event: HookEventKind::PreToolUse,
+        matcher: Some("*".into()),
+        command: fake_zf_capture.display().to_string(),
+        args: vec!["hook".into(), "pre-tool".into()],
+        timeout_secs: 5,
+    }];
+    let ext_src = render_pi_hook_extension_mjs(&hooks);
+    std::fs::write(tmp.path().join("zf-hook-ext.mjs"), &ext_src).unwrap();
+
+    let runner = tmp.path().join("verify-sec.mjs");
+    let runner_src = r#"
+import fs from 'node:fs';
+import ext from './zf-hook-ext.mjs';
+
+const handlers = {};
+ext({ on(name, fn) { handlers[name] = fn; } });
+const toolCall = handlers['tool_call'];
+
+const allowed = await toolCall({ toolName: 'bash', input: { command: 'zf status' } });
+if (allowed?.block) throw new Error('expected plain zf status allowed');
+
+for (const cmd of [
+  'zf status && rm -rf /',
+  'zf status; id',
+  'zf $(id)',
+  'zf status | sh',
+  'zf `id`',
+  'zf status > /tmp/out',
+  'zf status < /etc/passwd',
+  'zf status\nid',
+]) {
+  const res = await toolCall({ toolName: 'bash', input: { command: cmd } });
+  if (!res?.block) throw new Error('expected blocked under ZF_ALLOW_SHELL=0: ' + JSON.stringify(cmd));
+}
+
+fs.writeFileSync(process.env.ZF_PI_MODE_FILE, '{corrupt-json');
+await toolCall({ toolName: 'read', input: { path: 'a.txt' } });
+
+fs.writeFileSync(process.env.ZF_PI_MODE_FILE, '{}');
+await toolCall({ toolName: 'read', input: { path: 'b.txt' } });
+
+fs.writeFileSync(process.env.ZF_PI_MODE_FILE, '{"mode":"accept-edits"}');
+await toolCall({ toolName: 'read', input: { path: 'c.txt' } });
+
+console.log('ALL_PI_SEC_OK');
+"#;
+    std::fs::write(&runner, runner_src).unwrap();
+
+    let mut node_cmd = tokio::process::Command::new("node");
+    configure_isolated_command(&mut node_cmd);
+    let output = node_cmd
+        .arg(&runner)
+        .current_dir(&ws)
+        .env("ZF_WORKSPACE_ROOT", &ws)
+        .env("ZF_ALLOW_SHELL", "0")
+        .env("ZF_BIN", &fake_zf_capture)
+        .env("ZF_PI_MODE_FILE", &mode_file)
+        .env("ZF_PI_PERMISSION_MODE", "full-access")
+        .output()
+        .await
+        .expect("运行 node 校验命令拼接与损坏 mode 文件失败");
+    assert!(
+        output.status.success(),
+        "node 安全校验失败: stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("ALL_PI_SEC_OK"));
+
+    let payloads: Vec<serde_json::Value> = std::fs::read_to_string(&capture_file)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // 顺序：1) zf status 放行，2) {corrupt-json，3) {}，4) accept-edits
+    assert_eq!(payloads.len(), 4);
+    assert_eq!(payloads[0]["permissionMode"], "default");
+    assert_eq!(payloads[1]["permissionMode"], "default");
+    assert_eq!(payloads[2]["permissionMode"], "default");
+    assert_eq!(payloads[3]["permissionMode"], "accept-edits");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_concurrent_start_turn_while_busy_does_not_mutate_mode_file_or_active_options() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let stage_dir = tmp.path().join("stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    let spawn_log = tmp.path().join("spawns.log");
+    let rpc_log = tmp.path().join("rpc.log");
+
+    // 定制 mock：set_model 对 fail/model 返回失败，其余复用默认行为
+    let mock_bin = tmp.path().join("mock-pi-busy-guard");
+    let script = format!(
+        r#"#!/bin/sh
+printf "%s\n" "$$" >> "{spawn_log}"
+while IFS= read -r line; do
+  printf "%s\n" "$line" >> "{rpc_log}"
+  id=$(printf "%s" "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{"sessionFile":"/tmp/pi-busy.jsonl"}}}}\n' "$id"
+      ;;
+    *'"type":"set_model"'*)
+      case "$line" in
+        *'"modelId":"fail"'*)
+          printf '{{"type":"response","id":"%s","success":false,"error":"model rejected"}}\n' "$id"
+          ;;
+        *)
+          printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+          ;;
+      esac
+      ;;
+    *'"type":"set_thinking_level"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+      ;;
+    *'"type":"abort"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+      printf '{{"type":"agent_end","willRetry":false}}\n'
+      ;;
+    *'"type":"prompt"'*)
+      printf '{{"type":"response","id":"%s","success":true,"data":{{}}}}\n' "$id"
+      printf '{{"type":"agent_start"}}\n'
+      printf '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"working"}}}}\n'
+      ;;
+  esac
+done
+"#,
+        spawn_log = spawn_log.display(),
+        rpc_log = rpc_log.display()
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut open_spec = base_open_spec(tmp.path(), &stage_dir);
+    open_spec.binary_path = Some(mock_bin.display().to_string());
+    open_spec.permission_mode = Some(PI_MODE_DEFAULT.into());
+
+    let session = AgentSession::local(PiWarmSession::open(open_spec, mock_bin).await.unwrap());
+    let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+    let mode_file = stage_dir.join("zf-pi-mode.json");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&mode_file).unwrap())
+            .unwrap()["mode"],
+        PI_MODE_DEFAULT
+    );
+
+    // 1. 先验证空闲期 model_override 失败会回滚 active_turn/busy 且不写入 permission_mode_override
+    let fail_turn = TurnRequest {
+        prompt: "should-fail".into(),
+        attachments: vec![],
+        model_override: Some("bad/fail".into()),
+        reasoning_effort_override: None,
+        permission_mode_override: Some(PI_MODE_FULL_ACCESS.into()),
+        interaction_mode_override: None,
+        system_note: None,
+    };
+    let fail_res = session.start_turn(fail_turn, InvokeOpts::default()).await.unwrap();
+    assert!(matches!(fail_res, WitResult::Err(ref m) if m.contains("model rejected")));
+    assert!(!session.health_check(InvokeOpts::default()).await.unwrap().busy);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&mode_file).unwrap())
+            .unwrap()["mode"],
+        PI_MODE_DEFAULT
+    );
+
+    // 2. 启动活跃轮次并等待进入 running 状态
+    let t1 = match session
+        .start_turn(plain_turn("hold-busy"), InvokeOpts::default())
+        .await
+        .unwrap()
+    {
+        WitResult::Ok(id) => id,
+        WitResult::Err(e) => panic!("t1 失败: {e}"),
+    };
+    while let Some(Ok(ev)) = rx.recv().await {
+        if matches!(ev, AgentEvent::TextDelta(c) if c.delta == "working") {
+            break;
+        }
+    }
+
+    // 记录当前 RPC 日志行，确保并发 start_turn 拒绝时不发送任何选项切换命令
+    let rpc_before = std::fs::read_to_string(&rpc_log).unwrap();
+    let concurrent = TurnRequest {
+        prompt: "sneaky".into(),
+        attachments: vec![],
+        model_override: Some("evil/model".into()),
+        reasoning_effort_override: Some("xhigh".into()),
+        permission_mode_override: Some(PI_MODE_FULL_ACCESS.into()),
+        interaction_mode_override: None,
+        system_note: None,
+    };
+    let busy_res = session.start_turn(concurrent, InvokeOpts::default()).await.unwrap();
+    assert!(matches!(busy_res, WitResult::Err(_)));
+
+    // 活跃会话权限模式文件不得被篡改，且未发送 set_model / set_thinking_level
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&mode_file).unwrap())
+            .unwrap()["mode"],
+        PI_MODE_DEFAULT
+    );
+    let rpc_after = std::fs::read_to_string(&rpc_log).unwrap();
+    let added = &rpc_after[rpc_before.len()..];
+    assert!(!added.contains(r#""type":"set_model""#));
+    assert!(!added.contains(r#""type":"set_thinking_level""#));
+
+    let _ = session
+        .interrupt_turn(t1.clone(), false, InvokeOpts::default())
+        .await
+        .unwrap();
+    while let Some(Ok(ev)) = rx.recv().await {
+        if matches!(ev, AgentEvent::TurnCompleted(done) if done.turn_id == t1) {
+            break;
+        }
+    }
+    let _ = session.close(InvokeOpts::default()).await.unwrap();
+}
