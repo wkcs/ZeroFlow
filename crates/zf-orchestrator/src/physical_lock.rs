@@ -94,6 +94,11 @@ pub fn build_workflow_physical_lock(
         effective_shell_mode,
         ShellMode::None | ShellMode::ZfOnly
     );
+    let allowed_write_paths = if readonly_role {
+        Vec::new()
+    } else {
+        caps.write_paths.clone()
+    };
 
     WorkflowPhysicalLock {
         readonly_zeroflow: security_floor.readonly_zeroflow,
@@ -103,12 +108,26 @@ pub fn build_workflow_physical_lock(
         shell_mode: Some(effective_shell_mode),
         write_scope: Some(effective_write_scope),
         stage_dir,
-        allowed_write_paths: caps.write_paths.clone(),
+        allowed_write_paths,
         forbidden_write_paths: security_floor.forbidden_write_paths.clone(),
         disallow_native_subagent: security_floor.disallow_native_subagent,
         enforce_workspace_bounds: true,
         zf_bin,
     }
+}
+
+/// 供 `OrchestratorService` 实时事件桥接构造物理锁（普通对话返回 `None`，工作流节点严格复用 `build_workflow_physical_lock`）。
+pub(crate) fn build_bridge_workflow_lock(
+    is_plain_chat_flow: bool,
+    security_floor: &SecurityFloor,
+    tools_policy: &ToolsPolicy,
+    caps: &ResolvedCapabilityProfile,
+    stage_dir: Option<PathBuf>,
+    zf_bin: Option<String>,
+) -> Option<WorkflowPhysicalLock> {
+    (!is_plain_chat_flow).then(|| {
+        build_workflow_physical_lock(security_floor, tools_policy, caps, stage_dir, zf_bin)
+    })
 }
 
 #[cfg(test)]
@@ -147,6 +166,7 @@ mod tests {
         );
         assert!(lock.readonly_role, "allow_file_write=false 时必须强制 readonly_role=true");
         assert_eq!(lock.write_scope, Some(WriteScope::None));
+        assert!(lock.allowed_write_paths.is_empty(), "readonly_role=true 时必须清空 allowed_write_paths");
         assert_eq!(lock.shell_mode, Some(ShellMode::ZfOnly));
         assert!(!lock.allow_shell, "allow_shell=false 时必须强制禁用普通 shell");
 
@@ -281,20 +301,23 @@ edges:
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let expected_lock = build_workflow_physical_lock(
+        let bridge_lock = build_bridge_workflow_lock(
+            false,
             &floor,
             &tools_policy,
             &ResolvedCapabilityProfile {
                 shell_mode: ShellMode::Full,
                 write_scope: WriteScope::Workspace,
+                write_paths: vec!["src".into()],
                 ..Default::default()
             },
             Some(stage_dir),
             zf_bin_env,
         );
-        assert_eq!(ipc_lock, Some(expected_lock));
+        assert_eq!(ipc_lock, bridge_lock);
         let ipc_lock = ipc_lock.unwrap();
         assert!(ipc_lock.readonly_role);
+        assert!(ipc_lock.allowed_write_paths.is_empty());
         assert_eq!(ipc_lock.shell_mode, Some(ShellMode::ZfOnly));
         assert!(!ipc_lock.allow_shell);
     }

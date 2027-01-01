@@ -176,7 +176,7 @@ pub(crate) fn guard_steer_slash_command(message: &str) -> Result<(), Orchestrato
     Ok(())
 }
 
-/// 为普通对话解析最终下发的 `(model, effort, extra_options)`：跨运行时切入时优先记忆恢复与思考吸附，未切换时保留会话级 `extra_options`。
+/// 为普通对话解析最终下发的 `(model, effort, extra_options)`：跨运行时切入或同运行时切换规范模型时优先记忆恢复与思考吸附，未切换时保留会话级 `extra_options`。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_plain_chat_turn_options(
     store: &zf_store::Store,
@@ -189,26 +189,46 @@ pub(crate) fn resolve_plain_chat_turn_options(
     effort_override: Option<&str>,
 ) -> (Option<String>, Option<String>, Vec<OptionValue>) {
     let explicit_effort = effort_override.and_then(|s| clean_opt_str(Some(s)));
+    let explicit_model = model_override.and_then(|s| clean_opt_str(Some(s)));
     let current_effort = flow
         .reasoning_effort
         .clone()
         .or_else(|| rt_cfg.default_reasoning_effort.clone());
+    let prev_active_model = store
+        .get_session_runtime_binding(&flow.flow_id, "_orchestrator")
+        .ok()
+        .flatten()
+        .and_then(|b| b.active_model_id);
     let (model, effort, remembered_extra) =
         crate::session_binding::reconcile_model_effort_and_options(
             store,
             &rt_cfg.runtime_id,
             switched_runtime,
-            model_override,
+            explicit_model.as_deref(),
             rt_cfg.default_model.as_deref(),
-            None,
+            prev_active_model.clone(),
             explicit_effort.as_deref(),
             current_effort,
             target_caps,
             rt_cfg.cached_scan_json.as_deref(),
         );
-    let extra_values = if switched_runtime {
-        // 跨运行时切入后回写收敛后的 effort 与 extra_options；须重新读取最新 permission_mode，绝不覆写刚收窄的权限模式。
-        if persist_switch && (effort != flow.reasoning_effort || remembered_extra != flow.extra_options) {
+    let prev_canon = prev_active_model
+        .as_deref()
+        .and_then(zf_contracts::reasoning::canonical_model_memory_key);
+    let target_canon = model
+        .as_deref()
+        .and_then(zf_contracts::reasoning::canonical_model_memory_key);
+    let switched_model = match (&prev_canon, &target_canon) {
+        (Some(a), Some(b)) => a != b,
+        (None, Some(_)) => explicit_model.is_some(),
+        _ => false,
+    };
+    let should_restore_memory = switched_runtime || switched_model;
+    let extra_values = if should_restore_memory {
+        // 跨运行时或同运行时切换模型后回写收敛后的 effort 与 extra_options；须重读最新 permission_mode，绝不覆写刚收窄的权限模式。
+        if persist_switch
+            && (effort != flow.reasoning_effort || remembered_extra != flow.extra_options)
+        {
             if let Ok(latest) = store.get_flow(&flow.flow_id) {
                 let _ = store.update_flow_runtime_options_full(
                     &flow.flow_id,
@@ -224,6 +244,37 @@ pub(crate) fn resolve_plain_chat_turn_options(
         extra_options_map_to_values(&flow.extra_options)
     };
     (model, effort, extra_values)
+}
+
+/// 计算单次 `prepare_exec_env` 应注入的真实动态扩展选项：
+/// - 若显式指定 `extra_options_override: Some(opts)`，严格采用过滤 `__zf_*` 后的列表（跨运行时切换/fallback 时绝不回落旧 `flow.extra_options`）；
+/// - 若为 `None`：`_orchestrator` 继承 `flow.extra_options`；非 `_orchestrator` 节点仅在自身运行时与该会话 `_orchestrator` 活跃运行时一致时继承，异构运行时节点一律留空。
+pub(crate) fn resolve_exec_extra_options(
+    store: &zf_store::Store,
+    flow_rec: Option<&zf_store::FlowRecord>,
+    node_key: &str,
+    node_runtime: &str,
+    extra_options_override: Option<&[OptionValue]>,
+) -> Vec<OptionValue> {
+    if let Some(opts) = extra_options_override {
+        return filter_real_extra_options(opts);
+    }
+    let Some(flow) = flow_rec else {
+        return Vec::new();
+    };
+    if node_key == "_orchestrator" {
+        return extra_options_map_to_values(&flow.extra_options);
+    }
+    let orch_rt = store
+        .get_session_runtime_binding(&flow.flow_id, "_orchestrator")
+        .ok()
+        .flatten()
+        .and_then(|b| b.active_runtime_id);
+    if orch_rt.as_deref().is_some_and(|rt| rt == node_runtime) {
+        extra_options_map_to_values(&flow.extra_options)
+    } else {
+        Vec::new()
+    }
 }
 
 impl OrchestratorService {
