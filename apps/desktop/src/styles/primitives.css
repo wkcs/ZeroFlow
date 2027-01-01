@@ -710,10 +710,17 @@ a.zf-card:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  row-gap: 2px;
+  column-gap: 8px;
   font-size: var(--zf-text-xs);
   font-weight: 500;
   color: var(--zf-text-secondary);
+}
+
+.zf-field-label > span:first-child {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .zf-field-hint {
@@ -1181,7 +1188,7 @@ a.zf-card:focus-visible {
 
 .zf-segmented-full .zf-segmented-item {
   flex: 1 1 0;
-  padding: 0 8px;
+  padding: 0 6px;
 }
 
 .zf-segmented-label {
@@ -1248,7 +1255,7 @@ a.zf-card:focus-visible {
   max-height: 88vh;
   background: var(--zf-bg-surface);
   border: 1px solid var(--zf-border-default);
-  border-radius: var(--zf-radius-xl);
+  border-radius: var(--zf-radius-modal);
   box-shadow: var(--zf-shadow-lg);
   display: flex;
   flex-direction: column;
@@ -1794,14 +1801,14 @@ a.zf-card:focus-visible {
   border-right: 1px solid var(--zf-border-subtle);
 }
 
-/* Theme Swatch Grid */
+/* Theme Swatch Grid：自适应 5 卡整齐成行，消除单卡孤儿行 */
 .zf-theme-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(196px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 10px;
 }
 
-@media (max-width: 780px) {
+@media (max-width: 720px) {
   .zf-theme-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1819,12 +1826,14 @@ a.zf-card:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  min-height: 22px;
+  gap: 6px;
+  min-height: 20px;
 }
 
 .zf-theme-preview {
-  height: 44px;
+  height: 48px;
+  padding: 4px;
+  gap: 4px;
   border-radius: var(--zf-radius-sm);
   border: 1px solid;
   display: grid;
@@ -1833,14 +1842,14 @@ a.zf-card:focus-visible {
 }
 
 .zf-theme-preview-side {
-  padding: 5px;
+  padding: 4px 2px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
 }
 
 .zf-theme-preview-main {
-  padding: 6px;
+  padding: 5px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -2084,8 +2093,24 @@ a.zf-card:focus-visible {
   box-shadow: var(--zf-shadow-sm);
 }
 
+.zf-tab-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.zf-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .zf-tab-icon {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
 }
 
@@ -2093,10 +2118,80 @@ a.zf-card:focus-visible {
   font-family: var(--zf-font-mono);
   font-size: var(--zf-text-2xs);
   color: var(--zf-text-faint);
+  flex-shrink: 0;
 }
 
 .zf-tab-item.is-active .zf-tab-count {
   color: var(--zf-text-secondary);
+}
+
+/* 纵向导航页签：用于设置弹窗、资产中心与运维与度量左侧分类轨 */
+.zf-tabs-vertical {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+}
+
+.zf-tabs-group-label {
+  padding: 12px 10px 4px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  color: var(--zf-text-faint);
+  user-select: none;
+}
+
+.zf-tabs-group-label.is-first {
+  padding-top: 2px;
+}
+
+.zf-tabs-vertical .zf-tab-item {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  justify-content: space-between;
+  gap: 8px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid transparent;
+  color: var(--zf-text-secondary);
+  text-align: left;
+  touch-action: manipulation;
+}
+
+.zf-tabs-vertical .zf-tab-icon {
+  width: 16px;
+  color: var(--zf-text-muted);
+}
+
+.zf-tabs-vertical .zf-tab-item:hover:not(:disabled) {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-tabs-vertical .zf-tab-item:hover:not(:disabled) .zf-tab-icon {
+  color: var(--zf-text-primary);
+}
+
+.zf-tabs-vertical .zf-tab-item.is-active {
+  background: var(--zf-bg-elevated);
+  border-color: var(--zf-border-subtle);
+  color: var(--zf-text-primary);
+  box-shadow: var(--zf-shadow-sm);
+}
+
+[data-mode="light"] .zf-tabs-vertical .zf-tab-item.is-active {
+  background: var(--zf-bg-surface);
+  border-color: var(--zf-border-default);
+}
+
+.zf-tabs-vertical .zf-tab-item.is-active .zf-tab-icon {
+  color: var(--zf-text-primary);
+}
+
+.zf-tabs-vertical .zf-tab-item:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: -1px;
 }
 
 /* Checkbox */
@@ -2521,4 +2616,191 @@ a.zf-card:focus-visible {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+/* ==========================================================================
+   Kettu 式内嵌圆角纸页（Sheet / SheetHeader / SheetSplitResizer）与窗口控制
+   ========================================================================== */
+.zf-sheet {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  background: var(--zf-bg-surface);
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-sheet);
+  box-shadow: var(--zf-shadow-sheet);
+  overflow: hidden;
+}
+
+.zf-sheet-header {
+  height: var(--zf-sheet-header-h);
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+  user-select: none;
+  min-width: 0;
+}
+
+.zf-sheet-header.is-borderless {
+  border-bottom-color: transparent;
+}
+
+[data-os="windows"] .zf-sheet-header.is-reserve-win-controls,
+[data-os="linux"] .zf-sheet-header.is-reserve-win-controls {
+  padding-right: 124px;
+}
+
+.zf-sheet-header-leading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.zf-sheet-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.zf-sheet-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.zf-sheet-header-titles {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.zf-sheet-header-title {
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.zf-sheet-header-subtitle {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.zf-sheet-body {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+  gap: 12px;
+}
+
+/* 双圆角 Sheet 间的 8px 透明缝隙拖拽条 */
+.zf-sheet-resizer {
+  flex: 0 0 var(--zf-sheet-gap);
+  width: var(--zf-sheet-gap);
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+  background: transparent;
+}
+
+.zf-sheet-resizer-pill {
+  width: 3px;
+  height: 36px;
+  border-radius: var(--zf-radius-pill);
+  background: var(--zf-border-strong);
+  opacity: 0;
+  transition: opacity var(--zf-duration-fast) var(--zf-ease),
+    background-color var(--zf-duration-fast) var(--zf-ease),
+    transform var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-sheet-resizer:hover .zf-sheet-resizer-pill,
+.zf-sheet-resizer:focus-visible .zf-sheet-resizer-pill,
+.zf-sheet-resizer.is-active .zf-sheet-resizer-pill {
+  opacity: 1;
+}
+
+.zf-sheet-resizer.is-active .zf-sheet-resizer-pill {
+  background: var(--zf-accent);
+  transform: scaleY(1.2);
+}
+
+/* Windows / Linux 右上角极简悬置窗口控制按钮（不占用顶部独立菜单行） */
+.zf-window-controls-overlay {
+  position: fixed;
+  top: 14px;
+  right: 14px;
+  z-index: 50;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 32px;
+  padding: 2px;
+  border-radius: var(--zf-radius-sm);
+  user-select: none;
+  transition: opacity var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-window-controls-overlay.is-unfocused {
+  opacity: 0.6;
+}
+
+.zf-win-ctrl-btn {
+  width: 32px;
+  height: 28px;
+  border: none;
+  border-radius: var(--zf-radius-xs);
+  background: transparent;
+  color: var(--zf-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-win-ctrl-btn:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-win-ctrl-btn.is-close:hover {
+  background: var(--zf-err);
+  color: #ffffff;
+}
+
+.zf-win-ctrl-btn:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: -1px;
 }

@@ -6,13 +6,13 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import {
   Background,
   BackgroundVariant,
   ControlButton,
   Controls,
-  MarkerType,
   MiniMap,
   ReactFlow,
   SelectionMode,
@@ -84,6 +84,10 @@ import {
   setStudioCopilotOpen,
   useStudioCopilot,
 } from "../components/studio/studioCopilotStore";
+import {
+  resolveFlowEdgeMarkerToneFromColor,
+  resolveFlowEdgeMarkerUrl,
+} from "../components/studio/FlowEdgeMarkerDefs";
 import {
   StudioFlowEdge,
   type StudioFlowEdgeData,
@@ -174,9 +178,11 @@ import {
   PanelBody,
   SegmentedControl,
   Select,
+  Sheet,
+  SheetHeader,
+  SheetSplitResizer,
   Textarea,
   HorizontalScrollStrip,
-  TitlebarPortal,
   toast,
 } from "../components/ui";
 import { useTheme } from "../theme/ThemeProvider";
@@ -198,6 +204,7 @@ export interface WorkflowStudioHandle {
 }
 
 interface Props {
+  leadingSlot?: ReactNode;
   marketEntries: MarketEntry[];
   assetPlugins?: AssetPluginSummary[];
   runtimeConfigs: RuntimeView[];
@@ -265,6 +272,7 @@ function toLayoutInputs(scopeNodes: StudioNodeData[]): LayoutNodeInput[] {
 export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
   function WorkflowStudioView(
     {
+      leadingSlot,
       marketEntries,
       assetPlugins = [],
       runtimeConfigs,
@@ -657,7 +665,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
     const scheduleFitView = useCallback((duration = 0) => {
       window.requestAnimationFrame(() => {
-        void rfInstanceRef.current?.fitView({ padding: 0.2, duration });
+        void rfInstanceRef.current?.fitView({ padding: 0.14, maxZoom: 1.05, duration });
       });
     }, []);
 
@@ -1064,12 +1072,9 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   ? undefined
                   : insertNodeOnEdgeRef.current ?? undefined,
               },
-              markerEnd: {
-                type: MarkerType.ArrowClosed,
-                color: markerColor,
-                width: 16,
-                height: 16,
-              },
+              markerEnd: resolveFlowEdgeMarkerUrl(
+                resolveFlowEdgeMarkerToneFromColor(markerColor)
+              ),
             };
           });
 
@@ -1448,12 +1453,9 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           return {
             ...e,
             selected: isSel,
-            markerEnd: {
-              type: MarkerType.ArrowClosed,
-              color: markerColor,
-              width: 16,
-              height: 16,
-            },
+            markerEnd: resolveFlowEdgeMarkerUrl(
+              resolveFlowEdgeMarkerToneFromColor(markerColor)
+            ),
           };
         })
       );
@@ -3078,186 +3080,143 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
     return (
       <div className="zf-studio-root" ref={studioRootRef}>
-        {/* 顶部两段式融合顶栏：左侧工具栏，右侧属性看板标签栏（宽度实时对齐） */}
-        <TitlebarPortal active={isVisible}>
-          <div className="zf-studio-titlebar-split" data-tauri-drag-region>
-            <div className="zf-studio-titlebar-left" data-tauri-drag-region>
-              <HorizontalScrollStrip
-                className="zf-studio-titlebar-left-strip"
-                trackClassName="zf-studio-titlebar-left-track"
-                ariaLabel="编排工坊工具栏"
-              >
-            <div className="zf-view-header zf-studio-toolbar" data-tauri-drag-region>
-          <div className="zf-view-actions" style={{ flexWrap: "nowrap" }} data-tauri-drag-region>
-            <StudioWorkflowSwitcher
-              marketEntries={marketEntries}
-              activeEntryKey={activeEntryKey}
-              currentWorkflowName={doc?.name ?? ""}
-              currentWorkflowId={doc?.id ?? ""}
-              currentWorkflowVersion={doc?.version ?? "1.0.0"}
-              isBuiltinCurrent={isCurrentBuiltin}
-              isDirty={isDirty}
-              onSelectEntry={handleSelectWorkflowFromSwitcher}
-            />
-
-            <Button variant="secondary" size="sm" onClick={handleRequestNewCanvas}>
-              <FilePlus2 size={13} strokeWidth={1.5} /> 新建
-            </Button>
-
-            <span className="zf-studio-toolbar-sep" aria-hidden="true" />
-
-            <Button
-              variant="ghost"
-              size="icon"
-              disabled={isCurrentBuiltin || !canUndo}
-              title={`撤销 (${formatShortcut("studioUndo")})`}
-              aria-label="撤销"
-              onClick={handleUndo}
-            >
-              <Undo2 size={13} strokeWidth={1.5} />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              disabled={isCurrentBuiltin || !canRedo}
-              title={`重做 (${formatShortcut("studioRedo")})`}
-              aria-label="重做"
-              onClick={handleRedo}
-            >
-              <Redo2 size={13} strokeWidth={1.5} />
-            </Button>
-
-            <span className="zf-studio-toolbar-sep" aria-hidden="true" />
-
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={isCurrentBuiltin}
-              onClick={() => addNode("task")}
-            >
-              <Plus size={13} strokeWidth={1.5} /> 节点
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={isCurrentBuiltin}
-              onClick={() => addNode("workflow")}
-            >
-              <FolderTree size={13} strokeWidth={1.5} /> 子流程
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={isCurrentBuiltin}
-              onClick={autoTopologicalLayout}
-            >
-              <LayoutGrid size={13} strokeWidth={1.5} /> 布局
-            </Button>
-          </div>
-
-          <div className="zf-view-actions" data-tauri-drag-region>
-            {isDirty && (activeEntryKey || baselineYaml) && (
-              <Button
-                variant="ghost"
-                size="sm"
-                title="还原未发布修改"
-                onClick={handleRevertChanges}
-              >
-                <RotateCcw size={13} strokeWidth={1.5} /> 还原
-              </Button>
-            )}
-            <Button variant="secondary" size="sm" onClick={() => void handleValidate()}>
-              <Check size={13} strokeWidth={1.5} /> 校验
-            </Button>
-            {onRunWorkflowYaml && (
-              <Button
-                variant="success"
-                size="sm"
-                title="试跑当前草稿"
-                onClick={handleOpenQuickRun}
-              >
-                <Play size={13} strokeWidth={1.5} /> 试跑
-              </Button>
-            )}
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={publishing}
-              className={!isCurrentBuiltin && isDirty ? "zf-studio-publish-dirty-btn" : undefined}
-              title={
-                isCurrentBuiltin
-                  ? "只读模板，点击派生为可编辑副本"
-                  : `发布到资产集市 (${formatShortcut("studioSave")})`
-              }
-              onClick={() => void handlePublish()}
-            >
-              <Upload size={13} strokeWidth={1.5} />
-              {publishing
-                ? "发布中..."
-                : isCurrentBuiltin
-                ? "派生副本"
-                : isDirty
-                ? "发布更改"
-                : "发布"}
-              {!isCurrentBuiltin && isDirty && !publishing && <span className="zf-studio-btn-dot" aria-hidden="true" />}
-            </Button>
-          </div>
-            </div>
-              </HorizontalScrollStrip>
-            </div>
-
-            <div
-              className="zf-studio-titlebar-right"
-              data-tauri-drag-region
-              style={{
-                flex: `0 0 ${effectiveInspectorWidth}px`,
-                width: effectiveInspectorWidth,
-              }}
-            >
-              <HorizontalScrollStrip
-                className="zf-studio-titlebar-right-strip"
-                ariaLabel="属性看板分类"
-              >
-                <SegmentedControl<"props" | "workflow" | "yaml" | "package">
-                  fullWidth
-                  size="sm"
-                  value={inspectorTab}
-                  onChange={setInspectorTab}
-                  options={[
-                    {
-                      value: "props",
-                      label: activeEdge ? "连线" : activeNode ? "节点" : "属性",
-                      icon: activeEdge ? (
-                        <GitBranch size={12} />
-                      ) : (
-                        <SlidersHorizontal size={12} />
-                      ),
-                    },
-                    {
-                      value: "workflow",
-                      label: "流程",
-                      icon: <Layers size={12} />,
-                    },
-                    {
-                      value: "package",
-                      label: "内嵌文件",
-                      icon: <Package size={12} />,
-                    },
-                    {
-                      value: "yaml",
-                      label: "YAML",
-                      icon: <Code2 size={12} />,
-                    },
-                  ]}
-                />
-              </HorizontalScrollStrip>
-            </div>
-          </div>
-        </TitlebarPortal>
-
-        {/* 主体：画布 + 拖拽分隔条 + 右侧属性检查器（延伸至顶栏） */}
+        {/* 主体：左画布圆角 Sheet + 8px 柔和拖拽缝隙 + 右属性检查器圆角 Sheet */}
         <div className={`zf-studio-split ${resizingInspector ? "is-resizing" : ""}`.trim()}>
-          <div className="zf-studio-canvas-col">
+          <Sheet className="zf-studio-canvas-col" ariaLabel="编排画布">
+            <SheetHeader leadingSlot={leadingSlot} className="zf-studio-canvas-header">
+              <div className="zf-studio-header-bar" data-tauri-drag-region>
+                <div className="zf-studio-header-left" data-tauri-drag-region>
+                  <StudioWorkflowSwitcher
+                    marketEntries={marketEntries}
+                    activeEntryKey={activeEntryKey}
+                    currentWorkflowName={doc?.name ?? ""}
+                    currentWorkflowId={doc?.id ?? ""}
+                    currentWorkflowVersion={doc?.version ?? "1.0.0"}
+                    isBuiltinCurrent={isCurrentBuiltin}
+                    isDirty={isDirty}
+                    onSelectEntry={handleSelectWorkflowFromSwitcher}
+                  />
+
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title="新建工作流"
+                    aria-label="新建工作流"
+                    onClick={handleRequestNewCanvas}
+                  >
+                    <FilePlus2 size={14} strokeWidth={1.5} />
+                  </Button>
+
+                  <span className="zf-studio-toolbar-sep" aria-hidden="true" />
+
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    disabled={isCurrentBuiltin || !canUndo}
+                    title={`撤销 (${formatShortcut("studioUndo")})`}
+                    aria-label="撤销"
+                    onClick={handleUndo}
+                  >
+                    <Undo2 size={13} strokeWidth={1.5} />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    disabled={isCurrentBuiltin || !canRedo}
+                    title={`重做 (${formatShortcut("studioRedo")})`}
+                    aria-label="重做"
+                    onClick={handleRedo}
+                  >
+                    <Redo2 size={13} strokeWidth={1.5} />
+                  </Button>
+
+                  <span className="zf-studio-toolbar-sep" aria-hidden="true" />
+
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    disabled={isCurrentBuiltin}
+                    title="添加任务节点"
+                    onClick={() => addNode("task")}
+                  >
+                    <Plus size={12} strokeWidth={1.5} /> 节点
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    disabled={isCurrentBuiltin}
+                    title="添加子流程容器节点"
+                    onClick={() => addNode("workflow")}
+                  >
+                    <FolderTree size={12} strokeWidth={1.5} /> 子流程
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    disabled={isCurrentBuiltin}
+                    title="自动拓扑布局"
+                    aria-label="自动拓扑布局"
+                    onClick={autoTopologicalLayout}
+                  >
+                    <LayoutGrid size={14} strokeWidth={1.5} />
+                  </Button>
+                </div>
+
+                <div className="zf-studio-header-right" data-tauri-drag-region>
+                  {isDirty && (activeEntryKey || baselineYaml) && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      title="还原未发布修改"
+                      onClick={handleRevertChanges}
+                    >
+                      <RotateCcw size={12} strokeWidth={1.5} /> 还原
+                    </Button>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title="校验工作流结构"
+                    aria-label="校验工作流结构"
+                    onClick={() => void handleValidate()}
+                  >
+                    <Check size={14} strokeWidth={1.5} />
+                  </Button>
+                  {onRunWorkflowYaml && (
+                    <Button
+                      variant="success"
+                      size="sm"
+                      title="试跑当前草稿"
+                      onClick={handleOpenQuickRun}
+                    >
+                      <Play size={13} strokeWidth={1.5} /> 试跑
+                    </Button>
+                  )}
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={publishing}
+                    className={!isCurrentBuiltin && isDirty ? "zf-studio-publish-dirty-btn" : undefined}
+                    title={
+                      isCurrentBuiltin
+                        ? "只读模板，点击派生为可编辑副本"
+                        : `发布到资产中心 (${formatShortcut("studioSave")})`
+                    }
+                    onClick={() => void handlePublish()}
+                  >
+                    <Upload size={13} strokeWidth={1.5} />
+                    {publishing
+                      ? "发布中..."
+                      : isCurrentBuiltin
+                      ? "派生副本"
+                      : isDirty
+                      ? "发布更改"
+                      : "发布"}
+                    {!isCurrentBuiltin && isDirty && !publishing && <span className="zf-studio-btn-dot" aria-hidden="true" />}
+                  </Button>
+                </div>
+              </div>
+            </SheetHeader>
             <div className="zf-studio-canvas" ref={canvasHostRef}>
               {scopePath.length > 0 && scopeContainer && (
                 <>
@@ -3648,7 +3607,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                             label: t("ctx.fitView"),
                             icon: <Maximize2 size={13} strokeWidth={1.5} />,
                             onSelect: () => {
-                              rfInstanceRef.current?.fitView({ padding: 0.2, duration: 220 });
+                              rfInstanceRef.current?.fitView({ padding: 0.14, maxZoom: 1.05, duration: 220 });
                             },
                           },
                         ],
@@ -3765,7 +3724,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   void rfInstanceRef.current?.zoomTo(1, { duration: 180 });
                 }}
                 onFitView={() => {
-                  rfInstanceRef.current?.fitView({ padding: 0.2, duration: 220 });
+                  rfInstanceRef.current?.fitView({ padding: 0.14, maxZoom: 1.05, duration: 220 });
                 }}
                 selectedCount={selectedNodeIds.length}
                 readOnly={isCurrentBuiltin}
@@ -3901,24 +3860,63 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 </div>
               )}
             </div>
-          </div>
+          </Sheet>
 
-          <div
-            className={`zf-split-resizer ${resizingInspector ? "is-dragging" : ""}`.trim()}
-            role="separator"
-            aria-orientation="vertical"
+          <SheetSplitResizer
+            active={resizingInspector}
+            ariaLabel="调整属性看板宽度"
             title="拖拽调整属性看板宽度（双击重置）"
             onMouseDown={handleInspectorResizeStart}
             onDoubleClick={() => setInspectorWidth(380)}
           />
 
-          <div
+          <Sheet
             className="zf-studio-inspector-col"
+            ariaLabel="属性看板"
             style={{
               flex: `0 0 ${effectiveInspectorWidth}px`,
               width: effectiveInspectorWidth,
             }}
           >
+            <SheetHeader reserveWindowControls className="zf-studio-inspector-header">
+              <HorizontalScrollStrip
+                className="zf-studio-titlebar-right-strip"
+                ariaLabel="属性看板分类"
+              >
+                <SegmentedControl<"props" | "workflow" | "yaml" | "package">
+                  fullWidth
+                  size="sm"
+                  value={inspectorTab}
+                  onChange={setInspectorTab}
+                  options={[
+                    {
+                      value: "props",
+                      label: activeEdge ? "连线" : activeNode ? "节点" : "属性",
+                      icon: activeEdge ? (
+                        <GitBranch size={12} strokeWidth={1.5} />
+                      ) : (
+                        <SlidersHorizontal size={12} strokeWidth={1.5} />
+                      ),
+                    },
+                    {
+                      value: "workflow",
+                      label: "流程",
+                      icon: <Layers size={12} strokeWidth={1.5} />,
+                    },
+                    {
+                      value: "package",
+                      label: "内嵌文件",
+                      icon: <Package size={12} strokeWidth={1.5} />,
+                    },
+                    {
+                      value: "yaml",
+                      label: "YAML",
+                      icon: <Code2 size={12} strokeWidth={1.5} />,
+                    },
+                  ]}
+                />
+              </HorizontalScrollStrip>
+            </SheetHeader>
             <PanelBody>
               {inspectorTab === "props" ? (
                 activeEdge && activeScope ? (
@@ -4038,7 +4036,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 </div>
               )}
             </PanelBody>
-          </div>
+          </Sheet>
         </div>
 
         {/* 新建工作流 Modal */}

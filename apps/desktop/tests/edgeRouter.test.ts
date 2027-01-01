@@ -4,9 +4,12 @@ import {
   buildFallbackEdgeRoute,
   buildRoundedOrthogonalPath,
   buildSelfLoopRoute,
+  buildSmoothBezierPath,
   computeFocusSets,
   midpointOfPolyline,
   resolveEdgeLabelPositions,
+  sampleCubicBezierPoint,
+  shouldUseSmoothBezier,
   snapOrthogonalRouteEndpoints,
 } from "../src/components/studio/canvas/edgeRouter";
 import type { NodeRect } from "../src/components/studio/canvas/types";
@@ -238,5 +241,48 @@ describe("edgeRouter", () => {
       p.y - halfH < node.y + node.height &&
       p.y + halfH > node.y;
     expect(stillOverlaps).toBe(false);
+  });
+
+  test("前向无障碍边生成三次贝塞尔曲线指令并精准采样中点", () => {
+    const res = buildSmoothBezierPath({ x: 100, y: 0 }, { x: 140, y: 160 }, "TB");
+    expect(res.path.startsWith("M 100 0 C ")).toBe(true);
+    expect(res.path.endsWith("140 160")).toBe(true);
+    expect(res.mid.x).toBeCloseTo(120, 1);
+    expect(res.mid.y).toBeCloseTo(80, 1);
+  });
+
+  test("主轴几乎共线时生成利落直线且中点精确居中", () => {
+    const res = buildSmoothBezierPath({ x: 100, y: 0 }, { x: 101, y: 160 }, "TB");
+    expect(res.path).toBe("M 100 0 L 101 160");
+    expect(res.mid.x).toBeCloseTo(100.5, 1);
+    expect(res.mid.y).toBeCloseTo(80, 1);
+  });
+
+  test("中间存在阻挡节点、回边或自环时自动回退至大圆弧避障路由", () => {
+    const mid: NodeRect = { id: "mid", x: 60, y: 120, width: 200, height: 100 };
+    expect(
+      shouldUseSmoothBezier("a", "b", { x: 160, y: 80 }, { x: 160, y: 300 }, "TB", [mid])
+    ).toBe(false);
+    expect(
+      shouldUseSmoothBezier("b", "a", { x: 160, y: 300 }, { x: 160, y: 80 }, "TB", [])
+    ).toBe(false);
+    expect(
+      shouldUseSmoothBezier("a", "a", { x: 160, y: 80 }, { x: 160, y: 80 }, "TB", [])
+    ).toBe(false);
+    expect(
+      shouldUseSmoothBezier("a", "b", { x: 160, y: 80 }, { x: 200, y: 260 }, "TB", [])
+    ).toBe(true);
+  });
+
+  test("sampleCubicBezierPoint 正确计算起点、中点与终点坐标", () => {
+    const p0 = { x: 0, y: 0 };
+    const c1 = { x: 0, y: 50 };
+    const c2 = { x: 100, y: 50 };
+    const p3 = { x: 100, y: 100 };
+    expect(sampleCubicBezierPoint(p0, c1, c2, p3, 0)).toEqual(p0);
+    expect(sampleCubicBezierPoint(p0, c1, c2, p3, 1)).toEqual(p3);
+    const mid = sampleCubicBezierPoint(p0, c1, c2, p3, 0.5);
+    expect(mid.x).toBeCloseTo(50, 2);
+    expect(mid.y).toBeCloseTo(50, 2);
   });
 });

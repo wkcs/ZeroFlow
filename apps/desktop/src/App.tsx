@@ -20,6 +20,8 @@ import {
   HeartPulse,
   MessageSquare,
   MessageSquarePlus,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   Plug,
   Plus,
@@ -69,7 +71,8 @@ import {
   copyTextWithFeedback,
 } from "./components/context-menu";
 import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
-import { WindowTitleBar } from "./components/WindowTitleBar";
+import { SettingsModal } from "./components/SettingsModal";
+import { FlowEdgeMarkerDefs } from "./components/studio/FlowEdgeMarkerDefs";
 import { WorkspaceConfigModal } from "./components/WorkspaceConfigModal";
 import {
   FlowLaunchForm,
@@ -95,17 +98,16 @@ import {
   Kbd,
   Modal,
   NoticeBanner,
-  PageHeader,
-  Panel,
-  PanelBody,
   SegmentedControl,
   Select,
-  TitlebarPortal,
-  TitlebarSlotProvider,
+  Sheet,
+  SheetHeader,
   ToastHost,
+  WindowControls,
   resolveFlowDisplayStatus,
   toast,
   useEllipsisScroll,
+  useWindowDragHandlers,
 } from "./components/ui";
 import { PluginSlotHost, PluginStatusBarItem } from "./components/plugins";
 import { useI18n } from "./i18n";
@@ -142,7 +144,7 @@ import { FlowDetailView } from "./views/FlowDetailView";
 import { PlainChatView } from "./views/PlainChatView";
 import { MarketView, type AssetsSection } from "./views/MarketView";
 import { OpsConsoleView } from "./views/OpsConsoleView";
-import { type SettingsSection, SettingsView } from "./views/SettingsView";
+import type { SettingsSection } from "./views/SettingsView";
 import {
   WorkflowStudioView,
   type WorkflowStudioHandle,
@@ -156,8 +158,7 @@ type Tab =
   | "ops"
   | "studio"
   | "market"
-  | "plugin"
-  | "settings";
+  | "plugin";
 const ONBOARDING_DISMISSED_KEY = "zeroflow.onboarding.dismissed.v4";
 
 const DEFAULT_VISIBLE_SESSIONS = 6;
@@ -264,8 +265,9 @@ export function App() {
   // 记录是否从运行态势卡片跳转至决策收件箱，用于展示返回入口
   const [approvalsReturnToTower, setApprovalsReturnToTower] = useState(false);
   const [marketSection, setMarketSection] = useState<AssetsSection>("workflows");
-  const [settingsInitialSection, setSettingsInitialSection] =
-    useState<SettingsSection>("appearance");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("appearance");
+  const [isMacFullscreen, setIsMacFullscreen] = useState(false);
   const [studioDirty, setStudioDirty] = useState(false);
   const [studioMounted, setStudioMounted] = useState(false);
   const studioCopilot = useStudioCopilot();
@@ -285,6 +287,43 @@ export function App() {
   const toggleSidebar = useCallback(() => {
     userToggledSidebarRef.current = true;
     setSidebarCollapsed((prev) => !prev);
+  }, []);
+
+  const openSettings = useCallback((section?: SettingsSection) => {
+    if (section) setSettingsSection(section);
+    setSettingsOpen(true);
+  }, []);
+
+  const windowDragHandlers = useWindowDragHandlers();
+
+  // macOS 全屏时原生红绿灯会自动隐藏，同步移除侧栏顶部红绿灯安全区留白
+  useEffect(() => {
+    if (!isTauriEnv() || !isMacOS()) return;
+    let active = true;
+    const win = getCurrentWindow();
+    const syncFs = async () => {
+      try {
+        const fs = await win.isFullscreen();
+        if (active) setIsMacFullscreen(fs);
+      } catch {
+        // 忽略非原生窗口环境
+      }
+    };
+    void syncFs();
+    let unlisten: (() => void) | null = null;
+    void win
+      .onResized(() => {
+        void syncFs();
+      })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
   }, []);
 
   // 窄屏自动收起侧边栏，宽屏恢复（尊重用户在当前尺寸断点内的手动覆盖）
@@ -430,7 +469,7 @@ export function App() {
           setCmdPaletteOpen((prev) => !prev);
           break;
         case "menu:open-settings":
-          runWithStudioGuard(() => setTab((prev) => (prev === "settings" ? "tower" : "settings")));
+          setSettingsOpen((prev) => !prev);
           break;
         case "menu:about":
           setAboutOpen(true);
@@ -1418,38 +1457,6 @@ export function App() {
     }
   }, [tab, activeSidebarPluginSlot]);
 
-  const titlebarContext = (() => {
-    switch (tab) {
-      case "tower":
-        return { sub: null, title: t("nav.tower") };
-      case "assistants":
-        return { sub: null, title: "助手" };
-      case "flow":
-        return {
-          sub: activeWs?.name ?? null,
-          title: activeFlow ? getSessionDisplayTitle(activeFlow) : null,
-        };
-      case "approvals":
-        return { sub: null, title: t("nav.approvals") };
-      case "ops":
-        return { sub: null, title: t("nav.ops") };
-      case "studio":
-        return {
-          sub: null,
-          title: studioDirty ? t("nav.studioDirty") : t("nav.studio"),
-        };
-      case "market":
-        return { sub: null, title: t("nav.market") };
-      case "plugin":
-        return {
-          sub: activeSidebarPluginSlot?.plugin_name ?? null,
-          title: activeSidebarPluginSlot?.title ?? "扩展",
-        };
-      case "settings":
-        return { sub: null, title: t("nav.settings") };
-    }
-  })();
-
   const filterNeedle = sessionFilter.trim().toLowerCase();
 
   const handleRefreshCurrentView = useCallback(() => {
@@ -1645,16 +1652,33 @@ export function App() {
     });
   };
 
+  const reserveMacTrafficLights = isTauriEnv() && isMacOS() && !isMacFullscreen;
+  const sidebarToggleHint = `${
+    sidebarCollapsed ? t("nav.expandSidebar") : t("nav.collapseSidebar")
+  } (${formatShortcut("toggleSidebar")})`;
+
+  // 侧栏收起态时，在右侧首张 Sheet 顶部左侧呈现展开侧栏按钮，避免与 macOS 红绿灯冲突
+  const collapsedSidebarExpandBtn = sidebarCollapsed ? (
+    <Button
+      variant="ghost"
+      size="icon"
+      title={sidebarToggleHint}
+      aria-label={t("nav.expandSidebar")}
+      onClick={toggleSidebar}
+    >
+      <PanelLeftOpen size={15} strokeWidth={1.5} />
+    </Button>
+  ) : undefined;
+
   return (
     <ContextMenuProvider
       onOpenCommandPalette={() => setCmdPaletteOpen(true)}
       onRefreshView={handleRefreshCurrentView}
       onToggleSidebar={toggleSidebar}
       onToggleTheme={handleToggleThemeFromContext}
-      onOpenSettings={() => runWithStudioGuard(() => setTab("settings"))}
+      onOpenSettings={() => openSettings()}
       onRunEditCommand={runDocumentEditCommand}
     >
-    <TitlebarSlotProvider>
       <div
         className={`zf-window-frame ${isTauriEnv() ? "is-tauri" : ""} ${
           windowMaximized ? "is-maximized" : ""
@@ -1662,14 +1686,11 @@ export function App() {
           remoteKind === "wsl" ? "is-remote-wsl" : ""
         }`.trim()}
       >
-      <WindowTitleBar
-        sidebarCollapsed={sidebarCollapsed}
-        onToggleSidebar={toggleSidebar}
-        contextSub={titlebarContext.sub}
-        contextTitle={titlebarContext.title}
-        onMaximizedChange={setWindowMaximized}
-        onMenuAction={runMenuAction}
-      />
+      {/* 全局常驻工作流曲线圆角微弧端头定义 */}
+      <FlowEdgeMarkerDefs />
+
+      {/* Windows / Linux 右上角极简悬置窗口控制按钮（无顶部菜单栏） */}
+      <WindowControls onMaximizedChange={setWindowMaximized} />
 
       <ToastHost />
 
@@ -1700,12 +1721,41 @@ export function App() {
       ) : (
       <div className={`zf-app-shell ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
         <aside className={`zf-sidebar ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
-          {/* 收起态在侧栏轨道顶部保留品牌标识，避免顶栏隐去品牌名后丢失品牌识别 */}
-          {sidebarCollapsed && (
-            <div className="zf-sidebar-rail-brand" role="img" aria-label="ZeroFlow" title="ZeroFlow">
-              <BrandMark size={20} />
-            </div>
-          )}
+          {/* Kettu 式一体化侧栏顶行：集成原生红绿灯安全区、品牌标识与侧栏折叠按钮 */}
+          <div
+            className={`zf-sidebar-topbar ${reserveMacTrafficLights ? "is-mac-overlay" : ""}`.trim()}
+            data-tauri-drag-region
+            onMouseDown={windowDragHandlers.onMouseDown}
+          >
+            {sidebarCollapsed ? (
+              <div
+                className="zf-sidebar-rail-brand"
+                role="img"
+                aria-label="ZeroFlow"
+                title="ZeroFlow"
+                data-tauri-drag-region
+              >
+                <BrandMark size={20} />
+              </div>
+            ) : (
+              <>
+                <div className="zf-sidebar-brand" data-tauri-drag-region>
+                  <BrandMark size={18} />
+                  <span className="zf-sidebar-brand-name">ZeroFlow</span>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="zf-sidebar-collapse-btn"
+                  title={sidebarToggleHint}
+                  aria-label={t("nav.collapseSidebar")}
+                  onClick={toggleSidebar}
+                >
+                  <PanelLeftClose size={15} strokeWidth={1.5} />
+                </Button>
+              </>
+            )}
+          </div>
           <div className="zf-sidebar-scroll">
           {/* 工作台核心顶层导航 + Cmd+K 命令面板入口 */}
           <div className="zf-nav-group">
@@ -1762,7 +1812,9 @@ export function App() {
               </span>
               {!sidebarCollapsed && botChat.totalUnread > 0 && (
                 <span
-                  className="zf-unread-badge is-inline zf-tabular"
+                  className={`zf-nav-count-badge zf-tabular ${
+                    botChat.totalHasMentionMe ? "is-mention" : ""
+                  }`.trim()}
                   aria-label={`${botChat.totalUnread} 条未读消息`}
                 >
                   {botChat.totalUnread > 99 ? "99+" : botChat.totalUnread}
@@ -1781,7 +1833,7 @@ export function App() {
                 {!sidebarCollapsed && <span className="zf-nav-label">{t("nav.approvals")}</span>}
               </span>
               {!sidebarCollapsed && pendingCount > 0 && (
-                <span className="zf-settings-tab-count zf-tabular" style={{ color: "var(--zf-warn-fg)", fontWeight: 500 }}>
+                <span className="zf-nav-count-badge zf-tabular" aria-label={`${pendingCount} 项待审`}>
                   {pendingCount}
                 </span>
               )}
@@ -2324,8 +2376,8 @@ export function App() {
           <button
             type="button"
             title={`${t("nav.settings")} (${formatShortcut("openSettings")})`}
-            className={`zf-nav-item zf-sidebar-settings-btn ${tab === "settings" ? "is-active" : ""}`.trim()}
-            onClick={() => runWithStudioGuard(() => setTab("settings"))}
+            className={`zf-nav-item zf-sidebar-settings-btn ${settingsOpen ? "is-active" : ""}`.trim()}
+            onClick={() => openSettings()}
           >
             <span className="zf-nav-item-main">
               <Settings size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
@@ -2336,24 +2388,19 @@ export function App() {
       </aside>
 
       <main className="zf-main-shell">
-        <div
-          className={`zf-content-viewport ${
-            tab === "flow" || tab === "studio" || tab === "assistants" ? "is-flow-viewport" : ""
-          }`.trim()}
-        >
+        <div className="zf-content-viewport">
           {tab === "assistants" && (
             <AssistantsView
+              leadingSlot={collapsedSidebarExpandBtn}
               runtimeConfigs={runtimeConfigs}
-              onOpenChannelSettings={() => {
-                setSettingsInitialSection("channels");
-                setTab("settings");
-              }}
+              onOpenChannelSettings={() => openSettings("channels")}
             />
           )}
 
           {tab === "tower" && (
             <div key="tower" className="zf-view-enter">
             <ControlTowerView
+              leadingSlot={collapsedSidebarExpandBtn}
               overviews={flowOverviews}
               workspaces={workspaces}
               marketEntries={sortedMarketEntries}
@@ -2392,6 +2439,7 @@ export function App() {
               }}
             >
               <FlowDetailView
+                leadingSlot={collapsedSidebarExpandBtn}
                 workspaceId={effectiveFlowWsId}
                 flowId={activeFlowId}
                 runtimeConfigs={runtimeConfigs}
@@ -2407,7 +2455,7 @@ export function App() {
                 setApprovalsReturnToTower(true);
                 setTab("approvals");
               }}
-                onOpenSettings={() => runWithStudioGuard(() => setTab("settings"))}
+                onOpenSettings={() => openSettings("runtimes")}
                 onAgentsUpdated={setAgents}
                 onFlowForked={(forkedFlow) => {
                   void (async () => {
@@ -2452,6 +2500,7 @@ export function App() {
             >
               <PlainChatView
                 key={activeFlowId}
+                leadingSlot={collapsedSidebarExpandBtn}
                 workspaceId={effectiveFlowWsId}
                 flowId={activeFlowId}
                 flow={activeFlow}
@@ -2460,64 +2509,74 @@ export function App() {
                   workspaces.find((w) => w.id === effectiveFlowWsId) ?? activeWs
                 }
                 isVisible={tab === "flow"}
-                onOpenSettings={() => runWithStudioGuard(() => setTab("settings"))}
+                onOpenSettings={() => openSettings("runtimes")}
                 onOpenApprovals={() => runWithStudioGuard(() => setTab("approvals"))}
               />
             </div>
           )}
 
           {tab === "flow" && !(activeWsId && activeFlowId) && (
-            workspaces.length === 0 ? (
-              <Card style={{ maxWidth: 440, margin: "64px auto" }} padding="lg">
-                <EmptyState
-                  icon={<FolderPlus size={20} />}
-                  title={isRemote ? `添加远端项目 (${remoteLabel ?? "Remote"})` : "添加项目"}
-                  description={
-                    isRemote
-                      ? "绑定远端仓库目录，任务仅在远端执行。"
-                      : "绑定代码仓库目录后即可发起工作流会话。"
-                  }
-                  action={
-                    <Button variant="primary" size="md" onClick={() => setWsModalOpen(true)}>
-                      <FolderPlus size={14} strokeWidth={1.5} /> 添加项目
-                    </Button>
-                  }
-                />
-              </Card>
-            ) : (
-              <Card style={{ maxWidth: 440, margin: "64px auto" }} padding="lg">
-                <EmptyState
-                  icon={<MessageSquarePlus size={20} strokeWidth={1.5} />}
-                  title={activeWs ? `「${activeWs.name}」暂无会话` : "选择或新建会话"}
-                  description="选择左侧已有会话，新建工作流会话，或直接与运行时发起普通对话。"
-                  action={
-                    activeWs ? (
-                      <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>
-                        <Button
-                          variant="primary"
-                          size="md"
-                          onClick={() => openNewSessionModal(activeWs.id)}
-                        >
-                          <Plus size={14} strokeWidth={1.5} /> 新建会话
+            <Sheet ariaLabel="会话空态">
+              <SheetHeader
+                leadingSlot={collapsedSidebarExpandBtn}
+                reserveWindowControls
+                title={activeWs ? activeWs.name : "项目会话"}
+              />
+              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
+                {workspaces.length === 0 ? (
+                  <Card style={{ maxWidth: 440, width: "100%" }} padding="lg">
+                    <EmptyState
+                      icon={<FolderPlus size={20} strokeWidth={1.5} />}
+                      title={isRemote ? `添加远端项目 (${remoteLabel ?? "Remote"})` : "添加项目"}
+                      description={
+                        isRemote
+                          ? "绑定远端仓库目录，任务仅在远端执行。"
+                          : "绑定代码仓库目录后即可发起工作流会话。"
+                      }
+                      action={
+                        <Button variant="primary" size="md" onClick={() => setWsModalOpen(true)}>
+                          <FolderPlus size={14} strokeWidth={1.5} /> 添加项目
                         </Button>
-                        <Button
-                          variant="secondary"
-                          size="md"
-                          onClick={() => runWithStudioGuard(() => void handleCreatePlainChat(activeWs.id))}
-                        >
-                          <MessageSquare size={14} strokeWidth={1.5} /> 新建普通对话
-                        </Button>
-                      </div>
-                    ) : undefined
-                  }
-                />
-              </Card>
-            )
+                      }
+                    />
+                  </Card>
+                ) : (
+                  <Card style={{ maxWidth: 440, width: "100%" }} padding="lg">
+                    <EmptyState
+                      icon={<MessageSquarePlus size={20} strokeWidth={1.5} />}
+                      title={activeWs ? `「${activeWs.name}」暂无会话` : "选择或新建会话"}
+                      description="选择左侧已有会话，新建工作流会话，或直接与运行时发起普通对话。"
+                      action={
+                        activeWs ? (
+                          <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>
+                            <Button
+                              variant="primary"
+                              size="md"
+                              onClick={() => openNewSessionModal(activeWs.id)}
+                            >
+                              <Plus size={14} strokeWidth={1.5} /> 新建会话
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="md"
+                              onClick={() => runWithStudioGuard(() => void handleCreatePlainChat(activeWs.id))}
+                            >
+                              <MessageSquare size={14} strokeWidth={1.5} /> 新建普通对话
+                            </Button>
+                          </div>
+                        ) : undefined
+                      }
+                    />
+                  </Card>
+                )}
+              </div>
+            </Sheet>
           )}
 
           {tab === "approvals" && (
             <div key="approvals" className="zf-view-enter">
             <ApprovalCenterView
+              leadingSlot={collapsedSidebarExpandBtn}
               workspaceId={activeWsId}
               workspaces={workspaces}
               flowsByWorkspace={flowsByWorkspace}
@@ -2552,14 +2611,12 @@ export function App() {
           {tab === "ops" && (
             <div key="ops" className="zf-view-enter">
             <OpsConsoleView
+              leadingSlot={collapsedSidebarExpandBtn}
               workspaces={workspaces}
               activeWorkspaceId={activeWsId}
               flowOverviews={flowOverviews}
               runtimeConfigs={runtimeConfigs}
-              onOpenChannelSettings={() => {
-                setSettingsInitialSection("channels");
-                setTab("settings");
-              }}
+              onOpenChannelSettings={() => openSettings("channels")}
               onJumpToFlowNode={(wsId, flowId, nodeKey) => {
                 setActiveWsId(wsId);
                 setActiveFlowId(flowId);
@@ -2582,6 +2639,7 @@ export function App() {
             >
               <WorkflowStudioView
                 ref={studioRef}
+                leadingSlot={collapsedSidebarExpandBtn}
                 marketEntries={marketEntries}
                 assetPlugins={assetCatalog.plugins}
                 runtimeConfigs={runtimeConfigs}
@@ -2606,6 +2664,7 @@ export function App() {
           {tab === "market" && (
             <div key="market" className="zf-view-enter">
             <MarketView
+              leadingSlot={collapsedSidebarExpandBtn}
               initialSection={marketSection}
               catalog={assetCatalog}
               agents={agents}
@@ -2642,77 +2701,67 @@ export function App() {
                 minHeight: 0,
               }}
             >
-              <TitlebarPortal>
-                <div className="zf-titlebar-page-bar" data-tauri-drag-region>
-                  <PageHeader
-                    left={
-                      <div
-                        data-tauri-drag-region
+              <Sheet ariaLabel={activeSidebarPluginSlot.title}>
+                <SheetHeader
+                  leadingSlot={collapsedSidebarExpandBtn}
+                  reserveWindowControls
+                  left={
+                    <div
+                      data-tauri-drag-region
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 8,
+                        minWidth: 0,
+                      }}
+                    >
+                      <Puzzle
+                        size={15}
+                        strokeWidth={1.5}
+                        style={{ color: "var(--zf-text-secondary)", flexShrink: 0 }}
+                      />
+                      <span
+                        className="zf-truncate"
                         style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 8,
-                          minWidth: 0,
+                          fontSize: "var(--zf-text-sm)",
+                          fontWeight: 600,
+                          color: "var(--zf-text-primary)",
                         }}
                       >
-                        <Puzzle
-                          size={15}
-                          strokeWidth={1.5}
-                          style={{ color: "var(--zf-text-secondary)", flexShrink: 0 }}
-                        />
-                        <span
-                          className="zf-truncate"
-                          style={{
-                            fontSize: "var(--zf-text-sm)",
-                            fontWeight: 600,
-                            color: "var(--zf-text-primary)",
-                          }}
-                        >
-                          {activeSidebarPluginSlot.title}
-                        </span>
-                        <Badge variant="neutral" mono>
-                          {activeSidebarPluginSlot.plugin_name}
-                        </Badge>
-                        <Badge
-                          variant={
-                            activeSidebarPluginSlot.layer === "iframe" ? "info" : "neutral"
-                          }
-                        >
-                          {activeSidebarPluginSlot.layer === "iframe"
-                            ? "L2 沙箱"
-                            : "L1 声明式"}
-                        </Badge>
-                      </div>
-                    }
-                    right={
-                      <Button
-                        variant="ghost"
-                        size="icon-md"
-                        title="刷新扩展视图"
-                        aria-label="刷新扩展视图"
-                        onClick={() => setPluginViewRefreshToken((prev) => prev + 1)}
+                        {activeSidebarPluginSlot.title}
+                      </span>
+                      <Badge variant="neutral" mono>
+                        {activeSidebarPluginSlot.plugin_name}
+                      </Badge>
+                      <Badge
+                        variant={
+                          activeSidebarPluginSlot.layer === "iframe" ? "info" : "neutral"
+                        }
                       >
-                        <RefreshCw size={14} strokeWidth={1.5} />
-                      </Button>
-                    }
-                  />
-                </div>
-              </TitlebarPortal>
-              <Panel
-                style={{
-                  flex: 1,
-                  minHeight: 0,
-                  display: "flex",
-                  flexDirection: "column",
-                }}
-              >
-                <PanelBody
+                        {activeSidebarPluginSlot.layer === "iframe"
+                          ? "L2 沙箱"
+                          : "L1 声明式"}
+                      </Badge>
+                    </div>
+                  }
+                  right={
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      title="刷新扩展视图"
+                      aria-label="刷新扩展视图"
+                      onClick={() => setPluginViewRefreshToken((prev) => prev + 1)}
+                    >
+                      <RefreshCw size={14} strokeWidth={1.5} />
+                    </Button>
+                  }
+                />
+                <div
                   style={{
                     flex: 1,
                     minHeight: 0,
                     display: "flex",
                     flexDirection: "column",
-                    padding: 0,
                     overflow: "hidden",
                   }}
                 >
@@ -2722,27 +2771,8 @@ export function App() {
                     showHeader={false}
                     externalRefreshToken={pluginViewRefreshToken}
                   />
-                </PanelBody>
-              </Panel>
-            </div>
-          )}
-
-          {tab === "settings" && (
-            <div key="settings" className="zf-view-enter">
-            <SettingsView
-              initialSection={settingsInitialSection}
-              runtimeConfigs={runtimeConfigs}
-              onRuntimeConfigsUpdated={setRuntimeConfigs}
-              plugins={plugins}
-              onPluginsUpdated={setPlugins}
-              onOpenAssetPackages={() => {
-                setMarketSection("packages");
-                setTab("market");
-              }}
-              isRemote={isRemote}
-              remoteLabel={remoteLabel}
-              onOpenOnboarding={() => setOnboardingOpen(true)}
-            />
+                </div>
+              </Sheet>
             </div>
           )}
         </div>
@@ -3053,7 +3083,26 @@ export function App() {
         windowContext={windowContext}
       />
 
-      {/* 关于 ZeroFlow 弹窗（macOS 应用菜单与 Windows/Linux 帮助菜单共用入口） */}
+      {/* 独立居中设置弹窗（左侧纵向分类导航，不打断当前背景工作区） */}
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        initialSection={settingsSection}
+        runtimeConfigs={runtimeConfigs}
+        onRuntimeConfigsUpdated={setRuntimeConfigs}
+        plugins={plugins}
+        onPluginsUpdated={setPlugins}
+        onOpenAssetPackages={() => {
+          setMarketSection("packages");
+          runWithStudioGuard(() => setTab("market"));
+        }}
+        isRemote={isRemote}
+        remoteLabel={remoteLabel}
+        onOpenOnboarding={() => setOnboardingOpen(true)}
+        onOpenAbout={() => setAboutOpen(true)}
+      />
+
+      {/* 关于 ZeroFlow 弹窗（macOS 系统菜单、设置弹窗与命令面板共用入口） */}
       <AboutModal open={aboutOpen} onClose={() => setAboutOpen(false)} />
 
       {/* 全局命令面板 (Ctrl+K / Cmd+K) */}
@@ -3064,6 +3113,7 @@ export function App() {
         workspaces={workspaces}
         pendingApprovals={pendingCount}
         onNavigateTab={(nextTab) => runWithStudioGuard(() => setTab(nextTab))}
+        onOpenSettings={() => openSettings()}
         onOpenFlow={(wsId, flowId) =>
           runWithStudioGuard(() => {
             setActiveWsId(wsId);
@@ -3073,6 +3123,16 @@ export function App() {
         }
         onNewSession={(wsId) => openNewSessionModal(wsId)}
         onAddWorkspace={() => setWsModalOpen(true)}
+        onNewLocalWindow={
+          isTauriEnv()
+            ? () => {
+                void api.remoteOpenLocalWindow().catch(() => {});
+              }
+            : undefined
+        }
+        onOpenRemoteConnect={() => setRemoteModalOpen(true)}
+        onToggleTheme={handleToggleThemeFromContext}
+        onOpenAbout={() => setAboutOpen(true)}
       />
 
       {/* 首启工程环境初始化向导 */}
@@ -3102,7 +3162,6 @@ export function App() {
         }}
       />
       </div>
-    </TitlebarSlotProvider>
     </ContextMenuProvider>
   );
 }

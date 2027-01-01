@@ -72,23 +72,17 @@ ZeroFlow 是一款面向工程师的**沉静精密的工程工作流调度台**�
 - **紧凑桌面密度令牌**：
   - 舒适模式（默认）：`--zf-content-pad: 8px`，`--zf-gap: 8px`，`--zf-card-pad: 16px`，`--zf-titlebar-h: 44px`，`--zf-sidebar-w: 256px`。
   - 紧凑模式（`[data-density="compact"]`）：`--zf-content-pad: 6px`，`--zf-gap: 6px`，`--zf-card-pad: 12px`，`--zf-titlebar-h: 40px`。
-- **嵌套圆角法则**：内圆角 = 外圆角 - 间距（最小 `4px`）。面板 `--zf-radius-xl`（`16px`）> 卡片 `--zf-radius-lg`（`12px`）> 控件/输入框 `--zf-radius-md`（`8px`）> 小徽标 `--zf-radius-sm`（`6px`）/ `--zf-radius-xs`（`4px`）。不要把所有控件做成胶囊（pill）。
-- **两类页面布局严格区分（关键设计原则）**：
-  1. **独立圆角卡片页（默认）**：运行态势、决策收件箱、运维与度量（运行健康 / Worktree / 工程度量 / 告警通道）、资产集市、设置（外观 / 运行时 / 智能体 / Skills / MCP / 插件）。
-     - 保持独立圆角 `<Panel>` 卡片层次，四周使用紧凑外留白 `var(--zf-content-pad)`（`8px`），卡片之间使用 `var(--zf-gap)`（`8px`）。
-     - **不要**擅自把卡片页面改造成平铺贴边线条切割，避免视觉僵硬及跨面板十字线错位。
-     - 取消无意义的 `1360px` 居中窄宽限制，宽屏下铺满可用工作区宽度（无两侧大片空白）。
-  2. **全贴边无缝工作台（仅限两处）**：**项目会话页（`flow`）** 与 **编排工坊（`studio`）**，通过 `.zf-content-viewport.is-flow-viewport` 实现 `padding: 0; gap: 0; overflow: hidden;`。
-- **像素级分割线对齐法则**：
-  - 涉及顶栏与下方分栏共享同一条垂直线的页面（品牌栏/侧栏、会话页内容浏览器、编排工坊属性看板）：
-    1. `.zf-titlebar-brand-slot` 必须 `height: 100%; border-right: 1px solid var(--zf-border-subtle);`，与 `.zf-sidebar` 的 `border-right` 精确对齐（禁止把边框放到相邻容器的 `border-left`）。
-    2. 全贴边工作台的拖拽分隔条 `.zf-codex-resizer` 必须保持 **`0px` 净布局宽**（`flex: 0 0 0px; width: 0; margin: 0;`），拖拽热区由 `::after` 承担，发丝线由 `::before`（`left: 0; width: 1px;`）绘制，确保与顶栏 `border-left` 严格 **0px 偏移**。
-    3. 独立卡片页（如资产集市 `.zf-market-split`）的 `.zf-codex-resizer` 使用透明 `var(--zf-gap)` 宽度间隙，仅在悬停/拖拽时居中显现 `2px` 强调线。
-    4. 所有 JS 计算的动态分栏宽度必须经过 `Math.round(...)` 取整，防止亚像素舍入误差。
-- **顶栏融合与原生拖拽双保险**：
-  - 各页面顶部工具栏通过 `<TitlebarPortal>` 融入原生窗口顶栏。
-  - Tauri v2 的 `data-tauri-drag-region` 仅判断命中元素自身（不向上冒泡），因此所有顶栏空白布局容器（`PageHeader` 的 `.zf-view-header` / `.zf-view-title-group` / `.zf-view-actions`、工坊工具栏、浏览器 `.zf-browser-tabbar` / `.zf-browser-tablist` 等）必须显式标注 `data-tauri-drag-region`；设置页 `.zf-settings-tabs-bar` 保持 `width: fit-content;` 以释放右侧可拖拽空白。
-  - [WindowTitleBar.tsx](file:///Volumes/nick-disk/projects/Zero-win/ZeroFlow/apps/desktop/src/components/WindowTitleBar.tsx) 保留非交互区域 `onMouseDown` 统一兜底（单击 `startDragging()`、双击 `toggleMaximize()`）。
+- **嵌套圆角法则**：内圆角 = 外圆角 - 间距（最小 `6px`）。居中弹窗 `--zf-radius-modal`（`18px`）> 主工作区圆角 Sheet `--zf-radius-sheet` / `--zf-radius-xl`（`16px`）> 业务卡片与拓扑节点 `--zf-radius-lg`（`14px`）> 按钮与输入框 `--zf-radius-md`（`10px`）> 侧栏行与纵向标签项 `--zf-radius-sm`（`8px`）> 徽标与键帽 `--zf-radius-xs`（`6px`）。不要把所有控件做成胶囊（pill）。
+- **Kettu 式「底座 + 独立圆角 Sheet」布局规范（核心架构原则）**：
+  - 全站取消顶部菜单栏与全局横贯顶栏（无 `TitlebarMenuBar`、`WindowTitleBar` 与 `<TitlebarPortal>`）。
+  - 窗口外壳与侧边栏坐落在统一底座色 `--zf-bg-app` 上，侧栏不绘制生硬右竖线，依靠 `8px` 柔和间距与表面明度差与右侧主工作区自然分隔。
+  - **单 Sheet 页面**：运行态势、决策收件箱、资产中心、运维与度量、扩展视图均包裹在统一 `<Sheet>`（`16px` 圆角、`8px` 底座留白）内，自带 `44px` `<SheetHeader>`；资产中心与运维与度量在 Sheet 内左侧配置 `184px` 纵向分类导航轨（`<Tabs orientation="vertical">`）。
+  - **双 Sheet 并排工作台**：项目会话页（`flow`）、编排工坊（`studio`）与助手页（`assistants`）均由两张并排的独立 `16px` 圆角 `<Sheet>` 构成，中间留 `8px` 底座缝隙，拖拽分隔使用 `<SheetSplitResizer>`（仅悬停/拖拽时居中浮现柔和圆角握把）。
+  - **独立设置弹窗**：设置不再占据主视图路由，通过独立居中圆角弹窗 `SettingsModal`（`18px` 圆角、左侧 `224px` 纵向分类导航 + 搜索过滤、右侧独立滚动区）唤起，不打断背景会话或编排工坊草稿。
+- **跨平台窗口控制与原生拖拽双保险**：
+  - macOS：原生 Overlay 红绿灯集成在侧栏顶部行 `.zf-sidebar-topbar` 左侧安全区；侧栏收起态时展开侧栏按钮通过 `leadingSlot` 停靠在首张 `<SheetHeader>` 左侧，避免与红绿灯重叠。
+  - Windows / Linux：移除独立菜单条，极简三键 `<WindowControls />` 悬置于右上角，最右侧 `<SheetHeader reserveWindowControls>` 自动预留右侧安全宽度。
+  - 侧栏顶栏与所有 `<SheetHeader>` 统一挂载 `data-tauri-drag-region` 与 `useWindowDragHandlers()` 非交互区单击拖窗 / 双击最大化兜底。
 
 ---
 
@@ -97,7 +91,8 @@ ZeroFlow 是一款面向工程师的**沉静精密的工程工作流调度台**�
 所有界面必须优先复用 `apps/desktop/src/components/ui/` 中的统一组件，禁止各页面各自造风格：
 
 - **禁止原生 `<select>`**：全部使用基于 Portal 定位的 `<Select>` 组件（解决 macOS WKWebView 下覆盖触发框、位置跳动与外部点击不收起问题）。
-- **浮层与菜单**：`<Popover>` / `<DropdownMenu>` / `<Modal>` 统一通过 Portal 渲染，层级严格遵循 `--zf-z-dropdown (60) < --zf-z-modal (80) < --zf-z-popover (100) < --zf-z-toast (140)`。
+- **浮层与菜单**：`<Popover>` / `<DropdownMenu>` / `<Modal>` 统一通过 Portal 渲染并接入 `modalStack` 顶层 `Escape` 栈，层级严格遵循 `--zf-z-dropdown (60) < --zf-z-modal (80) < --zf-z-popover (100) < --zf-z-toast (140)`。
+- **工作流画布曲线与端头规范**：全站工作流画布禁止使用生硬的 90° 硬折线与 `MarkerType.ArrowClosed` 实心尖三角箭头；前向无障碍边统一走三次贝塞尔平滑曲线，绕障/回边走 `24px` 大圆弧平滑轨道，端头统一引用顶层常驻 `<FlowEdgeMarkerDefs />` 提供的 `8×8px` 圆角微弧开放 V 尖。
 - **列表项边界**：在卡片底色容易与列表项混淆的主从分栏中（如资产集市、告警通道），使用 `<ListItem bordered>` 确保每张列表卡片边界清晰。
 - **图标规范**：统一使用 `lucide-react`，常规尺寸 `13px`–`16px`，统一 `strokeWidth={1.5}`，颜色继承文字语义角色，不给图标滥涂彩虹色。
 - **运行时与模型友好名称展示规范（强制）**：
@@ -130,7 +125,9 @@ ZeroFlow 是一款面向工程师的**沉静精密的工程工作流调度台**�
 2. **Rust 侧同步校验**（若涉及命令/协议/后端）：`cargo check -p zf-workbench -p zeroflow-desktop`（0 errors, 0 warnings）；若新增了任何子进程拉起点，核查其已按「Windows 子进程拉起红线」设置 `CREATE_NO_WINDOW`。
 3. **浏览器实景核查（`http://localhost:1420`）**：
    - 核查暗色与亮色双模式下的对比度（尤其强调按钮、悬浮气泡、选中态与边框）。
-   - 核查卡片页 `8px` 外留白与 `8px` 间距、以及会话页/编排工坊 3 处顶栏十字交界点 **`0px` 偏移**。
+   - 核查无顶部菜单栏、无全局横贯顶栏，所有单/双栏页面均呈现圆角 Sheet（`16px`）与 `8px` 柔和留白。
+   - 核查独立设置弹窗（左侧纵向分类栏、搜索过滤、二级弹窗层级与 `Esc` 逐层关闭）以及资产中心/运维与度量的左侧纵向导航。
+   - 核查工作流画布连线为平滑曲线与圆角微弧端头，且侧栏选中会话状态点与文字零重叠。
    - 核查控制台无未捕获 JS / React 错误。
    - 核查未引入低于 `11px` 的字号、硬编码色值或 `transition: all`。
    - 核查所有展示运行时与模型的位置均已映射友好名称（未裸露原始 `runtime_id` / `model_id`）。

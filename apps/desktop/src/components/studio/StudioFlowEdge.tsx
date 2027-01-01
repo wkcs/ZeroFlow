@@ -11,7 +11,9 @@ import { Plus } from "lucide-react";
 import {
   buildFallbackEdgeRoute,
   buildRoundedOrthogonalPath,
+  buildSmoothBezierPath,
   midpointOfPolyline,
+  shouldUseSmoothBezier,
   snapOrthogonalRouteEndpoints,
 } from "./canvas/edgeRouter";
 import type { LayoutDirection, NodeRect, Point } from "./canvas/types";
@@ -91,17 +93,69 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
     );
   })();
 
-  if (hasValidPrecomputed && data?.routePoints) {
-    // 第一级：复用预计算正交折线，并将首末点精准吸附到 React Flow 真实 Handle 圆心
+  const liveRects: NodeRect[] = [
+    ...(srcNode
+      ? [
+          {
+            id: source,
+            x: srcNode.internals.positionAbsolute.x,
+            y: srcNode.internals.positionAbsolute.y,
+            width: srcNode.measured.width ?? 228,
+            height: srcNode.measured.height ?? 134,
+          },
+        ]
+      : []),
+    ...(tgtNode && target !== source
+      ? [
+          {
+            id: target,
+            x: tgtNode.internals.positionAbsolute.x,
+            y: tgtNode.internals.positionAbsolute.y,
+            width: tgtNode.measured.width ?? 228,
+            height: tgtNode.measured.height ?? 134,
+          },
+        ]
+      : []),
+  ];
+  const liveIds = new Set(liveRects.map((r) => r.id));
+  const obstacles: NodeRect[] =
+    Array.isArray(data?.obstacles) && data.obstacles.length > 0
+      ? [...data.obstacles.filter((r) => !liveIds.has(r.id)), ...liveRects]
+      : liveRects;
+
+  // 第一级：无中间节点阻挡的前向常规边，统一采用平滑三次贝塞尔曲线，消除生硬直角与锯齿折弯
+  const useBezier = shouldUseSmoothBezier(
+    source,
+    target,
+    { x: sourceX, y: sourceY },
+    { x: targetX, y: targetY },
+    direction,
+    obstacles
+  );
+
+  if (useBezier) {
+    const bezier = buildSmoothBezierPath(
+      { x: sourceX, y: sourceY },
+      { x: targetX, y: targetY },
+      direction
+    );
+    edgePath = bezier.path;
+    const hasLabelText = typeof data?.label === "string" && data.label.trim().length > 0;
+    const usePrecomputedLabel =
+      hasLabelText &&
+      data?.labelPos &&
+      Math.hypot(data.labelPos.x - bezier.mid.x, data.labelPos.y - bezier.mid.y) <= 44;
+    labelX = usePrecomputedLabel && data?.labelPos ? data.labelPos.x : bezier.mid.x;
+    labelY = usePrecomputedLabel && data?.labelPos ? data.labelPos.y : bezier.mid.y;
+  } else if (hasValidPrecomputed && data?.routePoints) {
+    // 第二级：跨层绕障/返工回边复用预计算通道，并升级为 24px 大圆弧柔顺轨道
     const snapped = snapOrthogonalRouteEndpoints(
       data.routePoints,
       { x: sourceX, y: sourceY },
       { x: targetX, y: targetY },
       direction
     );
-    edgePath = buildRoundedOrthogonalPath(snapped, 10);
-    // 仅当有文字标签且预计算锚点贴合当前折线（<= 52px）时才复用 labelPos；
-    // 无标签边的 "+" 按钮始终严格居中落在当前实际折线路径上
+    edgePath = buildRoundedOrthogonalPath(snapped, 24);
     const hasLabelText = typeof data?.label === "string" && data.label.trim().length > 0;
     const polyMid = midpointOfPolyline(snapped);
     const labelPoint =
@@ -111,37 +165,7 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
     labelX = labelPoint.x;
     labelY = labelPoint.y;
   } else {
-    // 第二级：自环、拖动后、偏差过大或缺少预计算路由时，使用实时避障多轨正交路由器
-    const liveRects: NodeRect[] = [
-      ...(srcNode
-        ? [
-            {
-              id: source,
-              x: srcNode.internals.positionAbsolute.x,
-              y: srcNode.internals.positionAbsolute.y,
-              width: srcNode.measured.width ?? 228,
-              height: srcNode.measured.height ?? 134,
-            },
-          ]
-        : []),
-      ...(tgtNode && target !== source
-        ? [
-            {
-              id: target,
-              x: tgtNode.internals.positionAbsolute.x,
-              y: tgtNode.internals.positionAbsolute.y,
-              width: tgtNode.measured.width ?? 228,
-              height: tgtNode.measured.height ?? 134,
-            },
-          ]
-        : []),
-    ];
-    const liveIds = new Set(liveRects.map((r) => r.id));
-    const obstacles: NodeRect[] =
-      Array.isArray(data?.obstacles) && data.obstacles.length > 0
-        ? [...data.obstacles.filter((r) => !liveIds.has(r.id)), ...liveRects]
-        : liveRects;
-
+    // 第三级：自环、拖动后或缺少预计算路由时，使用实时避障多轨路由 + 24px 大圆弧
     const route = buildFallbackEdgeRoute({
       edgeId: id,
       source,
@@ -154,8 +178,7 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
       selfLoopIndex: data?.selfLoopIndex ?? 0,
     });
 
-    edgePath = buildRoundedOrthogonalPath(route.points, 10);
-    // 回退至实时路由时必须使用当前新路径自身的锚点，绝不能复用旧 ELK 路由的 labelPos，否则标签与加号会与线条分离
+    edgePath = buildRoundedOrthogonalPath(route.points, 24);
     const labelPoint = route.labelPos ?? midpointOfPolyline(route.points);
     labelX = labelPoint.x;
     labelY = labelPoint.y;

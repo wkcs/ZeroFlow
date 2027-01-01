@@ -13,8 +13,9 @@
   height: 100%;
   min-width: 0;
   min-height: 0;
+  gap: var(--zf-sheet-gap);
   overflow: hidden;
-  background: var(--zf-bg-canvas);
+  background: transparent;
 }
 
 /* 顶栏左侧自动运行 / IM 在线状态胶囊 */
@@ -45,21 +46,26 @@
   background: var(--zf-ok);
 }
 
-/* 左栏：微信 / 飞书式清爽会话列表 */
+/* 左栏：微信 / 飞书式清爽会话列表（独立圆角 Sheet） */
 .zf-asst-sidebar {
-  width: 256px;
-  flex-shrink: 0;
+  flex: 0 0 264px;
+  width: 264px;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  border-right: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-surface);
 }
 
 @media (max-width: 860px) {
   .zf-asst-sidebar {
-    width: 212px;
+    flex: 0 0 220px;
+    width: 220px;
   }
+}
+
+[data-os="windows"] .zf-asst-stage-head.is-reserve-win-controls,
+[data-os="linux"] .zf-asst-stage-head.is-reserve-win-controls {
+  padding-right: 124px;
 }
 
 .zf-asst-sidebar-top {

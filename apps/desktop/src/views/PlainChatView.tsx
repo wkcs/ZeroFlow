@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Copy, MessageSquare, PanelRightOpen, Puzzle } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
 import { BrowserNewTabPane } from "../components/browser/BrowserNewTabPane";
@@ -45,8 +45,10 @@ import {
   EmptyState,
   HorizontalScrollStrip,
   Modal,
+  Sheet,
+  SheetHeader,
+  SheetSplitResizer,
   StatusBadge,
-  TitlebarPortal,
   toast,
 } from "../components/ui";
 import type {
@@ -67,6 +69,7 @@ import { getSessionDisplayTitle } from "../utils/sessionTitle";
 import { resolveRuntimeDisplayName } from "../utils/runtimeDisplay";
 
 interface Props {
+  leadingSlot?: ReactNode;
   workspaceId: string;
   flowId: string;
   flow: FlowRecord;
@@ -93,6 +96,7 @@ function createPlainChatBrowserTabs(): ContentBrowserTab[] {
  * 右侧内容浏览器仅开放工作区文件与终端（不含画布、交付件、节点轨迹等工作流特有面板）。
  */
 export function PlainChatView({
+  leadingSlot,
   workspaceId,
   flowId,
   flow,
@@ -795,11 +799,15 @@ export function PlainChatView({
       ref={splitContainerRef}
       className={`zf-flow-shell zf-plain-chat-shell ${isResizing ? "is-resizing" : ""}`.trim()}
     >
-      {/* 顶栏：会话类型、标题与生成状态（左）+ 内容浏览器标签栏（右），融入原生窗口顶栏 */}
-      <TitlebarPortal active={isVisible}>
-        <div className="zf-titlebar-flow-bar" data-tauri-drag-region>
-          {showChatPane && (
-            <div className="zf-titlebar-flow-chat" data-tauri-drag-region>
+      {/* 左栏：普通对话独立圆角 Sheet */}
+      {showChatPane && (
+        <Sheet className="zf-flow-chat-pane zf-plain-chat-pane" ariaLabel="普通对话">
+          <SheetHeader
+            leadingSlot={leadingSlot}
+            reserveWindowControls={!browser.browserOpen}
+            className="zf-flow-chat-sheet-header"
+          >
+            <div className="zf-flow-chat-header-inner" data-tauri-drag-region>
               <HorizontalScrollStrip
                 className="zf-titlebar-flow-chat-strip"
                 trackClassName="zf-titlebar-flow-chat-track"
@@ -844,46 +852,12 @@ export function PlainChatView({
                     aria-label="打开文件浏览器"
                     onClick={() => browser.setBrowserOpen(true)}
                   >
-                    <PanelRightOpen size={14} strokeWidth={1.6} />
+                    <PanelRightOpen size={14} strokeWidth={1.5} />
                   </Button>
                 )}
               </div>
             </div>
-          )}
-
-          {browser.browserOpen && (
-            <div
-              className="zf-titlebar-flow-browser"
-              data-tauri-drag-region
-              style={
-                browser.browserMaximized
-                  ? { flex: "1 1 0", minWidth: 0 }
-                  : { flex: `0 0 ${effectiveRightPaneWidth}px`, width: effectiveRightPaneWidth }
-              }
-            >
-              <ContentBrowserTabBar
-                tabs={browser.browserTabs}
-                activeTabId={browser.activeBrowserTabId}
-                maximized={browser.browserMaximized}
-                onActivateTab={browser.activateTab}
-                onCloseTab={browser.closeTab}
-                onCloseOtherTabs={browser.closeOtherTabs}
-                onCloseRightTabs={browser.closeRightTabs}
-                onAddNewTab={browser.addNewTab}
-                onToggleMaximize={() => browser.setBrowserMaximized((prev) => !prev)}
-                onCollapse={() => {
-                  browser.setBrowserMaximized(false);
-                  browser.setBrowserOpen(false);
-                }}
-              />
-            </div>
-          )}
-        </div>
-      </TitlebarPortal>
-
-      {/* 左栏：对话主区域 */}
-      {showChatPane && (
-        <section className="zf-flow-chat-pane zf-plain-chat-pane" aria-label="普通对话">
+          </SheetHeader>
           <div className="zf-flow-chat-body">
             <MessagesTimeline
               items={displayedMessages}
@@ -937,36 +911,54 @@ export function PlainChatView({
               onSelectHandoffMode={setHandoffMode}
             />
           </div>
-        </section>
+        </Sheet>
       )}
 
-      {/* 极细发丝线拖拽分隔条（0px 净布局宽，与顶栏标签栏的 border-left 逐像素重合） */}
+      {/* 双圆角 Sheet 之间的 8px 柔和拖拽缝隙 */}
       {browser.browserOpen && !browser.browserMaximized && (
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="调整对话区与文件浏览器宽度"
-          aria-valuenow={effectiveRightPaneWidth}
-          aria-valuemin={MIN_RIGHT_PANE_WIDTH}
-          tabIndex={0}
-          title="拖拽调整宽度（双击重置）"
-          className={`zf-split-resizer ${isResizing ? "is-dragging" : ""}`.trim()}
+        <SheetSplitResizer
+          active={isResizing}
+          ariaLabel="调整对话区与文件浏览器宽度"
+          ariaValueNow={effectiveRightPaneWidth}
+          ariaValueMin={MIN_RIGHT_PANE_WIDTH}
           onPointerDown={startResize}
           onDoubleClick={resetWidth}
           onKeyDown={handleResizerKeyDown}
         />
       )}
 
-      {/* 右栏：文件浏览器（工作区文件 / 终端 / 文件预览） */}
+      {/* 右栏：文件浏览器独立圆角 Sheet */}
       {browser.browserOpen && (
-        <div
+        <Sheet
           className="zf-flow-browser-wrap"
+          ariaLabel="文件浏览器"
           style={
             browser.browserMaximized
               ? { flex: "1 1 0", width: "100%" }
               : { flex: `0 0 ${effectiveRightPaneWidth}px`, width: effectiveRightPaneWidth }
           }
         >
+          <SheetHeader
+            leadingSlot={browser.browserMaximized ? leadingSlot : undefined}
+            reserveWindowControls
+            className="zf-flow-browser-sheet-header"
+          >
+            <ContentBrowserTabBar
+              tabs={browser.browserTabs}
+              activeTabId={browser.activeBrowserTabId}
+              maximized={browser.browserMaximized}
+              onActivateTab={browser.activateTab}
+              onCloseTab={browser.closeTab}
+              onCloseOtherTabs={browser.closeOtherTabs}
+              onCloseRightTabs={browser.closeRightTabs}
+              onAddNewTab={browser.addNewTab}
+              onToggleMaximize={() => browser.setBrowserMaximized((prev) => !prev)}
+              onCollapse={() => {
+                browser.setBrowserMaximized(false);
+                browser.setBrowserOpen(false);
+              }}
+            />
+          </SheetHeader>
           <ContentBrowserPane
             hideTabBar
             tabs={browser.browserTabs}
@@ -984,7 +976,7 @@ export function PlainChatView({
             }}
             renderTabContent={renderBrowserTabContent}
           />
-        </div>
+        </Sheet>
       )}
 
       {/* 插件斜杠命令多行输出展示 Modal */}

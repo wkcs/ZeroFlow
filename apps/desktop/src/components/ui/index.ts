@@ -32,6 +32,7 @@ export { Field, Input, Textarea, type InputProps } from "./Input";
 export { Kbd, type KbdProps } from "./Kbd";
 export { ListGroup, ListItem, type ListItemProps } from "./ListItem";
 export { Modal } from "./Modal";
+export { isTopModal, registerModal } from "./modalStack";
 export { NoticeBanner, type NoticeBannerProps, type NoticeTone } from "./NoticeBanner";
 export { PageHeader, type PageHeaderProps } from "./PageHeader";
 export { Panel, PanelBody, PanelFooter, PanelHeader } from "./Panel";
@@ -48,6 +49,14 @@ export {
 export { Section, type SectionProps } from "./Section";
 export { SegmentedControl, type SegmentedOption } from "./SegmentedControl";
 export {
+  Sheet,
+  SheetHeader,
+  SheetSplitResizer,
+  type SheetHeaderProps,
+  type SheetProps,
+  type SheetSplitResizerProps,
+} from "./Sheet";
+export {
   StatusBadge,
   resolveNodeDisplayStatus,
   resolveFlowDisplayStatus,
@@ -55,7 +64,7 @@ export {
 } from "./StatusBadge";
 export { Switch, SwitchRow, type SwitchProps } from "./Switch";
 export { Tabs, type TabItem, type TabsProps } from "./Tabs";
-export { TitlebarPortal, TitlebarSlotProvider, useTitlebarSlot } from "./TitlebarSlot";
 export { ToastBanner, type BannerTone } from "./ToastBanner";
 export { ToastHost, dismissToast, showToast, toast, type ToastItem } from "./ToastHost";
+export { WindowControls, useWindowDragHandlers } from "./WindowChrome";
 export { useEllipsisScroll } from "./useEllipsisScroll";
