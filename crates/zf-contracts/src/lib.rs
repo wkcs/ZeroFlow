@@ -8,9 +8,12 @@ pub mod expr;
 pub mod hook_rules;
 pub mod ipc;
 pub mod model;
+pub mod model_catalog;
 pub mod namespace;
 pub mod plan;
 pub mod prompts;
+pub mod reasoning;
+pub mod slash_policy;
 pub mod verifier;
 pub mod yaml;
 
