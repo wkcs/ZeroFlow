@@ -198,6 +198,7 @@ export type ModelBrandId =
   | "hunyuan"
   | "doubao"
   | "stepfun"
+  | "mimo"
   | "yi"
   | "cohere"
   | "nova"
@@ -233,7 +234,7 @@ function matchModelBrandSegment(text: string): ModelBrandId | null {
 
   if (
     s.includes("claude") ||
-    /(^|[\s/:_.-])(sonnet|opus|haiku)($|[\s/:_.-])/.test(s)
+    /(^|[^a-z0-9])(sonnet|opus|haiku|fable|mythos)($|[^a-z])/.test(s)
   ) {
     return "claude";
   }
@@ -245,8 +246,8 @@ function matchModelBrandSegment(text: string): ModelBrandId | null {
   if (
     s.includes("gpt") ||
     s.includes("chatgpt") ||
-    /(^|[\s/:_.-])codex($|[\s/:_.-])/.test(s) ||
-    /(^|[\s/:_.-])o[134]($|[\s/:_.-])/.test(s)
+    /(^|[^a-z0-9])codex($|[^a-z0-9])/.test(s) ||
+    /(^|[^a-z0-9])o[134]($|[^a-z0-9])/.test(s)
   ) {
     return "openai";
   }
@@ -255,19 +256,19 @@ function matchModelBrandSegment(text: string): ModelBrandId | null {
   }
   if (
     s.includes("gemini") ||
-    /(^|[\s/:_.-])(veo|imagen|palm)($|[\s/:_.-])/.test(s)
+    /(^|[^a-z0-9])(veo|imagen|palm)($|[^a-z])/.test(s)
   ) {
     return "gemini";
   }
   if (
     s.includes("grok") ||
-    /(^|[\s/:_.-])xai($|[\s/:_.-])/.test(s)
+    /(^|[^a-z0-9])xai($|[^a-z0-9])/.test(s)
   ) {
     return "grok";
   }
   if (
     s.includes("qwen") ||
-    /(^|[\s/:_.-])(qwq|qvq|tongyi)($|[\s/:_.-])/.test(s) ||
+    /(^|[^a-z0-9])(qwq|qvq|tongyi)($|[^a-z])/.test(s) ||
     s.includes("通义")
   ) {
     return "qwen";
@@ -277,7 +278,7 @@ function matchModelBrandSegment(text: string): ModelBrandId | null {
     s.includes("codegeex") ||
     s.includes("zhipu") ||
     s.includes("智谱") ||
-    /(^|[\s/:_.-])glm($|[\s/:_.-]|[0-9])/.test(s)
+    /(^|[^a-z0-9])(glm|z-ai|z\.ai|zai)($|[^a-z])/.test(s)
   ) {
     return "glm";
   }
@@ -286,7 +287,7 @@ function matchModelBrandSegment(text: string): ModelBrandId | null {
   }
   if (
     s.includes("minimax") ||
-    /(^|[\s/:_.-])abab[0-9]/.test(s)
+    /(^|[^a-z0-9])abab[0-9]/.test(s)
   ) {
     return "minimax";
   }
@@ -303,42 +304,53 @@ function matchModelBrandSegment(text: string): ModelBrandId | null {
   ) {
     return "mistral";
   }
-  if (s.includes("hunyuan") || s.includes("混元")) {
+  if (
+    s.includes("hunyuan") ||
+    s.includes("混元") ||
+    /(^|[^a-z0-9])hy($|[^a-z])/.test(s)
+  ) {
     return "hunyuan";
+  }
+  if (
+    s.includes("xiaomi") ||
+    s.includes("小米") ||
+    /(^|[^a-z0-9])mimo($|[^a-z])/.test(s)
+  ) {
+    return "mimo";
   }
   if (
     s.includes("doubao") ||
     s.includes("豆包") ||
-    /(^|[\s/:_.-])seed-[0-9]/.test(s)
+    /(^|[^a-z0-9])seed-[0-9]/.test(s)
   ) {
     return "doubao";
   }
   if (
     s.includes("stepfun") ||
-    /(^|[\s/:_.-])step-[0-9]/.test(s)
+    /(^|[^a-z0-9])step-[0-9]/.test(s)
   ) {
     return "stepfun";
   }
   if (
     s.includes("01-ai") ||
-    /(^|[\s/:_.-])yi-[a-z0-9]/.test(s)
+    /(^|[^a-z0-9])yi-[a-z0-9]/.test(s)
   ) {
     return "yi";
   }
   if (
     s.includes("cohere") ||
-    /(^|[\s/:_.-])command-[ar]/.test(s)
+    /(^|[^a-z0-9])command-[ar]/.test(s)
   ) {
     return "cohere";
   }
   if (
-    /(^|[\s/:_.-])nova-(micro|lite|pro|premier|2)($|[\s/:_.-])/.test(s)
+    /(^|[^a-z0-9])nova-(micro|lite|pro|premier|2)($|[^a-z])/.test(s)
   ) {
     return "nova";
   }
   if (
     s.includes("perplexity") ||
-    /(^|[\s/:_.-])sonar($|[\s/:_.-])/.test(s)
+    /(^|[^a-z0-9])sonar($|[^a-z])/.test(s)
   ) {
     return "perplexity";
   }
@@ -357,13 +369,13 @@ function matchModelBrandSegment(text: string): ModelBrandId | null {
   }
   if (
     s.includes("星火") ||
-    /(^|[\s/:_.-])spark(desk|-lite|-pro|-max|-ultra|-4)($|[\s/:_.-])/.test(s)
+    /(^|[^a-z0-9])spark(desk|-lite|-pro|-max|-ultra|-4)($|[^a-z])/.test(s)
   ) {
     return "spark";
   }
   // 兜底：仅在具体模型家族名未命中时，检查显式厂商名
-  if (/(^|[\s/:_.-])anthropic($|[\s/:_.-])/.test(s)) return "claude";
-  if (/(^|[\s/:_.-])openai($|[\s/:_.-])/.test(s)) return "openai";
+  if (/(^|[^a-z0-9])anthropic($|[^a-z0-9])/.test(s)) return "claude";
+  if (/(^|[^a-z0-9])openai($|[^a-z0-9])/.test(s)) return "openai";
   return null;
 }
 

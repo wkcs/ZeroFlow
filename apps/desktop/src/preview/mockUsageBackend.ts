@@ -129,6 +129,34 @@ const MOCK_PRICE_BOOK: Record<string, MockPriceSpec> = {
     cache_write: 0.8 / 1e6,
     cache_write_1h: 0.8 / 1e6,
   },
+  "fable-5": {
+    input: 10 / 1e6,
+    output: 50 / 1e6,
+    cache_read: 1 / 1e6,
+    cache_write: 12.5 / 1e6,
+    cache_write_1h: 20 / 1e6,
+  },
+  "hy-2.0-think": {
+    input: 0.6 / 1e6,
+    output: 2.2 / 1e6,
+    cache_read: 0.12 / 1e6,
+    cache_write: 0.6 / 1e6,
+    cache_write_1h: 0.6 / 1e6,
+  },
+  "glm-5": {
+    input: 0.95 / 1e6,
+    output: 3.15 / 1e6,
+    cache_read: 0.19 / 1e6,
+    cache_write: 0.95 / 1e6,
+    cache_write_1h: 0.95 / 1e6,
+  },
+  "mimo-v2-flash": {
+    input: 0.25 / 1e6,
+    output: 0.9 / 1e6,
+    cache_read: 0.05 / 1e6,
+    cache_write: 0.25 / 1e6,
+    cache_write_1h: 0.25 / 1e6,
+  },
 };
 
 const ALL_MOCK_LOG_SOURCES: Array<{
@@ -278,8 +306,9 @@ function getMockUsageRecords(): MockUsageRecord[] {
       id: "claude-code",
       weight: 0.34,
       models: [
-        { id: "claude-sonnet-4-6", weight: 0.72, reasoningRatio: 0.04 },
-        { id: "claude-opus-4-6", weight: 0.28, reasoningRatio: 0.08 },
+        { id: "claude-sonnet-4-6", weight: 0.62, reasoningRatio: 0.04 },
+        { id: "claude-opus-4-6", weight: 0.24, reasoningRatio: 0.08 },
+        { id: "fable-5", weight: 0.14, reasoningRatio: 0.1 },
       ],
       cacheRatio: 0.89,
       hasZeroFlow: true,
@@ -308,8 +337,10 @@ function getMockUsageRecords(): MockUsageRecord[] {
       id: "opencode",
       weight: 0.08,
       models: [
-        { id: "claude-sonnet-4-6", weight: 0.55, reasoningRatio: 0.03 },
-        { id: "deepseek-r1", weight: 0.45, reasoningRatio: 0.14 },
+        { id: "claude-sonnet-4-6", weight: 0.35, reasoningRatio: 0.03 },
+        { id: "deepseek-r1", weight: 0.2, reasoningRatio: 0.14 },
+        { id: "glm-5", weight: 0.25, reasoningRatio: 0.1 },
+        { id: "mimo-v2-flash", weight: 0.2, reasoningRatio: 0.08 },
       ],
       cacheRatio: 0.78,
       hasZeroFlow: true,
@@ -318,8 +349,9 @@ function getMockUsageRecords(): MockUsageRecord[] {
       id: "codebuddy",
       weight: 0.06,
       models: [
-        { id: "claude-sonnet-4-6", weight: 0.58, reasoningRatio: 0.03 },
-        { id: "local-preview-experimental", weight: 0.42, reasoningRatio: 0.05 },
+        { id: "claude-sonnet-4-6", weight: 0.42, reasoningRatio: 0.03 },
+        { id: "hy-2.0-think", weight: 0.32, reasoningRatio: 0.12 },
+        { id: "local-preview-experimental", weight: 0.26, reasoningRatio: 0.05 },
       ],
       cacheRatio: 0.74,
       hasZeroFlow: false,
