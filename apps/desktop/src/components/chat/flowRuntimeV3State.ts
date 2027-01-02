@@ -108,8 +108,13 @@ function toFiniteNonNegative(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
-function toOptionalPositiveNumber(value: unknown): number | null {
+function toOptionalNonNegativeNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/** 严格正数校验（如 `auto_compact_window` 将 0 归一为 `null`，避免下游进度环除零）。 */
+function toOptionalStrictlyPositiveNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
 
 function sanitizeFileDiffEntry(raw: unknown): FileDiffEntry | null {
@@ -165,7 +170,7 @@ export function parseRuntimeV3StreamDelta(
       payload: {
         used_tokens: Math.max(0, obj.used_tokens),
         context_window: Math.max(0, obj.context_window),
-        auto_compact_window: toOptionalPositiveNumber(obj.auto_compact_window),
+        auto_compact_window: toOptionalStrictlyPositiveNumber(obj.auto_compact_window),
         cache_read_tokens: toFiniteNonNegative(obj.cache_read_tokens, 0),
         cache_write_tokens: toFiniteNonNegative(obj.cache_write_tokens, 0),
         breakdown_json: typeof obj.breakdown_json === "string" ? obj.breakdown_json : null,
@@ -183,8 +188,8 @@ export function parseRuntimeV3StreamDelta(
         phase,
         summary: typeof obj.summary === "string" ? obj.summary : null,
         error: typeof obj.error === "string" ? obj.error : null,
-        pre_tokens: toOptionalPositiveNumber(obj.pre_tokens),
-        post_tokens: toOptionalPositiveNumber(obj.post_tokens),
+        pre_tokens: toOptionalNonNegativeNumber(obj.pre_tokens),
+        post_tokens: toOptionalNonNegativeNumber(obj.post_tokens),
         updated_at: typeof obj.updated_at === "string" ? obj.updated_at : undefined,
       },
     };
@@ -206,7 +211,7 @@ export function parseRuntimeV3StreamDelta(
       scope_key:
         typeof obj.scope_key === "string" && obj.scope_key.trim()
           ? obj.scope_key
-          : delta.session_scope || "orchestrator",
+          : delta.session_scope?.trim() || delta.node_key?.trim() || "_orchestrator",
       turn_id: turnId,
       runtime_id:
         typeof obj.runtime_id === "string" && obj.runtime_id.trim()
@@ -245,6 +250,22 @@ function isSameContextUsage(
     a.cache_write_tokens === b.cache_write_tokens &&
     (a.breakdown_json ?? null) === (b.breakdown_json ?? null) &&
     a.updated_at === b.updated_at
+  );
+}
+
+function isSameCompactionStatus(
+  a: CompactionStatusEvent | null,
+  b: CompactionStatusEvent | null
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.phase === b.phase &&
+    (a.summary ?? null) === (b.summary ?? null) &&
+    (a.error ?? null) === (b.error ?? null) &&
+    (a.pre_tokens ?? null) === (b.pre_tokens ?? null) &&
+    (a.post_tokens ?? null) === (b.post_tokens ?? null) &&
+    (a.updated_at ?? "") === (b.updated_at ?? "")
   );
 }
 
@@ -344,6 +365,26 @@ export function applyRuntimeV3DeltaToSlice(
     if (current.contextUsage !== null && inMs > 0 && curMs > 0 && inMs < curMs) {
       return { slice: current, meta, changed: false };
     }
+    // 重复全等流式帧直接短路，避免多余 React 重绘（若此前仅来自快照，顺带升级流式水位）
+    if (isSameContextUsage(current.contextUsage, parsed.payload)) {
+      if (meta.contextUsage.fromStream) {
+        return { slice: current, meta, changed: false };
+      }
+      const nextSeq = meta.streamSeq + 1;
+      return {
+        slice: current,
+        meta: {
+          ...meta,
+          streamSeq: nextSeq,
+          contextUsage: {
+            updatedAtMs: inMs > 0 ? Math.max(curMs, inMs) : curMs,
+            streamSeq: nextSeq,
+            fromStream: true,
+          },
+        },
+        changed: false,
+      };
+    }
     const nextSeq = meta.streamSeq + 1;
     const nextMeta: RuntimeV3ReconcileMeta = {
       ...meta,
@@ -372,6 +413,25 @@ export function applyRuntimeV3DeltaToSlice(
     );
     if (current.compactionStatus !== null && inMs > 0 && curMs > 0 && inMs < curMs) {
       return { slice: current, meta, changed: false };
+    }
+    if (isSameCompactionStatus(current.compactionStatus, parsed.payload)) {
+      if (meta.compactionStatus.fromStream) {
+        return { slice: current, meta, changed: false };
+      }
+      const nextSeq = meta.streamSeq + 1;
+      return {
+        slice: current,
+        meta: {
+          ...meta,
+          streamSeq: nextSeq,
+          compactionStatus: {
+            updatedAtMs: inMs > 0 ? Math.max(curMs, inMs) : curMs,
+            streamSeq: nextSeq,
+            fromStream: true,
+          },
+        },
+        changed: false,
+      };
     }
     const nextSeq = meta.streamSeq + 1;
     const nextMeta: RuntimeV3ReconcileMeta = {
@@ -405,6 +465,28 @@ export function applyRuntimeV3DeltaToSlice(
   );
   if (existingItem && inMs > 0 && curMs > 0 && inMs < curMs) {
     return { slice: current, meta, changed: false };
+  }
+  if (existingItem && isSameTurnDiffRecord(existingItem, parsed.payload)) {
+    if (existingWm?.fromStream) {
+      return { slice: current, meta, changed: false };
+    }
+    const nextSeq = meta.streamSeq + 1;
+    return {
+      slice: current,
+      meta: {
+        ...meta,
+        streamSeq: nextSeq,
+        turnDiffByTurnId: {
+          ...meta.turnDiffByTurnId,
+          [turnId]: {
+            updatedAtMs: inMs > 0 ? Math.max(curMs, inMs) : curMs,
+            streamSeq: nextSeq,
+            fromStream: true,
+          },
+        },
+      },
+      changed: false,
+    };
   }
 
   const nextDiffs = [...current.turnDiffs];
@@ -500,9 +582,10 @@ export function mergeTurnDiffsSnapshot(
       snapshotSeq !== undefined &&
       Boolean(wm?.fromStream) &&
       (wm?.streamSeq ?? 0) > snapshotSeq &&
-      (inMs === 0 || inMs <= curMs);
+      (curMs === 0 || inMs === 0 || inMs <= curMs);
     const blockedByOlderTs = inMs > 0 && curMs > 0 && inMs < curMs;
-    const blockedBySameTsStream = Boolean(wm?.fromStream) && (inMs === 0 || inMs <= curMs);
+    const blockedBySameTsStream =
+      Boolean(wm?.fromStream) && (curMs === 0 || inMs === 0 || inMs <= curMs);
 
     if (blockedBySeq || blockedByOlderTs || blockedBySameTsStream) {
       continue;
@@ -561,7 +644,13 @@ export function mergeRuntimeV3Snapshot(
   let changed = false;
   let nextContextUsage = current.contextUsage;
   let nextContextWm = meta.contextUsage;
-  const incomingUsage = incoming.context_usage ?? null;
+  const rawIncomingUsage = incoming.context_usage ?? null;
+  const incomingUsage: ContextUsageSnapshot | null = rawIncomingUsage
+    ? {
+        ...rawIncomingUsage,
+        auto_compact_window: toOptionalStrictlyPositiveNumber(rawIncomingUsage.auto_compact_window),
+      }
+    : null;
 
   if (force) {
     if (!isSameContextUsage(current.contextUsage, incomingUsage)) {
@@ -590,12 +679,12 @@ export function mergeRuntimeV3Snapshot(
       snapshotSeq !== undefined &&
       meta.contextUsage.fromStream &&
       meta.contextUsage.streamSeq > snapshotSeq &&
-      (inMs === 0 || inMs <= curMs);
+      (curMs === 0 || inMs === 0 || inMs <= curMs);
     const blockedByOlderTs = current.contextUsage !== null && inMs > 0 && curMs > 0 && inMs < curMs;
     const blockedByActiveStream =
       current.contextUsage !== null &&
       meta.contextUsage.fromStream &&
-      (inMs === 0 || inMs <= curMs);
+      (curMs === 0 || inMs === 0 || inMs <= curMs);
 
     if (!blockedBySeq && !blockedByOlderTs && !blockedByActiveStream) {
       if (!isSameContextUsage(current.contextUsage, incomingUsage)) {

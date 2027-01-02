@@ -1758,4 +1758,203 @@ describe("flowSessionStore Phase 3A 实时原生状态对账、队列持久化�
     expect(getFlowSessionSnapshot(keyA).queueHeld).toBe(false);
     expect(storage.getItem(makeFlowQueueStorageKey(keyA))).toBeNull();
   });
+
+  test("DAG 子节点发出的 context_usage / turn_diff / compaction_status 不得污染主编排会话或误建子代理流", () => {
+    const sessionKey = makeFlowSessionKey("local", "flow-dag-isolation");
+    ingestAgentDeltaBatch(
+      [
+        makeOrchDelta(
+          "flow-dag-isolation",
+          "context_usage",
+          JSON.stringify({
+            used_tokens: 45_000,
+            context_window: 200_000,
+            auto_compact_window: 160_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            updated_at: "2027-01-02T03:00:01Z",
+          })
+        ),
+      ],
+      "local"
+    );
+
+    let notifies = 0;
+    const unsub = subscribeFlowSession(sessionKey, () => {
+      notifies += 1;
+    });
+
+    // Workflow DAG 子节点（channel: "subagent", node_key: "node_build"）发射 v3 状态事件
+    ingestAgentDeltaBatch(
+      [
+        {
+          flow_id: "flow-dag-isolation",
+          channel: "subagent",
+          node_key: "node_build",
+          role: "context_usage",
+          runtime_id: "codex",
+          content: JSON.stringify({
+            used_tokens: 199_000,
+            context_window: 200_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            updated_at: "2027-01-02T03:00:09Z",
+          }),
+        },
+        {
+          flow_id: "flow-dag-isolation",
+          channel: "subagent",
+          node_key: "node_build",
+          role: "turn_diff",
+          runtime_id: "codex",
+          content: JSON.stringify({
+            turn_id: "dag-turn-1",
+            unified_diff: "+leak",
+            files: [],
+            is_cumulative: false,
+            updated_at: "2027-01-02T03:00:09Z",
+          }),
+        },
+        {
+          flow_id: "flow-dag-isolation",
+          channel: "subagent",
+          node_key: "node_build",
+          role: "compaction_status",
+          runtime_id: "codex",
+          content: JSON.stringify({
+            phase: "started",
+            updated_at: "2027-01-02T03:00:09Z",
+          }),
+        },
+      ],
+      "local"
+    );
+
+    const snap = getFlowSessionSnapshot(sessionKey);
+    expect(notifies).toBe(0);
+    expect(snap.contextUsage?.used_tokens).toBe(45_000);
+    expect(snap.turnDiffs).toEqual([]);
+    expect(snap.compactionStatus).toBeNull();
+    expect(Object.keys(snap.subagentLiveTurns)).toEqual([]);
+    unsub();
+  });
+
+  test("冷启动直接调用 setQueuedMessages(key, []) 必须清理 localStorage 旧队列，防止下次重启复活", () => {
+    const storage = createMemoryStorage();
+    installMockLocalStorage(storage);
+
+    const sessionKey = makeFlowSessionKey("local", "flow-cold-clear");
+    setQueuedMessages(sessionKey, [
+      { id: "old-1", text: "旧待发消息", attachments: [], createdAt: 100 },
+    ]);
+    expect(storage.getItem(makeFlowQueueStorageKey(sessionKey))).not.toBeNull();
+
+    // 模拟冷启动：尚未读取快照，直接调用 setQueuedMessages(key, [])（例如 /clear 或回退）
+    resetFlowSessionStoreForTests();
+    setQueuedMessages(sessionKey, []);
+    expect(storage.getItem(makeFlowQueueStorageKey(sessionKey))).toBeNull();
+
+    // 再次模拟重启：旧待发消息绝不可复活
+    resetFlowSessionStoreForTests();
+    expect(getFlowSessionSnapshot(sessionKey).queuedMessages).toEqual([]);
+  });
+
+  test("turn_diff.scope_key 对齐 _orchestrator、无时间戳流式增量不被在途旧快照覆盖、auto_compact_window=0 归一 null 且重复帧短路", () => {
+    const sessionKey = makeFlowSessionKey("local", "flow-v3-edge-guards");
+    const seqBeforeStream = getFlowRuntimeV3StreamSeq(sessionKey);
+
+    // 1. 无时间戳流式 context_usage（含 auto_compact_window: 0）与无时间戳 turn_diff（缺 scope_key）
+    ingestAgentDeltaBatch(
+      [
+        makeOrchDelta(
+          "flow-v3-edge-guards",
+          "context_usage",
+          JSON.stringify({
+            used_tokens: 77_000,
+            context_window: 200_000,
+            auto_compact_window: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+          })
+        ),
+        makeOrchDelta(
+          "flow-v3-edge-guards",
+          "turn_diff",
+          JSON.stringify({
+            turn_id: "turn-no-ts",
+            unified_diff: "+fresh-live",
+            files: [],
+            is_cumulative: false,
+          }),
+          { runtime_id: "codex" }
+        ),
+      ],
+      "local"
+    );
+
+    const afterLive = getFlowSessionSnapshot(sessionKey);
+    expect(afterLive.contextUsage?.used_tokens).toBe(77_000);
+    expect(afterLive.contextUsage?.auto_compact_window).toBeNull();
+    expect(afterLive.turnDiffs[0]?.scope_key).toBe("_orchestrator");
+
+    // 2. 在途旧快照（带时间戳，发起于流之前）绝不能覆盖无时间戳实时流增量
+    storeHydrateRuntimeV3State(
+      sessionKey,
+      {
+        flow_id: "flow-v3-edge-guards",
+        has_native_session: true,
+        context_usage: {
+          used_tokens: 12_000,
+          context_window: 200_000,
+          auto_compact_window: 0,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          updated_at: "2027-01-02T03:00:05Z",
+        },
+        queue_modes: {},
+        checkpoint_ids_by_transcript: {},
+      },
+      {
+        snapshotSeq: seqBeforeStream,
+        turnDiffs: [
+          {
+            flow_id: "flow-v3-edge-guards",
+            scope_key: "_orchestrator",
+            turn_id: "turn-no-ts",
+            runtime_id: "codex",
+            unified_diff: "+stale-snapshot",
+            files: [],
+            is_cumulative: false,
+            updated_at: "2027-01-02T03:00:05Z",
+          },
+        ],
+      }
+    );
+    const afterStale = getFlowSessionSnapshot(sessionKey);
+    expect(afterStale.contextUsage?.used_tokens).toBe(77_000);
+    expect(afterStale.turnDiffs[0]?.unified_diff).toBe("+fresh-live");
+
+    // 3. 重复全等流式帧应短路不触发多余订阅通知
+    let dupNotifies = 0;
+    const unsub = subscribeFlowSession(sessionKey, () => {
+      dupNotifies += 1;
+    });
+    const dupApplied = storeApplyRuntimeV3Delta(
+      sessionKey,
+      makeOrchDelta(
+        "flow-v3-edge-guards",
+        "context_usage",
+        JSON.stringify({
+          used_tokens: 77_000,
+          context_window: 200_000,
+          auto_compact_window: 0,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+        })
+      )
+    );
+    expect(dupApplied).toBe(false);
+    expect(dupNotifies).toBe(0);
+    unsub();
+  });
 });

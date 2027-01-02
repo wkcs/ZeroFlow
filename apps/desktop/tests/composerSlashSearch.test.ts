@@ -578,4 +578,92 @@ describe("composerSlashSearch Phase 3A 能力门控与斜杠拦截", () => {
     }
     expect(diffOpened).toBe(2);
   });
+
+  test("未传 capabilities 时 /diff 绝不误拒，且 onBeforeExecutePlugin 拦截 /diff 并给出提示", async () => {
+    const warns: string[] = [];
+    let artifactsOpened = 0;
+    let diffOpened = 0;
+    const fakeHostApi = {
+      compactOrchestratorSession: async () => {},
+      executePluginCommand: async () => {
+        throw new Error("should not call plugin command");
+      },
+    };
+
+    // 1. Workflow 未传 capabilities 但传入 hasTurnDiffs=false（模拟 store 兜底空数组）时，走兼容回退打开交付件而非误拒
+    const handledCompatWorkflow = await executeSlashCommandWithPriority({
+      cmd: { command: "/diff", label: "/diff", description: "" },
+      args: "",
+      flowId: "flow-compat",
+      workspaceId: "ws-1",
+      flowScope: "workflow",
+      capabilities: undefined,
+      hasTurnDiffs: false,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      onOpenArtifacts: () => {
+        artifactsOpened += 1;
+      },
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: () => {},
+      notifyErr: () => {},
+      notifyInfo: () => {},
+    });
+    expect(handledCompatWorkflow).toBe(true);
+    expect(artifactsOpened).toBe(1);
+    expect(warns).toEqual([]);
+
+    // 2. 未传 capabilities 但已有历史 turnDiffs 时直接放行打开原生 Diff
+    const handledHasDiffs = await executeSlashCommandWithPriority({
+      cmd: { command: "/diff", label: "/diff", description: "" },
+      args: "",
+      flowId: "flow-compat",
+      workspaceId: "ws-1",
+      flowScope: "plain",
+      capabilities: null,
+      hasTurnDiffs: true,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      onOpenTurnDiff: () => {
+        diffOpened += 1;
+      },
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: () => {},
+      notifyErr: () => {},
+      notifyInfo: () => {},
+    });
+    expect(handledHasDiffs).toBe(true);
+    expect(diffOpened).toBe(1);
+    expect(warns).toEqual([]);
+
+    // 3. onBeforeExecutePlugin 返回 false 时，/diff 必须同样被拦截并提示，绝不漏发为普通 prompt
+    const handledNotReady = await executeSlashCommandWithPriority({
+      cmd: { command: "/diff", label: "/diff", description: "" },
+      args: "",
+      flowId: "flow-compat",
+      workspaceId: "ws-1",
+      flowScope: "workflow",
+      capabilities: codexCaps,
+      hasTurnDiffs: false,
+      mergedProviderCommands: [],
+      pluginCommands: [],
+      hostApi: fakeHostApi,
+      onPluginCommandResult: () => {},
+      onBeforeExecutePlugin: () => false,
+      onOpenTurnDiff: () => {
+        diffOpened += 1;
+      },
+      notifyWarn: (m) => warns.push(m),
+      notifyOk: () => {},
+      notifyErr: () => {},
+      notifyInfo: () => {},
+    });
+    expect(handledNotReady).toBe(true);
+    expect(diffOpened).toBe(1);
+    expect(warns.length).toBe(1);
+  });
 });

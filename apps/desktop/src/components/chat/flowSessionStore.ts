@@ -342,6 +342,9 @@ function applySubagentDeltaBatchToMap(
   let changed = false;
   const next = { ...prev };
   for (const d of batch) {
+    if (isRuntimeV3StateDelta(d)) {
+      continue;
+    }
     const nKey = `node:${d.node_key}`;
     if (d.role === "turn_end") {
       if (nKey in next) {
@@ -1179,7 +1182,11 @@ export function ingestAgentDeltaBatch(
         continue;
       }
       if (isRuntimeV3StateDelta(d)) {
-        v3StateBatch.push(d);
+        if (isOrchestratorDelta(d)) {
+          v3StateBatch.push(d);
+        }
+        // 非主编排通道（例如 Workflow DAG 子节点）的 v3 状态增量直接丢弃，
+        // 既不串台污染主编排会话状态，也绝不落入 subBatch 误建空白子代理流
         continue;
       }
       parentBatch.push(d);
@@ -1429,11 +1436,13 @@ export function setQueuedMessages(
 ): void {
   const key = normalizeSessionKey(flowId);
   if (!key) return;
+  const isDirectReplace = typeof updater !== "function";
   // 仅直接数组覆盖时才提前标记已加载；函数式增量更新必须先完成持久化队列懒加载，防止丢失重启前的旧草稿
-  if (typeof updater !== "function") {
+  if (isDirectReplace) {
     hydratedQueueKeys.add(key);
   }
-  let persistedNext: QueuedFollowupItem[] | null = null;
+  // 直接数组覆写（含冷启动传空数组清空）必须强制同步 localStorage，避免内存态本就为空时遗留旧持久化草稿
+  let persistedNext: QueuedFollowupItem[] | null = isDirectReplace ? updater : null;
   updateSnapshot(key, (cur) => {
     const next = typeof updater === "function" ? updater(cur.queuedMessages) : updater;
     if (next === cur.queuedMessages) return cur;
@@ -1446,7 +1455,11 @@ export function setQueuedMessages(
     };
   });
   if (persistedNext !== null) {
-    savePersistedQueue(key, persistedNext);
+    if (persistedNext.length === 0) {
+      clearPersistedQueue(key);
+    } else {
+      savePersistedQueue(key, persistedNext);
+    }
   }
 }
 

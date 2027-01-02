@@ -111,7 +111,11 @@ export async function executeSlashCommandWithPriority(
 
   if (onBeforeExecutePlugin && !onBeforeExecutePlugin()) {
     // 防止在会话尚未就绪时把原生控制命令误当作普通 prompt 发出
-    return normalized === "/compact" || normalized === "/btw";
+    if (normalized === "/compact" || normalized === "/btw" || normalized === "/diff") {
+      notifyWarn("当前会话尚未就绪，请稍后再试");
+      return true;
+    }
+    return false;
   }
 
   // 1. `/compact [instructions]`：一律走原生压缩 RPC 或外部回调，绝不降级成普通文本 prompt
@@ -162,13 +166,23 @@ export async function executeSlashCommandWithPriority(
 
   // 3. `/diff`：Workflow 与 PlainChat 一致按能力门控打开原生轮次 Diff 视图
   if (normalized === "/diff") {
-    const hasExplicitDiffGate = hasExplicitCaps || hasTurnDiffs !== undefined;
-    if (hasExplicitDiffGate) {
-      const allowDiff = Boolean(capabilities?.supports_turn_diff) || Boolean(hasTurnDiffs);
+    if (hasExplicitCaps) {
+      const allowDiff = Boolean(capabilities.supports_turn_diff) || Boolean(hasTurnDiffs);
       if (!allowDiff) {
         notifyWarn("当前运行时不支持原生轮次变更视图");
         return true;
       }
+      if (onOpenTurnDiff) {
+        onOpenTurnDiff();
+      } else if (flowScope === "workflow" && onOpenArtifacts) {
+        onOpenArtifacts();
+      } else {
+        notifyInfo("轮次变更视图暂未就绪");
+      }
+      return true;
+    }
+    // 能力尚未传入/未就绪时：已有历史 turnDiffs 直接放行，否则走兼容回退，不把未知能力误判为不支持
+    if (hasTurnDiffs === true) {
       if (onOpenTurnDiff) {
         onOpenTurnDiff();
       } else if (flowScope === "workflow" && onOpenArtifacts) {
